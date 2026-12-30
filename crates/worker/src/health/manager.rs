@@ -1970,8 +1970,9 @@ async fn read_kv_engine_id(worker: &dyn Worker) -> Result<Option<String>, String
             let runtime = worker.metadata().spec.runtime_type;
             let dial = EngineDial::for_worker(worker)?;
             connector
-                .connect_grpc_with(&grpc_base_url(worker.base_url()), runtime, &dial)
+                .connect_grpc_err(&grpc_base_url(worker.base_url()), runtime, &dial)
                 .await
+                .map_err(|e| e.to_string())
         }
         None => Err(NO_ENGINE_CONNECTOR.to_string()),
     };

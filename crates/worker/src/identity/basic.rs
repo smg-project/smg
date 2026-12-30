@@ -2386,11 +2386,8 @@ impl Worker for BasicWorker {
         match self.metadata.spec.connection_mode {
             ConnectionMode::Http => Ok(None),
             ConnectionMode::Grpc => {
-                let refused = |reason: &str| WorkerError::OperationFailed {
-                    url: self.metadata.spec.url.clone(),
-                    operation: "Connection".to_owned(),
-                    reason: reason.to_owned(),
-                };
+                let refused =
+                    |reason: &str| WorkerError::refused_connect(&self.metadata.spec.url, reason);
                 self.key_check.result().map_err(refused)?;
                 let stale_err = || refused(STALE_POOL_TLS_POLICY);
                 if !self.http_client.is_policy_current() {
@@ -2426,11 +2423,10 @@ impl Worker for BasicWorker {
                                         .map_err(refused)?
                                         .with_transport_hook(Some(self.primary_transport_hook()));
                                     connector
-                                        .connect_grpc_with(self.metadata.base_url(), runtime, &dial)
+                                        .connect_grpc_err(self.metadata.base_url(), runtime, &dial)
                                         .await
-                                        .map_err(|e| (dial.take_refusal(), e))
                                 }
-                                None => Err((true, NO_ENGINE_CONNECTOR.to_string())),
+                                None => Err(crate::worker::refuse_connect(NO_ENGINE_CONNECTOR)),
                             };
                             if !self.http_client.is_policy_current() {
                                 return Err(stale_err());
@@ -2443,16 +2439,18 @@ impl Worker for BasicWorker {
                                     );
                                     Ok(client)
                                 }
-                                Err((is_refusal, e)) => {
+                                Err(e) => {
                                     tracing::error!(
                                         "Failed to connect gRPC client for worker {}: {}",
                                         self.metadata.redacted_url,
                                         e
                                     );
-                                    if is_refusal {
+                                    if crate::worker::is_refused_connect(&*e) {
                                         return Err(refused(&format!("{GRPC_CONNECT_FAILED}{e}")));
                                     }
-                                    Err(failure(&self.engine_connection.failed.record(e)))
+                                    Err(failure(
+                                        &self.engine_connection.failed.record(e.to_string()),
+                                    ))
                                 }
                             }
                         })

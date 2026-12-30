@@ -31,7 +31,7 @@ use smg_grpc_client::{
 use smg_worker::{
     connection::engine::{
         AdminAnswer, ConnectorDefault, EngineConnection, EngineConnector, FailedConnects,
-        HealthAnswer, LoadRecordStream, LoadSource, ZmqLink,
+        GrpcResult, HealthAnswer, LoadRecordStream, LoadSource, ZmqLink,
     },
     identity::{
         basic::{ConnectionModeExt, RuntimeType, Worker, WorkerTypeExt},
@@ -551,8 +551,14 @@ impl EngineConnector for BackendConnector {
         runtime: RuntimeType,
         dial: &EngineDial,
     ) -> Result<Arc<dyn EngineConnection>, String> {
-        let client = connect_stock_grpc(base_url, runtime, dial).await?;
+        let client = connect_stock_grpc(base_url, runtime, dial)
+            .await
+            .map_err(|e| e.to_string())?;
         Ok(Arc::new(client))
+    }
+
+    async fn connect_grpc_err(&self, url: &str, rt: RuntimeType, dial: &EngineDial) -> GrpcResult {
+        Ok(Arc::new(connect_stock_grpc(url, rt, dial).await?))
     }
 
     async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
@@ -612,10 +618,10 @@ async fn connect_stock_grpc(
     base_url: &str,
     runtime: RuntimeType,
     dial: &EngineDial,
-) -> Result<BackendClient, String> {
+) -> Result<BackendClient, Box<dyn std::error::Error + Send + Sync>> {
     match GrpcClient::connect_with(base_url, &runtime.to_string(), dial).await {
         Ok(client) => Ok(BackendClient::Grpc(client)),
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(e),
     }
 }
 
@@ -685,7 +691,7 @@ impl Fronted {
     }
 
     /// The back as it stands: `None` until it is made, and `Some(None)`
-    /// for an engine that does not speak the gateway's wire.
+    /// for an engine that does not speak the gateway's wire or is refused before any dial.
     fn standing(&self) -> Option<Option<Arc<BackendClient>>> {
         match &self.back {
             Back::Handed(client) => Some(Some(Arc::clone(client))),
@@ -697,7 +703,7 @@ impl Fronted {
     /// the engine's address and asked its health once ([`asked`]). An
     /// engine that speaks the wire keeps the client. One that does not is
     /// kept too, as `None`, and is not dialed again: so is a runtime the
-    /// client has no wire for, which is known ahead of any dial. A connect
+    /// client has no wire for or an address it refuses before any dial. A connect
     /// that fails, or an ask the channel itself ends, is the error, also of
     /// the calls queued behind it ([`FailedConnects`]): nothing is kept, and
     /// the next call tries again.
@@ -724,11 +730,11 @@ impl Fronted {
             }
             let stock = match connect_stock_grpc(base_url, *runtime, dial).await {
                 Ok(stock) => stock,
-                Err(reason) if dial.take_refusal() => {
+                Err(reason) if smg_worker::worker::is_refused_connect(&*reason) => {
                     tracing::warn!(worker_url = %url, %reason, "The gateway's client cannot dial the engine behind a host's connection");
                     return Ok(None);
                 }
-                Err(reason) => return Err(failed.record(reason)),
+                Err(reason) => return Err(failed.record(reason.to_string())),
             };
             match asked(stock.health_check()).await {
                 Asked::Speaks => {
@@ -901,6 +907,11 @@ impl EngineConnector for Fronting {
         Ok(fronted(made, base_url, runtime, dial))
     }
 
+    async fn connect_grpc_err(&self, url: &str, rt: RuntimeType, dial: &EngineDial) -> GrpcResult {
+        let made = self.0.connect_grpc_err(url, rt, dial).await?;
+        Ok(fronted(made, url, rt, dial))
+    }
+
     async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
         self.0.connect_zmq(link).await
     }
@@ -953,11 +964,7 @@ const NOT_THE_GATEWAYS_REASON: &str = "its engine connection is not the gateway'
 
 #[cold]
 fn not_the_gateways(worker: &dyn Worker) -> WorkerError {
-    WorkerError::OperationFailed {
-        url: worker.url().to_string(),
-        operation: "Connection".to_string(),
-        reason: NOT_THE_GATEWAYS_REASON.to_string(),
-    }
+    WorkerError::refused_connect(worker.url(), NOT_THE_GATEWAYS_REASON)
 }
 
 async fn made(worker: &dyn Worker, fronted: &Fronted) -> WorkerResult<Arc<BackendClient>> {
@@ -1847,6 +1854,34 @@ pub(crate) mod tests {
         }
     }
 
+    #[derive(Debug)]
+    struct RefusesUnsupported;
+
+    #[async_trait]
+    impl EngineConnector for RefusesUnsupported {
+        async fn connect_grpc(
+            &self,
+            _: &str,
+            rt: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            Err(format!("Unknown runtime type: {rt}"))
+        }
+
+        async fn connect_grpc_err(&self, _: &str, rt: RuntimeType, _: &EngineDial) -> GrpcResult {
+            Err(smg_worker::worker::refuse_connect(format!(
+                "Unknown runtime type: {rt}"
+            )))
+        }
+
+        async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            BackendConnector.connect_zmq(link).await
+        }
+
+        async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
     #[tokio::test]
     async fn only_a_connect_that_was_never_dialed_is_a_refused_one() {
         let closed = RefusedAddress::reserve();
@@ -1866,12 +1901,21 @@ pub(crate) mod tests {
             .connection_mode(ConnectionMode::Grpc)
             .runtime_type(speed)
             .build();
-        let cases: [(&str, Box<dyn Worker>, bool); 6] = [
+        let cases: [(&str, Box<dyn Worker>, bool); 7] = [
             ("a dead engine", stock(&plain, speed), false),
             ("one behind a front", Box::new(hosted(&plain, speed)), false),
             ("no TLS settings", stock(&tls, speed), true),
             ("none behind a front", Box::new(hosted(&tls, speed)), true),
             ("no wire", stock(&plain, RuntimeType::Generic), true),
+            (
+                "host refuses runtime through Fronting",
+                Box::new(hosted_by(
+                    Arc::new(RefusesUnsupported),
+                    &plain,
+                    RuntimeType::Generic,
+                )),
+                true,
+            ),
             ("no connector", Box::new(bare), true),
         ];
         for (case, worker, refused) in cases {

@@ -564,7 +564,6 @@ struct SelectionInputs<'a> {
     paid_admission: Option<Arc<str>>,
     compiled_reading: bool,
     one_decode_room: OneDecodeRoom,
-    tried: &'a [String],
 }
 
 fn one_decode_room(
@@ -757,7 +756,6 @@ impl<'a> SelectionInputs<'a> {
             paid_admission,
             compiled_reading,
             one_decode_room,
-            tried: &[],
         }
     }
 
@@ -808,7 +806,7 @@ impl<'a> SelectionInputs<'a> {
             cache_namespace: self.cache_namespace,
             prefill_image_prefix: None,
             candidate_filter,
-            tried: self.tried,
+            tried: &[],
             hold: None,
             asked_again: false,
             missed: None,
@@ -858,7 +856,7 @@ impl WorkerSelectionStage {
             "WorkerSelectionStage::execute",
         )?;
         let compiled_reading = ctx.state.reading.as_ref().is_some_and(|reading| reading.1);
-        let mut inputs = SelectionInputs::gather(
+        let inputs = SelectionInputs::gather(
             self,
             &ctx.input,
             prep,
@@ -871,7 +869,6 @@ impl WorkerSelectionStage {
             },
             compiled_reading,
         );
-        inputs.tried = &ctx.state.tried;
         ctx.state.sticky_key = self
             .policy_registry
             .sticky_key(inputs.headers, inputs.rid_key.as_deref())
@@ -924,7 +921,7 @@ impl WorkerSelectionStage {
                         inputs.rid,
                         inputs.cache_namespace,
                         inputs.wire,
-                        inputs.tried,
+                        &[],
                         caller,
                         own,
                         None,
@@ -973,7 +970,7 @@ impl WorkerSelectionStage {
                             inputs.rid,
                             inputs.cache_namespace,
                             inputs.wire,
-                            inputs.tried,
+                            &[],
                             caller,
                             own,
                             answer.take(),

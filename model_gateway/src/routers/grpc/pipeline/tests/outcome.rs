@@ -205,33 +205,6 @@ async fn the_engine_hears_a_failed_call_before_its_retrys_backoff() {
 }
 
 #[tokio::test]
-async fn the_engine_hears_a_failed_first_connect_as_a_placement_never_sent() {
-    let address = RefusedAddress::reserve();
-    let policies = Arc::new(engine_registry());
-    let heard = hearing_engine_on(&policies);
-    let registry = Arc::new(WorkerRegistry::new());
-    register_worker(&registry, address.port(), WorkerType::Regular);
-    let deps = PipelineDeps::new(
-        registry.clone(),
-        policies,
-        None,
-        None,
-        Duration::from_secs(60),
-    );
-    let pipeline = RequestPipeline::build(Endpoint::Completion, Mode::Regular, &deps)
-        .expect("completion pipeline");
-    let components = components(registry).await;
-    let retry = fast_retry_config(2);
-
-    let request = completion_request(false);
-    let response = complete(&pipeline, &components, request, Some(&retry)).await;
-
-    assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
-    let unsent = ["issued", "released Abandoned"];
-    assert_eq!(said(&heard), [unsent, unsent].concat());
-}
-
-#[tokio::test]
 async fn the_engine_hears_a_failed_stream_by_the_status_the_breaker_samples() {
     for stream in [false, true] {
         let scheduler = GatedScheduler {

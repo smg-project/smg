@@ -6,7 +6,8 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use async_trait::async_trait;
 use smg_worker::{
     connection::engine::{
-        AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, LoadRecordStream, ZmqLink,
+        AdminAnswer, EngineConnection, EngineConnector, GrpcResult, HealthAnswer, LoadRecordStream,
+        ZmqLink,
     },
     worker::{EngineDial, ProfileOptions, RuntimeType, WorkerLoadResponse},
 };
@@ -132,6 +133,18 @@ fn client_for(runtime: RuntimeType) -> Result<Build, String> {
     }
 }
 
+async fn dial_with_tls(
+    url: &str,
+    runtime: RuntimeType,
+    dial: &EngineDial,
+    tls: Option<GrpcTlsConfig>,
+) -> GrpcResult {
+    let build = client_for(runtime).map_err(smg_worker::worker::refuse_connect)?;
+    let ch = connect_channel_with_tls(url, DEFAULT_CONNECT_TIMEOUT, dial, tls).await?;
+    tracing::debug!("Connected to {runtime} gRPC server at {}", ch.peer());
+    Ok(build(ch, Arc::new(NoopTraceInjector)))
+}
+
 /// [`connect_with`] using optional TLS/mTLS settings for `grpcs://` endpoints.
 pub async fn connect_with_tls(
     url: &str,
@@ -139,12 +152,9 @@ pub async fn connect_with_tls(
     dial: &EngineDial,
     tls: Option<GrpcTlsConfig>,
 ) -> Conn {
-    let build = client_for(runtime)?;
-    let ch = connect_channel_with_tls(url, DEFAULT_CONNECT_TIMEOUT, dial, tls)
+    dial_with_tls(url, runtime, dial, tls)
         .await
-        .map_err(|e| e.to_string())?;
-    tracing::debug!("Connected to {runtime} gRPC server at {}", ch.peer());
-    Ok(build(ch, Arc::new(NoopTraceInjector)))
+        .map_err(|e| e.to_string())
 }
 
 /// Wrap an existing channel in the engine client for `runtime`.
@@ -181,6 +191,10 @@ impl EngineConnector for TlsGrpcConnector {
 
     async fn connect_grpc_with(&self, url: &str, rt: RuntimeType, dial: &EngineDial) -> Conn {
         connect_with_tls(url, rt, dial, Some(self.0.clone())).await
+    }
+
+    async fn connect_grpc_err(&self, url: &str, rt: RuntimeType, dial: &EngineDial) -> GrpcResult {
+        dial_with_tls(url, rt, dial, Some(self.0.clone())).await
     }
 
     async fn connect_zmq(&self, _link: ZmqLink) -> Conn {
@@ -220,6 +234,10 @@ impl EngineConnector for GrpcConnector {
         dial: &EngineDial,
     ) -> Result<Arc<dyn EngineConnection>, String> {
         connect_with(base_url, runtime, dial).await
+    }
+
+    async fn connect_grpc_err(&self, url: &str, rt: RuntimeType, dial: &EngineDial) -> GrpcResult {
+        dial_with_tls(url, rt, dial, None).await
     }
 
     async fn connect_zmq(&self, _link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {

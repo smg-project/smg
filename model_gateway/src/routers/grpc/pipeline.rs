@@ -75,8 +75,7 @@ use crate::{
     rate_limit::{RateLimitManager, UsageSettlement},
     routers::{
         common::{
-            attempt_ledger::charged_engine,
-            json_response, placement,
+            attempt_ledger, json_response, placement,
             placement::{Candidates, IssuedHeader, WireConstraint},
             prefill_admission::PrefillAdmission,
             retry::{is_retryable_response, BackoffCalculator},
@@ -457,12 +456,7 @@ impl RequestPipeline {
             || code == placement::PREEMPTED_CODE
     }
 
-    async fn run_ingress(
-        &self,
-        ctx: &mut RequestContext,
-        endpoint: Option<&'static str>,
-        retry: Option<&RetryConfig>,
-    ) -> Result<BuildOutput, Response> {
+    async fn run_ingress(&self, ctx: &mut RequestContext) -> Result<BuildOutput, Response> {
         macro_rules! step {
             ($stage:expr, $result:expr) => {
                 $result.map_err(|response: Response| {
@@ -531,50 +525,31 @@ impl RequestPipeline {
         });
         step!(stages.preparation.name(), prepared)?;
         step!("RateLimitReserve", stages.rate_limit.execute(ctx).await)?;
-        // The build needs a connection: retry a failed connect here, by the attempt loop's rules.
-        let selection = &stages.worker_selection;
-        loop {
-            let placed: Result<(), Response> = async {
-                step!("WorkerSelection", selection.execute(ctx).await)?;
-                let workers = stage_output(ctx.state.workers.as_ref(), "run_ingress")?;
-                // For paths without pre-filtering (EPD, direct ZMQ) and a model card just updated.
-                let prep = stage_output(ctx.state.preparation.as_ref(), "run_ingress")?;
-                let model = &ctx.input.model_id;
-                let fits = enforce_context_length(prep, workers, model);
-                step!("ContextLength", fits)?;
-                let fits = enforce_output_budget(&ctx.input.request_type, workers, model);
-                step!("OutputBudget", fits)?;
-                let connected = acquire_clients(workers, model, selection.dispatch_shed()).await;
-                ctx.state.clients = Some(step!("ClientAcquisition", connected)?);
-                Ok(())
-            }
-            .await;
-            let Err(failure) = placed else { break };
-            let state = &mut ctx.state;
-            state.ledger.charge_pending(&failure);
-            let charged = charged_engine(&failure);
-            let begun = state.attempt > 0 || charged.is_some();
-            let retryable = retry.filter(|_| begun && is_retryable_response(&failure));
-            let Some(config) = retryable.filter(|c| state.attempt + 1 < c.max_retries) else {
-                if let Some((endpoint, _)) = endpoint.zip(retryable) {
-                    self.record_retries_exhausted(endpoint);
-                }
-                return Err(failure);
-            };
-            let engines = state.workers.iter().flat_map(WorkerSelection::engines);
-            for engine in engines.filter(|e| charged.is_none_or(|charged| charged == *e)) {
-                placement::note_tried(&mut state.tried, engine);
-            }
-            (state.workers, state.pd_prefill_guard) = (None, None);
-            let delay = BackoffCalculator::calculate_delay(config, state.attempt);
-            state.attempt += 1;
-            if let Some(endpoint) = endpoint {
-                self.record_retry(endpoint);
-                Metrics::record_worker_retry_backoff(state.attempt, delay);
-            }
-            tokio::time::sleep(delay).await;
-            selection_tag::clear();
-        }
+        step!(
+            "WorkerSelection",
+            stages.worker_selection.execute(ctx).await
+        )?;
+        let workers = stage_output(ctx.state.workers.as_ref(), "run_ingress")?;
+        // Keep this post-selection guard for paths without pre-filtering (EPD, direct ZMQ) and for
+        // a model card updated during selection.
+        let prep = stage_output(ctx.state.preparation.as_ref(), "run_ingress")?;
+        step!(
+            "ContextLength",
+            enforce_context_length(prep, workers, &ctx.input.model_id)
+        )?;
+        step!(
+            "OutputBudget",
+            enforce_output_budget(&ctx.input.request_type, workers, &ctx.input.model_id)
+        )?;
+        ctx.state.clients = Some(step!(
+            "ClientAcquisition",
+            acquire_clients(
+                workers,
+                &ctx.input.model_id,
+                stages.worker_selection.dispatch_shed(),
+            )
+            .await
+        )?);
         if let Some(encode) = &stages.encode {
             step!(encode.name(), encode.execute(ctx).await)?;
         }
@@ -605,7 +580,7 @@ impl RequestPipeline {
             error!(function = "run_attempt", "Execution plan already consumed");
             error::internal_error("execution_plan_consumed", "Execution plan already consumed")
         };
-        if dctx.workers.is_none() {
+        if attempt > 0 {
             // The reselection's pick is the one the attempt's stream is filed under, never the
             // failed attempt's.
             self.stages
@@ -726,10 +701,10 @@ impl RequestPipeline {
                 self.record_request(endpoint, &ctx.input.model_id, ctx.is_streaming());
             }
 
-            let ingress = self.run_ingress(&mut ctx, metrics_endpoint, retry_config);
-            let build = match ingress.await {
+            let build = match self.run_ingress(&mut ctx).await {
                 Ok(build) => build,
                 Err(response) => {
+                    attempt_ledger::charge_pending(&response);
                     self.record_error(metrics_endpoint, &ctx.input.model_id, &response);
                     return Err(response);
                 }
@@ -762,7 +737,7 @@ impl RequestPipeline {
             let max_attempts = retry_config.map_or(1, |config| config.max_retries.max(1));
             let mut plan = Some(plan);
             let mut spec = Some(spec);
-            let mut attempt = dctx.attempt;
+            let mut attempt: u32 = 0;
             loop {
                 let last_attempt = attempt + 1 >= max_attempts;
                 let mut failure = match self
@@ -848,9 +823,7 @@ impl RequestPipeline {
                     return Err(failure);
                 };
 
-                let charged = charged_engine(&failure);
-                let engines = dctx.workers.iter().flat_map(WorkerSelection::engines);
-                for engine in engines.filter(|e| charged.is_none_or(|charged| charged == *e)) {
+                for engine in dctx.workers.iter().flat_map(WorkerSelection::engines) {
                     placement::note_tried(&mut dctx.tried, engine);
                 }
                 if let Some(stated) = dctx

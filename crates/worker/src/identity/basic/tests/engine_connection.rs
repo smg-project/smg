@@ -22,11 +22,11 @@ use crate::{
     common_proto::KvEventBatch,
     connection::engine::{
         AdminAnswer, ConnectorDefault, EngineConnection, EngineConnectionCache, EngineConnector,
-        HealthAnswer, LoadRecordStream, ZmqLink, NO_ENGINE_CONNECTOR,
+        GrpcResult, HealthAnswer, LoadRecordStream, ZmqLink, NO_ENGINE_CONNECTOR,
     },
     health::{
         circuit_breaker::CircuitState,
-        manager::{WorkerManager, WorkerManagerConfig},
+        manager::{read_kv_engine_id_for_test, WorkerManager, WorkerManagerConfig},
         resilience::ResolvedResilience,
     },
     identity::{
@@ -242,16 +242,11 @@ impl EngineConnector for RefusesFirst {
         Err("the worker hands its dial".to_string())
     }
 
-    async fn connect_grpc_with(
-        &self,
-        _: &str,
-        _: RuntimeType,
-        dial: &EngineDial,
-    ) -> Result<Arc<dyn EngineConnection>, String> {
+    async fn connect_grpc_err(&self, _: &str, _: RuntimeType, _: &EngineDial) -> GrpcResult {
         if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
-            return Err(dial.refuse("no TLS settings".to_string()));
+            return Err(crate::worker::refuse_connect("no TLS settings"));
         }
-        Err("connection refused".to_string())
+        Err("connection refused".into())
     }
 
     async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
@@ -284,9 +279,26 @@ async fn a_connect_refused_without_a_dial_is_told_from_one_that_failed() {
         matches!(
             &failed,
             WorkerError::ConnectionFailed { reason, .. }
-                if *reason == format!("{GRPC_CONNECT_FAILED}connection refused")
+                if !failed.is_refused_connect()
+                    && *reason == format!("{GRPC_CONNECT_FAILED}connection refused")
         ),
-        "the mark is taken with the connect it was made for: {failed:?}"
+        "{failed:?}"
+    );
+
+    // A refusal on another caller (a KV engine-ID probe) cannot taint a later dial failure.
+    let probed = grpc_worker()
+        .engine_connector(Arc::new(RefusesFirst::default()) as Arc<dyn EngineConnector>)
+        .build();
+    assert!(read_kv_engine_id_for_test(&probed).await.is_err());
+    let after_probe = probed.engine_connection().await.err().expect("no engine");
+    assert!(
+        matches!(
+            &after_probe,
+            WorkerError::ConnectionFailed { reason, .. }
+                if !after_probe.is_refused_connect()
+                    && *reason == format!("{GRPC_CONNECT_FAILED}connection refused")
+        ),
+        "a refused probe must not mask a later dial failure: {after_probe:?}"
     );
 }
 

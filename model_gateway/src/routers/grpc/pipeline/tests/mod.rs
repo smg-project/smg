@@ -36,11 +36,6 @@ use openai_protocol::{
 use smg_data_connector::{
     MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage, ResponseId,
 };
-use smg_grand_central::{
-    document::{AppliedSpec, PolicySpec},
-    engine::{Candidate, RequestFacts, Scorer, TieBand, WorkerId},
-    stages::{Lifecycle, StageRegistry},
-};
 use smg_grpc_client::{
     common_proto as common, constraint_failed_status, engine_labels::ModelInfo,
     tokenspeed_proto as ts, vllm_proto,
@@ -52,7 +47,6 @@ use smg_worker::{
         BasicWorker, ConnectionMode, RequestCompletionSink, RuntimeType, Worker, WorkerType,
     },
     labels::SUPPORTS_VISION_LABEL,
-    test_support::RefusedAddress,
 };
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -65,9 +59,7 @@ use crate::{
     observability::logging::test_support::test_subscriber,
     routers::{
         common::{
-            openai_bridge::FormatRegistry,
-            placement::tests::{engine_on, engine_registry},
-            prefill_admission::test_support::select_worker,
+            openai_bridge::FormatRegistry, prefill_admission::test_support::select_worker,
             test_support::fast_retry_config,
         },
         grpc::{
@@ -2092,109 +2084,126 @@ async fn a_pool_of_open_breakers_ends_the_retry_window_at_once() {
     assert!(!is_retryable_response(&response));
 }
 
-/// A pool of `live` and of one worker of type `dead` whose port refuses the gateway's first connect:
-/// the pipeline, its components, the live workers and the dead one. `threshold` failures open a
-/// worker's breaker.
-async fn pool_with_a_dead_worker(
-    address: &RefusedAddress,
-    mode: Mode,
-    dead: WorkerType,
-    live: &[WorkerType],
-    threshold: u32,
-) -> (
-    RequestPipeline,
-    Arc<SharedComponents>,
-    Vec<Arc<dyn Worker>>,
-    Arc<dyn Worker>,
-) {
-    let worker_registry = Arc::new(WorkerRegistry::new());
-    let dead = register_side_with_breaker(&worker_registry, address.port(), dead, threshold);
-    let mut serving = Vec::new();
-    for worker_type in live {
-        let port = spawn_stub(GatedScheduler::default()).await;
-        let worker = register_side_with_breaker(&worker_registry, port, *worker_type, threshold);
-        serving.push(worker);
-    }
-    let deps = PipelineDeps::new(
-        worker_registry.clone(),
-        placing_by("consistent_hashing"),
-        None,
-        None,
-        Duration::from_secs(60),
-    );
-    let pipeline =
-        RequestPipeline::build(Endpoint::Completion, mode, &deps).expect("completion pipeline");
-    (pipeline, components(worker_registry).await, serving, dead)
-}
-
-#[tokio::test]
-async fn a_worker_that_dies_before_its_first_connect_is_charged_and_its_request_moves_on() {
+#[test]
+fn a_failed_first_connect_is_a_503_that_charges_the_worker_and_its_error_metric() {
+    use smg_worker::test_support::RefusedAddress;
     use WorkerType::{Decode, Prefill, Regular};
 
-    for (mode, dead_type, live) in [
-        (Mode::Regular, Regular, &[Regular][..]),
-        (Mode::PrefillDecode, Prefill, &[Prefill, Decode][..]),
-        (Mode::PrefillDecode, Decode, &[Prefill, Decode][..]),
+    let rt = current_thread_runtime();
+    for (mode, dead_type, role_label, live_side) in [
+        (Mode::Regular, Regular, "regular", None),
+        (Mode::PrefillDecode, Prefill, "prefill", Some(Decode)),
+        (Mode::PrefillDecode, Decode, "decode", Some(Prefill)),
     ] {
-        let address = RefusedAddress::reserve();
-        let (pipeline, components, serving, dead) =
-            pool_with_a_dead_worker(&address, mode, dead_type, live, 2).await;
+        let recorder = PrometheusBuilder::new().build_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            rt.block_on(async {
+                let address = RefusedAddress::reserve();
+                let registry = Arc::new(WorkerRegistry::new());
+                let dead = register_side_with_breaker(&registry, address.port(), dead_type, 2);
+                let live = match live_side {
+                    Some(side) => {
+                        let port = spawn_stub(GatedScheduler::default()).await;
+                        Some(register_side_with_breaker(&registry, port, side, 2))
+                    }
+                    None => None,
+                };
+                let pipeline = completion_pipeline(&registry, mode);
+                let components = components(registry).await;
+                let retry = fast_retry_config(3);
 
-        for key in (0..64).map(|i| format!("session-{i}")) {
-            let mut headers = http::HeaderMap::new();
-            headers.insert("x-smg-routing-key", key.parse().unwrap());
-            let response = pipeline
-                .execute_completion(
-                    completion_request(false),
-                    Some(headers),
-                    MODEL.to_string(),
-                    Arc::clone(&components),
-                    None,
-                    None,
-                    Some(&fast_retry_config(3)),
-                )
-                .await;
-            assert_eq!(
-                response.status(),
-                http::StatusCode::OK,
-                "{dead_type:?}, key {key}: {}",
-                error::extract_error_code_from_response(&response)
-            );
-            if dead.circuit_breaker_state() == CircuitState::Open {
-                break;
-            }
+                let response =
+                    run_completion(pipeline.clone(), Arc::clone(&components), &retry).await;
+                assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(
+                    error::extract_error_code_from_response(&response),
+                    "get_backend_client_failed"
+                );
+                assert_eq!(
+                    error_reason_for_response(&response),
+                    metrics_labels::REASON_ENGINE_UNAVAILABLE
+                );
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .expect("drain body");
+                let body = String::from_utf8_lossy(&body);
+                assert!(
+                    !body.contains("127.0.0.1") && !body.contains(&address.port().to_string()),
+                    "the answer names the worker's address: {body}"
+                );
+                assert_eq!(dead.circuit_breaker_state(), CircuitState::Closed);
+
+                let second =
+                    run_completion(pipeline.clone(), Arc::clone(&components), &retry).await;
+                assert_eq!(second.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(dead.circuit_breaker_state(), CircuitState::Open);
+                if let Some(live) = live {
+                    assert_eq!(live.circuit_breaker_state(), CircuitState::Closed);
+                }
+
+                let third = run_completion(pipeline, components, &retry).await;
+                assert_eq!(
+                    error::extract_error_code_from_response(&third),
+                    "no_available_workers"
+                );
+            });
+        });
+        let rendered = recorder.handle().render();
+        let errors: Vec<&str> = rendered
+            .lines()
+            .filter(|line| line.starts_with("smg_worker_errors_total{"))
+            .collect();
+        let [error] = errors[..] else {
+            panic!("{dead_type:?}: expected one error series: {errors:?}");
+        };
+        for part in [
+            format!(r#"worker_type="{role_label}""#),
+            r#"connection_mode="grpc""#.to_string(),
+            r#"error_type="backend_error""#.to_string(),
+        ] {
+            assert!(error.contains(&part), "{error}");
         }
-        assert_eq!(
-            dead.circuit_breaker_state(),
-            CircuitState::Open,
-            "{dead_type:?}: two keys did not hash to the dead worker, or their failures did not count"
-        );
-        for worker in &serving {
-            assert_eq!(
-                worker.circuit_breaker_state(),
-                CircuitState::Closed,
-                "{dead_type:?}: a live worker was charged"
-            );
-        }
+        assert!(error.ends_with(" 2"), "{dead_type:?}: {error}");
     }
 }
 
 #[tokio::test]
-async fn a_failed_first_connect_with_no_other_worker_is_a_503_charged_once_per_request() {
-    let address = RefusedAddress::reserve();
-    let (pipeline, components, _, dead) =
-        pool_with_a_dead_worker(&address, Mode::Regular, WorkerType::Regular, &[], 2).await;
-    let retry = fast_retry_config(3);
+async fn a_failed_connect_behind_the_build_is_a_503_charged_once_per_request() {
+    use smg_worker::test_support::RefusedAddress;
 
-    let response = run_completion(pipeline.clone(), Arc::clone(&components), &retry).await;
+    let gate = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(AtomicUsize::new(0));
+    let failing_port = spawn_stub(GatedScheduler {
+        fail_always: true,
+        call_gate: Some(Arc::clone(&gate)),
+        started: Arc::clone(&started),
+        ..Default::default()
+    })
+    .await;
+    let address = RefusedAddress::reserve();
+    let registry = Arc::new(WorkerRegistry::new());
+    let failing = register_worker_with_breaker(&registry, failing_port, 1);
+    let pipeline = completion_pipeline(&registry, Mode::Regular);
+    let components = components(Arc::clone(&registry)).await;
+    let retry = fast_retry_config(4);
+
+    let (response, dead) = tokio::join!(
+        run_completion(pipeline.clone(), Arc::clone(&components), &retry),
+        async {
+            while started.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let dead = register_worker_with_breaker(&registry, address.port(), 2);
+            gate.store(true, Ordering::SeqCst);
+            dead
+        }
+    );
+
+    assert_eq!(failing.circuit_breaker_state(), CircuitState::Open);
     assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
         error::extract_error_code_from_response(&response),
         "get_backend_client_failed"
-    );
-    assert_eq!(
-        error_reason_for_response(&response),
-        metrics_labels::REASON_ENGINE_UNAVAILABLE
     );
     let body = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
@@ -2207,76 +2216,57 @@ async fn a_failed_first_connect_with_no_other_worker_is_a_503_charged_once_per_r
     assert_eq!(
         dead.circuit_breaker_state(),
         CircuitState::Closed,
-        "three attempts of one request are one failure, under the threshold of two"
+        "multiple retry attempts of one request charge the dead worker once"
     );
 
-    let response = run_completion(pipeline, components, &retry).await;
+    let second = run_completion(pipeline, components, &retry).await;
+    assert_eq!(second.status(), http::StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(dead.circuit_breaker_state(), CircuitState::Open);
-    assert_eq!(
-        error::extract_error_code_from_response(&response),
-        "no_available_workers",
-        "this request's own charge opened the breaker"
-    );
 }
 
-/// Three workers and two attempts a request: each worker is the first choice of one request.
 #[test]
-fn a_failed_first_connect_is_one_of_the_requests_attempts() {
-    let rt = current_thread_runtime();
-    let recorder = PrometheusBuilder::new().build_recorder();
-    metrics::with_local_recorder(&recorder, || {
-        rt.block_on(async {
-            let address = RefusedAddress::reserve();
-            let worker_registry = Arc::new(WorkerRegistry::new());
-            register_worker(&worker_registry, address.port(), WorkerType::Regular);
-            for _ in 0..2 {
-                let port = spawn_stub(GatedScheduler {
-                    fail_always: true,
-                    ..Default::default()
-                })
-                .await;
-                register_worker(&worker_registry, port, WorkerType::Regular);
-            }
-            let pipeline = completion_pipeline_with_policy(&worker_registry, "round_robin");
-            let components = components(worker_registry).await;
-            for _ in 0..3 {
-                let response = run_completion(
-                    pipeline.clone(),
-                    Arc::clone(&components),
-                    &fast_retry_config(2),
-                )
-                .await;
-                assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
-            }
-        });
-    });
-    let rendered = recorder.handle().render();
-    for family in [
-        "smg_worker_retries_total",
-        "smg_worker_retries_exhausted_total",
-    ] {
-        let line = rendered
-            .lines()
-            .find(|line| line.starts_with(&format!("{family}{{")));
-        assert!(
-            line.is_some_and(|line| line.ends_with(" 3")),
-            "one for each request, {family}:\n{rendered}"
-        );
+fn a_connect_the_gateway_refuses_itself_is_no_failure_of_the_worker() {
+    use smg_worker::{
+        connection::engine::{EngineConnection, EngineConnector, GrpcResult, ZmqLink},
+        worker::EngineDial,
+    };
+
+    use crate::routers::grpc::backend_client::Fronting;
+
+    #[derive(Debug)]
+    struct RefusesGeneric;
+
+    #[async_trait::async_trait]
+    impl EngineConnector for RefusesGeneric {
+        async fn connect_grpc(
+            &self,
+            _: &str,
+            rt: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            Err(format!("Unknown runtime type: {rt}"))
+        }
+
+        async fn connect_grpc_err(&self, _: &str, rt: RuntimeType, _: &EngineDial) -> GrpcResult {
+            Err(smg_worker::worker::refuse_connect(format!(
+                "Unknown runtime type: {rt}"
+            )))
+        }
+
+        async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            Err("unused".to_string())
+        }
+
+        async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+            Ok(())
+        }
     }
-}
 
-/// No header takes it.
-const UNSENDABLE_KEY: &str = "made-up\nkey";
-
-/// A worker of `builder`, which the gateway refuses to dial. One failure opens its breaker.
-fn register_refused_here(
-    registry: &WorkerRegistry,
-    builder: BasicWorkerBuilder,
-) -> Arc<dyn Worker> {
-    let worker: Arc<dyn Worker> = Arc::new(
-        builder
+    let rt = current_thread_runtime();
+    let port = rt.block_on(spawn_stub(GatedScheduler::default()));
+    let base = |url: String, runtime| {
+        BasicWorkerBuilder::new(url)
             .connection_mode(ConnectionMode::Grpc)
-            .runtime_type(RuntimeType::TokenSpeed)
+            .runtime_type(runtime)
             .model(ModelCard::new(MODEL))
             .circuit_breaker_config(CircuitBreakerConfig {
                 failure_threshold: 1,
@@ -2286,268 +2276,57 @@ fn register_refused_here(
                 disable_health_check: true,
                 ..Default::default()
             })
-            .build(),
-    );
-    registry
-        .register(Arc::clone(&worker))
-        .expect("register the worker");
-    worker
-}
-
-/// Scores the workers in the order it holds them, the first one highest.
-#[derive(Debug)]
-struct InOrder(Vec<WorkerId>);
-
-impl Lifecycle for InOrder {}
-
-impl Scorer for InOrder {
-    fn name(&self) -> &'static str {
-        "in-order"
-    }
-
-    fn score(
-        &self,
-        _: &RequestFacts<'_>,
-        candidates: &[Candidate],
-        kept: &[u32],
-        out: &mut [f32],
-    ) -> TieBand {
-        for (score, &row) in out.iter_mut().zip(kept) {
-            let id = candidates[row as usize].id;
-            let place = self.0.iter().position(|held| *held == id);
-            *score = 1.0 / (1.0 + place.expect("a worker of the order") as f32);
-        }
-        TieBand::NORMALIZED
-    }
-}
-
-/// Places a request on the first of `order` that it has not tried, or on the first when it has
-/// tried them all; in a pair, each side by itself.
-async fn placing_in_order(
-    registry: Arc<WorkerRegistry>,
-    mode: Mode,
-    order: &[&Arc<dyn Worker>],
-) -> (RequestPipeline, Arc<SharedComponents>) {
-    let ids: Vec<WorkerId> = order
-        .iter()
-        .map(|worker| WorkerId::from_address(worker.url()))
-        .collect();
-    let mut stages = StageRegistry::builtin();
-    stages
-        .scorer("in-order", move || Box::new(InOrder(ids.clone())))
-        .expect("a free name");
-    let document = match mode {
-        Mode::PrefillDecode => PolicySpec::pair_presets("round_robin", "round_robin"),
-        _ => PolicySpec::preset("round_robin"),
     };
-    let mut document = document.expect("a preset");
-    document.generation = 1;
-    for profile in document.profiles.values_mut() {
-        profile.score = vec!["in-order".into()];
-        profile.pick = "best".into();
-    }
-    let spec = AppliedSpec::validate_in(&document, &stages, &[]);
-    let policies = Arc::new(engine_registry());
-    engine_on(&policies, spec.expect("the stages hold the scorer"));
-    let deps = PipelineDeps::new(
-        Arc::clone(&registry),
-        policies,
-        None,
-        None,
-        Duration::from_secs(60),
-    );
-    let pipeline =
-        RequestPipeline::build(Endpoint::Completion, mode, &deps).expect("completion pipeline");
-    (pipeline, components(registry).await)
-}
-
-async fn register_failing(registry: &WorkerRegistry, worker_type: WorkerType) -> Arc<dyn Worker> {
-    let port = spawn_stub(GatedScheduler {
-        fail_always: true,
-        ..Default::default()
-    })
-    .await;
-    register_worker(registry, port, worker_type)
-}
-
-async fn register_healthy(registry: &WorkerRegistry, worker_type: WorkerType) -> Arc<dyn Worker> {
-    let port = spawn_stub(GatedScheduler::default()).await;
-    register_worker(registry, port, worker_type)
-}
-
-/// Two attempts over two prefills and two decodes. The first pair's prefill is dead, and so is the
-/// decode behind the first pair's own.
-#[test]
-fn a_failed_prefill_connect_is_one_worker_error_and_leaves_its_decode_untried() {
-    let rt = current_thread_runtime();
-    let recorder = PrometheusBuilder::new().build_recorder();
-    metrics::with_local_recorder(&recorder, || {
-        rt.block_on(async {
-            let dead = [RefusedAddress::reserve(), RefusedAddress::reserve()];
-            let registry = Arc::new(WorkerRegistry::new());
-            let order = [
-                &register_worker(&registry, dead[0].port(), WorkerType::Prefill),
-                &register_healthy(&registry, WorkerType::Prefill).await,
-                &register_healthy(&registry, WorkerType::Decode).await,
-                &register_worker(&registry, dead[1].port(), WorkerType::Decode),
-            ];
-            let (pipeline, components) =
-                placing_in_order(registry, Mode::PrefillDecode, &order).await;
-
-            let response = run_completion(pipeline, components, &fast_retry_config(2)).await;
-
-            assert_eq!(
-                response.status(),
-                http::StatusCode::OK,
-                "{}",
-                error::extract_error_code_from_response(&response)
-            );
-        });
-    });
-    let rendered = recorder.handle().render();
-    let errors: Vec<&str> = rendered
-        .lines()
-        .filter(|line| line.starts_with("smg_worker_errors_total{"))
-        .collect();
-    let [error] = errors[..] else {
-        panic!("one failed connect is one worker error: {errors:?}");
-    };
-    for part in [
-        r#"worker_type="prefill""#,
-        r#"connection_mode="grpc""#,
-        r#"error_type="backend_error""#,
-    ] {
-        assert!(error.contains(part), "{error}");
-    }
-    assert!(error.ends_with(" 1"), "{error}");
-}
-
-/// The first pair fails at its start, so the build is made; the second pair's prefill is dead.
-#[tokio::test]
-async fn a_failed_prefill_connect_behind_the_build_leaves_its_decode_untried() {
-    use WorkerType::{Decode, Prefill};
-
-    let dead = [RefusedAddress::reserve(), RefusedAddress::reserve()];
-    let registry = Arc::new(WorkerRegistry::new());
-    let order = [
-        &register_failing(&registry, Prefill).await,
-        &register_worker(&registry, dead[0].port(), Prefill),
-        &register_healthy(&registry, Prefill).await,
-        &register_healthy(&registry, Decode).await,
-        &register_healthy(&registry, Decode).await,
-        &register_worker(&registry, dead[1].port(), Decode),
+    let cases = [
+        (
+            "a key that no header takes",
+            base(format!("grpc://127.0.0.1:{port}"), RuntimeType::TokenSpeed)
+                .api_key("made-up\nkey"),
+        ),
+        (
+            "a TLS address and no TLS settings",
+            base(format!("grpcs://127.0.0.1:{port}"), RuntimeType::TokenSpeed),
+        ),
+        (
+            "an unsupported runtime through Fronting",
+            base(format!("grpc://127.0.0.1:{port}"), RuntimeType::Generic)
+                .engine_connector(Fronting::around(Arc::new(RefusesGeneric))),
+        ),
     ];
-    let (pipeline, components) = placing_in_order(registry, Mode::PrefillDecode, &order).await;
+    for (refusal, builder) in cases {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            rt.block_on(async {
+                let registry = Arc::new(WorkerRegistry::new());
+                let worker: Arc<dyn Worker> = Arc::new(builder.build());
+                registry.register(Arc::clone(&worker)).expect("register");
+                let pipeline = completion_pipeline(&registry, Mode::Regular);
+                let components = components(registry).await;
 
-    let response = run_completion(pipeline, components, &fast_retry_config(3)).await;
+                let response = run_completion(pipeline, components, &fast_retry_config(3)).await;
 
-    assert_eq!(
-        response.status(),
-        http::StatusCode::OK,
-        "{}",
-        error::extract_error_code_from_response(&response)
-    );
-}
-
-#[tokio::test]
-async fn a_worker_the_gateway_refuses_behind_a_failed_connect_passes_the_request_on() {
-    let address = RefusedAddress::reserve();
-    let registry = Arc::new(WorkerRegistry::new());
-    let dead = register_worker_with_breaker(&registry, address.port(), 1);
-    let port = spawn_stub(GatedScheduler::default()).await;
-    let keyed = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}")).api_key(UNSENDABLE_KEY);
-    let refused = register_refused_here(&registry, keyed);
-    let healthy = register_healthy(&registry, WorkerType::Regular).await;
-    let (pipeline, components) =
-        placing_in_order(registry, Mode::Regular, &[&dead, &refused, &healthy]).await;
-
-    let response = run_completion(pipeline, components, &fast_retry_config(3)).await;
-
-    assert_eq!(
-        response.status(),
-        http::StatusCode::OK,
-        "{}",
-        error::extract_error_code_from_response(&response)
-    );
-    assert_eq!(dead.circuit_breaker_state(), CircuitState::Open);
-    assert_eq!(refused.circuit_breaker_state(), CircuitState::Closed);
-}
-
-/// The order of the attempts: the dead worker, the failing one, then the dead one twice.
-#[tokio::test]
-async fn a_worker_charged_for_its_first_connect_is_not_charged_again_behind_the_build() {
-    let address = RefusedAddress::reserve();
-    let registry = Arc::new(WorkerRegistry::new());
-    let dead = register_worker_with_breaker(&registry, address.port(), 2);
-    let failing = register_failing(&registry, WorkerType::Regular).await;
-    let (pipeline, components) =
-        placing_in_order(registry, Mode::Regular, &[&dead, &failing]).await;
-
-    let response = run_completion(pipeline, components, &fast_retry_config(4)).await;
-
-    assert_eq!(
-        error::extract_error_code_from_response(&response),
-        "get_backend_client_failed",
-        "the last attempt meets the dead worker behind the build"
-    );
-    assert_eq!(
-        dead.circuit_breaker_state(),
-        CircuitState::Closed,
-        "one request is one failure, under the threshold of two"
-    );
-}
-
-#[tokio::test]
-async fn a_worker_tried_ahead_of_the_build_comes_behind_an_untried_one() {
-    let address = RefusedAddress::reserve();
-    let registry = Arc::new(WorkerRegistry::new());
-    let dead = register_worker(&registry, address.port(), WorkerType::Regular);
-    let failing = register_failing(&registry, WorkerType::Regular).await;
-    let healthy = register_healthy(&registry, WorkerType::Regular).await;
-    let (pipeline, components) =
-        placing_in_order(registry, Mode::Regular, &[&dead, &failing, &healthy]).await;
-
-    let response = run_completion(pipeline, components, &fast_retry_config(3)).await;
-
-    assert_eq!(
-        response.status(),
-        http::StatusCode::OK,
-        "{}",
-        error::extract_error_code_from_response(&response)
-    );
-}
-
-#[tokio::test]
-async fn a_connect_the_gateway_refuses_itself_is_no_failure_of_the_worker() {
-    let port = spawn_stub(GatedScheduler::default()).await;
-    let plain = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"));
-    let tls = BasicWorkerBuilder::new(format!("grpcs://127.0.0.1:{port}"));
-    for (refusal, builder) in [
-        ("a key that no header takes", plain.api_key(UNSENDABLE_KEY)),
-        ("a TLS address and no TLS settings", tls),
-    ] {
-        let worker_registry = Arc::new(WorkerRegistry::new());
-        let worker = register_refused_here(&worker_registry, builder);
-        let pipeline = completion_pipeline(&worker_registry, Mode::Regular);
-        let components = components(worker_registry).await;
-
-        let response = run_completion(pipeline, components, &fast_retry_config(3)).await;
-
-        assert_eq!(
-            (
-                response.status(),
-                error::extract_error_code_from_response(&response)
-            ),
-            (
-                http::StatusCode::INTERNAL_SERVER_ERROR,
-                "get_backend_client_failed"
-            ),
-            "{refusal}"
-        );
-        assert_eq!(
-            worker.circuit_breaker_state(),
-            CircuitState::Closed,
-            "{refusal}"
+                assert_eq!(
+                    (
+                        response.status(),
+                        error::extract_error_code_from_response(&response)
+                    ),
+                    (
+                        http::StatusCode::INTERNAL_SERVER_ERROR,
+                        "get_backend_client_failed"
+                    ),
+                    "{refusal}"
+                );
+                assert_eq!(
+                    worker.circuit_breaker_state(),
+                    CircuitState::Closed,
+                    "{refusal}"
+                );
+            });
+        });
+        let rendered = recorder.handle().render();
+        assert!(
+            !rendered.contains("smg_worker_errors_total{"),
+            "{refusal}: refused connect must not count as a worker error:\n{rendered}"
         );
     }
 }
@@ -4116,6 +3895,7 @@ async fn a_responses_stream_to_a_silent_worker_names_the_request_timeout() {
 
 #[tokio::test]
 async fn a_refused_dial_is_answered_without_the_workers_address() {
+    use smg_worker::test_support::RefusedAddress;
     use tokio::sync::oneshot;
 
     use crate::routers::grpc::test_engine::serve_until;
@@ -4188,6 +3968,7 @@ async fn a_refused_dial_is_answered_without_the_workers_address() {
 async fn a_stopped_test_worker_ends_once_its_port_refuses() {
     use std::os::fd::AsFd;
 
+    use smg_worker::test_support::RefusedAddress;
     use tokio::sync::oneshot;
 
     use crate::routers::grpc::test_engine::serve_until;

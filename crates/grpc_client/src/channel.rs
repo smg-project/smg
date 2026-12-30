@@ -401,7 +401,7 @@ pub async fn connect_channel_with_tls(
     tls: Option<GrpcTlsConfig>,
 ) -> Result<Channel, Box<dyn std::error::Error + Send + Sync>> {
     let channel = Channel::unconnected_with_tls(endpoint, connect_timeout, dial, tls)
-        .map_err(|e| dial.refuse(e))?;
+        .map_err(smg_worker::worker::refuse_connect)?;
     channel.shared.dial().await?;
     Ok(channel)
 }
