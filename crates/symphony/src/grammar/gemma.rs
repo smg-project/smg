@@ -138,14 +138,7 @@ impl Tree {
         }
     }
 
-    fn list(mut item: Self) -> Self {
-        if item.costs[0].saturating_mul(2).saturating_add(8) > NODES {
-            item = if matches!(item.kind, Kind::Object(_)) {
-                Self::open_object()
-            } else {
-                Self::open_value(true)
-            };
-        }
+    fn list(item: Self) -> Self {
         let (mut costs, mut fits) = ([NODES + 1; LEVELS], [false; LEVELS]);
         for d in 0..LEVELS {
             let overhead = if d == 0 { 8 } else { 6 };
@@ -1177,7 +1170,7 @@ mod tests {
             costs: [2_045; LEVELS],
             fits: [true; LEVELS],
         };
-        assert!(Tree::list(edge_item).fits[0]);
+        assert!(!Tree::list(edge_item).fits[0]);
 
         let build =
             |schema: &Value| ends.members(schema, Definitions::of(schema), &mut Walk::new());
@@ -1338,12 +1331,8 @@ mod tests {
             },
         });
         let rows_a_g = build(&rows_a_k14);
-        assert_eq!(rows_a_g.nodes(), 729);
-        assert_eq!(
-            rows_a_g.to_json()["elements"][0]["elements"][1]["content"]["content"]["elements"][0]
-                ["begin"],
-            "{"
-        );
+        assert_eq!(rows_a_g.nodes(), 363);
+        assert_eq!(rows_a_g.to_json(), any_pairs());
 
         let mut rows17_and_23 = serde_json::Map::new();
         for i in 0..23 {
@@ -1432,6 +1421,106 @@ mod tests {
             },
         });
         assert_eq!(build(&mid_ref).to_json(), any_pairs());
+
+        let mid_rows29 = value!({
+            "$ref": "#/$defs/Mid",
+            "$defs": {
+                "Mid": {
+                    "type": "object",
+                    "$ref": "#/$defs/Leaf",
+                    "properties": {
+                        "rows": {"type": "array", "items": object(29, &value!({"type": "string"}))},
+                    },
+                },
+                "Leaf": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]},
+            },
+        });
+        assert_eq!(build(&mid_rows29).to_json(), any_pairs());
+
+        let mut child_16_rows22 = serde_json::Map::new();
+        for i in 0..16 {
+            child_16_rows22.insert(format!("f{i:02}"), value!({"type": "string"}));
+        }
+        let c22: serde_json::Map<String, Value> = (0..22)
+            .map(|i| (format!("c{i:02}"), value!({"type": "string"})))
+            .collect();
+        child_16_rows22.insert(
+            "rows".to_string(),
+            value!({"type": "array", "items": {"type": "object", "properties": c22}}),
+        );
+        let two_children_rows22 = value!({
+            "type": "object",
+            "required": ["a", "b"],
+            "properties": {
+                "a": {"type": "object", "properties": child_16_rows22.clone()},
+                "b": {"type": "object", "properties": child_16_rows22},
+            },
+        });
+        assert_eq!(depth_of(&two_children_rows22), Some(2));
+        let tc_json = build(&two_children_rows22).to_json();
+        assert_eq!(tc_json["elements"][0]["elements"][0]["value"], "a:");
+        assert_eq!(
+            tc_json["elements"][1]["elements"][1]["elements"][0]["value"],
+            "b:"
+        );
+
+        let mut s25_z_rows24 = serde_json::Map::new();
+        for i in 0..25 {
+            s25_z_rows24.insert(format!("a{i:02}"), value!({"type": "string"}));
+        }
+        s25_z_rows24.insert(
+            "z".to_string(),
+            value!({
+                "type": "object",
+                "properties": {
+                    "rows": {"type": "array", "items": object(24, &value!({"type": "string"}))},
+                },
+            }),
+        );
+        let z_rows24_schema = value!({
+            "type": "object",
+            "required": ["z"],
+            "properties": s25_z_rows24,
+        });
+        let zr_g = build(&z_rows24_schema);
+        assert_eq!(zr_g.nodes(), 3_655);
+        assert_eq!(depth_of(&z_rows24_schema), Some(0));
+        assert!(zr_g.to_json().to_string().contains("\"z:\""));
+
+        let str_arr19: serde_json::Map<String, Value> = (0..19)
+            .map(|i| {
+                (
+                    format!("k{i:02}"),
+                    value!({"type": "array", "items": {"type": "string"}}),
+                )
+            })
+            .collect();
+        let abc_schema = value!({
+            "type": "object",
+            "required": ["a", "b", "c"],
+            "properties": {
+                "a": {
+                    "type": "object",
+                    "properties": {
+                        "rows": {"type": "array", "items": object(15, &value!({"type": "object"}))},
+                    },
+                },
+                "b": {"type": "object", "properties": str_arr19},
+                "c": {"type": "array", "items": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}}},
+            },
+        });
+        let abc_g = build(&abc_schema);
+        assert!(abc_g.nodes() <= NODES);
+        let abc_json = abc_g.to_json();
+        assert_eq!(abc_json["elements"][0]["elements"][0]["value"], "a:");
+        assert_eq!(
+            abc_json["elements"][1]["elements"][1]["elements"][0]["value"],
+            "b:"
+        );
+        assert_eq!(
+            abc_json["elements"][2]["elements"][1]["elements"][0]["value"],
+            "c:"
+        );
 
         for z_schema in [
             value!({"type": "boolean"}),
