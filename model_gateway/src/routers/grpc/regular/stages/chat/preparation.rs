@@ -185,53 +185,28 @@ pub(crate) async fn prepare_chat_like(
         )
         .await?;
         let media_order = media.media_order;
+        if (media.media.is_some() || media_order == llm_multimodal::MediaPartOrder::Authored)
+            && request
+                .resolved_thinking_token_budget()
+                .is_ok_and(|budget| budget.is_some())
+        {
+            ctx.state.chat_budget_media =
+                Some(Box::new((media_order, media.placeholders().cloned())));
+        }
 
         // Step 1: Process messages and apply chat template (a render long
         // enough to hold this thread for milliseconds runs on the blocking
-        // pool, see `utils::render_chat_blocking`)
+        // pool, see `utils::render_chat_for_request`)
         let (mut processed_messages, prompt_encoding, forced_calls) =
-            match utils::render_chat_blocking(
+            match utils::render_chat_for_request(
+                &ctx.components,
+                &ctx.input,
                 request,
-                &mut body_ref,
+                utils::ChatRenderInput::Prompt(&mut body_ref),
                 &tokenizer,
                 media.placeholders(),
                 media_order,
                 provider,
-                ctx.input.message_index_map.as_ref(),
-                &|| reading::call_turns(&ctx.components, &ctx.input.model_id, &request.model),
-                &|| {
-                    reading::needs_tool_descriptions(
-                        &ctx.components,
-                        &ctx.input.model_id,
-                        &request.model,
-                    )
-                },
-                &|| reading::clamps_effort(&ctx.components, &ctx.input.model_id, &request.model),
-                || {
-                    let components = Arc::clone(&ctx.components);
-                    let (model_id, asked) = (ctx.input.model_id.clone(), Arc::clone(request));
-                    let call_turns = {
-                        let (components, model_id, asked) = (
-                            Arc::clone(&components),
-                            model_id.clone(),
-                            Arc::clone(&asked),
-                        );
-                        move || reading::call_turns(&components, &model_id, &asked.model)
-                    };
-                    let needs_tool_descriptions = {
-                        let (components, model_id, asked) = (
-                            Arc::clone(&components),
-                            model_id.clone(),
-                            Arc::clone(&asked),
-                        );
-                        move || {
-                            reading::needs_tool_descriptions(&components, &model_id, &asked.model)
-                        }
-                    };
-                    let clamps_effort =
-                        move || reading::clamps_effort(&components, &model_id, &asked.model);
-                    (call_turns, needs_tool_descriptions, clamps_effort)
-                },
             )
             .await
             {

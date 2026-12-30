@@ -50,7 +50,7 @@ use crate::{
         common::sse,
         error,
         grpc::{
-            context::RequestContext,
+            context::{RequestContext, RequestInput, SharedComponents},
             multimodal::{anchor_rendered_markers, PlaceholderTokens},
             regular::stages::reading,
             ProcessedMessages,
@@ -2355,11 +2355,61 @@ impl ChatRender {
     }
 }
 
+pub(crate) enum ChatRenderInput<'a, 'r> {
+    /// The caller needs the visible tools after rendering, for the constraint.
+    Prompt(&'r mut std::borrow::Cow<'a, ChatCompletionRequest>),
+    /// Render the same conversation without the assistant generation header.
+    History,
+}
+
+#[expect(clippy::too_many_arguments)]
+pub(crate) async fn render_chat_for_request<'a>(
+    components: &Arc<SharedComponents>,
+    input: &RequestInput,
+    request: &'a Arc<ChatCompletionRequest>,
+    render: ChatRenderInput<'a, '_>,
+    tokenizer: &Arc<dyn Tokenizer>,
+    placeholder_tokens: Option<&PlaceholderTokens>,
+    media_order: MediaPartOrder,
+    provider: ProviderProfile,
+) -> Result<ChatRenderResult, PromptError> {
+    render_chat_blocking(
+        request,
+        render,
+        tokenizer,
+        placeholder_tokens,
+        media_order,
+        provider,
+        input.message_index_map.as_ref(),
+        &|| reading::call_turns(components, &input.model_id, &request.model),
+        &|| reading::needs_tool_descriptions(components, &input.model_id, &request.model),
+        &|| reading::clamps_effort(components, &input.model_id, &request.model),
+        || {
+            let owned = || {
+                (
+                    Arc::clone(components),
+                    input.model_id.clone(),
+                    Arc::clone(request),
+                )
+            };
+            let (registry, model, asked) = owned();
+            let call_turns = move || reading::call_turns(&registry, &model, &asked.model);
+            let (registry, model, asked) = owned();
+            let needs_tool_descriptions =
+                move || reading::needs_tool_descriptions(&registry, &model, &asked.model);
+            let (registry, model, asked) = owned();
+            let clamps_effort = move || reading::clamps_effort(&registry, &model, &asked.model);
+            (call_turns, needs_tool_descriptions, clamps_effort)
+        },
+    )
+    .await
+}
+
 /// Render in place under [`RENDER_OFFLOAD_MIN_BYTES`] of message text. From
 /// there on, run the Rust preparation and rendering on the blocking pool
 /// behind the [`encode_permits`]. A Python render is awaited on the request
-/// task after preparation. `rendered` is [`request_as_rendered`] of
-/// `request`: the request itself is shared with the job, a narrowed copy is
+/// task after preparation. For [`ChatRenderInput::Prompt`] the caller has
+/// already selected the visible tools. The request itself is shared with the job, a narrowed copy is
 /// lent to it and handed back with the render, and neither is copied. The
 /// job runs inside the span the request's task is in, so a line the render
 /// logs names its request as a render in place does. A render that panics
@@ -2381,7 +2431,7 @@ impl ChatRender {
 )]
 pub(crate) async fn render_chat_blocking<'a, T, D, E>(
     request: &'a Arc<ChatCompletionRequest>,
-    rendered: &mut std::borrow::Cow<'a, ChatCompletionRequest>,
+    render: ChatRenderInput<'a, '_>,
     tokenizer: &Arc<dyn Tokenizer>,
     placeholder_tokens: Option<&PlaceholderTokens>,
     media_order: MediaPartOrder,
@@ -2397,10 +2447,19 @@ where
     D: Fn() -> bool + Send + 'static,
     E: Fn() -> bool + Send + 'static,
 {
+    let mut view = match render {
+        ChatRenderInput::Prompt(rendered) => Some(rendered),
+        ChatRenderInput::History => None,
+    };
+    let history = view.is_none();
+    let rendered = view
+        .as_deref()
+        .map_or_else(|| request.as_ref(), std::borrow::Cow::as_ref);
     let index_slice = message_index_map.map(|map| map.as_slice());
     if message_text_bytes(&rendered.messages) < RENDER_OFFLOAD_MIN_BYTES {
         return render_or_prepare_chat(
             rendered,
+            history,
             &**tokenizer,
             placeholder_tokens,
             media_order,
@@ -2413,10 +2472,12 @@ where
         .finish(tokenizer.as_ref(), placeholder_tokens, index_slice)
         .await;
     }
-    let narrowed = match std::mem::replace(rendered, std::borrow::Cow::Borrowed(&**request)) {
-        std::borrow::Cow::Owned(narrowed) => Some(narrowed),
-        std::borrow::Cow::Borrowed(_) => None,
-    };
+    let narrowed = view.as_deref_mut().and_then(|rendered| {
+        match std::mem::replace(rendered, std::borrow::Cow::Borrowed(&**request)) {
+            std::borrow::Cow::Owned(narrowed) => Some(narrowed),
+            std::borrow::Cow::Borrowed(_) => None,
+        }
+    });
     let (shared, on_pool, placeholders, index_map_on_pool) = (
         Arc::clone(request),
         Arc::clone(tokenizer),
@@ -2434,6 +2495,7 @@ where
         let _permit = permit;
         let render = render_or_prepare_chat(
             narrowed.as_ref().unwrap_or(&*shared),
+            history,
             &*on_pool,
             placeholders.as_ref(),
             media_order,
@@ -2447,7 +2509,7 @@ where
     }));
     let render = match job.await {
         Ok((render, narrowed)) => {
-            if let Some(narrowed) = narrowed {
+            if let (Some(rendered), Some(narrowed)) = (view, narrowed) {
                 *rendered = std::borrow::Cow::Owned(narrowed);
             }
             render
@@ -2460,9 +2522,15 @@ where
                 panicked_on_pool(&failed).to_owned(),
             )),
             _ => {
-                *rendered = request_as_rendered_for(request, provider);
+                let rendered = if let Some(rendered) = view {
+                    *rendered = request_as_rendered_for(request, provider);
+                    &**rendered
+                } else {
+                    request.as_ref()
+                };
                 render_or_prepare_chat(
                     rendered,
+                    history,
                     &**tokenizer,
                     placeholder_tokens,
                     media_order,
@@ -2486,6 +2554,7 @@ where
 )]
 fn render_or_prepare_chat(
     request: &ChatCompletionRequest,
+    history: bool,
     tokenizer: &dyn Tokenizer,
     placeholder_tokens: Option<&PlaceholderTokens>,
     media_order: MediaPartOrder,
@@ -2496,7 +2565,16 @@ fn render_or_prepare_chat(
     clamps_effort: &dyn Fn() -> bool,
 ) -> Result<ChatRender, PromptError> {
     let mut anchors = Vec::new();
-    let prepared = prepare_chat_template(
+    // Narrow the history on the same thread as its render. A large request
+    // must not be copied on the async executor just to drop the header.
+    let narrowed;
+    let request = if history {
+        narrowed = request_as_rendered_for(request, provider);
+        narrowed.as_ref()
+    } else {
+        request
+    };
+    let mut prepared = prepare_chat_template(
         request,
         tokenizer,
         placeholder_tokens,
@@ -2508,6 +2586,9 @@ fn render_or_prepare_chat(
         clamps_effort,
         &mut anchors,
     )?;
+    if history {
+        prepared.add_generation_prompt = false;
+    }
     if tokenizer.python_chat_renderer().is_some() {
         return Ok(ChatRender::Python(prepared));
     }

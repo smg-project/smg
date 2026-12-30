@@ -23,6 +23,7 @@ use openai_protocol::{
 };
 use smg_external_router::header_utils::insert_routed_worker_id;
 use smg_grand_central::tracking::Placed;
+use smg_worker::identity::basic::Worker;
 use tracing::{debug, error};
 
 use super::{
@@ -75,10 +76,11 @@ use crate::{
     rate_limit::{RateLimitManager, UsageSettlement},
     routers::{
         common::{
-            json_response, placement,
+            attempt_ledger::closes_retry_window,
+            json_response, overload, placement,
             placement::{Candidates, IssuedHeader, WireConstraint},
             prefill_admission::PrefillAdmission,
-            retry::{is_retryable_response, BackoffCalculator},
+            retry::{is_retryable_response, mark_non_retryable, BackoffCalculator},
             snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
         error,
@@ -86,6 +88,7 @@ use crate::{
             backend_tls_unsupported, pool_unavailable, pool_unsupported_mode, scope_of_meta,
             InferencePoolScope,
         },
+        is_prefill_queue_refusal,
     },
 };
 
@@ -432,6 +435,16 @@ impl RequestPipeline {
         )
     }
 
+    fn no_retry_placement(response: &Response) -> bool {
+        match response.status() {
+            http::StatusCode::BAD_REQUEST
+            | http::StatusCode::NOT_FOUND
+            | http::StatusCode::SERVICE_UNAVAILABLE => true,
+            http::StatusCode::TOO_MANY_REQUESTS => is_prefill_queue_refusal(response),
+            _ => false,
+        }
+    }
+
     fn stage_refusal(response: &Response) -> bool {
         let code = error::extract_error_code_from_response(response);
         response.extensions().get::<ReportedRefusal>().is_some()
@@ -558,21 +571,22 @@ impl RequestPipeline {
         plan: &mut Option<ExecutionPlan>,
         spec: &mut Option<ResponseSpec>,
         stamp: &AttemptStamp,
-        attempt: u32,
+        previous_failure: &mut Option<Box<Response>>,
         last_attempt: bool,
     ) -> Result<Option<Response>, Response> {
-        dctx.attempt = attempt;
         let consumed = || {
             error!(function = "run_attempt", "Execution plan already consumed");
             error::internal_error("execution_plan_consumed", "Execution plan already consumed")
         };
-        if attempt > 0 {
+        if dctx.attempt > 0 {
             // The reselection's pick is the one the attempt's stream is filed under, never the
             // failed attempt's.
             self.stages
                 .worker_selection
                 .reselect(dctx, plan.as_ref().ok_or_else(consumed)?)
                 .await?;
+            // Errors after placement belong to the newly selected worker.
+            *previous_failure = None;
             let workers = stage_output(dctx.workers.as_ref(), "run_attempt")?;
             dctx.clients = Some(
                 acquire_clients(
@@ -723,7 +737,9 @@ impl RequestPipeline {
             let mut plan = Some(plan);
             let mut spec = Some(spec);
             let mut attempt: u32 = 0;
+            let mut previous_failure = None;
             loop {
+                dctx.attempt = attempt;
                 let last_attempt = attempt + 1 >= max_attempts;
                 let mut failure = match self
                     .run_attempt(
@@ -731,7 +747,7 @@ impl RequestPipeline {
                         &mut plan,
                         &mut spec,
                         &stamp,
-                        attempt,
+                        &mut previous_failure,
                         last_attempt,
                     )
                     .await
@@ -743,12 +759,24 @@ impl RequestPipeline {
                         return Ok(RunOutcome::Early(Self::routed_response(&dctx, response)));
                     }
                     Ok(None) => return Ok(RunOutcome::Final(dctx, start)),
-                    Err(response) => self.stages.worker_selection.report_refusal(
-                        "RequestPipeline::run_attempt",
-                        dctx.request_id.as_deref(),
-                        &dctx.model_id,
-                        response,
-                    ),
+                    Err(response) => {
+                        let response = self.stages.worker_selection.report_refusal(
+                            "RequestPipeline::run_attempt",
+                            dctx.request_id.as_deref(),
+                            &dctx.model_id,
+                            response,
+                        );
+                        if let Some(mut original) = previous_failure.take() {
+                            // The worker already answered. Preserve its error when the
+                            // retained request has no eligible replacement.
+                            if Self::no_retry_placement(&response) {
+                                mark_non_retryable(&mut original);
+                                self.record_error(metrics_endpoint, &dctx.model_id, &original);
+                                return Err(*original);
+                            }
+                        }
+                        response
+                    }
                 };
 
                 if Self::stage_refusal(&failure) {
@@ -770,28 +798,7 @@ impl RequestPipeline {
                 dctx.ledger.charge_pending(&failure);
                 dctx.load_guards = None;
                 dctx.pd_prefill_guard = None;
-                if let Some(workers) = dctx.workers.as_ref() {
-                    let pools = self.retry_pools(&dctx.model_id, dctx.wire);
-                    let decided_on = dctx.constraint_decided_on;
-                    let scope = scope_of_meta(dctx.caller.as_ref());
-                    dctx.ledger.settle(
-                        &mut failure,
-                        workers.workers(),
-                        pools
-                            .iter()
-                            .flat_map(|pool| pool.as_slice().iter())
-                            .filter(|worker| {
-                                scope.is_none_or(|pool| pool.accepts(worker.as_ref()))
-                                    && decided_on.is_none_or(|decoding| {
-                                        decoding.decides_alike(worker.as_ref())
-                                    })
-                                    && dctx
-                                        .routing
-                                        .context_requirements
-                                        .admits(worker.as_ref(), &dctx.model_id)
-                            }),
-                    );
-                }
+                self.settle_attempt(&dctx, &mut failure);
 
                 // The attempt's failure is the request's answer unless a retry
                 // follows: counted once, here, under its class and reason, as
@@ -819,6 +826,9 @@ impl RequestPipeline {
                     dctx.pd_stated = stated;
                 }
 
+                if dctx.routing.needs_thinking_budget && closes_retry_window(&failure) {
+                    previous_failure = Some(Box::new(failure));
+                }
                 let next_attempt = attempt + 1;
                 let delay = BackoffCalculator::calculate_delay(config, attempt);
                 if let Some(endpoint) = metrics_endpoint {
@@ -829,6 +839,46 @@ impl RequestPipeline {
                 attempt = next_attempt;
             }
         }
+    }
+
+    /// Return the worker's own failure when no eligible replacement can take the request.
+    fn settle_attempt(&self, ctx: &DispatchContext, failure: &mut Response) {
+        if !closes_retry_window(failure) {
+            return;
+        }
+        let Some(workers) = ctx.workers.as_ref() else {
+            return;
+        };
+        let scope = scope_of_meta(ctx.caller.as_ref());
+        let eligible = |worker: &dyn Worker| {
+            scope.is_none_or(|pool| pool.accepts(worker))
+                && (!ctx.routing.needs_thinking_budget || supports_thinking_budget(worker))
+                && ctx
+                    .constraint_decided_on
+                    .is_none_or(|decoding| decoding.decides_alike(worker))
+                && ctx
+                    .routing
+                    .context_requirements
+                    .admits(worker, &ctx.model_id)
+        };
+        let pools = self.retry_pools(&ctx.model_id, ctx.wire);
+        ctx.ledger.settle_with(
+            failure,
+            workers.workers(),
+            pools
+                .iter()
+                .flat_map(|pool| pool.as_slice().iter())
+                .filter(|worker| eligible(worker.as_ref())),
+            // Placement can lift an overload or liveness veto on retry. Let it
+            // decide whether this worker can take the retained request.
+            |worker| {
+                if ctx.routing.needs_thinking_budget {
+                    overload::routable_but_for_veto(worker)
+                } else {
+                    worker.is_available()
+                }
+            },
+        );
     }
 
     fn retry_pools(&self, model_id: &str, wire: WireConstraint) -> Vec<Candidates> {

@@ -2649,7 +2649,7 @@ async fn a_string_template_takes_the_gateways_media_anchor_as_a_control_and_a_ty
                 .unwrap();
         let (processed, encoding, _) = render_chat_blocking(
             &request,
-            &mut request_as_rendered(&request),
+            ChatRenderInput::Prompt(&mut request_as_rendered(&request)),
             &tokenizer,
             Some(&placeholders),
             order,
@@ -5206,7 +5206,10 @@ fn chat_of_text(text: String, tool_choice: Option<Value>) -> Arc<ChatCompletionR
 #[test]
 fn a_render_takes_the_blocking_pool_from_the_bound_on_and_answers_the_same() {
     let _alone = PERMIT_CASES.lock();
-    let recorder = Arc::new(RecordsRenders::new());
+    let recorder = Arc::new(RecordsRenders::with_template(
+        "{% for message in messages %}<{{ message.role }}>{{ message.content }}{% endfor %}\
+         {% if add_generation_prompt %}<assistant>{% endif %}",
+    ));
     let tokenizer: Arc<dyn Tokenizer> = Arc::clone(&recorder) as Arc<dyn Tokenizer>;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -5221,21 +5224,26 @@ fn a_render_takes_the_blocking_pool_from_the_bound_on_and_answers_the_same() {
         let request = chat_of_text("a".repeat(bytes), None);
         assert_eq!(message_text_bytes(&request.messages), bytes);
         let mut rendered = request_as_rendered(&request);
-        let (through, _, _) = runtime
-            .block_on(render_chat_blocking(
-                &request,
-                &mut rendered,
-                &tokenizer,
-                None,
-                MediaPartOrder::MediaFirst,
-                provider,
-                None,
-                &CallTurns::default,
-                &|| false,
-                &|| false,
-                || (CallTurns::default, || false, || false),
-            ))
-            .unwrap();
+        let render = |input| {
+            runtime
+                .block_on(render_chat_blocking(
+                    &request,
+                    input,
+                    &tokenizer,
+                    None,
+                    MediaPartOrder::MediaFirst,
+                    provider,
+                    None,
+                    &CallTurns::default,
+                    &|| false,
+                    &|| false,
+                    || (CallTurns::default, || false, || false),
+                ))
+                .unwrap()
+        };
+        let (through, _, _) = render(ChatRenderInput::Prompt(&mut rendered));
+        let (history, _, _) = render(ChatRenderInput::History);
+        assert!(through.text.strip_suffix("<assistant>") == Some(history.text.as_str()));
         let (in_place, _, _) = process_chat_messages_with_kept_calls(
             &request,
             &*tokenizer,
@@ -5251,11 +5259,12 @@ fn a_render_takes_the_blocking_pool_from_the_bound_on_and_answers_the_same() {
             through.text == in_place.text,
             "the prompt of {bytes} bytes of text differs from the render in place"
         );
-        assert_eq!(through.text.len(), bytes + "<user>".len());
+        assert_eq!(history.text.len(), bytes + "<user>".len());
         let seen = std::mem::take(&mut *recorder.seen.lock());
-        assert_eq!(seen.len(), 2, "{bytes} bytes of text");
+        assert_eq!(seen.len(), 3, "{bytes} bytes of text");
         assert_eq!(seen[0] != here, pooled, "{bytes} bytes of text");
-        assert_eq!(seen[1], here);
+        assert_eq!(seen[1] != here, pooled, "{bytes} bytes of history");
+        assert_eq!(seen[2], here);
     }
 }
 
@@ -5287,7 +5296,7 @@ fn a_narrowed_request_is_lent_to_the_pool_and_handed_back() {
         .unwrap()
         .block_on(render_chat_blocking(
             &request,
-            &mut rendered,
+            ChatRenderInput::Prompt(&mut rendered),
             &tokenizer,
             None,
             MediaPartOrder::MediaFirst,
@@ -5360,7 +5369,7 @@ fn a_render_that_panics_unwinds_in_place_and_answers_an_error_on_the_pool() {
             runtime
                 .block_on(render_chat_blocking(
                     &request,
-                    &mut rendered,
+                    ChatRenderInput::Prompt(&mut rendered),
                     &tokenizer,
                     None,
                     MediaPartOrder::MediaFirst,
@@ -5429,7 +5438,7 @@ fn a_render_the_pool_never_ran_is_narrowed_again_and_rendered_in_place() {
             let _entered = pool_of_the_ended.enter();
             render_chat_blocking(
                 &request,
-                &mut rendered,
+                ChatRenderInput::Prompt(&mut rendered),
                 &tokenizer,
                 None,
                 MediaPartOrder::MediaFirst,
@@ -5503,7 +5512,7 @@ fn a_render_of_long_tool_call_arguments_takes_the_blocking_pool_from_the_bound_o
         let (through, _, _) = runtime
             .block_on(render_chat_blocking(
                 &request,
-                &mut rendered,
+                ChatRenderInput::Prompt(&mut rendered),
                 &tokenizer,
                 None,
                 MediaPartOrder::MediaFirst,
@@ -5657,7 +5666,7 @@ fn a_render_on_the_blocking_pool_runs_inside_the_span_of_its_request() {
             runtime
                 .block_on(render_chat_blocking(
                     &request,
-                    &mut rendered,
+                    ChatRenderInput::Prompt(&mut rendered),
                     &tokenizer,
                     None,
                     MediaPartOrder::MediaFirst,
@@ -5782,7 +5791,7 @@ fn a_render_on_the_blocking_pool_holds_a_permit_while_it_runs() {
                 .unwrap();
             render_chat_blocking(
                 &request,
-                &mut rendered,
+                ChatRenderInput::Prompt(&mut rendered),
                 &tokenizer,
                 None,
                 MediaPartOrder::MediaFirst,
@@ -5823,7 +5832,7 @@ fn a_render_at_the_bound_waits_while_every_permit_is_taken() {
                 .unwrap();
             let mut render = std::pin::pin!(render_chat_blocking(
                 &request,
-                &mut rendered,
+                ChatRenderInput::Prompt(&mut rendered),
                 &tokenizer,
                 None,
                 MediaPartOrder::MediaFirst,
@@ -5869,7 +5878,7 @@ fn a_request_dropped_while_its_prompt_is_rendered_holds_its_permit_until_the_ren
         let began = {
             let mut render = std::pin::pin!(render_chat_blocking(
                 &request,
-                &mut rendered,
+                ChatRenderInput::Prompt(&mut rendered),
                 &tokenizer,
                 None,
                 MediaPartOrder::MediaFirst,
@@ -5956,7 +5965,7 @@ fn a_request_dropped_while_its_render_waits_for_a_pool_thread_renders_nothing() 
             {
                 let mut render = std::pin::pin!(render_chat_blocking(
                     &request,
-                    &mut rendered,
+                    ChatRenderInput::Prompt(&mut rendered),
                     &tokenizer,
                     None,
                     MediaPartOrder::MediaFirst,
@@ -6098,7 +6107,7 @@ fn rendered_with_told_askers(
     let (through, _, _) = runtime
         .block_on(render_chat_blocking(
             request,
-            &mut rendered,
+            ChatRenderInput::Prompt(&mut rendered),
             tokenizer,
             None,
             MediaPartOrder::MediaFirst,

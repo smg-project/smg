@@ -8,9 +8,10 @@ workers:
 script:
   # Until the load limit counts the worker: see the README (#11676).
   - send:
+      path: /v1/completions
       as: prime
       headers: { x-smg-priority: bulk }
-      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 1, prompt: hello }
   - until:
       metric:
         name: smg_policy_admission_load_limit_workers
@@ -22,27 +23,30 @@ script:
         labels: { admission: gate }
         is: 0
   - send:
+      path: /v1/completions
       as: ahead
       open: true
-      body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 24, prompt: hello }
   - until:
       report_read: { worker: a, running: 1 }
   - send:
+      path: /v1/completions
       as: low
       open: true
       held: true
-      body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 24, prompt: hello }
   - until:
       metric:
         name: smg_policy_admission_requests_total
         labels: { admission: gate, band: "0", result: held }
         is: 1
   - send:
+      path: /v1/completions
       as: high
       open: true
       held: true
       headers: { x-smg-priority: interactive }
-      body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 24, prompt: hello }
   - until:
       metric:
         name: smg_policy_admission_requests_total

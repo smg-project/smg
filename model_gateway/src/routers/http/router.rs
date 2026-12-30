@@ -11,7 +11,10 @@ use std::{
 use axum::{
     body::{to_bytes, Body},
     extract::Request,
-    http::{header::CONTENT_TYPE, HeaderMap, HeaderValue, Method, StatusCode},
+    http::{
+        header::{CONTENT_ENCODING, CONTENT_TYPE},
+        HeaderMap, HeaderValue, Method, StatusCode,
+    },
     response::{IntoResponse, Response},
     Json,
 };
@@ -125,7 +128,7 @@ use crate::{
         http::{
             answer_times::{states_failure, AnswerTimes},
             request_body::{
-                ask_usage_frame, serialize_request_body, serialize_request_body_preserving_fields,
+                ask_usage_frame, serialize_request_body, serialize_request_body_with_edits,
                 RequestBodyError,
             },
             request_stream::{CappedBodyStream, StreamProgress},
@@ -1427,7 +1430,7 @@ impl Router {
         }
     }
 
-    fn serialize_attempt_body<T: serde::Serialize>(
+    fn serialize_attempt_body<T: GenerationRequest + serde::Serialize>(
         attempt: &TypedAttempt<'_, T>,
         decision_adapter: Option<&SglangDecisionAdapter>,
         worker: &dyn Worker,
@@ -1442,15 +1445,15 @@ impl Router {
             .serialize_with(|view| {
                 let mut body = if let Some(adapter) = decision_adapter {
                     serialize_request_body(adapter.request(), canonical_model, worker, raw_body_len)
-                } else if matches!(route, "/v1/decisions" | "/v1/systemone") {
-                    serialize_request_body_preserving_fields(
+                } else {
+                    serialize_request_body_with_edits(
                         view.request,
                         canonical_model,
                         worker,
                         raw_body_len,
+                        !matches!(route, "/v1/decisions" | "/v1/systemone"),
+                        view.request.thinking_token_budget(),
                     )
-                } else {
-                    serialize_request_body(view.request, canonical_model, worker, raw_body_len)
                 }?;
                 if attempt.is_stream && usage::asks_frame(route, callers) {
                     *keeps_frame =
@@ -1463,6 +1466,9 @@ impl Router {
                     "serialization_failed",
                     format!("Failed to serialize request body: {e}"),
                 ),
+                RequestBodyError::ThinkingBudget(e) => {
+                    error::bad_request("invalid_thinking_token_budget", e)
+                }
                 RequestBodyError::Prepare(e) => error::bad_request(
                     "request_preparation_failed",
                     format!("Failed to prepare request: {e}"),
@@ -2456,6 +2462,10 @@ impl Router {
             .post(outbound.url())
             .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
             .body(reqwest::Body::wrap_stream(capped));
+        // The worker receives the original bytes, including any content coding.
+        for coding in headers.get_all(CONTENT_ENCODING) {
+            request_builder = request_builder.header(CONTENT_ENCODING, coding);
+        }
         request_builder = header_utils::apply_forwarded_request_headers(
             request_builder,
             Some(headers),
@@ -3446,7 +3456,16 @@ impl Router {
         let mut waited = false;
         let named_by;
         let paid_admission = OnceLock::new();
+        // A budget can be in the last frame. Only Grand Central can carry a placement
+        // into the typed route. A classic policy must pick just once, after validation.
+        let chat_buffer = (route == "/v1/chat/completions"
+            && openai_protocol::validated::undecodable_content_encoding(&req).is_none())
+        .then_some("chat_validation");
         let selected = if own.0.is_none() {
+            if let Some(reason) = chat_buffer {
+                Metrics::record_request_body_path(BODY_PATH_BUFFERED, reason);
+                return Err(req);
+            }
             let selected = self.select_worker_for_model(own, model_id, inputs, scope, stated);
             selected.map_err(|_| None)
         } else {
@@ -3544,19 +3563,26 @@ impl Router {
             return Err(req);
         }
         let worker = placed.worker();
-        if worker.mutates_request() {
-            Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_WORKER_MUTATES_BODY);
+        let buffer_reason = if worker.mutates_request() {
+            Some(REASON_WORKER_MUTATES_BODY)
+        } else {
+            let shedding = self.policy_registry.dispatch_shed(&self.worker_registry);
+            if let Some(shed) =
+                overload::shed_if_worker_overloaded(worker.as_ref(), served, shedding)
+            {
+                let shed = self.report_refusal(STREAMED_SITE, served, shed);
+                return Ok(self.refused_unread(route, stream_reason, shed));
+            }
+            chat_buffer
+        };
+        if let Some(reason) = buffer_reason {
+            Metrics::record_request_body_path(BODY_PATH_BUFFERED, reason);
             if self.can_carry_placement(own, &placed) {
                 HandedBack::carry(&mut req, served, HandedBackOutcome::Placed(placed), paid);
             } else {
                 HandedBack::carry_paid(&mut req, served, paid);
             }
             return Err(req);
-        }
-        let shedding = self.policy_registry.dispatch_shed(&self.worker_registry);
-        if let Some(shed) = overload::shed_if_worker_overloaded(worker.as_ref(), served, shedding) {
-            let shed = self.report_refusal(STREAMED_SITE, served, shed);
-            return Ok(self.refused_unread(route, stream_reason, shed));
         }
         Metrics::record_request_body_path(BODY_PATH_STREAMED, stream_reason);
 
@@ -9562,6 +9588,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn streamed_chat_upload_validates_and_translates_the_thinking_budget() {
+        use openai_protocol::validated::ValidatedJson;
+
+        const CHAT: &str = "/v1/chat/completions";
+        const HEAD: &[u8] =
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true"#;
+        let request = |first: &'static [u8], last: &'static [u8]| {
+            let mut req = streamed_request(&[HEAD, first, last]);
+            *req.uri_mut() = CHAT.parse().unwrap();
+            req
+        };
+
+        let (url, captured) =
+            spawn_capture_stub_on(CHAT, "text/event-stream", "data: [DONE]\n\n").await;
+        let worker = BasicWorkerBuilder::new(url)
+            .runtime_type(RuntimeType::Sglang)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .build();
+        assert!(!worker.mutates_request());
+        let mut router = streaming_router(least_load_policy(), 1024 * 1024, vec![worker]);
+        router.retry_config = fast_retry_config(1);
+        let router = Arc::new(router);
+        let state = StreamBodyState::new(router.clone(), create_test_app_context());
+        let app = axum::Router::new()
+            .route(CHAT, axum::routing::post(
+                move |headers: HeaderMap, ValidatedJson(body): ValidatedJson<ChatCompletionRequest>| {
+                    let router = Arc::clone(&router);
+                    async move {
+                        let tenant = TenantRequestMeta::new(TenantKey::new("test"));
+                        let model = body.model.clone();
+                        router.route_chat(Some(&headers), &tenant, Arc::new(body), &model).await
+                    }
+                },
+            ))
+            .route_layer(state.layer());
+
+        let (status, error) = posted(
+            app.clone(),
+            request(
+                br#","custom_params":{"thinking_budget":1}"#,
+                br#","thinking_token_budget":-2}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&error).unwrap()["error"]["code"],
+            "invalid_thinking_token_budget"
+        );
+        assert!(captured.lock().await.is_none());
+
+        let orders: [(&[u8], &[u8]); 2] = [
+            (
+                br#","thinking_token_budget":0"#,
+                br#","custom_params":{"thinking_budget":1}}"#,
+            ),
+            (
+                br#","custom_params":{"thinking_budget":1}"#,
+                br#","thinking_token_budget":0}"#,
+            ),
+        ];
+        for (first, last) in orders {
+            let (status, events) = posted(app.clone(), request(first, last)).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(events.as_ref(), b"data: [DONE]\n\n");
+            let (_, bytes) = captured.lock().await.take().unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["stream"], true);
+            assert_eq!(body["custom_params"]["thinking_budget"], 0);
+            assert!(body.get("thinking_token_budget").is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn the_stream_body_layer_passes_a_buffering_family_and_other_routes_through() {
         let context = create_test_app_context();
         let app = echo_app(StreamBodyState::new(Arc::new(BufferingStub), context));
@@ -9616,6 +9717,32 @@ mod tests {
         assert_eq!(body.as_ref(), br#"{"text":"ok"}"#);
         let (_headers, forwarded) = captured.lock().await.take().unwrap();
         assert_eq!(forwarded.as_ref(), b"{\"text\":\"hello\"}");
+    }
+
+    #[tokio::test]
+    async fn preemption_interrupts_buffered_chat_body_extraction() {
+        use futures_util::poll;
+        use tokio_util::sync::CancellationToken;
+
+        let router = streaming_router(least_load_policy(), 1024, vec![]);
+        let app = echo_app(StreamBodyState::new(
+            Arc::new(router),
+            create_test_app_context(),
+        ));
+        let cancel = CancellationToken::new();
+        let body = stream::pending::<Result<Bytes, Infallible>>();
+        let req = Request::post("/v1/chat/completions")
+            .extension(cancel.clone())
+            .body(Body::from_stream(body))
+            .unwrap();
+        let response = posted(app, req);
+        tokio::pin!(response);
+        assert!(poll!(response.as_mut()).is_pending());
+        cancel.cancel();
+        assert!(matches!(
+            poll!(response),
+            Poll::Ready((StatusCode::SERVICE_UNAVAILABLE, _))
+        ));
     }
 
     #[tokio::test]

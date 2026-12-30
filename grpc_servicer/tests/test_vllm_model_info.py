@@ -39,6 +39,84 @@ def _model_config(**overrides):
     return config
 
 
+@pytest.mark.parametrize(
+    ("configured", "env", "legacy", "modern", "speculative", "expected"),
+    [
+        (None, None, False, True, True, True),  # V2-only vLLM
+        (None, "0", False, True, True, True),
+        (None, "0", False, False, False, False),
+        (None, None, False, True, False, True),
+        (None, None, False, False, True, False),
+        (None, None, False, False, False, False),
+        (None, None, True, False, False, True),  # V1 before the switch existed
+        (None, None, True, True, True, False),
+        (False, "1", True, True, True, False),
+        (True, "0", True, True, True, True),
+        (None, "0", True, True, True, False),
+        (None, "1", True, False, True, False),
+    ],
+)
+def test_budget_uses_the_active_runner(
+    monkeypatch, configured, env, legacy, modern, speculative, expected
+):
+    config = SimpleNamespace(
+        reasoning_config=SimpleNamespace(enabled=True),
+        speculative_config=object() if speculative else None,
+    )
+    if configured is not None:
+        config.use_v2_model_runner = configured
+    if env is None:
+        monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", env)
+
+    def find_spec(name):
+        if name == "vllm.v1.worker.gpu_model_runner":
+            return object() if legacy else None
+        if name == "vllm.v1.worker.gpu.sample.thinking_budget" and modern:
+            return object()
+        raise ModuleNotFoundError(name)
+
+    monkeypatch.setattr(model_info.importlib.util, "find_spec", find_spec)
+    assert model_info.supports_thinking_token_budget(config) is expected
+
+
+@pytest.mark.parametrize(
+    ("v2", "speculative", "sampler"),
+    [
+        (False, None, None),
+        (True, None, "vllm.v1.worker.gpu.sample.thinking_budget"),
+        (False, object(), "vllm.v1.sample.thinking_budget_state"),
+    ],
+)
+def test_thinking_budget_requires_support_in_the_selected_sampler(
+    monkeypatch, v2, speculative, sampler
+):
+    config = SimpleNamespace(
+        use_v2_model_runner=v2,
+        speculative_config=speculative,
+        reasoning_config=SimpleNamespace(
+            reasoning_start_token_ids=[1], reasoning_end_token_ids=[2]
+        ),
+    )
+    if sampler is not None:
+        monkeypatch.setattr(model_info.importlib.util, "find_spec", lambda name: None)
+        assert not model_info.supports_thinking_token_budget(config)
+        monkeypatch.setattr(
+            model_info.importlib.util, "find_spec", lambda name: name == sampler or None
+        )
+    assert model_info.supports_thinking_token_budget(config)
+    config.reasoning_config.enabled = False
+    assert not model_info.supports_thinking_token_budget(config)
+
+    config.reasoning_config = SimpleNamespace(
+        enabled=True, reasoning_start_token_ids=[], reasoning_end_token_ids=[]
+    )
+    assert model_info.supports_thinking_token_budget(config)
+    config.reasoning_config = None
+    assert not model_info.supports_thinking_token_budget(config)
+
+
 def test_constrained_decoding_start_follows_the_reasoning_parser():
     # No structured-outputs section (an older vLLM): neither fact is known,
     # and the Router keeps the grammar shape that fits either kind of engine.

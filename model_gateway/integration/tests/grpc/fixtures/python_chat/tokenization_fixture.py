@@ -15,6 +15,10 @@ class FixtureTokenizer(PreTrainedTokenizerFast):
         **kwargs,
     ):
         assert not tokenize
+        if marker == "closed-thinking":
+            assert kwargs == {"enable_thinking": False}
+            header = "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+            return conversation[-1]["content"] + (header if add_generation_prompt else "")
         assert not kwargs, kwargs
         assistant_prefix = "checkpoint "
         if marker == "reasoning":

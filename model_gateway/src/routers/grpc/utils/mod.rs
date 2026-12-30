@@ -19,10 +19,10 @@ pub(crate) mod tonic_ext;
 pub(crate) use chat_utils::{
     completion_finish_reason, decode_blocking_in_batch, decode_ids_blocking, encode_blocking,
     encode_blocking_in_batch, encode_prompt_blocking, encode_texts_blocking,
-    missing_tokenizer_response, parse_finish_reason, render_chat_blocking, request_as_rendered_for,
-    resolve_tokenizer, send_error_sse, validate_canonical_chat_template_content_parts,
-    validate_chat_template_content_parts, CallIdFamily, CallTurns, InPlaceBudget, MediaListing,
-    PromptError,
+    missing_tokenizer_response, parse_finish_reason, render_chat_for_request,
+    request_as_rendered_for, resolve_tokenizer, send_error_sse,
+    validate_canonical_chat_template_content_parts, validate_chat_template_content_parts,
+    CallIdFamily, CallTurns, ChatRenderInput, InPlaceBudget, MediaListing, PromptError,
 };
 pub use chat_utils::{
     create_stop_decoder, process_chat_messages, process_chat_messages_with_encoding,
@@ -44,14 +44,14 @@ pub(crate) use metrics::{
 };
 /// The format names of the worker cards and the configured gateway.
 pub(crate) use parsers::ParserResolver;
+pub(crate) use parsers::{
+    chat_budget_has_disabled_thinking, chat_reasoning_starts_in_rendered_prefill_for,
+    messages_reasoning_starts_in_prefill_for, messages_user_thinking_for, resolve_user_thinking,
+    ModelNames, Names, TagVocabulary, WorkerDecoding,
+};
 #[cfg(test)]
 pub(crate) use parsers::{
     chat_reasoning_starts_in_rendered_prefill, messages_reasoning_starts_in_prefill,
-};
-pub(crate) use parsers::{
-    chat_reasoning_starts_in_rendered_prefill_for, messages_reasoning_starts_in_prefill_for,
-    messages_user_thinking_for, resolve_user_thinking, ModelNames, Names, TagVocabulary,
-    WorkerDecoding,
 };
 pub(crate) use pd_bootstrap::{account_pd_side_failure, dead_rendezvous_of, DeadRendezvous};
 #[cfg(test)]

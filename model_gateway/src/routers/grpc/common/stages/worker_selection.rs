@@ -2,6 +2,8 @@
 
 use std::{
     borrow::Cow,
+    cell::RefCell,
+    collections::HashMap,
     future::Future,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
@@ -23,6 +25,7 @@ use smg_worker::{
         basic::{ConnectionMode, RuntimeType, Worker, WorkerLoadGuard, WorkerType},
         sampling_defaults::DEFAULT_SAMPLING_PARAMS_LABEL,
     },
+    labels::SUPPORTS_THINKING_TOKEN_BUDGET_LABEL,
     pd::{encode, prepared_input},
     runtime::RoutingState,
 };
@@ -103,6 +106,7 @@ const ACCEPTS_MEDIA_REFS: CandidateFilter<'static> = &accepts_media_refs;
 /// [`WorkerSelectionStage::selection_failure`].
 enum EpdSelectionFailure {
     Unavailable,
+    UnsupportedThinkingBudget,
     Placement(Box<PairFailure>),
     EcIncompatible,
     DecodeVisionUnsupported,
@@ -126,6 +130,7 @@ enum PdSelectionFailure {
     /// No pair gives the request's cache partition fields to its engines.
     CachePartitionUnsupported(CachePartitionDemand),
     Context(Box<Response>),
+    UnsupportedThinkingBudget,
 }
 
 impl From<Box<PairFailure>> for PdSelectionFailure {
@@ -190,6 +195,30 @@ pub(crate) enum WorkerSelectionMode {
     Regular,
     PrefillDecode,
     EncodePrefillDecode,
+}
+
+pub(crate) fn supports_thinking_budget(worker: &dyn Worker) -> bool {
+    let metadata = worker.metadata();
+    // An operator label cannot enable a capability the worker never reported.
+    matches!(
+        metadata.spec.runtime_type,
+        RuntimeType::Sglang | RuntimeType::Vllm
+    ) && metadata
+        .discovered_labels
+        .get(SUPPORTS_THINKING_TOKEN_BUDGET_LABEL)
+        .is_some_and(|value| value == "true")
+        && metadata
+            .spec
+            .labels
+            .get(SUPPORTS_THINKING_TOKEN_BUDGET_LABEL)
+            .is_some_and(|value| value == "true")
+}
+
+fn unsupported_thinking_budget(model_id: &str) -> Response {
+    error::bad_request(
+        "unsupported_thinking_token_budget",
+        format!("No compatible workers for model '{model_id}' advertise support for thinking_token_budget"),
+    )
 }
 
 impl WorkerSelectionStage {
@@ -674,6 +703,7 @@ impl<'a> SelectionInputs<'a> {
         // without a name mapping.
         let forwarded = cache_partition::request_partition(&input.request_type);
         let partition = CachePartitionDemand::of(&forwarded);
+        let needs_thinking_budget = matches!(&input.request_type, RequestType::Chat(chat) if chat.resolved_thinking_token_budget().ok().flatten().is_some());
         let demand = PairDemands::new(
             stage.prefill_side_needs_vision(needs_vision),
             stage.decode_side_needs_vision(&input.request_type, intermediate, media_refs),
@@ -682,7 +712,8 @@ impl<'a> SelectionInputs<'a> {
         .with_media_ref_detail(media_refs_detail)
         .with_refs_stripped_decode(refs_stripped_decode)
         .with_context(context_requirements)
-        .with_partition(partition);
+        .with_partition(partition)
+        .with_thinking_budget(needs_thinking_budget);
 
         let text = prep.routing_text();
 
@@ -775,6 +806,7 @@ impl<'a> SelectionInputs<'a> {
         RoutingSnapshot {
             context_requirements: self.context_requirements,
             prefill_image_prefix,
+            needs_thinking_budget: self.demand.needs_thinking_budget,
             routing_text: self
                 .keep_text
                 .then(|| self.text.map(str::to_string))
@@ -912,6 +944,7 @@ impl WorkerSelectionStage {
                         inputs.model_id,
                         inputs.context_requirements,
                         inputs.media,
+                        inputs.demand.needs_thinking_budget,
                         admits,
                         scope_of_meta(ctx.input.tenant_request_meta.as_ref()),
                         inputs.text,
@@ -961,6 +994,7 @@ impl WorkerSelectionStage {
                             inputs.model_id,
                             inputs.context_requirements,
                             inputs.media,
+                            inputs.demand.needs_thinking_budget,
                             admits,
                             scope_of_meta(ctx.input.tenant_request_meta.as_ref()),
                             inputs.text,
@@ -1038,6 +1072,7 @@ impl WorkerSelectionStage {
                             inputs.media,
                             inputs.partition,
                             inputs.context_requirements,
+                            inputs.demand.needs_thinking_budget,
                             miss,
                             scope,
                         ));
@@ -1128,6 +1163,7 @@ impl WorkerSelectionStage {
                             ctx.state.sticky_key.as_deref(),
                             &encode_item_hashes,
                             EpdDemands {
+                                needs_thinking_budget: inputs.demand.needs_thinking_budget,
                                 wire: inputs.wire,
                                 encode: inputs.media,
                                 decode_vision: inputs.demand.decode,
@@ -1337,6 +1373,7 @@ impl WorkerSelectionStage {
                     model_id,
                     context_requirements,
                     media,
+                    ctx.routing.needs_thinking_budget,
                     Some(&admits),
                     scope,
                     text,
@@ -1379,6 +1416,7 @@ impl WorkerSelectionStage {
                             media,
                             partition,
                             context_requirements,
+                            ctx.routing.needs_thinking_budget,
                             miss,
                             scope,
                         ));
@@ -1446,7 +1484,8 @@ impl WorkerSelectionStage {
                         .with_media_ref_detail(ctx.wire.detail)
                         .with_refs_stripped_decode(media.refs_stripped_decode)
                         .with_context(context_requirements)
-                        .with_partition(partition),
+                        .with_partition(partition)
+                        .with_thinking_budget(ctx.routing.needs_thinking_budget),
                         ctx.routing.prefill_image_prefix.as_ref(),
                         restated,
                     )
@@ -1574,6 +1613,7 @@ impl WorkerSelectionStage {
                 worker,
                 model_id,
                 request.wire,
+                request.routing.needs_thinking_budget,
                 refs_stripped_decode,
             );
             if !alike
@@ -1839,6 +1879,9 @@ impl WorkerSelectionStage {
         .map_err(|error| {
             Self::acquire_failure(model_id, error, |failure| {
                 match failure {
+                    EpdSelectionFailure::UnsupportedThinkingBudget => {
+                        return unsupported_thinking_budget(model_id)
+                    }
                     EpdSelectionFailure::EncodeNotSupported => {
                         return multimodal::MmRefsError::EncodeNotSupported.into_response()
                     }
@@ -1994,9 +2037,11 @@ fn takes_the_built_request(
     worker: &dyn Worker,
     model: &str,
     wire: WireConstraint,
+    needs_thinking_budget: bool,
     refs_stripped_decode: bool,
 ) -> bool {
     reads_the_request_alike(first, worker)
+        && (!needs_thinking_budget || supports_thinking_budget(worker))
         && holds_what_the_first_holds(first, worker, model)
         && MediaDemands::NONE
             .with_wire(Some(wire))
@@ -2062,6 +2107,7 @@ fn stripped_side_exempts(refs_stripped_decode: bool, worker: &dyn Worker) -> boo
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct PairDemands {
     context: ContextRequirements,
+    needs_thinking_budget: bool,
     /// A prefill without a vision encoder admits pixel media and never schedules it, and no
     /// dispatch check catches that.
     prefill: bool,
@@ -2088,6 +2134,7 @@ impl PairDemands {
     fn new(pixel_media: bool, decode: bool) -> Self {
         Self {
             context: ContextRequirements::default(),
+            needs_thinking_budget: false,
             prefill: pixel_media || decode,
             decode,
             refs: false,
@@ -2137,6 +2184,13 @@ impl PairDemands {
         Self { context, ..self }
     }
 
+    fn with_thinking_budget(self, needs_thinking_budget: bool) -> Self {
+        Self {
+            needs_thinking_budget,
+            ..self
+        }
+    }
+
     /// The cache partition fields of the request, for both sides.
     fn with_partition(self, partition: CachePartitionDemand) -> Self {
         Self { partition, ..self }
@@ -2150,8 +2204,14 @@ impl PairDemands {
         !needs_vision || vision_capable(worker)
     }
 
+    fn budget_met_by(self, worker: &dyn Worker) -> bool {
+        !self.needs_thinking_budget || supports_thinking_budget(worker)
+    }
+
     fn admits(self, worker: &dyn Worker, caller: Option<CandidateFilter<'_>>) -> bool {
-        caller.is_none_or(|accepts| accepts(worker)) && self.partition.met_by(worker)
+        self.budget_met_by(worker)
+            && caller.is_none_or(|accepts| accepts(worker))
+            && self.partition.met_by(worker)
     }
 
     fn decode_vision(
@@ -2233,43 +2293,123 @@ fn unheld_by(
     context.enforce(limit, model_id).err()
 }
 
-fn pair_unheld_by(
-    pairs: &PdPairIndex,
+/// Membership ignores health and attempt-local exclusions. With a stripped
+/// decode the prefill's ability to return a media identity also matters.
+struct PairMembership<'a> {
     wire: Option<WireConstraint>,
-    context: ContextRequirements,
-    model_id: &str,
-    takes_media: &dyn Fn(&dyn Worker, &dyn Worker) -> bool,
-) -> Result<(), Response> {
-    if context.binds_nobody() {
-        return Ok(());
+    accepts: &'a dyn Fn(&dyn Worker) -> bool,
+    fallback_paired: bool,
+}
+
+impl PairMembership<'_> {
+    fn admits(&self, worker: &dyn Worker, budget: bool) -> bool {
+        WireConstraint::admits(self.wire, worker)
+            && (!budget || supports_thinking_budget(worker))
+            && (self.accepts)(worker)
     }
-    let mut largest = None;
-    let mut widest_decode = None;
-    for (prefill, partners) in pairs.prefill.iter().zip(&pairs.partners) {
-        if !WireConstraint::admits(wire, prefill.as_ref()) {
-            continue;
+
+    fn returns_identity(&self, prefill: &dyn Worker) -> bool {
+        self.fallback_paired && multimodal::prefill_returns_media_identity(prefill)
+    }
+
+    fn admits_decode(&self, decode: &dyn Worker, budget: bool, identity: bool) -> bool {
+        self.admits(decode, budget)
+            && (!self.fallback_paired
+                || (!is_moriio_worker(decode)
+                    && (identity || !multimodal::decode_takes_media_identity(decode))))
+    }
+
+    fn check_context(
+        &self,
+        pairs: &PdPairIndex,
+        context: ContextRequirements,
+        model_id: &str,
+        budget: bool,
+    ) -> Result<(), Response> {
+        if context.binds_nobody() {
+            return Ok(());
         }
-        let runtime = prefill.metadata().spec.runtime_type;
-        for decode in partners.iter().filter(|decode| {
-            WireConstraint::admits(wire, decode.as_ref())
-                && decode.metadata().spec.runtime_type == runtime
-                && takes_media(prefill.as_ref(), decode.as_ref())
-        }) {
-            if context.admits(prefill.as_ref(), model_id)
-                && context.admits(decode.as_ref(), model_id)
-            {
-                return Ok(());
+        let mut largest = None;
+        let mut widest_decode = None;
+        let mut misses = HashMap::new();
+        for (prefill, partners) in pairs.prefill.iter().zip(&pairs.partners) {
+            let prefill = prefill.as_ref();
+            if !self.admits(prefill, budget) {
+                continue;
             }
-            let limit = pair_context_length(prefill.as_ref(), decode.as_ref(), model_id);
+            let runtime = prefill.metadata().spec.runtime_type;
+            let identity = self.returns_identity(prefill);
+            let fits = context.admits(prefill, model_id);
+            // A prefill too short for the prompt cannot rule out a later one
+            // sharing its decodes. Only remember a scan once it has missed.
+            let key = (partners.as_ptr(), runtime, identity, fits);
+            let widest = if let Some(&known) = misses.get(&key) {
+                known
+            } else {
+                let mut widest = None;
+                for decode in partners.iter().map(AsRef::as_ref) {
+                    if decode.metadata().spec.runtime_type != runtime
+                        || !self.admits_decode(decode, budget, identity)
+                    {
+                        continue;
+                    }
+                    if fits && context.admits(decode, model_id) {
+                        return Ok(());
+                    }
+                    // An unknown window puts no upper bound on this pair.
+                    let window = decode.context_length(model_id);
+                    let width = |limit: Option<u32>| (limit.is_none(), limit);
+                    if widest.is_none_or(|(_, current)| width(window) > width(current)) {
+                        widest = Some((decode, window));
+                    }
+                }
+                misses.insert(key, widest);
+                widest
+            };
+            let Some((decode, window)) = widest else {
+                continue;
+            };
+            let limit = pair_context_length(prefill, decode, model_id);
             largest = largest.max(limit);
-            // The budget is judged among the pairs that hold the input: two maxima from different
-            // pairs would pass a request no single pair holds.
+            // Only a pair that holds the input can contribute an output window.
             if limit.is_none_or(|limit| context.input_fits(limit)) {
-                widest_decode = widest_decode.max(decode.context_length(model_id));
+                widest_decode = widest_decode.max(window);
             }
         }
+        context.enforce_for_pair(largest, widest_decode, model_id)
     }
-    context.enforce_for_pair(largest, widest_decode, model_id)
+
+    fn lacks_thinking_budget(&self, pairs: &PdPairIndex, failure: &PairFailure) -> bool {
+        if matches!(
+            failure.verdict,
+            PlacementFailure::NoPlanBound(_)
+                | PlacementFailure::DecisionFailed(_)
+                | PlacementFailure::Refused(_)
+        ) {
+            return false;
+        }
+        // The index already encodes wire compatibility, including a peer
+        // whose runtime is unspecified. Check each eligible prefill before
+        // deduplicating the shared decode list, separately for both searches.
+        let has_pair = |budget| {
+            let mut seen = std::collections::HashSet::new();
+            pairs
+                .prefill
+                .iter()
+                .zip(&pairs.partners)
+                .any(|(prefill, partners)| {
+                    if !self.admits(prefill.as_ref(), budget) {
+                        return false;
+                    }
+                    let identity = self.returns_identity(prefill.as_ref());
+                    seen.insert((partners.as_ptr(), identity))
+                        && partners
+                            .iter()
+                            .any(|decode| self.admits_decode(decode.as_ref(), budget, identity))
+                })
+        };
+        has_pair(false) && !has_pair(true)
+    }
 }
 
 /// Read from the index, not the pools, so a worker that pairs with nothing cannot shut the pool.
@@ -2493,11 +2633,16 @@ impl WorkerSelectionStage {
         media: MediaDemands,
         partition: CachePartitionDemand,
         context: ContextRequirements,
+        needs_thinking_budget: bool,
         miss: placement::SingleMiss,
         scope: Option<&InferencePoolScope>,
     ) -> Response {
         let media = media.with_wire(wire);
-        if media == MediaDemands::NONE && scope.is_none() && !partition.any() {
+        if !needs_thinking_budget
+            && media == MediaDemands::NONE
+            && scope.is_none()
+            && !partition.any()
+        {
             let snapshot = self.canonical_snapshot(model_id);
             let pool = RoutingPool::GrpcPipelineRegular;
             let drawn = placement::Candidates::of(&snapshot, pool, wire);
@@ -2524,6 +2669,12 @@ impl WorkerSelectionStage {
         capable.retain(|worker| partition.met_by(worker.as_ref()));
         if capable.is_empty() {
             return partition.refusal(model_id, "workers");
+        }
+        if needs_thinking_budget {
+            capable.retain(|worker| supports_thinking_budget(worker.as_ref()));
+            if capable.is_empty() {
+                return unsupported_thinking_budget(model_id);
+            }
         }
         if let Some(refusal) = unheld_by(&capable, context, model_id) {
             return refusal;
@@ -2891,6 +3042,7 @@ impl WorkerSelectionStage {
                 self.pd_pair_failure(model_id, *failure, media)
             }
             PdSelectionFailure::Context(response) => *response,
+            PdSelectionFailure::UnsupportedThinkingBudget => unsupported_thinking_budget(model_id),
             PdSelectionFailure::NoVisionCapablePrefill => {
                 self.vision_refusal(model_id, "prefill workers")
             }
@@ -3019,6 +3171,7 @@ impl WorkerSelectionStage {
         model_id: &str,
         context: ContextRequirements,
         media: MediaDemands,
+        needs_thinking_budget: bool,
         admits: Option<CandidateFilter<'_>>,
         scope: Option<&InferencePoolScope>,
         text: Option<&str>,
@@ -3043,10 +3196,12 @@ impl WorkerSelectionStage {
             scope.is_none_or(|pool| pool.accepts(worker))
                 && admits.is_none_or(|admits| admits(worker))
                 && media.accepts(worker)
+                && (!needs_thinking_budget || supports_thinking_budget(worker))
                 && left.admits(worker, model_id)
         };
         let candidate_filter: Option<CandidateFilter<'_>> = if scope.is_none()
             && admits.is_none()
+            && !needs_thinking_budget
             && media == MediaDemands::NONE
             && left.binds_nobody()
         {
@@ -3420,7 +3575,7 @@ impl WorkerSelectionStage {
             Some(&fallback_candidate)
         } else if demand.prefill {
             Some(&prefill_with_vision)
-        } else if partition.any() {
+        } else if partition.any() || demand.needs_thinking_budget {
             Some(&admitted)
         } else {
             inputs.candidate_filter
@@ -3433,13 +3588,10 @@ impl WorkerSelectionStage {
                 && (!demand.prefill || prefill_vision_capable(worker))
                 && (fallback_paired || !require_decode_vision || demand.vision_met_by(worker))
         };
-        let takes_media = |prefill: &dyn Worker, decode: &dyn Worker| {
-            side_takes_media(prefill)
-                && side_takes_media(decode)
-                && (!fallback_paired
-                    || (!is_moriio_worker(decode)
-                        && (!multimodal::decode_takes_media_identity(decode)
-                            || returns_identity(prefill))))
+        let membership = PairMembership {
+            wire,
+            accepts: &side_takes_media,
+            fallback_paired,
         };
         let fits = |worker: &dyn Worker| {
             candidate_filter.is_none_or(|accepts| accepts(worker))
@@ -3448,7 +3600,13 @@ impl WorkerSelectionStage {
         // A request no pair holds is refused here, by membership. A demand
         // that binds nobody fits every pair there is.
         let binds = !demand.context.binds_nobody();
-        pair_unheld_by(pairs, wire, demand.context, model_id, &takes_media)
+        membership
+            .check_context(
+                pairs,
+                demand.context,
+                model_id,
+                demand.needs_thinking_budget,
+            )
             .map_err(|response| PdSelectionFailure::Context(Box::new(response)))?;
         // The context demand adds its filter only while a window can refuse
         // it: otherwise the candidates reach the placement as they were.
@@ -3456,7 +3614,13 @@ impl WorkerSelectionStage {
             candidate_filter: if binds { Some(&fits) } else { candidate_filter },
             ..inputs
         };
-        select(inputs).map_err(PdSelectionFailure::from)
+        select(inputs).map_err(|failure| {
+            if demand.needs_thinking_budget && membership.lacks_thinking_budget(pairs, &failure) {
+                PdSelectionFailure::UnsupportedThinkingBudget
+            } else {
+                failure.into()
+            }
+        })
     }
 
     #[expect(
@@ -3517,7 +3681,8 @@ impl WorkerSelectionStage {
         // construction, this generation and `partition` alone. A clause
         // that reads anything else needs a cell of its own, or none.
         let ruled = |worker: &dyn Worker| {
-            states_runtime(worker)
+            (!demand.needs_thinking_budget || supports_thinking_budget(worker))
+                && states_runtime(worker)
                 && prepared_decode_is_served(serving, worker)
                 && partition.met_by(worker)
         };
@@ -3570,10 +3735,13 @@ impl WorkerSelectionStage {
         let ask = |rule: CandidateFilter<'_>| {
             ask_with(rule, encode, true).map_err(|miss| miss.into_failure(model_id))
         };
-        // The three rules read what a worker holds from its construction,
-        // the generation's encoders and the request's partition demand: the
-        // generation keeps their word of its two lists a demand.
-        let cell = snapshot.encode_rule(partition.number());
+        // The generation caches encoder compatibility by partition. A budget
+        // also restricts both generation workers, so it needs a fresh selection.
+        let cell = if demand.needs_thinking_budget {
+            None
+        } else {
+            snapshot.encode_rule(partition.number())
+        };
         match ask_with(
             &ruled,
             placement::EncodeAsk {
@@ -3721,12 +3889,25 @@ impl WorkerSelectionStage {
         let compatible = |encoder: &Arc<dyn Worker>, worker: &dyn Worker| {
             encoder_feeds(encoder.as_ref(), worker)
         };
+        // A rank has its own handoff contract. Cache only registered
+        // compatibility within this snapshot, never current availability.
+        let fed_by_worker = RefCell::new(HashMap::new());
         let fed = |worker: &dyn Worker| {
-            !needs_encode
-                || registered_encode.is_empty()
-                || registered_encode
+            if !needs_encode || registered_encode.is_empty() {
+                return true;
+            }
+            let check = || {
+                registered_encode
                     .iter()
                     .any(|e| capable(e) && compatible(e, worker))
+            };
+            if !demand.needs_thinking_budget {
+                return check();
+            }
+            *fed_by_worker
+                .borrow_mut()
+                .entry(std::ptr::from_ref(worker).cast::<()>())
+                .or_insert_with(check)
         };
         let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
         let partition = demand.partition;
@@ -3837,6 +4018,8 @@ impl WorkerSelectionStage {
         let again = again
             .transpose()
             .map_err(|miss| EpdSelectionFailure::Placement(miss.into_failure(model_id)))?;
+        let budget_capable =
+            |worker: &dyn Worker| !demand.needs_thinking_budget || supports_thinking_budget(worker);
         // Unknown reference identities may be grid-free. Prefer a vision D
         // when registered, but retain the stripped-hash path otherwise; the
         // post-encode dispatch check rejects actual grids before sending P/D.
@@ -3845,10 +4028,12 @@ impl WorkerSelectionStage {
             || (demand.encode.media_refs
                 && demand.encode.vision
                 && pair_admitted_by(&pairs, demand.wire, &|worker| {
-                    applies(worker) && decode_vision(worker)
+                    applies(worker) && decode_vision(worker) && budget_capable(worker)
                 }));
+        let takes_vision = |worker: &dyn Worker| !prefer_vision || decode_vision(worker);
         let eligible_for = |encoders: &[Arc<dyn Worker>], worker: &dyn Worker| {
-            (!prefer_vision || decode_vision(worker))
+            budget_capable(worker)
+                && takes_vision(worker)
                 && partition.met_by(worker)
                 && (!needs_encode || encoders.iter().any(|e| compatible(e, worker)))
         };
@@ -3871,10 +4056,8 @@ impl WorkerSelectionStage {
                 .cloned()
                 .collect();
         }
-        // A request that asks no vision decoder, no encoder and no cache
-        // partition field admits every worker: that is read once here, not
-        // once a worker.
-        let any_worker = !prefer_vision && !needs_encode && !partition.any();
+        let any_worker =
+            !demand.needs_thinking_budget && !prefer_vision && !needs_encode && !partition.any();
         let eligible = |worker: &dyn Worker| {
             any_worker
                 || eligible_for(&available_encode, worker)
@@ -3904,7 +4087,18 @@ impl WorkerSelectionStage {
             || stated().stated,
             answer,
         )
-        .map_err(EpdSelectionFailure::Placement)?;
+        .map_err(|failure| {
+            let membership = PairMembership {
+                wire: demand.wire,
+                accepts: &|worker| takes_vision(worker) && applies(worker),
+                fallback_paired: false,
+            };
+            if demand.needs_thinking_budget && membership.lacks_thinking_budget(&pairs, &failure) {
+                EpdSelectionFailure::UnsupportedThinkingBudget
+            } else {
+                EpdSelectionFailure::Placement(failure)
+            }
+        })?;
         if again.is_some() {
             // The engine placed nobody for the items, and no policy of
             // these lines places them: the pair is let go.
@@ -4008,6 +4202,7 @@ impl WorkerSelectionStage {
 /// E consumes the media; D may still need grids for positional embeddings.
 #[derive(Clone, Copy)]
 struct EpdDemands {
+    needs_thinking_budget: bool,
     wire: Option<WireConstraint>,
     encode: MediaDemands,
     decode_vision: bool,
@@ -4404,6 +4599,7 @@ impl SelectionBench {
                 &self.model,
                 self.context,
                 media,
+                false,
                 admits,
                 None,
                 None,
@@ -4448,6 +4644,7 @@ impl SelectionBench {
     /// counted an item: four images placed on one encoder count four.
     pub fn place_encode(&self, items: &[Vec<u8>]) -> Option<(Arc<dyn Worker>, usize)> {
         let demand = EpdDemands {
+            needs_thinking_budget: false,
             wire: None,
             encode: MediaDemands {
                 vision: true,
@@ -4477,6 +4674,7 @@ impl SelectionBench {
     /// one poll answers.
     pub fn admit_encode(&self, items: &[Vec<u8>]) -> Option<(Arc<dyn Worker>, usize)> {
         let demand = EpdDemands {
+            needs_thinking_budget: false,
             wire: None,
             encode: MediaDemands {
                 vision: true,
@@ -4504,6 +4702,10 @@ impl SelectionBench {
         Some((prefill, encoders.len()))
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/thinking_budget.rs"]
+mod thinking_budget;
 
 #[cfg(test)]
 #[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/callers.rs"]
@@ -4586,6 +4788,7 @@ mod tests {
                 prefill_admission::{test_support::select_worker, PrefillReservation},
                 prefill_load::PrefillLoadGuard,
                 retry::is_retryable_response,
+                snapshot::test_support::discovered_grpc_worker,
             },
             grpc::{
                 backend_client::BasicWorkerBuilder,
@@ -4659,7 +4862,7 @@ mod tests {
         )
     }
 
-    fn pd_stage(
+    pub(super) fn pd_stage(
         worker_registry: Arc<WorkerRegistry>,
         policy_registry: Arc<PolicyRegistry>,
         prefill_admission: Arc<PrefillAdmission>,
@@ -4673,7 +4876,10 @@ mod tests {
     }
 
     /// Occupy one of `worker`'s admission slots.
-    async fn occupy(admission: &PrefillAdmission, worker: &Arc<dyn Worker>) -> PrefillReservation {
+    pub(super) async fn occupy(
+        admission: &PrefillAdmission,
+        worker: &Arc<dyn Worker>,
+    ) -> PrefillReservation {
         admission
             .admit(None, select_worker(worker))
             .await
@@ -5258,7 +5464,10 @@ mod tests {
             Err(PdSelectionFailure::Placement(_)) => {
                 panic!("a request no island holds is a 400 at selection, not a placement failure")
             }
-            Err(PdSelectionFailure::NoVisionCapablePrefill) => {
+            Err(
+                PdSelectionFailure::NoVisionCapablePrefill
+                | PdSelectionFailure::UnsupportedThinkingBudget,
+            ) => {
                 panic!("a request no island holds is a 400 at selection, not a vision refusal")
             }
             Err(PdSelectionFailure::CachePartitionUnsupported(_)) => {
@@ -5539,6 +5748,7 @@ mod tests {
                 model_id,
                 ContextRequirements::default(),
                 MediaDemands::NONE,
+                false,
                 None,
                 None,
                 None,
@@ -10129,6 +10339,7 @@ mod tests {
                     model_id,
                     context,
                     MediaDemands::NONE,
+                    false,
                     None,
                     None,
                     None,
@@ -10483,6 +10694,7 @@ mod tests {
             routing: RoutingSnapshot {
                 prefill_image_prefix: None,
                 context_requirements: ContextRequirements::default(),
+                needs_thinking_budget: false,
                 routing_text: None,
                 rid: None,
                 cache_namespace: None,
@@ -11288,7 +11500,11 @@ mod tests {
     /// `engine` the registry Grand Central places for, with the engine
     /// started over the document those settings mean. `shed` is the
     /// gateway's `--worker-overload-shed`, which that document reads.
-    fn epd_policies(encode: Option<PolicyConfig>, engine: bool, shed: bool) -> PolicyRegistry {
+    pub(super) fn epd_policies(
+        encode: Option<PolicyConfig>,
+        engine: bool,
+        shed: bool,
+    ) -> PolicyRegistry {
         use crate::config::{types::RoutingMode, RouterConfig};
 
         if !engine {
@@ -11369,6 +11585,7 @@ mod tests {
             },
         ];
         let demands = |items: bool| EpdDemands {
+            needs_thinking_budget: false,
             wire: None,
             encode: MediaDemands {
                 media_refs: false,
@@ -11490,6 +11707,7 @@ mod tests {
                     PlacementInputs::default(),
                     &[vec![1], vec![2]],
                     EpdDemands {
+                        needs_thinking_budget: false,
                         wire: None,
                         encode: MediaDemands {
                             media_refs: false,
@@ -11596,6 +11814,7 @@ mod tests {
 
     fn fanned_out(items: bool) -> EpdDemands {
         EpdDemands {
+            needs_thinking_budget: false,
             wire: None,
             encode: MediaDemands {
                 media_refs: false,
@@ -11697,6 +11916,7 @@ mod tests {
             None,
         );
         let demand = EpdDemands {
+            needs_thinking_budget: false,
             wire: None,
             encode: MediaDemands {
                 media_refs: false,
@@ -11825,6 +12045,7 @@ mod tests {
             None,
         );
         let demand = |items: bool| EpdDemands {
+            needs_thinking_budget: false,
             wire: None,
             encode: MediaDemands {
                 media_refs: false,
@@ -11955,6 +12176,7 @@ mod tests {
             None,
         );
         let demand = |items: bool| EpdDemands {
+            needs_thinking_budget: false,
             wire: None,
             encode: MediaDemands {
                 media_refs: false,
@@ -12041,6 +12263,7 @@ mod tests {
             registry
         };
         let demand = EpdDemands {
+            needs_thinking_budget: false,
             wire: None,
             encode: MediaDemands {
                 vision: true,
@@ -12174,6 +12397,7 @@ mod tests {
     /// to none.
     pub(super) fn one_image(decode_vision: bool) -> EpdDemands {
         EpdDemands {
+            needs_thinking_budget: false,
             wire: None,
             encode: MediaDemands {
                 vision: true,
@@ -12723,6 +12947,7 @@ mod tests {
         let left = registry.remove_by_url(listed[1].url());
         assert!(left.is_some(), "the second encoder was registered");
         let demand = |items: bool| EpdDemands {
+            needs_thinking_budget: false,
             wire: None,
             encode: MediaDemands {
                 vision: items,
@@ -12982,6 +13207,7 @@ mod tests {
             None,
         );
         let demand = EpdDemands {
+            needs_thinking_budget: false,
             wire: None,
             encode: MediaDemands {
                 vision: true,
@@ -13074,6 +13300,7 @@ mod tests {
             );
             let decodes = |items: &[Vec<u8>]| -> Vec<String> {
                 let demand = EpdDemands {
+                    needs_thinking_budget: false,
                     wire: None,
                     encode: MediaDemands {
                         vision: !items.is_empty(),
@@ -13317,6 +13544,7 @@ mod tests {
     /// none, for a decode that is held to no images.
     fn image_reference(hints: bool) -> EpdDemands {
         EpdDemands {
+            needs_thinking_budget: false,
             wire: None,
             encode: MediaDemands {
                 vision: true,
@@ -13702,6 +13930,7 @@ mod tests {
         };
         // One forwarded image, and a decode held to no images.
         let demand = EpdDemands {
+            needs_thinking_budget: false,
             wire: None,
             encode: MediaDemands {
                 media_refs: true,
@@ -13772,6 +14001,7 @@ mod tests {
                 let stage = Arc::clone(&stage);
                 async move {
                     let demand = EpdDemands {
+                        needs_thinking_budget: false,
                         wire: None,
                         encode: MediaDemands {
                             vision: true,
@@ -14053,6 +14283,7 @@ mod tests {
         for (vision, images) in [(true, 4), (false, 0)] {
             read.store(usize::MAX, Ordering::Relaxed);
             let demand = EpdDemands {
+                needs_thinking_budget: false,
                 wire: None,
                 encode: MediaDemands {
                     vision,
@@ -14133,6 +14364,7 @@ mod tests {
         ] {
             let carries = !items.is_empty();
             let demand = EpdDemands {
+                needs_thinking_budget: false,
                 wire: None,
                 encode: MediaDemands {
                     vision: carries,
@@ -14524,6 +14756,7 @@ mod tests {
                     PlacementInputs::default(),
                     &[vec![1], vec![2]],
                     EpdDemands {
+                        needs_thinking_budget: false,
                         wire: None,
                         encode: MediaDemands {
                             media_refs: false,
@@ -14610,6 +14843,7 @@ mod tests {
                     PlacementInputs::default(),
                     &[vec![1]],
                     EpdDemands {
+                        needs_thinking_budget: false,
                         wire: None,
                         encode: MediaDemands {
                             media_refs: false,
@@ -14759,6 +14993,7 @@ mod tests {
                     PlacementInputs::default(),
                     &digests,
                     EpdDemands {
+                        needs_thinking_budget: false,
                         wire: None,
                         encode: MediaDemands {
                             media_refs: false,
@@ -14987,6 +15222,7 @@ mod tests {
             None,
         );
         let demand = EpdDemands {
+            needs_thinking_budget: false,
             wire: None,
             encode: MediaDemands {
                 vision: true,
@@ -15206,6 +15442,7 @@ mod tests {
     async fn a_side_of_the_pair_with_nobody_answers_alike_under_both() {
         let model = "epd-no-pair";
         let demand = EpdDemands {
+            needs_thinking_budget: false,
             wire: None,
             encode: MediaDemands {
                 vision: true,
@@ -15307,6 +15544,7 @@ mod tests {
                 None,
             );
             let demand = EpdDemands {
+                needs_thinking_budget: false,
                 wire: None,
                 encode: MediaDemands {
                     media_refs: true,
@@ -15669,6 +15907,7 @@ mod tests {
                         },
                         &[vec![1], vec![2]],
                         EpdDemands {
+                            needs_thinking_budget: false,
                             wire: None,
                             encode: MediaDemands {
                                 media_refs,
@@ -15720,6 +15959,7 @@ mod tests {
                     },
                     &[vec![1]],
                     EpdDemands {
+                        needs_thinking_budget: false,
                         wire: None,
                         encode: MediaDemands {
                             media_refs,
@@ -15807,6 +16047,7 @@ mod tests {
                     PlacementInputs::default(),
                     &[vec![1]],
                     EpdDemands {
+                        needs_thinking_budget: false,
                         wire: None,
                         encode: MediaDemands {
                             media_refs,
@@ -16030,6 +16271,7 @@ mod tests {
                     PlacementInputs::default(),
                     &[vec![1]],
                     EpdDemands {
+                        needs_thinking_budget: false,
                         wire: None,
                         encode: MediaDemands {
                             media_refs: false,
@@ -16074,6 +16316,7 @@ mod tests {
                             PlacementInputs::default(),
                             &[vec![1]],
                             EpdDemands {
+                                needs_thinking_budget: false,
                                 wire: None,
                                 encode: MediaDemands {
                                     media_refs: false,
@@ -16094,6 +16337,7 @@ mod tests {
                 }
                 if runtime == RuntimeType::Vllm && allowed && !d_vision {
                     let refs = EpdDemands {
+                        needs_thinking_budget: false,
                         wire: None,
                         encode: MediaDemands {
                             media_refs: true,
@@ -16467,6 +16711,7 @@ mod tests {
                         model_id,
                         ContextRequirements::default(),
                         media,
+                        false,
                         None,
                         None,
                         None,
@@ -17026,6 +17271,7 @@ mod tests {
                 PlacementInputs::default(),
                 &[vec![1]],
                 EpdDemands {
+                    needs_thinking_budget: false,
                     wire: None,
                     encode: HINTED_REFS,
                     decode_vision: false,
@@ -17100,6 +17346,7 @@ mod tests {
                 PlacementInputs::default(),
                 &[vec![1]],
                 EpdDemands {
+                    needs_thinking_budget: false,
                     wire: None,
                     encode: HINTED_REFS,
                     decode_vision: false,
@@ -17182,6 +17429,7 @@ mod tests {
                 PlacementInputs::default(),
                 &[vec![1]],
                 EpdDemands {
+                    needs_thinking_budget: false,
                     wire: None,
                     encode: DETAILED_REFS,
                     decode_vision: false,
@@ -17258,6 +17506,7 @@ mod tests {
                 PlacementInputs::default(),
                 &[vec![1]],
                 EpdDemands {
+                    needs_thinking_budget: false,
                     wire: None,
                     encode: DETAILED_REFS,
                     decode_vision: false,
@@ -18136,14 +18385,8 @@ mod tests {
             PairDemands {
                 prefill: true,
                 decode: false,
-                refs: false,
-                context: ContextRequirements::default(),
-                pipeline: PipelinePin::Any,
-                refs_stripped_decode: false,
-                hints: false,
-                detail: false,
-                partition: CachePartitionDemand::default(),
                 windows: Windows::UnknownHolds,
+                ..PairDemands::default()
             },
             "a single-sample image: the prefill side takes the pixels, the decode side is stripped"
         );
@@ -18152,14 +18395,8 @@ mod tests {
             PairDemands {
                 prefill: true,
                 decode: true,
-                refs: false,
-                context: ContextRequirements::default(),
-                pipeline: PipelinePin::Any,
-                refs_stripped_decode: false,
-                hints: false,
-                detail: false,
-                partition: CachePartitionDemand::default(),
                 windows: Windows::UnknownHolds,
+                ..PairDemands::default()
             },
             "what the decode side cannot run without the encoder, the prefill side cannot either"
         );
@@ -18861,7 +19098,7 @@ mod tests {
     const NO_VISION_ENCODER: &[(&str, &str)] =
         &[(smg_worker::labels::SUPPORTS_VISION_LABEL, "false")];
     const VISION_ENCODER: &[(&str, &str)] = &[(smg_worker::labels::SUPPORTS_VISION_LABEL, "true")];
-    const UNLABELED: &[(&str, &str)] = &[];
+    pub(super) const UNLABELED: &[(&str, &str)] = &[];
 
     /// A gRPC worker of `worker_type`, with `labels`.
     fn labeled_worker(
@@ -18870,7 +19107,7 @@ mod tests {
         worker_type: WorkerType,
         labels: &[(&str, &str)],
     ) -> Arc<dyn Worker> {
-        labeled_worker_on(url, model_id, worker_type, labels, None)
+        discovered_grpc_worker(url, model_id, worker_type, RuntimeType::Vllm, labels)
     }
 
     fn labeled_worker_on(
@@ -20024,7 +20261,7 @@ mod tests {
         };
         let other = decode_at("grpc://127.0.0.1:9952");
         assert!(
-            takes_the_built_request(decode.as_ref(), other.as_ref(), model_id, wire, true),
+            takes_the_built_request(decode.as_ref(), other.as_ref(), model_id, wire, false, true),
             "a second ask moves the stripped side to another language-model-only decode"
         );
     }
@@ -21756,11 +21993,11 @@ mod tests {
             ..grpc_wire(RuntimeType::Vllm)
         };
         assert!(
-            takes_the_built_request(&first, &other, "m", wire, true),
+            takes_the_built_request(&first, &other, "m", wire, false, true),
             "a stripped side moves"
         );
         assert!(
-            !takes_the_built_request(&first, &other, "m", wire, false),
+            !takes_the_built_request(&first, &other, "m", wire, false, false),
             "a side that keeps its references does not"
         );
     }
@@ -21786,7 +22023,7 @@ mod tests {
         let takes = |processor: Option<&str>, wire: WireConstraint| {
             let other = decode(processor);
             assert!(reads_the_request_alike(&first, &other));
-            takes_the_built_request(&first, &other, "m", wire, false)
+            takes_the_built_request(&first, &other, "m", wire, false, false)
         };
         let gateways = Some(multimodal::GATEWAY_PIPELINE_PROCESSOR);
 
@@ -21836,10 +22073,11 @@ mod tests {
             &decode(true),
             "m",
             hinted,
+            false,
             false
         ));
         assert!(
-            !takes_the_built_request(&first, &decode(false), "m", hinted, false),
+            !takes_the_built_request(&first, &decode(false), "m", hinted, false, false),
             "a decode that applies no hints"
         );
         assert!(takes_the_built_request(
@@ -21847,6 +22085,7 @@ mod tests {
             &decode(false),
             "m",
             plain,
+            false,
             false
         ));
     }
@@ -21881,10 +22120,11 @@ mod tests {
             &decode(true),
             "m",
             detailed,
+            false,
             false
         ));
         assert!(
-            !takes_the_built_request(&first, &decode(false), "m", detailed, false),
+            !takes_the_built_request(&first, &decode(false), "m", detailed, false, false),
             "a decode without mm_item_detail must not take a detailed wire"
         );
         assert!(takes_the_built_request(
@@ -21892,6 +22132,7 @@ mod tests {
             &decode(false),
             "m",
             plain,
+            false,
             false
         ));
     }
@@ -21971,6 +22212,7 @@ mod tests {
             PlacementInputs::default(),
             &[vec![0xaa, 0xbb]],
             EpdDemands {
+                needs_thinking_budget: false,
                 wire: None,
                 encode: MediaDemands {
                     media_refs: false,
@@ -22037,6 +22279,7 @@ mod tests {
             PlacementInputs::default(),
             &[vec![0xaa, 0xbb]],
             EpdDemands {
+                needs_thinking_budget: false,
                 wire: None,
                 encode: MediaDemands {
                     media_refs: false,
@@ -22092,6 +22335,7 @@ mod tests {
                 PlacementInputs::default(),
                 &[vec![0xaa, 0xbb]],
                 EpdDemands {
+                    needs_thinking_budget: false,
                     wire: None,
                     encode: MediaDemands {
                         media_refs: false,
@@ -22152,6 +22396,7 @@ mod tests {
                 PlacementInputs::default(),
                 &[vec![0xaa, 0xbb]],
                 EpdDemands {
+                    needs_thinking_budget: false,
                     wire: None,
                     encode: MediaDemands {
                         media_refs: false,
@@ -22192,6 +22437,7 @@ mod tests {
                     PlacementInputs::default(),
                     &[vec![seed, 0xbb]],
                     EpdDemands {
+                        needs_thinking_budget: false,
                         wire: None,
                         encode: MediaDemands {
                             media_refs: false,
@@ -22278,6 +22524,7 @@ mod tests {
             MediaDemands::NONE,
             CachePartitionDemand::default(),
             ContextRequirements::of_counts(100, 10),
+            false,
             placement::SingleMiss::UNSAID,
             None,
         );
@@ -22368,6 +22615,7 @@ mod tests {
             MediaDemands::NONE,
             CachePartitionDemand::default(),
             demand,
+            false,
             placement::SingleMiss::UNSAID,
             None,
         );

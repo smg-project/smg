@@ -3,6 +3,7 @@ use std::sync::Arc;
 use axum::response::Response;
 use openai_protocol::profile::ProviderProfile;
 use smg_grpc_client::FormatSetAside;
+use smg_worker::identity::basic::RuntimeType;
 
 use crate::routers::{
     error,
@@ -53,7 +54,7 @@ fn reasoning_decision(
 #[expect(clippy::too_many_arguments)]
 pub(crate) async fn build_chat_backed_plan(
     ctx: &mut RequestContext,
-    chat_request: &openai_protocol::chat::ChatCompletionRequest,
+    chat_request: &Arc<openai_protocol::chat::ChatCompletionRequest>,
     provider: ProviderProfile,
     processed_text: String,
     generation_prompt: bool,
@@ -69,9 +70,7 @@ pub(crate) async fn build_chat_backed_plan(
 ) -> Result<(ExecutionPlan, AttemptStamp), Response> {
     let multimodal_data = helpers::assemble_prompt_media(ctx, "build_chat_backed_plan").await?;
 
-    // The plan needs the decision alone; the prompt's closed thought shapes the
-    // `auto` tag in `reading::decide`, which reads it with the decision.
-    let (require_reasoning, _thought_closed) = reasoning_decision(
+    let (require_reasoning, _) = reasoning_decision(
         ctx,
         chat_request,
         provider,
@@ -79,6 +78,50 @@ pub(crate) async fn build_chat_backed_plan(
         generation_prompt,
         continued_final_message,
     );
+    let thinking_disabled = !require_reasoning
+        && generation_prompt
+        && !continued_final_message
+        && ctx
+            .state
+            .routing_snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.needs_thinking_budget)
+        && ctx
+            .state
+            .clients
+            .as_ref()
+            .is_some_and(|clients| clients.builder().runtime_type() == RuntimeType::Sglang)
+        && if let Some(tokenizer) = ctx.state.tokenizer.as_ref() {
+            utils::chat_budget_has_disabled_thinking(
+                chat_request,
+                provider,
+                tokenizer.as_ref(),
+                &processed_text,
+                || ctx.state.reading.as_ref().map(|read| Arc::clone(&read.0)),
+                async {
+                    let (placeholders, order) = ctx.state.chat_budget_media.as_deref().map_or(
+                        (None, llm_multimodal::MediaPartOrder::MediaFirst),
+                        |(order, placeholders)| (placeholders.as_ref(), *order),
+                    );
+                    utils::render_chat_for_request(
+                        &ctx.components,
+                        &ctx.input,
+                        chat_request,
+                        utils::ChatRenderInput::History,
+                        tokenizer,
+                        placeholders,
+                        order,
+                        provider,
+                    )
+                    .await
+                    .ok()
+                    .map(|(history, _, _)| history)
+                },
+            )
+            .await
+        } else {
+            false
+        };
 
     backed_plan::build(
         ctx,
@@ -100,7 +143,8 @@ pub(crate) async fn build_chat_backed_plan(
             )),
             settings,
         },
-        |client, request_id, processed_text, token_ids, options| {
+        |client, request_id, processed_text, token_ids, mut options| {
+            options.thinking_disabled = thinking_disabled;
             let mut request = client.build_chat_request(
                 request_id,
                 chat_request,

@@ -538,6 +538,56 @@ async fn trusted_checkpoint_warns_when_jinja_cannot_be_selected() {
 
 #[tokio::test]
 #[ignore = "requires python3 with Transformers installed"]
+async fn python_chat_budget_recognizes_the_closed_thinking_header() {
+    use mock_worker::config::{Config, SchedulerWire};
+    use smg_worker::{labels::SUPPORTS_THINKING_TOKEN_BUDGET_LABEL, test_support::labels_of};
+
+    use crate::common::grpc_harness::{grpc_test_context_with_tokenizer, serve_mock_worker_with};
+
+    let model = "Qwen/Qwen3-8B";
+    let dir = checkpoint(true);
+    let tokenizer = llm_tokenizer::factory::create_registered_tokenizer(
+        dir.path().to_str().unwrap(),
+        None,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(tokenizer.python_chat_renderer().is_some());
+    let config = grpc_router_config()
+        .regular_mode(vec![])
+        .round_robin_policy()
+        .build_unchecked();
+    let context = grpc_test_context_with_tokenizer(config, model, tokenizer).await;
+    let port = serve_mock_worker_with(|port| Config {
+        grpc_wire: SchedulerWire::Sglang,
+        grpc_base_port: port,
+        model_id: model.to_owned(),
+        ..Config::default()
+    })
+    .await;
+    let labels = labels_of(&[(SUPPORTS_THINKING_TOKEN_BUDGET_LABEL, "true")]);
+    let worker = grpc_worker(
+        port,
+        WorkerType::Regular,
+        RuntimeType::Sglang,
+        ModelCard::new(model),
+    )
+    .discovered_labels(labels.clone())
+    .labels(labels)
+    .build();
+    let router = grpc_router(&context, vec![Arc::new(worker)]).await;
+    let app = create_test_app_with_context(Arc::from(router), context);
+    let mut request = user_prompt();
+    request["model"] = json!(model);
+    request["chat_template_kwargs"] = json!({"marker":"closed-thinking","enable_thinking":false});
+    request["thinking_token_budget"] = json!(0);
+    let (status, body) = call(&app, "POST", CHAT, request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+#[ignore = "requires python3 with Transformers installed"]
 async fn symphony_reads_reasoning_started_by_python() {
     let dir = checkpoint(true);
     let tokenizer_file = dir.path().join("tokenizer.json");

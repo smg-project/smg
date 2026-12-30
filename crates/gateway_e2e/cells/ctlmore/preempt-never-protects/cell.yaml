@@ -20,9 +20,10 @@ workers:
 script:
   # Until the controller's load limit counts the worker: see the README (#11676).
   - send:
+      path: /v1/completions
       as: prime
       headers: { x-smg-priority: bulk }
-      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 1, prompt: hello }
   - until:
       metric:
         of: lead
@@ -40,9 +41,10 @@ script:
   # request that ends so fails the cell: it does under `before_first_byte`
   # in the place of `never`.
   - send:
+      path: /v1/completions
       as: ahead
       open: true
-      body: { model: mock-model, max_tokens: 16, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 16, prompt: hello }
   - until:
       metric:
         of: lead
@@ -51,9 +53,10 @@ script:
         is: 1
   # The interactive class is band 100, in the top queue: it waits for `ahead`.
   - send:
+      path: /v1/completions
       as: high
       headers: { x-smg-priority: interactive }
-      body: { model: mock-model, max_tokens: 2, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 2, prompt: hello }
 
 expect:
   - answers:
