@@ -28,7 +28,10 @@ impl PipelineStage for TranscriptionPreparationStage {
     async fn execute(&self, ctx: &mut RequestContext) -> Result<(), Response> {
         let (request, audio) = ctx.transcription_input_arc();
 
-        let family = resolve_family(&ctx.components.worker_registry, &ctx.input.model_id)
+        let generation = utils::chat_utils::canonical_model(ctx, self.name())?;
+        #[cfg(test)]
+        tests::after_presence_check().await;
+        let family = resolve_family(generation.as_deref(), ctx.input.model_id.as_str())
             .ok_or_else(|| {
                 error::bad_request(
                     "audio_transcription_model_not_supported",

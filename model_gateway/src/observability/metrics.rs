@@ -34,6 +34,7 @@ use smg_worker::metrics::{
         KV_EVENT_LAG_SECONDS, PD_ADMISSION_WINDOW,
     },
 };
+use tracing::debug;
 
 use crate::{
     config::{ConfigError, ConfigResult},
@@ -1353,6 +1354,9 @@ pub struct LocalStopAbort<'a> {
 /// What [`Metrics::record_streaming_metrics`] records for one answer.
 #[derive(Default)]
 pub struct StreamingMetricsParams<'a> {
+    /// The ID on the answer's log line, the one of its `grpc_execute` span. `None` writes no line,
+    /// as for a stream that ended without its token counts.
+    pub request_id: Option<&'a str>,
     pub router_type: &'static str,
     pub backend_type: &'static str,
     pub model_id: &'a str,
@@ -1897,6 +1901,7 @@ impl Metrics {
     /// a collected response.
     pub fn record_streaming_metrics(params: StreamingMetricsParams<'_>) {
         let StreamingMetricsParams {
+            request_id,
             router_type,
             backend_type,
             model_id,
@@ -1910,6 +1915,20 @@ impl Metrics {
             output_tokens,
             selection,
         } = params;
+        if let Some(request_id) = request_id {
+            debug!(
+                target: "smg::generation",
+                request_id,
+                model = model_id,
+                endpoint,
+                ttft_us = ttft.map(|ttft| ttft.as_micros() as u64),
+                duration_us = generation_duration.as_micros() as u64,
+                input_tokens,
+                cached_tokens,
+                output_tokens,
+                "generation finished"
+            );
+        }
         if let (Some(class), Some(ttft)) = (selection, ttft) {
             Self::record_selection_first_token(model_id, class, ttft);
         }
