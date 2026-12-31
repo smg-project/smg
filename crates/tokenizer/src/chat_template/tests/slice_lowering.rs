@@ -1069,3 +1069,76 @@ fn ast_kinds_and_binding_targets_fail_closed() {
     }
     assert_eq!((rewritten, untouched), (3, 41));
 }
+
+#[test]
+fn compile_failure_fallback_uses_original_and_omits_emit_split_filter() {
+    let msgs = [
+        json!({"role": "system", "content": "sys"}),
+        json!({"role": "user", "content": "u1"}),
+        json!({"role": "assistant", "content": "a1"}),
+    ];
+    let ctx_msgs: Vec<Value> = msgs.iter().map(json_to_value).collect();
+    let bad_rewrite = "{%- set v = (messages[1:] | list -%}";
+
+    let valid_is_filter = "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ '__smg_cat' is filter }}";
+    assert_parses("fallback_valid_is_filter", valid_is_filter);
+
+    // Positive control: when a lowered source with emit_split=true compiles, __smg_cat IS registered.
+    let compiled_env = build_environment_with_lowered(
+        valid_is_filter.to_owned(),
+        Some((valid_is_filter.to_owned(), true)),
+    )
+    .expect("valid lowered template with emit_split=true must compile");
+    assert_eq!(
+        compiled_env
+            .get_template("chat")
+            .unwrap()
+            .render(minijinja::context!(messages => ctx_msgs.clone()))
+            .unwrap(),
+        "userassistant|True"
+    );
+
+    // Fallback path: malformed rewrite with emit_split=true must fall back to the original
+    // template, render it cleanly, and NOT register the lowered-only __smg_cat filter.
+    let fallback_env = build_environment_with_lowered(
+        valid_is_filter.to_owned(),
+        Some((bad_rewrite.to_owned(), true)),
+    )
+    .expect("compile failure in lowered source must fall back to valid original");
+    let fallback_tmpl = fallback_env.get_template("chat").unwrap();
+    assert_eq!(
+        fallback_tmpl.source(),
+        valid_is_filter,
+        "fallback must compile the original template source"
+    );
+    assert_eq!(
+        fallback_tmpl
+            .render(minijinja::context!(messages => ctx_msgs.clone()))
+            .unwrap(),
+        "userassistant|False",
+        "fallback must render original template without registering __smg_cat"
+    );
+
+    // Also verify invoking __smg_cat directly fails with UnknownFilter on the fallback environment.
+    let valid_direct = "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ 'hi' | __smg_cat }}";
+    assert_parses("fallback_valid_direct", valid_direct);
+    let direct_fallback = build_environment_with_lowered(
+        valid_direct.to_owned(),
+        Some((bad_rewrite.to_owned(), true)),
+    )
+    .expect("compile failure in lowered source must still load valid original");
+    let direct_tmpl = direct_fallback.get_template("chat").unwrap();
+    assert_eq!(direct_tmpl.source(), valid_direct);
+    let err = direct_tmpl
+        .render(minijinja::context!(messages => ctx_msgs))
+        .expect_err("fallback must not register __smg_cat filter");
+    assert_eq!(
+        err.kind(),
+        ErrorKind::UnknownFilter,
+        "expected UnknownFilter on fallback render, got: {err}"
+    );
+    assert!(
+        err.to_string().contains("__smg_cat"),
+        "expected __smg_cat in error diagnostic, got: {err}"
+    );
+}

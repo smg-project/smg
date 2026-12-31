@@ -748,4 +748,99 @@ mod tests {
             "deep left-leaf debug must abort lowering"
         );
     }
+
+    #[test]
+    fn load_once_walks_ast_once_and_repeated_renders_add_no_walks_or_parses() {
+        use serde_json::json;
+
+        use crate::chat_template::{ChatTemplateParams, ChatTemplateState};
+
+        let msgs = [
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "u1"}),
+            json!({"role": "assistant", "content": "a1"}),
+        ];
+
+        // Slice-only template: ChatTemplateState::new walks the already-parsed AST once (0 extra
+        // parses) and repeated apply() calls add 0 walks, 0 parses, and 0 prefilter scans.
+        let slice_only = "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}";
+        AST_WALKS.with(|c| c.set(0));
+        PARSE_CALLS.with(|c| c.set(0));
+        PREFILTER_SCANNED.with(|c| c.set(0));
+        let state = ChatTemplateState::new(Some(slice_only.to_owned())).unwrap();
+        assert_eq!(
+            AST_WALKS.with(Cell::get),
+            1,
+            "ChatTemplateState::new must walk AST exactly once for slice-only template"
+        );
+        assert_eq!(
+            PARSE_CALLS.with(Cell::get),
+            0,
+            "ChatTemplateState::new must reuse parsed AST without re-parsing"
+        );
+        let scanned_after_load = PREFILTER_SCANNED.with(Cell::get);
+        for _ in 0..10 {
+            assert_eq!(
+                state.apply(&msgs, ChatTemplateParams::default()).unwrap(),
+                "userassistant"
+            );
+        }
+        assert_eq!(
+            AST_WALKS.with(Cell::get),
+            1,
+            "repeated apply() calls must not walk AST again"
+        );
+        assert_eq!(
+            PARSE_CALLS.with(Cell::get),
+            0,
+            "repeated apply() calls must not parse again"
+        );
+        assert_eq!(
+            PREFILTER_SCANNED.with(Cell::get),
+            scanned_after_load,
+            "repeated apply() calls must not re-run slice prefilter"
+        );
+
+        // Combined emit_split + slice lowering: re-parses emit_src once at load (1 walk, 1 parse),
+        // and repeated apply() calls add 0 walks, 0 parses, and 0 prefilter scans.
+        let both = "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ '<ctl>' ~ '[' ~ v[i]['role'] ~ ']' }}{%- endfor -%}";
+        AST_WALKS.with(|c| c.set(0));
+        PARSE_CALLS.with(|c| c.set(0));
+        PREFILTER_SCANNED.with(|c| c.set(0));
+        let state_both = ChatTemplateState::new(Some(both.to_owned())).unwrap();
+        assert_eq!(
+            AST_WALKS.with(Cell::get),
+            1,
+            "ChatTemplateState::new must walk AST once for combined emit_split + slice template"
+        );
+        assert_eq!(
+            PARSE_CALLS.with(Cell::get),
+            1,
+            "ChatTemplateState::new must re-parse emit_split output once at load"
+        );
+        let both_scanned_after_load = PREFILTER_SCANNED.with(Cell::get);
+        for _ in 0..10 {
+            assert_eq!(
+                state_both
+                    .apply(&msgs, ChatTemplateParams::default())
+                    .unwrap(),
+                "<ctl>[user]<ctl>[assistant]"
+            );
+        }
+        assert_eq!(
+            AST_WALKS.with(Cell::get),
+            1,
+            "repeated apply() on combined template must not walk AST again"
+        );
+        assert_eq!(
+            PARSE_CALLS.with(Cell::get),
+            1,
+            "repeated apply() on combined template must not parse again"
+        );
+        assert_eq!(
+            PREFILTER_SCANNED.with(Cell::get),
+            both_scanned_after_load,
+            "repeated apply() on combined template must not re-run slice prefilter"
+        );
+    }
 }
