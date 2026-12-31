@@ -29,8 +29,8 @@ use crate::{
     policies::cache_aware::Gates,
 };
 
-/// A pass runs on its store's timer thread and the key is asked under the owner's lock of its
-/// stores, so the host calls nothing of the owner from an answer.
+/// A pass runs on its store's timer thread, and the owner asks the key and says its words with no
+/// lock of its stores held.
 pub trait TreeHost: Send + Sync + 'static {
     /// One pass over `trees`: what no request used for `ttl` goes, then each token tree is held to
     /// `max_size` tokens and each string tree to that size in its own unit, as the classic policy's
@@ -127,12 +127,13 @@ struct InForce {
 }
 
 impl InForce {
-    fn tree_key(&self, model: &str) -> TreeKey {
-        let default = IndexSpec::default();
-        let entry = self
-            .document
+    fn entry<'a>(&'a self, model: &str, default: &'a IndexSpec) -> &'a IndexSpec {
+        self.document
             .index_for(model)
-            .map_or(&default, |(_, entry)| entry);
+            .map_or(default, |(_, entry)| entry)
+    }
+
+    fn key_by(&self, entry: &IndexSpec) -> TreeKey {
         TreeKey {
             page: self.page,
             max_size: entry.max_size,
@@ -141,26 +142,20 @@ impl InForce {
         }
     }
 
+    fn tree_key(&self, model: &str) -> TreeKey {
+        let default = IndexSpec::default();
+        self.key_by(self.entry(model, &default))
+    }
+
     fn tree_key_if_tree(&self, model: &str) -> Option<TreeKey> {
         let default = IndexSpec::default();
-        let entry = self
-            .document
-            .index_for(model)
-            .map_or(&default, |(_, entry)| entry);
-        (entry.kind == IndexKind::Tree).then_some(TreeKey {
-            page: self.page,
-            max_size: entry.max_size,
-            ttl_s: entry.ttl_seconds(),
-            sweep_s: entry.sweep_s,
-        })
+        let entry = self.entry(model, &default);
+        (entry.kind == IndexKind::Tree).then(|| self.key_by(entry))
     }
 
     fn placement_key(&self, model: &str) -> PlacementKey {
         let default = IndexSpec::default();
-        let entry = self
-            .document
-            .index_for(model)
-            .map_or(&default, |(_, entry)| entry);
+        let entry = self.entry(model, &default);
         PlacementKey {
             ttl_s: entry.ttl_seconds(),
             sweep_s: entry.sweep_s,
@@ -638,13 +633,10 @@ impl<H: TreeHost> LentTrees<H> {
         let unnamed = (key == self.host.unnamed_key()).then_some("");
         let in_force = self.in_force.load();
         let defaults = IndexSpec::default();
-        [Some(key), unnamed].into_iter().flatten().any(|model| {
-            let entry = in_force
-                .document
-                .index_for(model)
-                .map_or(&defaults, |(_, entry)| entry);
-            stays(entry)
-        })
+        [Some(key), unnamed]
+            .into_iter()
+            .flatten()
+            .any(|model| stays(in_force.entry(model, &defaults)))
     }
 
     fn key_of<'a>(&'a self, model: &'a str) -> &'a str {

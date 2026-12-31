@@ -212,58 +212,85 @@ impl TreeHost for UnlockProbeHost {
 
 #[test]
 fn store_locks_are_released_before_tree_and_placement_map_lookup() {
-    let trees = Arc::new(LentTrees::of_document(
-        UnlockProbeHost::default(),
-        base_doc(),
-        16,
-    ));
-    trees
-        .host
-        .owner
-        .set(Arc::downgrade(&trees))
-        .expect("set owner once");
-
-    // Cold slow path (first store creation) and warm fast path must both drop store locks first.
-    for pass in ["cold", "warm"] {
+    let fresh = || {
+        let trees = Arc::new(LentTrees::of_document(
+            UnlockProbeHost::default(),
+            base_doc(),
+            16,
+        ));
         trees
+            .host
+            .owner
+            .set(Arc::downgrade(&trees))
+            .expect("set owner once");
+        trees
+    };
+
+    // Each call runs cold on a fresh owner (directly probing placement_or_insert,
+    // tree_store_or_insert, and store_or_insert) and then warm on the same owner.
+    let placement_trees = fresh();
+    assert!(placement_trees.placements_snap.load().is_empty());
+    for pass in ["cold", "warm"] {
+        placement_trees
             .host
             .placements_free_on_key
             .store(false, Ordering::Release);
-        let _ = trees.placement_map("");
+        let _ = placement_trees.placement_map("");
         assert!(
-            trees.host.placements_free_on_key.load(Ordering::Acquire),
+            placement_trees
+                .host
+                .placements_free_on_key
+                .load(Ordering::Acquire),
             "{pass}: placements lock must be released before get_or_new"
         );
+        assert_eq!(placement_trees.placements_snap.load().len(), 1);
+    }
 
-        trees
+    let dated_trees = fresh();
+    assert!(dated_trees.stores_snap.load().is_empty());
+    for pass in ["cold", "warm"] {
+        dated_trees
             .host
             .stores_free_on_key
             .store(false, Ordering::Release);
-        let _ = trees.dated_text_tree("").expect("default index is tree");
+        let _ = dated_trees
+            .dated_text_tree("")
+            .expect("default index is tree");
         assert!(
-            trees.host.stores_free_on_key.load(Ordering::Acquire),
+            dated_trees.host.stores_free_on_key.load(Ordering::Acquire),
             "{pass}: stores lock must be released before dated_text_tree lookup"
         );
+        assert_eq!(dated_trees.stores_snap.load().len(), 1);
+    }
 
-        trees
+    let token_trees = fresh();
+    assert!(token_trees.stores_snap.load().is_empty());
+    for pass in ["cold", "warm"] {
+        token_trees
             .host
             .stores_free_on_key
             .store(false, Ordering::Release);
-        let _ = trees.token_tree("");
+        let _ = token_trees.token_tree("");
         assert!(
-            trees.host.stores_free_on_key.load(Ordering::Acquire),
+            token_trees.host.stores_free_on_key.load(Ordering::Acquire),
             "{pass}: stores lock must be released before token_tree_or_new"
         );
+        assert_eq!(token_trees.stores_snap.load().len(), 1);
+    }
 
-        trees
+    let string_trees = fresh();
+    assert!(string_trees.stores_snap.load().is_empty());
+    for pass in ["cold", "warm"] {
+        string_trees
             .host
             .stores_free_on_key
             .store(false, Ordering::Release);
-        let _ = trees.string_tree("");
+        let _ = string_trees.string_tree("");
         assert!(
-            trees.host.stores_free_on_key.load(Ordering::Acquire),
+            string_trees.host.stores_free_on_key.load(Ordering::Acquire),
             "{pass}: stores lock must be released before string_tree_or_new"
         );
+        assert_eq!(string_trees.stores_snap.load().len(), 1);
     }
 }
 
@@ -379,85 +406,134 @@ fn concurrent_follow_retire_forget_and_readers_leave_no_deadlock_or_zombie_store
     let stop = Arc::new(AtomicBool::new(false));
     let start = Arc::new(Barrier::new(8));
 
-    thread::scope(|scope| {
-        // 6 concurrent reader threads across token, side, string, dated_text, and placement lookups.
-        for tid in 0..6usize {
-            let trees = Arc::clone(&trees);
-            let stop = Arc::clone(&stop);
-            let start = Arc::clone(&start);
-            scope.spawn(move || {
-                start.wait();
-                let mut i = tid;
-                while !stop.load(Ordering::Relaxed) {
-                    let m = if i % 2 == 0 { "model-a" } else { "model-b" };
-                    let h = if i % 2 == 0 { "hash-a" } else { "hash-b" };
-                    let _ = trees.token_tree(m);
-                    let _ = trees.token_tree_of(
-                        m,
-                        if i % 3 == 0 {
-                            Kept::Prefills
-                        } else {
-                            Kept::Decodes
-                        },
-                    );
-                    let _ = trees.string_tree(m);
-                    let _ = trees.dated_text_tree(m);
-                    let _ = trees.placement_map(h);
-                    let _ = trees.pages_by(16);
-                    i = i.wrapping_add(1);
+    let (done_tx, done_rx) = mpsc::channel();
+    let stress = {
+        let trees = Arc::clone(&trees);
+        let stop = Arc::clone(&stop);
+        let start = Arc::clone(&start);
+        thread::spawn(move || {
+            thread::scope(|scope| {
+                // 6 concurrent reader threads across token, side, string, dated_text, and placement lookups.
+                for tid in 0..6usize {
+                    let trees = Arc::clone(&trees);
+                    let stop = Arc::clone(&stop);
+                    let start = Arc::clone(&start);
+                    scope.spawn(move || {
+                        start.wait();
+                        let mut i = tid;
+                        while !stop.load(Ordering::Relaxed) {
+                            let m = if i % 2 == 0 { "model-a" } else { "model-b" };
+                            let h = if i % 2 == 0 { "hash-a" } else { "hash-b" };
+                            let _ = trees.token_tree(m);
+                            let _ = trees.token_tree_of(
+                                m,
+                                if i % 3 == 0 {
+                                    Kept::Prefills
+                                } else {
+                                    Kept::Decodes
+                                },
+                            );
+                            let _ = trees.string_tree(m);
+                            let _ = trees.dated_text_tree(m);
+                            let _ = trees.placement_map(h);
+                            let _ = trees.pages_by(16);
+                            i = i.wrapping_add(1);
+                        }
+                    });
+                }
+
+                // 1 purger/drainer thread removing workers and taking sent prompts concurrently.
+                {
+                    let trees = Arc::clone(&trees);
+                    let stop = Arc::clone(&stop);
+                    let start = Arc::clone(&start);
+                    scope.spawn(move || {
+                        start.wait();
+                        while !stop.load(Ordering::Relaxed) {
+                            trees.forget_workers(&["http://w0:8000"]);
+                            let _ = trees.take_sent(|_, _, _| {});
+                        }
+                    });
+                }
+
+                // 1 reloader thread alternating follow() + retire(); round 23 settles on spec_a.
+                {
+                    let trees = Arc::clone(&trees);
+                    let stop = Arc::clone(&stop);
+                    let start = Arc::clone(&start);
+                    let (spec_a, spec_b) = (spec_a.clone(), spec_b.clone());
+                    scope.spawn(move || {
+                        start.wait();
+                        for round in 0..24u64 {
+                            let next = if round % 2 == 0 {
+                                spec_b.clone()
+                            } else {
+                                spec_a.clone()
+                            };
+                            let prev = trees.follow(next);
+                            assert!(prev.generation == 1 || prev.generation == 2);
+                            trees.retire();
+                        }
+                        while trees.stores_snap.load().is_empty()
+                            || trees.placements_snap.load().is_empty()
+                        {
+                            thread::yield_now();
+                        }
+                        stop.store(true, Ordering::Release);
+                    });
                 }
             });
-        }
+            let _ = done_tx.send(());
+        })
+    };
 
-        // 1 purger/drainer thread removing workers and taking sent prompts concurrently.
-        {
-            let trees = Arc::clone(&trees);
-            let stop = Arc::clone(&stop);
-            let start = Arc::clone(&start);
-            scope.spawn(move || {
-                start.wait();
-                while !stop.load(Ordering::Relaxed) {
-                    trees.forget_workers(&["http://w0:8000"]);
-                    let _ = trees.take_sent(|_, _, _| {});
-                }
-            });
-        }
+    done_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("concurrent follow/retire/forget/readers stress deadlocked");
+    stress.join().expect("stress worker thread panicked");
 
-        // 1 reloader thread alternating follow() + retire().
-        {
-            let trees = Arc::clone(&trees);
-            let stop = Arc::clone(&stop);
-            let start = Arc::clone(&start);
-            let (spec_a, spec_b) = (spec_a.clone(), spec_b.clone());
-            scope.spawn(move || {
-                start.wait();
-                for round in 0..24u64 {
-                    let next = if round % 2 == 0 {
-                        spec_b.clone()
-                    } else {
-                        spec_a.clone()
-                    };
-                    let prev = trees.follow(next);
-                    assert!(prev.generation == 1 || prev.generation == 2);
-                    trees.retire();
-                }
-                stop.store(true, Ordering::Release);
-            });
-        }
-    });
-
-    // Final settle: follow spec_b and retire; snapshots must exactly match writer vectors.
-    trees.follow(spec_b);
-    trees.retire();
-    let stores_len = trees.stores.lock().len();
-    let snap_stores = trees.stores_snap.load();
-    assert_eq!(snap_stores.len(), stores_len);
-    assert!(snap_stores.iter().all(|s| s.page == 32));
-
-    let placements_len = trees.placements.lock().len();
-    let snap_placements = trees.placements_snap.load();
-    assert_eq!(snap_placements.len(), placements_len);
-    assert!(snap_placements
-        .iter()
-        .all(|p| p.ttl_s == 90 || p.ttl_s == 180 || p.ttl_s == IndexSpec::default().ttl_seconds()));
+    // Round 23 followed and retired spec_a: snapshots must match writer vectors with only spec_a stores.
+    let default_ttl = IndexSpec::default().ttl_seconds();
+    {
+        let stores = trees.stores.lock();
+        let snap_stores = trees.stores_snap.load();
+        assert!(
+            !stores.is_empty(),
+            "readers must populate spec_a tree stores"
+        );
+        assert_eq!(snap_stores.len(), stores.len());
+        assert!(
+            stores
+                .iter()
+                .zip(snap_stores.iter())
+                .all(|(s, v)| Arc::ptr_eq(&s.view, v)),
+            "stores_snap must point to the exact views held by stores"
+        );
+        assert!(
+            snap_stores.iter().all(|s| s.page == 16),
+            "no retired spec_b (page 32) tree store may survive"
+        );
+    }
+    {
+        let placements = trees.placements.lock();
+        let snap_placements = trees.placements_snap.load();
+        assert!(
+            !placements.is_empty(),
+            "readers must populate spec_a placement stores"
+        );
+        assert_eq!(snap_placements.len(), placements.len());
+        assert!(
+            placements
+                .iter()
+                .zip(snap_placements.iter())
+                .all(|(s, v)| Arc::ptr_eq(&s.view, v)),
+            "placements_snap must point to the exact views held by placements"
+        );
+        assert!(
+            snap_placements
+                .iter()
+                .all(|p| p.ttl_s == 60 || p.ttl_s == 120 || p.ttl_s == default_ttl),
+            "no retired spec_b (ttl 90/180) placement store may survive"
+        );
+    }
 }
