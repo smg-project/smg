@@ -241,7 +241,7 @@ impl RoutingPool {
         self as usize
     }
 
-    pub fn of(worker: &dyn Worker, runtime: RuntimeType) -> Option<Self> {
+    fn of(worker: &dyn Worker, runtime: RuntimeType) -> Option<Self> {
         use ConnectionMode::{Grpc, Http, Zmq};
         use WorkerType::{Decode, Encode, Prefill, Regular};
 

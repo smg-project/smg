@@ -82,7 +82,7 @@ async fn an_embedding_batch_takes_its_worker_out_before_its_last_answer() {
     let requests = (0..=MAX_IN_FLIGHT_EMBED_CALLS)
         .map(|_| ProtoEmbedRequest::Vllm(Box::default()))
         .collect();
-    let batch = execute_embed(requests, &mut clients, &workers, &ledger, None);
+    let batch = execute_embed(requests, &mut clients, &workers, &ledger);
     let out = async {
         while worker.is_available() {
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -104,7 +104,7 @@ async fn a_call_that_cannot_reach_its_worker_takes_the_worker_out() {
         let mut clients = client_of_a_dead_worker().await;
         let sent = if embeds {
             let request = ProtoEmbedRequest::Vllm(Box::default());
-            execute_embed(vec![request], &mut clients, &workers, &ledger, None).await
+            execute_embed(vec![request], &mut clients, &workers, &ledger).await
         } else {
             execute_single(
                 ProtoGenerateRequest::Vllm(Box::default()),
@@ -114,7 +114,6 @@ async fn a_call_that_cannot_reach_its_worker_takes_the_worker_out() {
                 &ledger,
                 Instant::now(),
                 &CacheSessionHeaders::new(None),
-                None,
             )
             .await
         };
@@ -123,15 +122,59 @@ async fn a_call_that_cannot_reach_its_worker_takes_the_worker_out() {
     }
 }
 
+async fn wait_dp_cooled(w: &Arc<dyn Worker>) {
+    use smg_worker::runtime::WorkerReadinessObserver;
+    use tokio::sync::Notify;
+
+    #[derive(Debug)]
+    struct ReadyWake(Arc<Notify>);
+    impl WorkerReadinessObserver for ReadyWake {
+        fn on_readiness_changed(&self) {
+            self.0.notify_one();
+        }
+    }
+
+    let wake = Arc::new(Notify::new());
+    let n = wake.notified();
+    tokio::pin!(n);
+    n.as_mut().enable();
+    let _obs = w
+        .runtime_state()
+        .unwrap()
+        .register_readiness_observer(Arc::new(ReadyWake(Arc::clone(&wake))));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while w.is_available() {
+            n.as_mut().await;
+            n.set(wake.notified());
+            n.as_mut().enable();
+        }
+    })
+    .await
+    .expect("sibling rank cooled via worker manager");
+}
+
 #[tokio::test]
 async fn a_failed_call_on_one_dp_rank_cools_every_matching_rank_and_skips_rekeyed_or_other_engines()
 {
-    use smg_worker::{model_card::ModelCard, runtime::StallReason};
+    use smg_worker::{
+        health::manager::{WorkerManager, WorkerManagerConfig},
+        model_card::ModelCard,
+        runtime::StallReason,
+        settings::UnhealthyRemovalScope,
+    };
 
     use crate::routers::common::snapshot::WorkerRegistry;
 
     for embeds in [false, true] {
         let registry = Arc::new(WorkerRegistry::new());
+        let mut manager = WorkerManager::start(
+            Arc::clone(&registry),
+            WorkerManagerConfig {
+                default_check_interval_secs: 600,
+                remove_unhealthy: UnhealthyRemovalScope::Disabled,
+            },
+            None,
+        );
         let build = |url: &str, rank: usize, key: &str| -> Arc<dyn Worker> {
             Arc::new(
                 BasicWorkerBuilder::new(url)
@@ -140,6 +183,7 @@ async fn a_failed_call_on_one_dp_rank_cools_every_matching_rank_and_skips_rekeye
                     .runtime_type(RuntimeType::Vllm)
                     .model(ModelCard::new("m"))
                     .api_key(key)
+                    .connect_signal_tx(registry.connect_signal_sender())
                     .health_config(no_health_check())
                     .build(),
             )
@@ -162,7 +206,6 @@ async fn a_failed_call_on_one_dp_rank_cools_every_matching_rank_and_skips_rekeye
                 &mut clients,
                 &workers,
                 &ledger,
-                Some(&registry),
             )
             .await
         } else {
@@ -174,85 +217,87 @@ async fn a_failed_call_on_one_dp_rank_cools_every_matching_rank_and_skips_rekeye
                 &ledger,
                 Instant::now(),
                 &CacheSessionHeaders::new(None),
-                Some(&registry),
             )
             .await
         };
         assert!(sent.is_err(), "embeds {embeds}");
         assert!(!r0.is_available(), "embeds {embeds}: failing rank cools");
-        assert!(
-            !r1.is_available(),
-            "embeds {embeds}: matching sibling rank cools"
-        );
+        wait_dp_cooled(&r1).await;
         assert_eq!(r1.stall_reason(), Some(StallReason::Unreachable));
-        assert!(
-            r2_rekeyed.is_available(),
-            "embeds {embeds}: rekeyed rank stays in"
-        );
-        assert!(
-            other.is_available(),
-            "embeds {embeds}: other engine stays in"
-        );
+        assert!(r2_rekeyed.is_available(), "embeds {embeds}: rekeyed stays");
+        assert!(other.is_available(), "embeds {embeds}: other engine stays");
+        manager.shutdown().await;
     }
 }
 
 #[tokio::test]
-async fn a_dp_failure_during_registration_batch_cools_indexed_siblings_and_keep_alive_stays_local()
-{
+async fn a_keep_alive_timeout_cools_one_dp_rank_and_a_following_refused_redial_cools_siblings() {
     use smg_grpc_client::keep_alive_timeout_status;
-    use smg_worker::{model_card::ModelCard, registry::Generation as _, runtime::StallReason};
-
-    use crate::routers::{
-        common::snapshot::WorkerRegistry,
-        grpc::testing::{call_ended, PeerEnd},
+    use smg_worker::{
+        health::manager::{WorkerManager, WorkerManagerConfig},
+        model_card::ModelCard,
+        runtime::StallReason,
+        settings::UnhealthyRemovalScope,
     };
 
-    let build = |url: &str, rank: usize| -> Arc<dyn Worker> {
+    use crate::routers::common::snapshot::WorkerRegistry;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let mut manager = WorkerManager::start(
+        Arc::clone(&registry),
+        WorkerManagerConfig {
+            default_check_interval_secs: 600,
+            remove_unhealthy: UnhealthyRemovalScope::Disabled,
+        },
+        None,
+    );
+    let build = |rank: usize| -> Arc<dyn Worker> {
         Arc::new(
-            BasicWorkerBuilder::new(url)
+            BasicWorkerBuilder::new("grpc://ka-dp:30000")
                 .dp_config(rank, 3)
                 .connection_mode(ConnectionMode::Grpc)
                 .runtime_type(RuntimeType::Vllm)
                 .model(ModelCard::new("m"))
+                .connect_signal_tx(registry.connect_signal_sender())
                 .health_config(no_health_check())
                 .build(),
         )
     };
-
-    // Case 1: inside batch_membership, model_index exposes ranks before global_generation publishes.
-    let lost = call_ended(PeerEnd::Dies).await;
-    let registry = Arc::new(WorkerRegistry::new());
-    let r0 = build("grpc://batch-dp:30000", 0);
-    let r1 = build("grpc://batch-dp:30000", 1);
-    registry.batch_membership(3, || {
+    let r0 = build(0);
+    let r1 = build(1);
+    registry.batch_membership(2, || {
         registry.register(Arc::clone(&r0)).expect("register r0");
         registry.register(Arc::clone(&r1)).expect("register r1");
-        assert!(
-            registry.global_generation().members().is_empty(),
-            "fleet snapshot stays deferred during batch_membership"
-        );
-        cool_down_if_disconnected(Some(&r0), Some(&registry), &lost);
-        assert!(!r0.is_available(), "failing rank cools inside batch");
-        assert!(
-            !r1.is_available(),
-            "already-indexed sibling cools inside batch before fleet publication"
-        );
     });
-    assert!(!r1.is_available(), "sibling stays cooled after publication");
-    assert_eq!(r1.stall_reason(), Some(StallReason::Unreachable));
 
-    // Case 2: keep-alive timeout is channel-local and cools only the failing rank.
-    let registry2 = Arc::new(WorkerRegistry::new());
-    let k0 = build("grpc://ka-dp:30000", 0);
-    let k1 = build("grpc://ka-dp:30000", 1);
-    registry2.register(Arc::clone(&k0)).expect("register k0");
-    registry2.register(Arc::clone(&k1)).expect("register k1");
-    cool_down_if_disconnected(Some(&k0), Some(&registry2), &keep_alive_timeout_status());
-    assert!(!k0.is_available(), "keep-alive timeout cools its own rank");
+    // 1. Keep-alive timeout is channel-local: cools only r0, leaving r1 in rotation.
+    cool_down_if_disconnected(Some(&r0), &keep_alive_timeout_status());
+    assert!(!r0.is_available(), "keep-alive timeout cools its own rank");
+    tokio::task::yield_now().await;
     assert!(
-        k1.is_available(),
+        r1.is_available(),
         "keep-alive timeout leaves sibling rank in rotation"
     );
+
+    // 2. A refused redial on already-cooling r0 must still wake WorkerManager and cool r1.
+    let workers = WorkerSelection::Single {
+        worker: Arc::clone(&r0).into(),
+    };
+    let mut clients = client_of_a_dead_worker().await;
+    let res = execute_single(
+        ProtoGenerateRequest::Vllm(Box::default()),
+        &mut clients,
+        &workers,
+        workers.take_count(),
+        &AttemptLedger::default(),
+        Instant::now(),
+        &CacheSessionHeaders::new(None),
+    )
+    .await;
+    assert!(res.is_err());
+    wait_dp_cooled(&r1).await;
+    assert_eq!(r1.stall_reason(), Some(StallReason::Unreachable));
+    manager.shutdown().await;
 }
 
 #[expect(
@@ -421,7 +466,12 @@ async fn a_dead_pd_side_leaves_rotation_while_its_partner_stays() {
 async fn a_single_dispatch_stream_disconnect_cools_matching_dp_siblings() {
     use axum::http::Response;
     use smg_grpc_client::h2;
-    use smg_worker::{model_card::ModelCard, runtime::StallReason};
+    use smg_worker::{
+        health::manager::{WorkerManager, WorkerManagerConfig},
+        model_card::ModelCard,
+        runtime::StallReason,
+        settings::UnhealthyRemovalScope,
+    };
     use tokio::sync::oneshot;
 
     use crate::routers::common::snapshot::WorkerRegistry;
@@ -447,6 +497,14 @@ async fn a_single_dispatch_stream_disconnect_cools_matching_dp_siblings() {
     });
     let client = GrpcClient::connect(&url, "vllm").await.unwrap();
     let registry = Arc::new(WorkerRegistry::new());
+    let mut manager = WorkerManager::start(
+        Arc::clone(&registry),
+        WorkerManagerConfig {
+            default_check_interval_secs: 600,
+            remove_unhealthy: UnhealthyRemovalScope::Disabled,
+        },
+        None,
+    );
     let build = |rank: usize, key: &str| -> Arc<dyn Worker> {
         Arc::new(
             BasicWorkerBuilder::new("grpc://dp-stream-booked:30000")
@@ -455,6 +513,7 @@ async fn a_single_dispatch_stream_disconnect_cools_matching_dp_siblings() {
                 .runtime_type(RuntimeType::Vllm)
                 .model(ModelCard::new("m"))
                 .api_key(key)
+                .connect_signal_tx(registry.connect_signal_sender())
                 .health_config(no_health_check())
                 .build(),
         )
@@ -471,22 +530,19 @@ async fn a_single_dispatch_stream_disconnect_cools_matching_dp_siblings() {
         None,
         CountAtSend::default(),
     );
-    let mut stream =
-        dispatch_single_booked(call, Some(&r0), Some(&registry), 16, true, Instant::now())
-            .await
-            .expect("stream opens with headers");
+    let mut stream = dispatch_single_booked(call, Some(&r0), 16, true, Instant::now())
+        .await
+        .expect("stream opens with headers");
     let _ = drop_tx.send(());
     assert!(stream.next().await.expect("disconnect error").is_err());
     assert!(
         !r0.is_available(),
         "failing rank cools on open-stream disconnect"
     );
-    assert!(
-        !r1.is_available(),
-        "matching sibling cools via dispatch_single_booked"
-    );
+    wait_dp_cooled(&r1).await;
     assert_eq!(r1.stall_reason(), Some(StallReason::Unreachable));
     assert!(r2_rekeyed.is_available(), "rekeyed rank stays in");
+    manager.shutdown().await;
     let _ = server.await;
 }
 

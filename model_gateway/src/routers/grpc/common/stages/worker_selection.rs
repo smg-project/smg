@@ -1554,7 +1554,7 @@ impl WorkerSelectionStage {
         placement::OwnPlacer(self.policy_registry.engine()).decider(&self.policy_registry)
     }
 
-    pub(crate) fn worker_registry(&self) -> &Arc<WorkerRegistry> {
+    pub(crate) fn worker_registry(&self) -> &WorkerRegistry {
         &self.worker_registry
     }
 

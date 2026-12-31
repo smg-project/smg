@@ -1809,6 +1809,7 @@ fn apply_liveness_signal<G: Generation>(
     let worker_id = registry.get_id_by_url(url)?;
     let worker = registry.get(&worker_id)?;
     tell_liveness(sink, &worker_id, worker.as_ref());
+    liveness::cool_down_pending_siblings(registry, &worker);
     Some(worker_id)
 }
 

@@ -489,24 +489,45 @@ fn a_non_streaming_generation_joins_no_pile_but_keeps_its_prefill_and_its_progre
 
 #[tokio::test]
 async fn a_lost_stream_on_one_dp_rank_cools_all_matching_ranks_and_skips_rekeyed_rank() {
+    use std::time::Duration;
+
     use smg_worker::{
+        health::manager::{WorkerManager, WorkerManagerConfig},
         identity::basic::{ConnectionMode, WorkerType},
         model_card::ModelCard,
-        runtime::StallReason,
+        runtime::{StallReason, WorkerReadinessObserver},
+        settings::UnhealthyRemovalScope,
         test_support::no_health_check,
         worker::RuntimeType,
     };
+    use tokio::sync::Notify;
 
     use crate::routers::{
         common::snapshot::WorkerRegistry,
         grpc::testing::{call_ended, PeerEnd},
     };
 
+    #[derive(Debug)]
+    struct ReadyWake(Arc<Notify>);
+    impl WorkerReadinessObserver for ReadyWake {
+        fn on_readiness_changed(&self) {
+            self.0.notify_one();
+        }
+    }
+
     let lost = call_ended(PeerEnd::Dies).await;
     let reset = call_ended(PeerEnd::ResetsTheStream).await;
 
     for (status, should_cool) in [(&lost, true), (&reset, false)] {
         let registry = Arc::new(WorkerRegistry::new());
+        let mut manager = WorkerManager::start(
+            Arc::clone(&registry),
+            WorkerManagerConfig {
+                default_check_interval_secs: 600,
+                remove_unhealthy: UnhealthyRemovalScope::Disabled,
+            },
+            None,
+        );
         let build = |url: &str, rank: usize, key: &str| -> Arc<dyn Worker> {
             Arc::new(
                 BasicWorkerBuilder::new(url)
@@ -516,6 +537,7 @@ async fn a_lost_stream_on_one_dp_rank_cools_all_matching_ranks_and_skips_rekeyed
                     .runtime_type(RuntimeType::Sglang)
                     .model(ModelCard::new("m"))
                     .api_key(key)
+                    .connect_signal_tx(registry.connect_signal_sender())
                     .health_config(no_health_check())
                     .build(),
             )
@@ -527,20 +549,30 @@ async fn a_lost_stream_on_one_dp_rank_cools_all_matching_ranks_and_skips_rekeyed
         for w in [&r0, &r1, &r2_rekeyed, &other] {
             registry.register(Arc::clone(w)).expect("register");
         }
-        let engine: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("grpc://e:30000").build());
-        let mut child = ProtoStream::Fanout(FanoutStream::new(Vec::new())).tracked(
-            Arc::clone(&engine),
-            0,
-            false,
-        );
-        if let ProtoStream::Tracked(tracked) = &mut child {
-            tracked.replay = Some(Some(Err(status.clone())));
-        }
-        let mut stream = ProtoStream::Fanout(FanoutStream::new(vec![child]))
-            .cool_on_disconnect_with_registry(Arc::clone(&r0), Some(&registry))
-            .tracked(Arc::clone(&r0), 0, true);
+        let wake = Arc::new(Notify::new());
+        let n = wake.notified();
+        tokio::pin!(n);
+        n.as_mut().enable();
+        let _obs = r1
+            .runtime_state()
+            .unwrap()
+            .register_readiness_observer(Arc::new(ReadyWake(Arc::clone(&wake))));
+        let mut stream = tracked_over(&r0, Err(status.clone()));
         assert!(stream.next().await.expect("error").is_err());
         assert_eq!(r0.is_available(), !should_cool);
+        if should_cool {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while r1.is_available() {
+                    n.as_mut().await;
+                    n.set(wake.notified());
+                    n.as_mut().enable();
+                }
+            })
+            .await
+            .expect("sibling rank cooled via worker manager");
+        } else {
+            tokio::task::yield_now().await;
+        }
         assert_eq!(r1.is_available(), !should_cool);
         assert_eq!(
             r1.stall_reason(),
@@ -548,6 +580,7 @@ async fn a_lost_stream_on_one_dp_rank_cools_all_matching_ranks_and_skips_rekeyed
         );
         assert!(r2_rekeyed.is_available(), "rekeyed rank stays in");
         assert!(other.is_available(), "other engine stays in");
+        manager.shutdown().await;
     }
 }
 

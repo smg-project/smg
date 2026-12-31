@@ -5,7 +5,9 @@ use std::{fmt, sync::Arc};
 
 use axum::http::StatusCode;
 use smg_external_router::retry::REQUEST_TIMEOUT_CODE;
-use smg_grpc_client::{is_constraint_failure, is_constraint_refusal, is_request_timeout};
+use smg_grpc_client::{
+    is_constraint_failure, is_constraint_refusal, is_keep_alive_timeout, is_request_timeout,
+};
 use smg_worker::identity::{
     basic::{ConnectionModeExt, Worker, WorkerTypeExt},
     endpoint::Endpoint,
@@ -25,7 +27,6 @@ use super::{
 use crate::{
     observability::metrics::{metrics_labels, Metrics},
     routers::{
-        common::snapshot::WorkerRegistry,
         error::error_type_for_status,
         grpc::{
             context::{DispatchMetadata, WorkerSelection},
@@ -130,28 +131,15 @@ impl UpstreamClass {
 
 /// Takes a worker out of routing when its connection failed under a call. Call it before the
 /// call's load guard drops.
-pub(crate) fn cool_down_if_disconnected(
-    worker: Option<&Arc<dyn Worker>>,
-    registry: Option<&WorkerRegistry>,
-    status: &tonic::Status,
-) {
-    use smg_worker::{health::liveness, registry::RoutingPool};
+pub(crate) fn cool_down_if_disconnected(worker: Option<&Arc<dyn Worker>>, status: &tonic::Status) {
+    use smg_worker::health::liveness;
 
-    if let (Some(w), Some(cause)) = (worker, status.connection_failure()) {
-        match w
-            .dp_rank()
-            .filter(|_| cause != "keep-alive timeout")
-            .and(registry)
-        {
-            Some(reg) => liveness::on_request_transport_failure_with_siblings(w, cause, |cool| {
-                if let Some(p) = RoutingPool::of(&**w, w.metadata().spec.runtime_type) {
-                    if let Some(s) = reg.canonical_model_generation(w.model_id()) {
-                        cool(s.routing().ranks_at(p, w.base_url()));
-                    }
-                    cool(reg.global_generation().routing().ranks_at(p, w.base_url()));
-                }
-            }),
-            None => liveness::on_request_transport_failure(w, cause),
+    if let (Some(worker), Some(cause)) = (worker, status.connection_failure()) {
+        // Keep-alive timeout is per-channel; each gRPC DP rank dials its own channel.
+        if is_keep_alive_timeout(status) {
+            liveness::on_request_transport_failure(worker, cause);
+        } else {
+            liveness::on_request_endpoint_transport_failure(worker, cause);
         }
     }
 }
@@ -161,20 +149,12 @@ pub(crate) fn cool_down_stream(
     result: Result<ProtoStream, tonic::Status>,
     worker: Option<&Arc<dyn Worker>>,
 ) -> Result<ProtoStream, tonic::Status> {
-    cool_down_stream_with_registry(result, worker, None)
-}
-
-pub(crate) fn cool_down_stream_with_registry(
-    result: Result<ProtoStream, tonic::Status>,
-    worker: Option<&Arc<dyn Worker>>,
-    registry: Option<&Arc<WorkerRegistry>>,
-) -> Result<ProtoStream, tonic::Status> {
     result
         .map(|s| match worker {
-            Some(w) => s.cool_on_disconnect_with_registry(Arc::clone(w), registry),
+            Some(w) => s.cool_on_disconnect(Arc::clone(w)),
             None => s,
         })
-        .inspect_err(|status| cool_down_if_disconnected(worker, registry.map(Arc::as_ref), status))
+        .inspect_err(|status| cool_down_if_disconnected(worker, status))
 }
 
 #[derive(Debug)]

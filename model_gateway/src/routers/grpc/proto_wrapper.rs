@@ -42,7 +42,6 @@ use tokio::time::error::Elapsed;
 use crate::routers::{
     common::{
         placement::{RequestEnd, SharedEnd},
-        snapshot::WorkerRegistry,
         sse::SseSender,
     },
     grpc::{
@@ -740,10 +739,8 @@ pub enum ProtoStream {
     Watched(Box<WatchedStream>),
     Reported(Box<ReportedStream>),
     /// Wire-level one-shot cooldown: cools the worker once on the first connection-failure read.
-    Cooled(Box<(ProtoStream, Option<CooledTarget>)>),
+    Cooled(Box<(ProtoStream, Option<Arc<dyn Worker>>)>),
 }
-
-type CooledTarget = (Arc<dyn Worker>, Option<Arc<WorkerRegistry>>);
 
 /// Lies under the stream's tracked layer and is the one reader that tells a worker's end from a
 /// client's leaving; a stream dropped early still flushes counts gathered so far.
@@ -1472,20 +1469,9 @@ fn reject_engine_error(
 }
 
 impl ProtoStream {
-    #[cfg(test)]
     #[must_use]
     pub(crate) fn cool_on_disconnect(self, worker: Arc<dyn Worker>) -> Self {
-        self.cool_on_disconnect_with_registry(worker, None)
-    }
-
-    #[must_use]
-    pub(crate) fn cool_on_disconnect_with_registry(
-        self,
-        worker: Arc<dyn Worker>,
-        registry: Option<&Arc<WorkerRegistry>>,
-    ) -> Self {
-        let reg = worker.dp_rank().and(registry).cloned();
-        Self::Cooled(Box::new((self, Some((worker, reg)))))
+        Self::Cooled(Box::new((self, Some(worker))))
     }
 
     /// Counts this stream's responses as progress for `worker`, and `prompt_tokens` as pending
@@ -2028,8 +2014,8 @@ impl ProtoStream {
         };
         let item = stream.next_uncooled(reject).await;
         if let (Some(slot), Some(Err(s))) = (cooled, &item) {
-            if let Some((w, reg)) = s.connection_failure().and_then(|_| slot.take()) {
-                cool_down_if_disconnected(Some(&w), reg.as_deref(), s);
+            if let Some(w) = s.connection_failure().and_then(|_| slot.take()) {
+                cool_down_if_disconnected(Some(&w), s);
             }
         }
         item

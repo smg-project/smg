@@ -1633,7 +1633,7 @@ impl BasicWorker {
     /// the shared cell already dedupes a handshake in flight, and a cleared
     /// guard lets the replacement retry (and signal under its own revision) if
     /// that handshake fails.
-    fn adopt_backend_client_from(&self, other: &BasicWorker) {
+    fn same_endpoint_transport(&self, other: &Self) -> bool {
         let different_tls = match (&self.engine_connector, &other.engine_connector) {
             // A channel keeps the CA, client identity and SNI it was dialled
             // with, so only the same connector hands it on.
@@ -1657,40 +1657,27 @@ impl BasicWorker {
             }
             ConnectionMode::Zmq => true,
         };
-        if self.key_check.result().is_err()
+        !(self.key_check.result().is_err()
             || self.metadata.spec.connection_mode != other.metadata.spec.connection_mode
             || self.metadata.spec.runtime_type != other.metadata.spec.runtime_type
             || self.metadata.base_url() != other.metadata.base_url()
-            || !keeps
-            || self.engine_connection.load_full().get().is_some()
-        {
-            return;
-        }
-        self.engine_connection.adopt(&other.engine_connection);
+            || !keeps)
     }
 
-    /// Same DP endpoint and dial credentials; gRPC ranks dial separate channels to it.
+    fn adopt_backend_client_from(&self, other: &BasicWorker) {
+        if self.same_endpoint_transport(other) && self.engine_connection.load_full().get().is_none()
+        {
+            self.engine_connection.adopt(&other.engine_connection);
+        }
+    }
+
+    /// Same DP endpoint and dial credentials (`adopt_backend_client_from` rules) on another rank.
     pub(crate) fn shares_dp_endpoint(&self, other: &dyn Worker) -> bool {
-        let Some(b) = other.as_any().downcast_ref::<Self>() else {
-            return false;
-        };
-        let tls = match (&self.engine_connector, &b.engine_connector) {
-            (Some(x), Some(y)) if x.supports_tls() || y.supports_tls() => Arc::ptr_eq(x, y),
-            (Some(c), None) | (None, Some(c)) => !c.supports_tls(),
-            _ => true,
-        };
-        let (a, d) = (&self.metadata.spec, &b.metadata.spec);
-        self.dp_rank().zip(b.dp_rank()).is_some_and(|(x, y)| x != y)
-            && a.worker_type == d.worker_type
-            && a.connection_mode == d.connection_mode
-            && a.runtime_type == d.runtime_type
-            && self.metadata.base_url() == b.metadata.base_url()
-            && self.api_key() == b.api_key()
-            && PoolTlsPolicyGuard::same_optional(
-                self.http_client_policy_guard(),
-                b.http_client_policy_guard(),
-            )
-            && tls
+        other.as_any().downcast_ref::<Self>().is_some_and(|b| {
+            self.dp_rank().zip(b.dp_rank()).is_some_and(|(x, y)| x != y)
+                && self.metadata.spec.worker_type == b.metadata.spec.worker_type
+                && b.same_endpoint_transport(self)
+        })
     }
 }
 
@@ -1748,7 +1735,7 @@ impl BasicWorker {
         recorded
     }
 
-    fn signal_liveness(&self) {
+    pub(crate) fn signal_liveness(&self) {
         let Some(tx) = &self.connect_signal_tx else {
             return;
         };
@@ -2549,6 +2536,7 @@ impl Worker for BasicWorker {
     fn abort_background_tasks(&self) {
         self.superseded.store(true, Ordering::Release);
         self.liveness_retired.store(true, Ordering::Release);
+        *self.runtime.load().endpoint_cooldown.lock() = None;
         if let Some(handle) = self.zmq_connect_abort.swap(None) {
             handle.abort();
             // The bound sockets are released with the cancelled future; reset

@@ -17,6 +17,8 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use parking_lot::{Mutex, MutexGuard};
 use tokio::sync::Notify;
 
+use crate::connection::engine::ConnectionSlot;
+
 /// Called lock-free, outside any `WorkerRuntime` mutex, immediately after the atomic load counter
 /// update.
 pub trait WorkerLoadObserver: Send + Sync + fmt::Debug {
@@ -990,6 +992,7 @@ pub struct WorkerRuntime {
     /// When the transport cooldown ends, in [`super::health::liveness::now_ms`] milliseconds; 0 while
     /// none stands. Moves with the fact, under `liveness_lock`.
     cooldown_until_ms: AtomicU64,
+    pub(crate) endpoint_cooldown: Mutex<Option<(ConnectionSlot, &'static str, u64)>>,
     /// Serializes liveness's moves of the veto and `engine_stalled`. Taken inside the load
     /// monitor's reports lock, the registry's mutation lock, and the collector's slot lock,
     /// outside `publish_lock` and `prefill`.
@@ -1006,7 +1009,7 @@ pub struct WorkerRuntime {
     routing_summaries: Mutex<RoutingSummaries>,
     pending_summaries: ArcSwapOption<PendingSummary>,
     /// In [`super::health::liveness::now_ms`] milliseconds.
-    last_contact_ms: AtomicU64,
+    pub(crate) last_contact_ms: AtomicU64,
     last_sibling_contact_ms: AtomicU64,
     last_waiting_reqs: AtomicI64,
     contact_state: AtomicU64,
@@ -1683,6 +1686,7 @@ impl WorkerRuntime {
             revision: AtomicU64::new(0),
             drained_at: AtomicU64::new(0),
             cooldown_until_ms: AtomicU64::new(0),
+            endpoint_cooldown: Mutex::new(None),
             liveness_lock: Mutex::new(()),
             liveness_signalled: AtomicBool::new(false),
             published_state: AtomicU8::new(0),
@@ -1915,9 +1919,8 @@ impl WorkerRuntime {
 
     /// Under [`Self::liveness_lock`], as the one below. `true` when this starts a cooldown, which
     /// then needs a timer.
-    pub(crate) fn extend_transport_cooldown(&self) -> bool {
-        let until = super::health::liveness::now_ms() + super::health::liveness::COOLDOWN_MS;
-        self.cooldown_until_ms.store(until, Ordering::Relaxed);
+    pub(crate) fn extend_transport_cooldown_until(&self, until: u64) -> bool {
+        self.cooldown_until_ms.fetch_max(until, Ordering::Relaxed);
         self.move_fact(COOLDOWN, 1) == 0
     }
 
@@ -1930,19 +1933,20 @@ impl WorkerRuntime {
             return Some(Duration::from_millis(left));
         }
         self.cooldown_until_ms.store(0, Ordering::Relaxed);
+        *self.endpoint_cooldown.lock() = None;
         self.move_fact(COOLDOWN, 0);
         None
     }
 
     /// Returns `true` when no signal was waiting, which is when the caller sends one.
     pub(crate) fn mark_liveness_signalled(&self) -> bool {
-        !self.liveness_signalled.swap(true, Ordering::AcqRel)
+        !self.liveness_signalled.swap(true, Ordering::SeqCst)
     }
 
     /// The loop calls this before its sink reads the veto; as a swap it orders against marks so no
     /// move is lost.
     pub(crate) fn liveness_signal_taken(&self) {
-        self.liveness_signalled.swap(false, Ordering::AcqRel);
+        self.liveness_signalled.swap(false, Ordering::SeqCst);
     }
 
     /// The code of the `smg_worker_state` series published last (0 when none was), with `STALE_BIT`

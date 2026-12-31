@@ -148,6 +148,7 @@ use tracing::{info, warn};
 use crate::{
     identity::basic::{BasicWorker, StallReason, Worker, COLD_PREFILL_TOKENS_PER_SEC},
     metrics::writers::Metrics,
+    registry::{Generation, WorkerRegistry},
     runtime::{EngineActivity, WorkerRuntime},
     worker::WorkerStatus,
 };
@@ -897,46 +898,70 @@ fn on_contact_failed_on(
 /// were; without a Tokio runtime to run one, the worker stays in. Call it while the request still
 /// counts on the worker, or a request that waits for that place is sent to a dead one.
 pub fn on_request_transport_failure(worker: &Arc<dyn Worker>, cause: &'static str) {
-    cool_down_one(worker, cause, None);
+    cool_down(worker, cause, false, None);
 }
 
-/// Like [`on_request_transport_failure`], also cooling live matching DP siblings on cooldown start.
-pub fn on_request_transport_failure_with_siblings(
+/// Like [`on_request_transport_failure`], also queueing matching DP siblings for the worker manager.
+pub fn on_request_endpoint_transport_failure(worker: &Arc<dyn Worker>, cause: &'static str) {
+    cool_down(worker, cause, true, None);
+}
+
+pub(crate) fn cool_down_pending_siblings<G: Generation>(
+    registry: &Arc<WorkerRegistry<G>>,
     worker: &Arc<dyn Worker>,
-    cause: &'static str,
-    visit_siblings: impl FnOnce(&mut dyn FnMut(&[Arc<dyn Worker>])),
 ) {
-    let _defer = WorkerRuntime::defer_readiness_notifications();
-    if let Some(basic) = cool_down_one(worker, cause, None) {
-        visit_siblings(&mut |siblings| {
-            for s in siblings {
-                if !Arc::ptr_eq(s, worker) && basic.shares_dp_endpoint(&**s) {
-                    cool_down_one(s, cause, Some(worker));
-                }
+    let (Some(b), Some(rt)) = (
+        worker.as_any().downcast_ref::<BasicWorker>(),
+        worker.runtime_state(),
+    ) else {
+        return;
+    };
+    let Some((slot, cause, until)) = rt.endpoint_cooldown.lock().take() else {
+        return;
+    };
+    if until > now_ms() && b.engine_connection.slot_ptr_eq(&slot) {
+        let _defer = WorkerRuntime::defer_readiness_notifications();
+        for s in registry.get_all() {
+            if !Arc::ptr_eq(&s, worker) && b.shares_dp_endpoint(&*s) {
+                cool_down(&s, cause, false, Some((until, worker)));
             }
-        });
+        }
     }
 }
 
-fn cool_down_one<'a>(
-    worker: &'a Arc<dyn Worker>,
+fn cool_down(
+    worker: &Arc<dyn Worker>,
     cause: &'static str,
-    via: Option<&Arc<dyn Worker>>,
-) -> Option<&'a BasicWorker> {
+    endpoint: bool,
+    sibling: Option<(u64, &Arc<dyn Worker>)>,
+) {
     let (Some(basic), Some(rt), Ok(tokio)) = (
         worker.as_any().downcast_ref::<BasicWorker>(),
         worker.runtime_state(),
         Handle::try_current(),
     ) else {
-        return None;
+        return;
     };
     let _defer = WorkerRuntime::defer_readiness_notifications();
     let mut timer = CooldownTimer(None);
+    let mut signal = false;
     {
         let _liveness = rt.liveness_lock();
+        let until = sibling.map_or_else(|| now_ms() + COOLDOWN_MS, |(u, _)| u);
+        if sibling.is_some()
+            && (until <= now_ms()
+                || rt.last_contact_ms.load(Ordering::Acquire) > until.saturating_sub(COOLDOWN_MS))
+        {
+            return;
+        }
         basic.with_liveness_target(&rt, worker, true, true, |target| {
             let _in_flight = rt.begin_routing_mutation();
-            if rt.extend_transport_cooldown() {
+            if endpoint && basic.dp_rank().is_some() {
+                *rt.endpoint_cooldown.lock() =
+                    Some((basic.engine_connection.slot_weak(), cause, until));
+                signal = true;
+            }
+            if rt.extend_transport_cooldown_until(until) {
                 timer.0 = Some((Arc::clone(worker), Arc::clone(&rt)));
                 if let Some(basic) = target.as_any().downcast_ref::<BasicWorker>() {
                     basic.notify_stall_changed();
@@ -947,14 +972,16 @@ fn cool_down_one<'a>(
     if timer.0.is_some() {
         // Outside the lock: a runtime that is shut down drops the timer at once, which takes it.
         tokio.spawn(timer.run());
-        if let Some(t) = via {
-            warn!(worker_url = %worker.redacted_url(), via = %t.redacted_url(), cause, "Worker out of routing: a sibling DP rank's transport failed");
-        } else {
-            warn!(worker_url = %worker.redacted_url(), cause, "Worker out of routing after a request failed with its transport");
-        }
-        return Some(basic);
+        warn!(
+            worker_url = %worker.redacted_url(),
+            via = sibling.map(|(_, t)| t.redacted_url()),
+            cause,
+            "Worker out of routing after a request failed with its transport"
+        );
     }
-    None
+    if signal {
+        basic.signal_liveness();
+    }
 }
 
 /// The timer of a cooldown, empty once it has no more work. Dropped with its Tokio runtime, it ends

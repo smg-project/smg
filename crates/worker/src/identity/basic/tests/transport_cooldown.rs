@@ -17,7 +17,7 @@ use crate::{
         circuit_breaker::{CircuitBreakerConfig, CircuitState},
         liveness::{
             needs_recovery, now_ms, on_contact, on_contact_failed, on_probe_passed,
-            on_request_transport_failure, on_token_progress_at, sweep,
+            on_request_transport_failure, on_token_progress_at, sweep, COOLDOWN_MS,
         },
     },
     model_card::ModelCard,
@@ -689,7 +689,7 @@ async fn a_failure_that_meets_the_end_of_a_cooldown_waits_and_starts_another() {
     let worker = ready("grpc://engine:1");
     let rt = runtime(&worker);
     // Seed the cooldown without a task so only the second failure's fresh timer can end it.
-    assert!(rt.extend_transport_cooldown());
+    assert!(rt.extend_transport_cooldown_until(now_ms() + COOLDOWN_MS));
     assert_eq!(timers(), 0);
     let (started_tx, started_rx) = mpsc::channel();
     let (failed, failure) = mpsc::channel();
@@ -840,7 +840,9 @@ fn a_fact_not_yet_published_already_ends_a_workers_eligibility() {
         |rt| rt.set_status(WorkerStatus::Draining),
         |rt| assert!(rt.set_overloaded(true)),
         |rt| assert!(rt.set_stall(Some(StallReason::Wedged))),
-        |rt| assert!(rt.extend_transport_cooldown()),
+        |rt| {
+            assert!(rt.extend_transport_cooldown_until(now_ms() + COOLDOWN_MS));
+        },
     ];
     for (place, store) in facts.into_iter().enumerate() {
         let worker = ready("grpc://engine:1");
@@ -1196,21 +1198,50 @@ async fn a_late_failure_on_a_retired_http_transport_does_not_cool_the_replacemen
     }
 }
 
+async fn wait_until_cooled(w: &Arc<dyn Worker>) {
+    let wake = Arc::new(Notify::new());
+    let n = wake.notified();
+    tokio::pin!(n);
+    n.as_mut().enable();
+    let w2 = Arc::clone(&wake);
+    let _obs = runtime(w).register_readiness_observer(Arc::new(OnReady(move || w2.notify_one())));
+    time::timeout(Duration::from_secs(2), async {
+        while w.is_available() {
+            n.as_mut().await;
+            n.set(wake.notified());
+            n.as_mut().enable();
+        }
+    })
+    .await
+    .expect("sibling cooldown via worker manager");
+}
+
 #[tokio::test(start_paused = true)]
 #[tracing_test::traced_test]
-async fn a_dead_dp_engine_cools_all_matching_ranks_and_skips_unrelated_or_replaced_ranks() {
-    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-
+async fn a_dead_dp_engine_cools_matching_siblings_via_worker_manager_and_bounds_delay() {
     use crate::{
         connection::{
             backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
             engine::EngineConnector,
         },
-        health::liveness::on_request_transport_failure_with_siblings,
+        health::{
+            liveness::{cool_down_pending_siblings, on_request_endpoint_transport_failure},
+            manager::{WorkerManager, WorkerManagerConfig},
+        },
         inference_pool::InferencePoolKey,
+        settings::UnhealthyRemovalScope,
         test_support::CountingConnector,
     };
 
+    let registry = Arc::new(WorkerRegistry::new());
+    let mut manager = WorkerManager::start(
+        Arc::clone(&registry),
+        WorkerManagerConfig {
+            default_check_interval_secs: 600,
+            remove_unhealthy: UnhealthyRemovalScope::Disabled,
+        },
+        None,
+    );
     let make_rank = |url: &str,
                      rank: usize,
                      runtime: RuntimeType,
@@ -1218,9 +1249,10 @@ async fn a_dead_dp_engine_cools_all_matching_ranks_and_skips_unrelated_or_replac
                      guard: Option<PoolTlsPolicyGuard>|
      -> Arc<dyn Worker> {
         let mut b = BasicWorkerBuilder::new(url)
-            .dp_config(rank, 3)
+            .dp_config(rank, 6)
             .connection_mode(ConnectionMode::Grpc)
             .runtime_type(runtime)
+            .connect_signal_tx(registry.connect_signal_sender())
             .health_config(no_health_check());
         if let Some(k) = key {
             b = b.api_key(k);
@@ -1233,88 +1265,99 @@ async fn a_dead_dp_engine_cools_all_matching_ranks_and_skips_unrelated_or_replac
         Arc::new(w)
     };
 
-    // Three ranks of one engine + an unrelated engine at another base URL (distinct rank so the
-    // base_url comparison is exercised rather than short-circuited by rank equality).
+    // 1. Multi-rank fan-out via WorkerManager + unrelated engine at rank 1 (exercises base_url)
+    //    + via warning log + synchronized cooldown expiry.
     let r0 = make_rank("grpc://engine:1", 0, RuntimeType::Sglang, Some("k1"), None);
     let r1 = make_rank("grpc://engine:1", 1, RuntimeType::Sglang, Some("k1"), None);
     let r2 = make_rank("grpc://engine:1", 2, RuntimeType::Sglang, Some("k1"), None);
     let other_engine = make_rank("grpc://other:1", 1, RuntimeType::Sglang, Some("k1"), None);
-    let siblings = vec![
-        Arc::clone(&r0),
-        Arc::clone(&r1),
-        Arc::clone(&r2),
-        Arc::clone(&other_engine),
-    ];
-    let visits = AtomicUsize::new(0);
-    let fail_r0 = || {
-        on_request_transport_failure_with_siblings(&r0, "connection lost", |cool| {
-            visits.fetch_add(1, AtomicOrdering::Relaxed);
-            cool(&siblings);
-        });
-    };
-    fail_r0();
-    assert_eq!(visits.load(AtomicOrdering::Relaxed), 1, "runs on start");
-    assert_eq!(reads(&r0), [false; 3]);
+    for w in [&r0, &r1, &r2, &other_engine] {
+        registry.register(Arc::clone(w)).expect("register");
+    }
+    on_request_endpoint_transport_failure(&r0, "connection lost");
+    assert_eq!(reads(&r0), [false; 3], "failing rank cools synchronously");
+    wait_until_cooled(&r1).await;
+    wait_until_cooled(&r2).await;
     assert_eq!(reads(&r1), [false; 3]);
     assert_eq!(reads(&r2), [false; 3]);
     assert_eq!(reads(&other_engine), [true; 3]);
-    assert!(logs_contain(
-        "Worker out of routing: a sibling DP rank's transport failed"
-    ));
-    assert!(logs_contain("via=grpc://engine:1@0"));
-    // Repeated failures extending an active cooldown must not walk or look up siblings again.
-    fail_r0();
-    fail_r0();
-    assert_eq!(
-        visits.load(AtomicOrdering::Relaxed),
-        1,
-        "extensions skip sibling lookup"
-    );
+    assert!(logs_contain("via=\"grpc://engine:1@0\""));
     pass(COOLDOWN).await;
     assert_eq!(reads(&r0), [true; 3]);
     assert_eq!(reads(&r1), [true; 3]);
     assert_eq!(reads(&r2), [true; 3]);
 
-    // Siblings already replaced with another engine, key, guard, or worker type stay in.
-    let reg = Arc::new(PoolBackendTlsRegistry::new());
+    // 2. Keep-alive timeout (rank-local) followed by endpoint-wide failure on the SAME already-
+    //    cooling rank must still wake WorkerManager and cool siblings.
+    on_request_transport_failure(&r0, "keep-alive timeout");
+    assert_eq!(reads(&r0), [false; 3]);
+    yield_now().await;
+    assert_eq!(reads(&r1), [true; 3], "keep-alive stays rank-local");
+    on_request_endpoint_transport_failure(&r0, "connect failed");
+    wait_until_cooled(&r1).await;
+    wait_until_cooled(&r2).await;
+    // A further failure on an already-cooling sibling extends without spawning duplicate timers.
+    on_request_endpoint_transport_failure(&r1, "connect failed");
+    yield_now().await;
+    pass(COOLDOWN).await;
+    assert_eq!(reads(&r0), [true; 3]);
+    assert_eq!(reads(&r1), [true; 3]);
+    assert_eq!(reads(&r2), [true; 3]);
+
+    // 3. Two ranks failing at once cool the third rank cleanly with no duplicate timers.
+    on_request_endpoint_transport_failure(&r0, "connection lost");
+    on_request_endpoint_transport_failure(&r1, "connection lost");
+    wait_until_cooled(&r2).await;
+    pass(COOLDOWN).await;
+    assert_eq!(reads(&r0), [true; 3]);
+    assert_eq!(reads(&r1), [true; 3]);
+    assert_eq!(reads(&r2), [true; 3]);
+
+    // 4. Siblings with another runtime, key, policy guard, worker type, or TLS connector stay in.
+    let reg_tls = Arc::new(PoolBackendTlsRegistry::new());
     let pool = InferencePoolKey::new("ml", "dp").expect("pool");
-    let diff_runtime = make_rank("grpc://engine:1", 1, RuntimeType::Vllm, Some("k1"), None);
-    let diff_key = make_rank("grpc://engine:1", 2, RuntimeType::Sglang, Some("k2"), None);
+    let diff_runtime = make_rank("grpc://mix:1", 1, RuntimeType::Vllm, Some("k1"), None);
+    let diff_key = make_rank("grpc://mix:1", 2, RuntimeType::Sglang, Some("k2"), None);
     let diff_guard = make_rank(
-        "grpc://engine:1",
-        2,
+        "grpc://mix:1",
+        3,
         RuntimeType::Sglang,
         Some("k1"),
-        Some(PoolTlsPolicyGuard::plaintext(Arc::clone(&reg), pool)),
+        Some(PoolTlsPolicyGuard::plaintext(Arc::clone(&reg_tls), pool)),
     );
     let diff_type: Arc<dyn Worker> = {
-        let w = BasicWorkerBuilder::new("grpc://engine:1")
-            .dp_config(1, 3)
+        let w = BasicWorkerBuilder::new("grpc://mix:1")
+            .dp_config(5, 6)
             .worker_type(WorkerType::Prefill)
             .connection_mode(ConnectionMode::Grpc)
             .runtime_type(RuntimeType::Sglang)
             .api_key("k1")
+            .connect_signal_tx(registry.connect_signal_sender())
             .health_config(no_health_check())
             .build();
         w.set_status(WorkerStatus::Ready);
         Arc::new(w)
     };
-    let mixed = vec![
-        Arc::clone(&r0),
-        Arc::clone(&diff_runtime),
-        Arc::clone(&diff_key),
-        Arc::clone(&diff_guard),
-        Arc::clone(&diff_type),
-    ];
-    on_request_transport_failure_with_siblings(&r0, "connection lost", |cool| cool(&mixed));
-    assert_eq!(reads(&r0), [false; 3]);
+    let m0 = make_rank("grpc://mix:1", 0, RuntimeType::Sglang, Some("k1"), None);
+    let m_match = make_rank("grpc://mix:1", 4, RuntimeType::Sglang, Some("k1"), None);
+    for w in [
+        &m0,
+        &m_match,
+        &diff_runtime,
+        &diff_key,
+        &diff_guard,
+        &diff_type,
+    ] {
+        registry.register(Arc::clone(w)).expect("register mix");
+    }
+    on_request_endpoint_transport_failure(&m0, "connection lost");
+    wait_until_cooled(&m_match).await;
     assert_eq!(reads(&diff_runtime), [true; 3], "other runtime stays in");
     assert_eq!(reads(&diff_key), [true; 3], "other key stays in");
     assert_eq!(reads(&diff_guard), [true; 3], "other guard stays in");
     assert_eq!(reads(&diff_type), [true; 3], "other worker type stays in");
     pass(COOLDOWN).await;
 
-    // TLS connector identity: same TLS Arc cools, different TLS Arc or TLS vs none stays in.
     let tls_a: Arc<dyn EngineConnector> = Arc::new(CountingConnector::default().with_tls());
     let tls_b: Arc<dyn EngineConnector> = Arc::new(CountingConnector::default().with_tls());
     let make_tls = |rank: usize, conn: Option<Arc<dyn EngineConnector>>| -> Arc<dyn Worker> {
@@ -1322,6 +1365,7 @@ async fn a_dead_dp_engine_cools_all_matching_ranks_and_skips_unrelated_or_replac
             .dp_config(rank, 4)
             .connection_mode(ConnectionMode::Grpc)
             .runtime_type(RuntimeType::Sglang)
+            .connect_signal_tx(registry.connect_signal_sender())
             .health_config(no_health_check());
         if let Some(c) = conn {
             b = b.engine_connector(c);
@@ -1334,51 +1378,132 @@ async fn a_dead_dp_engine_cools_all_matching_ranks_and_skips_unrelated_or_replac
     let t1_same = make_tls(1, Some(Arc::clone(&tls_a)));
     let t2_diff = make_tls(2, Some(tls_b));
     let t3_none = make_tls(3, None);
-    let tls_group = vec![
-        Arc::clone(&t0),
-        Arc::clone(&t1_same),
-        Arc::clone(&t2_diff),
-        Arc::clone(&t3_none),
-    ];
-    on_request_transport_failure_with_siblings(&t0, "connection lost", |cool| cool(&tls_group));
-    assert_eq!(reads(&t0), [false; 3]);
-    assert_eq!(reads(&t1_same), [false; 3], "same TLS connector cools");
+    for w in [&t0, &t1_same, &t2_diff, &t3_none] {
+        registry.register(Arc::clone(w)).expect("register tls");
+    }
+    on_request_endpoint_transport_failure(&t0, "connection lost");
+    wait_until_cooled(&t1_same).await;
     assert_eq!(reads(&t2_diff), [true; 3], "different TLS stays in");
     assert_eq!(reads(&t3_none), [true; 3], "TLS vs none stays in");
     pass(COOLDOWN).await;
 
-    // A late failure on a superseded or removed rank 0 cools neither rank 0 nor rank 1.
-    let r0_new = replaced(
-        &r0,
-        make_rank("grpc://engine:1", 0, RuntimeType::Sglang, Some("k2"), None),
-    );
-    let after_replace = [Arc::clone(&r0_new), Arc::clone(&r1)];
-    on_request_transport_failure_with_siblings(&r0, "connection lost", |cool| {
-        cool(&after_replace);
-    });
-    assert_eq!(reads(&r0_new), [true; 3], "rekeyed rank 0 stays in");
-    assert_eq!(reads(&r1), [true; 3], "stale rank 0 must not cool rank 1");
+    // 5. Late failure of a replaced rank cools nobody; sibling replaced after failure is not cooled.
+    let r0_new = make_rank("grpc://engine:1", 0, RuntimeType::Sglang, Some("k2"), None);
+    registry.register_or_replace(Arc::clone(&r0_new));
+    on_request_endpoint_transport_failure(&r0, "connection lost");
+    yield_now().await;
+    assert_eq!(reads(&r0_new), [true; 3], "rekeyed r0 stays in");
+    assert_eq!(reads(&r1), [true; 3], "stale r0 cools nobody");
 
-    // Panicking readiness observer on rank 0 still cools rank 1 and spawns timers for both.
-    let timers = || Handle::current().metrics().num_alive_tasks();
-    let p0 = make_rank("grpc://panic-dp:1", 0, RuntimeType::Sglang, None, None);
-    let p1 = make_rank("grpc://panic-dp:1", 1, RuntimeType::Sglang, None, None);
-    let obs = runtime(&p0).register_readiness_observer(Arc::new(OnReady(|| {
-        panic!("rank 0 observer failed");
+    // Shut down manager, then test direct drain orders (rekeyed sibling, contacted sibling,
+    // replaced origin, expired entry).
+    manager.shutdown().await;
+    let reg2 = Arc::new(WorkerRegistry::new());
+    let mk = |url: &str, rank: usize, key: &str| -> Arc<dyn Worker> {
+        let w = BasicWorkerBuilder::new(url)
+            .dp_config(rank, 4)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Sglang)
+            .api_key(key)
+            .health_config(no_health_check())
+            .build();
+        w.set_status(WorkerStatus::Ready);
+        Arc::new(w)
+    };
+    let s0 = mk("grpc://ord:1", 0, "k1");
+    let s1 = mk("grpc://ord:1", 1, "k1");
+    let s2 = mk("grpc://ord:1", 2, "k1");
+    let s3 = mk("grpc://ord:1", 3, "k1");
+    for w in [&s0, &s1, &s2, &s3] {
+        reg2.register(Arc::clone(w)).expect("reg ord");
+    }
+    on_request_endpoint_transport_failure(&s0, "connection lost");
+    // Replace s1 with a rekeyed worker before drain; give s2 fresh contact after failure time.
+    let s1_rekeyed = mk("grpc://ord:1", 1, "k2");
+    reg2.register_or_replace(Arc::clone(&s1_rekeyed));
+    advance(Duration::from_millis(5)).await;
+    on_contact(&s2);
+    cool_down_pending_siblings(&reg2, &s0);
+    assert_eq!(reads(&s1_rekeyed), [true; 3], "replaced sibling stays in");
+    assert_eq!(
+        reads(&s2),
+        [true; 3],
+        "contacted-after-failure sibling stays in"
+    );
+    assert_eq!(reads(&s3), [false; 3], "unchanged matching sibling cools");
+    pass(COOLDOWN).await;
+
+    // Triggering rank replaced with different key before drain -> slot_ptr_eq fails, cools nobody.
+    on_request_endpoint_transport_failure(&s0, "connection lost");
+    let s0_rekeyed = mk("grpc://ord:1", 0, "k2");
+    reg2.register_or_replace(Arc::clone(&s0_rekeyed));
+    cool_down_pending_siblings(&reg2, &s0_rekeyed);
+    assert_eq!(reads(&s3), [true; 3], "replaced origin cools nobody");
+    pass(COOLDOWN).await;
+
+    // Delayed drain past COOLDOWN_MS -> expired pending entry cools nobody.
+    on_request_endpoint_transport_failure(&s3, "connection lost");
+    advance(Duration::from_millis(COOLDOWN_MS + 1)).await;
+    cool_down_pending_siblings(&reg2, &s3);
+    assert_eq!(reads(&s2), [true; 3], "expired pending entry cools nobody");
+    pass(COOLDOWN).await;
+
+    // Panicking readiness observer on one sibling still cools the next sibling and arms all timers.
+    let reg3 = Arc::new(WorkerRegistry::new());
+    let p0 = mk("grpc://panic-dp:1", 0, "k1");
+    let p1 = mk("grpc://panic-dp:1", 1, "k1");
+    let p2 = mk("grpc://panic-dp:1", 2, "k1");
+    for w in [&p0, &p1, &p2] {
+        reg3.register(Arc::clone(w)).expect("reg panic");
+    }
+    let obs = runtime(&p1).register_readiness_observer(Arc::new(OnReady(|| {
+        panic!("sibling observer failed");
     })));
-    let panic_group = [Arc::clone(&p0), Arc::clone(&p1)];
+    on_request_endpoint_transport_failure(&p0, "connection lost");
     let unwound = catch_unwind(AssertUnwindSafe(|| {
-        on_request_transport_failure_with_siblings(&p0, "connection lost", |cool| {
-            cool(&panic_group);
-        });
+        cool_down_pending_siblings(&reg3, &p0);
     }));
     assert!(unwound.is_err());
     assert_eq!(reads(&p0), [false; 3]);
-    assert_eq!(reads(&p1), [false; 3], "sibling cooled before unwind");
-    assert_eq!(timers(), 2, "both ranks armed their own timers");
+    assert_eq!(reads(&p1), [false; 3]);
+    assert_eq!(
+        reads(&p2),
+        [false; 3],
+        "second sibling cooled before unwind"
+    );
     drop(obs);
     pass(COOLDOWN).await;
     assert_eq!(reads(&p0), [true; 3]);
     assert_eq!(reads(&p1), [true; 3]);
+    assert_eq!(reads(&p2), [true; 3]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_a_worker_manager_endpoint_failure_cools_only_its_own_rank() {
+    use crate::health::liveness::on_request_endpoint_transport_failure;
+
+    let mk = |rank: usize| -> Arc<dyn Worker> {
+        let w = BasicWorkerBuilder::new("grpc://no-mgr:1")
+            .dp_config(rank, 2)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Sglang)
+            .health_config(no_health_check())
+            .build();
+        w.set_status(WorkerStatus::Ready);
+        Arc::new(w)
+    };
+    let r0 = mk(0);
+    let r1 = mk(1);
+    let timers = || Handle::current().metrics().num_alive_tasks();
+    on_request_endpoint_transport_failure(&r0, "connect failed");
+    assert_eq!(reads(&r0), [false; 3], "failing rank cools as on main");
+    assert_eq!(reads(&r1), [true; 3], "without manager sibling stays in");
+    assert_eq!(timers(), 1);
+    pass(COOLDOWN).await;
+    assert_eq!(reads(&r0), [true; 3]);
+    assert!(
+        runtime(&r0).endpoint_cooldown.lock().is_none(),
+        "pending endpoint mark cleared on cooldown expiry"
+    );
     assert_eq!(timers(), 0);
 }
