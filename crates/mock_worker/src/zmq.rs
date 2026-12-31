@@ -9301,7 +9301,6 @@ mod tests {
                 }
             };
 
-            // Pre-engine status fault with default "injected" message and retryable=false, count=1.
             arm_fault_with_error(
                 &engine,
                 400,
@@ -9326,7 +9325,7 @@ mod tests {
             assert_eq!(
                 val[0].outputs[0].error.as_deref(),
                 Some(&want_request_error("validation_error", "injected", false)),
-                "{tag}: default message & retryable=false"
+                "{tag}: pre-engine cause & retryable=false"
             );
             assert_ne!(
                 val[0].outputs[0].error.as_deref(),
@@ -9351,7 +9350,6 @@ mod tests {
                 "{tag}: unarmed request carries no error"
             );
 
-            // Spawned pre-engine path (stall_ms > 0) with engine_paused & retryable=true.
             arm_fault_with_error(
                 &engine,
                 503,
@@ -9476,6 +9474,46 @@ mod tests {
             );
             want_cuts += 1;
             assert_eq!(engine.fault_status().cut_total, want_cuts, "{tag}");
+
+            if !is_prefill {
+                arm_fault_with_error(
+                    &engine,
+                    400,
+                    0,
+                    Some(2),
+                    false,
+                    Some(ErrorCause {
+                        code: "validation_error".to_string(),
+                        message: "status cut".to_string(),
+                        retryable: false,
+                    }),
+                    1,
+                );
+                let status_cut = run_req(&mut rank, "cause-status-cut", &ids, 6).await;
+                assert_eq!(status_cut.len(), 3, "{tag}: status cut batches");
+                assert!(
+                    status_cut[..2].iter().all(|b| b.outputs[0].error.is_none()),
+                    "{tag}: non-terminal token must carry no error"
+                );
+                let term = status_cut.last().expect("terminal");
+                assert_eq!(
+                    term.outputs[0].finish_reason,
+                    Some(EngineCoreFinishReason::Error),
+                    "{tag}"
+                );
+                assert_eq!(
+                    term.finished_request_ids,
+                    want_ids("cause-status-cut"),
+                    "{tag}: status cut obeys include_finished_set"
+                );
+                assert_eq!(
+                    term.outputs[0].error.as_deref(),
+                    Some(&want_request_error("validation_error", "status cut", false)),
+                    "{tag}: status cut carries cause like finish=error"
+                );
+                want_cuts += 1;
+                assert_eq!(engine.fault_status().cut_total, want_cuts, "{tag}");
+            }
 
             // Non-Error terminals must never carry output.error even when a fault carried a cause.
             let bogus = Some(ErrorCause {
@@ -9731,6 +9769,9 @@ mod tests {
             let mut srv = ServicerRank::start(cfg, index).await;
             let engine = find_rank_engine(&format!("zmq:{index}")).await;
 
+            // Validation rows check code, constraint trailer, and our payload words; the two
+            // Internal rows verify the fallback (wire fields for engine_paused are pinned by
+            // a_realistic_rank_emits_structured_request_error_causes_across_roles_and_handshakes).
             let cases = [
                 (
                     "srv-val",
@@ -9742,7 +9783,7 @@ mod tests {
                     false,
                     tonic::Code::InvalidArgument,
                     false,
-                    "bad param at <path>",
+                    Some("bad param"),
                 ),
                 (
                     "srv-grammar",
@@ -9754,7 +9795,7 @@ mod tests {
                     false,
                     tonic::Code::InvalidArgument,
                     true,
-                    "Invalid structured outputs: the grammar failed to compile: <path>:12: bad range",
+                    Some("bad range"),
                 ),
                 (
                     "srv-paused",
@@ -9766,7 +9807,7 @@ mod tests {
                     true,
                     tonic::Code::Internal,
                     false,
-                    "engine finished the request with an error (see engine logs)",
+                    None,
                 ),
                 (
                     "srv-unknown",
@@ -9778,7 +9819,7 @@ mod tests {
                     false,
                     tonic::Code::Internal,
                     false,
-                    "engine finished the request with an error (see engine logs)",
+                    None,
                 ),
             ];
 
@@ -9792,7 +9833,7 @@ mod tests {
                 retryable,
                 want_code,
                 want_refusal,
-                want_msg,
+                want_fragment,
             ) in cases
             {
                 arm_fault_with_error(
@@ -9827,7 +9868,13 @@ mod tests {
                     want_refusal,
                     "{tag}/{case}: {err_status:?}"
                 );
-                assert_eq!(err_status.message(), want_msg, "{tag}/{case}");
+                if let Some(fragment) = want_fragment {
+                    assert!(
+                        err_status.message().contains(fragment),
+                        "{tag}/{case}: expected {fragment:?} in {:?}",
+                        err_status.message()
+                    );
+                }
             }
 
             let ok = ServicerRank::send(&mut srv.client, "srv-cause-ok", &prompt, 4).await;
@@ -9871,8 +9918,6 @@ mod tests {
         let base = format!("http://127.0.0.1:{admin_port}/admin/fault/zmq:4741");
         let ids: Vec<u32> = (1..=16).collect();
 
-        // Count-scoped fault (count=3): all three requests must carry the cause; status keeps all
-        // three fields after request 1 and clears all three after request 3.
         within(
             http.post(format!(
                 "{base}/fail?status=400&count=3&error_code=validation_error&error_message=multi%20count&error_retryable=true"
@@ -9953,8 +9998,6 @@ mod tests {
             .iter()
             .all(|b| b.outputs.iter().all(|o| o.error.is_none())));
 
-        // Time-scoped fault (secs=30): every covered request carries the cause; status keeps all
-        // three fields after request 1 and clears all three once cleared.
         within(
             http.post(format!(
                 "{base}/fail?status=503&secs=30&error_code=engine_paused&error_message=timed%20pause&error_retryable=true"

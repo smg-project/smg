@@ -1327,6 +1327,25 @@ mod tests {
             })
         );
 
+        let paused_hint = fail_query(&query(&[
+            ("status", "503"),
+            ("error_code", "engine_paused"),
+            ("error_retryable", "true"),
+        ]))
+        .unwrap()
+        .expect("armed");
+        assert_eq!(
+            (paused_hint.status, paused_hint.error),
+            (
+                503,
+                Some(ErrorCause {
+                    code: "engine_paused".to_string(),
+                    message: "injected".to_string(),
+                    retryable: true,
+                }),
+            )
+        );
+
         let paused = fail_query(&query(&[
             ("status", "503"),
             ("error_code", "engine_paused"),

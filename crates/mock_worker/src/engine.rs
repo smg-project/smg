@@ -1607,20 +1607,22 @@ impl Engine {
     pub(crate) fn inject(&self) -> Option<Injected> {
         let faults = &self.shared.faults;
         let mut armed = faults.fail.lock().unwrap_or_else(|p| p.into_inner());
-        let fault = armed.as_ref()?.clone();
+        let fault = armed.take()?;
         let next_scope = match fault.scope {
-            FaultScope::Until(at) if Instant::now() >= at => {
-                *armed = None;
-                return None;
-            }
+            FaultScope::Until(at) if Instant::now() >= at => return None,
             FaultScope::Requests(n) => n
                 .checked_sub(1)
                 .filter(|left| *left > 0)
                 .map(FaultScope::Requests),
             scope => Some(scope),
         };
-        let error = fault.error.clone();
-        *armed = next_scope.map(|scope| RequestFault { scope, ..fault });
+        let error = if let Some(scope) = next_scope {
+            let error = fault.error.clone();
+            *armed = Some(RequestFault { scope, ..fault });
+            error
+        } else {
+            fault.error
+        };
         drop(armed);
         if !fault.stall.is_zero() {
             faults.stalled_total.fetch_add(1, Ordering::Relaxed);
