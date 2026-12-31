@@ -42,6 +42,12 @@ pub(super) struct WordArena {
     pub(super) cap_words: usize,
     pub(super) next: CachePadded<AtomicU64>,
     #[cfg(test)]
+    pub(super) compared: AtomicUsize,
+    #[cfg(test)]
+    pub(super) walk_restarts: AtomicUsize,
+    #[cfg(test)]
+    pub(super) claim_exists: AtomicUsize,
+    #[cfg(test)]
     pub(super) take_probes: AtomicUsize,
     #[cfg(test)]
     pub(super) take_scans: AtomicUsize,
@@ -56,6 +62,12 @@ impl WordArena {
             dir: (0..WORD_DIR).map(|_| OnceLock::new()).collect(),
             cap_words: WORD_CHUNK,
             next: CachePadded::new(AtomicU64::new(1)),
+            #[cfg(test)]
+            compared: AtomicUsize::new(0),
+            #[cfg(test)]
+            walk_restarts: AtomicUsize::new(0),
+            #[cfg(test)]
+            claim_exists: AtomicUsize::new(0),
             #[cfg(test)]
             take_probes: AtomicUsize::new(0),
             #[cfg(test)]

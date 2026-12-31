@@ -3,6 +3,7 @@ use std::{slice, sync::Arc};
 use openai_protocol::worker::{RuntimeType, WorkerStatus, WorkerType};
 use smg_worker::{
     identity::endpoint::endpoint_key,
+    labels::SHADOW_LABEL,
     pd::pairing::{PairingMismatch, PdPairing, PdPairingMode},
     test_support::{assert_metric, render_with_recorder},
 };
@@ -635,6 +636,22 @@ async fn a_pass_registers_the_spec_its_host_stamped() {
         spec.labels.get(DISCOVERY_SPEC_HASH_LABEL),
         Some(&worker.fingerprint())
     );
+}
+
+#[test]
+fn a_pass_leaves_a_shadow_worker_as_it_was_registered_and_counts_its_address() {
+    let (host, jobs) = TestHost::recording();
+    register_with_labels(&host, "http://10.0.0.1:8080", &[(SHADOW_LABEL, "new")]);
+    let listed = ["10.0.0.1:8080", "10.0.0.2:8080"].map(|url| published(url, url));
+
+    let page = scrape_of(pass(&desired_state_of(&listed), &host));
+
+    assert!(page.contains(r#"reason="conflict"} 1"#), "{page}");
+    let queued = jobs.queued();
+    let [Queued::Add { spec, .. }] = queued.as_slice() else {
+        panic!("one addition and nothing else: {queued:?}");
+    };
+    assert_eq!(spec.url, "10.0.0.2:8080");
 }
 
 #[tokio::test]

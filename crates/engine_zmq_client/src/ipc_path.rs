@@ -16,7 +16,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use futures::StreamExt;
 use zeromq::{Socket, ZmqResult};
 
 /// No engine is given a name that starts so.
@@ -53,10 +52,10 @@ type Bound = (UnixListener, IpcPath);
 /// A dropped zeromq socket unlinks the name it bound from a task nothing can wait for, so that
 /// unlink could remove `path` under a later socket. The listener therefore binds a reserved side
 /// name kept on disk until zeromq closes it, and `path` is a second link removed under a lock.
-pub(crate) async fn bind<S: Socket + 'static>(socket: &mut S, path: &Path) -> ZmqResult<()> {
+pub(crate) async fn bind<S: Socket + 'static>(socket: &mut S, path: &Path) -> ZmqResult<String> {
     #[expect(clippy::disallowed_methods, reason = "ends with socket or runtime")]
     tokio::spawn(attach(socket, path).await?);
-    Ok(())
+    Ok(format!("ipc://{}", path.display()))
 }
 
 /// Gives what is left to do: it waits for zeromq to drop `socket`, and then closes the listener.
@@ -75,11 +74,12 @@ async fn attach<S: Socket + 'static>(
         held.unlink_path().await;
         return Err(error);
     }
+    held.1 = None;
     std::mem::swap(socket.binds(), listening.binds());
     // zeromq ends what `socket` binds as it drops it, and that alone keeps this monitor open.
     std::mem::swap(socket.binds(), watch.binds());
     Ok(async move {
-        while dropped.next().await.is_some() {}
+        while futures::StreamExt::next(&mut dropped).await.is_some() {}
         close(held, listening).await;
     })
 }
@@ -89,9 +89,9 @@ async fn close<S: Socket>(mut held: IpcPath, listening: S) {
     listening.close().await;
 }
 
-/// A path, reserved side name, `(dev, ino)` file id, and live fd pin; drop removes both if ours.
+/// Public path, unhanded side name (cleared once zeromq owns it), `(dev, ino)`, and live fd pin.
 #[expect(dead_code, reason = "field 3 pins socket inode until drop")]
-struct IpcPath(Option<PathBuf>, PathBuf, FileId, UnixListener);
+struct IpcPath(Option<PathBuf>, Option<PathBuf>, FileId, UnixListener);
 
 async fn listen_beside(mut side_fn: impl FnMut() -> Result<PathBuf>, path: &Path) -> Result<Bound> {
     use ErrorKind::{AddrInUse, AlreadyExists, NotFound};
@@ -104,7 +104,7 @@ async fn listen_beside(mut side_fn: impl FnMut() -> Result<PathBuf>, path: &Path
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
     let dir = dir.unwrap_or_else(|| Path::new("."));
     let mut guard = lock(path, || tokio::time::sleep(PAUSE)).await?;
-    let (mut last, mut swept) = (Error::from(AddrInUse), false);
+    let (mut last, mut swept, mut sweep_err) = (Error::from(AddrInUse), false, None);
     for _ in 0..MAX_SIDE_ATTEMPTS {
         let side = side_fn()?;
         let mut res = listen_by(side.clone(), path, |p| fs::remove_file(p));
@@ -112,16 +112,15 @@ async fn listen_beside(mut side_fn: impl FnMut() -> Result<PathBuf>, path: &Path
             drop(guard);
             let (d, s) = (dir.to_path_buf(), side.clone());
             let h = tokio::task::spawn_blocking(move || sweep_dir(&d, Some(&s)));
-            swept = h.await.unwrap_or(false);
+            let (done, err) = h.await.unwrap_or_default();
+            (swept, sweep_err) = (done, sweep_err.or(err));
             guard = lock(path, || tokio::time::sleep(PAUSE)).await?;
             res = listen_by(side, path, |p| fs::remove_file(p));
         }
         match res {
             Ok(bound) => {
                 drop(guard);
-                if !swept {
-                    spawn_bg_sweep(dir.to_path_buf());
-                }
+                (!swept).then(|| spawn_bg_sweep(dir.to_path_buf()));
                 return Ok(bound);
             }
             Err(e) if matches!(e.kind(), AddrInUse | NotFound) => last = e,
@@ -129,20 +128,20 @@ async fn listen_beside(mut side_fn: impl FnMut() -> Result<PathBuf>, path: &Path
             Err(e) => return Err(e),
         }
     }
-    Err(last)
+    Err(sweep_err.unwrap_or(last))
 }
 
 fn listen_by(side: PathBuf, path: &Path, unlink: impl Fn(&Path) -> Result<()>) -> Result<Bound> {
     let listener = UnixListener::bind(&side)?;
-    let linked = fs::symlink_metadata(&side).and_then(|meta| {
+    let linked = fs::symlink_metadata(&side).and_then(|m| {
         // Set sticky bit so systemd-tmpfiles keeps the public link (absent from /proc/net/unix).
         #[cfg(target_os = "linux")]
-        fs::set_permissions(&side, fs::Permissions::from_mode(sticky_mode(meta.mode())))?;
-        let pin = listener.try_clone()?;
+        fs::set_permissions(&side, fs::Permissions::from_mode(sticky_mode(m.mode())))?;
+        let (pin, p) = (listener.try_clone()?, Some(path.into()));
         fs::hard_link(&side, path)?;
-        Ok(IpcPath(Some(path.into()), side.clone(), id_of(&meta), pin))
+        Ok(IpcPath(p, Some(side.clone()), (m.dev(), m.ino()), pin))
     });
-    let held = linked.inspect_err(|_| warn_stays(&side, unlink(&side)))?;
+    let held = linked.inspect_err(|_| drop(warn_stays(&side, unlink(&side))))?;
     Ok((listener, held))
 }
 
@@ -162,19 +161,9 @@ fn side_names(path: &Path) -> impl FnMut() -> Result<PathBuf> {
 
 struct SweepSlot(Option<PathBuf>);
 
-impl SweepSlot {
-    fn finish(mut self, until: Instant) {
-        if let Some(dir) = self.0.take() {
-            SWEEPS.lock().insert(dir, Some(until));
-        }
-    }
-}
-
 impl Drop for SweepSlot {
     fn drop(&mut self) {
-        if let Some(dir) = self.0.take() {
-            SWEEPS.lock().remove(&dir);
-        }
+        let _ = self.0.take().map(|d| SWEEPS.lock().remove(&d));
     }
 }
 
@@ -184,10 +173,11 @@ fn spawn_bg_sweep(dir: PathBuf) {
     if !map.contains_key(&dir) {
         map.insert(dir.clone(), None);
         drop(map);
-        let slot = SweepSlot(Some(dir.clone()));
+        let mut slot = SweepSlot(Some(dir.clone()));
         tokio::task::spawn_blocking(move || {
             sweep_dir(&dir, None);
-            slot.finish(Instant::now() + Duration::from_secs(5));
+            let until = Instant::now() + Duration::from_secs(5);
+            let _ = slot.0.take().map(|d| SWEEPS.lock().insert(d, Some(until)));
         });
     }
 }
@@ -197,74 +187,93 @@ fn is_side_name(name: &std::ffi::OsStr) -> bool {
     b.is_some_and(|h| (1..=16).contains(&h.len()) && h.iter().all(u8::is_ascii_hexdigit))
 }
 
-/// Identifies a listener-less Unix socket. Datagram `connect` returns `EPROTOTYPE` on any live
-/// stream socket without waking `accept()`, and `ECONNREFUSED` only when no listener exists.
-fn dead_id(path: &Path) -> Option<(FileId, u64)> {
+fn own_socket(path: &Path, uid: u32) -> Option<(FileId, u64)> {
     let m = fs::symlink_metadata(path).ok()?;
-    m.file_type().is_socket().then_some(())?;
-    let e = UnixDatagram::unbound().ok()?.connect(path).err()?;
-    (e.kind() == ErrorKind::ConnectionRefused).then(|| (id_of(&m), m.nlink()))
+    (m.file_type().is_socket() && m.uid() == uid).then(|| ((m.dev(), m.ino()), m.nlink()))
 }
 
-fn sweep_dir(dir: &Path, collided: Option<&Path>) -> bool {
-    let Ok(entries) = fs::read_dir(dir) else {
-        let _ = collided.and_then(|s| reclaim_dead_side(s, &[]));
-        return false;
+/// Identifies a listener-less Unix socket owned by `uid`. Datagram `connect` returns `EPROTOTYPE`
+/// on any live stream socket without waking `accept()`, and `ECONNREFUSED` only when dead.
+fn dead_id(path: &Path, uid: u32) -> Option<(FileId, u64)> {
+    let pair = own_socket(path, uid)?;
+    let e = UnixDatagram::unbound().ok()?.connect(path).err()?;
+    (e.kind() == ErrorKind::ConnectionRefused).then_some(pair)
+}
+
+fn sweep_dir(dir: &Path, collided: Option<&Path>) -> (bool, Option<Error>) {
+    match tokio::net::UnixStream::pair().and_then(|(s, _)| s.peer_cred()) {
+        Ok(cred) => sweep_dir_with(dir, collided, cred.uid(), |p| fs::read_dir(p)),
+        Err(e) => (false, Some(warn_err(dir, e))),
+    }
+}
+
+type DirRead = fn(&Path) -> Result<fs::ReadDir>;
+
+fn sweep_dir_with(d: &Path, col: Option<&Path>, uid: u32, read: DirRead) -> (bool, Option<Error>) {
+    if !fs::symlink_metadata(d).is_ok_and(|m| m.is_dir() && m.uid() == uid) {
+        return (false, None);
+    }
+    let Ok(entries) = read(d) else {
+        let err = col.and_then(|s| reclaim_dead_side(s, &[], uid).err());
+        return (false, err);
     };
     let (mut sides, mut pubs) = (Vec::new(), std::collections::HashMap::<_, Vec<_>>::new());
     for (p, n) in entries.flatten().map(|e| (e.path(), e.file_name())) {
-        if let Ok(m) = fs::symlink_metadata(&p) {
-            if !m.file_type().is_socket() {
-                continue;
-            }
+        if let Some((id, nlink)) = own_socket(&p, uid) {
             if is_side_name(&n) {
-                sides.push((p, id_of(&m)));
-            } else if m.nlink() >= 2 && !n.as_encoded_bytes().starts_with(OWN_NAME.as_bytes()) {
-                pubs.entry(id_of(&m)).or_default().push(p);
+                sides.push((p, id));
+            } else if nlink >= 2 && !n.as_encoded_bytes().starts_with(OWN_NAME.as_bytes()) {
+                pubs.entry(id).or_default().push(p);
             }
         }
     }
-    for (side, id) in sides {
-        reclaim_dead_side(&side, pubs.get(&id).map_or(&[], Vec::as_slice));
-    }
-    true
+    let err = sides.into_iter().fold(None, |err, (s, id)| {
+        let e = reclaim_dead_side(&s, pubs.get(&id).map_or(&[], Vec::as_slice), uid).err();
+        err.or(e)
+    });
+    (true, err)
 }
 
-fn reclaim_dead_side(side: &Path, siblings: &[PathBuf]) -> Option<()> {
-    is_side_name(side.file_name()?).then(|| dead_id(side))??;
-    let _side = try_lock_once(&lock_name(side)).ok()??;
-    let (id, _) = dead_id(side)?;
+fn reclaim_dead_side(side: &Path, siblings: &[PathBuf], uid: u32) -> Result<bool> {
+    let lk = |n: PathBuf| try_lock_once(&n).map_err(|e| warn_err(&n, e));
+    let ok = side.file_name().is_some_and(is_side_name) && dead_id(side, uid).is_some();
+    let got = ok.then(|| lk(lock_name(side))).transpose()?.flatten();
+    let Some((_s, (id, _))) = got.and_then(|l| dead_id(side, uid).map(|d| (l, d))) else {
+        return Ok(false);
+    };
+    let rm = |p: &Path, ok: bool| ok.then(|| warn_stays(p, unlink_own(p, id))).transpose();
     for p in siblings {
-        let _pub = try_lock_once(&lock_name(p)).ok()??;
-        let _ = dead_id(p).filter(|d| d.0 == id).map(|_| unlink_own(p, id));
+        let Some(_p) = lk(lock_name(p))? else {
+            return Ok(false);
+        };
+        rm(p, dead_id(p, uid).map(|d| d.0) == Some(id))?;
     }
-    dead_id(side).filter(|&pair| pair == (id, 1))?;
-    unlink_own(side, id).ok()
+    Ok(rm(side, dead_id(side, uid) == Some((id, 1)))?.is_some())
 }
 
 impl IpcPath {
     async fn unlink_path(&mut self) {
-        if let Some(path) = &self.0 {
-            let removed = remove_at(path, self.2, || tokio::time::sleep(PAUSE)).await;
-            warn_stays(path, removed);
+        if let Some(p) = &self.0 {
+            let _ = warn_stays(p, remove_at(p, self.2, || tokio::time::sleep(PAUSE)).await);
             self.0 = None;
         }
     }
 }
 
-async fn remove_at<F: Future>(p: &Path, id: FileId, pause: impl FnMut() -> F) -> Result<()> {
-    let _lock = lock(p, pause).await?;
+async fn remove_at<F: Future>(p: &Path, id: FileId, f: impl FnMut() -> F) -> Result<()> {
+    let _lock = lock(p, f).await?;
     unlink_own(p, id)
 }
 
 impl Drop for IpcPath {
     fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            let name = lock_name(&path);
-            let got = try_lock_once(&name).and_then(|h| h.ok_or_else(|| lock_busy(&name)));
-            warn_stays(&path, got.and_then(|_l| unlink_own(&path, self.2)));
+        if let Some(p) = self.0.take() {
+            let n = lock_name(&p);
+            let got = try_lock_once(&n).and_then(|h| h.ok_or_else(|| lock_busy(&n)));
+            let _ = warn_stays(&p, got.and_then(|_l| unlink_own(&p, self.2)));
         }
-        warn_stays(&self.1, unlink_own(&self.1, self.2));
+        let s = self.1.take();
+        let _ = s.map(|s| warn_stays(&s, unlink_own(&s, self.2)));
     }
 }
 
@@ -281,13 +290,13 @@ fn lock_busy(name: &Path) -> Error {
 
 /// Held by every bind and removal of `path`, in any process: a removal without it could take the
 /// file of a socket bound after the removal looked. Whoever does not get it does nothing.
-async fn lock<F: Future>(path: &Path, mut pause: impl FnMut() -> F) -> Result<OwnFile> {
+async fn lock<F: Future>(path: &Path, mut f: impl FnMut() -> F) -> Result<OwnFile> {
     let name = lock_name(path);
     for _ in 0..MAX_WAITS {
         if let Some(own) = try_lock_once(&name)? {
             return Ok(own);
         }
-        pause().await;
+        f().await;
     }
     Err(lock_busy(&name))
 }
@@ -312,34 +321,33 @@ fn adopt_lock(name: &Path, file: File) -> Result<Option<OwnFile>> {
         res => res?,
     }
     let meta = file.metadata()?;
-    let bad = |k, m: &str| Err(Error::new(k, format!("{}: {m}", name.display())));
+    let bad = |k, m: &str| Error::new(k, format!("{}: {m}", name.display()));
     match file_at(name) {
-        Ok(id) if id == id_of(&meta) => {}
-        Err(e) if e.kind() != ErrorKind::NotFound => return bad(e.kind(), &e.to_string()),
+        Ok(id) if id == (meta.dev(), meta.ino()) => {}
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(bad(e.kind(), &e.to_string())),
         _ => return Ok(None),
     }
     let mut tag = Vec::new();
     if meta.is_file() {
         Read::take(&file, LOCK_MAGIC.len() as u64 + 1).read_to_end(&mut tag)?;
     }
-    if tag != LOCK_MAGIC {
-        return bad(ErrorKind::AlreadyExists, "not a lock file of this gateway");
-    }
-    Ok(Some(OwnFile(name.to_path_buf(), file)))
+    let ok = tag == LOCK_MAGIC;
+    ok.then(|| Some(OwnFile(name.to_path_buf(), file)))
+        .ok_or_else(|| bad(ErrorKind::AlreadyExists, "not a lock file of this gateway"))
 }
 
 fn create_lock(name: &Path) -> Result<Option<OwnFile>> {
     let r = RandomState::new().hash_one(std::process::id());
     let tmp = name.with_file_name(format!("{OWN_NAME}tmp-{r:016x}"));
-    let mut file = lock_options().create_new(true).mode(0o600).open(&tmp)?;
-    let mut linked = file.write_all(LOCK_MAGIC);
-    linked = linked.and_then(|()| file.try_lock().map_err(Error::from));
-    linked = linked.and_then(|()| fs::hard_link(&tmp, name));
-    warn_stays(&tmp, fs::remove_file(&tmp));
-    match linked {
-        Ok(()) => Ok(Some(OwnFile(name.to_path_buf(), file))),
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(None),
-        Err(error) => Err(error),
+    let mut f = lock_options().create_new(true).mode(0o600).open(&tmp)?;
+    let mut r = f.write_all(LOCK_MAGIC);
+    r = r.and_then(|()| f.try_lock().map_err(Error::from));
+    r = r.and_then(|()| fs::hard_link(&tmp, name));
+    let _ = warn_stays(&tmp, fs::remove_file(&tmp));
+    match r {
+        Ok(()) => Ok(Some(OwnFile(name.to_path_buf(), f))),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
@@ -348,35 +356,33 @@ struct OwnFile(PathBuf, File);
 
 impl Drop for OwnFile {
     fn drop(&mut self) {
-        let own = self.1.metadata().map(|m| id_of(&m));
-        warn_stays(&self.0, own.and_then(|id| unlink_own(&self.0, id)));
+        let own = self.1.metadata().map(|m| (m.dev(), m.ino()));
+        let _ = warn_stays(&self.0, own.and_then(|id| unlink_own(&self.0, id)));
     }
 }
 
-fn unlink_own(path: &Path, own: FileId) -> Result<()> {
-    if file_at(path)? == own {
-        fs::remove_file(path)?;
-    }
-    Ok(())
+fn unlink_own(p: &Path, own: FileId) -> Result<()> {
+    let same = file_at(p)? == own;
+    same.then(|| fs::remove_file(p)).transpose().map(|_| ())
 }
 
-fn warn_stays(path: &Path, removed: Result<()>) {
-    if let Some(error) = removed.err().filter(|e| e.kind() != ErrorKind::NotFound) {
-        tracing::warn!(path = %path.display(), %error, "a file beside an ipc socket stays");
-    }
+fn warn_err(path: &Path, error: Error) -> Error {
+    tracing::warn!(path = %path.display(), %error, "a file beside an ipc socket stays");
+    error
+}
+
+fn warn_stays(path: &Path, res: Result<()>) -> Result<()> {
+    let err = res.err().filter(|e| e.kind() != ErrorKind::NotFound);
+    err.map_or(Ok(()), |e| Err(warn_err(path, e)))
 }
 
 fn file_at(path: &Path) -> Result<FileId> {
-    fs::symlink_metadata(path).map(|file| id_of(&file))
+    fs::symlink_metadata(path).map(|m| (m.dev(), m.ino()))
 }
 
 #[cfg(target_os = "linux")]
 fn sticky_mode(mode: u32) -> u32 {
     mode | 0o1000
-}
-
-fn id_of(file: &fs::Metadata) -> FileId {
-    (file.dev(), file.ino())
 }
 
 #[cfg(test)]

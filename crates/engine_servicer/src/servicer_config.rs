@@ -98,9 +98,8 @@ impl ServicerConfig {
             ));
         } else if is_invalid_ipc(&self.handshake_address) {
             return Err(invalid("handshake_address has an invalid ipc:// path"));
-        } else {
-            zmq_handshake_address(&self.ipc_base_url, None)
-                .map_err(ServicerError::InvalidConfig)?;
+        } else if let Err(err) = zmq_handshake_address(&self.ipc_base_url, None) {
+            return Err(ServicerError::InvalidConfig(err));
         }
         if self.engine_count == 0 {
             return Err(invalid("engine_count must be positive"));

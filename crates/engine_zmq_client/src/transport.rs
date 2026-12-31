@@ -243,8 +243,9 @@ pub async fn connect_handshake(
 
     // 1. Bind shared input/output sockets first so every engine receives the
     //    same data-plane addresses during handshake.
+    let local = bind_local_sockets(local_input_address, local_output_address);
     let (input_address, mut input_socket, output_address, output_socket) =
-        bind_local_sockets(local_input_address, local_output_address).await?;
+        clock.wait("bind", local).await??;
     let input_events = input_socket.monitor();
     info!(%input_address, %output_address, "bound local transport sockets");
 
@@ -263,7 +264,8 @@ pub async fn connect_handshake(
     let payload = Bytes::from(encode_msgpack(&init_message)?);
 
     let mut handshake_socket = RouterSocket::new();
-    bind_socket(&mut handshake_socket, handshake_address).await?;
+    let hs = bind_socket(&mut handshake_socket, handshake_address);
+    clock.wait("handshake bind", hs).await??;
 
     let mut engines: BTreeMap<EngineId, EngineStartupState> = BTreeMap::new();
     let mut ready_owed = 0_usize;
@@ -393,10 +395,7 @@ async fn bind_local_sockets(
 async fn bind_socket<S: Socket + 'static>(socket: &mut S, address: &str) -> Result<String> {
     let bound = match address.strip_prefix("ipc://") {
         #[cfg(unix)]
-        Some(path) => {
-            crate::ipc_path::bind(socket, path.as_ref()).await?;
-            address.to_string()
-        }
+        Some(p) => crate::ipc_path::bind(socket, p.as_ref()).await?,
         _ => socket.bind(address).await?.to_string(),
     };
     #[cfg(any(test, feature = "test-util"))]

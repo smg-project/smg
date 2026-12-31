@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::Context as _;
@@ -668,6 +668,12 @@ async fn http_delivers_the_scripted_text_as_frames_and_as_one_body() {
         })
     };
 
+    let now_secs = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+    };
+    let before_stream = now_secs();
     let streamed = http
         .post(format!("{base}/v1/chat/completions"))
         .json(&chat(true))
@@ -680,7 +686,17 @@ async fn http_delivers_the_scripted_text_as_frames_and_as_one_body() {
         .get("content-type")
         .is_some_and(|v| v.to_str().unwrap_or("").starts_with("text/event-stream")));
     let frames = sse_data(&streamed.text().await.expect("body")).expect("the data frames");
-    let chunk = |choice: Value| json!({"id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 0, "model": MODEL, "choices": [choice]});
+    let after_stream = now_secs();
+    assert_eq!(frames.len(), 5, "{frames:?}");
+    let first_frame: Value = serde_json::from_str(&frames[0]).expect("a JSON frame");
+    let stream_created = first_frame["created"]
+        .as_u64()
+        .expect("stream created timestamp");
+    assert!(
+        (before_stream..=after_stream).contains(&stream_created),
+        "stream created {stream_created} outside [{before_stream}, {after_stream}]"
+    );
+    let chunk = |choice: Value| json!({"id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": stream_created, "model": MODEL, "choices": [choice]});
     let logprob = |token: &str, value: f64| json!({"content": [{"token": token, "logprob": value, "bytes": null, "top_logprobs": []}]});
     let usage = json!({"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5, "prompt_tokens_details": {"cached_tokens": 1}});
     let finish =
@@ -694,7 +710,6 @@ async fn http_delivers_the_scripted_text_as_frames_and_as_one_body() {
         ),
         finish,
     ];
-    assert_eq!(frames.len(), 5, "{frames:?}");
     for (frame, expected) in frames.iter().zip(&expected) {
         let frame: Value = serde_json::from_str(frame).expect("a JSON frame");
         assert_eq!(&frame, expected);
@@ -702,11 +717,12 @@ async fn http_delivers_the_scripted_text_as_frames_and_as_one_body() {
     let usage_chunk: Value = serde_json::from_str(&frames[3]).expect("a JSON frame");
     assert_eq!(
         usage_chunk,
-        json!({"id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 0, "model": MODEL, "choices": [], "usage": usage}),
+        json!({"id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": stream_created, "model": MODEL, "choices": [], "usage": usage}),
         "the usage rides in a chunk of its own after the finish frame"
     );
     assert_eq!(frames[4], "[DONE]");
 
+    let before_whole = now_secs();
     let whole: Value = http
         .post(format!("{base}/v1/chat/completions"))
         .json(&chat(false))
@@ -716,10 +732,16 @@ async fn http_delivers_the_scripted_text_as_frames_and_as_one_body() {
         .json()
         .await
         .expect("body json");
+    let after_whole = now_secs();
+    let whole_created = whole["created"].as_u64().expect("whole created timestamp");
+    assert!(
+        (before_whole..=after_whole).contains(&whole_created),
+        "whole created {whole_created} outside [{before_whole}, {after_whole}]"
+    );
     assert_eq!(
         whole,
         json!({
-            "id": "chatcmpl-mock", "object": "chat.completion", "created": 0, "model": MODEL,
+            "id": "chatcmpl-mock", "object": "chat.completion", "created": whole_created, "model": MODEL,
             "choices": [{
                 "index": 0,
                 "message": {"role": "assistant", "content": "Hello world"},

@@ -3858,16 +3858,15 @@ impl Tickets {
         &self,
         gateway: GatewayId,
         session: Option<u64>,
-    ) -> (Arc<Turned>, Option<Arc<Notify>>) {
+        replaced: impl FnOnce() -> bool,
+    ) -> Option<(Arc<Turned>, Arc<Notify>)> {
         let mut file = self.file.lock();
+        if replaced() || session == Some(0) {
+            return None;
+        }
         let turned = Arc::clone(file.turned.entry(gateway).or_default());
         let wake = match session {
-            Some(session) => {
-                let Some(wake) = turned.attach(session) else {
-                    return (turned, None);
-                };
-                wake
-            }
+            Some(session) => turned.attach(session)?,
             None => turned.wake(),
         };
         let theirs = gateway != GatewayId::LOCAL;
@@ -3882,21 +3881,43 @@ impl Tickets {
         if turned.also(file.tickets.iter().filter_map(stands)) || named(&turned) {
             file.turned.wakes.push(WakeOne::Turned(Arc::clone(&wake)));
         }
-        (turned, Some(wake))
+        Some((turned, wake))
+    }
+
+    #[cfg(all(test, feature = "controller"))]
+    pub(crate) fn has_turned(&self, gateway: GatewayId) -> bool {
+        self.file.lock().turned.get(&gateway).is_some()
     }
 
     #[cfg(test)]
     pub(crate) fn turned_of(&self, gateway: GatewayId) -> Arc<Turned> {
-        self.attach_turned(gateway, None).0
+        self.attach_turned(gateway, None, || false)
+            .expect("unconditional attach")
+            .0
     }
 
-    #[cfg(feature = "controller")]
+    #[cfg(all(test, feature = "controller"))]
     pub(crate) fn turned_for_session(
         &self,
         gateway: GatewayId,
         session: u64,
     ) -> (Arc<Turned>, Option<Arc<Notify>>) {
-        self.attach_turned(gateway, Some(session))
+        match self.turned_for_session_unless(gateway, session, || false) {
+            Some((turned, wake)) => (turned, Some(wake)),
+            None => (Arc::default(), None),
+        }
+    }
+
+    /// Attaches a session notifier unless `replaced` holds under `Tickets::file`, so a superseded
+    /// session resuming after `let_go` never recreates a `Turned` entry for a swept gateway.
+    #[cfg(feature = "controller")]
+    pub(crate) fn turned_for_session_unless(
+        &self,
+        gateway: GatewayId,
+        session: u64,
+        replaced: impl FnOnce() -> bool,
+    ) -> Option<(Arc<Turned>, Arc<Notify>)> {
+        self.attach_turned(gateway, Some(session), replaced)
     }
 
     #[cfg(any(test, feature = "controller"))]
@@ -4528,17 +4549,33 @@ impl InProcess {
     }
 
     #[cfg(all(test, feature = "controller"))]
+    pub(crate) fn has_turned(&self, gateway: GatewayId) -> bool {
+        self.tickets.has_turned(gateway)
+    }
+
+    #[cfg(all(test, feature = "controller"))]
     pub(crate) fn turned_of(&self, gateway: GatewayId) -> Arc<Turned> {
         self.tickets.turned_of(gateway)
     }
 
-    #[cfg(feature = "controller")]
+    #[cfg(all(test, feature = "controller"))]
     pub(crate) fn turned_for_session(
         &self,
         gateway: GatewayId,
         session: u64,
     ) -> (Arc<Turned>, Option<Arc<Notify>>) {
         self.tickets.turned_for_session(gateway, session)
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn turned_for_session_unless(
+        &self,
+        gateway: GatewayId,
+        session: u64,
+        replaced: impl FnOnce() -> bool,
+    ) -> Option<(Arc<Turned>, Arc<Notify>)> {
+        self.tickets
+            .turned_for_session_unless(gateway, session, replaced)
     }
 
     #[cfg(feature = "controller")]

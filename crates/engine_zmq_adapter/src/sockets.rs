@@ -82,28 +82,24 @@ pub(crate) fn zmq_socket_addresses(
     }
     let input = format!("ipc://{path}-in.sock");
     let output = format!("ipc://{path}-out.sock");
-    [handshake.as_str(), &input, &output]
-        .into_iter()
-        .try_for_each(validate_ipc)?;
+    validate_ipc(&handshake)?;
+    validate_ipc(&input)?;
+    validate_ipc(&output)?;
     Ok((handshake, input, output))
 }
 
 fn validate_ipc(address: &str) -> Result<(), String> {
-    let Some(path) = address.strip_prefix("ipc://").map(Path::new) else {
-        return Ok(());
-    };
-    let shown = masked(address);
-    let Some(name) = path.file_name() else {
-        return Err("ipc:// socket address must include a socket path".to_string());
-    };
-    if name.as_encoded_bytes().starts_with(b".smg-") {
-        return Err(format!("reserved '.smg-' ipc:// name: '{shown}'"));
-    }
-    #[cfg(unix)]
-    if SocketAddr::from_pathname(path).is_err()
-        || SocketAddr::from_pathname(path.with_file_name(".smg-0")).is_err()
-    {
-        return Err(format!("ipc:// path has no room for '.smg-?': '{shown}'"));
+    if let Some(p) = address.strip_prefix("ipc://").map(Path::new) {
+        let (shown, n) = (masked(address), p.file_name());
+        if n.is_none_or(|n| n.as_encoded_bytes().starts_with(b".smg-")) {
+            return Err(format!("bad/reserved '.smg-' ipc:// '{shown}'"));
+        }
+        #[cfg(unix)]
+        if SocketAddr::from_pathname(p).is_err()
+            || SocketAddr::from_pathname(p.with_file_name(".smg-0")).is_err()
+        {
+            return Err(format!("ipc:// path has no room for '.smg-?': '{shown}'"));
+        }
     }
     Ok(())
 }

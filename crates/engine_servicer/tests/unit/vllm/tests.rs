@@ -5340,6 +5340,8 @@ async fn a_stop_during_the_handshake_wait_releases_the_handshake_endpoint() {
 
 #[tokio::test]
 async fn a_stop_leaves_no_socket_file_and_the_next_start_keeps_its_own() {
+    use std::os::unix::net::UnixStream;
+
     let dir = tempfile::tempdir().unwrap();
     let handshake = handshake_address(dir.path());
     for connected in [false, true].repeat(10) {
@@ -5358,9 +5360,19 @@ async fn a_stop_leaves_no_socket_file_and_the_next_start_keeps_its_own() {
         server.stop(Duration::from_secs(5)).unwrap();
         let left: Vec<_> = fs::read_dir(dir.path())
             .unwrap()
-            .map(|file| file.unwrap().file_name())
+            .map(|file| file.unwrap().file_name().into_string().unwrap())
             .collect();
-        assert!(left.is_empty(), "connected: {connected}, left: {left:?}");
+        let public: Vec<_> = left.iter().filter(|n| !n.starts_with(".smg-")).collect();
+        assert!(
+            public.is_empty(),
+            "connected: {connected}, public left: {public:?}"
+        );
+        for side in &left {
+            assert!(
+                UnixStream::connect(dir.path().join(side)).is_err(),
+                "connected: {connected}, live side left: {side}"
+            );
+        }
         drop(engine);
     }
 }

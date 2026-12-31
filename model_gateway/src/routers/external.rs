@@ -21,7 +21,10 @@ use smg_external_router::{
     ExternalContext, ExternalRouter, ExternalRouterSpec, RetryConfig,
 };
 use smg_grand_central::engine::TokenCharge;
-use smg_worker::identity::basic::{RuntimeType, Worker, WorkerLoadGuard};
+use smg_worker::{
+    identity::basic::{RuntimeType, Worker, WorkerLoadGuard},
+    labels::shadow_set,
+};
 
 use super::{
     common::{
@@ -223,7 +226,10 @@ impl WorkerSource for GatewayWorkers {
         self.registry
             .get_all()
             .into_iter()
-            .filter(|w| w.metadata().spec.runtime_type == RuntimeType::External)
+            .filter(|w| {
+                w.metadata().spec.runtime_type == RuntimeType::External
+                    && shadow_set(w.as_ref()).is_none()
+            })
             .map(GatewayWorker::handle)
             .collect()
     }

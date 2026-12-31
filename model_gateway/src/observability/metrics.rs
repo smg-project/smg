@@ -3,7 +3,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::{
     borrow::Cow,
     collections::HashMap,
-    sync::{atomic::Ordering, Arc},
+    sync::{atomic::Ordering, Arc, LazyLock},
     time::Duration,
 };
 
@@ -11,17 +11,19 @@ use llm_tokenizer::{
     cache::{cache_activity_stats, CacheActivityStats},
     decode_activity_stats, encode_fallbacks, encode_path_loads,
 };
-use metrics::{counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram};
+use metrics::{
+    counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram, Label,
+};
 use metrics_exporter_prometheus::{
     DistributionBuilder, Matcher, PrometheusBuilder, PrometheusHandle,
 };
 use metrics_util::parse_quantiles;
 use parking_lot::Mutex;
-use smg_external_router::metrics::Metrics as RouterMetrics;
 pub use smg_external_router::metrics::{
     bool_to_static_str, error_reason_from_status, intern_model_label, intern_tool_label,
     metrics_labels, STREAMING_FALSE, STREAMING_TRUE,
 };
+use smg_external_router::metrics::{BoundedLabels, Metrics as RouterMetrics};
 use smg_grand_central::engine::{
     DecisionEngine, InProcess, ShadowKind, ShadowSide, POLICY_FAULTS_HELP, POLICY_FAULTS_TOTAL,
     POLICY_FAULT_KINDS,
@@ -1354,8 +1356,8 @@ pub struct LocalStopAbort<'a> {
 /// What [`Metrics::record_streaming_metrics`] records for one answer.
 #[derive(Default)]
 pub struct StreamingMetricsParams<'a> {
-    /// The ID on the answer's log line, the one of its `grpc_execute` span. `None` writes no line,
-    /// as for a stream that ended without its token counts.
+    /// The ID on the answer's log line: over gRPC the one of its `grpc_execute` span, over HTTP the
+    /// request's own. `None` writes no line, as for a gRPC stream that ended without its token counts.
     pub request_id: Option<&'a str>,
     pub router_type: &'static str,
     pub backend_type: &'static str,
@@ -1366,6 +1368,7 @@ pub struct StreamingMetricsParams<'a> {
     /// Supply with `dispatch_wait`, subtracting only time spent waiting for the client upload.
     pub dispatch_wait_after_body: Option<Duration>,
     pub generation_duration: Duration,
+    /// `None` where it is not known. Then an `output_tokens` of 0 is left out too.
     pub input_tokens: Option<u64>,
     pub cached_tokens: Option<u64>,
     pub output_tokens: u64,
@@ -1925,7 +1928,7 @@ impl Metrics {
                 duration_us = generation_duration.as_micros() as u64,
                 input_tokens,
                 cached_tokens,
-                output_tokens,
+                output_tokens = (input_tokens.is_some() || output_tokens > 0).then_some(output_tokens),
                 "generation finished"
             );
         }
@@ -1934,8 +1937,10 @@ impl Metrics {
         }
 
         let tpot = ttft.and_then(|ttft| {
-            (output_tokens > 1)
-                .then(|| generation_duration.saturating_sub(ttft) / (output_tokens as u32 - 1))
+            let later_tokens = u32::try_from(output_tokens).ok()?.checked_sub(1)?;
+            generation_duration
+                .saturating_sub(ttft)
+                .checked_div(later_tokens)
         });
 
         let model = || intern_model_label(model_id);
@@ -2249,21 +2254,33 @@ impl Metrics {
         handles::SPECS_APPLIED.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(crate) fn record_copy_dropped(binding: u32, reason: &'static str) {
-        let binding = binding.min(15).to_string();
-        counter!("smg_mirror_dropped_total", "binding" => binding, "reason" => reason).increment(1);
+    fn copied_labels((binding, set): (u32, &str)) -> Vec<Label> {
+        static SETS: LazyLock<BoundedLabels> = LazyLock::new(|| BoundedLabels::new(1024));
+        let binding = Label::new("binding", binding.min(15).to_string());
+        let set = (!set.is_empty()).then(|| Label::new("set", SETS.intern(set)));
+        std::iter::once(binding).chain(set).collect()
+    }
+
+    pub(crate) fn record_copy_dropped(of: (u32, &str), reason: &'static str) {
+        let mut labels = Self::copied_labels(of);
+        labels.push(Label::new("reason", reason));
+        counter!("smg_mirror_dropped_total", labels).increment(1);
     }
 
     pub(crate) fn record_mirror_answer(
         model_id: &str,
-        binding: u32,
+        of: (u32, &str),
         side: &'static str,
         (outcome, times): (&'static str, Option<(Option<Duration>, Duration)>),
     ) {
-        let (m, b) = (intern_model_label(model_id), binding.min(15).to_string());
-        counter!("smg_mirror_answers_total", "model" => m.clone(), "binding" => b.clone(), "side" => side, "outcome" => outcome).increment(1);
+        let mut labels = vec![Label::new("model", intern_model_label(model_id))];
+        labels.extend(Self::copied_labels(of));
+        labels.push(Label::new("side", side));
+        let mut answers = labels.clone();
+        answers.push(Label::new("outcome", outcome));
+        counter!("smg_mirror_answers_total", answers).increment(1);
         let Some((ttft, whole)) = times else { return };
-        let h = |n| histogram!(n, "model" => m.clone(), "binding" => b.clone(), "side" => side);
+        let h = |n| histogram!(n, labels.clone());
         h("smg_mirror_duration_seconds").record(whole.as_secs_f64());
         if let Some(ttft) = ttft {
             h("smg_mirror_first_token_seconds").record(ttft.as_secs_f64());

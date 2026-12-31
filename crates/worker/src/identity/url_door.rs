@@ -112,8 +112,7 @@ pub fn worker_url_refusal_under(url: &str, settings: DoorSettings) -> Option<Url
                 "ipc:// worker URL must include a socket path",
             ));
         }
-        let derived = format!("{path}-out.sock");
-        let s = std::path::Path::new(&derived);
+        let s = std::path::PathBuf::from(format!("{path}-out.sock"));
         let refuse = |r| Some(UrlRefusal::new(named_in_a_refusal(url), r));
         let n = s.file_name();
         if n.is_none_or(|n| n.as_encoded_bytes().starts_with(b".smg-")) {

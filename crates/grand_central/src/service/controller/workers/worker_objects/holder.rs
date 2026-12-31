@@ -115,6 +115,11 @@ impl WorkerObjects {
         ))
     }
 
+    pub(crate) fn copy_cache_indexes(&self) -> Arc<dyn CacheIndexes> {
+        let tables = Arc::clone(&self.tables);
+        Arc::new(EventIndexes::for_copies(tables, &self.objects, &self.trees))
+    }
+
     pub(crate) fn holder(&self) -> Arc<Objects<Members>> {
         Arc::clone(&self.objects)
     }

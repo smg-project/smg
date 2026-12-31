@@ -1,4 +1,9 @@
-"""The recorded policy sheets under ``crates/grand_central/tests/classic/sheets``.
+"""The recorded policy sheets under ``crates/grand_central/tests/classic/sheets`` and ``EXTRA_SHEETS``.
+
+Relocated sheets listed in ``EXTRA_SHEETS`` (such as
+``crates/grand_central/tests/unit/worker_host/found/media_refs.json``) are validated alongside
+``crates/grand_central/tests/classic/sheets`` against the README table: a sheet name present in
+both locations is refused, and a missing relocated path is refused.
 
 Grand Central's replay runs the rows of a sheet it has a module for and reads no row of
 the others, so the table in the sheets' README is the only statement of what each sheet is. This
@@ -39,6 +44,16 @@ import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SHEETS = ROOT / "crates" / "grand_central" / "tests" / "classic" / "sheets"
+EXTRA_SHEETS: tuple[pathlib.Path, ...] = (
+    ROOT
+    / "crates"
+    / "grand_central"
+    / "tests"
+    / "unit"
+    / "worker_host"
+    / "found"
+    / "media_refs.json",
+)
 ROW = re.compile(
     r"^\| `(?P<sheet>[a-z_]+\.json)` \| [^|]+ \| `(?P<commit>[0-9a-f]{40})` "
     r"\| (?:(?P<rows>\d+): (?P<sequence>\d+) sequence, (?P<drawn>\d+) drawn"
@@ -189,9 +204,19 @@ def turned(at: str, recorded: dict, paired: bool) -> None:
         )
 
 
+def sheet_paths() -> dict[str, pathlib.Path]:
+    """Each recorded sheet on disk, keyed by file name."""
+    paths = [*SHEETS.glob("*.json"), *EXTRA_SHEETS]
+    for path in paths:
+        assert path.is_file(), f"missing relocated sheet {shown(path)}"
+    once([path.name for path in paths], "the sheets on disk")
+    return {path.name: path for path in paths}
+
+
 def test_every_sheet_has_a_row_and_every_row_a_sheet_and_a_recorder():
     rows = table()
-    assert sorted(rows) == sorted(path.name for path in SHEETS.glob("*.json"))
+    files = sheet_paths()
+    assert sorted(rows) == sorted(files)
     placed = layout()
     assert sorted(placed) == sorted(rows), "the layout and the table name different sheets"
     for name, row in rows.items():
@@ -232,8 +257,10 @@ def test_the_readme_names_the_package_of_every_root_it_places_a_recorder_under()
 
 
 def test_a_row_states_its_sheets_commit_row_counts_and_sha256():
+    files = sheet_paths()
     for name, row in table().items():
-        data = (SHEETS / name).read_bytes()
+        assert name in files, f"{name}: no sheet on disk"
+        data = files[name].read_bytes()
         sheet = json.loads(data)
         names = [recorded["name"] for recorded in sheet["rows"]]
         # A demand row holds answers and no outcome, and a row of turns holds its shares.
@@ -408,6 +435,7 @@ def test_both_checks_take_a_layout_whose_recorder_is_kept_elsewhere(tmp_path, mo
     # The two cases above read the layout of the folder these names point at.
     monkeypatch.setitem(globals(), "ROOT", top)
     monkeypatch.setitem(globals(), "SHEETS", top / "sheets")
+    monkeypatch.setitem(globals(), "EXTRA_SHEETS", ())
     first = test_every_sheet_has_a_row_and_every_row_a_sheet_and_a_recorder
     second = test_the_recording_table_runs_the_recorder_the_layout_places
     first()
@@ -519,6 +547,7 @@ def test_a_sheet_of_turns_is_held_to_its_rows(tmp_path, monkeypatch):
     page()
     # The case of a row's counts reads the table and the sheets of the folder this name points at.
     monkeypatch.setitem(globals(), "SHEETS", sheets)
+    monkeypatch.setitem(globals(), "EXTRA_SHEETS", ())
     held = test_a_row_states_its_sheets_commit_row_counts_and_sha256
     held()
     # A row that states another count of turn rows than its sheet holds is refused, and so is
@@ -558,3 +587,34 @@ def test_a_sheet_of_turns_is_held_to_its_rows(tmp_path, monkeypatch):
     put("turns.json", [{"name": "picked", "outcome": {"sequence": [1]}}, plain])
     page()
     refuses("turns.json: a row that is no turn row")
+
+
+def test_relocated_sheets_are_checked_once_and_must_exist(tmp_path, monkeypatch):
+    top = tmp_path.resolve()
+    sheets = top / "sheets"
+    relocated_dir = top / "elsewhere"
+    sheets.mkdir()
+    relocated_dir.mkdir()
+    (sheets / "local.json").write_text("{}")
+    relocated = relocated_dir / "moved.json"
+    relocated.write_text("{}")
+    monkeypatch.setitem(globals(), "ROOT", top)
+    monkeypatch.setitem(globals(), "SHEETS", sheets)
+    monkeypatch.setitem(globals(), "EXTRA_SHEETS", (relocated,))
+
+    assert sheet_paths() == {
+        "local.json": sheets / "local.json",
+        "moved.json": relocated,
+    }
+
+    (sheets / "moved.json").write_text("{}")
+    with pytest.raises(AssertionError, match="the sheets on disk names a sheet twice"):
+        sheet_paths()
+
+    relocated.unlink()
+    with pytest.raises(AssertionError, match=r"missing relocated sheet elsewhere/moved\.json"):
+        sheet_paths()
+
+    (sheets / "moved.json").unlink()
+    with pytest.raises(AssertionError, match=r"missing relocated sheet elsewhere/moved\.json"):
+        sheet_paths()
