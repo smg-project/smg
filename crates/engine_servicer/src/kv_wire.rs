@@ -1994,8 +1994,17 @@ impl Normalizer {
         // main store in the same step and would otherwise look like a window-only signal.
         let rank = batch.dp_rank.unwrap_or(-1);
         let mut has_window_size = false;
+        let main_shown = self.ranks.get(&rank).is_some_and(|s| s.main_shown);
+        let mut show_main = false;
         for event in &batch.events {
             match event {
+                // A previous event in this batch can add or remove the parent. Defer both
+                // group learning and the window-only transition until the parent is checked.
+                WireEvent::Truncated(s)
+                    if s.parent_block_hash.is_some() && is_main_store(&s.tail) =>
+                {
+                    continue;
+                }
                 WireEvent::BlockStored(stored) | WireEvent::Truncated(stored) => {
                     has_window_size |= stored.tail.group_idx != Some(u32::MAX)
                         && stored
@@ -2003,6 +2012,9 @@ impl Normalizer {
                             .kv_cache_spec_sliding_window
                             .is_some_and(|size| size > 0);
                     self.record_group(rank, &stored.tail, Some(stored));
+                    if !main_shown && !show_main {
+                        show_main = valid_main_store(&mut self.seen, stored);
+                    }
                 }
                 WireEvent::WideToken(tail) | WireEvent::MalformedStored { tail, .. } => {
                     self.record_group(rank, tail, None);
@@ -2010,11 +2022,7 @@ impl Normalizer {
                 _ => {}
             }
         }
-        if !self.ranks.get(&rank).is_some_and(|s| s.main_shown)
-            && batch.events.iter().any(
-                |e| matches!(e, WireEvent::BlockStored(s) | WireEvent::Truncated(s) if valid_main_store(&mut self.seen, s)),
-            )
-        {
+        if show_main {
             self.ranks.entry(rank).or_default().show_main();
         }
         let mut kinds: FxHashMap<u32, (Cow<'static, str>, Option<u32>)> = FxHashMap::default();
@@ -2360,6 +2368,17 @@ impl Normalizer {
         if lane == Lane::Group {
             return self.forward_group_stored(stored, rank, tier, locality, event_id);
         }
+        if let Some(parent) = stored.parent_block_hash.filter(|_| truncated) {
+            if !self
+                .tier_mut(rank, tier)
+                .is_some_and(|blocks| blocks.copies.contains_key(&parent.0))
+            {
+                return Err(self.drop(DropReason::WideToken, event_id));
+            }
+            if is_main_store(&stored.tail) {
+                self.record_group(rank, &stored.tail, Some(&stored));
+            }
+        }
         let window_only = lane == Lane::WindowOnly;
         let (mut token_ids, mut bigram_words): (Vec<u32>, Option<Vec<u32>>) = match stored.token_ids
         {
@@ -2437,13 +2456,6 @@ impl Normalizer {
             rank_state.show_main();
         }
         let blocks_state = rank_state.tiers.entry(tier as i32).or_default();
-        if truncated
-            && stored
-                .parent_block_hash
-                .is_some_and(|parent| !blocks_state.copies.contains_key(&parent.0))
-        {
-            return Err(self.drop(DropReason::WideToken, event_id));
-        }
         // A chain stays in one namespace, so a child fills what it omits from its parent:
         // vLLM names the salt on block 0 only, while SGLang repeats it.
         if (namespace.lora_name.is_none() || namespace.cache_salt.is_none())

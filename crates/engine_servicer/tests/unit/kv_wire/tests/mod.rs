@@ -171,6 +171,52 @@ fn wide_tokens_require_a_live_parent_across_events() {
 }
 
 #[test]
+fn truncated_main_learns_its_group_only_with_a_live_parent() {
+    let child = || {
+        with(
+            store(&[20, 21], Some(10), &[]),
+            "token_ids",
+            json!([1, 2, 3, 4, 1_u64 << 61, 6, 7, 8]),
+        )
+    };
+    let signal = |hash| window(&[hash], None, &[1, 2, 3, 4]);
+    let (batches, normalizer) = normalize_all(vec![
+        one(vec![signal(1)]),
+        one(vec![child(), signal(2)]),
+        one(vec![signal(3)]),
+    ]);
+    assert_eq!(normalizer.counts().dropped(DropReason::WideToken), 1);
+    assert!(!normalizer.ranks[&0].main_seen());
+    for batch in &batches {
+        assert_eq!(batch.events.len(), 1);
+        assert_eq!(stored(&batch.events[0]).blocks[0].token_ids, [1, 2, 3, 4]);
+    }
+
+    // A kindless parent can arrive earlier in the batch without showing a main group.
+    let parent = with(
+        store(&[10], None, &[5, 6, 7, 8]),
+        "kv_cache_spec_kind",
+        Value::Null,
+    );
+    let (batches, normalizer) = normalize_all(vec![
+        one(vec![parent.clone()]),
+        one(vec![remove(&[10]), child(), signal(4)]),
+    ]);
+    assert!(!normalizer.ranks[&0].main_seen());
+    assert_eq!(normalizer.counts().dropped(DropReason::WideToken), 1);
+    assert_eq!(
+        stored(&batches[1].events[1]).blocks[0].token_ids,
+        [1, 2, 3, 4]
+    );
+
+    let (batches, normalizer) = normalize_all(vec![one(vec![parent, child(), signal(4)])]);
+    let events = &batches[0].events;
+    assert_eq!(stored(&events[1]).parent_block_hash, Some(10));
+    assert_eq!(normalizer.ranks[&0].groups.get(&0), Some(&true));
+    assert!(stored(&events[2]).blocks[0].token_ids.is_empty());
+}
+
+#[test]
 fn wide_tokens_reject_boolean_cells_even_after_a_pad() {
     let pad = 1_u64 << 61;
     let (batches, normalizer) = normalize_all(vec![one(vec![
