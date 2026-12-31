@@ -7,16 +7,20 @@ use openai_protocol::{
     sampling_params::SamplingParams as GenerateSamplingParams,
 };
 
+const JSON_OBJECT_SCHEMA: &str = r#"{"type":"object"}"#;
+
 /// A structural tag is the object as it arrived, `type` included, which is what the engines' own
 /// servers hand their grammar compiler.
 pub fn response_format_constraint(
     request: &ChatCompletionRequest,
 ) -> Result<Option<(ConstraintKind, String)>, String> {
     let (kind, text) = match &request.response_format {
-        Some(ResponseFormat::JsonObject) => (
-            ConstraintKind::JsonSchema,
-            serde_json::to_string(&serde_json::json!({"type": "object"})),
-        ),
+        Some(ResponseFormat::JsonObject) => {
+            return Ok(Some((
+                ConstraintKind::JsonSchema,
+                JSON_OBJECT_SCHEMA.to_owned(),
+            )));
+        }
         Some(ResponseFormat::JsonSchema { json_schema }) => (
             ConstraintKind::JsonSchema,
             serde_json::to_string(&json_schema.schema),
@@ -88,11 +92,16 @@ pub fn stop_strings(stop: Option<&StringOrArray>) -> Vec<String> {
 
 /// Request validation proved the keys non-negative integers.
 pub fn logit_bias_by_token_id(bias: Option<&HashMap<String, f32>>) -> HashMap<i32, f32> {
-    bias.map_or_else(HashMap::new, |map| {
-        map.iter()
-            .filter_map(|(key, bias)| key.parse().ok().map(|id| (id, *bias)))
-            .collect()
-    })
+    let Some(map) = bias else {
+        return HashMap::new();
+    };
+    let mut out = HashMap::with_capacity(map.len());
+    for (key, &value) in map {
+        if let Ok(id) = key.parse() {
+            out.insert(id, value);
+        }
+    }
+    out
 }
 
 /// A request's `logit_bias` for a proto keyed by the token id's text: the map as sent, empty when
@@ -124,10 +133,10 @@ pub fn single_constraint(
         (ConstraintKind::Ebnf, ebnf),
     ]
     .into_iter()
-    .filter_map(|(kind, value)| value.map(|value| (kind, value.to_string())));
+    .filter_map(|(kind, value)| value.map(|value| (kind, value)));
     match (named.next(), named.next()) {
         (None, _) => Ok(None),
-        (Some(one), None) => Ok(Some(one)),
+        (Some((kind, value)), None) => Ok(Some((kind, value.to_owned()))),
         (Some(_), Some(_)) => Err("Multiple structured constraints are not allowed".to_string()),
     }
 }
@@ -470,6 +479,85 @@ mod tests {
             assert_eq!(completion_constraint(&completion), read, "{field}");
             assert_eq!(plain_constraint(&plain), read, "{field}");
         }
+    }
+
+    #[test]
+    fn json_object_constraint_matches_serde_json_without_overallocating() {
+        let request = chat(serde_json::json!({"response_format": {"type": "json_object"}}));
+        let (kind, schema) = response_format_constraint(&request)
+            .expect("json_object response_format must succeed")
+            .expect("json_object must yield a constraint");
+        let expected = serde_json::to_string(&serde_json::json!({"type": "object"})).unwrap();
+        assert_eq!(kind, ConstraintKind::JsonSchema);
+        assert_eq!(schema, expected);
+        assert_eq!(
+            schema.capacity(),
+            schema.len(),
+            "JsonObject schema must allocate the exact constant string without serde_json buffer slack"
+        );
+    }
+
+    #[test]
+    fn logit_bias_by_token_id_parses_valid_keys_skips_invalid_and_presizes() {
+        let none = logit_bias_by_token_id(None);
+        assert!(none.is_empty());
+        assert_eq!(none.capacity(), 0);
+
+        let empty = HashMap::new();
+        let from_empty = logit_bias_by_token_id(Some(&empty));
+        assert!(from_empty.is_empty());
+        assert_eq!(from_empty.capacity(), 0);
+
+        let mixed = HashMap::from([
+            ("0".to_string(), 0.25),
+            ("42".to_string(), -1.5),
+            ("-7".to_string(), 2.0),
+            (i32::MAX.to_string(), 0.5),
+            (i32::MIN.to_string(), -0.5),
+            ("not_a_token".to_string(), 9.0),
+            (String::new(), 8.0),
+            ("99999999999999999999".to_string(), 7.0),
+            ("1.5".to_string(), 6.0),
+        ]);
+        let parsed = logit_bias_by_token_id(Some(&mixed));
+        assert!(parsed.capacity() >= mixed.len());
+        assert_eq!(
+            parsed,
+            HashMap::from([
+                (0, 0.25),
+                (42, -1.5),
+                (-7, 2.0),
+                (i32::MAX, 0.5),
+                (i32::MIN, -0.5),
+            ])
+        );
+
+        let large: HashMap<String, f32> =
+            (0..64).map(|i| (i.to_string(), i as f32 * 0.5)).collect();
+        let parsed_large = logit_bias_by_token_id(Some(&large));
+        assert_eq!(parsed_large.len(), 64);
+        assert!(parsed_large.capacity() >= 64);
+        for i in 0..64 {
+            assert_eq!(parsed_large.get(&i).copied(), Some(i as f32 * 0.5));
+        }
+    }
+
+    #[test]
+    fn single_constraint_handles_empty_and_large_payloads() {
+        assert_eq!(
+            single_constraint(Some(""), None, None),
+            Ok(Some((ConstraintKind::JsonSchema, String::new())))
+        );
+        let long_schema = "s".repeat(256);
+        let long_regex = "r".repeat(256);
+        assert_eq!(
+            single_constraint(Some(&long_schema), None, None),
+            Ok(Some((ConstraintKind::JsonSchema, long_schema.clone())))
+        );
+        assert_eq!(
+            single_constraint(Some(&long_schema), Some(&long_regex), None),
+            Err("Multiple structured constraints are not allowed".to_string())
+        );
     }
 }
 

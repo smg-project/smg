@@ -24,6 +24,16 @@ pub const DISCOVERY_PROVIDER_LABEL: &str = "smg.ai/discovery-provider";
 /// value is never taken; a `PUT` omitting or changing the mark or models declares anew.
 pub const DECLARED_PROVIDER_LABEL: &str = "smg.ai/declared-provider";
 
+/// The set of shadow workers that a worker is in, by its name. Such a worker gets copies of the
+/// requests of a rule with a `shadow` and never a client's request, whether or not a rule has one.
+pub const SHADOW_LABEL: &str = "smg.ai/shadow";
+
+#[cfg(feature = "runtime")]
+pub fn shadow_set(worker: &dyn Worker) -> Option<&str> {
+    let labels = &worker.metadata().spec.labels;
+    labels.get(SHADOW_LABEL).map(String::as_str)
+}
+
 /// The label that carries an engine's vision-input capability, as its model
 /// info reports it. `"false"` on a multimodal architecture means the engine
 /// runs without a vision encoder, so no pixel payload (image, video) may

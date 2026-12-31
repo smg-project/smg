@@ -5,7 +5,7 @@ use serde_json::json;
 
 use super::{
     tests::{
-        create_test_pd_router, register_fleet, spawn_recording_stub, spawn_stub, Shape,
+        pd_router_without_engine, register_fleet, spawn_recording_stub, spawn_stub, Shape,
         PENDING_ANSWER,
     },
     *,
@@ -21,7 +21,7 @@ use crate::{
 const DECODE: &str = "http://127.0.0.1:9721";
 
 fn holding_router(prefill: &str, wait_ms: u32) -> PDRouter {
-    let router = create_test_pd_router();
+    let router = pd_router_without_engine();
     register_fleet(&router, Shape::Parallel, prefill, &[DECODE]);
     let engine = holding_engine(&router.worker_registry, wait_ms, false);
     router.policy_registry.set_engine(engine);
@@ -82,7 +82,7 @@ fn holding_pair_router(prefill: &str, decode: &str, wait_ms: u32) -> PDRouter {
     let admission = PrefillAdmission::new(1, 1, PENDING_ANSWER);
     let router = PDRouter {
         prefill_admission: Some(Arc::new(admission)),
-        ..create_test_pd_router()
+        ..pd_router_without_engine()
     };
     register_fleet(&router, Shape::Parallel, prefill, &[decode]);
     let engine = holding_engine(&router.worker_registry, wait_ms, true);
@@ -164,7 +164,7 @@ async fn with_no_prefill_admission_a_pair_waits_on_its_ticket_alone() {
     let (prefill, prefill_seen) = spawn_recording_stub("{}").await;
     let (decode, decode_seen) = spawn_recording_stub("{}").await;
     let sent = || (seen_by(&prefill_seen), seen_by(&decode_seen));
-    let router = create_test_pd_router();
+    let router = pd_router_without_engine();
     assert!(router.prefill_admission.is_none());
     register_fleet(&router, Shape::Parallel, &prefill, &[&decode]);
     let engine = holding_engine(&router.worker_registry, 60_000, true);
@@ -207,7 +207,7 @@ async fn the_ask_behind_a_held_pairs_turn_states_its_ticket() {
 }
 
 fn in_flight_router(prefill: &str, decode: &str, limit: u32) -> PDRouter {
-    let router = create_test_pd_router();
+    let router = pd_router_without_engine();
     register_fleet(&router, Shape::Parallel, prefill, &[decode]);
     let engine = engine_under(&router.worker_registry, &in_flight_spec(limit, 8));
     router.policy_registry.set_engine(engine);
@@ -420,7 +420,7 @@ async fn engine_pd_router(spec_json: &str, prefills: &[&str], decodes: &[&str]) 
     ));
     let router = PDRouter {
         policy_registry: policies,
-        ..create_test_pd_router()
+        ..pd_router_without_engine()
     };
     let register = |url: &str, role: WorkerType| {
         let worker = BasicWorkerBuilder::new(url.to_owned())

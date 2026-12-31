@@ -38,6 +38,18 @@ impl<G: Generation> EventIndexes<G> {
             objects: Arc::downgrade(objects),
         }
     }
+
+    pub(crate) fn for_copies(
+        tables: Arc<KvTables>,
+        objects: &Arc<Objects<G>>,
+        trees: &SentTrees,
+    ) -> Self {
+        Self {
+            tables,
+            trees: trees.for_copies(),
+            objects: Arc::downgrade(objects),
+        }
+    }
 }
 
 impl<G: Generation> CacheIndexes for EventIndexes<G> {

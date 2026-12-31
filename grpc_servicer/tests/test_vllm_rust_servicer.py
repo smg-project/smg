@@ -2724,8 +2724,8 @@ def test_smg_media_options_forward_fetch_retry_settings(source, monkeypatch):
 def test_model_info_carries_the_structural_tag_vocabulary_of_an_older_xgrammar(monkeypatch):
     # The Rust servicer advertises the vocabulary of structural-tag nodes the
     # engine's xgrammar takes, read off the installed distribution: `older`
-    # below 0.1.33 (the first release with the optional, plus, star and token
-    # nodes) under `xgrammar` and under `auto`, which runs xgrammar for a
+    # below 0.1.34 (0.1.33 added optional, plus, star and token; 0.1.34 allows
+    # an unlimited element before a sequence's end) under `xgrammar` and under `auto`, which runs xgrammar for a
     # structural tag; `xgrammar-0.2.7` from 0.2.7 on; nothing for another backend.
     monkeypatch.setattr(cd, "installed_xgrammar_version", lambda: "0.1.32")
     info = rust.model_info_from_config(_config())

@@ -1,5 +1,7 @@
 use super::*;
 
+mod single_probe_and_lazy;
+
 #[test]
 fn drain_closes_admission_and_counts_aborted_lifetimes() {
     let registry = Arc::new(RequestRegistry::default());

@@ -92,6 +92,8 @@ pub struct AppliedSpec {
     refusals: Arc<Refusals>,
     #[cfg(feature = "in-process")]
     copied: (Vec<(u32, CopySpec)>, Option<Digest>),
+    #[cfg(feature = "controller")]
+    copies: Option<Box<AppliedSpec>>,
 }
 
 impl AppliedSpec {
@@ -144,6 +146,21 @@ impl AppliedSpec {
         let spec = Self::of(document, digest()?, built);
         #[cfg(feature = "in-process")]
         let spec = spec.naming(document, catalog, denied_headers, checked);
+        #[cfg(feature = "controller")]
+        let spec = if let Some(copies) = catalog
+            .states_places_by_frames()
+            .then(|| document.for_copies())
+            .flatten()
+        {
+            let copies = Some(Box::new(Self::validate_in(
+                &copies,
+                catalog,
+                denied_headers,
+            )?));
+            Self { copies, ..spec }
+        } else {
+            spec
+        };
         Ok(spec)
     }
 
@@ -214,6 +231,8 @@ impl AppliedSpec {
             refusals: Arc::new(Refusals::of(document)),
             #[cfg(feature = "in-process")]
             copied: document.copied_bindings(),
+            #[cfg(feature = "controller")]
+            copies: None,
         }
     }
 
@@ -303,7 +322,14 @@ impl AppliedSpec {
             refusals: Arc::default(),
             #[cfg(feature = "in-process")]
             copied: Default::default(),
+            #[cfg(feature = "controller")]
+            copies: None,
         }
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn take_copies(&mut self) -> Option<Self> {
+        self.copies.take().map(|spec| *spec)
     }
 
     #[cfg(feature = "in-process")]
@@ -425,13 +451,13 @@ impl AppliedSpec {
         self.built_from.view.block_size
     }
 
-    /// The binding whose `shadow` gets copies of `model`'s requests, by its place, and the share.
+    /// The binding whose `shadow` gets copies of `model`'s requests, by its place, and that.
     #[cfg(feature = "in-process")]
-    pub(crate) fn copied_under(&self, model: &str) -> Option<(u32, u8)> {
+    pub(crate) fn copied_under(&self, model: &str) -> Option<(u32, &CopySpec)> {
         let at = self.engine.binding_position(model, Phase::Single)?;
         let copied = &self.copied.0;
         let own = copied.binary_search_by_key(&at, |(copied, _)| *copied);
-        Some((at, copied.get(own.ok()?)?.1.percent))
+        Some((at, &copied.get(own.ok()?)?.1))
     }
 
     /// What tells the sets of workers that the `shadow`s name from another document's.
@@ -452,7 +478,9 @@ impl AppliedSpec {
             held.get(key)
                 .is_some_and(|held| value.is_none_or(|value| value == held))
         };
-        let of_one = |(_, shadow): &(u32, CopySpec)| shadow.labels.iter().all(met);
+        let of_one = |(_, shadow): &(u32, CopySpec)| {
+            !shadow.labels.is_empty() && shadow.labels.iter().all(met)
+        };
         sets.map(|sets| (sets, copied.iter().any(of_one)))
     }
 

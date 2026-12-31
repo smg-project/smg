@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use tokio::time::Sleep;
+use tokio::{runtime::Handle, time::Sleep};
 use tonic::{Response, Streaming};
 use tracing::{debug, warn};
 
@@ -148,19 +148,23 @@ impl<T: Send + 'static, C: AbortOnDropClient> StreamState<T, C> {
             return;
         }
 
+        let stream = self.inner.take();
+        let Ok(handle) = Handle::try_current() else {
+            warn!(
+                request_id = %self.request_id,
+                "AbortOnDropStream released without a Tokio runtime; skipping detached abort"
+            );
+            return;
+        };
+
         let request_id = self.request_id.clone();
         let client = self.client.clone();
         let defer = self.defer_abort_until_first_item && !self.saw_item;
         let defer_bound = self.deferred_abort_bound;
         let release_bound = self.release_drain_bound;
-        // Dropping an open stream here would reset it before the worker could finish.
-        let stream = self.inner.take();
 
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "fire-and-forget abort on Drop is intentional"
-        )]
-        tokio::spawn(async move {
+        // Hand the open stream to the drain task so dropping here does not reset it early.
+        handle.spawn(async move {
             let mut stream = stream;
             if defer {
                 if let Some(stream) = stream.as_mut() {

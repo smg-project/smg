@@ -660,19 +660,21 @@ fn a_replacement_attach_with_standing_work_wakes_the_new_session_once() {
     let (_, wake2) = tickets.turned_for_session(north, 2);
     let wake2 = wake2.expect("second attach");
 
-    let new_count = Arc::new(Count(AtomicUsize::new(0)));
-    let new_waker = Waker::from(Arc::clone(&new_count));
-    let mut new_cx = Context::from_waker(&new_waker);
-    let mut first = pin!(wake2.notified());
-    assert!(
-        first.as_mut().poll(&mut new_cx).is_ready(),
-        "standing work wakes successor"
-    );
-    let mut second = pin!(wake2.notified());
-    assert!(
-        second.as_mut().poll(&mut new_cx).is_pending(),
-        "woken once, not twice"
-    );
+    let probe_count = Arc::new(Count(AtomicUsize::new(0)));
+    {
+        let probe_waker = Waker::from(Arc::clone(&probe_count));
+        let mut probe_cx = Context::from_waker(&probe_waker);
+        let mut first = pin!(wake2.notified());
+        assert!(
+            first.as_mut().poll(&mut probe_cx).is_ready(),
+            "standing work wakes successor"
+        );
+        let mut second = pin!(wake2.notified());
+        assert!(
+            second.as_mut().poll(&mut probe_cx).is_pending(),
+            "woken once, not twice"
+        );
+    }
     assert_eq!(turns.take_named(), [41]);
 
     // Park an unpolled predecessor on `old_wake` (consume its earlier permit first so it parks).
@@ -685,8 +687,10 @@ fn a_replacement_attach_with_standing_work_wakes_the_new_session_once() {
     assert!(old_wait.as_mut().poll(&mut old_cx).is_pending());
     old_count.0.store(0, Ordering::SeqCst);
 
-    // Real-thread check: producer names 200 leases on one thread while successor drains on another
-    // with `old_wait` still parked and unpolled.
+    // Real-thread check: first name a single lease (100) and verify that one notification wakes
+    // the consumer directly (no lingering probe on `wake2`), then stream 101..=300.
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (first_tx, first_rx) = mpsc::channel();
     let (done_tx, done_rx) = mpsc::channel();
     let tickets_t = Arc::clone(&tickets);
     let turns_t = Arc::clone(&turns);
@@ -699,7 +703,24 @@ fn a_replacement_attach_with_standing_work_wakes_the_new_session_once() {
             .expect("runtime");
         rt.block_on(async {
             let mut got = Vec::new();
-            while got.len() < 200 {
+            {
+                let mut first = pin!(wake2_t.notified());
+                assert!(
+                    !first.as_mut().enable(),
+                    "no stray permit ahead of producer"
+                );
+                let _ = ready_tx.send(());
+                if tokio::time::timeout(Duration::from_secs(5), first)
+                    .await
+                    .is_ok()
+                {
+                    while let Some(id) = turns_t.next_named_unless(|| false) {
+                        got.push(id);
+                    }
+                }
+            }
+            let _ = first_tx.send(got.clone());
+            while got.len() < 201 {
                 let waited = tokio::time::timeout(Duration::from_secs(5), wake2_t.notified()).await;
                 if waited.is_err() {
                     break;
@@ -713,6 +734,14 @@ fn a_replacement_attach_with_standing_work_wakes_the_new_session_once() {
     });
     let producer = thread::spawn(move || {
         let turns = tickets_t.turned_of(north);
+        ready_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("consumer parked on wake2");
+        assert!(turns.tell_named(100));
+        let first_seen = first_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("consumer answered first wake");
+        assert_eq!(first_seen, [100], "first notification reached consumer");
         for id in 101..=300 {
             assert!(turns.tell_named(id));
             thread::yield_now();
@@ -727,7 +756,12 @@ fn a_replacement_attach_with_standing_work_wakes_the_new_session_once() {
         .recv_timeout(Duration::from_secs(10))
         .expect("consumer finished");
     consumer.join().expect("consumer joined");
-    assert_eq!(got, (101..=300).collect::<Vec<_>>());
+    assert_eq!(got, (100..=300).collect::<Vec<_>>());
+    assert_eq!(
+        probe_count.0.load(Ordering::SeqCst),
+        0,
+        "dropped probe received zero wakes"
+    );
     assert_eq!(
         old_count.0.load(Ordering::SeqCst),
         0,

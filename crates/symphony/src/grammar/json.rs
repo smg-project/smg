@@ -128,7 +128,7 @@ pub(super) fn named_arguments_calls(
             )
         })
         .collect();
-    Some(count.triggered(vec![open.to_string()], tags))
+    Some(count.triggered_calls(vec![open.to_string()], tags, false))
 }
 
 fn list(tools: &[&Tool], count: Count<'_>) -> Grammar {

@@ -20,7 +20,7 @@ use std::{
 use metrics_exporter_prometheus::PrometheusHandle;
 use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
 use smg::{
-    config::PolicyConfig,
+    config::{types::RoutingKeyOverrideConfig, PolicyConfig},
     observability::metrics::{start_prometheus, PrometheusConfig},
     policies::PolicyRegistry,
     routers::{
@@ -75,7 +75,10 @@ fn install_recorder() {
 
 fn monitor() -> (Arc<WorkerRegistry>, Arc<WorkerMonitor>) {
     let registry = Arc::new(WorkerRegistry::new());
-    let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    let policy_registry = Arc::new(PolicyRegistry::for_engine(
+        PolicyConfig::RoundRobin,
+        RoutingKeyOverrideConfig::default(),
+    ));
     let monitor = Arc::new(WorkerMonitor::new(
         Arc::clone(&registry),
         policy_registry,

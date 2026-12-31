@@ -7,7 +7,20 @@ use std::{
 
 use rustc_hash::FxHashMap;
 
-use super::{Admitted, Bookings, Part, Standing, SHARDS};
+use super::{Admitted, Bookings, LoadLimits, Part, Standing, WorkerLoad, SHARDS};
+
+impl LoadLimits {
+    pub(in crate::engine::framework::admission) fn takes_for_test(
+        &self,
+        load: &WorkerLoad,
+        pool: usize,
+        asked: (usize, Part),
+        rejudge: bool,
+        plain: Option<u64>,
+    ) -> bool {
+        self.takes(load, pool, asked, rejudge, plain)
+    }
+}
 
 thread_local! {
     static LOOKUPS: Cell<u32> = const { Cell::new(0) };
