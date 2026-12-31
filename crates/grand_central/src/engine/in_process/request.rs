@@ -86,20 +86,35 @@ impl<'a> ByKeptName<'a> {
     }
 }
 
+/// The copies that a `shadow` asks for one request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Copied {
+    /// The binding, by its place in the document.
+    pub binding: u32,
+    /// Whether the `shadow` names its workers by `labels`: one copy, and else one for each set of
+    /// workers with the label `smg.ai/shadow`.
+    pub by_labels: bool,
+    /// Where it is some, a request gets a copy only if one of so many live workers serves it.
+    pub live_workers: Option<u32>,
+}
+
 impl InProcess {
-    /// The binding whose `shadow` gets a copy of `request`, by its place in the document, and
-    /// whether that names its workers by `labels`: one copy is asked for, and else one for each set
-    /// of workers with the label `smg.ai/shadow`. Ask at the first send, with the request as it was
-    /// placed: one over a pair's lists and a retry get none. A request with no routing key is drawn
-    /// anew at each call.
+    /// What the `shadow` of `request`'s binding asks for it. Ask at the first send, with the
+    /// request as it was placed: one over a pair's lists and a retry get none. A request with no
+    /// routing key is drawn anew at each call.
     #[must_use]
-    pub fn copied_under(&self, request: &PlaceRequest<'_>) -> Option<(u32, bool)> {
+    pub fn copied_under(&self, request: &PlaceRequest<'_>) -> Option<Copied> {
         if !matches!(request.lists, WorkerLists::Single(_)) || request.is_retry() {
             return None;
         }
         let spec = &self.in_force().spec;
         let (at, shadow) = spec.copied_under(request.model)?;
-        let asked = (at, !shadow.labels.is_empty());
+        let asked = Copied {
+            binding: at,
+            by_labels: !shadow.labels.is_empty(),
+            live_workers: shadow.live_workers,
+        };
         let percent = shadow.percent.unwrap_or(100);
         if percent < 100 {
             let sources = spec.key_sources_at(at);

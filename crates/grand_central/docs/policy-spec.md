@@ -2780,9 +2780,28 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
   The `labels` of every binding and the `labels` of every `shadow` give one key two different values, as `lane=live` and `lane=trial` do.
   A binding that does not is refused at its `labels`, because one worker can serve several models.
 
-- `percent` copies a share of the requests, and must be written where `labels` is not.
+- `percent` copies a share of the requests.
   It is drawn by the routing key, so a session is copied whole or not at all.
   Each request without a key is drawn by chance.
+
+- **`live_workers: 1` copies every request of one live worker**, in place of a `percent`.
+  So a set of one worker gets the load of one live worker, however many there are.
+  `live_workers: 2` follows two, and a number over the model's live workers follows all.
+
+- For each model, a hash of its workers' addresses picks them, so each gateway picks the same ones.
+  A new worker can take the place of one, and one that leaves gives its place to the next.
+
+- Where live workers serve different models, a set that serves several models can follow another worker for each.
+
+- A followed worker that is unhealthy, starting or draining keeps its place.
+  It gets almost no requests, so the set gets almost no copies from it, until it recovers or is removed.
+  A request that reaches a followed worker only as a retry gets no copy.
+
+- A data-parallel engine counts as one worker.
+  Its requests get no copy, as under a `percent`, and count as `worker_edit`.
+
+- A `shadow` with no `labels` writes one of the two.
+  `live_workers` stands only where neither the binding nor its `shadow` has `labels`.
 
 - The copies are placed by the binding's own profile and sessions rule, with session pins of their own.
   A session id the gateway issues for the live request reaches the copy's placement too.
@@ -2865,7 +2884,7 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
 
 **When something changes.**
 
-- A live edit of `percent` takes force at the next request.
+- A live edit of `percent` or `live_workers` takes force at the next request.
   So does an edit of what no copy is placed by: the live `labels`, an admission, a tenant, or another binding with its profile.
 
 - A gateway reads the rest at its start: restart it to take such an edit.
