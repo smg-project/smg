@@ -29,15 +29,16 @@ use tokio::{
     sync::Notify,
 };
 
-use super::{tests::streaming_router, *};
+use super::{tests::streaming_router_with_registry, *};
 use crate::{
-    config::{types::PolicyConfig, RouterConfig},
+    config::RouterConfig,
     middleware::request_id::OWN_REQUEST_ID,
     observability::metrics::test_support::render_with_recorder,
     routers::{
         common::{
             bench_support::thread_allocated_bytes,
             copies::tests::{copy_tree_chars, free, hold},
+            placement::tests::engine_registry,
         },
         grpc::backend_client::BasicWorkerBuilder,
     },
@@ -277,7 +278,7 @@ fn router_under_with_stages(
     workers: Vec<BasicWorker>,
     add_stages: impl FnOnce(&mut StageRegistry, &mut StageRegistry),
 ) -> Router {
-    let router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers);
+    let router = streaming_router_with_registry(Arc::new(engine_registry()), 1024 * 1024, workers);
     let config = RouterConfig::default();
     let mut live_stages = config.stage_table(None);
     let mut copy_stages = config.stage_table(None);

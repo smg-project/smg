@@ -63,6 +63,8 @@ impl Member {
 enum Placer {
     Classic,
     Engine,
+    /// An engine the test sets.
+    Own,
 }
 
 const PLACERS: [Placer; 2] = [Placer::Classic, Placer::Engine];
@@ -135,12 +137,19 @@ impl Bed {
             workers.push(worker);
         }
         let context = app_context_for_tests(config, worker_registry);
-        let router = Router::new(&context)
+        let mut router = Router::new(&context)
             .await
             .expect("the router builds over a test context");
-        if matches!(placer, Placer::Engine) {
-            let spec = AppliedSpec::validate(&document).expect("a valid document");
-            engine_on(&router.policy_registry, spec);
+        match placer {
+            Placer::Classic => {
+                let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+                router.policy_registry = Arc::new(policies);
+            }
+            Placer::Engine => {
+                let spec = AppliedSpec::validate(&document).expect("a valid document");
+                engine_on(&router.policy_registry, spec);
+            }
+            Placer::Own => {}
         }
         Self { router, workers }
     }
@@ -247,7 +256,7 @@ async fn a_transcription_is_answered_by_the_engines_word() {
     const ONE: &[Member] = &[plain(0)];
     const TWO: &[Member] = &[plain(0), plain(1)];
     let answer = |refusing: Refusing, members: &'static [Member]| async move {
-        let bed = Bed::of(members, false, Placer::Classic).await;
+        let bed = Bed::of(members, false, Placer::Own).await;
         refusing.single_on(&bed.router.policy_registry);
         bed.answer()
     };
@@ -268,7 +277,7 @@ async fn a_transcription_is_answered_by_the_engines_word() {
         assert_eq!(answer(refusing, &[]).await, unserved, "{refusing:?}");
     }
 
-    let bed = Bed::of(ONE, false, Placer::Classic).await;
+    let bed = Bed::of(ONE, false, Placer::Own).await;
     Refusing::Nobody.single_on(&bed.router.policy_registry);
     let refusal = bed.select(&[]).expect_err("no worker passes the filter");
     assert_eq!(
@@ -288,7 +297,7 @@ async fn a_transcription_is_answered_by_the_engines_word() {
         (Refusing::Unbound, 501, "no_policy_plan_for_model"),
         (Refusing::Faulted, 500, "grand_central_decision_failed"),
     ] {
-        let bed = Bed::of(TWO, false, Placer::Classic).await;
+        let bed = Bed::of(TWO, false, Placer::Own).await;
         refusing.single_on(&bed.router.policy_registry);
         let tried = [bed.workers[0].base_url().to_string()];
         let refusal = bed

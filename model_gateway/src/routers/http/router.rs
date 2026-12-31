@@ -4371,10 +4371,12 @@ mod tests {
     use super::*;
     use crate::{
         app_context::testing::create_test_app_context,
-        config::types::{PolicyConfig, RoutingKeyOverrideConfig},
+        config::{
+            types::{PolicyConfig, RoutingKeyOverrideConfig},
+            RouterConfig,
+        },
         middleware::ReportedRefusal,
         observability::logging::test_support::{test_subscriber, RefusalLineCounter},
-        policies::as_cache_aware,
         routers::{
             common::{
                 body_policy::{
@@ -4383,7 +4385,10 @@ mod tests {
                     REASON_WASM_REQUEST_HOOK,
                 },
                 place_request::callers::limiting_tokens_on,
-                placement::tests::{engine_on, hearing_engine_on, Refusing},
+                placement::{
+                    hold::placing_by,
+                    tests::{engine_on, engine_registry, hearing_engine_on, placing, Refusing},
+                },
                 request_lease::test_probe::{spawn_release_gated_stub, DropProbeRequest},
                 test_support::fast_retry_config,
             },
@@ -4826,7 +4831,7 @@ mod tests {
 
     fn create_test_regular_router() -> Router {
         let worker_registry = Arc::new(WorkerRegistry::new());
-        let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        let policy_registry = Arc::new(placing("round_robin"));
 
         let worker1 = BasicWorkerBuilder::new("http://worker1:8080")
             .worker_type(WorkerType::Regular)
@@ -5561,9 +5566,12 @@ mod tests {
     #[tokio::test]
     async fn the_typed_route_answers_a_single_request_by_the_engines_word() {
         let answered = |refusing: Option<Refusing>, model: &'static str| async move {
-            let router = create_test_regular_router();
+            let mut router = create_test_regular_router();
             match refusing {
-                Some(refusing) => refusing.single_on(&router.policy_registry),
+                Some(refusing) => {
+                    router = without_engine(router);
+                    refusing.single_on(&router.policy_registry);
+                }
                 None => router.worker_registry.get_all().iter().for_each(|worker| {
                     worker.set_status(openai_protocol::worker::WorkerStatus::NotReady);
                 }),
@@ -5620,7 +5628,7 @@ mod tests {
         );
         assert_eq!(
             placement::refusal_reason(&down),
-            Some("All workers are unavailable (circuit breaker open or unhealthy)")
+            Some("Grand Central shed the request under healthy")
         );
 
         for refusing in [Refusing::Unbound, Refusing::Faulted, Refusing::Nobody] {
@@ -5690,7 +5698,7 @@ mod tests {
         }
         Router {
             worker_registry,
-            policy_registry: Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+            policy_registry: Arc::new(placing("round_robin")),
             retry_config: retry,
             max_payload_size: 536_870_912,
             stream_stall_timeout: Some(Duration::from_secs(60)),
@@ -6473,16 +6481,40 @@ mod tests {
         PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096)
     }
 
+    fn classic_router(workers: Vec<BasicWorker>) -> Router {
+        let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        streaming_router_with_registry(policies, 1024 * 1024, workers)
+    }
+
+    pub(super) fn streaming_router_placed_by(
+        settings: &RouterConfig,
+        max_payload_size: usize,
+        workers: Vec<BasicWorker>,
+    ) -> Router {
+        let policies = Arc::new(engine_registry());
+        let mut router = streaming_router_with_registry(policies, max_payload_size, workers);
+        router.policy_registry = Arc::new(placing_by(settings, &router.worker_registry));
+        router
+    }
+
+    /// `router` with no engine yet, for a test that sets its own: a registry keeps its first one.
+    fn without_engine(router: Router) -> Router {
+        Router {
+            policy_registry: Arc::new(engine_registry()),
+            ..router
+        }
+    }
+
     pub(super) fn streaming_router(
         policy: PolicyConfig,
         max_payload_size: usize,
         workers: Vec<BasicWorker>,
     ) -> Router {
-        streaming_router_with_registry(
-            Arc::new(PolicyRegistry::new(policy)),
-            max_payload_size,
-            workers,
-        )
+        let settings = RouterConfig {
+            policy,
+            ..RouterConfig::default()
+        };
+        streaming_router_placed_by(&settings, max_payload_size, workers)
     }
 
     fn streaming_router_with_key_override(
@@ -6490,17 +6522,15 @@ mod tests {
         max_payload_size: usize,
         workers: Vec<BasicWorker>,
     ) -> Router {
-        streaming_router_with_registry(
-            Arc::new(PolicyRegistry::with_override(
-                policy,
-                RoutingKeyOverrideConfig {
-                    enabled: true,
-                    ..Default::default()
-                },
-            )),
-            max_payload_size,
-            workers,
-        )
+        let settings = RouterConfig {
+            policy,
+            routing_key_override: RoutingKeyOverrideConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            ..RouterConfig::default()
+        };
+        streaming_router_placed_by(&settings, max_payload_size, workers)
     }
 
     pub(super) fn streaming_router_with_registry(
@@ -7566,10 +7596,6 @@ mod tests {
             1024 * 1024,
             vec![plain_worker(&url_a), plain_worker(&url_b)],
         );
-        let workers = router.worker_registry.get_all();
-        as_cache_aware(router.policy_registry.get_default_policy().as_ref())
-            .unwrap()
-            .init_workers(&workers);
 
         // The token tree pages by 16, so shorter hints train no affinity.
         let hint: String = (1..=32u32)
@@ -9873,6 +9899,8 @@ mod tests {
             .text
             .is_some());
 
+        let router =
+            streaming_router_with_registry(Arc::new(engine_registry()), 1024 * 1024, vec![]);
         let _heard = hearing_engine_on(&router.policy_registry);
         assert!(router.routing_derivatives(None, &request).text.is_none());
         assert!(router.routing_derivatives(None, &salted).text.is_some());
@@ -9935,8 +9963,8 @@ mod tests {
     #[tokio::test]
     async fn the_engine_hears_a_typed_request_by_its_load_guard() {
         let url = spawn_sized_worker(r#"{"choices":[]}"#, "application/json").await;
-        let router = streaming_router(
-            PolicyConfig::RoundRobin,
+        let router = streaming_router_with_registry(
+            Arc::new(engine_registry()),
             1024 * 1024,
             vec![plain_worker(&url)],
         );
@@ -9973,8 +10001,8 @@ mod tests {
             (STREAMED, "text/event-stream", true, true),
         ] {
             let url = spawn_sized_worker(body, content_type).await;
-            let router = streaming_router(
-                PolicyConfig::RoundRobin,
+            let router = streaming_router_with_registry(
+                Arc::new(engine_registry()),
                 1024 * 1024,
                 vec![plain_worker(&url)],
             );
@@ -10022,8 +10050,8 @@ mod tests {
             (OTHER, "completed Ok 200"),
         ] {
             let (url, _captured) = spawn_capture_stub("application/json", body).await;
-            let router = streaming_router(
-                PolicyConfig::RoundRobin,
+            let router = streaming_router_with_registry(
+                Arc::new(engine_registry()),
                 1024 * 1024,
                 vec![plain_worker(&url)],
             );
@@ -10052,8 +10080,8 @@ mod tests {
     #[tokio::test]
     async fn the_engine_reads_the_output_limit_a_typed_request_states() {
         let url = spawn_sized_worker(r#"{"choices":[]}"#, "application/json").await;
-        let router = streaming_router(
-            PolicyConfig::RoundRobin,
+        let router = streaming_router_with_registry(
+            Arc::new(engine_registry()),
             1024 * 1024,
             vec![plain_worker(&url)],
         );
@@ -10112,6 +10140,7 @@ mod tests {
         ] {
             let (url, hits) = fixed_status_upstream(&["/generate"], status).await;
             let router = breaker_router(&[&url], fast_retry_config(1), 5);
+            let router = without_engine(router);
             let heard = hearing_engine_on(&router.policy_registry);
 
             let response = generate(&router, "a prompt").await;
@@ -10133,6 +10162,7 @@ mod tests {
         let refused = RefusedAddress::reserve();
         let url = refused.http_url();
         let router = breaker_router(&[&url], fast_retry_config(1), 5);
+        let router = without_engine(router);
         let heard = hearing_engine_on(&router.policy_registry);
 
         let response = generate(&router, "a prompt").await;
@@ -10152,7 +10182,8 @@ mod tests {
             .runtime_type(RuntimeType::Sglang)
             .health_config(no_health_check())
             .build();
-        let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![worker]);
+        let mut router =
+            streaming_router_with_registry(Arc::new(engine_registry()), 1024 * 1024, vec![worker]);
         router.retry_config = fast_retry_config(1);
         let heard = hearing_engine_on(&router.policy_registry);
         let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
@@ -10195,7 +10226,8 @@ mod tests {
     #[tokio::test]
     async fn the_engine_hears_a_body_over_the_limit_as_the_servers_error() {
         let url = spawn_long_answer("/generate").await;
-        let mut router = breaker_router(&[&url], fast_retry_config(1), 5);
+        let router = breaker_router(&[&url], fast_retry_config(1), 5);
+        let mut router = without_engine(router);
         router.max_payload_size = REFUSED_OVER;
         let heard = hearing_engine_on(&router.policy_registry);
 
@@ -10216,7 +10248,8 @@ mod tests {
             .runtime_type(RuntimeType::Sglang)
             .health_config(no_health_check())
             .build();
-        let mut router = streaming_router(PolicyConfig::RoundRobin, REFUSED_OVER, vec![worker]);
+        let mut router =
+            streaming_router_with_registry(Arc::new(engine_registry()), REFUSED_OVER, vec![worker]);
         router.retry_config = fast_retry_config(1);
         let heard = hearing_engine_on(&router.policy_registry);
         let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
@@ -10244,6 +10277,7 @@ mod tests {
         let first = refusing_first("/generate", Arc::clone(&seen)).await;
         let second = refusing_first("/generate", Arc::clone(&seen)).await;
         let router = breaker_router(&[&first, &second], fast_retry_config(3), 5);
+        let router = without_engine(router);
         let heard = hearing_engine_on(&router.policy_registry);
 
         let response = generate(&router, "a prompt").await;
@@ -10303,6 +10337,7 @@ mod tests {
         ] {
             let (url, hits) = fixed_status_upstream(&[TRANSCRIPTIONS], status).await;
             let router = breaker_router(&[&url], fast_retry_config(1), 5);
+            let router = without_engine(router);
             let heard = hearing_engine_on(&router.policy_registry);
 
             let response = transcribe_clip(&router).await;
@@ -10323,7 +10358,8 @@ mod tests {
         let seen = Arc::new(AtomicUsize::new(0));
         let first = refusing_first(TRANSCRIPTIONS, Arc::clone(&seen)).await;
         let second = refusing_first(TRANSCRIPTIONS, Arc::clone(&seen)).await;
-        let mut router = breaker_router(&[&first, &second], fast_retry_config(3), 5);
+        let router = breaker_router(&[&first, &second], fast_retry_config(3), 5);
+        let mut router = without_engine(router);
         router.max_buffered_request_bytes = b"RIFF-clip".len() as u64;
         let heard = hearing_engine_on(&router.policy_registry);
 
@@ -10351,6 +10387,7 @@ mod tests {
         let refused = RefusedAddress::reserve();
         let url = refused.http_url();
         let router = breaker_router(&[&url], fast_retry_config(1), 5);
+        let router = without_engine(router);
         let heard = hearing_engine_on(&router.policy_registry);
 
         let response = transcribe_clip(&router).await;
@@ -10370,6 +10407,7 @@ mod tests {
         ] {
             let (url, _) = fixed_status_upstream(&[TRANSCRIPTIONS], status).await;
             let router = breaker_router(&[&url], fast_retry_config(1), 5);
+            let router = without_engine(router);
             let heard = hearing_engine_on(&router.policy_registry);
 
             let response = transcribe_clip_as(&router, true).await;
@@ -10412,6 +10450,7 @@ mod tests {
         }
         let url = parked().await;
         let router = breaker_router(&[&url], fast_retry_config(1), 5);
+        let router = without_engine(router);
         let heard = hearing_engine_on(&router.policy_registry);
 
         let response = transcribe_clip_as(&router, true).await;
@@ -10427,8 +10466,8 @@ mod tests {
     #[tokio::test]
     async fn the_engine_hears_a_streamed_answers_end_from_its_relay() {
         let url = spawn_sized_worker(SIZED_DELTA_BODY, "text/event-stream").await;
-        let router = streaming_router(
-            PolicyConfig::RoundRobin,
+        let router = streaming_router_with_registry(
+            Arc::new(engine_registry()),
             1024 * 1024,
             vec![plain_worker(&url)],
         );
@@ -10467,8 +10506,8 @@ mod tests {
                             data: [DONE]\n\n";
         let first = BODY.find("\n\n").unwrap() + 2;
         let url = test_support::spawn_sized_sse_worker_cut_after(BODY, first).await;
-        let router = streaming_router(
-            PolicyConfig::RoundRobin,
+        let router = streaming_router_with_registry(
+            Arc::new(engine_registry()),
             1024 * 1024,
             vec![plain_worker(&url)],
         );
@@ -10496,8 +10535,8 @@ mod tests {
     async fn the_engine_hears_a_client_that_left_as_cancelled() {
         let resume = Arc::new(tokio::sync::Notify::new());
         let url = spawn_parked_sse_worker(Arc::clone(&resume)).await;
-        let router = streaming_router(
-            PolicyConfig::RoundRobin,
+        let router = streaming_router_with_registry(
+            Arc::new(engine_registry()),
             1024 * 1024,
             vec![plain_worker(&url)],
         );
@@ -10528,6 +10567,7 @@ mod tests {
             fixed_status_upstream(&["/v1/chat/completions"], StatusCode::INTERNAL_SERVER_ERROR)
                 .await;
         let router = breaker_router(&[&url], fast_retry_config(1), 5);
+        let router = without_engine(router);
         let heard = hearing_engine_on(&router.policy_registry);
 
         let response = router
@@ -10552,8 +10592,8 @@ mod tests {
     async fn a_relays_hook_that_ends_the_stream_reports_its_end() {
         use crate::routers::http::stream_relay::ChunkStep;
 
-        let router = streaming_router(
-            PolicyConfig::RoundRobin,
+        let router = streaming_router_with_registry(
+            Arc::new(engine_registry()),
             1024 * 1024,
             vec![plain_worker("http://127.0.0.1:1")],
         );
@@ -10600,8 +10640,8 @@ mod tests {
             ),
         ] {
             let (url, hits) = fixed_status_upstream(&["/generate"], status).await;
-            let router = streaming_router(
-                PolicyConfig::RoundRobin,
+            let router = streaming_router_with_registry(
+                Arc::new(engine_registry()),
                 1024 * 1024,
                 vec![plain_worker(&url)],
             );
@@ -10626,8 +10666,8 @@ mod tests {
     #[tokio::test]
     async fn the_engine_hears_a_passed_through_streams_end_from_its_relay() {
         let (url, _captured) = spawn_capture_stub("text/event-stream", SIZED_DELTA_BODY).await;
-        let router = streaming_router(
-            PolicyConfig::RoundRobin,
+        let router = streaming_router_with_registry(
+            Arc::new(engine_registry()),
             1024 * 1024,
             vec![plain_worker(&url)],
         );
@@ -10653,8 +10693,8 @@ mod tests {
     #[tokio::test]
     async fn the_engine_hears_a_passed_through_body_over_the_limit_as_the_servers_error() {
         let url = spawn_long_answer("/generate").await;
-        let router = streaming_router(
-            PolicyConfig::RoundRobin,
+        let router = streaming_router_with_registry(
+            Arc::new(engine_registry()),
             REFUSED_OVER,
             vec![plain_worker(&url)],
         );
@@ -10675,7 +10715,11 @@ mod tests {
     #[tokio::test]
     async fn the_engine_hears_no_status_of_a_clients_own_body_fault() {
         let (url, _captured) = spawn_capture_stub("application/json", "{}").await;
-        let router = streaming_router(PolicyConfig::RoundRobin, 8, vec![plain_worker(&url)]);
+        let router = streaming_router_with_registry(
+            Arc::new(engine_registry()),
+            8,
+            vec![plain_worker(&url)],
+        );
         let heard = hearing_engine_on(&router.policy_registry);
 
         let response = router
@@ -10982,9 +11026,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_classic_streamed_body_is_placed_by_the_model_less_policy() {
+    async fn classic_a_streamed_body_is_placed_by_the_model_less_policy() {
         let (workers, counts) = two_counting_workers(Some("model-a")).await;
-        let router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers);
+        let router = classic_router(workers);
         let policies = &router.policy_registry;
         let of_the_model = policies.on_worker_added("model-a", Some("power_of_two"));
         assert_eq!(of_the_model.name(), "power_of_two");
@@ -11148,9 +11192,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_classic_typed_request_of_no_model_is_placed_by_the_model_less_policy() {
+    async fn classic_a_typed_request_of_no_model_is_placed_by_the_model_less_policy() {
         let (workers, counts) = two_counting_workers(Some("model-a")).await;
-        let router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers);
+        let router = classic_router(workers);
         let policies = &router.policy_registry;
         let of_the_model = policies.on_worker_added("model-a", Some("power_of_two"));
         assert_eq!(of_the_model.name(), "power_of_two");
