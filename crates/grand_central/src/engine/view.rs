@@ -11,7 +11,11 @@ use std::sync::atomic::AtomicU64;
 
 use rustc_hash::FxHashMap;
 #[cfg(feature = "in-process")]
-use smg_worker::load::state::DecodeSlot;
+use smg_worker::{
+    identity::basic::Worker,
+    load::state::{DecodeSlot, LoadSnapshot},
+    runtime::WorkerRuntime,
+};
 
 use super::demands::DemandFacts;
 use crate::{load::signals, policies::consistent_hashing::LentRing};
@@ -1257,6 +1261,13 @@ impl SessionCountedUnder {
 /// The worker page type fixes the stride at the borrow site.
 pub(crate) const DECODE_PAGE: usize = 256;
 
+#[cfg(feature = "in-process")]
+pub(crate) type UnreadView<'a> = (
+    &'a LoadSnapshot,
+    &'a [std::sync::Arc<WorkerRuntime>],
+    &'a [std::sync::Arc<dyn Worker>],
+);
+
 /// Worker-owned pages borrowed once for the decision. The slot on each
 /// candidate is already joined to its report, including after narrowing.
 #[derive(Clone, Copy, Debug)]
@@ -1272,6 +1283,8 @@ pub(crate) struct DecodeKv<'a> {
     /// folding slot denominators.
     #[cfg(feature = "in-process")]
     pub pool_rows: u32,
+    #[cfg(feature = "in-process")]
+    pub unread: Option<UnreadView<'a>>,
 }
 
 impl DecodeKv<'_> {
@@ -1564,6 +1577,31 @@ pub struct RequestFacts<'a> {
     /// Whether the decision's load snapshot may hold a [`LoadRow::lone_estimate_lead_ms`]. A draw of
     /// two rows leaves it unsaid.
     pub(crate) estimates: bool,
+}
+
+impl<'a> RequestFacts<'a> {
+    #[inline(always)]
+    pub(crate) fn decode_kv(&self) -> Option<&'a DecodeKv<'a>> {
+        self.decode_kv.filter(|v| !v.pages.is_empty())
+    }
+
+    #[inline(always)]
+    pub(crate) fn unread_at(&self, c: &Candidate) -> Option<u32> {
+        #[cfg(feature = "in-process")]
+        if c.role == Role::Single {
+            let (loads, states, workers) = self.decode_kv?.unread?;
+            let at = c.position as usize;
+            let worker = workers.get(at)?.as_ref();
+            let hit = states.get(at).map_or_else(
+                || loads.unread_for(worker),
+                |s| loads.unread_table().get(s.load_key(), worker),
+            );
+            return hit.map(|(tokens, _)| tokens);
+        }
+        #[cfg(not(feature = "in-process"))]
+        let _ = (self, c);
+        None
+    }
 }
 
 /// The multiplier that spreads a session's model and phase over its key.

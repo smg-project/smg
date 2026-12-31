@@ -209,6 +209,33 @@ thread_local! {
     static REPORTS_SUMMED: Cell<u32> = const { Cell::new(0) };
 }
 
+#[cold]
+#[inline(never)]
+fn with_unread_cold<R>(
+    pool: &PoolRecords,
+    loads: &LoadSnapshot,
+    workers: &[Arc<dyn Worker>],
+    facts: &mut RequestFacts<'_>,
+    run: impl FnOnce(&mut RequestFacts<'_>) -> R,
+) -> R {
+    if !loads.has_unread_for_model(facts.model) {
+        return run(facts);
+    }
+    reserve_decode_waits(workers.len());
+    let view = DecodeKv {
+        pages: &[],
+        covered: false,
+        mean_active_tokens: 0,
+        pool_rows: 0,
+        unread: Some((loads, &pool.states, workers)),
+    };
+    let mut copy = RequestFacts {
+        decode_kv: Some(&view),
+        ..*facts
+    };
+    run(&mut copy)
+}
+
 impl<'a> Live<'a> {
     pub(crate) fn decode_kv(
         &self,
@@ -237,7 +264,22 @@ impl<'a> Live<'a> {
             covered: loads.all_decodes_measured(),
             mean_active_tokens,
             pool_rows,
+            unread: None,
         })
+    }
+
+    #[inline(always)]
+    pub(crate) fn with_unread<R>(
+        &self,
+        pool: &PoolRecords,
+        workers: &[Arc<dyn Worker>],
+        facts: &mut RequestFacts<'_>,
+        run: impl FnOnce(&mut RequestFacts<'_>) -> R,
+    ) -> R {
+        if let Some(loads) = self.loads.filter(|l| pool.regular && l.has_unread()) {
+            return with_unread_cold(pool, loads, workers, facts, run);
+        }
+        run(facts)
     }
 
     #[must_use]

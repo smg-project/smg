@@ -19,6 +19,20 @@ pub(crate) fn pick_drawn(
     live: &Live<'_>,
     facts: &mut RequestFacts<'_>,
 ) -> Option<Target> {
+    live.with_unread(pool, workers, facts, |f| {
+        pick_drawn_in(engine, pool, profile, workers, live, f)
+    })
+}
+
+#[inline(always)]
+fn pick_drawn_in(
+    engine: &Engine,
+    pool: &PoolRecords,
+    profile: AloneProfile,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &mut RequestFacts<'_>,
+) -> Option<Target> {
     with_buffers(move |buffers: &mut Buffers| {
         let Buffers { rows, scratch, .. } = buffers;
         if rows.len() < pool.len() {
@@ -61,6 +75,21 @@ pub(crate) fn pick_drawn_ruled(
     workers: &[Arc<dyn Worker>],
     live: &Live<'_>,
     facts: &mut RequestFacts<'_>,
+    takes: &impl Fn(&dyn Worker) -> bool,
+) -> Option<Target> {
+    live.with_unread(pool, workers, facts, |f| {
+        pick_drawn_ruled_in(engine, pool, profile, workers, live, f, takes)
+    })
+}
+
+#[inline(always)]
+fn pick_drawn_ruled_in(
+    engine: &Engine,
+    pool: &PoolRecords,
+    profile: AloneProfile,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &RequestFacts<'_>,
     takes: &impl Fn(&dyn Worker) -> bool,
 ) -> Option<Target> {
     with_buffers(move |buffers: &mut Buffers| {
@@ -432,7 +461,20 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
     cx: &Constraints<'_>,
 ) -> Decision {
     live.date(facts);
-    let facts = &*facts;
+    live.with_unread(pool, workers, facts, |f| {
+        decide_in::<ASKED, RETRY, AGAIN>(engine, pool, workers, live, f, cx)
+    })
+}
+
+#[inline(always)]
+fn decide_in<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
+    engine: &Engine,
+    pool: &PoolRecords,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &RequestFacts<'_>,
+    cx: &Constraints<'_>,
+) -> Decision {
     // The closure takes its captures by value; a borrow of `cx` would be the address of this body's
     // own copy of it, one more write a decision.
     let decide = move |buffers: &mut Buffers| {
@@ -500,11 +542,13 @@ pub(crate) fn decide_by_canary(
     cx: &Constraints<'_>,
 ) -> Decision {
     live.date(facts);
-    if cx.stalled.is_empty() {
-        by_canary_as::<false>(engine, pool, workers, live, facts, cx)
-    } else {
-        by_canary_under_a_veto(engine, pool, workers, live, facts, cx)
-    }
+    live.with_unread(pool, workers, facts, |facts| {
+        if cx.stalled.is_empty() {
+            by_canary_as::<false>(engine, pool, workers, live, facts, cx)
+        } else {
+            by_canary_under_a_veto(engine, pool, workers, live, facts, cx)
+        }
+    })
 }
 
 #[cold]
