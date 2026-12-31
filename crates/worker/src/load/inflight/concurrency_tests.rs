@@ -433,52 +433,35 @@ fn retired_worker_guard_drop_does_not_overwrite_reregistered_workers_gauge() {
 }
 
 #[test]
-fn plain_recorder_removal_resets_published_gauge_without_reregistration() {
-    use crate::{
-        test_support::{BasicWorkerBuilder, WorkerRegistry},
-        worker::WorkerType,
-    };
+fn retire_metrics_reset_plain_flag_controls_zero_write() {
+    use crate::metrics::writers::is_interned;
 
     let recorder = OneGauge::<RecordingGauge>::default();
     metrics::with_local_recorder(&recorder, || {
-        let registry = WorkerRegistry::new();
-
-        // Removing a worker that never published a keyed gauge emits no spurious 0.0 write.
-        let idle: Arc<dyn Worker> = Arc::new(
-            BasicWorkerBuilder::new("http://plain-remove-idle:8000")
-                .worker_type(WorkerType::Regular)
-                .build(),
-        );
-        let idle_id = registry.register(Arc::clone(&idle)).expect("register idle");
-        assert!(registry.remove(&idle_id).is_some());
+        // Unpublished runtime: `retire_metrics(true)` emits no spurious 0.0 write.
+        let idle_url = "http://unit-retire-idle:8000";
+        let idle = WorkerRoutingKeyLoad::new(idle_url);
+        idle.retire_metrics(true);
         assert_eq!(recorder.0.snapshot(), Vec::<f64>::new());
+        assert!(!is_interned(idle_url));
 
-        // Removing a worker holding an active keyed guard resets the plain-recorder gauge to 0.0,
-        // and dropping the retired guard emits no further write.
-        let active: Arc<dyn Worker> = Arc::new(
-            BasicWorkerBuilder::new("http://plain-remove-active:8000")
-                .worker_type(WorkerType::Regular)
-                .build(),
-        );
-        let active_id = registry
-            .register(Arc::clone(&active))
-            .expect("register active");
-        let guard = WorkerLoadGuard::with_key(Arc::clone(&active), Some("key-active"));
+        // Published runtime with `reset_plain = true`: resets to 0.0, and later decrements emit
+        // no further writes.
+        let active_url = "http://unit-retire-active:8000";
+        let active = WorkerRoutingKeyLoad::new(active_url);
+        active.increment("key-active");
         assert_eq!(recorder.0.snapshot(), vec![1.0]);
-
-        assert!(registry.remove(&active_id).is_some());
+        active.retire_metrics(true);
         assert_eq!(
             recorder.0.snapshot(),
             vec![1.0, 0.0],
-            "plain-recorder removal must reset published gauge to 0.0"
+            "retire_metrics(true) must reset a published gauge to 0.0"
         );
-
-        drop(guard);
-        assert_eq!(active.routing_key_load(), 0);
+        active.decrement("key-active");
         assert_eq!(
             recorder.0.snapshot(),
             vec![1.0, 0.0],
-            "dropping a retired guard must not write again after plain-recorder reset"
+            "decrement after retire_metrics(true) must not write again"
         );
 
         // With `reset_plain = false` (series store installed), retiring does not emit a plain 0.0.
@@ -559,5 +542,73 @@ fn reregistering_removed_worker_handle_reactivates_and_republishes_gauge() {
         assert_eq!(recorder.0.snapshot(), vec![1.0]);
         drop(guard3);
         assert_eq!(recorder.0.snapshot(), vec![1.0, 0.0]);
+    });
+}
+
+#[test]
+fn reregistering_removed_worker_handle_republishes_under_worker_series_recorder() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    use crate::{
+        metrics::series::{self, WorkerSeriesRecorder},
+        test_support::{BasicWorkerBuilder, WorkerRegistry},
+        worker::WorkerType,
+    };
+
+    let store = Arc::clone(series::installed_or_default());
+    let recorder = WorkerSeriesRecorder::new(
+        PrometheusBuilder::new().build_recorder(),
+        Arc::clone(&store),
+    );
+    let url = "http://same-handle-series-rereg:8000";
+    let rendered_value = || -> Option<String> {
+        let mut rendered = String::new();
+        store.render_into(&mut rendered);
+        let needle = format!("worker=\"{url}\"");
+        rendered
+            .lines()
+            .find(|line| {
+                line.starts_with("smg_worker_routing_keys_active{") && line.contains(&needle)
+            })
+            .and_then(|line| line.rsplit(' ').next().map(str::to_owned))
+    };
+
+    metrics::with_local_recorder(&recorder, || {
+        let registry = WorkerRegistry::new();
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .build(),
+        );
+        let id1 = registry
+            .register(Arc::clone(&worker))
+            .expect("initial register");
+        let guard1 = WorkerLoadGuard::with_key(Arc::clone(&worker), Some("k1"));
+        assert_eq!(rendered_value().as_deref(), Some("1"));
+
+        let removed = registry.remove(&id1).expect("remove worker");
+        assert!(Arc::ptr_eq(&removed, &worker));
+        assert_eq!(
+            rendered_value(),
+            None,
+            "removed worker series must be retired from WorkerSeries"
+        );
+
+        let id2 = registry
+            .register(Arc::clone(&removed))
+            .expect("re-register active handle");
+        assert_eq!(
+            rendered_value().as_deref(),
+            Some("1"),
+            "Metrics::worker_registered must unretire the URL before reactivate_routing_key_metrics republishes"
+        );
+
+        let guard2 = WorkerLoadGuard::with_key(Arc::clone(&removed), Some("k1"));
+        drop(guard2);
+        assert_eq!(rendered_value().as_deref(), Some("1"));
+
+        drop(guard1);
+        assert_eq!(rendered_value().as_deref(), Some("0"));
+        let _ = registry.remove(&id2);
     });
 }

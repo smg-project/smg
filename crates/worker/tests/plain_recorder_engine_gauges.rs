@@ -16,6 +16,7 @@ use smg_worker::{
     connection::engine::{AdminAnswer, EngineConnection, HealthAnswer, LoadRecordStream},
     identity::basic::{ConnectionMode, Worker},
     load::{
+        inflight::WorkerLoadGuard,
         monitor::poll_group_once_for_test,
         port::{LoadSink, PollMode, PolledMember, PolledRanks},
     },
@@ -293,4 +294,60 @@ async fn removal_eviction_and_stop_clear_gauges_on_a_plain_recorder() {
         gauge_line(&handle.render(), PD_ADMISSION_WINDOW, url_unpub).is_none(),
         "removing an unpublished decoder must not mint a zero PD window gauge"
     );
+
+    let url_rk_idle = "http://plain-rk-idle:8080";
+    let rk_idle_id = registry
+        .register(ready_worker(url_rk_idle, "m"))
+        .expect("registered");
+    registry.remove(&rk_idle_id);
+    assert!(
+        gauge_line(
+            &handle.render(),
+            "smg_worker_routing_keys_active",
+            url_rk_idle
+        )
+        .is_none(),
+        "removing a worker with no published routing-key gauge must not mint a zero gauge"
+    );
+    assert!(!is_interned(url_rk_idle));
+
+    let url_rk_active = "http://plain-rk-active:8080";
+    let rk_active = ready_worker(url_rk_active, "m");
+    let rk_active_id = registry
+        .register(Arc::clone(&rk_active))
+        .expect("registered");
+    let rk_guard = WorkerLoadGuard::with_key(Arc::clone(&rk_active), Some("key-active"));
+    assert!(gauge_line(
+        &handle.render(),
+        "smg_worker_routing_keys_active",
+        url_rk_active
+    )
+    .is_some_and(|l| l.ends_with(" 1")));
+    registry.remove(&rk_active_id);
+    let after_rk_remove = handle.render();
+    let rk_line = gauge_line(
+        &after_rk_remove,
+        "smg_worker_routing_keys_active",
+        url_rk_active,
+    )
+    .unwrap_or_else(|| panic!("missing routing-key gauge after removal:\n{after_rk_remove}"));
+    assert!(
+        rk_line.ends_with(" 0"),
+        "removed worker routing-key gauge stayed stale on plain recorder: {rk_line}"
+    );
+    assert!(!is_interned(url_rk_active));
+
+    // Further routing-key mutations on the retired worker neither write nor re-intern its URL.
+    rk_active.increment_routing_key_load("key-retired");
+    rk_active.decrement_routing_key_load("key-retired");
+    assert!(!is_interned(url_rk_active));
+
+    drop(rk_guard);
+    assert_eq!(rk_active.routing_key_load(), 0);
+    assert!(gauge_line(
+        &handle.render(),
+        "smg_worker_routing_keys_active",
+        url_rk_active
+    )
+    .is_some_and(|l| l.ends_with(" 0")));
 }
