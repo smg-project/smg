@@ -1581,6 +1581,9 @@ impl<G: Generation> WorkerMonitor<G> {
         let mut fresh = record.snapshot();
         fresh.dp_rank = dp_rank;
         fresh.sampled_at = Some(sampled_at);
+        if !alone {
+            fresh.prefill_pending_tokens = None;
+        }
         let dropped = record.values_sent().saturating_sub(fresh.values.len());
         if dropped != 0 {
             Metrics::record_engine_load_values_dropped(url, dropped);

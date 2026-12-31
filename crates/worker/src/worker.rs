@@ -2062,6 +2062,14 @@ pub struct SchedulerLoadSnapshot {
     #[serde(skip)]
     #[schemars(skip)]
     pub verdict_excluded: bool,
+    /// Prompt tokens without a first output across all clients (`prefill_pending_tokens`), copied
+    /// from a pushed `EngineLoad`. `WorkerMonitor` keeps it only when `alone` holds (`Some(0)` is
+    /// zero backlog; `None` is polled, omitted, multi-rank, or unattributable); excluded rows keep
+    /// their value on file while `LoadSnapshot::has_prefill_pending` skips them, and a newer poll
+    /// replaces the row with `None`. Never serialized.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub prefill_pending_tokens: Option<u32>,
 }
 
 impl SchedulerLoadSnapshot {
@@ -3246,7 +3254,7 @@ mod load_snapshot_tests {
     #[test]
     fn a_load_entry_takes_the_pinned_bytes() {
         assert_eq!(size_of::<Option<std::time::Instant>>(), 16);
-        assert_eq!(size_of::<SchedulerLoadSnapshot>(), 384);
+        assert_eq!(size_of::<SchedulerLoadSnapshot>(), 392);
     }
 
     /// A count the entry keeps from an older record is offered where the

@@ -685,6 +685,7 @@ impl From<proto::SchedulerLoad> for openai_protocol::worker::SchedulerLoadSnapsh
             kept_total_tokens_age_ms: None,
             sampled_at: None,
             verdict_excluded: false,
+            prefill_pending_tokens: None,
         }
     }
 }
