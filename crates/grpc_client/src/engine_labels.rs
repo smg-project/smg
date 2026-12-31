@@ -8,6 +8,7 @@ use smg_worker::{
     labels::{flat_labels, SUPPORTS_VISION_LABEL},
     pd::prepared_input,
 };
+use tracing::warn;
 
 use crate::{
     media_identity::sglang as media_contract, mlx_proto, sglang_proto, tokenspeed_proto,
@@ -214,8 +215,10 @@ fn listed_strings(s: &prost_types::Struct, key: &str) -> Option<String> {
 }
 
 const I64_UPPER_BOUND: f64 = -(i64::MIN as f64);
+const DP_WIDTH_KEYS: [&str; 3] = ["dp_size", "attn_dp_size", "data_parallel_size"];
 
 fn pick_prost_fields(labels: &mut HashMap<String, String>, s: &prost_types::Struct, keys: &[&str]) {
+    let mut bad_dp_width = false;
     for key in keys {
         if let Some(val) = s.fields.get(*key) {
             if let Some(ref kind) = val.kind {
@@ -223,7 +226,17 @@ fn pick_prost_fields(labels: &mut HashMap<String, String>, s: &prost_types::Stru
                     prost_types::value::Kind::StringValue(s) if !s.is_empty() && s != "null" => {
                         labels.insert((*key).to_string(), s.clone());
                     }
-                    prost_types::value::Kind::NumberValue(n) if n.is_finite() && *n != 0.0 => {
+                    prost_types::value::Kind::NumberValue(n) if !n.is_finite() => {
+                        warn!(
+                            key = *key,
+                            value = %n,
+                            "omitting non-finite numeric gRPC server_args label"
+                        );
+                        if DP_WIDTH_KEYS.contains(key) {
+                            bad_dp_width = true;
+                        }
+                    }
+                    prost_types::value::Kind::NumberValue(n) if *n != 0.0 => {
                         let formatted =
                             if *n >= i64::MIN as f64 && *n < I64_UPPER_BOUND && n.fract() == 0.0 {
                                 (*n as i64).to_string()
@@ -238,6 +251,11 @@ fn pick_prost_fields(labels: &mut HashMap<String, String>, s: &prost_types::Stru
                     _ => {}
                 }
             }
+        }
+    }
+    if bad_dp_width {
+        for dp_key in DP_WIDTH_KEYS {
+            labels.remove(dp_key);
         }
     }
 }
@@ -933,27 +951,342 @@ mod tests {
         assert!(!labels.contains_key("pad_token_id"));
     }
 
+    const TWO_TO_63: f64 = 9_223_372_036_854_775_808.0;
+    const LARGEST_I64_F64: f64 = 9_223_372_036_854_774_784.0;
+
+    fn number_struct(entries: &[(&str, f64)]) -> prost_types::Struct {
+        prost_types::Struct {
+            fields: entries
+                .iter()
+                .map(|&(k, v)| (k.to_string(), number_value(v)))
+                .collect::<BTreeMap<_, _>>(),
+        }
+    }
+
+    fn capture_warnings(f: impl FnOnce()) -> Vec<String> {
+        use std::{
+            fmt,
+            sync::{Arc, Mutex},
+        };
+
+        use tracing::{
+            field::{Field, Visit},
+            span::{Attributes, Id, Record},
+            subscriber, Event, Level, Metadata, Subscriber,
+        };
+
+        struct Collector(Arc<Mutex<Vec<String>>>);
+        struct Line(String);
+
+        impl Visit for Line {
+            fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+                if !self.0.is_empty() {
+                    self.0.push(' ');
+                }
+                self.0.push_str(&format!("{}={value:?}", field.name()));
+            }
+        }
+
+        impl Subscriber for Collector {
+            fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+                *metadata.level() <= Level::WARN
+            }
+            fn new_span(&self, _: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn event(&self, event: &Event<'_>) {
+                if *event.metadata().level() == Level::WARN {
+                    let mut line = Line(String::new());
+                    event.record(&mut line);
+                    if let Ok(mut guard) = self.0.lock() {
+                        guard.push(line.0);
+                    }
+                }
+            }
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+        }
+
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        subscriber::with_default(Collector(Arc::clone(&buf)), f);
+        buf.lock().map(|guard| guard.clone()).unwrap_or_default()
+    }
+
     #[test]
     fn a_picked_zero_is_left_out_and_a_fraction_is_kept_whole() {
-        let number = |n: f64| prost_types::Value {
-            kind: Some(prost_types::value::Kind::NumberValue(n)),
-        };
-        let report = prost_types::Struct {
-            fields: [
-                ("unset".to_string(), number(0.0)),
-                ("whole".to_string(), number(8.0)),
-                ("part".to_string(), number(0.5)),
-            ]
-            .into_iter()
-            .collect(),
-        };
+        let subnormal = f64::MIN_POSITIVE / 2.0;
+        let report = number_struct(&[
+            ("unset", 0.0),
+            ("neg_zero", -0.0),
+            ("whole", 8.0),
+            ("part", 0.5),
+            ("neg_frac", -0.5),
+            ("mixed_pos", 1.25),
+            ("mixed_neg", -3.75),
+            ("subnormal", subnormal),
+        ]);
         let mut labels = HashMap::new();
-        pick_prost_fields(&mut labels, &report, &["unset", "whole", "part"]);
+        let warnings = capture_warnings(|| {
+            pick_prost_fields(
+                &mut labels,
+                &report,
+                &[
+                    "unset",
+                    "neg_zero",
+                    "whole",
+                    "part",
+                    "neg_frac",
+                    "mixed_pos",
+                    "mixed_neg",
+                    "subnormal",
+                ],
+            );
+        });
+        assert!(warnings.is_empty(), "finite values must not warn");
         assert_eq!(labels.get("unset"), None);
+        assert_eq!(labels.get("neg_zero"), None);
         assert_eq!(labels.get("whole").map(String::as_str), Some("8"));
         assert_eq!(labels.get("part").map(String::as_str), Some("0.5"));
+        assert_eq!(labels.get("neg_frac").map(String::as_str), Some("-0.5"));
+        assert_eq!(labels.get("mixed_pos").map(String::as_str), Some("1.25"));
+        assert_eq!(labels.get("mixed_neg").map(String::as_str), Some("-3.75"));
+        assert_eq!(
+            labels.get("subnormal").map(String::as_str),
+            Some(subnormal.to_string().as_str())
+        );
+    }
+
+    #[test]
+    fn non_finite_numbers_are_omitted_and_warned_by_pick_prost_fields_and_server_info() {
+        let report = number_struct(&[
+            ("nan", f64::NAN),
+            ("neg_nan", -f64::NAN),
+            ("pos_inf", f64::INFINITY),
+            ("neg_inf", f64::NEG_INFINITY),
+            ("ok", 16.0),
+            ("dp_size", 2.0),
+            ("context_length", f64::NAN),
+        ]);
+        let mut labels = HashMap::new();
+        let warnings = capture_warnings(|| {
+            pick_prost_fields(
+                &mut labels,
+                &report,
+                &[
+                    "nan",
+                    "neg_nan",
+                    "pos_inf",
+                    "neg_inf",
+                    "ok",
+                    "dp_size",
+                    "context_length",
+                ],
+            );
+        });
+        assert_eq!(labels.get("nan"), None);
+        assert_eq!(labels.get("neg_nan"), None);
+        assert_eq!(labels.get("pos_inf"), None);
+        assert_eq!(labels.get("neg_inf"), None);
+        assert_eq!(labels.get("context_length"), None);
+        assert_eq!(labels.get("ok").map(String::as_str), Some("16"));
+        assert_eq!(
+            labels.get("dp_size").map(String::as_str),
+            Some("2"),
+            "non-DP non-finite key must not clear a valid dp_size"
+        );
+        assert_eq!(warnings.len(), 5);
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains("context_length") && w.contains("NaN")));
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains("pos_inf") && w.contains("inf")));
+
+        let sglang = ServerInfo::Sglang(Box::new(sglang_proto::GetServerInfoResponse {
+            server_args: Some(number_struct(&[
+                ("tp_size", f64::NAN),
+                ("dp_size", f64::INFINITY),
+                ("pp_size", f64::NEG_INFINITY),
+                ("page_size", 16.0),
+            ])),
+            ..Default::default()
+        }))
+        .to_labels();
+        assert!(!sglang.contains_key("tp_size"));
+        assert!(!sglang.contains_key("dp_size"));
+        assert!(!sglang.contains_key("pp_size"));
+        assert_eq!(sglang.get("page_size").map(String::as_str), Some("16"));
+
+        let ts = ServerInfo::TokenSpeed(Box::new(tokenspeed_proto::GetServerInfoResponse {
+            server_args: Some(number_struct(&[
+                ("context_length", f64::NAN),
+                ("max_total_tokens", f64::INFINITY),
+                ("vocab_size", 32000.0),
+            ])),
+            ..Default::default()
+        }))
+        .to_labels();
+        assert!(!ts.contains_key("context_length"));
+        assert!(!ts.contains_key("max_total_tokens"));
+        assert_eq!(ts.get("vocab_size").map(String::as_str), Some("32000"));
+    }
+
+    #[test]
+    fn non_finite_dp_width_key_drops_sibling_dp_factors_to_disable_rank_expansion() {
+        use smg_worker::labels::routing_dp_width_from_labels;
+
+        // SGLang: dp_size=2 with attn_dp_size=NaN (and reversed order) must emit no DP width keys.
+        for (dp, attn) in [(2.0, f64::NAN), (f64::NAN, 2.0), (2.0, f64::INFINITY)] {
+            let mut fields =
+                number_struct(&[("dp_size", dp), ("attn_dp_size", attn), ("page_size", 16.0)])
+                    .fields;
+            fields.insert(
+                "enable_dp_attention".to_string(),
+                prost_types::Value {
+                    kind: Some(prost_types::value::Kind::BoolValue(true)),
+                },
+            );
+            let labels = ServerInfo::Sglang(Box::new(sglang_proto::GetServerInfoResponse {
+                server_args: Some(prost_types::Struct { fields }),
+                ..Default::default()
+            }))
+            .to_labels();
+            assert!(!labels.contains_key("dp_size"));
+            assert!(!labels.contains_key("attn_dp_size"));
+            assert_eq!(routing_dp_width_from_labels(&labels), Ok(None));
+            assert_eq!(labels.get("page_size").map(String::as_str), Some("16"));
+        }
+
+        // String sibling dp_size="2" alongside non-finite attn_dp_size is also dropped.
+        let mut mixed = BTreeMap::new();
+        mixed.insert("dp_size".to_string(), string_value("2"));
+        mixed.insert("attn_dp_size".to_string(), number_value(f64::NAN));
+        let labels = ServerInfo::Sglang(Box::new(sglang_proto::GetServerInfoResponse {
+            server_args: Some(prost_types::Struct { fields: mixed }),
+            ..Default::default()
+        }))
+        .to_labels();
+        assert!(!labels.contains_key("dp_size"));
+        assert!(!labels.contains_key("attn_dp_size"));
+        assert_eq!(routing_dp_width_from_labels(&labels), Ok(None));
+
+        // TokenSpeed: non-finite dp_size or data_parallel_size drops both DP width keys.
+        for (dp, dp_alias) in [(2.0, f64::NAN), (f64::NEG_INFINITY, 2.0)] {
+            let labels =
+                ServerInfo::TokenSpeed(Box::new(tokenspeed_proto::GetServerInfoResponse {
+                    server_args: Some(number_struct(&[
+                        ("dp_size", dp),
+                        ("data_parallel_size", dp_alias),
+                        ("vocab_size", 32000.0),
+                    ])),
+                    ..Default::default()
+                }))
+                .to_labels();
+            assert!(!labels.contains_key("dp_size"));
+            assert!(!labels.contains_key("data_parallel_size"));
+            assert_eq!(routing_dp_width_from_labels(&labels), Ok(None));
+            assert_eq!(labels.get("vocab_size").map(String::as_str), Some("32000"));
+        }
+    }
+
+    #[test]
+    fn i64_out_of_range_floats_do_not_saturate_into_i64_bounds() {
+        let below_i64_min = (-TWO_TO_63).next_down();
+        let report = number_struct(&[
+            ("two_to_63", TWO_TO_63),
+            ("huge_pos", 1e20),
+            ("below_min", below_i64_min),
+            ("huge_neg", -1e20),
+        ]);
+        let mut labels = HashMap::new();
+        pick_prost_fields(
+            &mut labels,
+            &report,
+            &["two_to_63", "huge_pos", "below_min", "huge_neg"],
+        );
+        assert_ne!(
+            labels.get("two_to_63").map(String::as_str),
+            Some("9223372036854775807"),
+            "2^63 must not saturate to i64::MAX"
+        );
+        assert_eq!(
+            labels.get("two_to_63").map(String::as_str),
+            Some(TWO_TO_63.to_string().as_str())
+        );
+        assert_eq!(
+            labels.get("huge_pos").map(String::as_str),
+            Some(1e20_f64.to_string().as_str())
+        );
+        assert_ne!(
+            labels.get("below_min").map(String::as_str),
+            Some("-9223372036854775808"),
+            "values below i64::MIN must not saturate to i64::MIN"
+        );
+        assert_eq!(
+            labels.get("below_min").map(String::as_str),
+            Some(below_i64_min.to_string().as_str())
+        );
+        assert_eq!(
+            labels.get("huge_neg").map(String::as_str),
+            Some((-1e20_f64).to_string().as_str())
+        );
+
+        let sglang = ServerInfo::Sglang(Box::new(sglang_proto::GetServerInfoResponse {
+            server_args: Some(number_struct(&[("max_total_tokens", TWO_TO_63)])),
+            ..Default::default()
+        }))
+        .to_labels();
+        assert_eq!(
+            sglang.get("max_total_tokens").map(String::as_str),
+            Some(TWO_TO_63.to_string().as_str())
+        );
+    }
+
+    #[test]
+    fn exact_i64_boundaries_and_integers_format_without_float_rounding() {
+        let report = number_struct(&[
+            ("largest_i64_f64", LARGEST_I64_F64),
+            ("i64_min", -TWO_TO_63),
+            ("neg_largest", -LARGEST_I64_F64),
+            ("pos_one", 1.0),
+            ("neg_one", -1.0),
+            ("neg_int", -42.0),
+            ("two_to_53", 9_007_199_254_740_992.0),
+        ]);
+        let mut labels = HashMap::new();
+        pick_prost_fields(
+            &mut labels,
+            &report,
+            &[
+                "largest_i64_f64",
+                "i64_min",
+                "neg_largest",
+                "pos_one",
+                "neg_one",
+                "neg_int",
+                "two_to_53",
+            ],
+        );
+        assert_eq!(
+            labels.get("largest_i64_f64").map(String::as_str),
+            Some("9223372036854774784")
+        );
+        assert_eq!(
+            labels.get("i64_min").map(String::as_str),
+            Some("-9223372036854775808")
+        );
+        assert_eq!(
+            labels.get("neg_largest").map(String::as_str),
+            Some("-9223372036854774784")
+        );
+        assert_eq!(labels.get("pos_one").map(String::as_str), Some("1"));
+        assert_eq!(labels.get("neg_one").map(String::as_str), Some("-1"));
+        assert_eq!(labels.get("neg_int").map(String::as_str), Some("-42"));
+        assert_eq!(
+            labels.get("two_to_53").map(String::as_str),
+            Some("9007199254740992")
+        );
     }
 }
-
-#[cfg(test)]
-mod number_guard_tests;
