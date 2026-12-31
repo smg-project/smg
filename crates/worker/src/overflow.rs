@@ -744,12 +744,6 @@ impl PoolOverflowSnapshot {
         true
     }
 
-    /// The newest covered generation still held, bounded by `MAX_COVERED_SOURCES`.
-    fn live_source(&self) -> Option<Arc<LoadSnapshot>> {
-        let coverage = self.coverage.load();
-        coverage.sources.iter().find_map(|(_, weak)| weak.upgrade())
-    }
-
     fn has_live_covered_source(&self) -> bool {
         let coverage = self.coverage.load();
         coverage
@@ -1214,29 +1208,6 @@ impl PoolOverflowInner {
             }
         }
         full_match.map_or(RetainedLookup::NotFound, RetainedLookup::SourceCapReached)
-    }
-
-    fn current_loads(&self) -> Option<Arc<LoadSnapshot>> {
-        let current = self.snapshot.load_full()?;
-        let stream = current.source_stream;
-        let mut best = current.live_source();
-        if stream == 0 {
-            return best;
-        }
-        for snap in self.retained.load().iter() {
-            if snap.retired.load(Ordering::Acquire) || snap.source_stream != stream {
-                continue;
-            }
-            if let Some(candidate) = snap.live_source() {
-                if best
-                    .as_ref()
-                    .is_none_or(|b| candidate.stream_sequence().1 > b.stream_sequence().1)
-                {
-                    best = Some(candidate);
-                }
-            }
-        }
-        best
     }
 
     fn collect_live_loads(&self, after: Option<&LoadSnapshot>, out: &mut Vec<Arc<LoadSnapshot>>) {
@@ -1926,9 +1897,7 @@ impl PoolOverflowIndex {
         cs != 0 && ps == cs && cseq > pseq
     }
 
-    /// Returns `true` when looking up `loads` will not report [`SnapshotLookup::Retired`].
-    #[must_use]
-    pub fn accepts_loads(&self, loads: &Arc<LoadSnapshot>) -> bool {
+    fn accepts_loads(&self, loads: &Arc<LoadSnapshot>) -> bool {
         let Some(current) = self.inner.snapshot.load_full() else {
             return true;
         };
@@ -1946,12 +1915,6 @@ impl PoolOverflowIndex {
         }
         let (stream, seq) = loads.stream_sequence();
         stream == 0 || current.source_stream != stream || seq >= current.latest_sequence()
-    }
-
-    /// Returns the newest live [`LoadSnapshot`] tracked on the active stream across the current
-    /// and retained views.
-    pub fn current_loads(&self) -> Option<Arc<LoadSnapshot>> {
-        self.inner.current_loads()
     }
 
     /// Returns the newest live [`LoadSnapshot`] tracked by `prefill` or `decode` strictly newer
@@ -3153,7 +3116,8 @@ mod tests {
         let _later = publish_worker_load(&state, &workers[0], load_resp(100, 0, 0));
         drop(surging.pop());
         assert_eq!(
-            index.current_loads().map(|l| l.stream_sequence().1),
+            PoolOverflowIndex::next_pair_loads(None, Some(&index), None)
+                .map(|l| l.stream_sequence().1),
             Some(surging[3].stream_sequence().1),
             "nested writer's source handle must also survive outer CAS retry"
         );
@@ -3178,27 +3142,30 @@ mod tests {
     }
 
     #[test]
-    fn current_loads_are_the_newest_held_report_of_the_view() {
+    fn next_pair_loads_returns_the_newest_held_report_of_the_view() {
         let (state, workers, index) = two_step_decode_index("grpc://ov-newest-d0:39696");
         let publish = |kv| publish_worker_load(&state, &workers[0], load_resp(kv, 1, 0));
-        let current = || index.current_loads().map(|loads| loads.stream_sequence().1);
+        let newest = || {
+            PoolOverflowIndex::next_pair_loads(None, Some(&index), None)
+                .map(|loads| loads.stream_sequence().1)
+        };
         let first = publish(800);
         assert!(index.snapshot_for(&workers, Some(&first)).is_some());
         let _skipped = publish(100);
         let second = publish(800);
         assert!(index.snapshot_for(&workers, Some(&second)).is_some());
         assert_eq!(
-            current(),
+            newest(),
             Some(second.stream_sequence().1),
             "`first` is held too"
         );
         let _later = publish(100);
         drop(second);
-        assert_eq!(current(), Some(first.stream_sequence().1));
+        assert_eq!(newest(), Some(first.stream_sequence().1));
     }
 
     #[test]
-    fn interior_generation_match_is_tracked_for_current_loads() {
+    fn interior_generation_match_is_tracked_for_next_pair_loads() {
         let registry = Arc::new(WorkerRegistry::<RoutingSnapshot>::new());
         let decodes: Vec<Arc<dyn Worker>> = (0..33)
             .map(|i| {
@@ -3247,7 +3214,8 @@ mod tests {
             index.snapshot_for_status(&decodes, Some(&gen2)),
             SnapshotLookup::Retired
         ));
-        let current = index.current_loads().expect("gen4 is still live");
+        let current = PoolOverflowIndex::next_pair_loads(None, Some(&index), None)
+            .expect("gen4 is still live");
         assert_eq!(
             current.stream_sequence().1,
             gen4.stream_sequence().1,
@@ -3321,14 +3289,16 @@ mod tests {
         // source on the stream.
         let newest_seq = pinned.last().unwrap().stream_sequence().1;
         assert_eq!(
-            index.current_loads().map(|l| l.stream_sequence().1),
+            PoolOverflowIndex::next_pair_loads(None, Some(&index), None)
+                .map(|l| l.stream_sequence().1),
             Some(newest_seq)
         );
         let prev_seq = pinned[pinned.len() - 2].stream_sequence().1;
         let _later = publish_worker_load(&state, &unrelated, load_resp(999, 0, 0));
         pinned.pop();
         assert_eq!(
-            index.current_loads().map(|l| l.stream_sequence().1),
+            PoolOverflowIndex::next_pair_loads(None, Some(&index), None)
+                .map(|l| l.stream_sequence().1),
             Some(prev_seq)
         );
     }
@@ -3391,7 +3361,8 @@ mod tests {
             Some(true)
         );
         assert_eq!(
-            index.current_loads().map(|l| l.stream_sequence().1),
+            PoolOverflowIndex::next_pair_loads(None, Some(&index), None)
+                .map(|l| l.stream_sequence().1),
             Some(g17.stream_sequence().1)
         );
         drop(pinned);
@@ -3576,8 +3547,9 @@ mod tests {
         AFTER_INTERVAL_CAS_HOOK.set(Some(|| {
             let Some(case) = CASE.take() else { return };
             // `update_lock` is still held and `has_extra_intervals` / `latest_sequence` are not
-            // updated yet, yet `current_loads()` already sees `gen3`.
-            let selected = case.index.current_loads().expect("gen3 published in CAS");
+            // updated yet, yet `next_pair_loads` already sees `gen3`.
+            let selected = PoolOverflowIndex::next_pair_loads(None, Some(&case.index), None)
+                .expect("gen3 published in CAS");
             assert_eq!(selected.stream_sequence().1, case.gen3.stream_sequence().1);
             assert!(
                 matches!(
