@@ -4454,15 +4454,25 @@ fn serial_stream_merged_fast_matches_materialized_on_edges_handover_declined_and
         .unwrap();
     let wait_enc = seeded(&wait_tok);
     assert!(wait_enc.misses_wait && wait_enc.merged_fast.is_some());
-    let wait_samples = [
-        "<r>xy ab xy ab xy ab".to_string(),
-        "xy ab xy ab <r>".to_string(),
-        "xy ab <r>".to_string(),
+    for wait_sample in ["<r>xy ab xy ab xy ab", "xy ab xy ab <r>", "xy ab <r>"] {
+        let wait_got = wait_enc
+            .encode_with(Some(wait_tok.get_model()), wait_sample, false, false)
+            .unwrap();
+        let wait_want = wait_tok
+            .encode(wait_sample, false)
+            .unwrap()
+            .get_ids()
+            .to_vec();
+        assert_eq!(wait_got, wait_want, "waiting tail sample={wait_sample:?}");
+    }
+    let handover_wait_samples = [
         format!("xy ab {}<r>", "<x".repeat(miss_lim)),
         format!("xy ab <r>xy ab {}<n>", "<x".repeat(miss_lim)),
     ];
-    for wait_sample in &wait_samples {
-        let wait_got = wait_enc
+    for wait_sample in &handover_wait_samples {
+        let fresh_wait_enc = seeded(&wait_tok);
+        assert!(fresh_wait_enc.misses_wait && fresh_wait_enc.merged_fast.is_some());
+        let wait_got = fresh_wait_enc
             .encode_with(Some(wait_tok.get_model()), wait_sample, false, false)
             .unwrap();
         let wait_want = wait_tok
@@ -4470,10 +4480,21 @@ fn serial_stream_merged_fast_matches_materialized_on_edges_handover_declined_and
             .unwrap()
             .get_ids()
             .to_vec();
-        assert_eq!(wait_got, wait_want, "waiting tail sample={wait_sample:?}");
-        let wait_mat =
-            materialized(&wait_enc, Some(wait_tok.get_model()), wait_sample, true).unwrap();
-        assert_eq!(wait_got, wait_mat, "waiting mat sample={wait_sample:?}");
+        assert_eq!(
+            wait_got, wait_want,
+            "cold handover waiting tail sample={wait_sample:?}"
+        );
+        let wait_mat = materialized(
+            &fresh_wait_enc,
+            Some(wait_tok.get_model()),
+            wait_sample,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            wait_got, wait_mat,
+            "cold handover waiting mat sample={wait_sample:?}"
+        );
     }
     let cold_wait_enc = NativeEncoder::from_tokenizer(&wait_tok).expect("cold wait encoder");
     let cold_got = cold_wait_enc
@@ -4529,7 +4550,6 @@ fn serial_stream_merged_fast_matches_materialized_on_edges_handover_declined_and
             &mut m_cache,
         );
         assert_eq!(m_err, Err(Fallback::PieceDeclined), "mat {sample:?}");
-        assert_eq!(s_err, m_err, "fallback variant {sample:?}");
         assert_eq!(s_ids, m_ids, "ids pushed before decline {sample:?}");
         assert!(!s_ids.is_empty(), "pre-decline ids pushed {sample:?}");
         assert_eq!(

@@ -3349,6 +3349,7 @@ impl NativeEncoder {
         Some(guard)
     }
 
+    /// Kept out of line so the handover's `Units` buffer stays off the streamed loop's frame.
     #[cold]
     #[inline(never)]
     #[expect(clippy::too_many_arguments)]
