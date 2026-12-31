@@ -102,7 +102,7 @@ use super::{
     },
     explain::shadow::Shadowed,
     framework::{
-        admission::{booked, put_out::WakerDefer, AheadState, FirstPass},
+        admission::{booked, AheadState, FirstPass},
         limits::Charged,
         release, AloneAsks, AloneProfile, Apart, Canary, Engine, Issuing, ModelTakers, NotAlone,
         OwnPicker, Picker, Place, PoolWord, ShadowRows, SingleTakers,
@@ -142,13 +142,13 @@ fn next_applied() -> u64 {
 #[derive(Debug, Default)]
 pub(crate) struct HeldFaults {
     decisions: AtomicU64,
-    words: Arc<AtomicU64>,
+    words: AtomicU64,
     upkeep: AtomicU64,
 }
 
 impl HeldFaults {
     pub(crate) fn read(&self) -> [u64; 3] {
-        [&self.decisions, &*self.words, &self.upkeep].map(|count| count.load(Ordering::Relaxed))
+        [&self.decisions, &self.words, &self.upkeep].map(|count| count.load(Ordering::Relaxed))
     }
 }
 
@@ -2843,7 +2843,6 @@ impl InProcess {
 
 impl DecisionEngine for InProcess {
     fn say(&self, _: GatewayId, held: &HeldDecision<'_>, said: Said, _: Instant) {
-        let _wakers = WakerDefer::enter();
         // Pair dispatch may carry decode issue, so pass every pair event to lease handling if any
         // lease event is heard.
         let kind = match said {

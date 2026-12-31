@@ -39,7 +39,7 @@ use crate::{
         decision::{ShedReason, Target, ADMISSION_PREEMPTED},
         decision_engine::{DecideOutcome, HeldDecision},
         framework::admission::{
-            put_out::{Carried, Handoff, List, Listed, WakerDefer},
+            put_out::{Carried, Handoff, List, Listed, ListedWaker},
             suppress_in_flight_decrement, Admitted, DeferredPayloads, LoadDefer, LoadLimits, Part,
             DECODES, FIRST,
         },
@@ -468,7 +468,8 @@ impl Loaded<'_, '_> {
 }
 
 /// Until the host calls [`Self::first_byte`] or [`Self::commit`] the engine reads the request as
-/// one that sent none.
+/// one that sent none. An in-process listing's waker lives as long as this handle: cloned or
+/// dropped only during [`Self::preempted`] or this handle's drop, and woken outside locks.
 #[must_use = "dropping the wait takes the request off the list of those an arrival may put out"]
 pub struct Preemptible {
     held: Held,
@@ -485,7 +486,7 @@ enum Held {
     Listed {
         engine: &'static InProcess,
         room: Arc<LoadLimits>,
-        listed: Arc<Listed>,
+        listed: ListedWaker,
         lease: u64,
     },
     #[cfg(feature = "follower")]
@@ -568,7 +569,6 @@ impl Drop for Preemptible {
                 let Some(list) = room.put_out_list() else {
                     return;
                 };
-                let _wakers = WakerDefer::enter();
                 if !list.let_go(listed) {
                     drop(engine.listings.take(*lease));
                 }
@@ -654,7 +654,7 @@ impl InProcess {
             let held = Held::Listed {
                 engine: self,
                 room: offer.room,
-                listed,
+                listed: ListedWaker(listed),
                 lease,
             };
             Some(Preemptible { held })
@@ -797,7 +797,7 @@ impl InProcess {
         if listing.owes {
             return self.hand_evicted_room(&listing.room, listed, went, true);
         }
-        if !list.ended_for(listed, Some(&self.held.words)) {
+        if !list.ended(listed) {
             return false;
         }
         self.hand_evicted_room(&listing.room, listed, went, listed.live_guards() == 0)

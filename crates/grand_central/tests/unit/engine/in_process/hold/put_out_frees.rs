@@ -200,12 +200,17 @@ async fn a_resized_ticket_frees_the_tokens_of_its_dispatch_when_put_out() {
 }
 
 #[tokio::test]
-async fn panicking_waker_on_lease_end_still_settles_token_charge_and_wakes_waiter() {
+async fn request_end_then_prune_then_handle_drop_runs_waker_drop_only_on_handle_drop() {
     use std::{
         future::Future,
+        panic::{catch_unwind, AssertUnwindSafe},
         pin::pin,
-        sync::atomic::{AtomicBool, Ordering::SeqCst},
+        sync::{
+            atomic::{AtomicBool, Ordering::SeqCst},
+            mpsc,
+        },
         task::{Context, Wake, Waker},
+        thread,
         time::Duration,
     };
 
@@ -218,7 +223,7 @@ async fn panicking_waker_on_lease_end_still_settles_token_charge_and_wakes_waite
 
     #[expect(
         clippy::manual_noop_waker,
-        reason = "custom Drop panics during normal lease completion"
+        reason = "custom Drop records and panics when the wait handle releases it"
     )]
     impl Wake for PanicOnDrop {
         fn wake(self: Arc<Self>) {}
@@ -227,7 +232,7 @@ async fn panicking_waker_on_lease_end_still_settles_token_charge_and_wakes_waite
     impl Drop for PanicOnDrop {
         fn drop(&mut self) {
             self.0.store(true, SeqCst);
-            panic!("host waker drop on lease end");
+            panic!("host waker drop on handle drop");
         }
     }
 
@@ -275,37 +280,138 @@ async fn panicking_waker_on_lease_end_still_settles_token_charge_and_wakes_waite
         panic!("second request must wait behind full token limit");
     };
 
+    // 1. Request ends: waker stays owned by `wait`; token charge and ticket wake settle cleanly.
     let before_unheard = engine.unheard();
     first.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
-    assert!(dropped.load(SeqCst), "host waker dropped at lease end");
-    assert_eq!(
-        engine.unheard(),
-        before_unheard + 1,
-        "waker panic contained in event faults"
-    );
-    assert_eq!(
-        kept_charged(admitted),
-        0,
-        "token charge settled despite panicking waker"
-    );
     drop(first);
+    assert!(
+        !dropped.load(SeqCst),
+        "request end must not drop the host waker while Preemptible is still held"
+    );
+    assert_eq!(engine.unheard(), before_unheard);
+    assert_eq!(kept_charged(admitted), 0);
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(2), engine.turn(ticket))
             .await
-            .expect("waiting ticket woken despite panicking waker"),
+            .expect("waiting ticket woken"),
         Turn::Now
     );
+
+    // 2. 16 placements wrap every shard so `List::list_as` prunes the ended entry under shard.listed.
     let (second, second_wait) = place(-100, 10, Some(ticket));
-    drop((
-        second.expect("second request placed on woken turn"),
-        second_wait,
-        wait,
-    ));
+    drop((second.expect("second request placed"), second_wait));
+    for _ in 0..15 {
+        let (next, next_wait) = place(-100, 10, None);
+        drop((next.expect("pruning placement"), next_wait));
+    }
+    assert!(
+        !dropped.load(SeqCst),
+        "pruning an ended entry while Preemptible lives must not drop its host waker"
+    );
+
+    // 3. Dropping `wait` drops the waker outside every engine lock.
+    let (tx, rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        let raised = catch_unwind(AssertUnwindSafe(|| drop(wait)));
+        let _ = tx.send(raised.is_err());
+    });
+    assert!(rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("handle drop must finish without deadlock"));
+    handle.join().expect("thread finished");
+    assert!(dropped.load(SeqCst));
     assert_eq!(kept_charged(admitted), 0);
 }
 
 #[test]
-fn ending_split_pd_placement_drops_host_waker_outside_pair_mutex() {
+fn preemptible_drop_then_prune_drops_no_host_waker_under_shard_lock() {
+    use std::{
+        future::Future,
+        pin::pin,
+        sync::{
+            atomic::{AtomicBool, Ordering::SeqCst},
+            mpsc,
+        },
+        task::{Context, Wake, Waker},
+        thread,
+        time::Duration,
+    };
+
+    struct PlaceOnDrop {
+        engine: &'static InProcess,
+        members: &'static PublishedList,
+        reentered: Arc<AtomicBool>,
+    }
+
+    #[expect(
+        clippy::manual_noop_waker,
+        reason = "custom Drop places a request, re-entering shard.listed"
+    )]
+    impl Wake for PlaceOnDrop {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    impl Drop for PlaceOnDrop {
+        fn drop(&mut self) {
+            // 16 placements wrap every shard and self-deadlock if any shard mutex is held.
+            for _ in 0..16 {
+                let ask = request(-100, 0, None, WorkerLists::Single(self.members.lent()));
+                let (placed, wait) = self.engine.preemptible(|| self.engine.place(&ask));
+                assert!(placed.is_ok());
+                drop((placed, wait));
+            }
+            self.reentered.store(true, SeqCst);
+        }
+    }
+
+    let load_limits = json!({ "single": [{
+        "limit": 4,
+        "metrics": [{ "name": "sent.requests" }],
+    }] });
+    let engine = hosted(&putting_out(holding(
+        stock("round_robin"),
+        1,
+        load_limits,
+        8,
+    )));
+    let members: &'static PublishedList = Box::leak(Box::new(PublishedList::new(pool(1))));
+    let reentered = Arc::new(AtomicBool::new(false));
+    let reentered_bg = Arc::clone(&reentered);
+
+    let (tx, rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        let ask = request(-100, 0, None, WorkerLists::Single(members.lent()));
+        let (placed, wait) = engine.preemptible(|| engine.place(&ask));
+        let placed = placed.expect("placed");
+        let wait = wait.expect("listed");
+        let waker = Waker::from(Arc::new(PlaceOnDrop {
+            engine,
+            members,
+            reentered: reentered_bg,
+        }));
+        assert!(pin!(wait.preempted())
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending());
+        drop(waker);
+
+        drop((wait, placed));
+        // 16 placements wrap `next_shard` back onto the first entry's shard and prune `of_class`.
+        for _ in 0..16 {
+            let ask = request(-100, 0, None, WorkerLists::Single(members.lent()));
+            let after = engine.preemptible(|| engine.place(&ask));
+            assert!(after.0.is_ok());
+            drop(after);
+        }
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("subsequent placement pruning shard.listed must not deadlock on a host waker");
+    handle.join().expect("thread finished");
+    assert!(reentered.load(SeqCst));
+}
+
+#[test]
+fn ending_split_pd_placement_leaves_host_waker_to_handle_drop() {
     use std::{
         future::Future,
         pin::pin,
@@ -327,7 +433,7 @@ fn ending_split_pd_placement_drops_host_waker_outside_pair_mutex() {
 
     #[expect(
         clippy::manual_noop_waker,
-        reason = "custom Drop calls decode_chosen on and drops the sibling PlacementSide"
+        reason = "custom Drop accesses the sibling PlacementSide"
     )]
     impl Wake for TouchSiblingOnDrop {
         fn wake(self: Arc<Self>) {}
@@ -367,15 +473,78 @@ fn ending_split_pd_placement_drops_host_waker_outside_pair_mutex() {
     drop(waker);
 
     let (tx, rx) = mpsc::channel();
+    let reentered_bg = Arc::clone(&reentered);
     let handle = thread::spawn(move || {
         let end = prefill.side_end();
         prefill.sent();
+        assert!(wait.commit());
+        assert!(!reentered_bg.load(SeqCst));
         end.reported(Outcome::reported(200, TransportClass::Ok));
-        drop((end, prefill, wait));
+        drop((end, prefill));
+        assert!(!reentered_bg.load(SeqCst));
+        drop(wait);
         let _ = tx.send(());
     });
     rx.recv_timeout(Duration::from_secs(2))
-        .expect("ending split PD placement must not deadlock waker drop on Pair mutex");
+        .expect("split PD end, commit, and handle drop must not deadlock");
     handle.join().expect("thread finished");
     assert!(reentered.load(SeqCst));
+}
+
+#[test]
+fn dropping_preemptible_during_unwind_contains_panicking_waker() {
+    use std::{
+        future::Future,
+        panic::{catch_unwind, AssertUnwindSafe},
+        pin::pin,
+        sync::atomic::{AtomicBool, Ordering::SeqCst},
+        task::{Context, Wake, Waker},
+    };
+
+    struct PanicOnDrop(Arc<AtomicBool>);
+
+    #[expect(
+        clippy::manual_noop_waker,
+        reason = "custom Drop panics while a panic unwind is already active"
+    )]
+    impl Wake for PanicOnDrop {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, SeqCst);
+            panic!("waker drop during unwind");
+        }
+    }
+
+    let load_limits = json!({ "single": [{
+        "limit": 4,
+        "metrics": [{ "name": "sent.requests" }],
+    }] });
+    let engine = hosted(&putting_out(holding(
+        stock("round_robin"),
+        1,
+        load_limits,
+        8,
+    )));
+    let members = PublishedList::new(pool(1));
+    let ask = request(-100, 0, None, WorkerLists::Single(members.lent()));
+    let (placed, wait) = engine.preemptible(|| engine.place(&ask));
+    let placed = placed.expect("placed");
+    let wait = wait.expect("listed");
+    let dropped = Arc::new(AtomicBool::new(false));
+    let waker = Waker::from(Arc::new(PanicOnDrop(Arc::clone(&dropped))));
+    assert!(pin!(wait.preempted())
+        .poll(&mut Context::from_waker(&waker))
+        .is_pending());
+    drop(waker);
+
+    let unwound = catch_unwind(AssertUnwindSafe(move || {
+        let _keep = (placed, wait);
+        panic!("outer unwind");
+    }))
+    .expect_err("outer panic propagates without double-panic abort");
+    assert_eq!(unwound.downcast_ref::<&str>(), Some(&"outer unwind"));
+    assert!(dropped.load(SeqCst));
 }

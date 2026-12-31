@@ -5929,16 +5929,15 @@ fn retiring_rooms_across_multiple_admissions_preserves_each_admissions_published
 }
 
 #[test]
-fn ending_a_listing_drops_its_host_waker_outside_kept() {
+fn dropping_wait_handle_drops_host_waker_outside_kept_and_before_room_retires() {
     use std::{
+        panic::{catch_unwind, AssertUnwindSafe},
         sync::atomic::{AtomicBool, Ordering::SeqCst},
         task::{Context, Wake, Waker},
     };
 
-    use crate::{
-        document::spec::QueuePreemptible,
-        engine::framework::admission::{put_out::Carried, BandTerms},
-    };
+    use super::put_out::{Carried, ListedWaker};
+    use crate::{document::spec::QueuePreemptible, engine::framework::admission::BandTerms};
 
     struct CheckUnlockedOnDrop {
         admitted: Arc<Admitted>,
@@ -6016,6 +6015,7 @@ fn ending_a_listing_drops_its_host_waker_outside_kept() {
             Carried::default(),
         )
         .expect("preemptible entry listed");
+    let wait = ListedWaker(listed);
 
     let dropped = Arc::new(AtomicBool::new(false));
     let saw_locked = Arc::new(AtomicBool::new(false));
@@ -6026,706 +6026,41 @@ fn ending_a_listing_drops_its_host_waker_outside_kept() {
         saw_locked: Arc::clone(&saw_locked),
         reentered: Arc::clone(&reentered),
     }));
-    assert!(listed
+    assert!(wait
         .poll_put_out(&mut Context::from_waker(&waker))
         .is_pending());
     drop(waker);
-    let end_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        lim_a.put_out_list().expect("put_out list").ended(&listed)
-    }))
-    .expect_err("waker drop panics immediately on ended outside kept and shard lock");
-    assert_eq!(end_panic.downcast_ref::<&str>(), Some(&"waker drop"));
+    assert!(!lim_a.put_out_list().expect("put_out list").ended(&wait));
     assert!(
-        dropped.load(SeqCst),
-        "ending a listing must drop its host waker immediately outside all locks"
+        !dropped.load(SeqCst),
+        "ending a listing keeps the waker until its handle drops"
     );
-    assert!(
-        !saw_locked.load(SeqCst),
-        "host waker drop must observe kept unlocked"
+    let handle_panic = catch_unwind(AssertUnwindSafe(|| drop(wait)))
+        .expect_err("dropping the handle drops the registered waker");
+    assert_eq!(handle_panic.downcast_ref::<&str>(), Some(&"waker drop"));
+    assert!(dropped.load(SeqCst));
+    assert!(!saw_locked.load(SeqCst));
+    assert!(reentered.load(SeqCst));
+    drop((list_a, lim_a));
+
+    let worker_b = ready_worker("http://waker-join-b:8000", "join-waker-b");
+    let id_b = worker_id(&*worker_b);
+    let list_b: Arc<[Arc<dyn Worker>]> = Arc::from([worker_b]);
+    let lim_b = admitted
+        .load_limits(0, "join-waker-b")
+        .expect("room b created");
+    let mut deferred = super::DeferredDrops::default();
+    admitted.staffed_into(
+        &lim_b,
+        0,
+        (&list_b, &[id_b], None),
+        None,
+        (&clock, now + Duration::from_secs(1)),
+        &mut deferred,
     );
-    assert!(
-        reentered.load(SeqCst),
-        "host waker drop must re-enter kept without deadlocking"
-    );
-    drop((listed, list_a, lim_a));
-}
-
-#[test]
-#[expect(
-    unsafe_code,
-    reason = "custom RawWakerVTable exercises a re-entrant clone callback"
-)]
-fn waker_clone_callback_committing_listing_does_not_deadlock_on_waker_mutex() {
-    use std::{
-        sync::{
-            atomic::{AtomicBool, Ordering::SeqCst},
-            mpsc,
-        },
-        task::{Context, RawWaker, RawWakerVTable, Waker},
-        thread,
-    };
-
-    use crate::{
-        document::spec::QueuePreemptible,
-        engine::framework::admission::{put_out::Carried, BandTerms},
-    };
-
-    struct CommitOnClone {
-        lim: Arc<LoadLimits>,
-        listed: Arc<super::put_out::Listed>,
-        committed: Arc<AtomicBool>,
-    }
-
-    static VTABLE: RawWakerVTable = RawWakerVTable::new(
-        |ptr| {
-            // SAFETY: `ptr` comes from `Arc::into_raw` and remains live across clone.
-            let arc = unsafe {
-                Arc::increment_strong_count(ptr.cast::<CommitOnClone>());
-                Arc::from_raw(ptr.cast::<CommitOnClone>())
-            };
-            if !arc.committed.swap(true, SeqCst) {
-                assert!(arc
-                    .lim
-                    .put_out_list()
-                    .expect("put_out list")
-                    .commit(&arc.listed));
-            }
-            RawWaker::new(Arc::into_raw(arc).cast(), &VTABLE)
-        },
-        |ptr| {
-            // SAFETY: balances `Arc::into_raw` for `wake`.
-            drop(unsafe { Arc::from_raw(ptr.cast::<CommitOnClone>()) });
-        },
-        |_| {},
-        |ptr| {
-            // SAFETY: balances `Arc::into_raw` for `drop`.
-            drop(unsafe { Arc::from_raw(ptr.cast::<CommitOnClone>()) });
-        },
-    );
-
-    let entries = BandEntries::of([
-        BandTerms {
-            bands: (100, i32::MAX),
-            ..BandTerms::default()
-        },
-        BandTerms {
-            bands: (-100, -1),
-            ..BandTerms::default()
-        },
-    ])
-    .putting_out([
-        (true, QueuePreemptible::Never),
-        (false, QueuePreemptible::BeforeFirstByte),
-    ]);
-    let hold = Hold {
-        enforce: true,
-        share: 1.0,
-        queue_timeout_ms: 1000,
-        queue_size: 4,
-        retry_after_s: (1, 2),
-        entries,
-    };
-    let mut admitted = Admitted::new(1);
-    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 2.0, Some(&tally));
-    admitted.admit("preempt", (-100, 100), vec![rule], hold, [0]);
-    let clock = DecisionClock::new();
-    let now = Instant::now();
-    let worker = ready_worker("http://waker-clone:8000", "clone-waker");
-    let id = worker_id(&*worker);
-    let list: Arc<[Arc<dyn Worker>]> = Arc::from([worker]);
-    let lim = admitted.load_limits(0, "clone-waker").expect("room");
-    admitted.staffed(&lim, 0, (&list, &[id], None), None, &clock, now);
-    let listed = admitted
-        .list_placed(
-            &lim,
-            (Part::default(), FIRST, -100),
-            &Target {
-                id,
-                ..Target::default()
-            },
-            Carried::default(),
-        )
-        .expect("listed");
-    let committed = Arc::new(AtomicBool::new(false));
-    let state = Arc::new(CommitOnClone {
-        lim: Arc::clone(&lim),
-        listed: Arc::clone(&listed),
-        committed: Arc::clone(&committed),
-    });
-    // SAFETY: `VTABLE` manages the `Arc<CommitOnClone>` reference count.
-    let waker = unsafe { Waker::from_raw(RawWaker::new(Arc::into_raw(state).cast(), &VTABLE)) };
-
-    let (tx, rx) = mpsc::channel();
-    let listed_bg = Arc::clone(&listed);
-    let handle = thread::spawn(move || {
-        let poll = listed_bg.poll_put_out(&mut Context::from_waker(&waker));
-        drop(waker);
-        let _ = tx.send(poll);
-    });
-    let poll = rx
-        .recv_timeout(Duration::from_secs(2))
-        .expect("re-entrant waker clone calling commit must not deadlock on Mark::waker");
-    handle.join().expect("thread finished");
-    assert!(poll.is_pending());
-    assert!(committed.load(SeqCst));
-    assert_eq!(lim.put_out_list().expect("put_out list").held().1, 0);
-    drop((listed, list, lim));
-}
-
-#[test]
-fn pruning_an_ended_listing_never_drops_a_host_waker_under_shard_or_kept_lock() {
-    use std::{
-        sync::{
-            atomic::{AtomicUsize, Ordering::SeqCst},
-            mpsc, Weak,
-        },
-        task::{Context, Wake, Waker},
-        thread,
-    };
-
-    use crate::{
-        document::spec::QueuePreemptible,
-        engine::framework::admission::{put_out::Carried, BandTerms},
-    };
-
-    struct ReenterShardAndKeptOnDrop {
-        admitted: Arc<Admitted>,
-        room: Weak<LoadLimits>,
-        reentered: Arc<AtomicUsize>,
-    }
-
-    #[expect(
-        clippy::manual_noop_waker,
-        reason = "custom Drop re-enters both shard.listed and Admitted::kept"
-    )]
-    impl Wake for ReenterShardAndKeptOnDrop {
-        fn wake(self: Arc<Self>) {}
-    }
-
-    impl Drop for ReenterShardAndKeptOnDrop {
-        fn drop(&mut self) {
-            self.admitted.uses_told(|_, _| {});
-            if let Some(room) = self.room.upgrade() {
-                let _held = room.put_out_list().expect("put_out list").held();
-            }
-            self.reentered.fetch_add(1, SeqCst);
-        }
-    }
-
-    let entries = BandEntries::of([
-        BandTerms {
-            bands: (100, i32::MAX),
-            ..BandTerms::default()
-        },
-        BandTerms {
-            bands: (-100, -1),
-            ..BandTerms::default()
-        },
-    ])
-    .putting_out([
-        (true, QueuePreemptible::Never),
-        (false, QueuePreemptible::BeforeFirstByte),
-    ]);
-    let hold = Hold {
-        enforce: true,
-        share: 1.0,
-        queue_timeout_ms: 1000,
-        queue_size: 4,
-        retry_after_s: (1, 2),
-        entries,
-    };
-    let mut admitted = Admitted::new(1);
-    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 2.0, Some(&tally));
-    admitted.admit("preempt", (-100, 100), vec![rule], hold, [0]);
-    let admitted = Arc::new(admitted);
-
-    let reentered = Arc::new(AtomicUsize::new(0));
-    let (tx, rx) = mpsc::channel();
-    let admitted_bg = Arc::clone(&admitted);
-    let reentered_bg = Arc::clone(&reentered);
-    let handle = thread::spawn(move || {
-        let clock = DecisionClock::new();
-        let now = Instant::now();
-        let worker = ready_worker("http://waker-shard-lock:8000", "shard-lock-m");
-        let id = worker_id(&*worker);
-        let list: Arc<[Arc<dyn Worker>]> = Arc::from([worker]);
-        let lim = admitted_bg
-            .load_limits(0, "shard-lock-m")
-            .expect("room created");
-        admitted_bg.staffed(&lim, 0, (&list, &[id], None), None, &clock, now);
-        let put_out = lim.put_out_list().expect("put_out list");
-        let place = || {
-            admitted_bg
-                .list_placed(
-                    &lim,
-                    (Part::default(), FIRST, -100),
-                    &Target {
-                        id,
-                        ..Target::default()
-                    },
-                    Carried::default(),
-                )
-                .expect("listed")
-        };
-
-        for by_commit in [false, true] {
-            let item = place();
-            let waker = Waker::from(Arc::new(ReenterShardAndKeptOnDrop {
-                admitted: Arc::clone(&admitted_bg),
-                room: Arc::downgrade(&lim),
-                reentered: Arc::clone(&reentered_bg),
-            }));
-            assert!(item
-                .poll_put_out(&mut Context::from_waker(&waker))
-                .is_pending());
-            drop(waker);
-            if by_commit {
-                assert!(put_out.commit(&item));
-            } else {
-                assert!(!put_out.ended(&item));
-            }
-            drop(item);
-            let wave: Vec<_> = (0..16).map(|_| place()).collect();
-            for other in &wave {
-                assert!(!put_out.ended(other));
-            }
-            drop(wave);
-            let (swept, _) = admitted_bg.swept(&clock, now + Duration::from_secs(1));
-            drop(swept);
-        }
-        drop((list, lim));
-        let _ = tx.send(());
-    });
-    rx.recv_timeout(Duration::from_secs(2))
-        .expect("ended/committed waker drop must never deadlock under shard.listed or kept");
-    handle.join().expect("thread finished");
-    assert_eq!(reentered.load(SeqCst), 2);
-}
-
-#[test]
-fn waker_dropping_on_end_can_list_again_on_the_same_shard_without_deadlock_or_loop() {
-    use std::{
-        sync::{
-            atomic::{AtomicBool, Ordering::SeqCst},
-            mpsc,
-        },
-        task::{Context, Wake, Waker},
-        thread,
-    };
-
-    use crate::{
-        document::spec::QueuePreemptible,
-        engine::framework::admission::{put_out::Carried, BandTerms},
-    };
-
-    struct ListAgainOnDrop {
-        admitted: Arc<Admitted>,
-        room: Arc<LoadLimits>,
-        id: WorkerId,
-        listed_again: Arc<AtomicBool>,
-    }
-
-    #[expect(
-        clippy::manual_noop_waker,
-        reason = "custom Drop calls list_placed across every shard including the ending one"
-    )]
-    impl Wake for ListAgainOnDrop {
-        fn wake(self: Arc<Self>) {}
-    }
-
-    impl Drop for ListAgainOnDrop {
-        fn drop(&mut self) {
-            let mut items = Vec::new();
-            for _ in 0..16 {
-                items.push(
-                    self.admitted
-                        .list_placed(
-                            &self.room,
-                            (Part::default(), FIRST, -100),
-                            &Target {
-                                id: self.id,
-                                ..Target::default()
-                            },
-                            Carried::default(),
-                        )
-                        .expect("reentrant list_placed succeeds"),
-                );
-            }
-            let put_out = self.room.put_out_list().expect("put_out list");
-            assert_eq!(put_out.held().1, 16);
-            for item in &items {
-                assert!(!put_out.ended(item));
-            }
-            self.listed_again.store(true, SeqCst);
-        }
-    }
-
-    let entries = BandEntries::of([
-        BandTerms {
-            bands: (100, i32::MAX),
-            ..BandTerms::default()
-        },
-        BandTerms {
-            bands: (-100, -1),
-            ..BandTerms::default()
-        },
-    ])
-    .putting_out([
-        (true, QueuePreemptible::Never),
-        (false, QueuePreemptible::BeforeFirstByte),
-    ]);
-    let hold = Hold {
-        enforce: true,
-        share: 1.0,
-        queue_timeout_ms: 1000,
-        queue_size: 4,
-        retry_after_s: (1, 2),
-        entries,
-    };
-    let mut admitted = Admitted::new(1);
-    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 2.0, Some(&tally));
-    admitted.admit("preempt", (-100, 100), vec![rule], hold, [0]);
-    let admitted = Arc::new(admitted);
-
-    let listed_again = Arc::new(AtomicBool::new(false));
-    let (tx, rx) = mpsc::channel();
-    let admitted_bg = Arc::clone(&admitted);
-    let listed_again_bg = Arc::clone(&listed_again);
-    let handle = thread::spawn(move || {
-        let clock = DecisionClock::new();
-        let now = Instant::now();
-        let worker = ready_worker("http://waker-list-again:8000", "list-again-m");
-        let id = worker_id(&*worker);
-        let list: Arc<[Arc<dyn Worker>]> = Arc::from([worker]);
-        let lim = admitted_bg
-            .load_limits(0, "list-again-m")
-            .expect("room created");
-        admitted_bg.staffed(&lim, 0, (&list, &[id], None), None, &clock, now);
-        let put_out = lim.put_out_list().expect("put_out list");
-        let first = admitted_bg
-            .list_placed(
-                &lim,
-                (Part::default(), FIRST, -100),
-                &Target {
-                    id,
-                    ..Target::default()
-                },
-                Carried::default(),
-            )
-            .expect("first listed");
-        let waker = Waker::from(Arc::new(ListAgainOnDrop {
-            admitted: Arc::clone(&admitted_bg),
-            room: Arc::clone(&lim),
-            id,
-            listed_again: listed_again_bg,
-        }));
-        assert!(first
-            .poll_put_out(&mut Context::from_waker(&waker))
-            .is_pending());
-        drop(waker);
-        assert!(!put_out.ended(&first));
-        drop(first);
-        let tail: Vec<_> = (0..16)
-            .map(|_| {
-                admitted_bg
-                    .list_placed(
-                        &lim,
-                        (Part::default(), FIRST, -100),
-                        &Target {
-                            id,
-                            ..Target::default()
-                        },
-                        Carried::default(),
-                    )
-                    .expect("tail listed")
-            })
-            .collect();
-        for item in &tail {
-            assert!(!put_out.ended(item));
-        }
-        drop((tail, list, lim));
-        let _ = tx.send(());
-    });
-    rx.recv_timeout(Duration::from_secs(2))
-        .expect("reentrant list_placed from waker drop must not deadlock or loop");
-    handle.join().expect("thread finished");
-    assert!(listed_again.load(SeqCst));
-}
-
-#[test]
-fn panicking_waker_on_end_commit_or_let_go_strands_no_listing_and_room_retires() {
-    use std::{
-        panic::{catch_unwind, AssertUnwindSafe},
-        sync::atomic::{AtomicBool, Ordering::SeqCst},
-        task::{Context, Wake, Waker},
-    };
-
-    use crate::{
-        document::spec::QueuePreemptible,
-        engine::framework::admission::{put_out::Carried, BandTerms},
-    };
-
-    struct PanicWaker(&'static str, Arc<AtomicBool>);
-
-    #[expect(
-        clippy::manual_noop_waker,
-        reason = "custom Drop panics to verify no stranded listing or unwind abort"
-    )]
-    impl Wake for PanicWaker {
-        fn wake(self: Arc<Self>) {}
-    }
-
-    impl Drop for PanicWaker {
-        fn drop(&mut self) {
-            self.1.store(true, SeqCst);
-            std::panic::panic_any(self.0);
-        }
-    }
-
-    let entries = BandEntries::of([
-        BandTerms {
-            bands: (100, i32::MAX),
-            ..BandTerms::default()
-        },
-        BandTerms {
-            bands: (-100, -1),
-            ..BandTerms::default()
-        },
-    ])
-    .putting_out([
-        (true, QueuePreemptible::Never),
-        (false, QueuePreemptible::BeforeFirstByte),
-    ]);
-    let hold = Hold {
-        enforce: true,
-        share: 1.0,
-        queue_timeout_ms: 1000,
-        queue_size: 4,
-        retry_after_s: (1, 2),
-        entries,
-    };
-    let mut admitted = Admitted::new(1);
-    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 2.0, Some(&tally));
-    admitted.admit("preempt", (-100, 100), vec![rule], hold, [0]);
-    let clock = DecisionClock::new();
-    let now = Instant::now();
-
-    for (model, mode) in [
-        ("panic-ended", 0_u8),
-        ("panic-commit", 1),
-        ("panic-unwind-let-go", 2),
-    ] {
-        let worker = ready_worker(&format!("http://{model}:8000"), model);
-        let id = worker_id(&*worker);
-        let list: Arc<[Arc<dyn Worker>]> = Arc::from([worker]);
-        let lim = admitted.load_limits(0, model).expect("room created");
-        admitted.staffed(&lim, 0, (&list, &[id], None), None, &clock, now);
-        let put_out = lim.put_out_list().expect("put_out list");
-        let item = admitted
-            .list_placed(
-                &lim,
-                (Part::default(), FIRST, -100),
-                &Target {
-                    id,
-                    ..Target::default()
-                },
-                Carried::default(),
-            )
-            .expect("listed");
-        let dropped = Arc::new(AtomicBool::new(false));
-        let waker = Waker::from(Arc::new(PanicWaker("boom", Arc::clone(&dropped))));
-        assert!(item
-            .poll_put_out(&mut Context::from_waker(&waker))
-            .is_pending());
-        drop(waker);
-
-        match mode {
-            0 => {
-                let err = catch_unwind(AssertUnwindSafe(|| put_out.ended(&item)))
-                    .expect_err("ended raises waker panic");
-                assert_eq!(err.downcast_ref::<&str>(), Some(&"boom"));
-            }
-            1 => {
-                let err = catch_unwind(AssertUnwindSafe(|| put_out.commit(&item)))
-                    .expect_err("commit raises waker panic");
-                assert_eq!(err.downcast_ref::<&str>(), Some(&"boom"));
-            }
-            _ => {
-                struct DropLetGo<'a>(&'a super::put_out::List, Arc<super::put_out::Listed>);
-                impl Drop for DropLetGo<'_> {
-                    fn drop(&mut self) {
-                        let _ = self.0.let_go(&self.1);
-                    }
-                }
-                let err = catch_unwind(AssertUnwindSafe(|| {
-                    let _guard = DropLetGo(put_out, Arc::clone(&item));
-                    std::panic::panic_any("outer unwind");
-                }))
-                .expect_err("unwind-time let_go must contain waker panic without aborting");
-                assert_eq!(err.downcast_ref::<&str>(), Some(&"outer unwind"));
-            }
-        }
-        assert!(dropped.load(SeqCst));
-        assert_eq!(put_out.held().1, 0, "{model}: no live listing stranded");
-        assert!(lim.is_quiescent(), "{model}: room stays quiescent");
-        let after: Vec<_> = (0..16)
-            .map(|_| {
-                admitted
-                    .list_placed(
-                        &lim,
-                        (Part::default(), FIRST, -100),
-                        &Target {
-                            id,
-                            ..Target::default()
-                        },
-                        Carried::default(),
-                    )
-                    .expect("subsequent listing succeeds without poisoned shard lock")
-            })
-            .collect();
-        for other in &after {
-            assert!(!put_out.ended(other));
-        }
-        drop((after, item, list, lim));
-        let (swept, _) = admitted.swept(&clock, now + Duration::from_secs(1));
-        drop(swept);
-        assert!(
-            admitted.published_room(0, model).is_none(),
-            "{model}: room retires cleanly after panicking waker"
-        );
-    }
-}
-
-#[test]
-fn late_poll_put_out_after_end_or_commit_stores_no_waker() {
-    use std::{
-        sync::{
-            atomic::{AtomicBool, Ordering::SeqCst},
-            mpsc, Weak,
-        },
-        task::{Context, Wake, Waker},
-        thread,
-    };
-
-    use crate::{
-        document::spec::QueuePreemptible,
-        engine::framework::admission::{put_out::Carried, BandTerms},
-    };
-
-    struct ReenterShardOnDrop {
-        room: Weak<LoadLimits>,
-        dropped: Arc<AtomicBool>,
-    }
-
-    #[expect(
-        clippy::manual_noop_waker,
-        reason = "custom Drop re-enters shard.listed to catch a waker retained past end/commit"
-    )]
-    impl Wake for ReenterShardOnDrop {
-        fn wake(self: Arc<Self>) {}
-    }
-
-    impl Drop for ReenterShardOnDrop {
-        fn drop(&mut self) {
-            self.dropped.store(true, SeqCst);
-            if let Some(room) = self.room.upgrade() {
-                let _held = room.put_out_list().expect("put_out list").held();
-            }
-        }
-    }
-
-    let entries = BandEntries::of([
-        BandTerms {
-            bands: (100, i32::MAX),
-            ..BandTerms::default()
-        },
-        BandTerms {
-            bands: (-100, -1),
-            ..BandTerms::default()
-        },
-    ])
-    .putting_out([
-        (true, QueuePreemptible::Never),
-        (false, QueuePreemptible::BeforeFirstByte),
-    ]);
-    let hold = Hold {
-        enforce: true,
-        share: 1.0,
-        queue_timeout_ms: 1000,
-        queue_size: 4,
-        retry_after_s: (1, 2),
-        entries,
-    };
-    let mut admitted = Admitted::new(1);
-    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 2.0, Some(&tally));
-    admitted.admit("preempt", (-100, 100), vec![rule], hold, [0]);
-    let admitted = Arc::new(admitted);
-
-    let (tx, rx) = mpsc::channel();
-    let admitted_bg = Arc::clone(&admitted);
-    let handle = thread::spawn(move || {
-        let clock = DecisionClock::new();
-        let now = Instant::now();
-        let worker = ready_worker("http://late-poll:8000", "late-poll-m");
-        let id = worker_id(&*worker);
-        let list: Arc<[Arc<dyn Worker>]> = Arc::from([worker]);
-        let lim = admitted_bg
-            .load_limits(0, "late-poll-m")
-            .expect("room created");
-        admitted_bg.staffed(&lim, 0, (&list, &[id], None), None, &clock, now);
-        let put_out = lim.put_out_list().expect("put_out list");
-        let place = || {
-            admitted_bg
-                .list_placed(
-                    &lim,
-                    (Part::default(), FIRST, -100),
-                    &Target {
-                        id,
-                        ..Target::default()
-                    },
-                    Carried::default(),
-                )
-                .expect("listed")
-        };
-
-        for by_commit in [false, true] {
-            let item = place();
-            if by_commit {
-                assert!(put_out.commit(&item));
-            } else {
-                assert!(!put_out.ended(&item));
-            }
-            let dropped = Arc::new(AtomicBool::new(false));
-            let waker = Waker::from(Arc::new(ReenterShardOnDrop {
-                room: Arc::downgrade(&lim),
-                dropped: Arc::clone(&dropped),
-            }));
-            assert!(item
-                .poll_put_out(&mut Context::from_waker(&waker))
-                .is_pending());
-            drop(waker);
-            assert!(
-                dropped.load(SeqCst),
-                "late poll_put_out after end/commit must not retain a host waker"
-            );
-            drop(item);
-            let wave: Vec<_> = (0..16).map(|_| place()).collect();
-            for other in &wave {
-                assert!(!put_out.ended(other));
-            }
-            drop(wave);
-        }
-        drop((list, lim));
-        let _ = tx.send(());
-    });
-    rx.recv_timeout(Duration::from_secs(2))
-        .expect("late poll_put_out must not leave a waker to drop under shard.listed");
-    handle.join().expect("thread finished");
+    assert_eq!(admitted.retained_rooms(), (1, 1, 1));
+    assert!(admitted.published_room(0, "retire-waker-a").is_none());
+    drop((deferred, list_b, lim_b));
 }
 
 #[test]
@@ -7319,4 +6654,642 @@ fn panicking_subscriber_on_edge_warn_still_publishes_latches_and_wakes_other_poo
         "deferred subscriber panic payload destructor must re-enter admitted cleanly after kept unlocks"
     );
     drop((empty0, lim0, list1, lim1));
+}
+
+fn preemptible_room(admitted: &Admitted, model: &str) -> (Arc<LoadLimits>, WorkerId) {
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    let worker = ready_worker(&format!("http://{model}:8000"), model);
+    let id = worker_id(&*worker);
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([worker]);
+    let lim = admitted.load_limits(0, model).expect("room created");
+    admitted.staffed(&lim, 0, (&list, &[id], None), None, &clock, now);
+    (lim, id)
+}
+
+fn preemptible_admitted() -> Arc<Admitted> {
+    use crate::{document::spec::QueuePreemptible, engine::framework::admission::BandTerms};
+
+    let entries = BandEntries::of([
+        BandTerms {
+            bands: (100, i32::MAX),
+            ..BandTerms::default()
+        },
+        BandTerms {
+            bands: (-100, -1),
+            ..BandTerms::default()
+        },
+    ])
+    .putting_out([
+        (true, QueuePreemptible::Never),
+        (false, QueuePreemptible::BeforeFirstByte),
+    ]);
+    let hold = Hold {
+        enforce: true,
+        share: 1.0,
+        queue_timeout_ms: 1000,
+        queue_size: 4,
+        retry_after_s: (1, 2),
+        entries,
+    };
+    let mut admitted = Admitted::new(1);
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 4.0, Some(&tally));
+    admitted.admit("preempt", (-100, 100), vec![rule], hold, [0]);
+    Arc::new(admitted)
+}
+
+#[test]
+fn handle_drop_then_prune_under_shard_lock_drops_no_host_waker() {
+    use std::{
+        sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+            mpsc,
+        },
+        task::{Context, Wake, Waker},
+        thread,
+    };
+
+    use super::put_out::{Carried, ListedWaker};
+
+    struct ReenterShardOnDrop {
+        admitted: Arc<Admitted>,
+        lim: Arc<LoadLimits>,
+        id: WorkerId,
+        saw_locked: Arc<AtomicBool>,
+        drops: Arc<AtomicUsize>,
+    }
+
+    #[expect(
+        clippy::manual_noop_waker,
+        reason = "custom Drop re-enters the put-out shard lock"
+    )]
+    impl Wake for ReenterShardOnDrop {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    impl Drop for ReenterShardOnDrop {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, SeqCst);
+            let locked = self.lim.listed_locked();
+            self.saw_locked.store(locked, SeqCst);
+            let target = Target {
+                id: self.id,
+                ..Target::default()
+            };
+            // Wrapping across all 16 shards re-acquires the locked shard and deadlocks if held.
+            for _ in 0..16 {
+                let reentered = self.admitted.list_placed(
+                    &self.lim,
+                    (Part::default(), FIRST, -100),
+                    &target,
+                    Carried::default(),
+                );
+                assert!(reentered.is_some());
+            }
+        }
+    }
+
+    let admitted = preemptible_admitted();
+    let (lim, id) = preemptible_room(&admitted, "prune-after-handle-drop");
+    let saw_locked = Arc::new(AtomicBool::new(false));
+    let drops = Arc::new(AtomicUsize::new(0));
+
+    let (tx, rx) = mpsc::channel();
+    let admitted_bg = Arc::clone(&admitted);
+    let lim_bg = Arc::clone(&lim);
+    let saw_locked_bg = Arc::clone(&saw_locked);
+    let drops_bg = Arc::clone(&drops);
+    let handle = thread::spawn(move || {
+        let target = Target {
+            id,
+            ..Target::default()
+        };
+        let listed = admitted_bg
+            .list_placed(
+                &lim_bg,
+                (Part::default(), FIRST, -100),
+                &target,
+                Carried::default(),
+            )
+            .expect("entry listed");
+        let wait = ListedWaker(Arc::clone(&listed));
+        let waker = Waker::from(Arc::new(ReenterShardOnDrop {
+            admitted: Arc::clone(&admitted_bg),
+            lim: Arc::clone(&lim_bg),
+            id,
+            saw_locked: saw_locked_bg,
+            drops: drops_bg,
+        }));
+        assert!(wait
+            .poll_put_out(&mut Context::from_waker(&waker))
+            .is_pending());
+        drop(waker);
+
+        let list = lim_bg.put_out_list().expect("put_out list");
+        assert!(!list.let_go(&listed));
+        drop((listed, wait));
+        // 16 placements wrap `next_shard` back onto the first entry's shard and prune `of_class`.
+        for _ in 0..16 {
+            let after = admitted_bg.list_placed(
+                &lim_bg,
+                (Part::default(), FIRST, -100),
+                &target,
+                Carried::default(),
+            );
+            assert!(after.is_some());
+        }
+        list.sweep();
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("prune under shard.listed must not deadlock on a host waker drop");
+    handle.join().expect("thread finished");
+    assert_eq!(drops.load(SeqCst), 1);
+    assert!(!saw_locked.load(SeqCst));
+}
+
+#[test]
+fn eviction_racing_handle_drop_runs_waker_unlocked_without_deadlock() {
+    use std::{
+        sync::{
+            atomic::{AtomicUsize, Ordering::SeqCst},
+            mpsc, Barrier, Mutex,
+        },
+        task::{Context, Wake, Waker},
+        thread,
+    };
+
+    use super::put_out::{Carried, ListedWaker};
+
+    struct RaceWaker {
+        admitted: Arc<Admitted>,
+        lim: Arc<LoadLimits>,
+        id: WorkerId,
+        woken: Arc<AtomicUsize>,
+        dropped: Arc<AtomicUsize>,
+        in_wake: Option<(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>)>,
+    }
+
+    impl Wake for RaceWaker {
+        fn wake(self: Arc<Self>) {
+            self.woken.fetch_add(1, SeqCst);
+            let target = Target {
+                id: self.id,
+                ..Target::default()
+            };
+            assert!(self
+                .admitted
+                .list_placed(
+                    &self.lim,
+                    (Part::default(), FIRST, -100),
+                    &target,
+                    Carried::default(),
+                )
+                .is_some());
+            if let Some((entered, release)) = &self.in_wake {
+                let _ = entered.send(());
+                release
+                    .lock()
+                    .expect("release lock")
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("handle drop must finish while wake runs");
+            }
+        }
+    }
+
+    impl Drop for RaceWaker {
+        fn drop(&mut self) {
+            self.dropped.fetch_add(1, SeqCst);
+            let target = Target {
+                id: self.id,
+                ..Target::default()
+            };
+            assert!(self
+                .admitted
+                .list_placed(
+                    &self.lim,
+                    (Part::default(), FIRST, -100),
+                    &target,
+                    Carried::default(),
+                )
+                .is_some());
+        }
+    }
+
+    let admitted = preemptible_admitted();
+    let (lim, id) = preemptible_room(&admitted, "race-evict-drop");
+    let target = Target {
+        id,
+        ..Target::default()
+    };
+
+    // Deterministic interleaving: handle drops while wake() is still executing.
+    let woken = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let listed = admitted
+        .list_placed(
+            &lim,
+            (Part::default(), FIRST, -100),
+            &target,
+            Carried::default(),
+        )
+        .expect("entry listed");
+    let wait = ListedWaker(listed);
+    let waker = Waker::from(Arc::new(RaceWaker {
+        admitted: Arc::clone(&admitted),
+        lim: Arc::clone(&lim),
+        id,
+        woken: Arc::clone(&woken),
+        dropped: Arc::clone(&dropped),
+        in_wake: Some((entered_tx, Mutex::new(release_rx))),
+    }));
+    assert!(wait
+        .poll_put_out(&mut Context::from_waker(&waker))
+        .is_pending());
+    drop(waker);
+
+    let lim_evict = Arc::clone(&lim);
+    let (evict_tx, evict_rx) = mpsc::channel();
+    let evictor = thread::spawn(move || {
+        let list = lim_evict.put_out_list().expect("put_out list");
+        let chosen = list.put_out(100, 0, |_| true);
+        let _ = evict_tx.send(chosen.is_some());
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("eviction must enter wake");
+    let (drop_tx, drop_rx) = mpsc::channel();
+    let dropper = thread::spawn(move || {
+        drop(wait);
+        let _ = drop_tx.send(());
+    });
+    drop_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("handle drop must not block on concurrent wake");
+    let _ = release_tx.send(());
+    assert!(evict_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("evictor finished"));
+    evictor.join().expect("evictor joined");
+    dropper.join().expect("dropper joined");
+    assert_eq!(woken.load(SeqCst), 1);
+    assert_eq!(dropped.load(SeqCst), 1);
+
+    // Concurrent barrier race between handle drop and eviction + prune.
+    for _ in 0..16 {
+        let woken = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let listed = admitted
+            .list_placed(
+                &lim,
+                (Part::default(), FIRST, -100),
+                &target,
+                Carried::default(),
+            )
+            .expect("entry listed");
+        let wait = ListedWaker(Arc::clone(&listed));
+        let waker = Waker::from(Arc::new(RaceWaker {
+            admitted: Arc::clone(&admitted),
+            lim: Arc::clone(&lim),
+            id,
+            woken: Arc::clone(&woken),
+            dropped: Arc::clone(&dropped),
+            in_wake: None,
+        }));
+        assert!(wait
+            .poll_put_out(&mut Context::from_waker(&waker))
+            .is_pending());
+        drop(waker);
+
+        let barrier = Arc::new(Barrier::new(2));
+        let b1 = Arc::clone(&barrier);
+        let lim1 = Arc::clone(&lim);
+        let (done_tx, done_rx) = mpsc::channel();
+        let done_tx2 = done_tx.clone();
+        let t_drop = thread::spawn(move || {
+            b1.wait();
+            let _ = lim1.put_out_list().expect("put_out list").let_go(&listed);
+            drop((listed, wait));
+            let _ = done_tx.send(());
+        });
+        let admitted2 = Arc::clone(&admitted);
+        let lim2 = Arc::clone(&lim);
+        let target2 = Target {
+            id,
+            ..Target::default()
+        };
+        let t_evict = thread::spawn(move || {
+            barrier.wait();
+            let list = lim2.put_out_list().expect("put_out list");
+            let _ = list.put_out(100, 0, |_| true);
+            let _ = admitted2.list_placed(
+                &lim2,
+                (Part::default(), FIRST, -100),
+                &target2,
+                Carried::default(),
+            );
+            let _ = done_tx2.send(());
+        });
+        for _ in 0..2 {
+            done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("racing eviction and handle drop must not deadlock");
+        }
+        t_drop.join().expect("drop thread joined");
+        t_evict.join().expect("evict thread joined");
+        assert!(woken.load(SeqCst) <= 1);
+        assert_eq!(dropped.load(SeqCst), 1);
+    }
+}
+
+#[test]
+fn second_poll_replacing_waker_drops_old_waker_outside_waker_lock() {
+    use std::{
+        sync::{
+            atomic::{AtomicBool, Ordering::SeqCst},
+            mpsc,
+        },
+        task::{Context, Wake, Waker},
+        thread,
+    };
+
+    use super::put_out::{Carried, ListedWaker};
+
+    struct Noop;
+    #[expect(clippy::manual_noop_waker, reason = "distinct replacement waker")]
+    impl Wake for Noop {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    struct RepollOnDrop {
+        wait: Arc<ListedWaker>,
+        reentered: Arc<AtomicBool>,
+    }
+
+    #[expect(
+        clippy::manual_noop_waker,
+        reason = "custom Drop re-polls the same wait handle"
+    )]
+    impl Wake for RepollOnDrop {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    impl Drop for RepollOnDrop {
+        fn drop(&mut self) {
+            let noop = Waker::from(Arc::new(Noop));
+            let _ = self.wait.poll_put_out(&mut Context::from_waker(&noop));
+            self.reentered.store(true, SeqCst);
+        }
+    }
+
+    let admitted = preemptible_admitted();
+    let (lim, id) = preemptible_room(&admitted, "replace-waker-poll");
+    let listed = admitted
+        .list_placed(
+            &lim,
+            (Part::default(), FIRST, -100),
+            &Target {
+                id,
+                ..Target::default()
+            },
+            Carried::default(),
+        )
+        .expect("entry listed");
+    let wait = Arc::new(ListedWaker(listed));
+    let reentered = Arc::new(AtomicBool::new(false));
+    let first = Waker::from(Arc::new(RepollOnDrop {
+        wait: Arc::clone(&wait),
+        reentered: Arc::clone(&reentered),
+    }));
+    assert!(wait
+        .poll_put_out(&mut Context::from_waker(&first))
+        .is_pending());
+    drop(first);
+
+    let (tx, rx) = mpsc::channel();
+    let wait_bg = Arc::clone(&wait);
+    let handle = thread::spawn(move || {
+        let second = Waker::from(Arc::new(Noop));
+        assert!(wait_bg
+            .poll_put_out(&mut Context::from_waker(&second))
+            .is_pending());
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("replacing a waker must drop the old waker outside Mark::waker");
+    handle.join().expect("thread finished");
+    assert!(reentered.load(SeqCst));
+    drop(wait);
+}
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "custom RawWakerVTable exercises a re-entrant clone callback"
+)]
+fn waker_clone_callback_reentering_poll_does_not_deadlock() {
+    use std::{
+        sync::{
+            atomic::{AtomicBool, Ordering::SeqCst},
+            mpsc,
+        },
+        task::{Context, RawWaker, RawWakerVTable, Wake, Waker},
+        thread,
+    };
+
+    use super::put_out::{Carried, ListedWaker};
+
+    struct Noop;
+    #[expect(clippy::manual_noop_waker, reason = "waker for re-entrant poll")]
+    impl Wake for Noop {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    struct RepollOnClone {
+        wait: Arc<ListedWaker>,
+        reentered: Arc<AtomicBool>,
+    }
+
+    static VTABLE: RawWakerVTable = RawWakerVTable::new(
+        |ptr| {
+            // SAFETY: `ptr` comes from `Arc::into_raw` and remains live across clone.
+            let state = unsafe {
+                Arc::increment_strong_count(ptr.cast::<RepollOnClone>());
+                Arc::from_raw(ptr.cast::<RepollOnClone>())
+            };
+            let noop = Waker::from(Arc::new(Noop));
+            let _ = state.wait.poll_put_out(&mut Context::from_waker(&noop));
+            state.reentered.store(true, SeqCst);
+            RawWaker::new(Arc::into_raw(state).cast(), &VTABLE)
+        },
+        |ptr| {
+            // SAFETY: `ptr` owns one `Arc` strong reference.
+            drop(unsafe { Arc::from_raw(ptr.cast::<RepollOnClone>()) });
+        },
+        |_| {},
+        |ptr| {
+            // SAFETY: `ptr` owns one `Arc` strong reference.
+            drop(unsafe { Arc::from_raw(ptr.cast::<RepollOnClone>()) });
+        },
+    );
+
+    let admitted = preemptible_admitted();
+    let (lim, id) = preemptible_room(&admitted, "clone-reenter-poll");
+    let listed = admitted
+        .list_placed(
+            &lim,
+            (Part::default(), FIRST, -100),
+            &Target {
+                id,
+                ..Target::default()
+            },
+            Carried::default(),
+        )
+        .expect("entry listed");
+    let wait = Arc::new(ListedWaker(listed));
+    let reentered = Arc::new(AtomicBool::new(false));
+    let state = Arc::new(RepollOnClone {
+        wait: Arc::clone(&wait),
+        reentered: Arc::clone(&reentered),
+    });
+    // SAFETY: `VTABLE` upholds the `RawWaker` reference-counting contract.
+    let waker = unsafe { Waker::from_raw(RawWaker::new(Arc::into_raw(state).cast(), &VTABLE)) };
+
+    let (tx, rx) = mpsc::channel();
+    let wait_bg = Arc::clone(&wait);
+    let handle = thread::spawn(move || {
+        assert!(wait_bg
+            .poll_put_out(&mut Context::from_waker(&waker))
+            .is_pending());
+        drop(waker);
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("cloning a host waker in poll_put_out must run outside Mark::waker");
+    handle.join().expect("thread finished");
+    assert!(reentered.load(SeqCst));
+    drop(wait);
+}
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "custom RawWakerVTable triggers eviction between poll snapshot and waker install"
+)]
+fn eviction_between_clone_and_install_returns_ready_and_drops_fresh_waker_unlocked() {
+    use std::{
+        sync::{
+            atomic::{AtomicBool, Ordering::SeqCst},
+            mpsc,
+        },
+        task::{Context, RawWaker, RawWakerVTable, Wake, Waker},
+        thread,
+    };
+
+    use super::put_out::{Carried, ListedWaker};
+
+    struct Noop;
+    #[expect(clippy::manual_noop_waker, reason = "waker for drop re-entry check")]
+    impl Wake for Noop {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    struct EvictOnClone {
+        lim: Arc<LoadLimits>,
+        wait: Arc<ListedWaker>,
+        evicted: Arc<AtomicBool>,
+        fresh_dropped_unlocked: Arc<AtomicBool>,
+    }
+
+    static FRESH_VTABLE: RawWakerVTable = RawWakerVTable::new(
+        |ptr| {
+            // SAFETY: `ptr` comes from `Arc::into_raw`.
+            unsafe { Arc::increment_strong_count(ptr.cast::<EvictOnClone>()) };
+            RawWaker::new(ptr, &FRESH_VTABLE)
+        },
+        |ptr| {
+            // SAFETY: `ptr` owns one `Arc` strong reference.
+            drop(unsafe { Arc::from_raw(ptr.cast::<EvictOnClone>()) });
+        },
+        |_| {},
+        |ptr| {
+            // SAFETY: `ptr` owns one `Arc` strong reference.
+            let state = unsafe { Arc::from_raw(ptr.cast::<EvictOnClone>()) };
+            let noop = Waker::from(Arc::new(Noop));
+            assert!(state
+                .wait
+                .poll_put_out(&mut Context::from_waker(&noop))
+                .is_ready());
+            state.fresh_dropped_unlocked.store(true, SeqCst);
+        },
+    );
+
+    static OUTER_VTABLE: RawWakerVTable = RawWakerVTable::new(
+        |ptr| {
+            // SAFETY: `ptr` comes from `Arc::into_raw` and stays live across clone.
+            let state = unsafe {
+                Arc::increment_strong_count(ptr.cast::<EvictOnClone>());
+                Arc::from_raw(ptr.cast::<EvictOnClone>())
+            };
+            let list = state.lim.put_out_list().expect("put_out list");
+            let chosen = list.put_out(100, 0, |_| true);
+            assert!(chosen.is_some());
+            state.evicted.store(true, SeqCst);
+            RawWaker::new(Arc::into_raw(state).cast(), &FRESH_VTABLE)
+        },
+        |ptr| {
+            // SAFETY: `ptr` owns one `Arc` strong reference.
+            drop(unsafe { Arc::from_raw(ptr.cast::<EvictOnClone>()) });
+        },
+        |_| {},
+        |ptr| {
+            // SAFETY: `ptr` owns one `Arc` strong reference.
+            drop(unsafe { Arc::from_raw(ptr.cast::<EvictOnClone>()) });
+        },
+    );
+
+    let admitted = preemptible_admitted();
+    let (lim, id) = preemptible_room(&admitted, "evict-during-clone");
+    let listed = admitted
+        .list_placed(
+            &lim,
+            (Part::default(), FIRST, -100),
+            &Target {
+                id,
+                ..Target::default()
+            },
+            Carried::default(),
+        )
+        .expect("entry listed");
+    let wait = Arc::new(ListedWaker(listed));
+    let evicted = Arc::new(AtomicBool::new(false));
+    let fresh_dropped_unlocked = Arc::new(AtomicBool::new(false));
+    let state = Arc::new(EvictOnClone {
+        lim: Arc::clone(&lim),
+        wait: Arc::clone(&wait),
+        evicted: Arc::clone(&evicted),
+        fresh_dropped_unlocked: Arc::clone(&fresh_dropped_unlocked),
+    });
+    // SAFETY: `OUTER_VTABLE` upholds the `RawWaker` reference-counting contract.
+    let waker =
+        unsafe { Waker::from_raw(RawWaker::new(Arc::into_raw(state).cast(), &OUTER_VTABLE)) };
+
+    let (tx, rx) = mpsc::channel();
+    let wait_bg = Arc::clone(&wait);
+    let handle = thread::spawn(move || {
+        let poll = wait_bg.poll_put_out(&mut Context::from_waker(&waker));
+        drop(waker);
+        let _ = tx.send(poll.is_ready());
+    });
+    let ready = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("eviction between clone and install must not deadlock");
+    handle.join().expect("thread finished");
+    assert!(ready, "eviction during clone must report Poll::Ready(())");
+    assert!(evicted.load(SeqCst));
+    assert!(fresh_dropped_unlocked.load(SeqCst));
+    drop(wait);
 }

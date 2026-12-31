@@ -98,9 +98,11 @@ fn under_always_a_request_is_put_out_behind_its_first_byte_to_end() {
     assert!(!sent.sent_none(), "a byte went: the request ends");
     assert!(list.first_byte(&sent), "the byte went ahead of the put-out");
     let waker = Waker::from(Arc::new(Woken::default()));
-    assert!(sent
+    let wait = ListedWaker(Arc::clone(&sent));
+    assert!(wait
         .poll_put_out(&mut Context::from_waker(&waker))
         .is_ready());
+    drop(wait);
     assert!(list.let_go(&sent), "its placement is still to end");
     assert!(list.ended(&sent), "the end hands the room on");
     assert!(!list.ended(&sent), "one room, once");
@@ -314,14 +316,15 @@ fn the_first_byte_and_a_put_out_take_one_mark() {
 fn a_put_out_wakes_the_wait_of_its_request() {
     let list = list();
     let listed = list.list(PART, 1, 0, Carried::default()).expect("listed");
+    let wait = ListedWaker(Arc::clone(&listed));
     let woken = Arc::new(Woken::default());
     let waker = Waker::from(Arc::clone(&woken));
     let mut cx = Context::from_waker(&waker);
-    assert!(listed.poll_put_out(&mut cx).is_pending());
+    assert!(wait.poll_put_out(&mut cx).is_pending());
     assert!(!woken.0.load(Relaxed));
     assert!(list.put_out(100, 0, |_| true).is_some());
     assert!(woken.0.load(Relaxed), "the wait is woken");
-    assert!(listed.poll_put_out(&mut cx).is_ready());
+    assert!(wait.poll_put_out(&mut cx).is_ready());
 }
 
 #[test]
