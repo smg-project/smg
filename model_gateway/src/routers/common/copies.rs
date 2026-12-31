@@ -41,7 +41,7 @@ use crate::{
 
 const MAX_COPIES: usize = 1024;
 const MAX_COPY_BYTES: usize = 64 << 20;
-/// Maximum collected 2xx body size compared on `smg_mirror_*`; pre-charged from `copies.bytes`.
+/// Maximum collected 2xx body size compared on `smg_mirror_*`; pre-charged from the set's `bytes`.
 pub(crate) const MAX_COLLECTED_INSPECT: usize = 64 << 10;
 
 pub(crate) fn exceeds_collected(len: u64) -> bool {

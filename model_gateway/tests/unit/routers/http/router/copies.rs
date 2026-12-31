@@ -39,7 +39,7 @@ use crate::{
         common::{
             bench_support::thread_allocated_bytes,
             copies::{
-                tests::{copy_tree_chars, free, free_of, hold, hold_in},
+                tests::{copy_tree_chars, free, free_of, hold, hold_in, is_oversized},
                 MAX_SETS,
             },
         },
@@ -270,6 +270,15 @@ fn router_under_with_stages(
     add_stages: impl FnOnce(&mut StageRegistry, &mut StageRegistry),
 ) -> Router {
     let router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers);
+    wired(router, document, add_stages)
+}
+
+/// `router` with its live engine under `document`, and the engine of its copies as the start makes it.
+fn wired(
+    router: Router,
+    document: &PolicySpec,
+    add_stages: impl FnOnce(&mut StageRegistry, &mut StageRegistry),
+) -> Router {
     let config = RouterConfig::default();
     let mut live_stages = config.stage_table(None);
     let mut copy_stages = config.stage_table(None);
@@ -1319,8 +1328,8 @@ fn collected_timeout_and_error_status_record_as_error_and_free_permits() {
 
 #[test]
 fn many_collected_copies_stay_within_the_byte_bound() {
-    // 256 KiB left in copies.bytes admits 3 collected copies (~64.1 KiB each) and drops the 4th
-    // at admission before judging, returning every permit once the 3 finish.
+    // 256 KiB left in the set's `bytes` admits 3 collected copies (~64.1 KiB each) and drops the
+    // 4th at admission before judging, returning every permit once the 3 finish.
     let page = page_of(async {
         let (live, trial) = (
             stub(Does::AnswersJson).await,
@@ -1414,6 +1423,7 @@ fn current_thread_retained() -> Option<u64> {
 struct GatedCollectedServer {
     url: String,
     paused: Arc<AtomicBool>,
+    timed_out: Arc<AtomicBool>,
     release: Option<mpsc::Sender<()>>,
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -1450,12 +1460,17 @@ impl GatedCollectedServer {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a local port");
         listener.set_nonblocking(true).expect("nonblocking accept");
         let address = listener.local_addr().expect("its address");
-        let (paused, stop) = (
+        let (paused, timed_out, stop) = (
+            Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
         );
         let (release_tx, release_rx) = mpsc::channel();
-        let (paused_c, stop_c) = (Arc::clone(&paused), Arc::clone(&stop));
+        let (paused_c, timed_out_c, stop_c) = (
+            Arc::clone(&paused),
+            Arc::clone(&timed_out),
+            Arc::clone(&stop),
+        );
         let handle = std::thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(5);
             let mut stream = loop {
@@ -1492,16 +1507,23 @@ impl GatedCollectedServer {
                 }
             }
             paused_c.store(true, Ordering::SeqCst);
-            if release_rx.recv_timeout(Duration::from_secs(5)).is_ok() {
-                let _ = write_piece(&mut stream, &suffix);
-                if chunked {
-                    let _ = stream.write_all(b"0\r\n\r\n");
+            match release_rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(()) => {
+                    let _ = write_piece(&mut stream, &suffix);
+                    if chunked {
+                        let _ = stream.write_all(b"0\r\n\r\n");
+                    }
                 }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    timed_out_c.store(true, Ordering::SeqCst);
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {}
             }
         });
         Self {
             url: format!("http://{address}"),
             paused,
+            timed_out,
             release: Some(release_tx),
             stop,
             handle: Some(handle),
@@ -1528,7 +1550,7 @@ impl Drop for GatedCollectedServer {
 #[test]
 fn a_large_collected_answer_holds_no_whole_body_in_memory() {
     // An 8 MiB collected 200 JSON answer is drained chunk by chunk with bounded retained memory
-    // while pending, and holds only its 64 KiB inspection charge from `copies.bytes`.
+    // while pending, and holds only its 64 KiB inspection charge from the set's `bytes`.
     let mut prefix = Vec::with_capacity(8 << 20);
     prefix.extend_from_slice(br#"{"choices":[{"message":{"content":""#);
     prefix.resize(8 << 20, b'a');
@@ -1805,28 +1827,7 @@ fn oversized_collected_threshold_survives_live_too_large_and_shadow_reset() {
             64 << 10,
             vec![worker(&live.url, "live"), worker(&trial.url, "trial")],
         );
-        let config = RouterConfig::default();
-        let stages = config.stage_table(None);
-        let doc = document();
-        let spec_of = move |d: &PolicySpec| config.hosted_policy(d, &stages).expect("spec");
-        let members = Arc::clone(&router.worker_registry);
-        let (engine, task) = InProcess::start(spec_of(&doc), WorkerData::of(members, None, None));
-        #[expect(clippy::disallowed_methods, reason = "test engine task")]
-        tokio::spawn(task);
-        router.policy_registry.set_engine(engine);
-        let copied = doc.for_copies().expect("copies doc");
-        let specs = Box::new(move |own: &PolicySpec| Some(spec_of(own)));
-        let copies = Copies::of(
-            copied,
-            specs,
-            Arc::clone(&router.worker_registry),
-            None,
-            None,
-        );
-        router
-            .policy_registry
-            .copies
-            .get_or_init(|| Box::leak(Box::new(copies)));
+        let router = wired(router, &document(), |_, _| {});
 
         assert_eq!(
             collected_chat(&router).await.status(),
@@ -1871,29 +1872,54 @@ fn oversized_collected_threshold_survives_live_too_large_and_shadow_reset() {
 
 #[test]
 fn oversized_shadow_replaced_mid_flight_skips_comparison_and_counts_worker_changed() {
-    // Small live 200 paired with a shadow stalled after crossing 64 KiB, then replaced mid-flight:
-    // the pair is never compared and counts only `worker_changed`.
+    // Small live 200 paired with a shadow stalled after the reader crosses 64 KiB, then replaced
+    // mid-flight: replacement cancels the read before the gate expires, with no comparison.
     let page = page_of(async {
-        let live = stub(Does::AnswersJson).await;
         let mut server =
             GatedCollectedServer::start_chunked(vec![b'a'; 70 << 10], b"tail".to_vec());
         let trial_url = server.url.clone();
-        let router = router_under(
-            &document(),
-            vec![worker(&live.url, "live"), worker(&trial_url, "trial")],
+        let router = router_under(&document(), vec![worker(&trial_url, "trial")]);
+        let copies = copies_of(&router);
+        let sets = copies.sets((0, true), "m");
+        let body = Bytes::from_static(
+            br#"{"model":"m","stream":false,"messages":[{"role":"user","content":"hello"}]}"#,
         );
-        assert_eq!(collected_chat(&router).await.status(), StatusCode::OK);
-        until("shadow server wrote >64 KiB and paused", || {
-            server.paused.load(Ordering::SeqCst)
-        })
-        .await;
+        let mut slot = None;
+        copies.send(
+            sets,
+            0,
+            (body.len(), false),
+            &router.policy_registry,
+            &mut slot,
+            || {
+                Some(RequestCopy {
+                    model: "m".to_owned(),
+                    edit: 0,
+                    route: "/v1/chat/completions",
+                    headers: HeaderMap::new(),
+                    body: body.clone(),
+                    routing: Arc::new(RoutingDerivatives::default()),
+                    rid: None,
+                    stated: placement::Stated::nothing(),
+                    is_stream: false,
+                    hides_first_token: false,
+                })
+            },
+        );
+        let mirror = slot.expect("live mirror");
+        until("shadow reader crossed 64 KiB", || is_oversized(&mirror)).await;
+        mirror.finish(("ok", Some((None, Duration::from_millis(1)))));
         router
             .worker_registry
             .register_or_replace(Arc::new(built(&trial_url, "live").build()));
         until("copy freed after worker replacement", || {
-            free(copies_of(&router)) == (1024, 64 << 20)
+            free(copies) == (1024, 64 << 20)
         })
         .await;
+        assert!(
+            !server.timed_out.load(Ordering::SeqCst),
+            "worker replacement must cancel the stalled copy before the server gate expires"
+        );
         server.release();
         drop(server);
     });
@@ -1936,28 +1962,7 @@ fn chunked_live_response_over_64_kib_skips_comparison_on_ok_and_too_large() {
             vec![worker(&live_cap.url, "live"), worker(&trial.url, "trial")],
         );
         router.retry_config.max_retries = 1;
-        let config = RouterConfig::default();
-        let stages = config.stage_table(None);
-        let doc = document();
-        let spec_of = move |d: &PolicySpec| config.hosted_policy(d, &stages).expect("spec");
-        let members = Arc::clone(&router.worker_registry);
-        let (engine, task) = InProcess::start(spec_of(&doc), WorkerData::of(members, None, None));
-        #[expect(clippy::disallowed_methods, reason = "test engine task")]
-        tokio::spawn(task);
-        router.policy_registry.set_engine(engine);
-        let copied = doc.for_copies().expect("copies doc");
-        let specs = Box::new(move |own: &PolicySpec| Some(spec_of(own)));
-        let copies = Copies::of(
-            copied,
-            specs,
-            Arc::clone(&router.worker_registry),
-            None,
-            None,
-        );
-        router
-            .policy_registry
-            .copies
-            .get_or_init(|| Box::leak(Box::new(copies)));
+        let router = wired(router, &document(), |_, _| {});
 
         assert_eq!(
             collected_chat(&router).await.status(),
