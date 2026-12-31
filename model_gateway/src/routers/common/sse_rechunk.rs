@@ -1253,15 +1253,22 @@ fn classify_frame(frame: &[u8]) -> Frame<'_> {
 pub(crate) const DELIMITER_OVERLAP: usize = 3;
 
 pub(crate) fn find_frame_end(buf: &[u8], from: usize) -> Option<(usize, usize)> {
-    (from..buf.len()).find_map(|i| {
-        if buf[i..].starts_with(b"\r\n\r\n") {
-            Some((i, 4))
-        } else if buf[i..].starts_with(b"\n\n") || buf[i..].starts_with(b"\r\r") {
-            Some((i, 2))
-        } else {
-            None
+    let mut pos = from;
+    while let Some(rel) = buf
+        .get(pos..)
+        .and_then(|tail| memchr::memchr2(b'\n', b'\r', tail))
+    {
+        let i = pos + rel;
+        let rest = &buf[i..];
+        if rest.starts_with(b"\r\n\r\n") {
+            return Some((i, 4));
         }
-    })
+        if rest.starts_with(b"\n\n") || rest.starts_with(b"\r\r") {
+            return Some((i, 2));
+        }
+        pos = i + 1;
+    }
+    None
 }
 
 /// Rearming restarts idle timing but preserves the start of an ongoing deadline wait.
@@ -1390,3 +1397,7 @@ where
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/common/sse_rechunk/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/common/sse_rechunk/delimiter_scan_tests.rs"]
+mod delimiter_scan_tests;
