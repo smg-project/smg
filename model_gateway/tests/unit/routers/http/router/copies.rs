@@ -1939,16 +1939,9 @@ fn oversized_shadow_replaced_mid_flight_skips_comparison_and_counts_worker_chang
             &mut slot,
             || {
                 Some(RequestCopy {
-                    model: "m".to_owned(),
-                    edit: 0,
-                    route: "/v1/chat/completions",
-                    headers: HeaderMap::new(),
                     body: body.clone(),
-                    routing: Arc::new(RoutingDerivatives::default()),
-                    rid: None,
-                    stated: placement::Stated::nothing(),
                     is_stream: false,
-                    hides_first_token: false,
+                    ..copy_for("m")
                 })
             },
         );
