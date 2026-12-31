@@ -10,7 +10,7 @@ use openai_protocol::{
         ResponseStatus, ResponseTool, ResponseUsage, ResponsesRequest, ResponsesResponse,
     },
 };
-use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, Deserialize, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{json, to_value, Value};
 use smg_data_connector::{
     ConversationItemStorage, ConversationStorage, RequestContext as StorageRequestContext,
@@ -44,6 +44,8 @@ pub(crate) fn generation_failure_error(finish_reason: Option<&str>) -> Option<Va
     })
 }
 
+/// Matches `serde_json::Value`'s first-key sentinel when `serde_json/raw_value` is unified;
+/// exact parity also assumes `serde_json/arbitrary_precision` remains disabled.
 const RAW_VALUE_SENTINEL: &str = "$serde_json::private::RawValue";
 
 struct KeyCheck(bool);
@@ -68,69 +70,80 @@ impl<'de> Deserialize<'de> for KeyCheck {
     }
 }
 
-struct ValidJson;
+struct ValidJson<'a>(&'a mut bool);
 
-impl<'de> Deserialize<'de> for ValidJson {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct JsonValidator;
+impl<'de> DeserializeSeed<'de> for ValidJson<'_> {
+    type Value = ();
 
-        impl<'de> Visitor<'de> for JsonValidator {
-            type Value = ValidJson;
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        struct JsonValidator<'a>(&'a mut bool);
+
+        impl<'de> Visitor<'de> for JsonValidator<'_> {
+            type Value = ();
 
             fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
                 formatter.write_str("any valid JSON value")
             }
 
-            fn visit_bool<E>(self, _: bool) -> Result<ValidJson, E> {
-                Ok(ValidJson)
+            fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+                Ok(())
             }
 
-            fn visit_i64<E>(self, _: i64) -> Result<ValidJson, E> {
-                Ok(ValidJson)
+            fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+                Ok(())
             }
 
-            fn visit_u64<E>(self, _: u64) -> Result<ValidJson, E> {
-                Ok(ValidJson)
+            fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+                Ok(())
             }
 
-            fn visit_f64<E>(self, _: f64) -> Result<ValidJson, E> {
-                Ok(ValidJson)
+            fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+                Ok(())
             }
 
-            fn visit_str<E>(self, _: &str) -> Result<ValidJson, E> {
-                Ok(ValidJson)
+            fn visit_str<E>(self, _: &str) -> Result<(), E> {
+                Ok(())
             }
 
-            fn visit_unit<E>(self) -> Result<ValidJson, E> {
-                Ok(ValidJson)
+            fn visit_unit<E>(self) -> Result<(), E> {
+                Ok(())
             }
 
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<ValidJson, A::Error> {
-                while seq.next_element::<ValidJson>()?.is_some() {}
-                Ok(ValidJson)
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while seq.next_element_seed(ValidJson(self.0))?.is_some() {}
+                Ok(())
             }
 
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<ValidJson, A::Error> {
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
                 let mut first = true;
                 while let Some(KeyCheck(is_raw_sentinel)) = map.next_key()? {
                     if first && is_raw_sentinel {
-                        let raw: String = map.next_value()?;
-                        return serde_json::from_str::<ValidJson>(&raw).map_err(de::Error::custom);
+                        *self.0 = true;
+                        return Err(de::Error::custom("raw value sentinel"));
                     }
                     first = false;
-                    map.next_value::<ValidJson>()?;
+                    map.next_value_seed(ValidJson(self.0))?;
                 }
-                Ok(ValidJson)
+                Ok(())
             }
         }
 
-        deserializer.deserialize_any(JsonValidator)
+        deserializer.deserialize_any(JsonValidator(self.0))
     }
 }
 
 /// Validates JSON with exact `serde_json::Value` acceptance semantics without materializing a DOM.
 pub(crate) fn is_valid_json(input: &str) -> bool {
-    serde_json::from_str::<ValidJson>(input).is_ok()
+    let mut needs_value_fallback = false;
+    let mut de = serde_json::Deserializer::from_str(input);
+    if ValidJson(&mut needs_value_fallback)
+        .deserialize(&mut de)
+        .is_ok()
+        && de.end().is_ok()
+    {
+        return true;
+    }
+    needs_value_fallback && serde_json::from_str::<Value>(input).is_ok()
 }
 
 /// A call whose arguments are no JSON value is `incomplete` whatever the finish, since a client

@@ -32,6 +32,47 @@ use crate::{
 };
 
 #[test]
+fn printed_default_single_and_mixed_specs_are_accepted_by_controller() {
+    use smg_worker::health::overload::DEFAULT_TOKEN_USAGE_CEILING;
+
+    use crate::document::{
+        spec::OVERLOAD_TOKEN_USAGE, OverloadSwitch, PolicySpec, RoutingSettings,
+    };
+
+    assert_eq!(
+        OVERLOAD_TOKEN_USAGE.to_bits(),
+        DEFAULT_TOKEN_USAGE_CEILING.to_bits()
+    );
+    let plain = RoutingSettings::default()
+        .policy_document()
+        .expect("default single spec");
+    let mixed = RoutingSettings {
+        enable_igw: true,
+        ..RoutingSettings::default()
+    }
+    .policy_document()
+    .expect("default mixed spec");
+    for (label, doc, expected_admissions, expected_switch) in [
+        ("single", plain, 0, OverloadSwitch::Off),
+        ("mixed", mixed, 1, OverloadSwitch::On),
+    ] {
+        let printed = serde_yaml::to_string(&doc).expect("prints as YAML");
+        let parsed: PolicySpec = serde_yaml::from_str(&printed).expect("reads back");
+        assert_eq!(parsed, doc, "{label}");
+        assert_eq!(parsed.admissions.len(), expected_admissions, "{label}");
+        let store = Arc::new(MemoryStore::new());
+        let served = Controller::served_catalog(StageRegistry::builtin());
+        let door = Generations::new(Arc::clone(&store), Arc::new(served));
+        yaml(&door, printed).unwrap_or_else(|e| panic!("controller refused {label}: {e}"));
+        assert_eq!(
+            store.with_snapshot(|w| w.spec().overload_switch()),
+            expected_switch,
+            "{label}"
+        );
+    }
+}
+
+#[test]
 fn a_document_whose_bindings_differ_on_the_overload_switch_is_refused_in_its_words() {
     let (store, door) = generations();
     yaml(&door, switched(Some(false), Some(false))).expect("every binding off");

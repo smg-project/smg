@@ -1,4 +1,4 @@
-use std::{borrow::Cow, hint::black_box, sync::Arc};
+use std::{borrow::Cow, sync::Arc};
 
 use smg_mcp::{McpConfig, McpOrchestrator, McpServerBinding, McpToolSession, Tool as McpTool};
 
@@ -89,6 +89,8 @@ async fn has_unfinished_mcp_call_matches_value_validity_and_respects_exposed_too
 ))]
 #[tokio::test]
 async fn has_unfinished_mcp_call_allocates_zero_bytes_on_large_nested_json() {
+    use std::hint::black_box;
+
     use crate::routers::grpc::testing::bytes_allocated_during;
 
     let (orchestrator, binding) = session_with_exposed_tool("search").await;

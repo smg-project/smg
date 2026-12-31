@@ -1,8 +1,6 @@
-use std::hint::black_box;
-
 use serde::de::{
     value::{BoolDeserializer, BytesDeserializer, Error as ValueDeError},
-    Deserialize,
+    Deserialize, DeserializeSeed,
 };
 use serde_json::Value;
 
@@ -86,8 +84,14 @@ fn is_valid_json_matches_serde_json_value_across_valid_invalid_and_edge_cases() 
         r#"{"$serde_json::private::RawValue":"not-json"}"#,
         r#"{"$serde_json::private::RawValue":123}"#,
         r#"{"$serde_json::private::RawValue":"null","extra":1}"#,
+        r#"{"$serde_json::private::RawValue":" 123"}"#,
+        r#"{"$serde_json::private::RawValue":"123\n"}"#,
+        r#"{"$serde_json::private::RawValue":"\t123"}"#,
+        r#"{"$serde_json::private::RawValue":"123\r"}"#,
         r#"{"a":1,"$serde_json::private::RawValue":"not-json"}"#,
+        r#"{"a":1,"$serde_json::private::RawValue":" 123"}"#,
         r#"{"outer":{"$serde_json::private::RawValue":"not-json"}}"#,
+        r#"{"outer":{"$serde_json::private::RawValue":" 123"}}"#,
         r#"{"outer":{"$serde_json::private::RawValue":"[1,2]"}}"#,
     ]
     .into_iter()
@@ -127,9 +131,11 @@ fn is_valid_json_matches_serde_json_value_across_valid_invalid_and_edge_cases() 
 
 #[test]
 fn validator_expecting_messages_describe_json_value_and_key() {
-    let val_err = ValidJson::deserialize(BytesDeserializer::<ValueDeError>::new(&[]))
-        .err()
-        .expect("bytes must fail ValidJson");
+    let mut fallback = false;
+    let val_err = ValidJson(&mut fallback)
+        .deserialize(BytesDeserializer::<ValueDeError>::new(&[]))
+        .expect_err("bytes must fail ValidJson");
+    assert!(!fallback);
     assert!(
         val_err.to_string().contains("any valid JSON value"),
         "unexpected ValidJson error: {val_err}"
@@ -142,6 +148,23 @@ fn validator_expecting_messages_describe_json_value_and_key() {
         key_err.to_string().contains("a JSON object key"),
         "unexpected KeyCheck error: {key_err}"
     );
+
+    // Fallback flag stays false for ordinary objects and non-first sentinel keys, and flips true
+    // only on a first-key RawValue sentinel.
+    for fast_input in [
+        r#"{"a":1}"#,
+        r#"{"a":1,"$serde_json::private::RawValue":"not-json"}"#,
+    ] {
+        let mut fallback = false;
+        let mut de = serde_json::Deserializer::from_str(fast_input);
+        assert!(ValidJson(&mut fallback).deserialize(&mut de).is_ok());
+        assert!(de.end().is_ok());
+        assert!(!fallback, "unexpected fallback on {fast_input}");
+    }
+    let mut fallback = false;
+    let mut de = serde_json::Deserializer::from_str(r#"{"$serde_json::private::RawValue":"123"}"#);
+    assert!(ValidJson(&mut fallback).deserialize(&mut de).is_err());
+    assert!(fallback, "first-key sentinel must trigger Value fallback");
 }
 
 #[cfg(all(
@@ -151,6 +174,8 @@ fn validator_expecting_messages_describe_json_value_and_key() {
 ))]
 #[test]
 fn is_valid_json_avoids_value_dom_allocations_on_large_payloads() {
+    use std::hint::black_box;
+
     use crate::routers::grpc::testing::bytes_allocated_during;
 
     // Prove the allocator counter is live before asserting zero allocations.
