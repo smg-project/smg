@@ -2753,6 +2753,7 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
   Each request without a key is drawn by chance.
 
 - The copies are placed by the binding's own profile and sessions rule, with session pins of their own.
+  A session id the gateway issues for the live request reaches the copy's placement too.
   They are under no admission.
 
 - A copy is placed by its request's headers.
@@ -2789,7 +2790,7 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
 
 **Which requests get a copy.**
 
-- **Text:** chat, `/v1/messages`, completions and `/generate` (naming a model) over HTTP, with text or token ids, sampling, and a response format.
+- **Text:** chat, `/v1/messages`, completions and `/generate` over HTTP, with text or token ids, sampling, and a response format.
 
 - **Images that the body holds, in chat and `/v1/messages`:** as base64 of a PNG, JPEG, GIF or WebP, or as a `data:image` URL.
 
@@ -2811,8 +2812,8 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
 - A field that is not on the gateway's list keeps the request on the live side too, at any depth.
   Examples are a session, an adapter, a cache that another worker holds, `logit_bias`, and a grammar or another field that only one engine knows.
 
-- A request whose body names no model or resolves to `unknown`, as a `/generate` without `model`, gets none, and counts as `unjudged`.
-  Copying a model-less request where one model is served is tracked in #14988.
+- A request whose model stays `unknown` before placement gets no copy, and counts as `unjudged`.
+  That holds for `/generate` without `model` on a multi-model or untagged fleet, and for an alias to `unknown`.
 
 - Embeddings, rerank, classify, Responses, decisions, `/v1/systemone` and token counts get none, and neither does a request of an `InferencePool`.
   Each is counted.
@@ -2833,8 +2834,7 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
 
 - It also refuses one that changes the binding's `match`, profile or sessions rule, or a part that all bindings share, as the `view` or the `index`.
 
-- A flush of a worker's cache does not reach the copies' own record of sent prompts.
-  The next copies may be placed by a prefix that the worker no longer holds.
+- A flush of a worker's cache clears its prefixes from the copies' own record of sent prompts too.
 
 - To swap the two sets, take the `shadow` out on every gateway first, and then write the new one.
 
