@@ -18,9 +18,10 @@ fn assert_parses(name: &str, tmpl: &str) {
     );
 }
 
-fn render_with(
+fn render_with_params(
     template: &str,
     messages: &[serde_json::Value],
+    params: ChatTemplateParams<'_>,
     lower: bool,
 ) -> Result<String, String> {
     let build = || ChatTemplateState::new(Some(template.to_owned()));
@@ -30,9 +31,15 @@ fn render_with(
         with_slice_lowering_disabled(build)
     }
     .map_err(|e| e.to_string())?;
-    state
-        .apply(messages, ChatTemplateParams::default())
-        .map_err(|e| e.to_string())
+    state.apply(messages, params).map_err(|e| e.to_string())
+}
+
+fn render_with(
+    template: &str,
+    messages: &[serde_json::Value],
+    lower: bool,
+) -> Result<String, String> {
+    render_with_params(template, messages, ChatTemplateParams::default(), lower)
 }
 
 #[test]
@@ -92,7 +99,7 @@ fn slice_look_alikes_match_unlowered_bytes_and_errors() {
         ("42_indexed_slice_then_reassigned_to_messages", "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- set v = messages -%}|{{ v | length }}", false),
         ("43_read_in_true_arm_reassign_in_false_arm", "{%- set v = messages[1:] -%}{%- if true -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- else -%}{%- set v = messages -%}{%- endif -%}", false),
         ("44_reassign_in_true_arm_read_in_false_arm", "{%- set v = messages[1:] -%}{%- if false -%}{%- set v = messages -%}{%- else -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- endif -%}", false),
-        ("45_slice_in_true_arm_read_only_in_false_arm", "{%- set v = messages -%}{%- if false -%}{%- set v = messages[1:] -%}{%- else -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- endif -%}", true),
+        ("45_slice_in_true_arm_read_only_in_false_arm", "{%- set v = messages -%}{%- if add_generation_prompt -%}{%- set v = messages[1:] -%}{%- else -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- endif -%}", true),
         ("46_slice_created_and_killed_in_true_arm_before_loop", "{%- set v = messages -%}{%- if true -%}{%- set v = messages[1:] -%}{%- set v = messages -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
         ("47_slice_created_and_killed_in_false_arm_before_loop", "{%- set v = messages -%}{%- if false -%}{%- else -%}{%- set v = messages[1:] -%}{%- set v = messages -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
         ("48_reassign_in_both_arms_before_loop", "{%- set v = messages[1:] -%}{%- if true -%}{%- set v = messages -%}{%- else -%}{%- set v = messages -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
@@ -151,6 +158,47 @@ fn slice_look_alikes_match_unlowered_bytes_and_errors() {
         }
     }
     assert_eq!((rewritten_ok, untouched_ok), (11, 59));
+
+    // Exercise both arms of the sibling-arm-only slice cases (45 and 70) so the rewritten true arm
+    // executes at runtime as well as the false arm's loop.
+    for &(name, tmpl, _) in &[cases[44], cases[69]] {
+        for (add_gen, expected) in [(true, ""), (false, "systemusertoolassistantuser")] {
+            let make_params = || ChatTemplateParams {
+                add_generation_prompt: add_gen,
+                ..Default::default()
+            };
+            let got = render_with_params(tmpl, &msgs, make_params(), true)
+                .unwrap_or_else(|e| panic!("{name} add_generation_prompt={add_gen} lowered: {e}"));
+            let want = render_with_params(tmpl, &msgs, make_params(), false).unwrap_or_else(|e| {
+                panic!("{name} add_generation_prompt={add_gen} unlowered: {e}")
+            });
+            assert_eq!(got, want, "{name} add_generation_prompt={add_gen} parity");
+            assert_eq!(
+                got, expected,
+                "{name} add_generation_prompt={add_gen} output"
+            );
+        }
+    }
+
+    // Exercise the non-system arm of cases 59, 60, and 69 (whose `msgs` input has a leading
+    // system message and otherwise skips the opposite arm).
+    let no_sys = &msgs[1..];
+    for &(name, tmpl, _) in &[cases[58], cases[59]] {
+        let got = render_with(tmpl, no_sys, true)
+            .unwrap_or_else(|e| panic!("{name} no_sys lowered: {e}"));
+        let want = render_with(tmpl, no_sys, false)
+            .unwrap_or_else(|e| panic!("{name} no_sys unlowered: {e}"));
+        assert_eq!(got, want, "{name} no_sys parity");
+        assert_eq!(got, "usertoolassistantuser", "{name} no_sys output");
+    }
+    let (name69, tmpl69, _) = cases[68];
+    let got69 = render_with(tmpl69, no_sys, true);
+    let want69 = render_with(tmpl69, no_sys, false);
+    assert_eq!(got69, want69, "{name69} no_sys parity");
+    assert!(
+        got69.is_err(),
+        "{name69} no_sys must match undefined-v error"
+    );
 
     // Normalized `{% generation %}` blocks become `{% if true %}` before lowering and must stay
     // unrewritten when they overwrite an earlier slice so no dead list is built.
