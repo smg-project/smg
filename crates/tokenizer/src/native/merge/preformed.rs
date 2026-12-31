@@ -132,8 +132,8 @@ impl Preformed {
             return Self::empty();
         }
         raws.spans.sort_unstable_by_key(|&(id, ..)| id);
-        let mut heads: FxHashMap<&[u8], Vec<Box<[u8]>>> = FxHashMap::default();
-        let mut tails: FxHashMap<&[u8], Vec<Box<[u8]>>> = FxHashMap::default();
+        let mut heads: FxHashMap<&[u8], Vec<&[u8]>> = FxHashMap::default();
+        let mut tails: FxHashMap<&[u8], Vec<&[u8]>> = FxHashMap::default();
         for (_, raw) in raws.iter() {
             let lead = raw
                 .iter()
@@ -141,16 +141,17 @@ impl Preformed {
                 .count()
                 .min(3);
             if lead > 0 && lead < raw.len() {
-                tails
-                    .entry(&raw[..lead])
-                    .or_default()
-                    .push(raw[lead..].into());
+                tails.entry(&raw[..lead]).or_default().push(&raw[lead..]);
             }
             if let Some(p) = raw.iter().rposition(|&b| !is_continuation(b)) {
                 if raw.len() - p < char_len(raw[p]) && p > 0 {
-                    heads.entry(&raw[p..]).or_default().push(raw[..p].into());
+                    heads.entry(&raw[p..]).or_default().push(&raw[..p]);
                 }
             }
+        }
+        for list in heads.values_mut().chain(tails.values_mut()) {
+            list.sort_unstable();
+            list.dedup();
         }
         let mut bmp = vec![NO_ENTRY; 0x1_0000];
         let mut rules = vec![Rule::default()];
@@ -165,11 +166,15 @@ impl Preformed {
             if cp >= 0x1_0000 {
                 continue;
             }
-            let mut word: Vec<u32> = raw.iter().map(|&b| table.byte_id(b)).collect();
+            let mut word = [0u32; 4];
+            let mut wlen = raw.len();
+            for (slot, &b) in word[..wlen].iter_mut().zip(raw) {
+                *slot = table.byte_id(b);
+            }
             let mut max_rank = 0u32;
-            loop {
+            while wlen > 1 {
                 let mut best: Option<(u32, usize, u32)> = None;
-                for at in 0..word.len() - 1 {
+                for at in 0..wlen - 1 {
                     let merge = table.merge_of(word[at], word[at + 1]);
                     if merge != Merge::NONE && best.is_none_or(|(rank, _, _)| merge.rank() < rank) {
                         best = Some((merge.rank(), at, merge.product()));
@@ -180,9 +185,10 @@ impl Preformed {
                 };
                 max_rank = max_rank.max(rank);
                 word[at] = product;
-                word.remove(at + 1);
+                word.copy_within(at + 2..wlen, at + 1);
+                wlen -= 1;
             }
-            if word != [*id] {
+            if wlen != 1 || word[0] != *id {
                 continue;
             }
             if min_operand
@@ -193,13 +199,13 @@ impl Preformed {
             }
             let mut rule = Rule::default();
             for k in 1..raw.len() {
-                for head in heads.get(&raw[..k]).into_iter().flatten() {
+                for &head in heads.get(&raw[..k]).into_iter().flatten() {
                     set_bit(&mut rule.before, head[head.len() - 1]);
-                    rule.heads.push(head.clone());
+                    rule.heads.push(head.into());
                 }
-                for tail in tails.get(&raw[k..]).into_iter().flatten() {
+                for &tail in tails.get(&raw[k..]).into_iter().flatten() {
                     set_bit(&mut rule.after, tail[0]);
-                    rule.tails.push(tail.clone());
+                    rule.tails.push(tail.into());
                 }
             }
             let index = if rule.heads.is_empty() && rule.tails.is_empty() {

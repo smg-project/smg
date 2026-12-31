@@ -2821,13 +2821,13 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
   A retry of the live request sends no second copy.
   A live request that fails before it is sent, as under an old `BackendTLSPolicy`, starts none.
 
-- At most 1,024 copies to a set are in flight, and they hold at most 64 MiB of bodies, prompts, headers and request ids.
-  A copy past either bound is dropped at once, before its request is judged.
+- At most 1,024 copies to a set are in flight, sharing a 64 MiB bound for request data and each collected copy's 64 KiB reserve.
+  A copy past either bound is dropped before judging.
   Until the gateway has added a missing model, the body counts twice.
 
 - The copy runs to its end, also after the live answer ends.
-  When the live client leaves before its first send ends, it is cut, and on a stream both sides count `cut`.
-  At `--request-timeout-secs`, it ends as `send_failed`, and on a stream as `error` on `shadow`.
+  When the live client leaves before its first send ends, it is cut, and both sides count `cut`.
+  At `--request-timeout-secs`, it ends as `send_failed` and as `error` on `shadow`.
 
 - The copy counts for no rate limit, no tenant and no series of the live requests.
   Its worker's own load, breaker and request count hold it.
@@ -2839,8 +2839,8 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
 
 - The body of a copy always names the model, also where the client's request does not, because the copy's worker can serve several.
 
-- Both sides of every sent streamed copy are counted in [`smg_mirror_answers_total`](metrics.md#copies-of-a-shadow), and its two time histograms take the times of clean answers (#15050).
-  A dropped copy is counted by its reason in [`smg_mirror_dropped_total`](metrics.md#copies-of-a-shadow).
+- Both sides of a compared copy count in [`smg_mirror_answers_total`](metrics.md#copies-of-a-shadow), and clean answers record their times.
+  A collected pair with a 2xx body over 64 KiB skips comparison and counts `answer_too_large` once, unless the live client left (`cut`) or the copy has another drop reason.
 
 - To compare one request with its copies, set the log target `smg::generation` to `debug`, as with `RUST_LOG=info,smg::generation=debug`.
   An answer that ended well then writes `generation finished`, and each sent copy writes `copy finished` as it ends.
@@ -2849,16 +2849,17 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
   The copy's line has its `worker`, `status` and `outcome` too, and its `set` where that has a name.
 
 - A cut copy writes no line, and neither does one whose worker left or was registered again.
-  A copy that ended before the cut has its line, though on a stream both sides count `cut`.
+  A copy that ended before the cut has its line, though both sides count `cut`.
 
 - `outcome` is `ok` or `error`, as in `smg_mirror_answers_total`, and a copy that failed has no times.
   A copy is sent only once, so an idle connection that its worker closed shows as a 502.
 
-- The body of a non-streamed copy is not kept, so its line has no tokens and does not show an error in a 200.
+- Where a non-streamed answer of a copy is over 64 KiB, its line has no tokens and does not show an error in a 200.
+  The line is written also where the pair counts `answer_too_large`.
   A `/generate` has no cached tokens on either side.
 
 - The copy's `model` is the served one, where the live line has `unknown` for a request that named none.
-  While the log is on, a streamed copy also holds the event it reads, up to about 2 MiB outside the 64 MiB.
+  While the log is on, up to 128 KiB of a set's request ids stay outside the 64 MiB, and so does the event that a streamed copy reads, up to about 2 MiB.
 
 **Which requests get a copy.**
 

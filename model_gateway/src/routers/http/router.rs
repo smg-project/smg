@@ -90,7 +90,7 @@ use crate::{
                 REASON_NO_AVAILABLE_WORKER, REASON_POLICY_NEEDS_TEXT, REASON_WORKER_MUTATES_BODY,
             },
             cache_namespace::CacheNamespace,
-            copies::{Copies, RequestCopy},
+            copies::{exceeds_collected, Copies, RequestCopy},
             decisions::{SglangDecisionAdapter, UPSTREAM_ROUTE},
             header_utils,
             kv_transfer::DATA_PARALLEL_RANK_HEADER,
@@ -1421,7 +1421,8 @@ impl Router {
                         })
                     });
                     let (slot, logged_id) = (&mut source.mirror, &source.logged_id);
-                    return copies.send(sets, binding, held + edit, policies, slot, || {
+                    let held = (held + edit, attempt.is_stream);
+                    return copies.send(sets, binding, held, policies, slot, || {
                         harmless.then(|| RequestCopy {
                             model: served.to_owned(),
                             edit,
@@ -1433,6 +1434,7 @@ impl Router {
                             stated,
                             is_stream: attempt.is_stream,
                             hides_first_token: request.hides_first_token(),
+                            samples: attempt.samples,
                             logged_id: logged_id.clone(),
                         })
                     });
@@ -2419,9 +2421,18 @@ impl Router {
         } else {
             let response_headers = header_utils::preserve_response_headers(res.headers());
 
+            let mut seen = 0u64;
+            let mut oversized =
+                status.is_success() && res.content_length().is_some_and(exceeds_collected);
             let stream = res.bytes_stream().inspect(|item| {
                 if let Err(e) = item {
                     source.cool_down_if_disconnected(e);
+                }
+            });
+            let stream = stream.inspect(|item| {
+                if let Some(chunk) = item.as_ref().ok().filter(|_| status.is_success()) {
+                    seen = seen.saturating_add(chunk.len() as u64);
+                    oversized |= exceeds_collected(seen);
                 }
             });
             let mut response = match Self::read_worker_body_capped(
@@ -2433,6 +2444,9 @@ impl Router {
             {
                 Ok(body) => {
                     if status.is_success() {
+                        if oversized {
+                            source.skip_mirror_oversized();
+                        }
                         source.times.take_if(|_| states_failure(&body));
                         let route = source.route();
                         source.record_times(|| {
@@ -2463,7 +2477,11 @@ impl Router {
                     response
                 }
                 Err(mut error_response) => {
-                    source.end_mirror("error");
+                    if oversized {
+                        source.skip_mirror_oversized();
+                    } else {
+                        source.end_mirror("error");
+                    }
                     if status.is_success() {
                         if let Some(target) = usage {
                             InterruptedUsage::mark(&mut error_response, target);

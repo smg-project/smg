@@ -1764,7 +1764,7 @@ async fn preempting_igw_app_with_rpm(
     use openai_protocol::validated::ValidatedJson;
 
     use crate::{
-        app_context::testing::app_context_for_tests,
+        app_context::testing::app_context_without_engine,
         config::{RetryConfig, RouterConfig, RoutingMode},
         routers::{factory::router_ids, gateway::Gateway},
         server::ServerConfig,
@@ -1786,7 +1786,7 @@ async fn preempting_igw_app_with_rpm(
     registry
         .register(Arc::new(worker_of(http_url, "m")))
         .expect("register m worker");
-    let ctx = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
+    let ctx = app_context_without_engine(router_config.clone(), Arc::clone(&registry));
     let mut gate = json!({
         "load_limits": {
             "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
@@ -2166,7 +2166,7 @@ async fn igw_releases_http_handback_before_dispatching_to_another_router_family(
     use tower::ServiceExt;
 
     use crate::{
-        app_context::testing::app_context_for_tests,
+        app_context::testing::app_context_without_engine,
         config::{RetryConfig, RouterConfig, RoutingMode},
         routers::{
             factory::router_ids,
@@ -2264,7 +2264,7 @@ async fn igw_releases_http_handback_before_dispatching_to_another_router_family(
     registry
         .register(Arc::new(worker_of("http://127.0.0.1:9", "m")))
         .expect("register http worker");
-    let ctx = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
+    let ctx = app_context_without_engine(router_config.clone(), Arc::clone(&registry));
     let http_router = Arc::new(Router::new(&ctx).await.expect("http router"));
     holding_rpm_on(&http_router, 1).await;
 
@@ -2748,7 +2748,7 @@ async fn igw_grpc_switch_setup(
     Arc<AtomicUsize>,
 ) {
     use crate::{
-        app_context::testing::app_context_for_tests,
+        app_context::testing::app_context_without_engine,
         config::{RetryConfig, RouterConfig, RoutingMode},
         routers::{factory::router_ids, gateway::Gateway},
         server::ServerConfig,
@@ -2770,7 +2770,7 @@ async fn igw_grpc_switch_setup(
     registry
         .register(Arc::new(worker_of(http_url, "m")))
         .expect("register m http worker");
-    let ctx = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
+    let ctx = app_context_without_engine(router_config.clone(), Arc::clone(&registry));
     let http_router = Arc::new(Router::new(&ctx).await.expect("http router"));
     let grpc_hits = Arc::new(AtomicUsize::new(0));
     let gateway = Box::pin(Gateway::from_config(

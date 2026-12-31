@@ -1,4 +1,4 @@
-use super::{Arc, Copies};
+use super::{Arc, Copies, LiveMirror};
 
 /// The places and the bytes that no copy to the set that a `shadow` names by `labels` holds.
 pub(crate) fn free(copies: &Copies) -> (usize, usize) {
@@ -37,4 +37,9 @@ pub(crate) fn copy_tree_chars(copies: &Copies, set: &str, model: &str) -> usize 
                 .values()
                 .sum()
         })
+}
+
+/// Whether every pair in `live` has crossed the collected inspection cap.
+pub(crate) fn is_oversized(live: &LiveMirror) -> bool {
+    !live.0.is_empty() && live.0.iter().all(|pair| pair.state.lock().oversized)
 }
