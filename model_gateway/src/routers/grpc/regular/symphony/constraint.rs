@@ -416,6 +416,7 @@ pub(crate) fn vocabulary_of(workers: &[Arc<dyn Worker>]) -> TagVocabulary {
 
 /// A non-xgrammar backend wins when any constraint-receiving worker (including PD prefill) runs it,
 /// so preparation never emits a structural tag that worker cannot compile.
+#[cfg(test)]
 pub(crate) fn backend_of(workers: &[Arc<dyn Worker>]) -> TagBackend {
     smg_worker::registry::tag_backend_of(workers)
 }
