@@ -6607,7 +6607,7 @@ impl GenerationRequest for ResponsesRequest {
         }
 
         let mut result = String::new();
-        let mut has_parts = append_tools_for_routing(&mut result, self.tools.as_deref());
+        let mut has_parts = append_response_tools_for_routing(&mut result, self.tools.as_deref());
         if !has_parts {
             result.reserve(256);
         }
@@ -6653,7 +6653,7 @@ impl GenerationRequest for ResponsesRequest {
                             }
                         }
                         ResponseInputOutputItem::AdditionalTools { tools, .. } => {
-                            if append_tools_for_routing(&mut result, Some(tools)) {
+                            if append_response_tools_for_routing(&mut result, Some(tools)) {
                                 has_parts = true;
                             }
                         }
@@ -6688,6 +6688,79 @@ impl GenerationRequest for ResponsesRequest {
 
         result
     }
+}
+
+fn response_tool_has_secrets(tool: &ResponseTool) -> bool {
+    match tool {
+        ResponseTool::Mcp(mcp) => mcp.authorization.is_some() || mcp.headers.is_some(),
+        ResponseTool::Shell(shell) => matches!(
+            &shell.environment,
+            Some(ShellEnvironment::ContainerAuto(ContainerAutoEnvironment {
+                network_policy: Some(ContainerNetworkPolicy::Allowlist(
+                    ContainerNetworkAllowlist {
+                        domain_secrets: Some(_),
+                        ..
+                    }
+                )),
+                ..
+            }))
+        ),
+        ResponseTool::CodeInterpreter(ci) => ci
+            .container
+            .as_ref()
+            .and_then(|c| c.get("network_policy"))
+            .and_then(|np| np.get("domain_secrets"))
+            .is_some(),
+        _ => false,
+    }
+}
+
+/// Append serialized Responses tools to the routing text while stripping
+/// credentials (`McpTool.authorization`/`headers` and container
+/// `domain_secrets`) so secrets never enter the long-lived cache-aware routing
+/// tree or break prefix affinity on token rotation.
+fn append_response_tools_for_routing(buffer: &mut String, tools: Option<&[ResponseTool]>) -> bool {
+    let Some(tools) = tools.filter(|tools| !tools.is_empty()) else {
+        return false;
+    };
+    if !tools.iter().any(response_tool_has_secrets) {
+        return append_tools_for_routing(buffer, Some(tools));
+    }
+    let mut sanitized = tools.to_vec();
+    for tool in &mut sanitized {
+        match tool {
+            ResponseTool::Mcp(mcp) => {
+                mcp.authorization = None;
+                mcp.headers = None;
+            }
+            ResponseTool::Shell(shell) => {
+                if let Some(ShellEnvironment::ContainerAuto(ContainerAutoEnvironment {
+                    network_policy:
+                        Some(ContainerNetworkPolicy::Allowlist(ContainerNetworkAllowlist {
+                            domain_secrets,
+                            ..
+                        })),
+                    ..
+                })) = &mut shell.environment
+                {
+                    *domain_secrets = None;
+                }
+            }
+            ResponseTool::CodeInterpreter(ci) => {
+                if let Some(np) = ci
+                    .container
+                    .as_mut()
+                    .and_then(Value::as_object_mut)
+                    .and_then(|obj| obj.get_mut("network_policy"))
+                    .and_then(Value::as_object_mut)
+                {
+                    np.remove("domain_secrets");
+                }
+            }
+            _ => {}
+        }
+    }
+    append_tools_for_routing(buffer, Some(&sanitized))
 }
 
 /// Validate the conversation reference's ID format.
@@ -10131,6 +10204,108 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(empty_tools.extract_text_for_routing(), "You are terse. hi");
+    }
+
+    #[test]
+    fn routing_text_redacts_mcp_and_container_secrets() {
+        let req_a: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            "model": "m",
+            "tools": [
+                {
+                    "type": "mcp",
+                    "server_label": "docs",
+                    "server_url": "https://mcp.example.com",
+                    "authorization": "Bearer secret-token-aaa",
+                    "headers": {"X-Api-Key": "header-secret-aaa"}
+                },
+                {
+                    "type": "shell",
+                    "environment": {
+                        "type": "container_auto",
+                        "network_policy": {
+                            "type": "allowlist",
+                            "allowed_domains": ["api.example.com"],
+                            "domain_secrets": [
+                                {"domain": "api.example.com", "name": "TOKEN", "value": "shell-secret-aaa"}
+                            ]
+                        }
+                    }
+                }
+            ],
+            "input": [
+                {
+                    "type": "additional_tools",
+                    "tools": [{
+                        "type": "mcp",
+                        "server_label": "extra",
+                        "server_url": "https://extra.example.com",
+                        "authorization": "Bearer extra-secret-aaa",
+                        "headers": {"X-Extra": "extra-header-aaa"}
+                    }]
+                },
+                {"type": "message", "role": "user", "content": "hi"}
+            ]
+        }))
+        .expect("responses request with secrets");
+
+        let req_b: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            "model": "m",
+            "tools": [
+                {
+                    "type": "mcp",
+                    "server_label": "docs",
+                    "server_url": "https://mcp.example.com",
+                    "authorization": "Bearer rotated-token-bbb",
+                    "headers": {"X-Api-Key": "header-secret-bbb"}
+                },
+                {
+                    "type": "shell",
+                    "environment": {
+                        "type": "container_auto",
+                        "network_policy": {
+                            "type": "allowlist",
+                            "allowed_domains": ["api.example.com"],
+                            "domain_secrets": [
+                                {"domain": "api.example.com", "name": "TOKEN", "value": "shell-secret-bbb"}
+                            ]
+                        }
+                    }
+                }
+            ],
+            "input": [
+                {
+                    "type": "additional_tools",
+                    "tools": [{
+                        "type": "mcp",
+                        "server_label": "extra",
+                        "server_url": "https://extra.example.com",
+                        "authorization": "Bearer rotated-extra-bbb",
+                        "headers": {"X-Extra": "extra-header-bbb"}
+                    }]
+                },
+                {"type": "message", "role": "user", "content": "hi"}
+            ]
+        }))
+        .expect("responses request with rotated secrets");
+
+        let text_a = req_a.extract_text_for_routing();
+        let text_b = req_b.extract_text_for_routing();
+        assert_eq!(text_a, text_b);
+        for leaked in [
+            "secret-token-aaa",
+            "header-secret-aaa",
+            "shell-secret-aaa",
+            "extra-secret-aaa",
+            "extra-header-aaa",
+        ] {
+            assert!(
+                !text_a.contains(leaked),
+                "routing text must not contain {leaked}"
+            );
+        }
+        assert!(text_a.contains("https://mcp.example.com"));
+        assert!(text_a.contains("api.example.com"));
+        assert!(text_a.ends_with(" hi"));
     }
 
     /// Text-only content takes the text parts and refuses any other part,
