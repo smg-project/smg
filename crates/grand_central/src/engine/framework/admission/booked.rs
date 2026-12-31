@@ -516,6 +516,12 @@ impl LoadLimits {
                 continue;
             }
             let ((used, _), added) = rule.live(member, turn, held, stated);
+            if member.live_worker.is_some()
+                && member.load_panicked.load(SeqCst)
+                && self.close_panicked_in_flight(member, rule.pool)
+            {
+                continue;
+            }
             let load = used + added;
             let room = if reaches(load, mark, 0.0) {
                 (mark - load).min(0.0)

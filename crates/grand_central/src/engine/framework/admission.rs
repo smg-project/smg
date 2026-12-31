@@ -1231,8 +1231,8 @@ struct WorkerLoad {
     /// Set when an admission or restate read of `worker.load()` panics; a usage scrape's panic
     /// leaves it unset. Only `Held::restate` retries and clears it.
     load_panicked: AtomicBool,
-    /// Leaf lock held across each judgment of marks and room, taken after a booking shard or
-    /// `kept`. Reentrant: `Held::restate` holds it while `Since::restated` rejudges the member.
+    /// Leaf lock held across each judgment of marks and room, taken after a booking shard, `kept`,
+    /// sizing, or preemption shard. Reentrant: `Held::restate` holds it across `Since::restated`.
     judging: ReentrantMutex<()>,
 }
 
