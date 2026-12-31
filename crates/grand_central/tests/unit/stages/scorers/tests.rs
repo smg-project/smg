@@ -1,4 +1,6 @@
 use super::*;
+
+mod cost_bounds;
 use crate::{
     document::spec::LeastCostParams,
     engine::{
