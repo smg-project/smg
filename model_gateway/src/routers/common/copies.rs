@@ -43,6 +43,11 @@ const MAX_COPIES: usize = 1024;
 const MAX_COPY_BYTES: usize = 64 << 20;
 /// Maximum collected 2xx body size compared on `smg_mirror_*`; pre-charged from `copies.bytes`.
 pub(crate) const MAX_COLLECTED_INSPECT: usize = 64 << 10;
+
+pub(crate) fn exceeds_collected(len: u64) -> bool {
+    len > MAX_COLLECTED_INSPECT as u64
+}
+
 /// Sets by name in the life of the process, because each keeps its engine.
 pub(crate) const MAX_SETS: usize = 64;
 
@@ -52,6 +57,8 @@ pub(crate) type AnswerEnd = (&'static str, Option<(Option<Duration>, Duration)>)
 struct PairState {
     sent: bool,
     oversized: bool,
+    live_oversized: bool,
+    dropped: bool,
     live: Option<AnswerEnd>,
     shadow: Option<AnswerEnd>,
 }
@@ -70,11 +77,14 @@ impl Drop for MirrorPair {
         if !s.sent {
             return;
         }
-        let (live, cut) = (s.live.unwrap_or(("cut", None)), s.live.is_none());
+        let cut = s.live.is_none() && !s.live_oversized;
         if !cut && s.oversized {
-            self.set.dropped(self.binding, "answer_too_large");
+            if !s.dropped {
+                self.set.dropped(self.binding, "answer_too_large");
+            }
             return;
         }
+        let live = s.live.unwrap_or(("cut", None));
         let shadow = if cut {
             ("cut", None)
         } else {
@@ -86,7 +96,8 @@ impl Drop for MirrorPair {
     }
 }
 
-/// Live side of a request's copies. Dropping without `finish` signals that its client left.
+/// Live side of a request's copies. Dropping without `finish` or `oversized` signals that its
+/// client left.
 #[must_use = "dropping LiveMirror cuts the copies as a client disconnect"]
 pub(crate) struct LiveMirror(Vec<Arc<MirrorPair>>);
 
@@ -100,8 +111,7 @@ impl LiveMirror {
     pub(crate) fn oversized(mut self) {
         for pair in self.0.drain(..) {
             let mut s = pair.state.lock();
-            s.oversized = true;
-            s.live = Some(("ok", None));
+            (s.oversized, s.live_oversized) = (true, true);
         }
     }
 }
@@ -267,8 +277,7 @@ impl Copies {
         &'static self,
         sets: Vec<&'static CopySet>,
         binding: u32,
-        held: usize,
-        is_stream: bool,
+        (held, is_stream): (usize, bool),
         policies: &Arc<PolicyRegistry>,
         slot: &mut Option<LiveMirror>,
         copy: impl Fn() -> Option<RequestCopy>,
@@ -296,18 +305,12 @@ impl Copies {
         let place = set.places.try_acquire().map_err(|_| "too_many")?;
         let bytes = set.bytes.try_acquire_many(held);
         let bytes = bytes.map_err(|_| "too_many_bytes")?;
-        let inspect = if is_stream {
-            None
-        } else {
-            let cap = u32::try_from(MAX_COLLECTED_INSPECT).unwrap_or(u32::MAX);
-            let permit = set
-                .bytes
-                .try_acquire_many(cap)
-                .map_err(|_| "too_many_bytes")?;
-            Some(permit)
-        };
-        let (copy, policies) = (copy().ok_or("unjudged")?, Arc::clone(policies));
-        debug_assert_eq!(copy.is_stream, is_stream);
+        let inspect = (!is_stream)
+            .then(|| set.bytes.try_acquire_many(MAX_COLLECTED_INSPECT as u32))
+            .transpose()
+            .map_err(|_| "too_many_bytes")?;
+        let (mut copy, policies) = (copy().ok_or("unjudged")?, Arc::clone(policies));
+        copy.is_stream = is_stream;
         let (cut, cut_rx) = watch::channel(false);
         let (model, state) = (copy.model.clone(), PairState::default().into());
         let pair = Arc::new(MirrorPair {
@@ -324,8 +327,9 @@ impl Copies {
         )]
         tokio::spawn(async move {
             let _place = place;
-            let ran = copy.run(self, &policies, bytes, inspect, own, cut_rx);
+            let ran = copy.run(self, &policies, bytes, inspect, Arc::clone(&own), cut_rx);
             if let Err(reason) = ran.await {
+                own.state.lock().dropped = true;
                 set.dropped(binding, reason);
             }
         });
@@ -442,6 +446,7 @@ impl RequestCopy {
             apply_forwarded_request_headers(request, Some(&self.headers), worker.api_key());
         drop(self.headers);
         let mut _load = None;
+        let mut exceeded = false;
         let answered = async {
             {
                 let mut s = pair.state.lock();
@@ -461,31 +466,28 @@ impl RequestCopy {
                 .get(CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok());
             let sse = ok && self.is_stream && ct.is_none_or(names_event_stream);
-            let fits_len = answer
-                .content_length()
-                .is_none_or(|n| n <= MAX_COLLECTED_INSPECT as u64);
-            let (mut body, mut keep) = (Vec::new(), ok && !self.is_stream && fits_len);
+            let (total, collected) = (answer.content_length(), ok && !self.is_stream);
+            exceeded = collected && total.is_some_and(exceeds_collected);
+            let (mut body, mut keep) = (Vec::new(), collected && !exceeded);
             while let Some(chunk) = answer.chunk().await? {
                 if let Some(t) = times.as_mut().filter(|_| sse) {
                     t.read(&chunk);
-                } else if keep && body.len() + chunk.len() <= MAX_COLLECTED_INSPECT {
+                } else if keep && !exceeds_collected(body.len().saturating_add(chunk.len()) as u64)
+                {
                     if body.capacity() < body.len() + chunk.len() {
-                        let target = answer
-                            .content_length()
-                            .and_then(|n| usize::try_from(n).ok())
+                        let target = total
                             .filter(|&n| {
-                                n >= body.len() + chunk.len() && n <= MAX_COLLECTED_INSPECT
+                                n >= (body.len() + chunk.len()) as u64 && !exceeds_collected(n)
                             })
-                            .unwrap_or(MAX_COLLECTED_INSPECT);
+                            .map_or(MAX_COLLECTED_INSPECT, |n| n as usize);
                         body.reserve_exact(target - body.len());
                     }
                     body.extend_from_slice(&chunk);
                 } else if keep {
-                    (body, keep) = (Vec::new(), false);
+                    (body, keep, exceeded) = (Vec::new(), false, true);
                 }
             }
-            let oversized = ok && !self.is_stream && !keep;
-            let ok = ok && (self.is_stream || oversized || !states_failure(&body));
+            let ok = ok && (self.is_stream || exceeded || !states_failure(&body));
             drop(body);
             let end = match (ok, self.is_stream, sse) {
                 (false, _, _) => ("error", None),
@@ -495,7 +497,7 @@ impl RequestCopy {
                     None => ("error", None),
                 },
             };
-            Ok::<_, reqwest::Error>(Some((status, end, oversized)))
+            Ok::<_, reqwest::Error>(Some((status, end)))
         };
         // Other labels stand on another worker object under the same URL.
         let replaced = async {
@@ -514,27 +516,18 @@ impl RequestCopy {
                 Err(error) => Err(UpstreamCut::of(&error).status()),
             },
         };
-        let status = answered.as_ref().map_or_else(|&s| s, |&(s, _, _)| s);
+        let status = answered.as_ref().map_or_else(|&s| s, |&(s, _)| s);
         // The worker registered anew at its URL may share the breaker: it takes no copy's outcome.
         let record = || worker.record_outcome(status.as_u16());
         let current = copies.workers.with_current_worker(worker, record);
         current.ok_or("worker_changed")?;
         placed.ended(status.as_u16(), || answered.is_ok());
         let mut s = pair.state.lock();
-        match answered {
-            Ok((_, _, true)) => {
-                s.oversized = true;
-                Ok(())
-            }
-            Ok((_, end, false)) => {
-                s.shadow = Some(end);
-                Ok(())
-            }
-            Err(_) => {
-                s.shadow = Some(("error", None));
-                Err("send_failed")
-            }
+        s.oversized |= exceeded;
+        if !exceeded || answered.is_err() {
+            s.shadow = Some(answered.as_ref().map_or(("error", None), |&(_, e)| e));
         }
+        answered.map(drop).map_err(|_| "send_failed")
     }
 }
 

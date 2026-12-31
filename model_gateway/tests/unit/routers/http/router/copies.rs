@@ -979,6 +979,7 @@ async fn json_stub(body: String) -> Stub {
     Stub {
         url: format!("http://{address}"),
         seen,
+        bodies: Arc::default(),
         finished,
         closed,
         gate,
@@ -1368,8 +1369,7 @@ fn collected_permits_return_on_every_exit_path() {
         copies.send(
             copies.sets((0, true), "m"),
             0,
-            2,
-            false,
+            (2, false),
             policies,
             &mut live_guard,
             || {
@@ -1528,7 +1528,7 @@ impl Drop for GatedCollectedServer {
 #[test]
 fn a_large_collected_answer_holds_no_whole_body_in_memory() {
     // An 8 MiB collected 200 JSON answer is drained chunk by chunk with bounded retained memory
-    // while pending, and draws nothing from `copies.bytes`.
+    // while pending, and holds only its 64 KiB inspection charge from `copies.bytes`.
     let mut prefix = Vec::with_capacity(8 << 20);
     prefix.extend_from_slice(br#"{"choices":[{"message":{"content":""#);
     prefix.resize(8 << 20, b'a');
@@ -1624,6 +1624,350 @@ fn a_large_collected_answer_holds_no_whole_body_in_memory() {
     drop(server);
 }
 
+fn sized_json(exact_len: usize) -> String {
+    let base = r#"{"choices":[{"message":{"content":""}}]}"#;
+    assert!(exact_len >= base.len());
+    format!(
+        r#"{{"choices":[{{"message":{{"content":"{}"}}}}]}}"#,
+        "a".repeat(exact_len - base.len())
+    )
+}
+
+#[test]
+fn collected_inspect_bound_is_inclusive_and_symmetric_at_64_kib() {
+    let bound = 64 << 10;
+    let small = sized_json(64);
+    let under = sized_json(bound - 1);
+    let exact = sized_json(bound);
+    let over = sized_json(bound + 1);
+
+    // At bound - 1 and exact bound (fixed Content-Length and chunked without Content-Length): compared.
+    for (label, live_body, shadow_body, chunked) in [
+        ("under_fixed", under.clone(), under, false),
+        ("exact_fixed", exact.clone(), exact.clone(), false),
+        ("exact_chunked", exact.clone(), exact, true),
+    ] {
+        let mut chunked_srv = chunked
+            .then(|| GatedCollectedServer::start_chunked(shadow_body.as_bytes().to_vec(), vec![]));
+        if let Some(s) = chunked_srv.as_mut() {
+            s.release();
+        }
+        let page = page_of(async {
+            let live = json_stub(live_body).await;
+            let fixed = (!chunked).then_some(shadow_body);
+            let trial = match fixed {
+                Some(b) => Some(json_stub(b).await),
+                None => None,
+            };
+            let trial_url = trial.as_ref().map_or_else(
+                || chunked_srv.as_ref().expect("srv").url.as_str(),
+                |s| s.url.as_str(),
+            );
+            let router = two_sets(&live, trial_url);
+            assert_eq!(collected_chat(&router).await.status(), StatusCode::OK);
+            until("copy freed", || {
+                free(copies_of(&router)) == (1024, 64 << 20)
+            })
+            .await;
+        });
+        assert!(dropped(&page).is_empty(), "{label}:\n{page}");
+        assert_eq!(
+            mirror_rows(&page, "smg_mirror_answers_total{"),
+            [
+                mirror_answer("live", "ok", 1),
+                mirror_answer("shadow", "ok", 1),
+            ],
+            "{label}"
+        );
+        assert_eq!(
+            mirror_rows(&page, "smg_mirror_duration_seconds_count{").len(),
+            2,
+            "{label}"
+        );
+        drop(chunked_srv);
+    }
+
+    // At bound + 1 on live alone, shadow alone (fixed and chunked), and both: skipped once.
+    for (label, live_body, shadow_body, chunked) in [
+        ("over_live_only", over.clone(), small.clone(), false),
+        ("over_shadow_fixed", small.clone(), over.clone(), false),
+        ("over_shadow_chunked", small, over.clone(), true),
+        ("over_both", over.clone(), over, false),
+    ] {
+        let mut chunked_srv = chunked
+            .then(|| GatedCollectedServer::start_chunked(shadow_body.as_bytes().to_vec(), vec![]));
+        if let Some(s) = chunked_srv.as_mut() {
+            s.release();
+        }
+        let page = page_of(async {
+            let live = json_stub(live_body).await;
+            let fixed = (!chunked).then_some(shadow_body);
+            let trial = match fixed {
+                Some(b) => Some(json_stub(b).await),
+                None => None,
+            };
+            let trial_url = trial.as_ref().map_or_else(
+                || chunked_srv.as_ref().expect("srv").url.as_str(),
+                |s| s.url.as_str(),
+            );
+            let router = two_sets(&live, trial_url);
+            assert_eq!(collected_chat(&router).await.status(), StatusCode::OK);
+            until("copy freed", || {
+                free(copies_of(&router)) == (1024, 64 << 20)
+            })
+            .await;
+        });
+        assert_eq!(
+            dropped(&page),
+            [dropped_as("answer_too_large", 1)],
+            "{label}:\n{page}"
+        );
+        assert!(
+            mirror_rows(&page, "smg_mirror_answers_total{").is_empty(),
+            "{label}:\n{page}"
+        );
+        drop(chunked_srv);
+    }
+}
+
+#[test]
+fn oversized_live_paired_with_shadow_drop_counts_only_one_drop_reason() {
+    let big = sized_json((64 << 10) + 1);
+
+    // Oversized live 200 paired with shadow timeout -> send_failed alone (not answer_too_large too).
+    let page = page_of(async {
+        let (live, trial) = (json_stub(big.clone()).await, stub(Does::NeverAnswers).await);
+        let resilience = ResolvedResilience {
+            retryable_status_codes: HashSet::from([504]),
+            ..ResolvedResilience::default()
+        };
+        let client = http_client_builder()
+            .timeout(Duration::from_millis(200))
+            .build()
+            .expect("a client");
+        let timed = built(&trial.url, "trial")
+            .http_client(Arc::new(client))
+            .resilience(resilience)
+            .circuit_breaker_config(one_failure_opens())
+            .build();
+        let router = router_under(&document(), vec![worker(&live.url, "live"), timed]);
+        assert_eq!(collected_chat(&router).await.status(), StatusCode::OK);
+        until("copy freed", || {
+            free(copies_of(&router)) == (1024, 64 << 20)
+        })
+        .await;
+        let w = router
+            .worker_registry
+            .get_by_url(&trial.url)
+            .expect("trial");
+        assert!(!w.is_available(), "504 must open trial breaker");
+    });
+    assert_eq!(dropped(&page), [dropped_as("send_failed", 1)]);
+    assert!(mirror_rows(&page, "smg_mirror_answers_total{").is_empty());
+
+    // Oversized live 200 paired with mid-flight shadow worker replacement -> worker_changed alone.
+    let page = page_of(async {
+        let (live, trial) = (json_stub(big).await, stub(Does::AnswersWhenReleased).await);
+        let made = |lane: &str| built(&trial.url, lane).circuit_breaker_config(one_failure_opens());
+        let router = router_under(
+            &document(),
+            vec![worker(&live.url, "live"), made("trial").build()],
+        );
+        assert_eq!(collected_chat(&router).await.status(), StatusCode::OK);
+        until("copy sent to trial", || trial.seen() == 1).await;
+        router
+            .worker_registry
+            .register_or_replace(Arc::new(made("live").build()));
+        trial.gate.notify_one();
+        until("copy freed", || {
+            free(copies_of(&router)) == (1024, 64 << 20)
+        })
+        .await;
+        let now = router
+            .worker_registry
+            .get_by_url(&trial.url)
+            .expect("worker");
+        assert!(now.is_available());
+    });
+    assert_eq!(dropped(&page), [dropped_as("worker_changed", 1)]);
+    assert!(mirror_rows(&page, "smg_mirror_answers_total{").is_empty());
+}
+
+#[test]
+fn oversized_collected_threshold_survives_live_too_large_and_shadow_reset() {
+    let over = sized_json((64 << 10) + 1);
+
+    // Live 200 hitting max_payload_size == 64 KiB still skips comparison as answer_too_large.
+    let page = page_of(async {
+        let (live, trial) = (json_stub(over).await, stub(Does::AnswersJson).await);
+        let router = streaming_router(
+            PolicyConfig::RoundRobin,
+            64 << 10,
+            vec![worker(&live.url, "live"), worker(&trial.url, "trial")],
+        );
+        let config = RouterConfig::default();
+        let stages = config.stage_table(None);
+        let doc = document();
+        let spec_of = move |d: &PolicySpec| config.hosted_policy(d, &stages).expect("spec");
+        let members = Arc::clone(&router.worker_registry);
+        let (engine, task) = InProcess::start(spec_of(&doc), WorkerData::of(members, None, None));
+        #[expect(clippy::disallowed_methods, reason = "test engine task")]
+        tokio::spawn(task);
+        router.policy_registry.set_engine(engine);
+        let copied = doc.for_copies().expect("copies doc");
+        let specs = Box::new(move |own: &PolicySpec| Some(spec_of(own)));
+        let copies = Copies::of(
+            copied,
+            specs,
+            Arc::clone(&router.worker_registry),
+            None,
+            None,
+        );
+        router
+            .policy_registry
+            .copies
+            .get_or_init(|| Box::leak(Box::new(copies)));
+
+        assert_eq!(
+            collected_chat(&router).await.status(),
+            StatusCode::BAD_GATEWAY
+        );
+        until("copy freed", || {
+            free(copies_of(&router)) == (1024, 64 << 20)
+        })
+        .await;
+    });
+    assert_eq!(dropped(&page), [dropped_as("answer_too_large", 1)]);
+    assert!(mirror_rows(&page, "smg_mirror_answers_total{").is_empty());
+
+    // Shadow 200 chunked >64 KiB then reset before EOF skips comparison and records send_failed.
+    let page = page_of(async {
+        let live = stub(Does::AnswersJson).await;
+        let server = GatedCollectedServer::start_chunked(vec![b'a'; 70 << 10], b"tail".to_vec());
+        let trial_url = server.url.clone();
+        let trial_w = built(&trial_url, "trial")
+            .circuit_breaker_config(one_failure_opens())
+            .build();
+        let router = router_under(&document(), vec![worker(&live.url, "live"), trial_w]);
+        assert_eq!(collected_chat(&router).await.status(), StatusCode::OK);
+        until("shadow server wrote >64 KiB and paused", || {
+            server.paused.load(Ordering::SeqCst)
+        })
+        .await;
+        drop(server);
+        until("copy freed", || {
+            free(copies_of(&router)) == (1024, 64 << 20)
+        })
+        .await;
+        let w = router
+            .worker_registry
+            .get_by_url(&trial_url)
+            .expect("trial");
+        assert!(!w.is_available(), "mid-body reset must open trial breaker");
+    });
+    assert_eq!(dropped(&page), [dropped_as("send_failed", 1)]);
+    assert!(mirror_rows(&page, "smg_mirror_answers_total{").is_empty());
+}
+
+#[test]
+fn in_bound_marked_batch_shadow_answer_is_judged_with_bounded_allocation() {
+    let mut marked = String::with_capacity(61_000);
+    marked.push_str(r#"[{"error":"x"}"#);
+    for _ in 0..20_000 {
+        marked.push_str(",{}");
+    }
+    marked.push(']');
+    assert!(marked.len() <= (64 << 10));
+
+    let allocated = parking_lot::Mutex::new(None);
+    let page = page_of(async {
+        let (live, trial) = (stub(Does::AnswersJson).await, json_stub(marked).await);
+        let router = two_sets(&live, &trial.url);
+        let before = thread_allocated_bytes();
+        assert_eq!(collected_chat(&router).await.status(), StatusCode::OK);
+        until("copy freed", || {
+            free(copies_of(&router)) == (1024, 64 << 20)
+        })
+        .await;
+        let after = thread_allocated_bytes();
+        *allocated.lock() = before.zip(after).map(|(b, a)| a.saturating_sub(b));
+    });
+    if let Some(bytes) = allocated.into_inner() {
+        assert!(
+            bytes < 12 << 20,
+            "60 KiB marked batch inspection must stay bounded ({bytes} B allocated)"
+        );
+    }
+    assert!(dropped(&page).is_empty(), "{page}");
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_answers_total{"),
+        [
+            mirror_answer("live", "ok", 1),
+            mirror_answer("shadow", "error", 1),
+        ]
+    );
+}
+
+#[test]
+fn collected_comparison_is_independent_across_named_shadow_sets() {
+    let small = sized_json(64);
+    let over = sized_json((64 << 10) + 1);
+
+    // Small live + one small set + one oversized set: small set compares cleanly while big set skips.
+    let page = page_of(async {
+        let (live, small_s, big_s) = (
+            json_stub(small.clone()).await,
+            json_stub(small.clone()).await,
+            json_stub(over.clone()).await,
+        );
+        let router = named_sets(&live, &[("small", &small_s), ("big", &big_s)]);
+        assert_eq!(collected_chat(&router).await.status(), StatusCode::OK);
+        until("both sets freed", || {
+            let c = copies_of(&router);
+            free_of(c, "small") == (1024, 64 << 20) && free_of(c, "big") == (1024, 64 << 20)
+        })
+        .await;
+        assert_eq!((live.seen(), small_s.seen(), big_s.seen()), (1, 1, 1));
+    });
+    assert_eq!(
+        dropped(&page),
+        [r#"smg_mirror_dropped_total{binding="0",set="big",reason="answer_too_large"} 1"#]
+    );
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_answers_total{"),
+        [
+            r#"smg_mirror_answers_total{model="m",binding="0",set="small",side="live",outcome="ok"} 1"#,
+            r#"smg_mirror_answers_total{model="m",binding="0",set="small",side="shadow",outcome="ok"} 1"#,
+        ]
+    );
+
+    // Oversized live + two small sets: each set skips independently under its own set label.
+    let page = page_of(async {
+        let (live, a, b) = (
+            json_stub(over).await,
+            json_stub(small.clone()).await,
+            json_stub(small).await,
+        );
+        let router = named_sets(&live, &[("a", &a), ("b", &b)]);
+        assert_eq!(collected_chat(&router).await.status(), StatusCode::OK);
+        until("both sets freed", || {
+            let c = copies_of(&router);
+            free_of(c, "a") == (1024, 64 << 20) && free_of(c, "b") == (1024, 64 << 20)
+        })
+        .await;
+    });
+    let mut got = dropped(&page);
+    got.sort_unstable();
+    assert_eq!(
+        got,
+        [
+            r#"smg_mirror_dropped_total{binding="0",set="a",reason="answer_too_large"} 1"#,
+            r#"smg_mirror_dropped_total{binding="0",set="b",reason="answer_too_large"} 1"#,
+        ]
+    );
+    assert!(mirror_rows(&page, "smg_mirror_answers_total{").is_empty());
+}
+
 #[derive(Debug, Default)]
 struct CompletionSpy(AtomicUsize);
 
@@ -1651,8 +1995,7 @@ fn an_unsent_copy_cancelled_before_send_records_no_worker_request() {
         copies.send(
             copies.sets((0, true), "m"),
             0,
-            2,
-            true,
+            (2, true),
             policies,
             &mut live_guard,
             || Some(copy_for("m")),
@@ -1706,8 +2049,7 @@ fn no_copy_goes_to_a_worker_that_has_moved_to_the_live_side() {
         copies.send(
             copies.sets((0, true), "m"),
             0,
-            2,
-            true,
+            (2, true),
             policies,
             &mut first,
             || Some(copy_for("m")),
@@ -1723,8 +2065,7 @@ fn no_copy_goes_to_a_worker_that_has_moved_to_the_live_side() {
         copies.send(
             copies.sets((0, true), "m"),
             0,
-            2,
-            true,
+            (2, true),
             policies,
             &mut second,
             || Some(copy_for("m")),
@@ -1969,23 +2310,24 @@ fn a_copy_takes_the_room_to_add_a_model_at_once_and_then_gives_it_back() {
         };
         send().await;
         until("the copy is sent", || new.seen() == 1).await;
+        const INSPECT: usize = 64 << 10;
         let body = live.bodies.lock()[0].len();
         let named = new.bodies.lock()[0].len();
         assert_eq!(
             free_of(copies, "new").1,
-            (64 << 20) - named,
-            "a sent copy holds the body that it sent, and no other"
+            (64 << 20) - named - INSPECT,
+            "a sent collected copy holds the body it sent plus its 64 KiB inspection reserve"
         );
-        let others = leave(body + named);
+        let others = leave(body + named + INSPECT);
         send().await;
         until("a copy with just enough room is sent", || new.seen() == 2).await;
         drop(others);
-        let _others = leave(body + named - 1);
+        let _others = leave(body + named + INSPECT - 1);
         let mut last = std::pin::pin!(send());
         assert!(futures::poll!(&mut last).is_pending());
         assert_eq!(
             free_of(copies, "new"),
-            (1022, body + named - 1),
+            (1022, body + named + INSPECT - 1),
             "a copy with a byte too little is dropped before its task starts"
         );
         last.await;
@@ -2328,8 +2670,7 @@ fn a_body_counts_as_held_until_its_connection_lets_go_of_it() {
             copies.send(
                 copies.sets((0, true), "m"),
                 0,
-                EACH,
-                true,
+                (EACH, true),
                 policies,
                 &mut slot,
                 || {
