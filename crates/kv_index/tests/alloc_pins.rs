@@ -849,3 +849,62 @@ fn assert_table_resizes_once_per_swing(names: &[String]) {
         "27->57->27 swing must make exactly 1 grow (>=1 KiB) + 1 shrink (>=1 KiB) table alloc"
     );
 }
+
+#[test]
+fn unsorted_small_media_spans_sort_on_the_stack_without_extra_allocation() {
+    use kv_index::salt::{fold_multimodal_key, request_content_hashes_with_media, MediaSpan};
+
+    let _alone = alone();
+    let ids: Vec<String> = (0..17).map(|i| format!("img-{i:02}-digest")).collect();
+    let short_tokens = [1u32, 2, 3];
+    let full_tokens: Vec<u32> = (0..64).collect();
+
+    for len in [0, 64, 223, 224, 512] {
+        let id: String = "x".repeat(len);
+        let (calls, _) = counted(|| {
+            let _ = std::hint::black_box(fold_multimodal_key(1337, &id, -4));
+        });
+        assert_eq!(calls, 0, "fold_multimodal_key len={len} must not allocate");
+    }
+
+    for count in [2usize, 8, 15, 16] {
+        let unsorted: Vec<MediaSpan<'_>> = (0..count)
+            .rev()
+            .map(|i| MediaSpan {
+                identifier: &ids[i],
+                offset: i * 4,
+                length: 3,
+            })
+            .collect();
+        let (zero_block_calls, _) = counted(|| {
+            let out = request_content_hashes_with_media(&short_tokens, 8, 1337, &unsorted);
+            assert!(out.is_empty());
+        });
+        assert_eq!(
+            zero_block_calls, 0,
+            "unsorted {count} spans with no full block must make 0 heap allocs"
+        );
+        let (full_block_calls, _) = counted(|| {
+            let out = request_content_hashes_with_media(&full_tokens, 8, 1337, &unsorted);
+            assert_eq!(out.len(), 8);
+        });
+        assert_eq!(
+            full_block_calls, 1,
+            "unsorted {count} spans must allocate only the returned Vec<ContentHash>"
+        );
+    }
+
+    let spill: Vec<MediaSpan<'_>> = (0..17)
+        .rev()
+        .map(|i| MediaSpan {
+            identifier: &ids[i],
+            offset: i * 3,
+            length: 2,
+        })
+        .collect();
+    let sorted_spill: Vec<MediaSpan<'_>> = spill.iter().copied().rev().collect();
+    assert_eq!(
+        request_content_hashes_with_media(&full_tokens, 8, 1337, &spill),
+        request_content_hashes_with_media(&full_tokens, 8, 1337, &sorted_spill)
+    );
+}
