@@ -316,12 +316,20 @@ impl<H: TreeHost> LentTrees<H> {
     {
         match cell.get() {
             Some(trees) => Some(trees.follow(document)),
-            None => {
-                if reads {
-                    Self::lend(cell, &document, page, workers);
-                }
-                None
+            None if reads => {
+                let mut made = false;
+                let trees = cell.get_or_init(|| {
+                    made = true;
+                    let t = Arc::new(Self::of_document(H::default(), document.clone(), page));
+                    Handle::try_current().map_or_else(
+                        |_| t.host.says(TreeWord::NoRuntime),
+                        |rt| t.follow_removals(workers, &rt),
+                    );
+                    t
+                });
+                (!made).then(|| trees.follow(document))
             }
+            None => None,
         }
     }
 
@@ -491,48 +499,38 @@ impl<H: TreeHost> LentTrees<H> {
         out
     }
 
-    /// Credits `worker` on `model`'s string tree if `path_hash` is known; no store if declined.
-    pub fn credit(
-        &self,
-        (model, path_hash): (&str, u64),
-        worker: &str,
-        takes: impl FnOnce() -> bool,
-    ) -> bool {
+    /// Credits `w` on `m`'s string tree if `hash` is known; no store if declined.
+    pub fn credit(&self, (m, hash): (&str, u64), w: &str, takes: impl FnOnce() -> bool) -> bool {
         let _guard = self.purge.lock();
-        takes()
-            .then(|| self.text_store(model))
-            .flatten()
-            .is_none_or(|(_, _, tree)| tree.insert_tenant_by_hash(path_hash, worker))
+        !takes()
+            || self
+                .text_store(m)
+                .is_none_or(|(_, _, t)| t.insert_tenant_by_hash(hash, w))
     }
 
-    /// Applies peer repair entries for `model` with peer `idle_secs` (`None` when absent).
+    /// Applies peer repair entries for `model`, returning entries with at least one holder.
     pub fn apply_repair<'t>(
         &self,
         model: &str,
         entries: impl IntoIterator<Item = (&'t str, impl IntoIterator<Item = (&'t str, Option<u32>)>)>,
         mut takes: impl FnMut(&str) -> bool,
     ) -> usize {
-        let (mut applied, mut cached) = (0, None::<(Arc<ModelTrees>, StampClock)>);
+        let mut applied = 0;
         for (text, holders) in entries.into_iter().filter(|(t, _)| !t.is_empty()) {
-            let (hash, _guard) = (hash_node_path(text), self.purge.lock());
-            let (now, mut slot) = (Instant::now(), None);
-            for (worker, idle_secs) in holders.into_iter().filter(|(w, _)| takes(w)) {
-                let (undated, trees, tree) =
-                    match slot.get_or_insert_with(|| self.text_store(model)) {
-                        Some(store) => store,
-                        None => break,
-                    };
-                let stamp = idle_secs.and_then(|idle| {
-                    let clock = match &mut cached {
-                        Some((same, clock)) if Arc::ptr_eq(same, trees) => clock,
-                        c => &c.insert((Arc::clone(trees), trees.stamp_clock())).1,
-                    };
-                    (!(*undated && clock.started_before(idle, now)))
-                        .then(|| clock.stamp(StampKind::String, idle, now))
+            let (hash, _guard, now) = (hash_node_path(text), self.purge.lock(), Instant::now());
+            let (mut slot, mut hit) = (None, false);
+            for (w, age) in holders.into_iter().filter(|(w, _)| takes(w)) {
+                let Some((u, m, t)) = slot.get_or_insert_with(|| self.text_store(model)) else {
+                    break;
+                };
+                let stamp = age.and_then(|s| {
+                    let c = m.stamp_clock();
+                    (!(*u && c.started_before(s, now))).then(|| c.stamp(StampKind::String, s, now))
                 });
-                tree.insert_text_with_hash_unless_named(text, worker, hash, stamp);
-                applied += 1;
+                t.insert_text_with_hash_unless_named(text, w, hash, stamp);
+                hit = true;
             }
+            applied += usize::from(hit);
         }
         applied
     }
@@ -801,7 +799,8 @@ impl<H: TreeHost> LentTrees<H> {
         if let Some(events) = left.unheard() {
             self.host.says(TreeWord::Unheard { events });
         }
-        let _guard = self.purge.lock();
+        // Barrier: drain in-flight peer writes without holding the lock across the walk.
+        drop(self.purge.lock());
         // The stores are copied out and the lock let go first: a purge walks a
         // tree up to three times a worker, and a table's build asks under this lock.
         let stores: Vec<_> = self.stores.lock().iter().map(SizedTrees::maps).collect();

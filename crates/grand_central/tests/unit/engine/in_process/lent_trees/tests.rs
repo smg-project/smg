@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc,
+        mpsc, Barrier,
     },
     thread,
     time::{Duration, Instant},
@@ -30,6 +30,7 @@ pub(in crate::engine::in_process) struct Host {
     said: Mutex<Vec<String>>,
     panics: AtomicBool,
     held: Mutex<Vec<usize>>,
+    pause_sweep: Mutex<Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>>,
 }
 
 impl Host {
@@ -47,6 +48,10 @@ impl TreeHost for Host {
     }
 
     fn sweep(&self, maps: &ModelPlacements, ttl: Duration, now: Instant) {
+        if let Some((entered, release)) = self.pause_sweep.lock().take() {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
         assert!(
             !self.panics.load(Ordering::Relaxed),
             "a case's sweep that panics"
@@ -1286,28 +1291,158 @@ fn apply_repair_preserves_peer_ages_handles_missing_ages_and_allocates_no_store_
 }
 
 #[test]
+fn apply_repair_counts_entries_not_holders() {
+    let trees = owner(document(1_000, 3_600));
+    let applied = trees.apply_repair(
+        MODEL,
+        [
+            ("shared", [("http://w1", Some(10)), ("http://w2", Some(20))]),
+            (
+                "partial",
+                [("http://w1", Some(5)), ("http://skip", Some(5))],
+            ),
+            (
+                "declined",
+                [("http://skip", Some(5)), ("http://skip", Some(5))],
+            ),
+        ],
+        |w| w != "http://skip",
+    );
+    assert_eq!(applied, 2, "count entries with at least one holder");
+    let found = trees.string_tree(MODEL).match_prefix_with_counts("shared");
+    assert_eq!(found.matched_tenants.len(), 2);
+}
+
+#[test]
 fn forget_workers_serializes_with_credit_and_apply_repair() {
     let trees = Arc::new(owner(document(1_000, 3_600)));
+    trees.keep_sent();
+    sent_text(&trees, MODEL, "held");
+    assert_eq!(trees.take_sent(|_, _, _| {}), 0);
+    let h = hash_node_path("held");
+
+    let mut purge_thread = None;
+    let credited = trees.credit((MODEL, h), "http://w1", || {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let t = Arc::clone(&trees);
+        purge_thread = Some(thread::spawn(move || {
+            t.forget_workers(&["http://w1"]);
+            let _ = tx.send(());
+        }));
+        assert!(
+            rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "forget_workers waits behind credit's purge lock"
+        );
+        true
+    });
+    assert!(credited);
+    purge_thread.take().expect("spawned").join().expect("join");
+    let found = trees.string_tree(MODEL).match_prefix_with_counts("held");
+    assert!(
+        !found
+            .matched_tenants
+            .iter()
+            .any(|w| w.as_ref() == "http://w1"),
+        "w1 purged after credit"
+    );
+
+    let applied = trees.apply_repair(MODEL, [("repaired", [("http://w1", Some(10))])], |_| {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let t = Arc::clone(&trees);
+        purge_thread = Some(thread::spawn(move || {
+            t.forget_workers(&["http://w1"]);
+            let _ = tx.send(());
+        }));
+        assert!(
+            rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "forget_workers waits behind apply_repair's purge lock"
+        );
+        true
+    });
+    assert_eq!(applied, 1);
+    purge_thread.take().expect("spawned").join().expect("join");
+    assert!(
+        !trees
+            .string_tree(MODEL)
+            .get_tenant_char_count()
+            .contains_key("http://w1"),
+        "w1 purged after apply_repair"
+    );
+}
+
+#[test]
+fn purge_walk_does_not_block_credit_or_apply_repair() {
+    let mut stated = document(1_000, 3_600);
+    stated.index.insert("hashed".to_owned(), hashed(180, 60));
+    let trees = Arc::new(owner(stated));
+    trees.keep_sent();
+    sent_text(&trees, MODEL, "held");
+    assert_eq!(trees.take_sent(|_, _, _| {}), 0);
+    let _ = trees.placement_map("hashed");
+
+    let (in_tx, in_rx) = mpsc::sync_channel(1);
+    let (go_tx, go_rx) = mpsc::sync_channel(1);
+    *trees.host.pause_sweep.lock() = Some((in_tx, go_rx));
+
+    let t = Arc::clone(&trees);
+    let purge = thread::spawn(move || {
+        t.forget_the_removed(&Left {
+            addresses: vec![],
+            unheard: 1,
+        });
+    });
+    in_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("purge reached host.sweep");
+
+    let (done_tx, done_rx) = mpsc::sync_channel(1);
+    let t2 = Arc::clone(&trees);
+    let writer = thread::spawn(move || {
+        let _ = t2.credit((MODEL, hash_node_path("held")), "http://w2", || true);
+        let applied = t2.apply_repair(MODEL, [("fresh", [("http://w2", Some(5))])], |_| true);
+        let _ = done_tx.send(applied);
+    });
+    let result = done_rx.recv_timeout(Duration::from_millis(200));
+    let _ = go_tx.send(());
+    purge.join().expect("purge ends");
+    writer.join().expect("writer ends");
     assert_eq!(
-        trees.apply_repair(MODEL, [("held", [("http://w1", Some(10))])], |_| true),
+        result.expect("credit and apply_repair complete while purge walks"),
         1
     );
-    let guard = trees.purge.lock();
-    let (tx, rx) = mpsc::sync_channel(1);
-    let t = Arc::clone(&trees);
-    let handle = thread::spawn(move || {
-        t.forget_workers(&["http://w1"]);
-        let _ = tx.send(());
-    });
-    assert!(
-        rx.recv_timeout(Duration::from_millis(50)).is_err(),
-        "forget_workers waits behind the purge lock"
-    );
-    drop(guard);
-    rx.recv_timeout(Duration::from_secs(5))
-        .expect("forget_workers finishes after purge lock drops");
-    handle.join().expect("thread ends");
-    assert!(trees.string_tree(MODEL).get_tenant_char_count().is_empty());
+}
+
+#[test]
+fn under_follows_document_when_another_caller_won_initialization() {
+    let workers = Arc::new(WorkerRegistry::new());
+    let mut initial = document(1_000, 3_600);
+    initial.generation = 1;
+    let mut next = document(500, 600);
+    next.generation = 2;
+    next.index.insert("hashed".to_owned(), hashed(180, 60));
+
+    for _ in 0..32 {
+        let cell = Arc::new(OnceLock::new());
+        let gate = Arc::new(Barrier::new(2));
+        let (c1, g1, w1, d1) = (
+            Arc::clone(&cell),
+            Arc::clone(&gate),
+            Arc::clone(&workers),
+            initial.clone(),
+        );
+        let lender = thread::spawn(move || {
+            g1.wait();
+            LentTrees::lend(&c1, &d1, 16, &w1)
+        });
+        gate.wait();
+        let prev = LentTrees::under(&cell, next.clone(), true, 16, &workers);
+        let lent = lender.join().expect("lender");
+        if let Some(prev) = prev {
+            assert_eq!(prev.generation, 1);
+        }
+        assert_eq!(lent.follows(), 2);
+        assert!(lent.dated_text_tree("hashed").is_none());
+    }
 }
 
 #[test]

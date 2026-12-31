@@ -1,5 +1,6 @@
 use std::{
     cell::RefCell,
+    collections::HashMap,
     time::{Duration, Instant},
 };
 
@@ -7,7 +8,7 @@ use kv_index::{StampKind, TenantId};
 use openai_protocol::{model_card::ModelCard, UNKNOWN_MODEL_ID};
 use parking_lot::RwLock;
 use smg_grand_central::{
-    document::{IndexKind, IndexSpec},
+    document::{IndexKind, IndexSpec, PolicySpec},
     stages::StageRegistry,
 };
 use smg_mesh::MeshKV;
@@ -489,22 +490,27 @@ async fn the_start_says_once_what_the_mesh_does_not_share() {
     let _unread = adapters_of(&gateway(PolicyConfig::RoundRobin, true).await);
     said(0, "a spec that reads no sent prefix");
     let context = gateway(cache_aware(), true).await;
-    let _adapters = adapters_of(&context);
+    let adapters = adapters_of(&context);
     said(1, "the start");
+    let h = handle(&context.policy_registry, &context.worker_registry).expect("handle");
+    let once = Once::new();
+    h.step(adapters.tree(), &once);
+    h.step(adapters.tree(), &once);
+    said(2, "two passes share one Once and log once");
 }
 
 #[tokio::test]
 async fn the_thread_ends_with_the_adapters() {
     let context = gateway(cache_aware(), true).await;
-    let trees = context.policy_registry.lent_trees().expect("lent trees");
-    let before = Arc::strong_count(&trees);
+    let cell = context.policy_registry.lent_cell();
+    let before = Arc::strong_count(&cell);
     let adapters = adapters_of(&context);
-    assert!(Arc::strong_count(&trees) > before, "the thread's");
+    assert!(Arc::strong_count(&cell) > before, "the thread's");
     let ended = Arc::downgrade(&adapters);
     drop(adapters);
     assert!(ended.upgrade().is_none());
     until("the thread and the handle end", || {
-        Arc::strong_count(&trees) == before
+        Arc::strong_count(&cell) == before
     })
     .await;
 }
@@ -630,4 +636,120 @@ async fn empty_and_unnamed_model_keys_interoperate_and_empty_td_is_skipped() {
         published.borrow().is_empty(),
         "empty model key must never publish a bare `td:` stream key"
     );
+}
+
+#[tokio::test]
+async fn mesh_start_does_not_create_synthetic_owner_and_preserves_reload_index() {
+    let context = gateway(PolicyConfig::RoundRobin, true).await;
+    let adapters = adapters_of(&context);
+    assert!(
+        context.policy_registry.lent_trees().is_none(),
+        "mesh start under round_robin must not fabricate a synthetic owner"
+    );
+
+    let engine = context.policy_registry.engine().expect("engine");
+    let mut doc = PolicySpec::preset("cache_aware").expect("cache_aware preset");
+    doc.generation = engine.spec().generation() + 1;
+    doc.view.boundaries = vec![16];
+    let mut hashed = IndexSpec::default();
+    hashed.kind = IndexKind::Hash;
+    doc.index.insert("hashed".to_owned(), hashed);
+    let settings = RouterConfig::default();
+    let spec = settings
+        .hosted_policy(&doc, &StageRegistry::builtin())
+        .expect("applied spec");
+    context
+        .policy_registry
+        .put_pushed(engine, &context.worker_registry, doc, spec)
+        .expect("reload applies");
+
+    let trees = context.policy_registry.lent_trees().expect("real owner");
+    assert!(
+        trees.dated_text_tree("hashed").is_none(),
+        "reload index settings preserved"
+    );
+    send(&context, "first prompt after custom reload");
+    until("first prompt shared", || {
+        adapters.tree().pending_delta_count_for_test(MODEL) == 1
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cardless_worker_checks_effective_model_single_phase_needs() {
+    // Other-model-only cache_aware: spec.needs().sent_prefixes is true, but labeled and unknown
+    // regular workers use round_robin on Phase::Single.
+    let context = gateway(PolicyConfig::RoundRobin, true).await;
+    put(
+        &context,
+        PolicyConfig::RoundRobin,
+        &[("other", "cache_aware")],
+    );
+    let labeled = Arc::new(
+        BasicWorkerBuilder::new(LATE)
+            .worker_type(WorkerType::Regular)
+            .labels(HashMap::from([(
+                "model_id".to_owned(),
+                "labeled".to_owned(),
+            )]))
+            .health_config(no_health_check())
+            .build(),
+    );
+    let unlabeled = Arc::new(
+        BasicWorkerBuilder::new(OTHER)
+            .worker_type(WorkerType::Regular)
+            .health_config(no_health_check())
+            .build(),
+    );
+    context.worker_registry.register(labeled).expect("labeled");
+    context
+        .worker_registry
+        .register(unlabeled)
+        .expect("unlabeled");
+
+    let h = handle(&context.policy_registry, &context.worker_registry).expect("handle");
+    assert!(
+        !h.takes("labeled", LATE),
+        "card-less labeled model uses round_robin"
+    );
+    assert!(
+        !h.takes(UNKNOWN_MODEL_ID, OTHER),
+        "unlabeled worker uses round_robin"
+    );
+    assert!(
+        !h.takes("", OTHER),
+        "empty key for unlabeled worker uses round_robin"
+    );
+    assert!(h.open_repair_stream("labeled", TreeKind::String).is_none());
+    assert_eq!(repaired_for(&*h, "labeled", "p1", &[LATE]), 0);
+
+    // PD-only cache_aware: only Prefill reads sent_prefixes; Phase::Single reads none.
+    let engine = context.policy_registry.engine().expect("engine");
+    let mut pd_doc = PolicySpec::pair_presets("cache_aware", "round_robin").expect("pd presets");
+    pd_doc.generation = engine.spec().generation() + 1;
+    let pd_spec = RouterConfig::default()
+        .hosted_policy(&pd_doc, &StageRegistry::builtin())
+        .expect("pd applied");
+    assert!(pd_spec.needs().sent_prefixes, "union needs is true for PD");
+    context
+        .policy_registry
+        .put_pushed(engine, &context.worker_registry, pd_doc, pd_spec)
+        .expect("pd reload");
+    assert!(
+        !h.takes("labeled", LATE),
+        "PD-only prefix policy must not export regular worker"
+    );
+    assert!(!h.takes(UNKNOWN_MODEL_ID, OTHER));
+    assert!(!h.takes("", OTHER));
+    assert!(h.open_repair_stream("labeled", TreeKind::String).is_none());
+    assert_eq!(repaired_for(&*h, "labeled", "p2", &[LATE]), 0);
+
+    // Positive: single-phase cache_aware for "labeled" accepts LATE and still rejects OTHER.
+    put(
+        &context,
+        PolicyConfig::RoundRobin,
+        &[("labeled", "cache_aware")],
+    );
+    assert!(h.takes("labeled", LATE));
+    assert!(!h.takes(UNKNOWN_MODEL_ID, OTHER));
 }

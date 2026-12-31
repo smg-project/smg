@@ -1,14 +1,11 @@
 //! Shares over the mesh the string trees of sent prompts that Grand Central is lent.
 
 use std::{
-    sync::{Arc, Once},
+    sync::{Arc, Once, OnceLock},
     time::Instant,
 };
 
-use smg_grand_central::{
-    document::PolicySpec,
-    engine::{InProcess, Phase},
-};
+use smg_grand_central::engine::{InProcess, Phase};
 use smg_worker::{
     identity::basic::{ConnectionMode, Worker, WorkerType},
     periodic_task::PeriodicTask,
@@ -53,97 +50,90 @@ pub(super) fn handle(
     policies: &PolicyRegistry,
     workers: &Arc<WorkerRegistry>,
 ) -> Option<Arc<LentTreeHandle>> {
-    let (engine, workers) = (policies.engine()?, Arc::clone(workers));
-    let unread = PolicySpec::preset("round_robin").ok()?;
-    let trees = policies.lend_trees(&unread, engine.spec().block_size(), &workers);
-    trees.keep_sent();
+    let engine = policies.engine()?;
+    policies.keep_lent_sent();
     Some(Arc::new(LentTreeHandle {
         engine,
-        trees,
-        workers,
+        trees: policies.lent_cell(),
+        workers: Arc::clone(workers),
     }))
 }
 
-/// The lent string trees as the mesh reads and writes them.
 #[derive(Clone, Debug)]
 pub(super) struct LentTreeHandle {
     engine: &'static InProcess,
-    trees: Arc<LentTrees>,
+    trees: Arc<OnceLock<Arc<LentTrees>>>,
     workers: Arc<WorkerRegistry>,
 }
 
 impl LentTreeHandle {
-    /// Spawns the 1s off-path task handing `adapter` what this gateway sent.
     pub(super) fn share_sent(self: &Arc<Self>, adapter: &Arc<TreeSyncAdapter>) -> PeriodicTask {
         let (h, a, said) = (Arc::downgrade(self), Arc::downgrade(adapter), Once::new());
         let share = move || {
-            if let (Some(h), Some(a)) = (h.upgrade(), a.upgrade()) {
-                if h.engine.spec().needs().sent_prefixes {
-                    said.call_once(|| warn!(
-                        "The mesh shares which worker was sent a prompt only for text-routed single workers"
-                    ));
-                }
-                let ok = |m: &str, w: &str| h.takes(m, w);
-                outlived(|| pass(&h.trees, ok, |m, d| a.on_local_insert(m, d)));
-            }
+            let _ = h.upgrade().zip(a.upgrade()).map(|(h, a)| h.step(&a, &said));
         };
         share();
         PeriodicTask::spawn(1, "PrefixShare", share)
     }
 
-    /// Shareable regular worker for `model_id` whose decisions read its tree; host-local ZMQ and
-    /// InferencePool workers stay local.
-    fn reads(&self, worker: &dyn Worker, model_id: &str) -> bool {
-        if *worker.worker_type() != WorkerType::Regular
-            || *worker.connection_mode() == ConnectionMode::Zmq
-            || smg_worker::inference_pool::is_inference_pool_spec(&worker.metadata().spec)
+    fn step(&self, adapter: &TreeSyncAdapter, said: &Once) {
+        if self.engine.spec().needs().sent_prefixes {
+            said.call_once(|| {
+                warn!("The mesh shares which worker was sent a prompt only for text-routed single workers");
+            });
+        }
+        if let Some(trees) = self.trees.get() {
+            let ok = |m: &str, w: &str| self.takes(m, w);
+            outlived(|| pass(trees, ok, |m, d| adapter.on_local_insert(m, d)));
+        }
+    }
+
+    /// Shareable regular worker reading `m`'s tree; host-local ZMQ and InferencePool stay local.
+    fn reads(&self, w: &dyn Worker, m: &str) -> bool {
+        if *w.worker_type() != WorkerType::Regular
+            || *w.connection_mode() == ConnectionMode::Zmq
+            || smg_worker::inference_pool::is_inference_pool_spec(&w.metadata().spec)
         {
             return false;
         }
         let spec = self.engine.spec();
-        let reads = |name: &str| spec.engine().needs_for(name, Phase::Single).sent_prefixes;
+        let reads = |n: &str| spec.engine().needs_for(n, Phase::Single).sent_prefixes;
         let mut lists = false;
-        let named = worker.any_model(&mut |card| {
+        let named = w.any_model(&mut |c| {
             lists = true;
-            card.id == model_id && (reads(model_id) || card.aliases.iter().any(|n| reads(n)))
+            c.id == m && (reads(m) || c.aliases.iter().any(|a| reads(a)))
         });
-        let same = worker.model_id() == model_id
-            || (model_id.is_empty() && worker.model_id() == openai_protocol::UNKNOWN_MODEL_ID);
-        named || (!lists && same && spec.needs().sent_prefixes)
+        let label = w.model_id();
+        let same = label == m || (m.is_empty() && label == openai_protocol::UNKNOWN_MODEL_ID);
+        named || (!lists && same && (reads(label) || (m.is_empty() && reads(""))))
     }
 
-    fn takes(&self, model_id: &str, worker: &str) -> bool {
+    fn takes(&self, m: &str, w: &str) -> bool {
         self.workers
-            .get_by_url(worker)
-            .is_some_and(|w| self.reads(w.as_ref(), model_id))
+            .get_by_url(w)
+            .is_some_and(|w| self.reads(w.as_ref(), m))
     }
 }
 
 impl TreeHandle for LentTreeHandle {
     /// `true` also where this gateway has no use for the prompt: a repair would bring nothing.
-    fn apply_known_remote_insert(
-        &self,
-        model_id: &str,
-        tree_kind: TreeKind,
-        node_hash: u64,
-        worker_url: &str,
-    ) -> bool {
-        let takes = || tree_kind == TreeKind::String && self.takes(model_id, worker_url);
-        self.trees.credit((model_id, node_hash), worker_url, takes)
+    fn apply_known_remote_insert(&self, m: &str, kind: TreeKind, hash: u64, w: &str) -> bool {
+        let takes = || kind == TreeKind::String && self.takes(m, w);
+        self.trees
+            .get()
+            .is_none_or(|t| t.credit((m, hash), w, takes))
     }
 
     fn open_repair_stream(
         &self,
-        model_id: &str,
-        tree_kind: TreeKind,
+        m: &str,
+        kind: TreeKind,
     ) -> Option<Box<dyn Iterator<Item = AgedRepairEntry> + Send>> {
-        let served = self.workers.generation(normalize_model_key(model_id));
-        let reads = |w: &Arc<dyn Worker>| self.reads(w.as_ref(), model_id);
-        if tree_kind != TreeKind::String || !served.members().iter().any(reads) {
-            return None;
-        }
-        let (clock, tree) = self.trees.dated_text_tree(model_id)?;
-        let (h, m) = (self.clone(), model_id.to_owned());
+        let served = self.workers.generation(normalize_model_key(m));
+        let ok =
+            kind == TreeKind::String && served.members().iter().any(|w| self.reads(w.as_ref(), m));
+        let (clock, tree) = ok.then(|| self.trees.get()?.dated_text_tree(m)).flatten()?;
+        let (h, m) = (self.clone(), m.to_owned());
         let entries = tree.iter_entries().filter_map(move |(path, mut tenants)| {
             tenants.retain(|(w, _)| h.takes(&m, w));
             (!tenants.is_empty() || path.is_empty()).then(|| {
@@ -157,22 +147,25 @@ impl TreeHandle for LentTreeHandle {
     }
 
     fn apply_repair_page(&self, page: &TreeRepairPage) -> usize {
-        if page.tree_kind != TreeKind::String {
+        let is_str = page.tree_kind == TreeKind::String;
+        let Some(trees) = is_str.then(|| self.trees.get()).flatten() else {
             return 0;
-        }
-        let entries = page.entries.iter().enumerate().filter_map(|(i, entry)| {
-            let RepairEntry::String { path, tenants } = entry else {
-                return None;
-            };
-            let ages = page.idle_secs.get(i).map(Vec::as_slice);
-            let holders = tenants
+        };
+        let entries =
+            page.entries
                 .iter()
                 .enumerate()
-                .map(move |(j, (w, _))| (w.as_ref(), ages.and_then(|v| v.get(j).copied())));
-            Some((path.as_str(), holders))
-        });
-        self.trees
-            .apply_repair(&page.model_id, entries, |w| self.takes(&page.model_id, w))
+                .filter_map(|(i, e)| match e {
+                    RepairEntry::String { path, tenants } => {
+                        let ages = page.idle_secs.get(i);
+                        let h = tenants.iter().enumerate().map(move |(j, (w, _))| {
+                            (w.as_ref(), ages.and_then(|v| v.get(j)).copied())
+                        });
+                        Some((path.as_str(), h))
+                    }
+                    RepairEntry::Token { .. } => None,
+                });
+        trees.apply_repair(&page.model_id, entries, |w| self.takes(&page.model_id, w))
     }
 }
 

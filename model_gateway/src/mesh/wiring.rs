@@ -41,7 +41,6 @@ const REPAIR_PAGE_BUFFER_BYTES: usize = 32 * 1024 * 1024;
 pub struct MeshAdapters {
     worker: Arc<WorkerSyncAdapter>,
     tree: Arc<TreeSyncAdapter>,
-    /// Its drop ends the thread, behind the pass at hand.
     _shares: Option<smg_worker::periodic_task::PeriodicTask>,
 }
 
