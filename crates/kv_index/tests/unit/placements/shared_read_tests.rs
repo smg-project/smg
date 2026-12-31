@@ -1,9 +1,11 @@
 //! Shared read-guard fast path, expiry upgrade, and concurrency tests for `live_holders_in`.
 
+#[cfg(not(miri))]
+use std::sync::Barrier;
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Barrier, Condvar, Mutex,
+        Condvar, Mutex,
     },
     thread,
 };
@@ -11,10 +13,14 @@ use std::{
 use super::*;
 
 const OVERLAP_ROUNDS: usize = if cfg!(miri) { 1 } else { 20 };
-const READERS: usize = if cfg!(miri) { 2 } else { 6 };
-const WRITERS: usize = if cfg!(miri) { 1 } else { 2 };
-const READER_MIN_ITERS: usize = if cfg!(miri) { 6 } else { 200 };
-const WRITE_ITERS: usize = if cfg!(miri) { 6 } else { 300 };
+#[cfg(not(miri))]
+const READERS: usize = 6;
+#[cfg(not(miri))]
+const WRITERS: usize = 2;
+#[cfg(not(miri))]
+const READER_MIN_ITERS: usize = 200;
+#[cfg(not(miri))]
+const WRITE_ITERS: usize = 300;
 
 fn key_of(tokens: &[u32]) -> (usize, u64) {
     (tokens.len(), hash_token_head(NONE, tokens))
@@ -153,6 +159,8 @@ fn two_readers_enter_live_holders_in_concurrently_on_the_same_hot_key() {
     assert_two_readers_overlap(|with| live_holders_in(&map, key, expired, TTL, with), 0);
 }
 
+// parking_lot_core 0.9.12 futex syscall signature fails Miri when DashMap threads park
+#[cfg(not(miri))]
 #[test]
 fn concurrent_expiry_pruning_removal_and_reinsert_stays_consistent() {
     let store = Arc::new(ModelPlacements::new());
@@ -165,10 +173,16 @@ fn concurrent_expiry_pruning_removal_and_reinsert_stays_consistent() {
 
     let barrier = Arc::new(Barrier::new(READERS + WRITERS));
     let stop = Arc::new(AtomicBool::new(false));
+    let non_empty = Arc::new(AtomicUsize::new(0));
     let mut handles = Vec::with_capacity(READERS + WRITERS);
 
     for reader_id in 0..READERS {
-        let (m, b, s) = (Arc::clone(&map), Arc::clone(&barrier), Arc::clone(&stop));
+        let (m, b, s, ne) = (
+            Arc::clone(&map),
+            Arc::clone(&barrier),
+            Arc::clone(&stop),
+            Arc::clone(&non_empty),
+        );
         let start = base;
         handles.push(thread::spawn(move || {
             b.wait();
@@ -189,6 +203,8 @@ fn concurrent_expiry_pruning_removal_and_reinsert_stays_consistent() {
                 assert!(invocations.load(Ordering::Relaxed) <= 1);
                 if res.is_none() {
                     assert_eq!(invocations.load(Ordering::Relaxed), 0);
+                } else if res.is_some_and(|n| n > 0) {
+                    ne.fetch_add(1, Ordering::Relaxed);
                 }
                 iter += 1;
             }
@@ -212,6 +228,15 @@ fn concurrent_expiry_pruning_removal_and_reinsert_stays_consistent() {
                     _ => st.remove_worker(&worker),
                 }
             }
+            record_in(
+                &m,
+                NONE,
+                &toks,
+                &[16],
+                &worker,
+                start + Duration::from_secs(30),
+                short_ttl,
+            );
         }));
     }
 
@@ -222,4 +247,9 @@ fn concurrent_expiry_pruning_removal_and_reinsert_stays_consistent() {
     for h in handles {
         h.join().unwrap();
     }
+    assert!(non_empty.load(Ordering::Relaxed) > 0);
+    assert_eq!(
+        live_holders_in(&map, key, base + Duration::from_secs(29), short_ttl, names),
+        Some(vec!["w0".into(), "w1".into()])
+    );
 }
