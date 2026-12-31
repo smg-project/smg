@@ -20,13 +20,21 @@ use crate::{
     worker::EngineDial,
 };
 
+// 30 years in seconds, matching Tokio's safe timer ceiling.
+const MAX_PROBE_TIMEOUT_SECS: u64 = 946_080_000;
+
+fn probe_timeout(timeout_secs: u64) -> Duration {
+    Duration::from_secs(timeout_secs.min(MAX_PROBE_TIMEOUT_SECS))
+}
+
 /// A `://` further in belongs to the path or query, and what stands before it may hold a userinfo,
 /// which a refusal would name.
-fn url_scheme(url: &str) -> Option<String> {
+fn url_scheme(url: &str) -> Option<&str> {
     let (word, _) = url.split_once("://")?;
-    word.chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-        .then(|| word.to_ascii_lowercase())
+    let mut bytes = word.bytes();
+    (bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')))
+    .then_some(word)
 }
 
 /// `url` with an HTTP(S) scheme: kept when it has one, else `http://` in place of a gRPC scheme or
@@ -46,14 +54,19 @@ pub fn http_base_url(url: &str) -> String {
 
 /// The URL of the worker's HTTP `/health` route, or an error when `url` has a non-HTTP scheme.
 pub fn http_health_url(url: &str) -> Result<String, String> {
-    match url_scheme(url).as_deref() {
-        Some("http") | Some("https") => Ok(http_route_url(url, "/health")),
-        Some("grpc") | Some("grpcs") => Err(format!(
-            "HTTP health check does not accept gRPC URL scheme: {}",
-            Endpoint::redacted_str(url)
-        )),
+    match url_scheme(url) {
+        Some(s) if s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https") => {
+            Ok(http_route_url(url, "/health"))
+        }
+        Some(s) if s.eq_ignore_ascii_case("grpc") || s.eq_ignore_ascii_case("grpcs") => {
+            Err(format!(
+                "HTTP health check does not accept gRPC URL scheme: {}",
+                Endpoint::redacted_str(url)
+            ))
+        }
         Some(scheme) => Err(format!(
-            "HTTP health check does not accept URL scheme '{scheme}': {}",
+            "HTTP health check does not accept URL scheme '{}': {}",
+            scheme.to_ascii_lowercase(),
             Endpoint::redacted_str(url)
         )),
         None => Ok(http_route_url(&format!("http://{url}"), "/health")),
@@ -63,14 +76,19 @@ pub fn http_health_url(url: &str) -> Result<String, String> {
 /// The gRPC address to dial for `url`: `url` itself under a gRPC scheme, under `grpc://` when it
 /// has none, else an error.
 pub fn grpc_reachable_url(url: &str) -> Result<String, String> {
-    match url_scheme(url).as_deref() {
-        Some("grpc") | Some("grpcs") => Ok(url.trim_end_matches('/').to_string()),
-        Some("http") | Some("https") => Err(format!(
-            "gRPC health check does not accept HTTP URL scheme: {}",
-            Endpoint::redacted_str(url)
-        )),
+    match url_scheme(url) {
+        Some(s) if s.eq_ignore_ascii_case("grpc") || s.eq_ignore_ascii_case("grpcs") => {
+            Ok(url.trim_end_matches('/').to_string())
+        }
+        Some(s) if s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https") => {
+            Err(format!(
+                "gRPC health check does not accept HTTP URL scheme: {}",
+                Endpoint::redacted_str(url)
+            ))
+        }
         Some(scheme) => Err(format!(
-            "gRPC health check does not accept URL scheme '{scheme}': {}",
+            "gRPC health check does not accept URL scheme '{}': {}",
+            scheme.to_ascii_lowercase(),
             Endpoint::redacted_str(url)
         )),
         None => Ok(format!("grpc://{}", url.trim_end_matches('/'))),
@@ -104,7 +122,7 @@ async fn reachable_at(
     client: &Client,
     api_key: Option<&str>,
 ) -> Result<(), String> {
-    let timeout = Duration::from_secs(timeout_secs);
+    let timeout = probe_timeout(timeout_secs);
     let mut request = client.get(health_url).timeout(timeout);
     if let Some(key) = api_key {
         request = request.bearer_auth(key);
@@ -146,7 +164,7 @@ async fn answers_http(health: &url::Url, timeout_secs: u64, client: &Client) -> 
     health.set_query(None);
     let answer = client
         .get(health)
-        .timeout(Duration::from_secs(timeout_secs))
+        .timeout(probe_timeout(timeout_secs))
         .send()
         .await
         .map_err(|e| format!("Health check failed: {}", e.without_url()))?;
@@ -227,7 +245,7 @@ pub(super) async fn grpc_health_answer_guarded(
     runtime: RuntimeType,
     dial: &EngineDial,
 ) -> Result<HealthAnswer, String> {
-    let timeout = Duration::from_secs(timeout_secs);
+    let timeout = probe_timeout(timeout_secs);
     let connect = connect_grpc_for_probe(connector, grpc_url, runtime, dial);
     let connection = grpc_probe(dial, tokio::time::timeout(timeout, connect))
         .await?
@@ -266,7 +284,7 @@ async fn grpc_transport_reachable(
     grpc_url: &str,
     timeout_secs: u64,
 ) -> Result<(), String> {
-    let timeout = Duration::from_secs(timeout_secs);
+    let timeout = probe_timeout(timeout_secs);
     let connect_future = connector.dial_grpc(grpc_url, timeout);
 
     // The dial bounds its own connect with the timeout. Keep an outer
@@ -345,7 +363,7 @@ pub(super) async fn probe_grpc<T>(
 ) -> Result<T, String> {
     dial.check_grpc_with_tls(url, connector.supports_tls())?;
     let grpc_url = grpc_reachable_url(url)?;
-    let timeout = Duration::from_secs(timeout_secs);
+    let timeout = probe_timeout(timeout_secs);
 
     let reachability = Box::pin(async {
         grpc_transport_reachable(connector, &grpc_url, timeout_secs).await?;
