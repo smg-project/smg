@@ -27,13 +27,12 @@ use super::{
     relay_streaming_body, ChunkHook, ChunkMode, ChunkStep, Relay, RequestEnd, StreamUsageObserver,
 };
 use crate::{
-    config::types::PolicyConfig,
     observability::metrics::test_support::render_with_recorder,
     policies::PolicyRegistry,
     routers::{
         common::{
             place_request::callers::limiting_tokens_on,
-            placement::tests::{heard_request, Heard},
+            placement::tests::{engine_registry, heard_request, placing, Heard},
             sse::SSE_CHANNEL_BUFFER,
             sse_rechunk::{FlushTiming, RechunkPolicy, SseRechunker},
         },
@@ -592,10 +591,11 @@ fn upstream_of(
 }
 
 fn policies_of(limited: bool) -> PolicyRegistry {
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
-    if limited {
-        limiting_tokens_on(&policies);
+    if !limited {
+        return placing("round_robin");
     }
+    let policies = engine_registry();
+    limiting_tokens_on(&policies);
     policies
 }
 

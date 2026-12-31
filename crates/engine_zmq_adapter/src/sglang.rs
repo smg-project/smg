@@ -24,6 +24,7 @@ use crate::{
     fanout::fan_out_n,
     pin_yield::PinYieldNote,
     sglang_encode::EncodeMediaRefs,
+    sglang_grid_items::grid_items,
     sglang_v41_items::PerImageItems,
     stream::{
         finish, map_slim_output, matched_stop_of, poll_mapped, FinishParts, MappedGenerateStream,
@@ -620,7 +621,7 @@ fn translate_sglang_batch(
     Ok(SglangWireMmInputs {
         mm_items: match per_image.cut(&item, mm.im_token_id)? {
             Some(items) => items,
-            None => vec![item],
+            None => grid_items(&item).unwrap_or_else(|| vec![item]),
         },
         im_token_id: mm.im_token_id,
         video_token_id: (modality == SglangWireModality::Video)

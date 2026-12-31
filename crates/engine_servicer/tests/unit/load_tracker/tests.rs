@@ -2,6 +2,9 @@ use engine_zmq_client::LoadSignal;
 
 use super::*;
 
+#[path = "perf_tests.rs"]
+mod perf_tests;
+
 #[test]
 fn prefill_capacity_unions_concurrency_preserves_idle_and_expires_per_rank() {
     let tracker = LoadTracker::default();

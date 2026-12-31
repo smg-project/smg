@@ -36,8 +36,10 @@ use crate::{
         HttpMetricsLayer,
     },
     observability::inflight_tracker::InFlightRequestTracker,
-    policies::PolicyRegistry,
-    routers::{common::snapshot::WorkerRegistry, gateway::Gateway},
+    routers::{
+        common::{placement::hold::placing_by, snapshot::WorkerRegistry},
+        gateway::Gateway,
+    },
     server::{health::ProbeState, http_client},
 };
 
@@ -52,7 +54,7 @@ fn test_app_state(
             .rate_limiter(Some(bucket))
             .tokenizer_registry(Arc::new(TokenizerRegistry::new()))
             .worker_registry(Arc::new(WorkerRegistry::new()))
-            .policy_registry(Arc::new(PolicyRegistry::new(router_config.policy.clone())))
+            .policy_registry(Arc::new(placing_by(&router_config, &WorkerRegistry::new())))
             .router_config(router_config)
             .response_storage(Arc::new(MemoryResponseStorage::new()))
             .conversation_storage(Arc::new(MemoryConversationStorage::new()))
