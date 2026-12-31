@@ -2678,3 +2678,106 @@ async fn unread_index_tracks_multi_card_workers_reconciles_refresh_and_wildcard_
         .load_snapshot()
         .has_unread_for_model("unregistered-model"));
 }
+
+#[tokio::test]
+async fn unread_index_scopes_shadow_workers_label_only_workers_and_duplicate_test_urls() {
+    use std::collections::HashMap;
+
+    use crate::{
+        labels::SHADOW_LABEL,
+        load::state::{LoadSnapshot, TestFeed},
+    };
+
+    let (registry, monitor) = build_monitor();
+    let shadow: Arc<dyn Worker> = {
+        let w = BasicWorkerBuilder::new("grpc://unread-shadow.invalid:50051")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("m-shadow"))
+            .label(SHADOW_LABEL, "s1")
+            .health_config(no_health_check())
+            .build();
+        w.set_status(WorkerStatus::Ready);
+        Arc::new(w)
+    };
+    registry
+        .register(Arc::clone(&shadow))
+        .expect("register shadow");
+    let t0 = Instant::now();
+    monitor.apply_pushed_load(&shadow, 0, &push_with_both(Some(8_000), Some(0), false), t0);
+    monitor.flush_pushed();
+    let snap = monitor.load_snapshot();
+    assert!(snap.has_unread());
+    assert!(snap.has_unread_for_model("m-shadow"));
+    assert!(!snap.has_unread_for_model("m-other"));
+
+    assert!(registry.refresh_models(&shadow, vec![ModelCard::new("m-shadow-next")]));
+    let existing = Arc::new(snap.get(shadow.url()).expect("shadow report").clone());
+    assert_eq!(
+        monitor.load_state.publish(vec![(
+            Arc::clone(&shadow),
+            LoadOutcome::report(existing).replayed(),
+        )]),
+        1
+    );
+    let reconciled = monitor.load_snapshot();
+    assert!(!reconciled.has_unread_for_model("m-shadow"));
+    assert!(reconciled.has_unread_for_model("m-shadow-next"));
+    assert!(!reconciled.has_unread_for_model("m-other"));
+
+    let labeled: Arc<dyn Worker> = {
+        let w = BasicWorkerBuilder::new("grpc://unread-label.invalid:50051")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .label("model_id", "m-label")
+            .health_config(no_health_check())
+            .build();
+        w.set_status(WorkerStatus::Ready);
+        Arc::new(w)
+    };
+    let eligible = WorkerLoadResponse {
+        dp_rank_count: 1,
+        source: LoadReportSource::Events,
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 0,
+            prefill_pending_tokens: Some(3_333),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let silent = WorkerLoadResponse {
+        dp_rank_count: 1,
+        source: LoadReportSource::Events,
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 0,
+            prefill_pending_tokens: None,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let from_sources = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![(labeled.url().to_string(), eligible.clone())],
+        |u| (u == labeled.url()).then(|| Arc::clone(&labeled)),
+    );
+    assert!(from_sources.has_unread_for_model("m-label"));
+    assert!(!from_sources.has_unread_for_model("other"));
+
+    let mut loads = HashMap::new();
+    loads.insert(labeled.url().to_string(), eligible.clone());
+    let mut feed_rx = None;
+    let feed = TestFeed::attached_to(|rx| feed_rx = rx);
+    feed.publish_with_workers(&[Arc::clone(&labeled)], &loads);
+    let from_feed = feed_rx.as_ref().expect("rx").borrow().clone();
+    assert!(from_feed.has_unread_for_model("m-label"));
+    assert!(!from_feed.has_unread_for_model("other"));
+
+    let deduped = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![
+            (labeled.url().to_string(), eligible),
+            (labeled.url().to_string(), silent),
+        ],
+        |u| (u == labeled.url()).then(|| Arc::clone(&labeled)),
+    );
+    assert!(!deduped.has_unread());
+    assert!(!deduped.has_unread_for_model("m-label"));
+}

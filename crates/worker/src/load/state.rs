@@ -33,6 +33,7 @@ use crate::{
         basic::{BasicWorker, Worker},
         running_window::{StatedWindow, WindowAccumulator},
     },
+    labels::shadow_set,
     registry::{Generation, WorkerRegistry},
     runtime::DecodeMembers,
     value_bounds::MAX_RANKS,
@@ -1567,7 +1568,7 @@ impl LoadSnapshot {
     pub fn unread_for(&self, worker: &dyn Worker) -> Option<(u32, u8)> {
         self.entries
             .get(worker.url())
-            .filter(|entry| entry.matches_worker(worker))?
+            .filter(|e| e.matches_worker(worker))?
             .eligible_unread()
     }
 
@@ -1802,6 +1803,7 @@ impl LoadSnapshot {
         loads: Vec<(String, WorkerLoadResponse)>,
         source: impl Fn(&str) -> Option<Arc<dyn Worker>>,
     ) -> Arc<Self> {
+        let mut seen = HashMap::new();
         let published_at = tokio::time::Instant::now().into_std();
         let publication = next_publication();
         let mut counts = DecodeCounts::default();
@@ -1813,6 +1815,8 @@ impl LoadSnapshot {
         let mut latest_complete_at = None;
         let entries = loads
             .into_iter()
+            .rev()
+            .filter(|(u, _)| seen.insert(u.clone(), ()).is_none())
             .map(|(url, load)| {
                 let source: Weak<dyn Worker> = match source(&url) {
                     Some(worker) => Arc::downgrade(&worker),
@@ -1887,44 +1891,47 @@ struct UnreadModels {
 
 impl UnreadModels {
     fn adjust(&mut self, models: Option<&Arc<[Arc<str>]>>, delta: isize) {
-        if let Some(models) = models {
-            self.total = self.total.saturating_add_signed(delta);
-            if models.is_empty() {
-                self.wildcard = self.wildcard.saturating_add_signed(delta);
-                return;
-            }
-            for m in models.iter() {
-                match self.by_model.get_mut(m.as_ref()) {
-                    Some(n) if *n == 1 && delta < 0 => {
-                        self.by_model.remove(m.as_ref());
-                    }
-                    Some(n) => *n = n.saturating_add_signed(delta),
-                    None if delta > 0 => self.by_model.upsert(m.as_ref(), 1, |_| {}),
-                    None => {}
+        let Some(models) = models else { return };
+        self.total = self.total.saturating_add_signed(delta);
+        self.wildcard = self
+            .wildcard
+            .saturating_add_signed(delta * isize::from(models.is_empty()));
+        for m in models.iter() {
+            match self.by_model.get_mut(m.as_ref()) {
+                Some(n) if *n == 1 && delta < 0 => {
+                    self.by_model.remove(m.as_ref());
                 }
+                Some(n) => *n = n.saturating_add_signed(delta),
+                None if delta > 0 => self.by_model.upsert(m.as_ref(), 1, |_| {}),
+                None => {}
             }
         }
     }
 }
 
+fn worker_unread_models(w: &dyn Worker) -> Arc<[Arc<str>]> {
+    let (mut out, mut saw_card) = (Vec::<Arc<str>>::new(), false);
+    w.any_model(&mut |c| {
+        saw_card = true;
+        if !c.id.is_empty() && c.id != UNKNOWN_MODEL_ID {
+            out.push(Arc::from(c.id.as_str()));
+        }
+        false
+    });
+    if !saw_card && !w.model_id().is_empty() && w.model_id() != UNKNOWN_MODEL_ID {
+        out.push(Arc::from(w.model_id()));
+    }
+    out.sort_unstable();
+    out.dedup();
+    Arc::from(out)
+}
+
 #[cfg(any(test, feature = "test-util"))]
-fn test_unread_models(sample: &Reading, worker: Option<&dyn Worker>) -> Option<Arc<[Arc<str>]>> {
+fn test_unread_models(sample: &Reading, w: Option<&dyn Worker>) -> Option<Arc<[Arc<str>]>> {
     sample.eligible_unread()?;
-    let Some(w) = worker else {
-        return Some(Arc::from([]));
-    };
-    (*w.worker_type() == WorkerType::Regular).then(|| {
-        let mut out: Vec<Arc<str>> = Vec::new();
-        w.any_model(&mut |c| {
-            if !c.id.is_empty() && c.id != UNKNOWN_MODEL_ID {
-                out.push(Arc::from(c.id.as_str()));
-            }
-            false
-        });
-        out.sort_unstable();
-        out.dedup();
-        Arc::from(out)
-    })
+    let reg =
+        |w: &dyn Worker| (*w.worker_type() == WorkerType::Regular).then(|| worker_unread_models(w));
+    w.map_or_else(|| Some(Arc::from([])), reg)
 }
 
 fn unread_lead_ms(w: &dyn Worker, src: LoadReportSource) -> u8 {
@@ -2342,7 +2349,7 @@ impl<G: Generation> LoadState<G> {
                     if *worker.worker_type() == WorkerType::Regular
                         && report.eligible_unread().is_some()
                     {
-                        match self.registry.registered_models(&worker) {
+                        match self.unread_models_for(&worker) {
                             Some(models) => unread = Some(models),
                             None => continue,
                         }
@@ -2553,6 +2560,14 @@ impl<G: Generation> LoadState<G> {
         }
     }
 
+    fn unread_models_for(&self, w: &Arc<dyn Worker>) -> Option<Arc<[Arc<str>]>> {
+        let m = self.registry.registered_models(w)?;
+        if m.is_empty() && shadow_set(w.as_ref()).is_some() {
+            return Some(worker_unread_models(w.as_ref()));
+        }
+        Some(m)
+    }
+
     fn reconcile_unread(
         &self,
         snap: &mut LoadSnapshot,
@@ -2562,7 +2577,7 @@ impl<G: Generation> LoadState<G> {
         let url = w.url();
         let entry = snap.entries.get(url)?;
         let old = entry.came_from(w).then_some(entry.unread.as_ref()?)?;
-        let models = self.registry.registered_models(w)?;
+        let models = self.unread_models_for(w)?;
         if Arc::ptr_eq(old, &models) || old.as_ref() == models.as_ref() {
             return None;
         }
