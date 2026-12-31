@@ -1579,9 +1579,9 @@ class RouterArgs:
                 "A worker whose index holds less than this share of the fleet's"
                 " median (or nothing) is thin and receives the warm-up slice until"
                 " it has grown by --worker-warmup-blocks, whatever emptied it. A"
-                " finite value from 0.0 to 1.0; 0 disables thin-cache warming"
-                " (keeps the age rule where warm-up is active; leaves warm-up off"
-                " alone under --grand-central on). Defaults to 0.5."
+                " finite value from 0.0 to 1.0; 0 disables thin-cache warming and"
+                " keeps the age rule. Under --grand-central on, 0 by itself does"
+                " not turn warm-up on. Defaults to 0.5."
             ),
         )
         routing_group.add_argument(

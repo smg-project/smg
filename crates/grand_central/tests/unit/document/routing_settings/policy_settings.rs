@@ -175,6 +175,24 @@ fn cache_aware_default_omits_warmup_slice_while_explicit_tuning_keeps_it() {
         ["prefix-affinity", "kv-pressure", "least-load"]
     );
 
+    use crate::document::spec::{ScoreStage, WarmupSliceParams};
+    let tuned = RoutingSettings {
+        worker_warmup_secs: 45,
+        ..config(at_flag_defaults("cache_aware"))
+    }
+    .policy_document()
+    .expect("tuned warmup secs");
+    assert_eq!(
+        tuned.profiles["cache_aware"].score[0],
+        ScoreStage::WarmupSlice(WarmupSliceParams {
+            weight: 8.0,
+            secs: Some(45),
+            ..WarmupSliceParams::default()
+        })
+        .into()
+    );
+    assert_eq!(validated(&tuned).err(), None);
+
     let age_only = RoutingSettings {
         worker_warmup_secs: 45,
         worker_warmup_thin_ratio: 0.0,
@@ -190,6 +208,16 @@ fn cache_aware_default_omits_warmup_slice_while_explicit_tuning_keeps_it() {
             "kv-pressure",
             "least-load"
         ]
+    );
+    assert_eq!(
+        age_only.profiles["cache_aware"].score[0],
+        ScoreStage::WarmupSlice(WarmupSliceParams {
+            weight: 8.0,
+            secs: Some(45),
+            thin_ratio: Some(0.0),
+            ..WarmupSliceParams::default()
+        })
+        .into()
     );
     assert_eq!(validated(&plain).err(), None);
     assert_eq!(validated(&age_only).err(), None);
@@ -223,17 +251,45 @@ fn invalid_warmup_fractions_are_refused_even_when_warmup_is_omitted() {
                 }
                 let mut settings = config(policy);
                 set(&mut settings, bad);
+                let document = settings
+                    .policy_document()
+                    .expect("emits invalid slice for spec validation");
+                let err = validated(&document)
+                    .expect_err("spec validation must reject out-of-range warmup fraction");
+                let field = setting.strip_prefix("worker_warmup_").expect("field");
                 assert!(
-                    matches!(
-                        settings.policy_document(),
-                        Err(RoutingSettingsError::UnsupportedSetting { setting: named, .. })
-                            if named == setting
-                    ),
-                    "{setting} = {bad} (hash={hash})"
+                    err.to_string().contains(field),
+                    "{setting} = {bad} (hash={hash}): {err}"
                 );
             }
         }
     }
+}
+
+#[test]
+fn invalid_warmup_fraction_in_http_pd_fails_validation_instead_of_dropping_single() {
+    let settings = RoutingSettings {
+        mode: pair_mode(
+            Some(at_flag_defaults("round_robin")),
+            Some(at_flag_defaults("round_robin")),
+        ),
+        connection_mode: ConnectionModeSetting::Http,
+        policy: at_flag_defaults("cache_aware"),
+        worker_warmup_share: 1.5,
+        ..defaults()
+    };
+    let document = settings
+        .policy_document()
+        .expect("translation preserves both bindings so spec validation rejects the share");
+    assert_eq!(
+        document.bindings.len(),
+        2,
+        "single-request binding must not be dropped"
+    );
+    assert!(
+        validated(&document).is_err(),
+        "spec validation must reject worker_warmup_share = 1.5"
+    );
 }
 
 #[test]

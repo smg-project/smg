@@ -542,7 +542,7 @@ at the keepalive timeout (pings every `30 s`, answered within `10 s`—faster pi
 | `--worker-stall-secs` | `2` | Seconds without any contact (load poll, probe, KV event, response) after which a connection failure on the KV stream or load poll sets an `unreachable` veto |
 | `--worker-wedge-secs` | `3` | Duration holding requests with a growing queue and no tokens produced before a `wedged` veto |
 | `--worker-stale-secs` | `15` | Seconds without any contact from a worker whose KV stream pushes load records before an `unreachable` veto (`0` disables) |
-| `--worker-warmup-secs` | `60` (off under GC unless tuned) | Warm-up window after a worker becomes routable |
+| `--worker-warmup-secs` | `60` (off under GC unless set to a positive off-default value) | Warm-up window after a worker becomes routable |
 | `--worker-warmup-share` | `0.25` | Share of cache-miss traffic directed to warming or thin workers |
 | `--worker-warmup-blocks` | `1024` | Block growth threshold to exit warm-up |
 | `--worker-warmup-thin-ratio` | `0.5` | Index size ratio vs. fleet below which a worker receives the warm-up slice |

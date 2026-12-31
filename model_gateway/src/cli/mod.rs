@@ -729,8 +729,8 @@ struct RoutingArgs {
     /// (or nothing) is thin and receives the warm-up slice until it has grown
     /// by --worker-warmup-blocks, whatever emptied it (a resync after a
     /// publisher restart, an out-of-range or data-loss resubscription, an
-    /// engine that came back empty). A finite value from 0.0 to 1.0; 0 disables
-    /// thin-cache warming (keeps age rule if active; off alone under --grand-central on).
+    /// engine that came back empty). A finite 0.0..=1.0; 0 disables thin-cache warming
+    /// and keeps the age rule; under --grand-central on, 0 by itself does not turn warm-up on.
     #[arg(long, default_value_t = 0.5, help_heading = "Routing Policy")]
     worker_warmup_thin_ratio: f32,
 
