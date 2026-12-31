@@ -525,17 +525,19 @@ impl MemoryStore {
 
     #[cfg(feature = "controller")]
     pub(crate) fn call_side(&self, mirror: bool, panicked: bool) -> bool {
-        let f = &self.files.faults;
-        let bit = if mirror { MIRROR_STREAK } else { STREAK };
-        if panicked {
-            let first = f.fetch_or(bit, Relaxed) & bit == 0;
-            if !mirror {
-                f.fetch_add(1, Relaxed);
+        if !mirror {
+            if panicked {
+                return self.call_faulted();
             }
-            return first;
+            self.call_returned();
+            return false;
         }
-        if f.load(Relaxed) & bit != 0 {
-            f.fetch_and(!bit, Relaxed);
+        let f = &self.files.faults;
+        if panicked {
+            return f.fetch_or(MIRROR_STREAK, Relaxed) & MIRROR_STREAK == 0;
+        }
+        if f.load(Relaxed) & MIRROR_STREAK != 0 {
+            f.fetch_and(!MIRROR_STREAK, Relaxed);
         }
         false
     }

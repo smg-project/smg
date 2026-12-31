@@ -789,6 +789,31 @@ bindings:
             complete(lease, picked).await;
         }
 
+        // A mirror ask on a fresh session key 55 (unpinned on live) must pin key 55 on copies
+        // without ever inserting key 55 into the live engine's session table.
+        assert_eq!(
+            store.deciding(|world| world.spec().engine().sessions().len()),
+            2,
+            "live SessionTable should hold only keys 77 and 88 before fresh-session mirror ask"
+        );
+        ask_tx
+            .send(make_ask(b"m-fresh", SHADOW_MODEL, Some(55), true))
+            .await
+            .expect("send fresh mirror");
+        let fresh_ans = timeout(Duration::from_secs(10), answers.message())
+            .await
+            .expect("fresh mirror answer")
+            .expect("ok")
+            .expect("frame");
+        let (fresh_worker, fresh_lease) = pick_of(fresh_ans);
+        assert!(fresh_worker == trial_0.0 || fresh_worker == trial_1.0);
+        complete(fresh_lease, fresh_worker).await;
+        let live_sessions_after = store.deciding(|world| world.spec().engine().sessions().len());
+        assert_eq!(
+            live_sessions_after, 2,
+            "mirror dispatch on fresh session key 55 must not write into live SessionTable"
+        );
+
         // A model without `shadow` declines mirror asks under `binding`.
         ask_tx
             .send(make_ask(b"m-plain", PLAIN_MODEL, None, true))
@@ -1322,6 +1347,7 @@ bindings:
         ready(&holder, &store, facts).expect("ready worker")
     };
     let live_0 = add("http://live-ll-0:8000", "live");
+    let live_1 = add("http://live-ll-1:8000", "live");
     let trial_0 = add("http://trial-ll-0:8000", "trial");
     let trial_1 = add("http://trial-ll-1:8000", "trial");
 
@@ -1406,7 +1432,7 @@ bindings:
             "in-flight mirror lease must steer second ask to peer"
         );
 
-        // Completing m1 decrements w1's copies send count so a third mirror ask returns to w1.
+        // Complete m1 and release m2 via `Released`: both clear from the store cleanly.
         let mut d = Dispatched::default();
         d.lease_id = l1;
         d.side = Side::Single.into();
@@ -1418,54 +1444,64 @@ bindings:
         c.status = 200;
         c.class = Class::Ok.into();
         c.duration_micros = 1_000;
+        let mut rel = proto::Released::default();
+        rel.what = Some(proto::released::What::LeaseId(l2));
+        rel.side = Side::Single.into();
+        rel.reason = proto::released::Reason::ClientGone.into();
         for f in [
             gateway_frame::Frame::Dispatched(d),
             gateway_frame::Frame::Completed(c),
+            gateway_frame::Frame::Released(rel),
         ] {
             let mut gf = GatewayFrame::default();
             gf.frame = Some(f);
-            tx.send(gf).await.expect("send m1 completion");
+            tx.send(gf).await.expect("send mirror lifecycle event");
         }
         let gw = GatewayId(fingerprint(GATEWAY.as_bytes()));
-        timeout(Duration::from_secs(10), async {
-            while MemoryStore::get(&store, gw, LeaseId(l1)).is_some() {
-                tokio::time::sleep(Duration::from_millis(3)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("timed out waiting for lease {l1} to complete"));
-
-        ask_tx.send(ask(b"m3", true)).await.expect("send m3");
-        let m3 = timeout(Duration::from_secs(10), answers.message())
+        for lease_id in [l1, l2] {
+            timeout(Duration::from_secs(10), async {
+                while MemoryStore::get(&store, gw, LeaseId(lease_id)).is_some() {
+                    tokio::time::sleep(Duration::from_millis(3)).await;
+                }
+            })
             .await
-            .expect("m3")
-            .expect("ok")
-            .expect("frame");
-        let w3 = match m3.answer {
-            Some(decide_answer::Answer::Decision(d)) => match d.outcome {
-                Some(decision::Outcome::Pick(p)) => p.targets[0].id,
-                other => panic!("expected Pick, got {other:?}"),
-            },
-            other => panic!("expected Decision, got {other:?}"),
-        };
-        assert_eq!(
-            w3, w1,
-            "completed mirror lease must free w1 in copies least-load"
-        );
+            .unwrap_or_else(|_| panic!("timed out waiting for lease {lease_id} to end"));
+        }
 
-        // Live ask still picks live_0 cleanly while m2 is in flight.
+        // Two in-flight live asks spread across live_0 and live_1 independently of mirror traffic.
         ask_tx.send(ask(b"live1", false)).await.expect("send live1");
         let live1 = timeout(Duration::from_secs(10), answers.message())
             .await
             .expect("live1")
             .expect("ok")
             .expect("frame");
-        assert!(matches!(
-            live1.answer,
-            Some(decide_answer::Answer::Decision(ref d))
-                if matches!(d.outcome, Some(decision::Outcome::Pick(ref p)) if p.targets[0].id == live_0.0)
-        ));
-        let _ = l2;
+        let lw1 = match live1.answer {
+            Some(decide_answer::Answer::Decision(d)) => match d.outcome {
+                Some(decision::Outcome::Pick(p)) => p.targets[0].id,
+                other => panic!("expected live Pick, got {other:?}"),
+            },
+            other => panic!("expected live Decision, got {other:?}"),
+        };
+        assert!(lw1 == live_0.0 || lw1 == live_1.0);
+
+        ask_tx.send(ask(b"live2", false)).await.expect("send live2");
+        let live2 = timeout(Duration::from_secs(10), answers.message())
+            .await
+            .expect("live2")
+            .expect("ok")
+            .expect("frame");
+        let lw2 = match live2.answer {
+            Some(decide_answer::Answer::Decision(d)) => match d.outcome {
+                Some(decision::Outcome::Pick(p)) => p.targets[0].id,
+                other => panic!("expected second live Pick, got {other:?}"),
+            },
+            other => panic!("expected second live Decision, got {other:?}"),
+        };
+        assert!(lw2 == live_0.0 || lw2 == live_1.0);
+        assert_ne!(
+            lw1, lw2,
+            "two live asks must spread across live_0 and live_1"
+        );
         stop.send(()).expect("stop");
     };
     let (served, ()) = tokio::join!(serve, probe);

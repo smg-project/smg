@@ -384,4 +384,48 @@ bindings:
         freed_worker,
         "copies least-load must route to freed shadow worker despite stale running=1 report"
     );
+
+    // Publishing a newer LoadSnapshot via frame_loads::tell alone (without another completion)
+    // must advance copies_world()'s publication via `each_world`, clearing the prior pub's credit.
+    let sample_at2 = t0 + Duration::from_secs(12);
+    let told_at2 = t0 + Duration::from_secs(13);
+    let reports2: Vec<_> = trials
+        .into_iter()
+        .map(|id| {
+            let url = bed
+                .reads
+                .objects
+                .object_of(id)
+                .expect("trial worker")
+                .url()
+                .to_owned();
+            (url, load_at(0, sample_at2))
+        })
+        .collect();
+    let snap2 = LoadSnapshot::from_loads_for_test(reports2);
+    bed.loads.send_replace(Arc::clone(&snap2));
+    bed.store.deciding(|world| {
+        frame_loads::tell(world, &bed.reads.objects, &snap2, told_at2);
+    });
+    let stale_after = bed.store.deciding(|world| {
+        let (count, _) = world
+            .copies_world()
+            .expect("copies world")
+            .spec()
+            .engine()
+            .counting_ended()
+            .next()
+            .expect("copies count");
+        count
+            .credits()
+            .tally
+            .load()
+            .get(&(freed_worker, 0))
+            .expect("copies credit row")
+            .release_counting(world.micros(sample_at), freed_pub, 0)
+    });
+    assert_eq!(
+        stale_after, 0,
+        "frame_loads::tell must advance copies_world() publication and clear prior ended credit"
+    );
 }

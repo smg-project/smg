@@ -194,6 +194,10 @@ bindings:
     req.mirror = true;
     let answer = picker_bed.ask(req).await;
     assert_eq!((busy(&answer), answer.term), (Reason::Unspecified, 1));
+    assert!(
+        fired.load(Ordering::Relaxed),
+        "the copies engine's picker panicked"
+    );
     assert_eq!(
         picker_bed.counts.faults.load(Ordering::Relaxed),
         0,
@@ -314,6 +318,17 @@ bindings:
     doc.generation = 1;
     let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid shadow spec");
     let m_bed = bed(Some(spec), true, (1, 8), []);
+    let mut live_w = WorkerFacts {
+        key: "http://live-lc-fault:8000".to_owned(),
+        engine: "http://live-lc-fault:8000".to_owned(),
+        incarnation: 1,
+        role: Role::Single,
+        models: vec![MODEL.to_owned()],
+        dp_size: 1,
+        ..WorkerFacts::default()
+    };
+    live_w.labels.insert("lane".to_owned(), "live".to_owned());
+    let _ = written_ready(&m_bed.store, &m_bed.reads.objects, live_w);
     let mut trial = WorkerFacts {
         key: "http://trial-lc-fault:8000".to_owned(),
         engine: "http://trial-lc-fault:8000".to_owned(),
@@ -334,23 +349,23 @@ bindings:
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
+    let log_text = || String::from_utf8(lines.0.lock().clone()).expect("the lines are text");
     let written = || {
-        let text = String::from_utf8(lines.0.lock().clone()).expect("the lines are text");
-        text.matches("a lease's lifecycle call panicked").count()
+        log_text()
+            .matches("a lease's lifecycle call panicked")
+            .count()
     };
     let _kept = subscribe(subscriber);
 
-    // Issue both mirror decisions synchronously on the test thread via `deciding` so
-    // `lifecycle::dispatched` runs `lease_words::told` under the thread-local subscriber.
-    for req_id in [1u8, 2u8] {
+    let dispatch_side = |decider: &mut Deciding, req_id: u8, mirror: bool| {
         let mut req = frame(req_id, u64::from(req_id));
-        req.mirror = true;
+        req.mirror = mirror;
         let answer = decider
             .answer(checked(req), GATEWAY, m_bed.script.taken)
             .frame();
         let lease_id = match &answer.answer {
             Some(Answer::Decision(d)) => d.leases[0].id,
-            other => panic!("expected mirror decision, got {other:?}"),
+            other => panic!("expected decision, got {other:?}"),
         };
         lifecycle::dispatched(
             &m_bed.store,
@@ -363,22 +378,237 @@ bindings:
             },
             m_bed.script.taken + Duration::from_millis(2),
         )
-        .expect("dispatch mirror");
+        .expect("dispatch");
         assert!(
             MemoryStore::get(&m_bed.store, GATEWAY, LeaseId(lease_id))
                 .is_some_and(|r| !r.state.is_issued()),
-            "mirror lease {lease_id} must apply dispatch synchronously"
+            "lease {lease_id} must apply dispatch synchronously"
         );
-    }
+    };
+
+    // Two consecutive mirror dispatch panics log one mirror-tagged streak line without bumping
+    // live lifecycle_faults_total.
+    dispatch_side(&mut decider, 1, true);
+    dispatch_side(&mut decider, 2, true);
     assert_eq!(
         written(),
         1,
         "mirror lifecycle panic streak must emit one lease-specific diagnostic"
     );
+    assert!(
+        log_text().contains("mirror=true"),
+        "mirror lifecycle diagnostic must carry mirror=true"
+    );
     assert_eq!(
         m_bed.store.stats().lifecycle_faults,
         0,
         "mirror lifecycle callback panic must not increment live lifecycle_faults_total"
+    );
+
+    // An immediately following live dispatch panic must NOT be suppressed by the mirror streak,
+    // must log with mirror=false, and must increment live lifecycle_faults_total to 1.
+    dispatch_side(&mut decider, 3, false);
+    assert_eq!(
+        written(),
+        2,
+        "live lifecycle panic must log independently of an active mirror streak"
+    );
+    assert!(
+        log_text().contains("mirror=false"),
+        "live lifecycle diagnostic must carry mirror=false"
+    );
+    assert_eq!(m_bed.store.stats().lifecycle_faults, 1);
+}
+
+#[test]
+fn mirror_dispatched_and_released_route_only_to_copies_stage() {
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::{
+        engine::decision::Target,
+        service::controller::lifecycle,
+        tracking::lease::{EventSet, Lease, ReleaseReason},
+    };
+
+    #[derive(Debug)]
+    struct SpyLifecycle {
+        dispatched: Arc<AtomicUsize>,
+        released: Arc<AtomicUsize>,
+    }
+
+    impl Lifecycle for SpyLifecycle {
+        fn hears(&self) -> EventSet {
+            EventSet::LEASE
+        }
+
+        fn on_dispatched(&self, _: &Lease, _: &Target, _: Side, _: u32) {
+            self.dispatched.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn on_released(&self, _: &Lease, _: ReleaseReason) {
+            self.released.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    impl Picker for SpyLifecycle {
+        fn name(&self) -> &'static str {
+            "spy-lifecycle"
+        }
+
+        fn pick(
+            &self,
+            facts: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            kept: &[u32],
+            scores: &[f32],
+            band: TieBand,
+            out: &mut Targets,
+        ) {
+            Random.pick(facts, candidates, kept, scores, band, out);
+        }
+    }
+
+    type SlotCounts = (Arc<AtomicUsize>, Arc<AtomicUsize>);
+
+    let slots: Arc<Mutex<Vec<SlotCounts>>> = Arc::default();
+    let mut catalog = StageRegistry::builtin()
+        .holding_labels()
+        .sending_copies()
+        .stating_places_by_frames();
+    let slots_ref = Arc::clone(&slots);
+    catalog
+        .picker("spy-lifecycle", move || {
+            let dispatched = Arc::new(AtomicUsize::new(0));
+            let released = Arc::new(AtomicUsize::new(0));
+            slots_ref
+                .lock()
+                .push((Arc::clone(&dispatched), Arc::clone(&released)));
+            Box::new(SpyLifecycle {
+                dispatched,
+                released,
+            })
+        })
+        .expect("free picker name");
+
+    let mut doc: PolicySpec = serde_yaml::from_str(
+        "\
+apiVersion: smg.policy/v1
+view:
+  labels: [lane=live, lane=trial]
+profiles:
+  p: { pick: spy-lifecycle }
+bindings:
+  - match: { model: \"*\" }
+    labels: [lane=live]
+    profile: p
+    shadow: { labels: [lane=trial], percent: 100 }
+",
+    )
+    .expect("shadow spec");
+    doc.generation = 1;
+    let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid shadow spec");
+    let m_bed = bed(Some(spec), true, (1, 8), []);
+    let mut live_w = WorkerFacts {
+        key: "http://live-spy:8000".to_owned(),
+        engine: "http://live-spy:8000".to_owned(),
+        incarnation: 1,
+        role: Role::Single,
+        models: vec![MODEL.to_owned()],
+        dp_size: 1,
+        ..WorkerFacts::default()
+    };
+    live_w.labels.insert("lane".to_owned(), "live".to_owned());
+    let _ = written_ready(&m_bed.store, &m_bed.reads.objects, live_w);
+    let mut trial = WorkerFacts {
+        key: "http://trial-spy:8000".to_owned(),
+        engine: "http://trial-spy:8000".to_owned(),
+        incarnation: 1,
+        role: Role::Single,
+        models: vec![MODEL.to_owned()],
+        dp_size: 1,
+        ..WorkerFacts::default()
+    };
+    trial.labels.insert("lane".to_owned(), "trial".to_owned());
+    let _ = written_ready(&m_bed.store, &m_bed.reads.objects, trial);
+
+    let mut decider = deciding(&m_bed);
+    let hand = Hand::new(GATEWAY);
+    let run_side = |decider: &mut Deciding, req_id: u8, mirror: bool| {
+        let mut req = frame(req_id, u64::from(req_id));
+        req.mirror = mirror;
+        let answer = decider
+            .answer(checked(req), GATEWAY, m_bed.script.taken)
+            .frame();
+        let lease_id = match &answer.answer {
+            Some(Answer::Decision(d)) => d.leases[0].id,
+            other => panic!("expected decision, got {other:?}"),
+        };
+        lifecycle::dispatched(
+            &m_bed.store,
+            &hand,
+            &proto::Dispatched {
+                lease_id,
+                target_index: 0,
+                side: proto::Side::Single.into(),
+                since_decision_micros: 10,
+            },
+            m_bed.script.taken + Duration::from_millis(2),
+        )
+        .expect("dispatch");
+        lifecycle::released(
+            &m_bed.store,
+            &hand,
+            &proto::Released {
+                what: Some(proto::released::What::LeaseId(lease_id)),
+                side: proto::Side::Single.into(),
+                reason: proto::released::Reason::ClientGone.into(),
+            },
+        )
+        .expect("release");
+    };
+    let tally = || -> Vec<(usize, usize)> {
+        slots
+            .lock()
+            .iter()
+            .map(|(d, r)| (d.load(Ordering::Relaxed), r.load(Ordering::Relaxed)))
+            .collect()
+    };
+
+    // First, dispatch + release one live lease to identify the live stage instance.
+    run_side(&mut decider, 1, false);
+    let after_live = tally();
+    let live_hits: Vec<usize> = after_live
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &c)| (c != (0, 0)).then_some(i))
+        .collect();
+    assert_eq!(live_hits.len(), 1, "expected exactly one live stage hit");
+    let live_idx = live_hits[0];
+    assert_eq!(after_live[live_idx], (1, 1));
+
+    // Next, dispatch + release one mirror lease: live must stay (1, 1) while a distinct copies
+    // stage instance receives both Dispatched and Released.
+    run_side(&mut decider, 2, true);
+    let after_mirror = tally();
+    assert_eq!(
+        after_mirror[live_idx],
+        (1, 1),
+        "live stage must receive neither Dispatched nor Released for a mirror lease"
+    );
+    let copies_hits: Vec<usize> = after_mirror
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &c)| (i != live_idx && c != (0, 0)).then_some(i))
+        .collect();
+    assert_eq!(
+        copies_hits.len(),
+        1,
+        "copies stage must be a distinct instance receiving mirror lifecycle events"
+    );
+    assert_eq!(
+        after_mirror[copies_hits[0]],
+        (1, 1),
+        "copies stage must receive both Dispatched and Released for a mirror lease"
     );
 }
 
