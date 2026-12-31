@@ -207,8 +207,103 @@ fn slice_look_alikes_match_unlowered_bytes_and_errors() {
         }
     }
 
-    // Exercise both the leading-system and non-system arms of cases 59, 60, and 69.
+    // Exercise every branch arm of cases 39, 54, and 55 (if / elif / else).
     let no_sys = &msgs[1..];
+    let tool_first = &msgs[2..];
+    let assistant_first = &msgs[3..];
+    for &(case_idx, arm_cases) in &[
+        (
+            38usize,
+            [
+                (
+                    "sys",
+                    msgs.as_slice(),
+                    "usertoolassistantuser|u2|usertoolassistantuser",
+                ),
+                (
+                    "no_sys",
+                    no_sys,
+                    "usertoolassistantuser|u2|usertoolassistantuser",
+                ),
+                (
+                    "tool_first",
+                    tool_first,
+                    "toolassistantuser|u2|toolassistantuser",
+                ),
+            ]
+            .as_slice(),
+        ),
+        (
+            53usize,
+            [
+                ("sys", msgs.as_slice(), "usertoolassistantuser"),
+                ("no_sys", no_sys, "usertoolassistantuser"),
+                ("tool_first", tool_first, "toolassistantuser"),
+            ]
+            .as_slice(),
+        ),
+    ] {
+        let (name, tmpl, expect_rewritten) = cases[case_idx];
+        let (state_on, state_off) = load_verified_state(name, tmpl, expect_rewritten);
+        for &(label, input, expected) in arm_cases {
+            let got = state_on
+                .apply(input, ChatTemplateParams::default())
+                .unwrap_or_else(|e| panic!("{name} {label} lowered: {e}"));
+            let want = state_off
+                .apply(input, ChatTemplateParams::default())
+                .unwrap_or_else(|e| panic!("{name} {label} unlowered: {e}"));
+            assert_eq!(got, want, "{name} {label} parity");
+            assert_eq!(got, expected, "{name} {label} output");
+        }
+    }
+    let (name55, tmpl55, expect55) = cases[54];
+    let (state55_on, state55_off) = load_verified_state(name55, tmpl55, expect55);
+    for (label, input, expected) in [
+        ("sys_if", msgs.as_slice(), "usertoolassistantuser"),
+        ("user_else", no_sys, "usertoolassistantuser"),
+        ("assistant_else", assistant_first, "assistantuser"),
+    ] {
+        let got = state55_on
+            .apply(input, ChatTemplateParams::default())
+            .unwrap_or_else(|e| panic!("{name55} {label} lowered: {e}"));
+        let want = state55_off
+            .apply(input, ChatTemplateParams::default())
+            .unwrap_or_else(|e| panic!("{name55} {label} unlowered: {e}"));
+        assert_eq!(got, want, "{name55} {label} parity");
+        assert_eq!(got, expected, "{name55} {label} output");
+    }
+    let got55_elif_err = state55_on
+        .apply(tool_first, ChatTemplateParams::default())
+        .expect_err("case 55 elif arm leaves v undefined and must fail")
+        .to_string();
+    let want55_elif_err = state55_off
+        .apply(tool_first, ChatTemplateParams::default())
+        .expect_err("case 55 elif arm unlowered must fail")
+        .to_string();
+    assert_eq!(got55_elif_err, want55_elif_err, "{name55} elif parity");
+    assert!(
+        got55_elif_err.starts_with("Failed to render template: ")
+            && got55_elif_err.contains("invalid operation")
+            && got55_elif_err.contains("length")
+            && got55_elif_err.contains("undefined"),
+        "{name55} elif must fail with undefined-length render diagnostic, got: {got55_elif_err}"
+    );
+    let ctx_tool_first: Vec<Value> = tool_first.iter().map(json_to_value).collect();
+    let raw55_elif_err = state55_on
+        .env
+        .as_ref()
+        .unwrap()
+        .get_template("chat")
+        .unwrap()
+        .render(minijinja::context!(messages => ctx_tool_first))
+        .expect_err("case 55 elif raw render must fail on undefined v | length");
+    assert_eq!(
+        raw55_elif_err.kind(),
+        ErrorKind::InvalidOperation,
+        "{name55} elif expected InvalidOperation, got: {raw55_elif_err}"
+    );
+
+    // Exercise both the leading-system and non-system arms of cases 59, 60, and 69.
     for &(name, tmpl, expect_rewritten) in &[cases[58], cases[59]] {
         let (state_on, state_off) = load_verified_state(name, tmpl, expect_rewritten);
         for (label, input) in [("sys", msgs.as_slice()), ("no_sys", no_sys)] {
@@ -343,6 +438,23 @@ fn all_2016_slice_template_combinations_match_unlowered() {
         "|{{ ['x'] | map('__smg_cat') | join }}",
     ];
 
+    let expected_grid_rewrite = |prefix: &str, bound: &str, loop_body: &str, tail: &str| -> bool {
+        let prefix_ok = !prefix.contains("set messages")
+            && !prefix.contains("(messages)")
+            && !prefix.contains("with ");
+        let bound_ok = bound
+            .split_once(':')
+            .filter(|(_, rest)| !rest.contains(':'))
+            .is_some_and(|(start, stop)| {
+                (start.is_empty() || start.parse::<u64>().is_ok())
+                    && (stop.is_empty() || stop.parse::<u64>().is_ok())
+            });
+        let loop_ok = loop_body.contains("v[i]");
+        let tail_ok = !tail.contains("debug")
+            && (!tail.contains(" v") || tail == "|{{ v | length }}" || tail == "|{{ v[-1] }}");
+        prefix_ok && bound_ok && loop_ok && tail_ok
+    };
+
     let (mut total, mut rewritten, mut rewritten_ok, mut expected_errs) =
         (0usize, 0usize, 0usize, 0usize);
     let mut buf = String::with_capacity(512);
@@ -359,10 +471,9 @@ fn all_2016_slice_template_combinations_match_unlowered() {
                     buf.push_str(tail);
                     let label = format!("slice_grid#{total}");
                     assert_parses(&label, &buf);
-                    let proposal = materialize_indexed_slices(&buf);
-                    let did_rewrite = proposal.is_some();
-                    let (state_on, state_off) = load_verified_state(&label, &buf, did_rewrite);
-                    if did_rewrite {
+                    let expect_rewritten = expected_grid_rewrite(prefix, bound, loop_body, tail);
+                    let (state_on, state_off) = load_verified_state(&label, &buf, expect_rewritten);
+                    if expect_rewritten {
                         rewritten += 1;
                     }
                     let got = state_on
@@ -395,7 +506,7 @@ fn all_2016_slice_template_combinations_match_unlowered() {
                             got.is_ok(),
                             "slice_grid#{total} must render Ok: {got:?}\n{buf}"
                         );
-                        if did_rewrite {
+                        if expect_rewritten {
                             rewritten_ok += 1;
                         }
                     }
@@ -434,32 +545,51 @@ fn parse_errors_and_think_block_probes_match_unlowered() {
         );
     }
 
-    let think_concat = "{%- for m in messages -%}{{ m.content }}{%- endfor -%}\
-        {%- if add_generation_prompt -%}{{ '<think>' ~ '\n' }}{%- endif -%}";
-    let think_literal = "{%- for m in messages -%}{{ m.content }}{%- endfor -%}<think>\n";
-    let plain = "{%- for m in messages -%}{{ m.content }}{%- endfor -%}";
-    for (name, tmpl) in [
-        ("think_concat", think_concat),
-        ("think_literal", think_literal),
-        ("plain", plain),
+    let msgs = vec![
+        json!({"role": "system", "content": "s"}),
+        json!({"role": "user", "content": "u"}),
+        json!({"role": "assistant", "content": "a"}),
+    ];
+
+    let slice_body =
+        "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['content'] }}{%- endfor -%}";
+    let think_concat = format!(
+        "{slice_body}{{%- if add_generation_prompt -%}}{{{{ '<think>' ~ '\\n' }}}}{{%- endif -%}}"
+    );
+    let think_literal = format!("{slice_body}<think>\n");
+    let plain = slice_body.to_owned();
+    for (name, tmpl, expect_think, expected_no_gen, expected_gen) in [
+        ("think_concat", &think_concat, true, "ua", "ua<think>\n"),
+        (
+            "think_literal",
+            &think_literal,
+            true,
+            "ua<think>",
+            "ua<think>",
+        ),
+        ("plain", &plain, false, "ua", "ua"),
     ] {
         assert_parses(name, tmpl);
+        let (state_on, state_off) = load_verified_state(name, tmpl, true);
+        assert_eq!(
+            state_on.prefill_opens_think_block, expect_think,
+            "{name}: prefill_opens_think_block expectation"
+        );
+        assert_eq!(
+            state_on.prefill_opens_think_block, state_off.prefill_opens_think_block,
+            "{name}: prefill_opens_think_block must match unlowered"
+        );
+        for (add_gen, expected) in [(false, expected_no_gen), (true, expected_gen)] {
+            let mk = || ChatTemplateParams {
+                add_generation_prompt: add_gen,
+                ..Default::default()
+            };
+            let got = state_on.apply(&msgs, mk()).unwrap();
+            let want = state_off.apply(&msgs, mk()).unwrap();
+            assert_eq!(got, want, "{name} add_gen={add_gen} parity");
+            assert_eq!(got, expected, "{name} add_gen={add_gen} output");
+        }
     }
-    assert!(
-        ChatTemplateState::new(Some(think_concat.to_owned()))
-            .unwrap()
-            .prefill_opens_think_block
-    );
-    assert!(
-        ChatTemplateState::new(Some(think_literal.to_owned()))
-            .unwrap()
-            .prefill_opens_think_block
-    );
-    assert!(
-        !ChatTemplateState::new(Some(plain.to_owned()))
-            .unwrap()
-            .prefill_opens_think_block
-    );
 
     let both = "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ '<ctl>' ~ '[' ~ v[i]['role'] ~ ']' }}{%- endfor -%}";
     assert_parses("emit_split_and_slice_lower", both);
@@ -472,45 +602,91 @@ fn parse_errors_and_think_block_probes_match_unlowered() {
         "ChatTemplateState::new must apply both emit_split and slice lowering: {both_expected_src}"
     );
 
-    let msgs = vec![
-        json!({"role": "system", "content": "s"}),
-        json!({"role": "user", "content": "u"}),
-        json!({"role": "assistant", "content": "a"}),
-    ];
     let got = state.apply(&msgs, ChatTemplateParams::default()).unwrap();
+    let want = unlowered_state
+        .apply(&msgs, ChatTemplateParams::default())
+        .unwrap();
+    assert_eq!(got, want);
     assert_eq!(got, "<ctl>[user]<ctl>[assistant]");
 
     let specs = [crate::native::Added::plain("<ctl>".to_owned(), 1)];
     let controls = AddedTokens::build(&specs).unwrap().unwrap();
     state.mark_controls(&controls).unwrap();
     with_slice_lowering_disabled(|| unlowered_state.mark_controls(&controls).unwrap());
-    let marked_proposal = materialize_indexed_slices(&compiled_source(&unlowered_state))
+    let marked_src = compiled_source(&state);
+    let unlowered_marked_src = compiled_source(&unlowered_state);
+    let marked_proposal = materialize_indexed_slices(&unlowered_marked_src)
         .expect("mark_controls unlowered source must propose slice rewrite");
     assert_eq!(
-        compiled_source(&state),
-        marked_proposal,
+        marked_src, marked_proposal,
         "mark_controls must compile exact emit_split + slice rewrite"
     );
+    assert_ne!(
+        marked_src, unlowered_marked_src,
+        "mark_controls lowered source must differ from unlowered source"
+    );
+    assert!(
+        marked_src.contains("__smg_cat") && marked_src.contains("(messages[1:] | list)"),
+        "mark_controls must keep both emit_split and slice lowering: {marked_src}"
+    );
+    let marked_got = state.apply(&msgs, ChatTemplateParams::default()).unwrap();
+    let marked_want = unlowered_state
+        .apply(&msgs, ChatTemplateParams::default())
+        .unwrap();
+    assert_eq!(marked_got, marked_want);
     assert_eq!(
-        state.apply(&msgs, ChatTemplateParams::default()).unwrap(),
-        unlowered_state
-            .apply(&msgs, ChatTemplateParams::default())
-            .unwrap()
+        marked_got,
+        "\u{fdd0}<ctl>\u{fdd1}[user]\u{fdd0}<ctl>\u{fdd1}[assistant]"
     );
 
     state.set(both.to_owned()).unwrap();
+    with_slice_lowering_disabled(|| unlowered_state.set(both.to_owned()).unwrap());
     assert_eq!(
         compiled_source(&state),
         both_expected_src,
         "ChatTemplateState::set must keep exact emit_split + slice rewrite"
     );
+    assert_ne!(
+        compiled_source(&state),
+        compiled_source(&unlowered_state),
+        "ChatTemplateState::set lowered source must differ from unlowered source"
+    );
+    let set_got = state.apply(&msgs, ChatTemplateParams::default()).unwrap();
+    let set_want = unlowered_state
+        .apply(&msgs, ChatTemplateParams::default())
+        .unwrap();
+    assert_eq!(set_got, set_want);
+    assert_eq!(set_got, "<ctl>[user]<ctl>[assistant]");
 
     let proc_env = build_environment(both.to_owned()).unwrap();
+    let proc_env_off = with_slice_lowering_disabled(|| build_environment(both.to_owned()).unwrap());
     let src_proc = proc_env.get_template("chat").unwrap().source().to_owned();
+    let src_proc_off = proc_env_off
+        .get_template("chat")
+        .unwrap()
+        .source()
+        .to_owned();
     assert_eq!(
         src_proc, both_expected_src,
         "build_environment must keep exact emit_split + slice rewrite"
     );
+    assert_ne!(
+        src_proc, src_proc_off,
+        "build_environment lowered source must differ from unlowered source"
+    );
+    let ctx_msgs: Vec<Value> = msgs.iter().map(json_to_value).collect();
+    let proc_got = proc_env
+        .get_template("chat")
+        .unwrap()
+        .render(minijinja::context!(messages => ctx_msgs.clone()))
+        .unwrap();
+    let proc_want = proc_env_off
+        .get_template("chat")
+        .unwrap()
+        .render(minijinja::context!(messages => ctx_msgs))
+        .unwrap();
+    assert_eq!(proc_got, proc_want);
+    assert_eq!(proc_got, "<ctl>[user]<ctl>[assistant]");
 
     // emit_split changes byte offsets (-8 B) before messages[1:]; slice lowering must re-parse emit_src.
     let emit_before_slice = "{{ '<<' ~ 'a' ~ 'b' ~ messages[0]['role'] ~ '>>' }}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}";
