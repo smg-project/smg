@@ -67,8 +67,7 @@ Two modes:
   and updating `/v1/loads` before the next pass. A request that finishes
   normally sends no abort. Known limits: engines that let an aborted running
   request run one more decode pass (such as SGLang's
-  `Scheduler.abort_request`) or delay route-level aborts are not modeled, and
-  a bare gRPC stream drop without an `Abort` RPC is unchanged.
+  `Scheduler.abort_request`) or delay route-level aborts are not modeled.
 - `GET /v1/loads?include=core` → `WorkerLoadResponse` (load-aware policies)
 - `GET /model_info` · `/get_model_info` → the model path (the model id) and
   `is_generation: true`, which the gateway keeps as labels of the worker
@@ -87,7 +86,14 @@ workers accept `loads_only` subscriptions on all four wires. A canned worker
 reports its open requests as rank zero, with any overrides from
 `POST /admin/load/grpc:<port>`. It pushes a record at subscription, on changes
 and on idle heartbeats. KV events require a realistic engine with prefix
-caching and gRPC KV events enabled on TokenSpeed, vLLM or SGLang.
+caching and gRPC KV events enabled on TokenSpeed, vLLM or SGLang. On a
+realistic worker across all four wires, dropping a `Generate` stream early (or
+cutting it via `after_tokens`/`finish=error`) closes its event channels and
+frees only that stream's engine submissions at once — including while paused,
+without affecting another live stream with the same `request_id` or counting in
+`GET /admin/ops/{worker}` `aborts` (explicit `Abort` RPCs alone). Known limits:
+engines that finish one more step on an aborted running request (SGLang's
+`Scheduler.abort_request`, TokenSpeed's next forward op) are not modeled.
 
 Only TokenSpeed reports resident tokens (`num_resident_tokens`) and active
 KV usage (`active_token_usage`) through `GetLoads` and pushed records.
