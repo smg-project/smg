@@ -1,7 +1,10 @@
 //! The headless scheduler keeps its tokenizer on this wire, so string stops ride the request and
 //! the scheduler matches them itself.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, LazyLock},
+};
 
 use engine_zmq_adapter::{to_sglang_response, SglangGenerateStream};
 use futures::StreamExt;
@@ -48,7 +51,8 @@ pub(super) async fn generate(
         RequestOrigin::Client => state.shared.registry.register(&request_id)?,
         RequestOrigin::HealthProbe => state.shared.registry.register_uncounted(&request_id)?,
     };
-    let original = req.return_media_identity.then(|| req.clone());
+    let wants_identity = req.return_media_identity;
+    let prepared_digest = prepared_identity_digest(state, &req);
     let reused = super::media_identity::apply(state, &mut req);
     // Hash fields are only accepted on an internally validated pixel-less hint
     // or on the freshly processed Prefill result below.
@@ -73,37 +77,34 @@ pub(super) async fn generate(
         }
     }
     let mut early_identity = None;
-    if let Some(original) = original {
+    if wants_identity {
         let mut identity = sg::MediaIdentity::default();
-        if super::media_identity::mode(state, "prefill") {
-            if let (Some(key), Some(hasher), Some(mm)) = (
-                super::media_identity::key(state),
-                state.mm_hasher.as_ref(),
-                req.mm_inputs.as_mut(),
-            ) {
-                if contract::reusable_request(&original) {
-                    tokio::select! {
-                        biased;
-                        _ = &mut cancel => return Err(Status::cancelled("media identity request aborted")),
-                        result = hasher.precompute_proto(mm, &req.request_id) => result?,
-                    };
-                    let batch: &sg::MultimodalInputs = mm;
-                    identity = sg::MediaIdentity {
-                        version: contract::VERSION,
-                        processor_key: key.to_string(),
-                        request_digest: contract::request_digest(&original),
-                        input_ids: req
-                            .tokenized
-                            .as_ref()
-                            .map_or_else(Vec::new, |t| t.input_ids.clone()),
-                        mm_inputs: media::identity(batch),
-                    };
-                    if contract::validate(&identity, &original, key) {
-                        state.shared.metrics.media_identity("prepared");
-                    } else {
-                        identity = sg::MediaIdentity::default();
-                    }
-                }
+        if let (Some(digest), Some(key), Some(hasher), Some(mm)) = (
+            prepared_digest,
+            super::media_identity::key(state),
+            state.mm_hasher.as_ref(),
+            req.mm_inputs.as_mut(),
+        ) {
+            tokio::select! {
+                biased;
+                _ = &mut cancel => return Err(Status::cancelled("media identity request aborted")),
+                result = hasher.precompute_proto(mm, &req.request_id) => result?,
+            };
+            let batch: &sg::MultimodalInputs = mm;
+            identity = sg::MediaIdentity {
+                version: contract::VERSION,
+                processor_key: key.to_string(),
+                request_digest: Vec::new(),
+                input_ids: req
+                    .tokenized
+                    .as_ref()
+                    .map_or_else(Vec::new, |t| t.input_ids.clone()),
+                mm_inputs: media::identity(batch),
+            };
+            if validate_prepared_identity(&mut identity, digest, key) {
+                state.shared.metrics.media_identity("prepared");
+            } else {
+                identity = sg::MediaIdentity::default();
             }
         }
         early_identity = Some(sg::GenerateResponse {
@@ -223,3 +224,49 @@ impl Shape for SglangShape {
         }
     }
 }
+
+fn prepared_identity_digest(state: &State, req: &sg::GenerateRequest) -> Option<Vec<u8>> {
+    (req.return_media_identity
+        && super::media_identity::mode(state, "prefill")
+        && super::media_identity::key(state).is_some()
+        && contract::reusable_request(req))
+    .then(|| contract::request_digest(req))
+}
+
+fn validate_prepared_identity(
+    identity: &mut sg::MediaIdentity,
+    digest: Vec<u8>,
+    key: &str,
+) -> bool {
+    static STUB: LazyLock<(sg::GenerateRequest, Vec<u8>)> = LazyLock::new(|| {
+        let req = sg::GenerateRequest {
+            tokenized: Some(sg::TokenizedInput {
+                input_ids: vec![0],
+                ..Default::default()
+            }),
+            mm_inputs: Some(Box::new(sg::MultimodalInputs {
+                image_urls: vec!["0".to_string()],
+                ..Default::default()
+            })),
+            disaggregated_params: Some(sg::DisaggregatedParams {
+                bootstrap_host: "0".to_string(),
+                bootstrap_port: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let digest = contract::request_digest(&req);
+        (req, digest)
+    });
+    let (stub_req, stub_digest) = &*STUB;
+    identity.request_digest.clone_from(stub_digest);
+    if !contract::validate(identity, stub_req, key) {
+        return false;
+    }
+    identity.request_digest = digest;
+    true
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/sglang/generate/tests.rs"]
+mod tests;
