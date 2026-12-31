@@ -637,13 +637,6 @@ fn a_quiet_model_survives_another_models_join_and_keeps_its_gauges_at_the_sweep(
     );
     assert_eq!(bed.workers(OTHER), [1]);
 
-    bed.leaves(0);
-    drop(bed.place_on("third", None).expect("third model joins"));
-    bed.upkeep();
-    assert!(
-        bed.workers(MODEL).is_empty(),
-        "departed model A retires at the sweep"
-    );
     let admitted = Arc::clone(
         bed.engine
             .in_force()
@@ -651,6 +644,18 @@ fn a_quiet_model_survives_another_models_join_and_keeps_its_gauges_at_the_sweep(
             .engine()
             .admitted()
             .expect("admission active"),
+    );
+    bed.leaves(0);
+    drop(bed.place_on("third", None).expect("third model joins"));
+    assert_eq!(
+        admitted.retained_rooms(),
+        (3, 3, 3),
+        "third's join leaves departed model A's room for the sweep"
+    );
+    bed.upkeep();
+    assert!(
+        bed.workers(MODEL).is_empty(),
+        "departed model A retires at the sweep"
     );
     assert_eq!(
         admitted.retained_rooms(),
