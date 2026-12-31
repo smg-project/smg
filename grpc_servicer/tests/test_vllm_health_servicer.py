@@ -92,6 +92,7 @@ class TestCheck:
     @pytest.mark.asyncio
     async def test_a_healthy_probe_says_nothing(self, caplog):
         servicer, _ = _servicer()
+        caplog.clear()  # Only count records emitted by the probes, after initialization.
         with caplog.at_level(logging.DEBUG):
             await servicer.Check(_request(), _Context())
         assert caplog.records == []
@@ -99,6 +100,7 @@ class TestCheck:
     @pytest.mark.asyncio
     async def test_a_refused_probe_is_reported_once(self, caplog):
         servicer, engine = _servicer(RuntimeError("engine core is gone"))
+        caplog.clear()
         with caplog.at_level(logging.DEBUG):
             for _ in range(5):
                 response = await servicer.Check(_request(), _Context())
@@ -144,6 +146,7 @@ class TestWatch:
     @pytest.mark.asyncio
     async def test_a_refused_probe_shares_the_one_report_with_check(self, caplog):
         servicer, _ = _servicer(RuntimeError("engine core is gone"))
+        caplog.clear()
         with caplog.at_level(logging.DEBUG):
             await servicer.Check(_request(), _Context())
             async for _ in servicer.Watch(_request(), _Context()):
