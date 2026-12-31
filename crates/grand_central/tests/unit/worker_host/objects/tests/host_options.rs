@@ -465,11 +465,19 @@ fn the_overload_switch_takes_the_holders_turn_ahead_of_its_word() {
             state.recv_timeout(Duration::from_millis(200)),
             Err(mpsc::RecvTimeoutError::Timeout)
         );
-        assert!(objects.defaults_on.load(Relaxed), "the word waits");
+        assert_eq!(
+            objects.defaults_on.load(Relaxed),
+            OverloadRoles::ALL.bits(),
+            "the word waits"
+        );
         drop(turn);
         assert_eq!(call.join().expect("the call ends"), 1);
     });
-    assert!(!objects.defaults_on.load(Relaxed), "the word moved");
+    assert_eq!(
+        objects.defaults_on.load(Relaxed),
+        OverloadRoles::NONE.bits(),
+        "the word moved"
+    );
 }
 
 #[test]
@@ -773,4 +781,72 @@ fn a_row_that_names_another_gateway_is_put_alone_where_the_host_was_told_its_own
     replica.remove(A);
     let reserved = replica.objects.registry().get_id_by_url_or_reservation(A);
     assert_eq!(reserved, None, "the removal leaves no id reserved");
+}
+
+#[test]
+fn state_overload_roles_rebuilds_only_flipped_roles_and_respects_role_replacement() {
+    let defaults = OverloadThresholds {
+        waiting_requests: Some(8),
+        token_usage: Some(0.8),
+    };
+    let none = OverloadThresholds::default();
+    let mut replica = Replica::new();
+    let registry = Arc::clone(replica.objects.registry());
+    replica.objects = Arc::new(Objects::new(registry).with_overload_thresholds(defaults));
+    replica.write(WorkerFacts {
+        role: Role::Single,
+        ..facts(A, 1)
+    });
+    replica.write(WorkerFacts {
+        role: Role::Prefill,
+        ..facts(B, 1)
+    });
+    let (single_0, prefill_0) = (replica.at(A), replica.at(B));
+    let store = Arc::clone(&replica.store);
+
+    assert_eq!(
+        replica
+            .objects
+            .state_overload_roles(&store, OverloadRoles::PAIR, &|| true),
+        1
+    );
+    assert!(!Arc::ptr_eq(&single_0, &replica.at(A)));
+    assert!(Arc::ptr_eq(&prefill_0, &replica.at(B)));
+    assert_eq!(replica.at(A).metadata().overload, none);
+    assert_eq!(replica.at(B).metadata().overload, defaults);
+    assert_eq!(
+        replica
+            .objects
+            .state_overload_roles(&store, OverloadRoles::PAIR, &|| true),
+        0
+    );
+
+    replica.write(WorkerFacts {
+        role: Role::Prefill,
+        ..facts(A, 2)
+    });
+    assert_eq!(replica.at(A).metadata().overload, defaults);
+    replica.write(WorkerFacts {
+        role: Role::Single,
+        ..facts(A, 3)
+    });
+    assert_eq!(replica.at(A).metadata().overload, none);
+
+    assert_eq!(
+        replica
+            .objects
+            .state_overload_roles(&store, OverloadRoles::NONE, &|| true),
+        1
+    );
+    assert_eq!(replica.at(A).metadata().overload, none);
+    assert_eq!(replica.at(B).metadata().overload, none);
+
+    assert_eq!(
+        replica
+            .objects
+            .state_overload_roles(&store, OverloadRoles::SINGLE, &|| true),
+        1
+    );
+    assert_eq!(replica.at(A).metadata().overload, defaults);
+    assert_eq!(replica.at(B).metadata().overload, none);
 }

@@ -19,11 +19,11 @@ use crate::{
     document::spec::{
         routing_key::{KeptName, KeySources},
         AdmissionRateLimit, DecodePick, Digest, HashDepth, Needs, OverloadSwitch, Pairing,
-        PolicySpec, SpecError, ViewLists, ViewSpec, STOCK,
+        PlanName, PolicySpec, SpecError, ViewLists, ViewSpec, STOCK,
     },
     engine::{
         framework::Engine,
-        view::{blocks_within, HashKind, Phase, RequestFacts},
+        view::{blocks_within, HashKind, Phase, RequestFacts, Role},
     },
     load::signals::SignalColumn,
     policies::cache_aware::Gates,
@@ -47,6 +47,56 @@ pub(crate) struct NamedProfile {
     /// The validated override, or `None` to use the original spec for the binding's own
     /// profile (for a pair, the name shared by prefill and decode).
     pub(crate) spec: Option<AppliedSpec>,
+}
+
+/// Worker roles that inherit a standalone controller's default overload thresholds
+/// ([`AppliedSpec::overload_roles`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OverloadRoles(u8);
+
+impl OverloadRoles {
+    pub const NONE: Self = Self(0);
+    pub const SINGLE: Self = Self(1);
+    pub const PAIR: Self = Self(2);
+    pub const ALL: Self = Self(3);
+
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    #[must_use]
+    pub const fn from_bits(bits: u8) -> Self {
+        Self(bits & Self::ALL.0)
+    }
+
+    #[must_use]
+    pub const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    #[must_use]
+    pub const fn includes(self, role: Role) -> bool {
+        self.0 & if matches!(role, Role::Single) { 1 } else { 2 } != 0
+    }
+
+    fn of(doc: &PolicySpec, sw: OverloadSwitch) -> Self {
+        if sw != OverloadSwitch::On {
+            return Self(u8::from(sw == OverloadSwitch::Differ) * Self::ALL.0);
+        }
+        let (mut pair, mut bare) = (false, false);
+        for b in &doc.bindings {
+            let a = b.admission.as_ref().and_then(|n| doc.admissions.get(n));
+            match b.plan.unwrap_or_default() {
+                PlanName::Single => bare |= a.is_none_or(|a| !a.load_limits.contains_key("single")),
+                p => {
+                    pair |=
+                        a.is_some_and(|a| p.sides().iter().any(|&r| a.load_limits.contains_key(r)));
+                }
+            }
+        }
+        Self(Self::ALL.0 - u8::from(pair && bare))
+    }
 }
 
 /// A decision must load the gateway's vetoes, engine and generation number together from one
@@ -87,6 +137,7 @@ pub struct AppliedSpec {
     named: Box<[NamedProfile]>,
     keys_whole: bool,
     overload_switch: OverloadSwitch,
+    overload_roles: OverloadRoles,
     signal_columns: Arc<[SignalColumn]>,
     #[cfg(feature = "in-process")]
     refusals: Arc<Refusals>,
@@ -216,6 +267,7 @@ impl AppliedSpec {
                 .flatten()
                 .all(KeySources::hands_values_whole),
             overload_switch: OverloadSwitch::of(&document.bindings),
+            overload_roles: OverloadRoles::of(document, OverloadSwitch::of(&document.bindings)),
             #[cfg(feature = "in-process")]
             names_key_source: key_sources.iter().any(Option::is_some),
             #[cfg(feature = "in-process")]
@@ -318,6 +370,7 @@ impl AppliedSpec {
             named: Box::default(),
             keys_whole: true,
             overload_switch: OverloadSwitch::On,
+            overload_roles: OverloadRoles::ALL,
             #[cfg(feature = "in-process")]
             refusals: Arc::default(),
             #[cfg(feature = "in-process")]
@@ -700,6 +753,12 @@ impl AppliedSpec {
     #[must_use]
     pub fn overload_switch(&self) -> OverloadSwitch {
         self.overload_switch
+    }
+
+    /// Worker roles that inherit a standalone controller's default overload thresholds.
+    #[must_use]
+    pub const fn overload_roles(&self) -> OverloadRoles {
+        self.overload_roles
     }
 
     /// The spec's `plans.pd-pair.pairing` mode for deriving a model's pair classes.

@@ -74,7 +74,7 @@ use crate::{
     document::spec::Pairing,
     engine::{
         demands::RouteSupport, DemandFacts, EncodeClasses, EncodeMember, FixedFacts, LentList,
-        PartnerClasses, Role,
+        PartnerClasses,
     },
     store::{
         encoding::EncodeOffer,
@@ -88,7 +88,8 @@ use crate::{
     store::MembershipChange,
 };
 use crate::{
-    engine::{framework::contained, view::WorkerId},
+    document::OverloadRoles,
+    engine::{framework::contained, view::WorkerId, Role},
     store::{
         GatewayId, HttpVersion, MemoryStore, Overload, Reachability, Registrant, WorkerFacts,
         WorkerRow,
@@ -471,7 +472,7 @@ pub struct Objects<G> {
     own_gateway: AtomicU64,
     model_aliases: HashMap<String, String>,
     overload_defaults: Option<OverloadThresholds>,
-    defaults_on: AtomicBool,
+    defaults_on: AtomicU8,
     follows_overload: AtomicU8,
     #[cfg(feature = "in-process")]
     numbers_wires: bool,
@@ -555,7 +556,7 @@ impl<G: Generation> Objects<G> {
             own_gateway: AtomicU64::new(GatewayId::LOCAL.0),
             model_aliases: HashMap::new(),
             overload_defaults: None,
-            defaults_on: AtomicBool::new(true),
+            defaults_on: AtomicU8::new(OverloadRoles::ALL.bits()),
             follows_overload: AtomicU8::new(FOLLOW_OFF),
             #[cfg(feature = "in-process")]
             numbers_wires: false,
@@ -621,8 +622,14 @@ impl<G: Generation> Objects<G> {
         self.overload_defaults.is_none() && self.follows_overload.load(Acquire) == FOLLOW_LIVE
     }
 
-    pub(super) fn overload_from_row(&self, overload: Overload, published: bool) -> bool {
-        published && (self.defaults_on.load(Acquire) || has_own_overload(overload))
+    pub(super) fn overload_from_row(
+        &self,
+        role: Role,
+        overload: Overload,
+        published: bool,
+    ) -> bool {
+        let roles = OverloadRoles::from_bits(self.defaults_on.load(Acquire));
+        published && (roles.includes(role) || has_own_overload(overload))
     }
 
     #[cfg_attr(
@@ -753,8 +760,20 @@ impl<G: Generation> Objects<G> {
         on: bool,
         leads: &dyn Fn() -> bool,
     ) -> usize {
+        self.state_overload_roles(store, OverloadRoles::from_bits(u8::from(on) * 3), leads)
+    }
+
+    /// Role-scoped form of [`Self::state_overload_switch`].
+    pub fn state_overload_roles(
+        &self,
+        store: &MemoryStore,
+        roles: OverloadRoles,
+        leads: &dyn Fn() -> bool,
+    ) -> usize {
         let _turn = self.turn.lock();
-        if self.defaults_on.swap(on, AcqRel) == on {
+        let flipped =
+            OverloadRoles::from_bits(self.defaults_on.swap(roles.bits(), AcqRel) ^ roles.bits());
+        if flipped == OverloadRoles::NONE {
             return 0;
         }
         let Some(defaults) = self.overload_defaults else {
@@ -765,10 +784,17 @@ impl<G: Generation> Objects<G> {
         };
         let changed: Vec<WorkerId> = {
             let held = self.held.read();
-            let rows = held.rows.values().map(|laid| &laid.remainder);
-            rows.filter(|row| takes_default(row.overload, &row.engine_kind, defaults))
-                .map(|row| row.standing.row)
-                .collect()
+            let rows = held.rows.values();
+            rows.filter(|laid| {
+                flipped.includes((*laid.object.worker_type()).into())
+                    && takes_default(
+                        laid.remainder.overload,
+                        &laid.remainder.engine_kind,
+                        defaults,
+                    )
+            })
+            .map(|laid| laid.remainder.standing.row)
+            .collect()
         };
         #[cfg(feature = "controller")]
         let _carry = (!changed.is_empty() && store.with_snapshot(|w| w.spec().needs().ring))
@@ -1391,7 +1417,8 @@ impl<G: Generation> Objects<G> {
         };
         if let Some(defaults) = self.overload_defaults {
             worker = worker.overload(thresholds(&row.facts.overload));
-            if !external(&row.facts.engine_kind) && self.defaults_on.load(Acquire) {
+            let roles = OverloadRoles::from_bits(self.defaults_on.load(Acquire));
+            if !external(&row.facts.engine_kind) && roles.includes(row.facts.role) {
                 worker = worker.overload_defaults(defaults);
             }
         }
@@ -1546,7 +1573,7 @@ impl<G: Generation> Objects<G> {
         let told_draining = object.status() == ObjectStatus::Draining;
         let clear_drain = handed && !told_draining;
         let follows = self.follows_published_overload();
-        if follows && self.overload_from_row(row.facts.overload, row.overloaded) {
+        if follows && self.overload_from_row(row.facts.role, row.facts.overload, row.overloaded) {
             if let Some(state) = object.runtime_state() {
                 state.set_overloaded(true);
             }

@@ -26,7 +26,7 @@ use tracing::warn;
 
 use super::{client::PushReader, with_sources};
 use crate::{
-    document::spec::{AppliedSpec, PolicySpec},
+    document::{AppliedSpec, OverloadRoles, PolicySpec},
     engine::{view::fingerprint, InProcess},
     service::{
         client::{plain, Error, Link, ANSWER_WAIT},
@@ -306,6 +306,12 @@ impl<G: Generation> UnderController<G> {
     pub fn state_overload_switch(&self, on: bool) {
         self.objects
             .state_overload_switch(&self.store, on, &|| false);
+    }
+
+    /// Apply the pushed document's role-scoped overload default mask to followed worker objects.
+    pub fn state_overload_roles(&self, roles: OverloadRoles) {
+        self.objects
+            .state_overload_roles(&self.store, roles, &|| false);
     }
 }
 
