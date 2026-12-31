@@ -4,7 +4,7 @@ use std::{
     fs, future,
     io::Read,
     net::TcpListener,
-    process::{Child, Command, ExitStatus, Stdio},
+    process::{self, Child, Command, ExitStatus, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc, Mutex, PoisonError,
@@ -361,12 +361,24 @@ async fn child_port_helper_recovers_single_listener_bounds_attempts_and_kills_on
     )
     .await
     .context("single-listener recovery test timed out")??;
-    assert_eq!(attempts, 2);
-    assert_ne!(bound, taken);
-    drop(mock);
     assert!(
-        TcpListener::bind(("127.0.0.1", bound)).is_ok(),
-        "dropping MockChild must kill child and free port {bound}"
+        (2..=common::MAX_BIND_ATTEMPTS).contains(&attempts),
+        "expected recovery in 2..={} attempts, got {attempts}",
+        common::MAX_BIND_ATTEMPTS
+    );
+    assert_ne!(bound, taken);
+    let pid = mock.id();
+    drop(mock);
+    let alive = Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .context("kill -0")?
+        .success();
+    assert!(
+        !alive,
+        "dropping MockChild must kill and reap child {pid} on port {bound}"
     );
     let mut capped = 0usize;
     let err = common::start_mock_on_ports(
@@ -393,6 +405,7 @@ async fn child_port_helper_recovers_single_listener_bounds_attempts_and_kills_on
 async fn child_port_helper_kills_partial_bind_child_and_recovers() -> anyhow::Result<()> {
     let held = TcpListener::bind("127.0.0.1:0").context("hold admin")?;
     let (taken_admin, first_http) = (held.local_addr()?.port(), free_port()?);
+    let attempt1_model = format!("partial-bind-{}-{first_http}", process::id());
     let (http, bin) = (common::http_client(), binary());
     let mut attempts = 0usize;
     let (_mock, [http_port, admin_port], ()) = tokio::time::timeout(
@@ -406,16 +419,25 @@ async fn child_port_helper_kills_partial_bind_child_and_recovers() -> anyhow::Re
                 if attempts == 1 {
                     Ok([first_http, taken_admin])
                 } else {
-                    assert!(
-                        TcpListener::bind(("127.0.0.1", first_http)).is_ok(),
-                        "partial-bind child must be killed before retry"
-                    );
+                    if attempts == 2 && TcpListener::bind(("127.0.0.1", first_http)).is_err() {
+                        // Only fail if our attempt-1 child is still serving this port, not when an
+                        // unrelated process took first_http before attempt 1 bound it.
+                        let still_ours = common::http_get_sync(first_http, "/v1/models")
+                            .is_some_and(|body| body.contains(&attempt1_model));
+                        assert!(
+                            !still_ours,
+                            "partial-bind child must be killed before retry (port {first_http} still serves {attempt1_model})"
+                        );
+                    }
                     common::free_ports()
                 }
             },
             |&[h, a]| {
                 let mut args = http_only_args(h);
                 args.extend(["--admin-port".into(), a.to_string()]);
+                if a == taken_admin {
+                    args.extend(["--model".into(), attempt1_model.clone()]);
+                }
                 args
             },
             |&[h, a]| {
@@ -431,7 +453,11 @@ async fn child_port_helper_kills_partial_bind_child_and_recovers() -> anyhow::Re
     )
     .await
     .context("partial-bind recovery test timed out")??;
-    assert_eq!(attempts, 2);
+    assert!(
+        (2..=common::MAX_BIND_ATTEMPTS).contains(&attempts),
+        "expected recovery in 2..={} attempts, got {attempts}",
+        common::MAX_BIND_ATTEMPTS
+    );
     assert_ne!(admin_port, taken_admin);
     assert!(http
         .get(format!("http://127.0.0.1:{http_port}/health"))
@@ -470,14 +496,19 @@ fn child_port_helper_fails_at_once_with_stderr_on_non_bind_error() {
 fn child_port_helper_fails_at_once_on_timeout_with_output() {
     let mut attempts = 0usize;
     let err = common::start_mock_on_ports(
-        &binary(),
+        "/bin/sh",
         common::MAX_BIND_ATTEMPTS,
         Duration::from_secs(1),
         || {
             attempts += 1;
             common::free_ports::<1>()
         },
-        |&[p]| http_only_args(p),
+        |_| {
+            vec![
+                "-c".into(),
+                "printf 'started 1 mock workers\\n'; exec sleep 60".into(),
+            ]
+        },
         |_| false,
     )
     .err()
@@ -678,17 +709,19 @@ async fn child_port_helper_waits_for_started_before_probing_ready() -> anyhow::R
 async fn child_port_helper_rejects_ready_when_bind_failure_lands_mid_probe() -> anyhow::Result<()> {
     let mid_probe_script = "printf 'started 1 mock workers\\n'; \
         i=0; while [ ! -f \"$1\" ] && [ \"$i\" -lt 200 ]; do sleep 0.01; i=$((i+1)); done; \
-        printf 'http worker bind 127.0.0.1:%s failed: Address already in use\\n' \"$3\"; \
-        : > \"$2\"; exec sleep 60";
+        printf 'http worker bind 127.0.0.1:%s failed: Address already in use\\n' \"$2\"; \
+        exec sleep 60";
     let clean_script = "printf 'started 1 mock workers\\n'; exec sleep 60";
+    let read_buf =
+        |buf: &Arc<Mutex<String>>| buf.lock().unwrap_or_else(PoisonError::into_inner).clone();
 
     // Blocking helper: bind failure arrives while ready() is running on attempt 1.
     let dir = tempfile::tempdir().context("tempdir")?;
-    let (entered, logged) = (dir.path().join("s-entered"), dir.path().join("s-logged"));
+    let entered = dir.path().join("s-entered");
     let [first_sync, second_sync] = common::free_ports()?;
     let mut sync_attempts = 0usize;
     let signaled = AtomicBool::new(false);
-    let (_sync_mock, [sync_bound]) = common::start_mock_on_ports(
+    let (_sync_mock, [sync_bound]) = common::start_mock_on_ports_with_stdout(
         "/bin/sh",
         common::MAX_BIND_ATTEMPTS,
         Duration::from_secs(5),
@@ -707,25 +740,26 @@ async fn child_port_helper_rejects_ready_when_bind_failure_lands_mid_probe() -> 
                     mid_probe_script.into(),
                     "_".into(),
                     entered.display().to_string(),
-                    logged.display().to_string(),
                     p.to_string(),
                 ]
             } else {
                 vec!["-c".into(), clean_script.into()]
             }
         },
-        |&[p]| {
-            if p == first_sync && !signaled.swap(true, Ordering::SeqCst) {
-                let _ = fs::write(&entered, b"go");
+        |&[p], stdout| {
+            if p == first_sync {
+                if !signaled.swap(true, Ordering::SeqCst) {
+                    let _ = fs::write(&entered, b"go");
+                }
                 let wait_end = Instant::now() + Duration::from_secs(4);
-                while !logged.exists() {
+                while !common::bind_failed_for_chosen(&read_buf(&stdout), &[p]) {
                     assert!(
                         Instant::now() < wait_end,
-                        "sync child never wrote mid-probe bind failure"
+                        "sync child stdout never captured bind failure for {p}; saw:\n{}",
+                        read_buf(&stdout)
                     );
                     thread::sleep(Duration::from_millis(2));
                 }
-                thread::sleep(Duration::from_millis(20));
             }
             true
         },
@@ -737,13 +771,13 @@ async fn child_port_helper_rejects_ready_when_bind_failure_lands_mid_probe() -> 
     assert_eq!(sync_bound, second_sync);
 
     // Async helper: bind failure arrives while ready() is running on attempt 1.
-    let (a_entered, a_logged) = (dir.path().join("a-entered"), dir.path().join("a-logged"));
+    let a_entered = dir.path().join("a-entered");
     let [first_async, second_async] = common::free_ports()?;
     let mut async_attempts = 0usize;
     let a_signaled = Arc::new(AtomicBool::new(false));
     let (_async_mock, [async_bound], ()) = tokio::time::timeout(
         Duration::from_secs(15),
-        common::start_mock_on_ports_async(
+        common::start_mock_on_ports_async_with_stdout(
             "/bin/sh",
             common::MAX_BIND_ATTEMPTS,
             Duration::from_secs(5),
@@ -762,28 +796,27 @@ async fn child_port_helper_rejects_ready_when_bind_failure_lands_mid_probe() -> 
                         mid_probe_script.into(),
                         "_".into(),
                         a_entered.display().to_string(),
-                        a_logged.display().to_string(),
                         p.to_string(),
                     ]
                 } else {
                     vec!["-c".into(), clean_script.into()]
                 }
             },
-            |&[p]| {
+            |&[p], stdout| {
                 let a_entered = a_entered.clone();
-                let a_logged = a_logged.clone();
                 let a_signaled = Arc::clone(&a_signaled);
                 async move {
-                    if p == first_async && !a_signaled.swap(true, Ordering::SeqCst) {
-                        let _ = fs::write(&a_entered, b"go");
-                        let wait_end = Instant::now() + Duration::from_millis(70);
-                        while !a_logged.exists() {
+                    if p == first_async {
+                        if !a_signaled.swap(true, Ordering::SeqCst) {
+                            let _ = fs::write(&a_entered, b"go");
+                        }
+                        let wait_end = Instant::now() + Duration::from_millis(80);
+                        while !common::bind_failed_for_chosen(&read_buf(&stdout), &[p]) {
                             if Instant::now() >= wait_end {
                                 return None;
                             }
                             tokio::time::sleep(Duration::from_millis(2)).await;
                         }
-                        tokio::time::sleep(Duration::from_millis(20)).await;
                     }
                     Some(())
                 }
@@ -797,6 +830,288 @@ async fn child_port_helper_rejects_ready_when_bind_failure_lands_mid_probe() -> 
         "async helper must retry mid-probe bind failure"
     );
     assert_eq!(async_bound, second_async);
+    Ok(())
+}
+
+#[tokio::test]
+async fn child_port_helper_retries_bind_failure_logged_during_final_probe() -> anyhow::Result<()> {
+    let script = "printf 'started 1 mock workers\\n'; \
+        i=0; while [ ! -f \"$1\" ] && [ \"$i\" -lt 400 ]; do sleep 0.01; i=$((i+1)); done; \
+        printf 'http worker bind 127.0.0.1:%s failed: Address already in use\\n' \"$3\"; \
+        : > \"$2\"; exec sleep 60";
+    let clean_script = "printf 'started 1 mock workers\\n'; exec sleep 60";
+    let deadline = Duration::from_secs(2);
+    let past_deadline = Duration::from_millis(2_050);
+    let dir = tempfile::tempdir().context("tempdir")?;
+
+    // Blocking helper: bind failure arrives while the final unsuccessful probe runs past deadline.
+    let (s_entered, s_logged) = (dir.path().join("fs-entered"), dir.path().join("fs-logged"));
+    let [first_sync, second_sync] = common::free_ports()?;
+    let mut sync_attempts = 0usize;
+    let sync_started = Mutex::new(Instant::now());
+    let (_sync_mock, [sync_bound]) = common::start_mock_on_ports(
+        "/bin/sh",
+        common::MAX_BIND_ATTEMPTS,
+        deadline,
+        || {
+            sync_attempts += 1;
+            if sync_attempts == 1 {
+                *sync_started.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+                Ok([first_sync])
+            } else {
+                Ok([second_sync])
+            }
+        },
+        |&[p]| {
+            if p == first_sync {
+                vec![
+                    "-c".into(),
+                    script.into(),
+                    "_".into(),
+                    s_entered.display().to_string(),
+                    s_logged.display().to_string(),
+                    p.to_string(),
+                ]
+            } else {
+                vec!["-c".into(), clean_script.into()]
+            }
+        },
+        |&[p]| {
+            if p == first_sync {
+                let _ = fs::write(&s_entered, b"go");
+                let wait_end = Instant::now() + Duration::from_secs(4);
+                while !s_logged.exists() {
+                    assert!(
+                        Instant::now() < wait_end,
+                        "sync child never logged bind failure during final probe"
+                    );
+                    thread::sleep(Duration::from_millis(2));
+                }
+                let started = *sync_started.lock().unwrap_or_else(PoisonError::into_inner);
+                while Instant::now() < started + past_deadline {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                return false;
+            }
+            true
+        },
+    )?;
+    assert_eq!(
+        sync_attempts, 2,
+        "blocking helper must retry bind failure logged during final probe"
+    );
+    assert_eq!(sync_bound, second_sync);
+
+    // Async helper: bind failure arrives while the final probe consumes the remaining deadline.
+    let (a_entered, a_logged) = (dir.path().join("fa-entered"), dir.path().join("fa-logged"));
+    let [first_async, second_async] = common::free_ports()?;
+    let mut async_attempts = 0usize;
+    let async_started = Arc::new(Mutex::new(Instant::now()));
+    let (_async_mock, [async_bound], ()) = tokio::time::timeout(
+        Duration::from_secs(15),
+        common::start_mock_on_ports_async(
+            "/bin/sh",
+            common::MAX_BIND_ATTEMPTS,
+            deadline,
+            || {
+                async_attempts += 1;
+                if async_attempts == 1 {
+                    *async_started.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+                    Ok([first_async])
+                } else {
+                    Ok([second_async])
+                }
+            },
+            |&[p]| {
+                if p == first_async {
+                    vec![
+                        "-c".into(),
+                        script.into(),
+                        "_".into(),
+                        a_entered.display().to_string(),
+                        a_logged.display().to_string(),
+                        p.to_string(),
+                    ]
+                } else {
+                    vec!["-c".into(), clean_script.into()]
+                }
+            },
+            |&[p]| {
+                let a_entered = a_entered.clone();
+                let a_logged = a_logged.clone();
+                let started = *async_started.lock().unwrap_or_else(PoisonError::into_inner);
+                async move {
+                    if p == first_async {
+                        let _ = fs::write(&a_entered, b"go");
+                        let wait_end = Instant::now() + Duration::from_secs(4);
+                        while !a_logged.exists() {
+                            assert!(
+                                Instant::now() < wait_end,
+                                "async child never logged bind failure during final probe"
+                            );
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        while Instant::now() < started + past_deadline {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        tokio::task::yield_now().await;
+                        return None;
+                    }
+                    Some(())
+                }
+            },
+        ),
+    )
+    .await
+    .context("async final-probe bind failure test timed out")??;
+    assert_eq!(
+        async_attempts, 2,
+        "async helper must retry bind failure logged during final probe"
+    );
+    assert_eq!(async_bound, second_async);
+    Ok(())
+}
+
+#[tokio::test]
+async fn child_port_helper_reports_early_exit_during_final_probe() -> anyhow::Result<()> {
+    let script = "printf 'started 1 mock workers\\n'; \
+        i=0; while [ ! -f \"$1\" ] && [ \"$i\" -lt 400 ]; do sleep 0.01; i=$((i+1)); done; \
+        printf 'boom-on-stderr\\n' >&2; \
+        printf 'exiting-now\\n'; \
+        exit 3";
+    let read_buf =
+        |buf: &Arc<Mutex<String>>| buf.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let deadline = Duration::from_secs(2);
+    let past_deadline = Duration::from_millis(2_050);
+    let dir = tempfile::tempdir().context("tempdir")?;
+
+    // Blocking helper: child exits with non-bind status 3 while the final probe runs past deadline.
+    let s_entered = dir.path().join("es-entered");
+    let mut sync_attempts = 0usize;
+    let sync_started = Mutex::new(Instant::now());
+    let sync_err = common::start_mock_on_ports_with_stdout(
+        "/bin/sh",
+        common::MAX_BIND_ATTEMPTS,
+        deadline,
+        || {
+            sync_attempts += 1;
+            *sync_started.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+            common::free_ports::<1>()
+        },
+        |_| {
+            vec![
+                "-c".into(),
+                script.into(),
+                "_".into(),
+                s_entered.display().to_string(),
+            ]
+        },
+        |_, stdout| {
+            let _ = fs::write(&s_entered, b"go");
+            let wait_end = Instant::now() + Duration::from_secs(4);
+            while !read_buf(&stdout).contains("exiting-now") {
+                assert!(
+                    Instant::now() < wait_end,
+                    "sync child never reached exit marker; saw:\n{}",
+                    read_buf(&stdout)
+                );
+                thread::sleep(Duration::from_millis(2));
+            }
+            let started = *sync_started.lock().unwrap_or_else(PoisonError::into_inner);
+            while Instant::now() < started + past_deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            false
+        },
+    )
+    .err()
+    .expect("blocking non-bind exit during final probe must fail");
+    let sync_msg = format!("{sync_err:#}");
+    assert_eq!(
+        sync_attempts, 1,
+        "must not retry non-bind early exit: {sync_msg}"
+    );
+    assert!(
+        sync_msg.contains("exited before becoming ready"),
+        "must report early exit rather than timeout: {sync_msg}"
+    );
+    assert!(
+        sync_msg.contains("(exit status: 3)"),
+        "must carry exit status 3: {sync_msg}"
+    );
+    assert!(
+        sync_msg.contains("boom-on-stderr"),
+        "must carry child stderr: {sync_msg}"
+    );
+
+    // Async helper: child exits with non-bind status 3 while the final probe runs past deadline.
+    let a_entered = dir.path().join("ea-entered");
+    let mut async_attempts = 0usize;
+    let async_started = Arc::new(Mutex::new(Instant::now()));
+    let async_res = tokio::time::timeout(
+        Duration::from_secs(15),
+        common::start_mock_on_ports_async_with_stdout(
+            "/bin/sh",
+            common::MAX_BIND_ATTEMPTS,
+            deadline,
+            || {
+                async_attempts += 1;
+                *async_started.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+                common::free_ports::<1>()
+            },
+            |_| {
+                vec![
+                    "-c".into(),
+                    script.into(),
+                    "_".into(),
+                    a_entered.display().to_string(),
+                ]
+            },
+            |_, stdout| {
+                let a_entered = a_entered.clone();
+                let started = *async_started.lock().unwrap_or_else(PoisonError::into_inner);
+                async move {
+                    let _ = fs::write(&a_entered, b"go");
+                    let wait_end = Instant::now() + Duration::from_secs(4);
+                    while !read_buf(&stdout).contains("exiting-now") {
+                        assert!(
+                            Instant::now() < wait_end,
+                            "async child never reached exit marker; saw:\n{}",
+                            read_buf(&stdout)
+                        );
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    while Instant::now() < started + past_deadline {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    tokio::task::yield_now().await;
+                    None::<()>
+                }
+            },
+        ),
+    )
+    .await
+    .context("async early-exit final-probe test timed out")?;
+    let async_err = async_res
+        .err()
+        .expect("async non-bind exit during final probe must fail");
+    let async_msg = format!("{async_err:#}");
+    assert_eq!(
+        async_attempts, 1,
+        "must not retry non-bind early exit: {async_msg}"
+    );
+    assert!(
+        async_msg.contains("exited before becoming ready"),
+        "must report early exit rather than timeout: {async_msg}"
+    );
+    assert!(
+        async_msg.contains("(exit status: 3)"),
+        "must carry exit status 3: {async_msg}"
+    );
+    assert!(
+        async_msg.contains("boom-on-stderr"),
+        "must carry child stderr: {async_msg}"
+    );
     Ok(())
 }
 

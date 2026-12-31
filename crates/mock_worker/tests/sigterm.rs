@@ -33,6 +33,9 @@ fn binary() -> String {
 
 const DECODE_MS: &str = "20";
 
+/// The tests run one at a time: each hands free ports to its own process and
+/// checks tight drain-timing bounds, so keeping them serial avoids
+/// intra-process port collisions and CPU contention during drains.
 static SERIAL: Mutex<()> = Mutex::new(());
 
 fn addr(port: u16) -> SocketAddr {

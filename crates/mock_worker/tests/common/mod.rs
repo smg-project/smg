@@ -135,6 +135,10 @@ impl MockChild {
         self.child.id()
     }
 
+    pub fn stdout_handle(&self) -> Arc<Mutex<String>> {
+        Arc::clone(&self.stdout)
+    }
+
     pub fn stdout(&self) -> String {
         self.stdout
             .lock()
@@ -188,6 +192,50 @@ pub fn bind_failed_for_chosen(stdout: &str, ports: &[u16]) -> bool {
         .any(|p| stdout.contains(&format!("bind 127.0.0.1:{p} failed:")))
 }
 
+fn retry_if_bind_failed(
+    mock: &MockChild,
+    ports: &[u16],
+    attempt: usize,
+    max_attempts: usize,
+) -> anyhow::Result<bool> {
+    if !bind_failed_for_chosen(&mock.stdout(), ports) {
+        return Ok(false);
+    }
+    anyhow::ensure!(
+        attempt < max_attempts,
+        "mock-worker bind failed on chosen port(s) {ports:?} after {attempt} attempt(s)\nstdout:\n{}\nstderr:\n{}",
+        mock.stdout(),
+        mock.stderr()
+    );
+    Ok(true)
+}
+
+fn handle_deadline(
+    mock: &mut MockChild,
+    ports: &[u16],
+    attempt: usize,
+    max_attempts: usize,
+    deadline: Duration,
+) -> anyhow::Result<()> {
+    let exited = mock.child.try_wait().context("try_wait mock-worker")?;
+    mock.kill_and_wait();
+    if retry_if_bind_failed(mock, ports, attempt, max_attempts)? {
+        return Ok(());
+    }
+    if let Some(status) = exited {
+        anyhow::bail!(
+            "mock-worker exited before becoming ready ({status})\nstdout:\n{}\nstderr:\n{}",
+            mock.stdout(),
+            mock.stderr()
+        );
+    }
+    anyhow::bail!(
+        "mock-worker did not become ready on {ports:?} within {deadline:?}\nstdout:\n{}\nstderr:\n{}",
+        mock.stdout(),
+        mock.stderr()
+    )
+}
+
 fn check_attempt(
     mock: &mut MockChild,
     ports: &[u16],
@@ -202,13 +250,7 @@ fn check_attempt(
         if exited.is_none() {
             mock.kill_and_wait();
         }
-        anyhow::ensure!(
-            attempt < max_attempts,
-            "mock-worker bind failed on chosen port(s) {ports:?} after {attempt} attempt(s)\nstdout:\n{}\nstderr:\n{}",
-            mock.stdout(),
-            mock.stderr()
-        );
-        return Ok(true);
+        return retry_if_bind_failed(mock, ports, attempt, max_attempts);
     }
     if let Some(status) = exited {
         anyhow::bail!(
@@ -220,22 +262,20 @@ fn check_attempt(
     Ok(false)
 }
 
-pub fn http_ok_sync(port: u16, path: &str) -> bool {
+pub fn http_get_sync(port: u16, path: &str) -> Option<String> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(100)) else {
-        return false;
-    };
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(100)).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
     let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
-    if stream.write_all(req.as_bytes()).is_err() {
-        return false;
-    }
-    let mut buf = [0u8; 64];
-    stream
-        .read(&mut buf)
-        .ok()
-        .is_some_and(|n| String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200"))
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut buf = [0u8; 512];
+    let n = stream.read(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf[..n]).into_owned())
+}
+
+pub fn http_ok_sync(port: u16, path: &str) -> bool {
+    http_get_sync(port, path).is_some_and(|resp| resp.starts_with("HTTP/1.1 200"))
 }
 
 /// Starts `mock-worker` on ports from `pick`, retrying up to `max_attempts` only when stdout logs
@@ -244,9 +284,22 @@ pub fn start_mock_on_ports<const N: usize>(
     binary: &str,
     max_attempts: usize,
     deadline: Duration,
-    mut pick: impl FnMut() -> anyhow::Result<[u16; N]>,
+    pick: impl FnMut() -> anyhow::Result<[u16; N]>,
     args: impl Fn(&[u16; N]) -> Vec<String>,
     mut ready: impl FnMut(&[u16; N]) -> bool,
+) -> anyhow::Result<(MockChild, [u16; N])> {
+    start_mock_on_ports_with_stdout(binary, max_attempts, deadline, pick, args, |ports, _| {
+        ready(ports)
+    })
+}
+
+pub fn start_mock_on_ports_with_stdout<const N: usize>(
+    binary: &str,
+    max_attempts: usize,
+    deadline: Duration,
+    mut pick: impl FnMut() -> anyhow::Result<[u16; N]>,
+    args: impl Fn(&[u16; N]) -> Vec<String>,
+    mut ready: impl FnMut(&[u16; N], Arc<Mutex<String>>) -> bool,
 ) -> anyhow::Result<(MockChild, [u16; N])> {
     for attempt in 1..=max_attempts {
         let ports = pick()?;
@@ -257,18 +310,14 @@ pub fn start_mock_on_ports<const N: usize>(
                 break;
             }
             if mock.stdout().contains("started ")
-                && ready(&ports)
+                && ready(&ports, mock.stdout_handle())
                 && !bind_failed_for_chosen(&mock.stdout(), &ports)
             {
                 return Ok((mock, ports));
             }
             if Instant::now() >= end {
-                mock.kill_and_wait();
-                anyhow::bail!(
-                    "mock-worker did not become ready on {ports:?} within {deadline:?}\nstdout:\n{}\nstderr:\n{}",
-                    mock.stdout(),
-                    mock.stderr()
-                );
+                handle_deadline(&mut mock, &ports, attempt, max_attempts, deadline)?;
+                break;
             }
             thread::sleep(Duration::from_millis(10));
         }
@@ -282,9 +331,26 @@ pub async fn start_mock_on_ports_async<const N: usize, T, Fut>(
     binary: &str,
     max_attempts: usize,
     deadline: Duration,
-    mut pick: impl FnMut() -> anyhow::Result<[u16; N]>,
+    pick: impl FnMut() -> anyhow::Result<[u16; N]>,
     args: impl Fn(&[u16; N]) -> Vec<String>,
     mut ready: impl FnMut(&[u16; N]) -> Fut,
+) -> anyhow::Result<(MockChild, [u16; N], T)>
+where
+    Fut: std::future::Future<Output = Option<T>>,
+{
+    start_mock_on_ports_async_with_stdout(binary, max_attempts, deadline, pick, args, |ports, _| {
+        ready(ports)
+    })
+    .await
+}
+
+pub async fn start_mock_on_ports_async_with_stdout<const N: usize, T, Fut>(
+    binary: &str,
+    max_attempts: usize,
+    deadline: Duration,
+    mut pick: impl FnMut() -> anyhow::Result<[u16; N]>,
+    args: impl Fn(&[u16; N]) -> Vec<String>,
+    mut ready: impl FnMut(&[u16; N], Arc<Mutex<String>>) -> Fut,
 ) -> anyhow::Result<(MockChild, [u16; N], T)>
 where
     Fut: std::future::Future<Output = Option<T>>,
@@ -300,7 +366,9 @@ where
             let remaining = end.saturating_duration_since(Instant::now());
             if mock.stdout().contains("started ") && !remaining.is_zero() {
                 let probe = Duration::from_millis(100).min(remaining);
-                if let Ok(Some(v)) = tokio::time::timeout(probe, ready(&ports)).await {
+                if let Ok(Some(v)) =
+                    tokio::time::timeout(probe, ready(&ports, mock.stdout_handle())).await
+                {
                     if !bind_failed_for_chosen(&mock.stdout(), &ports) {
                         return Ok((mock, ports, v));
                     }
@@ -308,12 +376,8 @@ where
                 }
             }
             if Instant::now() >= end {
-                mock.kill_and_wait();
-                anyhow::bail!(
-                    "mock-worker did not become ready on {ports:?} within {deadline:?}\nstdout:\n{}\nstderr:\n{}",
-                    mock.stdout(),
-                    mock.stderr()
-                );
+                handle_deadline(&mut mock, &ports, attempt, max_attempts, deadline)?;
+                break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
