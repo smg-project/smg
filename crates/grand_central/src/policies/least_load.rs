@@ -155,9 +155,13 @@ impl LeastLoad {
         #[cfg(feature = "in-process")]
         sent.count_ended();
         Self {
-            kv_pressure_weight,
+            kv_pressure_weight: if kv_pressure_weight.is_finite() && kv_pressure_weight > 0.0 {
+                kv_pressure_weight
+            } else {
+                0.0
+            },
             mean_prefill_tokens: mean_prefill_tokens.max(1),
-            default_throughput: if default_throughput > 0.0 {
+            default_throughput: if default_throughput.is_finite() && default_throughput > 0.0 {
                 default_throughput
             } else {
                 1.0

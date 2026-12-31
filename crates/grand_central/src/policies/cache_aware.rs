@@ -3,10 +3,13 @@
 
 #[cfg(test)]
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::{
+    cell::RefCell,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+};
 
 use parking_lot::Mutex;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     document::spec::{
@@ -58,6 +61,10 @@ const WARMUP_MISS_BLOCKS: u32 = 4;
 const DIVERT_SHALLOW_SHARE: f32 = 0.5;
 
 const DIVERT_WINDOW_MICROS: u64 = 2_000_000;
+
+thread_local! {
+    static SIZES: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+}
 
 /// Tokens per block when the document names none: the block size of record of the common engines.
 const DEFAULT_BLOCK_SIZE: u32 = 16;
@@ -1269,7 +1276,6 @@ pub struct WarmupSlice {
     hits: AtomicU64,
     shallow_seen: AtomicBool,
     divert_until: Mutex<FxHashMap<WorkerId, u64>>,
-    sizes: Mutex<Vec<u32>>,
 }
 
 impl WarmupSlice {
@@ -1291,7 +1297,6 @@ impl WarmupSlice {
             hits: AtomicU64::new(0),
             shallow_seen: AtomicBool::new(false),
             divert_until: Mutex::new(FxHashMap::default()),
-            sizes: Mutex::new(Vec::new()),
         }
     }
 
@@ -1321,11 +1326,13 @@ impl WarmupSlice {
     }
 
     /// The upper median, so one emptied worker does not drag the level down.
-    fn fleet_level(&self, column: &[AffinityFacts]) -> u32 {
-        let mut sizes = self.sizes.lock();
-        sizes.clear();
-        sizes.extend(column.iter().map(|held| held.indexed_blocks));
-        WarmUpRule::level(&mut sizes)
+    fn fleet_level(column: &[AffinityFacts]) -> u32 {
+        SIZES.with_borrow_mut(|sizes| {
+            sizes.clear();
+            sizes.reserve_exact(column.len());
+            sizes.extend(column.iter().map(|held| held.indexed_blocks));
+            WarmUpRule::level(sizes)
+        })
     }
 
     #[inline(never)]
@@ -1413,7 +1420,7 @@ impl WarmupSlice {
             return None;
         }
         let (level, thin_any) = if self.is_thin(smallest, largest) {
-            let level = self.fleet_level(column);
+            let level = Self::fleet_level(column);
             (level, self.is_thin(smallest, level))
         } else {
             (0, false)
@@ -1556,9 +1563,17 @@ impl Lifecycle for WarmupSlice {
                 self.divert_until.lock().remove(id);
             }
             Membership::Snapshot(ids) => {
+                if ids.is_empty() {
+                    self.divert_until.lock().clear();
+                    return;
+                }
+                if self.divert_until.lock().is_empty() {
+                    return;
+                }
+                let live: FxHashSet<WorkerId> = ids.iter().copied().collect();
                 self.divert_until
                     .lock()
-                    .retain(|worker, _| ids.contains(worker));
+                    .retain(|worker, _| live.contains(worker));
             }
             Membership::Added(_) | Membership::Relabelled(_) | Membership::Left { .. } => {}
         }

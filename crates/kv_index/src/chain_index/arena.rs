@@ -584,6 +584,22 @@ impl WordArena {
         count
     }
 
+    #[inline(always)]
+    pub(super) fn read_partial_table_into(&self, table: u32, out: &mut [u64]) -> Option<usize> {
+        let mut count = 0usize;
+        let (_, used) = self.partials_shape(table);
+        for slot in self.words(table + 2, used) {
+            // Acquire pairs with partial_remove's Release TOMB; re-read sees promotion.
+            let entry = slot.load(Ordering::Acquire);
+            if entry != 0 && entry != TOMB {
+                let dst = out.get_mut(count)?;
+                *dst = entry;
+                count += 1;
+            }
+        }
+        Some(count)
+    }
+
     pub(super) fn partial_entries(&self, table: u32) -> Vec<(u32, u32)> {
         if table == NONE {
             return Vec::new();
