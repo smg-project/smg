@@ -615,7 +615,7 @@ impl Generation for RoutingSnapshot {
             .collect();
         let http_urls = ranks[RoutingPool::HttpRegular.index()].keys();
         let mut http_urls: Vec<&str> = http_urls.copied().collect();
-        http_urls.sort_unstable_by_key(|url| (url_fingerprint(url), *url));
+        http_urls.sort_by_cached_key(|url| (url_fingerprint(url), *url));
         let http_urls = http_urls.into_iter().map(Into::into);
         let http_places = http_urls.zip(0..).collect();
         let ranks = ranks.map(|engines| {
@@ -1012,6 +1012,7 @@ mod tests {
         ];
         let list = RoutingSnapshot::of(workers.clone().into());
         workers.reverse();
+        workers[1].set_status(WorkerStatus::NotReady);
         let turned = RoutingSnapshot::of(workers.clone().into());
         for count in 0..=4 {
             let first = |list: &RoutingSnapshot| -> Vec<bool> {
