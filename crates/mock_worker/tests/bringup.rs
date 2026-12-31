@@ -1219,6 +1219,39 @@ fn child_port_helper_whole_http_reader_and_owner_decision() -> anyhow::Result<()
         .is_ok(),
         "refused/reset connection must count as not ours"
     );
+
+    // (iv) Oversized response without EOF stops at max_bytes well before the time limit.
+    let cap_listener = TcpListener::bind("127.0.0.1:0").context("bind cap listener")?;
+    let cap_port = cap_listener.local_addr()?.port();
+    let (cap_done_tx, cap_done_rx) = mpsc::channel();
+    let cap_server = thread::spawn(move || {
+        if let Ok((mut stream, _)) = cap_listener.accept() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
+            let mut req = [0u8; 256];
+            let _ = stream.read(&mut req);
+            let _ = stream.write_all(&vec![b'x'; 8192]);
+            let _ = stream.flush();
+            let _ = cap_done_rx.recv_timeout(Duration::from_secs(6));
+        }
+    });
+    let cap_started = Instant::now();
+    let cap_res = common::http_get_whole_sync(cap_port, "/v1/models", Duration::from_secs(5), 4096);
+    let cap_elapsed = cap_started.elapsed();
+    let _ = cap_done_tx.send(());
+    let _ = cap_server.join();
+    match cap_res {
+        common::HttpProbe::Incomplete(why) => {
+            assert!(
+                why.contains("exceeded 4096 bytes"),
+                "oversized stream must report byte cap, got: {why}"
+            );
+        }
+        other => panic!("oversized stream must yield Incomplete, got {other:?}"),
+    }
+    assert!(
+        cap_elapsed < Duration::from_secs(4),
+        "oversized stream must stop at byte cap well before the 5 s limit; took {cap_elapsed:?}"
+    );
     Ok(())
 }
 
