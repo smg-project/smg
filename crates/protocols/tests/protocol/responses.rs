@@ -5348,9 +5348,13 @@ fn codex_additional_tools_and_agent_message_round_trip_and_validate() {
     request
         .validate()
         .expect("Codex subagent request should validate");
+    let routing = request.extract_text_for_routing();
+    let prefix = routing
+        .strip_suffix(" Base instructions Reply with OK-SUBAGENT.")
+        .expect("the developer and agent messages follow the inline tools");
     assert_eq!(
-        request.extract_text_for_routing(),
-        "Base instructions Reply with OK-SUBAGENT."
+        serde_json::from_str::<serde_json::Value>(prefix).expect("serialized additional tools"),
+        body["input"][0]["tools"]
     );
 
     let wire = to_value_exact(&request).expect("serialize request");

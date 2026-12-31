@@ -10308,6 +10308,59 @@ mod tests {
         assert!(text_a.ends_with(" hi"));
     }
 
+    #[test]
+    fn routing_excludes_credentials_without_changing_the_wire_request() {
+        // Exercise each kind in isolation so another tool cannot trigger
+        // sanitization on its behalf.
+        for tool in [
+            serde_json::json!({
+                "type": "mcp", "server_label": "docs", "server_url": "https://docs.example",
+                "authorization": "Bearer secret-a"
+            }),
+            serde_json::json!({
+                "type": "mcp", "server_label": "docs", "server_url": "https://docs.example",
+                "headers": {"X-Api-Key": "secret-a"}
+            }),
+            serde_json::json!({
+                "type": "shell", "environment": {
+                    "type": "container_auto", "network_policy": {
+                        "type": "allowlist", "allowed_domains": ["docs.example"],
+                        "domain_secrets": [{"domain":"docs.example","name":"TOKEN","value":"secret-a"}]
+                    }
+                }
+            }),
+            serde_json::json!({
+                "type": "code_interpreter", "container": {
+                    "type": "auto", "network_policy": {
+                        "type": "allowlist", "allowed_domains": ["docs.example"],
+                        "domain_secrets": [{"domain":"docs.example","name":"TOKEN","value":"secret-a"}]
+                    }
+                }
+            }),
+        ] {
+            let make_request = |value: Value| {
+                serde_json::from_value::<ResponsesRequest>(serde_json::json!({
+                    "model": "m", "tools": [value, {"type": "function", "name": "lookup"}],
+                    "instructions": "Use docs.", "input": "hi"
+                }))
+                .expect("valid response tools")
+            };
+            let req = make_request(tool.clone());
+            let wire = serde_json::to_value(&req).unwrap();
+            assert_eq!(wire["tools"][0], tool);
+            let text = req.extract_text_for_routing();
+            let rotated = tool.to_string().replace("secret-a", "secret-b");
+            let other = make_request(serde_json::from_str(&rotated).unwrap());
+            assert_eq!(text, other.extract_text_for_routing());
+            assert_eq!(serde_json::to_value(&req).unwrap(), wire);
+            for field in ["authorization", "headers", "domain_secrets", "secret-a"] {
+                assert!(!text.contains(field));
+            }
+            assert!(text.contains("docs.example") && text.contains("lookup"));
+            assert!(text.ends_with(" Use docs. hi"));
+        }
+    }
+
     /// Text-only content takes the text parts and refuses any other part,
     /// naming the first part it cannot carry.
     #[test]
