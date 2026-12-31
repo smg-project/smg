@@ -1,3 +1,9 @@
+#[path = "../common/counting_alloc.rs"]
+pub(crate) mod counting_alloc;
+
+#[global_allocator]
+static GLOBAL: counting_alloc::Counting = counting_alloc::Counting;
+
 use std::{
     future::Future,
     io::{self, Read, Write},
