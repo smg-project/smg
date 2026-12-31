@@ -9,20 +9,22 @@ use rustc_hash::FxHashMap;
 use smg_worker::{
     identity::basic::Worker,
     inference_pool::{is_inference_pool_spec, INFERENCE_POOL_LABEL},
+    labels::SHADOW_LABEL,
     worker::{WorkerSpec, WorkerStatus},
 };
 
 use super::overlap::{set, unset, NUMBERS};
 use crate::document::spec::{AppliedSpec, Digest, PeerReadSpec};
 
-/// Workers that read from each other: one identity, one `InferencePool`, one value of the label and
-/// one side of a `shadow`.
+/// Workers that read from each other: one identity, one `InferencePool`, one value of the label,
+/// one side of a `shadow` and one set of shadow workers.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PeerGroup {
     pub(super) identity: Arc<str>,
     pub(super) inference_pool: Option<String>,
     pub(super) domain: Option<(String, String)>,
     pub(super) side: Side,
+    pub(super) shadow_set: Option<String>,
 }
 
 /// The digest of the sets that a spec's `shadow`s name, and whether the worker is of one.
@@ -158,6 +160,7 @@ pub(super) fn group_of(reads: &PeerReadSpec, worker: &dyn Worker, side: Side) ->
         inference_pool: pooled.and_then(|key| spec.labels.get(key)).cloned(),
         domain,
         side,
+        shadow_set: spec.labels.get(SHADOW_LABEL).cloned(),
     })
 }
 

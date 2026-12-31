@@ -514,7 +514,7 @@ fn a_token_tree_fused_hit_uses_inline_path_without_path_heap_alloc() {
     };
 
     let owner = "http://inline-0:8000";
-    for hops in [1usize, 2, 8] {
+    for hops in [1usize, 2] {
         let (tree, prompt) = make_chain(hops, 1000);
         let _ = tree.match_and_insert_with(&prompt, |_| Some(owner));
         let (calls, bytes) = counted_bytes(|| {
@@ -528,26 +528,33 @@ fn a_token_tree_fused_hit_uses_inline_path_without_path_heap_alloc() {
         );
     }
 
-    // 8-hop warm hit with > MATCHED_TENANTS_CAP owners also allocates only matched_tenants.
-    let (multi_tree, multi_prompt) = make_chain(8, 2000);
+    // 2-hop warm hit with > MATCHED_TENANTS_CAP owners also allocates only matched_tenants.
+    let (multi_tree, multi_prompt) = make_chain(2, 2000);
     for i in 1..(MATCHED_TENANTS_CAP + 4) {
         multi_tree.insert_tokens(&multi_prompt, &format!("http://inline-{i}:8000"));
     }
     let _ = multi_tree.match_and_insert_with(&multi_prompt, |_| Some(owner));
     let (multi_calls, multi_bytes) = counted_bytes(|| {
         let res = multi_tree.match_and_insert_with(&multi_prompt, |_| Some(owner));
-        assert_eq!(res.matched_token_count, 8 * 16);
+        assert_eq!(res.matched_token_count, 2 * 16);
         assert_eq!(res.matched_tenants.len(), MATCHED_TENANTS_CAP);
     });
     assert!(
         multi_calls <= 1 && multi_bytes < 256,
-        "8-hop multi-owner warm hit allocated {multi_calls} times ({multi_bytes} bytes), expected <= 1 call and < 256 B"
+        "2-hop multi-owner warm hit allocated {multi_calls} times ({multi_bytes} bytes), expected <= 1 call and < 256 B"
     );
 
-    // 12-hop overflow path still matches cleanly.
-    let (deep_tree, deep_prompt) = make_chain(12, 3000);
-    let deep = deep_tree.match_and_insert_with(&deep_prompt, |_| Some(owner));
-    assert_eq!(deep.matched_token_count, 12 * 16);
+    // 17-hop warm hit spills once at cap 16 (2 allocs total: matched_tenants + single overflow Vec).
+    let (deep_tree, deep_prompt) = make_chain(17, 3000);
+    let _ = deep_tree.match_and_insert_with(&deep_prompt, |_| Some(owner));
+    let (deep_calls, _) = counted_bytes(|| {
+        let deep = deep_tree.match_and_insert_with(&deep_prompt, |_| Some(owner));
+        assert_eq!(deep.matched_token_count, 17 * 16);
+    });
+    assert!(
+        deep_calls <= 2,
+        "17-hop warm hit allocated {deep_calls} times, expected <= 2 (single overflow Vec + matched_tenants)"
+    );
 }
 
 #[test]

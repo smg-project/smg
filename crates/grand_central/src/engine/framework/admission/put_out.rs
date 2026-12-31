@@ -1065,7 +1065,16 @@ impl LoadLimits {
                 deferred.set(true);
                 return false;
             }
-            now_lacking == lacking && self.gives(listed, (lacking, untaken()), level, arrival)
+            if now_lacking != lacking {
+                return false;
+            }
+            // Turns before members, as in `fits`, and again after: a scan panic may close one.
+            let now_untaken = untaken();
+            let (after, unbook) = self.lacking_checked(level);
+            unbook.then(|| deferred.set(true));
+            !unbook
+                && after == lacking
+                && self.gives(listed, (lacking, now_untaken), level, arrival)
         };
         let Some(out) = list.put_out_held(floor, band, serves, holds) else {
             return if deferred.get() {

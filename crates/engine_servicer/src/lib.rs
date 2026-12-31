@@ -56,7 +56,7 @@ pub use kv_events::{
     SubFrameStream, ZmqFrameTransport,
 };
 pub use server::init_tracing;
-pub(crate) use server::{lock, record_error, ServerThread, SharedError, Shutdown, STOP_MARGIN};
+pub(crate) use server::{record_error, ServerThread, SharedError, Shutdown, STOP_MARGIN};
 pub use servicer_config::ServicerConfig;
 pub use sglang::{
     SglangMediaProcessor, SglangModelInfo, SglangServicerConfig, SglangServicerServer,

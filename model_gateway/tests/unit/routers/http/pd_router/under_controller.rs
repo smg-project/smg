@@ -20,7 +20,7 @@ use tokio::sync::{oneshot, Notify};
 
 use super::{
     own_binding::{keyed_by_binding, stating, KEYED_ROWS},
-    tests::{create_test_pd_router, spawn_recording_stub, spawn_stub},
+    tests::{pd_router_without_engine, spawn_recording_stub, spawn_stub},
     *,
 };
 use crate::{
@@ -1549,9 +1549,9 @@ async fn a_gateway_under_no_controller_asks_nothing_for_a_pair() {
         let decider = own.decider(&router.policy_registry);
         matches!(decider, placement::Decider::Controller(_))
     };
-    let classic = create_test_pd_router();
-    assert!(classic.policy_registry.engine().is_none());
-    assert!(!asks(&classic), "a classic gateway");
+    let engineless = pd_router_without_engine();
+    assert!(engineless.policy_registry.engine().is_none());
+    assert!(!asks(&engineless), "a gateway with no engine");
 
     let (app, router) = pair_gateway(None).await;
     assert!(app.policy_registry.engine().is_some(), "the engine runs");

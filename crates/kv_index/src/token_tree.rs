@@ -1007,28 +1007,17 @@ struct ReplayStep {
     end: usize,
 }
 
-const INLINE_REST_CAP: usize = 6;
+const INLINE_PATH_CAP: usize = 2;
+const OVERFLOW_INITIAL_CAP: usize = 16;
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "stack-inline tail avoids heap allocation up to 8 hops while keeping Empty init/drop to one tag"
-)]
-enum InlineRest {
-    Empty,
-    Inline {
-        slots: [Option<ReplayStep>; INLINE_REST_CAP],
-        len: usize,
-        overflow: Vec<ReplayStep>,
-    },
-}
-
-/// Stack-inline replay path for `match_and_insert_inner`: 0..=2 hops touch only `first`/`second`
-/// without zeroing or dropping the 6-slot tail; 3..=8 hops stay inline and >8 spill to `overflow`.
+/// Stack-inline replay path for `match_and_insert_inner`: 0..=2 hops stay inline in `first` and
+/// `second` with zero heap allocations; 3+ hops spill into `overflow` starting at capacity 16
+/// (covering up to 18 hops in one allocation without reallocating).
 struct InlinePath {
     len: usize,
     first: Option<ReplayStep>,
     second: Option<ReplayStep>,
-    rest: InlineRest,
+    overflow: Vec<ReplayStep>,
 }
 
 const EMPTY_PATH: InlinePath = InlinePath::new();
@@ -1040,7 +1029,7 @@ impl InlinePath {
             len: 0,
             first: None,
             second: None,
-            rest: InlineRest::Empty,
+            overflow: Vec::new(),
         }
     }
 
@@ -1054,32 +1043,17 @@ impl InlinePath {
         match idx {
             0 => self.first.as_ref(),
             1 => self.second.as_ref(),
-            _ => self.get_rest(idx - 2),
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn get_rest(&self, idx: usize) -> Option<&ReplayStep> {
-        match &self.rest {
-            InlineRest::Empty => None,
-            InlineRest::Inline {
-                slots,
-                len,
-                overflow,
-            } => {
-                if idx < *len {
-                    slots[idx].as_ref()
-                } else {
-                    overflow.get(idx - *len)
-                }
-            }
+            _ => self.overflow.get(idx - INLINE_PATH_CAP),
         }
     }
 
     #[inline(always)]
     fn last(&self) -> Option<&ReplayStep> {
-        self.len.checked_sub(1).and_then(|i| self.get(i))
+        match self.len {
+            1 => self.first.as_ref(),
+            2 => self.second.as_ref(),
+            _ => self.overflow.last(),
+        }
     }
 
     #[inline(always)]
@@ -1087,37 +1061,20 @@ impl InlinePath {
         match self.len {
             0 => self.first = Some(step),
             1 => self.second = Some(step),
-            _ => self.push_rest(step),
+            _ => {
+                if self.overflow.len() == self.overflow.capacity() {
+                    Self::grow_overflow(&mut self.overflow);
+                }
+                self.overflow.push(step);
+            }
         }
         self.len += 1;
     }
 
     #[cold]
     #[inline(never)]
-    fn push_rest(&mut self, step: ReplayStep) {
-        match &mut self.rest {
-            InlineRest::Empty => {
-                let mut slots = [const { None }; INLINE_REST_CAP];
-                slots[0] = Some(step);
-                self.rest = InlineRest::Inline {
-                    slots,
-                    len: 1,
-                    overflow: Vec::new(),
-                };
-            }
-            InlineRest::Inline {
-                slots,
-                len,
-                overflow,
-            } => {
-                if let Some(slot) = slots.get_mut(*len) {
-                    *slot = Some(step);
-                    *len += 1;
-                } else {
-                    overflow.push(step);
-                }
-            }
-        }
+    fn grow_overflow(overflow: &mut Vec<ReplayStep>) {
+        overflow.reserve(overflow.len().max(OVERFLOW_INITIAL_CAP));
     }
 
     #[inline(always)]
@@ -1126,34 +1083,10 @@ impl InlinePath {
             0 => return None,
             1 => self.first.take(),
             2 => self.second.take(),
-            _ => self.pop_rest(),
+            _ => self.overflow.pop(),
         };
         self.len -= 1;
         step
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn pop_rest(&mut self) -> Option<ReplayStep> {
-        match &mut self.rest {
-            InlineRest::Empty => None,
-            InlineRest::Inline {
-                slots,
-                len,
-                overflow,
-            } => {
-                if !overflow.is_empty() {
-                    return overflow.pop();
-                }
-                let idx = len.checked_sub(1)?;
-                *len = idx;
-                let step = slots[idx].take();
-                if idx == 0 {
-                    self.rest = InlineRest::Empty;
-                }
-                step
-            }
-        }
     }
 
     #[inline(always)]

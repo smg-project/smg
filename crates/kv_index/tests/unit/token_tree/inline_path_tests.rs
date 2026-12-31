@@ -64,7 +64,7 @@ fn inline_path_matches_vec_across_empty_inline_and_overflow_depths() {
     assert_eq!(PathPrefix::EMPTY.len(), 0);
     assert!(PathPrefix::EMPTY.get(0).is_none());
 
-    for depth in [1usize, 2, 3, 7, 8, 9, 12, 24] {
+    for depth in [1usize, 2, 3, 8, 9, 17, 18, 19, 24, 36] {
         let mut path = InlinePath::new();
         let mut expected_keys = Vec::with_capacity(depth);
         for id in 0..depth {
@@ -79,16 +79,16 @@ fn inline_path_matches_vec_across_empty_inline_and_overflow_depths() {
             );
         }
         assert_eq!(path.len(), depth);
-        if depth <= 8 {
+        if depth <= INLINE_PATH_CAP {
             assert!(
-                matches!(path.rest, InlineRest::Empty)
-                    || matches!(&path.rest, InlineRest::Inline { overflow, .. } if overflow.is_empty()),
+                path.overflow.is_empty() && path.overflow.capacity() == 0,
                 "depth={depth} must stay stack-inline"
             );
         } else {
+            assert_eq!(path.overflow.len(), depth - INLINE_PATH_CAP);
             assert!(
-                matches!(&path.rest, InlineRest::Inline { overflow, .. } if overflow.len() == depth - 8),
-                "depth={depth} must spill excess into overflow"
+                path.overflow.capacity() >= OVERFLOW_INITIAL_CAP,
+                "depth={depth} must reserve at least {OVERFLOW_INITIAL_CAP} on first spill"
             );
         }
         let pref = path.prefix(depth - 1);
@@ -142,7 +142,7 @@ fn match_and_insert_exact_parity_across_zero_inline_and_overflow_hops() {
         2 * PAGE_SIZE
     );
 
-    for hops in [1usize, 2, 3, 7, 8, 9, 12, 24] {
+    for hops in [1usize, 2, 3, 8, 9, 17, 18, 19, 24] {
         let tree = TokenTree::new();
         let prompt = build_hops(&tree, hops, "w1", 5_000);
         let nodes = collect_chain_nodes(&tree, &prompt);
@@ -187,9 +187,9 @@ fn match_and_insert_exact_parity_across_zero_inline_and_overflow_hops() {
 
 #[test]
 fn overflow_path_lfu_retry_and_lost_edge_replay_credit_exact_hits() {
-    const HOPS: usize = 12;
+    const HOPS: usize = 22;
 
-    // 1. Direct RetryInsert with 12-hop InlinePath (> INLINE_PATH_CAP) avoids double-crediting LFU.
+    // 1. Direct RetryInsert with 22-hop InlinePath (> 18 inline cap) avoids double-crediting LFU.
     let tree = TokenTree::with_config(PAGE_SIZE, EvictionPolicy::Lfu);
     let prompt = build_hops(&tree, HOPS, "w1", 6_000);
     let nodes = collect_chain_nodes(&tree, &prompt);
@@ -228,8 +228,8 @@ fn overflow_path_lfu_retry_and_lost_edge_replay_credit_exact_hits() {
         );
     }
 
-    // 2. LostEdge at hop 10 (inside overflow) via retry_insert_from_root preserves LFU counts on
-    //    hops 0..10 while crediting hops 10..12 exactly once.
+    // 2. LostEdge at hop 20 (inside overflow) via retry_insert_from_root preserves LFU counts on
+    //    hops 0..20 while crediting hops 20..22 exactly once.
     let tree2 = TokenTree::with_config(PAGE_SIZE, EvictionPolicy::Lfu);
     let prompt2 = build_hops(&tree2, HOPS, "w1", 7_000);
     let nodes2 = collect_chain_nodes(&tree2, &prompt2);
@@ -254,14 +254,14 @@ fn overflow_path_lfu_retry_and_lost_edge_replay_credit_exact_hits() {
         next_timestamp(),
         true,
         PAGE_SIZE,
-        replayed.prefix(10),
+        replayed.prefix(20),
     );
     for (i, node) in nodes2.iter().enumerate() {
-        let expected = if i < 10 { 0 } else { 1 };
+        let expected = if i < 20 { 0 } else { 1 };
         assert_eq!(
             node.hit_count.load(Ordering::Relaxed),
             expected,
-            "hop {i} LFU count after retry_insert_from_root(replayed_len=10)"
+            "hop {i} LFU count after retry_insert_from_root(replayed_len=20)"
         );
     }
 }
@@ -308,7 +308,7 @@ fn touch_any_tenant_hit_skips_write_lock_and_miss_refreshes_cache() {
 fn concurrent_deep_hits_and_evictions_keep_exact_accounting() {
     for policy in [EvictionPolicy::Lru, EvictionPolicy::Lfu] {
         let tree = TokenTree::with_config(PAGE_SIZE, policy);
-        let prompt = build_hops(&tree, 10, "w0", 8_000);
+        let prompt = build_hops(&tree, 20, "w0", 8_000);
         for w in 1..4 {
             tree.insert_tokens(&prompt, &format!("w{w}"));
         }
