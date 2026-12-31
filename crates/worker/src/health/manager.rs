@@ -22,7 +22,7 @@ use tokio::{
     task::JoinHandle,
 };
 use tonic::Code;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, warn, warn_span, Instrument};
 
 use crate::{
     connection::{
@@ -1980,6 +1980,10 @@ async fn read_kv_engine_id(worker: &dyn Worker) -> Result<Option<String>, String
     policy_current()?;
     connection
         .kv_engine_id()
+        .instrument(warn_span!(
+            "server_info",
+            worker = %worker.redacted_url()
+        ))
         .await
         .map_err(|e| format!("Failed to fetch gRPC server info: {e}"))
 }

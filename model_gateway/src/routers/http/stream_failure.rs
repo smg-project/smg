@@ -173,6 +173,12 @@ impl RelaySource {
         }
     }
 
+    pub(crate) fn skip_mirror_oversized(&mut self) {
+        if let Some(mirror) = self.mirror.take() {
+            mirror.oversized();
+        }
+    }
+
     pub(crate) fn worker(&self) -> &dyn Worker {
         self.worker.as_ref()
     }

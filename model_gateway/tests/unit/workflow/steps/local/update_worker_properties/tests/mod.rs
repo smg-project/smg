@@ -26,7 +26,10 @@ use wfaas::WorkflowInstanceId;
 
 use super::*;
 use crate::{
-    app_context::{testing::app_context_for_tests, AppContext},
+    app_context::{
+        testing::{app_context_for_tests, classic_app_context},
+        AppContext,
+    },
     config::RouterConfig,
     routers::{
         common::{
@@ -158,12 +161,13 @@ fn step_succeeds(result: WorkflowResult<StepResult>) {
 }
 
 #[tokio::test]
-async fn a_connected_group_with_unchanged_labels_installs_its_ranks_in_the_policy() {
+async fn classic_a_connected_group_with_unchanged_labels_installs_its_ranks_in_the_policy() {
     use smg_worker::test_support::connected_zmq_group;
 
     use crate::workflow::steps::local::UpdatePoliciesForWorkerStep;
     let worker = connected_zmq_group("ipc:///tmp/smg-unchanged-labels", 2);
-    let host = make_app_context(std::slice::from_ref(&worker));
+    let host = classic_app_context(RouterConfig::default());
+    host.worker_registry.register(Arc::clone(&worker)).unwrap();
     let mut context = make_refresh_context(Arc::clone(&host), Arc::clone(&worker), HashMap::new());
     step_succeeds(UpdateWorkerPropertiesStep.execute(&mut context).await);
     let ranks = context.data.updated_workers.clone().unwrap();
@@ -579,9 +583,17 @@ async fn a_rank_worker_refresh_with_non_finite_dp_size_preserves_attention_dp_wi
     use std::collections::BTreeMap;
 
     use prost_types::{value::Kind, Struct, Value};
-    use smg_grpc_client::{engine_labels::ServerInfo, sglang_proto};
+    use smg_grpc_client::{engine_labels::ServerInfo, sglang_proto, tokenspeed_proto};
+    use smg_worker::connection::engine::{
+        AdminAnswer, EngineConnectError, EngineConnector, HealthAnswer, LoadRecordStream, ZmqLink,
+    };
 
-    let sglang_labels = |nums: &[(&str, f64)], enable_dp_attention: bool| {
+    use crate::{
+        routers::grpc::backend_client::{server_info_to_labels, track_rejected_dp_width},
+        workflow::steps::local::rediscover_labels::RediscoverLabelsStep,
+    };
+
+    let sglang_info = |nums: &[(&str, f64)], enable_dp_attention: bool| {
         let mut fields: BTreeMap<String, Value> = nums
             .iter()
             .map(|&(k, v)| {
@@ -603,7 +615,129 @@ async fn a_rank_worker_refresh_with_non_finite_dp_size_preserves_attention_dp_wi
             server_args: Some(Struct { fields }),
             ..Default::default()
         }))
-        .to_labels()
+    };
+
+    let run_grpc_refresh = |app_ctx: Arc<AppContext>, worker: Arc<dyn Worker>, info: ServerInfo| async move {
+        struct InfoConn(Arc<ServerInfo>);
+        impl std::fmt::Debug for InfoConn {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("InfoConn")
+            }
+        }
+        #[async_trait]
+        impl EngineConnection for InfoConn {
+            fn carries_admin_calls(&self) -> bool {
+                false
+            }
+            fn is_alive(&self) -> bool {
+                true
+            }
+            async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn get_loads(
+                &self,
+            ) -> Result<openai_protocol::worker::WorkerLoadResponse, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn flush_cache(&self, _: f32) -> Result<AdminAnswer, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn start_profile(
+                &self,
+                _: &openai_protocol::worker::ProfileOptions,
+            ) -> Result<AdminAnswer, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn stop_profile(&self) -> Result<AdminAnswer, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn model_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+                Ok(HashMap::from([(
+                    "model_path".to_string(),
+                    "org/model".to_string(),
+                )]))
+            }
+            async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+                let mut labels = server_info_to_labels(self.0.as_ref());
+                // Also verify a spoofed marker from outside is stripped unless really rejected.
+                labels.insert(REJECTED_DP_WIDTH_MARKER.to_string(), "spoofed".to_string());
+                Ok(labels)
+            }
+            async fn subscribe_kv_events(
+                &self,
+                _: u64,
+            ) -> Result<tonic::Streaming<smg_worker::common_proto::KvEventBatch>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+        struct InfoConnector(Arc<ServerInfo>);
+        impl std::fmt::Debug for InfoConnector {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("InfoConnector")
+            }
+        }
+        #[async_trait]
+        impl EngineConnector for InfoConnector {
+            async fn connect_grpc(
+                &self,
+                _: &str,
+                _: RuntimeType,
+            ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
+                Ok(Arc::new(InfoConn(Arc::clone(&self.0))))
+            }
+            async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+                Err("unused".to_string())
+            }
+            async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let probe_ctx = Arc::new(
+            AppContext::from_config_with_extensions(
+                RouterConfig::default(),
+                2,
+                None,
+                None,
+                Some(Arc::new(InfoConnector(Arc::new(info)))),
+                None,
+            )
+            .await
+            .expect("probe app context"),
+        );
+        probe_ctx
+            .worker_registry
+            .register(Arc::clone(&worker))
+            .expect("register worker in probe context");
+        let mut rediscover =
+            make_refresh_context(Arc::clone(&probe_ctx), Arc::clone(&worker), HashMap::new());
+        rediscover.data.fresh_engine_labels = None;
+        step_succeeds(RediscoverLabelsStep.execute(&mut rediscover).await);
+        let fresh = rediscover
+            .data
+            .fresh_engine_labels
+            .expect("rediscover populates fresh labels");
+        let mut refresh = make_refresh_context(Arc::clone(&app_ctx), Arc::clone(&worker), fresh);
+        step_succeeds(UpdateWorkerPropertiesStep.execute(&mut refresh).await);
+        let updated = app_ctx
+            .worker_registry
+            .get_by_url(worker.url())
+            .expect("worker stays registered");
+        assert!(!updated
+            .metadata()
+            .spec
+            .labels
+            .contains_key(REJECTED_DP_WIDTH_MARKER));
+        assert!(!updated
+            .metadata()
+            .discovered_labels
+            .contains_key(REJECTED_DP_WIDTH_MARKER));
+        updated
     };
 
     let initial = labels_of(&[
@@ -638,20 +772,19 @@ async fn a_rank_worker_refresh_with_non_finite_dp_size_preserves_attention_dp_wi
     let app_ctx = make_app_context(&[Arc::clone(&worker), Arc::clone(&single)]);
 
     // Refresh 1: dp_size=NaN alongside valid attn_dp_size=4 must keep 32 slots/rank (not 128).
-    let fresh_nan_dp = sglang_labels(
-        &[
-            ("dp_size", f64::NAN),
-            ("attn_dp_size", 4.0),
-            ("max_running_requests", 128.0),
-        ],
-        false,
-    );
-    let mut refresh = make_refresh_context(Arc::clone(&app_ctx), Arc::clone(&worker), fresh_nan_dp);
-    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut refresh).await);
-    let w1 = app_ctx
-        .worker_registry
-        .get_by_url(worker.url())
-        .expect("rank stays registered");
+    let w1 = run_grpc_refresh(
+        Arc::clone(&app_ctx),
+        Arc::clone(&worker),
+        sglang_info(
+            &[
+                ("dp_size", f64::NAN),
+                ("attn_dp_size", 4.0),
+                ("max_running_requests", 128.0),
+            ],
+            false,
+        ),
+    )
+    .await;
     assert_eq!(w1.max_running_requests(), Some(32));
     assert_eq!(
         w1.metadata()
@@ -663,20 +796,19 @@ async fn a_rank_worker_refresh_with_non_finite_dp_size_preserves_attention_dp_wi
     );
 
     // Refresh 2: repeated dp_size=NaN with a new 256 window still divides by preserved attn_dp_size=4.
-    let fresh_nan_dp_256 = sglang_labels(
-        &[
-            ("dp_size", f64::NAN),
-            ("attn_dp_size", 4.0),
-            ("max_running_requests", 256.0),
-        ],
-        false,
-    );
-    let mut refresh = make_refresh_context(Arc::clone(&app_ctx), Arc::clone(&w1), fresh_nan_dp_256);
-    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut refresh).await);
-    let w2 = app_ctx
-        .worker_registry
-        .get_by_url(worker.url())
-        .expect("rank stays registered");
+    let w2 = run_grpc_refresh(
+        Arc::clone(&app_ctx),
+        Arc::clone(&w1),
+        sglang_info(
+            &[
+                ("dp_size", f64::NAN),
+                ("attn_dp_size", 4.0),
+                ("max_running_requests", 256.0),
+            ],
+            false,
+        ),
+    )
+    .await;
     assert_eq!(w2.max_running_requests(), Some(64));
     assert_eq!(
         w2.metadata()
@@ -688,20 +820,19 @@ async fn a_rank_worker_refresh_with_non_finite_dp_size_preserves_attention_dp_wi
     );
 
     // Refresh 3: attn_dp_size=NaN alongside dp_size=1 also preserves divisor 4.
-    let fresh_nan_attn = sglang_labels(
-        &[
-            ("dp_size", 1.0),
-            ("attn_dp_size", f64::NAN),
-            ("max_running_requests", 128.0),
-        ],
-        false,
-    );
-    let mut refresh = make_refresh_context(Arc::clone(&app_ctx), Arc::clone(&w2), fresh_nan_attn);
-    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut refresh).await);
-    let w3 = app_ctx
-        .worker_registry
-        .get_by_url(worker.url())
-        .expect("rank stays registered");
+    let w3 = run_grpc_refresh(
+        Arc::clone(&app_ctx),
+        Arc::clone(&w2),
+        sglang_info(
+            &[
+                ("dp_size", 1.0),
+                ("attn_dp_size", f64::NAN),
+                ("max_running_requests", 128.0),
+            ],
+            false,
+        ),
+    )
+    .await;
     assert_eq!(w3.max_running_requests(), Some(32));
     assert_eq!(
         w3.metadata()
@@ -713,17 +844,15 @@ async fn a_rank_worker_refresh_with_non_finite_dp_size_preserves_attention_dp_wi
     );
 
     // Refresh 4: a valid explicit attn_dp_size=8 (without dp_size) updates divisor to 8.
-    let fresh_attn_8 = labels_of(&[
-        ("attn_dp_size", "8"),
-        ("enable_dp_attention", "false"),
-        ("max_running_requests", "256"),
-    ]);
-    let mut refresh = make_refresh_context(Arc::clone(&app_ctx), Arc::clone(&w3), fresh_attn_8);
-    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut refresh).await);
-    let w4 = app_ctx
-        .worker_registry
-        .get_by_url(worker.url())
-        .expect("rank stays registered");
+    let w4 = run_grpc_refresh(
+        Arc::clone(&app_ctx),
+        Arc::clone(&w3),
+        sglang_info(
+            &[("attn_dp_size", 8.0), ("max_running_requests", 256.0)],
+            false,
+        ),
+    )
+    .await;
     assert_eq!(w4.max_running_requests(), Some(32));
     assert_eq!(
         w4.metadata()
@@ -734,37 +863,209 @@ async fn a_rank_worker_refresh_with_non_finite_dp_size_preserves_attention_dp_wi
         Some("8")
     );
 
-    // Refresh 5: a valid explicit dp_size=4 without attn_dp_size drops the old divisor.
-    let fresh_dp_4 = labels_of(&[
+    // Refresh 5: a clean gRPC refresh omitting both dp_size and attn_dp_size drops the old divisor
+    // (even with a spoofed marker key stripped by RediscoverLabelsStep).
+    let w5 = run_grpc_refresh(
+        Arc::clone(&app_ctx),
+        Arc::clone(&w4),
+        sglang_info(&[("max_running_requests", 128.0)], false),
+    )
+    .await;
+    assert_eq!(w5.max_running_requests(), Some(128));
+    assert_eq!(w5.metadata().spec.labels.get("attn_dp_size"), None);
+    assert_eq!(w5.metadata().spec.labels.get("dp_size"), None);
+
+    // Non-expanded worker (dp_size=1) drops omitted DP width labels normally even on dp_size=NaN.
+    let s1 = run_grpc_refresh(
+        Arc::clone(&app_ctx),
+        Arc::clone(&single),
+        sglang_info(
+            &[("dp_size", f64::NAN), ("max_running_requests", 128.0)],
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(s1.metadata().spec.labels.get("attn_dp_size"), None);
+    assert_eq!(s1.max_running_requests(), Some(128));
+
+    // TokenSpeed non-finite data_parallel_size also flags rejected DP width; vLLM never does.
+    let mut ts_fields = BTreeMap::new();
+    ts_fields.insert(
+        "data_parallel_size".to_string(),
+        Value {
+            kind: Some(Kind::NumberValue(f64::INFINITY)),
+        },
+    );
+    let ts_info = ServerInfo::TokenSpeed(Box::new(tokenspeed_proto::GetServerInfoResponse {
+        server_args: Some(Struct { fields: ts_fields }),
+        ..Default::default()
+    }));
+    let (_, ts_rejected) = track_rejected_dp_width(async { server_info_to_labels(&ts_info) }).await;
+    assert!(ts_rejected);
+    let vllm_info = ServerInfo::Vllm(Box::default());
+    let (_, vllm_rejected) =
+        track_rejected_dp_width(async { server_info_to_labels(&vllm_info) }).await;
+    assert!(!vllm_rejected);
+}
+
+#[tokio::test]
+async fn a_flag_based_attention_dp_rank_refresh_with_non_finite_dp_size_preserves_window() {
+    use std::collections::BTreeMap;
+
+    use prost_types::{value::Kind, Struct, Value};
+    use smg_grpc_client::{engine_labels::ServerInfo, sglang_proto};
+
+    use crate::routers::grpc::backend_client::{server_info_to_labels, track_rejected_dp_width};
+
+    let initial = labels_of(&[
         ("dp_size", "4"),
-        ("enable_dp_attention", "false"),
+        ("enable_dp_attention", "true"),
         ("max_running_requests", "128"),
     ]);
-    let mut refresh = make_refresh_context(Arc::clone(&app_ctx), Arc::clone(&w4), fresh_dp_4);
+    let discovered = smg_worker::workflow::labels_for_rank(&initial, Some((0, 4)), &HashMap::new());
+    assert_eq!(
+        discovered.get("max_running_requests").map(String::as_str),
+        Some("32")
+    );
+    let worker = grpc_decode_worker(Some((0, 4)), discovered.clone(), discovered);
+    let app_ctx = make_app_context(std::slice::from_ref(&worker));
+
+    let make_malformed = |window: f64| {
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "dp_size".to_string(),
+            Value {
+                kind: Some(Kind::NumberValue(f64::NAN)),
+            },
+        );
+        fields.insert(
+            "attn_dp_size".to_string(),
+            Value {
+                kind: Some(Kind::NumberValue(4.0)),
+            },
+        );
+        fields.insert(
+            "max_running_requests".to_string(),
+            Value {
+                kind: Some(Kind::NumberValue(window)),
+            },
+        );
+        fields.insert(
+            "enable_dp_attention".to_string(),
+            Value {
+                kind: Some(Kind::BoolValue(false)),
+            },
+        );
+        ServerInfo::Sglang(Box::new(sglang_proto::GetServerInfoResponse {
+            server_args: Some(Struct { fields }),
+            ..Default::default()
+        }))
+    };
+
+    let (mut fresh, rejected) =
+        track_rejected_dp_width(async { server_info_to_labels(&make_malformed(128.0)) }).await;
+    assert!(rejected);
+    fresh.insert(REJECTED_DP_WIDTH_MARKER.to_string(), "true".to_string());
+    let mut refresh = make_refresh_context(Arc::clone(&app_ctx), Arc::clone(&worker), fresh);
     step_succeeds(UpdateWorkerPropertiesStep.execute(&mut refresh).await);
-    let w5 = app_ctx
+    let w1 = app_ctx
         .worker_registry
         .get_by_url(worker.url())
         .expect("rank stays registered");
-    assert_eq!(w5.max_running_requests(), Some(128));
-    assert_eq!(w5.metadata().spec.labels.get("attn_dp_size"), None);
+    assert_eq!(
+        w1.max_running_requests(),
+        Some(32),
+        "flag-based attention DP divisor must survive malformed DP refresh even with enable_dp_attention=false"
+    );
+    assert_eq!(
+        w1.metadata()
+            .spec
+            .labels
+            .get("enable_dp_attention")
+            .map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(
+        w1.metadata().spec.labels.get("dp_size").map(String::as_str),
+        Some("4")
+    );
 
-    // Non-expanded worker (dp_size=1) drops omitted DP width labels normally.
-    let mut single_refresh = make_refresh_context(
-        Arc::clone(&app_ctx),
-        Arc::clone(&single),
-        labels_of(&[("max_running_requests", "128")]),
-    );
-    step_succeeds(
-        UpdateWorkerPropertiesStep
-            .execute(&mut single_refresh)
-            .await,
-    );
-    let s1 = app_ctx
+    // Repeated malformed refresh with window 256 still preserves divisor 4 -> 64 slots/rank.
+    let (mut fresh2, rejected2) =
+        track_rejected_dp_width(async { server_info_to_labels(&make_malformed(256.0)) }).await;
+    assert!(rejected2);
+    fresh2.insert(REJECTED_DP_WIDTH_MARKER.to_string(), "true".to_string());
+    let mut refresh2 = make_refresh_context(Arc::clone(&app_ctx), Arc::clone(&w1), fresh2);
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut refresh2).await);
+    let w2 = app_ctx
         .worker_registry
-        .get_by_url(single.url())
-        .expect("single worker stays registered");
-    assert_eq!(s1.metadata().spec.labels.get("attn_dp_size"), None);
+        .get_by_url(worker.url())
+        .expect("rank stays registered");
+    assert_eq!(w2.max_running_requests(), Some(64));
+    assert!(!w2
+        .metadata()
+        .spec
+        .labels
+        .contains_key(REJECTED_DP_WIDTH_MARKER));
+}
+
+#[tokio::test]
+async fn a_clean_refresh_withdrawing_dp_width_labels_drops_stale_divisor() {
+    // Clean gRPC refresh withdrawing both dp_size and attn_dp_size drops stale attn_dp_size=4.
+    let initial = labels_of(&[
+        ("dp_size", "1"),
+        ("attn_dp_size", "4"),
+        ("enable_dp_attention", "false"),
+        ("max_running_requests", "128"),
+    ]);
+    let discovered = smg_worker::workflow::labels_for_rank(&initial, Some((0, 4)), &HashMap::new());
+    let grpc_rank = grpc_decode_worker(Some((0, 4)), discovered.clone(), discovered);
+    assert_eq!(grpc_rank.max_running_requests(), Some(32));
+
+    // Clean ZMQ refresh withdrawing attn_dp_size via zmq_client::refreshed_labels.
+    let zmq_initial = labels_of(&[("attn_dp_size", "4"), ("max_num_seqs", "128")]);
+    let zmq_discovered =
+        smg_worker::workflow::labels_for_rank(&zmq_initial, Some((0, 4)), &HashMap::new());
+    let zmq_rank: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("ipc:///tmp/ts-rank")
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Zmq)
+            .dp_config(0, 4)
+            .labels(zmq_discovered.clone())
+            .discovered_labels(zmq_discovered.clone())
+            .status(WorkerStatus::Ready)
+            .build(),
+    );
+    assert_eq!(zmq_rank.max_running_requests(), Some(32));
+
+    let app_ctx = make_app_context(&[Arc::clone(&grpc_rank), Arc::clone(&zmq_rank)]);
+
+    let clean_grpc = labels_of(&[
+        ("enable_dp_attention", "false"),
+        ("max_running_requests", "128"),
+    ]);
+    let mut refresh =
+        make_refresh_context(Arc::clone(&app_ctx), Arc::clone(&grpc_rank), clean_grpc);
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut refresh).await);
+    let g1 = app_ctx
+        .worker_registry
+        .get_by_url(grpc_rank.url())
+        .expect("grpc rank stays registered");
+    assert_eq!(g1.max_running_requests(), Some(128));
+    assert_eq!(g1.metadata().spec.labels.get("attn_dp_size"), None);
+
+    use crate::routers::grpc::zmq_client;
+
+    let clean_zmq =
+        zmq_client::refreshed_labels(&zmq_discovered, labels_of(&[("max_num_seqs", "128")]));
+    let mut zrefresh = make_refresh_context(Arc::clone(&app_ctx), Arc::clone(&zmq_rank), clean_zmq);
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut zrefresh).await);
+    let z1 = app_ctx
+        .worker_registry
+        .get_by_url(zmq_rank.url())
+        .expect("zmq rank stays registered");
+    assert_eq!(z1.max_running_requests(), Some(128));
+    assert_eq!(z1.metadata().spec.labels.get("attn_dp_size"), None);
 }
 
 #[tokio::test]

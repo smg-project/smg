@@ -215,6 +215,194 @@ async fn the_engine_id_read_asks_nothing_once_the_pool_revokes_plaintext() {
     }
 }
 
+#[tokio::test]
+async fn the_engine_id_read_instruments_server_labels_with_redacted_worker_span() {
+    use std::{
+        fmt,
+        sync::{
+            atomic::{AtomicU64, Ordering as AtomicOrdering},
+            Mutex,
+        },
+    };
+
+    use tracing::{
+        field::{Field, Visit},
+        span::{Attributes, Id, Record},
+        subscriber, Event, Level, Metadata, Subscriber,
+    };
+
+    use crate::{
+        connection::engine::{AdminAnswer, HealthAnswer, LoadRecordStream},
+        worker::{ProfileOptions, WorkerLoadResponse},
+    };
+
+    #[derive(Debug)]
+    struct WarningEngine;
+    #[async_trait]
+    impl EngineConnection for WarningEngine {
+        fn carries_admin_calls(&self) -> bool {
+            false
+        }
+        fn is_alive(&self) -> bool {
+            true
+        }
+        async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn flush_cache(&self, _: f32) -> Result<AdminAnswer, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn start_profile(&self, _: &ProfileOptions) -> Result<AdminAnswer, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn stop_profile(&self) -> Result<AdminAnswer, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn model_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+            Ok(HashMap::new())
+        }
+        async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+            tracing::warn!(key = "dp_size", value = "NaN", "kv_engine_id probe warning");
+            Ok(HashMap::from([(
+                "kv_engine_id".to_string(),
+                "eng-1".to_string(),
+            )]))
+        }
+        async fn subscribe_kv_events(
+            &self,
+            _: u64,
+        ) -> Result<tonic::Streaming<crate::common_proto::KvEventBatch>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+    }
+
+    #[derive(Debug)]
+    struct SingleConnector;
+    #[async_trait]
+    impl EngineConnector for SingleConnector {
+        async fn connect_grpc(
+            &self,
+            _: &str,
+            _: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
+            Ok(Arc::new(WarningEngine))
+        }
+        async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            Err(link.base_url)
+        }
+        async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    type SpanInfo = (Level, &'static str, String);
+    type EventLog = Arc<Mutex<Vec<(String, Vec<SpanInfo>)>>>;
+
+    struct Capture {
+        next: AtomicU64,
+        spans: Mutex<HashMap<u64, SpanInfo>>,
+        stack: Mutex<Vec<u64>>,
+        events: EventLog,
+    }
+    struct Fields(String);
+    impl Visit for Fields {
+        fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+            if !self.0.is_empty() {
+                self.0.push(' ');
+            }
+            self.0.push_str(&format!("{}={value:?}", field.name()));
+        }
+    }
+    impl Subscriber for Capture {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            *metadata.level() <= Level::WARN
+        }
+        fn new_span(&self, attrs: &Attributes<'_>) -> Id {
+            let id = self.next.fetch_add(1, AtomicOrdering::Relaxed);
+            let mut fields = Fields(String::new());
+            attrs.record(&mut fields);
+            if let Ok(mut guard) = self.spans.lock() {
+                guard.insert(
+                    id,
+                    (*attrs.metadata().level(), attrs.metadata().name(), fields.0),
+                );
+            }
+            Id::from_u64(id)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, event: &Event<'_>) {
+            if *event.metadata().level() != Level::WARN {
+                return;
+            }
+            let mut fields = Fields(String::new());
+            event.record(&mut fields);
+            let active = match (self.stack.lock(), self.spans.lock()) {
+                (Ok(stack), Ok(spans)) => stack
+                    .iter()
+                    .filter_map(|id| spans.get(id).cloned())
+                    .collect(),
+                _ => Vec::new(),
+            };
+            if let Ok(mut guard) = self.events.lock() {
+                guard.push((fields.0, active));
+            }
+        }
+        fn enter(&self, span: &Id) {
+            if let Ok(mut stack) = self.stack.lock() {
+                stack.push(span.into_u64());
+            }
+        }
+        fn exit(&self, span: &Id) {
+            if let Ok(mut stack) = self.stack.lock() {
+                if let Some(pos) = stack.iter().rposition(|id| *id == span.into_u64()) {
+                    stack.remove(pos);
+                }
+            }
+        }
+    }
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let _second = tracing::Dispatch::new(subscriber::NoSubscriber::default());
+    let _guard = subscriber::set_default(Capture {
+        next: AtomicU64::new(1),
+        spans: Mutex::new(HashMap::new()),
+        stack: Mutex::new(Vec::new()),
+        events: Arc::clone(&events),
+    });
+    let worker = BasicWorkerBuilder::new("grpc://user:secret@p:1")
+        .worker_type(WorkerType::Prefill)
+        .connection_mode(ConnectionMode::Grpc)
+        .engine_connector(Arc::new(SingleConnector))
+        .build();
+    assert_eq!(
+        read_kv_engine_id(&worker).await.expect("reads id"),
+        Some("eng-1".to_string())
+    );
+
+    let recorded = events.lock().expect("events").clone();
+    assert!(
+        recorded.iter().any(|(msg, active)| {
+            msg.contains("kv_engine_id probe warning")
+                && active.iter().any(|(level, name, fields)| {
+                    *level == Level::WARN
+                        && *name == "server_info"
+                        && fields.contains("worker=")
+                        && fields.contains("p:1")
+                        && !fields.contains("secret")
+                        && !fields.contains("user")
+                })
+        }),
+        "expected warning inside redacted WARN server_info span, got {recorded:?}"
+    );
+}
+
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use http::{header::AUTHORIZATION, HeaderMap};

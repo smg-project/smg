@@ -1041,7 +1041,10 @@ async fn fetch_grpc_metadata_records_realtime_capabilities_and_handles_absence_o
 async fn fetch_grpc_metadata_instruments_server_labels_with_redacted_worker_span() {
     use std::{
         fmt,
-        sync::{Arc, Mutex},
+        sync::{
+            atomic::{AtomicU64, Ordering},
+            Arc, Mutex,
+        },
     };
 
     use async_trait::async_trait;
@@ -1131,10 +1134,14 @@ async fn fetch_grpc_metadata_instruments_server_labels_with_redacted_worker_span
         }
     }
 
-    type SpanLog = Arc<Mutex<Vec<(Level, &'static str, String)>>>;
+    type SpanEntry = (Level, &'static str, String);
+    type EventLog = Arc<Mutex<Vec<(String, Vec<SpanEntry>)>>>;
 
     struct SpanCapture {
-        spans: SpanLog,
+        next: AtomicU64,
+        spans: Mutex<HashMap<u64, SpanEntry>>,
+        stack: Mutex<Vec<u64>>,
+        events: EventLog,
     }
     struct Fields(String);
     impl Visit for Fields {
@@ -1150,24 +1157,57 @@ async fn fetch_grpc_metadata_instruments_server_labels_with_redacted_worker_span
             *metadata.level() <= Level::WARN
         }
         fn new_span(&self, attrs: &Attributes<'_>) -> Id {
+            let id = self.next.fetch_add(1, Ordering::Relaxed);
             let mut fields = Fields(String::new());
             attrs.record(&mut fields);
             if let Ok(mut guard) = self.spans.lock() {
-                guard.push((*attrs.metadata().level(), attrs.metadata().name(), fields.0));
+                guard.insert(
+                    id,
+                    (*attrs.metadata().level(), attrs.metadata().name(), fields.0),
+                );
             }
-            Id::from_u64(1)
+            Id::from_u64(id)
         }
         fn record(&self, _: &Id, _: &Record<'_>) {}
         fn record_follows_from(&self, _: &Id, _: &Id) {}
-        fn event(&self, _: &Event<'_>) {}
-        fn enter(&self, _: &Id) {}
-        fn exit(&self, _: &Id) {}
+        fn event(&self, event: &Event<'_>) {
+            if *event.metadata().level() != Level::WARN {
+                return;
+            }
+            let mut fields = Fields(String::new());
+            event.record(&mut fields);
+            let active = match (self.stack.lock(), self.spans.lock()) {
+                (Ok(stack), Ok(spans)) => stack
+                    .iter()
+                    .filter_map(|id| spans.get(id).cloned())
+                    .collect(),
+                _ => Vec::new(),
+            };
+            if let Ok(mut guard) = self.events.lock() {
+                guard.push((fields.0, active));
+            }
+        }
+        fn enter(&self, span: &Id) {
+            if let Ok(mut stack) = self.stack.lock() {
+                stack.push(span.into_u64());
+            }
+        }
+        fn exit(&self, span: &Id) {
+            if let Ok(mut stack) = self.stack.lock() {
+                if let Some(pos) = stack.iter().rposition(|id| *id == span.into_u64()) {
+                    stack.remove(pos);
+                }
+            }
+        }
     }
 
-    let spans = Arc::new(Mutex::new(Vec::new()));
+    let events = Arc::new(Mutex::new(Vec::new()));
     let _second = tracing::Dispatch::new(subscriber::NoSubscriber::default());
     let _guard = subscriber::set_default(SpanCapture {
-        spans: Arc::clone(&spans),
+        next: AtomicU64::new(1),
+        spans: Mutex::new(HashMap::new()),
+        stack: Mutex::new(Vec::new()),
+        events: Arc::clone(&events),
     });
     let conn = SingleConn(Arc::new(WarningConn));
     fetch_grpc_metadata(
@@ -1179,16 +1219,21 @@ async fn fetch_grpc_metadata_instruments_server_labels_with_redacted_worker_span
     .await
     .expect("metadata fetch succeeds");
 
-    let recorded = spans.lock().expect("spans").clone();
+    let recorded = events.lock().expect("events").clone();
     assert!(
-        recorded.iter().any(|(level, name, fields)| {
-            *level == Level::WARN
-                && *name == "server_info"
-                && fields.contains("worker=")
-                && fields.contains("127.0.0.1:8000")
-                && !fields.contains("secret")
-                && !fields.contains("user")
+        recorded.iter().any(|(msg, active)| {
+            msg.contains("probe warning")
+                && msg.contains("key=\"dp_size\"")
+                && msg.contains("value=\"NaN\"")
+                && active.iter().any(|(level, name, fields)| {
+                    *level == Level::WARN
+                        && *name == "server_info"
+                        && fields.contains("worker=")
+                        && fields.contains("127.0.0.1:8000")
+                        && !fields.contains("secret")
+                        && !fields.contains("user")
+                })
         }),
-        "expected redacted WARN server_info span, got {recorded:?}"
+        "expected server_labels warning inside redacted WARN server_info span, got {recorded:?}"
     );
 }

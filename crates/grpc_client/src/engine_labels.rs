@@ -260,10 +260,14 @@ fn pick_prost_fields(labels: &mut HashMap<String, String>, s: &prost_types::Stru
                 dropped.push(dp_key);
             }
         }
-        warn!(
-            dropped_keys = ?dropped,
-            "non-finite DP width in gRPC server_args; dropping sibling DP width labels and disabling rank expansion"
-        );
+        if dropped.is_empty() {
+            warn!("non-finite DP width in gRPC server_args; omitting every DP width label");
+        } else {
+            warn!(
+                dropped_keys = ?dropped,
+                "non-finite DP width in gRPC server_args; omitting every DP width label"
+            );
+        }
     }
 }
 
@@ -1215,6 +1219,26 @@ mod tests {
             assert_eq!(routing_dp_width_from_labels(&labels), Ok(None));
             assert_eq!(labels.get("vocab_size").map(String::as_str), Some("32000"));
         }
+
+        // Lone non-finite DP width omits all DP keys without logging an empty `dropped_keys=[]`
+        // or claiming rank expansion was disabled.
+        let mut lone_labels = HashMap::new();
+        let lone_warnings = capture_warnings(|| {
+            lone_labels = ServerInfo::Sglang(Box::new(sglang_proto::GetServerInfoResponse {
+                server_args: Some(number_struct(&[("dp_size", f64::NAN), ("page_size", 16.0)])),
+                ..Default::default()
+            }))
+            .to_labels();
+        });
+        assert!(!lone_labels.contains_key("dp_size"));
+        assert!(
+            lone_warnings
+                .iter()
+                .any(|w| w.contains("omitting every DP width label")
+                    && !w.contains("dropped_keys=")
+                    && !w.contains("disabling rank expansion")),
+            "expected accurate lone-DP-key warning, got {lone_warnings:?}"
+        );
     }
 
     #[test]

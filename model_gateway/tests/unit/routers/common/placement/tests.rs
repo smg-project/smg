@@ -9494,3 +9494,91 @@ fn with_pair_request_forwards_the_snapshots_prepared_input_bit() {
         assert_eq!(seen, prepared, "prepared={prepared}");
     }
 }
+
+#[tokio::test]
+async fn with_copy_request_wire_selects_grpc_regular_pool_over_canonical_snapshot() {
+    use smg_grand_central::{
+        document::PolicySpec,
+        engine::{ShedReason, Unplaced},
+    };
+    use smg_worker::identity::basic::{ConnectionMode, RuntimeType};
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let http_w = BasicWorkerBuilder::new("http://h:8000")
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Http)
+        .model(ModelCard::new(MODEL))
+        .health_config(no_health_check())
+        .build();
+    let grpc_w = BasicWorkerBuilder::new("grpc://g:50051")
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::Vllm)
+        .model(ModelCard::new(MODEL))
+        .health_config(no_health_check())
+        .build();
+    registry.register_or_replace(Arc::new(http_w));
+    registry.register_or_replace(Arc::new(grpc_w));
+
+    let doc: PolicySpec = serde_json::from_value(serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "bindings": [{ "profile": "p" }]
+    }))
+    .expect("spec");
+    let engine = hold::engine_under(&registry, &doc);
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+
+    let wire = |runtime| WireConstraint {
+        runtime,
+        connection: ConnectionMode::Grpc,
+        requires_media_refs: false,
+        pipeline: PipelinePin::Any,
+        hints: false,
+        detail: false,
+    };
+    let grpc_list = registry.get_canonical_routing_snapshot(MODEL);
+    let grpc_pick = with_copy_request(
+        engine,
+        &grpc_list,
+        &policies,
+        (MODEL, Some(wire(RuntimeType::Vllm))),
+        &PlacementInputs::default(),
+        Stated::nothing(),
+        |request| Placed::try_from(engine.place(request).expect("grpc copy pick")).expect("placed"),
+    );
+    assert_eq!(grpc_pick.worker().url(), "grpc://g:50051");
+
+    // Forwarded WireConstraint must reject a mismatched runtime on the same gRPC snapshot.
+    let mismatched = with_copy_request(
+        engine,
+        &grpc_list,
+        &policies,
+        (MODEL, Some(wire(RuntimeType::Sglang))),
+        &PlacementInputs::default(),
+        Stated::nothing(),
+        |request| engine.place(request).map(|_| ()),
+    );
+    assert!(
+        matches!(
+            mismatched,
+            Err(Unplaced::Shed {
+                reason: ShedReason::NoEndpoints,
+                ..
+            })
+        ),
+        "mismatched runtime wire must shed rather than select vLLM worker: {mismatched:?}"
+    );
+
+    let http_list = registry.get_routing_snapshot(MODEL);
+    let http_pick = with_copy_request(
+        engine,
+        &http_list,
+        &policies,
+        (MODEL, None),
+        &PlacementInputs::default(),
+        Stated::nothing(),
+        |request| Placed::try_from(engine.place(request).expect("http copy pick")).expect("placed"),
+    );
+    assert_eq!(http_pick.worker().url(), "http://h:8000");
+}

@@ -3,6 +3,7 @@
 
 use std::{
     any::Any,
+    cell::Cell,
     collections::HashMap,
     future::Future,
     sync::{Arc, LazyLock},
@@ -356,6 +357,45 @@ impl BackendClient {
     }
 }
 
+tokio::task_local! {
+    static REJECTED_DP_WIDTH: Cell<bool>;
+}
+
+const PROST_DP_WIDTH_KEYS: [&str; 3] = ["dp_size", "attn_dp_size", "data_parallel_size"];
+
+fn has_non_finite_dp_width(info: &ServerInfo) -> bool {
+    let args = match info {
+        ServerInfo::Sglang(info) => info.server_args.as_ref(),
+        ServerInfo::TokenSpeed(info) => info.server_args.as_ref(),
+        ServerInfo::Vllm(_) | ServerInfo::Trtllm(_) | ServerInfo::Mlx(_) => None,
+    };
+    args.is_some_and(|args| {
+        PROST_DP_WIDTH_KEYS.iter().any(|key| {
+            matches!(
+                args.fields.get(*key).and_then(|v| v.kind.as_ref()),
+                Some(prost_types::value::Kind::NumberValue(n)) if !n.is_finite()
+            )
+        })
+    })
+}
+
+pub(crate) fn server_info_to_labels(info: &ServerInfo) -> HashMap<String, String> {
+    if has_non_finite_dp_width(info) {
+        let _ = REJECTED_DP_WIDTH.try_with(|flag| flag.set(true));
+    }
+    info.to_labels()
+}
+
+pub(crate) async fn track_rejected_dp_width<T>(fut: impl Future<Output = T>) -> (T, bool) {
+    REJECTED_DP_WIDTH
+        .scope(Cell::new(false), async move {
+            let output = fut.await;
+            let rejected = REJECTED_DP_WIDTH.with(Cell::get);
+            (output, rejected)
+        })
+        .await
+}
+
 #[async_trait]
 impl EngineConnection for BackendClient {
     fn routable_zmq_ranks(&self) -> Option<usize> {
@@ -451,7 +491,9 @@ impl EngineConnection for BackendClient {
     }
 
     async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
-        Ok(BackendClient::get_server_info(self).await?.to_labels())
+        Ok(server_info_to_labels(
+            &BackendClient::get_server_info(self).await?,
+        ))
     }
 
     async fn realtime_capabilities(
@@ -1692,6 +1734,13 @@ pub(crate) mod tests {
 
         mock_worker::overrides::for_port(port).set_serving(false);
         assert!(!connection.health_check().await.expect("the engine answers"));
+        let (labels, rejected) = track_rejected_dp_width(connection.server_labels()).await;
+        let labels = labels.expect("server_labels succeeds on mock engine");
+        assert_eq!(
+            labels.get("enable_dp_attention").map(String::as_str),
+            Some("true")
+        );
+        assert!(!rejected);
         engine.abort();
     }
 

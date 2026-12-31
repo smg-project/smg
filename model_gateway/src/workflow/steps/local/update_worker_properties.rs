@@ -77,7 +77,7 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                     let labels = refreshed_labels(
                         existing,
                         &worker.metadata().discovered_labels,
-                        &fresh_in_rank_space(worker, fresh),
+                        &fresh_in_rank_space(worker, fresh, fresh_kv.dp_width_rejected),
                     );
                     validate_constrained_decoding_label(
                         &labels,
@@ -191,7 +191,7 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                 (true, Some(fresh)) => {
                     let before = &worker.metadata().discovered_labels;
                     let current = &worker.metadata().spec.labels;
-                    fresh_in_rank_space(worker, fresh)
+                    fresh_in_rank_space(worker, fresh, fresh_kv.dp_width_rejected)
                         .into_iter()
                         .filter(|(key, _)| {
                             !current.contains_key(key) || before.get(key) == current.get(key)
@@ -380,20 +380,27 @@ fn models_for_labels(
     }
 }
 
+/// Internal handoff marker from `RediscoverLabelsStep` when gRPC `server_args` conversion
+/// rejected a non-finite DP width label; stripped by `EngineKvMetadata::take` before merging.
+pub(crate) const REJECTED_DP_WIDTH_MARKER: &str = "smg.internal/rejected_dp_width";
+
 #[derive(Debug, Default)]
 struct EngineKvMetadata {
     connector: Option<String>,
     role: Option<String>,
     engine_id: Option<String>,
+    dp_width_rejected: bool,
 }
 
 impl EngineKvMetadata {
     fn take(report: &mut HashMap<String, String>) -> Self {
+        let dp_width_rejected = report.remove(REJECTED_DP_WIDTH_MARKER).is_some();
         let mut take = |key: &str| kv_transfer_value(report.remove(key));
         Self {
             connector: take("kv_connector"),
             role: take("kv_role"),
             engine_id: take("kv_engine_id"),
+            dp_width_rejected,
         }
     }
 
@@ -436,17 +443,20 @@ impl EngineKvMetadata {
 fn fresh_in_rank_space(
     worker: &Arc<dyn Worker>,
     fresh: &HashMap<String, String>,
+    dp_width_rejected: bool,
 ) -> HashMap<String, String> {
     let current = &worker.metadata().spec.labels;
     let before = &worker.metadata().discovered_labels;
     let mut effective = fresh.clone();
-    if worker.dp_size().is_some_and(|size| size > 1)
-        && !effective.contains_key("dp_size")
-        && !effective.contains_key("attn_dp_size")
-    {
-        for key in ["dp_size", "attn_dp_size"] {
-            if let Some(value) = before.get(key) {
-                effective.insert(key.to_string(), value.clone());
+    if dp_width_rejected && worker.dp_size().is_some_and(|size| size > 1) {
+        for key in ["dp_size", "attn_dp_size", "enable_dp_attention"] {
+            match before.get(key) {
+                Some(value) => {
+                    effective.insert(key.to_string(), value.clone());
+                }
+                None => {
+                    effective.remove(key);
+                }
             }
         }
     }

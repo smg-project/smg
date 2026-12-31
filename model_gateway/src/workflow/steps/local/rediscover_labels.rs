@@ -6,9 +6,10 @@ use smg_worker::{
 use tracing::debug;
 use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
+use super::update_worker_properties::REJECTED_DP_WIDTH_MARKER;
 use crate::{
     routers::grpc::{
-        backend_client::{backend_client_if_initialized, BackendClient},
+        backend_client::{backend_client_if_initialized, track_rejected_dp_width, BackendClient},
         zmq_client,
     },
     workflow::data::{require_app_context, WorkerUpdateWorkflowData},
@@ -76,7 +77,7 @@ impl StepExecutor<WorkerUpdateWorkflowData> for RediscoverLabelsStep {
         // A strict read: an endpoint that fails is an error, never a gap that would read as labels
         // the engine dropped.
         let policy_guard = tls_policy_guard(worker.as_ref());
-        let (fresh, _) = discover_engine_labels_guarded(
+        let (read, dp_width_rejected) = track_rejected_dp_width(discover_engine_labels_guarded(
             &http_client,
             app_context.engine_connector().as_ref(),
             worker.http_base_url(),
@@ -85,19 +86,23 @@ impl StepExecutor<WorkerUpdateWorkflowData> for RediscoverLabelsStep {
             spec.api_key.as_deref(),
             true,
             policy_guard.as_ref(),
-        )
-        .await
-        .map_err(|e| WorkflowError::StepFailed {
+        ))
+        .await;
+        let (mut fresh, _) = read.map_err(|e| WorkflowError::StepFailed {
             step_id: StepId::new("rediscover_labels"),
             message: format!(
                 "could not re-read the labels of {}: {e}",
                 worker.redacted_url()
             ),
         })?;
+        fresh.remove(REJECTED_DP_WIDTH_MARKER);
         if fresh.is_empty() {
             // A complete read that says nothing is not a reason to drop what registration found.
             debug!(worker_url = %worker.redacted_url(), "The engine reports no labels; nothing to refresh");
             return Ok(StepResult::Skip);
+        }
+        if dp_width_rejected {
+            fresh.insert(REJECTED_DP_WIDTH_MARKER.to_string(), "true".to_string());
         }
         debug!(
             worker_url = %worker.redacted_url(),
