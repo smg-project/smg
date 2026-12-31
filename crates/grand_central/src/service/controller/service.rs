@@ -494,6 +494,7 @@ impl Shared {
             .with_snapshot(|world| world.front().turned_of(gateway))
     }
 
+    #[cfg(test)]
     pub(crate) fn turned_for_session(
         &self,
         gateway: GatewayId,
@@ -501,6 +502,19 @@ impl Shared {
     ) -> (Arc<Turned>, Option<Arc<Notify>>) {
         self.store
             .with_snapshot(|world| world.front().turned_for_session(gateway, session))
+    }
+
+    pub(crate) fn turned_for_session_unless(
+        &self,
+        gateway: GatewayId,
+        session: u64,
+        replaced: impl FnOnce() -> bool,
+    ) -> Option<(Arc<Turned>, Arc<Notify>)> {
+        self.store.with_snapshot(|world| {
+            world
+                .front()
+                .turned_for_session_unless(gateway, session, replaced)
+        })
     }
 
     pub(crate) fn named_sent(&self, frames: usize) {

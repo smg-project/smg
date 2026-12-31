@@ -700,9 +700,6 @@ async fn run_session<S>(
                         "session_id is already active",
                         false,
                     ),
-                    SessionRegisterError::Poisoned => {
-                        (ErrorCode::Internal, "request registry is poisoned", false)
-                    }
                 };
                 pre.reject(
                     code,

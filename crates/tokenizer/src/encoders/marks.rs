@@ -200,7 +200,7 @@ pub(crate) fn into_without_marks(messages: Vec<Value>) -> Vec<Value> {
     }
 }
 
-fn strip_slice(values: &[Value]) -> Vec<Value> {
+pub(crate) fn strip_slice(values: &[Value]) -> Vec<Value> {
     values.iter().map(stripped).collect()
 }
 
@@ -1029,6 +1029,10 @@ mod tests {
     impl SpanPrompt {
         pub(crate) fn text_capacity(&self) -> usize {
             self.text.capacity()
+        }
+
+        pub(crate) fn control_capacity(&self) -> usize {
+            self.controls.capacity()
         }
     }
 
