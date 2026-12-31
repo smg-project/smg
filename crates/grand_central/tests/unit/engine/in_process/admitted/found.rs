@@ -25,7 +25,7 @@ use crate::{
             admitted::FoundShare,
             lists::PublishedList,
             membership::tests::{handed, registry},
-            task::tests::{publish_reports, publish_reports_with_workers, url},
+            task::tests::{publish_reports, publish_reports_with_workers, take_load_receiver, url},
             InProcess,
         },
         DecisionEngine,
@@ -218,6 +218,26 @@ fn an_idle_gateway_beside_busy_peers_caps_at_half_without_warning_and_returns_at
         32,
         "prior share <= 0.5 stays 0.25 across long idle beside busy peers"
     );
+
+    let (start, mut capped_then_alone) = (Instant::now(), FoundShare::default());
+    let mut last_idle = None;
+    for s in 0..42 {
+        if let Some(share) = capped_then_alone.read(0, 64, start + Duration::from_secs(s)) {
+            last_idle = Some(share);
+        }
+    }
+    assert_eq!(last_idle, Some(0.5), "idle cap sets last to 0.5");
+    let mut recovered = None;
+    for s in 42..48 {
+        if let Some(share) = capped_then_alone.read(8, 8, start + Duration::from_secs(s)) {
+            recovered = Some(share);
+        }
+    }
+    assert_eq!(
+        recovered,
+        Some(1.0),
+        "light window with own == reported lifts 0.5 idle cap back to 1.0"
+    );
 }
 
 #[test]
@@ -370,6 +390,13 @@ fn a_gateway_warns_again_only_once_its_share_rose_over_60_percent() {
         (8, 32, 7),
     ]);
     assert_eq!(warned.len(), 2, "once each side of the rise: {warned:?}");
+
+    let light_rearm = said_over(&[(8, 32, 7), (8, 8, 1), (8, 32, 7)]);
+    assert_eq!(
+        light_rearm.len(),
+        2,
+        "rising to 1.0 under 16 must re-arm the warning: {light_rearm:?}"
+    );
 }
 
 #[test]
@@ -481,6 +508,31 @@ fn a_gateway_at_10s_and_15s_poll_cadences_with_jitter_finds_its_share_and_warns_
         None,
         "a single idle window spanning >= 30 s must not cap stale 1.0 alone"
     );
+    assert_eq!(
+        idle_stalled.read(0, 64, start + Duration::from_secs(50)),
+        None
+    );
+    assert_eq!(
+        idle_stalled.read(0, 64, start + Duration::from_secs(55)),
+        None,
+        "initial 45 s stall must not count toward follow-up 30 s idle timer"
+    );
+
+    let (start, mut hiccup) = (Instant::now(), FoundShare::default());
+    let said = logged(|| {
+        for s in (0_u64..=11).chain(14_u64..=43) {
+            let _ = hiccup.read(16, 64, start + Duration::from_secs(s));
+        }
+    });
+    let warned: Vec<_> = said
+        .lines()
+        .filter(|line| line.contains(" WARN "))
+        .collect();
+    assert_eq!(
+        warned.len(),
+        1,
+        "a 3 s hiccup at 1 s cadence must stay within FOUND_WINDOW * 2 and warn once: {warned:?}"
+    );
 }
 
 #[test]
@@ -547,6 +599,24 @@ fn a_found_share_below_one_recovers_when_peers_leave_under_16_in_flight() {
         window_end(2, 10),
         None,
         "light shared fleet under 16 must still never move down from 1.0"
+    );
+
+    let (start, mut share) = (Instant::now(), FoundShare::default());
+    let mut seq = |from: u64, own: u64, rep: u64| {
+        let mut out = None;
+        for d in 0..=5 {
+            if let Some(s) = share.read(own, rep, start + Duration::from_secs(from + d)) {
+                out = Some(s);
+            }
+        }
+        out
+    };
+    assert_eq!(seq(0, 8, 128), Some(1.0 / 16.0));
+    assert_eq!(seq(6, 8, 8), Some(1.0), "recovers to 1.0 under 16");
+    assert_eq!(
+        seq(12, 4, 8),
+        None,
+        "after recovering to 1.0, a later light window must not drop back down to 0.5"
     );
 }
 
@@ -619,6 +689,263 @@ fn a_reporting_stall_inside_or_between_windows_resets_idle_and_warning_timers() 
             "{kind}: 60 s stall must not trigger the 30 s warning: {said}"
         );
     }
+
+    for (label, ticks) in [
+        ("back-to-back-inside", &[0_u64, 5, 10, 70, 75, 135][..]),
+        ("back-to-back-between", &[0_u64, 5, 65, 70, 75, 135][..]),
+        (
+            "flapping-1s",
+            &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 72, 73, 190][..],
+        ),
+        ("cold-first-stall", &[0, 25, 26, 27, 28, 29, 30, 31][..]),
+    ] {
+        let (start, mut idle) = (Instant::now(), FoundShare::default());
+        for &s in ticks {
+            assert_eq!(
+                idle.read(0, 64, start + Duration::from_secs(s)),
+                None,
+                "{label}: stall sequence must not cap idle share to 0.5 at {s} s"
+            );
+        }
+        let (start, mut low) = (Instant::now(), FoundShare::default());
+        let said = logged(|| {
+            for &s in ticks {
+                let _ = low.read(16, 64, start + Duration::from_secs(s));
+            }
+        });
+        assert!(
+            !said.contains(" WARN "),
+            "{label}: stall sequence must not trigger warning: {said}"
+        );
+    }
+
+    let (start, mut post_busy) = (Instant::now(), FoundShare::default());
+    for s in 0..=5 {
+        let _ = post_busy.read(64, 64, start + Duration::from_secs(s));
+    }
+    for s in [10_u64, 35, 36, 37, 38, 39, 40, 41] {
+        assert_eq!(
+            post_busy.read(0, 64, start + Duration::from_secs(s)),
+            None,
+            "25 s stall starting a fresh idle run after 1 s cadence must not cap at {s} s"
+        );
+    }
+}
+
+#[test]
+fn steady_staggered_polling_reaches_idle_cap_and_warning() {
+    let ticks = [0_u64, 4, 8, 20, 24, 28, 40, 44, 48];
+    let (start, mut idle) = (Instant::now(), FoundShare::default());
+    let mut capped = None;
+    for s in ticks {
+        if let Some(share) = idle.read(0, 64, start + Duration::from_secs(s)) {
+            capped = Some((s, share));
+        }
+    }
+    assert_eq!(
+        capped,
+        Some((48, 0.5)),
+        "steady staggered 20 s groups must reach the 30 s idle cap"
+    );
+
+    let (start, mut low) = (Instant::now(), FoundShare::default());
+    let said = logged(|| {
+        for s in ticks {
+            let _ = low.read(16, 64, start + Duration::from_secs(s));
+        }
+    });
+    let warned: Vec<_> = said
+        .lines()
+        .filter(|line| line.contains(" WARN "))
+        .collect();
+    assert_eq!(
+        warned.len(),
+        1,
+        "steady staggered 20 s groups must warn once: {warned:?}"
+    );
+    assert!(warned[0].contains("about 4 gateways"));
+}
+
+#[test]
+fn a_partial_or_placeholder_dp_report_is_skipped_and_never_inflates_share() {
+    let dp_reports = |dp_rank_count: i32, ranks: &[(i32, i32, bool)]| {
+        (0..2)
+            .map(|at| {
+                let loads = ranks
+                    .iter()
+                    .map(
+                        |&(dp_rank, running, is_placeholder)| SchedulerLoadSnapshot {
+                            dp_rank,
+                            num_running_reqs: running,
+                            is_placeholder,
+                            ..Default::default()
+                        },
+                    )
+                    .collect();
+                (
+                    url(at),
+                    WorkerLoadResponse {
+                        dp_rank_count,
+                        loads,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect::<HashMap<_, _>>()
+    };
+
+    let (engine, members) = finding(64);
+    let start = Instant::now();
+    let complete = dp_reports(
+        4,
+        &[(0, 4, false), (1, 4, false), (2, 4, false), (3, 4, false)],
+    );
+    feed_each(engine, [4, 4], &complete, start, 5);
+    assert_eq!(
+        passing_to(engine, &members, 128).len(),
+        32,
+        "8 local out of 32 reported across 4 complete ranks settles at 0.25"
+    );
+
+    let partial = dp_reports(4, &[(0, 4, false)]);
+    feed_each(engine, [4, 4], &partial, start + Duration::from_secs(6), 11);
+    assert_eq!(
+        passing_to(engine, &members, 128).len(),
+        32,
+        "1-of-4 partial DP report must be skipped and never inflate share to 1.0"
+    );
+
+    let placeholder = dp_reports(
+        4,
+        &[(0, 4, false), (1, 0, true), (2, 0, true), (3, 0, true)],
+    );
+    feed_each(
+        engine,
+        [4, 4],
+        &placeholder,
+        start + Duration::from_secs(18),
+        11,
+    );
+    assert_eq!(
+        passing_to(engine, &members, 128).len(),
+        32,
+        "DP report containing placeholder ranks must be skipped and never inflate share"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_poll_retiring_one_worker_does_not_re_read_unchanged_peers() {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    use smg_worker::{
+        identity::basic::ConnectionMode,
+        load::monitor::poll_group_once_for_test,
+        test_support::{ready_worker, LoadReaders, WorkerMonitor, WorkerRegistry},
+        worker::{WorkerGroupKey, WorkerType},
+    };
+
+    let serve = |running: i32, fail: Arc<AtomicBool>, stop: Arc<AtomicBool>| {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test port");
+        let addr = listener.local_addr().expect("local addr");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let mut resp = one_rank_load(0, 0.0, 0.0);
+        resp.loads[0].num_running_reqs = running;
+        let body = serde_json::to_string(&resp).expect("serialize load");
+        let thread = std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                        let mut buf = [0_u8; 512];
+                        let _ = stream.read(&mut buf);
+                        let reply = if fail.load(Ordering::Relaxed) {
+                            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_owned()
+                        } else {
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        };
+                        let _ = stream.write_all(reply.as_bytes());
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (format!("http://{addr}"), thread)
+    };
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let fail_a = Arc::new(AtomicBool::new(false));
+    let fail_b = Arc::new(AtomicBool::new(false));
+    let (url_a, thread_a) = serve(4, Arc::clone(&fail_a), Arc::clone(&stop));
+    let (url_b, thread_b) = serve(12, Arc::clone(&fail_b), Arc::clone(&stop));
+
+    let reg = Arc::new(WorkerRegistry::new());
+    let worker_a = ready_worker(&url_a, "model-a");
+    (0..4).for_each(|_| worker_a.increment_load());
+    let worker_b = ready_worker(&url_b, "model-b");
+    reg.register(Arc::clone(&worker_a)).expect("register A");
+    reg.register(Arc::clone(&worker_b)).expect("register B");
+
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&reg),
+        Arc::new(LoadReaders::Aware),
+        10,
+        false,
+        false,
+    ));
+    let mut rx = monitor.subscribe();
+    let group_a = WorkerGroupKey {
+        model_id: "model-a".into(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Http,
+    };
+    let group_b = WorkerGroupKey {
+        model_id: "model-b".into(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Http,
+    };
+
+    let (engine, members) = finding(64);
+    engine.set_registry(handed(&reg));
+    let start = Instant::now();
+    let interval = Duration::from_secs(10);
+    for s in [0_u64, 5, 10] {
+        let at = start + Duration::from_secs(s);
+        poll_group_once_for_test(&monitor, &group_a, interval, at).await;
+        poll_group_once_for_test(&monitor, &group_b, interval, at).await;
+        take_load_receiver(engine, &mut rx);
+        engine.sweep(at);
+    }
+    assert_eq!(
+        passing_to(engine, &members, 128).len(),
+        32,
+        "A=4/4 and B=0/12 must settle at 0.25"
+    );
+
+    fail_b.store(true, Ordering::Relaxed);
+    let at = start + Duration::from_secs(15);
+    poll_group_once_for_test(&monitor, &group_b, interval, at).await;
+    take_load_receiver(engine, &mut rx);
+    engine.sweep(at);
+    assert_eq!(
+        passing_to(engine, &members, 128).len(),
+        32,
+        "B failing and retiring must not re-read unchanged A or inflate share to 0.4"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = thread_a.join();
+    let _ = thread_b.join();
 }
 
 #[test]

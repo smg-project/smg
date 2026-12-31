@@ -60,9 +60,11 @@ const SHARED_FOR: Duration = Duration::from_secs(30);
 pub(super) struct FoundShare {
     window: Option<(Instant, u64, u64, u64, Duration, Duration)>,
     prev_at: Option<Instant>,
+    cadence: Option<Duration>,
+    last_pub: u64,
     last: Option<f64>,
-    idle: Option<(Instant, Duration)>,
-    low: Option<(Instant, Duration)>,
+    idle: Option<Instant>,
+    low: Option<Instant>,
     said: bool,
 }
 
@@ -83,7 +85,8 @@ impl FoundShare {
             ),
             None => (now, 1, own, reported, gap, Duration::ZERO),
         };
-        if reads < 2 || now.saturating_duration_since(from) < FOUND_WINDOW {
+        let span = now.saturating_duration_since(from);
+        if reads < 2 || span < FOUND_WINDOW {
             self.window = Some((from, reads, own, reported, enter_gap, inner_gap));
             return None;
         }
@@ -101,16 +104,23 @@ impl FoundShare {
             return None;
         }
         let max_gap = enter_gap.max(inner_gap);
-        let step = |prev: Option<(Instant, Duration)>, min_for: Duration| match prev {
-            Some((s, p)) if max_gap <= p.max(FOUND_WINDOW).saturating_mul(2) => (s, true),
-            Some((_, p)) if inner_gap > p.max(FOUND_WINDOW).saturating_mul(2) => (now, false),
+        let c = self.cadence.unwrap_or(span);
+        let bound = c.max(FOUND_WINDOW).saturating_mul(2);
+        let faster = self.cadence.is_some() && c > span.max(FOUND_WINDOW).saturating_mul(2);
+        let healthy = self.cadence.is_none() || (!faster && max_gap <= bound);
+        if healthy || faster {
+            self.cadence = Some(span);
+        }
+        let step = |prev: Option<Instant>, min_for: Duration| match prev {
+            Some(s) if healthy => (s, true),
+            _ if !healthy && inner_gap > bound => (now, false),
             None if inner_gap >= min_for => (now, false),
             _ => (from, false),
         };
         if own == 0 {
             self.low = None;
             let (since, ran) = step(self.idle, FOUND_IDLE_FOR);
-            self.idle = Some((since, inner_gap));
+            self.idle = Some(since);
             let cap = ran
                 && now.saturating_duration_since(since) >= FOUND_IDLE_FOR
                 && self.last.unwrap_or(1.0) > FOUND_IDLE_CAP;
@@ -126,7 +136,7 @@ impl FoundShare {
             (self.low, self.said) = (None, false);
         } else {
             let (since, ran) = step(self.low, SHARED_FOR);
-            self.low = Some((since, inner_gap));
+            self.low = Some(since);
             if !self.said && ran && now.saturating_duration_since(since) >= SHARED_FOR {
                 self.said = true;
                 let gateways = (1.0 / share).round() as u32;
@@ -1301,27 +1311,35 @@ impl InProcess {
         if self.found_seen.swap(seen, Relaxed) == seen {
             return;
         }
-        let (mut own, mut reported, mut any) = (0_u64, 0_u64, false);
+        let (mut own, mut reported, mut latest_pub) = (0_u64, 0_u64, 0_u64);
         for (id, worker) in registry.standing() {
             let src = registry.load_source(&id, &worker);
-            let src = src.as_ref().map_or(Some(&worker), Option::as_ref);
-            if let Some((report, _, local)) = src.and_then(|s| kept.1.report_for_worker(s)) {
-                let mut ranks = report.current_ranks().peekable();
-                if ranks.peek().is_none() {
-                    continue;
-                }
-                any = true;
+            let Some(src) = src.as_ref().map_or(Some(&worker), Option::as_ref) else {
+                continue;
+            };
+            let Some((report, _, local)) = kept.1.report_for_worker(src) else {
+                continue;
+            };
+            let expected = usize::try_from(report.dp_rank_count).unwrap_or(0).max(1);
+            let sum = report
+                .current_ranks()
+                .try_fold((0_usize, 0_u64), |(c, s), r| {
+                    let reqs = r.num_running_reqs.max(0) as u64 + r.num_waiting_reqs.max(0) as u64;
+                    (!r.is_placeholder).then(|| (c + 1, s.saturating_add(reqs)))
+                });
+            if let Some((_, in_flight)) = sum.filter(|&(c, _)| c >= expected) {
+                let pub_no = kept.1.publication_at(src.url(), src.as_ref()).unwrap_or(0);
+                latest_pub = latest_pub.max(pub_no);
                 own = own.saturating_add(local.unwrap_or_else(|| worker.load()) as u64);
-                let in_flight: u64 = ranks
-                    .map(|r| r.num_running_reqs.max(0) as u64 + r.num_waiting_reqs.max(0) as u64)
-                    .sum();
                 reported = reported.saturating_add(in_flight);
             }
         }
-        if !any {
+        let mut found = self.found.lock();
+        if latest_pub <= found.last_pub {
             return;
         }
-        if let Some(share) = self.found.lock().read(own, reported, now) {
+        found.last_pub = latest_pub;
+        if let Some(share) = found.read(own, reported, now) {
             self.found_share.store(share.to_bits(), Release);
         }
     }

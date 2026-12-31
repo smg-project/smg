@@ -1525,14 +1525,12 @@ impl EngineHost {
         let _ = self.side_names[side as usize].set(config.name());
     }
 
-    fn document_needs(&self) -> Option<Needs> {
-        self.engine().map(|engine| engine.spec().needs())
-    }
-
     pub(crate) fn needs_backend_loads(&self) -> bool {
-        self.document_needs()
-            .is_some_and(|needs| needs.loads || needs.signal_cells)
-            || self.engine().is_some_and(|e| e.spec().finds_share())
+        self.engine().is_some_and(|engine| {
+            let spec = engine.spec();
+            let needs = spec.needs();
+            needs.loads || needs.signal_cells || spec.follows_found_share()
+        })
     }
 
     pub(crate) fn pair_needs_request_text(&self) -> bool {

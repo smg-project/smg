@@ -581,10 +581,12 @@ impl AppliedSpec {
         self.engine.needs()
     }
 
-    /// Whether a `share: auto` admission infers its share from background worker load reports.
+    /// Whether a `share: auto` admission follows the share found from background worker load
+    /// reports. A spec with no such admission answers false, though a standalone engine still
+    /// runs the estimator and its shared-workers warning for it.
     #[cfg(feature = "in-process")]
     #[must_use]
-    pub fn finds_share(&self) -> bool {
+    pub fn follows_found_share(&self) -> bool {
         self.engine
             .admitted()
             .is_some_and(|admitted| admitted.finds)
