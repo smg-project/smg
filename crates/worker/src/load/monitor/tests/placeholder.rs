@@ -2725,6 +2725,28 @@ async fn unread_index_scopes_shadow_workers_label_only_workers_and_duplicate_tes
     assert!(reconciled.has_unread_for_model("m-shadow-next"));
     assert!(!reconciled.has_unread_for_model("m-other"));
 
+    let mut busy_shadow = push_with_both(Some(8_500), Some(0), false);
+    busy_shadow.running_requests = 1;
+    monitor.apply_pushed_load(&shadow, 0, &busy_shadow, t0 + Duration::from_millis(1));
+    monitor.flush_pushed();
+    assert!(registry.refresh_models(&shadow, vec![ModelCard::new("m-shadow-fail-b")]));
+    monitor
+        .load_state
+        .publish(vec![(Arc::clone(&shadow), LoadOutcome::Failed)]);
+    let retained_fail1 = monitor.load_snapshot();
+    assert!(retained_fail1.unread_for(shadow.as_ref()).is_some());
+    assert!(!retained_fail1.has_unread_for_model("m-shadow-next"));
+    assert!(retained_fail1.has_unread_for_model("m-shadow-fail-b"));
+
+    assert!(registry.refresh_models(&shadow, vec![ModelCard::new("m-shadow-fail-c")]));
+    monitor
+        .load_state
+        .publish(vec![(Arc::clone(&shadow), LoadOutcome::Failed)]);
+    let retained_fail2 = monitor.load_snapshot();
+    assert!(retained_fail2.unread_for(shadow.as_ref()).is_some());
+    assert!(!retained_fail2.has_unread_for_model("m-shadow-fail-b"));
+    assert!(retained_fail2.has_unread_for_model("m-shadow-fail-c"));
+
     let labeled: Arc<dyn Worker> = {
         let w = BasicWorkerBuilder::new("grpc://unread-label.invalid:50051")
             .worker_type(WorkerType::Regular)

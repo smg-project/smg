@@ -2346,14 +2346,6 @@ impl<G: Generation> LoadState<G> {
                     } else {
                         None
                     };
-                    if *worker.worker_type() == WorkerType::Regular
-                        && report.eligible_unread().is_some()
-                    {
-                        match self.unread_models_for(&worker) {
-                            Some(models) => unread = Some(models),
-                            None => continue,
-                        }
-                    }
                     let earlier = snapshot
                         .entries
                         .get(url)
@@ -2368,6 +2360,14 @@ impl<G: Generation> LoadState<G> {
                         self.reconcile_unread(snapshot, &worker, changed);
                         skipped += report.load.loads.len();
                         continue;
+                    }
+                    if *worker.worker_type() == WorkerType::Regular
+                        && report.eligible_unread().is_some()
+                    {
+                        match self.unread_models_for(&worker) {
+                            Some(models) => unread = Some(models),
+                            None => continue,
+                        }
                     }
                     if !report.window_transient {
                         worker.record_running_window(&report.load);
@@ -2447,6 +2447,7 @@ impl<G: Generation> LoadState<G> {
                                 }
                             }
                         }
+                        self.reconcile_unread(snapshot, &worker, changed);
                     } else {
                         let was_scored = old.is_scored();
                         if let Some(key) = snapshot.entries.key(url) {
