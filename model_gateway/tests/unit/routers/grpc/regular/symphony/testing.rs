@@ -239,6 +239,7 @@ pub(super) fn read_with(format: Format) -> Vec<Event<'static>> {
         opener: None,
         forced_ids: None,
         json_answer: false,
+        fold_reasoning: false,
         span: tracing::Span::none(),
         marked: Some(Arc::default()),
     };

@@ -295,7 +295,7 @@ fn is_same_bound(path: &str, bound: &BoundRecord) -> bool {
     }
 }
 
-type PendingRemoval = (String, oneshot::Receiver<io::Result<()>>);
+type PendingRemoval = (String, oneshot::Receiver<()>);
 
 async fn await_ipc_release(
     pending_removals: &Mutex<Vec<PendingRemoval>>,
@@ -311,10 +311,8 @@ async fn await_ipc_release(
     );
     for (path, removal) in removals {
         match timeout(rem(), removal).await {
-            Ok(Ok(Ok(()))) => {}
-            Ok(Ok(Err(error))) => {
-                tracing::warn!(%path, %error, "in-process servicer stale IPC unlink failed");
-            }
+            // A cancelled unlink job logs any non-NotFound failure on its own.
+            Ok(Ok(())) => {}
             Ok(Err(_)) => {
                 tracing::warn!(
                     %path,
@@ -488,14 +486,9 @@ impl VllmInProcessServicer {
         let serve_rt = Handle::current();
         let source: Arc<dyn LoadSource> = Arc::new(LoadFromState(weak.clone()));
         if let Some(relay) = self.state.shared.kv_relay() {
-            if relay.is_started() {
-                let message = "KV event relay is already started".to_string();
-                return Err(ServicerError::InvalidConfig(message));
-            }
-            if !relay.bind_load_source(Arc::clone(&source)) {
-                let message = "KV event relay already has a load source".to_string();
-                return Err(ServicerError::InvalidConfig(message));
-            }
+            relay
+                .claim_serving_runtime(serve_rt.clone(), Arc::clone(&source))
+                .map_err(|message| ServicerError::InvalidConfig(message.to_string()))?;
             relay.start_at_boot();
         }
         // For a relay that the handshake builds.

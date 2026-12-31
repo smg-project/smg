@@ -4994,7 +4994,7 @@ async fn a_grpc_dp_engine_deduplicates_timeouts_and_falls_back_past_a_broken_ran
     assert_eq!(failed[1].0, "grpc://dead-dial:9000@1");
     for (worker, err) in &failed {
         assert!(
-            err.starts_with(&format!("Connection failed for worker {worker}: ")),
+            err.starts_with(&format!("Network error for worker {worker}: ")),
             "error for {worker} must name its own URL: {err}"
         );
     }
@@ -8218,7 +8218,7 @@ async fn a_grpc_dp_engine_profiles_once_across_ranks_and_falls_back_on_auth_or_p
     assert_eq!(failed[1].0, "grpc://***@dead-prof:9000@1");
     for (worker, err) in &failed {
         assert!(
-            err.starts_with(&format!("Connection failed for worker {worker}: ")),
+            err.starts_with(&format!("Network error for worker {worker}: ")),
             "{err}"
         );
         assert!(
