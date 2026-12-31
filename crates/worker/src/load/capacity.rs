@@ -11,6 +11,7 @@ use tokio::sync::{broadcast, watch};
 use crate::{
     identity::basic::Worker,
     registry::{event::WorkerEvent, Generation, WorkerRegistry},
+    worker::WorkerType,
 };
 
 /// One awaited event plus `MAX_COALESCED_EVENTS - 1` immediately ready events.
@@ -76,6 +77,8 @@ impl Default for CapacityTrackerSettings {
     }
 }
 
+type WindowObserver = Arc<dyn Fn(Option<u64>) + Send + Sync>;
+
 /// Tracks aggregate backend capacity derived from a `WorkerRegistry`.
 ///
 /// One supervised tokio task subscribes to worker lifecycle events and
@@ -90,6 +93,7 @@ pub struct WorkerCapacity {
     capacity: AtomicU16,
     source: AtomicU8,
     watch_tx: watch::Sender<u16>,
+    on_windows: Option<WindowObserver>,
     #[cfg(test)]
     recompute_count: AtomicUsize,
     #[cfg(test)]
@@ -121,6 +125,7 @@ impl WorkerCapacity {
             capacity: AtomicU16::new(capacity),
             source: AtomicU8::new(source as u8),
             watch_tx: tx,
+            on_windows: None,
             recompute_count: AtomicUsize::new(0),
             event_loop_ready: tokio::sync::Notify::new(),
             panic_before_recompute: AtomicBool::new(false),
@@ -133,12 +138,35 @@ impl WorkerCapacity {
         registry: Arc<WorkerRegistry<G>>,
         settings: CapacityTrackerSettings,
     ) -> Arc<Self> {
+        Self::spawn_with(registry, settings, None)
+    }
+
+    /// Spawn a tracker that calls `on_windows` with the healthy `Regular`/`Decode` window sum.
+    pub fn spawn_windows<G: Generation>(
+        registry: Arc<WorkerRegistry<G>>,
+        on_windows: impl Fn(Option<u64>) + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Self::spawn_with(
+            registry,
+            CapacityTrackerSettings::default(),
+            Some(Arc::new(on_windows)),
+        )
+    }
+
+    fn spawn_with<G: Generation>(
+        registry: Arc<WorkerRegistry<G>>,
+        settings: CapacityTrackerSettings,
+        on_windows: Option<WindowObserver>,
+    ) -> Arc<Self> {
         // Subscribe before taking the initial snapshot so mutations during
         // construction remain buffered for the event loop.
         let mut events = registry.subscribe_events();
 
         let workers = healthy_workers(&registry);
         let mut moves = window_moves(&workers);
+        if let Some(cb) = &on_windows {
+            cb(reported_window_sum(&workers));
+        }
         let (initial_capacity, initial_source) = recompute(&settings, &workers);
 
         let (watch_tx, _initial_rx) = watch::channel(initial_capacity);
@@ -147,6 +175,7 @@ impl WorkerCapacity {
             capacity: AtomicU16::new(initial_capacity),
             source: AtomicU8::new(initial_source as u8),
             watch_tx,
+            on_windows,
             #[cfg(test)]
             recompute_count: AtomicUsize::new(0),
             #[cfg(test)]
@@ -213,6 +242,18 @@ async fn window_moved(moves: &mut [watch::Receiver<u16>]) {
     }
     let told = moves.iter_mut().map(|moves| Box::pin(moves.changed()));
     let _ = futures::future::select_all(told).await;
+}
+
+pub(super) fn reported_window_sum(workers: &[Arc<dyn Worker>]) -> Option<u64> {
+    let (mut sum, mut count) = (0u64, 0usize);
+    for w in workers {
+        if matches!(w.worker_type(), WorkerType::Regular | WorkerType::Decode) {
+            let window = w.max_running_requests().filter(|&n| n > 0)?;
+            sum = sum.saturating_add(u64::from(window));
+            count += 1;
+        }
+    }
+    (count > 0).then_some(sum)
 }
 
 /// Collected into a Vec so the registry's internal locks are not held while iterating.
@@ -303,6 +344,9 @@ async fn run_event_loop<G: Generation>(
         *moves = window_moves(&workers);
         #[cfg(test)]
         t.recompute_count.fetch_add(1, Ordering::Relaxed);
+        if let Some(cb) = &t.on_windows {
+            cb(reported_window_sum(&workers));
+        }
         let (new_capacity, new_source) = recompute(&settings, &workers);
 
         let old_capacity = t.capacity.swap(new_capacity, Ordering::AcqRel);
@@ -316,7 +360,7 @@ async fn run_event_loop<G: Generation>(
             let _ = t.watch_tx.send(new_capacity);
         }
 
-        if capacity_changed || source_changed {
+        if t.on_windows.is_none() && (capacity_changed || source_changed) {
             tracing::info!(
                 old = old_capacity,
                 new = new_capacity,
@@ -520,6 +564,138 @@ mod tests {
         assert_eq!(
             recompute(&settings, &workers),
             (32, CapacitySource::WorkerReported)
+        );
+    }
+
+    #[test]
+    fn reported_window_sum_counts_only_regular_and_decode_workers() {
+        use std::any::Any;
+
+        use crate::{
+            connection::engine::EngineConnection,
+            health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+            identity::{
+                basic::{BasicWorker, WorkerMetadata},
+                error::WorkerResult,
+            },
+            worker::ConnectionMode,
+        };
+
+        #[derive(Debug)]
+        struct ZeroWindow(BasicWorker);
+
+        #[async_trait::async_trait]
+        impl Worker for ZeroWindow {
+            fn metadata(&self) -> &WorkerMetadata {
+                self.0.metadata()
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn url(&self) -> &str {
+                self.0.url()
+            }
+            fn api_key(&self) -> Option<&String> {
+                self.0.api_key()
+            }
+            fn worker_type(&self) -> &WorkerType {
+                self.0.worker_type()
+            }
+            fn connection_mode(&self) -> &ConnectionMode {
+                self.0.connection_mode()
+            }
+            fn status(&self) -> WorkerStatus {
+                self.0.status()
+            }
+            fn set_status(&self, status: WorkerStatus) {
+                self.0.set_status(status);
+            }
+            fn load(&self) -> usize {
+                self.0.load()
+            }
+            fn increment_load(&self) {
+                self.0.increment_load();
+            }
+            fn decrement_load(&self) {
+                self.0.decrement_load();
+            }
+            fn routing_key_load(&self) -> usize {
+                self.0.routing_key_load()
+            }
+            fn routing_key_inflight(&self, key: &str) -> usize {
+                self.0.routing_key_inflight(key)
+            }
+            fn increment_routing_key_load(&self, key: &str) {
+                self.0.increment_routing_key_load(key);
+            }
+            fn decrement_routing_key_load(&self, key: &str) {
+                self.0.decrement_routing_key_load(key);
+            }
+            fn processed_requests(&self) -> usize {
+                self.0.processed_requests()
+            }
+            fn increment_processed(&self) {
+                self.0.increment_processed();
+            }
+            fn max_running_requests(&self) -> Option<u16> {
+                Some(0)
+            }
+            fn circuit_breaker_state(&self) -> CircuitState {
+                self.0.circuit_breaker_state()
+            }
+            fn circuit_breaker_can_execute(&self) -> bool {
+                self.0.circuit_breaker_can_execute()
+            }
+            fn record_circuit_breaker_outcome(&self, success: bool) {
+                self.0.record_circuit_breaker_outcome(success);
+            }
+            fn resilience(&self) -> &ResolvedResilience {
+                self.0.resilience()
+            }
+            fn http_client(&self) -> Arc<reqwest::Client> {
+                self.0.http_client()
+            }
+            fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+                self.0.http_client_handle_if_initialized()
+            }
+            async fn check_health_async(&self) -> WorkerResult<()> {
+                self.0.check_health_async().await
+            }
+            async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+                self.0.engine_connection().await
+            }
+        }
+
+        let typed = |url: &str, wt: WorkerType, cap: Option<u16>| -> Arc<dyn Worker> {
+            let mut b = BasicWorkerBuilder::new(url).worker_type(wt);
+            if let Some(n) = cap {
+                b = b.label("max_running_requests", n.to_string());
+            }
+            Arc::new(b.build())
+        };
+        let prefill_reported = typed("http://p1", WorkerType::Prefill, Some(500));
+        let prefill_unreported = typed("http://p2", WorkerType::Prefill, None);
+        let encode = typed("http://e1", WorkerType::Encode, None);
+        let decode = typed("http://d1", WorkerType::Decode, Some(128));
+        let regular = typed("http://r1", WorkerType::Regular, Some(64));
+        let zero: Arc<dyn Worker> = Arc::new(ZeroWindow(
+            BasicWorkerBuilder::new("http://z1")
+                .worker_type(WorkerType::Regular)
+                .build(),
+        ));
+
+        assert_eq!(reported_window_sum(&[]), None);
+        assert_eq!(reported_window_sum(&[Arc::clone(&prefill_reported)]), None);
+        assert_eq!(reported_window_sum(&[Arc::clone(&regular), zero]), None);
+        assert_eq!(
+            reported_window_sum(&[
+                prefill_reported,
+                prefill_unreported,
+                encode,
+                decode,
+                regular
+            ]),
+            Some(192)
         );
     }
 

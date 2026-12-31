@@ -210,6 +210,65 @@ async fn test_cancelled_waiter_leaves_queue_and_returns_grant() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn set_capacity_shrinks_without_overadmitting_and_widening_wakes_waiters() {
+    let bucket = Arc::new(TokenBucket::new(5, 0));
+    assert!(bucket.try_acquire(4.0).is_ok());
+
+    bucket.set_capacity(2);
+    assert_eq!(bucket.available_tokens(), 0.0);
+    assert!(bucket.try_acquire(1.0).is_err());
+
+    bucket.set_capacity(3);
+    assert_eq!(bucket.available_tokens(), 0.0);
+    assert!(bucket.try_acquire(1.0).is_err());
+
+    bucket.return_tokens(1.0);
+    assert_eq!(bucket.available_tokens(), 0.0);
+    assert!(bucket.try_acquire(1.0).is_err());
+
+    let first = registered_waiter(&bucket, 1).await;
+    let second = registered_waiter(&bucket, 2).await;
+
+    bucket.set_capacity(4);
+    first.await.expect("first task").expect("granted on widen");
+    assert!(!second.is_finished());
+
+    bucket.return_tokens(1.0);
+    second
+        .await
+        .expect("second task")
+        .expect("granted on return");
+    assert_eq!(bucket.available_tokens(), 0.0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn set_capacity_cancelled_grant_after_shrink_and_refill_widen() {
+    let bucket = Arc::new(TokenBucket::new(3, 0));
+    assert!(bucket.try_acquire(3.0).is_ok());
+    let granted_then_cancelled = registered_waiter(&bucket, 1).await;
+
+    bucket.set_capacity(4);
+    bucket.set_capacity(2);
+    granted_then_cancelled.abort();
+    let _ = granted_then_cancelled.await;
+    assert_eq!(bucket.available_tokens(), 0.0);
+    assert!(bucket.try_acquire(1.0).is_err());
+
+    let refilling = Arc::new(TokenBucket::new(4, 10));
+    assert!(refilling.try_acquire(4.0).is_ok());
+    let stalled = registered_waiter(&refilling, 1).await;
+
+    refilling.set_capacity(2);
+    assert_eq!(refilling.available_tokens(), 0.0);
+    refilling.set_capacity(5);
+    tokio::time::advance(Duration::from_millis(100)).await;
+    stalled
+        .await
+        .expect("stalled task")
+        .expect("granted after refill timer armed by widen");
+}
+
+#[tokio::test(start_paused = true)]
 async fn waiters_that_leave_keep_the_order_of_those_that_stay() {
     let bucket = Arc::new(TokenBucket::new(1, 0));
     assert!(bucket.try_acquire(1.0).is_ok());

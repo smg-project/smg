@@ -266,7 +266,8 @@ impl Link {
         SpecPushes { last }
     }
 
-    pub(crate) fn gateways(&self) -> watch::Receiver<u32> {
+    /// Latest count of gateways stated by the controller (`0` until one arrives).
+    pub fn gateways(&self) -> watch::Receiver<u32> {
         self.shared.gateways()
     }
 

@@ -44,8 +44,10 @@ use crate::{
     config::{validation::ConfigValidator, RouterConfig},
     engine_host::labels::Respec,
     kv_events::event_monitor::KvEventMonitor,
-    middleware::{scheduler::SchedulerSettings, AuthConfig, TokenBucket},
-    observability::inflight_tracker::InFlightRequestTracker,
+    middleware::{
+        concurrency::AutoAdmissionBound, scheduler::SchedulerSettings, AuthConfig, TokenBucket,
+    },
+    observability::{inflight_tracker::InFlightRequestTracker, metrics::Metrics},
     policies::{EngineCaches, PolicyRegistry},
     rate_limit::RateLimitManager,
     rl_adapter,
@@ -177,6 +179,7 @@ pub struct AppContext {
     pub router_config: RouterConfig,
     pub gateway_auth: AuthConfig,
     pub rate_limiter: Option<Arc<TokenBucket>>,
+    pub(crate) auto_bound: Option<Arc<AutoAdmissionBound>>,
     pub rate_limit_manager: Option<Arc<RateLimitManager>>,
     pub tokenizer_registry: Arc<TokenizerRegistry>,
     pub tokenizer_load_failures: Arc<TokenizerLoadFailures>,
@@ -280,12 +283,20 @@ pub(crate) fn effective_max_concurrent_requests(configured: i32) -> Option<usize
     }
 }
 
+fn spec_holds_requests(document: &PolicySpec) -> bool {
+    document
+        .admissions
+        .iter()
+        .any(|(name, admission)| admission.holds() && document.names_admission(name))
+}
+
 pub struct AppContextBuilder {
     client: Option<Client>,
     uses_custom_client: bool,
     default_request_timeout_secs: Option<u64>,
     router_config: Option<RouterConfig>,
     rate_limiter: Option<Arc<TokenBucket>>,
+    auto_bound: Option<Arc<AutoAdmissionBound>>,
     rate_limit_manager: Option<Arc<RateLimitManager>>,
     tokenizer_registry: Option<Arc<TokenizerRegistry>>,
     worker_registry: Option<Arc<WorkerRegistry>>,
@@ -496,6 +507,7 @@ impl AppContextBuilder {
             default_request_timeout_secs: None,
             router_config: None,
             rate_limiter: None,
+            auto_bound: None,
             rate_limit_manager: None,
             tokenizer_registry: None,
             worker_registry: None,
@@ -762,6 +774,7 @@ impl AppContextBuilder {
             client,
             router_config,
             rate_limiter: self.rate_limiter,
+            auto_bound: self.auto_bound,
             rate_limit_manager: self.rate_limit_manager,
             tokenizer_registry,
             multimodal_config_registry,
@@ -894,6 +907,7 @@ impl AppContextBuilder {
             .with_kv_event_monitor()
             .with_engine(policy, copies, respec, under_controller)?
             .with_worker_follower(&router_config, pushed_stages, caps)?
+            .with_auto_bound()
             .webrtc_bind_addr(
                 webrtc_bind_addr.or_else(|| Some(default_bind_addr(&router_config.host))),
             )
@@ -974,8 +988,17 @@ impl AppContextBuilder {
                 info!(
                     "Admission bound disabled (max_concurrent_requests = 0): in-flight requests are unbounded"
                 );
+                Metrics::set_admission_inflight_limit(0);
                 self.rate_limiter = None;
                 return self;
+            }
+            Some(bound)
+                if config.max_concurrent_requests < 0 && !config.priority_scheduler_enabled =>
+            {
+                info!(
+                    "Admission bound: automatic, starting at {bound} in-flight requests (90% of healthy servers' max_running_requests shared across gateways when all report; fallback: {DEFAULT_INFLIGHT_PER_CORE} per core, at least {DEFAULT_INFLIGHT_FLOOR}; --max-concurrent-requests overrides it, 0 disables it)"
+                );
+                bound
             }
             Some(bound) if config.max_concurrent_requests < 0 => {
                 info!(
@@ -990,15 +1013,28 @@ impl AppContextBuilder {
                 bound
             }
         };
+        Metrics::set_admission_inflight_limit(capacity);
         // No refill unless configured: the cap bounds standing concurrency, not admission rate.
         let rate_limit_tokens = config
             .rate_limit_tokens_per_second
             .filter(|&t| t > 0)
             .unwrap_or(0);
-        self.rate_limiter = Some(Arc::new(TokenBucket::new(
-            capacity,
-            rate_limit_tokens as usize,
-        )));
+        let bucket = Arc::new(TokenBucket::new(capacity, rate_limit_tokens as usize));
+        if config.max_concurrent_requests < 0 && !config.priority_scheduler_enabled {
+            self.auto_bound = Some(AutoAdmissionBound::new(Arc::clone(&bucket), capacity));
+        }
+        self.rate_limiter = Some(bucket);
+        self
+    }
+
+    fn with_auto_bound(self) -> Self {
+        if let (Some(bound), Some(reg)) = (&self.auto_bound, &self.worker_registry) {
+            let ctrl = self
+                .worker_follower
+                .as_ref()
+                .and_then(|f| f.keeper.lock().as_ref().map(|k| k.link().gateways()));
+            bound.watch_workers(Arc::clone(reg), ctrl);
+        }
         self
     }
 
@@ -1166,6 +1202,9 @@ impl AppContextBuilder {
         let Some((document, spec)) = policy else {
             return Ok(self);
         };
+        if let Some(bound) = &self.auto_bound {
+            bound.set_spec_holds(spec_holds_requests(&document));
+        }
         let unset = |field: &str| format!("{field} must be set before Grand Central");
         let policies = self
             .policy_registry
@@ -1316,8 +1355,14 @@ impl AppContextBuilder {
             keeper.link().say_breaker_vetoes();
             policies.set_controller(keeper.under_controller(objects));
             let (policies, workers) = (Arc::clone(policies), Arc::clone(registry));
+            let bound = self.auto_bound.as_ref().map(Arc::downgrade);
             keeper.read_pushes(engine, stages, denied.into(), move |document, spec| {
-                policies.put_pushed(engine, &workers, document, spec)
+                let holds = spec_holds_requests(&document);
+                policies.put_pushed(engine, &workers, document, spec)?;
+                if let Some(bound) = bound.as_ref().and_then(std::sync::Weak::upgrade) {
+                    bound.set_spec_holds(holds);
+                }
+                Ok(())
             });
             let follower = ListFollower {
                 keeper: parking_lot::Mutex::new(Some(keeper)),
@@ -1368,8 +1413,13 @@ impl AppContextBuilder {
             .clone()
             .zip(self.worker_monitor.clone());
         let runtime = tokio::runtime::Handle::current();
+        let bound = self.auto_bound.as_ref().map(Arc::downgrade);
         let put = move |document, spec| {
+            let holds = spec_holds_requests(&document);
             policies.put_pushed(engine, &workers, document, spec)?;
+            if let Some(bound) = bound.as_ref().and_then(std::sync::Weak::upgrade) {
+                bound.set_spec_holds(holds);
+            }
             if let Some((events, loads)) = streams.clone() {
                 let (policies, workers) = (Arc::clone(&policies), Arc::clone(&workers));
                 // No shutdown waits for it: a stream it has not moved yet ends with the process.
@@ -2941,6 +2991,7 @@ pub(crate) mod testing {
             client: http_client(),
             router_config: router_config.clone(),
             rate_limiter: Some(Arc::new(TokenBucket::new(1000, 1000))),
+            auto_bound: None,
             rate_limit_manager: None,
             worker_registry: Arc::clone(&worker_registry),
             worker_follower: None,

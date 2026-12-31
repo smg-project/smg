@@ -464,9 +464,10 @@ class Router:
             past it, the request's answer; the call to the worker is dropped,
             which cancels the request on the worker). 0 arms no deadline (the
             default): the bound is opt-in. Default: 0
-        max_concurrent_requests: Maximum standing concurrent requests. -1 derives
-            the bound from the host (1024 per available core, at least 4096); 0
-            disables it. Default: -1
+        max_concurrent_requests: Maximum standing concurrent requests. -1 bounds
+            admission to 90% of healthy servers' reported max_running_requests
+            shared across gateways (falling back to 1024 per core, at least 4096);
+            0 disables it. Default: -1
         queue_size: Queue size for pending requests when max concurrent limit reached
             (0 = no queue, return 429 immediately). Default: 100
         queue_timeout_secs: Maximum time (in seconds) a request can wait in queue

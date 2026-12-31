@@ -512,9 +512,10 @@ pub struct RouterConfig {
     pub storage_context_headers: HashMap<String, String>,
     #[serde(default)]
     pub tenant_resolution: TenantResolutionConfig,
-    /// Standing-concurrency cap. -1 (default) derives it from the host (1024
-    /// per available core, at least 4096); 0 disables it. Each admission
-    /// permit is held for the full response, including streaming bodies.
+    /// Standing-concurrency cap. -1 (default) bounds admission to 90% of
+    /// healthy servers' reported `max_running_requests` shared across gateways
+    /// (falling back to 1024 per core, at least 4096, when none is reported);
+    /// 0 disables it. Each permit is held for the full response.
     pub max_concurrent_requests: i32,
     pub queue_size: usize,
     /// Longest a request may wait inside the gateway: in the admission queue,

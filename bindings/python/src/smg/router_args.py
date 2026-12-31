@@ -2678,8 +2678,9 @@ class RouterArgs:
             help=(
                 "Maximum standing concurrent requests; each admission permit"
                 " is held for the full response, including streaming bodies."
-                " -1 (default) derives the bound from the host (1024 per"
-                " available core, at least 4096); 0 disables it."
+                " -1 (default) bounds admission to 90% of healthy servers'"
+                " reported max_running_requests shared across gateways"
+                " (falling back to 1024 per core, at least 4096); 0 disables it."
             ),
         )
         rate_limit_group.add_argument(

@@ -642,6 +642,10 @@ pub(crate) fn init_metrics() {
         "smg_admission_inflight",
         "Requests currently holding an admission token"
     );
+    describe_gauge!(
+        "smg_admission_inflight_limit",
+        "Current maximum standing concurrent requests allowed at admission (0 when disabled)"
+    );
 
     describe_counter!(
         "smg_router_requests_total",
@@ -1613,6 +1617,11 @@ impl Metrics {
             || gauge!("smg_admission_inflight"),
             |inflight| inflight.decrement(1.0),
         );
+    }
+
+    /// Export the current standing-concurrency admission bound (`0` when disabled).
+    pub fn set_admission_inflight_limit(limit: usize) {
+        gauge!("smg_admission_inflight_limit").set(limit as f64);
     }
 
     /// Record one multimodal tensor sent over `path` ("inline"|"shm"|"remote") for `runtime`.
