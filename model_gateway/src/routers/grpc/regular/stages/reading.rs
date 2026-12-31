@@ -425,6 +425,9 @@ pub(crate) fn decide(
     let assigned_constraint = tabled.as_ref().filter(|(kind, _)| {
         if decided.table {
             kind == "structural_tag"
+                && (decided.whole_turn
+                    || !asks.constrains_outside_the_format()
+                    || client_prefers_tool_constraint(ctx))
         } else {
             kind == "json_schema"
         }
@@ -3118,15 +3121,7 @@ mod tests {
     fn client_regex_overriding_forced_schema_keeps_json_calls_off_so_trailing_text_survives() {
         use ::symphony::adapt::chat;
 
-        let comps = pool_of(
-            ModelCard::new(SERVED)
-                .with_tool_parser("qwen3")
-                .with_reasoning_parser("qwen3"),
-            &[
-                (WorkerGrammarStart::LABEL, "after_reasoning"),
-                (utils::TagBackend::LABEL, "outlines"),
-            ],
-        );
+        let prompt = "<|im_start|>assistant\n";
         let tokenizer = hiding(&["<think>", "</think>"]);
         let chat_req: Arc<ChatCompletionRequest> = Arc::new(
             serde_json::from_value(json!({
@@ -3145,90 +3140,107 @@ mod tests {
             .expect("regex chat request"),
         );
         let tools = chat_req.effective_tool_list();
-        let mut ctx = RequestContext::for_chat(
-            Arc::clone(&chat_req),
-            None,
-            SERVED.into(),
-            Arc::clone(&comps),
-        );
-        let prep = prepare(
-            &ctx,
-            Asks::Chat(&chat_req),
-            &tools,
-            None,
-            "<|im_start|>assistant
-",
-            false,
-            &tokenizer,
-            "test",
-        )
-        .map_err(|r| r.status())
-        .expect("prepared");
-        let worker = comps
-            .worker_registry
-            .get_all()
-            .into_iter()
-            .next()
-            .expect("worker");
-        ctx.state.workers = Some(WorkerSelection::Single {
-            worker: worker.into(),
-        });
-        let dec = decide(
-            &mut ctx,
-            Asks::Chat(&chat_req),
-            &tools,
-            "<|im_start|>assistant
-",
-            prep.constraint,
-            |_| Auto {
-                request: AutoRequest::Chat(Arc::clone(&chat_req), ProviderProfile::Generic),
-                reasoning_open: false,
-                thought_closed: false,
-            },
-        )
-        .map_err(|r| r.status())
-        .expect("decided");
-        assert!(dec.tool_constraints.is_none());
-        assert!(dec.assignment.forcing.is_none());
-        assert!(
-            !dec.assignment.json_calls,
-            "unconstrained/client-regex call must not enable json_calls"
-        );
-        let mut events = ::symphony::Events::new();
-        let mut flushed = symphony::Delta::default();
-        let mut reader = symphony::Reader::new(
-            &dec.assignment,
-            chat_req.tools.clone().unwrap_or_default(),
-            &mut events,
-        )
-        .expect("reader");
-        reader
-            .tail(
-                r#"<tool_call>{"name":"lookup","arguments":{"q":"x</tool_call>after"#.to_string(),
-                &mut flushed,
-                &mut events,
+        let card = ModelCard::new(SERVED)
+            .with_tool_parser("qwen3")
+            .with_reasoning_parser("qwen3");
+
+        for (backend, runtime, expect_json_calls) in [
+            ("outlines", RuntimeType::Sglang, false),
+            ("xgrammar", RuntimeType::Sglang, false),
+            ("xgrammar", RuntimeType::Vllm, true),
+        ] {
+            let registry = Arc::new(WorkerRegistry::new());
+            let worker: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new("grpc://engine:50051")
+                    .worker_type(WorkerType::Regular)
+                    .runtime_type(runtime)
+                    .model(card.clone())
+                    .label(WorkerGrammarStart::LABEL, "after_reasoning")
+                    .label(utils::TagBackend::LABEL, backend)
+                    .build(),
+            );
+            registry.register(Arc::clone(&worker)).expect("worker");
+            let mut comps =
+                components_over(Arc::new(TokenizerRegistry::new()), Arc::clone(&registry));
+            Arc::get_mut(&mut comps)
+                .expect("not shared yet")
+                .parser_resolver = utils::ParserResolver::with_flags(registry, None, None);
+
+            let mut ctx =
+                RequestContext::for_chat(Arc::clone(&chat_req), None, SERVED.into(), comps);
+            let prep = prepare(
+                &ctx,
+                Asks::Chat(&chat_req),
+                &tools,
+                None,
+                prompt,
+                false,
+                &tokenizer,
+                "test",
             )
-            .expect("tail");
-        reader
-            .end(
-                ::symphony::EngineFinish::Stop,
-                symphony::telemetry::Who {
-                    request_id: "r1",
-                    model: SERVED,
-                    choice: 0,
+            .map_err(|r| r.status())
+            .expect("prepared");
+            ctx.state.workers = Some(WorkerSelection::Single {
+                worker: worker.into(),
+            });
+            let dec = decide(
+                &mut ctx,
+                Asks::Chat(&chat_req),
+                &tools,
+                prompt,
+                prep.constraint,
+                |_| Auto {
+                    request: AutoRequest::Chat(Arc::clone(&chat_req), ProviderProfile::Generic),
+                    reasoning_open: false,
+                    thought_closed: false,
                 },
-                &mut events,
             )
-            .expect("end");
-        let choice = chat::message(0, &events);
-        assert!(
-            choice
-                .message
-                .content
-                .as_deref()
-                .is_some_and(|text| text.ends_with("after")),
-            "trailing text after </tool_call> must not be swallowed: {:?}",
-            choice.message.content
-        );
+            .map_err(|r| r.status())
+            .expect("decided");
+            assert!(dec.assignment.forcing.is_none(), "{backend}/{runtime:?}");
+            assert_eq!(
+                dec.assignment.json_calls, expect_json_calls,
+                "{backend}/{runtime:?}"
+            );
+            if !expect_json_calls {
+                let mut events = ::symphony::Events::new();
+                let mut flushed = symphony::Delta::default();
+                let mut reader = symphony::Reader::new(
+                    &dec.assignment,
+                    chat_req.tools.clone().unwrap_or_default(),
+                    &mut events,
+                )
+                .expect("reader");
+                reader
+                    .tail(
+                        r#"<tool_call>{"name":"lookup","arguments":{"q":"x</tool_call>after"#
+                            .to_string(),
+                        &mut flushed,
+                        &mut events,
+                    )
+                    .expect("tail");
+                reader
+                    .end(
+                        ::symphony::EngineFinish::Stop,
+                        symphony::telemetry::Who {
+                            request_id: "r1",
+                            model: SERVED,
+                            choice: 0,
+                        },
+                        &mut events,
+                    )
+                    .expect("end");
+                let choice = chat::message(0, &events);
+                assert!(
+                    choice
+                        .message
+                        .content
+                        .as_deref()
+                        .is_some_and(|text| text.ends_with("after")),
+                    "{backend}/{runtime:?}: trailing text after </tool_call> must not be swallowed: {:?}",
+                    choice.message.content
+                );
+            }
+        }
     }
 }
