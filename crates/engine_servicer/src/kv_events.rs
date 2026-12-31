@@ -22,7 +22,7 @@ use std::{
 
 use engine_zmq_adapter::ZmqEngineClient;
 use engine_zmq_client::{codec::TrailingTolerant, LoadSignal};
-use futures::stream;
+use futures::{stream, StreamExt};
 use parking_lot::MutexGuard;
 use smg_grpc_client::common_proto::{self as common};
 use tokio::{
@@ -762,7 +762,7 @@ where
     let mut record = common::EngineLoad::from(load);
     record.waiting_uncached_tokens = Some(u32::try_from(queued).unwrap_or(0));
     if let Some(sample) = sample {
-        record.age_ms = ceil_millis(sample.age);
+        record.age_ms = ceil_millis(sample.reported.age);
     }
     record
 }
@@ -815,11 +815,11 @@ impl<S: RankLoads> LoadSource for LoadFromState<S> {
         record.engine_silence_ms = engine.output_silence_ms();
         record.engine_reports_steps = engine.reports_steps();
         record.prefill_pending_tokens = engine.prefill_pending_tokens();
-        record.dp_rank_count = if reported.is_some() {
+        record.dp_rank_count = if reported.is_some_and(|sample| sample.usage_verified) {
             u32::try_from(state.rank_count()).ok()
         } else {
-            // 0 marks a zero-filled placeholder for an unreported rank so the
-            // gateway never certifies it as verified active KV.
+            // 0 marks an unreported placeholder or sanitized non-finite usage so the gateway never
+            // certifies it as verified active KV.
             Some(0)
         };
         record.dp_rank_mask = state.rank_mask();
@@ -828,8 +828,8 @@ impl<S: RankLoads> LoadSource for LoadFromState<S> {
         }
         Some(LoadSample {
             record,
-            sampled_at: reported.map(|sample| sample.received_at),
-            measured_at: reported.map(|sample| sample.measured_at),
+            sampled_at: reported.map(|sample| sample.reported.received_at),
+            measured_at: reported.map(|sample| sample.reported.measured_at),
         })
     }
 
@@ -1578,9 +1578,22 @@ impl AllRanks<'_> {
     }
 }
 
+/// One `SubscribeKvEvents` wire item: shared pre-encoded fields 1..=7 paired with per-stream tail
+/// fields (`load`, `publisher_incarnation`, `replayed`), or a full batch for snapshots/heartbeats.
+#[derive(Clone)]
+pub(crate) enum WireKvEventBatch {
+    PreEncoded {
+        prefix: bytes::Bytes,
+        load: Option<common::EngineLoad>,
+        publisher_incarnation: u64,
+        replayed: bool,
+    },
+    Batch(common::KvEventBatch),
+}
+
 #[derive(Clone)]
 enum Live {
-    Batch(Arc<LiveBatch>),
+    Batch(EncodedBatch),
     Restart { generation: u64 },
     Failed(String),
 }
@@ -1616,49 +1629,6 @@ async fn loads_moved(signal: Option<&LoadSignal>, oldest: Option<(tokio::time::I
     };
     signal.changed(seen).await;
     tokio::time::sleep_until(at + STAMP_MAX_GAP).await;
-}
-
-/// The receiver count is exact because the send reads it under the lock in which subscribe adds a
-/// receiver; a receiver that lags or drops leaves its claim unmade.
-struct LiveBatch {
-    rank: Option<i32>,
-    sequence: u64,
-    slot: Mutex<Slot>,
-}
-
-struct Slot {
-    unclaimed: usize,
-    batch: Option<common::KvEventBatch>,
-}
-
-impl LiveBatch {
-    fn new(batch: common::KvEventBatch, receivers: usize) -> Self {
-        Self {
-            rank: batch.dp_rank,
-            sequence: batch.sequence_number,
-            slot: Mutex::new(Slot {
-                unclaimed: receivers,
-                batch: Some(batch),
-            }),
-        }
-    }
-
-    fn claim(&self) -> Option<common::KvEventBatch> {
-        let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
-        slot.unclaimed = slot.unclaimed.saturating_sub(1);
-        if slot.unclaimed == 0 {
-            slot.batch.take()
-        } else {
-            slot.batch.clone()
-        }
-    }
-
-    /// A receiver that does not want the batch still claims, so the last receiver that wants it
-    /// finds the slot its own.
-    fn pass(&self) {
-        let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
-        slot.unclaimed = slot.unclaimed.saturating_sub(1);
-    }
 }
 
 /// Subscribers must take a `watch::Receiver` via `subscribe` before their first `installed_at`
@@ -1994,6 +1964,29 @@ impl KvEventRelay {
         &self,
         request: common::SubscribeKvEventsRequest,
     ) -> Result<BoxStream<common::KvEventBatch>, Status> {
+        Ok(Box::pin(self.subscribe_wire(request)?.filter_map(|item| {
+            std::future::ready(match item {
+                Ok(WireKvEventBatch::Batch(batch)) => Some(Ok(batch)),
+                Ok(WireKvEventBatch::PreEncoded {
+                    prefix,
+                    load,
+                    publisher_incarnation: inc,
+                    replayed,
+                }) => EncodedBatch::decode_bytes(&prefix).map(|mut b| {
+                    (b.load, b.publisher_incarnation, b.replayed) = (load, inc, replayed);
+                    Ok(b)
+                }),
+                Err(status) => Some(Err(status)),
+            })
+        })))
+    }
+
+    /// Handle one `SubscribeKvEvents` stream with shared pre-encoded batches and per-stream tail
+    /// fields (`load`, `publisher_incarnation`, `replayed`).
+    pub(crate) fn subscribe_wire(
+        &self,
+        request: common::SubscribeKvEventsRequest,
+    ) -> Result<BoxStream<WireKvEventBatch>, Status> {
         let source_installed = self.load_source.subscribe();
         let initial_source = self.load_source.get();
         let engine_closed = initial_source.and_then(|source| source.engine_closed());
@@ -2029,7 +2022,7 @@ impl KvEventRelay {
                 return Err(Status::out_of_range(message));
             }
             // Subscribed under the lock that relays: no batch lands between the history read below
-            // and the live stream, and every later batch counts this receiver.
+            // and the live stream.
             let rx = self.live.subscribe();
             let generation = shared.generation;
             let incarnation = shared.incarnation;
@@ -2457,7 +2450,7 @@ pub(crate) fn unix_seconds() -> f64 {
         .unwrap_or(0.0)
 }
 
-type Item = Result<common::KvEventBatch, Status>;
+type Item = Result<WireKvEventBatch, Status>;
 
 struct Subscriber {
     snapshot: SnapshotPhase,
@@ -2465,7 +2458,7 @@ struct Subscriber {
     /// `replay` holds a lag refill: its batches are old by this subscriber's own delay, so the
     /// refill adds no mark of its own (a batch taken from the engine's replay keeps its mark).
     refilled: bool,
-    pending_live: Option<common::KvEventBatch>,
+    pending_live: Option<EncodedBatch>,
     rx: broadcast::Receiver<Live>,
     /// A lag refill refuses to bridge across a restart even if a new incarnation filled `history`
     /// past `sent`.
@@ -2513,13 +2506,14 @@ enum RefillRefused {
     Behind,
 }
 
+#[expect(clippy::large_enum_variant, reason = "stack return")]
 enum Stamped {
-    Ready(common::KvEventBatch),
-    Deferred(common::KvEventBatch),
+    Ready(Option<common::EngineLoad>),
+    Deferred,
 }
 
 impl Subscriber {
-    fn restarted(&mut self, generation: u64) -> Result<common::KvEventBatch, Status> {
+    fn restarted(&mut self, generation: u64) -> Item {
         self.done = true;
         Err(Status::data_loss(format!(
             "SubscribeKvEvents: a publisher in relay {} restarted (incarnation \
@@ -2528,53 +2522,52 @@ impl Subscriber {
         )))
     }
 
-    async fn stamped(&mut self, mut batch: common::KvEventBatch) -> Stamped {
-        batch.publisher_incarnation = self.incarnation;
+    async fn stamp_rank(&mut self, rank: Option<i32>) -> Stamped {
         if self.source.get().is_none() {
-            return Stamped::Ready(batch);
+            return Stamped::Ready(None);
         }
         let now = tokio::time::Instant::now();
-        let rank = batch.dp_rank;
         let index = self.ranks.iter().position(|&known| Some(known) == rank);
         if let Some(clock) = index.and_then(|i| self.clocks.get_mut(i)) {
             if clock.stamp_gate(now) == StampGate::Skip {
                 clock.published();
                 clock.schedule_trailing_refresh(now);
-                return Stamped::Ready(batch);
+                return Stamped::Ready(None);
             }
         }
         if self.has_unstamped_buffered {
             self.has_unstamped_buffered = false;
             yield_for_flush().await;
-            return Stamped::Deferred(batch);
+            return Stamped::Deferred;
         }
         let sample = self.current(index, rank);
         let stamped_at = tokio::time::Instant::now();
         if self.queue_overdue_refreshes(rank).await {
-            return Stamped::Deferred(batch);
+            return Stamped::Deferred;
         }
         if let Some(clock) = index.and_then(|i| self.clocks.get_mut(i)) {
             clock.published();
         }
         let Some(sample) = sample else {
-            return Stamped::Ready(batch);
+            return Stamped::Ready(None);
         };
         if let Some(clock) = index.and_then(|i| self.clocks.get_mut(i)) {
             if clock.stamp_gate(stamped_at) == StampGate::IfChanged
                 && !clock.changed_since_sent(&sample.record, sample.sampled_at)
             {
                 clock.schedule_trailing_refresh(now);
-                return Stamped::Ready(batch);
+                return Stamped::Ready(None);
             }
         }
-        let record = self.record(rank, sample.record, false, false, stamped_at);
+        let mut record = self.record(rank, sample.record, false, false, stamped_at);
         if let Some(clock) = index.and_then(|i| self.clocks.get_mut(i)) {
             clock.sent(&record, sample.sampled_at, stamped_at);
         }
-        batch.load = Some(record);
-        add_queue_age(&mut batch, sample.measured_at);
+        if let Some(at) = sample.measured_at {
+            record.age_ms = record.age_ms.saturating_add(ceil_millis(at.elapsed()));
+        }
         self.yield_before_next = true;
-        Stamped::Ready(batch)
+        Stamped::Ready(Some(record))
     }
 
     fn next_wake(&self, next_tick: tokio::time::Instant) -> tokio::time::Instant {
@@ -2742,15 +2735,35 @@ impl Subscriber {
         Err(engine_not_alive())
     }
 
-    fn emit(&mut self, batch: common::KvEventBatch) -> Item {
+    fn emit(&mut self, item: WireKvEventBatch) -> Item {
         self.refresh_engine_closed();
         if is_engine_dead(self.engine_closed.as_ref()) {
             return self.fail_engine_dead();
         }
-        if batch.load.is_none() {
+        if matches!(
+            &item,
+            WireKvEventBatch::PreEncoded { load: None, .. }
+                | WireKvEventBatch::Batch(common::KvEventBatch { load: None, .. })
+        ) {
             self.has_unstamped_buffered = true;
         }
-        Ok(batch)
+        Ok(item)
+    }
+
+    fn emit_wire(
+        &mut self,
+        enc: EncodedBatch,
+        load: Option<common::EngineLoad>,
+        rep: bool,
+    ) -> Item {
+        self.sent.insert(enc.dp_rank, enc.sequence);
+        self.prefer_live = false;
+        self.emit(WireKvEventBatch::PreEncoded {
+            replayed: enc.replayed || rep,
+            prefix: enc.wire_bytes(),
+            load,
+            publisher_incarnation: self.incarnation,
+        })
     }
 
     async fn next(&mut self) -> Option<Item> {
@@ -2769,7 +2782,7 @@ impl Subscriber {
             if let Some((mut batch, measured_at)) = self.due.pop_front() {
                 add_queue_age(&mut batch, measured_at);
                 self.yield_before_next = true;
-                return Some(Ok(batch));
+                return Some(Ok(WireKvEventBatch::Batch(batch)));
             }
             match &self.snapshot {
                 SnapshotPhase::Building(build) => {
@@ -2816,19 +2829,21 @@ impl Subscriber {
                     continue;
                 }
                 SnapshotPhase::Serving { chunks, next, .. } => {
-                    if let Some(chunk) = chunks.chunk(*next) {
+                    if let Some(mut chunk) = chunks.chunk(*next) {
                         if self.queue_overdue_refreshes(chunk.dp_rank).await {
                             continue;
                         }
-                        let Stamped::Ready(chunk) = self.stamped(chunk).await else {
+                        let Stamped::Ready(load) = self.stamp_rank(chunk.dp_rank).await else {
                             continue;
                         };
+                        chunk.publisher_incarnation = self.incarnation;
+                        chunk.load = load;
                         if let SnapshotPhase::Serving { next, .. } = &mut self.snapshot {
                             *next += 1;
                         }
                         self.prefer_live = false;
                         self.sent.insert(chunk.dp_rank, chunk.sequence_number);
-                        return Some(self.emit(chunk));
+                        return Some(self.emit(WireKvEventBatch::Batch(chunk)));
                     }
                     if let SnapshotPhase::Serving { build, .. } =
                         std::mem::replace(&mut self.snapshot, SnapshotPhase::None)
@@ -2840,36 +2855,24 @@ impl Subscriber {
                 SnapshotPhase::None => {}
             }
             if let Some(encoded) = self.replay.pop_front() {
-                let Some(mut batch) = encoded.decode() else {
-                    continue;
-                };
-                if !self.refilled {
-                    batch.replayed = true;
-                }
-                if self.queue_overdue_refreshes(batch.dp_rank).await {
+                if self.queue_overdue_refreshes(encoded.dp_rank).await {
                     self.replay.push_front(encoded);
                     continue;
                 }
-                let Stamped::Ready(batch) = self.stamped(batch).await else {
+                let Stamped::Ready(load) = self.stamp_rank(encoded.dp_rank).await else {
                     self.replay.push_front(encoded);
                     continue;
                 };
-                self.sent.insert(batch.dp_rank, batch.sequence_number);
-                self.prefer_live = false;
-                return Some(self.emit(batch));
+                return Some(self.emit_wire(encoded, load, !self.refilled));
             }
             if let Some(batch) = self.pending_live.take() {
                 if self.queue_overdue_refreshes(batch.dp_rank).await {
                     self.pending_live = Some(batch);
                     continue;
                 }
-                match self.stamped(batch).await {
-                    Stamped::Ready(batch) => {
-                        self.sent.insert(batch.dp_rank, batch.sequence_number);
-                        self.prefer_live = false;
-                        return Some(self.emit(batch));
-                    }
-                    Stamped::Deferred(batch) => {
+                match self.stamp_rank(batch.dp_rank).await {
+                    Stamped::Ready(load) => return Some(self.emit_wire(batch, load, false)),
+                    Stamped::Deferred => {
                         self.pending_live = Some(batch);
                         continue;
                     }
@@ -2942,23 +2945,14 @@ impl Subscriber {
                 Waited::Live(received) => received,
             };
             match received {
-                Ok(Live::Batch(live)) => {
+                Ok(Live::Batch(batch)) => {
                     if self
                         .sent
-                        .get(&live.rank)
-                        .is_some_and(|&last| live.sequence <= last)
+                        .get(&batch.dp_rank)
+                        .is_some_and(|&last| batch.sequence <= last)
                     {
-                        live.pass();
                         continue;
                     }
-                    let Some(batch) = live.claim() else {
-                        error!(
-                            rank = ?live.rank,
-                            sequence = live.sequence,
-                            "a relayed KV event batch was claimed by more streams than it was sent to; this stream goes on without it"
-                        );
-                        continue;
-                    };
                     self.pending_live = Some(batch);
                     continue;
                 }
@@ -3349,6 +3343,7 @@ impl Relaying<'_> {
         let log_summary = {
             let mut global = self.shared.global();
             let mut record = self.rank();
+            let live = encoded.clone();
             record.history.push(sequence, encoded);
             if record.started_at.is_none() {
                 record.started_at = Some(sequence);
@@ -3371,14 +3366,9 @@ impl Relaying<'_> {
                 record.counts.undecodable_batches += 1;
             }
             record.wire = self.normalizer.counts().clone();
-            // Sent under the lock in which subscribers join, so the receivers counted here are the
-            // ones this batch reaches and the last to claim takes it uncopied.
-            let receivers = self.live.receiver_count();
-            if receivers > 0 {
-                let _ = self
-                    .live
-                    .send(Live::Batch(Arc::new(LiveBatch::new(batch, receivers))));
-            }
+            // Sent under the lock in which subscribers join, so streams added before this batch
+            // see it in sequence after their history.
+            let _ = self.live.send(Live::Batch(live));
             record.counts.relayed.is_multiple_of(SUMMARY_EVERY_BATCHES)
         };
         if log_summary {

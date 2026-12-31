@@ -11,7 +11,15 @@ pub(crate) struct ReportedSample {
     pub(crate) measured_at: tokio::time::Instant,
 }
 
-pub(crate) type Sample = Option<ReportedSample>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SampleMeta {
+    pub(crate) reported: ReportedSample,
+    /// `false` when raw `token_usage` was non-finite and sanitized so push consumers keep sample
+    /// timing but mark `dp_rank_count = Some(0)` instead of certifying active KV.
+    pub(crate) usage_verified: bool,
+}
+
+pub(crate) type Sample = Option<SampleMeta>;
 
 pub(crate) struct RankSample {
     pub(crate) snapshot: SchedulerLoadSnapshot,
@@ -42,15 +50,20 @@ pub(crate) struct RankFigures {
     pub(crate) usage: f64,
 }
 
+/// `+Inf` reads as a full cache so it keeps tripping overload vetoes; `NaN` and `-Inf` read as `0`.
+fn sanitized_usage(raw: f64) -> f64 {
+    if raw == f64::INFINITY {
+        1.0
+    } else if raw.is_finite() {
+        raw
+    } else {
+        0.0
+    }
+}
+
 impl RankFigures {
     pub(crate) fn of(load: &SchedulerLoadSnapshot, kv_capacity_tokens: i32) -> Self {
-        let usage = if load.token_usage == f64::INFINITY {
-            1.0
-        } else if load.token_usage.is_finite() {
-            load.token_usage
-        } else {
-            0.0
-        };
+        let usage = sanitized_usage(load.token_usage);
         let used_tokens = (load.token_usage * f64::from(kv_capacity_tokens)).round();
         Self {
             dp_rank: load.dp_rank,
@@ -120,7 +133,7 @@ pub(crate) struct Aggregate {
     pub(crate) running: i32,
     pub(crate) waiting: i32,
     pub(crate) total: i32,
-    /// The mean usage ratio across finite samples; 0 with none.
+    /// The mean sanitized usage ratio across all ranks; 0 with no rank or sum overflow.
     pub(crate) avg_usage: f64,
 }
 
@@ -136,10 +149,8 @@ impl AggregateAcc {
     fn push(&mut self, running: i32, waiting: i32, usage: f64) {
         self.running = self.running.saturating_add(running);
         self.waiting = self.waiting.saturating_add(waiting);
-        if usage.is_finite() {
-            self.usage_sum += usage;
-            self.usage_count += 1;
-        }
+        self.usage_sum += sanitized_usage(usage);
+        self.usage_count += 1;
     }
 
     fn push_idle(&mut self) {
@@ -249,26 +260,32 @@ pub(crate) fn rank_entries<L>(
     (out, agg.finish())
 }
 
-/// `verified` is `true` only when no row is a zero-filled placeholder and, for an unpinned query,
-/// the snapshots covered all `ranks`.
+/// `verified` is `true` only when no row is a zero-filled placeholder, every included snapshot
+/// reported finite `token_usage`, and, for an unpinned query, the snapshots covered all `ranks`.
 pub(crate) fn rank_entries_verified<L>(
     reported: WorkerLoadResponse,
     kv_capacity_tokens: impl FnMut(i32) -> i32,
     ranks: &[i32],
     dp_rank: Option<i32>,
-    reported_fn: impl FnMut(&SchedulerLoadSnapshot, &RankFigures) -> L,
+    mut reported_fn: impl FnMut(&SchedulerLoadSnapshot, &RankFigures) -> L,
     mut unreported_fn: impl FnMut(i32, i32) -> L,
 ) -> (Vec<L>, Aggregate, bool) {
     let reported_unverified = reported.dp_rank_count_unverified;
     let reported_count = reported.loads.len();
     let n = ranks.len();
     let mut any_placeholder = false;
+    let mut any_non_finite_usage = false;
     let (loads, aggregate) = rank_entries(
         reported.loads,
         kv_capacity_tokens,
         ranks,
         dp_rank,
-        reported_fn,
+        |load, figures| {
+            if !load.token_usage.is_finite() {
+                any_non_finite_usage = true;
+            }
+            reported_fn(load, figures)
+        },
         |rank, max_total_num_tokens| {
             any_placeholder = true;
             unreported_fn(rank, max_total_num_tokens)
@@ -276,6 +293,7 @@ pub(crate) fn rank_entries_verified<L>(
     );
     let verified = !loads.is_empty()
         && !any_placeholder
+        && !any_non_finite_usage
         && match dp_rank {
             None => n > 0 && !reported_unverified && reported_count == n && loads.len() == n,
             Some(_) => loads.len() == 1,
@@ -283,8 +301,9 @@ pub(crate) fn rank_entries_verified<L>(
     (loads, aggregate, verified)
 }
 
-/// `Some((entry, Some(sample)))` when the rank's snapshot came from the engine,
-/// `Some((entry, None))` for a zero-filled managed rank, `None` for any unmanaged rank.
+/// `Some((entry, Some(meta)))` when the rank's snapshot came from the engine (`meta.usage_verified`
+/// is `false` for non-finite raw `token_usage`), `Some((entry, None))` for a zero-filled managed
+/// rank, `None` for any unmanaged rank.
 pub(crate) fn rank_entry_with_status<L>(
     load: impl FnOnce(u32) -> Option<RankSample>,
     mut kv_capacity_tokens: impl FnMut(i32) -> i32,
@@ -299,7 +318,11 @@ pub(crate) fn rank_entry_with_status<L>(
     match load(index) {
         Some(sample) => {
             let figures = RankFigures::of(&sample.snapshot, kv_capacity);
-            Some((reported(&sample, &figures), Some(sample.reported)))
+            let meta = SampleMeta {
+                reported: sample.reported,
+                usage_verified: sample.snapshot.token_usage.is_finite(),
+            };
+            Some((reported(&sample, &figures), Some(meta)))
         }
         None if ranks.contains(&rank) => Some((unreported(rank, kv_capacity), None)),
         None => None,

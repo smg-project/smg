@@ -164,7 +164,7 @@ async fn replayed_mark_survives_rate_limited_stamps_deferrals_and_load_only_path
             replayed,
             ..Default::default()
         };
-        let _ = tx.send(Live::Batch(Arc::new(LiveBatch::new(batch, 1))));
+        let _ = tx.send(Live::Batch(EncodedBatch::new(&batch)));
     };
 
     send_live(0, 6, false);
@@ -234,11 +234,13 @@ async fn replayed_mark_survives_rate_limited_stamps_deferrals_and_load_only_path
     let tail = next_batch(&mut sub).await;
     assert!(tail.load.is_none() && !tail.replayed);
 
-    let trailing = timeout(Duration::from_millis(50), sub.next())
-        .await
-        .expect("trailing refresh arrived before next load tick")
-        .expect("stream open")
-        .expect("refresh batch");
+    let trailing = wire_to_batch(
+        timeout(Duration::from_millis(50), sub.next())
+            .await
+            .expect("trailing refresh arrived before next load tick")
+            .expect("stream open")
+            .expect("refresh batch"),
+    );
     assert!(load_only_marker(&trailing));
     assert_eq!((trailing.dp_rank, trailing.sequence_number), (Some(0), 14));
     assert!(!trailing.replayed);

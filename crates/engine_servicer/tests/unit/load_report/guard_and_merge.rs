@@ -96,7 +96,11 @@ fn rank_figures_and_mean_and_aggregate_handle_non_finite_values() {
         },
     ]);
     assert_eq!((mixed.running, mixed.waiting, mixed.total), (6, 5, 11));
-    assert_eq!(mixed.avg_usage, 0.6);
+    assert!(
+        (mixed.avg_usage - (0.0 + 0.6 + 1.0) / 3.0).abs() < 1e-12,
+        "got {}",
+        mixed.avg_usage
+    );
 
     let all_bad = Aggregate::of([
         RankLoad {
@@ -154,6 +158,96 @@ fn rank_figures_and_mean_and_aggregate_handle_non_finite_values() {
     let row_mean = mean(rows.iter().map(|&(_, u, _, _)| u));
     assert!((agg.avg_usage - 0.4).abs() < 1e-12, "got {}", agg.avg_usage);
     assert!((agg.avg_usage - row_mean).abs() < 1e-12);
+}
+
+#[test]
+fn rank_entries_verified_marks_non_finite_usage_unverified_while_preserving_overload_saturation() {
+    // Genuine finite 1.0 occupancy stays verified (both unpinned and pinned).
+    let finite_full = WorkerLoadResponse {
+        dp_rank_count: 1,
+        dp_rank_count_unverified: false,
+        loads: vec![snapshot_row(0, 2, 0, 1.0)],
+        ..Default::default()
+    };
+    let (rows, _, verified) = rank_entries_verified(
+        finite_full.clone(),
+        |_| 1_000,
+        &[0],
+        None,
+        |_, f| (f.usage, f.used_tokens),
+        |_, _| (0.0, 0),
+    );
+    assert_eq!(rows, vec![(1.0, 1_000)]);
+    assert!(verified, "genuine finite 1.0 usage must remain verified");
+    let (_, _, pinned_verified) = rank_entries_verified(
+        finite_full,
+        |_| 1_000,
+        &[0],
+        Some(0),
+        |_, f| (f.usage, f.used_tokens),
+        |_, _| (0.0, 0),
+    );
+    assert!(pinned_verified);
+
+    // Non-finite raw usage (+Inf, NaN, -Inf) must mark the poll unverified so decode_active_kv_tokens
+    // returns None, while +Inf keeps usage=1.0 and used_tokens=i32::MAX for overload vetoes.
+    for (raw, expected_usage, expected_used) in [
+        (f64::INFINITY, 1.0, i32::MAX),
+        (f64::NAN, 0.0, 0),
+        (f64::NEG_INFINITY, 0.0, 0),
+    ] {
+        for dp_rank in [None, Some(0)] {
+            let resp = WorkerLoadResponse {
+                dp_rank_count: 1,
+                dp_rank_count_unverified: false,
+                loads: vec![snapshot_row(0, 2, 0, raw)],
+                ..Default::default()
+            };
+            let (rows, _, verified) = rank_entries_verified(
+                resp,
+                |_| 1_000,
+                &[0],
+                dp_rank,
+                |_, f| (f.usage, f.used_tokens),
+                |_, _| (0.0, 0),
+            );
+            assert_eq!(rows, vec![(expected_usage, expected_used)]);
+            assert!(
+                !verified,
+                "raw={raw} dp_rank={dp_rank:?} must be unverified so invalid usage is not booked"
+            );
+        }
+    }
+
+    // A pinned query on a finite rank stays verified even if an unasked sibling rank is non-finite.
+    let sibling_bad = WorkerLoadResponse {
+        dp_rank_count: 2,
+        dp_rank_count_unverified: false,
+        loads: vec![
+            snapshot_row(0, 1, 0, 0.5),
+            snapshot_row(1, 2, 0, f64::INFINITY),
+        ],
+        ..Default::default()
+    };
+    let (_, _, unpinned_verified) = rank_entries_verified(
+        sibling_bad.clone(),
+        |_| 1_000,
+        &[0, 1],
+        None,
+        |_, f| f.usage,
+        |_, _| 0.0,
+    );
+    assert!(!unpinned_verified);
+    let (pinned_rows, _, pinned_verified) = rank_entries_verified(
+        sibling_bad,
+        |_| 1_000,
+        &[0, 1],
+        Some(0),
+        |_, f| (f.usage, f.used_tokens),
+        |_, _| (0.0, 0),
+    );
+    assert_eq!(pinned_rows, vec![(0.5, 500)]);
+    assert!(pinned_verified);
 }
 
 #[derive(Clone, Debug, PartialEq)]
