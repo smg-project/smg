@@ -1504,6 +1504,18 @@ async fn prefill_pending_follows_incarnation_isolation_and_snapshot_lifecycle() 
     monitor.flush_pushed();
     assert_eq!(pushed_figures(&monitor, &mlx), None);
 
+    // Clear replaced predecessors (non-owner Failed clears `reg`, eviction clears `sgl`) so the
+    // peer retirement check below observes `worker_b` alone.
+    monitor
+        .load_state
+        .publish(vec![(Arc::clone(&prefill), LoadOutcome::Failed)]);
+    monitor.evict_worker_loads(&sgl);
+    monitor.flush_pending_evictions();
+    assert!(
+        !monitor.load_snapshot().has_prefill_pending(),
+        "non-owner Failed and predecessor eviction must bring prefill_pending back to 0"
+    );
+
     // 4. Failed poll demotion, NotReady eviction, retirement, recover, stop, and atomic presence.
     let worker_a = worker_with_mode("grpc://pp-a.invalid:50051", "m", ConnectionMode::Grpc);
     let worker_b = worker_with_mode("grpc://pp-b.invalid:50051", "m", ConnectionMode::Grpc);
@@ -1620,18 +1632,28 @@ async fn pinned_rank_of_multi_rank_sender_does_not_inherit_servicer_wide_prefill
     );
     assert!(!monitor.load_snapshot().has_prefill_pending());
 
-    let maskless = common::EngineLoad {
-        waiting_uncached_tokens: Some(0),
-        prefill_pending_tokens: Some(6_000),
-        ..Default::default()
-    };
-    monitor.apply_pushed_load(&pinned, 1, &maskless, t0 + Duration::from_millis(2));
-    monitor.flush_pushed();
-    assert_eq!(
-        pushed_figures(&monitor, &pinned),
-        Some((LoadReportSource::Events, 1, vec![(1, 0, None)]))
-    );
-    assert!(!monitor.load_snapshot().has_prefill_pending());
+    for (step, count, mask) in [
+        (2u64, None, None),
+        (3, Some(2), Some(0b10)),
+        (4, None, Some(0b10)),
+        (5, Some(1), Some(0)),
+    ] {
+        let non_alone = common::EngineLoad {
+            dp_rank_count: count,
+            dp_rank_mask: mask,
+            waiting_uncached_tokens: Some(0),
+            prefill_pending_tokens: Some(6_000),
+            ..Default::default()
+        };
+        monitor.apply_pushed_load(&pinned, 1, &non_alone, t0 + Duration::from_millis(step));
+        monitor.flush_pushed();
+        assert_eq!(
+            pushed_figures(&monitor, &pinned),
+            Some((LoadReportSource::Events, 1, vec![(1, 0, None)])),
+            "count={count:?} mask={mask:?}"
+        );
+        assert!(!monitor.load_snapshot().has_prefill_pending());
+    }
 
     let unpinned = worker_with_mode("grpc://pp-2rank.invalid:50051", "m", ConnectionMode::Grpc);
     registry.register(Arc::clone(&unpinned)).expect("register");

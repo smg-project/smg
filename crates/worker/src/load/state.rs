@@ -312,6 +312,7 @@ pub(super) struct Reading {
     /// instants (`None` when all current ranks are idle or the reading was not built `Live`).
     retention_at: Option<Instant>,
     placeholder_waiting: bool,
+    prefill_pending: bool,
     replayed: bool,
     decode_slot: Option<NonZeroU32>,
     decode_mean: Option<DecodeMeanSample>,
@@ -336,9 +337,9 @@ impl Reading {
         // A gateway rollup can hold a whole fleet. Classify it once before publication.
         let has_pushed = load.source == LoadReportSource::Events;
         let mut window = WindowAccumulator::default();
-        let (busy_at, n, lo, has_ph, has_wait) = load.current_ranks().fold(
-            (None, 0, None, false, false),
-            |(busy_at, n, lo, has_ph, has_wait), r| {
+        let (busy_at, n, lo, has_ph, has_wait, prefill_pending) = load.current_ranks().fold(
+            (None, 0, None, false, false, false),
+            |(busy_at, n, lo, has_ph, has_wait, has_pp), r| {
                 let at = r.sampled_at.unwrap_or(sampled_at);
                 let busy_at = if r.num_running_reqs > 0 || r.num_waiting_reqs > 0 {
                     Some(busy_at.map_or(at, |p: Instant| p.max(at)))
@@ -354,6 +355,7 @@ impl Reading {
                     Some(lo.map_or(at, |p: Instant| p.min(at))),
                     has_ph || r.is_placeholder,
                     has_wait || wait,
+                    has_pp || r.prefill_pending_tokens.is_some(),
                 )
             },
         );
@@ -432,6 +434,7 @@ impl Reading {
             state,
             retention_at,
             placeholder_waiting,
+            prefill_pending,
             replayed: false,
             decode_slot: None,
             decode_mean: None,
@@ -716,12 +719,9 @@ impl LoadEntry {
     }
 
     fn has_prefill_pending(&self) -> bool {
-        self.sample.as_ref().is_some_and(|s| {
-            s.scored()
-                && s.load
-                    .current_ranks()
-                    .any(|r| r.prefill_pending_tokens.is_some())
-        })
+        self.sample
+            .as_ref()
+            .is_some_and(|s| s.scored() && s.prefill_pending)
     }
 }
 

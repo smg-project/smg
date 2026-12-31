@@ -2027,9 +2027,11 @@ pub struct SchedulerLoadSnapshot {
     #[serde(skip)]
     #[schemars(skip)]
     pub verdict_excluded: bool,
-    /// Prompt tokens without a first output yet (`prefill_pending_tokens`), copied from a pushed
-    /// `EngineLoad`. `WorkerMonitor` keeps it only when the record states that rank alone;
-    /// `None` on polled answers, multi-rank pushes, and records that omit it. Never serialized.
+    /// Prompt tokens without a first output across all clients (`prefill_pending_tokens`), copied
+    /// from a pushed `EngineLoad`. `WorkerMonitor` keeps it only when `alone` holds (`Some(0)` is
+    /// zero backlog; `None` is polled, omitted, multi-rank, or unattributable); excluded rows keep
+    /// their value on file while `LoadSnapshot::has_prefill_pending` skips them, and a newer poll
+    /// replaces the row with `None`. Never serialized.
     #[serde(skip)]
     #[schemars(skip)]
     pub prefill_pending_tokens: Option<u32>,
