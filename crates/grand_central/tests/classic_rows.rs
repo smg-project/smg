@@ -778,10 +778,12 @@ fn the_classic_media_rows_replay_answer_for_answer() {
     assert!(defects.is_empty(), "{defects:#?}");
 }
 
+const MEDIA_REFS_SHEET: &str = "tests/unit/worker_host/found/media_refs.json";
+
 #[test]
 fn the_classic_media_rows_replay_over_workers_a_controller_finds() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/classic/sheets");
-    let sheet = fs::read_to_string(dir.join("media_refs.json")).expect("the sheet is readable");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(MEDIA_REFS_SHEET);
+    let sheet = fs::read_to_string(&path).expect("the sheet is readable");
     let (rows, defects) = classic::media_refs::replay_rows_found(&sheet, "the sheet");
     assert_eq!(rows, 12, "the rows replayed over found workers");
     assert!(defects.is_empty(), "{defects:#?}");
@@ -1609,8 +1611,13 @@ fn the_report_holds_a_line_a_sheet_a_line_a_module_and_every_defect() {
     reason = "the per-sheet counts are the replay's report"
 )]
 fn every_recorded_classic_row_replays() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/classic/sheets");
-    let sheets = sheets_under(&dir);
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = manifest.join("tests/classic/sheets");
+    let mut sheets = sheets_under(&dir);
+    let media_refs = manifest.join(MEDIA_REFS_SHEET);
+    let text = fs::read_to_string(&media_refs).expect("the sheet is readable");
+    sheets.push((media_refs.to_string_lossy().into_owned(), text));
+    sheets.sort_by(|(left, _), (right, _)| left.cmp(right));
     assert!(!sheets.is_empty(), "no sheets under {}", dir.display());
     let (lines, defects) = replay_report(&sheets);
     for line in &lines {
