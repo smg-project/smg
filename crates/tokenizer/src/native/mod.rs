@@ -3349,6 +3349,25 @@ impl NativeEncoder {
         Some(guard)
     }
 
+    #[cold]
+    #[inline(never)]
+    #[expect(clippy::too_many_arguments)]
+    fn encode_serial_merged_handover(
+        &self,
+        model: Option<&ModelWrapper>,
+        rest: &str,
+        skip: usize,
+        words: bool,
+        mapped: &mut String,
+        ids: &mut Vec<u32>,
+        cache: &mut PieceCache,
+    ) -> Result<(), Fallback> {
+        // `FastAdded::next_match` ruled out every token start in `..skip`.
+        let mut tail = Units::new();
+        self.push_two_set_from(rest, skip, false, &mut tail);
+        self.encode_serial(model, tail.as_slice(), words, false, mapped, ids, cache)
+    }
+
     #[inline(never)]
     fn encode_units_merged_fast(
         &self,
@@ -3396,14 +3415,11 @@ impl NativeEncoder {
             cursor = range.end;
         }
         if state.handed_over && cursor < text.len() {
-            // `FastAdded::next_match` ruled out every token start in `cursor..state.at`.
-            let mut tail = Units::new();
-            self.push_two_set_from(&text[cursor..], state.at - cursor, false, &mut tail);
-            return self.encode_serial(
+            return self.encode_serial_merged_handover(
                 model,
-                tail.as_slice(),
+                &text[cursor..],
+                state.at - cursor,
                 words,
-                false,
                 &mut mapped,
                 ids,
                 cache,

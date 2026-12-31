@@ -4383,6 +4383,9 @@ fn serial_stream_merged_fast_matches_materialized_on_edges_handover_declined_and
         format!("{}<r><n>", "<x".repeat(miss_lim - 1)),
         format!("{}<r><n>", "<x".repeat(miss_lim)),
         format!("{}<r><n>", "<x".repeat(miss_lim + 1)),
+        format!("{}<<r><n>", "<x".repeat(miss_lim - 1)),
+        format!("<r>{}<<r><n>", "<x".repeat(miss_lim - 1)),
+        format!("{}<<n><r>", "<x".repeat(miss_lim - 1)),
         format!("<r>{}<n>tail", "<x".repeat(miss_lim - 1)),
         format!("<r>{}<n>tail", "<x".repeat(miss_lim)),
         format!("<r>{}<n>tail", "<x".repeat(miss_lim + 1)),
@@ -4451,16 +4454,26 @@ fn serial_stream_merged_fast_matches_materialized_on_edges_handover_declined_and
         .unwrap();
     let wait_enc = seeded(&wait_tok);
     assert!(wait_enc.misses_wait && wait_enc.merged_fast.is_some());
-    for wait_sample in ["<r>xy ab xy ab xy ab", "xy ab xy ab <r>", "xy ab <r>"] {
+    let wait_samples = [
+        "<r>xy ab xy ab xy ab".to_string(),
+        "xy ab xy ab <r>".to_string(),
+        "xy ab <r>".to_string(),
+        format!("xy ab {}<r>", "<x".repeat(miss_lim)),
+        format!("xy ab <r>xy ab {}<n>", "<x".repeat(miss_lim)),
+    ];
+    for wait_sample in &wait_samples {
         let wait_got = wait_enc
             .encode_with(Some(wait_tok.get_model()), wait_sample, false, false)
             .unwrap();
         let wait_want = wait_tok
-            .encode(wait_sample, false)
+            .encode(wait_sample.as_str(), false)
             .unwrap()
             .get_ids()
             .to_vec();
         assert_eq!(wait_got, wait_want, "waiting tail sample={wait_sample:?}");
+        let wait_mat =
+            materialized(&wait_enc, Some(wait_tok.get_model()), wait_sample, true).unwrap();
+        assert_eq!(wait_got, wait_mat, "waiting mat sample={wait_sample:?}");
     }
     let cold_wait_enc = NativeEncoder::from_tokenizer(&wait_tok).expect("cold wait encoder");
     let cold_got = cold_wait_enc
@@ -4491,9 +4504,7 @@ fn serial_stream_merged_fast_matches_materialized_on_edges_handover_declined_and
     ];
     for sample in &declined_samples {
         let mut s_ids = Vec::new();
-        let mut s_cache = decl_enc.piece_cache_for_text(sample.len());
-        let share = s_cache.share;
-        s_cache.clear_short(share);
+        let mut s_cache = PieceCache::with_share(decl_enc.piece_cache_share());
         let s_err = decl_enc.encode_serial_merged_fast(
             None,
             decl_merged,
@@ -4503,12 +4514,11 @@ fn serial_stream_merged_fast_matches_materialized_on_edges_handover_declined_and
             &mut s_cache,
         );
         assert_eq!(s_err, Err(Fallback::PieceDeclined), "stream {sample:?}");
-        drop(s_cache);
 
         let mut m_ids = Vec::new();
         let mut m_mapped = String::new();
         let units = decl_enc.units(sample, false, true);
-        let mut m_cache = decl_enc.piece_cache_for_text(sample.len());
+        let mut m_cache = PieceCache::with_share(decl_enc.piece_cache_share());
         let m_err = decl_enc.encode_serial(
             None,
             units.as_slice(),
@@ -4519,7 +4529,9 @@ fn serial_stream_merged_fast_matches_materialized_on_edges_handover_declined_and
             &mut m_cache,
         );
         assert_eq!(m_err, Err(Fallback::PieceDeclined), "mat {sample:?}");
-        drop(m_cache);
+        assert_eq!(s_err, m_err, "fallback variant {sample:?}");
+        assert_eq!(s_ids, m_ids, "ids pushed before decline {sample:?}");
+        assert!(!s_ids.is_empty(), "pre-decline ids pushed {sample:?}");
         assert_eq!(
             decl_enc.encode_with(None, sample, false, false),
             Err(Fallback::PieceDeclined),
