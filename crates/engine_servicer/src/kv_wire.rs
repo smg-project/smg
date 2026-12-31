@@ -157,7 +157,6 @@ enum Loose {
     Unsigned(u64),
     Signed(i64),
     Text(Cow<'static, str>),
-    Bytes(Vec<u8>),
     Other,
 }
 
@@ -215,12 +214,8 @@ impl<'de> Deserialize<'de> for Loose {
                 Ok(Loose::Text(Cow::Owned(value)))
             }
 
-            fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<Loose, E> {
-                Ok(Loose::Bytes(value.to_vec()))
-            }
-
-            fn visit_byte_buf<E: de::Error>(self, value: Vec<u8>) -> Result<Loose, E> {
-                Ok(Loose::Bytes(value))
+            fn visit_bytes<E: de::Error>(self, _value: &[u8]) -> Result<Loose, E> {
+                Ok(Loose::Other)
             }
 
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Loose, A::Error> {
@@ -271,14 +266,80 @@ impl Loose {
             _ => None,
         }
     }
+}
 
-    fn block_hash(&self) -> Option<BlockHash> {
-        match self {
-            Loose::Unsigned(value) => Some(BlockHash(*value as i64)),
-            Loose::Signed(value) => Some(BlockHash(*value)),
-            Loose::Bytes(bytes) => Some(BlockHash(low64_big_endian(bytes) as i64)),
-            _ => None,
+/// Zero-copy block-hash field decoder: folds borrowed or owned raw bytes directly into
+/// [`BlockHash`] without allocating a temporary `Vec<u8>`, while separating `Nil` from invalid
+/// values so `parent_block_hash: null` stays distinct from malformed inputs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LooseHash {
+    Nil,
+    Hash(BlockHash),
+    Invalid,
+}
+
+impl<'de> Deserialize<'de> for LooseHash {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct LooseHashVisitor;
+
+        impl<'de> Visitor<'de> for LooseHashVisitor {
+            type Value = LooseHash;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a block hash as bytes, an integer, or nil")
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<LooseHash, E> {
+                Ok(LooseHash::Nil)
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<LooseHash, E> {
+                Ok(LooseHash::Nil)
+            }
+
+            fn visit_some<D2: Deserializer<'de>>(
+                self,
+                deserializer: D2,
+            ) -> Result<LooseHash, D2::Error> {
+                LooseHash::deserialize(deserializer)
+            }
+
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<LooseHash, E> {
+                Ok(LooseHash::Hash(BlockHash(value as i64)))
+            }
+
+            fn visit_i64<E: de::Error>(self, value: i64) -> Result<LooseHash, E> {
+                Ok(LooseHash::Hash(BlockHash(value)))
+            }
+
+            fn visit_bytes<E: de::Error>(self, bytes: &[u8]) -> Result<LooseHash, E> {
+                Ok(LooseHash::Hash(BlockHash(low64_big_endian(bytes) as i64)))
+            }
+
+            fn visit_bool<E: de::Error>(self, _value: bool) -> Result<LooseHash, E> {
+                Ok(LooseHash::Invalid)
+            }
+
+            fn visit_f64<E: de::Error>(self, _value: f64) -> Result<LooseHash, E> {
+                Ok(LooseHash::Invalid)
+            }
+
+            fn visit_str<E: de::Error>(self, _value: &str) -> Result<LooseHash, E> {
+                Ok(LooseHash::Invalid)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<LooseHash, A::Error> {
+                drain_seq(&mut seq)?;
+                Ok(LooseHash::Invalid)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<LooseHash, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(LooseHash::Invalid)
+            }
         }
+
+        deserializer.deserialize_any(LooseHashVisitor)
     }
 }
 
@@ -292,10 +353,32 @@ fn prealloc<T>(hint: Option<usize>) -> usize {
 }
 
 fn intern_str(value: &str) -> Cow<'static, str> {
-    "GPU|full_attention|BlockStored|BlockRemoved|AllBlocksCleared|CPU|CPU_PINNED|DEVICE|LOCAL|REMOTE|sliding_window|mla_attention|sink_full_attention|mamba|CPU_TIER1|CPU_TIER2|DISK|NVME|STORAGE|EXTERNAL|NETWORK|SHARED"
-        .split('|')
-        .find(|&known| known == value)
-        .map_or_else(|| Cow::Owned(value.to_owned()), Cow::Borrowed)
+    let known = match value {
+        "GPU" => "GPU",
+        "full_attention" => "full_attention",
+        "BlockStored" => "BlockStored",
+        "BlockRemoved" => "BlockRemoved",
+        "AllBlocksCleared" => "AllBlocksCleared",
+        "CPU" => "CPU",
+        "CPU_PINNED" => "CPU_PINNED",
+        "DEVICE" => "DEVICE",
+        "LOCAL" => "LOCAL",
+        "REMOTE" => "REMOTE",
+        "sliding_window" => "sliding_window",
+        "mla_attention" => "mla_attention",
+        "sink_full_attention" => "sink_full_attention",
+        "mamba" => "mamba",
+        "CPU_TIER1" => "CPU_TIER1",
+        "CPU_TIER2" => "CPU_TIER2",
+        "DISK" => "DISK",
+        "NVME" => "NVME",
+        "STORAGE" => "STORAGE",
+        "EXTERNAL" => "EXTERNAL",
+        "NETWORK" => "NETWORK",
+        "SHARED" => "SHARED",
+        _ => return Cow::Owned(value.to_owned()),
+    };
+    Cow::Borrowed(known)
 }
 
 fn read_pair<'de, A: SeqAccess<'de>>(seq: &mut A) -> Result<Option<(Loose, Loose)>, A::Error> {
@@ -416,10 +499,10 @@ impl DecodeField for KeyElem {
 decode_seq! {
     Hashes => Vec<BlockHash>, |seq| {
         let mut out = Vec::with_capacity(prealloc::<BlockHash>(seq.size_hint()));
-        while let Some(item) = seq.next_element::<Loose>()? {
-            match item.block_hash() {
-                Some(hash) => out.push(hash),
-                None => return drain_seq(seq).map(|()| None),
+        while let Some(item) = seq.next_element::<LooseHash>()? {
+            match item {
+                LooseHash::Hash(hash) => out.push(hash),
+                LooseHash::Nil | LooseHash::Invalid => return drain_seq(seq).map(|()| None),
             }
         }
         Ok(Some(out))
@@ -488,7 +571,7 @@ impl<'de> Deserialize<'de> for EventTag {
 struct Fields {
     event_type: Option<Cow<'static, str>>,
     block_hashes: Option<Vec<BlockHash>>,
-    parent_block_hash: Option<Loose>,
+    parent_block_hash: Option<LooseHash>,
     token_ids: Option<WireTokens>,
     block_size: Option<Loose>,
     lora_id: Option<Loose>,
@@ -548,11 +631,10 @@ impl Fields {
                 let Some(block_size) = self.block_size.and_then(Loose::signed) else {
                     return bad_store("block_size", tail);
                 };
-                let Some(parent_block_hash) = (match self.parent_block_hash {
-                    None | Some(Loose::Nil) => Some(None),
-                    Some(hash) => hash.block_hash().map(Some),
-                }) else {
-                    return bad_store("parent_block_hash", tail);
+                let parent_block_hash = match self.parent_block_hash {
+                    None | Some(LooseHash::Nil) => None,
+                    Some(LooseHash::Hash(hash)) => Some(hash),
+                    Some(LooseHash::Invalid) => return bad_store("parent_block_hash", tail),
                 };
                 WireEvent::BlockStored(WireStored {
                     block_hashes,

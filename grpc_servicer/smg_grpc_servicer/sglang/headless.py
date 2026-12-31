@@ -86,7 +86,12 @@ def make_signal_handler(stop: threading.Event, faulted: threading.Event, started
 def launch(ours: argparse.Namespace, server_argv: list[str]) -> int:
     from sglang.srt.server_args import prepare_server_args
 
-    return run(prepare_server_args(server_argv), ours.zmq_handshake_address, ours.zmq_engine_index)
+    from smg_grpc_servicer.sglang import start_defaults
+
+    start_defaults.start_defaults_enabled()
+    server_args = prepare_server_args(server_argv)
+    start_defaults.remember_cli_argv(server_args, server_argv)
+    return run(server_args, ours.zmq_handshake_address, ours.zmq_engine_index)
 
 
 def run(server_args: Any, handshake_address: str | None, engine_index: int = 0) -> int:
@@ -114,12 +119,14 @@ def run(server_args: Any, handshake_address: str | None, engine_index: int = 0) 
     from sglang.srt.utils import configure_logger, kill_process_tree
 
     from smg_grpc_servicer.rust_lifecycle import ensure_spawn_start_method
+    from smg_grpc_servicer.sglang import start_defaults
     from smg_grpc_servicer.sglang.compat import resolve_auto_parsers
     from smg_grpc_servicer.sglang.rust import start_bootstrap_server
     from smg_grpc_servicer.sglang.scheduler_launcher import terminate_scheduler_processes
 
     configure_logger(server_args)
     server_args.resolve_once()
+    start_defaults.apply_start_defaults(server_args)
     _set_envs_and_config(server_args)
     ensure_spawn_start_method("SGLang scheduler")
     load_plugins()
@@ -179,11 +186,16 @@ def run(server_args: Any, handshake_address: str | None, engine_index: int = 0) 
 
 
 def main(argv: list[str] | None = None) -> None:
+    from smg_grpc_servicer.rust_lifecycle import ServicerConfigError, configuration_exit
+
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s [%(name)s] %(levelname)s %(message)s"
     )
     ours, rest = split_args(sys.argv[1:] if argv is None else argv)
-    raise SystemExit(launch(ours, rest))
+    try:
+        raise SystemExit(launch(ours, rest))
+    except ServicerConfigError as error:
+        raise configuration_exit(error, logger) from None
 
 
 if __name__ == "__main__":

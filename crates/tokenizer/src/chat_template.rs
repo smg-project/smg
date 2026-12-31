@@ -5451,22 +5451,27 @@ pub(crate) fn python_isspace(c: char) -> bool {
 /// there. Either way only the final message carries the marker.
 fn continuation_marker(messages: &[JsonValue], params: &ChatTemplateParams) -> Cow<'static, str> {
     let words = CONTINUE_FINAL_MESSAGE_TAG.trim_end();
-    fn longest_run(text: &str, words: &str, longest: &mut Option<usize>) {
-        for (at, _) in text.match_indices(words) {
-            let run = text[at + words.len()..]
-                .bytes()
-                .take_while(|&b| b == b'_')
+    let finder = memchr::memmem::Finder::new(words.as_bytes());
+    fn longest_run(text: &str, finder: &memchr::memmem::Finder<'_>, longest: &mut Option<usize>) {
+        let needle_len = finder.needle().len();
+        if text.len() < needle_len {
+            return;
+        }
+        for at in finder.find_iter(text.as_bytes()) {
+            let run = text.as_bytes()[at + needle_len..]
+                .iter()
+                .take_while(|&&b| b == b'_')
                 .count();
             *longest = Some(longest.map_or(run, |n| n.max(run)));
         }
     }
-    fn walk(value: &JsonValue, words: &str, longest: &mut Option<usize>) {
+    fn walk(value: &JsonValue, finder: &memchr::memmem::Finder<'_>, longest: &mut Option<usize>) {
         match value {
-            JsonValue::String(text) => longest_run(text, words, longest),
-            JsonValue::Array(items) => items.iter().for_each(|item| walk(item, words, longest)),
+            JsonValue::String(text) => longest_run(text, finder, longest),
+            JsonValue::Array(items) => items.iter().for_each(|item| walk(item, finder, longest)),
             JsonValue::Object(fields) => fields.iter().for_each(|(key, item)| {
-                longest_run(key, words, longest);
-                walk(item, words, longest);
+                longest_run(key, finder, longest);
+                walk(item, finder, longest);
             }),
             _ => {}
         }
@@ -5477,11 +5482,11 @@ fn continuation_marker(messages: &[JsonValue], params: &ChatTemplateParams) -> C
         .chain(params.tools.into_iter().flatten())
         .chain(params.documents.into_iter().flatten())
     {
-        walk(value, words, &mut longest);
+        walk(value, &finder, &mut longest);
     }
     for (key, value) in params.template_kwargs.into_iter().flatten() {
-        longest_run(key, words, &mut longest);
-        walk(value, words, &mut longest);
+        longest_run(key, &finder, &mut longest);
+        walk(value, &finder, &mut longest);
     }
     match longest {
         Some(n) => Cow::Owned(format!("{words}{} ", "_".repeat(n + 1))),

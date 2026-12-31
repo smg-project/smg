@@ -251,7 +251,7 @@ Its `document_awaited` counts the requests of a controller that holds no spec.
 **`smg_policy_faults_total`.**
 This is the family an embedded gateway publishes.
 
-- It is read from the store at each scrape and counted over every engine the store built.
+- It is read from the store at each scrape and counted over the live engine across policy specs.
   So it never starts again at a new policy spec.
 
 - `decision` is a decision that panicked, a compare profile's beside a live decision among them.
