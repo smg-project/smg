@@ -575,6 +575,199 @@ async fn a_rank_registered_from_a_provisional_read_takes_its_share_on_refresh() 
 }
 
 #[tokio::test]
+async fn a_rank_worker_refresh_with_non_finite_dp_size_preserves_attention_dp_window() {
+    use std::collections::BTreeMap;
+
+    use prost_types::{value::Kind, Struct, Value};
+    use smg_grpc_client::{engine_labels::ServerInfo, sglang_proto};
+
+    let sglang_labels = |nums: &[(&str, f64)], enable_dp_attention: bool| {
+        let mut fields: BTreeMap<String, Value> = nums
+            .iter()
+            .map(|&(k, v)| {
+                (
+                    k.to_string(),
+                    Value {
+                        kind: Some(Kind::NumberValue(v)),
+                    },
+                )
+            })
+            .collect();
+        fields.insert(
+            "enable_dp_attention".to_string(),
+            Value {
+                kind: Some(Kind::BoolValue(enable_dp_attention)),
+            },
+        );
+        ServerInfo::Sglang(Box::new(sglang_proto::GetServerInfoResponse {
+            server_args: Some(Struct { fields }),
+            ..Default::default()
+        }))
+        .to_labels()
+    };
+
+    let initial = labels_of(&[
+        ("dp_size", "1"),
+        ("attn_dp_size", "4"),
+        ("enable_dp_attention", "false"),
+        ("max_running_requests", "128"),
+    ]);
+    let discovered = smg_worker::workflow::labels_for_rank(&initial, Some((0, 4)), &HashMap::new());
+    assert_eq!(
+        discovered.get("max_running_requests").map(String::as_str),
+        Some("32")
+    );
+    let worker = grpc_decode_worker(Some((0, 4)), discovered.clone(), discovered);
+    assert_eq!(worker.max_running_requests(), Some(32));
+
+    let single_labels = labels_of(&[
+        ("dp_size", "1"),
+        ("attn_dp_size", "4"),
+        ("max_running_requests", "128"),
+    ]);
+    let single: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://decode-single:8001")
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(0, 1)
+            .labels(single_labels.clone())
+            .discovered_labels(single_labels)
+            .status(WorkerStatus::Ready)
+            .build(),
+    );
+    let app_ctx = make_app_context(&[Arc::clone(&worker), Arc::clone(&single)]);
+
+    // Refresh 1: dp_size=NaN alongside valid attn_dp_size=4 must keep 32 slots/rank (not 128).
+    let fresh_nan_dp = sglang_labels(
+        &[
+            ("dp_size", f64::NAN),
+            ("attn_dp_size", 4.0),
+            ("max_running_requests", 128.0),
+        ],
+        false,
+    );
+    let mut refresh = make_refresh_context(Arc::clone(&app_ctx), Arc::clone(&worker), fresh_nan_dp);
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut refresh).await);
+    let w1 = app_ctx
+        .worker_registry
+        .get_by_url(worker.url())
+        .expect("rank stays registered");
+    assert_eq!(w1.max_running_requests(), Some(32));
+    assert_eq!(
+        w1.metadata()
+            .spec
+            .labels
+            .get("attn_dp_size")
+            .map(String::as_str),
+        Some("4")
+    );
+
+    // Refresh 2: repeated dp_size=NaN with a new 256 window still divides by preserved attn_dp_size=4.
+    let fresh_nan_dp_256 = sglang_labels(
+        &[
+            ("dp_size", f64::NAN),
+            ("attn_dp_size", 4.0),
+            ("max_running_requests", 256.0),
+        ],
+        false,
+    );
+    let mut refresh = make_refresh_context(Arc::clone(&app_ctx), Arc::clone(&w1), fresh_nan_dp_256);
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut refresh).await);
+    let w2 = app_ctx
+        .worker_registry
+        .get_by_url(worker.url())
+        .expect("rank stays registered");
+    assert_eq!(w2.max_running_requests(), Some(64));
+    assert_eq!(
+        w2.metadata()
+            .spec
+            .labels
+            .get("attn_dp_size")
+            .map(String::as_str),
+        Some("4")
+    );
+
+    // Refresh 3: attn_dp_size=NaN alongside dp_size=1 also preserves divisor 4.
+    let fresh_nan_attn = sglang_labels(
+        &[
+            ("dp_size", 1.0),
+            ("attn_dp_size", f64::NAN),
+            ("max_running_requests", 128.0),
+        ],
+        false,
+    );
+    let mut refresh = make_refresh_context(Arc::clone(&app_ctx), Arc::clone(&w2), fresh_nan_attn);
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut refresh).await);
+    let w3 = app_ctx
+        .worker_registry
+        .get_by_url(worker.url())
+        .expect("rank stays registered");
+    assert_eq!(w3.max_running_requests(), Some(32));
+    assert_eq!(
+        w3.metadata()
+            .spec
+            .labels
+            .get("attn_dp_size")
+            .map(String::as_str),
+        Some("4")
+    );
+
+    // Refresh 4: a valid explicit attn_dp_size=8 (without dp_size) updates divisor to 8.
+    let fresh_attn_8 = labels_of(&[
+        ("attn_dp_size", "8"),
+        ("enable_dp_attention", "false"),
+        ("max_running_requests", "256"),
+    ]);
+    let mut refresh = make_refresh_context(Arc::clone(&app_ctx), Arc::clone(&w3), fresh_attn_8);
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut refresh).await);
+    let w4 = app_ctx
+        .worker_registry
+        .get_by_url(worker.url())
+        .expect("rank stays registered");
+    assert_eq!(w4.max_running_requests(), Some(32));
+    assert_eq!(
+        w4.metadata()
+            .spec
+            .labels
+            .get("attn_dp_size")
+            .map(String::as_str),
+        Some("8")
+    );
+
+    // Refresh 5: a valid explicit dp_size=4 without attn_dp_size drops the old divisor.
+    let fresh_dp_4 = labels_of(&[
+        ("dp_size", "4"),
+        ("enable_dp_attention", "false"),
+        ("max_running_requests", "128"),
+    ]);
+    let mut refresh = make_refresh_context(Arc::clone(&app_ctx), Arc::clone(&w4), fresh_dp_4);
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut refresh).await);
+    let w5 = app_ctx
+        .worker_registry
+        .get_by_url(worker.url())
+        .expect("rank stays registered");
+    assert_eq!(w5.max_running_requests(), Some(128));
+    assert_eq!(w5.metadata().spec.labels.get("attn_dp_size"), None);
+
+    // Non-expanded worker (dp_size=1) drops omitted DP width labels normally.
+    let mut single_refresh = make_refresh_context(
+        Arc::clone(&app_ctx),
+        Arc::clone(&single),
+        labels_of(&[("max_running_requests", "128")]),
+    );
+    step_succeeds(
+        UpdateWorkerPropertiesStep
+            .execute(&mut single_refresh)
+            .await,
+    );
+    let s1 = app_ctx
+        .worker_registry
+        .get_by_url(single.url())
+        .expect("single worker stays registered");
+    assert_eq!(s1.metadata().spec.labels.get("attn_dp_size"), None);
+}
+
+#[tokio::test]
 async fn a_label_refresh_is_dropped_when_the_worker_changed_or_left_during_the_read() {
     let worker: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("grpc://decode-b:8000")

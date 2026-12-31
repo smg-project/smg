@@ -28,6 +28,8 @@ use std::{
     },
 };
 
+use parking_lot::Mutex;
+
 use crate::{
     block::{ApplyError, ContentHash, OverlapScores, SequenceHash, StoredBlock, WorkerIdExhausted},
     chain_index::{ChainIndex, ChainIndexStats, SharedNonempty, DEFAULT_MAX_WORKERS},
@@ -43,7 +45,8 @@ const LOCAL_MASK: u32 = (1 << SHARD_SHIFT) - 1;
 pub struct ShardedChainIndex {
     shards: Box<[ChainIndex]>,
     nonempty_roots: Arc<SharedNonempty>,
-    next_shard: AtomicUsize,
+    /// Serializes cross-shard intern misses (`shards > 1`) before any shard lock; holds the cursor.
+    next_shard: Mutex<usize>,
 }
 
 impl ShardedChainIndex {
@@ -61,7 +64,7 @@ impl ShardedChainIndex {
                 .map(|_| ChainIndex::with_nonempty(max_workers, Some(Arc::clone(&nonempty))))
                 .collect(),
             nonempty_roots: nonempty,
-            next_shard: AtomicUsize::new(0),
+            next_shard: Mutex::new(0),
         }
     }
 
@@ -115,26 +118,49 @@ impl ShardedChainIndex {
             "shard {shard} of {}",
             self.shards.len()
         );
+        if self.shards.len() == 1 {
+            return self.shards[0].intern_worker(name);
+        }
         if let Some(id) = self.worker_id(name) {
             return Ok(id);
         }
-        self.shards[shard]
-            .intern_worker(name)
-            .map(|local| Self::global(shard, local))
+        self.intern_worker_locked(Some(shard), name)
     }
 
     /// Intern `name`, in the shard it already has or else the next one round robin: for a caller
     /// without a placement of its own.
     pub fn intern_worker(&self, name: &str) -> Result<u32, WorkerIdExhausted> {
+        if self.shards.len() == 1 {
+            return self.shards[0].intern_worker(name);
+        }
         if let Some(id) = self.worker_id(name) {
             return Ok(id);
         }
-        let shard = if self.shards.len() == 1 {
-            0
-        } else {
-            self.next_shard.fetch_add(1, Ordering::Relaxed) % self.shards.len()
+        self.intern_worker_locked(None, name)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn intern_worker_locked(
+        &self,
+        target: Option<usize>,
+        name: &str,
+    ) -> Result<u32, WorkerIdExhausted> {
+        let mut next = self.next_shard.lock();
+        if let Some(id) = self.worker_id(name) {
+            return Ok(id);
+        }
+        let shard = match target {
+            Some(shard) => shard,
+            None => {
+                let shard = *next;
+                *next = (shard + 1) % self.shards.len();
+                shard
+            }
         };
-        self.intern_worker_in(shard, name)
+        self.shards[shard]
+            .intern_worker(name)
+            .map(|local| Self::global(shard, local))
     }
 
     pub fn worker_id(&self, name: &str) -> Option<u32> {

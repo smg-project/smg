@@ -2,7 +2,7 @@ use std::{collections::HashMap, time::Duration};
 
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use tracing::warn;
+use tracing::{warn, warn_span, Instrument};
 
 use super::{
     host::POOL_TLS_SUPERSEDED,
@@ -429,7 +429,14 @@ pub(super) async fn fetch_grpc_metadata_guarded(
     let model = grpc_probe(dial, connection.model_labels()).await?;
     let mut labels = model.map_err(|e| format!("Failed to fetch gRPC model info: {e}"))?;
 
-    let server = grpc_probe(dial, connection.server_labels()).await?;
+    let server = grpc_probe(
+        dial,
+        connection.server_labels().instrument(warn_span!(
+            "server_info",
+            worker = %Endpoint::redacted_str(url)
+        )),
+    )
+    .await?;
     match server {
         Ok(server) => labels.extend(server),
         Err(e) if strict && e.code() != tonic::Code::Unimplemented => {

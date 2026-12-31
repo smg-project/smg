@@ -439,7 +439,18 @@ fn fresh_in_rank_space(
 ) -> HashMap<String, String> {
     let current = &worker.metadata().spec.labels;
     let before = &worker.metadata().discovered_labels;
-    let mut width_source = fresh.clone();
+    let mut effective = fresh.clone();
+    if worker.dp_size().is_some_and(|size| size > 1)
+        && !effective.contains_key("dp_size")
+        && !effective.contains_key("attn_dp_size")
+    {
+        for key in ["dp_size", "attn_dp_size"] {
+            if let Some(value) = before.get(key) {
+                effective.insert(key.to_string(), value.clone());
+            }
+        }
+    }
+    let mut width_source = effective.clone();
     for key in DP_WIDTH_LABELS {
         if let Some(value) = current.get(key) {
             if before.get(key) != Some(value) {
@@ -447,7 +458,11 @@ fn fresh_in_rank_space(
             }
         }
     }
-    report_for_rank(fresh, worker.dp_rank().zip(worker.dp_size()), &width_source)
+    report_for_rank(
+        &effective,
+        worker.dp_rank().zip(worker.dp_size()),
+        &width_source,
+    )
 }
 
 fn refresh_left_no_grammar_start(

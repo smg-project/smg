@@ -1036,3 +1036,159 @@ async fn fetch_grpc_metadata_records_realtime_capabilities_and_handles_absence_o
         .expect_err("strict fails on timeout");
     assert!(err.contains("timed out"), "{err}");
 }
+
+#[tokio::test]
+async fn fetch_grpc_metadata_instruments_server_labels_with_redacted_worker_span() {
+    use std::{
+        fmt,
+        sync::{Arc, Mutex},
+    };
+
+    use async_trait::async_trait;
+    use tracing::{
+        field::{Field, Visit},
+        span::{Attributes, Id, Record},
+        subscriber, Event, Level, Metadata, Subscriber,
+    };
+
+    use crate::{
+        connection::engine::{
+            AdminAnswer, EngineConnection, HealthAnswer, LoadRecordStream, ZmqLink,
+        },
+        worker::{ProfileOptions, WorkerLoadResponse},
+    };
+
+    struct WarningConn;
+    impl fmt::Debug for WarningConn {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("WarningConn")
+        }
+    }
+    #[async_trait]
+    impl EngineConnection for WarningConn {
+        fn carries_admin_calls(&self) -> bool {
+            false
+        }
+        fn is_alive(&self) -> bool {
+            true
+        }
+        async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn flush_cache(&self, _: f32) -> Result<AdminAnswer, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn start_profile(&self, _: &ProfileOptions) -> Result<AdminAnswer, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn stop_profile(&self) -> Result<AdminAnswer, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn model_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+            Ok(HashMap::from([(
+                "model_path".to_string(),
+                "org/model".to_string(),
+            )]))
+        }
+        async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+            tracing::warn!(key = "dp_size", value = "NaN", "probe warning");
+            Ok(HashMap::new())
+        }
+        async fn subscribe_kv_events(
+            &self,
+            _: u64,
+        ) -> Result<tonic::Streaming<crate::common_proto::KvEventBatch>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+        async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+    }
+
+    struct SingleConn(Arc<dyn EngineConnection>);
+    impl fmt::Debug for SingleConn {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("SingleConn")
+        }
+    }
+    #[async_trait]
+    impl EngineConnector for SingleConn {
+        async fn connect_grpc(
+            &self,
+            _: &str,
+            _: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, crate::worker::EngineConnectError> {
+            Ok(Arc::clone(&self.0))
+        }
+        async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            Err("unused".to_string())
+        }
+        async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    type SpanLog = Arc<Mutex<Vec<(Level, &'static str, String)>>>;
+
+    struct SpanCapture {
+        spans: SpanLog,
+    }
+    struct Fields(String);
+    impl Visit for Fields {
+        fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+            if !self.0.is_empty() {
+                self.0.push(' ');
+            }
+            self.0.push_str(&format!("{}={value:?}", field.name()));
+        }
+    }
+    impl Subscriber for SpanCapture {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            *metadata.level() <= Level::WARN
+        }
+        fn new_span(&self, attrs: &Attributes<'_>) -> Id {
+            let mut fields = Fields(String::new());
+            attrs.record(&mut fields);
+            if let Ok(mut guard) = self.spans.lock() {
+                guard.push((*attrs.metadata().level(), attrs.metadata().name(), fields.0));
+            }
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, _: &Event<'_>) {}
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    let spans = Arc::new(Mutex::new(Vec::new()));
+    let _second = tracing::Dispatch::new(subscriber::NoSubscriber::default());
+    let _guard = subscriber::set_default(SpanCapture {
+        spans: Arc::clone(&spans),
+    });
+    let conn = SingleConn(Arc::new(WarningConn));
+    fetch_grpc_metadata(
+        &conn,
+        "grpc://user:secret@127.0.0.1:8000",
+        GRPC_RUNTIME.as_str(),
+        true,
+    )
+    .await
+    .expect("metadata fetch succeeds");
+
+    let recorded = spans.lock().expect("spans").clone();
+    assert!(
+        recorded.iter().any(|(level, name, fields)| {
+            *level == Level::WARN
+                && *name == "server_info"
+                && fields.contains("worker=")
+                && fields.contains("127.0.0.1:8000")
+                && !fields.contains("secret")
+                && !fields.contains("user")
+        }),
+        "expected redacted WARN server_info span, got {recorded:?}"
+    );
+}

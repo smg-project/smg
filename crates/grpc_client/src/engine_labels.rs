@@ -254,9 +254,16 @@ fn pick_prost_fields(labels: &mut HashMap<String, String>, s: &prost_types::Stru
         }
     }
     if bad_dp_width {
+        let mut dropped = Vec::new();
         for dp_key in DP_WIDTH_KEYS {
-            labels.remove(dp_key);
+            if labels.remove(dp_key).is_some() {
+                dropped.push(dp_key);
+            }
         }
+        warn!(
+            dropped_keys = ?dropped,
+            "non-finite DP width in gRPC server_args; dropping sibling DP width labels and disabling rank expansion"
+        );
     }
 }
 
@@ -1010,6 +1017,9 @@ mod tests {
         }
 
         let buf = Arc::new(Mutex::new(Vec::new()));
+        // While one dispatcher is registered, tracing caches the answer of whichever thread
+        // reaches a callsite first; a second dispatcher makes it ask every registered one.
+        let _second = tracing::Dispatch::new(subscriber::NoSubscriber::default());
         subscriber::with_default(Collector(Arc::clone(&buf)), f);
         buf.lock().map(|guard| guard.clone()).unwrap_or_default()
     }
@@ -1099,10 +1109,13 @@ mod tests {
         assert_eq!(warnings.len(), 5);
         assert!(warnings
             .iter()
-            .any(|w| w.contains("context_length") && w.contains("NaN")));
+            .any(|w| w.contains("key=\"context_length\"") && w.contains("value=NaN")));
         assert!(warnings
             .iter()
-            .any(|w| w.contains("pos_inf") && w.contains("inf")));
+            .any(|w| w.contains("key=\"pos_inf\"") && w.contains("value=inf")));
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains("key=\"neg_inf\"") && w.contains("value=-inf")));
 
         let sglang = ServerInfo::Sglang(Box::new(sglang_proto::GetServerInfoResponse {
             server_args: Some(number_struct(&[
@@ -1138,7 +1151,11 @@ mod tests {
         use smg_worker::labels::routing_dp_width_from_labels;
 
         // SGLang: dp_size=2 with attn_dp_size=NaN (and reversed order) must emit no DP width keys.
-        for (dp, attn) in [(2.0, f64::NAN), (f64::NAN, 2.0), (2.0, f64::INFINITY)] {
+        for (dp, attn, dropped_sibling) in [
+            (2.0, f64::NAN, "dp_size"),
+            (f64::NAN, 2.0, "attn_dp_size"),
+            (2.0, f64::INFINITY, "dp_size"),
+        ] {
             let mut fields =
                 number_struct(&[("dp_size", dp), ("attn_dp_size", attn), ("page_size", 16.0)])
                     .fields;
@@ -1148,15 +1165,24 @@ mod tests {
                     kind: Some(prost_types::value::Kind::BoolValue(true)),
                 },
             );
-            let labels = ServerInfo::Sglang(Box::new(sglang_proto::GetServerInfoResponse {
-                server_args: Some(prost_types::Struct { fields }),
-                ..Default::default()
-            }))
-            .to_labels();
+            let mut labels = HashMap::new();
+            let warnings = capture_warnings(|| {
+                labels = ServerInfo::Sglang(Box::new(sglang_proto::GetServerInfoResponse {
+                    server_args: Some(prost_types::Struct { fields }),
+                    ..Default::default()
+                }))
+                .to_labels();
+            });
             assert!(!labels.contains_key("dp_size"));
             assert!(!labels.contains_key("attn_dp_size"));
             assert_eq!(routing_dp_width_from_labels(&labels), Ok(None));
             assert_eq!(labels.get("page_size").map(String::as_str), Some("16"));
+            assert!(
+                warnings
+                    .iter()
+                    .any(|w| w.contains("dropped_keys=") && w.contains(dropped_sibling)),
+                "expected sibling-drop warning naming {dropped_sibling}, got {warnings:?}"
+            );
         }
 
         // String sibling dp_size="2" alongside non-finite attn_dp_size is also dropped.
