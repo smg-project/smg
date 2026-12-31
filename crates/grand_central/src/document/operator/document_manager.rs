@@ -347,8 +347,8 @@ pub fn dry_run_against(
     })
 }
 
-/// Even a matching digest needs a new generation if `share: auto` stood alone or estimated its own
-/// share and `stages` now states a host count.
+/// Even a matching digest needs a new generation if `share: auto` stood alone or the engine
+/// estimated its own share and `stages` now states a host count.
 #[cfg(feature = "follower")]
 pub(crate) fn pushed_against(
     standing: &AppliedSpec,

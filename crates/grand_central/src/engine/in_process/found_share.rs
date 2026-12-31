@@ -10,20 +10,28 @@ use tracing::warn;
 use super::{document::InForce, InProcess};
 
 const WINDOW: Duration = Duration::from_secs(5);
+const MAX_POLL_GAP: Duration = Duration::from_secs(25);
 const LEAST_REPORTED: u64 = 16;
 const IDLE_FOR: Duration = Duration::from_secs(30);
 const IDLE_CAP: f64 = 0.5;
 const SHARED_UNDER: f64 = 0.6;
 const SHARED_FOR: Duration = Duration::from_secs(30);
 
-type WindowAcc = (Instant, u64, u64, u64, Duration, Duration, bool);
+#[derive(Debug)]
+struct Window {
+    from: Instant,
+    reads: u64,
+    own: u64,
+    reported: u64,
+    enter_gap: Duration,
+    inner_gap: Duration,
+    partial: bool,
+}
 
 #[derive(Debug, Default)]
 pub(super) struct FoundShare {
-    window: Option<WindowAcc>,
+    window: Option<Window>,
     prev_at: Option<Instant>,
-    cadence: Option<Duration>,
-    slower: Option<Duration>,
     last_pub: u64,
     last: Option<f64>,
     idle: Option<Instant>,
@@ -43,27 +51,33 @@ impl FoundShare {
             .prev_at
             .replace(now)
             .map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
-        let (from, reads, own, reported, enter_gap, inner_gap, partial) = match self.window.take() {
-            Some((from, r, o, n, eg, ig, p)) => (
-                from,
-                r + 1,
-                o.saturating_add(own),
-                n.saturating_add(reported),
-                eg,
-                ig.max(gap),
-                p || partial,
-            ),
-            None => (now, 1, own, reported, gap, Duration::ZERO, partial),
+        let w = match self.window.take() {
+            Some(mut w) => {
+                w.reads += 1;
+                w.own = w.own.saturating_add(own);
+                w.reported = w.reported.saturating_add(reported);
+                w.inner_gap = w.inner_gap.max(gap);
+                w.partial |= partial;
+                w
+            }
+            None => Window {
+                from: now,
+                reads: 1,
+                own,
+                reported,
+                enter_gap: gap,
+                inner_gap: Duration::ZERO,
+                partial,
+            },
         };
-        let span = now.saturating_duration_since(from);
-        if reads < 2 || span < WINDOW {
-            self.window = Some((from, reads, own, reported, enter_gap, inner_gap, partial));
+        if w.reads < 2 || now.saturating_duration_since(w.from) < WINDOW {
+            self.window = Some(w);
             return None;
         }
-        let ratio = || (own as f64 / reported as f64).clamp(1.0 / 64.0, 1.0);
-        if reported < LEAST_REPORTED.saturating_mul(reads) {
+        let ratio = || (w.own as f64 / w.reported as f64).clamp(1.0 / 64.0, 1.0);
+        if w.reported < LEAST_REPORTED.saturating_mul(w.reads) {
             (self.idle, self.low) = (None, None);
-            if !partial && own > 0 && reported > 0 {
+            if !w.partial && w.own > 0 && w.reported > 0 {
                 let share = ratio();
                 if share > self.last.unwrap_or(1.0) {
                     self.last = Some(share);
@@ -73,30 +87,13 @@ impl FoundShare {
             }
             return None;
         }
-        let max_gap = enter_gap.max(inner_gap);
-        let observed = span.max(max_gap);
-        let bound = self
-            .cadence
-            .unwrap_or(observed)
-            .max(WINDOW)
-            .saturating_mul(2);
-        let healthy = self.cadence.is_none() || max_gap <= bound;
-        let slower = !healthy
-            && self
-                .slower
-                .is_some_and(|k| max_gap <= k.max(WINDOW).saturating_mul(2));
-        if healthy || slower {
-            (self.cadence, self.slower) = (Some(observed), None);
-        } else {
-            self.slower = Some(observed);
-        }
+        let stalled = w.enter_gap > MAX_POLL_GAP || w.inner_gap > MAX_POLL_GAP;
         let step = |prev: Option<Instant>| match prev {
-            Some(s) if healthy => (s, true),
-            _ if !healthy && inner_gap > bound => (now, false),
-            None if inner_gap > WINDOW * 2 => (now, false),
-            _ => (from, false),
+            Some(since) if !stalled => (since, true),
+            _ if w.inner_gap > MAX_POLL_GAP => (now, false),
+            _ => (w.from, false),
         };
-        if own == 0 {
+        if w.own == 0 {
             self.low = None;
             let (since, ran) = step(self.idle);
             self.idle = Some(since);
@@ -111,14 +108,14 @@ impl FoundShare {
         self.idle = None;
         let cur = self.last.unwrap_or(1.0);
         let raw = ratio();
-        let (share, out) = if partial && raw > cur {
+        let (share, out) = if w.partial && raw > cur {
             (cur, None)
         } else {
             self.last = Some(raw);
             (raw, Some(raw))
         };
-        if share >= SHARED_UNDER {
-            (self.low, self.said) = (None, false);
+        if raw >= SHARED_UNDER {
+            (self.low, self.said) = (None, self.said && w.partial);
         } else {
             let (since, ran) = step(self.low);
             self.low = Some(since);
@@ -142,7 +139,7 @@ impl InProcess {
         let (Some(registry), Some(kept)) = (self.members.get(), kept.as_deref()) else {
             return;
         };
-        if self.found_seen.swap(seen, Relaxed) == seen {
+        if self.found_seen.load(Relaxed) == seen {
             return;
         }
         let (mut own, mut reported, mut latest_pub, mut partial) = (0_u64, 0_u64, 0_u64, false);
@@ -164,16 +161,17 @@ impl InProcess {
                     in_flight = in_flight.saturating_add(reqs);
                 }
             }
+            let expected = usize::try_from(report.dp_rank_count).unwrap_or(0).max(1);
+            partial |= has_placeholder || count < expected;
             if count == 0 {
                 continue;
             }
-            let expected = usize::try_from(report.dp_rank_count).unwrap_or(0).max(1);
-            partial |= has_placeholder || count < expected;
             latest_pub =
                 latest_pub.max(kept.1.publication_at(src.url(), src.as_ref()).unwrap_or(0));
-            own = own.saturating_add(local.unwrap_or_else(|| worker.load()) as u64);
+            own = own.saturating_add(local.unwrap_or_else(|| src.load()) as u64);
             reported = reported.saturating_add(in_flight);
         }
+        self.found_seen.store(seen, Relaxed);
         let mut found = self.found.lock();
         if latest_pub <= found.last_pub {
             return;

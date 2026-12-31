@@ -7944,7 +7944,18 @@ impl Engine {
     /// What the host must feed before any request exists: every profile's needs and those the build
     /// was handed, such as a sessions rule's key counts and the view's headers.
     pub fn needs(&self) -> Needs {
+        #[cfg(feature = "in-process")]
+        return Needs {
+            loads: self.needs.loads || self.finds_share,
+            ..self.needs
+        };
+        #[cfg(not(feature = "in-process"))]
         self.needs
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn reads_decision_loads(&self) -> bool {
+        self.needs.loads
     }
 
     #[cfg(feature = "in-process")]

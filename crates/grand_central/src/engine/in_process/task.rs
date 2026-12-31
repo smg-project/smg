@@ -202,6 +202,7 @@ impl InProcess {
     /// the latest handover wins.
     pub fn set_loads(&self, loads: LoadReceiver) {
         self.loads.hand_over(loads);
+        self.found_seen.store(UNSEEN, Ordering::Relaxed);
     }
 
     /// Spawn once on a runtime with timers enabled; the first poll runs upkeep and takes any

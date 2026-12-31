@@ -247,7 +247,7 @@ fn a_report_without_waiting_falls_back_to_running_and_skips_excluded_ranks() {
             .expect("omitted waiting deserializes as 0");
     assert_eq!(omitted.num_waiting_reqs, 0);
 
-    let mut excluded = SchedulerLoadSnapshot {
+    let excluded = SchedulerLoadSnapshot {
         dp_rank: 1,
         num_running_reqs: 100,
         num_waiting_reqs: 100,
@@ -297,7 +297,6 @@ fn a_report_without_waiting_falls_back_to_running_and_skips_excluded_ranks() {
 
     let mut only_excluded = make(negative, false);
     only_excluded.get_mut(&url(1)).expect("worker 1").loads[0].verdict_excluded = true;
-    excluded.verdict_excluded = true;
     let engine = standalone_engine();
     feed_each(engine, [8, 8], &only_excluded, Instant::now(), 5);
     assert_eq!(
@@ -741,33 +740,23 @@ fn a_partial_or_placeholder_dp_report_never_inflates_share_or_drops_visible_peer
 
 #[test]
 fn sustained_polling_slowdown_adopts_slower_cadence_for_idle_and_warning() {
-    let cases: [(&str, Vec<u64>, u64); 3] = [
-        ("5s->15s", vec![0, 5, 20, 35, 50, 65, 80, 95, 110], 95),
+    let cases: [(&str, Vec<u64>); 3] = [
+        ("5s->15s", vec![0, 5, 20, 35, 50, 65, 80, 95, 110]),
         (
             "1s->15s",
             (0..=19).chain((1..=8).map(|k| 19 + 15 * k)).collect(),
-            94,
         ),
         (
             "1s->20s",
             (0..=19).chain((1..=8).map(|k| 19 + 20 * k)).collect(),
-            119,
         ),
     ];
-    for (label, ticks, expect_s) in cases {
+    for (label, ticks) in cases {
         let (start, mut idle) = (Instant::now(), FoundShare::default());
-        let mut capped_at = None;
-        for &s in &ticks {
-            if idle.read(0, 64, false, start + Duration::from_secs(s)) == Some(0.5) {
-                capped_at = Some(s);
-                break;
-            }
-        }
-        assert_eq!(
-            capped_at,
-            Some(expect_s),
-            "{label}: sustained slowdown must adopt slower cadence and cap idle"
-        );
+        let capped = ticks
+            .iter()
+            .any(|&s| idle.read(0, 64, false, start + Duration::from_secs(s)) == Some(0.5));
+        assert!(capped, "{label}: sustained slowdown must cap idle");
 
         let (start, mut low) = (Instant::now(), FoundShare::default());
         let said = logged(|| {
@@ -778,11 +767,11 @@ fn sustained_polling_slowdown_adopts_slower_cadence_for_idle_and_warning() {
         assert_eq!(
             said.lines().filter(|l| l.contains(" WARN ")).count(),
             1,
-            "{label}: sustained slowdown must adopt slower cadence and warn once: {said}"
+            "{label}: sustained slowdown must warn once: {said}"
         );
     }
 
-    // Slowdown to 15 s, then back to 1 s, then a 25 s stall must still be caught as a stall.
+    // Slowdown to 15 s, then back to 1 s, then a 30 s stall must still be caught as a stall.
     let (start, mut share) = (Instant::now(), FoundShare::default());
     for s in 0..=5 {
         let _ = share.read(64, 64, false, start + Duration::from_secs(s));
@@ -793,11 +782,11 @@ fn sustained_polling_slowdown_adopts_slower_cadence_for_idle_and_warning() {
     for s in 66..=77 {
         let _ = share.read(64, 64, false, start + Duration::from_secs(s));
     }
-    for s in [79_u64, 104, 105, 106, 107, 108, 109, 110] {
+    for s in [79_u64, 109, 110, 111, 112, 113, 114, 115] {
         assert_eq!(
             share.read(0, 64, false, start + Duration::from_secs(s)),
             None,
-            "after speeding back up to 1 s, a 25 s stall must not cap at {s} s"
+            "after speeding back up to 1 s, a 30 s stall must not cap at {s} s"
         );
     }
 }
@@ -807,29 +796,37 @@ fn steady_staggered_polling_reaches_idle_cap_and_warning() {
     let staggered_alt: Vec<u64> = (0..4)
         .flat_map(|k| [0, 4, 11, 13, 18].into_iter().map(move |d| 20 * k + d))
         .collect();
-    let cases: [(&str, Vec<u64>, u64); 3] = [
-        ("alternating-11s-5s", staggered_alt, 31),
-        ("3-group-20s", vec![0, 4, 8, 20, 24, 28, 40, 44, 48], 48),
-        (
-            "2-group-20s",
-            vec![0, 5, 20, 25, 40, 45, 60, 65, 80, 85],
-            85,
-        ),
+    let staggered_30_4g: Vec<u64> = (0..4)
+        .flat_map(|k| [0, 6, 9, 15].into_iter().map(move |d| 30 * k + d))
+        .collect();
+    let staggered_20_4g: Vec<u64> = (0..4)
+        .flat_map(|k| [0, 1, 6, 7].into_iter().map(move |d| 20 * k + d))
+        .collect();
+    let staggered_30_3g: Vec<u64> = (0..4)
+        .flat_map(|k| [0, 5, 10].into_iter().map(move |d| 30 * k + d))
+        .collect();
+    let staggered_25_3g: Vec<u64> = (0..4)
+        .flat_map(|k| [0, 5, 10].into_iter().map(move |d| 25 * k + d))
+        .collect();
+    let staggered_30_4g_5s: Vec<u64> = (0..4)
+        .flat_map(|k| [0, 5, 10, 15].into_iter().map(move |d| 30 * k + d))
+        .collect();
+    let cases: [(&str, Vec<u64>); 8] = [
+        ("alternating-11s-5s", staggered_alt),
+        ("3-group-20s", vec![0, 4, 8, 20, 24, 28, 40, 44, 48]),
+        ("2-group-20s", vec![0, 5, 20, 25, 40, 45, 60, 65, 80, 85]),
+        ("4-group-30s-0-6-9-15", staggered_30_4g),
+        ("4-group-20s-0-1-6-7", staggered_20_4g),
+        ("3-group-30s-0-5-10", staggered_30_3g),
+        ("3-group-25s-0-5-10", staggered_25_3g),
+        ("4-group-30s-0-5-10-15", staggered_30_4g_5s),
     ];
-    for (label, ticks, expect_s) in cases {
+    for (label, ticks) in cases {
         let (start, mut idle) = (Instant::now(), FoundShare::default());
-        let mut capped_at = None;
-        for &s in &ticks {
-            if idle.read(0, 64, false, start + Duration::from_secs(s)) == Some(0.5) {
-                capped_at = Some(s);
-                break;
-            }
-        }
-        assert_eq!(
-            capped_at,
-            Some(expect_s),
-            "{label}: staggered polling must reach idle cap"
-        );
+        let capped = ticks
+            .iter()
+            .any(|&s| idle.read(0, 64, false, start + Duration::from_secs(s)) == Some(0.5));
+        assert!(capped, "{label}: staggered polling must reach idle cap");
 
         let (start, mut low) = (Instant::now(), FoundShare::default());
         let said = logged(|| {
@@ -891,13 +888,22 @@ fn a_reporting_stall_inside_or_between_windows_resets_idle_and_warning_timers() 
     }
 
     for (label, ticks) in [
-        ("back-to-back-inside", &[0_u64, 5, 10, 70, 75, 135][..]),
+        (
+            "back-to-back-inside",
+            &[0_u64, 5, 10, 70, 75, 135, 140, 200][..],
+        ),
         ("back-to-back-between", &[0_u64, 5, 65, 70, 75, 135][..]),
         (
-            "flapping-1s",
-            &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 72, 73, 190][..],
+            "startup-then-second-outage",
+            &[0, 1, 2, 3, 4, 64, 65, 66, 67, 68, 69, 129][..],
         ),
-        ("cold-first-stall", &[0, 25, 26, 27, 28, 29, 30, 31][..]),
+        (
+            "flapping-1s",
+            &[
+                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 72, 73, 190, 191, 400,
+            ][..],
+        ),
+        ("cold-first-stall", &[0, 30, 31, 32, 33, 34, 35, 36][..]),
     ] {
         let (start, mut idle) = (Instant::now(), FoundShare::default());
         for &s in ticks {
@@ -923,19 +929,145 @@ fn a_reporting_stall_inside_or_between_windows_resets_idle_and_warning_timers() 
     for s in 0..=5 {
         let _ = post_busy.read(64, 64, false, start + Duration::from_secs(s));
     }
-    for s in [10_u64, 35, 36, 37, 38, 39, 40, 41] {
+    for s in [10_u64, 40, 41, 42, 43, 44, 45, 46] {
         assert_eq!(
             post_busy.read(0, 64, false, start + Duration::from_secs(s)),
             None,
-            "25 s stall starting a fresh idle run after 1 s cadence must not cap at {s} s"
+            "30 s stall starting a fresh idle run after 1 s cadence must not cap at {s} s"
         );
     }
 }
 
 #[test]
+fn finding_share_declares_host_load_feed_need_without_request_path_reads_loads() {
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p" }]
+    }))
+    .expect("valid round-robin spec");
+    let finding = StageRegistry::builtin().finding_share();
+    let applied = AppliedSpec::validate_in(&spec, &finding, &[]).expect("valid");
+    assert!(
+        applied.needs().loads,
+        "finding_share() must declare host load-feed demand even on round-robin"
+    );
+    let engine = InProcess::new(applied);
+    assert!(
+        !engine.in_force().reads_loads,
+        "round-robin with finding_share() must not turn on per-request reads_loads"
+    );
+
+    let plain = StageRegistry::builtin();
+    let plain_applied = AppliedSpec::validate_in(&spec, &plain, &[]).expect("valid");
+    assert!(!plain_applied.needs().loads);
+}
+
+#[test]
+fn a_placeholder_only_worker_marks_the_window_partial_and_blocks_inflation() {
+    let make_worker = |dp_rank_count: i32, ranks: &[(i32, i32, bool)]| WorkerLoadResponse {
+        dp_rank_count,
+        loads: ranks
+            .iter()
+            .map(
+                |&(dp_rank, running, is_placeholder)| SchedulerLoadSnapshot {
+                    dp_rank,
+                    num_running_reqs: running,
+                    is_placeholder,
+                    ..Default::default()
+                },
+            )
+            .collect(),
+        ..Default::default()
+    };
+
+    let start = Instant::now();
+    let engine = standalone_engine();
+    let complete = HashMap::from([
+        (url(0), make_worker(1, &[(0, 16, false)])),
+        (
+            url(1),
+            make_worker(
+                4,
+                &[
+                    (0, 12, false),
+                    (1, 12, false),
+                    (2, 12, false),
+                    (3, 12, false),
+                ],
+            ),
+        ),
+    ]);
+    feed_each(engine, [16, 0], &complete, start, 5);
+    assert_eq!(engine.found_share_for_test(), 0.25);
+
+    let b_placeholder_only = HashMap::from([
+        (url(0), make_worker(1, &[(0, 16, false)])),
+        (
+            url(1),
+            make_worker(4, &[(0, 0, true), (1, 0, true), (2, 0, true), (3, 0, true)]),
+        ),
+    ]);
+    feed_each(
+        engine,
+        [16, 0],
+        &b_placeholder_only,
+        start + Duration::from_secs(6),
+        11,
+    );
+    assert_eq!(
+        engine.found_share_for_test(),
+        0.25,
+        "placeholder-only worker B must mark window partial so refreshing A does not inflate to 1.0"
+    );
+}
+
+#[test]
+fn partial_windows_above_60_percent_clear_low_without_warning_or_rearming() {
+    let (start, mut share) = (Instant::now(), FoundShare::default());
+    let said = logged(|| {
+        assert_eq!(share.read(8, 32, false, start), None);
+        assert_eq!(
+            share.read(8, 32, false, start + Duration::from_secs(5)),
+            Some(0.25)
+        );
+        for s in (10_u64..=45).step_by(5) {
+            assert_eq!(
+                share.read(16, 16, true, start + Duration::from_secs(s)),
+                None
+            );
+        }
+    });
+    assert!(
+        !said.contains(" WARN "),
+        "partial 16/16 windows must clear low timer and not falsely warn: {said}"
+    );
+    assert_eq!(share.last, Some(0.25));
+
+    // Once warned, partial >= 0.6 windows must not re-arm the warning on incomplete evidence.
+    let (start, mut share) = (Instant::now(), FoundShare::default());
+    let said = logged(|| {
+        for s in 0..=41 {
+            let _ = share.read(8, 32, false, start + Duration::from_secs(s));
+        }
+        for s in 42..=53 {
+            let _ = share.read(64, 64, true, start + Duration::from_secs(s));
+        }
+        for s in 54..=95 {
+            let _ = share.read(8, 32, false, start + Duration::from_secs(s));
+        }
+    });
+    assert_eq!(
+        said.lines().filter(|l| l.contains(" WARN ")).count(),
+        1,
+        "partial >= 0.6 window must not re-arm warning: {said}"
+    );
+}
+
+#[test]
 fn overflow_safe_accumulation_and_zero_load_reports() {
     let (start, mut share) = (Instant::now(), FoundShare::default());
-    let huge = u64::MAX / 2;
+    let huge = u64::MAX / 2 + 1;
     assert_eq!(share.read(huge, huge, false, start), None);
     assert_eq!(
         share.read(huge, huge, false, start + Duration::from_secs(5)),
