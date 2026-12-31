@@ -223,6 +223,7 @@ pub(crate) struct FirstRun {
 #[derive(Debug)]
 struct Undeclared {
     name: Box<str>,
+    reads_as_a_name: bool,
     bytes: usize,
     at: usize,
 }
@@ -348,6 +349,7 @@ impl Tally {
                 if naming && self.undeclared.is_none() {
                     self.undeclared = Some(Undeclared {
                         name: shown_name(name),
+                        reads_as_a_name: reads_as_a_name(name),
                         bytes: name.len(),
                         at: self.at,
                     });
@@ -469,11 +471,11 @@ impl Tally {
         let Some(suppressed_lines) = series.unknown_tool_lines.allow() else {
             return;
         };
-        let (mut tool, tool_bytes, at) = match &self.undeclared {
-            Some(call) => (&*call.name, call.bytes, call.at),
-            None => ("", 0, 0),
+        let (mut tool, tool_bytes, at, shown) = match &self.undeclared {
+            Some(call) => (&*call.name, call.bytes, call.at, call.reads_as_a_name),
+            None => ("", 0, 0, true),
         };
-        if !reads_as_a_name(tool) {
+        if !shown {
             debug!(
                 target: "smg::symphony",
                 request_id = who.request_id,

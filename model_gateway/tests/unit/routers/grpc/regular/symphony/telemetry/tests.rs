@@ -5,8 +5,9 @@ use symphony::{
 };
 
 use super::*;
-use crate::routers::grpc::regular::symphony::testing::{
-    json_lines, line_with, rendered, request_span,
+use crate::{
+    observability::logging::test_support::EveryLine,
+    routers::grpc::regular::symphony::testing::{json_lines, line_with, rendered, request_span},
 };
 
 fn malformed(text: &str, why: MalformedReason) -> Event<'static> {
@@ -1515,57 +1516,63 @@ fn an_undeclared_call_beside_a_refused_run_leaves_the_output_malformed() {
     assert!(!logs.contain("Symphony read a call to a function the request did not declare"));
 }
 
-#[tracing_test::traced_test]
-#[test]
-fn a_long_undeclared_name_is_cut_on_the_line_with_its_whole_length_beside_it() {
-    let name = format!("${}", "web_search".repeat(8));
+/// Every line that a lone undeclared call to `name` writes.
+fn lines_of_an_undeclared_call(name: &str) -> EveryLine {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     rendered(|| {
         let mut tally = Tally::default();
-        for event in undeclared_call(0, &name) {
+        for event in undeclared_call(0, name) {
             tally.see(&event, false);
         }
         tally.see(&finish(1), false);
         tally.report(
             "qwen3",
             Who {
-                request_id: "req-undeclared-long",
+                request_id: "req-undeclared-name",
                 model: "m",
                 choice: 0,
             },
         );
     });
-    assert!(logs_contain(&format!("tool=\"{}\"", &name[..64])));
-    assert!(logs_contain("tool_bytes=81"));
+    logs
+}
+
+#[test]
+fn a_long_undeclared_name_is_cut_on_the_line_with_its_whole_length_beside_it() {
+    let name = "math_pow".repeat(10);
+    let logs = lines_of_an_undeclared_call(&name);
+    assert!(logs.contain(&format!("tool=\"{}\" tool_bytes=80", &name[..64])));
+}
+
+#[test]
+fn an_undeclared_name_that_reads_as_one_stands_on_the_line() {
+    for name in [
+        "ns/look_up",
+        "lookUp",
+        "look.up:v-2",
+        "_look_up",
+        "$web_search",
+    ] {
+        let logs = lines_of_an_undeclared_call(name);
+        assert!(logs.contain(&format!("tool=\"{name}\" tool_bytes={}", name.len())));
+    }
 }
 
 #[test]
 fn an_undeclared_name_that_does_not_read_as_one_is_quoted_at_debug_alone() {
-    use crate::observability::logging::test_support::every_line;
-    // The last one's 64th byte falls inside its 22nd character.
     for name in [
         "2+2",
         "a private sentence",
         "4111111111111111",
+        // Its 64th byte falls inside its 22nd character.
         &"名".repeat(30),
+        // The part that the line would show reads as a name.
+        &format!("{} and a private sentence", "look_up".repeat(10)),
     ] {
-        let logs = every_line();
-        rendered(|| {
-            let mut tally = Tally::default();
-            for event in undeclared_call(0, name) {
-                tally.see(&event, false);
-            }
-            tally.see(&finish(1), false);
-            tally.report(
-                "qwen3",
-                Who {
-                    request_id: "req-undeclared-text",
-                    model: "m",
-                    choice: 0,
-                },
-            );
-        });
+        let logs = lines_of_an_undeclared_call(name);
         let shown: String = name.chars().take(21).collect();
-        logs.assert_only_debug_quotes(&format!("tool=\"{shown}\""));
+        logs.assert_only_debug_quotes(&format!("tool=\"{shown}"));
         assert!(logs.contain(&format!("tool=\"\" tool_bytes={}", name.len())));
     }
 }
