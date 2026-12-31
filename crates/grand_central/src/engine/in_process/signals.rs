@@ -119,7 +119,8 @@ pub(super) fn decide<'a, 'k>(
                         return refused;
                     }
                 }
-                let judged = admitted::judge(own, &request.facts, &[members], late, loads, now);
+                let p = (&[members][..], None);
+                let judged = admitted::judge(own, &request.facts, (p, FIRST), late, loads, now);
                 if let Some(load_limits) = judged {
                     return hold::single(
                         own,
@@ -223,7 +224,8 @@ fn behind_charge<'a>(
     // with this thread for the filing, and the hold is handed none of it.
     let kept = if asker.is_some() { Charged::NONE } else { word };
     if super::made::first_ask(late) {
-        let judged = admitted::judge(own, &request.facts, &[members], late, loads, now);
+        let p = (&[members][..], None);
+        let judged = admitted::judge(own, &request.facts, (p, FIRST), late, loads, now);
         if let Some(load_limits) = judged {
             let decision = hold::single_charged(
                 own,
@@ -239,6 +241,7 @@ fn behind_charge<'a>(
                 kept,
             );
             if charged {
+                hold::ticket_keeps(own, &decision, word);
                 left(said, asker, &decision, word);
             }
             return decision;
@@ -385,7 +388,7 @@ pub(super) fn three(
     [prefills, decodes, encoders]
 }
 
-/// Every fact a decision writes must be copied back here, since the request's entry issues by the
+/// Every fact that an issue reads must be copied back here, since the request's entry issues by the
 /// request.
 pub(super) fn hand_back(request: &mut Request<'_>, lent: &Request<'_>) {
     request.facts.now_micros = lent.facts.now_micros;

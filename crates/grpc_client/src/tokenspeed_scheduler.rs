@@ -147,6 +147,7 @@ impl TokenSpeedSchedulerClient {
             // Attention-DP pin injected later via
             // ProtoGenerateRequest::set_data_parallel_rank, if applicable.
             data_parallel_rank: None,
+            peer_prefix_hint: None,
         })
     }
 

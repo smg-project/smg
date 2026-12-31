@@ -1,5 +1,5 @@
-//! Microbenchmark for the `GET /workers` response path. Run: `cargo bench -p smg --bench
-//! workers_endpoint`.
+//! Microbenchmark for the `GET /workers` response path. Run: `cargo bench -p smg-gateway-benches
+//! --bench workers_endpoint`.
 
 use std::{collections::HashMap, hint::black_box, sync::Arc};
 

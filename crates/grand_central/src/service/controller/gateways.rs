@@ -21,7 +21,7 @@ use tracing::{info, warn};
 
 use super::session::{self, HashingSnapshot};
 use crate::{
-    engine::view::WorkerId,
+    engine::{view::WorkerId, InProcess},
     service::{elector::Fence, proto::gateway_veto::Kind, protocol::frame_ranges::VETOES_MAX},
     store::{GatewayId, MemoryStore, VetoWrite},
     worker_host::{KvTables, SentTrees},
@@ -214,6 +214,10 @@ impl SessionPlace {
     /// Checked before each frame is applied, without a lock.
     pub(crate) fn replaced(&self) -> bool {
         self.superseded.told.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn session(&self) -> u64 {
+        self.session
     }
 
     pub(crate) fn grace(&self) -> Duration {
@@ -581,8 +585,8 @@ impl Gateways {
         let let_go = gone.len();
         self.end(gone);
         self.restate(&mut table, now);
-        if std::mem::take(&mut table.moved) {
-            self.passes.send_modify(|passes| *passes += 1);
+        let moved = std::mem::take(&mut table.moved);
+        if moved {
             if let Some(hosts) = NonZeroU32::new(self.stated()) {
                 self.store
                     .with_snapshot(|world| world.front().set_hosts(hosts));
@@ -601,6 +605,10 @@ impl Gateways {
                         .is_some()
                 });
             }
+        }
+        // Behind the sizes: a session that runs at this wake finds those of the same pass due.
+        if moved {
+            self.passes.send_modify(|passes| *passes += 1);
         }
         for (model, spec, recorded) in self.unlike_block_sizes() {
             warn!(
@@ -667,6 +675,10 @@ impl Gateways {
     pub(crate) async fn run(&self, mut stop: watch::Receiver<bool>) {
         let mut tick = tokio::time::interval((self.grace / 10).max(Duration::from_millis(1)));
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut recheck = InProcess::recheck_tick();
+        let wake_orders = self
+            .store
+            .with_snapshot(|world| world.applied().ticket_wake());
         loop {
             tokio::select! {
                 _ = tick.tick() => {
@@ -677,11 +689,19 @@ impl Gateways {
                     let due = self.store.deciding(|world| {
                         world.applied().sweep(now);
                         let trees = self.trees.as_ref()?;
-                        trees.due(world.spec(), now)
+                        let copies = world.copies_world().map(crate::store::StoreSnapshot::spec);
+                        trees.due_all(world.spec(), copies, now, || world.front().still_in_force())
                     });
                     if let Some(pass) = due {
                         drop(tokio::task::spawn_blocking(move || pass.run()));
                     }
+                }
+                _ = recheck.tick() => self.store.deciding(|world| world.front().recheck()),
+                () = wake_orders.notified() => {
+                    let now = tokio::time::Instant::now().into_std();
+                    self.store.deciding(|world| {
+                        world.applied().wake_tickets(now);
+                    });
                 }
                 _ = stop.wait_for(|stop| *stop) => break,
             }
@@ -913,7 +933,7 @@ impl Gateways {
         if term.is_none() && closed && last > table.left {
             table.left = last;
             self.store
-                .with_snapshot(|world| world.front().lead_left(last));
+                .with_snapshot(|w| w.each_world(|w| w.front().lead_left(last)));
         }
         term
     }

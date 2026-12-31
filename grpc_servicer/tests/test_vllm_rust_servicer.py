@@ -1345,14 +1345,17 @@ def _stub_engine_core_launch(
     recorded["headless_config"] = headless_config
 
     class EngineArgs:
-        disable_log_stats = False
-
         def __init__(self, args):
             self.args = args
+            self.disable_log_stats = getattr(args, "disable_log_stats", False)
 
         def create_engine_config(self, usage_context, headless=False):
             recorded["configs"].append((self.args, usage_context, headless))
-            return headless_config if headless else _config()
+            config = headless_config if headless else _config()
+            config.observability_config = SimpleNamespace(
+                otlp_traces_endpoint=getattr(self.args, "otlp_traces_endpoint", None)
+            )
+            return config
 
     class AsyncEngineArgs:
         @staticmethod
@@ -1428,20 +1431,45 @@ class _ManagerFromVllm035(_FakeManager):
         super().__init__(collect_stats=collect_stats, **kwargs)
 
 
-def test_launch_engine_cores_passes_the_stats_switch_as_collect_stats_on_vllm_035(monkeypatch):
-    """vLLM 0.35 renamed the manager's `log_stats` to `collect_stats`: the
-    launch passes `not disable_log_stats` under the new name, so the cores
-    start. The run_headless test above covers `log_stats` on older vLLM."""
+@pytest.mark.parametrize(
+    "manager, keyword", [(_FakeManager, "log_stats"), (_ManagerFromVllm035, "collect_stats")]
+)
+@pytest.mark.parametrize(
+    "disable_logs, endpoint, collect",
+    [
+        (False, None, True),
+        (True, None, False),
+        (False, "collector:4317", True),
+        (True, "collector:4317", True),
+    ],
+)
+def test_tracing_collects_engine_stats_even_when_logging_is_off(
+    monkeypatch, manager, keyword, disable_logs, endpoint, collect
+):
+    _install_fake_servicer(monkeypatch, lambda *, otlp_traces_endpoint=None: None)
     _stub_engine_core_launch(monkeypatch, _parallel())
-    _install(monkeypatch, "vllm.v1.engine.utils", CoreEngineProcManager=_ManagerFromVllm035)
+    _install(monkeypatch, "vllm.v1.engine.utils", CoreEngineProcManager=manager)
     args = argparse.Namespace(model="org/m", host=None, port=50051)
+    args.disable_log_stats = disable_logs
+    args.otlp_traces_endpoint = endpoint
+    facts = rust.VllmLauncher().facts(args)
     ns = rust.headless_namespace(args, handshake_port=24321, data_parallel_size=2)
 
     rust.launch_engine_cores(ns)
 
     (started,) = _FakeManager.instances
-    assert "log_stats" not in started.kwargs
-    assert started.kwargs["collect_stats"] is True
+    assert started.kwargs[keyword] is collect
+    assert {"collect_stats", "log_stats"}.intersection(started.kwargs) == {keyword}
+    assert facts["log_stats"] is collect
+    assert facts.get("otlp_traces_endpoint") == endpoint
+
+
+def test_older_binding_skips_request_tracing_with_a_warning(monkeypatch, caplog):
+    _install_fake_servicer(monkeypatch, lambda *, model_path: None)
+    config = _config()
+    config.observability_config = SimpleNamespace(otlp_traces_endpoint="collector:4317")
+    assert "otlp_traces_endpoint" not in rust.model_info_from_config(config)
+    assert "Upgrade smg" in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -1554,6 +1582,7 @@ def test_serve_rust_constructs_the_server_with_keywords_the_binding_takes(monkey
     signature = inspect.signature(servicer.VllmGrpcServer)
     _stub_engine_core_launch(monkeypatch, _parallel())
     _stub_engine_exceptions(monkeypatch)
+    monkeypatch.setattr(FakeServer, "__signature__", signature, raising=False)
     _install_fake_servicer(monkeypatch, FakeServer)
     monkeypatch.setattr(rust, "resolve_tokenizer_dir", lambda *a, **k: str(tmp_path))
     monkeypatch.setattr(rust_lifecycle, "free_port", lambda exclude=(): 24321)
@@ -1568,6 +1597,8 @@ def test_serve_rust_constructs_the_server_with_keywords_the_binding_takes(monkey
     args = argparse.Namespace(
         model_tag="org/m", model="org/m", grpc=True, host=None, port=50051, max_model_len=4096
     )
+    args.disable_log_stats = True
+    args.otlp_traces_endpoint = "collector:4317"
     assert asyncio.run(rust.serve_rust(args)) == 0
 
     kwargs = constructed["kwargs"]
@@ -2693,9 +2724,9 @@ def test_smg_media_options_forward_fetch_retry_settings(source, monkeypatch):
 def test_model_info_carries_the_structural_tag_vocabulary_of_an_older_xgrammar(monkeypatch):
     # The Rust servicer advertises the vocabulary of structural-tag nodes the
     # engine's xgrammar takes, read off the installed distribution: `older`
-    # below 0.1.33 (the first release with the optional, plus, star and token
-    # nodes) under `xgrammar` and under `auto`, which runs xgrammar for a
-    # structural tag; nothing for a current one or another backend.
+    # below 0.1.34 (0.1.33 added optional, plus, star and token; 0.1.34 allows
+    # an unlimited element before a sequence's end) under `xgrammar` and under `auto`, which runs xgrammar for a
+    # structural tag; `xgrammar-0.2.7` from 0.2.7 on; nothing for another backend.
     monkeypatch.setattr(cd, "installed_xgrammar_version", lambda: "0.1.32")
     info = rust.model_info_from_config(_config())
     assert info["structured_outputs_backend"] == "auto"
@@ -2708,7 +2739,11 @@ def test_model_info_carries_the_structural_tag_vocabulary_of_an_older_xgrammar(m
     config.structured_outputs_config = SimpleNamespace(backend="guidance", reasoning_parser="")
     assert rust.model_info_from_config(config)["structural_tag_vocabulary"] == ""
     monkeypatch.setattr(cd, "installed_xgrammar_version", lambda: "0.2.7")
-    assert rust.model_info_from_config(_config())["structural_tag_vocabulary"] == ""
+    assert rust.model_info_from_config(_config())["structural_tag_vocabulary"] == "xgrammar-0.2.7"
+    for refused in ("skip_tokenizer_init", "is_diffusion"):
+        config = _config()
+        setattr(config.model_config, refused, True)
+        assert rust.model_info_from_config(config)["structural_tag_vocabulary"] == ""
 
 
 def test_model_info_advertises_the_encoder_cache_connector():

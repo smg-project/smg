@@ -363,6 +363,26 @@ fn a_request_lent_a_ring_states_its_frames_places_beside_it() {
     let keyless = unkeyed.make(&spec).facts;
     assert!(keyless.ring.is_none(), "no key, no place");
     assert!(keyless.ring_positions.is_empty());
+
+    let mut with_canary = full();
+    with_canary.canary_ring_positions = vec![70, 71];
+    let frame = Checked::new(with_canary).expect("a frame the record holds");
+    assert_eq!(frame.canary_ring_places(), [70, 71]);
+    let mut buffers = Lists::default();
+    let lists = buffers.of(&frame);
+    let maker = FrameRequest::new(&frame, &lists, LEFT, WorkerLists::None);
+    let ring_spec = applied(&preset("consistent_hashing"));
+    assert!(maker.canary_ring(&ring_spec, 0).is_none());
+    let lent = maker.lending_canary(Some(&ring));
+    assert_eq!(
+        lent.canary_ring(&ring_spec, 0).map(|(_, p)| p),
+        Some(&[70, 71][..])
+    );
+    assert!(lent.canary_ring(&spec, 0).is_none(), "non-ring profile");
+    assert!(
+        lent.unkeyed().canary_ring(&ring_spec, 0).is_none(),
+        "unkeyed drops canary ring"
+    );
 }
 
 #[test]

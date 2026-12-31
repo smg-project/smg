@@ -8,7 +8,7 @@ use openai_protocol::{
     worker::{RuntimeType, WorkerStatus},
 };
 use smg_grand_central::{
-    document::{DecodePick, Digest, PlanName, PolicySpec, ProfileNames},
+    document::{AppliedSpec, DecodePick, Digest, PlanName, PolicySpec, ProfileNames},
     engine::{Role, WireModes, WorkerId},
     service::controller::{Controller, Scope, State},
     store::{MemoryStore, Registrant},
@@ -25,10 +25,11 @@ use super::{
 use crate::{
     app_context::{
         worker_follower_tests::{
-            after_answer_wait, controller_config, counted_in, each_side_is_shadowed,
-            gateway_no_controller_answers, hold_controller, placed_without_controller,
-            proven_from_its_first_lead, shadowed_pair, shadows_in, side_shadows_in, tell_over,
-            until_one_waits, Refusal, ANSWER_WAIT_MS, SIDES,
+            after_answer_wait, controller_config, controller_shutdown, counted_in,
+            each_side_is_shadowed, gateway_no_controller_answers, hold_controller,
+            placed_without_controller, proven_from_its_first_lead, shadowed_pair, shadows_in,
+            side_shadows_in, spec_applied, tell_over, until_one_waits, Refusal, ANSWER_WAIT_MS,
+            SIDES,
         },
         AppContext,
     },
@@ -44,7 +45,7 @@ use crate::{
                 hold::{holding_spec, holding_spec_by},
                 HOLD_TIMEOUT_CODE, NO_PLAN_BOUND_CODE,
             },
-            prefill_admission::PrefillLoadGuard,
+            prefill_load::PrefillLoadGuard,
             snapshot::test_support::grpc_worker,
         },
         grpc::{
@@ -154,9 +155,7 @@ async fn served_behind(document: PolicySpec, ahead: fn(&Controller)) -> Served {
                 bound.send(parts).is_ok(),
                 "the case waits for the controller"
             );
-            let served = controller.serve(async {
-                let _ = stopped.await;
-            });
+            let served = controller.serve(controller_shutdown(stopped));
             served.await.expect("the controller stops clean");
         });
     });
@@ -323,7 +322,7 @@ async fn following(app: &AppContext, workers: usize) {
     let engine = app.policy_registry.engine();
     let engine = engine.expect("the gateway's own engine");
     until("the controller's spec in force", || {
-        engine.spec().names_target()
+        spec_applied(engine, AppliedSpec::names_target)
     })
     .await;
 }
@@ -332,7 +331,11 @@ async fn following_later(app: &AppContext, workers: usize) {
     joined(app, workers).await;
     let engine = app.policy_registry.engine();
     let engine = engine.expect("the gateway's own engine");
-    let later = || engine.spec().decode_pick() == DecodePick::AfterPrefill;
+    let later = || {
+        spec_applied(engine, |spec| {
+            spec.decode_pick() == DecodePick::AfterPrefill
+        })
+    };
     until("the controller's spec in force", later).await;
 }
 
@@ -602,22 +605,123 @@ fn fleet_wire() -> WireConstraint {
 #[tokio::test]
 async fn a_request_the_stage_does_not_ask_waits_for_nobody() {
     let served = served().await;
-    let told = fleet(8990);
-    for worker in &told {
-        served.tell(worker.as_ref());
-    }
+    let [encoder, prefill, decode] = fleet(8985);
+    served.tell(encoder.as_ref());
+    served.tell_numbered(prefill.as_ref(), 7);
+    served.tell(decode.as_ref());
     let (app, stage) = encode_gateway(Some(served.address)).await;
     following(&app, 3).await;
     let asked = the_controller_places(&stage).await;
     assert!(asked.polls > 1, "an ask waits for its answer");
-    let [_, prefill, decode] = told.map(|worker| worker.url().to_owned());
-    let pair = (prefill, decode);
+    let pair = (prefill.url().to_owned(), decode.url().to_owned());
 
-    let mut naming = HeaderMap::new();
-    naming.insert("x-smg-target-worker", HeaderValue::from_static("0"));
-    let selected = select_one(&stage, one_image(None), Some(&naming)).await;
+    let selected = select_one(&stage, one_image(Some(fleet_wire())), None).await;
     let selected = selected.map(|one| (one.placed, one.pair == pair, one.polls));
-    assert_eq!(selected, Ok(((0, 1), true, 1)), "names its worker");
+    assert_eq!(selected, Ok(((0, 1), true, 1)), "held under two numbers");
+    assert!(stands(&app), "the session stood throughout");
+
+    served.stopped().await;
+}
+
+#[tokio::test]
+async fn a_gateway_under_a_controller_asks_it_for_a_named_encode_request() {
+    let served = served().await;
+    let told = [
+        fit(8990, WorkerType::Encode),
+        fit(8991, WorkerType::Encode),
+        fit(8992, WorkerType::Prefill),
+        fit(8993, WorkerType::Prefill),
+        fit(8994, WorkerType::Decode),
+        fit(8995, WorkerType::Decode),
+    ];
+    for worker in &told {
+        served.tell(worker.as_ref());
+    }
+    let generation = served
+        .holder
+        .registry()
+        .model_generation(MODEL)
+        .expect("the controller holds the model's members");
+    let order = |role: Role| -> Vec<String> {
+        served
+            .holder
+            .lent(&generation, role)
+            .workers
+            .iter()
+            .map(|worker| worker.url().to_owned())
+            .collect()
+    };
+    let prefills = order(Role::Prefill);
+    let decodes = order(Role::Decode);
+    assert_eq!((prefills.len(), decodes.len()), (2, 2));
+
+    let (app, stage) = encode_gateway(Some(served.address)).await;
+    hold_here(&app, fit(8996, WorkerType::Prefill));
+    hold_here(&app, fit(8997, WorkerType::Decode));
+    following(&app, 8).await;
+    let asked = the_controller_places(&stage).await;
+    assert!(asked.polls > 1, "an ask waits for its answer");
+
+    let image: &[Vec<u8>] = &[vec![7]];
+    for (index, number) in [(0usize, "0"), (1usize, "1")] {
+        let mut naming = HeaderMap::new();
+        naming.insert("x-smg-target-worker", HeaderValue::from_static(number));
+        let (selected, _let_go) =
+            the_controller_places_of(&stage, image, one_image(None), Some(&naming)).await;
+        assert_eq!(
+            selected.placed,
+            (1, 0),
+            "number {number}: controller placed"
+        );
+        assert_eq!(
+            selected.pair,
+            (prefills[index].clone(), decodes[index].clone()),
+            "number {number}: pair matches controller list order"
+        );
+        assert!(
+            !selected.encoder.is_empty(),
+            "number {number}: encoder named"
+        );
+        assert!(
+            selected.tells_end,
+            "number {number}: controller lease active"
+        );
+        assert!(selected.polls > 1, "number {number}: waited for controller");
+    }
+
+    let expected = StatusCode::SERVICE_UNAVAILABLE;
+    for number in ["2", "one"] {
+        let mut naming = HeaderMap::new();
+        naming.insert("x-smg-target-worker", HeaderValue::from_static(number));
+        let ask = || async {
+            let answer = select_one(&stage, one_image(None), Some(&naming)).await;
+            if let Err(status) = answer {
+                assert_eq!(
+                    status, expected,
+                    "number {number}: a target that reaches no worker sheds"
+                );
+            }
+            answer
+        };
+        route_rules::refused_once(&served, &app, "target-worker", &expected, ask).await;
+    }
+
+    let first_prefill = served
+        .holder
+        .registry()
+        .get_by_url(&prefills[0])
+        .expect("controller holds first prefill");
+    first_prefill.set_overloaded(true);
+    let mut target_zero = HeaderMap::new();
+    target_zero.insert("x-smg-target-worker", HeaderValue::from_static("0"));
+    let (selected, _let_go) =
+        the_controller_places_of(&stage, image, one_image(None), Some(&target_zero)).await;
+    assert_eq!(
+        selected.placed,
+        (1, 0),
+        "overloaded prefill skipped by controller"
+    );
+    assert_eq!(selected.pair, (prefills[1].clone(), decodes[0].clone()));
     assert!(stands(&app), "the session stood throughout");
 
     served.stopped().await;
@@ -757,7 +861,7 @@ async fn a_controller_decodes_an_encode_request_by_its_bindings_profile_or_the_o
     joined(&app, 5).await;
     let engine = app.policy_registry.engine();
     let engine = engine.expect("the gateway's own engine");
-    let held = || engine.spec().digest() == Some(pushed);
+    let held = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
     until("the controller's spec in force", held).await;
 
     let long = vec![7_u32; 1024];
@@ -848,7 +952,7 @@ async fn a_controller_decodes_an_encode_request_by_the_key_of_its_own_binding() 
     joined(&app, 5).await;
     let engine = app.policy_registry.engine();
     let engine = engine.expect("the gateway's own engine");
-    let held = || engine.spec().digest() == Some(pushed);
+    let held = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
     until("the controller's spec in force", held).await;
 
     let long = vec![7_u32; 1024];
@@ -942,7 +1046,7 @@ async fn a_request_is_placed_by_the_key_of_its_own_binding(mode: WorkerSelection
     joined(&app, roles.len()).await;
     let engine = app.policy_registry.engine();
     let engine = engine.expect("the gateway's own engine");
-    let held = || engine.spec().digest() == Some(pushed);
+    let held = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
     until("the controller's spec in force", held).await;
     let (workers, policies) = (&app.worker_registry, &app.policy_registry);
     let stage = WorkerSelectionStage::new(Arc::clone(workers), Arc::clone(policies), mode, None);
@@ -1070,7 +1174,7 @@ async fn a_retry_states_its_attempt_to_its_controller() {
     joined(&app, 5).await;
     let engine = app.policy_registry.engine();
     let engine = engine.expect("the gateway's own engine");
-    let held = || engine.spec().digest() == Some(pushed);
+    let held = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
     until("the controller's spec in force", held).await;
 
     let first = the_controller_places(&stage).await;
@@ -1300,6 +1404,7 @@ fn routing_of(rid: &str) -> RoutingSnapshot {
         language_model_reads_grids: true,
         cache_partition: CachePartitionDemand::default(),
         runtime_pin: None,
+        compiled_reading: false,
     }
 }
 
@@ -1849,9 +1954,7 @@ async fn a_request_its_controller_holds_waits_past_the_bound(mode: WorkerSelecti
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -1877,7 +1980,7 @@ async fn a_request_its_controller_holds_waits_past_the_bound(mode: WorkerSelecti
         until("the workers the controller told", followed).await;
         until("the session with the controller", || stands(&app)).await;
         let engine = app.policy_registry.engine().expect("the engine runs");
-        let taken = || engine.spec().digest() == Some(pushed);
+        let taken = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
         until("the controller's spec in force", taken).await;
         let (workers, policies) = (&app.worker_registry, &app.policy_registry);
         let stage =
@@ -1970,9 +2073,7 @@ async fn a_gateway_that_starts_again_gives_back_the_request_it_left(mode: Worker
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateways = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -2062,7 +2163,7 @@ fn keeping_decode_spec(wait_ms: u32) -> PolicySpec {
                         "metrics":[{{"name":"sent.requests"}}]
                     }}]
                 }},
-                "scheduler":{{"mode":"enforce","retry_after_s":{{"min":3,"max":3}},
+                "scheduler":{{"retry_after_s":{{"min":3,"max":3}},
                     "queues":[{{"priority":0,"size":1,"timeout_ms":{wait_ms}}}]}}}}}},
             "bindings":[{{"match":{{"model":"*"}},"plan":"pd-pair",
                 "profile":{{"prefill":"p","decode":"p"}},"admission":"batch",
@@ -2093,9 +2194,7 @@ async fn a_gateway_that_starts_again_gives_back_the_decode_a_sessions_rule_kept(
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateways = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -2219,7 +2318,7 @@ async fn an_encode_request_its_controller_holds_waits_for_its_turn() {
     joined(&app, 3).await;
     let engine = app.policy_registry.engine();
     let engine = engine.expect("the gateway's own engine");
-    let taken = || engine.spec().digest() == Some(pushed);
+    let taken = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
     until("the controller's spec in force", taken).await;
     let [encoder, prefill, decode] = told.map(|worker| worker.url().to_owned());
 
@@ -2277,6 +2376,132 @@ async fn turn_counted(
         .filter(|line| line.starts_with("smg_worker_selection_total{"));
     let by_controller = selections.any(|line| line.contains("policy=\"controller\""));
     (executed, by_controller)
+}
+
+#[tokio::test]
+async fn a_controllers_cache_aware_pick_is_not_counted_on_the_gateways_page() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    let spec = PolicySpec::preset("cache_aware").expect("cache_aware preset");
+    let pushed = spec.digest().expect("the spec's digest");
+    let served = served_under(spec).await;
+    for url in ["grpc://127.0.0.1:8467", "grpc://127.0.0.1:8468"] {
+        tell_over(
+            &served.store,
+            &served.holder,
+            url,
+            Role::Single,
+            MODEL,
+            WireModes::GRPC,
+        );
+    }
+    let config = RouterConfig {
+        grand_central: true,
+        grand_central_address: Some(served.address.to_string()),
+        grand_central_answer_wait_ms: ANSWER_WAIT_MS,
+        ..RouterConfig::default()
+    };
+    let app = Arc::new(
+        AppContext::from_config(config, 60, None, None)
+            .await
+            .expect("the gateway starts"),
+    );
+    joined(&app, 2).await;
+    let engine = app
+        .policy_registry
+        .engine()
+        .expect("the gateway's own engine");
+    until("the controller's spec in force", || {
+        spec_applied(engine, |spec| spec.digest() == Some(pushed))
+    })
+    .await;
+    let stage = WorkerSelectionStage::new(
+        Arc::clone(&app.worker_registry),
+        Arc::clone(&app.policy_registry),
+        WorkerSelectionMode::Regular,
+        None,
+    );
+    let tokens: Vec<u32> = (0..256).collect();
+    let recorder = PrometheusBuilder::new().build_recorder();
+    placement::controller_answers_within(
+        WITHIN,
+        Box::pin(async {
+            for _ in 0..2 {
+                let mut ctx = accepted_now(&app);
+                ctx.state.preparation = Some(PreparationOutput::Generate {
+                    original_text: None,
+                    token_ids: tokens.clone(),
+                });
+                let executed = {
+                    let executed = stage.execute(&mut ctx);
+                    let mut executed = std::pin::pin!(executed);
+                    std::future::poll_fn(|context| {
+                        metrics::with_local_recorder(&recorder, || executed.as_mut().poll(context))
+                    })
+                    .await
+                };
+                assert!(executed.is_ok(), "placement succeeded: {executed:?}");
+                let Some(WorkerSelection::Single { worker }) = ctx.state.workers.take() else {
+                    panic!("a single worker");
+                };
+                worker.take_count().count();
+            }
+        }),
+    )
+    .await;
+    let rendered = recorder.handle().render();
+    let controller_picks = rendered
+        .lines()
+        .find(|line| {
+            line.starts_with("smg_worker_selection_total{")
+                && line.contains("policy=\"controller\"")
+        })
+        .expect("controller picks recorded");
+    assert!(
+        controller_picks.ends_with(" 2"),
+        "both turns answered by controller:\n{rendered}"
+    );
+    let gateway_selection: Vec<&str> = rendered
+        .lines()
+        .filter(|line| {
+            line.starts_with("smg_cache_aware_policy_branch_total")
+                || line.starts_with("smg_selection_decisions_total")
+        })
+        .collect();
+    assert_eq!(
+        gateway_selection,
+        Vec::<&str>::new(),
+        "gateway must not count controller's picks:\n{rendered}"
+    );
+    let controller_page = served.page().await;
+    let mut controller_branches: Vec<&str> = controller_page
+        .lines()
+        .filter(|line| line.starts_with("smg_cache_aware_policy_branch_total"))
+        .collect();
+    controller_branches.sort_unstable();
+    assert_eq!(
+        controller_branches,
+        [
+            r#"smg_cache_aware_policy_branch_total{selection="engine",branch="expected_wait_fallback"} 1"#,
+            r#"smg_cache_aware_policy_branch_total{selection="engine",branch="tree_match"} 1"#,
+        ],
+        "controller page:\n{controller_page}"
+    );
+    let mut controller_decisions: Vec<&str> = controller_page
+        .lines()
+        .filter(|line| line.starts_with("smg_selection_decisions_total"))
+        .collect();
+    controller_decisions.sort_unstable();
+    assert_eq!(
+        controller_decisions,
+        [
+            r#"smg_selection_decisions_total{selection="engine",outcome="deepest_holder"} 1"#,
+            r#"smg_selection_decisions_total{selection="engine",outcome="miss"} 1"#,
+        ],
+        "controller page:\n{controller_page}"
+    );
+    assert!(stands(&app), "the session stood throughout");
+    served.stopped().await;
 }
 
 async fn single_turn(
@@ -2639,7 +2864,7 @@ async fn stage_at(
     let app = app.expect("the gateway starts");
     joined(&app, told).await;
     let engine = app.policy_registry.engine().expect("the engine runs");
-    let taken = || engine.spec().digest() == Some(pushed);
+    let taken = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
     until("the controller's spec in force", taken).await;
     let (workers, policies) = (&app.worker_registry, &app.policy_registry);
     let stage = WorkerSelectionStage::new(Arc::clone(workers), Arc::clone(policies), mode, None);
@@ -2890,7 +3115,7 @@ fn shadowed() -> PolicySpec {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "profiles":{"live":{"filter":["healthy"],"pick":"round-robin"},
                     "next":{"filter":["healthy"],"pick":"round-robin"}},
-        "bindings":[{"match":{"model":"*"},"profile":"live","shadow":"next"}]}"#;
+        "bindings":[{"match":{"model":"*"},"profile":"live","compare":"next"}]}"#;
     serde_json::from_str(text).expect("a policy spec")
 }
 
@@ -2993,7 +3218,7 @@ fn canaried(by: Draw) -> PolicySpec {
         "bindings": [{
             "match": { "model": "*" },
             "profile": "live",
-            "shadow": "twin",
+            "compare": "twin",
             "canary": canary,
         }],
     });
@@ -3173,4 +3398,297 @@ async fn a_canary_by_percent_of_its_controllers_spec_takes_a_sessions_grpc_pairs
 async fn a_canary_by_percent_of_its_controllers_spec_takes_a_sessions_encode_requests_or_none() {
     let (mode, by) = (WorkerSelectionMode::EncodePrefillDecode, Draw::Share);
     Box::pin(a_canary_takes_its_own_pairs_whole(mode, by, 8466)).await;
+}
+
+#[tokio::test]
+async fn a_controller_encode_decision_carries_encoder_overload_lift_beside_pair_liveness_lift() {
+    use smg_worker::identity::basic::StallReason;
+
+    use crate::routers::common::placement::tests::{liveness_fallbacks, overload_fallbacks};
+
+    let document = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin")
+        .expect("the encode presets");
+    let pushed = document.digest().expect("the spec's digest");
+    let served = served_under(document).await;
+    let [encoder_local, prefill_local, decode_local] = fleet(8470);
+    let encoder_id = served.tell(encoder_local.as_ref());
+    let _prefill_id = served.tell(prefill_local.as_ref());
+    let decode_id = served.tell(decode_local.as_ref());
+    let (app, stage) = encode_gateway(Some(served.address)).await;
+    joined(&app, 3).await;
+    let engine = app.policy_registry.engine().expect("the gateway's engine");
+    until("the controller's spec in force", || {
+        spec_applied(engine, |spec| spec.digest() == Some(pushed))
+    })
+    .await;
+
+    let controller_worker = |id| {
+        let object = served.holder.object(id).expect("controller holds row");
+        served
+            .holder
+            .registry()
+            .get(&object)
+            .expect("controller worker stands")
+    };
+    let encoder = controller_worker(encoder_id);
+    let decode = controller_worker(decode_id);
+
+    let cases = [
+        ("pair liveness + encoder overload", true, false, true, 1, 1),
+        ("pair liveness only", true, false, false, 0, 1),
+        ("encoder overload only", false, false, true, 1, 0),
+        ("pair overload + encoder overload", false, true, true, 1, 0),
+    ];
+    for (label, decode_stalled, decode_over, encode_over, want_overload, want_liveness) in cases {
+        decode
+            .runtime_state()
+            .expect("controller worker runtime")
+            .note_engine_stall(decode_stalled);
+        decode.set_stall(decode_stalled.then_some(StallReason::Wedged));
+        served
+            .holder
+            .registry()
+            .set_worker_overloaded(&decode, decode_over);
+        served
+            .holder
+            .registry()
+            .set_worker_overloaded(&encoder, encode_over);
+
+        let items = [vec![7]];
+        let demand = one_image(None);
+        let inputs = PlacementInputs::default();
+        let (placed, rendered) = tokio::time::timeout(WITHIN, async {
+            loop {
+                let recorder =
+                    metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+                let pictured = || {
+                    let mut stated = EncodeStated::default();
+                    stated.media.images = 1;
+                    stated
+                };
+                let admitted = stage.admit_encode_prefill_decode_workers(
+                    MODEL,
+                    || inputs,
+                    None,
+                    &items,
+                    demand,
+                    pictured,
+                );
+                let mut admitted = std::pin::pin!(admitted);
+                let polled = std::future::poll_fn(|context| {
+                    metrics::with_local_recorder(&recorder, || admitted.as_mut().poll(context))
+                });
+                if let Ok(_held) = polled.await {
+                    let rendered = recorder.handle().render();
+                    let controller_picks = rendered
+                        .lines()
+                        .filter(|line| {
+                            line.starts_with("smg_worker_selection_total{")
+                                && line.contains("worker_type=\"prefill\"")
+                                && line.contains("policy=\"controller\"")
+                        })
+                        .filter_map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
+                        .sum::<u64>();
+                    if controller_picks > 0 {
+                        break (controller_picks, rendered);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{label}: timed out waiting for controller placement"));
+
+        assert_eq!(placed, 1, "{label}: expected one controller placement");
+        assert_eq!(
+            overload_fallbacks(&rendered),
+            want_overload,
+            "{label}: overload fallback count"
+        );
+        assert_eq!(
+            liveness_fallbacks(&rendered),
+            want_liveness,
+            "{label}: liveness fallback count"
+        );
+    }
+    assert!(stands(&app), "the session stood throughout");
+    served.stopped().await;
+}
+
+#[tokio::test]
+async fn a_controller_after_prefill_epd_decode_does_not_double_count_encoder_overload() {
+    use smg_worker::identity::basic::StallReason;
+
+    use crate::routers::common::placement::tests::{liveness_fallbacks, overload_fallbacks};
+
+    let served = served_under(picking_the_decode_later()).await;
+    let [encoder_local, prefill_local, decode_local] = fleet(8474);
+    let encoder_id = served.tell(encoder_local.as_ref());
+    let prefill_id = served.tell(prefill_local.as_ref());
+    let decode_id = served.tell(decode_local.as_ref());
+    let (app, stage) = encode_gateway(Some(served.address)).await;
+    following_later(&app, 3).await;
+
+    let controller_worker = |id| {
+        let object = served.holder.object(id).expect("controller holds row");
+        served
+            .holder
+            .registry()
+            .get(&object)
+            .expect("controller worker stands")
+    };
+    let encoder = controller_worker(encoder_id);
+    let decode = controller_worker(decode_id);
+    let asking = asking(&stage);
+    let routing = routing_of("epd-after-prefill-overload");
+    let ledger = AttemptLedger::default();
+
+    for encode_over in [false, true] {
+        until("controller counts clear", || {
+            served.counted_on(prefill_id) == 0 && served.counted_on(decode_id) == 0
+        })
+        .await;
+        decode
+            .runtime_state()
+            .expect("controller worker runtime")
+            .note_engine_stall(true);
+        decode.set_stall(Some(StallReason::Wedged));
+        served
+            .holder
+            .registry()
+            .set_worker_overloaded(&decode, false);
+        served
+            .holder
+            .registry()
+            .set_worker_overloaded(&encoder, encode_over);
+
+        let items = [vec![7]];
+        let demand = one_image(None);
+        let inputs = PlacementInputs::default();
+        let (held, recorder) = tokio::time::timeout(WITHIN, async {
+            loop {
+                let recorder =
+                    metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+                let pictured = || {
+                    let mut stated = EncodeStated::default();
+                    stated.media.images = 1;
+                    stated
+                };
+                let admitted = stage.admit_encode_prefill_decode_workers(
+                    MODEL,
+                    || inputs,
+                    None,
+                    &items,
+                    demand,
+                    pictured,
+                );
+                let mut admitted = std::pin::pin!(admitted);
+                let polled = std::future::poll_fn(|context| {
+                    metrics::with_local_recorder(&recorder, || admitted.as_mut().poll(context))
+                });
+                if let Ok(held) = polled.await {
+                    let rendered = recorder.handle().render();
+                    let controller_picks = rendered
+                        .lines()
+                        .filter(|line| {
+                            line.starts_with("smg_worker_selection_total{")
+                                && line.contains("worker_type=\"prefill\"")
+                                && line.contains("policy=\"controller\"")
+                        })
+                        .filter_map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
+                        .sum::<u64>();
+                    if controller_picks > 0 {
+                        break (held, recorder);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!("encode_over={encode_over}: timed out waiting for controller placement")
+        });
+
+        let before = recorder.handle().render();
+        assert_eq!(
+            overload_fallbacks(&before),
+            u64::from(encode_over),
+            "encode_over={encode_over}: before decode_placed overload"
+        );
+        assert_eq!(
+            liveness_fallbacks(&before),
+            1,
+            "encode_over={encode_over}: before decode_placed liveness"
+        );
+
+        let (workers, prefill) = turn_of(held);
+        let first = chosen_decode(&workers);
+        let request = request_again(&routing, &ledger, wire_of(&workers));
+
+        decode
+            .runtime_state()
+            .expect("controller worker runtime")
+            .note_engine_stall(false);
+        decode.set_stall(None);
+        served
+            .holder
+            .registry()
+            .set_worker_overloaded(&decode, true);
+
+        let sent = prefill.sent();
+        let mut guards = LoadGuards::behind_prefill(&workers, None, 1);
+        let not_held = |page: &str| {
+            counted_in(
+                page,
+                "smg_grand_central_decide_busy_total{",
+                &["reason=\"decode_prefill_not_held\""],
+            )
+        };
+        let ask = placement::controller_answers_within(WITHIN, async {
+            loop {
+                let page_before = served.page().await;
+                let wait = stage.ask_decode(&asking, &request, first);
+                let asked = wait.expect("chosen decode is owed a call").await;
+                let booked = served.counted_on(decode_id);
+                guards.map_decode(|ahead| {
+                    metrics::with_local_recorder(&recorder, || {
+                        let (moved, guard) =
+                            stage.decode_placed(&asking, &request, first, ahead, asked);
+                        assert!(moved.is_none());
+                        guard
+                    })
+                });
+                if booked == 0 {
+                    let page_after = served.page().await;
+                    if not_held(&page_after) > not_held(&page_before) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        continue;
+                    }
+                }
+                assert_eq!(
+                    booked, 1,
+                    "encode_over={encode_over}: controller decided the decode"
+                );
+                break;
+            }
+        });
+        tokio::time::timeout(WITHIN, ask).await.unwrap_or_else(|_| {
+            panic!("encode_over={encode_over}: controller heard the prefill send and answered")
+        });
+
+        let after = recorder.handle().render();
+        assert_eq!(
+            overload_fallbacks(&after),
+            1,
+            "encode_over={encode_over}: after decode_placed overload"
+        );
+        assert_eq!(
+            liveness_fallbacks(&after),
+            1,
+            "encode_over={encode_over}: after decode_placed liveness"
+        );
+        drop((guards, sent, workers));
+    }
+    assert!(stands(&app), "the session stood throughout");
+    served.stopped().await;
 }

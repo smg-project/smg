@@ -2,10 +2,14 @@
 #![expect(clippy::expect_used, reason = "a replay that stops on a broken setup")]
 
 use std::{
+    cell::Cell,
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
+    sync::LazyLock,
 };
 
+use parking_lot::Mutex;
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{Map, Value};
 
@@ -189,6 +193,8 @@ struct Head {
 struct Module {
     policy: &'static str,
     inline: &'static str,
+    /// Must use `source` only to label defects: `replay_sheet` memoizes
+    /// defect-free outcomes by sheet JSON text alone.
     replay: fn(&str, &str) -> (usize, Vec<String>),
     copied: fn(&str, &str, &str) -> Vec<String>,
 }
@@ -330,7 +336,17 @@ const MODULES: [Module; 25] = [
     },
 ];
 
-fn replay_sheet(text: &str, source: &str) -> (usize, Vec<String>) {
+const MAX_CACHED_SHEETS: usize = 128;
+
+static CLEAN_REPLAYS: LazyLock<Mutex<HashMap<String, usize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+thread_local! {
+    static UNCACHED_REPLAYS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn replay_sheet_uncached(text: &str, source: &str) -> (usize, Vec<String>) {
+    UNCACHED_REPLAYS.with(|count| count.set(count.get() + 1));
     let head: Head = match serde_json::from_str(text) {
         Ok(head) => head,
         Err(err) => return (0, vec![format!("{source} is not a sheet of rows: {err}")]),
@@ -349,6 +365,24 @@ fn replay_sheet(text: &str, source: &str) -> (usize, Vec<String>) {
     };
     if head.recorded_from.is_empty() {
         defects.push(format!("{source}: no commit the rows were recorded from"));
+    }
+    (rows, defects)
+}
+
+/// Replay a sheet and memoize defect-free outcomes in `CLEAN_REPLAYS`.
+/// Defective or edited sheets miss and replay in full with their exact `source`.
+fn replay_sheet(text: &str, source: &str) -> (usize, Vec<String>) {
+    // Release the lock before replaying so concurrent threads under
+    // single-process `cargo test` do not serialize on a slow sheet.
+    if let Some(&rows) = CLEAN_REPLAYS.lock().get(text) {
+        return (rows, Vec::new());
+    }
+    let (rows, defects) = replay_sheet_uncached(text, source);
+    if defects.is_empty() {
+        let mut cache = CLEAN_REPLAYS.lock();
+        if cache.len() < MAX_CACHED_SHEETS {
+            cache.insert(text.to_owned(), rows);
+        }
     }
     (rows, defects)
 }
@@ -744,10 +778,12 @@ fn the_classic_media_rows_replay_answer_for_answer() {
     assert!(defects.is_empty(), "{defects:#?}");
 }
 
+const MEDIA_REFS_SHEET: &str = "tests/unit/worker_host/found/media_refs.json";
+
 #[test]
 fn the_classic_media_rows_replay_over_workers_a_controller_finds() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/classic/sheets");
-    let sheet = fs::read_to_string(dir.join("media_refs.json")).expect("the sheet is readable");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(MEDIA_REFS_SHEET);
+    let sheet = fs::read_to_string(&path).expect("the sheet is readable");
     let (rows, defects) = classic::media_refs::replay_rows_found(&sheet, "the sheet");
     assert_eq!(rows, 12, "the rows replayed over found workers");
     assert!(defects.is_empty(), "{defects:#?}");
@@ -1475,7 +1511,8 @@ fn the_report_holds_a_line_a_sheet_a_line_a_module_and_every_defect() {
     let counted: Vec<(&str, usize)> = MODULES
         .iter()
         .map(|module| {
-            let (rows, _) = replay_sheet(module.inline, "the inline rows");
+            let (rows, defects) = replay_sheet(module.inline, "the inline rows");
+            assert_eq!(defects, Vec::<String>::new(), "{}", module.policy);
             (module.policy, rows)
         })
         .collect();
@@ -1574,9 +1611,14 @@ fn the_report_holds_a_line_a_sheet_a_line_a_module_and_every_defect() {
     reason = "the per-sheet counts are the replay's report"
 )]
 fn every_recorded_classic_row_replays() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/classic/sheets");
-    let sheets = sheets_under(&dir);
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = manifest.join("tests/classic/sheets");
+    let mut sheets = sheets_under(&dir);
     assert!(!sheets.is_empty(), "no sheets under {}", dir.display());
+    let media_refs = manifest.join(MEDIA_REFS_SHEET);
+    let text = fs::read_to_string(&media_refs).expect("the sheet is readable");
+    sheets.push((media_refs.to_string_lossy().into_owned(), text));
+    sheets.sort_by(|(left, _), (right, _)| left.cmp(right));
     let (lines, defects) = replay_report(&sheets);
     for line in &lines {
         println!("{line}");
@@ -1592,5 +1634,93 @@ fn every_recorded_classic_row_replays() {
     assert!(
         policies.iter().all(|line| !line.contains(": 0 rows, ")),
         "a policy replayed no row: {lines:#?}"
+    );
+}
+
+#[test]
+fn memoized_clean_replays_miss_on_edits_and_never_cache_defects() {
+    let mut sheet: Value =
+        serde_json::from_str(classic::least_load::INLINE).expect("the inline sheet");
+    *sheet.get_mut("recorded_from").expect("its commit") =
+        Value::from("memoize-clean-replays-test-unique");
+    let unique_clean = sheet.to_string();
+
+    let base = UNCACHED_REPLAYS.get();
+    let (rows, defects) = replay_sheet(&unique_clean, "first.json");
+    assert!(rows >= 8, "{rows} inline rows");
+    assert_eq!(
+        defects,
+        Vec::<String>::new(),
+        "unmodified inline sheet replays cleanly"
+    );
+    assert_eq!(
+        UNCACHED_REPLAYS.get() - base,
+        1,
+        "first clean replay must execute uncached"
+    );
+    assert!(
+        CLEAN_REPLAYS.lock().contains_key(unique_clean.as_str()),
+        "a defect-free replay is memoized"
+    );
+
+    assert_eq!(
+        replay_sheet(&unique_clean, "second.json"),
+        (rows, Vec::new()),
+        "a cached defect-free sheet returns its row count regardless of source label"
+    );
+    assert_eq!(
+        UNCACHED_REPLAYS.get() - base,
+        1,
+        "second clean replay must hit the cache instead of replaying uncached"
+    );
+
+    let pick = sheet
+        .get_mut("rows")
+        .and_then(Value::as_array_mut)
+        .expect("its rows")
+        .iter_mut()
+        .find_map(|row| row.get_mut("outcome")?.get_mut("sequence")?.get_mut(0))
+        .expect("a sequence pick");
+    *pick = Value::from(pick.as_u64().expect("a worker index") + 1);
+    let edited = sheet.to_string();
+
+    let (edited_rows, first_defects) = replay_sheet(&edited, "first.json");
+    assert_eq!(
+        edited_rows, rows,
+        "all rows still replay on an edited sheet"
+    );
+    assert_eq!(
+        UNCACHED_REPLAYS.get() - base,
+        2,
+        "edited sheet must miss the clean cache and replay uncached"
+    );
+    assert!(
+        !CLEAN_REPLAYS.lock().contains_key(edited.as_str()),
+        "a defective replay must not enter CLEAN_REPLAYS"
+    );
+    assert!(
+        !first_defects.is_empty()
+            && first_defects
+                .iter()
+                .all(|defect| defect.starts_with("first.json:")),
+        "edited sheet must miss the clean cache and name first.json: {first_defects:#?}"
+    );
+
+    let (_, second_defects) = replay_sheet(&edited, "second.json");
+    assert_eq!(
+        UNCACHED_REPLAYS.get() - base,
+        3,
+        "defective sheet must replay uncached again on a second call"
+    );
+    assert!(
+        !CLEAN_REPLAYS.lock().contains_key(edited.as_str()),
+        "repeated defective replay must still stay out of CLEAN_REPLAYS"
+    );
+    assert!(
+        !second_defects.is_empty()
+            && second_defects
+                .iter()
+                .all(|defect| defect.starts_with("second.json:")),
+        "defective sheets must not be cached across source labels: {second_defects:#?}"
     );
 }

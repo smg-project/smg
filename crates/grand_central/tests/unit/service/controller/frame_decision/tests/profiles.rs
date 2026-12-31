@@ -815,7 +815,6 @@ fn a_frame_naming_a_profile_is_decided_when_the_binding_profile_sets_sent_report
                             }}]
                         }},
                         "scheduler": {{
-                            "mode": "enforce",
                             "retry_after_s": {{ "min": 1, "max": 5 }},
                             "queues": [{{ "size": 4, "timeout_ms": 100 }}]
                         }}
@@ -895,7 +894,6 @@ fn a_frame_naming_a_profile_is_decided_when_only_a_load_limit_justifies_sent_tim
                             }}]
                         }},
                         "scheduler": {{
-                            "mode": "enforce",
                             "retry_after_s": {{ "min": 1, "max": 5 }},
                             "queues": [{{ "size": 4, "timeout_ms": 100 }}]
                         }}

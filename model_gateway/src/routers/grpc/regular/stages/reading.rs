@@ -9,6 +9,7 @@ use llm_tokenizer::traits::Tokenizer;
 use openai_protocol::{
     common::{Tool, ToolChoice},
     profile::ProviderProfile,
+    worker::ConstrainedDecoding,
 };
 use smg_worker::identity::basic::Worker;
 use tracing::{debug, error};
@@ -63,6 +64,7 @@ pub(crate) fn prepare(
     let reading = symphony::reading(&names, model, &ctx.components.templates);
     // The replay is asked whatever the thinking switch says: a template may close the thought for a
     // request that names no switch while the switch's default says thinking.
+    let processed_text = ctx.state.replay_turn.as_deref().unwrap_or(processed_text);
     let prompt_thought = reading.as_ref().ok().map(|read| {
         symphony::reasoning_open_for(
             read,
@@ -76,6 +78,10 @@ pub(crate) fn prepare(
     // answer, with the switch only where the replay does not decide alone; the
     // switch itself where no table replays the prompt.
     let reasoning = prompt_thought.map_or(switch, |thought| thought.or_switch(|| switch));
+    // Where the switch alone opened the thought, the model writes the opener, so a first-token
+    // tag must too.
+    let model_opens_thought =
+        prompt_thought.is_some_and(|thought| thought.opened_by_the_switch(reasoning));
     let from_the_table = reading.as_ref().map_err(Clone::clone).and_then(|read| {
         symphony::constraint_for(
             read,
@@ -83,6 +89,7 @@ pub(crate) fn prepare(
             tools,
             kept,
             reasoning,
+            model_opens_thought,
             thought_closed,
             answer_opened,
             labels.grammar_start,
@@ -142,7 +149,13 @@ pub(crate) fn prepare(
             if constraint.is_json_schema()
     );
     let keeps_special_tokens = reading.as_ref().is_ok_and(|read| {
-        symphony::keeps_special_tokens_for(read, model, &ctx.components.templates, tokenizer)
+        symphony::keeps_special_tokens_for(
+            read,
+            model,
+            &ctx.components.templates,
+            tokenizer,
+            asks.past_the_end(),
+        )
     });
     Ok(Prepared {
         constraint,
@@ -279,7 +292,15 @@ pub(crate) fn reasoning_decision(
         ctx.tokenizer_arc()
             .is_some_and(|tokenizer| switch(tokenizer.as_ref()))
     };
-    let replay = ctx.state.prompt_thought.unwrap_or_else(|| {
+    match prompt_replay(ctx, model, processed_text) {
+        Some(thought) => (thought.or_switch(switch), thought.closed),
+        None => (switch(), false),
+    }
+}
+
+/// Preparation's replay of the rendered prompt, else a replay made here.
+fn prompt_replay(ctx: &RequestContext, model: &str, processed_text: &str) -> PromptReplay {
+    ctx.state.prompt_thought.unwrap_or_else(|| {
         symphony::reasoning_open(
             &ctx.components
                 .parser_resolver
@@ -288,11 +309,7 @@ pub(crate) fn reasoning_decision(
             &ctx.components.templates,
             processed_text,
         )
-    });
-    match replay {
-        Some(thought) => (thought.or_switch(switch), thought.closed),
-        None => (switch(), false),
-    }
+    })
 }
 
 pub(crate) struct Auto {
@@ -327,7 +344,12 @@ pub(crate) fn decide(
         .components
         .parser_resolver
         .names_for(ctx.state.parser_names.as_ref(), model);
-    let decoding = utils::WorkerDecoding::of(ctx.state.workers.as_ref());
+    let replay = ctx.state.replay_turn.take();
+    let processed_text = replay.as_deref().unwrap_or(processed_text);
+    let mut decoding = utils::WorkerDecoding::of(ctx.state.workers.as_ref());
+    decoding.strict_tools = decoding.strict_tools
+        && decoding.policy == ConstrainedDecoding::Requested
+        && asks.may_call_a_strict_tool(declared);
     let decided = symphony::worker_constraint(
         decoding,
         prepared,
@@ -347,19 +369,23 @@ pub(crate) fn decide(
                 reasoning_open,
                 thought_closed,
             } = auto(ctx);
+            let model_opens_thought = prompt_replay(ctx, model, processed_text)
+                .is_some_and(|thought| thought.opened_by_the_switch(reasoning_open));
             symphony::AutoTag {
                 labels: names.labels.clone(),
                 flags: names.flags.clone(),
                 by_alias: ctx.components.parser_resolver.by_alias(),
                 request,
                 reasoning_open,
+                model_opens_thought,
                 thought_closed,
+                only_strict: decoding.strict_tools,
                 templates: Arc::clone(&ctx.components.templates),
             }
         },
     )
     .map_err(|why| error::bad_request("invalid_parser_configuration", why))?;
-    if decided.by_policy {
+    if decided.by_policy && !decoding.strict_tools {
         ctx.state.constraint_decided_on = Some(decoding);
     }
     // Symphony's assignment reads only a constraint no table built (a `json_schema` pair there is a
@@ -442,6 +468,139 @@ mod tests {
     }
 
     #[test]
+    fn a_strict_tool_the_model_may_call_takes_a_grammar_where_the_engine_compiles_one() {
+        let tool = |name: &str, strict: bool| {
+            json!({"type": "function", "function": {
+                "name": name, "strict": strict, "parameters": {
+                    "type": "object", "properties": {"zip": {"type": "string"}},
+                    "required": ["zip"], "additionalProperties": false,
+                },
+            }})
+        };
+        let on = |labels: &[(&str, &str)], asked: serde_json::Value| {
+            let mut worker = BasicWorkerBuilder::new("grpc://engine:50051")
+                .worker_type(WorkerType::Regular)
+                .label("constrained_decoding_start", "after_reasoning");
+            for (label, value) in labels {
+                worker = worker.label(*label, *value);
+            }
+            let mut body = json!({"model": "deepseek-ai/DeepSeek-V4.1-Flash", "messages": []});
+            body.as_object_mut()
+                .expect("an object")
+                .extend(asked.as_object().expect("an object").clone());
+            let chat: Arc<ChatCompletionRequest> =
+                Arc::new(serde_json::from_value(body).expect("a chat request"));
+            let mut ctx = RequestContext::for_chat(
+                Arc::clone(&chat),
+                None,
+                chat.model.as_str().into(),
+                components(),
+            );
+            ctx.state.workers = Some(WorkerSelection::Single {
+                worker: Arc::new(worker.build()).into(),
+            });
+            let tools = chat.tools.clone().unwrap_or_default();
+            let decided = decide(
+                &mut ctx,
+                Asks::Chat(&chat),
+                &tools,
+                "",
+                Ok(symphony::Prepared::None),
+                |_| Auto {
+                    request: AutoRequest::Chat(
+                        Arc::clone(&chat),
+                        ProviderProfile::for_model(&chat.model),
+                    ),
+                    reasoning_open: false,
+                    thought_closed: false,
+                },
+            )
+            .map_err(|response| response.status())
+            .expect("nothing refused");
+            let for_strict_tools = decided
+                .table_tag
+                .is_none_or(|tag| tag.only_where_compiled());
+            let any_retry = ctx.state.constraint_decided_on.is_none();
+            (decided.tool_constraints, for_strict_tools, any_retry)
+        };
+        let constrained = |vocabulary: Option<&str>, asked| {
+            let label = vocabulary.map(|value| ("structural_tag_vocabulary", value));
+            let (constraint, for_strict_tools, any_retry) = on(label.as_slice(), asked);
+            assert!(for_strict_tools && any_retry, "a retry may take any worker");
+            constraint
+        };
+        let tools = json!([tool("a", true), tool("b", false)]);
+        let (kind, tag) = constrained(Some("xgrammar-0.2.7"), json!({"tools": tools}))
+            .expect("the strict tool's");
+        assert_eq!(kind, "structural_tag");
+        assert!(tag.contains("triggered_tags"), "{tag}");
+        let qwen = json!({"model": "Qwen/Qwen2.5-7B-Instruct", "tools": tools});
+        let (_, tag) = constrained(Some("xgrammar-0.2.7"), qwen).expect("the strict tool's");
+        assert_eq!(
+            tag.matches(r#""required":["zip"]"#).count(),
+            1,
+            "`b` is not held: {tag}"
+        );
+        let always = [
+            (ConstrainedDecoding::LABEL, "always"),
+            ("structural_tag_vocabulary", "xgrammar-0.2.7"),
+        ];
+        let (held, for_strict_tools, any_retry) = on(&always, json!({"tools": tools}));
+        assert!(
+            held.is_some() && !for_strict_tools && !any_retry,
+            "that policy's own grammar"
+        );
+        let by_model = |model: &str, tools| {
+            let asked = json!({"model": model, "tools": tools});
+            constrained(Some("xgrammar-0.2.7"), asked)
+        };
+        let coder = "Qwen/Qwen3-Coder-30B-A3B-Instruct";
+        assert!(by_model(coder, json!([tool("a", true)])).is_some());
+        assert_eq!(by_model(coder, tools.clone()), None, "`b` would be held");
+        for model in ["LiquidAI/LFM2.5-1.2B-Instruct", "google/gemma-4-E4B-it"] {
+            assert_eq!(
+                by_model(model, json!([tool("a", true)])),
+                None,
+                "{model}'s tag refuses values the schema allows"
+            );
+        }
+        let llama = json!({"model": "meta-llama/Llama-3.1-8B-Instruct", "tools": tools});
+        assert_eq!(
+            constrained(Some("xgrammar-0.2.7"), llama),
+            None,
+            "the answer would be held"
+        );
+        for free in [
+            json!({"tools": [tool("b", false)]}),
+            json!({"tools": tools, "tool_choice": "none"}),
+            json!({"tools": tools, "tool_choice": {
+                "type": "allowed_tools", "mode": "auto",
+                "tools": [{"type": "function", "name": "b"}],
+            }}),
+        ] {
+            assert_eq!(
+                constrained(Some("xgrammar-0.2.7"), free.clone()),
+                None,
+                "{free}"
+            );
+        }
+        for silent in [None, Some("older")] {
+            assert_eq!(constrained(silent, json!({"tools": tools})), None);
+        }
+        let mut loose = tool("b", true);
+        loose["function"]["parameters"]["properties"]["zip"] =
+            json!({"type": "array", "uniqueItems": true});
+        assert_eq!(
+            constrained(Some("xgrammar-0.2.7"), json!({"tools": [loose]})),
+            None,
+            "a schema SMG knows xgrammar does not hold leaves the tool free"
+        );
+        let both = json!({"model": "Qwen/Qwen2.5-7B-Instruct", "tools": [tool("a", true), loose]});
+        let (_, tag) = constrained(Some("xgrammar-0.2.7"), both).expect("the other tool's");
+        assert_eq!(tag.matches(r#""required":["zip"]"#).count(), 1, "{tag}");
+    }
+
+    #[test]
     fn an_unlisted_model_reads_plain_text_and_can_be_forced_to_call_a_named_tool() {
         let chat: Arc<ChatCompletionRequest> = Arc::new(
             serde_json::from_value(json!({"model": NO_TABLE_MODEL, "messages": []})).unwrap(),
@@ -506,6 +665,7 @@ mod tests {
             &[],
             None,
             true,
+            false,
             false,
             false,
             symphony::grammar_start_of(&[]),
@@ -611,6 +771,7 @@ mod tests {
             &narrowed,
             None,
             true,
+            false,
             false,
             false,
             symphony::grammar_start_of(&[]),
@@ -1266,6 +1427,35 @@ mod tests {
         }
     }
 
+    /// The reasoning and the content `assignment`'s reader takes from `output`, read whole.
+    fn read_whole(assignment: &Assignment, tools: &Arc<[Tool]>, output: &str) -> (String, String) {
+        let mut delta = symphony::Delta::default();
+        let mut events = ::symphony::Events::new();
+        let mut reader =
+            symphony::Reader::new(assignment, Arc::clone(tools), &mut events).expect("a reader");
+        reader
+            .tail(output.to_string(), &mut delta, &mut events)
+            .expect("read");
+        let who = symphony::telemetry::Who {
+            request_id: "test",
+            model: SERVED,
+            choice: 0,
+        };
+        reader
+            .end(::symphony::EngineFinish::Stop, who, &mut events)
+            .expect("ended");
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        for event in events.as_slice() {
+            match event {
+                ::symphony::Event::Reasoning(text) => reasoning.push_str(&text.text),
+                ::symphony::Event::Content(text) => content.push_str(&text.text),
+                _ => {}
+            }
+        }
+        (reasoning, content)
+    }
+
     /// The same rule where the template leaves the thought to the model and writes nothing after
     /// its close (MiniMax M3's table): a prompt that ends with that close is past the thought
     /// whatever the thinking switch says. A request whose switch says the model thinks is
@@ -1360,35 +1550,7 @@ mod tests {
                 .expect("nothing refused");
                 let assignment = decided.assignment;
                 assert_eq!(assignment.table(), "minimax_m3");
-                // The reasoning and the content the reader takes from `output`.
-                let read = |output: &str| {
-                    let mut delta = symphony::Delta::default();
-                    let mut events = ::symphony::Events::new();
-                    let mut reader =
-                        symphony::Reader::new(&assignment, Arc::clone(tools), &mut events)
-                            .expect("a reader");
-                    reader
-                        .tail(output.to_string(), &mut delta, &mut events)
-                        .expect("read");
-                    let who = symphony::telemetry::Who {
-                        request_id: "test",
-                        model: SERVED,
-                        choice: 0,
-                    };
-                    reader
-                        .end(::symphony::EngineFinish::Stop, who, &mut events)
-                        .expect("ended");
-                    let mut reasoning = String::new();
-                    let mut content = String::new();
-                    for event in events.as_slice() {
-                        match event {
-                            ::symphony::Event::Reasoning(text) => reasoning.push_str(&text.text),
-                            ::symphony::Event::Content(text) => content.push_str(&text.text),
-                            _ => {}
-                        }
-                    }
-                    (reasoning, content)
-                };
+                let read = |output: &str| read_whole(&assignment, tools, output);
                 (
                     decided.tool_constraints,
                     decided.first_token,
@@ -1413,6 +1575,120 @@ mod tests {
             }
         }
         assert!(turned.is_empty(), "{}", turned.join("\n"));
+    }
+
+    /// Qwen3 hybrid and GLM-4.5 think by default but their prompt writes no opener, so the
+    /// reader starts outside the thought: a first-token tag must write the opener itself.
+    #[test]
+    fn the_thought_a_first_token_tag_leads_with_reads_as_reasoning_whoever_opens_it() {
+        let tools = json!([{"type": "function", "function": {"name": "lookup",
+            "parameters": {"type": "object", "properties": {}}}}]);
+        let asked = [
+            (
+                "a JSON answer",
+                json!({"response_format": {"type": "json_schema", "json_schema": {"name": "city",
+                    "schema": {"type": "object", "properties": {"city": {"type": "string"}}}}}}),
+            ),
+            (
+                "a forced call",
+                json!({"tools": tools, "tool_choice": "required"}),
+            ),
+            (
+                "the auto calls",
+                json!({"tools": tools, "tool_choice": "auto"}),
+            ),
+        ];
+        let tokenizer = hiding(&["<think>", "</think>"]);
+        let mut wrong = Vec::new();
+        for (table, turn) in [
+            (
+                "qwen3",
+                "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n",
+            ),
+            ("glm4", "[gMASK]<sop><|user|>\nhi<|assistant|>"),
+        ] {
+            for (what, extra) in &asked {
+                let mut body =
+                    json!({"model": SERVED, "messages": [{"role": "user", "content": "hi"}]});
+                for (key, value) in extra.as_object().into_iter().flatten() {
+                    body[key] = value.clone();
+                }
+                let chat: Arc<ChatCompletionRequest> =
+                    Arc::new(serde_json::from_value(body).expect("chat request"));
+                let tools: Arc<[Tool]> = chat.tools.clone().unwrap_or_default();
+                for prompt in [turn.to_string(), format!("{turn}<think>")] {
+                    let case = format!("{table}, {what}, {prompt:?}");
+                    let components = pool_of(
+                        ModelCard::new(SERVED).with_reasoning_parser(table),
+                        &[
+                            (WorkerGrammarStart::LABEL, "first_token"),
+                            (ConstrainedDecoding::LABEL, "always"),
+                        ],
+                    );
+                    let worker = components.worker_registry.get_all().remove(0);
+                    let mut ctx = RequestContext::for_chat(
+                        Arc::clone(&chat),
+                        None,
+                        SERVED.into(),
+                        components,
+                    );
+                    ctx.state.tokenizer = Some(Arc::clone(&tokenizer));
+                    ctx.state.workers = Some(WorkerSelection::Single {
+                        worker: worker.into(),
+                    });
+                    let asks = Asks::Chat(&chat);
+                    let prepared =
+                        prepare(&ctx, asks, &tools, None, &prompt, true, &tokenizer, "test")
+                            .map_err(|response| response.status())
+                            .expect("nothing refused");
+                    ctx.state.parser_names = Some(prepared.names);
+                    ctx.state.prompt_thought = Some(prepared.prompt_thought);
+                    let decided = decide(
+                        &mut ctx,
+                        asks,
+                        &tools,
+                        &prompt,
+                        prepared.constraint,
+                        |ctx| {
+                            let (reasoning_open, thought_closed) =
+                                reasoning_decision(ctx, SERVED, &prompt, |_| true);
+                            Auto {
+                                request: AutoRequest::Chat(
+                                    Arc::clone(&chat),
+                                    ProviderProfile::for_model(SERVED),
+                                ),
+                                reasoning_open,
+                                thought_closed,
+                            }
+                        },
+                    )
+                    .map_err(|response| response.status())
+                    .expect("nothing refused");
+                    let tag: serde_json::Value = decided
+                        .tool_constraints
+                        .as_ref()
+                        .and_then(|(_, tag)| serde_json::from_str(tag).ok())
+                        .unwrap_or_default();
+                    let lead = &tag["format"]["elements"][0];
+                    if lead["type"] != "tag" || lead["end"] != "</think>" || !decided.first_token {
+                        wrong.push(format!(
+                            "{case}: no thought closed by `</think>` leads {tag}"
+                        ));
+                        continue;
+                    }
+                    let output =
+                        format!("{}plan</think>", lead["begin"].as_str().unwrap_or_default());
+                    let (reasoning, content) = read_whole(&decided.assignment, &tools, &output);
+                    if (reasoning.as_str(), content.as_str()) != ("plan", "") {
+                        wrong.push(format!(
+                            "{case}: {output:?} reads as reasoning {reasoning:?}, content \
+                             {content:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// A prompt that opened the answer itself leaves the model inside it (a template that writes

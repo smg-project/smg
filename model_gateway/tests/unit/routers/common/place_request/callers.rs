@@ -16,11 +16,14 @@ use tracing_test::traced_test;
 use super::*;
 use crate::{
     app_context::AppContext,
-    config::types::{PolicyConfig, RouterConfig, TenantApiKeyEntry},
+    config::types::{RouterConfig, TenantApiKeyEntry},
     middleware::AuthConfig,
     observability::logging::test_support::traced_lines_assert,
     routers::{
-        common::{placement::tests::engine_on, snapshot::WorkerRegistry},
+        common::{
+            placement::tests::{engine_on, engine_registry},
+            snapshot::WorkerRegistry,
+        },
         gateway::Gateway,
     },
     server::{build_app, health::ProbeState, http_client, AppState},
@@ -67,7 +70,9 @@ pub(crate) fn asking(class: &'static str) -> HeaderMap {
 }
 
 fn catalog() -> StageRegistry {
-    StageRegistry::builtin().stating_tenants()
+    StageRegistry::builtin()
+        .stating_tenants()
+        .holding_requests()
 }
 
 fn numbered(
@@ -325,7 +330,7 @@ fn a_routes_call_states_its_own_words_with_its_callers() {
     let own = fingerprint(OWN_TENANT.as_bytes());
     let limit = || Stated::of_limit(Some(64));
 
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     let call = stating(&policies, Some(&meta), limit);
     assert_eq!(call(), limit());
 

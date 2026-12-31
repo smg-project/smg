@@ -15,7 +15,8 @@ use http_body::Frame;
 use http_body_util::StreamBody;
 use llm_tokenizer::traits::Tokenizer;
 use openai_protocol::{
-    chat::ChatCompletionRequest, completion::CompletionRequest, profile::ProviderProfile,
+    chat::ChatCompletionRequest, common::StringOrArray, completion::CompletionRequest,
+    profile::ProviderProfile,
 };
 use prost::Message as ProstMessage;
 use serde_json::json;
@@ -38,14 +39,20 @@ use tonic::{
     transport::{server::TcpIncoming, Server},
 };
 
-use super::{character_tokenizer::CharacterTokenizer, GenerateStreamContext, StreamingProcessor};
+use super::{
+    character_tokenizer::{CharacterTokenizer, MarkerTokens},
+    GenerateStreamContext, StreamingProcessor,
+};
 use crate::routers::{
     common::sse::{sse_channel, SseReceiver},
     grpc::{
         context::DispatchMetadata,
         proto_wrapper::ProtoStream,
-        regular::symphony::{assign_for, Asks, Assignment, Forbids, Reading},
+        regular::symphony::{
+            assign_for, reasoning_open_for, Asks, Assignment, Forbids, Reading, StopRest,
+        },
         spec::{ChatResponseSpec, CompletionResponseSpec, MessagesResponseSpec},
+        utils::create_stop_decoder,
     },
 };
 
@@ -82,6 +89,16 @@ impl EngineScript {
             .collect();
         frames.push(data_frame(&complete(tokens)));
         Self { frames, tokens }
+    }
+
+    /// One chunk per token id of `ids`, then the completion of choice 0.
+    pub fn of_ids(ids: &[u32]) -> Self {
+        let mut frames: Vec<Bytes> = ids.iter().map(|&id| data_frame(&chunk(id))).collect();
+        frames.push(data_frame(&complete(ids.len())));
+        Self {
+            frames,
+            tokens: ids.len(),
+        }
     }
 
     /// The number of tokens in the script, one per chunk.
@@ -232,6 +249,82 @@ impl ForcedChat {
     }
 }
 
+/// A streamed chat request on a model that thinks (Qwen3) with its `stop` strings, as the gateway
+/// prepares it.
+pub struct StoppedChat {
+    spec: ChatResponseSpec,
+    stop: Option<StringOrArray>,
+    tokenizer: Arc<dyn Tokenizer>,
+}
+
+impl StoppedChat {
+    /// With no `stops` the request carries no `stop` at all.
+    pub fn new(stops: &[&str]) -> Self {
+        Self::prepared(stops, true)
+    }
+
+    /// [`Self::new`] with thinking switched off, which leaves its stops unrested.
+    pub fn without_thinking(stops: &[&str]) -> Self {
+        Self::prepared(stops, false)
+    }
+
+    fn prepared(stops: &[&str], thinking: bool) -> Self {
+        const PROMPT: &str = "<|im_start|>assistant\n";
+        let mut request = json!({
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "Hello"}],
+            "stream": true,
+            "separate_reasoning": true
+        });
+        if !stops.is_empty() {
+            request["stop"] = json!(stops);
+        }
+        let request: ChatCompletionRequest =
+            serde_json::from_value(request).expect("a chat request");
+        let stop = request.stop.clone();
+        let tokenizer: Arc<dyn Tokenizer> = Arc::new(MarkerTokens::new(["<think>", "</think>"]));
+        let format = Arc::new(qwen3(CallSyntax::Json));
+        let read = Reading(Arc::clone(&format), false);
+        let mut spec = ChatResponseSpec::from(&request);
+        spec.symphony = Assignment {
+            format,
+            prompt: PROMPT.to_string(),
+            forbids_calls: Forbids::Nothing,
+            past_the_end: false,
+            forcing: None,
+            opener: None,
+            forced_ids: None,
+            json_answer: false,
+            fold_reasoning: false,
+            span: tracing::Span::none(),
+            marked: None,
+        };
+        spec.stop_rest = StopRest::prepare(
+            Some(&read),
+            Some(reasoning_open_for(&read, PROMPT, false)),
+            || !thinking,
+            true,
+            PROMPT,
+            false,
+            &create_stop_decoder(&tokenizer, stop.as_ref(), None, false, false, false),
+        );
+        Self {
+            spec,
+            stop,
+            tokenizer,
+        }
+    }
+
+    pub fn rests(&self) -> bool {
+        self.spec.stop_rest.is_some()
+    }
+
+    pub fn script(&self, text: &str) -> EngineScript {
+        let encoding = self.tokenizer.encode(text, false).expect("token ids");
+        EngineScript::of_ids(encoding.token_ids())
+    }
+}
+
 /// A tokenizer, response processor and loopback engine for streaming benchmarks.
 pub struct StreamBench {
     processor: StreamingProcessor,
@@ -272,6 +365,7 @@ impl StreamBench {
             opener: None,
             forced_ids: None,
             json_answer: false,
+            fold_reasoning: false,
             span: tracing::Span::none(),
             marked: None,
         };
@@ -343,6 +437,31 @@ impl StreamBench {
     /// [`Self::chat_logprobs`] under Symphony's Qwen3 table: the bytes written.
     pub async fn chat_symphony_logprobs(&self, script: &EngineScript) -> usize {
         self.chat_under(&self.chat_symphony_logprobs, script).await
+    }
+
+    /// A chat stream of a request with stop strings, decoded with its vocabulary: the bytes written.
+    pub async fn chat_stopped(&self, chat: &StoppedChat, script: &EngineScript) -> usize {
+        let stream = self.engine_stream(script);
+        let (tx, rx) = sse_channel();
+        let driven = async {
+            let result = self
+                .processor
+                .process_streaming_chunks(
+                    stream,
+                    dispatch("chatcmpl-bench"),
+                    Arc::clone(&chat.tokenizer),
+                    (chat.stop.clone(), None, false, false, false),
+                    chat.spec.clone(),
+                    &tx,
+                    None,
+                )
+                .await;
+            drop(tx);
+            result
+        };
+        let (result, bytes) = tokio::join!(driven, drain(rx));
+        assert!(result.is_ok(), "the chat stream failed: {result:?}");
+        bytes
     }
 
     /// The tokenizer the streams decode with (a character is a token).

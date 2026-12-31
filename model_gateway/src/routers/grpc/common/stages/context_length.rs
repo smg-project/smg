@@ -136,6 +136,10 @@ impl ContextRequirements {
         }
     }
 
+    pub(crate) fn held_by_floor(self, s: &ModelWorkerSnapshot, p: RoutingPool, m: &str) -> bool {
+        self.binds_nobody() || s.cached_floor(p, m).is_some_and(|f| self.held_by_all(f))
+    }
+
     pub(crate) fn binds_nobody(self) -> bool {
         self == Self::default()
     }

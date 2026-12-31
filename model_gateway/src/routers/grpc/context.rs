@@ -52,14 +52,14 @@ use super::{
 };
 use crate::{
     middleware::{RequestStarted, TenantRequestMeta},
-    observability::{cache_trace, metrics::Metrics},
-    policies::{selection_tag::PickClass, CacheNamespace},
+    observability::{cache_trace, metrics::Metrics, selection_tag::PickClass},
     routers::{
         common::{
             attempt_ledger::AttemptLedger,
+            cache_namespace::{CacheNamespace, PrefillImagePrefix},
             pd_admission::PdAdmissionGuard,
-            placement::{CountAtSend, Placed, RequestEnd, SharedEnd},
-            prefill_admission::{PrefillAhead, PrefillLoadGuard},
+            placement::{CountAtSend, Placed, RequestEnd, SharedEnd, Stated},
+            prefill_load::{PrefillAhead, PrefillLoadGuard},
             snapshot::WorkerRegistry,
             sse::SseSender,
         },
@@ -108,6 +108,16 @@ fn openai_response_model(model: &str, adapter: Option<&str>) -> String {
 }
 
 impl RequestType {
+    /// Context for a resolved `model_id` (caller must already put `model_id` in the request).
+    pub(crate) fn resolved(
+        self,
+        headers: Option<HeaderMap>,
+        model_id: String,
+        deps: Arc<SharedComponents>,
+    ) -> Box<RequestContext> {
+        RequestContext::new_inner(self, headers, model_id, deps, Some(None)).into()
+    }
+
     pub(crate) fn pins_sglang(&self) -> bool {
         matches!(self, Self::Decisions(_)) || self.lora_adapter().is_some()
     }
@@ -213,8 +223,9 @@ pub(crate) struct ProcessingState {
 
     pub parser_names: Option<Names>,
 
-    /// The provider profile of the request's model (`ProviderProfile::for_model`), derived once
-    /// by the chat and Messages preparations and read by the later stages in place of a
+    /// The provider profile of the request's model: the one its route resolved with the model
+    /// (`RequestContext::for_resolved_chat`), else `ProviderProfile::for_model`'s, derived once
+    /// by the chat and Messages preparations; read by the later stages in place of a
     /// derivation of their own (the constraint's tool-call reading, request building, the
     /// response spec). `None` on the other endpoints; a read then derives it itself.
     pub provider: Option<ProviderProfile>,
@@ -225,6 +236,8 @@ pub(crate) struct ProcessingState {
     /// second replay of the same prompt (`reading::reasoning_decision`). `None` where the
     /// endpoint's preparation reads no prompt; a decision then replays itself.
     pub prompt_thought: Option<PromptReplay>,
+    /// Parser-only view of the last turn, consumed when assigning the response reader.
+    pub replay_turn: Option<Box<str>>,
     /// The output format selected during preparation, retained for request building.
     pub reading: Option<Reading>,
 
@@ -282,7 +295,7 @@ pub(crate) struct RoutingSnapshot {
     /// Captured when the prompt has no token ids, or when a configured policy
     /// reads request text next to them.
     pub routing_text: Option<String>,
-    pub prefill_image_prefix: Option<crate::policies::PrefillImagePrefix>,
+    pub prefill_image_prefix: Option<PrefillImagePrefix>,
     pub rid: Option<String>,
     pub cache_namespace: Option<CacheNamespace>,
     pub needs_vision: bool,
@@ -293,6 +306,7 @@ pub(crate) struct RoutingSnapshot {
     pub language_model_reads_grids: bool,
     pub cache_partition: CachePartitionDemand,
     pub runtime_pin: Option<WireConstraint>,
+    pub compiled_reading: bool,
 }
 
 pub(crate) use crate::routers::common::placement::{PipelinePin, WireConstraint};
@@ -349,6 +363,7 @@ pub(crate) struct DispatchContext {
     pub constraint_decided_on: Option<WorkerDecoding>,
     pub tokenizer: Option<Arc<dyn Tokenizer>>,
     pub workers: Option<WorkerSelection>,
+    pub pd_stated: Stated,
     pub sticky_key: Option<String>,
     pub clients: Option<ClientSelection>,
     pub encode_outputs: Option<EncodeOutputs>,
@@ -1029,17 +1044,18 @@ impl RequestContext {
         model_id: String,
         components: Arc<SharedComponents>,
     ) -> Self {
-        Self::new_inner(request_type, headers, model_id, components, false)
+        Self::new_inner(request_type, headers, model_id, components, None)
     }
 
+    /// `resolved` is `Some` when the caller resolved `model_id` already, with an optional profile.
     fn new_inner(
         mut request_type: RequestType,
         headers: Option<HeaderMap>,
         mut model_id: String,
         components: Arc<SharedComponents>,
-        model_resolved: bool,
+        resolved: Option<Option<ProviderProfile>>,
     ) -> Self {
-        if !model_resolved {
+        if resolved.is_none() {
             if let Some(canonical_model_id) =
                 components.worker_registry.resolve_model_alias(&model_id)
             {
@@ -1063,14 +1079,17 @@ impl RequestContext {
                 request_type,
                 headers,
                 model_id,
-                model_resolved,
+                model_resolved: resolved.is_some(),
                 streaming,
                 tenant_request_meta: None,
                 rate_limit_cell: None,
                 message_index_map: None,
             },
             components,
-            state: ProcessingState::default(),
+            state: ProcessingState {
+                provider: resolved.flatten(),
+                ..ProcessingState::default()
+            },
         }
     }
 
@@ -1156,6 +1175,7 @@ impl RequestContext {
             constraint_decided_on: self.state.constraint_decided_on,
             tokenizer: self.state.tokenizer,
             workers: self.state.workers,
+            pd_stated: Stated::nothing(),
             sticky_key: self.state.sticky_key,
             clients: self.state.clients,
             encode_outputs: self.state.encode_outputs,
@@ -1184,6 +1204,7 @@ impl RequestContext {
         mut request: Arc<ChatCompletionRequest>,
         headers: Option<HeaderMap>,
         model_id: String,
+        provider: ProviderProfile,
         components: Arc<SharedComponents>,
     ) -> Self {
         let mut alias_wire = None;
@@ -1200,12 +1221,13 @@ impl RequestContext {
             headers,
             model_id,
             components,
-            true,
+            Some(Some(provider)),
         );
         ctx.state.alias_wire = alias_wire;
         ctx
     }
 
+    #[cfg(test)]
     pub fn for_transcription(
         request: Arc<TranscriptionRequest>,
         audio: Arc<AudioFile>,
@@ -1221,6 +1243,7 @@ impl RequestContext {
         )
     }
 
+    #[cfg(test)]
     pub fn for_generate(
         request: Arc<GenerateRequest>,
         headers: Option<HeaderMap>,
@@ -1235,6 +1258,7 @@ impl RequestContext {
         )
     }
 
+    #[cfg(test)]
     pub fn for_completion(
         request: Arc<CompletionRequest>,
         headers: Option<HeaderMap>,
@@ -1250,6 +1274,7 @@ impl RequestContext {
     }
 
     /// Create context for a Decisions scoring request.
+    #[cfg(test)]
     pub fn for_decisions(
         request: Arc<DecisionsRequest>,
         headers: Option<HeaderMap>,
@@ -1294,6 +1319,7 @@ impl RequestContext {
 
     /// A Messages context carrying `tools`, which the route took out of the request, for the
     /// preparation to build the response spec from.
+    #[cfg(test)]
     pub fn for_messages(
         request: Arc<CreateMessageRequest>,
         tools: MessagesTools,

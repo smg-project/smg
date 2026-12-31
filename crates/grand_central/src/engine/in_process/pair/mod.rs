@@ -41,7 +41,7 @@ use crate::{
         sticky_sessions::{DecodeVerdict, SessionVerdict},
         view::{
             AffinityFacts, Candidate, Constraints, Identity, Phase, PoolFacts, RequestFacts, Role,
-            Session, SessionCountedUnder, WireModes, WorkerId,
+            Session, SessionCountedUnder, WorkerId,
         },
         RefusedPlaces,
     },
@@ -68,6 +68,11 @@ pub trait PairAdmission: fmt::Debug {
     /// Whether this decode has room unclaimed by waiters at its gate,
     /// or the request already holds room there.
     fn has_room(&self, decode: usize) -> bool;
+
+    /// Whether this pair can wait in local decode admission when `has_room` is false.
+    fn waits_for_room(&self, _prefill: usize, _decode: usize) -> bool {
+        false
+    }
 
     /// A true answer must agree with every per-place answer on that side; report true for an
     /// ungated side.
@@ -461,7 +466,8 @@ impl<'a> PairLists<'a> {
             engine.members_of(self.decode),
         );
         let mut decision = undecided();
-        self.decide_over(engine, sides, loads, now, request, held, &mut decision);
+        let room = &mut decision;
+        self.decide_over(engine, (sides, None), loads, now, request, held, room);
         debug_assert!(written(&decision), "{UNWRITTEN_ROOM}");
         decision
     }
@@ -473,25 +479,27 @@ impl<'a> PairLists<'a> {
     pub(super) fn decide_over(
         &self,
         engine: Loaded<'_, '_>,
-        sides: (&PoolMembers, &PoolMembers),
+        (sides, encoders): ((&PoolMembers, &PoolMembers), Option<LentList<'_>>),
         loads: Option<&Arc<LoadSnapshot>>,
         now: Instant,
         request: &mut Request<'_>,
         held: Option<&Target>,
         room: &mut Decision,
     ) {
-        if held.is_none() {
-            let (facts, lists) = (&request.facts, [sides.0, sides.1]);
-            if let Some(sized) = hold::pair_inside(engine, facts, lists, None, loads, now) {
+        if held.is_none() && engine.document.admits {
+            let facts = &request.facts;
+            if let Some(refused) = admitted::charged_first(engine, facts, None, None, now) {
+                *room = refused;
+                return;
+            }
+            let pair = [sides.0, sides.1];
+            let pools = (&pair[..], encoders);
+            if let Some(sized) = hold::pair_inside(engine, facts, pools, None, loads, now) {
                 self.decide_sizing_over(engine, sides, loads, now, request, sized, room);
                 return;
             }
-        }
-        let (facts, first) = (&request.facts, held.is_none());
-        let refused = judge_first(engine, self, facts, WireModes::NONE, first, loads, now);
-        if let Some(refused) = refused {
-            *room = refused;
-            return;
+            let road = (pools, hold::PAIR);
+            let _ = admitted::unleased(engine, facts, road, (None, true), None, loads, now);
         }
         let counted = SessionCountedUnder::default;
         self.decide_sides::<false>(
@@ -529,10 +537,6 @@ impl<'a> PairLists<'a> {
         load_limits: &Arc<LoadLimits>,
         room: &mut Decision,
     ) {
-        if let Some(refused) = admitted::charged_first(engine, &request.facts, None, None, now) {
-            *room = refused;
-            return;
-        }
         let mut taken = load_limits.hold().enforce.then_some(Step::Go);
         let stepped = StepBy(
             |facts: &RequestFacts<'_>, prefills: &overlap::Column, _: &Constraints<'_>| {
@@ -609,9 +613,9 @@ impl<'a> PairLists<'a> {
         };
         let verdicts = (!flags.passed()).then(read).flatten();
         let live = Live::of_front(spec.engine(), clock, now, loads, prefill_key)
-            .judged_by(Role::Prefill, verdicts.as_ref())
+            .judged_by(Role::Prefill, verdicts.as_ref().map(|v| v.as_dyn()))
             .unread(unread);
-        request.facts.now_micros = live.now_micros();
+        live.date(&mut request.facts);
         request.facts.budget_micros = super::budget::shown(request.facts.budget_micros);
         let (facts, cx) = (&request.facts, &request.constraints);
         let tried = if facts.tried.is_empty() {
@@ -655,7 +659,7 @@ impl<'a> PairLists<'a> {
             let mut read = None;
             let apart;
             let came = facts.seed;
-            let view = live.decode_kv(spec.engine(), decode_workers.len());
+            let view = live.decode_kv(spec.engine(), decode_records, facts.model);
             let measured = view.as_ref().map(|kv| RequestFacts {
                 decode_kv: Some(kv),
                 ..*facts
@@ -1742,26 +1746,6 @@ pub(super) fn unanswered() -> DecideOutcome {
     }
 }
 
-#[inline(always)]
-pub(super) fn judge_first(
-    own: Loaded<'_, '_>,
-    lists: &PairLists<'_>,
-    facts: &RequestFacts<'_>,
-    wires: WireModes,
-    first: bool,
-    loads: Option<&Arc<LoadSnapshot>>,
-    now: Instant,
-) -> Option<Decision> {
-    let admits = matches!(
-        own.document.pair_beside,
-        PairBeside::Judges | PairBeside::Holds
-    );
-    if admits && first {
-        return admitted::pair_unleased(own, facts, lists, wires, None, loads, now);
-    }
-    None
-}
-
 #[inline]
 #[expect(
     clippy::too_many_arguments,
@@ -1871,6 +1855,7 @@ fn claimed_decode(decision: &Decision) -> WorkerId {
 pub(super) fn decided<'p, 'h>(
     own: Loaded<'_, '_>,
     lists: &PairLists<'_>,
+    encoders: Option<LentList<'_>>,
     request: &mut Request<'_>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
@@ -1887,7 +1872,7 @@ pub(super) fn decided<'p, 'h>(
         PairBeside::Nothing => false,
         PairBeside::Shadows => true,
         PairBeside::Judges | PairBeside::Holds => {
-            match judged_first(own, lists, request, loads, now, late, answer) {
+            match judged_first(own, (lists, encoders), request, loads, now, late, answer) {
                 Road::On => own.document.any_shadow,
                 Road::Refused => return,
                 Road::Settling(word) => {
@@ -1933,7 +1918,7 @@ enum Road<'m> {
 #[inline(never)]
 fn judged_first<'m>(
     own: Loaded<'_, '_>,
-    lists: &PairLists<'m>,
+    lists: (&PairLists<'m>, Option<LentList<'m>>),
     request: &Request<'_>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
@@ -2062,8 +2047,9 @@ fn decided_holding<'p, 'h>(
     answer: &mut DecideOutcome,
 ) {
     let step = if own.document.holds_band(request.facts.priority) {
-        let sides = [own.members_of(lists.prefill), own.members_of(lists.decode)];
-        hold::pair(own, &request.facts, sides, late, None, loads, now)
+        admitted::pair_sides(own, lists, request.constraints.wire_modes).map_or(Step::Go, |sides| {
+            hold::pair(own, &request.facts, sides, late, None, loads, now)
+        })
     } else {
         Step::Go
     };
@@ -2167,6 +2153,7 @@ fn decided_sizing<'p, 'h>(
     });
     let booking = match step {
         Step::Answer(decision) => {
+            hold::ticket_keeps(own, &decision, word.unwrap_or_default());
             answer.decision = decision;
             issued(own, request, answer, None, now, false);
             return;
@@ -2221,6 +2208,7 @@ fn decided_settling<'p, 'h>(
     let booking = match hold::pair(own, &request.facts, sides, late, None, loads, now) {
         Step::Go => None,
         Step::Answer(decision) => {
+            hold::ticket_keeps(own, &decision, word);
             answer.decision = decision;
             issued(own, request, answer, None, now, false);
             return;

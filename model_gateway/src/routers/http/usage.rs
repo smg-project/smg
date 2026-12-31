@@ -11,7 +11,7 @@ use serde::{
     Deserialize, Deserializer,
 };
 
-use super::tenant_rate_limit::usage_from_body;
+use super::token_estimate::usage_from_body;
 use crate::{
     observability::metrics::{metrics_labels, Metrics},
     routers::common::{place_request::Callers, placement::RequestEnd},
@@ -81,6 +81,12 @@ pub(crate) enum CachedPart {
 }
 
 impl ReportedUsage {
+    /// `None` for a 0 on `/generate`: a stream of a batch or of several samples leaves its prompts
+    /// uncounted.
+    pub(crate) fn known_input(&self, route: &str) -> Option<u64> {
+        (self.input_tokens > 0 || route != GENERATE_ROUTE).then_some(self.input_tokens)
+    }
+
     /// Each count saturates at `u32::MAX`; tokens an answer wrote to a cache are no cached part.
     fn state(&self, end: &RequestEnd, cached: CachedPart) {
         let count = |tokens: u64| u32::try_from(tokens).unwrap_or(u32::MAX);
@@ -193,17 +199,25 @@ fn read_for(
     stated: Option<CachedPart>,
     samples: Option<u32>,
 ) {
-    let reported = match target {
-        // A target reads by its own route.
-        Some(target) => extract_buffered_usage(target.route, body),
-        None if route == GENERATE_ROUTE => generate_usage(samples, body),
-        None => extract_buffered_usage(route, body),
-    };
+    // A target reads by its own route.
+    let reported = usage_of_whole(target.map_or(route, |target| target.route), body, samples);
     if let (Some(cached), Some(usage)) = (stated, reported) {
         usage.state(end, cached);
     }
     if let Some(target) = target {
         target.record(reported.map_or(UsageOutcome::Unreported, UsageOutcome::Reported));
+    }
+}
+
+pub(crate) fn usage_of_whole(
+    route: &str,
+    body: &[u8],
+    samples: Option<u32>,
+) -> Option<ReportedUsage> {
+    if route == GENERATE_ROUTE {
+        generate_usage(samples, body)
+    } else {
+        extract_buffered_usage(route, body)
     }
 }
 
@@ -1296,7 +1310,7 @@ impl StreamUsageObserver {
     }
 
     #[inline(never)]
-    fn reading(
+    pub(crate) fn reading(
         target: Option<TenantUsageTarget>,
         route: &'static str,
         states: Option<CachedPart>,
@@ -1407,6 +1421,10 @@ impl StreamUsageObserver {
         if let Some(usage) = self.tracker.reported() {
             usage.state(end, cached);
         }
+    }
+
+    pub(crate) fn reported(&self) -> Option<ReportedUsage> {
+        self.tracker.reported()
     }
 
     pub(crate) fn finish_clean(self) {

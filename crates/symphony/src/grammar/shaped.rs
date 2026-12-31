@@ -138,6 +138,7 @@ pub(super) fn calls(
             .iter()
             .map(|terminal| terminal.to_string())
             .collect(),
+        excludes: Vec::new(),
         tags,
         at_least_one: count.at_least_one,
         stop_after_first: one,
@@ -816,17 +817,14 @@ mod tests {
             got,
             value!({"format": {
                 "type": "triggered_tags",
-                "triggers": ["<b", "</t>"],
-                "tags": [
-                    {"type": "tag", "begin": "<b", "content": one, "end": "</b>"},
-                    {"type": "tag", "begin": "</t><b", "content": one, "end": "</b>"},
-                ],
+                "triggers": ["<b"],
+                "tags": [{"type": "tag", "begin": "<b", "content": one, "end": "</b>"}],
                 "at_least_one": true,
                 "stop_after_first": true,
             }})
         );
         let many = payload(&format, &[lookup()], options(true, false)).expect("a tag");
-        let blocks = &many["format"]["elements"][1];
+        let blocks = &many["format"];
         assert_eq!(
             blocks["tags"][0]["content"],
             value!({"type": "plus", "content": {"type": "or", "elements": [call(&lookup())]}})
@@ -846,7 +844,7 @@ mod tests {
             options(true, false),
         )
         .expect("a tag");
-        let blocks = &got["format"]["elements"][1];
+        let blocks = &got["format"];
         assert_eq!(blocks["type"], "tags_with_separator");
         let calls = &blocks["tags"][0]["content"]["content"]["elements"];
         assert_eq!(calls[0]["elements"][0]["value"], "@lookup\n<cf.lookup:");

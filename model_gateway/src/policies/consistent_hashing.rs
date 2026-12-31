@@ -9,8 +9,8 @@ use smg_worker::identity::basic::Worker;
 
 use super::{LoadBalancingPolicy, SelectWorkerInfo};
 use crate::{
+    engine_host::hash_ring::HashRing,
     observability::metrics::Metrics,
-    policies::hash_ring::HashRing,
     routers::common::header_utils::{extract_routing_key_hint, extract_target_worker},
 };
 

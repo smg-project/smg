@@ -7,15 +7,17 @@ use smg_worker::inference_pool::InferencePoolKey;
 
 use super::*;
 use crate::{
-    config::types::PolicyConfig,
     middleware::{RouteRequestMeta, TenantKey},
-    routers::{error::extract_error_code_from_response, inference_pool::InferencePoolScope},
+    routers::{
+        common::placement::tests::placing, error::extract_error_code_from_response,
+        inference_pool::InferencePoolScope,
+    },
 };
 
 fn test_pd_router() -> PDRouter {
     PDRouter {
         worker_registry: Arc::new(WorkerRegistry::new()),
-        policy_registry: Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+        policy_registry: Arc::new(placing("round_robin")),
         retry_config: RetryConfig::default(),
         api_key: None,
         max_payload_size: 1024 * 1024,

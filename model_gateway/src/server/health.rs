@@ -149,9 +149,9 @@ pub struct ReadinessSnapshot {
     pub workers_ready: bool,
     /// SGLang EPD has a text pair but no complete pipeline.
     pub text_only: bool,
-    /// Tokenizer-autoload gate: every healthy gRPC/ZMQ worker's tokenizer is
-    /// registered (`true` when autoload is disabled — the gateway does not
-    /// manage tokenizers at all then).
+    /// Tokenizer-autoload gate: every advertised model of every healthy
+    /// gRPC/ZMQ worker has a registered tokenizer (`true` when autoload is
+    /// disabled — the gateway does not manage tokenizers at all then).
     pub tokenizers_ready: bool,
     /// Number of healthy workers (reported in the ready response body).
     pub healthy_workers: usize,
@@ -164,8 +164,8 @@ pub struct ReadinessSnapshot {
 /// One served model's readiness, the `models` section of the `/readiness`
 /// body. The same predicates the gateway-level decision reads, over the
 /// workers of this model alone: a Ready worker (one per role the PD/EPD mode
-/// needs; the fleet-level thresholds stay the gateway's), then the tokenizer
-/// of every healthy worker on the gRPC pipeline.
+/// needs; the fleet-level thresholds stay the gateway's), then this model's
+/// tokenizer whenever a healthy worker on the gRPC pipeline serves it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ModelReadiness {
     pub model: String,
@@ -238,12 +238,10 @@ impl ModelReadiness {
         {
             Some("no_compatible_epd_pipeline")
         } else if !router_config.disable_tokenizer_autoload
-            && !workers
+            && workers
                 .iter()
-                .filter(|worker| {
-                    worker.is_healthy() && worker.connection_mode().uses_grpc_pipeline()
-                })
-                .all(|worker| tokenizer_registered(worker.model_id()))
+                .any(|worker| worker.is_healthy() && worker.connection_mode().uses_grpc_pipeline())
+            && !tokenizer_registered(&model)
         {
             Some("tokenizer_not_ready")
         } else {
@@ -442,16 +440,17 @@ impl ProbeState {
         // 503 `tokenizer_not_ready` (503 `tokenizer_load_failed` once a load
         // was skipped or failed for good, or the tokenizer was removed), so
         // `/readiness` must not report ready yet.
-        // Hold readiness until every healthy gRPC and ZMQ worker's tokenizer
-        // is registered — both ride the gRPC pipeline and speak tokens on the
-        // wire. HTTP/proxy workers never autoload a local tokenizer and are
-        // exempt; when autoload is disabled the gateway does not manage
-        // tokenizers at all.
+        // Hold readiness until every advertised model of every healthy gRPC
+        // and ZMQ worker has a registered tokenizer — both ride the gRPC
+        // pipeline and speak tokens on the wire. HTTP/proxy workers never
+        // autoload a local tokenizer and are exempt; when autoload is disabled
+        // the gateway does not manage tokenizers at all.
         let tokenizers_ready = router_config.disable_tokenizer_autoload
             || healthy_workers
                 .iter()
+                .copied()
                 .filter(|w| w.connection_mode().uses_grpc_pipeline())
-                .all(|w| tokenizer_registered(w.model_id()));
+                .all(|w| worker_tokenizers_registered(w.as_ref(), &tokenizer_registered));
 
         // Under worker-side media placement, a model whose workers report a
         // vision encoder and none of which processes media references refuses
@@ -808,6 +807,19 @@ pub(crate) fn start_probe_listener_with_handle(
             thread: Some(thread),
         },
     ))
+}
+
+fn worker_tokenizers_registered(w: &dyn Worker, has: &impl Fn(&str) -> bool) -> bool {
+    let mut saw_card = false;
+    let missing = w.any_model(&mut |card| {
+        saw_card = true;
+        !has(&card.id)
+    });
+    if saw_card {
+        !missing
+    } else {
+        has(w.model_id())
+    }
 }
 
 fn admitted(worker: &dyn Worker, lift_overload: bool) -> bool {

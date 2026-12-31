@@ -7,7 +7,10 @@ pub use engine_zmq_adapter::{
 };
 use llm_tokenizer::traits::Tokenizer;
 use smg_grpc_client::engine_labels::{ModelInfo, ServerInfo};
-use smg_worker::identity::basic::CONTEXT_WINDOW_LABELS;
+use smg_worker::{
+    identity::basic::CONTEXT_WINDOW_LABELS,
+    labels::{PEER_PREFIX_ENDPOINTS_LABEL, PEER_PREFIX_IDENTITY_LABEL},
+};
 
 use crate::routers::{common::placement::CountAtSend, grpc::proto_wrapper::ProtoGenerateRequest};
 
@@ -56,20 +59,27 @@ pub(crate) fn link_labels(client: &ZmqEngineClient) -> HashMap<String, String> {
             .first()
             .map_or(0, |engine| engine.ready_response.max_num_seqs);
         labels.extend(tokenspeed_running_window(max_num_seqs, engines.len()));
+        labels.extend(tokenspeed_peer_prefix(client.peer_prefix()));
     }
     labels
 }
 
-const RUNNING_WINDOW_LABELS: [&str; 2] = ["max_num_seqs", "attn_dp_size"];
+const LINK_OWNED_LABELS: [&str; 4] = [
+    "max_num_seqs",
+    "attn_dp_size",
+    PEER_PREFIX_ENDPOINTS_LABEL,
+    PEER_PREFIX_IDENTITY_LABEL,
+];
 
-/// A refresh reads the link's report as the whole group's window, so the record's per-rank share is
-/// dropped; kept, every refresh would divide it again.
+/// Of the labels only the link states, the record's are dropped: a kept per-rank share of the
+/// running window would be divided at every refresh, and a kept peer endpoint could be another
+/// engine's.
 pub(crate) fn refreshed_labels(
     record: &HashMap<String, String>,
     link: HashMap<String, String>,
 ) -> HashMap<String, String> {
     let mut fresh = record.clone();
-    fresh.retain(|key, _| !RUNNING_WINDOW_LABELS.contains(&key.as_str()));
+    fresh.retain(|key, _| !LINK_OWNED_LABELS.contains(&key.as_str()));
     fresh.extend(link);
     fresh
 }
@@ -86,6 +96,18 @@ fn tokenspeed_running_window(max_num_seqs: u64, engines: usize) -> HashMap<Strin
         labels.insert("attn_dp_size".to_string(), engines.to_string());
     }
     labels
+}
+
+/// The spelling the server info's labels have: a list is its JSON.
+fn tokenspeed_peer_prefix(stated: Option<(Vec<String>, String)>) -> HashMap<String, String> {
+    let Some((endpoints, identity)) = stated else {
+        return HashMap::new();
+    };
+    let endpoints = serde_json::Value::from(endpoints).to_string();
+    HashMap::from([
+        (PEER_PREFIX_ENDPOINTS_LABEL.to_string(), endpoints),
+        (PEER_PREFIX_IDENTITY_LABEL.to_string(), identity),
+    ])
 }
 
 pub(crate) fn server_info(client: &ZmqEngineClient) -> ServerInfo {

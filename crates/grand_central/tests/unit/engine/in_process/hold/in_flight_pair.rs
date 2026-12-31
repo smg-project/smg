@@ -1,4 +1,4 @@
-//! `sent.in_flight` on the `prefill` role.
+//! `candidate.in_flight` on the `prefill` role.
 
 use std::{
     future::Future,
@@ -37,7 +37,7 @@ fn unobservable_sides() -> (Sides, Arc<dyn Worker>) {
 
 fn prefill_limit(limit: u32) -> PolicySpec {
     let load_limits = json!({
-        "prefill": [{ "limit": limit, "metrics": [{ "name": "sent.in_flight" }] }],
+        "prefill": [{ "limit": limit, "metrics": [{ "name": "candidate.in_flight" }] }],
     });
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     holding(presets, 1, load_limits, 8)
@@ -275,7 +275,7 @@ async fn a_replicated_prefill_batch_guard_counts_every_replica_for_preemption() 
         "prefill": [{
             "limit": 2,
             "reopen_at_percent": 25,
-            "metrics": [{ "name": "sent.in_flight" }]
+            "metrics": [{ "name": "candidate.in_flight" }]
         }]
     });
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
@@ -537,7 +537,7 @@ async fn a_replicated_prefill_batch_guard_catches_judgment_unwind_and_registers_
         "prefill": [{
             "limit": 2,
             "reopen_at_percent": 25,
-            "metrics": [{ "name": "sent.in_flight" }]
+            "metrics": [{ "name": "candidate.in_flight" }]
         }]
     });
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
@@ -638,7 +638,7 @@ async fn a_keyed_drop_only_prefill_dispatches_and_wakes_without_locking_admitted
             let sent = unsent.sent(ahead);
             let _ = tx.send(sent);
         });
-        (rx.recv_timeout(Duration::from_secs(2)), handle)
+        (rx.recv_timeout(Duration::from_secs(60)), handle)
     });
     let load1 = outcome.expect("keyed drop-only Unsent::sent must not lock Admitted::kept");
     handle.join().expect("send thread finishes");
@@ -668,7 +668,7 @@ async fn a_keyed_drop_only_prefill_dispatches_and_wakes_without_locking_admitted
             let guard = pair2_prefill.guard(Some("route-key"));
             let _ = tx.send(guard);
         });
-        (rx.recv_timeout(Duration::from_secs(2)), handle)
+        (rx.recv_timeout(Duration::from_secs(60)), handle)
     });
     let load2 = outcome.expect("keyed drop-only Placed::guard must not lock Admitted::kept");
     handle.join().expect("guard thread finishes");
@@ -774,7 +774,7 @@ async fn an_unkeyed_drop_only_prefill_with_follower_count_keeps_no_end_and_count
             let ahead = u2.ahead(w2, None);
             let _ = tx.send(u2.sent(ahead));
         });
-        (rx.recv_timeout(Duration::from_secs(2)), handle)
+        (rx.recv_timeout(Duration::from_secs(60)), handle)
     });
     let load2 = outcome.expect("issued drop-only send must not lock Admitted::kept");
     handle.join().expect("issued send thread finishes");

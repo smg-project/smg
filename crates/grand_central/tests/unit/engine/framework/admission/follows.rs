@@ -75,6 +75,7 @@ const fn sized(tokens: u32) -> Part {
     Part {
         tokens,
         uncached: 0,
+        output: 0,
     }
 }
 

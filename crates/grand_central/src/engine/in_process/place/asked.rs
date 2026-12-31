@@ -13,19 +13,20 @@ use std::{
     time::{Duration, Instant},
 };
 
+use rustc_hash::FxHashSet;
 use smg_worker::{identity::basic::Worker, registry::Generation};
 
 use self::{
     holds::{
-        among, columns_fit, encode_holds, holds, object_in, on_held_runtime, pair_holds, sends,
-        taken, Found,
+        among, columns_fit, current_object_in, encode_holds, holds, on_held_runtime, pair_holds,
+        sends, taken, Found,
     },
     round_trip::{answer, remember, Frame, Wait},
 };
 use super::{picked, sendable, target, GivenUp, Made, PlaceRequest, Ticket, Unplaced};
 use crate::{
     engine::{
-        decision::{Decision, ShedReason, Target, ADMISSION_LIMIT},
+        decision::{Decision, ShedReason, Target, ADMISSION, ADMISSION_LIMIT},
         decision_engine::{DecisionRefused, DecodeRefused, RequestMaker},
         in_process::{
             document::InForce,
@@ -34,16 +35,15 @@ use crate::{
             pair::PairLists,
             series::ByHost,
             tickets::{self, Again},
-            InProcess, Loaded, WorkerLists,
+            InProcess, WorkerLists,
         },
-        records::worker_id,
-        view::{fingerprint, WorkerId},
+        view::{fingerprint, RequestFacts, WorkerId},
         Role,
     },
     service::{
         client::{reads_demands, reads_names, wire, DecisionUnavailable, Link},
         protocol::{
-            frame_ranges::{MAX_NAMED_PROFILE, MAX_REQUEST_ID},
+            frame_ranges::{MAX_NAMED_PROFILE, MAX_REQUEST_ID, MAX_RING_POSITIONS},
             TAKES_TICKETS,
         },
     },
@@ -337,6 +337,16 @@ fn decided_counted<'a, G: Generation>(
     }
 }
 
+#[cold]
+const fn unplaced_given_up() -> Unplaced {
+    Unplaced::Shed {
+        reason: ShedReason::NoEndpoints,
+        emptied_by: "",
+        retry_after_secs: 0,
+        side: None,
+    }
+}
+
 #[inline(always)]
 fn decided_behind<'a, G: Generation>(
     engine: &'static InProcess,
@@ -402,27 +412,10 @@ fn frame<G: Generation>(
     } else {
         Some(DecisionUnavailable::Ended)
     };
-    let names = |own: Loaded<'static, '_>| {
-        if !own.document.spec.names_target() {
-            return Ok(None);
-        }
-        target::stated(own, request).map_err(|_| None::<DecisionUnavailable>)
-    };
-    let items = request.encode.filter(|_| decode_of.is_none());
     if let Some(cause) = refused {
-        // Even a blocked encode ask with items must check for a worker named by a side.
-        // That local rule takes precedence over the link failure.
-        let by_rule = items.is_some() && {
-            let document = engine.in_force();
-            let crossing = match profile {
-                Names::Stated(name) if crosses(link, name) => Some(name),
-                _ => None,
-            };
-            let taken = names(engine.under(&document))?;
-            taken.is_some_and(|(_, taken)| side_named(engine, &document, request, taken, crossing))
-        };
-        return Err((!by_rule).then_some(cause));
+        return Err(Some(cause));
     }
+    let items = request.encode.filter(|_| decode_of.is_none());
     let read_by = match request.demands.runtime {
         0 => HeldRows::AsStated,
         held => {
@@ -452,13 +445,11 @@ fn frame<G: Generation>(
     // The link rechecks the name under its send lock; a downgrade below protocol 3 strips the name
     // but leaves the computed positions.
     let names_profile = crosses(link, name);
-    let named = names(own)?;
-    if let (Some((_, taken)), Some(_)) = (named, items) {
-        let crossing = names_profile.then_some(name);
-        if side_named(engine, &document, request, taken, crossing) {
-            return Err(None);
-        }
-    }
+    let named = if spec.names_target() {
+        target::stated(own, request).map_err(|_| None::<DecisionUnavailable>)?
+    } else {
+        None
+    };
     let rows = tried_rows(objects, lists.into_iter().flatten(), request.tried);
     let made = Made {
         budget_micros,
@@ -504,6 +495,15 @@ fn frame<G: Generation>(
         Some(items) => wire::encode_request(&stated, items, number),
         None => wire::request(&stated, number),
     };
+    if decode_of.is_none()
+        && items.is_none()
+        && request.ring.is_some()
+        && spec.engine().canary_places_apart()
+    {
+        let named = names_profile.then_some(name);
+        asked.canary_ring_positions =
+            canary_places(engine, &document, request, &made, &stated.facts, named);
+    }
     if let (HeldRows::Number(number), Some(demands)) = (read_by, asked.demands.as_mut()) {
         demands.runtime = number;
     }
@@ -537,23 +537,6 @@ fn crosses(link: &Link, name: &[u8]) -> bool {
 
 #[cold]
 #[inline(never)]
-fn side_named(
-    engine: &'static InProcess,
-    document: &InForce,
-    request: &PlaceRequest<'_>,
-    taken: Option<u32>,
-    name: Option<&[u8]>,
-) -> bool {
-    let deciding = match name.map(|name| engine.named_under(document, request, name)) {
-        None | Some(Ok((None | Some((None, _)), _))) => document,
-        Some(Ok((Some((Some(held), _)), _))) => held,
-        Some(Err(_)) => return false,
-    };
-    target::a_side_reads(engine.under(deciding), request, taken)
-}
-
-#[cold]
-#[inline(never)]
 fn decode_named(document: &InForce, at: u32, name: Option<&[u8]>) -> bool {
     let deciding = match name.map(|name| document.named(at, name)) {
         None | Some(Ok(None | Some((None, _)))) => document,
@@ -582,6 +565,12 @@ fn named_places<'m>(
     if base.key_place_of(profiles) {
         return made;
     }
+    if base.matches_by_estimate()
+        && base.estimates_binding(&again.matched_whole(&document.spec), phase)
+        && base.head_rule_of(profiles).is_some()
+    {
+        return made;
+    }
     match engine
         .named_under(document, request, name)
         .map(|(named, _)| named)
@@ -597,6 +586,50 @@ fn named_places<'m>(
         }
         _ => &[],
     }
+}
+
+#[cold]
+#[inline(never)]
+fn canary_places(
+    engine: &'static InProcess,
+    document: &InForce,
+    request: &PlaceRequest<'_>,
+    made: &Made<'_, '_>,
+    facts: &RequestFacts<'_>,
+    named: Option<&[u8]>,
+) -> Vec<u64> {
+    let spec = &document.spec;
+    let bindings = spec.engine();
+    let phase = facts.phase;
+    let estimates = bindings.matches_by_estimate() && bindings.estimates_binding(facts, phase);
+    if !estimates
+        && named.is_some_and(|name| {
+            !matches!(
+                engine.named_under(document, request, name),
+                Ok((None | Some((None, _)), _))
+            )
+        })
+    {
+        return Vec::new();
+    }
+    let taken = |at: u32| -> Option<u16> {
+        let canary = bindings.canary_at(at)?;
+        let profile = canary.ring_of_its_own()?;
+        canary.takes(facts).then_some(profile)
+    };
+    let profile = if let Some(at) = bindings.binding_position(facts.model, phase) {
+        taken(at)
+    } else if estimates {
+        bindings
+            .estimate_takers(facts, phase)
+            .find_map(|at| u32::try_from(at).ok().and_then(taken))
+    } else {
+        bindings.binding_position_of(facts, phase).and_then(taken)
+    };
+    let Some((_, places)) = profile.and_then(|profile| made.canary_ring(spec, profile)) else {
+        return Vec::new();
+    };
+    places[..places.len().min(MAX_RING_POSITIONS)].to_vec()
 }
 
 /// Every list must lack facts (the stated demand is used) or every list supply the same usable
@@ -635,21 +668,33 @@ fn tried_rows<'l, G: Generation>(
     }
     let registry = objects.registry();
     let row_of = |worker: &Arc<dyn Worker>| {
-        let object = registry.get_id_by_url(worker.url())?;
-        Some(objects.standing(&object)?.row)
+        objects.row_standing(worker).or_else(|| {
+            let object = registry.get_id_by_url(worker.url())?;
+            Some(objects.standing(&object)?.row)
+        })
     };
-    let was_tried = |worker: &&Arc<dyn Worker>| tried.contains(&worker_id(worker.as_ref()));
+    let mut seen: Option<FxHashSet<WorkerId>> = (tried.len() > 8)
+        .then(|| FxHashSet::with_capacity_and_hasher(tried.len(), Default::default()));
     for list in lists {
-        for row in list.workers.iter().filter(was_tried).filter_map(row_of) {
-            if !rows.contains(&row) {
-                rows.push(row);
+        for &id in tried {
+            let Some(worker) = list.cell.worker_by_id(list.workers, id) else {
+                continue;
+            };
+            if let Some(row) = row_of(worker) {
+                let fresh = match seen.as_mut() {
+                    Some(seen) => seen.insert(row),
+                    None => !rows.contains(&row),
+                };
+                if fresh {
+                    rows.push(row);
+                }
             }
         }
     }
     rows
 }
 
-fn opens(lists: &PairLists<'_>, prefill: usize, decode: usize, behind: bool) -> bool {
+fn opens_without_room(lists: &PairLists<'_>, prefill: usize, decode: usize, behind: bool) -> bool {
     let prefill_open =
         || taken(lists.prefill_places, prefill) && !among(lists.prefill_stalled, prefill);
     (behind || prefill_open())
@@ -657,7 +702,10 @@ fn opens(lists: &PairLists<'_>, prefill: usize, decode: usize, behind: bool) -> 
         && !among(lists.decode_stalled, decode)
         && lists.classes.pairs(prefill, decode)
         && (behind || lists.admission.has_capacity(prefill))
-        && lists.admission.has_room(decode)
+}
+
+fn opens(lists: &PairLists<'_>, prefill: usize, decode: usize, behind: bool) -> bool {
+    opens_without_room(lists, prefill, decode, behind) && lists.admission.has_room(decode)
 }
 
 impl<G: Generation> Asked<'_, G> {
@@ -710,9 +758,45 @@ impl<G: Generation> Asked<'_, G> {
         )
     }
 
+    /// Whether this unanswered ask holds a retained in-flight controller request.
+    #[must_use]
+    pub fn has_kept(&self) -> bool {
+        matches!(&self.answer, Err((_, Some(_))))
+    }
+
+    /// File an unanswered ask into a hold ticket without executing any local fallback decision.
+    /// When the ask cannot be held, any stated ticket is released before returning `None`.
+    pub fn hold_without_fallback(self, request: &PlaceRequest<'_>) -> Option<Unplaced> {
+        let Self {
+            engine,
+            link,
+            answer,
+            asks,
+            ..
+        } = self;
+        let Err((cause, first)) = answer else {
+            return None;
+        };
+        let held = asks_again(cause.as_ref(), asks).and_then(|again| {
+            if let Some(stated) = request.ticket {
+                engine.asked_kept(stated.id, again).map(Unplaced::Held)
+            } else if engine.holds_own() {
+                engine.asked_own(link, request, again, first)
+            } else {
+                None
+            }
+        });
+        if held.is_none() {
+            if let Some(stated) = request.ticket {
+                engine.given_up(stated.id);
+            }
+        }
+        held
+    }
+
     /// Places `request` by the controller's answer, restated against the current lists.
     pub fn place<'a>(self, request: &PlaceRequest<'a>) -> Result<Placement<'a>, Unplaced> {
-        self.placed(request, &mut None)
+        self.placed::<true>(request, &mut None)
     }
 
     /// [`Self::place`], also saying why the controller's pick was given up when it was.
@@ -721,11 +805,23 @@ impl<G: Generation> Asked<'_, G> {
         request: &PlaceRequest<'a>,
     ) -> (Result<Placement<'a>, Unplaced>, Option<GivenUp>) {
         let mut gave_up = None;
-        let placed = self.placed(request, &mut gave_up);
+        let placed = self.placed::<true>(request, &mut gave_up);
         (placed, gave_up)
     }
 
-    fn placed<'a>(
+    /// Like [`Self::place_saying`], without local fallback when given up or unanswered.
+    /// Check [`Self::by_host`] first: an unanswered or skipped ask ends any stated ticket,
+    /// leaves `GivenUp` as `None`, and returns a placeholder `Unplaced::Shed`.
+    pub fn place_saying_without_fallback<'a>(
+        self,
+        request: &PlaceRequest<'a>,
+    ) -> (Result<Placement<'a>, Unplaced>, Option<GivenUp>) {
+        let mut gave_up = None;
+        let placed = self.placed::<false>(request, &mut gave_up);
+        (placed, gave_up)
+    }
+
+    fn placed<'a, const FALLBACK: bool>(
         self,
         request: &PlaceRequest<'a>,
         gave_up: &mut Option<GivenUp>,
@@ -743,6 +839,12 @@ impl<G: Generation> Asked<'_, G> {
         let (mut held, beside) = match answer {
             Ok(answered) => answered,
             Err((cause, first)) => {
+                if !FALLBACK {
+                    if let Some(stated) = request.ticket {
+                        engine.given_up(stated.id);
+                    }
+                    return Err(unplaced_given_up());
+                }
                 let engines = |stated: Ticket| tickets::engines(stated.id);
                 // The host may ask a controller without ever reading its specs.
                 engine.asks_a_controller();
@@ -786,14 +888,24 @@ impl<G: Generation> Asked<'_, G> {
         let mut counted = None;
         if let Some(stated) = request.ticket {
             if !matches!(held.decision(), Decision::Queue(_)) {
-                counted = engine.asked_decided(stated);
+                if FALLBACK {
+                    counted = engine.asked_decided(stated);
+                } else {
+                    engine.end_no_fallback_ticket(stated);
+                }
+            } else if !FALLBACK && tickets::engines(stated.id) {
+                engine.given_up(stated.id);
             }
         }
         // Use one clock read for both the deadline check and any release it dates.
         let read = held.lease().map(|leased| (leased.due, Instant::now()));
         if let Some((_, now)) = read.filter(|(due, now)| due <= now) {
             held.released(ReleaseReason::Abandoned, now);
-            let late = (true, ByHost::from(*gave_up.insert(GivenUp::PastDeadline)));
+            let why = *gave_up.insert(GivenUp::PastDeadline);
+            if !FALLBACK {
+                return Err(unplaced_given_up());
+            }
+            let late = (true, ByHost::from(why));
             return decided_behind(engine, link, objects, request, &named, counted, late);
         }
         let no_item = |taken| (taken, Encoders::default());
@@ -807,11 +919,24 @@ impl<G: Generation> Asked<'_, G> {
                         if let Some(guard) = &mut unfiled {
                             guard.taken();
                         }
-                        engine.asked_held(link, request, queue)
+                        let answered = engine.asked_held(link, request, queue);
+                        if matches!(answered, Unplaced::Held(_)) {
+                            request.keep_refusal_block(held.refusal_block());
+                        }
+                        answered
                     }
-                    // Controllers predating the amount field leave the supplied cell with `None`.
+                    // Controllers predating the amount or refusal fields leave the cells unset.
                     refused @ Decision::Shed(shed) if shed.emptied_by == ADMISSION_LIMIT => {
                         super::single::names_amount(request, refused);
+                        request.keep_refusal_block(held.refusal_block());
+                        unplaced
+                    }
+                    Decision::Shed(shed)
+                        if shed.emptied_by == ADMISSION
+                            || (shed.reason == ShedReason::Saturated
+                                && unplaced.refusal().is_none()) =>
+                    {
+                        request.keep_refusal_block(held.refusal_block());
                         unplaced
                     }
                     _ => unplaced,
@@ -843,13 +968,20 @@ impl<G: Generation> Asked<'_, G> {
                 engine.asked_declined(link, request.ticket, queue);
             }
             *gave_up = picks.then_some(GivenUp::NoTargetHeld);
+            if !FALLBACK {
+                return Err(unplaced_given_up());
+            }
             let unheld = (picks, ByHost::NoTargetHeld);
             return decided_behind(engine, link, objects, request, &named, counted, unheld);
         };
         held.hosted_by(engine);
         let lifted = held.decision().trace().lifted;
         let Some(mut placement) = Placement::linked(held, index, worker, decode) else {
-            let unheld = (true, ByHost::from(*gave_up.insert(GivenUp::NoTargetHeld)));
+            let why = *gave_up.insert(GivenUp::NoTargetHeld);
+            if !FALLBACK {
+                return Err(unplaced_given_up());
+            }
+            let unheld = (true, ByHost::from(why));
             return decided_behind(engine, link, objects, request, &named, counted, unheld);
         };
         request.note_lifted(lifted);
@@ -860,15 +992,31 @@ impl<G: Generation> Asked<'_, G> {
         }
         let document = engine.in_force();
         let spec = &engine.under(&document).document.spec;
-        let keys = Made::new(engine, request, &[]).keys(spec, |_, _| None);
+        let made = Made::new(engine, request, &[]);
+        let keys = made.keys(spec, |_, _| None);
         placement.routing_key = keys.session.and_then(|derived| derived.key.plain);
         if !named.is_empty() && placement.decode.is_some() {
             // Keep even the binding's own profile number. The controller's binding may
             // name a different default at decode time.
-            let binding = engine.naming_binding(&document, request).ok();
-            let binding = binding.and_then(|(binding, _)| binding);
-            let numbered = |binding| document.named(binding, &named).ok().flatten()?.1;
-            placement.named = binding.and_then(numbered);
+            let phase = request.phase();
+            let engine_ref = spec.engine();
+            placement.named = match engine_ref.binding_position(request.model, phase) {
+                Some(binding) => document
+                    .named(binding, &named)
+                    .ok()
+                    .flatten()
+                    .and_then(|(_, number)| number),
+                None if engine_ref.matches_by_estimate() => {
+                    let whole = made.matched_whole(spec);
+                    document.number_for(engine_ref.estimate_takers(&whole, phase), &named)
+                }
+                None => {
+                    let binding = engine.naming_binding(&document, request).ok();
+                    let binding = binding.and_then(|(binding, _)| binding);
+                    let numbered = |binding| document.named(binding, &named).ok().flatten()?.1;
+                    binding.and_then(numbered)
+                }
+            };
         }
         Ok(placement)
     }
@@ -897,7 +1045,7 @@ impl<G> fmt::Debug for DecodeAsked<'_, G> {
 
 impl<G> Drop for DecodeAsked<'_, G> {
     fn drop(&mut self) {
-        if let (Some(DecodeAnswer::Picked(_)), Some((link, lease))) = (&self.answer, &self.over) {
+        if let (Some(DecodeAnswer::Picked(..)), Some((link, lease))) = (&self.answer, &self.over) {
             let released = Said::Released(Some(Side::Decode), ReleaseReason::Abandoned);
             link.queue_frame(wire::frame(*lease, Side::Decode, released));
         }
@@ -981,7 +1129,7 @@ fn decode_holds<G: Generation>(
     target: &Target,
 ) -> Option<Arc<dyn Worker>> {
     let row = target.pair?.decode_id;
-    let (decode, at) = object_in(objects, lists.decode, row)?;
+    let (decode, at) = current_object_in(objects, lists.decode, row, None)?;
     let list = lists.prefill;
     let prefill = list.cell.place_of(list.workers, prefill)?;
     let found = |link| Found {
@@ -1018,6 +1166,7 @@ impl<G: Generation> DecodeAsked<'_, G> {
             };
         };
         let objects = self.objects;
+        let encode_overload = placement.encoders.overload_lifted();
         let (worker, decode, held) = placement.decode_parts();
         // Dropping an answer without a matching lease releases its pick.
         let named = self.over.as_ref().map(|(_, lease)| *lease);
@@ -1031,9 +1180,11 @@ impl<G: Generation> DecodeAsked<'_, G> {
             }
             WorkerLists::None | WorkerLists::Single(_) => None,
         };
-        let unpicked = match &answer {
-            DecodeAnswer::Kept(Some(decision)) => picked(decision).err(),
-            _ => None,
+        let (unpicked, unpicked_block) = match &answer {
+            DecodeAnswer::Kept(Some((decision, refusal))) => {
+                (picked(decision).err(), refusal.clone())
+            }
+            _ => (None, None),
         };
         let link = self.over.as_ref().map(|(link, _)| link);
         let mut taken = None;
@@ -1045,10 +1196,23 @@ impl<G: Generation> DecodeAsked<'_, G> {
         });
         match (placed.map_err(refused)?, taken) {
             (true, Some(taken)) => {
-                request.note_decode(first, held.decision().trace().lifted);
+                request.note_decode(first, encode_overload, held.decision().trace().lifted);
                 Ok((Arc::clone(decode.insert(taken)), None))
             }
-            _ => Err(unpicked.unwrap_or(Unplaced::NoWorkers)),
+            _ => {
+                let miss = unpicked.unwrap_or(Unplaced::NoWorkers);
+                let sat = matches!(
+                    miss,
+                    Unplaced::Shed {
+                        reason: ShedReason::Saturated,
+                        ..
+                    }
+                );
+                if sat && miss.refusal().is_none() {
+                    request.keep_refusal_block(unpicked_block);
+                }
+                Err(miss)
+            }
         }
     }
 }

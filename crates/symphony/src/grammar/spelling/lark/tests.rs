@@ -295,6 +295,7 @@ fn on_every_table_an_owed_calls_optional_close_is_spelled_as_the_text_that_may_h
 fn a_triggered_call_names_the_tokens_its_free_text_may_hold_and_the_trigger_token() {
     let grammar = Grammar::TriggeredTags {
         triggers: vec!["<tool_call>".to_string()],
+        excludes: Vec::new(),
         tags: vec![tag(
             "<tool_call>\n",
             Grammar::Sequence(vec![
@@ -385,6 +386,7 @@ fn separated_calls_carry_pieces_bounds_choices_repeats_tokens_and_regexes() {
 fn a_trigger_spelled_across_tokens_constrains_the_text_around_each_piece() {
     let grammar = Grammar::TriggeredTags {
         triggers: vec!["<|open|>tools<|sep|>".to_string()],
+        excludes: Vec::new(),
         tags: vec![tag(
             "<|open|>tools<|sep|>",
             Grammar::Sequence(vec![
@@ -405,6 +407,27 @@ fn a_trigger_spelled_across_tokens_constrains_the_text_around_each_piece() {
         .to_lark(&vocabulary)
         .expect("a composite trigger is spelled");
     assert_eq!(lark.text, COMPOSITE_TRIGGER);
+}
+
+#[test]
+fn no_text_around_triggered_tags_holds_what_they_exclude() {
+    for stop_after_first in [false, true] {
+        let grammar = Grammar::TriggeredTags {
+            triggers: vec!["<t>".to_string()],
+            excludes: vec!["<x>".to_string()],
+            tags: vec![tag("<t>", text("a"), ends("</t>"))],
+            at_least_one: false,
+            stop_after_first,
+        };
+        let lark = grammar.to_lark(&AddedTokens::default()).expect("spelled");
+        let texts: Vec<_> = lark
+            .text
+            .lines()
+            .filter(|l| l.contains("(?s:.*)"))
+            .collect();
+        assert!(!texts.is_empty(), "{}", lark.text);
+        assert!(texts.iter().all(|l| l.contains("<x>")), "{}", lark.text);
+    }
 }
 
 #[test]
@@ -547,6 +570,7 @@ fn the_note_on_a_schema_s_excluded_words_is_given_once() {
     };
     let grammar = Grammar::TriggeredTags {
         triggers: vec!["<t>".to_string()],
+        excludes: Vec::new(),
         tags: vec![
             call(json!({"type": "object"})),
             call(json!({"type": "string"})),
@@ -852,4 +876,59 @@ fn a_start_ban_binds_the_text_before_a_lead_not_the_lead() {
         .find(|line| line.starts_with("T5:"))
         .expect("the lead lexeme of the <X> state");
     assert!(lead.ends_with("~/(?:ab)(?s:.*)b/"), "{lead}");
+}
+
+#[test]
+fn ripple_after_an_open_thought_spells_auto_lazy_and_required_with_optional_blank_line() {
+    let format = Table::Ripple.format();
+    let tools = crate::testing::weather_tools();
+    for start in [GrammarStart::Unknown, GrammarStart::Either] {
+        let auto = format
+            .grammar_for(
+                &tools,
+                Options {
+                    at_least_one: false,
+                    reasoning_open: true,
+                    thought_closed: false,
+                    one_call: false,
+                    start,
+                },
+            )
+            .expect("auto")
+            .to_lark(&AddedTokens::default())
+            .expect("spelled");
+        well_formed(&auto.text).expect("auto reads");
+        assert!(
+            auto.text.contains("l2[lazy]: T1 \"<tool_call>\""),
+            "{}",
+            auto.text
+        );
+        assert!(!auto.text.contains("(\"\\n\\n\")?"), "{}", auto.text);
+        let req = format
+            .grammar_for(
+                &tools,
+                Options {
+                    at_least_one: true,
+                    reasoning_open: true,
+                    thought_closed: false,
+                    one_call: false,
+                    start,
+                },
+            )
+            .expect("required")
+            .to_lark(&AddedTokens::default())
+            .expect("spelled");
+        well_formed(&req.text).expect("required reads");
+        assert!(
+            req.text.contains("start: (T1 (\"\\n\\n\")? "),
+            "{}",
+            req.text
+        );
+        let t1 = req
+            .text
+            .lines()
+            .find(|line| line.starts_with("T1:"))
+            .expect("T1");
+        assert!(t1.contains("<tool_call>"), "{t1}");
+    }
 }

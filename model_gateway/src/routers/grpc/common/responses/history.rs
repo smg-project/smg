@@ -20,7 +20,8 @@ use smg_data_connector::{
 use tracing::{debug, warn};
 
 use super::{
-    previous_response_chain, utils::refuse_tools_without_a_direct_caller, ResponsesContext,
+    previous_response_chain, streaming::serde_error_kind,
+    utils::refuse_tools_without_a_direct_caller, ResponsesContext,
 };
 use crate::routers::{
     common::{
@@ -36,6 +37,9 @@ pub(crate) struct LoadedHistory {
     /// or `None` for replayed history, text inputs, and gateway-appended items.
     pub input_item_indices: Vec<Option<usize>>,
 }
+
+pub(crate) const CONVERSATION_NOT_FOUND_CODE: &str = "conversation_not_found";
+pub(crate) const ITEM_NOT_FOUND_CODE: &str = "item_not_found";
 
 /// A cut window begins at its first turn boundary (a client message, or a call with its output).
 const MAX_CONVERSATION_HISTORY_ITEMS: usize = 100;
@@ -329,7 +333,7 @@ fn conversation_item_as_input(item: ConversationItem) -> Option<ResponseInputOut
                     phase,
                 }),
                 Err(e) => {
-                    warn!(item_id = %item.id.0, error = %e, "Stored message item has no readable content; left out of the history");
+                    warn!(item_id = %item.id.0, error_kind = serde_error_kind(&e), "Stored message item has no readable content; left out of the history");
                     None
                 }
             }
@@ -342,7 +346,7 @@ fn conversation_item_as_input(item: ConversationItem) -> Option<ResponseInputOut
                 item.status,
             )),
             Err(e) => {
-                warn!(item_id = %item.id.0, error = %e, "Stored reasoning item has no readable content; left out of the history");
+                warn!(item_id = %item.id.0, error_kind = serde_error_kind(&e), "Stored reasoning item has no readable content; left out of the history");
                 None
             }
         },
@@ -359,7 +363,7 @@ fn conversation_item_as_input(item: ConversationItem) -> Option<ResponseInputOut
             match serde_json::from_value(whole) {
                 Ok(input) => Some(input),
                 Err(e) => {
-                    warn!(item_id = %id, item_type = %item.item_type, error = %e, "Stored item has no readable form; left out of the history");
+                    warn!(item_id = %id, item_type = %item.item_type, error_kind = serde_error_kind(&e), "Stored item has no readable form; left out of the history");
                     None
                 }
             }
@@ -367,9 +371,22 @@ fn conversation_item_as_input(item: ConversationItem) -> Option<ResponseInputOut
     }
 }
 
+/// What a log line holds of a stored ID or type, which a client may have written.
+fn shown(text: &str) -> &str {
+    &text[..text.floor_char_boundary(128)]
+}
+
 fn stored_item_as_input(item: &Value) -> Option<ResponseInputOutputItem> {
     ResponseInputOutputItem::deserialize(item)
-        .map_err(|e| warn!("Failed to deserialize stored item: {}. Item: {}", e, item))
+        .map_err(|e| {
+            warn!(
+                item_id = item["id"].as_str().map(shown),
+                item_type = item["type"].as_str().map(shown),
+                error_kind = serde_error_kind(&e),
+                "Failed to deserialize stored item"
+            );
+            debug!(error = %e, %item, "Stored item that does not deserialize");
+        })
         .ok()
 }
 
@@ -392,7 +409,7 @@ async fn conversation_items(
         })?;
     if !conversation.is_some_and(|conversation| conversation.is_visible_to(tenant)) {
         return Err(error::not_found(
-            "conversation_not_found",
+            CONVERSATION_NOT_FOUND_CODE,
             format!(
                 "Conversation '{conversation_id}' not found. Please create the conversation first using the conversations API."
             ),
@@ -528,7 +545,7 @@ async fn resolve_item_references(
         }
         let Some(candidate) = at.and_then(|at| held.as_ref()?.items.get(at)) else {
             return Err(error::not_found(
-                "item_not_found",
+                ITEM_NOT_FOUND_CODE,
                 format!("Item with id '{id}' not found."),
             ));
         };
@@ -540,8 +557,12 @@ async fn resolve_item_references(
                     .and_then(Value::as_str)
                     .unwrap_or("unknown");
                 warn!(
-                    "item_reference '{id}' (type '{item_type}') names a stored output item that cannot be used as input: {e}"
+                    item_id = shown(id),
+                    item_type = shown(item_type),
+                    error_kind = serde_error_kind(&e),
+                    "item_reference names a stored output item that cannot be used as input"
                 );
+                debug!(error = %e, "Stored output item error text");
                 return Err(error::bad_request(
                     "item_not_usable_as_input",
                     format!("Item '{id}' of type '{item_type}' cannot be used as an input item."),

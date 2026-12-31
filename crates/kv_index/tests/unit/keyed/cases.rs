@@ -1,4 +1,4 @@
-use std::hash::BuildHasher;
+use std::{collections::HashSet, hash::BuildHasher};
 
 use super::{finalize, unfinalize, KeyedHash};
 
@@ -47,4 +47,39 @@ fn the_inverse_undoes_the_mix_and_the_mix_the_inverse() {
 fn two_keys_that_differ_in_their_first_byte_hash_apart() {
     let hash = |key: &[u8]| KeyedHash(0x5EED).hash_one(key);
     assert_ne!(hash(b"ab"), hash(b"bb"));
+}
+
+#[test]
+fn u64_keys_differing_by_one_bit_hash_apart() {
+    for word in [0x5EED_u64].into_iter().chain(words(16)) {
+        let hasher = KeyedHash(word);
+        let zero_hash = hasher.hash_one(0u64);
+        let word_hash = hasher.hash_one(word);
+        for bit in 0..64 {
+            let delta = 1u64 << bit;
+            assert_ne!(
+                zero_hash,
+                hasher.hash_one(delta),
+                "word {word:#x} collided 0 and 1<<{bit}"
+            );
+            assert_ne!(
+                word_hash,
+                hasher.hash_one(word ^ delta),
+                "word {word:#x} collided word and word^(1<<{bit})"
+            );
+        }
+    }
+}
+
+#[test]
+fn sequential_u64_keys_spread_across_buckets() {
+    for word in words(16) {
+        let hasher = KeyedHash(word);
+        let buckets: HashSet<u64> = (0u64..512).map(|key| hasher.hash_one(key) & 1023).collect();
+        assert!(
+            buckets.len() > 256,
+            "word {word:#x} mapped 512 sequential keys into {} of 1024 buckets",
+            buckets.len()
+        );
+    }
 }

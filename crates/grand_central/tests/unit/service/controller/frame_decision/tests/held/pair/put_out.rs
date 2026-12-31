@@ -1,7 +1,9 @@
 use std::sync::atomic::AtomicBool;
 
 use super::{
-    super::put_out::{counted_out, granting, pass, ranked_facts, session_of, tries, turned},
+    super::put_out::{
+        counted_out, granting, granting_at, pass, ranked_facts, session_of, tries, turned,
+    },
     *,
 };
 use crate::{service::proto::completed::Class, store::Hand};
@@ -24,6 +26,10 @@ fn one_each_full_at(sends: [u32; 2]) -> Bed {
 }
 
 fn full_document(sends: [u32; 2]) -> AppliedSpec {
+    full_document_at(sends, 1)
+}
+
+fn full_document_at(sends: [u32; 2], generation: u64) -> AppliedSpec {
     let presets = PolicySpec::pair_presets(TURNS, TURNS);
     let load_limits = serde_json::json!({
         "prefill": [{
@@ -37,7 +43,7 @@ fn full_document(sends: [u32; 2]) -> AppliedSpec {
         }],
     });
     let document = presets.expect("presets of this build");
-    granting(document, load_limits, true)
+    granting_at(document, load_limits, true, generation)
 }
 
 pub(super) fn arrival(n: u8) -> proto::DecideRequest {
@@ -383,6 +389,253 @@ fn a_pair_put_out_frees_its_decodes_room_at_its_last_word() {
         turned(store, GATEWAY),
         [ticket],
         "the decode's worker is restated at its own word"
+    );
+}
+
+pub(super) fn kept_outs(store: &MemoryStore) -> usize {
+    use crate::engine::framework::admission::booked::tests::outs;
+
+    store.with_snapshot(|world| {
+        let admitted = world.spec().engine().admitted().expect("admission is on");
+        outs(admitted)
+    })
+}
+
+#[test]
+fn a_pair_whose_both_issued_sides_expire_together_drops_its_preemption_offer() {
+    let mut leaked = [0usize; 2];
+    for (at, via_asked_again) in [false, true].into_iter().enumerate() {
+        let bed = full_at_two_pairs();
+        let store = &bed.0;
+        let _hand = open(store, GATEWAY);
+        let (lease, decode) = pair_of(&bed, 1, false);
+        assert!(decode.is_some(), "both sides stand issued");
+        assert_eq!(kept_outs(store), 1, "offer kept after filing");
+
+        let sides = store.sides(GATEWAY, lease.id).expect("pair on file");
+        if via_asked_again {
+            assert!(store.asked_again(GATEWAY, sides.record.request));
+        } else {
+            let after_ttl = sides.record.dispatch_deadline + Duration::from_secs(1);
+            assert_eq!(store.expire(after_ttl).len(), 1);
+        }
+        leaked[at] = kept_outs(store);
+    }
+    assert_eq!(leaked, [0, 0], "both expiry and asked_again drop the offer");
+}
+
+#[test]
+fn a_duplicate_single_side_release_keeps_an_issued_pairs_preemption_offer_alive() {
+    let bed = full_at_two_decodes();
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let session = session_of(store, GATEWAY);
+
+    let (older, _) = pair_of(&bed, 1, false);
+    send(&bed, &hand, &older, proto::Side::Prefill);
+    send(&bed, &hand, &older, proto::Side::Decode);
+    let (newer, decode) = pair_of(&bed, 2, false);
+    assert!(decode.is_some(), "both sides stand issued");
+    assert_eq!(kept_outs(store), 2, "older listed and newer offered");
+
+    let prefill = proto::Released {
+        reason: Reason::Abandoned.into(),
+        ..released_side(&newer, proto::Side::Prefill)
+    };
+    lifecycle::released(store, &hand, &prefill).expect("first release reads");
+    lifecycle::released(store, &hand, &prefill).expect("duplicate release reads");
+    assert_eq!(kept_outs(store), 2, "duplicate prefill release keeps offer");
+
+    send(&bed, &hand, &newer, proto::Side::Decode);
+    pass(store);
+    let _ticket = ticket_of(&pair_answered(&bed, arrival(3), false));
+    assert_eq!(
+        session.take_named(),
+        [newer.id.0],
+        "surviving offer lists and preempts the live decode side"
+    );
+
+    let last = proto::Released {
+        reason: Reason::Abandoned.into(),
+        ..released_side(&newer, proto::Side::Decode)
+    };
+    lifecycle::released(store, &hand, &last).expect("decode release reads");
+    assert_eq!(kept_outs(store), 1, "ending the live decode drops listing");
+}
+
+#[test]
+fn a_late_prefill_dispatch_restores_an_expired_pairs_preemption_offer_in_the_same_generation() {
+    for sends in [[1, 4], [4, 1]] {
+        let bed = one_each_bed(full_document(sends));
+        let store = &bed.0;
+        let hand = open(store, GATEWAY);
+        let session = session_of(store, GATEWAY);
+
+        let (lease, decode) = pair_of(&bed, 1, false);
+        assert!(decode.is_some(), "{sends:?}: both sides stand issued");
+        assert_eq!(kept_outs(store), 1, "{sends:?}: offer kept after filing");
+
+        let sides = store.sides(GATEWAY, lease.id).expect("pair on file");
+        let after_ttl = sides.record.dispatch_deadline + Duration::from_secs(1);
+        assert_eq!(store.expire(after_ttl).len(), 1, "{sends:?}: pair expires");
+        assert_eq!(kept_outs(store), 0, "{sends:?}: expiry drops offer");
+
+        let frame = sent(&lease, proto::Side::Prefill, 0);
+        lifecycle::dispatched(store, &hand, &frame, after_ttl + Duration::from_secs(1))
+            .expect("late prefill dispatch reads");
+        pass(store);
+        let ticket = ticket_of(&pair_answered(&bed, arrival(2), false));
+        assert_eq!(
+            session.take_named(),
+            [lease.id.0],
+            "{sends:?}: higher-priority arrival evicts the revived pair"
+        );
+        assert_eq!(
+            kept_outs(store),
+            1,
+            "{sends:?}: revived pair stays listed until its last word"
+        );
+
+        let prefill = given_up(&lease, proto::Side::Prefill, lease.booked);
+        completed(store, &hand, &prefill).expect("prefill cancels");
+        let decode = proto::Released {
+            reason: Reason::Abandoned.into(),
+            ..released_side(&lease, proto::Side::Decode)
+        };
+        lifecycle::released(store, &hand, &decode).expect("decode abandons");
+        assert_eq!(counted_out(store), Some(1), "{sends:?}: eviction counted");
+        assert_eq!(
+            turned(store, GATEWAY),
+            [ticket],
+            "{sends:?}: evicting the revived pair hands the turn to the arrival"
+        );
+        assert_eq!(kept_outs(store), 0, "{sends:?}: no offer left behind");
+    }
+
+    let bed = one_each_bed(full_document([1, 4]));
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let (lease, _) = pair_of(&bed, 1, false);
+    let sides = store.sides(GATEWAY, lease.id).expect("pair on file");
+    let after_ttl = sides.record.dispatch_deadline + Duration::from_secs(1);
+    assert_eq!(store.expire(after_ttl).len(), 1);
+    assert_eq!(kept_outs(store), 0);
+
+    let first_room = store.with_snapshot(|world| {
+        let admitted = world.spec().engine().admitted().expect("admission is on");
+        admitted
+            .load_limits(0, PAIRED)
+            .expect("generation 1 load-limits room")
+    });
+    store
+        .apply(full_document_at([1, 4], 2))
+        .expect("generation 2 applies");
+
+    let frame = sent(&lease, proto::Side::Prefill, 0);
+    lifecycle::dispatched(store, &hand, &frame, after_ttl + Duration::from_secs(1))
+        .expect("cross-generation late dispatch reads");
+    pass(store);
+    assert_eq!(
+        kept_outs(store),
+        0,
+        "stale-generation offer is not restored into a newer generation"
+    );
+    drop(first_room);
+}
+
+#[test]
+fn a_revived_decode_later_prefill_holds_no_decode_preemption_credit() {
+    let bed = one_each_bed(full_document([4, 1]));
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let session = session_of(store, GATEWAY);
+
+    let (later, decode) = pair_of(&bed, 1, true);
+    assert!(decode.is_none(), "decode stays chosen");
+    assert_eq!(kept_outs(store), 1, "offer kept after filing");
+
+    let sides = store.sides(GATEWAY, later.id).expect("pair on file");
+    let after_ttl = sides.record.dispatch_deadline + Duration::from_secs(1);
+    assert_eq!(
+        store.expire(after_ttl).len(),
+        1,
+        "decode_later pair expires"
+    );
+    assert_eq!(kept_outs(store), 0, "expiry drops offer");
+    pass(store);
+    assert_eq!(booked_on(store).0, [0.0, 0.0], "expiry clears both pools");
+
+    let (holder, holder_decode) = pair_of(&bed, 2, false);
+    assert!(holder_decode.is_some(), "holder issues decode with prefill");
+    send(&bed, &hand, &holder, proto::Side::Prefill);
+    send(&bed, &hand, &holder, proto::Side::Decode);
+    pass(store);
+    assert_eq!(
+        booked_on(store).0,
+        [1.0, 1.0],
+        "holder occupies sole decode slot"
+    );
+
+    let frame = sent(&later, proto::Side::Prefill, 0);
+    lifecycle::dispatched(store, &hand, &frame, after_ttl + Duration::from_secs(1))
+        .expect("late prefill dispatch reads");
+    pass(store);
+    assert_eq!(
+        booked_on(store).0,
+        [2.0, 1.0],
+        "revived prefill holds only prefill capacity"
+    );
+
+    let _ticket = ticket_of(&pair_answered(&bed, arrival(3), false));
+    let named = session.take_named();
+    assert_eq!(
+        named,
+        [holder.id.0],
+        "revived decode_later prefill is not evicted for decode capacity it does not hold"
+    );
+
+    let bed = one_each_bed(full_document([4, 1]));
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let session = session_of(store, GATEWAY);
+    let (later, _) = pair_of(&bed, 1, true);
+    let sides = store.sides(GATEWAY, later.id).expect("pair on file");
+    let after_ttl = sides.record.dispatch_deadline + Duration::from_secs(1);
+    assert_eq!(store.expire(after_ttl).len(), 1);
+    let frame = sent(&later, proto::Side::Prefill, 0);
+    lifecycle::dispatched(store, &hand, &frame, after_ttl + Duration::from_secs(1))
+        .expect("late prefill dispatch reads");
+    let _issue = call_decode(&bed, later.id, 16);
+    pass(store);
+    assert_eq!(
+        booked_on(store).0,
+        [1.0, 1.0],
+        "decode call recounts decode"
+    );
+    let _ticket = ticket_of(&pair_answered(&bed, arrival(2), false));
+    assert_eq!(
+        session.take_named(),
+        [later.id.0],
+        "recounted decode restores decode preemption eligibility"
+    );
+
+    let bed = one_each_bed(full_document([1, 4]));
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let session = session_of(store, GATEWAY);
+    let (later, _) = pair_of(&bed, 1, true);
+    let sides = store.sides(GATEWAY, later.id).expect("pair on file");
+    let after_ttl = sides.record.dispatch_deadline + Duration::from_secs(1);
+    assert_eq!(store.expire(after_ttl).len(), 1);
+    let frame = sent(&later, proto::Side::Prefill, 0);
+    lifecycle::dispatched(store, &hand, &frame, after_ttl + Duration::from_secs(1))
+        .expect("late prefill dispatch reads");
+    pass(store);
+    let _ticket = ticket_of(&pair_answered(&bed, arrival(2), false));
+    assert_eq!(
+        session.take_named(),
+        [later.id.0],
+        "revived decode_later prefill still frees prefill capacity"
     );
 }
 
@@ -899,7 +1152,6 @@ fn a_late_fallback_decode_replay_that_panics_on_issue_does_not_bind_first_worker
                 "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
             },
             "scheduler": {
-                "mode": "enforce",
                 "retry_after_s": { "min": 1, "max": 2 },
                 "size": 8,
                 "queues": [
@@ -1347,6 +1599,390 @@ fn a_filed_again_issued_decode_clears_its_replayed_credit_past_an_intervening_re
             swept_booked_on(store, t_replay),
             (vec![0.0, 0.0], 0),
             "by_release={by_release}: ending filed-again issued decode drops decode limit used back to 0.0"
+        );
+    }
+}
+
+#[derive(Debug)]
+struct PanicOnPrefillReplay(Arc<AtomicBool>);
+
+impl Lifecycle for PanicOnPrefillReplay {
+    fn on_decision_issued(&self, lease: &Lease, _: &Decision) {
+        assert!(
+            !(lease.side == Side::Prefill && self.0.load(Ordering::Relaxed)),
+            "simulated panic in prefill issue replay callback"
+        );
+    }
+
+    fn hears(&self) -> EventSet {
+        EventSet::LEASE
+    }
+}
+
+impl Picker for PanicOnPrefillReplay {
+    fn name(&self) -> &'static str {
+        "panic-on-prefill-replay"
+    }
+
+    fn pick(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &[u32],
+        scores: &[f32],
+        band: TieBand,
+        out: &mut Targets,
+    ) {
+        Random.pick(facts, candidates, kept, scores, band, out);
+    }
+}
+
+#[test]
+fn a_chosen_decode_replay_that_panics_on_prefill_issue_keeps_another_requests_credit() {
+    use crate::store::LeaseState;
+
+    for panics in [true, false] {
+        let armed = Arc::new(AtomicBool::new(false));
+        let mut document = PolicySpec::pair_presets(TURNS, TURNS).expect("the pair");
+        document.generation = 1;
+        document
+            .profiles
+            .get_mut("prefill")
+            .expect("prefill profile")
+            .pick = "panic-on-prefill-replay".into();
+        let written = serde_json::json!({
+            "load_limits": {
+                "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+                "decode": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }],
+            },
+            "scheduler": {
+                "retry_after_s": { "min": 1, "max": 2 },
+                "size": 8,
+                "queues": [
+                    { "priority": -1, "size": 8, "timeout_ms": 1000, "can_preempt": true },
+                    { "priority": -11, "size": 8, "timeout_ms": 1000, "preemptible": "before_first_byte" },
+                ],
+            },
+        });
+        let admission = serde_json::from_value(written).expect("well-formed admission");
+        document.admissions.insert("batch".to_owned(), admission);
+        document.bindings[0].admission = Some("batch".to_owned());
+        let mut catalog = StageRegistry::builtin().holding_requests();
+        let flag = Arc::clone(&armed);
+        catalog
+            .picker("panic-on-prefill-replay", move || {
+                Box::new(PanicOnPrefillReplay(Arc::clone(&flag)))
+            })
+            .expect("a free name");
+        let spec =
+            AppliedSpec::validate_in(&document, &catalog, &[]).expect("the document validates");
+        let store = Arc::new(MemoryStore::new());
+        let objects = holder(&store);
+        store.apply(spec).expect("above the unbound start");
+        side_member(&store, &objects, "p0", Role::Prefill, None);
+        let decode_worker = side_member(&store, &objects, "d0", Role::Decode, None);
+        MemoryStore::set_term(&store, 1);
+        let bed = (store, objects);
+        let (store, _) = &bed;
+        let hand = open(store, GATEWAY);
+
+        let t0 = Instant::now() + Duration::from_secs(1);
+        let (first, first_decode) = file_pair_at(&bed, 1, true, t0);
+        assert!(first_decode.is_none(), "first decode starts chosen");
+        let sides = store.sides(GATEWAY, first.id).expect("pair on file");
+        let t_expire = sides.record.dispatch_deadline + Duration::from_secs(1);
+        assert_eq!(store.expire(t_expire).len(), 1, "first pair expires");
+        assert_eq!(swept_booked_on(store, t_expire), (vec![0.0, 0.0], 0));
+
+        let t_live = t_expire + Duration::from_secs(1);
+        let (live, live_decode) = file_pair_at(&bed, 2, false, t_live);
+        assert_eq!(
+            live_decode.expect("live decode issued").booked,
+            decode_worker
+        );
+        for side in [proto::Side::Prefill, proto::Side::Decode] {
+            lifecycle::dispatched(store, &hand, &sent(&live, side, 0), t_live)
+                .expect("the frame reads");
+        }
+        assert_eq!(
+            swept_booked_on(store, t_live),
+            (vec![1.0, 1.0], 0),
+            "live request occupies 1 decode send on the shared rank"
+        );
+
+        let t_replay = t_live + Duration::from_secs(1);
+        armed.store(panics, Ordering::Relaxed);
+        lifecycle::dispatched(
+            store,
+            &hand,
+            &sent(&first, proto::Side::Decode, 0),
+            t_replay,
+        )
+        .expect("the frame reads");
+        armed.store(false, Ordering::Relaxed);
+        assert_eq!(
+            store.stats().lifecycle_faults,
+            u64::from(panics),
+            "panics={panics}"
+        );
+        let replayed = store.sides(GATEWAY, first.id).expect("replayed on file");
+        assert_eq!(
+            replayed.decode.expect("decode side").state,
+            LeaseState::Dispatched { at: t_replay }
+        );
+        assert_eq!(
+            swept_booked_on(store, t_replay),
+            (vec![1.0, 2.0], 0),
+            "panics={panics}: chosen-decode replay must count dispatch exactly once"
+        );
+
+        let ended = given_up(&first, proto::Side::Decode, decode_worker);
+        completed(store, &hand, &ended).expect("the frame reads");
+        assert_eq!(
+            swept_booked_on(store, t_replay),
+            (vec![1.0, 1.0], 0),
+            "panics={panics}: completing replayed decode must not deduct the other live request's credit"
+        );
+
+        let live_done = given_up(&live, proto::Side::Decode, decode_worker);
+        completed(store, &hand, &live_done).expect("the frame reads");
+        assert_eq!(
+            swept_booked_on(store, t_replay),
+            (vec![1.0, 0.0], 0),
+            "panics={panics}: completing the live decode returns decode credit to 0.0"
+        );
+    }
+}
+
+#[test]
+fn a_late_decode_first_dispatch_revives_only_decode_preemption_credit_until_prefill_dispatches() {
+    let bed = one_each_bed(full_document([1, 4]));
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let session = session_of(store, GATEWAY);
+
+    let (revived, decode) = pair_of(&bed, 1, false);
+    assert!(decode.is_some(), "decode issued with prefill");
+    assert_eq!(kept_outs(store), 1, "offer kept after filing");
+    let sides = store.sides(GATEWAY, revived.id).expect("pair on file");
+    let after_ttl = sides.record.dispatch_deadline + Duration::from_secs(1);
+    assert_eq!(store.expire(after_ttl).len(), 1, "pair expires");
+    assert_eq!(kept_outs(store), 0, "expiry drops offer");
+    pass(store);
+
+    let (holder, holder_decode) = pair_of(&bed, 2, false);
+    assert!(holder_decode.is_some(), "holder decode issued");
+    send(&bed, &hand, &holder, proto::Side::Prefill);
+    send(&bed, &hand, &holder, proto::Side::Decode);
+    pass(store);
+    assert_eq!(booked_on(store).0, [1.0, 1.0]);
+
+    let t_revive = after_ttl + Duration::from_secs(1);
+    lifecycle::dispatched(
+        store,
+        &hand,
+        &sent(&revived, proto::Side::Decode, 0),
+        t_revive,
+    )
+    .expect("late decode-first dispatch reads");
+    pass(store);
+    assert_eq!(kept_outs(store), 2, "revived pair is listed");
+    assert_eq!(
+        booked_on(store).0,
+        [1.0, 2.0],
+        "decode-first revival holds only decode capacity while prefill waits"
+    );
+
+    let _ticket = ticket_of(&pair_answered(&bed, arrival(3), false));
+    assert_eq!(
+        session.take_named(),
+        [holder.id.0],
+        "prefill arrival must not evict decode-first revived pair while its prefill still waits"
+    );
+
+    let bed = one_each_bed(full_document([1, 4]));
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let session = session_of(store, GATEWAY);
+    let (revived, decode) = pair_of(&bed, 1, false);
+    let decode = decode.expect("decode issued with prefill");
+    let sides = store.sides(GATEWAY, revived.id).expect("pair on file");
+    let after_ttl = sides.record.dispatch_deadline + Duration::from_secs(1);
+    assert_eq!(store.expire(after_ttl).len(), 1);
+    let t_revive = after_ttl + Duration::from_secs(1);
+    lifecycle::dispatched(
+        store,
+        &hand,
+        &sent(&revived, proto::Side::Decode, 0),
+        t_revive,
+    )
+    .expect("late decode-first dispatch reads");
+    lifecycle::dispatched(
+        store,
+        &hand,
+        &sent(&revived, proto::Side::Prefill, 0),
+        t_revive + Duration::from_millis(100),
+    )
+    .expect("subsequent prefill dispatch reads");
+    pass(store);
+    assert_eq!(
+        booked_on(store).0,
+        [1.0, 1.0],
+        "prefill dispatch restores prefill capacity"
+    );
+    let ticket = ticket_of(&pair_answered(&bed, arrival(2), false));
+    assert_eq!(
+        session.take_named(),
+        [revived.id.0],
+        "prefill dispatch restores revived pair to the prefill eviction listing"
+    );
+    completed(
+        store,
+        &hand,
+        &given_up(&revived, proto::Side::Prefill, revived.booked),
+    )
+    .expect("revived prefill ends");
+    completed(
+        store,
+        &hand,
+        &given_up(&revived, proto::Side::Decode, decode.booked),
+    )
+    .expect("revived decode ends");
+    assert_eq!(counted_out(store), Some(1));
+    assert_eq!(turned(store, GATEWAY), [ticket]);
+    assert_eq!(kept_outs(store), 0);
+
+    let bed = one_each_bed(full_document([4, 1]));
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let session = session_of(store, GATEWAY);
+    let (revived, _) = pair_of(&bed, 1, false);
+    let sides = store.sides(GATEWAY, revived.id).expect("pair on file");
+    let after_ttl = sides.record.dispatch_deadline + Duration::from_secs(1);
+    assert_eq!(store.expire(after_ttl).len(), 1);
+    lifecycle::dispatched(
+        store,
+        &hand,
+        &sent(&revived, proto::Side::Decode, 0),
+        after_ttl + Duration::from_secs(1),
+    )
+    .expect("late decode-first dispatch reads");
+    pass(store);
+    assert_eq!(booked_on(store).0, [0.0, 1.0]);
+    let _ticket = ticket_of(&pair_answered(&bed, arrival(2), false));
+    assert_eq!(
+        session.take_named(),
+        [revived.id.0],
+        "decode-first revival keeps decode preemption eligibility"
+    );
+}
+
+#[test]
+fn a_restored_waiting_pair_filed_by_prefill_clears_its_decode_credit_past_an_intervening_report() {
+    use crate::{
+        service::controller::hello_pages::{
+            restore,
+            tests::{counted, page, sided},
+        },
+        store::LeaseState,
+    };
+
+    for by_release in [false, true] {
+        let store = Arc::new(MemoryStore::new());
+        let objects = holder(&store);
+        store
+            .apply(full_document([4, 1]))
+            .expect("above the unbound start");
+        let prefill_worker = side_member(&store, &objects, "p0", Role::Prefill, None);
+        let decode_worker = side_member(&store, &objects, "d0", Role::Decode, None);
+        MemoryStore::set_term(&store, 1);
+        let decode_key = objects.read_row(decode_worker).expect("row").facts.key;
+        let bed = (store, objects);
+        let (store, _) = &bed;
+        let hand = open(store, GATEWAY);
+
+        let t_warm = Instant::now();
+        let (warm, _) = file_pair_at(&bed, 99, false, t_warm);
+        lifecycle::released(store, &hand, &a_released(warm.id.0)).expect("warmup release reads");
+        assert_eq!(swept_booked_on(store, t_warm), (vec![0.0, 0.0], 0));
+
+        let t_restore = t_warm + Duration::from_secs(1);
+        let mut prefill_page = sided(1, proto::Side::Prefill);
+        prefill_page.worker_id = prefill_worker.0;
+        prefill_page.dispatched = false;
+        let mut decode_page = sided(1, proto::Side::Decode);
+        decode_page.worker_id = decode_worker.0;
+        decode_page.dispatched = false;
+        let mut pages = counted(2, 0);
+        pages
+            .page(&page(vec![prefill_page, decode_page], true))
+            .expect("the page reads");
+        for step in pages.steps() {
+            assert_eq!(
+                restore(store, &hand, |_, _| true, step, t_restore),
+                2,
+                "waiting pair restored into remembered"
+            );
+        }
+        assert!(store.sides(GATEWAY, LeaseId(1)).is_none());
+        assert_eq!(swept_booked_on(store, t_restore), (vec![0.0, 0.0], 0));
+
+        let t_report = t_restore + Duration::from_secs(1);
+        let mut report = one_rank_load(0, 0.0, 0.0);
+        report.sampled_at = Some(t_report);
+        let loads = LoadSnapshot::from_loads_for_test(vec![(decode_key, report)]);
+        store.with_snapshot(|world| world.applied().reported(&loads, t_report));
+
+        let t_prefill = t_report + Duration::from_secs(1);
+        let prefill_sent = proto::Dispatched {
+            lease_id: 1,
+            side: proto::Side::Prefill.into(),
+            target_index: 0,
+            since_decision_micros: 0,
+        };
+        lifecycle::dispatched(store, &hand, &prefill_sent, t_prefill).expect("the frame reads");
+        assert_eq!(
+            swept_booked_on(store, t_prefill),
+            (vec![1.0, 1.0], 0),
+            "by_release={by_release}: prefill replay counts decode at t_prefill"
+        );
+
+        let t_decode = t_prefill + Duration::from_millis(100);
+        if by_release {
+            let release = proto::Released {
+                side: proto::Side::Decode.into(),
+                reason: Reason::Abandoned.into(),
+                ..a_released(1)
+            };
+            lifecycle::released(store, &hand, &release).expect("the frame reads");
+        } else {
+            let decode_sent = proto::Dispatched {
+                lease_id: 1,
+                side: proto::Side::Decode.into(),
+                target_index: 0,
+                since_decision_micros: 0,
+            };
+            lifecycle::dispatched(store, &hand, &decode_sent, t_decode).expect("the frame reads");
+            let sides = store.sides(GATEWAY, LeaseId(1)).expect("pair on file");
+            assert_eq!(
+                sides.decode.expect("decode side").state,
+                LeaseState::Dispatched { at: t_decode }
+            );
+            let ended = proto::Completed {
+                side: proto::Side::Decode.into(),
+                status: 499,
+                class: Class::Cancelled.into(),
+                ttft_micros: 0,
+                tokens_in: 0,
+                tokens_out: 0,
+                ..a_completed(1, decode_worker)
+            };
+            completed(store, &hand, &ended).expect("the frame reads");
+        }
+        assert_eq!(
+            swept_booked_on(store, t_decode),
+            (vec![1.0, 0.0], 0),
+            "by_release={by_release}: ending decode counted at t_prefill clears its credit past report at t_report"
         );
     }
 }

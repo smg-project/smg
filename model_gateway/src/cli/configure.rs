@@ -203,16 +203,6 @@ impl CliArgs {
         })
     }
 
-    fn determine_connection_mode(worker_urls: &[String]) -> ConnectionMode {
-        worker_urls
-            .iter()
-            .find_map(|url| match ConnectionMode::from_url(url) {
-                mode @ (Some(ConnectionMode::Zmq) | Some(ConnectionMode::Grpc)) => mode,
-                _ => None,
-            })
-            .unwrap_or(ConnectionMode::Http)
-    }
-
     fn selected_discovery_provider(&self) -> Option<DiscoveryProvider> {
         if self.discovery.service_discovery {
             Some(DiscoveryProvider::Kubernetes)
@@ -299,12 +289,15 @@ impl CliArgs {
             .integrations
             .mesh_peer_urls
             .iter()
+            .filter(|url| !crate::config::is_mesh_peer_name(url))
             .map(|url| {
                 url.parse::<std::net::SocketAddr>()
-                    .map_err(|e| ConfigError::InvalidValue {
+                    .ok()
+                    .filter(|peer| peer.port() != 0)
+                    .ok_or_else(|| ConfigError::InvalidValue {
                         field: "mesh_peer_urls".to_string(),
                         value: url.clone(),
-                        reason: format!("invalid socket address: {e}"),
+                        reason: "expected ip:port or host:port".to_string(),
                     })
             })
             .collect::<ConfigResult<Vec<_>>>()?;
@@ -982,37 +975,6 @@ impl CliArgs {
             || self.discovery.slurm_partition.is_some()
     }
 
-    /// In the order the flags list them (encode, prefill, decode for the disaggregated modes): the
-    /// first url that declares a wire protocol decides the connection mode.
-    fn startup_worker_urls(mode: &RoutingMode) -> Vec<String> {
-        match mode {
-            RoutingMode::Regular { worker_urls }
-            | RoutingMode::OpenAI { worker_urls }
-            | RoutingMode::Anthropic { worker_urls }
-            | RoutingMode::Gemini { worker_urls } => worker_urls.clone(),
-            RoutingMode::PrefillDecode {
-                prefill_urls,
-                decode_urls,
-                ..
-            } => prefill_urls
-                .iter()
-                .map(|(url, _)| url.clone())
-                .chain(decode_urls.iter().cloned())
-                .collect(),
-            RoutingMode::EncodePrefillDecode {
-                encode_urls,
-                prefill_urls,
-                decode_urls,
-                ..
-            } => encode_urls
-                .iter()
-                .chain(prefill_urls.iter())
-                .map(|(url, _)| url.clone())
-                .chain(decode_urls.iter().cloned())
-                .collect(),
-        }
-    }
-
     /// Over ZMQ the EngineCore handshake carries no engine identity, so the runtime cannot be
     /// probed and must be declared; HTTP/gRPC keep auto-detection (None).
     fn startup_worker_runtime_type(&self, connection_mode: ConnectionMode) -> Option<RuntimeType> {
@@ -1058,7 +1020,7 @@ impl CliArgs {
         if self.is_sglang_epd() {
             ConnectionMode::Grpc
         } else {
-            Self::determine_connection_mode(&Self::startup_worker_urls(mode))
+            mode.connection_mode()
         }
     }
 
@@ -1147,6 +1109,18 @@ impl CliArgs {
         self.validate_flag_formats()?;
         self.warn_ignored_companions(&prefill_urls, &encode_urls);
 
+        let supplied_worker_urls = if self.routing.grand_central_address.is_some() {
+            self.routing
+                .worker_urls
+                .iter()
+                .chain(encode_urls.iter().map(|(url, _)| url))
+                .chain(prefill_urls.iter().map(|(url, _)| url))
+                .chain(self.workers.decode.iter())
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mode = self.routing_mode(prefill_urls, encode_urls);
         let routing = self.routing_part(mode)?;
         let metrics = Some(MetricsConfig {
@@ -1186,7 +1160,8 @@ impl CliArgs {
             .prefill_engine_count(self.routing.prefill_engine_count)
             .decode_engine_count(self.routing.decode_engine_count)
             .encode_engine_count(self.routing.encode_engine_count)
-            .zmq_startup_timeout_secs(self.routing.zmq_startup_timeout_secs)
+            .maybe_zmq_startup_timeout_secs(self.routing.zmq_startup_timeout_secs)
+            .supplied_worker_urls(supplied_worker_urls)
             .host(&self.routing.host)
             .port(self.routing.port)
             .pd_readiness(self.pd_readiness_config())
@@ -1199,6 +1174,7 @@ impl CliArgs {
             .stream_body_stall_timeout_secs(self.serving.stream_body_stall_timeout_secs)
             .header_read_timeout_secs(self.serving.header_read_timeout_secs)
             .idle_connection_timeout_secs(self.serving.idle_connection_timeout_secs)
+            .http2_connection_window_bytes(self.serving.http2_connection_window_bytes)
             .max_connections(self.serving.max_connections)
             .enable_responses_websocket(self.serving.enable_responses_websocket)
             .admin_max_connections(self.serving.admin_max_connections)
@@ -1406,6 +1382,8 @@ impl CliArgs {
         };
 
         let mesh_server_config = self.build_mesh_server_config()?;
+        let mut mesh_peer_names = self.integrations.mesh_peer_urls.clone();
+        mesh_peer_names.retain(|peer| crate::config::is_mesh_peer_name(peer));
 
         Ok(ServerConfig {
             router_config,
@@ -1419,6 +1397,7 @@ impl CliArgs {
             shutdown_settle_secs: self.serving.shutdown_settle_secs,
             control_plane_auth,
             mesh_server_config,
+            mesh_peer_names,
             webrtc_bind_addr: self.integrations.webrtc_bind_addr,
             webrtc_stun_server: self.integrations.webrtc_stun_server.clone(),
             secret_sources: self.integrations.secret_sources,

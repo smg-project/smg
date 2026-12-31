@@ -49,14 +49,15 @@ pub(crate) struct RankCredit {
     lanes: [DispatchLane; DISPATCH_LANES],
 }
 
-/// The top bit marks an estimate, so either size is held under 2^31 (a larger one as the largest
-/// under it).
+/// The top bit marks an estimate and the next one a send counted ahead of its dispatch, so either
+/// size is held under 2^30 (a larger one as the largest under it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SendSize(u32);
 
 impl SendSize {
     const ESTIMATE: u32 = 1 << 31;
-    const MOST: u32 = Self::ESTIMATE - 1;
+    const EARLY: u32 = 1 << 30;
+    const MOST: u32 = Self::EARLY - 1;
 
     /// One of no tokens stated no size: it is held as an estimate of none.
     pub(crate) const fn stated(tokens: u32) -> Self {
@@ -87,6 +88,20 @@ impl SendSize {
         }
     }
 
+    /// The worker cannot hold such a send yet, so no estimate of its queue does.
+    pub(crate) const fn early(self) -> Self {
+        Self(self.0 | Self::EARLY)
+    }
+
+    const fn is_early(self) -> bool {
+        self.0 & Self::EARLY != 0
+    }
+
+    /// Of `tokens`, as sized and as early as this one.
+    pub(crate) const fn cut_to(self, tokens: u32) -> Self {
+        Self(self.0 & !Self::MOST | tokens)
+    }
+
     const fn is_unsized(self) -> bool {
         self.0 & Self::ESTIMATE != 0
     }
@@ -95,7 +110,7 @@ impl SendSize {
         if self.is_unsized() {
             0
         } else {
-            self.0
+            self.read()
         }
     }
 
@@ -107,7 +122,6 @@ impl SendSize {
         }
     }
 
-    #[cfg(feature = "in-process")]
     pub(crate) const fn read(self) -> u32 {
         self.0 & Self::MOST
     }
@@ -206,6 +220,7 @@ struct Fold {
     estimates: u64,
     sends: u32,
     unsized_sends: u16,
+    early: bool,
 }
 
 impl Fold {
@@ -221,6 +236,7 @@ impl Fold {
         self.unsized_sends = self
             .unsized_sends
             .wrapping_add(u16::from(size.is_unsized()));
+        self.early |= size.is_early();
     }
 }
 
@@ -291,7 +307,7 @@ pub(crate) struct SentCredit {
 pub struct DispatchCounts {
     pub requests: u32,
     /// The sends' prompt tokens, summed: each one's stated count or, where it stated none, its
-    /// text's bytes over four, each held under 2^31.
+    /// text's bytes over four, each held under 2^30.
     pub tokens: u64,
 }
 
@@ -342,7 +358,6 @@ impl RankCredit {
         self.record_with(at_micros, size, |_| {});
     }
 
-    #[cfg(feature = "controller")]
     #[inline(always)]
     pub(crate) fn record_ahead(
         &self,
@@ -593,6 +608,72 @@ impl RankCredit {
         self.counts_behind(&held)
     }
 
+    /// [`Self::counts_through`] `rel`, how many of its tokens an estimate of `cap` tokens that
+    /// arrived at `hi` holds too, and where it can hold any, the sends of no stated size. Where no
+    /// held send is as old as `hi`, the counts are read with no lock and the rest is 0; else the
+    /// three are one state of the row, read under every lane's lock.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn counts_reconciling_single(
+        &self,
+        rel: u64,
+        hi: u64,
+        cap: u64,
+        counts_early: bool,
+    ) -> (DispatchCounts, u64, u16) {
+        let counts = self.counts_through(rel);
+        if self.release_from.load(Ordering::Acquire) > hi {
+            return (counts, 0, 0);
+        }
+        let mut held_lanes = self.lock_lanes();
+        if self.release_from.load(Ordering::Acquire) <= rel {
+            self.released_through().fetch_max(rel, Ordering::SeqCst);
+            self.release_held(&mut held_lanes, rel);
+        }
+        let counts = self.counts_behind(&self.held_word());
+        let unsized_sends = self.unsized_held.load(Ordering::Relaxed);
+        if counts.tokens == 0 {
+            return (counts, 0, unsized_sends);
+        }
+        let holds = |at_micros: u64, early: bool| at_micros <= hi && (counts_early || !early);
+        let (mut eligible, mut all_folds_eligible) = (0u64, true);
+        if !self.folds_idle() {
+            let folds = self.folds.lock();
+            for fold in [folds.first, folds.second] {
+                if fold.stands() {
+                    if holds(fold.newest_micros, fold.early) {
+                        eligible =
+                            eligible.saturating_add(fold.tokens.saturating_add(fold.estimates));
+                    } else {
+                        all_folds_eligible = false;
+                    }
+                }
+            }
+        }
+        let mut sends = held_lanes.iter().flat_map(|lane| &lane.0);
+        let all_lanes_eligible = sends.all(|&(at, size)| holds(at, size.is_early()));
+        if all_folds_eligible && all_lanes_eligible {
+            return (counts, counts.tokens.min(cap), unsized_sends);
+        }
+        if eligible < cap {
+            'lanes: for lane in &held_lanes {
+                for &(at_micros, size) in &lane.0 {
+                    if at_micros > hi {
+                        break;
+                    }
+                    if holds(at_micros, size.is_early()) {
+                        eligible = eligible.saturating_add(u64::from(size.read()));
+                    }
+                    if eligible >= cap {
+                        break 'lanes;
+                    }
+                }
+            }
+        }
+        let shared = eligible.min(cap).min(counts.tokens);
+        (counts, shared, unsized_sends)
+    }
+
     #[inline(always)]
     pub(crate) fn sent_through(&self, through_micros: u64) -> SentCredit {
         if self.reaches(through_micros) {
@@ -729,7 +810,7 @@ impl RankCredit {
     /// before taking any lane lock and re-checking under all lane locks. A reload changing
     /// `delay_micros` refreshes the cutoff for the same publication (shrinking it resets count).
     /// An older generation keeps `told_delay` and `told_gen`, advancing only newer publications.
-    #[cfg(feature = "controller")]
+    #[cfg(feature = "in-process")]
     pub(crate) fn count_behind(
         &self,
         publication: u64,

@@ -8,9 +8,9 @@ use std::collections::BTreeMap;
 use smg_grand_central::document::{
     BestParams, BestWithTemperatureParams, BindingSpec, Bounds, BucketParams, CanarySpec, Capacity,
     CostMargin, FilterSpec, FilterStage, HasRoomParams, HeaderMatch, IndexSpec, KeySourceSpec,
-    LeastCostParams, Match, OverloadSpec, PickSpec, PickStage, PolicySpec, ProfileNames,
-    ProfileSpec, ResidentWorkParams, RoutingKeySpec, ScoreSpec, ScoreStage, SessionsSpec,
-    SignalSpec, API_VERSION,
+    LeastCostParams, Match, OverloadSpec, PeerReadSpec, PickSpec, PickStage, PolicySpec,
+    ProfileNames, ProfileSpec, ResidentWorkParams, RoutingKeySpec, ScoreSpec, ScoreStage,
+    SessionsSpec, SignalSpec, API_VERSION,
 };
 
 fn read(rest: &str) -> PolicySpec {
@@ -205,6 +205,15 @@ fn an_index_entry_starts_from_its_default_and_takes_a_field_by_assignment() {
         (kind, ttl_s, max_size, sweep_s),
         (stated.kind, stated.ttl_s, 4_096, stated.sweep_s)
     );
+}
+
+#[test]
+fn peer_reads_start_from_their_default_and_take_a_field_by_assignment() {
+    let mut reads = PeerReadSpec::default();
+    reads.min_tokens = 16_384;
+    let spec =
+        read("index: {'*': {peer_reads: {min_tokens: 16384}}}\nprofiles: {p: {pick: random}}");
+    assert_eq!(spec.index["*"].peer_reads, Some(reads));
 }
 
 #[test]

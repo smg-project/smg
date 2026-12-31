@@ -50,15 +50,16 @@ impl SglangScheduler for SglangService {
         &self,
         request: Request<sg::GenerateRequest>,
     ) -> Result<Response<Self::GenerateStream>, Status> {
+        let trace_headers = trace_context::trace_headers(request.metadata());
         if !request.get_ref().prepared_control.is_empty() {
-            return super::native::generate(&self.state, request.into_inner()).map(Response::new);
+            return super::native::generate(&self.state, request.into_inner(), trace_headers)
+                .map(Response::new);
         }
         if self.state.managed_config.is_some() && requires_managed_control(request.get_ref()) {
             return Err(Status::failed_precondition(
                 "prepared-input metadata is required",
             ));
         }
-        let trace_headers = trace_context::trace_headers(request.metadata());
         let stream = generate::generate(
             &self.state,
             request.into_inner(),

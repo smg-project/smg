@@ -5,7 +5,10 @@
 use std::{
     collections::HashMap,
     future::Future,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc, Mutex, PoisonError,
+    },
 };
 
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -36,15 +39,14 @@ use openai_protocol::{
     worker::ProviderType,
     UNKNOWN_MODEL_ID,
 };
-use smg_data_connector::MemoryConfig;
 use smg_external_router::spec_for_provider;
-use smg_grand_central::engine::{LentList, Phase};
+use smg_grand_central::engine::{LentList, ModelLists, Phase};
 use smg_worker::identity::basic::ConnectionMode;
 use tracing::{debug, info, warn};
 
 use crate::{
     app_context::AppContext,
-    config::RoutingMode,
+    config::{HistoryBackend, RoutingMode},
     middleware::TenantRequestMeta,
     policies::PolicyRegistry,
     routers::{
@@ -111,6 +113,8 @@ const ROUTER_FAMILIES: [RouterFamily; 5] = [
     },
 ];
 
+const HTTP_PD_FAMILY: usize = 2;
+const GRPC_REGULAR_FAMILY: usize = 3;
 const HTTP_REGULAR_FAMILY: usize = 4;
 
 /// `router` is `None` while the id names a router that is not mounted.
@@ -123,6 +127,8 @@ pub struct Gateway {
     worker_registry: Arc<WorkerRegistry>,
     routers: ArcSwap<HashMap<RouterId, Arc<dyn RouterTrait>>>,
     family_routers: ArcSwap<[Option<Arc<dyn RouterTrait>>; ROUTER_FAMILIES.len()]>,
+    /// Bit `i` is set once `ROUTER_FAMILIES[i]` has registered.
+    mounted_families: Arc<AtomicU8>,
     default_router: ArcSwapOption<DefaultRouter>,
     /// Serializes `register_router` and `set_default_router`: interleaved, they could leave the
     /// default without a mounted router. Requests never take it.
@@ -142,6 +148,7 @@ impl Gateway {
             worker_registry,
             routers: ArcSwap::from_pointee(HashMap::new()),
             family_routers: ArcSwap::from_pointee(std::array::from_fn(|_| None)),
+            mounted_families: Arc::new(AtomicU8::new(0)),
             default_router: ArcSwapOption::empty(),
             mounts: Mutex::new(()),
             enable_igw: false,
@@ -154,11 +161,6 @@ impl Gateway {
     /// for routing keys and placement.
     pub fn with_policies(mut self, policies: Arc<PolicyRegistry>) -> Self {
         self.policies = Some(policies);
-        self
-    }
-
-    fn with_thread_bounds(mut self, memory: &MemoryConfig) -> Self {
-        self.threads = MessageThreads::from_config(memory);
         self
     }
 
@@ -185,16 +187,21 @@ impl Gateway {
     ) -> Result<Arc<Self>, String> {
         let memory = config.router_config.memory.unwrap_or_default();
         memory.validate()?;
-        info!(
-            "Message threads: at most {} turns, retention {}",
-            memory.max_responses,
-            memory
-                .retention()
-                .map_or_else(|| "none".to_string(), |r| format!("{} s", r.as_secs()))
-        );
         let mut gateway = Self::new(app_context.worker_registry.clone())
-            .with_policies(app_context.policy_registry.clone())
-            .with_thread_bounds(&memory);
+            .with_policies(app_context.policy_registry.clone());
+        gateway.threads = if config.router_config.history_backend == HistoryBackend::None {
+            info!("Message threads: not kept (history backend none)");
+            MessageThreads::keeping_none()
+        } else {
+            info!(
+                "Message threads: at most {} turns, retention {}",
+                memory.max_responses,
+                memory
+                    .retention()
+                    .map_or_else(|| "none".to_string(), |r| format!("{} s", r.as_secs()))
+            );
+            MessageThreads::from_config(&memory)
+        };
         gateway.enable_igw = config.router_config.enable_igw;
         let gateway = Arc::new(gateway);
 
@@ -224,6 +231,7 @@ impl Gateway {
         if gateway.router_count() == 0 {
             return Err("No routers could be initialized".to_string());
         }
+        gateway.hand_lists();
         Ok(gateway)
     }
 
@@ -274,6 +282,8 @@ impl Gateway {
                 next[index] = Some(Arc::clone(&router));
                 next
             });
+            self.mounted_families
+                .fetch_or(1 << index, Ordering::Release);
         }
 
         match &*self.default_router.load() {
@@ -299,6 +309,19 @@ impl Gateway {
 
     pub fn router_count(&self) -> usize {
         self.routers.load().len()
+    }
+
+    pub(crate) fn hand_lists(&self) {
+        if let Some(engine) = self.policies.as_deref().and_then(|p| p.engine()) {
+            engine.set_lists(self.single_lists());
+        }
+    }
+
+    pub(crate) fn single_lists(&self) -> Arc<dyn ModelLists> {
+        Arc::new(SingleLists(
+            Arc::clone(&self.worker_registry),
+            Arc::clone(&self.mounted_families),
+        ))
     }
 
     fn family_weights(
@@ -1026,6 +1049,13 @@ impl RouterTrait for Gateway {
             Ok(model) => model,
             Err(response) => return response,
         };
+        let normalized_meta;
+        let tenant_meta = if lora_model.is_some() {
+            normalized_meta = tenant_meta.clone().with_extension(lora::NormalizedChatBase);
+            &normalized_meta
+        } else {
+            tenant_meta
+        };
         let model_id = lora_model.as_deref().unwrap_or(model_id);
         let route = "/v1/chat/completions";
         let hb = |r| self.handback(Some(r), tenant_meta, model_id, route, body.stream);
@@ -1631,6 +1661,37 @@ impl std::fmt::Debug for Gateway {
             .field("enable_igw", &self.enable_igw)
             .field("workers_count", &self.worker_registry.get_all().len())
             .finish()
+    }
+}
+
+#[derive(Debug)]
+struct SingleLists(Arc<WorkerRegistry>, Arc<AtomicU8>);
+
+impl ModelLists for SingleLists {
+    // Cell warm-up is not wired here; first use (or upkeep for models with load limits) fills the cell.
+    fn lists_of(&self, _: &str, _: &mut dyn FnMut(LentList<'_>)) {}
+
+    fn pools_of(&self, model: &str, hand: &mut dyn FnMut(Phase, &[LentList<'_>])) {
+        let mounted = self.1.load(Ordering::Acquire);
+        let has = |family: usize| mounted & (1 << family) != 0;
+        // While the HTTP pair router is mounted, token counts hold on `HttpPrefill` under
+        // `Phase::Single` even after the last prefill leaves; handled with pairs.
+        if has(HTTP_PD_FAMILY) || (!has(HTTP_REGULAR_FAMILY) && !has(GRPC_REGULAR_FAMILY)) {
+            return;
+        }
+        let snapshot = self.0.get_canonical_routing_snapshot(model);
+        if snapshot.is_empty() || !snapshot.pool(RoutingPool::External).is_empty() {
+            return;
+        }
+        let http = has(HTTP_REGULAR_FAMILY) && !snapshot.pool(RoutingPool::HttpRegular).is_empty();
+        let grpc =
+            has(GRPC_REGULAR_FAMILY) && !snapshot.pool(RoutingPool::GrpcPipelineRegular).is_empty();
+        let pool = match (http, grpc) {
+            (true, false) => RoutingPool::HttpRegular,
+            (false, true) => RoutingPool::GrpcPipelineRegular,
+            _ => return,
+        };
+        hand(Phase::Single, &[snapshot.lent(pool)]);
     }
 }
 

@@ -2804,3 +2804,275 @@ async fn on_failure_runs_when_cancel_lands_before_retry_begin_attempt() {
         "on_failure must run when begin_attempt stops a retry after a failed attempt"
     );
 }
+
+#[test]
+fn workflow_context_attempt_defaults_to_zero_outside_engine_and_preserves_struct_layout() {
+    let instance_id = WorkflowInstanceId::new();
+    let ctx = WorkflowContext::new(instance_id, TestWorkflowData::default());
+    assert_eq!(ctx.attempt(), 0);
+
+    let literal = WorkflowContext {
+        instance_id,
+        data: TestWorkflowData::default(),
+    };
+    assert_eq!(literal.attempt(), 0);
+    let WorkflowContext {
+        instance_id: unpacked_id,
+        data: _,
+    } = literal;
+    assert_eq!(unpacked_id, instance_id);
+}
+
+#[tokio::test]
+async fn workflow_context_attempt_advances_across_retries_and_matches_hooks() {
+    struct RecordingStep {
+        seen_execute: Arc<std::sync::Mutex<Vec<u32>>>,
+        seen_other_instance: Arc<std::sync::Mutex<Vec<u32>>>,
+        seen_success: Arc<AtomicU32>,
+        succeed_on: u32,
+    }
+
+    #[async_trait::async_trait]
+    impl StepExecutor<TestWorkflowData> for RecordingStep {
+        async fn execute(
+            &self,
+            context: &mut WorkflowContext<TestWorkflowData>,
+        ) -> WorkflowResult<StepResult> {
+            let attempt = context.attempt();
+            self.seen_execute.lock().unwrap().push(attempt);
+            let other =
+                WorkflowContext::new(WorkflowInstanceId::new(), TestWorkflowData::default());
+            self.seen_other_instance
+                .lock()
+                .unwrap()
+                .push(other.attempt());
+            if attempt >= self.succeed_on {
+                Ok(StepResult::Success)
+            } else {
+                Err(WorkflowError::StepFailed {
+                    step_id: StepId::new("record"),
+                    message: format!("retry after attempt {attempt}"),
+                })
+            }
+        }
+
+        async fn on_success(
+            &self,
+            context: &WorkflowContext<TestWorkflowData>,
+        ) -> WorkflowResult<()> {
+            self.seen_success.store(context.attempt(), Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let seen_execute = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_other_instance = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_success = Arc::new(AtomicU32::new(0));
+    let seen_run_if = Arc::new(AtomicU32::new(99));
+    let run_if_probe = Arc::clone(&seen_run_if);
+
+    let engine: WorkflowEngine<TestWorkflowData> = WorkflowEngine::new();
+    let workflow = WorkflowDefinition::new("attempt_progress", "Attempt Progress").add_step(
+        StepDefinition::new(
+            "record",
+            "Record Attempt",
+            Arc::new(RecordingStep {
+                seen_execute: Arc::clone(&seen_execute),
+                seen_other_instance: Arc::clone(&seen_other_instance),
+                seen_success: Arc::clone(&seen_success),
+                succeed_on: 3,
+            }),
+        )
+        .run_if(move |ctx| {
+            run_if_probe.store(ctx.attempt(), Ordering::SeqCst);
+            true
+        })
+        .with_retry(RetryPolicy {
+            max_attempts: 3,
+            backoff: BackoffStrategy::Fixed(Duration::ZERO),
+        }),
+    );
+
+    let instance_id = started(&engine, workflow).await.unwrap();
+    let state = engine
+        .wait_for_terminal_state(instance_id, "attempt_progress", Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    assert_eq!(state.status, WorkflowStatus::Completed);
+    assert_eq!(seen_run_if.load(Ordering::SeqCst), 0);
+    assert_eq!(*seen_execute.lock().unwrap(), vec![1, 2, 3]);
+    assert_eq!(*seen_other_instance.lock().unwrap(), vec![0, 0, 0]);
+    assert_eq!(seen_success.load(Ordering::SeqCst), 3);
+    assert_eq!(state.step_states[&StepId::new("record")].attempt, 3);
+    assert_eq!(state.context.attempt(), 0);
+}
+
+#[tokio::test]
+async fn workflow_context_attempt_in_on_failure_reports_last_failed_attempt() {
+    struct AlwaysFailRecordingStep {
+        seen_execute: Arc<std::sync::Mutex<Vec<u32>>>,
+        seen_failure: Arc<AtomicU32>,
+    }
+
+    #[async_trait::async_trait]
+    impl StepExecutor<TestWorkflowData> for AlwaysFailRecordingStep {
+        async fn execute(
+            &self,
+            context: &mut WorkflowContext<TestWorkflowData>,
+        ) -> WorkflowResult<StepResult> {
+            self.seen_execute.lock().unwrap().push(context.attempt());
+            Err(WorkflowError::StepFailed {
+                step_id: StepId::new("fail_step"),
+                message: "transient".into(),
+            })
+        }
+
+        async fn on_failure(
+            &self,
+            context: &WorkflowContext<TestWorkflowData>,
+            _error: &WorkflowError,
+        ) -> WorkflowResult<()> {
+            self.seen_failure.store(context.attempt(), Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let seen_execute = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_failure = Arc::new(AtomicU32::new(0));
+    let engine: WorkflowEngine<TestWorkflowData> = WorkflowEngine::new();
+    let workflow = WorkflowDefinition::new("fail_attempt", "Fail Attempt").add_step(
+        StepDefinition::new(
+            "fail_step",
+            "Always Fail",
+            Arc::new(AlwaysFailRecordingStep {
+                seen_execute: Arc::clone(&seen_execute),
+                seen_failure: Arc::clone(&seen_failure),
+            }),
+        )
+        .with_retry(RetryPolicy {
+            max_attempts: 2,
+            backoff: BackoffStrategy::Fixed(Duration::ZERO),
+        }),
+    );
+
+    let instance_id = started(&engine, workflow).await.unwrap();
+    let state = engine
+        .wait_for_terminal_state(instance_id, "fail_attempt", Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    assert_eq!(state.status, WorkflowStatus::Failed);
+    assert_eq!(*seen_execute.lock().unwrap(), vec![1, 2]);
+    assert_eq!(seen_failure.load(Ordering::SeqCst), 2);
+
+    let cancelled_execute = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let cancelled_failure = Arc::new(AtomicU32::new(0));
+    let store = CancelAfterTheStepsRead {
+        inner: InMemoryStore::new(),
+        reads: Arc::new(AtomicU32::new(0)),
+        cancel_on_read: 2,
+    };
+    let cancel_engine: WorkflowEngine<TestWorkflowData, CancelAfterTheStepsRead> =
+        WorkflowEngine::with_store(store);
+    let cancel_workflow = WorkflowDefinition::new("cancel_attempt", "Cancel Attempt").add_step(
+        StepDefinition::new(
+            "fail_step",
+            "Cancelled Before Retry",
+            Arc::new(AlwaysFailRecordingStep {
+                seen_execute: Arc::clone(&cancelled_execute),
+                seen_failure: Arc::clone(&cancelled_failure),
+            }),
+        )
+        .with_retry(RetryPolicy {
+            max_attempts: 3,
+            backoff: BackoffStrategy::Fixed(Duration::ZERO),
+        }),
+    );
+    let cancel_wf_id = cancel_workflow.id.clone();
+    cancel_engine.register_workflow(cancel_workflow).unwrap();
+    let cancel_id = cancel_engine
+        .start_workflow(cancel_wf_id, TestWorkflowData::default())
+        .await
+        .unwrap();
+    let cancel_state = cancel_engine
+        .wait_for_terminal_state(cancel_id, "cancel_attempt", Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    assert_eq!(cancel_state.status, WorkflowStatus::Cancelled);
+    assert_eq!(*cancelled_execute.lock().unwrap(), vec![1]);
+    assert_eq!(cancelled_failure.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn workflow_context_attempt_stays_isolated_across_parallel_steps() {
+    let seen_fast = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_slow = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let slow_on_attempt_2 = Arc::new(Notify::new());
+    let fast_reread = Arc::new(Notify::new());
+
+    let fast_log = Arc::clone(&seen_fast);
+    let fast_wait = Arc::clone(&slow_on_attempt_2);
+    let fast_done = Arc::clone(&fast_reread);
+    let fast_step = wfaas::FunctionStep::new(move |ctx: &mut WorkflowContext<TestWorkflowData>| {
+        let log = Arc::clone(&fast_log);
+        let wait = Arc::clone(&fast_wait);
+        let done = Arc::clone(&fast_done);
+        Box::pin(async move {
+            let before = ctx.attempt();
+            wait.notified().await;
+            tokio::task::yield_now().await;
+            let after = ctx.attempt();
+            log.lock().unwrap().extend([before, after]);
+            done.notify_one();
+            Ok(StepResult::Success)
+        })
+    });
+
+    let slow_log = Arc::clone(&seen_slow);
+    let slow_ready = Arc::clone(&slow_on_attempt_2);
+    let slow_release = Arc::clone(&fast_reread);
+    let slow_step = wfaas::FunctionStep::new(move |ctx: &mut WorkflowContext<TestWorkflowData>| {
+        let log = Arc::clone(&slow_log);
+        let ready = Arc::clone(&slow_ready);
+        let release = Arc::clone(&slow_release);
+        Box::pin(async move {
+            let attempt = ctx.attempt();
+            log.lock().unwrap().push(attempt);
+            if attempt == 2 {
+                ready.notify_one();
+                release.notified().await;
+                log.lock().unwrap().push(ctx.attempt());
+            }
+            if attempt < 3 {
+                Err(WorkflowError::StepFailed {
+                    step_id: StepId::new("slow"),
+                    message: format!("attempt {attempt}"),
+                })
+            } else {
+                Ok(StepResult::Success)
+            }
+        })
+    });
+
+    let engine: WorkflowEngine<TestWorkflowData> = WorkflowEngine::new();
+    let workflow = WorkflowDefinition::new("parallel_attempts", "Parallel Attempts")
+        .add_step(StepDefinition::new("fast", "Fast", Arc::new(fast_step)))
+        .add_step(
+            StepDefinition::new("slow", "Slow", Arc::new(slow_step)).with_retry(RetryPolicy {
+                max_attempts: 3,
+                backoff: BackoffStrategy::Fixed(Duration::ZERO),
+            }),
+        );
+
+    let instance_id = started(&engine, workflow).await.unwrap();
+    let state = engine
+        .wait_for_terminal_state(instance_id, "parallel_attempts", Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    assert_eq!(state.status, WorkflowStatus::Completed);
+    assert_eq!(*seen_fast.lock().unwrap(), vec![1, 1]);
+    assert_eq!(*seen_slow.lock().unwrap(), vec![1, 2, 2, 3]);
+}

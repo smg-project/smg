@@ -1,11 +1,15 @@
-use std::{cell::Cell, sync::atomic::Ordering};
+use std::sync::atomic::Ordering;
 
-use super::{hold::Asker, request::PlaceRequest, Loaded};
+use super::{
+    hold::Asker,
+    request::{BandCell, PlaceRequest},
+    Loaded,
+};
 use crate::engine::{decision_engine::Request, view::Identity};
 
 /// Keep the band in the request's cell for one call. Drop clears it on every exit.
 pub(super) struct MadeBand<'r> {
-    made: &'r Cell<Option<i32>>,
+    made: &'r BandCell,
     #[cfg(feature = "follower")]
     cut: bool,
 }

@@ -90,6 +90,7 @@ impl Qwen3VLVisionSpec {
         grid_t: usize,
         temporal_patch_size: usize,
         sample_fps: f64,
+        frame_count: Option<usize>,
     ) -> Vec<f64> {
         let sampling = sampling.filter(|sampling| {
             sampling.source_fps.is_finite()
@@ -111,13 +112,20 @@ impl Qwen3VLVisionSpec {
                     })
                     .collect()
             }
-            None => (0..grid_t)
-                .map(|group| {
-                    (group as f64 * temporal_patch_size as f64
-                        + (temporal_patch_size as f64 - 1.0) / 2.0)
-                        / sample_fps
-                })
-                .collect(),
+            None => {
+                let last = frame_count.and_then(|count| count.checked_sub(1));
+                (0..grid_t)
+                    .map(|group| {
+                        let mut first = group * temporal_patch_size;
+                        let mut end = first + temporal_patch_size - 1;
+                        if let Some(last) = last {
+                            first = first.min(last);
+                            end = end.min(last);
+                        }
+                        (first as f64 + end as f64) / 2.0 / sample_fps
+                    })
+                    .collect()
+            }
         }
     }
 
@@ -151,17 +159,54 @@ impl Qwen3VLVisionSpec {
         Ok(Some(tokens))
     }
 
+    /// Effective sampling rate for one video item when frame indices are unavailable, preferring
+    /// the decoder-recorded rate over the static preprocessor config default.
+    fn item_sample_fps(
+        item: Option<&MediaItemInfo>,
+        preprocessor_config: Option<&PreProcessorConfig>,
+    ) -> f64 {
+        item.and_then(|info| info.video_sample_fps)
+            .filter(|fps| fps.is_finite() && *fps > 0.0)
+            .unwrap_or_else(|| Self::sample_fps(preprocessor_config))
+    }
+
+    /// Computes per-video temporal-group timestamps across every video item in `preprocessed`.
+    fn video_group_timestamps(
+        metadata: &ModelMetadata,
+        preprocessed: &PreprocessedEncoderInputs,
+        media: &[MediaItemInfo],
+        preprocessor_config: Option<&PreProcessorConfig>,
+    ) -> Option<Vec<Vec<f64>>> {
+        if preprocessed.feature_token_counts.is_empty() {
+            return None;
+        }
+        let temporal_patch_size = Self::temporal_patch_size(metadata, preprocessor_config);
+        let mut timestamps = Vec::with_capacity(preprocessed.feature_token_counts.len());
+        for item in 0..preprocessed.feature_token_counts.len() {
+            let grid_t = Self::video_grid_t(preprocessed, item).filter(|&t| t > 0)?;
+            let info = media.get(item);
+            let sample_fps = Self::item_sample_fps(info, preprocessor_config);
+            timestamps.push(Self::group_timestamps(
+                info.and_then(|info| info.video_sampling.as_ref()),
+                grid_t,
+                temporal_patch_size,
+                sample_fps,
+                info.and_then(|info| info.video_frame_count),
+            ));
+        }
+        Some(timestamps)
+    }
+
     fn video_replacements(
         &self,
         metadata: &ModelMetadata,
         preprocessed: &PreprocessedEncoderInputs,
-        sampling: &[Option<&VideoSamplingInfo>],
+        media: &[MediaItemInfo],
         preprocessor_config: Option<&PreProcessorConfig>,
     ) -> RegistryResult<Vec<PromptReplacement>> {
         let pad_token_id = Self::video_pad_token_id(metadata)?;
         let placeholder_token = self.placeholder_token_for(metadata, Modality::Video)?;
         let temporal_patch_size = Self::temporal_patch_size(metadata, preprocessor_config);
-        let sample_fps = Self::sample_fps(preprocessor_config);
         preprocessed
             .feature_token_counts
             .iter()
@@ -169,11 +214,14 @@ impl Qwen3VLVisionSpec {
             .map(|(item, &num_tokens)| {
                 let per_frame = match Self::video_grid_t(preprocessed, item) {
                     Some(grid_t) => {
+                        let info = media.get(item);
+                        let sample_fps = Self::item_sample_fps(info, preprocessor_config);
                         let timestamps = Self::group_timestamps(
-                            sampling.get(item).copied().flatten(),
+                            info.and_then(|info| info.video_sampling.as_ref()),
                             grid_t,
                             temporal_patch_size,
                             sample_fps,
+                            info.and_then(|info| info.video_frame_count),
                         );
                         Self::per_frame_video_tokens(
                             metadata,
@@ -208,7 +256,7 @@ impl ModelProcessorSpec for Qwen3VLVisionSpec {
         let id = metadata.model_id.to_ascii_lowercase();
         let model_type = metadata.config_model_type();
         let is_qwen3_vl = id.contains("qwen3") && id.contains("vl")
-            || model_type.is_some_and(|mt| mt == "qwen3_vl");
+            || model_type.is_some_and(|mt| mt == "qwen3_vl" || mt == "qwen3_vl_moe");
         let is_qwen3_5 = id.contains("qwen3.5")
             || id.contains("qwen3.6")
             || model_type.is_some_and(|mt| mt == "qwen3_5" || mt == "qwen3_5_moe");
@@ -337,19 +385,23 @@ impl ModelProcessorSpec for Qwen3VLVisionSpec {
     ) -> RegistryResult<Vec<PromptReplacement>> {
         match modality {
             Modality::Video => {
-                let sampling: Vec<Option<&VideoSamplingInfo>> = media
-                    .iter()
-                    .map(|item| item.video_sampling.as_ref())
-                    .collect();
-                self.video_replacements(
-                    metadata,
-                    preprocessed,
-                    &sampling,
-                    Some(preprocessor_config),
-                )
+                self.video_replacements(metadata, preprocessed, media, Some(preprocessor_config))
             }
             _ => self.prompt_replacements_for(metadata, preprocessed, modality),
         }
+    }
+
+    fn video_timestamps(
+        &self,
+        metadata: &ModelMetadata,
+        preprocessed: &PreprocessedEncoderInputs,
+        media: &[MediaItemInfo],
+        preprocessor_config: &PreProcessorConfig,
+    ) -> RegistryResult<Option<Vec<Option<Vec<f64>>>>> {
+        Ok(
+            Self::video_group_timestamps(metadata, preprocessed, media, Some(preprocessor_config))
+                .map(|clips| clips.into_iter().map(Some).collect()),
+        )
     }
 
     /// The reference video processor picks `trunc(duration x 2)` frames, at least 4 and at
@@ -541,6 +593,7 @@ mod tests {
                 source_fps: 24.0,
                 frame_indices: vec![0, 8, 15, 23],
             }),
+            ..MediaItemInfo::default()
         }];
         let preprocessed = test_preprocessed_with_tokens(&[ImageSize::new(320, 256)], &[160])
             .with_extra(
@@ -567,6 +620,7 @@ mod tests {
                 source_fps: 10.0,
                 frame_indices: vec![0, 10, 20],
             }),
+            ..MediaItemInfo::default()
         }];
         let replacements = spec
             .prompt_replacements_with_media(
@@ -960,5 +1014,182 @@ mod tests {
                 text: "<0.2 seconds>".to_string(),
             }
         );
+    }
+
+    #[test]
+    fn qwen3_vl_video_timestamps_match_sampled_frames_and_trailing_repeat() {
+        let tokenizer = video_tokenizer();
+        let registry = ModelRegistry::new();
+        let preprocessor_config = PreProcessorConfig::from_json(
+            r#"{"patch_size":16,"temporal_patch_size":2,"merge_size":2,"fps":2}"#,
+        )
+        .expect("video preprocessor config");
+
+        for model_type in [
+            "qwen3_vl",
+            "qwen3_vl_moe",
+            "qwen3_5",
+            "qwen3_5_moe",
+            "cosmos3_omni",
+        ] {
+            let config = video_config(model_type);
+            let metadata = ModelMetadata {
+                model_id: "served-model",
+                tokenizer: &tokenizer,
+                config: &config,
+            };
+            let spec = registry.lookup(&metadata).expect("qwen3_vl family spec");
+            assert_eq!(spec.name(), "qwen3_vl", "model_type={model_type}");
+
+            // Two videos with distinct temporal grid lengths (grid_t=2 and grid_t=3, where the
+            // second has an odd 5 sampled frames so the trailing group repeats frame 60).
+            let preprocessed = test_preprocessed_with_tokens(
+                &[ImageSize::new(320, 256), ImageSize::new(320, 256)],
+                &[160, 240],
+            )
+            .with_extra(
+                "video_grid_thw",
+                ModelSpecificValue::int_2d(vec![2, 16, 20, 3, 16, 20], 2, 3),
+            );
+            let media = [
+                MediaItemInfo {
+                    video_sampling: Some(VideoSamplingInfo {
+                        source_fps: 24.0,
+                        frame_indices: vec![0, 8, 15, 23],
+                    }),
+                    ..MediaItemInfo::default()
+                },
+                MediaItemInfo {
+                    video_sampling: Some(VideoSamplingInfo {
+                        source_fps: 30.0,
+                        frame_indices: vec![0, 15, 30, 45, 60],
+                    }),
+                    ..MediaItemInfo::default()
+                },
+            ];
+            let timestamps = spec
+                .video_timestamps(&metadata, &preprocessed, &media, &preprocessor_config)
+                .unwrap()
+                .expect("timestamped video family emits timestamps");
+            assert_eq!(timestamps.len(), 2);
+            assert_eq!(
+                timestamps[0],
+                Some(vec![
+                    (0.0 + 8.0 / 24.0) / 2.0,
+                    (15.0 / 24.0 + 23.0 / 24.0) / 2.0
+                ])
+            );
+            assert_eq!(timestamps[1], Some(vec![0.25, 1.25, 2.0]));
+        }
+
+        // Without sampling metadata, falls back to the clip's effective sample_fps when provided,
+        // or the preprocessor default otherwise (matching both prompt stamps and video_timestamps).
+        let config = video_config("qwen3_vl");
+        let metadata = ModelMetadata {
+            model_id: "Qwen/Qwen3-VL-8B-Instruct",
+            tokenizer: &tokenizer,
+            config: &config,
+        };
+        let spec = registry.lookup(&metadata).expect("qwen3_vl spec");
+        let preprocessed = test_preprocessed_with_tokens(&[ImageSize::new(320, 256)], &[160])
+            .with_extra(
+                "video_grid_thw",
+                ModelSpecificValue::int_2d(vec![2, 16, 20], 1, 3),
+            );
+        let fallback = spec
+            .video_timestamps(&metadata, &preprocessed, &[], &preprocessor_config)
+            .unwrap()
+            .expect("fallback timestamps");
+        assert_eq!(fallback, vec![Some(vec![0.25, 1.25])]);
+
+        // 1-second clip rate-resampled to min_frames=4 (4 fps) without frame indices.
+        let resampled_media = [MediaItemInfo {
+            video_sampling: None,
+            video_sample_fps: Some(4.0),
+            video_frame_count: Some(4),
+        }];
+        let resampled_ts = spec
+            .video_timestamps(
+                &metadata,
+                &preprocessed,
+                &resampled_media,
+                &preprocessor_config,
+            )
+            .unwrap()
+            .expect("rate-resampled timestamps");
+        assert_eq!(resampled_ts, vec![Some(vec![0.125, 0.625])]);
+        let replacements = spec
+            .prompt_replacements_with_media(
+                &metadata,
+                &preprocessed,
+                Modality::Video,
+                &resampled_media,
+                &preprocessor_config,
+            )
+            .unwrap();
+        let mut expected = group("0.1", 80);
+        expected.extend(group("0.6", 80));
+        assert_eq!(replacements[0].tokens, expected);
+
+        // Odd 5-frame clip over 2.7s (sample_fps = 5/2.7): final group repeats frame 4 -> 2.16s.
+        let five_frame_batch = test_preprocessed_with_tokens(&[ImageSize::new(320, 256)], &[240])
+            .with_extra(
+                "video_grid_thw",
+                ModelSpecificValue::int_2d(vec![3, 16, 20], 1, 3),
+            );
+        let odd_resampled_media = [MediaItemInfo {
+            video_sampling: None,
+            video_sample_fps: Some(5.0 / 2.7),
+            video_frame_count: Some(5),
+        }];
+        let odd_ts = spec
+            .video_timestamps(
+                &metadata,
+                &five_frame_batch,
+                &odd_resampled_media,
+                &preprocessor_config,
+            )
+            .unwrap()
+            .expect("odd-length rate-resampled timestamps");
+        assert_eq!(odd_ts.len(), 1);
+        let odd_values = odd_ts[0].as_ref().expect("clip timestamps");
+        assert_eq!(odd_values.len(), 3);
+        for (&actual, expected_val) in odd_values.iter().zip([0.27_f64, 1.35, 2.16]) {
+            assert!(
+                (actual - expected_val).abs() < 1e-12,
+                "expected {expected_val}, got {actual}"
+            );
+        }
+        let odd_replacements = spec
+            .prompt_replacements_with_media(
+                &metadata,
+                &five_frame_batch,
+                Modality::Video,
+                &odd_resampled_media,
+                &preprocessor_config,
+            )
+            .unwrap();
+        let mut odd_expected = group(&format!("{:.1}", odd_values[0]), 80);
+        odd_expected.extend(group(&format!("{:.1}", odd_values[1]), 80));
+        odd_expected.extend(group("2.2", 80));
+        assert_eq!(odd_replacements[0].tokens, odd_expected);
+
+        // Qwen2-VL / Qwen2.5-VL do not emit per-frame video_timestamps.
+        for legacy_model_type in ["qwen2_vl", "qwen2_5_vl"] {
+            let legacy_config = video_config(legacy_model_type);
+            let legacy_metadata = ModelMetadata {
+                model_id: "Qwen/Qwen2.5-VL-3B-Instruct",
+                tokenizer: &tokenizer,
+                config: &legacy_config,
+            };
+            let legacy_spec = registry.lookup(&legacy_metadata).expect("qwen_vl spec");
+            assert_eq!(legacy_spec.name(), "qwen_vl");
+            assert_eq!(
+                legacy_spec
+                    .video_timestamps(&legacy_metadata, &preprocessed, &[], &preprocessor_config)
+                    .unwrap(),
+                None
+            );
+        }
     }
 }

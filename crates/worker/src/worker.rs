@@ -158,7 +158,7 @@ impl std::fmt::Display for ConnectionMode {
 /// premature removal of workers that haven't been locally verified.
 ///
 /// Uses `#[repr(u8)]` with explicit discriminants so atomic storage
-/// (`AtomicU8`) and wire compatibility do not depend on enum ordering.
+/// (one byte) and wire compatibility do not depend on enum ordering.
 #[repr(u8)]
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default, schemars::JsonSchema,
@@ -377,13 +377,13 @@ impl ProviderType {
     pub fn from_url(url: &str) -> Option<Self> {
         let host = url::Url::parse(url).ok()?.host_str()?.to_lowercase();
 
-        if host.ends_with("openai.com") {
+        if host_matches_domain(&host, "openai.com") {
             Some(Self::OpenAI)
-        } else if host.ends_with("x.ai") {
+        } else if host_matches_domain(&host, "x.ai") {
             Some(Self::XAI)
-        } else if host.ends_with("anthropic.com") {
+        } else if host_matches_domain(&host, "anthropic.com") {
             Some(Self::Anthropic)
-        } else if host.ends_with("googleapis.com") {
+        } else if host_matches_domain(&host, "googleapis.com") {
             Some(Self::Gemini)
         } else {
             None
@@ -417,7 +417,7 @@ impl ProviderType {
             Some(Self::Gemini)
         } else if model_lower.starts_with("claude") {
             Some(Self::Anthropic)
-        } else if model_lower.starts_with("gpt")
+        } else if (model_lower.starts_with("gpt") && !is_gpt_oss_model(&model_lower))
             || model_lower.starts_with("o1")
             || model_lower.starts_with("o3")
         {
@@ -426,6 +426,22 @@ impl ProviderType {
             None
         }
     }
+}
+
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    let h = host.strip_suffix('.').unwrap_or(host);
+    let p = h.strip_suffix(domain);
+    h == domain || p.is_some_and(|p| p.len() > 1 && p.ends_with('.'))
+}
+
+/// True when any `/` or `:` segment starts with `gpt-oss` at a token boundary.
+pub fn is_gpt_oss_model(model: &str) -> bool {
+    model.split(['/', ':']).any(|s| {
+        let b = s.as_bytes();
+        b.len() >= 7
+            && b[..7].eq_ignore_ascii_case(b"gpt-oss")
+            && matches!(b.get(7), None | Some(b'-' | b'_' | b'.' | b'0'..=b'9'))
+    })
 }
 
 impl std::fmt::Display for ProviderType {
@@ -532,6 +548,11 @@ pub enum WorkerModels {
     Multi(Vec<ModelCard>),
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WORKER_MODELS_FIND_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl WorkerModels {
     /// Returns `true` if this is a wildcard (accepts any model).
     pub fn is_wildcard(&self) -> bool {
@@ -564,6 +585,8 @@ impl WorkerModels {
             Self::Multi(cards) => {
                 let mut alias_match = None;
                 for card in cards {
+                    #[cfg(test)]
+                    WORKER_MODELS_FIND_SCANS.with(|c| c.set(c.get() + 1));
                     if card.id == id {
                         return Some(card);
                     }
@@ -633,12 +656,12 @@ impl JsonSchema for WorkerModels {
 }
 
 /// When the gateway hands a worker's engine a grammar: only when the request
-/// asks for one (a forced tool choice or a JSON response format), which every
-/// worker does unless told otherwise, or on every turn, for a model trained
-/// to be read through one. Set on the worker spec, as the `constrained_decoding`
-/// worker label, or reported by the engine's servicer in server info; the spec
-/// wins over the labels, and a configured label over a discovered one
-/// ([`ConstrainedDecoding::of`]).
+/// asks for one (a forced tool choice, a strict tool the model may call, or a
+/// JSON response format), which every worker does unless told otherwise, or on
+/// every turn, for a model trained to be read through one. Set on the worker
+/// spec, as the `constrained_decoding` worker label, or reported by the engine's
+/// servicer in server info; the spec wins over the labels, and a configured
+/// label over a discovered one ([`ConstrainedDecoding::of`]).
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default, schemars::JsonSchema,
 )]
@@ -697,24 +720,27 @@ impl ConstrainedDecoding {
 
 /// The vocabulary of structural-tag nodes a worker's grammar compiler
 /// takes, from its `structural_tag_vocabulary` label: the current one unless
-/// the label says `older`, for a compiler that predates the `optional`,
-/// `plus` and `star` nodes and refuses a tag that carries one. The tables'
-/// tags go to such a worker spelled without them, the same language, which
-/// every compiler takes; a worker without the label gets the tag as the
-/// table built it.
+/// the label says `older`, for an xgrammar before 0.1.34 (0.1.33 added
+/// `optional`, `plus`, `star` and `token`; 0.1.34 allows an unlimited element
+/// before a sequence's end). Tags go to such a worker spelled without
+/// `optional`, `plus`, `star` or words after an unlimited element (a `token`
+/// node stays as derived); a worker without the label gets the tag as built.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TagVocabulary {
     /// Every node the tables use.
     #[default]
     Current,
-    /// Without the `optional`, `plus` and `star` nodes; a `token` node stays
-    /// as derived.
+    /// Without `optional`, `plus`, `star` or words after an unlimited element;
+    /// a `token` node stays as derived.
     Older,
 }
 
 impl TagVocabulary {
     /// The worker label that carries it.
     pub const LABEL: &'static str = "structural_tag_vocabulary";
+    /// The label's value for [`Self::Current`], from an engine known to compile a strict tool's tag
+    /// under `auto`. It names the first xgrammar release that does; later ones report it too.
+    pub const XGRAMMAR_0_2_7: &'static str = "xgrammar-0.2.7";
     /// The label's value for [`Self::Older`].
     pub const OLDER: &'static str = "older";
 
@@ -1057,6 +1083,12 @@ impl WorkerSpec {
         }
     }
 
+    /// The provider the spec names, else the one its URL names.
+    pub fn reached_provider(&self) -> Option<ProviderType> {
+        let named = self.provider.clone();
+        named.or_else(|| ProviderType::from_url(&self.url))
+    }
+
     /// Whether [`Self::url`] carries a rank: it is the spec's base
     /// ([`Self::dp_base_url`]), an `@` and digits, as a registration writes
     /// a rank's address beside its base. In any other address an `@` and
@@ -1225,6 +1257,50 @@ impl std::fmt::Display for GrpcPolicyRefusal {
 
 impl std::error::Error for GrpcPolicyRefusal {}
 
+/// Why a gRPC connect failed: refused by this process, or failed dialing or awaiting the engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineConnectError {
+    /// Refused by this process (before a dial, or by its send policy after one); never charged.
+    NotDialed(String),
+    /// Failed dialing or awaiting the engine (refused socket, timeout, TLS, transport); charged.
+    Failed(String),
+}
+
+impl EngineConnectError {
+    pub fn not_dialed(reason: impl std::fmt::Display) -> Self {
+        Self::NotDialed(reason.to_string())
+    }
+
+    pub fn failed(reason: impl std::fmt::Display) -> Self {
+        Self::Failed(reason.to_string())
+    }
+
+    /// Unwraps a boxed [`EngineConnectError`], or classifies any other error as [`Self::Failed`].
+    pub fn from_boxed(error: Box<dyn std::error::Error + Send + Sync>) -> Self {
+        error
+            .downcast::<Self>()
+            .map_or_else(|other| Self::Failed(other.to_string()), |typed| *typed)
+    }
+}
+
+impl std::fmt::Display for EngineConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::NotDialed(reason) | Self::Failed(reason)) = self;
+        f.write_str(reason)
+    }
+}
+
+impl std::error::Error for EngineConnectError {}
+
+/// Primary HTTP/2 transport transitions reported on an [`EngineDial`] channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportState {
+    Connected,
+    Failed,
+}
+/// May do only one of the three things that the README lists, then return: "The transport hook of a gRPC channel".
+pub type TransportStateHook = Arc<dyn Fn(TransportState) + Send + Sync>;
+
 /// The live transport policy and bearer key for every gRPC call. Debug output masks the key.
 #[derive(Clone, Default)]
 #[non_exhaustive]
@@ -1232,6 +1308,7 @@ pub struct EngineDial {
     api_key: Option<Arc<str>>,
     key_unsent: bool,
     policy: Option<Arc<dyn GrpcSendPolicy>>,
+    transport_hook: Option<TransportStateHook>,
 }
 
 impl EngineDial {
@@ -1247,6 +1324,16 @@ impl EngineDial {
 
     pub fn policy_guard(&self) -> Option<&Arc<dyn GrpcSendPolicy>> {
         self.policy.as_ref()
+    }
+
+    #[must_use]
+    pub fn with_transport_hook(mut self, hook: Option<TransportStateHook>) -> Self {
+        self.transport_hook = hook;
+        self
+    }
+
+    pub fn transport_hook(&self) -> Option<&TransportStateHook> {
+        self.transport_hook.as_ref()
     }
 
     // HTTP/2 allows an internal tab but no trailing whitespace.
@@ -1975,6 +2062,14 @@ pub struct SchedulerLoadSnapshot {
     #[serde(skip)]
     #[schemars(skip)]
     pub verdict_excluded: bool,
+    /// Prompt tokens without a first output across all clients (`prefill_pending_tokens`), copied
+    /// from a pushed `EngineLoad`. `WorkerMonitor` keeps it only when `alone` holds (`Some(0)` is
+    /// zero backlog; `None` is polled, omitted, multi-rank, or unattributable); excluded rows keep
+    /// their value on file while `LoadSnapshot::has_prefill_pending` skips them, and a newer poll
+    /// replaces the row with `None`. Never serialized.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub prefill_pending_tokens: Option<u32>,
 }
 
 impl SchedulerLoadSnapshot {
@@ -3159,7 +3254,7 @@ mod load_snapshot_tests {
     #[test]
     fn a_load_entry_takes_the_pinned_bytes() {
         assert_eq!(size_of::<Option<std::time::Instant>>(), 16);
-        assert_eq!(size_of::<SchedulerLoadSnapshot>(), 384);
+        assert_eq!(size_of::<SchedulerLoadSnapshot>(), 392);
     }
 
     /// A count the entry keeps from an older record is offered where the
@@ -3416,6 +3511,15 @@ mod debug_tests {
         }
         let bare = EngineDial::default();
         assert_eq!(bare.api_key(), None);
+        assert!(bare.transport_hook().is_none());
+        let observed = bare
+            .clone()
+            .with_transport_hook(Some(std::sync::Arc::new(|_| {})));
+        assert!(observed.transport_hook().is_some());
+        assert_eq!(
+            format!("{observed:?}"),
+            "EngineDial { api_key: None, key_unsent: false }"
+        );
         assert_eq!(
             format!("{bare:?}"),
             "EngineDial { api_key: None, key_unsent: false }"
@@ -3860,5 +3964,99 @@ mod prefill_work_tests {
         assert_eq!(rank.estimated_running_prefill_tokens, Some(16000.));
         rank.rebase_prefill_work(base + Duration::from_secs(2), base + Duration::from_secs(8));
         assert_eq!(rank.estimated_running_prefill_tokens, Some(0.));
+    }
+}
+
+#[cfg(test)]
+mod provider_type_tests {
+    use super::*;
+
+    #[test]
+    fn from_model_name_excludes_gpt_oss_while_keeping_openai_gpt_prefixes() {
+        for passthrough in [
+            "gpt-oss",
+            "gpt-oss-20b",
+            "gpt-oss-120b",
+            "GPT-OSS-20B",
+            "gpt-oss:20b",
+            "gpt-oss_20b",
+            "gpt-oss.20b",
+            "gpt-oss20b",
+            "gpt-oss/20b",
+            "openai/gpt-oss-120b",
+            "custom-local-model",
+        ] {
+            assert_eq!(
+                ProviderType::from_model_name(passthrough),
+                None,
+                "expected None for {passthrough}"
+            );
+        }
+        assert!(is_gpt_oss_model("GPT-OSS-20B"));
+        assert!(is_gpt_oss_model("openai/gpt-oss_20b"));
+        assert!(!is_gpt_oss_model("gpt-ossified"));
+        assert!(!is_gpt_oss_model("gpt-4o"));
+
+        for (model, expected) in [
+            ("gpt-4o", ProviderType::OpenAI),
+            ("gpt-5", ProviderType::OpenAI),
+            ("gpt-ossified", ProviderType::OpenAI),
+            ("o1-mini", ProviderType::OpenAI),
+            ("o3-mini", ProviderType::OpenAI),
+            ("grok-3", ProviderType::XAI),
+            ("claude-3-5-sonnet", ProviderType::Anthropic),
+            ("gemini-2.5-pro", ProviderType::Gemini),
+        ] {
+            assert_eq!(
+                ProviderType::from_model_name(model),
+                Some(expected),
+                "unexpected provider for {model}"
+            );
+        }
+    }
+
+    #[test]
+    fn from_url_requires_exact_or_dot_delimited_provider_domains() {
+        for unrelated in [
+            "https://api.box.ai",
+            "https://api.box.ai/v1",
+            "https://helix.ai",
+            "https://notopenai.com",
+            "https://myanthropic.com",
+            "https://evilgoogleapis.com",
+            "https://x.ai.example.com",
+            "https://.x.ai",
+            "http://internal-proxy:8000",
+        ] {
+            assert_eq!(
+                ProviderType::from_url(unrelated),
+                None,
+                "expected None for {unrelated}"
+            );
+        }
+
+        for (url, expected) in [
+            ("https://x.ai", ProviderType::XAI),
+            ("https://api.x.ai", ProviderType::XAI),
+            ("https://api.x.ai/v1", ProviderType::XAI),
+            ("https://us.api.x.ai", ProviderType::XAI),
+            ("https://API.X.AI", ProviderType::XAI),
+            ("https://api.x.ai.", ProviderType::XAI),
+            ("https://openai.com", ProviderType::OpenAI),
+            ("https://api.openai.com", ProviderType::OpenAI),
+            ("https://anthropic.com", ProviderType::Anthropic),
+            ("https://api.anthropic.com", ProviderType::Anthropic),
+            ("https://googleapis.com", ProviderType::Gemini),
+            (
+                "https://generativelanguage.googleapis.com",
+                ProviderType::Gemini,
+            ),
+        ] {
+            assert_eq!(
+                ProviderType::from_url(url),
+                Some(expected),
+                "unexpected provider for {url}"
+            );
+        }
     }
 }

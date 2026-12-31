@@ -157,5 +157,5 @@ Its first request still goes in that band: the idle record can reach the engine 
 ## What is not here yet
 
 - A controller runs one replica; a standby follows.
-- A cell runs single workers or prefill/decode pairs; `encode` workers (EPD), disaggregated roles under `controller` and a send `to` a pair worker follow.
+- A cell runs single workers, prefill/decode pairs, or encode/prefill/decode fleets; disaggregated roles under `controller` and a send `to` a pair worker follow.
 - No check yet holds the cells against the spec's schema, word by word.

@@ -12,7 +12,7 @@ use super::{
     LEASE_TAKEOVERS_TOTAL, MEMBERS_OUTSIDE_LIST, POLICY_FAULTS_HELP, POLICY_FAULTS_TOTAL,
     POLICY_SHADOW_DECISIONS_HELP, POLICY_SHADOW_DECISIONS_TOTAL, REPLICATION_LAG_SECONDS,
     REPLICATION_OFF, REPLICATION_RESTORES_ASKED_TOTAL, REPLICATION_SYNCED, SPEC_APPLY_TOTAL,
-    SPEC_FILE_DIFFERS, SPEC_GENERATION, SPEC_STORE_REFUSED, START_TIME_SECONDS, STATE,
+    SPEC_FILE_DIFFERS, SPEC_FILE_FAULT, SPEC_GENERATION, START_TIME_SECONDS, STATE,
     WORKER_HEALTH_CHECKS_TOTAL,
 };
 use crate::{
@@ -657,13 +657,13 @@ fn the_spec_series_render_once_a_source_is_bound() {
             format!("{SPEC_GENERATION} {generation}"),
             format!("{SPEC_APPLY_TOTAL}{{result=\"applied\"}} {applied}"),
             format!("{SPEC_APPLY_TOTAL}{{result=\"rejected\"}} {rejected}"),
-            format!("{SPEC_STORE_REFUSED} 0"),
         ] {
             assert!(
                 rendered.lines().any(|rendered| rendered == line),
                 "no line {line:?} in {rendered}"
             );
         }
+        assert!(!rendered.contains("spec_store_refused"), "{rendered}");
     };
     series(0, 0, 0);
     generations
@@ -679,47 +679,6 @@ fn the_spec_series_render_once_a_source_is_bound() {
         .apply(RANDOM.into(), Format::Yaml)
         .expect("a valid document");
     series(2, 2, 1);
-}
-
-#[test]
-fn a_scrape_renders_the_files_a_start_refused_until_an_apply_runs_above_them() {
-    use crate::{
-        document::operator::spec_store::{tests::name_of, SpecStore},
-        service::controller::policy::generations::{
-            tests::{LEAST_LOAD, RANDOM},
-            Format,
-        },
-    };
-
-    let dir = tempfile::tempdir().expect("a temp dir");
-    let unknown_filter = RANDOM.replace("healthy", "nowhere");
-    for (number, document) in [(4, RANDOM), (5, &unknown_filter), (6, &unknown_filter)] {
-        std::fs::write(dir.path().join(name_of(number, "yaml")), document).expect("the file");
-    }
-    let generations = Arc::new(Generations::new(
-        Arc::new(MemoryStore::new()),
-        Arc::new(crate::stages::StageRegistry::builtin()),
-    ));
-    let opened = SpecStore::open(dir.path().to_owned()).expect("the directory opens");
-    generations.bind_store(opened).expect("the store binds");
-    let metrics = Metrics::new();
-    metrics.spec(Arc::clone(&generations));
-    let refused = || {
-        let rendered = metrics.render(
-            || State::Leader,
-            &LoadTotals::default(),
-            &DecideStats::default(),
-            StoreStats::default,
-        );
-        line(&rendered, SPEC_STORE_REFUSED, "")
-    };
-    assert_eq!(refused(), Some(format!("{SPEC_STORE_REFUSED} 2")));
-    generations
-        .enforce("", LEAST_LOAD.into(), Format::Yaml)
-        .expect("no guard")
-        .ran
-        .expect("it runs");
-    assert_eq!(refused(), Some(format!("{SPEC_STORE_REFUSED} 0")));
 }
 
 #[test]
@@ -762,7 +721,7 @@ fn a_scrape_tells_whether_this_replicas_spec_file_differs_from_its_leaders() {
     leader
         .apply(RANDOM.into(), Format::Yaml)
         .expect("a valid document");
-    let told = leader.standing_sent().expect("a held document");
+    let told = leader.standing_sent();
     standby
         .following(&told)
         .expect("above its own")
@@ -776,6 +735,45 @@ fn a_scrape_tells_whether_this_replicas_spec_file_differs_from_its_leaders() {
         read(0),
         "a scrape that sampled a leader"
     );
+}
+
+#[test]
+fn a_scrape_tells_whether_this_replicas_spec_file_is_broken() {
+    use crate::{
+        service::controller::policy::generations::{tests::LEAST_LOAD, Format},
+        stages::StageRegistry,
+    };
+
+    let door = Arc::new(Generations::new(
+        Arc::new(MemoryStore::new()),
+        Arc::new(StageRegistry::builtin()),
+    ));
+    let metrics = Metrics::new();
+    metrics.spec(Arc::clone(&door));
+    let read = || {
+        let sample = || Sample {
+            state: State::Follower,
+            leads: false,
+            lag: None,
+            synced: false,
+            restores: 0,
+            takeovers: [0; 2],
+        };
+        let (loads, decides) = (LoadTotals::default(), DecideStats::default());
+        let rendered = metrics.render(sample, &loads, &decides, StoreStats::default);
+        line(&rendered, SPEC_FILE_FAULT, "")
+    };
+    let reads = |fault: u8| Some(format!("{SPEC_FILE_FAULT} {fault}"));
+    assert_eq!(read(), reads(0), "no spec file");
+    door.start_with(LEAST_LOAD.into(), Format::Yaml)
+        .expect("a valid document");
+    assert_eq!(read(), reads(0));
+    for broken in [None, Some(&b"{ no policy"[..])] {
+        door.shown(broken, Format::Yaml);
+        assert_eq!(read(), reads(1), "{broken:?}");
+        door.shown(Some(LEAST_LOAD.as_bytes()), Format::Yaml);
+        assert_eq!(read(), reads(0), "put right");
+    }
 }
 
 #[test]
@@ -800,7 +798,7 @@ fn a_standby_at_the_last_number_tells_a_file_that_differs() {
     leader
         .apply(with_line(RANDOM, u64::MAX), Format::Yaml)
         .expect("a valid document");
-    let told = leader.standing_sent().expect("a held document");
+    let told = leader.standing_sent();
     standby
         .following(&told)
         .expect("above its own")
@@ -967,7 +965,7 @@ pub(in crate::service::controller) fn shadowed(generation: u64) -> AppliedSpec {
     let twin = document.profiles.values().next().cloned();
     let twin = twin.expect("the preset's profile");
     document.profiles.insert("twin".into(), twin);
-    document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
+    document.bindings[0].compare = Some(ShadowSpec::Profile("twin".into()));
     document.generation = generation;
     AppliedSpec::validate(&document).expect("the document validates")
 }
@@ -1001,7 +999,7 @@ fn shadow_series(metrics: &Metrics, store: &MemoryStore) -> (String, [Option<u64
     );
     let kinds = ["agreed", "other-target", "other-outcome", "skipped"].map(|kind| {
         let series = format!(
-            "smg_policy_shadow_decisions_total{{binding=\"0\",side=\"single\",kind=\"{kind}\"}} "
+            "smg_policy_compare_decisions_total{{binding=\"0\",side=\"single\",kind=\"{kind}\"}} "
         );
         let line = rendered.lines().find(|line| line.starts_with(&series))?;
         line.rsplit(' ').next()?.parse().ok()
@@ -1018,20 +1016,21 @@ fn a_served_controllers_shadow_decisions_render_as_the_engines_family() {
     store.apply(unshadowed).expect("above the unbound start");
     let (rendered, kinds) = shadow_series(&metrics, &store);
     assert_eq!(kinds, [None; 4], "no binding names a shadow");
-    assert!(!rendered.contains("smg_policy_shadow_decisions_total{"));
+    assert!(!rendered.contains("smg_policy_compare_decisions_total{"));
 
     store.apply(shadowed(2)).expect("a later generation");
     let (rendered, kinds) = shadow_series(&metrics, &store);
     assert_eq!(kinds, [Some(0); 4], "a zero series from the first scrape");
     assert_eq!(
         POLICY_SHADOW_DECISIONS_TOTAL,
-        "smg_policy_shadow_decisions_total"
+        "smg_policy_compare_decisions_total"
     );
-    let help = format!("# HELP smg_policy_shadow_decisions_total {POLICY_SHADOW_DECISIONS_HELP}\n");
+    let help =
+        format!("# HELP smg_policy_compare_decisions_total {POLICY_SHADOW_DECISIONS_HELP}\n");
     assert!(rendered.contains(&help), "{rendered}");
-    assert!(rendered.contains("# TYPE smg_policy_shadow_decisions_total counter"));
+    assert!(rendered.contains("# TYPE smg_policy_compare_decisions_total counter"));
     let series = |rendered: &str| {
-        let family = |line: &&str| line.starts_with("smg_policy_shadow_decisions_total{");
+        let family = |line: &&str| line.starts_with("smg_policy_compare_decisions_total{");
         rendered.lines().filter(family).count()
     };
     assert_eq!(series(&rendered), 4, "one side of one binding");
@@ -1056,7 +1055,7 @@ fn a_served_controllers_shadow_decisions_render_as_the_engines_family() {
     );
     assert_eq!(series(&rendered), 4, "the series stand");
     let skipped =
-        "smg_policy_shadow_decisions_total{binding=\"0\",side=\"single\",kind=\"skipped\"} 2";
+        "smg_policy_compare_decisions_total{binding=\"0\",side=\"single\",kind=\"skipped\"} 2";
     assert!(rendered.contains(skipped), "{rendered}");
 }
 

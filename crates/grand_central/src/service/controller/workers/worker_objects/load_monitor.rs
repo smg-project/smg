@@ -78,10 +78,39 @@ impl PushedLoadSink for PushedRecords {
         }
     }
 
+    fn push_load_sent_by(
+        self: Arc<Self>,
+        worker: &Arc<dyn Worker>,
+        dp_rank: i32,
+        record: &EngineLoad,
+        received_at: Instant,
+        sent_by: Instant,
+    ) {
+        let runs = self.runs.read();
+        if *runs {
+            self.monitor
+                .apply_pushed_load_sent_by(worker, dp_rank, record, received_at, sent_by);
+        }
+    }
+
     fn stream_connected(&self, worker: &Arc<dyn Worker>) {
         let runs = self.runs.read();
         if *runs {
             self.monitor.reset_pushed_verification(worker);
+        }
+    }
+
+    fn stream_retired(&self, worker: &Arc<dyn Worker>) {
+        let runs = self.runs.read();
+        if *runs {
+            self.monitor.retire_pushed_loads(worker);
+        }
+    }
+
+    fn stream_retired_if(&self, worker: &Arc<dyn Worker>, expected_seq: Option<u64>) {
+        let runs = self.runs.read();
+        if *runs {
+            self.monitor.retire_pushed_loads_if(worker, expected_seq);
         }
     }
 }

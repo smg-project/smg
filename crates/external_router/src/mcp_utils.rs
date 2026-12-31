@@ -6,8 +6,12 @@ use std::{
 use axum::response::Response;
 use openai_protocol::responses::{McpAllowedTools, ResponseTool, ResponsesRequest};
 use serde_json::{json, Value};
-use smg_mcp::{BuiltinToolType, McpOrchestrator, McpServerBinding, McpServerConfig, McpTransport};
+use smg_mcp::{
+    core::orchestrator::printable_label, BuiltinToolType, McpOrchestrator, McpServerBinding,
+    McpServerConfig, McpTransport,
+};
 use tracing::{debug, warn};
+use url::Url;
 
 use crate::{
     error,
@@ -15,7 +19,6 @@ use crate::{
         self, apply_hosted_tool_overrides, extract_hosted_tool_overrides, FormatRegistry,
         ResponseFormat,
     },
-    worker::redacted_url,
 };
 
 /// Default maximum tool loop iterations (safety limit).
@@ -43,6 +46,21 @@ pub struct McpServerInput {
     pub allowed_tools: Option<Vec<String>>,
 }
 
+fn is_http_server_url(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
+fn has_sse_segments(parsed: &Url) -> bool {
+    parsed
+        .path_segments()
+        .is_some_and(|mut segments| segments.any(|segment| segment == "sse"))
+}
+
+/// A `server_url` that `connect_mcp_servers` dials: valid HTTP(S), not the removed SSE transport.
+fn dials_server_url(url: &str) -> bool {
+    is_http_server_url(url) && Url::parse(url).is_ok_and(|parsed| !has_sse_segments(&parsed))
+}
+
 /// Connect each input's HTTP(S) URL, or bind a connected server by label when the URL is absent,
 /// and return the bindings that succeeded.
 pub async fn connect_mcp_servers(
@@ -59,19 +77,22 @@ pub async fn connect_mcp_servers(
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
         {
-            if !(server_url.starts_with("http://") || server_url.starts_with("https://")) {
-                warn!(
-                    "Ignoring MCP server_url with unsupported scheme: {}",
-                    redacted_url(server_url)
-                );
+            if !is_http_server_url(server_url) {
+                warn!("Ignoring an MCP server_url that does not start with http:// or https://");
                 continue;
             }
+
+            let parsed = Url::parse(server_url)
+                .inspect_err(|reason| warn!("Ignoring malformed MCP server_url: {reason}"));
+            let Ok(parsed_url) = parsed else {
+                continue;
+            };
 
             let token = input.authorization.clone();
             let headers = input.headers.clone();
             let server_url = server_url.to_string();
 
-            let transport = if server_url.contains("/sse") {
+            let transport = if has_sse_segments(&parsed_url) {
                 McpTransport::Sse {
                     url: server_url,
                     token,
@@ -121,7 +142,9 @@ pub async fn connect_mcp_servers(
                     }
                 }
                 Err(err) => {
-                    warn!("Failed to connect MCP server {}: {}", server_key, err);
+                    // A caller may put a credential in any part of the URL but its origin.
+                    let server = parsed_url.origin().ascii_serialization();
+                    warn!("Failed to connect MCP server {server}: {err}");
                 }
             }
         }
@@ -130,7 +153,7 @@ pub async fn connect_mcp_servers(
         else if !mcp_orchestrator.has_static_server(&input.label) {
             warn!(
                 "Ignoring MCP tool '{}': no server_url and no connected MCP server of that name",
-                input.label
+                printable_label(&input.label)
             );
         } else if !mcp_servers.iter().any(|b| b.server_key == input.label) {
             mcp_servers.push(McpServerBinding {
@@ -210,6 +233,14 @@ pub fn extract_builtin_types(tools: &[ResponseTool]) -> Vec<BuiltinToolType> {
 pub fn request_uses_mcp_routing(tools: &[ResponseTool]) -> bool {
     tools.iter().any(|t| matches!(t, ResponseTool::Mcp(_)))
         || !extract_builtin_types(tools).is_empty()
+}
+
+/// The gateway handles explicit MCP tools and built-ins with a configured server.
+/// A built-in without a configured server does not trigger MCP routing.
+pub fn is_gateway_managed(orchestrator: &McpOrchestrator, tool: &ResponseTool) -> bool {
+    matches!(tool, ResponseTool::Mcp(_))
+        || openai_bridge::builtin_type_for_response_tool(tool)
+            .is_some_and(|kind| orchestrator.find_builtin_server(kind).is_some())
 }
 
 /// Function names the request declares itself; a namespace member is `namespace.name`.
@@ -307,7 +338,7 @@ pub async fn ensure_request_mcp_client(
 }
 
 /// A gateway-managed tool must allow the `direct` caller, else 400; no binding with an `mcp` tool
-/// fails before forwarding (424). `Ok(None)`: built-ins pass through to the model.
+/// fails before forwarding (424). `Ok(None)` means no MCP server was bound.
 pub async fn ensure_request_mcp_routing(
     mcp_orchestrator: &Arc<McpOrchestrator>,
     format_registry: &FormatRegistry,
@@ -317,10 +348,7 @@ pub async fn ensure_request_mcp_routing(
         if tool.allows_direct_calls() {
             continue;
         }
-        let gateway_managed = matches!(tool, ResponseTool::Mcp(_))
-            || openai_bridge::builtin_type_for_response_tool(tool)
-                .is_some_and(|kind| mcp_orchestrator.find_builtin_server(kind).is_some());
-        if gateway_managed {
+        if is_gateway_managed(mcp_orchestrator, tool) {
             return Err(error::bad_request(
                 "tool_not_supported",
                 format!(
@@ -336,11 +364,26 @@ pub async fn ensure_request_mcp_routing(
             .any(|tool| matches!(tool, ResponseTool::Mcp(_))) =>
         {
             warn!("Failed to connect to MCP servers: the request names an mcp tool and none bound");
-            Err(error::failed_dependency(
+            let mut resp = error::failed_dependency(
                 "connect_mcp_server_failed",
                 "Failed to connect to MCP servers. Check server_url and authorization, or that \
                  a server_label without server_url names a configured server.",
-            ))
+            );
+            let dependency_failure = tools.iter().any(|t| {
+                matches!(t, ResponseTool::Mcp(m) if m
+                .server_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map_or_else(
+                    || mcp_orchestrator.has_configured_static_server(&m.server_label),
+                    dials_server_url,
+                ))
+            });
+            if !dependency_failure {
+                error::mark_client_fault(&mut resp);
+            }
+            Err(resp)
         }
         None => Ok(None),
     }

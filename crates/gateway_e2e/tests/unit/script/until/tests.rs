@@ -428,3 +428,33 @@ async fn a_wait_for_ready_fails_at_once_where_an_open_request_failed() {
         "`queued`: open request 1 ended with status 429"
     );
 }
+
+#[tokio::test]
+async fn a_wait_for_aborts_ends_when_worker_records_the_count_and_fails_at_timeout() {
+    use crate::bed::tests::with_admin;
+
+    let mut bed = bed();
+    let admin = serving(|read| {
+        let count = if read == 0 { 0 } else { 2 };
+        json!({ "workers": [{ "worker": "http:7002", "requests": 2, "aborts": { "count": count, "request_ids": [] } }] })
+    });
+    with_admin(&mut bed, "busy", &admin, "http:7002");
+    let client = http::client().unwrap();
+    let mut open = JoinSet::new();
+    let want: WorkerCount = serde_yaml::from_str("{ worker: busy, count: 2 }").unwrap();
+    until_aborts(&want, 5000, &mut bed, &client, &mut open)
+        .await
+        .unwrap();
+
+    let never: WorkerCount = serde_yaml::from_str("{ worker: busy, count: 5 }").unwrap();
+    let err = format!(
+        "{:#}",
+        until_aborts(&never, 150, &mut bed, &client, &mut open)
+            .await
+            .unwrap_err()
+    );
+    assert!(
+        err.contains("within 150 ms `busy` did not record 5 abort(s): last 2"),
+        "{err}"
+    );
+}

@@ -1372,12 +1372,21 @@ fn the_tokens_a_sides_readers_state_ride_its_outcome() {
 }
 
 #[test]
-fn a_side_that_ends_with_no_outcome_states_no_tokens() {
+fn a_cancelled_side_carries_gathered_tokens_and_states_none_when_none_were_added() {
     let host = Host::of_singles();
     let mut side = host.single();
     side.sent();
     let end = side.side_end();
     end.add_tokens(7, 5);
+    drop((side, end));
+    let heard = one_end(&host);
+    assert_eq!((heard.class, heard.status), (TransportClass::Cancelled, 0));
+    assert_eq!((heard.tokens_in, heard.tokens_out), (7, 5));
+
+    let mut side = host.single();
+    side.sent();
+    let end = side.side_end();
+    end.add_tokens(0, 0);
     drop((side, end));
     let heard = one_end(&host);
     assert_eq!((heard.class, heard.status), (TransportClass::Cancelled, 0));
@@ -1417,7 +1426,7 @@ fn the_time_to_a_first_token_a_sides_reader_states_rides_its_outcome() {
     let tokens = (heard.tokens_in, heard.tokens_out, heard.tokens_cached);
     assert_eq!(
         (heard.class, heard.ttft_micros, tokens),
-        (TransportClass::Cancelled, 1500, (0, 0, 0))
+        (TransportClass::Cancelled, 1500, (5, 3, 2))
     );
 }
 

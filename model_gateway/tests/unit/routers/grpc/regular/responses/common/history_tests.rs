@@ -59,7 +59,14 @@ async fn the_tool_loop_rebuilds_on_the_loaded_history() {
         .await
         .expect("the conversation loads");
 
-    let chat = conversions::responses_to_chat(&loaded).expect("the loaded history converts");
+    let chat = conversions::responses_to_chat(
+        &loaded,
+        ResponsesProfile {
+            provider: ProviderProfile::for_model(&loaded.model),
+            prompt_effort: None,
+        },
+    )
+    .expect("the loaded history converts");
     let turns: Vec<&str> = chat
         .messages
         .iter()
@@ -234,8 +241,14 @@ async fn a_chain_cut_at_the_stores_depth_cap_converts_without_the_dropped_calls_
         shapes.last().map(String::as_str),
         Some("function_call_output:call_101")
     );
-    let chat = conversions::responses_to_chat(&loaded)
-        .expect("the reloaded chain converts under the contract");
+    let chat = conversions::responses_to_chat(
+        &loaded,
+        ResponsesProfile {
+            provider: ProviderProfile::for_model(&loaded.model),
+            prompt_effort: None,
+        },
+    )
+    .expect("the reloaded chain converts under the contract");
     assert!(matches!(
         chat.messages.last(),
         Some(ChatMessage::Tool { tool_call_id, .. }) if tool_call_id == "call_101"
@@ -292,9 +305,15 @@ async fn a_clients_own_result_after_a_chain_keeps_its_refusal() {
         Some("function_call_output:call_unknown"),
         "{shapes:?}"
     );
-    let refused = conversions::responses_to_chat(&loaded)
-        .expect_err("a result no call before it issued is a malformed history")
-        .to_string();
+    let refused = conversions::responses_to_chat(
+        &loaded,
+        ResponsesProfile {
+            provider: ProviderProfile::for_model(&loaded.model),
+            prompt_effort: None,
+        },
+    )
+    .expect_err("a result no call before it issued is a malformed history")
+    .to_string();
     assert!(refused.contains("call_unknown"), "{refused}");
 }
 
@@ -369,8 +388,14 @@ async fn a_stored_result_whose_call_sits_behind_a_reference_keeps_its_call() {
             "message:user"
         ]
     );
-    let chat =
-        conversions::responses_to_chat(&loaded).expect("the pair converts under the contract");
+    let chat = conversions::responses_to_chat(
+        &loaded,
+        ResponsesProfile {
+            provider: ProviderProfile::for_model(&loaded.model),
+            prompt_effort: None,
+        },
+    )
+    .expect("the pair converts under the contract");
     assert!(chat.messages.iter().any(|message| matches!(
         message,
         ChatMessage::Tool { tool_call_id, .. } if tool_call_id == "call_1"

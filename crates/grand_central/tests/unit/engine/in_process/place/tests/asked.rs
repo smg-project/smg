@@ -39,6 +39,7 @@ mod decode_calls;
 mod encodes;
 mod ends;
 mod frames;
+mod half_snapshot;
 mod held_lists;
 mod pairs;
 mod placed_by_host;
@@ -228,6 +229,7 @@ fn pick_of(rows: &[WorkerId]) -> Answer {
         })),
         trace: None,
         would_refuse: 0,
+        refusal: None,
     })
 }
 
@@ -1129,10 +1131,11 @@ async fn what_keeps_an_ask_from_leaving_is_read_as_its_cause() {
         }),
         ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
     };
-    assert!(host.ask(&naming).await.unavailable().is_none());
-    assert!(poll(pin!(peer.requests.next())).is_pending(), "it stayed");
+    let sent = host.frame(&mut peer, &naming);
+    assert_eq!((sent.named_worker, sent.encode.is_some()), (Some(1), true));
     peer.end_session().await;
-    assert!(host.ask(&naming).await.unavailable().is_none());
+    let ended = host.ask(&naming).await;
+    assert!(matches!(ended.unavailable(), Some(Unavailable::Ended)));
     let no_header: [(&str, &str); 0] = [];
     let unnamed = PlaceRequest {
         headers: &no_header,
@@ -1432,6 +1435,7 @@ fn pairs_under(rows: &[(WorkerId, WorkerId)], sides: &[proto::Side]) -> Answer {
         })),
         trace: None,
         would_refuse: 0,
+        refusal: None,
     })
 }
 
@@ -1471,6 +1475,7 @@ fn placed_on(rows: &[WorkerId], one: bool) -> proto::EncodePlaced {
     proto::EncodePlaced {
         encoders: rows.iter().map(encoder).collect(),
         one,
+        overload_lifted: false,
     }
 }
 
@@ -1716,4 +1721,46 @@ async fn asked_session_survives_link_close_after_reply() {
         Some(session),
         "answering session survives link close after reply"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn place_saying_without_fallback_never_runs_host_fallback() {
+    let mut peer = Peer::new(4);
+    peer.read_hello().await;
+    let host = Host::new(3, &peer);
+
+    // 1. Past deadline: releases with Abandoned, returns PastDeadline + Shed, no host fallback.
+    let mut expired = pick_of(&[host.rows[0]]);
+    if let Answer::Decision(ref mut dec) = expired {
+        dec.leases[0].dispatch_ttl_ms = 0;
+    }
+    let (_, asked) = host.asked(&mut peer, &host.request(), expired).await;
+    let (placed, gave_up) = asked.place_saying_without_fallback(&host.request());
+    assert_eq!(gave_up, Some(GivenUp::PastDeadline));
+    assert!(matches!(placed, Err(Unplaced::Shed { .. })));
+    assert_eq!(report(&mut peer).await, released(Reason::Abandoned));
+    assert!(silent(&mut peer));
+
+    // 2. No target held: releases with CommitFailed, returns NoTargetHeld + Shed, no host fallback.
+    let told = pick_of(&[WorkerId(999), host.rows[0]]);
+    let (_, asked) = host.asked(&mut peer, &host.request(), told).await;
+    let admits = |worker: &dyn Worker| worker.url() != host.workers[0].url();
+    let blocked = PlaceRequest {
+        admits: Some(&admits),
+        ..host.request()
+    };
+    let (placed, gave_up) = asked.place_saying_without_fallback(&blocked);
+    assert_eq!(gave_up, Some(GivenUp::NoTargetHeld));
+    assert!(matches!(placed, Err(Unplaced::Shed { .. })));
+    assert_eq!(report(&mut peer).await, released(Reason::CommitFailed));
+    assert!(silent(&mut peer));
+
+    // 3. Unanswered (Busy): leaves gave_up None, returns Shed without fallback or reports.
+    let busy = Answer::Busy(proto::Busy::default());
+    let (_, asked) = host.asked(&mut peer, &host.request(), busy).await;
+    assert!(asked.by_host().is_some());
+    let (placed, gave_up) = asked.place_saying_without_fallback(&host.request());
+    assert_eq!(gave_up, None);
+    assert!(matches!(placed, Err(Unplaced::Shed { .. })));
+    assert!(silent(&mut peer));
 }

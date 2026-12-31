@@ -1,5 +1,9 @@
 //! The KV cache events a worker's engine pushes, on their way to a host's sink.
 
+/// Wire-byte lag assumed by the pushed-load receipt clock (`STREAM_WINDOW` 256 KiB plus one
+/// default 16 KiB HTTP/2 DATA frame that tonic can read past a decoded message).
+pub const FLOW_CONTROL_LAG: u64 = (256 + 16) * 1024;
+
 #[cfg(feature = "runtime")]
 pub mod apply;
 #[cfg(feature = "runtime")]

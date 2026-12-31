@@ -179,6 +179,7 @@ fn credited_under_a_load_limit() -> PolicySpec {
 #[test]
 fn a_load_limits_own_count_takes_a_send_of_text_by_its_bytes_less_the_holding() {
     let (catalog, readers) = catalog();
+    let catalog = catalog.holding_requests();
     let engine = credited_under_a_load_limit().validate_in(&catalog, &[]);
     let engine = engine.expect("the document validates");
     assert_eq!(engine.sent_credits.len(), 2, "the profile's, and its own");
@@ -358,4 +359,58 @@ fn an_unleased_holding_send_under_a_report_only_load_limit_ends_by_remainder() {
         (1, 1_000),
         "unleased cached send gives back remainder only"
     );
+}
+
+/// The worker caches 1,000 of the 4,000 tokens sent to it, 5 ms before its estimate arrives.
+#[cfg(feature = "in-process")]
+#[test]
+fn the_uncached_part_of_a_send_counted_early_is_in_no_estimate() {
+    use crate::{
+        stages::cost_terms::{Coefficients, CostTerm, LoadField},
+        tracking::dispatch_credit::SentSettings,
+    };
+
+    for (since_decision, tokens) in [(None, 3_000), (Some(0), 0)] {
+        let credit = DispatchCredit::new(SentSettings {
+            uncached_floor: Some(100),
+            ..SentSettings::default()
+        });
+        let mut row = Candidate {
+            id: WorkerId(7),
+            load: Some(LoadRow {
+                waiting_uncached_tokens: 4_000,
+                lone_estimate_lead_ms: 20,
+                ..LoadRow::default()
+            }),
+            load_sampled_at_micros: START,
+            ..Candidate::default()
+        };
+        let lease = Lease {
+            issued_micros: START + 15_000,
+            tokens: 4_000,
+            ..Lease::default()
+        };
+        let target = Target {
+            id: row.id,
+            ..Target::default()
+        };
+        credit.dispatched_holding(
+            &lease,
+            &target,
+            Side::Single,
+            since_decision,
+            || true,
+            1_000,
+        );
+        let terms = Coefficients::of(&[
+            (CostTerm::Load(LoadField::WaitingUncachedTokens), 1.0),
+            (CostTerm::SentTokens, 1.0),
+        ]);
+        let pass = credit.pass(&RequestFacts::default());
+        let counts = pass.reconciled(&mut row, &terms);
+        assert_eq!(
+            counts.tokens, tokens,
+            "since the decision: {since_decision:?}"
+        );
+    }
 }

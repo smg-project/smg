@@ -32,15 +32,15 @@ use crate::{
         join_segments,
         kimi_k25_tools::apply_kimi_k25_tools,
         kimi_k3_xtml::{
-            apply_kimi_k3_xtml_with_effort_default, render_kimi_k3_xtml_prompt, KimiXtml,
-            RenderedXtml, SYSTEM_REWRITES,
+            apply_kimi_k3_xtml_with_effort_default, render_kimi_k3_xtml_prompt_cow, KimiXtml,
+            PendingStubCache, RenderedXtml, StaticTagIdCache, SYSTEM_REWRITES,
         },
         marks, mistral_v15, PromptSegment, RendererProfile, TemplateAnswers,
     },
     eos::{load_eos_token_ids, with_tokenizer_eos},
     factory::{discover_chat_template_in_dir, processor_chat_template, Readings},
     kimi_k2_tokenizer,
-    native::{Added, AddedTokens, NativeEncoder},
+    native::{Added, AddedTokens, NativeEncoder, PieceSession},
     python_chat::PythonChatRenderer,
     tekken,
     traits::{
@@ -154,6 +154,9 @@ fn parse_skip_token_ids(config: &serde_json::Value) -> HashSet<TokenIdType> {
         .filter_map(|(id, _, special)| special.then_some(id))
         .collect()
 }
+
+/// `num_reserved_special_tokens` in upstream `tokenization_qwen4.py`.
+const QWEN4_RESERVED_SPECIAL_TOKENS: usize = 276;
 
 /// Load `tokenizer_config.json` from `dir`, returning both the parsed
 /// `TiktokenConfig` and the raw JSON value (so callers like Kimi detection
@@ -297,6 +300,10 @@ struct OwnEncoder {
     parts: Mutex<OwnEncoderParts>,
     /// The special tokens' texts, as `CoreBPE::special_tokens` gives them.
     specials: Box<[String]>,
+    /// Kimi K3 static-tag IDs keyed by slot alone: sound because this encoder is
+    /// never shared across a different `native` (which encodes as CoreBPE does)
+    /// and `may_cut` never cuts a static tag. No heap until the first K3 encode.
+    k3_static_tag_ids: OnceLock<Box<StaticTagIdCache>>,
 }
 
 impl OwnEncoder {
@@ -309,6 +316,7 @@ impl OwnEncoder {
                 .collect(),
             built: OnceLock::from(Ok(core)),
             parts: Mutex::default(),
+            k3_static_tag_ids: OnceLock::new(),
         }
     }
 
@@ -317,7 +325,13 @@ impl OwnEncoder {
             built: OnceLock::new(),
             specials: specials.keys().cloned().collect(),
             parts: Mutex::new((ranks, specials, pattern)),
+            k3_static_tag_ids: OnceLock::new(),
         }
+    }
+
+    #[inline]
+    fn k3_static_tag_ids(&self) -> &StaticTagIdCache {
+        self.k3_static_tag_ids.get_or_init(Default::default)
     }
 
     /// The encoder, built now if it was not yet; a second caller waits for
@@ -439,6 +453,8 @@ pub struct TiktokenTokenizer {
     /// The first of [`mistral_v15::CONTROLS`] a v15 file does not name: a
     /// render under [`Renderer::MistralV15`] fails on it.
     missing_control: Option<&'static str>,
+    /// Per-tokenizer cached IDs for Kimi K3's two constant generation-prompt stubs.
+    k3_pending_stubs: PendingStubCache,
 }
 
 /// The matcher over `spellings`, the added tokens of a vocabulary with their
@@ -568,6 +584,7 @@ impl TiktokenTokenizer {
             structural_controls: false,
             model_settings_builder: None,
             missing_control: None,
+            k3_pending_stubs: PendingStubCache::default(),
         })
     }
 
@@ -633,9 +650,23 @@ impl TiktokenTokenizer {
         // checkpoints can record their BPE split pattern in tokenizer_config.json.
         let kimi = kimi_k2_tokenizer::matches(tokenizer_config_value.as_ref(), dir);
         let pattern = if kimi {
-            kimi_k2_tokenizer::apply_reserved_special_tokens(&mut config.added_tokens, ranks.len());
+            kimi_k2_tokenizer::apply_reserved_special_tokens(&mut config.added_tokens, &ranks);
             Cow::Borrowed(kimi_k2_tokenizer::KIMI_K2_PATTERN)
         } else {
+            // `tokenization_qwen4.py` names its 276 reserved slots after the
+            // ranks, so the vocabulary reaches the model's `vocab_size`.
+            let qwen4 = tokenizer_config_value
+                .as_ref()
+                .and_then(|config| config.get("tokenizer_class"))
+                .and_then(serde_json::Value::as_str)
+                == Some("Qwen4Tokenizer");
+            if qwen4 {
+                kimi_k2_tokenizer::fill_reserved_special_tokens(
+                    &mut config.added_tokens,
+                    &ranks,
+                    QWEN4_RESERVED_SPECIAL_TOKENS,
+                );
+            }
             tokenizer_config_value
                 .as_ref()
                 .filter(|_| readings == Readings::Current)
@@ -1000,6 +1031,7 @@ impl TiktokenTokenizer {
             structural_controls,
             model_settings_builder,
             missing_control,
+            k3_pending_stubs: PendingStubCache::default(),
         };
         tokenizer.mark_built_controls();
         if let Some(native) = &tokenizer.native {
@@ -1326,27 +1358,27 @@ impl TiktokenTokenizer {
             }
             let mut pieces = Vec::with_capacity(segments.len());
             for (idx, seg) in segments.into_iter().enumerate() {
-                if !seg.allow_special {
-                    pieces.push((None, seg.text));
+                if !seg.allow_special() {
+                    pieces.push((None, seg.into_text()));
                     continue;
                 }
                 let id = text_id(
                     &self.vocab,
                     self.text_index.as_ref(),
                     self.byte_level.as_deref(),
-                    &seg.text,
+                    seg.text_ref(),
                 );
                 let is_added = id.is_some_and(|id| {
                     self.added_texts
                         .get(&id)
-                        .is_some_and(|added| added == seg.text.as_str())
+                        .is_some_and(|added| added == seg.text_ref().as_str())
                 });
-                if let Some(id) = id.filter(|_| is_added || specials.contains(&seg.text)) {
-                    pieces.push((Some(id), seg.text));
+                if let Some(id) = id.filter(|_| is_added || specials.contains(seg.text_ref())) {
+                    pieces.push((Some(id), seg.into_text()));
                 } else {
                     return Err(Error::msg(format!(
                         "marked control segment {idx} ({} bytes) does not match a control token",
-                        seg.text.len()
+                        seg.text_ref().len()
                     )));
                 }
             }
@@ -1365,9 +1397,10 @@ impl TiktokenTokenizer {
             let bpe = Arc::clone(&self.tokenizer);
             let native = self.native.clone();
             PromptEncoding::Deferred(EncodeJob::new(move || {
-                let cap: usize = pieces.iter().map(|(_, t)| t.len()).sum::<usize>() / 3 + 8;
-                let mut ids = Vec::with_capacity(cap);
+                let total_bytes: usize = pieces.iter().map(|(_, t)| t.len()).sum();
+                let mut ids = Vec::with_capacity(ids_capacity(total_bytes));
                 let mut allowed = LazySpecials::new(&bpe);
+                let mut session = native.as_deref().map(|n| n.open_piece_session(total_bytes));
                 let (mut offset, mut cut_idx) = (0usize, 0usize);
                 for (exact_id, piece) in &pieces {
                     if let Some(id) = exact_id {
@@ -1382,9 +1415,9 @@ impl TiktokenTokenizer {
                     let mut local = 0;
                     while let Some(&cut) = cut_offsets.get(cut_idx).filter(|&&c| c < end) {
                         let rel = cut - offset;
-                        encode_piece(
+                        encode_piece_with_session(
                             &mut allowed,
-                            native.as_deref(),
+                            session.as_mut(),
                             &piece[local..rel],
                             false,
                             &mut ids,
@@ -1392,9 +1425,9 @@ impl TiktokenTokenizer {
                         local = rel;
                         cut_idx += 1;
                     }
-                    encode_piece(
+                    encode_piece_with_session(
                         &mut allowed,
-                        native.as_deref(),
+                        session.as_mut(),
                         &piece[local..],
                         false,
                         &mut ids,
@@ -1453,29 +1486,47 @@ impl TiktokenTokenizer {
         // a piecewise encode job. The renderer reads none of `params.special_tokens`, so
         // `apply_chat_template`'s injection is a no-op here.
         let RenderedXtml { segments, pending } =
-            render_kimi_k3_xtml_prompt(model, &messages, &params, assistant_prefix)?;
+            render_kimi_k3_xtml_prompt_cow(model, messages, &params, assistant_prefix)?;
         let text = join_segments(&segments);
         // Piecewise encoding makes the stub's own count its share of the full
-        // encode: its ids, encoded once here for the count, are kept for the
-        // job, which writes the segments before and after them around them.
+        // encode: its ids, resolved once here (cached per tokenizer on the two
+        // constant stubs), are kept for the job, which writes the rest around them.
         let checkpoint_pieces = self.checkpoint_pieces;
-        let pending_ids = encode_segments(
-            &self.tokenizer,
-            self.native.as_deref(),
-            &segments[pending.clone()],
-            checkpoint_pieces,
-        )?;
+        let pending_ids =
+            self.k3_pending_stubs
+                .get_or_encode(&segments[pending.clone()], |pending_segs| {
+                    encode_segments(
+                        &self.tokenizer,
+                        self.native.as_deref(),
+                        pending_segs,
+                        checkpoint_pieces,
+                    )
+                })?;
         let unbilled_prompt_tokens = pending_ids.len() as u32;
         let bpe = Arc::clone(&self.tokenizer);
         let native = self.native.clone();
         let job = EncodeJob::new(move || {
             let native = native.as_deref();
             let mut allowed = LazySpecials::new(&bpe);
-            let mut ids = Vec::with_capacity(ids_capacity(&segments));
+            let total_bytes: usize = segments.iter().map(|s| s.text_ref().len()).sum();
+            let mut ids = Vec::with_capacity(ids_capacity(total_bytes));
+            let mut session = native.map(|n| n.open_piece_session(total_bytes));
             let (before, after) = (&segments[..pending.start], &segments[pending.end..]);
-            encode_segments_into(&mut allowed, native, before, checkpoint_pieces, &mut ids)?;
+            encode_segments_with_session(
+                &mut allowed,
+                session.as_mut(),
+                before,
+                checkpoint_pieces,
+                &mut ids,
+            )?;
             ids.extend_from_slice(&pending_ids);
-            encode_segments_into(&mut allowed, native, after, checkpoint_pieces, &mut ids)?;
+            encode_segments_with_session(
+                &mut allowed,
+                session.as_mut(),
+                after,
+                checkpoint_pieces,
+                &mut ids,
+            )?;
             Ok(Encoding::Tiktoken(ids))
         });
         Ok(ChatTemplateOutput {
@@ -1832,43 +1883,110 @@ fn encode_segments(
     if segments.is_empty() {
         return Ok(Vec::new());
     }
-    let mut ids = Vec::with_capacity(ids_capacity(segments));
+    let total_bytes: usize = segments.iter().map(|s| s.text_ref().len()).sum();
+    let mut ids = Vec::with_capacity(ids_capacity(total_bytes));
     let mut allowed = LazySpecials::new(bpe);
-    encode_segments_into(&mut allowed, native, segments, checkpoint_pieces, &mut ids)?;
+    let mut session = native.map(|n| n.open_piece_session(total_bytes));
+    encode_segments_with_session(
+        &mut allowed,
+        session.as_mut(),
+        segments,
+        checkpoint_pieces,
+        &mut ids,
+    )?;
     Ok(ids)
 }
 
-/// Room for the ids of `segments` before any is encoded: one id per three
-/// bytes of text, the direct encoder's rule for prose and code. A prompt
-/// denser than that grows the buffer once; nothing grows it per segment.
-fn ids_capacity(segments: &[PromptSegment]) -> usize {
-    segments
-        .iter()
-        .map(|segment| segment.text.len())
-        .sum::<usize>()
-        / 3
-        + 8
+/// Room for the ids of a prompt of `total_bytes` before any segment is
+/// encoded: one id per three bytes of text, the direct encoder's rule for
+/// prose and code. A denser prompt grows the buffer once; nothing grows it
+/// per segment.
+fn ids_capacity(total_bytes: usize) -> usize {
+    total_bytes / 3 + 8
 }
 
 /// [`encode_segments`], appending to `ids`, so a caller holding some segments'
 /// ids writes the rest around them into one buffer; pass one `allowed` for
-/// every slice of a prompt.
-fn encode_segments_into(
+/// every slice of a prompt and a `session` opened from this prompt's own
+/// `open_piece_session(total_bytes)` (its byte total drives the read-back and
+/// `calls_to_read` choices).
+fn encode_segments_with_session(
     allowed: &mut LazySpecials<'_>,
-    native: Option<&NativeEncoder>,
+    mut session: Option<&mut PieceSession<'_>>,
     segments: &[PromptSegment],
     checkpoint_pieces: bool,
     ids: &mut Vec<TokenIdType>,
 ) -> Result<()> {
+    let bpe = allowed.bpe;
+    let mut cache: Option<&StaticTagIdCache> = None;
     for segment in segments {
-        if checkpoint_pieces && may_cut(&segment.text) {
-            for piece in self::checkpoint_pieces(&segment.text) {
-                encode_piece(allowed, native, piece, segment.allow_special, ids)?;
+        if segment.tag_index().is_some() {
+            let cache = *cache.get_or_insert_with(|| bpe.k3_static_tag_ids());
+            let cached = match cache.get(segment) {
+                Some(hit) => hit,
+                None => cache.fill(segment, |seg| {
+                    let text = seg.text_ref().as_str();
+                    let (mut out, mut pos) = (Vec::new(), 0usize);
+                    for &end in seg.seam_offsets() {
+                        let end = usize::from(end);
+                        let piece = &text[pos..end];
+                        encode_piece_with_session(
+                            allowed,
+                            session.as_deref_mut(),
+                            piece,
+                            seg.piece_allow_special(piece),
+                            &mut out,
+                        )?;
+                        pos = end;
+                    }
+                    let tail = &text[pos..];
+                    encode_piece_with_session(
+                        allowed,
+                        session.as_deref_mut(),
+                        tail,
+                        seg.piece_allow_special(tail),
+                        &mut out,
+                    )?;
+                    Ok(out)
+                })?,
+            };
+            ids.extend_from_slice(cached);
+        } else if checkpoint_pieces && may_cut(segment.text_ref()) {
+            for piece in self::checkpoint_pieces(segment.text_ref()) {
+                encode_piece_with_session(
+                    allowed,
+                    session.as_deref_mut(),
+                    piece,
+                    segment.allow_special(),
+                    ids,
+                )?;
             }
         } else {
-            encode_piece(allowed, native, &segment.text, segment.allow_special, ids)?;
+            let (t, sp) = (segment.text_ref(), segment.allow_special());
+            encode_piece_with_session(allowed, session.as_deref_mut(), t, sp, ids)?;
         }
     }
+    Ok(())
+}
+
+/// Encodes one piece on `session` when it takes the piece, else via
+/// [`encode_piece_by_bpe`].
+#[inline(always)]
+fn encode_piece_with_session(
+    allowed: &mut LazySpecials<'_>,
+    session: Option<&mut PieceSession<'_>>,
+    piece: &str,
+    allow_special: bool,
+    ids: &mut Vec<TokenIdType>,
+) -> Result<()> {
+    if let Some(session) = session {
+        // The start flag is the sentencepiece front's; no front on this path.
+        match session.encode_into(None, piece, allow_special, false, ids) {
+            Ok(()) => return Ok(()),
+            Err(fallback) => encode_path::note_fallback(fallback),
+        }
+    }
+    ids.extend(encode_piece_by_bpe(allowed, piece, allow_special)?);
     Ok(())
 }
 
@@ -1883,10 +2001,10 @@ fn encode_piece_ids(
     allow_special: bool,
 ) -> Result<Vec<TokenIdType>> {
     if let Some(native) = native {
+        // The start flag is the sentencepiece front's; no front on this path.
         let encoded = if allow_special {
             native.encode(None, piece, false)
         } else {
-            // The start flag is the sentencepiece front's; no front on this path.
             native.encode_plain(None, piece, false)
         };
         match encoded {
@@ -1894,6 +2012,14 @@ fn encode_piece_ids(
             Err(fallback) => encode_path::note_fallback(fallback),
         }
     }
+    encode_piece_by_bpe(allowed, piece, allow_special)
+}
+
+fn encode_piece_by_bpe(
+    allowed: &mut LazySpecials<'_>,
+    piece: &str,
+    allow_special: bool,
+) -> Result<Vec<TokenIdType>> {
     let none = HashSet::new();
     let bpe = allowed.bpe()?;
     let recognized: &HashSet<&str> = if allow_special {
@@ -1907,6 +2033,7 @@ fn encode_piece_ids(
     Ok(ids_of_piece)
 }
 
+#[cfg(test)]
 #[inline(always)]
 fn encode_piece(
     allowed: &mut LazySpecials<'_>,
@@ -1937,8 +2064,9 @@ impl Encoder for TiktokenTokenizer {
                 Some(piece) => encode_piece_ids(&mut allowed, native, piece, true)?,
                 None => Vec::new(),
             };
+            let mut session = native.map(|n| n.open_piece_session(input.len()));
             for piece in pieces {
-                encode_piece(&mut allowed, native, piece, true, &mut ids)?;
+                encode_piece_with_session(&mut allowed, session.as_mut(), piece, true, &mut ids)?;
             }
             ids
         } else {
@@ -2275,6 +2403,10 @@ impl TokenizerTrait for TiktokenTokenizer {
         self.template_answers().content_format_for_tools(has_tools)
     }
 
+    fn one_call_a_message(&self, tools: Option<usize>) -> bool {
+        self.template_answers().one_call_a_message(tools)
+    }
+
     fn rendered_message_order(&self, roles: &[&str], tools: Option<usize>) -> Option<Vec<usize>> {
         let has_tools = tools.is_some();
         match self.renderer {
@@ -2329,8 +2461,10 @@ impl TokenizerTrait for TiktokenTokenizer {
     /// The profile's, or the Jinja template's; this tokenizer resolves no
     /// media handling of its own.
     fn renderer_capabilities(&self) -> RendererCapabilities {
-        self.template_answers()
-            .renderer_capabilities(RendererProfile::TEMPLATE_CAPABILITIES.media_handling)
+        self.template_answers().renderer_capabilities(
+            RendererProfile::TEMPLATE_CAPABILITIES.media_handling,
+            RendererProfile::TEMPLATE_CAPABILITIES.tool_call_arguments_policies,
+        )
     }
 
     fn native_thinking_mode(
@@ -2435,6 +2569,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        encoders::kimi_k3_xtml::render_kimi_k3_xtml_prompt,
         sequence::Sequence,
         traits::{Decoder, Encoder, Tokenizer},
     };
@@ -3590,29 +3725,32 @@ mod tests {
 
     /// A tiktoken directory whose `config.json` selects the K3 renderer and
     /// whose vocabulary is every byte plus the four structural markers.
-    fn k3_byte_dir() -> tempfile::TempDir {
+    fn k3_byte_dir_with_base(base_id: u32) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("tiktoken.model"),
             full_byte_tiktoken_model(),
         )
         .unwrap();
-        std::fs::write(
-            dir.path().join("tokenizer_config.json"),
-            r#"{"added_tokens_decoder": {
-                "300": {"content": "<|open|>", "special": false},
-                "301": {"content": "<|close|>", "special": false},
-                "302": {"content": "<|sep|>", "special": false},
-                "303": {"content": "<|end_of_msg|>", "special": true}
-            }}"#,
-        )
-        .unwrap();
+        let cfg = serde_json::json!({
+            "added_tokens_decoder": {
+                base_id.to_string(): {"content": "<|open|>", "special": false},
+                (base_id + 1).to_string(): {"content": "<|close|>", "special": false},
+                (base_id + 2).to_string(): {"content": "<|sep|>", "special": false},
+                (base_id + 3).to_string(): {"content": "<|end_of_msg|>", "special": true},
+            }
+        });
+        std::fs::write(dir.path().join("tokenizer_config.json"), cfg.to_string()).unwrap();
         std::fs::write(
             dir.path().join("config.json"),
             r#"{"architectures": ["KimiK3ForConditionalGeneration"]}"#,
         )
         .unwrap();
         dir
+    }
+
+    fn k3_byte_dir() -> tempfile::TempDir {
+        k3_byte_dir_with_base(300)
     }
 
     fn tiktoken_dir_missing_z() -> tempfile::TempDir {
@@ -5244,6 +5382,140 @@ mod tests {
     }
 
     #[test]
+    fn k3_pending_stub_cache_hits_on_repeat_isolates_tokenizers_and_skips_no_gen_prompt() {
+        use crate::encoders::kimi_k3_xtml::{pending_stub_cache_reads, pending_stub_encode_calls};
+
+        let tok_a = TiktokenTokenizer::from_dir(k3_byte_dir_with_base(300).path()).unwrap();
+        let tok_b = TiktokenTokenizer::from_dir(k3_byte_dir_with_base(310).path()).unwrap();
+        let messages = vec![serde_json::json!({"role": "user", "content": "hi"})];
+        let oracle = |tok: &TiktokenTokenizer, thinking: bool, add_gen: bool| {
+            let p = ChatTemplateParams {
+                add_generation_prompt: add_gen,
+                thinking: Some(thinking),
+                ..Default::default()
+            };
+            let r = render_kimi_k3_xtml_prompt(KimiXtml::K3, &messages, &p, None).unwrap();
+            let pending_ids = encode_segments(
+                &tok.tokenizer,
+                tok.native.as_deref(),
+                &r.segments[r.pending.clone()],
+                tok.checkpoint_pieces,
+            )
+            .unwrap();
+            let all_ids = encode_segments(
+                &tok.tokenizer,
+                tok.native.as_deref(),
+                &r.segments,
+                tok.checkpoint_pieces,
+            )
+            .unwrap();
+            (pending_ids.len() as u32, all_ids)
+        };
+        let run = |tok: &TiktokenTokenizer, thinking: bool, add_gen: bool| {
+            let p = ChatTemplateParams {
+                add_generation_prompt: add_gen,
+                thinking: Some(thinking),
+                ..Default::default()
+            };
+            let out = tok
+                .apply_chat_template_with_encoding(&messages, p, None)
+                .unwrap();
+            let PromptEncoding::Deferred(job) = out.encoding else {
+                panic!("K3 must defer its encode");
+            };
+            (
+                out.unbilled_prompt_tokens,
+                job.run().unwrap().into_token_ids(),
+            )
+        };
+
+        let (want_a_t_u, want_a_t_ids) = oracle(&tok_a, true, true);
+        let (want_a_r_u, want_a_r_ids) = oracle(&tok_a, false, true);
+        let (want_a_ng_u, want_a_ng_ids) = oracle(&tok_a, true, false);
+        let (want_b_r_u, want_b_r_ids) = oracle(&tok_b, false, true);
+        assert_eq!(want_a_t_u, 7);
+        assert_eq!(want_a_r_u, 10);
+        assert_eq!(want_a_ng_u, 0);
+
+        let e0 = pending_stub_encode_calls();
+        let r0 = pending_stub_cache_reads();
+        assert_eq!(run(&tok_a, true, true), (want_a_t_u, want_a_t_ids.clone()));
+        assert_eq!(pending_stub_encode_calls() - e0, 1);
+        assert_eq!(pending_stub_cache_reads() - r0, 1);
+        assert_eq!(run(&tok_a, true, true), (want_a_t_u, want_a_t_ids.clone()));
+        assert_eq!(pending_stub_encode_calls() - e0, 1);
+        assert_eq!(pending_stub_cache_reads() - r0, 2);
+
+        assert_eq!(run(&tok_a, false, true), (want_a_r_u, want_a_r_ids.clone()));
+        assert_eq!(pending_stub_encode_calls() - e0, 2);
+        assert_eq!(pending_stub_cache_reads() - r0, 3);
+        assert_eq!(run(&tok_a, false, true), (want_a_r_u, want_a_r_ids.clone()));
+        assert_eq!(pending_stub_encode_calls() - e0, 2);
+        assert_eq!(pending_stub_cache_reads() - r0, 4);
+
+        let p_resp = || ChatTemplateParams {
+            add_generation_prompt: true,
+            thinking: Some(false),
+            ..Default::default()
+        };
+        let owned_out = tok_a
+            .apply_chat_template_with_encoding_owned(messages.clone(), p_resp(), None)
+            .unwrap();
+        let PromptEncoding::Deferred(owned_job) = owned_out.encoding else {
+            panic!("K3 owned must defer its encode");
+        };
+        assert_eq!(
+            (
+                owned_out.unbilled_prompt_tokens,
+                owned_job.run().unwrap().into_token_ids()
+            ),
+            (want_a_r_u, want_a_r_ids.clone())
+        );
+        assert_eq!(pending_stub_encode_calls() - e0, 2);
+        assert_eq!(pending_stub_cache_reads() - r0, 5);
+
+        let ctrl_out = tok_a
+            .apply_chat_template_with_encoding_and_controls(messages.clone(), p_resp(), None, &[])
+            .unwrap();
+        let PromptEncoding::Deferred(ctrl_job) = ctrl_out.encoding else {
+            panic!("K3 controls must defer its encode");
+        };
+        assert_eq!(
+            (
+                ctrl_out.unbilled_prompt_tokens,
+                ctrl_job.run().unwrap().into_token_ids()
+            ),
+            (want_a_r_u, want_a_r_ids.clone())
+        );
+        assert_eq!(pending_stub_encode_calls() - e0, 2);
+        assert_eq!(pending_stub_cache_reads() - r0, 6);
+
+        // Alternate back to Think on tok_a to rule out a single-slot last-stub cache.
+        assert_eq!(run(&tok_a, true, true), (want_a_t_u, want_a_t_ids.clone()));
+        assert_eq!(pending_stub_encode_calls() - e0, 2);
+        assert_eq!(pending_stub_cache_reads() - r0, 7);
+
+        // Empty pending range bypasses the stub cache and hits `encode_segments`'s empty check.
+        let r_ng = pending_stub_cache_reads();
+        let ((u_ng, got_ng), sb_ng) = special_tokens_builds_during(|| run(&tok_a, true, false));
+        assert_eq!((u_ng, got_ng), (0, want_a_ng_ids));
+        assert_eq!(pending_stub_cache_reads() - r_ng, 0);
+        assert_eq!(sb_ng, 0);
+
+        // Same Response mode on tok_b immediately after tok_a's Response must isolate IDs.
+        let e_b = pending_stub_encode_calls();
+        assert_eq!(run(&tok_b, false, true), (want_b_r_u, want_b_r_ids.clone()));
+        assert_eq!(pending_stub_encode_calls() - e_b, 1);
+        assert_eq!(run(&tok_b, false, true), (want_b_r_u, want_b_r_ids.clone()));
+        assert_eq!(pending_stub_encode_calls() - e_b, 1);
+        assert_eq!(*want_b_r_ids.last().unwrap(), 312);
+        assert_eq!(*want_a_r_ids.last().unwrap(), 302);
+        // Re-check tok_a Response after tok_b to verify tok_a was never overwritten.
+        assert_eq!(run(&tok_a, false, true), (want_a_r_u, want_a_r_ids));
+        assert_eq!(pending_stub_encode_calls() - e_b, 1);
+    }
+
+    #[test]
     fn test_k3_prefill_keeps_its_control_tokens() {
         let tokenizer = TiktokenTokenizer::from_dir(k3_byte_dir().path()).unwrap();
         let messages = vec![serde_json::json!({"role": "user", "content": "Hi"})];
@@ -6298,5 +6570,1418 @@ mod tests {
             PromptEncoding::Deferred(job) => job.run().unwrap().into_token_ids(),
         };
         assert_eq!(ids, [301, 304, 303, 302]);
+    }
+    const K3_ADVERSARIAL_MERGES: &[&[u8]] = &[
+        b"e ", b"e=", b"\"u", b"r\"", b"\"s", b"m\"", b"\"a", b"t\"", b"\" ", b"\"t", b"e\"",
+        b"\"r", b"l ", b"l=", b"t ", b"y=", b"n ", b"\"b", b"n\"", b"\"n", b"l\"", b"g\"", b"\"o",
+        b"y\"", b"x=", b"0\"", b"1\"", b"2\"", b"3\"", b"4\"", b"5\"", b"6\"", b"7\"", b"8\"",
+        b"9\"", b"\"1", b"\"2", b"\"3", b"\"4", b"\"5", b"\"6", b"\"7", b"\"8", b"\"9", b"\"x",
+        b"x\"", b"\"k", b"k\"",
+    ];
+
+    #[test]
+    fn kimi_k3_coalesced_message_tags_match_uncoalesced_token_ids() {
+        use crate::encoders::kimi_k3_xtml::tests::{
+            push_coalesced_and_piecewise_message_tags, push_coalesced_and_piecewise_tool_tags,
+        };
+        let make_dir = |custom_pattern: Option<&str>| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut model = full_byte_tiktoken_model();
+            for (i, m) in K3_ADVERSARIAL_MERGES.iter().enumerate() {
+                model.push_str(&format!("{} {}\n", STANDARD.encode(m), 256 + i));
+            }
+            std::fs::write(dir.path().join("tiktoken.model"), model).unwrap();
+            let mut cfg = serde_json::json!({
+                "added_tokens_decoder": {
+                    "400": {"content": "<|open|>", "special": false},
+                    "401": {"content": "<|close|>", "special": false},
+                    "402": {"content": "<|sep|>", "special": false},
+                    "403": {"content": "<|end_of_msg|>", "special": true},
+                }
+            });
+            if let Some(pat) = custom_pattern {
+                cfg["pretokenize_regex"] = serde_json::json!(pat);
+                std::fs::write(
+                    dir.path().join("config.json"),
+                    r#"{"architectures": ["KimiK3ForConditionalGeneration"]}"#,
+                )
+                .unwrap();
+            } else {
+                std::fs::write(
+                    dir.path().join("config.json"),
+                    r#"{"model_type": "kimi_k3", "architectures": ["KimiK3ForConditionalGeneration"]}"#,
+                )
+                .unwrap();
+            }
+            std::fs::write(dir.path().join("tokenizer_config.json"), cfg.to_string()).unwrap();
+            dir
+        };
+
+        for (label, pat, expect_unseamed_diff) in [
+            ("adversarial_no_split", Some(r"[^\n]+"), true),
+            ("kimi_k2_pattern", None, false),
+        ] {
+            let dir = make_dir(pat);
+            for use_native in [true, false] {
+                let tok = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+                assert!(
+                    tok.uses_native_encoder(),
+                    "{label}: test vocabulary must exercise NativeEncoder"
+                );
+                let enc_label = if use_native { "native" } else { "fallback" };
+                let native = use_native.then_some(tok.native.as_deref()).flatten();
+                if use_native {
+                    assert!(
+                        native.is_some(),
+                        "{label}: native arm must hold NativeEncoder"
+                    );
+                }
+                assert!(
+                    tok.tokenizer.k3_static_tag_ids.get().is_none(),
+                    "{label}/{enc_label}: K3 static-tag cache must start empty before cold encode"
+                );
+                for role in ["user", "system", "assistant"] {
+                    for name in [None, Some(""), Some("alice"), Some("a&\"b")] {
+                        let (mut coal, mut piece) = (Vec::new(), Vec::new());
+                        push_coalesced_and_piecewise_message_tags(
+                            role, name, &mut coal, &mut piece,
+                        );
+                        let c_ids =
+                            encode_segments(&tok.tokenizer, native, &coal, tok.checkpoint_pieces)
+                                .unwrap();
+                        let u_ids =
+                            encode_segments(&tok.tokenizer, native, &piece, tok.checkpoint_pieces)
+                                .unwrap();
+                        assert_eq!(
+                            c_ids, u_ids,
+                            "{label}/{enc_label} role={role} name={name:?}"
+                        );
+                        if expect_unseamed_diff {
+                            // Verify every coalesced tag merges across seams when unseamed.
+                            for seg in coal.iter().filter(|s| !s.seam_offsets().is_empty()) {
+                                let unseamed = [PromptSegment::text(seg.text_ref().as_str())];
+                                let seamed_one = encode_segments(
+                                    &tok.tokenizer,
+                                    native,
+                                    std::slice::from_ref(seg),
+                                    tok.checkpoint_pieces,
+                                )
+                                .unwrap();
+                                let unseamed_one = encode_segments(
+                                    &tok.tokenizer,
+                                    native,
+                                    &unseamed,
+                                    tok.checkpoint_pieces,
+                                )
+                                .unwrap();
+                                assert_ne!(
+                                    seamed_one,
+                                    unseamed_one,
+                                    "{label}/{enc_label}: unseamed {:?} did not merge across seams",
+                                    seg.text_ref().as_str()
+                                );
+                            }
+                        }
+                    }
+                }
+                let vals = [
+                    serde_json::json!(true),
+                    serde_json::json!(false),
+                    serde_json::json!(null),
+                    serde_json::json!(7),
+                    serde_json::json!(1.5),
+                    serde_json::json!("s"),
+                    serde_json::json!({}),
+                    serde_json::json!([]),
+                ];
+                for val in &vals {
+                    for idx in [1usize, 16, 17] {
+                        for tool_name in ["", "x", "a&\"b"] {
+                            for arg_key in ["", "k", "argument key=\""] {
+                                let (mut coal, mut piece) = (Vec::new(), Vec::new());
+                                push_coalesced_and_piecewise_tool_tags(
+                                    tool_name, idx, arg_key, val, &mut coal, &mut piece,
+                                );
+                                let c_ids = encode_segments(
+                                    &tok.tokenizer,
+                                    native,
+                                    &coal,
+                                    tok.checkpoint_pieces,
+                                )
+                                .unwrap();
+                                let u_ids = encode_segments(
+                                    &tok.tokenizer,
+                                    native,
+                                    &piece,
+                                    tok.checkpoint_pieces,
+                                )
+                                .unwrap();
+                                assert_eq!(
+                                    c_ids, u_ids,
+                                    "{label}/{enc_label} tool={tool_name:?} idx={idx} key={arg_key:?} val={val:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn kimi_k3_static_tag_id_cache_parity_isolation_and_adversarial_patterns() {
+        use std::sync::{Arc, Barrier};
+
+        use crate::encoders::{
+            k3_tags, kimi_k3_xtml::tests::static_tag_cache_counts, tests::all_static_tag_segments,
+            SEAM_TAG_COUNT, STATIC_TAG_COUNT,
+        };
+
+        let make_adv_dir = |pattern: &str, base_id: u32, extra_merges: &[&[u8]]| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut model = full_byte_tiktoken_model();
+            let mut merges: Vec<&[u8]> = K3_ADVERSARIAL_MERGES.to_vec();
+            merges.extend_from_slice(extra_merges);
+            for (i, m) in merges.iter().enumerate() {
+                model.push_str(&format!("{} {}\n", STANDARD.encode(m), 256 + i));
+            }
+            std::fs::write(dir.path().join("tiktoken.model"), model).unwrap();
+            let cfg = serde_json::json!({
+                "pretokenize_regex": pattern,
+                "added_tokens_decoder": {
+                    base_id.to_string(): {"content": "<|open|>", "special": false},
+                    (base_id + 1).to_string(): {"content": "<|close|>", "special": false},
+                    (base_id + 2).to_string(): {"content": "<|sep|>", "special": false},
+                    (base_id + 3).to_string(): {"content": "<|end_of_msg|>", "special": true},
+                    (base_id + 4).to_string(): {"content": "<|media_pad|>", "special": true},
+                }
+            });
+            std::fs::write(
+                dir.path().join("config.json"),
+                r#"{"architectures": ["KimiK3ForConditionalGeneration"]}"#,
+            )
+            .unwrap();
+            std::fs::write(dir.path().join("tokenizer_config.json"), cfg.to_string()).unwrap();
+            dir
+        };
+
+        let all_53 = all_static_tag_segments();
+
+        let uncached_piecewise =
+            |tok: &TiktokenTokenizer, native: Option<&NativeEncoder>, segs: &[PromptSegment]| {
+                let mut allowed = LazySpecials::new(&tok.tokenizer);
+                let mut ids = Vec::new();
+                for s in segs {
+                    let t = s.text_ref().as_str();
+                    let mut pos = 0;
+                    for &end in s.seam_offsets() {
+                        let end = usize::from(end);
+                        let piece = &t[pos..end];
+                        encode_piece(
+                            &mut allowed,
+                            native,
+                            piece,
+                            s.piece_allow_special(piece),
+                            &mut ids,
+                        )
+                        .unwrap();
+                        pos = end;
+                    }
+                    let tail = &t[pos..];
+                    encode_piece(
+                        &mut allowed,
+                        native,
+                        tail,
+                        s.piece_allow_special(tail),
+                        &mut ids,
+                    )
+                    .unwrap();
+                }
+                ids
+            };
+
+        for (label, pat, expect_native, expect_seam_diff) in [
+            ("to_newline", r"[^\n]+", true, true),
+            ("single_byte", r"[^\n]", true, false),
+            ("space_split", r"[^ ]+| +", true, true),
+        ] {
+            for use_native in [true, false] {
+                let dir = make_adv_dir(pat, 400, &[]);
+                let tok = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+                assert_eq!(tok.uses_native_encoder(), expect_native, "{label}");
+                let native = use_native.then_some(tok.native.as_deref()).flatten();
+                let want = uncached_piecewise(&tok, native, &all_53);
+                let plain_only = [PromptSegment::text("hello")];
+                let _ = encode_segments(&tok.tokenizer, native, &plain_only, false).unwrap();
+                assert!(
+                    tok.tokenizer.k3_static_tag_ids.get().is_none(),
+                    "{label} native={use_native}: plain text initialized K3 tag cache"
+                );
+
+                let (h0, f0) = static_tag_cache_counts();
+                let cold = encode_segments(&tok.tokenizer, native, &all_53, false).unwrap();
+                let (h1, f1) = static_tag_cache_counts();
+                assert_eq!(cold, want, "{label} native={use_native} cold");
+                assert_eq!(h1 - h0, 0, "{label} native={use_native} cold hits");
+                assert_eq!(
+                    f1 - f0,
+                    STATIC_TAG_COUNT,
+                    "{label} native={use_native} cold fills"
+                );
+
+                let warm = encode_segments(&tok.tokenizer, native, &all_53, false).unwrap();
+                let (h2, f2) = static_tag_cache_counts();
+                assert_eq!(warm, want, "{label} native={use_native} warm");
+                assert_eq!(f2 - f1, 0, "{label} native={use_native} warm fills");
+                assert_eq!(
+                    h2 - h1,
+                    STATIC_TAG_COUNT,
+                    "{label} native={use_native} warm hits"
+                );
+
+                if expect_seam_diff {
+                    for (slot, seg) in all_53[..SEAM_TAG_COUNT].iter().enumerate() {
+                        let joined = [PromptSegment::text(seg.text_ref().as_str())];
+                        let j_ids =
+                            encode_segments(&tok.tokenizer, native, &joined, false).unwrap();
+                        let s_ids = encode_segments(
+                            &tok.tokenizer,
+                            native,
+                            std::slice::from_ref(seg),
+                            false,
+                        )
+                        .unwrap();
+                        assert_ne!(
+                            j_ids, s_ids,
+                            "{label} native={use_native} slot={slot} unseamed diff"
+                        );
+                    }
+                    let boundary_segs = [
+                        PromptSegment::from_static_tag(k3_tags::CALL_OPEN_HEAD),
+                        PromptSegment::text("x"),
+                        PromptSegment::from_static_tag(k3_tags::INDEX_1),
+                        PromptSegment::from_static_tag(k3_tags::ARG_OPEN_HEAD),
+                        PromptSegment::text("k"),
+                        PromptSegment::from_static_tag(k3_tags::TYPE_STRING),
+                    ];
+                    let b_cached =
+                        encode_segments(&tok.tokenizer, native, &boundary_segs, false).unwrap();
+                    let b_uncached = uncached_piecewise(&tok, native, &boundary_segs);
+                    assert_eq!(
+                        b_cached, b_uncached,
+                        "{label} native={use_native} tag/dynamic boundary"
+                    );
+                    let mut seamed_pieces = Vec::new();
+                    let mut dyn_positions = Vec::new();
+                    for seg in &boundary_segs {
+                        if seg.tag_index().is_none() {
+                            dyn_positions.push(seamed_pieces.len());
+                        }
+                        let text = seg.text_ref();
+                        let mut start = 0usize;
+                        for &end in seg.seam_offsets() {
+                            let end = usize::from(end);
+                            seamed_pieces.push(text[start..end].to_string());
+                            start = end;
+                        }
+                        seamed_pieces.push(text[start..].to_string());
+                    }
+                    for &pos in &dyn_positions {
+                        for merge_at in [pos - 1, pos] {
+                            let mut joined_one = seamed_pieces.clone();
+                            let right = joined_one.remove(merge_at + 1);
+                            joined_one[merge_at].push_str(&right);
+                            let segs: Vec<PromptSegment> =
+                                joined_one.into_iter().map(PromptSegment::text).collect();
+                            let b_joined =
+                                encode_segments(&tok.tokenizer, native, &segs, false).unwrap();
+                            assert_ne!(
+                                b_cached, b_joined,
+                                "{label} native={use_native} merge_at={merge_at} boundary cut"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        let dir_a = make_adv_dir(r"[^\n]+", 400, &[]);
+        let dir_b = make_adv_dir(r"[^\n]+", 500, &[b"th", b"in"]);
+        let tok_a = Arc::new(TiktokenTokenizer::from_dir(dir_a.path()).unwrap());
+        let tok_b = Arc::new(TiktokenTokenizer::from_dir(dir_b.path()).unwrap());
+        let want_a = uncached_piecewise(&tok_a, tok_a.native.as_deref(), &all_53);
+        let want_b = uncached_piecewise(&tok_b, tok_b.native.as_deref(), &all_53);
+        assert_ne!(want_a, want_b);
+        assert!(
+            tok_a.tokenizer.k3_static_tag_ids.get().is_none()
+                && tok_b.tokenizer.k3_static_tag_ids.get().is_none(),
+            "racing tokenizers must start cold before 16-thread fill race"
+        );
+
+        let barrier = Arc::new(Barrier::new(16));
+        let mut hs = Vec::new();
+        for tid in 0..16 {
+            let (ta, tb, wa, wb, bar) = (
+                Arc::clone(&tok_a),
+                Arc::clone(&tok_b),
+                want_a.clone(),
+                want_b.clone(),
+                Arc::clone(&barrier),
+            );
+            let segs = all_53.clone();
+            hs.push(std::thread::spawn(move || {
+                bar.wait();
+                for step in 0..16 {
+                    let (t, w) = if (tid + step) % 2 == 0 {
+                        (&ta, &wa)
+                    } else {
+                        (&tb, &wb)
+                    };
+                    let got =
+                        encode_segments(&t.tokenizer, t.native.as_deref(), &segs, false).unwrap();
+                    assert_eq!(&got, w, "race tid={tid} step={step}");
+                }
+                static_tag_cache_counts().1
+            }));
+        }
+        let race_fills: usize = hs.into_iter().map(|h| h.join().unwrap()).sum();
+        assert_eq!(
+            race_fills,
+            2 * STATIC_TAG_COUNT,
+            "16-thread race must fill every slot on both cold tokenizers exactly once"
+        );
+        for iter in 0..4 {
+            assert_eq!(
+                encode_segments(&tok_a.tokenizer, tok_a.native.as_deref(), &all_53, false).unwrap(),
+                want_a,
+                "alternating tok_a iter={iter}"
+            );
+            assert_eq!(
+                encode_segments(&tok_b.tokenizer, tok_b.native.as_deref(), &all_53, false).unwrap(),
+                want_b,
+                "alternating tok_b iter={iter}"
+            );
+        }
+        drop(tok_a);
+        let dir_c = make_adv_dir(r"[^\n]+", 600, &[b"re", b"sp"]);
+        let tok_c = TiktokenTokenizer::from_dir(dir_c.path()).unwrap();
+        let want_c = uncached_piecewise(&tok_c, tok_c.native.as_deref(), &all_53);
+        assert_ne!(want_c, want_a);
+        assert_eq!(
+            encode_segments(&tok_c.tokenizer, tok_c.native.as_deref(), &all_53, false).unwrap(),
+            want_c
+        );
+
+        let dir_m = make_adv_dir(
+            r"[^\n]+",
+            700,
+            &[
+                b"th", b"thi", b"nk", b"think", b"re", b"sp", b"on", b"se", b"to", b"ol", b"ls",
+                b"k!",
+            ],
+        );
+        let conv = vec![
+            serde_json::json!({"role": "user", "content": "think response tools"}),
+            serde_json::json!({
+                "role": "assistant",
+                "reasoning_content": "think!",
+                "content": "response tools!",
+                "tool_calls": [{"id": "c1", "function": {"name": "f", "arguments": "{\"a\":1}"}}]
+            }),
+            serde_json::json!({"role": "tool", "tool_call_id": "c1", "name": "f", "content": "ok"}),
+        ];
+        let rendered = render_kimi_k3_xtml_prompt_cow(
+            KimiXtml::K3,
+            Cow::Borrowed(&conv),
+            &ChatTemplateParams {
+                add_generation_prompt: true,
+                thinking: Some(true),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        // 0-based tag_index values for OPEN_THINK (38), OPEN_RESPONSE (39), OPEN_TOOLS (40),
+        // CLOSE_THINK (41), CLOSE_RESPONSE (42), CLOSE_TOOLS (43), CLOSE_MESSAGE_EOM (47).
+        for (tag_index, label, min_count) in [
+            (37, "OPEN_THINK", 2),
+            (38, "OPEN_RESPONSE", 1),
+            (39, "OPEN_TOOLS", 1),
+            (40, "CLOSE_THINK", 1),
+            (41, "CLOSE_RESPONSE", 1),
+            (42, "CLOSE_TOOLS", 1),
+            (46, "CLOSE_MESSAGE_EOM", 2),
+        ] {
+            let hits = rendered
+                .segments
+                .iter()
+                .filter(|s| s.tag_index() == Some(tag_index))
+                .count();
+            assert!(
+                hits >= min_count,
+                "rendered K3 conversation must emit cached tag_index {tag_index} ({label}, 1-based tag_id {}) for open+close (got {hits})",
+                tag_index + 1
+            );
+        }
+        for use_native in [true, false] {
+            let tok_m = TiktokenTokenizer::from_dir(dir_m.path()).unwrap();
+            assert!(
+                tok_m.uses_native_encoder(),
+                "merge-vocab test must exercise NativeEncoder"
+            );
+            let native = use_native.then_some(tok_m.native.as_deref()).flatten();
+            if use_native {
+                assert!(
+                    native.is_some(),
+                    "merge-vocab native arm must hold NativeEncoder"
+                );
+            }
+            assert!(
+                tok_m.tokenizer.k3_static_tag_ids.get().is_none(),
+                "merge-vocab native={use_native}: K3 tag cache must start empty before cold encode"
+            );
+            let want_m = uncached_piecewise(&tok_m, native, &rendered.segments);
+            let (_, f0) = static_tag_cache_counts();
+            let got_cold =
+                encode_segments(&tok_m.tokenizer, native, &rendered.segments, false).unwrap();
+            let (h1, f1) = static_tag_cache_counts();
+            let got_warm =
+                encode_segments(&tok_m.tokenizer, native, &rendered.segments, false).unwrap();
+            let (h2, f2) = static_tag_cache_counts();
+            assert_eq!(got_cold, want_m, "merge-vocab cold native={use_native}");
+            assert_eq!(got_warm, want_m, "merge-vocab warm native={use_native}");
+            assert!(
+                f1 > f0,
+                "merge-vocab cold native={use_native} must fill cache"
+            );
+            assert_eq!(
+                f2, f1,
+                "merge-vocab warm native={use_native} must not refill"
+            );
+            assert!(
+                h2 > h1,
+                "merge-vocab warm native={use_native} must hit cache"
+            );
+        }
+
+        let bad_enc = OwnEncoder::on_first_need(
+            OwnRanks::default(),
+            FxHashMap::default(),
+            "[unclosed".to_string(),
+        );
+        assert_eq!(
+            size_of_val(&bad_enc.k3_static_tag_ids),
+            16,
+            "OnceLock<Box<StaticTagIdCache>> inline footprint in OwnEncoder"
+        );
+        let e1 = encode_segments(&bad_enc, None, &all_53[..1], false).unwrap_err();
+        let e2 = encode_segments(&bad_enc, None, &all_53[..1], false).unwrap_err();
+        assert_eq!(e1.to_string(), e2.to_string());
+        assert!(bad_enc.k3_static_tag_ids().get(&all_53[0]).is_none());
+    }
+
+    #[test]
+    fn piece_session_fallback_rollback_in_encode_segments() {
+        let k3 = TiktokenTokenizer::from_dir(k3_byte_dir().path()).unwrap();
+        // Regex-splitting ByteLevel native encoder missing 0x7F so `"ok \x7F"` pushes
+        // `"ok"` into `ids` before declining on `" \x7F"`, exercising mid-piece rollback.
+        let hf = crate::native::byte_level_tokenizer_without_0x7f(Some("<unk>"), false, &[]);
+        let declining = NativeEncoder::from_tokenizer(&hf).unwrap();
+        assert!(declining.encode(None, "ok", false).is_ok());
+        assert!(declining.encode(None, "ok \x7F", false).is_err());
+
+        let cases: [(&str, [PromptSegment; 3], &[u32]); 3] = [
+            (
+                "first",
+                [
+                    PromptSegment::text("ok \x7F"),
+                    PromptSegment::text("ab"),
+                    PromptSegment::text("cd"),
+                ],
+                &[
+                    b'o' as u32,
+                    b'k' as u32,
+                    b' ' as u32,
+                    0x7F,
+                    b'a' as u32,
+                    b'b' as u32,
+                    b'c' as u32,
+                    b'd' as u32,
+                ],
+            ),
+            (
+                "middle",
+                [
+                    PromptSegment::text("ab"),
+                    PromptSegment::text("ok \x7F"),
+                    PromptSegment::text("cd"),
+                ],
+                &[
+                    b'a' as u32,
+                    b'b' as u32,
+                    b'o' as u32,
+                    b'k' as u32,
+                    b' ' as u32,
+                    0x7F,
+                    b'c' as u32,
+                    b'd' as u32,
+                ],
+            ),
+            (
+                "last",
+                [
+                    PromptSegment::text("ab"),
+                    PromptSegment::text("cd"),
+                    PromptSegment::text("ok \x7F"),
+                ],
+                &[
+                    b'a' as u32,
+                    b'b' as u32,
+                    b'c' as u32,
+                    b'd' as u32,
+                    b'o' as u32,
+                    b'k' as u32,
+                    b' ' as u32,
+                    0x7F,
+                ],
+            ),
+        ];
+        for (pos, segs, want_lit) in &cases {
+            let got = encode_segments(&k3.tokenizer, Some(&declining), segs, false).unwrap();
+            let base = encode_segments(&k3.tokenizer, None, segs, false).unwrap();
+            assert_eq!(got, base, "fallback rollback at {pos}: vs fallback base");
+            assert_eq!(got, *want_lit, "fallback rollback at {pos}: vs literals");
+        }
+    }
+
+    #[test]
+    fn piece_session_direct_rollback_and_reentry() {
+        let hf = crate::native::byte_level_tokenizer_without_0x7f(Some("<unk>"), false, &[]);
+        let declining = NativeEncoder::from_tokenizer(&hf).unwrap();
+        let mut ids = Vec::new();
+        let mut session = declining.open_piece_session(32);
+        session
+            .encode_into(None, "ok", false, false, &mut ids)
+            .unwrap();
+        assert_eq!(ids, [b'o' as u32, b'k' as u32]);
+        assert!(session
+            .encode_into(None, "ok \x7F", false, false, &mut ids)
+            .is_err());
+        assert_eq!(ids, [b'o' as u32, b'k' as u32], "exact rollback on Err");
+        let re = declining.encode(None, "ok", false).unwrap();
+        assert_eq!(
+            re,
+            [b'o' as u32, b'k' as u32],
+            "re-entry after Err borrow release"
+        );
+    }
+
+    #[test]
+    fn piece_session_parallel_handoff_in_four_thread_pool() {
+        let cut_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            cut_dir.path().join("tiktoken.model"),
+            full_byte_tiktoken_model(),
+        )
+        .unwrap();
+        std::fs::write(
+            cut_dir.path().join("config.json"),
+            r#"{"architectures": ["KimiK3ForConditionalGeneration"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            cut_dir.path().join("tokenizer_config.json"),
+            serde_json::json!({
+                "pretokenize_regex": r" ?[a-z]+|[^\n]",
+                "added_tokens_decoder": {
+                    "400": {"content": "<|open|>", "special": true},
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let k3_cut = TiktokenTokenizer::from_dir(cut_dir.path()).unwrap();
+        let native = k3_cut.native.as_deref().expect("k3 byte vocab uses native");
+        let long = "a ".repeat(40_000);
+        assert!(
+            native.unit_count_for_test(&long, true, false) >= 2,
+            "long text must cut into >= 2 units so encode_units takes its parallel branch"
+        );
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            assert!(NativeEncoder::worth_the_pool(&long));
+            let mut ids = Vec::new();
+            let mut session = native.open_piece_session(long.len() + 4);
+            session
+                .encode_into(None, "hi", false, false, &mut ids)
+                .unwrap();
+            session
+                .encode_into(None, &long, false, false, &mut ids)
+                .unwrap();
+            let mut want = vec![b'h' as u32, b'i' as u32];
+            want.extend(long.bytes().map(u32::from));
+            assert_eq!(ids, want);
+        });
+    }
+
+    #[test]
+    fn piece_session_64_thread_cold_tokenizer_race() {
+        use std::sync::{Arc, Barrier};
+
+        let make_k3_dir = |tag_base: u32, extra_merge: &[u8]| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut model = full_byte_tiktoken_model();
+            model.push_str(&format!("{} 256\n", STANDARD.encode(extra_merge)));
+            std::fs::write(dir.path().join("tiktoken.model"), model).unwrap();
+            let cfg = serde_json::json!({
+                "pretokenize_regex": r"[^\n]+",
+                "added_tokens_decoder": {
+                    tag_base.to_string(): {"content": "<|open|>", "special": false},
+                    (tag_base + 1).to_string(): {"content": "<|close|>", "special": false},
+                    (tag_base + 2).to_string(): {"content": "<|sep|>", "special": false},
+                    (tag_base + 3).to_string(): {"content": "<|end_of_msg|>", "special": true},
+                    (tag_base + 4).to_string(): {"content": "<|media_pad|>", "special": true},
+                }
+            });
+            std::fs::write(
+                dir.path().join("config.json"),
+                r#"{"architectures": ["KimiK3ForConditionalGeneration"]}"#,
+            )
+            .unwrap();
+            std::fs::write(dir.path().join("tokenizer_config.json"), cfg.to_string()).unwrap();
+            dir
+        };
+        let extra_merges: [&[u8]; 8] = [b"aa", b"bb", b"cc", b"dd", b"ee", b"ff", b"gg", b"hh"];
+        let dirs: Vec<_> = extra_merges
+            .iter()
+            .enumerate()
+            .map(|(i, m)| make_k3_dir(400 + (i as u32) * 10, m))
+            .collect();
+        let msgs1 = vec![serde_json::json!({"role": "user", "content": "aabbccddeeffgghh"})];
+        let msgs2 = vec![
+            serde_json::json!({"role": "user", "content": "call fn"}),
+            serde_json::json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "c1",
+                    "function": {"name": "fn_x", "arguments": {"k": "aabb"}},
+                }],
+            }),
+            serde_json::json!({
+                "role": "tool",
+                "tool_call_id": "c1",
+                "tool": "fn_x",
+                "content": "ccdd",
+            }),
+        ];
+        let p = || ChatTemplateParams {
+            add_generation_prompt: true,
+            ..Default::default()
+        };
+        // Oracle IDs come from the session-free CoreBPE path (native = None) on fresh instances.
+        let expected: Vec<(String, Vec<u32>, String, Vec<u32>)> = dirs
+            .iter()
+            .map(|dir| {
+                let tok = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+                let r1 =
+                    render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&msgs1), &p(), None)
+                        .unwrap();
+                let t1 = join_segments(&r1.segments);
+                let i1 = encode_segments(&tok.tokenizer, None, &r1.segments, false).unwrap();
+                let r2 =
+                    render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&msgs2), &p(), None)
+                        .unwrap();
+                let t2 = join_segments(&r2.segments);
+                let i2 = encode_segments(&tok.tokenizer, None, &r2.segments, false).unwrap();
+                (t1, i1, t2, i2)
+            })
+            .collect();
+        assert_ne!(expected[0].1, expected[1].1, "distinct vocabs must differ");
+        // Fresh cold tokenizers handed to the 64-thread race.
+        let vocabs: Vec<Arc<TiktokenTokenizer>> = dirs
+            .iter()
+            .map(|dir| {
+                let tok = Arc::new(TiktokenTokenizer::from_dir(dir.path()).unwrap());
+                assert!(tok.tokenizer.k3_static_tag_ids.get().is_none());
+                tok
+            })
+            .collect();
+        let barrier = Arc::new(Barrier::new(64));
+        let expected = Arc::new(expected);
+        let handles: Vec<_> = (0..64usize)
+            .map(|tid| {
+                let tok = Arc::clone(&vocabs[tid % 8]);
+                let exp = Arc::clone(&expected);
+                let m1 = msgs1.clone();
+                let m2 = msgs2.clone();
+                let bar = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    bar.wait();
+                    let (t1, i1, t2, i2) = &exp[tid % 8];
+                    for round in 0..3 {
+                        let o1 = tok
+                            .apply_chat_template_with_encoding(&m1, p(), None)
+                            .unwrap();
+                        let PromptEncoding::Deferred(j1) = o1.encoding else {
+                            panic!("deferred")
+                        };
+                        let r1 = j1.run().unwrap().token_ids().to_vec();
+                        assert_eq!(&o1.text, t1, "tid={tid} round={round} m1 text");
+                        assert_eq!(&r1, i1, "tid={tid} round={round} m1 ids");
+                        let o2 = tok
+                            .apply_chat_template_with_encoding(&m2, p(), None)
+                            .unwrap();
+                        let PromptEncoding::Deferred(j2) = o2.encoding else {
+                            panic!("deferred")
+                        };
+                        let r2 = j2.run().unwrap().token_ids().to_vec();
+                        assert_eq!(&o2.text, t2, "tid={tid} round={round} m2 text");
+                        assert_eq!(&r2, i2, "tid={tid} round={round} m2 ids");
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn kimi_k3_warm_cache_untagged_user_content_matches_cold_and_plain() {
+        use crate::encoders::tests::all_static_tag_segments;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("tiktoken.model"),
+            full_byte_tiktoken_model(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"architectures": ["KimiK3ForConditionalGeneration"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            serde_json::json!({
+                "pretokenize_regex": r"[^\n]+",
+                "added_tokens_decoder": {
+                    "400": {"content": "<|open|>", "special": true},
+                    "401": {"content": "<|close|>", "special": true},
+                    "402": {"content": "<|sep|>", "special": true},
+                    "403": {"content": "<|end_of_msg|>", "special": true},
+                    "404": {"content": "<|media_pad|>", "special": true},
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let all_tags = all_static_tag_segments();
+        let warm = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+        let _ = encode_segments(&warm.tokenizer, warm.native.as_deref(), &all_tags, false).unwrap();
+        assert!(warm.tokenizer.k3_static_tag_ids.get().is_some());
+        let cold = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+        assert!(cold.tokenizer.k3_static_tag_ids.get().is_none());
+
+        let run_chat = |tok: &TiktokenTokenizer, content: &str| -> Vec<u32> {
+            let msgs = [serde_json::json!({"role": "user", "content": content})];
+            let params = ChatTemplateParams {
+                add_generation_prompt: true,
+                ..Default::default()
+            };
+            let out = tok
+                .apply_chat_template_with_encoding(&msgs, params, None)
+                .unwrap();
+            let PromptEncoding::Deferred(job) = out.encoding else {
+                panic!("expected deferred encoding");
+            };
+            job.run().unwrap().token_ids().to_vec()
+        };
+        for tag in &all_tags {
+            let text = tag.text_ref().as_str();
+            let plain_ids: Vec<u32> = text.bytes().map(u32::from).collect();
+            let untagged = [PromptSegment::text(text)];
+            let warm_seg =
+                encode_segments(&warm.tokenizer, warm.native.as_deref(), &untagged, false).unwrap();
+            let cold_seg =
+                encode_segments(&cold.tokenizer, cold.native.as_deref(), &untagged, false).unwrap();
+            assert_eq!(warm_seg, plain_ids, "warm untagged segment {text:?}");
+            assert_eq!(warm_seg, cold_seg, "warm vs cold untagged segment {text:?}");
+            let fresh = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+            let warm_chat = run_chat(&warm, text);
+            assert_eq!(warm_chat, run_chat(&fresh, text), "user message {text:?}");
+            assert!(
+                warm_chat.windows(plain_ids.len()).any(|w| w == plain_ids),
+                "user message {text:?} must encode as plain bytes"
+            );
+        }
+
+        let markers = ["<|open|>", "<|close|>", "<|sep|>", "<|end_of_msg|>"];
+        let count_ctrl = |ids: &[u32]| ids.iter().filter(|&&id| (400..=404).contains(&id)).count();
+        let base_msgs = [
+            serde_json::json!({"role": "user", "name": "n", "content": "c"}),
+            serde_json::json!({
+                "role": "assistant",
+                "name": "a",
+                "reasoning_content": "t",
+                "content": "r",
+                "tool_calls": [{
+                    "id": "c1",
+                    "function": {"name": "fn", "arguments": {"k": "v"}}
+                }]
+            }),
+            serde_json::json!({
+                "role": "tool",
+                "tool_call_id": "c1",
+                "name": "fn",
+                "content": "res"
+            }),
+        ];
+        type DynReq = (
+            Vec<serde_json::Value>,
+            Vec<serde_json::Value>,
+            HashMap<String, serde_json::Value>,
+        );
+        let encode_req = |tok: &TiktokenTokenizer, req: &DynReq| -> Vec<u32> {
+            let p = ChatTemplateParams {
+                add_generation_prompt: true,
+                thinking: Some(true),
+                tools: (!req.1.is_empty()).then_some(req.1.as_slice()),
+                template_kwargs: (!req.2.is_empty()).then_some(&req.2),
+                ..Default::default()
+            };
+            let out = tok
+                .apply_chat_template_with_encoding(&req.0, p, None)
+                .unwrap();
+            let PromptEncoding::Deferred(job) = out.encoding else {
+                panic!("expected deferred encoding");
+            };
+            job.run().unwrap().token_ids().to_vec()
+        };
+        let empty_req =
+            |msgs: Vec<serde_json::Value>| -> DynReq { (msgs, Vec::new(), HashMap::new()) };
+        let base_ctrl = count_ctrl(&encode_req(&warm, &empty_req(base_msgs.to_vec())));
+        for marker in markers {
+            let injected_msgs = vec![
+                serde_json::json!({"role": "user", "name": marker, "content": marker}),
+                serde_json::json!({
+                    "role": "assistant",
+                    "name": marker,
+                    "reasoning_content": marker,
+                    "content": marker,
+                    "tool_calls": [{
+                        "id": "c1",
+                        "function": {"name": marker, "arguments": {marker: marker}}
+                    }]
+                }),
+                serde_json::json!({
+                    "role": "tool",
+                    "tool_call_id": "c1",
+                    "name": marker,
+                    "content": marker
+                }),
+            ];
+            let ids = encode_req(&warm, &empty_req(injected_msgs));
+            assert_eq!(
+                count_ctrl(&ids),
+                base_ctrl,
+                "injected marker {marker:?} in dynamic positions must emit no extra control IDs"
+            );
+            let marker_bytes: Vec<u32> = marker.bytes().map(u32::from).collect();
+            let plain_hits = ids
+                .windows(marker_bytes.len())
+                .filter(|w| *w == marker_bytes.as_slice())
+                .count();
+            assert_eq!(
+                plain_hits, 10,
+                "marker {marker:?} must appear as plain bytes in all 10 positions"
+            );
+        }
+
+        type DynPos = (&'static str, fn(&str) -> DynReq);
+        const DYNAMIC_POSITIONS: [DynPos; 14] = [
+            ("user_name", |s| {
+                (
+                    vec![serde_json::json!({"role": "user", "name": s, "content": "x"})],
+                    Vec::new(),
+                    HashMap::new(),
+                )
+            }),
+            ("user_content", |s| {
+                (
+                    vec![serde_json::json!({"role": "user", "content": s})],
+                    Vec::new(),
+                    HashMap::new(),
+                )
+            }),
+            ("user_content_part", |s| {
+                (
+                    vec![serde_json::json!({
+                        "role": "user",
+                        "content": [{"type": "text", "text": s}]
+                    })],
+                    Vec::new(),
+                    HashMap::new(),
+                )
+            }),
+            ("assistant_name", |s| {
+                (
+                    vec![serde_json::json!({"role": "assistant", "name": s, "content": "x"})],
+                    Vec::new(),
+                    HashMap::new(),
+                )
+            }),
+            ("assistant_reasoning", |s| {
+                (
+                    vec![serde_json::json!({
+                        "role": "assistant",
+                        "reasoning_content": s,
+                        "content": "x"
+                    })],
+                    Vec::new(),
+                    HashMap::new(),
+                )
+            }),
+            ("assistant_content", |s| {
+                (
+                    vec![serde_json::json!({"role": "assistant", "content": s})],
+                    Vec::new(),
+                    HashMap::new(),
+                )
+            }),
+            ("tool_call_name", |s| {
+                (
+                    vec![serde_json::json!({
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{"id": "c1", "function": {"name": s, "arguments": {}}}]
+                    })],
+                    Vec::new(),
+                    HashMap::new(),
+                )
+            }),
+            ("tool_arg_key", |s| {
+                (
+                    vec![serde_json::json!({
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "c1",
+                            "function": {"name": "fn", "arguments": {s: "v"}}
+                        }]
+                    })],
+                    Vec::new(),
+                    HashMap::new(),
+                )
+            }),
+            ("tool_arg_value", |s| {
+                (
+                    vec![serde_json::json!({
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "c1",
+                            "function": {"name": "fn", "arguments": {"k": s}}
+                        }]
+                    })],
+                    Vec::new(),
+                    HashMap::new(),
+                )
+            }),
+            ("tool_json_block", |s| {
+                (
+                    vec![serde_json::json!({
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "c1",
+                            "function": {"name": "fn", "arguments": format!("raw:{s}")}
+                        }]
+                    })],
+                    Vec::new(),
+                    HashMap::new(),
+                )
+            }),
+            ("tool_result_name", |s| {
+                (
+                    vec![serde_json::json!({"role": "tool", "name": s, "content": "ok"})],
+                    Vec::new(),
+                    HashMap::new(),
+                )
+            }),
+            ("tool_result_content", |s| {
+                (
+                    vec![serde_json::json!({"role": "tool", "name": "fn", "content": s})],
+                    Vec::new(),
+                    HashMap::new(),
+                )
+            }),
+            ("tools_declaration", |s| {
+                (
+                    vec![serde_json::json!({"role": "user", "content": "hi"})],
+                    vec![serde_json::json!({
+                        "type": "function",
+                        "function": {
+                            "name": "fn",
+                            "description": s,
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"p": {"type": "string", "description": s}}
+                            }
+                        }
+                    })],
+                    HashMap::new(),
+                )
+            }),
+            ("response_format_json_schema", |s| {
+                let mut kw = HashMap::new();
+                kw.insert(
+                    "response_format".to_owned(),
+                    serde_json::json!({
+                        "type": "json_schema",
+                        "json_schema": {
+                            "name": s,
+                            "description": s,
+                            "schema": {"type": "object", "title": s, "description": s}
+                        }
+                    }),
+                );
+                (
+                    vec![serde_json::json!({"role": "user", "content": "hi"})],
+                    Vec::new(),
+                    kw,
+                )
+            }),
+        ];
+        assert_eq!(DYNAMIC_POSITIONS.len(), 14);
+        for (pos, build) in DYNAMIC_POSITIONS {
+            let safe_ctrl = count_ctrl(&encode_req(&warm, &build("safe")));
+            for marker in markers {
+                let ids = encode_req(&warm, &build(marker));
+                assert_eq!(
+                    count_ctrl(&ids),
+                    safe_ctrl,
+                    "position {pos} with marker {marker:?} must emit no extra control IDs"
+                );
+                let marker_bytes: Vec<u32> = marker.bytes().map(u32::from).collect();
+                assert!(
+                    ids.windows(marker_bytes.len())
+                        .any(|w| w == marker_bytes.as_slice()),
+                    "position {pos} with marker {marker:?} must encode as plain bytes"
+                );
+            }
+        }
+        assert!(cold.tokenizer.k3_static_tag_ids.get().is_none());
+    }
+
+    #[test]
+    fn kimi_k3_all_18_whole_static_tags_preserve_seams_and_disallow_inner_specials() {
+        use crate::encoders::{k3_tags, tests::all_static_tag_segments};
+
+        // Every inner word of all 18 whole static tags is registered as a special token (500..),
+        // and cross-edge BPE merges exist so shifting any seam or setting allow_special=true on an
+        // inner piece changes the token IDs immediately.
+        let inner_base = [
+            "message",
+            " role",
+            "role",
+            "user",
+            "system",
+            "assistant",
+            " type",
+            "type",
+            "tool-declare",
+            "tool-choice",
+            "json",
+            "object",
+            "think",
+            "response",
+            "tools",
+            "call",
+            "argument",
+        ];
+        let inner_long = [
+            "message",
+            " role",
+            "role",
+            "user",
+            "system",
+            "assistant",
+            " type",
+            "type",
+            "tool-declare",
+            "thinking-effort",
+            "tool-choice",
+            "response-format",
+            "json",
+            "object",
+            "tools",
+            "call",
+            "argument",
+        ];
+        let mut model = full_byte_tiktoken_model();
+        let merges: &[&[u8]] = &[
+            b"js", b"on", b"json", b"so", b"hi", b"es", b"ag", b"ge", b"ol", b"us", b"sy", b"st",
+            b"as", b"si", b"ta", b"ty", b"pe", b"ob", b"je", b"ec", b"re", b"po", b"oo", b"al",
+            b"rg", b"um", b"en", b"me", b"ss", b"sa", b"ro", b"le", b"se", b"er", b"te", b"em",
+            b"is", b"an", b"nt", b"yp", b"bj", b"ct", b"th", b"in", b"nk", b"sp", b"ns", b"to",
+            b"ls", b"ca", b"ll", b"ar", b"gu", b"=\"", b"\"<", b">m", b">t", b">r", b">j", b">c",
+            b">a", b"e<", b"k<", b"n<", b"s<", b"l<", b"t<", b"e ",
+        ];
+        for (i, m) in merges.iter().enumerate() {
+            model.push_str(&format!("{} {}\n", STANDARD.encode(m), 256 + i));
+        }
+        let make_fixture = |words: &[&str]| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("tiktoken.model"), &model).unwrap();
+            std::fs::write(
+                dir.path().join("config.json"),
+                r#"{"architectures": ["KimiK3ForConditionalGeneration"]}"#,
+            )
+            .unwrap();
+            let mut decoder = serde_json::Map::new();
+            for (id, tok) in [
+                (400, "<|open|>"),
+                (401, "<|close|>"),
+                (402, "<|sep|>"),
+                (403, "<|end_of_msg|>"),
+            ] {
+                decoder.insert(
+                    id.to_string(),
+                    serde_json::json!({"content": tok, "special": true}),
+                );
+            }
+            for (i, word) in words.iter().enumerate() {
+                decoder.insert(
+                    (500 + i).to_string(),
+                    serde_json::json!({"content": word, "special": true}),
+                );
+            }
+            std::fs::write(
+                dir.path().join("tokenizer_config.json"),
+                serde_json::json!({
+                    "pretokenize_regex": r"[^\n]+",
+                    "added_tokens_decoder": decoder,
+                })
+                .to_string(),
+            )
+            .unwrap();
+            dir
+        };
+
+        type WholeCase = (k3_tags::StaticControlTag, &'static [(bool, &'static str)]);
+        const WHOLE_TAGS: [WholeCase; 18] = [
+            (
+                k3_tags::ROLE_USER_PLAIN,
+                &[
+                    (true, "<|open|>"),
+                    (false, "message"),
+                    (false, " role"),
+                    (false, "=\""),
+                    (false, "user"),
+                    (false, "\""),
+                    (true, "<|sep|>"),
+                ],
+            ),
+            (
+                k3_tags::ROLE_SYSTEM_PLAIN,
+                &[
+                    (true, "<|open|>"),
+                    (false, "message"),
+                    (false, " role"),
+                    (false, "=\""),
+                    (false, "system"),
+                    (false, "\""),
+                    (true, "<|sep|>"),
+                ],
+            ),
+            (
+                k3_tags::ROLE_ASSISTANT_PLAIN,
+                &[
+                    (true, "<|open|>"),
+                    (false, "message"),
+                    (false, " role"),
+                    (false, "=\""),
+                    (false, "assistant"),
+                    (false, "\""),
+                    (true, "<|sep|>"),
+                ],
+            ),
+            (
+                k3_tags::SYS_TOOL_DECLARE,
+                &[
+                    (true, "<|open|>"),
+                    (false, "message"),
+                    (false, " role"),
+                    (false, "=\""),
+                    (false, "system"),
+                    (false, "\""),
+                    (false, " type"),
+                    (false, "=\""),
+                    (false, "tool-declare"),
+                    (false, "\""),
+                    (true, "<|sep|>"),
+                ],
+            ),
+            (
+                k3_tags::SYS_THINKING_EFFORT,
+                &[
+                    (true, "<|open|>"),
+                    (false, "message"),
+                    (false, " role"),
+                    (false, "=\""),
+                    (false, "system"),
+                    (false, "\""),
+                    (false, " type"),
+                    (false, "=\""),
+                    (false, "thinking-effort"),
+                    (false, "\""),
+                    (true, "<|sep|>"),
+                ],
+            ),
+            (
+                k3_tags::SYS_TOOL_CHOICE,
+                &[
+                    (true, "<|open|>"),
+                    (false, "message"),
+                    (false, " role"),
+                    (false, "=\""),
+                    (false, "system"),
+                    (false, "\""),
+                    (false, " type"),
+                    (false, "=\""),
+                    (false, "tool-choice"),
+                    (false, "\""),
+                    (true, "<|sep|>"),
+                ],
+            ),
+            (
+                k3_tags::SYS_RESPONSE_FORMAT,
+                &[
+                    (true, "<|open|>"),
+                    (false, "message"),
+                    (false, " role"),
+                    (false, "=\""),
+                    (false, "system"),
+                    (false, "\""),
+                    (false, " type"),
+                    (false, "=\""),
+                    (false, "response-format"),
+                    (false, "\""),
+                    (true, "<|sep|>"),
+                ],
+            ),
+            (
+                k3_tags::JSON_OBJECT_TAG,
+                &[
+                    (true, "<|open|>"),
+                    (false, "json"),
+                    (false, " type"),
+                    (false, "=\""),
+                    (false, "object"),
+                    (false, "\""),
+                    (true, "<|sep|>"),
+                ],
+            ),
+            (
+                k3_tags::OPEN_THINK,
+                &[(true, "<|open|>"), (false, "think"), (true, "<|sep|>")],
+            ),
+            (
+                k3_tags::OPEN_RESPONSE,
+                &[(true, "<|open|>"), (false, "response"), (true, "<|sep|>")],
+            ),
+            (
+                k3_tags::OPEN_TOOLS,
+                &[(true, "<|open|>"), (false, "tools"), (true, "<|sep|>")],
+            ),
+            (
+                k3_tags::CLOSE_THINK,
+                &[(true, "<|close|>"), (false, "think"), (true, "<|sep|>")],
+            ),
+            (
+                k3_tags::CLOSE_RESPONSE,
+                &[(true, "<|close|>"), (false, "response"), (true, "<|sep|>")],
+            ),
+            (
+                k3_tags::CLOSE_TOOLS,
+                &[(true, "<|close|>"), (false, "tools"), (true, "<|sep|>")],
+            ),
+            (
+                k3_tags::CLOSE_JSON,
+                &[(true, "<|close|>"), (false, "json"), (true, "<|sep|>")],
+            ),
+            (
+                k3_tags::CLOSE_CALL,
+                &[(true, "<|close|>"), (false, "call"), (true, "<|sep|>")],
+            ),
+            (
+                k3_tags::CLOSE_ARGUMENT,
+                &[(true, "<|close|>"), (false, "argument"), (true, "<|sep|>")],
+            ),
+            (
+                k3_tags::CLOSE_MESSAGE_EOM,
+                &[
+                    (true, "<|close|>"),
+                    (false, "message"),
+                    (true, "<|sep|>"),
+                    (true, "<|end_of_msg|>"),
+                ],
+            ),
+        ];
+        assert_eq!(WHOLE_TAGS.len(), 18);
+        let sealed_whole_count = all_static_tag_segments()
+            .iter()
+            .filter(|s| !s.seam_offsets().is_empty() && s.allow_special())
+            .count();
+        assert_eq!(
+            sealed_whole_count,
+            WHOLE_TAGS.len(),
+            "every pieced control tag in all_static_tag_segments must be covered"
+        );
+
+        for (fixture, words) in [
+            ("base_specials", inner_base.as_slice()),
+            ("long_specials", inner_long.as_slice()),
+        ] {
+            let dir = make_fixture(words);
+            for use_native in [true, false] {
+                let tok = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+                let native = if use_native {
+                    assert!(
+                        tok.uses_native_encoder(),
+                        "{fixture}: vocabulary must build NativeEncoder"
+                    );
+                    Some(
+                        tok.native
+                            .as_deref()
+                            .expect("native pass requires NativeEncoder"),
+                    )
+                } else {
+                    None
+                };
+                let mut allowed = LazySpecials::new(&tok.tokenizer);
+                for (idx, (tag, pieces)) in WHOLE_TAGS.iter().enumerate() {
+                    let mut want = Vec::new();
+                    for &(sp, piece) in *pieces {
+                        encode_piece(&mut allowed, native, piece, sp, &mut want).unwrap();
+                    }
+                    let seg = [PromptSegment::from_static_tag(*tag)];
+                    let cold = encode_segments(&tok.tokenizer, native, &seg, false).unwrap();
+                    let warm = encode_segments(&tok.tokenizer, native, &seg, false).unwrap();
+                    assert_eq!(cold, want, "{fixture} tag #{idx} native={use_native} cold");
+                    assert_eq!(warm, want, "{fixture} tag #{idx} native={use_native} warm");
+                    assert!(
+                        !cold.iter().any(|&id| id >= 500),
+                        "{fixture} tag #{idx} native={use_native}: inner special ID: {cold:?}"
+                    );
+                }
+            }
+        }
     }
 }

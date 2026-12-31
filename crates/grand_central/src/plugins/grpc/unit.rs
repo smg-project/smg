@@ -17,7 +17,7 @@ use crate::plugins::shared::{
 
 #[derive(Debug)]
 pub(crate) struct Unit {
-    name: &'static str,
+    name: Box<str>,
     breaker: Breaker,
     latency: ThreadLocal<RefCell<Latency>>,
     /// Per decision on this thread, total round-trip charges and frame budgets in microseconds.
@@ -26,9 +26,9 @@ pub(crate) struct Unit {
 }
 
 impl Unit {
-    pub(crate) fn new(name: &'static str, spec: BreakerSpec) -> Self {
+    pub(crate) fn new(name: impl Into<Box<str>>, spec: BreakerSpec) -> Self {
         Self {
-            name,
+            name: name.into(),
             breaker: Breaker::new(spec),
             latency: ThreadLocal::new(),
             part: ThreadLocal::new(),
@@ -128,7 +128,7 @@ impl Unit {
     /// Warn once per opening with the same text and fields as the WebAssembly host.
     fn opened(&self, rule: &'static str) {
         tracing::warn!(
-            plugin = self.name,
+            plugin = &*self.name,
             rule,
             cooldown_micros = self.breaker.cooldown_micros(),
             "the plugin's breaker opened: its stages take their fallback for the cool-down"

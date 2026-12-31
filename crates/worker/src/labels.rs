@@ -1,13 +1,16 @@
 //! Labels of a worker's spec, and the flat map an engine's answer becomes.
 
-use std::collections::HashMap;
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+};
 
 pub use crate::inference_pool::{INFERENCE_POOL_DISCOVERY_PROVIDER, INFERENCE_POOL_LABEL};
 #[cfg(feature = "runtime")]
 use crate::{
     identity::basic::{Worker, NIXL_CONNECTOR},
     pd::encode::{encode_handoff, EncodeHandoff},
-    worker::{ConnectionMode, RuntimeType, WorkerType},
+    worker::{ConnectionMode, RuntimeType, WorkerSpec, WorkerType},
 };
 
 /// Which discovery provider owns the worker: `kubernetes`, `inference-pool`,
@@ -15,6 +18,21 @@ use crate::{
 /// health checker reads it to tell a worker that discovery registers again
 /// from one that nothing re-adds.
 pub const DISCOVERY_PROVIDER_LABEL: &str = "smg.ai/discovery-provider";
+
+/// Written by the gateway alone when discovered models replace declared ones (their shared
+/// provider, empty for none), and kept across rebuilds, mesh peers, and echoed `PUT`s. A client's
+/// value is never taken; a `PUT` omitting or changing the mark or models declares anew.
+pub const DECLARED_PROVIDER_LABEL: &str = "smg.ai/declared-provider";
+
+/// The set of shadow workers that a worker is in, by its name. Such a worker gets copies of the
+/// requests of a rule with a `shadow` and never a client's request, whether or not a rule has one.
+pub const SHADOW_LABEL: &str = "smg.ai/shadow";
+
+#[cfg(feature = "runtime")]
+pub fn shadow_set(worker: &dyn Worker) -> Option<&str> {
+    let labels = &worker.metadata().spec.labels;
+    labels.get(SHADOW_LABEL).map(String::as_str)
+}
 
 /// The label that carries an engine's vision-input capability, as its model
 /// info reports it. `"false"` on a multimodal architecture means the engine
@@ -61,6 +79,43 @@ pub fn cache_partition_support(worker: &dyn Worker) -> (bool, bool) {
     (passes("cache_salt"), passes("extra_key"))
 }
 
+/// A JSON array: the peer endpoint of each attention-DP rank of the worker's engine, in rank order.
+pub const PEER_PREFIX_ENDPOINTS_LABEL: &str = "peer_prefix_endpoints";
+/// The label carries the digest an engine compares before it reads a prefix from a peer.
+pub const PEER_PREFIX_IDENTITY_LABEL: &str = "peer_prefix_identity";
+
+/// What a worker states of its engine's peer prefix sharing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerPrefix {
+    /// The name a request gives this worker as the holder to read from.
+    pub endpoint: Arc<str>,
+    /// Two workers read from each other only where their identities are equal.
+    pub identity: Arc<str>,
+}
+
+#[cfg(feature = "runtime")]
+impl PeerPrefix {
+    /// `None` for a worker that states no peer endpoint, and for one that stands for several ranks: a
+    /// request could not name the rank that holds its prefix.
+    pub(crate) fn of(spec: &WorkerSpec) -> Option<Self> {
+        let identity = spec.labels.get(PEER_PREFIX_IDENTITY_LABEL)?;
+        let listed = spec.labels.get(PEER_PREFIX_ENDPOINTS_LABEL)?;
+        let endpoints: Vec<String> = serde_json::from_str(listed).ok()?;
+        let alone = spec.dp_size.is_none_or(|ranks| ranks == 1);
+        let rank = match (spec.dp_rank, endpoints.len()) {
+            (Some(rank), ranks) if rank < ranks => rank,
+            (None, 1) if alone => 0,
+            _ => return None,
+        };
+        let endpoint = &endpoints[rank];
+        let usable = !endpoint.is_empty() && !identity.is_empty();
+        usable.then(|| Self {
+            endpoint: endpoint.as_str().into(),
+            identity: identity.as_str().into(),
+        })
+    }
+}
+
 /// The label carries the media processor a worker advertises (`GetServerInfo.mm_processor`); a
 /// worker with no such label processes none.
 pub const MM_PROCESSOR_LABEL: &str = "mm_processor";
@@ -68,6 +123,39 @@ pub const MM_PROCESSOR_LABEL: &str = "mm_processor";
 pub const MM_ITEM_HINTS_LABEL: &str = "mm_item_hints";
 /// `true` where the worker applies a reference's image detail (`MediaRef.detail`).
 pub const MM_ITEM_DETAIL_LABEL: &str = "mm_item_detail";
+
+/// Comma-separated: the URL schemes a worker fetches a media reference by.
+pub const MM_MEDIA_REF_SCHEMES_LABEL: &str = "mm_media_ref_schemes";
+
+/// The schemes a worker states under [`MM_MEDIA_REF_SCHEMES_LABEL`], in lower case.
+#[derive(Clone, Debug, Default)]
+pub struct MediaRefSchemes(BTreeSet<Box<str>>);
+
+impl MediaRefSchemes {
+    #[cfg(feature = "runtime")]
+    pub(crate) fn of(spec: &WorkerSpec) -> Self {
+        let listed = spec.labels.get(MM_MEDIA_REF_SCHEMES_LABEL);
+        let listed = listed.map_or("", String::as_str).to_ascii_lowercase();
+        let stated = listed.split(',').map(str::trim);
+        let stated = stated.filter(|scheme| !scheme.is_empty());
+        Self(stated.map(Box::from).collect())
+    }
+
+    /// Whether the worker states no scheme, and so takes every one.
+    pub fn refuses_none(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Asked in lower case.
+    pub fn takes(&self, scheme: &str) -> bool {
+        self.refuses_none() || self.0.contains(scheme)
+    }
+
+    /// In alphabetical order.
+    pub fn stated(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(AsRef::as_ref)
+    }
+}
 
 /// The [`MM_PROCESSOR_LABEL`] value of a worker that runs the gateway's own media pipeline in place
 /// of the engine's processor.
@@ -224,6 +312,9 @@ pub fn flat_labels<T: serde::Serialize>(value: &T) -> HashMap<String, String> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "runtime")]
+    use std::{collections::BTreeSet, sync::Arc};
+
     use serde::Serialize;
 
     use super::flat_labels;
@@ -231,7 +322,7 @@ mod tests {
     use super::{accepts_media_refs, runs_gateway_pipeline};
     #[cfg(feature = "runtime")]
     use crate::{
-        identity::builder::BasicWorkerBuilder,
+        identity::{basic::Worker, builder::BasicWorkerBuilder},
         worker::{ConnectionMode, RuntimeType},
     };
 
@@ -277,6 +368,80 @@ mod tests {
                 (processes, pipeline),
                 "{runtime:?} on {wire:?} under {says:?}"
             );
+        }
+    }
+
+    #[cfg(feature = "runtime")]
+    #[test]
+    fn a_worker_s_url_schemes_are_read_when_it_is_built() {
+        let rows = [
+            (None, &[][..]),
+            (Some(""), &[]),
+            (Some(" , ,"), &[]),
+            (Some("https"), &["https"]),
+            (Some(" HTTPS, ,File ,data"), &["https", "file", "data"]),
+        ];
+        for (says, stated) in rows {
+            let built = <BasicWorkerBuilder>::new("grpc://worker:9000");
+            let built = match says {
+                Some(says) => built.label("mm_media_ref_schemes", says),
+                None => built,
+            };
+            let worker = built.build();
+            let schemes = &worker.metadata().media_ref_schemes;
+            let read: BTreeSet<_> = schemes.stated().collect();
+            assert_eq!(read, stated.iter().copied().collect(), "{says:?}");
+            assert_eq!(schemes.refuses_none(), stated.is_empty(), "{says:?}");
+            for scheme in ["https", "file", "ftp", ""] {
+                let taken = stated.is_empty() || stated.contains(&scheme);
+                assert_eq!(schemes.takes(scheme), taken, "'{scheme}' under {says:?}");
+            }
+            let worker: Arc<dyn Worker> = Arc::new(worker);
+            let again = <BasicWorkerBuilder>::carrying(&worker).label("mm_media_ref_schemes", "s3");
+            let again = again.build();
+            let schemes = &again.metadata().media_ref_schemes;
+            assert!(schemes.takes("s3") && !schemes.takes("https"), "{says:?}");
+        }
+    }
+
+    #[cfg(feature = "runtime")]
+    #[test]
+    fn a_worker_is_a_peer_only_where_a_request_can_name_its_rank() {
+        let two = r#"["10.0.0.2:7100","10.0.0.2:7100/1"]"#;
+        let one = r#"["10.0.0.2:7100"]"#;
+        let rows = [
+            (Some(one), Some("aa"), (None, 1), Some("10.0.0.2:7100")),
+            (Some(two), Some("aa"), (Some(1), 2), Some("10.0.0.2:7100/1")),
+            (Some(two), Some("aa"), (None, 1), None),
+            (Some(two), Some("aa"), (Some(2), 3), None),
+            (Some(two), Some("aa"), (None, 2), None),
+            (Some(one), Some("aa"), (None, 2), None),
+            (Some(one), None, (None, 1), None),
+            (None, Some("aa"), (None, 1), None),
+            (Some(r#"[""]"#), Some("aa"), (None, 1), None),
+            (Some(one), Some(""), (None, 1), None),
+            (Some("10.0.0.2:7100"), Some("aa"), (None, 1), None),
+        ];
+        for (endpoints, identity, (rank, ranks), named) in rows {
+            let mut built = <BasicWorkerBuilder>::new("grpc://worker:9000");
+            for (key, value) in [
+                ("peer_prefix_endpoints", endpoints),
+                ("peer_prefix_identity", identity),
+            ] {
+                if let Some(value) = value {
+                    built = built.label(key, value);
+                }
+            }
+            let built = match rank {
+                Some(rank) => built.dp_config(rank, ranks),
+                None if ranks > 1 => built.zmq_engine_group(ranks),
+                None => built,
+            };
+            let worker = built.build();
+            let peer = worker.metadata().peer_prefix.as_ref();
+            let endpoint = peer.map(|peer| &*peer.endpoint);
+            assert_eq!(endpoint, named, "{endpoints:?} at {rank:?} of {ranks}");
+            assert!(peer.is_none_or(|peer| &*peer.identity == "aa"));
         }
     }
 

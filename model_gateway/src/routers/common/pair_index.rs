@@ -1,10 +1,11 @@
 use std::sync::{Arc, OnceLock};
 
-use smg_grand_central::engine::{LentList, PartnerClasses, PublishedList};
+use smg_grand_central::engine::{LentList, PairSide, PartnerClasses, PublishedList};
 use smg_worker::{
     identity::basic::Worker,
     pd::pairing::{PairingMismatch, PdPairing, PdPairingMode},
     registry::RoutingSnapshot,
+    runtime::PoolRoutingSummary,
 };
 
 use crate::routers::common::{pair_classes, place_request::stated_facts, snapshot::RoutingPool};
@@ -151,9 +152,13 @@ impl PdPairIndex {
             });
         Self {
             wire,
-            prefill_pool,
+            prefill_pool: Arc::clone(&prefill_pool),
             decode_pool,
-            prefill: prefill.into(),
+            prefill: if prefill.len() == prefill_pool.len() {
+                prefill_pool
+            } else {
+                prefill.into()
+            },
             partners,
             refusal,
             generation,
@@ -165,14 +170,30 @@ impl PdPairIndex {
         &self.generation
     }
 
+    pub(crate) fn side_summary(&self, side: PairSide) -> Option<&PoolRoutingSummary> {
+        let (kind, pool) = match side {
+            PairSide::Prefill => (self.wire.pools().0, &self.prefill),
+            PairSide::Decode => (self.wire.pools().1, &self.decode_pool),
+            _ => return None,
+        };
+        Arc::ptr_eq(self.generation.pool(kind), pool)
+            .then(|| self.generation.pool_summary(kind).map(Arc::as_ref))
+            .flatten()
+    }
+
     /// Build once per index on first use by the engine. Concurrent callers wait for initialization.
     fn published(&self) -> &Published {
         let (prefill, decode) = self.wire.pools();
         let list = |kind: RoutingPool, pool: &Workers| {
-            let summary = Arc::ptr_eq(self.generation.pool(kind), pool)
+            let matches = Arc::ptr_eq(self.generation.pool(kind), pool);
+            let summary = matches
                 .then(|| self.generation.pool_summary(kind).cloned())
                 .flatten();
+            let index = matches
+                .then(|| self.generation.pool_member_index(kind).cloned())
+                .flatten();
             PublishedList::stating_with_summary(Arc::clone(pool), stated_facts(pool), summary)
+                .with_member_index(index)
         };
         self.published.get_or_init(|| Published {
             lists: [
@@ -525,6 +546,7 @@ mod tests {
         let ([prefills, decodes], _) = empty.lent();
         assert!(prefills.workers.is_empty() && decodes.workers.is_empty());
         assert!(prefills.summary().is_none() && decodes.summary().is_none());
+        assert!(prefills.member_index().is_none() && decodes.member_index().is_none());
         assert_eq!(numbers(prefills), numbers(decodes));
         assert!(numbers(prefills).is_empty());
     }
@@ -554,6 +576,20 @@ mod tests {
                 .generation()
                 .pool_summary(RoutingPool::GrpcDecode)
                 .expect("generation decode summary"),
+        ));
+        assert!(Arc::ptr_eq(
+            prefills.member_index().expect("prefill member index"),
+            index
+                .generation()
+                .pool_member_index(RoutingPool::GrpcPrefill)
+                .expect("generation prefill member index"),
+        ));
+        assert!(Arc::ptr_eq(
+            decodes.member_index().expect("decode member index"),
+            index
+                .generation()
+                .pool_member_index(RoutingPool::GrpcDecode)
+                .expect("generation decode member index"),
         ));
     }
 }

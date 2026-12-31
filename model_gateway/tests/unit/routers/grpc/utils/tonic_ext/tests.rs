@@ -505,3 +505,117 @@ fn a_fetch_failure_in_the_connectors_words_is_read_without_the_trailer() {
     assert_eq!(decode.media_fault(), None);
     assert_eq!(decode.breaker_status(), Some(400));
 }
+
+#[tokio::test]
+async fn only_a_connection_that_failed_is_a_connection_failure() {
+    use std::time::Duration;
+
+    use smg_grpc_client::RequestDeadline;
+    use smg_worker::worker::GrpcPolicyRefusal;
+
+    use crate::routers::grpc::testing::{call_ended, call_refused, PeerEnd};
+
+    let deadline = RequestDeadline::after(Duration::from_secs(1));
+    let mut unsent = tonic::Status::unavailable("refused before the send");
+    unsent.set_source(std::sync::Arc::new(GrpcPolicyRefusal("a local policy")));
+    let mut zmq_lost = tonic::Status::unavailable("engine core dead");
+    zmq_lost.set_source(std::sync::Arc::new(engine_zmq_adapter::EngineLost));
+    assert!(zmq_lost.is_no_answer());
+    let zmq_full = tonic::Status::unavailable("engine input queue full");
+    assert!(!zmq_full.is_no_answer());
+    let reset = call_ended(PeerEnd::ResetsTheStream).await;
+    let goaway = call_ended(PeerEnd::RefusesByGoaway).await;
+    assert!(is_transport_failure(&reset), "{reset:?}");
+    assert!(is_transport_failure(&goaway), "{goaway:?}");
+    for (status, cause) in [
+        (call_ended(PeerEnd::Dies).await, Some("connection lost")),
+        (call_refused().await, Some("connect failed")),
+        (
+            smg_grpc_client::keep_alive_timeout_status(),
+            Some("keep-alive timeout"),
+        ),
+        (zmq_lost, Some("engine lost")),
+        (zmq_full, None),
+        (reset, None),
+        (goaway, None),
+        (unsent, None),
+        (deadline.status(), None),
+        (
+            tonic::Status::cancelled("the engine's server stopped"),
+            None,
+        ),
+        (tonic::Status::unavailable("Connection refused"), None),
+        (tonic::Status::unknown("transport error"), None),
+        (tonic::Status::internal("the engine failed"), None),
+    ] {
+        assert_eq!(status.connection_failure(), cause, "{status:?}");
+    }
+}
+
+#[test]
+fn an_engines_failure_text_is_logged_at_debug_only() {
+    use crate::{
+        observability::logging::test_support::every_line,
+        routers::grpc::common::stages::request_execution::start_failure_response,
+    };
+
+    for (code, line) in [
+        (Code::InvalidArgument, "engine rejected the request"),
+        (Code::Internal, "Failed to start generation"),
+    ] {
+        let logs = every_line();
+        let refused = tonic::Status::new(code, "bad value: my private prompt");
+
+        let answer = start_failure_response(
+            &refused,
+            "test",
+            "Failed to start generation",
+            "start_generation_failed",
+        );
+
+        assert!(!answer.status().is_success());
+        assert!(logs.contain(line));
+        assert!(logs.contain(&format!("{code:?} ({})", refused.error_reason())));
+        logs.assert_only_debug_quotes("my private prompt");
+    }
+}
+
+#[test]
+fn a_connections_own_failure_keeps_its_words_in_the_log() {
+    let silent = smg_grpc_client::channel::keep_alive_timeout_status();
+    assert!(LogStatus(&silent)
+        .to_string()
+        .ends_with(": keep-alive timed out"));
+    let engines = tonic::Status::unavailable("keep-alive timed out");
+    assert!(LogStatus(&engines)
+        .to_string()
+        .ends_with(", message of 20 bytes"));
+    let too_large = "Error, decoded message length too large: found 9 bytes, the limit is: 4 bytes";
+    assert!(LogStatus(&tonic::Status::out_of_range(too_large))
+        .to_string()
+        .ends_with(": a message is over the receiver's size limit"));
+}
+
+#[test]
+fn a_worker_cannot_pass_its_text_off_as_the_gateways() {
+    let words = "my private prompt";
+    let marked = |code, key: &'static str| {
+        let mut status = tonic::Status::new(code, words);
+        status.metadata_mut().insert(key, "1".parse().unwrap());
+        status
+    };
+    let own = smg_grpc_client::RequestDeadline::after(std::time::Duration::from_secs(1)).status();
+    assert!(LogStatus(&own)
+        .to_string()
+        .ends_with(": the request timeout passed"));
+    for forged in [
+        marked(Code::DeadlineExceeded, "smg-request-timeout"),
+        marked(Code::Unavailable, "smg-zmq-own-report"),
+        tonic::Status::out_of_range(format!("{words}: decoded message length too large")),
+    ] {
+        assert!(
+            !LogStatus(&forged).to_string().contains(words),
+            "{forged:?}"
+        );
+    }
+}

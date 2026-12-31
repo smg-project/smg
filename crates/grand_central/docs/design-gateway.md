@@ -57,8 +57,8 @@ request ──> route (HTTP or gRPC, any family)
   So the start makes the trees the engine is lent **[built]**, a token tree and a string tree for each model, where the document reads the prefixes sent to each worker.
   The policy registry keeps them, classic's size pass runs over them on its timer, and a worker that left is taken out of them.
   A worker replaced at its address keeps its entries there, at a told next life too: a removal alone takes them out.
-  The trees take the document's numbers: its block size is a token tree's page, and a model's `index` entry states the size its trees are held to and how often.
-  The longest cadence, a `sweep_s` of 4294967295, starts no pass: the trees under it are held to no size.
+  The trees take the document's numbers: its block size is a token tree's page, and a model's `index` entry states the size its trees are held to, how long an unused prefix stays (`ttl_s`) and how often a pass runs.
+  The longest cadence, a `sweep_s` of 4294967295, starts no pass: the trees under it are held to no size and no lifetime.
   Under a hash index a model has a placement map in its trees' place **[built]**: each sweep takes out the placements older than the entry's `ttl_s`, and a worker that left is taken out of the map.
 
   Where the start's document reads no sent prefixes, the first document a worker's label puts in force that reads them makes the trees.
@@ -167,7 +167,7 @@ request ──> route (HTTP or gRPC, any family)
   With no answer in time a gateway places no request of a band that its own spec holds, and the request gets the gateway's own ticket.
   A request that has a ticket keeps it, and the gateway asks again.
   An ask that cannot leave, now or later, ends its ticket: the gateway gives it up, and its own engine decides.
-  A gateway beside its priority scheduler holds no request: its table does not say that it holds requests, and every check of a spec there refuses `enforce` at its `mode`.
+  A gateway beside its priority scheduler holds no request: its table does not say that it holds requests, and every check of a spec there refuses a written `scheduler`.
   When a session stands, the gateway asks once for each ticket it holds.
   A new leader keeps an older leader's order **[built]**: it files such a ticket by band, then by number, ahead of its own.
 
@@ -180,7 +180,7 @@ request ──> route (HTTP or gRPC, any family)
   A client that leaves gives its ticket up, behind its turn too.
   A full hold and a closed step are the engine's typed word of a refusal (`Unplaced::refusal`), read where a limit's refusal is: every route answers them, behind a pool nobody is in, which keeps its own.
 
-  The start refuses an admission under `enforce` beside the priority scheduler, at its `scheduler.mode`: a request waits for its class in one hold alone.
+  The start refuses a written `scheduler` beside the priority scheduler, at `admissions.NAME.scheduler`: a request waits for its class in one hold alone.
   With no controller it also refuses the admission at which the caps of such admissions reach `max_concurrent_requests`, at its `scheduler.size`: a held request keeps its place in flight.
   Under a controller that cap is the fleet's, so the gateway refuses no spec by it.
   It keeps fewer held requests than that bound instead: the next one that would wait is refused as at a full hold, and its ticket is given up.
@@ -247,10 +247,11 @@ request ──> route (HTTP or gRPC, any family)
 
   With no shed option, encoders that are all over their overload thresholds take the items under both **[built]**.
   The encode pass lifts the veto where it left no encoder open (section 5.6, step 8).
-  One fleet differs from classic there still, and it is **[planned]**: an encoder over its thresholds beside one under them.
+  One fleet stays different from classic, by decision 21 (section 15): an encoder over its thresholds beside one under them.
   Classic may use the first where the second serves no pair it can place.
   The engine keeps the veto while an encoder is open.
   So classic places the request where the engine's reads the 503, or the two place it on two pairs.
+  [Overloaded encoders](prefill-decode-and-encode.md#overloaded-encoders) says what an operator can do.
 
   Four answers are not the classic lines'.
   Prefills all at their admission limit make the route wait for a slot, as a pair's do.
@@ -541,7 +542,7 @@ gateway                                           controller (leader)
 - When no answer comes in time (no credit on the stream, a change of leader, the controller gone), the gateway decides by itself with the same engine, under the document the controller pushed, over the worker list it follows (decision 6).
   That list stops changing while the controller is gone.
   A request that holds a ticket of its controller's admission keeps the ticket there, and asks again.
-  A first ask of a band that the document in force holds under `enforce` waits on a ticket of the gateway's own: the ticket keeps an ask that is still out, and a new frame leaves where none is.
+  A first ask of a band that the document in force holds waits on a ticket of the gateway's own: the ticket keeps an ask that is still out, and a new frame leaves where none is.
 
 - A controller that starts again holds no record of its run before.
   Its discovery registers its workers again, each ready at its registration's end (section 10.3).
@@ -554,7 +555,7 @@ gateway                                           controller (leader)
   A worker that a control call registered is gone until it is registered again.
   A synced standby that takes the lead holds the records and their statuses, and holds no watch.
 
-- A controller that holds no document decides nothing: it has no source, its spec store is empty, or its start's document waits for its first lead.
+- A controller that holds no document decides nothing: it has no source, or its start's document waits for its first lead.
   It answers each ask `Busy` with no reason, and the gateway decides the request by itself, under its own start's document.
   A request that holds a ticket asks again instead, and so does a first ask of a band that document holds, as above.
   A shed is a document's word, and such a controller sheds nothing.
@@ -573,7 +574,7 @@ A controller ticket extends the wait if the ticket has more time left.
 It takes the first of the answer's targets it can send to, and the request's dispatch and its end then go to the controller on `Session`, as the reports of the answer's lease.
 Where no session stands, where no answer comes in time, or where none of the targets holds, the gateway's own engine decides the request over the followed list, under the document in force on that engine (the last one its controller pushed, else its start's).
 A request that states its controller's ticket is an exception: with no answer it keeps the ticket, waits on it and asks again.
-A first ask of a band that this document holds under `enforce` is another: it waits on a ticket of the gateway's own, which keeps an ask that is still out, and asks again where none is.
+A first ask of a band that this document holds is another: it waits on a ticket of the gateway's own, which keeps an ask that is still out, and asks again where none is.
 Decided so under a session that stands, the request tells the controller its end as above, and no dispatch.
 With no session it tells nothing.
 Every answer is placed by the route's own selection, handed the answer (`placement::OwnPlacer::select_single_of`), over the model's list as it stands behind the wait.
@@ -633,7 +634,8 @@ The gateway can use its worker list to explain a refusal without deciding again.
 After a local decision finds no worker, the stage may ask the local engine again.
 
 The gateway pins requests for LoRA adapters or selected-token scores to the runtime that serves them.
-When a request with items names its worker, the gateway decides locally and keeps that worker.
+A request with items that names its worker states that number in its frame.
+A controller's `target-worker` shed is the answer: the number is not counted again as classic counts it.
 A retry selects just the pair, as a pair's retry does.
 With no items, the stage asks for the pair alone, even when the request names a worker.
 The gateway checks the pair against the route's rules.
@@ -789,8 +791,8 @@ It polls no worker's load, so `GET /loads` and its alias `GET /get_loads` answer
 Its `/readiness` is not ready before the follower has taken the controller's first list whole.
 From then readiness is the registry's answer, also while the controller is away.
 Under a pushed spec that follows the count of gateways it also waits for its controller's first count ([Under a controller](admission.md#under-a-controller)).
-A gRPC worker of the list gets its model's tokenizer as a mesh peer's worker does.
-The task on the registry's events submits the load, from the row's labels or the gateway's own tokenizer path.
+A gRPC worker of the list gets each advertised model's tokenizer as a mesh peer's worker does.
+The task on the registry's events submits each load from the row's labels, the gateway's own paths, or that model's ID.
 The gateway opens no cache-event stream to such a worker: a registration's steps open one, and the list does not.
 Under `cache_aware` the engine then reads only the prefixes this gateway sent it.
 
@@ -813,8 +815,9 @@ A followed HTTP worker is dialed with a client of the gateway's settings, as a w
 For its followed workers the gateway makes a second client cache, of those settings and with no client certificate, and hands it to the holder of worker objects (`Objects::with_http_clients`): each object that dials over HTTP takes its client there.
 One thing of that client is not built: the gateway presents no client certificate to a followed worker and gives it no key, since it did not write the list.
 Under `--upstream-http2` a followed worker on a clear-text URL is dialed over HTTP/2 where its record states that it answered HTTP/2.
-The controller's own registration probes for the version where the worker's address states `http://`, and the list tells it (`WorkerRow.http_version`).
-The gateway probes none, and a record that states no HTTP/2 is dialed over HTTP/1.1: a control call's, and one found by an address with no scheme.
+The controller's own registration probes for the version on every clear-text address, and the list tells it (`WorkerRow.http_version`).
+The gateway probes none and dials as the record states.
+A control call's record states no HTTP/2, since `WorkerSpec` carries no version, so it is dialed over HTTP/1.1.
 
 The crate holds the gateway's call for a single request (`InProcess::place_asked`, then `Asked::place`).
 It stands in two halves around the wait, because a `PlaceRequest` is not `Send`: the gateway states its request once for each half.
@@ -836,7 +839,7 @@ Each item's encoder is read against the gateway's own word of its encoders the s
 Where that word or the classes of its prefills are of another length than their list, a request with items is not asked.
 The gateway's own engine declines it, as with no controller.
 An answer to one whose lists turned so across the wait is given up, whatever it says.
-No frame of an encode request states the number a request names its worker by: the gateway's own engine decides such a request.
+An encode request's frame states the number its request names its worker by, as a pair's frame does.
 The gateway reads why no answer came, ahead of the second half (`Asked::unavailable`): the link's own record of the cause.
 No series counts by it yet.
 Why an answer that picked was given up is said beside the second half's answer, to a host that asks (`Asked::place_saying`): its deadline passed, or no target of it held.

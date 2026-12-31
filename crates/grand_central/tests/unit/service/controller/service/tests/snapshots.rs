@@ -113,14 +113,13 @@ impl Pair {
 async fn the_leader_serves_the_snapshot_of_its_rows_and_its_spec() {
     use proto::snapshot_request::Slice;
 
-    let (_dir, _elector, _standing, control) = stored(true);
+    let (_elector, _standing, control) = electing(true);
     for document in [LEAST_LOAD, RANDOM] {
         let ran = control
-            .apply_policy_spec(apply(proto::ApplyMode::Enforce, document, "yaml", ""))
-            .await
-            .expect("a verdict")
-            .into_inner();
-        assert!(ran.accepted, "{ran:?}");
+            .shared
+            .generations
+            .apply(document.into(), Format::Yaml);
+        assert!(ran.is_ok(), "{ran:?}");
     }
     let url = "grpc://operator-name:s3cret-word@10.0.0.5:8000";
     let spec = proto::WorkerSpec {
@@ -176,8 +175,8 @@ async fn the_leader_serves_the_snapshot_of_its_rows_and_its_spec() {
     let standing = control.shared.generations.standing();
     assert_eq!(status.generation, 2);
     assert_eq!(status.digest, standing.1.expect("a digest").to_string());
-    assert_eq!(status.retained, [1]);
-    assert_eq!(status.source, "api");
+    assert!(status.retained.is_empty());
+    assert_eq!(status.source, "file");
     assert_eq!(status.mode, proto::ApplyMode::Enforce as i32);
     assert!(status.applied_unix_micros > 0, "{status:?}");
     assert_eq!(
@@ -212,7 +211,7 @@ async fn a_snapshot_keeps_data_parallel_engine_hosts_ports_and_ranks() {
     use prost::Message as _;
     use proto::snapshot_request::Slice;
 
-    let (_dir, _elector, _standing, control) = stored(true);
+    let (_elector, _standing, control) = electing(true);
     for url in [
         "grpc://engine-0:50051",
         "grpc://operator-name:s3cret-word@engine-1:50051",

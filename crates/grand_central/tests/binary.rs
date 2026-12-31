@@ -5,8 +5,8 @@ const BIN: &str = env!("CARGO_BIN_EXE_smg-grand-central");
 const REFUSED_START: [&str; 10] = [
     "--controller-id",
     "controller-0",
-    "--spec-store",
-    "spec",
+    "--spec-file",
+    "spec.yaml",
     "--runtime-worker-threads",
     "1",
     "--shutdown-settle-secs",

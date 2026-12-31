@@ -13,7 +13,10 @@ use smg_grpc_client::{
     MlxEngineClient, OutputConstraint, SglangGenerateRequestOptions, SglangSchedulerClient,
     TokenSpeedSchedulerClient, TrtllmServiceClient, VllmEngineClient,
 };
-use smg_worker::{identity::basic::RuntimeType, worker::EngineDial};
+use smg_worker::{
+    identity::basic::RuntimeType,
+    worker::{EngineConnectError, EngineDial},
+};
 
 use crate::{
     observability::otel_trace::OtelTraceInjector,
@@ -89,6 +92,16 @@ impl GrpcClient {
         }
     }
 
+    pub fn channel(&self) -> &smg_grpc_client::Channel {
+        match self {
+            Self::Sglang(c) => c.channel(),
+            Self::Vllm(c) => c.channel(),
+            Self::Trtllm(c) => c.channel(),
+            Self::Mlx(c) => c.channel(),
+            Self::TokenSpeed(c) => c.channel(),
+        }
+    }
+
     /// Whether the client has a wire for `runtime`: [`Self::connect`] takes its name.
     pub fn has_wire(runtime: RuntimeType) -> bool {
         match runtime {
@@ -131,7 +144,9 @@ impl GrpcClient {
             "tokenspeed" => Ok(Self::TokenSpeed(
                 TokenSpeedSchedulerClient::connect_with(url, traces, dial).await?,
             )),
-            _ => Err(format!("Unknown runtime type: {runtime_type}").into()),
+            _ => Err(Box::new(EngineConnectError::not_dialed(format!(
+                "Unknown runtime type: {runtime_type}"
+            )))),
         }
     }
 
@@ -269,25 +284,33 @@ impl GrpcClient {
         &self,
         start_seq: u64,
     ) -> Result<tonic::Streaming<common_proto::KvEventBatch>, tonic::Status> {
+        self.subscribe_kv_events_at(start_seq, 0).await
+    }
+
+    pub async fn subscribe_kv_events_at(
+        &self,
+        start_seq: u64,
+        publisher_incarnation: u64,
+    ) -> Result<tonic::Streaming<common_proto::KvEventBatch>, tonic::Status> {
         match self {
             Self::Sglang(client) => {
                 client
-                    .subscribe_kv_events_with_load_records(start_seq)
+                    .subscribe_kv_events_with_load_records_at(start_seq, publisher_incarnation)
                     .await
             }
             Self::Vllm(client) => {
                 client
-                    .subscribe_kv_events_with_load_records(start_seq)
+                    .subscribe_kv_events_with_load_records_at(start_seq, publisher_incarnation)
                     .await
             }
             Self::Trtllm(client) => {
                 client
-                    .subscribe_kv_events_with_load_records(start_seq)
+                    .subscribe_kv_events_with_load_records_at(start_seq, publisher_incarnation)
                     .await
             }
             Self::TokenSpeed(client) => {
                 client
-                    .subscribe_kv_events_with_load_records(start_seq)
+                    .subscribe_kv_events_with_load_records_at(start_seq, publisher_incarnation)
                     .await
             }
             Self::Mlx(_) => Err(tonic::Status::unimplemented(

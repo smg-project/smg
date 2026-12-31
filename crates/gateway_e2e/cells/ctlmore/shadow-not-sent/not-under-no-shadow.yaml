@@ -1,4 +1,4 @@
-# As spec.yaml, but the binding names no shadow.
+# As spec.yaml, but the binding names no compare profile.
 apiVersion: smg.policy/v1
 profiles:
   live:

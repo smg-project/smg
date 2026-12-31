@@ -18,6 +18,8 @@ use crate::{
     },
 };
 
+mod single_lists;
+
 #[derive(Debug)]
 struct StubRouter;
 
@@ -1723,7 +1725,7 @@ fn recording_gateway(override_on: bool) -> (Gateway, Arc<HeaderRecordingRouter>)
 fn recording_gateway_with(
     config: RoutingKeyOverrideConfig,
 ) -> (Gateway, Arc<HeaderRecordingRouter>) {
-    let policies = PolicyRegistry::with_override(PolicyConfig::RoundRobin, config);
+    let policies = PolicyRegistry::for_engine(PolicyConfig::RoundRobin, config);
     let gateway = Gateway::new(Arc::new(WorkerRegistry::new())).with_policies(Arc::new(policies));
     let recorder = Arc::new(HeaderRecordingRouter::default());
     gateway.register_router(router_ids::HTTP_REGULAR, recorder.clone());

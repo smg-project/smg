@@ -40,7 +40,8 @@ use crate::{
         decision_engine::{DecideOutcome, HeldDecision},
         framework::admission::{
             put_out::{Carried, Handoff, List, Listed},
-            suppress_in_flight_decrement, Admitted, LoadLimits, Part, DECODES, FIRST,
+            suppress_in_flight_decrement, Admitted, DeferredPayloads, LoadDefer, LoadLimits, Part,
+            DECODES, FIRST,
         },
         lease_events,
         view::WorkerId,
@@ -449,7 +450,8 @@ impl Loaded<'_, '_> {
                 // The request's own workers are restated first: their loads then read its
                 // ended sends no more.
                 let now = Instant::now();
-                let reopened = admitted.restated_of(&went(), &self.object.clock, now);
+                let (reopened, faults) = admitted.restated_of(&went(), &self.object.clock, now);
+                self.object.note_upkeep(faults);
                 let order = (list.model(), listed.pools());
                 let (taken, deferred, wakes) = tickets.handed(&room, order, self.document, now);
                 if !taken {
@@ -688,6 +690,8 @@ impl InProcess {
     #[cold]
     #[inline(never)]
     fn put_back(&self, room: &LoadLimits, listed: &Listed) -> Unplaced {
+        let mut payloads = DeferredPayloads::default();
+        let _load_defer = LoadDefer::enter(&mut payloads);
         let filed = listed.back(|| {
             let model = room.put_out_list()?.model();
             let (band, pools) = (listed.band(), listed.pools());
@@ -783,7 +787,7 @@ impl InProcess {
         untrued
     }
 
-    /// Answers whether the room stands owed to the upkeep's pass.
+    /// Answers whether the room stands owed to the next pass.
     fn ended(&self, listing: &Listing, went: Option<&Target>) -> bool {
         let Some(list) = listing.room.put_out_list() else {
             return false;
@@ -811,10 +815,13 @@ impl InProcess {
         let (rooms, now) = (self.in_force(), Instant::now());
         // Every guard drop and end restates the worker, whatever became of the room's one turn: its
         // stated load includes the send until restated.
-        let reopened = match (went, rooms.spec.engine().admitted()) {
+        let (reopened, faults) = match (went, rooms.spec.engine().admitted()) {
             (Some(went), Some(admitted)) => admitted.restated_of(went, &self.clock, now),
-            _ => false,
+            _ => (false, 0),
         };
+        self.note_upkeep(faults);
+        let mut payloads = DeferredPayloads::default();
+        let _load_defer = LoadDefer::enter(&mut payloads);
         let mut wakes = None;
         let (owes, deferred) = {
             let mut state = listed.lock_handoff();
@@ -853,12 +860,16 @@ impl InProcess {
                 (true, deferred)
             }
         };
-        drop(wakes);
+        if let Some(wakes) = wakes {
+            self.word_caught(|| drop(wakes));
+        }
         // Run deferred eviction only after releasing `listed.lock_handoff()` so a victim's
         // synchronous waker dropping another guard cannot deadlock on it.
-        self.tickets.seek_deferred(deferred, now);
+        if deferred.is_some() {
+            self.word_caught(|| self.tickets.seek_deferred(deferred, now));
+        }
         if reopened {
-            self.tickets.reported(&*rooms, now);
+            self.word_caught(|| self.tickets.reported(&*rooms, now));
         }
         owes
     }
@@ -890,8 +901,10 @@ impl LoadReleased for InProcess {
         }
         let (rooms, now) = (self.in_force(), Instant::now());
         if let Some(admitted) = rooms.spec.engine().admitted() {
-            if admitted.restated_of(went, &self.clock, now) {
-                self.tickets.reported(&*rooms, now);
+            let (reopened, faults) = admitted.restated_of(went, &self.clock, now);
+            self.note_upkeep(faults);
+            if reopened {
+                self.word_caught(|| self.tickets.reported(&*rooms, now));
             }
         }
     }

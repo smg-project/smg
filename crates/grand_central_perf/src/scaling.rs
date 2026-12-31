@@ -42,17 +42,55 @@ pub struct Allow {
     pub note: String,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
+pub struct GrowthRule {
+    pub cell: String,
+    pub metric: String,
+    pub from: u32,
+    pub to: u32,
+    pub under: f64,
+    #[serde(default)]
+    pub kind: GrowthKind,
+    #[serde(default)]
+    pub note: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGrowthRule {
+    cell: String,
+    metric: String,
+    from: u32,
+    to: u32,
+    under: f64,
+    #[serde(default)]
+    kind: Option<GrowthKind>,
+    #[serde(default)]
+    note: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawGrowth {
+    flat_under: Option<f64>,
+    per_candidate_under: Option<f64>,
+    full_pass: Vec<String>,
+    bound: Vec<CellBound>,
+    allow: Vec<Allow>,
+    growth: Vec<RawGrowthRule>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(try_from = "RawGrowth")]
 pub struct Growth {
     pub flat_under: Option<f64>,
     pub per_candidate_under: Option<f64>,
-    #[serde(default)]
     pub full_pass: Vec<String>,
-    #[serde(default)]
     pub bound: Vec<CellBound>,
-    #[serde(default)]
     pub allow: Vec<Allow>,
+    pub growth: Vec<GrowthRule>,
+    builtin: bool,
 }
 
 fn is_cell_name(name: &str) -> bool {
@@ -75,10 +113,22 @@ fn check_bound(name: &str, bound: Option<f64>) -> Result<()> {
     Ok(())
 }
 
+impl TryFrom<RawGrowth> for Growth {
+    type Error = anyhow::Error;
+
+    fn try_from(growth: RawGrowth) -> Result<Self> {
+        Self::from_raw(growth)
+    }
+}
+
 impl Growth {
     pub fn parse(text: &str) -> Result<Self> {
-        let growth: Self =
+        let raw: RawGrowth =
             toml::from_str(text).map_err(|err| anyhow!("not a growth file: {err}"))?;
+        Self::from_raw(raw)
+    }
+
+    fn from_raw(growth: RawGrowth) -> Result<Self> {
         check_bound("flat_under", growth.flat_under)?;
         check_bound("per_candidate_under", growth.per_candidate_under)?;
         let mut seen_full = BTreeSet::new();
@@ -131,6 +181,59 @@ impl Growth {
             }
             metrics.push(metric);
         }
+        let strict = !seen_full.is_empty() || growth.flat_under.is_some();
+        let mut rules = Vec::with_capacity(growth.growth.len());
+        let mut seen_growth = BTreeSet::new();
+        for entry in growth.growth {
+            let (cell, metric) = (entry.cell.as_str(), entry.metric.as_str());
+            let (from, to) = (entry.from, entry.to);
+            if !is_cell_name(cell) {
+                bail!("growth: invalid cell name {cell:?}");
+            }
+            if !COUNTED.contains(&metric) {
+                bail!("growth {cell}: unknown instruction metric {metric:?}");
+            }
+            if from == 0 {
+                bail!("growth {cell}: `from` must be over zero");
+            }
+            if to <= from {
+                bail!("growth {cell}: `to` ({to}) must be over `from` ({from})");
+            }
+            check_bound(&format!("growth {cell}"), Some(entry.under))?;
+            if !seen_growth.insert((entry.cell.clone(), entry.metric.clone(), from, to)) {
+                bail!("growth {cell}: entry for {metric} ({to}/{from}) stands twice");
+            }
+            if [from, to] == SIZES && seen_bound.contains(cell) {
+                bail!("growth {cell}: cell also stands in `bound` for {to}/{from}");
+            }
+            let allowed = seen_allow
+                .get(cell)
+                .is_some_and(|m| m.contains(&None) || m.contains(&Some(metric)));
+            if [from, to] == SIZES && allowed {
+                bail!("growth {cell}: cell also stands in `allow` for {to}/{from}");
+            }
+            let in_full = seen_full.contains(cell);
+            let kind = match entry.kind {
+                Some(GrowthKind::Flat) if in_full => {
+                    bail!("growth {cell}: stands in `full_pass`, cannot use `kind = \"flat\"`")
+                }
+                Some(GrowthKind::PerCandidate) if !in_full && strict => {
+                    bail!("growth {cell}: `kind = \"per-candidate\"` requires `full_pass`")
+                }
+                Some(kind) => kind,
+                None if in_full => GrowthKind::PerCandidate,
+                None => GrowthKind::Flat,
+            };
+            rules.push(GrowthRule {
+                cell: entry.cell,
+                metric: entry.metric,
+                from,
+                to,
+                under: entry.under,
+                kind,
+                note: entry.note,
+            });
+        }
         if growth.per_candidate_under.is_some() && growth.full_pass.is_empty() {
             bail!("per_candidate_under needs at least one cell in `full_pass`");
         }
@@ -140,11 +243,21 @@ impl Growth {
         if !growth.allow.is_empty() && growth.flat_under.or(growth.per_candidate_under).is_none() {
             bail!("allow needs `flat_under` or `per_candidate_under`");
         }
-        Ok(growth)
+        Ok(Self {
+            flat_under: growth.flat_under,
+            per_candidate_under: growth.per_candidate_under,
+            full_pass: growth.full_pass,
+            bound: growth.bound,
+            allow: growth.allow,
+            growth: rules,
+            builtin: false,
+        })
     }
 
     pub fn builtin() -> Result<Self> {
-        Self::parse(BUILTIN_GROWTH).context("the harness's own growth bounds")
+        let mut growth = Self::parse(BUILTIN_GROWTH).context("the harness's own growth bounds")?;
+        growth.builtin = true;
+        Ok(growth)
     }
 
     pub fn load(path: &Path) -> Result<Self> {
@@ -154,14 +267,25 @@ impl Growth {
     }
 
     pub fn load_for_run(path: Option<&Path>, head: &crate::table::Table) -> Result<Self> {
-        path.map_or_else(Self::builtin, |p| {
-            Self::load_checked(p, |c| head.cell(c).is_some())
-        })
+        let Some(path) = path else {
+            return Self::builtin();
+        };
+        let growth = Self::load_checked(path, |c| head.cell(c).is_some())?;
+        for entry in &growth.growth {
+            if let Some(cell) = head.cell(&entry.cell) {
+                cell.runs_at(&[entry.from, entry.to])
+                    .map_err(|err| anyhow!("{}: growth {}: {err}", path.display(), entry.cell))?;
+            }
+        }
+        Ok(growth)
     }
 
     fn check_bounds(&self, path: &Path, mut has: impl FnMut(&str) -> bool) -> Result<()> {
         if let Some(entry) = self.bound.iter().find(|e| !has(&e.cell)) {
             bail!("{}: bound: unknown cell {:?}", path.display(), entry.cell);
+        }
+        if let Some(entry) = self.growth.iter().find(|e| !has(&e.cell)) {
+            bail!("{}: growth: unknown cell {:?}", path.display(), entry.cell);
         }
         Ok(())
     }
@@ -187,7 +311,8 @@ impl Growth {
     }
 
     pub fn is_enabled(&self) -> bool {
-        self.flat_under.is_some() || self.per_candidate_under.is_some() || !self.bound.is_empty()
+        let rules = !self.bound.is_empty() || !self.growth.is_empty();
+        self.flat_under.is_some() || self.per_candidate_under.is_some() || rules
     }
 
     fn bound_for(&self, cell: &str) -> Option<&CellBound> {
@@ -199,10 +324,51 @@ impl Growth {
             .iter()
             .find(|entry| entry.cell == cell && entry.metric.as_deref().is_none_or(|m| m == metric))
     }
+
+    fn has_explicit(&self, cell: &str, metric: &str, sizes: [u32; 2]) -> bool {
+        self.growth
+            .iter()
+            .any(|rule| rule.cell == cell && rule.metric == metric && [rule.from, rule.to] == sizes)
+    }
+
+    pub(crate) fn check_run(
+        &self,
+        ran: &[&str],
+        sizes: &[u32],
+        got: Option<&str>,
+        counters_note: &str,
+    ) -> Result<()> {
+        if self.builtin {
+            return Ok(());
+        }
+        for r in &self.growth {
+            let (cell, metric) = (&r.cell, &r.metric);
+            if !ran.contains(&cell.as_str()) {
+                continue;
+            }
+            if let Some(s) = [r.from, r.to].into_iter().find(|s| !sizes.contains(s)) {
+                bail!("growth {cell}: size {s} is not in the run's pool sizes {sizes:?}");
+            }
+            if got != Some(metric.as_str()) {
+                if got.is_some_and(|m| self.has_explicit(cell, m, [r.from, r.to])) {
+                    continue;
+                }
+                let note = match got {
+                    Some(m) => format!("counting {m}"),
+                    None if counters_note.is_empty() => "no counter available".to_string(),
+                    None => counters_note.to_string(),
+                };
+                bail!("growth {cell}: metric {metric} is not counted by this run ({note})");
+            }
+        }
+        Ok(())
+    }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
 pub enum GrowthKind {
+    #[default]
     Flat,
     PerCandidate,
 }
@@ -219,14 +385,19 @@ impl GrowthKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum GrowthVerdict {
     Over,
+    Missing,
     Suspect,
     Allowed,
     Within,
+    NotJudged,
 }
 
 #[derive(Clone, Debug)]
 pub struct GrowthRow {
     pub cell: String,
+    pub metric: String,
+    pub from: u32,
+    pub to: u32,
     pub kind: GrowthKind,
     pub small: f64,
     pub large: f64,
@@ -234,6 +405,7 @@ pub struct GrowthRow {
     pub spread: Option<f64>,
     pub under: f64,
     pub allowed: Option<String>,
+    pub reason: Option<String>,
     pub verdict: GrowthVerdict,
 }
 
@@ -247,33 +419,45 @@ fn bound_text(under: f64) -> String {
 
 impl GrowthRow {
     pub fn fails(&self) -> bool {
-        self.verdict == GrowthVerdict::Over
+        matches!(self.verdict, GrowthVerdict::Over | GrowthVerdict::Missing)
+    }
+
+    pub fn is_judged(&self) -> bool {
+        self.reason.is_none()
     }
 
     pub fn verdict_text(&self) -> String {
         match self.verdict {
             GrowthVerdict::Within => "within".to_string(),
             GrowthVerdict::Over => "FAIL over".to_string(),
+            GrowthVerdict::Missing => "FAIL missing".to_string(),
             GrowthVerdict::Suspect => "suspect (a repeat is within the bound)".to_string(),
             GrowthVerdict::Allowed => {
                 format!("allowed ({})", self.allowed.as_deref().unwrap_or(""))
             }
+            GrowthVerdict::NotJudged => "not judged".to_string(),
         }
     }
 
     pub fn failure_line(&self) -> String {
+        if self.verdict == GrowthVerdict::Missing {
+            let why = self.reason.as_deref().unwrap_or("");
+            let (c, m, f, t) = (&self.cell, &self.metric, self.from, self.to);
+            return format!("- `{c}` ({t}/{f}, {m}): not judged ({why})");
+        }
         format!(
-            "- `{}` ({}, {}/{}): {} workers {}, {} workers {}, ratio {:.4} over bound {}",
+            "- `{}` ({}, {}/{}): {} workers {}, {} workers {}, ratio {:.4} over bound {} ({})",
             self.cell,
             self.kind.label(),
-            SIZES[1],
-            SIZES[0],
-            SIZES[0],
+            self.to,
+            self.from,
+            self.from,
             thousands(self.small, 1, false),
-            SIZES[1],
+            self.to,
             thousands(self.large, 1, false),
             self.ratio,
             bound_text(self.under),
+            self.metric,
         )
     }
 }
@@ -300,35 +484,72 @@ fn judge_ratios(ratios: &[f64], under: f64, allowed: Option<&str>) -> GrowthVerd
     }
 }
 
+pub(crate) fn failure_label(rows: &[GrowthRow]) -> String {
+    let n = |v| rows.iter().filter(|r| r.verdict == v).count();
+    match (n(GrowthVerdict::Over), n(GrowthVerdict::Missing)) {
+        (over, 0) => format!("{over} over bound"),
+        (0, miss) => format!("{miss} missing"),
+        (over, miss) => format!("{over} over bound, {miss} missing"),
+    }
+}
+
 pub fn growth_markdown(rows: &[GrowthRow]) -> String {
+    let (judged, unjudged): (Vec<&GrowthRow>, Vec<&GrowthRow>) =
+        rows.iter().partition(|r| r.is_judged());
     let count = |verdict: GrowthVerdict| rows.iter().filter(|r| r.verdict == verdict).count();
-    let (over, allowed, suspect) = (
+    let (over, missing, allowed, suspect) = (
         count(GrowthVerdict::Over),
+        count(GrowthVerdict::Missing),
         count(GrowthVerdict::Allowed),
         count(GrowthVerdict::Suspect),
     );
-    let state = if over == 0 { "PASS" } else { "FAIL" };
+    let state = if over + missing == 0 { "PASS" } else { "FAIL" };
     let [small, large] = SIZES;
+    let metrics: BTreeSet<&str> = judged.iter().map(|r| r.metric.as_str()).collect();
+    let show_metric = metrics.len() > 1;
+    let default_layout = judged.iter().all(|r| [r.from, r.to] == SIZES) && !show_metric;
+    let mh = if show_metric { " metric |" } else { "" };
+    let mr = if show_metric { "---|" } else { "" };
+    let lead = if default_layout && unjudged.iter().all(|u| [u.from, u.to] == SIZES) {
+        format!("{large} workers against {small}")
+    } else {
+        "Cross-size growth bounds".to_string()
+    };
     let mut lines = vec![
         format!("### Growth gate: {state}"),
         String::new(),
         format!(
-            "{large} workers against {small}: flat cells stay at most their flat bound; full-pass cells stay at most their per-candidate bound (`[[bound]]` replaces the default of its kind). A cell fails only where no repeat of the head is within its bound."
+            "{lead}: flat cells stay at most their flat bound; full-pass cells stay at most their per-candidate bound (`[[bound]]` replaces the default of its kind; `[[growth]]` adds explicit size-pair bounds and replaces the 512/64 default for its metric when `from = 64` and `to = 512`). A cell fails only where no repeat of the head is within its bound."
         ),
     ];
-    if !rows.is_empty() {
+    if !judged.is_empty() {
         lines.push(String::new());
-        lines.push(format!(
-            "| cell | kind | {small} workers | {large} workers | ratio | spread | bound | verdict |"
-        ));
-        lines.push("|---|---|---|---|---|---|---|---|".to_string());
-        for row in rows {
+        let (head, rule) = if default_layout {
+            (
+                format!("| cell | kind | {small} workers | {large} workers | ratio | spread | bound | verdict |"),
+                "|---|---|---|---|---|---|---|---|".to_string(),
+            )
+        } else {
+            (
+                format!("| cell |{mh} sizes | kind | instructions at from | instructions at to | ratio | spread | bound | verdict |"),
+                format!("|---|{mr}---|---|---|---|---|---|---|---|"),
+            )
+        };
+        lines.extend([head, rule]);
+        for row in &judged {
             let spread = row
                 .spread
                 .map_or_else(|| "-".to_string(), |s| format!("{s:.4}"));
+            let c = &row.cell;
+            let prefix = if default_layout {
+                c.clone()
+            } else if show_metric {
+                format!("{c} | {} | {}/{}", row.metric, row.to, row.from)
+            } else {
+                format!("{c} | {}/{}", row.to, row.from)
+            };
             lines.push(format!(
-                "| {} | {} | {} | {} | {:.4} | {spread} | <= {} | {} |",
-                row.cell,
+                "| {prefix} | {} | {} | {} | {:.4} | {spread} | <= {} | {} |",
                 row.kind.label(),
                 thousands(row.small, 1, false),
                 thousands(row.large, 1, false),
@@ -338,11 +559,27 @@ pub fn growth_markdown(rows: &[GrowthRow]) -> String {
             ));
         }
     }
-    lines.push(String::new());
-    lines.push(format!(
-        "{} cells judged, {over} over, {allowed} allowed, {suspect} suspect.",
-        rows.len()
-    ));
+    let cells: BTreeSet<&str> = judged.iter().map(|r| r.cell.as_str()).collect();
+    let (n, c) = (judged.len(), cells.len());
+    let scope = if c == n {
+        format!("{n} cells judged")
+    } else {
+        format!("{n} checks across {c} cells judged")
+    };
+    let mut summary = format!("{scope}, {over} over, {allowed} allowed, {suspect} suspect");
+    if missing > 0 {
+        summary.push_str(&format!(", {missing} missing"));
+    }
+    lines.extend([String::new(), format!("{summary}.")]);
+    if !unjudged.is_empty() {
+        lines.extend([String::new(), "Not judged:".to_string()]);
+        for r in unjudged {
+            let mark = if r.fails() { " (FAIL missing)" } else { "" };
+            let why = r.reason.as_deref().unwrap_or("");
+            let (cell, m, f, t) = (&r.cell, &r.metric, r.from, r.to);
+            lines.push(format!("- `{cell}` ({t}/{f}, {m}): {why}{mark}."));
+        }
+    }
     lines.join("\n") + "\n"
 }
 
@@ -369,6 +606,8 @@ pub struct Scaling {
     ratios: Vec<Ratio>,
     without: Vec<(String, String)>,
     both_sides: bool,
+    head_runs: Vec<BTreeMap<String, f64>>,
+    base_runs: Option<Vec<BTreeMap<String, f64>>>,
 }
 
 impl Scaling {
@@ -385,6 +624,8 @@ impl Scaling {
             ratios: Vec::new(),
             without: Vec::new(),
             both_sides,
+            head_runs: results.pr.runs.clone(),
+            base_runs: both_sides.then(|| results.base.runs.clone()),
         };
         for cell in cells {
             match ratio(results, cell, both_sides) {
@@ -484,6 +725,9 @@ impl Scaling {
         let factor = f64::from(SIZES[1]) / f64::from(SIZES[0]);
         let mut rows = Vec::new();
         for ratio in &self.ratios {
+            if growth.has_explicit(&ratio.cell, ratio.metric, SIZES) {
+                continue;
+            }
             let full = growth.full_pass.iter().any(|name| name == &ratio.cell);
             let custom = growth.bound_for(&ratio.cell).map(|entry| entry.under);
             let (kind, under, scale) = if full {
@@ -504,6 +748,9 @@ impl Scaling {
             let verdict = judge_ratios(&scaled, under, allowed.as_deref());
             rows.push(GrowthRow {
                 cell: ratio.cell.clone(),
+                metric: ratio.metric.to_string(),
+                from: SIZES[0],
+                to: SIZES[1],
                 kind,
                 small: ratio.small,
                 large: ratio.large,
@@ -511,26 +758,98 @@ impl Scaling {
                 spread: ratio.spread.map(|s| s * scale),
                 under,
                 allowed,
+                reason: None,
                 verdict,
             });
+        }
+        for rule in &growth.growth {
+            rows.extend(self.judge_rule(rule, growth));
         }
         rows.sort_by(|a, b| {
             a.verdict
                 .cmp(&b.verdict)
                 .then_with(|| b.ratio.total_cmp(&a.ratio))
-                .then_with(|| a.cell.cmp(&b.cell))
+                .then_with(|| {
+                    (&a.cell, b.to, b.from, &a.metric).cmp(&(&b.cell, a.to, a.from, &b.metric))
+                })
         });
         rows
     }
+
+    fn why_unjudged(&self, rule: &GrowthRule, growth: &Growth) -> Option<(String, GrowthVerdict)> {
+        let (cell, metric, [from, to]) = (&rule.cell, &rule.metric, [rule.from, rule.to]);
+        let keys = || self.head_runs.iter().flat_map(BTreeMap::keys);
+        if !keys().any(|id| id.starts_with(&format!("{cell}/"))) {
+            return None;
+        }
+        let ran = |s: u32| keys().any(|id| id.starts_with(&format!("{cell}/{s}/")));
+        let has = |s: u32, m: &str| keys().any(|id| id == &format!("{cell}/{s}/{m}"));
+        let counted = |m: &str| keys().any(|id| id.ends_with(&format!("/{m}")));
+        let reason = if let Some(s) = [from, to].into_iter().find(|&s| !ran(s)) {
+            format!("not run at {s} workers")
+        } else if let Some(s) = [from, to].into_iter().find(|&s| !has(s, metric)) {
+            let other = COUNTED.iter().find(|&&m| m != metric && has(s, m));
+            other.map_or_else(
+                || format!("no {metric} counted at {s} workers"),
+                |o| format!("no {metric} counted at {s} workers (counted {o})"),
+            )
+        } else {
+            format!("no repeat counted {metric} above zero at both {from} and {to} workers")
+        };
+        let covered = !counted(metric)
+            && COUNTED
+                .iter()
+                .any(|&m| m != metric && counted(m) && growth.has_explicit(cell, m, [from, to]));
+        let fails = (!growth.builtin && !covered) || (ran(from) && ran(to) && counted(metric));
+        use GrowthVerdict::{Missing, NotJudged};
+        Some((reason, if fails { Missing } else { NotJudged }))
+    }
+
+    fn judge_rule(&self, rule: &GrowthRule, growth: &Growth) -> Option<GrowthRow> {
+        let pairs = |runs| pairs_for(runs, &rule.cell, &rule.metric, [rule.from, rule.to]);
+        let head = pairs(&self.head_runs);
+        let (small, large, ratio, spread, reason, verdict) = if head.is_empty() {
+            let (reason, verdict) = self.why_unjudged(rule, growth)?;
+            (0.0, 0.0, 0.0, None, Some(reason), verdict)
+        } else {
+            let calc = |pair: [f64; 2]| ratio_of(pair, rule.from, rule.to, rule.kind);
+            let repeats: Vec<f64> = head.iter().copied().map(calc).collect();
+            let mut spread = repeats.clone();
+            if let Some(base) = &self.base_runs {
+                spread.extend(pairs(base).into_iter().map(calc));
+            }
+            let mid = |i: usize| median(&head.iter().map(|pair| pair[i]).collect::<Vec<_>>());
+            let v = judge_ratios(&repeats, rule.under, None);
+            (mid(0)?, mid(1)?, median(&repeats)?, width(&spread), None, v)
+        };
+        Some(GrowthRow {
+            cell: rule.cell.clone(),
+            metric: rule.metric.clone(),
+            from: rule.from,
+            to: rule.to,
+            kind: rule.kind,
+            small,
+            large,
+            ratio,
+            spread,
+            under: rule.under,
+            allowed: None,
+            reason,
+            verdict,
+        })
+    }
 }
 
-fn pairs(side: &SideResults, cell: &str, metric: &str) -> Vec<[f64; 2]> {
+fn pairs_for(
+    runs: &[BTreeMap<String, f64>],
+    cell: &str,
+    metric: &str,
+    [small, large]: [u32; 2],
+) -> Vec<[f64; 2]> {
     let figure = |run: &BTreeMap<String, f64>, size: u32| {
         run.get(&format!("{cell}/{size}/{metric}")).copied()
     };
-    let [small, large] = SIZES;
-    side.runs
-        .iter()
+    runs.iter()
         .filter_map(|run| Some([figure(run, small)?, figure(run, large)?]))
         .filter(|pair| {
             pair.iter()
@@ -539,19 +858,26 @@ fn pairs(side: &SideResults, cell: &str, metric: &str) -> Vec<[f64; 2]> {
         .collect()
 }
 
-fn per_candidate([small, large]: [f64; 2]) -> f64 {
-    (large / f64::from(SIZES[1])) / (small / f64::from(SIZES[0]))
+fn ratio_of([small, large]: [f64; 2], from: u32, to: u32, kind: GrowthKind) -> f64 {
+    match kind {
+        GrowthKind::Flat => large / small,
+        GrowthKind::PerCandidate => (large / f64::from(to)) / (small / f64::from(from)),
+    }
+}
+
+fn per_candidate(pair: [f64; 2]) -> f64 {
+    ratio_of(pair, SIZES[0], SIZES[1], GrowthKind::PerCandidate)
 }
 
 fn ratio(results: &Results, cell: &str, both_sides: bool) -> Option<Ratio> {
     let (metric, head) = COUNTED
         .iter()
-        .map(|metric| (*metric, pairs(&results.pr, cell, metric)))
+        .map(|metric| (*metric, pairs_for(&results.pr.runs, cell, metric, SIZES)))
         .find(|(_, pairs)| !pairs.is_empty())?;
     let repeats: Vec<f64> = head.iter().copied().map(per_candidate).collect();
     let mut spread = repeats.clone();
     if both_sides {
-        let base = pairs(&results.base, cell, metric);
+        let base = pairs_for(&results.base.runs, cell, metric, SIZES);
         spread.extend(base.into_iter().map(per_candidate));
     }
     let middle = |size: usize| median(&head.iter().map(|pair| pair[size]).collect::<Vec<_>>());

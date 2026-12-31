@@ -215,7 +215,8 @@ impl InProcess {
 
 impl InProcess {
     pub(super) fn spec_applied(&self) {
-        self.spec_applies.applied.fetch_add(1, Ordering::Relaxed);
+        // Release: a reader of this count also finds the spec's document, number and flags.
+        self.spec_applies.applied.fetch_add(1, Ordering::Release);
     }
 
     pub(crate) fn spec_rejected(&self) {
@@ -233,7 +234,7 @@ impl InProcess {
         self.render_followed(out);
         let generation = self.in_force().spec.generation();
         let applies = &self.spec_applies;
-        let applied = applies.applied.load(Ordering::Relaxed);
+        let applied = applies.applied.load(Ordering::Acquire);
         let rejected = applies.rejected.load(Ordering::Relaxed);
         render_spec(generation, applied, rejected, out);
     }
@@ -253,6 +254,13 @@ impl InProcess {
         Engine::render_sheds(&sheds, out);
         #[cfg(feature = "follower")]
         Engine::render_placed_without_controller(&self.placed_by_host.rows(), out);
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn render_preempt_tries(&self, out: &mut String) {
+        let document = self.in_force();
+        let engine = document.spec.engine();
+        engine.render_preempt_tries(self.tickets.tries.read(), out);
     }
 
     pub(crate) fn render_hosts(&self, out: &mut String) {

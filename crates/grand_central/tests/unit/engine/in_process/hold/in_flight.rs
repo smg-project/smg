@@ -31,7 +31,7 @@ use crate::{
         framework::admission::{
             at_the_ahead_join, at_the_ahead_release, at_the_in_flight_read, at_the_put_out_look,
             at_the_unobservable_recheck, booked::tests::charged as kept_charged_words,
-            on_worker_load,
+            on_worker_load, LoadLimits,
         },
         in_process::{
             single::tests::lending,
@@ -45,6 +45,8 @@ use crate::{
     },
     tracking::{Placed, Placement, RequestEnd},
 };
+
+mod sizing;
 
 pub(super) struct RecordingWake(pub(super) AtomicBool);
 
@@ -103,16 +105,16 @@ pub(super) fn zero_load_snapshot(workers: &[Arc<dyn Worker>]) -> Arc<LoadSnapsho
     LoadSnapshot::from_loads_for_test(entries)
 }
 
-fn placed_guard(placement: Placement<'_>) -> WorkerLoadGuard {
+pub(super) fn placed_guard(placement: Placement<'_>) -> WorkerLoadGuard {
     let worker = Arc::clone(&placement.worker);
     let side = Box::new(placement.kept().sides().0);
     Placed::by_engine(worker, Some(side), None).guard(None)
 }
 
 #[tokio::test]
-async fn sent_in_flight_survives_load_reports_and_reopens_on_guard_drop() {
+async fn candidate_in_flight_survives_load_reports_and_reopens_on_guard_drop() {
     let load_limits = json!({
-        "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }]
+        "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }]
     });
     let engine = counting_hosted(&random_spec(1, load_limits, 4));
     let list = pool(1);
@@ -164,9 +166,9 @@ async fn sent_in_flight_survives_load_reports_and_reopens_on_guard_drop() {
 }
 
 #[tokio::test]
-async fn sent_in_flight_counts_mixed_classic_and_engine_guards_on_same_worker() {
+async fn candidate_in_flight_counts_mixed_classic_and_engine_guards_on_same_worker() {
     let load_limits = json!({
-        "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }]
+        "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }]
     });
     let engine = counting_hosted(&random_spec(1, load_limits, 4));
     let list = pool(1);
@@ -204,7 +206,7 @@ async fn sent_in_flight_counts_mixed_classic_and_engine_guards_on_same_worker() 
 }
 
 #[tokio::test]
-async fn sent_in_flight_persists_across_policy_reload_and_shared_pools() {
+async fn candidate_in_flight_persists_across_policy_reload_and_shared_pools() {
     let doc_for = |generation: u64, limit: u32| -> PolicySpec {
         serde_json::from_value(json!({
             "apiVersion": "smg.policy/v1",
@@ -215,20 +217,18 @@ async fn sent_in_flight_persists_across_policy_reload_and_shared_pools() {
             "admissions": {
                 "batch": {
                     "load_limits": {
-                        "single": [{ "limit": limit, "metrics": [{ "name": "sent.in_flight" }] }]
+                        "single": [{ "limit": limit, "metrics": [{ "name": "candidate.in_flight" }] }]
                     },
                     "scheduler": {
-                        "mode": "enforce",
                         "retry_after_s": { "min": 1, "max": 2 },
                         "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
                     }
                 },
                 "other": {
                     "load_limits": {
-                        "single": [{ "limit": limit, "metrics": [{ "name": "sent.in_flight" }] }]
+                        "single": [{ "limit": limit, "metrics": [{ "name": "candidate.in_flight" }] }]
                     },
                     "scheduler": {
-                        "mode": "enforce",
                         "retry_after_s": { "min": 1, "max": 2 },
                         "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
                     }
@@ -297,9 +297,9 @@ async fn sent_in_flight_persists_across_policy_reload_and_shared_pools() {
 }
 
 #[tokio::test]
-async fn sent_in_flight_works_with_load_max_running() {
+async fn candidate_in_flight_works_with_load_max_running() {
     let load_limits = json!({
-        "single": [{ "limit": "load.max_running", "metrics": [{ "name": "sent.in_flight" }] }]
+        "single": [{ "limit": "load.max_running", "metrics": [{ "name": "candidate.in_flight" }] }]
     });
     let engine = counting_hosted(&random_spec(1, load_limits, 4));
     let worker = Arc::new(
@@ -339,7 +339,7 @@ async fn sent_in_flight_works_with_load_max_running() {
 }
 
 #[tokio::test]
-async fn sent_in_flight_preemption_works_with_sent_ttl_and_combined_sent_requests() {
+async fn candidate_in_flight_preemption_works_with_sent_ttl_and_combined_sent_requests() {
     let mut doc_ttl: PolicySpec = serde_json::from_value(json!({
         "apiVersion": "smg.policy/v1",
         "generation": 1,
@@ -357,7 +357,7 @@ async fn sent_in_flight_preemption_works_with_sent_ttl_and_combined_sent_request
     doc_ttl = holding(
         doc_ttl,
         1,
-        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
         4,
     );
     let engine = counting_hosted(&putting_out(doc_ttl));
@@ -386,7 +386,7 @@ async fn sent_in_flight_preemption_works_with_sent_ttl_and_combined_sent_request
     let mut cx = Context::from_waker(Waker::noop());
     assert!(
         wait.as_mut().poll(&mut cx).is_ready(),
-        "victim must be preempted under sent.in_flight even with sent_ttl_ms"
+        "victim must be preempted under candidate.in_flight even with sent_ttl_ms"
     );
 
     let mut turn = pin!(engine.turn(ticket));
@@ -405,7 +405,7 @@ async fn sent_in_flight_preemption_works_with_sent_ttl_and_combined_sent_request
                 "limit": 2,
                 "metrics": [
                     { "name": "sent.requests", "multiplier": 1.0 },
-                    { "name": "sent.in_flight", "multiplier": 1.0 }
+                    { "name": "candidate.in_flight", "multiplier": 1.0 }
                 ]
             }]
         }),
@@ -459,9 +459,9 @@ async fn sent_in_flight_preemption_works_with_sent_ttl_and_combined_sent_request
 }
 
 #[tokio::test]
-async fn sent_in_flight_counts_extra_guards_on_same_placed_immediately() {
+async fn candidate_in_flight_counts_extra_guards_on_same_placed_immediately() {
     let load_limits = json!({
-        "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }]
+        "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }]
     });
     let engine = counting_hosted(&random_spec(1, load_limits, 4));
     let list = pool(1);
@@ -493,7 +493,7 @@ async fn sent_in_flight_counts_extra_guards_on_same_placed_immediately() {
 
     let engine3 = counting_hosted(&random_spec(
         1,
-        json!({ "single": [{ "limit": 3, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 3, "metrics": [{ "name": "candidate.in_flight" }] }] }),
         4,
     ));
     let list3 = pool(1);
@@ -527,7 +527,7 @@ async fn sent_in_flight_counts_extra_guards_on_same_placed_immediately() {
         json!({
             "single": [
                 { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
-                { "limit": 4, "metrics": [{ "name": "sent.in_flight" }] }
+                { "limit": 4, "metrics": [{ "name": "candidate.in_flight" }] }
             ]
         }),
         4,
@@ -558,7 +558,7 @@ async fn sent_in_flight_counts_extra_guards_on_same_placed_immediately() {
 }
 
 #[tokio::test]
-async fn sent_in_flight_preemption_caps_cleared_send_credit_at_reported() {
+async fn candidate_in_flight_preemption_caps_cleared_send_credit_at_reported() {
     let spec = holding(
         stock("round_robin"),
         1,
@@ -568,7 +568,7 @@ async fn sent_in_flight_preemption_caps_cleared_send_credit_at_reported() {
                 "reopen_at_percent": 25,
                 "metrics": [
                     { "name": "sent.requests", "multiplier": 1.0 },
-                    { "name": "sent.in_flight", "multiplier": 2.0 }
+                    { "name": "candidate.in_flight", "multiplier": 2.0 }
                 ]
             }]
         }),
@@ -611,7 +611,7 @@ async fn sent_in_flight_preemption_caps_cleared_send_credit_at_reported() {
 }
 
 #[tokio::test]
-async fn sent_in_flight_preemption_reopens_mixed_rule_under_finite_sent_ttl() {
+async fn candidate_in_flight_preemption_reopens_mixed_rule_under_finite_sent_ttl() {
     let build = |reopen: u8| {
         let doc: PolicySpec = serde_json::from_value(json!({
             "apiVersion": "smg.policy/v1",
@@ -636,7 +636,7 @@ async fn sent_in_flight_preemption_reopens_mixed_rule_under_finite_sent_ttl() {
                     "reopen_at_percent": reopen,
                     "metrics": [
                         { "name": "sent.requests", "multiplier": 1.0 },
-                        { "name": "sent.in_flight", "multiplier": 1.0 }
+                        { "name": "candidate.in_flight", "multiplier": 1.0 }
                     ]
                 }]
             }),
@@ -669,7 +669,7 @@ async fn sent_in_flight_preemption_reopens_mixed_rule_under_finite_sent_ttl() {
     };
     assert!(
         pin!(p.preempted()).poll(&mut cx).is_ready(),
-        "victim must be preempted when dropping sent.in_flight reaches reopen"
+        "victim must be preempted when dropping candidate.in_flight reaches reopen"
     );
     let mut turn = pin!(engine.turn(ticket));
     drop(g);
@@ -719,7 +719,7 @@ async fn sent_in_flight_preemption_reopens_mixed_rule_under_finite_sent_ttl() {
     };
     assert!(
         pin!(p3.preempted()).poll(&mut cx).is_ready(),
-        "victim still in load.on must be preempted when dropping sent.in_flight reaches reopen"
+        "victim still in load.on must be preempted when dropping candidate.in_flight reaches reopen"
     );
     let mut turn3 = pin!(engine_live.turn(ticket3));
     drop(g3);
@@ -747,7 +747,7 @@ async fn sent_in_flight_preemption_reopens_mixed_rule_under_finite_sent_ttl() {
 }
 
 #[tokio::test]
-async fn sent_in_flight_preemption_evicts_two_item_batch_under_tight_reopen() {
+async fn candidate_in_flight_preemption_evicts_two_item_batch_under_tight_reopen() {
     let build = || {
         let spec = random_spec(
             1,
@@ -755,7 +755,7 @@ async fn sent_in_flight_preemption_evicts_two_item_batch_under_tight_reopen() {
                 "single": [{
                     "limit": 2,
                     "reopen_at_percent": 25,
-                    "metrics": [{ "name": "sent.in_flight" }]
+                    "metrics": [{ "name": "candidate.in_flight" }]
                 }]
             }),
             4,
@@ -827,7 +827,7 @@ async fn sent_in_flight_preemption_evicts_two_item_batch_under_tight_reopen() {
 }
 
 #[tokio::test]
-async fn sent_in_flight_preemption_caps_report_credit_by_fractional_share() {
+async fn candidate_in_flight_preemption_caps_report_credit_by_fractional_share() {
     let build = |reopen: u8| {
         let mut spec = holding(
             stock("round_robin"),
@@ -839,7 +839,7 @@ async fn sent_in_flight_preemption_caps_report_credit_by_fractional_share() {
                     "metrics": [
                         { "name": "load.queued", "multiplier": 1.0 },
                         { "name": "sent.requests", "multiplier": 1.0 },
-                        { "name": "sent.in_flight", "multiplier": 1.0 }
+                        { "name": "candidate.in_flight", "multiplier": 1.0 }
                     ]
                 }]
             }),
@@ -875,12 +875,8 @@ async fn sent_in_flight_preemption_caps_report_credit_by_fractional_share() {
             WorkerLists::Single(members.lent()),
         ))
     };
-    let Err(Unplaced::Held(first)) = place(-100, None) else {
-        panic!("worker is uncounted before its first report");
-    };
     engine.reported(&zero_load_snapshot(&list), Instant::now());
-    assert_eq!(engine.turn(first).await, Turn::Now);
-    let (v1, p1) = engine.preemptible(|| place(-100, Some(first)).map(Placement::kept));
+    let (v1, p1) = engine.preemptible(|| place(-100, None).map(Placement::kept));
     let _g1 = placed_guard(v1.expect("first victim places"));
     let p1 = p1.expect("first victim listed");
     engine.reported(&zero_load_snapshot(&list), Instant::now());
@@ -910,12 +906,8 @@ async fn sent_in_flight_preemption_caps_report_credit_by_fractional_share() {
             WorkerLists::Single(members_ok.lent()),
         ))
     };
-    let Err(Unplaced::Held(first_ok)) = place_ok(-100, None) else {
-        panic!("worker is uncounted before its first report");
-    };
     engine_ok.reported(&zero_load_snapshot(&list_ok), Instant::now());
-    assert_eq!(engine_ok.turn(first_ok).await, Turn::Now);
-    let (v3, p3) = engine_ok.preemptible(|| place_ok(-100, Some(first_ok)).map(Placement::kept));
+    let (v3, p3) = engine_ok.preemptible(|| place_ok(-100, None).map(Placement::kept));
     let _g3 = placed_guard(v3.expect("first victim places"));
     let p3 = p3.expect("first victim listed");
     engine_ok.reported(&zero_load_snapshot(&list_ok), Instant::now());
@@ -933,7 +925,7 @@ async fn sent_in_flight_preemption_caps_report_credit_by_fractional_share() {
 }
 
 #[tokio::test]
-async fn sent_in_flight_preemption_evicts_unsent_booking_under_finite_sent_ttl() {
+async fn candidate_in_flight_preemption_evicts_unsent_booking_under_finite_sent_ttl() {
     let doc: PolicySpec = serde_json::from_value(json!({
         "apiVersion": "smg.policy/v1",
         "generation": 1,
@@ -957,7 +949,7 @@ async fn sent_in_flight_preemption_evicts_unsent_booking_under_finite_sent_ttl()
                 "reopen_at_percent": 25,
                 "metrics": [
                     { "name": "sent.requests", "multiplier": 1.0 },
-                    { "name": "sent.in_flight", "multiplier": 1.0 }
+                    { "name": "candidate.in_flight", "multiplier": 1.0 }
                 ]
             }]
         }),
@@ -999,7 +991,7 @@ async fn sent_in_flight_preemption_evicts_unsent_booking_under_finite_sent_ttl()
 }
 
 #[tokio::test]
-async fn sent_in_flight_preemption_tracks_primary_guard_when_request_end_retained() {
+async fn candidate_in_flight_preemption_tracks_primary_guard_when_request_end_retained() {
     let mut cx = Context::from_waker(Waker::noop());
 
     let spec = random_spec(
@@ -1008,7 +1000,7 @@ async fn sent_in_flight_preemption_tracks_primary_guard_when_request_end_retaine
             "single": [{
                 "limit": 2,
                 "reopen_at_percent": 25,
-                "metrics": [{ "name": "sent.in_flight" }]
+                "metrics": [{ "name": "candidate.in_flight" }]
             }]
         }),
         4,
@@ -1055,7 +1047,7 @@ async fn sent_in_flight_preemption_tracks_primary_guard_when_request_end_retaine
         json!({
             "single": [{
                 "limit": 1,
-                "metrics": [{ "name": "sent.in_flight" }]
+                "metrics": [{ "name": "candidate.in_flight" }]
             }]
         }),
         4,
@@ -1082,19 +1074,19 @@ async fn sent_in_flight_preemption_tracks_primary_guard_when_request_end_retaine
     assert!(matches!(place1(-5), Err(Unplaced::Held(_))));
     assert!(
         pin!(p1.preempted()).poll(&mut cx).is_pending(),
-        "listed request with 0 live guards must not be preempted under sent.in_flight"
+        "listed request with 0 live guards must not be preempted under candidate.in_flight"
     );
 }
 
 #[tokio::test]
-async fn sent_in_flight_evicted_batch_with_retained_request_end_hands_room_once() {
+async fn candidate_in_flight_evicted_batch_with_retained_request_end_hands_room_once() {
     let spec = random_spec(
         1,
         json!({
             "single": [{
                 "limit": 2,
                 "reopen_at_percent": 25,
-                "metrics": [{ "name": "sent.in_flight" }]
+                "metrics": [{ "name": "candidate.in_flight" }]
             }]
         }),
         4,
@@ -1226,12 +1218,8 @@ async fn auto_share_preemption_weights_reported_credit_by_one() {
         ))
     };
 
-    let Err(Unplaced::Held(init)) = place(-100, None) else {
-        panic!("worker is uncounted before its first report");
-    };
     engine.reported(&running_snapshot(&list, 0), Instant::now());
-    assert_eq!(engine.turn(init).await, Turn::Now);
-    let (victim, preempted) = engine.preemptible(|| place(-100, Some(init)).map(Placement::kept));
+    let (victim, preempted) = engine.preemptible(|| place(-100, None).map(Placement::kept));
     let _victim_guard = placed_guard(victim.expect("victim places"));
     let preempted = preempted.expect("victim is listed");
 
@@ -1255,7 +1243,7 @@ async fn auto_share_preemption_weights_reported_credit_by_one() {
 }
 
 #[tokio::test]
-async fn sent_in_flight_evicted_batch_wakes_new_generation_ticket_after_reload() {
+async fn candidate_in_flight_evicted_batch_wakes_new_generation_ticket_after_reload() {
     let spec_for = |generation: u64, limit: u32, reopen: u8| {
         putting_out(random_spec(
             generation,
@@ -1263,7 +1251,7 @@ async fn sent_in_flight_evicted_batch_wakes_new_generation_ticket_after_reload()
                 "single": [{
                     "limit": limit,
                     "reopen_at_percent": reopen,
-                    "metrics": [{ "name": "sent.in_flight" }]
+                    "metrics": [{ "name": "candidate.in_flight" }]
                 }]
             }),
             4,
@@ -1323,14 +1311,14 @@ async fn sent_in_flight_evicted_batch_wakes_new_generation_ticket_after_reload()
 }
 
 #[tokio::test]
-async fn sent_in_flight_preemption_refreshes_load_on_partial_batch_guard_drop() {
+async fn candidate_in_flight_preemption_refreshes_load_on_partial_batch_guard_drop() {
     let spec = random_spec(
         1,
         json!({
             "single": [{
                 "limit": 2,
                 "reopen_at_percent": 25,
-                "metrics": [{ "name": "sent.in_flight" }]
+                "metrics": [{ "name": "candidate.in_flight" }]
             }]
         }),
         4,
@@ -1387,14 +1375,14 @@ async fn sent_in_flight_preemption_refreshes_load_on_partial_batch_guard_drop() 
 }
 
 #[tokio::test]
-async fn sent_in_flight_preemption_works_via_direct_placement_sent_and_external_guard() {
+async fn candidate_in_flight_preemption_works_via_direct_placement_sent_and_external_guard() {
     let build = || {
         let spec = random_spec(
             1,
             json!({
                 "single": [{
                     "limit": 1,
-                    "metrics": [{ "name": "sent.in_flight" }]
+                    "metrics": [{ "name": "candidate.in_flight" }]
                 }]
             }),
             4,
@@ -1428,7 +1416,7 @@ async fn sent_in_flight_preemption_works_via_direct_placement_sent_and_external_
     let mut noop_cx = Context::from_waker(Waker::noop());
     assert!(
         pin!(preempted.preempted()).poll(&mut noop_cx).is_ready(),
-        "Placement::guard victim must be preempted under sent.in_flight"
+        "Placement::guard victim must be preempted under candidate.in_flight"
     );
 
     let mut turn = pin!(engine.turn(ticket));
@@ -1475,13 +1463,13 @@ async fn sent_in_flight_preemption_works_via_direct_placement_sent_and_external_
 }
 
 #[tokio::test]
-async fn sent_in_flight_normal_guard_drop_wakes_equal_priority_ticket_without_report() {
+async fn candidate_in_flight_normal_guard_drop_wakes_equal_priority_ticket_without_report() {
     let spec = random_spec(
         1,
         json!({
             "single": [{
                 "limit": 1,
-                "metrics": [{ "name": "sent.in_flight" }]
+                "metrics": [{ "name": "candidate.in_flight" }]
             }]
         }),
         4,
@@ -1529,7 +1517,7 @@ async fn sent_in_flight_normal_guard_drop_wakes_equal_priority_ticket_without_re
         json!({
             "single": [{
                 "limit": 1,
-                "metrics": [{ "name": "sent.in_flight" }]
+                "metrics": [{ "name": "candidate.in_flight" }]
             }]
         }),
         4,
@@ -1572,7 +1560,7 @@ async fn sent_in_flight_normal_guard_drop_wakes_equal_priority_ticket_without_re
 }
 
 #[tokio::test]
-async fn sent_in_flight_guard_composition_and_placement_guard_ahead() {
+async fn candidate_in_flight_guard_composition_and_placement_guard_ahead() {
     let mut noop_cx = Context::from_waker(Waker::noop());
 
     let spec2 = random_spec(
@@ -1581,7 +1569,7 @@ async fn sent_in_flight_guard_composition_and_placement_guard_ahead() {
             "single": [{
                 "limit": 2,
                 "reopen_at_percent": 25,
-                "metrics": [{ "name": "sent.in_flight" }]
+                "metrics": [{ "name": "candidate.in_flight" }]
             }]
         }),
         4,
@@ -1619,7 +1607,7 @@ async fn sent_in_flight_guard_composition_and_placement_guard_ahead() {
         json!({
             "single": [{
                 "limit": 1,
-                "metrics": [{ "name": "sent.in_flight" }]
+                "metrics": [{ "name": "candidate.in_flight" }]
             }]
         }),
         4,
@@ -1672,7 +1660,7 @@ async fn sent_in_flight_guard_composition_and_placement_guard_ahead() {
 
     let engine3 = counting_hosted(&putting_out(random_spec(
         1,
-        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }] }),
         4,
     )));
     let list3 = pool(1);
@@ -1713,7 +1701,7 @@ async fn sent_in_flight_guard_composition_and_placement_guard_ahead() {
 }
 
 #[tokio::test]
-async fn sent_in_flight_placement_guard_tracks_two_distinct_batch_guards() {
+async fn candidate_in_flight_placement_guard_tracks_two_distinct_batch_guards() {
     let mut noop_cx = Context::from_waker(Waker::noop());
 
     for after_restate in [false, true] {
@@ -1723,7 +1711,7 @@ async fn sent_in_flight_placement_guard_tracks_two_distinct_batch_guards() {
                 "single": [{
                     "limit": 2,
                     "reopen_at_percent": 25,
-                    "metrics": [{ "name": "sent.in_flight" }]
+                    "metrics": [{ "name": "candidate.in_flight" }]
                 }]
             }),
             4,
@@ -1786,7 +1774,7 @@ async fn sent_in_flight_placement_guard_tracks_two_distinct_batch_guards() {
         json!({
             "single": [{
                 "limit": 2,
-                "metrics": [{ "name": "sent.in_flight" }]
+                "metrics": [{ "name": "candidate.in_flight" }]
             }]
         }),
         4,
@@ -1838,7 +1826,7 @@ async fn sent_in_flight_placement_guard_tracks_two_distinct_batch_guards() {
         json!({
             "single": [{
                 "limit": 1,
-                "metrics": [{ "name": "sent.in_flight" }]
+                "metrics": [{ "name": "candidate.in_flight" }]
             }]
         }),
         4,
@@ -1924,7 +1912,7 @@ async fn sent_in_flight_placement_guard_tracks_two_distinct_batch_guards() {
             WorkerLists::Single(members_other.lent()),
         ))
         .map(Placement::kept)
-        .expect("non-sent.in_flight placement places");
+        .expect("non-candidate.in_flight placement places");
     let g_other = p_other.guard(None).keeping(Box::new("host-payload"));
     assert_eq!(stood(engine_other).0, [[1.0]]);
     assert_eq!(
@@ -1933,13 +1921,13 @@ async fn sent_in_flight_placement_guard_tracks_two_distinct_batch_guards() {
             .and_then(|v| v.downcast_ref::<&str>())
             .copied(),
         Some("host-payload"),
-        "Placement::guard must preserve host keeping() payloads on non-sent.in_flight placements"
+        "Placement::guard must preserve host keeping() payloads on non-candidate.in_flight placements"
     );
     drop((g_other, p_other));
 }
 
 #[tokio::test]
-async fn sent_in_flight_placement_guard_reconciles_refresh_reloads_and_combined_first_fit() {
+async fn candidate_in_flight_placement_guard_reconciles_refresh_reloads_and_combined_first_fit() {
     let mut noop_cx = Context::from_waker(Waker::noop());
 
     let spec1 = random_spec(
@@ -1948,7 +1936,7 @@ async fn sent_in_flight_placement_guard_reconciles_refresh_reloads_and_combined_
             "single": [{
                 "limit": 4,
                 "reopen_at_percent": 25,
-                "metrics": [{ "name": "sent.in_flight" }]
+                "metrics": [{ "name": "candidate.in_flight" }]
             }]
         }),
         4,
@@ -1994,7 +1982,7 @@ async fn sent_in_flight_placement_guard_reconciles_refresh_reloads_and_combined_
     );
     let gen2 = random_spec(
         2,
-        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
         4,
     );
     let engine2 = counting_hosted(&gen1);
@@ -2084,7 +2072,7 @@ async fn sent_in_flight_placement_guard_reconciles_refresh_reloads_and_combined_
 
     let spec3 = random_spec(
         1,
-        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
         4,
     );
     let engine3 = counting_hosted(&putting_out(spec3));
@@ -2135,12 +2123,11 @@ async fn sent_in_flight_placement_guard_reconciles_refresh_reloads_and_combined_
                         "limit": 100,
                         "metrics": [
                             { "name": "sent.uncached_tokens", "multiplier": 1.0 },
-                            { "name": "sent.in_flight", "multiplier": 25.0 }
+                            { "name": "candidate.in_flight", "multiplier": 25.0 }
                         ]
                     }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [{
                         "priority": -1,
@@ -2225,7 +2212,8 @@ async fn sent_in_flight_placement_guard_reconciles_refresh_reloads_and_combined_
 }
 
 #[tokio::test]
-async fn sent_in_flight_reconciles_ahead_primary_guard_with_booking_and_cross_placement_reuse() {
+async fn candidate_in_flight_reconciles_ahead_primary_guard_with_booking_and_cross_placement_reuse()
+{
     let mut noop_cx = Context::from_waker(Waker::noop());
 
     let spec1 = random_spec(
@@ -2234,7 +2222,7 @@ async fn sent_in_flight_reconciles_ahead_primary_guard_with_booking_and_cross_pl
             "single": [{
                 "limit": 4,
                 "reopen_at_percent": 25,
-                "metrics": [{ "name": "sent.in_flight" }]
+                "metrics": [{ "name": "candidate.in_flight" }]
             }]
         }),
         4,
@@ -2282,7 +2270,7 @@ async fn sent_in_flight_reconciles_ahead_primary_guard_with_booking_and_cross_pl
 
     let spec2 = random_spec(
         1,
-        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }] }),
         4,
     );
     let engine2 = counting_hosted(&spec2);
@@ -2327,7 +2315,7 @@ async fn sent_in_flight_reconciles_ahead_primary_guard_with_booking_and_cross_pl
             "single": [{
                 "limit": 2,
                 "reopen_at_percent": 25,
-                "metrics": [{ "name": "sent.in_flight" }]
+                "metrics": [{ "name": "candidate.in_flight" }]
             }]
         }),
         4,
@@ -2372,7 +2360,7 @@ async fn sent_in_flight_reconciles_ahead_primary_guard_with_booking_and_cross_pl
             "single": [{
                 "limit": 2,
                 "reopen_at_percent": 50,
-                "metrics": [{ "name": "sent.in_flight" }]
+                "metrics": [{ "name": "candidate.in_flight" }]
             }]
         }),
         4,
@@ -2427,7 +2415,7 @@ async fn sent_in_flight_reconciles_ahead_primary_guard_with_booking_and_cross_pl
         1,
         json!({
             "single": [
-                { "limit": 2, "metrics": [{ "name": "sent.in_flight" }] },
+                { "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] },
                 { "limit": 1000, "metrics": [{ "name": "sent.uncached_tokens" }] }
             ]
         }),
@@ -2467,13 +2455,13 @@ async fn sent_in_flight_reconciles_ahead_primary_guard_with_booking_and_cross_pl
 }
 
 #[tokio::test]
-async fn sent_in_flight_ahead_guard_preemption_sink_sweep_live_transfer_and_sized_wake() {
+async fn candidate_in_flight_ahead_guard_preemption_sink_sweep_live_transfer_and_sized_wake() {
     let mut noop_cx = Context::from_waker(Waker::noop());
 
     for drop_ahead_first in [true, false] {
         let spec = random_spec(
             1,
-            json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+            json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
             4,
         );
         let engine = counting_hosted(&putting_out(spec));
@@ -2533,7 +2521,7 @@ async fn sent_in_flight_ahead_guard_preemption_sink_sweep_live_transfer_and_size
     }
     let spec2 = random_spec(
         1,
-        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }] }),
         4,
     );
     let engine2 = counting_hosted(&spec2);
@@ -2571,7 +2559,7 @@ async fn sent_in_flight_ahead_guard_preemption_sink_sweep_live_transfer_and_size
 
     let spec3 = random_spec(
         1,
-        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
         4,
     );
     let engine3 = counting_hosted(&spec3);
@@ -2610,7 +2598,7 @@ async fn sent_in_flight_ahead_guard_preemption_sink_sweep_live_transfer_and_size
                 1,
                 json!({
                     "single": [
-                        { "limit": 4, "metrics": [{ "name": "sent.in_flight" }] },
+                        { "limit": 4, "metrics": [{ "name": "candidate.in_flight" }] },
                         { "limit": 100, "metrics": [{ "name": token_metric }] }
                     ]
                 }),
@@ -2682,7 +2670,8 @@ async fn sent_in_flight_ahead_guard_preemption_sink_sweep_live_transfer_and_size
 }
 
 #[tokio::test]
-async fn sent_in_flight_ahead_cancel_requests_shared_admission_reconcile_and_reload_eviction() {
+async fn candidate_in_flight_ahead_cancel_requests_shared_admission_reconcile_and_reload_eviction()
+{
     let mut noop_cx = Context::from_waker(Waker::noop());
 
     let spec1 = random_spec(
@@ -2690,7 +2679,7 @@ async fn sent_in_flight_ahead_cancel_requests_shared_admission_reconcile_and_rel
         json!({
             "single": [
                 { "limit": 1, "metrics": [{ "name": "sent.requests" }] },
-                { "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }
+                { "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }
             ]
         }),
         4,
@@ -2726,11 +2715,12 @@ async fn sent_in_flight_ahead_cancel_requests_shared_admission_reconcile_and_rel
         Poll::Ready(Turn::Now),
         "cancelling unsent Placed must release sent.requests immediately while ahead lives"
     );
-    let p2 = place1(Some(t2)).expect("2nd request places at sent.requests=0, sent.in_flight=1");
+    let p2 =
+        place1(Some(t2)).expect("2nd request places at sent.requests=0, candidate.in_flight=1");
     let placed2 = Placed::by_engine(Arc::clone(&p2.worker), Some(Box::new(p2.sides().0)), None);
     assert!(
         matches!(place1(None), Err(Unplaced::Held(_))),
-        "orphaned ahead1 + p2 must hold 3rd request at sent.in_flight limit 2"
+        "orphaned ahead1 + p2 must hold 3rd request at candidate.in_flight limit 2"
     );
     drop((placed2, ahead1));
 
@@ -2741,11 +2731,10 @@ async fn sent_in_flight_ahead_cancel_requests_shared_admission_reconcile_and_rel
                     "single": [{
                         "limit": b_limit,
                         "reopen_at_percent": b_reopen,
-                        "metrics": [{ "name": "sent.in_flight" }]
+                        "metrics": [{ "name": "candidate.in_flight" }]
                     }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
                 }
@@ -2755,10 +2744,9 @@ async fn sent_in_flight_ahead_cancel_requests_shared_admission_reconcile_and_rel
         if a_has_admission {
             admissions["batch"] = json!({
                 "load_limits": {
-                    "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }]
+                    "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
                 }
@@ -2954,7 +2942,7 @@ async fn sent_in_flight_ahead_cancel_requests_shared_admission_reconcile_and_rel
                 "single": [{
                     "limit": 2,
                     "reopen_at_percent": 50,
-                    "metrics": [{ "name": "sent.in_flight" }]
+                    "metrics": [{ "name": "candidate.in_flight" }]
                 }]
             }),
             4,
@@ -3023,7 +3011,7 @@ async fn sent_in_flight_ahead_cancel_requests_shared_admission_reconcile_and_rel
     let unlisted_reload_spec = |generation: u64| -> PolicySpec {
         random_spec(
             generation,
-            json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+            json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
             4,
         )
     };
@@ -3064,7 +3052,7 @@ async fn sent_in_flight_ahead_cancel_requests_shared_admission_reconcile_and_rel
 }
 
 #[tokio::test]
-async fn sent_in_flight_live_count_survives_cancel_and_wakes_sibling_after_eviction() {
+async fn candidate_in_flight_live_count_survives_cancel_and_wakes_sibling_after_eviction() {
     let mut noop_cx = Context::from_waker(Waker::noop());
 
     let spec1 = random_spec(
@@ -3073,7 +3061,7 @@ async fn sent_in_flight_live_count_survives_cancel_and_wakes_sibling_after_evict
             "single": [{
                 "limit": 2,
                 "reopen_at_percent": 25,
-                "metrics": [{ "name": "sent.in_flight" }]
+                "metrics": [{ "name": "candidate.in_flight" }]
             }]
         }),
         4,
@@ -3128,20 +3116,18 @@ async fn sent_in_flight_live_count_survives_cancel_and_wakes_sibling_after_evict
             "admissions": {
                 "batch": {
                     "load_limits": {
-                        "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }]
+                        "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }]
                     },
                     "scheduler": {
-                        "mode": "enforce",
                         "retry_after_s": { "min": 1, "max": 2 },
                         "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
                     }
                 },
                 "other": {
                     "load_limits": {
-                        "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }]
+                        "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }]
                     },
                     "scheduler": {
-                        "mode": "enforce",
                         "retry_after_s": { "min": 1, "max": 2 },
                         "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
                     }
@@ -3220,11 +3206,10 @@ fn two_in_flight_admissions(
                 "single": [{
                     "limit": limit,
                     "reopen_at_percent": reopen,
-                    "metrics": [{ "name": "sent.in_flight" }]
+                    "metrics": [{ "name": "candidate.in_flight" }]
                 }]
             },
             "scheduler": {
-                "mode": "enforce",
                 "retry_after_s": { "min": 1, "max": 2 },
                 "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
             }
@@ -3257,7 +3242,7 @@ fn two_in_flight_admissions(
 }
 
 #[tokio::test]
-async fn sent_in_flight_live_read_is_one_snapshot_and_every_release_rechecks_siblings() {
+async fn candidate_in_flight_live_read_is_one_snapshot_and_every_release_rechecks_siblings() {
     let mut noop_cx = Context::from_waker(Waker::noop());
 
     let spec1 = random_spec(
@@ -3266,7 +3251,7 @@ async fn sent_in_flight_live_read_is_one_snapshot_and_every_release_rechecks_sib
             "single": [{
                 "limit": 2,
                 "reopen_at_percent": 25,
-                "metrics": [{ "name": "sent.in_flight" }]
+                "metrics": [{ "name": "candidate.in_flight" }]
             }]
         }),
         4,
@@ -3496,12 +3481,12 @@ async fn sent_in_flight_live_read_is_one_snapshot_and_every_release_rechecks_sib
 }
 
 #[tokio::test]
-async fn sent_in_flight_ahead_races_unleased_guards_and_deferred_restate_wake() {
+async fn candidate_in_flight_ahead_races_unleased_guards_and_deferred_restate_wake() {
     let mut noop_cx = Context::from_waker(Waker::noop());
 
     let spec1 = random_spec(
         1,
-        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
         4,
     );
     let engine1 = counting_hosted(&spec1);
@@ -3566,7 +3551,7 @@ async fn sent_in_flight_ahead_races_unleased_guards_and_deferred_restate_wake() 
             "single": [{
                 "limit": 2,
                 "reopen_at_percent": 25,
-                "metrics": [{ "name": "sent.in_flight" }]
+                "metrics": [{ "name": "candidate.in_flight" }]
             }]
         }),
         4,
@@ -3668,11 +3653,10 @@ async fn sent_in_flight_ahead_races_unleased_guards_and_deferred_restate_wake() 
                     "single": [{
                         "limit": 1,
                         "reopen_at_percent": 100,
-                        "metrics": [{ "name": "sent.in_flight" }]
+                        "metrics": [{ "name": "candidate.in_flight" }]
                     }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
                 }
@@ -3772,7 +3756,7 @@ async fn sent_in_flight_ahead_races_unleased_guards_and_deferred_restate_wake() 
             "single": [{
                 "limit": 2,
                 "reopen_at_percent": 25,
-                "metrics": [{ "name": "sent.in_flight" }]
+                "metrics": [{ "name": "candidate.in_flight" }]
             }]
         }),
         4,
@@ -3834,7 +3818,7 @@ async fn sent_in_flight_ahead_races_unleased_guards_and_deferred_restate_wake() 
 }
 
 #[tokio::test]
-async fn sent_in_flight_unleased_sibling_and_unsent_multi_ahead_preemption() {
+async fn candidate_in_flight_unleased_sibling_and_unsent_multi_ahead_preemption() {
     let noop_waker = Waker::noop();
     let mut noop_cx = Context::from_waker(noop_waker);
 
@@ -3849,11 +3833,10 @@ async fn sent_in_flight_unleased_sibling_and_unsent_multi_ahead_preemption() {
                 "load_limits": {
                     "single": [{
                         "limit": 1,
-                        "metrics": [{ "name": "sent.in_flight" }]
+                        "metrics": [{ "name": "candidate.in_flight" }]
                     }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
                 }
@@ -3937,7 +3920,7 @@ async fn sent_in_flight_unleased_sibling_and_unsent_multi_ahead_preemption() {
             "single": [{
                 "limit": 2,
                 "reopen_at_percent": 25,
-                "metrics": [{ "name": "sent.in_flight" }]
+                "metrics": [{ "name": "candidate.in_flight" }]
             }]
         }),
         4,
@@ -4042,7 +4025,7 @@ async fn sent_in_flight_unleased_sibling_and_unsent_multi_ahead_preemption() {
 }
 
 #[tokio::test]
-async fn sent_in_flight_pre_reload_alone_placements_notify_limit_and_wake_waiters() {
+async fn candidate_in_flight_pre_reload_alone_placements_notify_limit_and_wake_waiters() {
     let gen1_no_admission: PolicySpec = serde_json::from_value(json!({
         "apiVersion": "smg.policy/v1",
         "generation": 1,
@@ -4068,7 +4051,6 @@ async fn sent_in_flight_pre_reload_alone_placements_notify_limit_and_wake_waiter
                     }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
                 }
@@ -4092,11 +4074,10 @@ async fn sent_in_flight_pre_reload_alone_placements_notify_limit_and_wake_waiter
                 "load_limits": {
                     "single": [{
                         "limit": 1,
-                        "metrics": [{ "name": "sent.in_flight" }]
+                        "metrics": [{ "name": "candidate.in_flight" }]
                     }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
                 }
@@ -4107,7 +4088,7 @@ async fn sent_in_flight_pre_reload_alone_placements_notify_limit_and_wake_waiter
             { "match": { "model": "gated" }, "profile": "p", "admission": "batch" }
         ]
     }))
-    .expect("gen2 sent.in_flight spec");
+    .expect("gen2 candidate.in_flight spec");
 
     #[derive(Clone, Copy, Debug)]
     enum BareGuardMode {
@@ -4240,7 +4221,7 @@ async fn sent_in_flight_pre_reload_alone_placements_notify_limit_and_wake_waiter
 }
 
 #[tokio::test]
-async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers() {
+async fn candidate_in_flight_observer_deadlock_freedom_races_and_unobservable_workers() {
     let two_model_spec = |limit_a: u64, limit_b: u64| -> PolicySpec {
         serde_json::from_value(json!({
             "apiVersion": "smg.policy/v1",
@@ -4251,20 +4232,18 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             "admissions": {
                 "adm_a": {
                     "load_limits": {
-                        "single": [{ "limit": limit_a, "metrics": [{ "name": "sent.in_flight" }] }]
+                        "single": [{ "limit": limit_a, "metrics": [{ "name": "candidate.in_flight" }] }]
                     },
                     "scheduler": {
-                        "mode": "enforce",
                         "retry_after_s": { "min": 1, "max": 2 },
                         "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
                     }
                 },
                 "adm_b": {
                     "load_limits": {
-                        "single": [{ "limit": limit_b, "metrics": [{ "name": "sent.in_flight" }] }]
+                        "single": [{ "limit": limit_b, "metrics": [{ "name": "candidate.in_flight" }] }]
                     },
                     "scheduler": {
-                        "mode": "enforce",
                         "retry_after_s": { "min": 1, "max": 2 },
                         "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
                     }
@@ -4452,12 +4431,11 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                     "adm_a": {
                         "load_limits": {
                             "single": [
-                                { "limit": 4, "metrics": [{ "name": "sent.in_flight" }] },
+                                { "limit": 4, "metrics": [{ "name": "candidate.in_flight" }] },
                                 { "limit": 100, "metrics": [{ "name": "sent.uncached_tokens" }] }
                             ]
                         },
                         "scheduler": {
-                            "mode": "enforce",
                             "retry_after_s": { "min": 1, "max": 2 },
                             "queues": [{
                                 "priority": -1,
@@ -4470,10 +4448,9 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                     },
                     "adm_b": {
                         "load_limits": {
-                            "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }]
+                            "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }]
                         },
                         "scheduler": {
-                            "mode": "enforce",
                             "retry_after_s": { "min": 1, "max": 2 },
                             "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
                         }
@@ -4559,7 +4536,7 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 "single": [{
                     "limit": 2,
                     "reopen_at_percent": 50,
-                    "metrics": [{ "name": "sent.in_flight" }]
+                    "metrics": [{ "name": "candidate.in_flight" }]
                 }]
             }),
             4,
@@ -4697,7 +4674,7 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                     "single": [{
                         "limit": 3,
                         "reopen_at_percent": 80,
-                        "metrics": [{ "name": "sent.in_flight" }]
+                        "metrics": [{ "name": "candidate.in_flight" }]
                     }]
                 }),
                 4,
@@ -4937,7 +4914,7 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
         let members = Arc::new(PublishedList::new(Arc::clone(&list)));
         let spec6 = random_spec(
             1,
-            json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+            json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
             4,
         );
         let engine = counting_hosted(&spec6);
@@ -5669,7 +5646,7 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             let members_end = PublishedList::new(Arc::clone(&list_end));
             let spec_end = random_spec(
                 1,
-                json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }] }),
+                json!({ "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }] }),
                 4,
             );
             let engine_end = counting_hosted(&spec_end);
@@ -5977,7 +5954,7 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 let mut spec_warm = holding(
                     stock("cache_aware"),
                     1,
-                    json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+                    json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
                     4,
                 );
                 spec_warm
@@ -6289,7 +6266,7 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                     1,
                     json!({
                         "single": [
-                            { "limit": 1, "metrics": [{ "name": "sent.in_flight" }] },
+                            { "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] },
                             { "limit": 100_000, "metrics": [{ "name": "sent.uncached_tokens" }] }
                         ]
                     }),
@@ -6393,11 +6370,28 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                         *lp_s.lock() = Some("case-3c");
                     });
                 });
-                let mut placed_s = place_sized(-100, Some(t_sized))
-                    .expect("contained load panic in worker_verdicts must not fail granted turn");
+                let Err(Unplaced::Held(t_sized_again)) = place_sized(-100, Some(t_sized)) else {
+                    panic!(
+                        "contained load panic in worker_verdicts must fail closed and re-hold returning turn"
+                    );
+                };
+                assert_eq!(t_sized_again.id, t_sized.id);
                 assert_eq!(fired_tag.lock().take(), Some("case-3c"));
                 assert_eq!(engine_sized.faults(), 0);
                 assert_eq!(stood(engine_sized).1, 0);
+                assert_budgets(whole, whole, "re-held t_sized keeps cached estimate");
+                let Err(Unplaced::Held(t_held_s)) = place_sized(-100, None) else {
+                    panic!("fresh arrival while load panics must be held as full");
+                };
+                assert_eq!(engine_sized.faults(), 0);
+                *load_panic.lock() = None;
+                engine_sized.sweep(Instant::now());
+                assert_eq!(
+                    pin!(engine_sized.turn(t_sized_again)).poll(&mut noop_cx),
+                    Poll::Ready(Turn::Now)
+                );
+                let mut placed_s = place_sized(-100, Some(t_sized_again))
+                    .expect("re-held turn places once healed");
                 placed_s.sent(Side::Single);
                 let mut ok_s = Outcome::reported(200, TransportClass::Ok);
                 ok_s.tokens_in = BODY_TOKENS;
@@ -6407,20 +6401,15 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 drop(placed_s);
                 assert_budgets(
                     2.0 * whole,
-                    0.0,
-                    "after completion of t_sized with contained load panic",
+                    whole,
+                    "after completion of t_sized once healed while t_held_s waits",
                 );
-                let Err(Unplaced::Held(t_held_s)) = place_sized(-100, None) else {
-                    panic!("fresh arrival while load panics must be held as full");
-                };
-                assert_eq!(engine_sized.faults(), 0);
-                *load_panic.lock() = None;
                 engine_sized.sweep(Instant::now());
                 assert_eq!(
                     pin!(engine_sized.turn(t_held_s)).poll(&mut noop_cx),
                     Poll::Ready(Turn::Now)
                 );
-                drop(place_sized(-100, Some(t_held_s)).expect("held arrival places once healed"));
+                drop(place_sized(-100, Some(t_held_s)).expect("held arrival places next"));
                 drop(_load_hook);
 
                 // Non-load unwind twice on one granted ticket verifies `UntrueOnUnwind`.
@@ -6514,7 +6503,7 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                     }))
                     .expect("mixed-pool policy spec"),
                     1,
-                    json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+                    json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
                     4,
                 );
                 let engine_mix = counting_hosted(&spec_mix);
@@ -6583,7 +6572,7 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 }))
                 .expect("not-overloaded preemption policy spec"),
                 1,
-                json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }] }),
+                json!({ "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }] }),
                 4,
             ));
             let engine_p = counting_hosted(&spec_p);
@@ -6706,7 +6695,7 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                     }))
                     .expect("deferred preemption policy spec"),
                     1,
-                    json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+                    json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
                     4,
                 ));
                 let engine_d = counting_hosted(&spec_d);
@@ -6822,7 +6811,7 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                     }))
                     .expect("deferred Booking::end preemption spec"),
                     1,
-                    json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }] }),
+                    json!({ "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }] }),
                     4,
                 ));
                 let engine_b = counting_hosted(&spec_b);
@@ -6945,7 +6934,7 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                     }))
                     .expect("deferred handed deadlock-freedom policy spec"),
                     1,
-                    json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }] }),
+                    json!({ "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }] }),
                     4,
                 ));
                 let engine_c = counting_hosted(&spec_c);
@@ -7065,7 +7054,7 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                             "limit": 4,
                             "metrics": [
                                 { "name": "sent.tokens" },
-                                { "name": "sent.in_flight" }
+                                { "name": "candidate.in_flight" }
                             ]
                         }]
                     }),
@@ -7230,7 +7219,7 @@ async fn completion_wake_does_not_scan_unrelated_unobservable_workers() {
                 "limit": 1,
                 "metrics": [
                     { "name": "sent.requests" },
-                    { "name": "sent.in_flight", "multiplier": 0.5 }
+                    { "name": "candidate.in_flight", "multiplier": 0.5 }
                 ]
             }]
         }),
@@ -7287,7 +7276,6 @@ fn two_model_spec(model_a: &str, a_limits: Value, model_b: &str, b_limits: Value
             "obs": {
                 "load_limits": a_limits,
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }]
                 }
@@ -7295,7 +7283,6 @@ fn two_model_spec(model_a: &str, a_limits: Value, model_b: &str, b_limits: Value
             "unobs": {
                 "load_limits": b_limits,
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }]
                 }
@@ -7317,7 +7304,7 @@ async fn ending_a_booked_turn_wakes_only_its_own_order_and_skips_unrelated_unobs
         "model-a",
         json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] }),
         "model-b",
-        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
     );
     let engine = counting_hosted(&spec);
     let workers = pool(2);
@@ -7406,9 +7393,9 @@ async fn ending_a_booked_turn_wakes_only_its_own_order_and_skips_unrelated_unobs
 async fn ending_an_unobservable_turn_wakes_only_its_own_order() {
     let spec = two_model_spec(
         "model-a",
-        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }] }),
         "model-b",
-        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
     );
     let engine = counting_hosted(&spec);
     let workers = pool(2);
@@ -7504,7 +7491,7 @@ async fn wake_one_refreshes_unobservable_room_under_ticket_lock() {
 
     let spec = random_spec(
         1,
-        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }] }),
         8,
     );
     let engine = counting_hosted(&spec);
@@ -7574,7 +7561,7 @@ async fn wake_one_skips_unobservable_refresh_when_last_waiter_leaves_before_lock
 
     let spec = random_spec(
         1,
-        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }] }),
         8,
     );
     let engine = counting_hosted(&spec);
@@ -7641,7 +7628,7 @@ async fn wake_one_skips_unobservable_refresh_when_last_waiter_leaves_before_lock
 async fn wake_one_clears_stale_waits_on_empty_order_without_refreshing() {
     let spec = random_spec(
         1,
-        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
         8,
     );
     let engine = counting_hosted(&spec);
@@ -7725,12 +7712,11 @@ async fn completion_does_not_grant_starved_first_fit_ticket_while_worker_load_pa
                         "limit": 100,
                         "metrics": [
                             { "name": "sent.tokens", "multiplier": 1.0 },
-                            { "name": "sent.in_flight", "multiplier": 25.0 }
+                            { "name": "candidate.in_flight", "multiplier": 25.0 }
                         ]
                     }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [{
                         "priority": -1,
@@ -7896,7 +7882,7 @@ async fn unobservable_recheck_runs_without_holding_ticket_file_lock() {
         "model-a",
         json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] }),
         "model-b",
-        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
     );
     let engine = counting_hosted(&spec);
     let raw = pool(2);
@@ -8005,8 +7991,9 @@ async fn unobservable_recheck_runs_without_holding_ticket_file_lock() {
                 if room_b_ref.unbooking_closed() && !paused_cb.swap(true, Ordering::SeqCst) {
                     saw_hold_cb.store(!room_b_ref.open(), Ordering::SeqCst);
                     let _ = entered_tx.send(());
+                    // No limit: the engine catches a panic here, and would let `kept` go.
                     release_rx
-                        .recv_timeout(Duration::from_secs(5))
+                        .recv()
                         .expect("main releases post-unbook Worker::load");
                 }
             });
@@ -8031,9 +8018,9 @@ async fn unobservable_recheck_runs_without_holding_ticket_file_lock() {
             drop(p_a);
         });
         let t_a = progress_rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(60))
             .expect("model-a admit and queue must progress while model-b holds kept");
-        let _ = release_tx.send(());
+        release_tx.send(()).expect("model-b still holds kept");
         cancel_thread.join().expect("cancel thread joins");
         progress_thread.join().expect("progress thread joins");
         engine.give_up(t_a, ReleaseReason::ClientGone);
@@ -8136,7 +8123,7 @@ async fn unobservable_recheck_runs_without_holding_ticket_file_lock() {
     {
         let spec2 = random_spec(
             1,
-            json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }] }),
+            json!({ "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }] }),
             8,
         );
         let engine2 = counting_hosted(&spec2);
@@ -8221,7 +8208,7 @@ async fn unobservable_recheck_runs_without_holding_ticket_file_lock() {
             }))
             .expect("preemption policy spec"),
             1,
-            json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+            json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
             4,
         ));
         let engine_p = counting_hosted(&spec_p);
@@ -8365,9 +8352,9 @@ async fn recheck_unobservable_in_flight_skips_unrelated_models_and_duplicate_ran
 
     let spec = two_model_spec(
         "model-a",
-        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
         "model-b",
-        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
     );
     let engine = counting_hosted(&spec);
 
@@ -8488,7 +8475,8 @@ async fn sweep_across_reload_during_unlocked_refresh_does_not_leak_new_room_book
         tracking::lease::{LeaseId, DISPATCH_TTL},
     };
 
-    let limits = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] });
+    let limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] });
     let spec1 = random_spec(1, limits.clone(), 4);
     let spec2 = random_spec(2, limits, 4);
     let engine = counting_hosted(&spec1);
@@ -8614,9 +8602,9 @@ async fn wake_all_does_not_book_unobservable_order_filed_during_unlock_gap() {
 
     let spec = two_model_spec(
         "model-a",
-        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
         "model-b",
-        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
     );
     let engine = counting_hosted(&spec);
     let raw = pool(2);
@@ -8711,7 +8699,7 @@ async fn incremental_unobservable_index_tracks_rebind_and_departure() {
 
     let spec = random_spec(
         1,
-        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
         4,
     );
     let engine = counting_hosted(&spec);
@@ -8806,7 +8794,8 @@ async fn incremental_unobservable_index_tracks_rebind_and_departure() {
 async fn sweep_does_not_grant_fresh_turn_to_second_expired_waiter() {
     use crate::tracking::lease::DISPATCH_TTL;
 
-    let limits = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] });
+    let limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] });
     let spec = random_spec(1, limits, 4);
     let engine = counting_hosted(&spec);
     let raw = pool(1);
@@ -8864,7 +8853,8 @@ async fn sweep_does_not_grant_fresh_turn_to_second_expired_waiter() {
 
 #[tokio::test]
 async fn let_go_across_reload_during_unlocked_refresh_does_not_leak_new_room_booking() {
-    let limits = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] });
+    let limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] });
     let spec1 = random_spec(1, limits.clone(), 4);
     let spec2 = random_spec(2, limits, 4);
     let engine = counting_hosted(&spec1);
@@ -8928,7 +8918,8 @@ async fn let_go_across_reload_during_unlocked_refresh_does_not_leak_new_room_boo
 async fn sweep_unwind_in_refresh_releases_remaining_detached_booked_turns() {
     use crate::tracking::lease::DISPATCH_TTL;
 
-    let limits = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] });
+    let limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] });
     let spec = random_spec(1, limits, 4);
     let engine = counting_hosted(&spec);
     let raw = pool(2);
@@ -8981,7 +8972,8 @@ async fn sweep_unwind_in_refresh_releases_remaining_detached_booked_turns() {
 
 #[tokio::test]
 async fn let_go_unwind_in_refresh_releases_remaining_detached_booked_turns() {
-    let limits = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] });
+    let limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] });
     let spec = random_spec(1, limits, 4);
     let engine = counting_hosted(&spec);
     let raw = pool(2);
@@ -9052,7 +9044,8 @@ async fn sweep_wake_panic_does_not_double_book_live_waiter() {
         }
     }
 
-    let limits = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] });
+    let limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] });
     let spec = queued(
         random_spec(1, limits, 4),
         json!([{ "priority": -1, "size": 4, "timeout_ms": 60_000 }]),
@@ -9150,7 +9143,8 @@ async fn let_go_wake_panic_does_not_double_book_live_waiter() {
         }
     }
 
-    let limits = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] });
+    let limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] });
     let spec = random_spec(1, limits, 4);
     let engine = counting_hosted(&spec);
     let raw = pool(2);
@@ -9271,7 +9265,8 @@ async fn sweep_panicking_secondary_payload_drop_still_releases_third_detached_bo
         }
     }
 
-    let limits = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] });
+    let limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] });
     let spec = random_spec(1, limits, 6);
     let engine = counting_hosted(&spec);
     let raw = pool(3);
@@ -9373,7 +9368,8 @@ async fn wake_panic_then_immediate_give_up_does_not_leave_stale_queue_head() {
         }
     }
 
-    let limits = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] });
+    let limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] });
     let spec = random_spec(1, limits, 4);
     let engine = counting_hosted(&spec);
     let raw = pool(1);
@@ -9479,7 +9475,8 @@ async fn unlocked_unobservable_refresh_preserves_pending_wakes_without_stealing(
         });
     }
 
-    let limits = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] });
+    let limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] });
     let spec = queued(
         random_spec(1, limits, 4),
         json!([{ "priority": -1, "size": 4, "timeout_ms": 60_000 }]),
@@ -9582,7 +9579,7 @@ async fn unlocked_unobservable_refresh_preserves_pending_wakes_without_stealing(
 }
 
 #[tokio::test]
-async fn sent_in_flight_synchronous_waker_dropping_guard_does_not_deadlock() {
+async fn candidate_in_flight_synchronous_waker_dropping_guard_does_not_deadlock() {
     use tokio::runtime::Handle;
 
     struct DropGuardOnWake {
@@ -9608,7 +9605,7 @@ async fn sent_in_flight_synchronous_waker_dropping_guard_does_not_deadlock() {
     let runner = thread::spawn(move || {
         let _enter = rt.enter();
         let load_limits = json!({
-            "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }]
+            "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }]
         });
         let engine = counting_hosted(&holding(stock("round_robin"), 1, load_limits, 4));
         let list = pool(2);
@@ -9655,13 +9652,13 @@ async fn sent_in_flight_synchronous_waker_dropping_guard_does_not_deadlock() {
         let _ = done_tx.send(());
     });
     done_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(Duration::from_secs(60))
         .expect("waking t1 must not deadlock when its synchronous waker drops an in-flight guard");
     runner.join().expect("runner thread exits cleanly");
 }
 
 #[tokio::test]
-async fn sent_in_flight_synchronous_waker_reenters_on_give_up_close_sweep_and_apply() {
+async fn candidate_in_flight_synchronous_waker_reenters_on_give_up_close_sweep_and_apply() {
     use tokio::runtime::Handle;
 
     use crate::tracking::lease::DISPATCH_TTL;
@@ -9708,13 +9705,13 @@ async fn sent_in_flight_synchronous_waker_reenters_on_give_up_close_sweep_and_ap
             f();
             let _ = tx.send(());
         });
-        rx.recv_timeout(Duration::from_secs(2))
+        rx.recv_timeout(Duration::from_secs(60))
             .unwrap_or_else(|err| panic!("{what} must not deadlock on synchronous waker: {err}"));
         worker.join().expect("worker thread exits cleanly");
     };
 
     let limits =
-        || json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] });
+        || json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] });
 
     // 1. give_up unbooks a turned ticket and wakes the next waiter outside Tickets::file.
     run_bounded(
@@ -9952,7 +9949,7 @@ async fn sent_in_flight_synchronous_waker_reenters_on_give_up_close_sweep_and_ap
                 }))
                 .expect("handed policy spec"),
                 1,
-                json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }] }),
+                json!({ "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }] }),
                 4,
             ));
             let engine = counting_hosted(&spec);
@@ -10013,5 +10010,1598 @@ async fn sent_in_flight_synchronous_waker_reenters_on_give_up_close_sweep_and_ap
                 g_b2,
             ));
         }),
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn deferred_recheck_panic_on_unbound_running_window_wakes_fifo_waiter() {
+    for (reactivate, with_finite) in [(false, false), (true, false), (false, true)] {
+        let load_limits = if with_finite {
+            json!({
+                "single": [
+                    { "limit": 10, "metrics": [{ "name": "candidate.in_flight" }] },
+                    { "limit": "load.max_running", "metrics": [{ "name": "candidate.in_flight" }] }
+                ]
+            })
+        } else {
+            json!({
+                "single": [
+                    { "limit": "load.max_running", "metrics": [{ "name": "candidate.in_flight" }] }
+                ]
+            })
+        };
+        let panic_call = if with_finite { 3 } else { 1 };
+        let engine = counting_hosted(&random_spec(1, load_limits, 4));
+        let windowed: Arc<dyn Worker> = Arc::new(
+            <BasicWorkerBuilder>::new("http://fifo-windowed:8000")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Http)
+                .model(ModelCard::new(MODEL))
+                .health_config(no_health_check())
+                .label("max_running_requests", "1")
+                .build(),
+        );
+        windowed.set_status(WorkerStatus::Ready);
+        let unbound: Arc<dyn Worker> = Arc::new(
+            <BasicWorkerBuilder>::new("http://fifo-unbound:8000")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Http)
+                .model(ModelCard::new(MODEL))
+                .health_config(no_health_check())
+                .build(),
+        );
+        unbound.set_status(WorkerStatus::Ready);
+
+        let repub_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&unbound)]);
+        let kept_repub = reactivate.then(|| {
+            let first_pub = PublishedList::new(Arc::clone(&repub_list));
+            let booked = engine
+                .place(&request(
+                    -100,
+                    0,
+                    None,
+                    WorkerLists::Single(first_pub.lent()),
+                ))
+                .expect("staffs unbound before retirement")
+                .kept();
+            let next_pub = PublishedList::new(Arc::clone(&repub_list));
+            drop(first_pub);
+            engine.sweep(tokio::time::Instant::now().into_std());
+            (booked, next_pub)
+        });
+
+        let w0_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&windowed)]);
+        let w0_pub = PublishedList::new(Arc::clone(&w0_list));
+        let g0 = placed_guard(
+            engine
+                .place(&request(-100, 0, None, WorkerLists::Single(w0_pub.lent())))
+                .expect("fills windowed worker"),
+        );
+        let Err(Unplaced::Held(ticket)) =
+            engine.place(&request(-100, 0, None, WorkerLists::Single(w0_pub.lent())))
+        else {
+            panic!("second arrival must queue behind saturated windowed worker");
+        };
+        let mut turn = pin!(engine.turn(ticket));
+        let (woke, waker) = recording_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(turn.as_mut().poll(&mut cx).is_pending());
+
+        let fresh_pub = (!reactivate).then(|| {
+            let both: Arc<[Arc<dyn Worker>]> =
+                Arc::from([Arc::clone(&windowed), Arc::clone(&unbound)]);
+            PublishedList::new(both)
+        });
+        let join_pub = kept_repub
+            .as_ref()
+            .map(|(_, next_pub)| next_pub)
+            .or(fresh_pub.as_ref())
+            .expect("join list");
+
+        let drop_guard = RefCell::new(Some(Placed::from(Arc::clone(&unbound)).guard(None)));
+        let armed = Arc::new(AtomicBool::new(true));
+        let calls = Arc::new(AtomicU32::new(0));
+        let armed_cb = Arc::clone(&armed);
+        let calls_cb = Arc::clone(&calls);
+        let target_url = unbound.url().to_owned();
+        let _hook = on_worker_load(move |worker| {
+            if worker.url() == target_url && armed_cb.load(Ordering::SeqCst) {
+                let n = calls_cb.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    drop(drop_guard.borrow_mut().take());
+                } else if n == panic_call {
+                    panic_any("unbound running-window rule panics in deferred recheck");
+                }
+            }
+        });
+
+        let above_band = engine
+            .place(&request(0, 0, None, WorkerLists::Single(join_pub.lent())))
+            .expect("above-band arrival staffs join_pub")
+            .kept();
+        assert_eq!(calls.load(Ordering::SeqCst), panic_call + 1);
+        if with_finite {
+            assert!(
+                !woke.0.load(Ordering::SeqCst),
+                "finite candidate.in_flight rule closed room; FIFO ticket must not wake"
+            );
+            assert!(turn.as_mut().poll(&mut cx).is_pending());
+            armed.store(false, Ordering::SeqCst);
+            engine.sweep(tokio::time::Instant::now().into_std());
+            assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+        } else {
+            assert!(
+                woke.0.load(Ordering::SeqCst),
+                "unbound RunningWindow member must wake waiting FIFO ticket immediately \
+                 (reactivate={reactivate})"
+            );
+            assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+        }
+        engine.give_up(ticket, ReleaseReason::ClientGone);
+        drop((above_band, g0, kept_repub));
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn unobservable_returning_turn_rechecks_capacity_and_guards_unbook_refresh() {
+    use std::sync::{atomic::AtomicUsize, Mutex as StdMutex};
+
+    let raw = pool(1);
+    let custom = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[0]));
+    assert!(custom.runtime_state().is_none());
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&custom)]);
+    let members = PublishedList::new(list);
+    let spec = random_spec(
+        1,
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
+        4,
+    );
+    let engine = counting_hosted(&spec);
+    let place = |ticket: Option<Ticket>| {
+        engine.place(&request(
+            -100,
+            0,
+            ticket,
+            WorkerLists::Single(members.lent()),
+        ))
+    };
+
+    drop(place(None).expect("staffs unobservable worker at 0/1"));
+    let g1 = Placed::from(Arc::clone(&custom)).guard(None);
+    let Err(Unplaced::Held(t1)) = place(None) else {
+        panic!("must hold behind classic guard");
+    };
+    let mut turn = pin!(engine.turn(t1));
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert!(turn.as_mut().poll(&mut noop_cx).is_pending());
+
+    drop(g1);
+    let Err(Unplaced::Held(t2)) = place(None) else {
+        panic!("second arrival queues behind t1 while waking t1");
+    };
+    assert_eq!(turn.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
+
+    let g2 = Arc::new(StdMutex::new(Some(
+        Placed::from(Arc::clone(&custom)).guard(None),
+    )));
+    assert_eq!(custom.load(), 1);
+    let doc = engine.in_force();
+    let room = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("room exists");
+    let closed_at_post = Arc::new(AtomicBool::new(false));
+    let rechecks = Arc::new(AtomicUsize::new(0));
+    fn arm_recheck<T: Send + 'static>(
+        rechecks: Arc<AtomicUsize>,
+        g2: Arc<StdMutex<Option<T>>>,
+        room: Arc<LoadLimits>,
+        engine: &'static InProcess,
+        closed_at_post: Arc<AtomicBool>,
+    ) {
+        at_the_unobservable_recheck(move |_| {
+            let n = rechecks.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 3 {
+                closed_at_post.store(
+                    !room.open() && room.unbooking_closed() && stood(engine).1 == 0,
+                    Ordering::SeqCst,
+                );
+                // Drop g2 inside release_left's post-unbook refresh so only it wakes t1_again.
+                drop(g2.lock().expect("g2 lock").take());
+            } else if n < 3 {
+                arm_recheck(
+                    Arc::clone(&rechecks),
+                    Arc::clone(&g2),
+                    Arc::clone(&room),
+                    engine,
+                    Arc::clone(&closed_at_post),
+                );
+            }
+        });
+    }
+    arm_recheck(
+        Arc::clone(&rechecks),
+        Arc::clone(&g2),
+        Arc::clone(&room),
+        engine,
+        Arc::clone(&closed_at_post),
+    );
+    let Err(Unplaced::Held(t1_again)) = place(Some(t1)) else {
+        panic!(
+            "returning turn in unobservable room must not over-admit when sole slot was reclaimed"
+        );
+    };
+    assert_eq!(t1_again.id, t1.id);
+    assert_eq!(
+        rechecks.load(Ordering::SeqCst),
+        3,
+        "returning turn must run request-path refresh plus both release_left refreshes"
+    );
+    assert!(
+        closed_at_post.load(Ordering::SeqCst),
+        "post-unbook refresh must run under unbook hold with turn already released"
+    );
+    assert!(
+        g2.lock().expect("g2 lock").is_none(),
+        "g2 must have been dropped inside release_left's post-unbook refresh"
+    );
+
+    let mut turn_again = pin!(engine.turn(t1_again));
+    assert_eq!(
+        turn_again.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "release_left's guarded refresh must wake t1_again without an extra arrival"
+    );
+    drop(place(Some(t1_again)).expect("t1_again places once g2 ended inside release_left"));
+    engine.give_up(t2, ReleaseReason::ClientGone);
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn returning_turn_waits_again_while_unbooking_hold_is_active() {
+    let raw = pool(1);
+    let custom = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[0]));
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&custom)]);
+    let members = PublishedList::new(list);
+    let spec = random_spec(
+        1,
+        json!({ "single": [{
+            "limit": 2,
+            "metrics": [{ "name": "candidate.in_flight" }],
+            "reopen_at_percent": 100,
+        }] }),
+        4,
+    );
+    let engine = counting_hosted(&spec);
+    let place = |ticket: Option<Ticket>| {
+        engine.place(&request(
+            -100,
+            0,
+            ticket,
+            WorkerLists::Single(members.lent()),
+        ))
+    };
+
+    drop(place(None).expect("staffs unobservable worker at 0/2"));
+    let g1 = Placed::from(Arc::clone(&custom)).guard(None);
+    let g2 = Placed::from(Arc::clone(&custom)).guard(None);
+    let Err(Unplaced::Held(t1)) = place(None) else {
+        panic!("must hold at 2/2");
+    };
+    let mut turn = pin!(engine.turn(t1));
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert!(turn.as_mut().poll(&mut noop_cx).is_pending());
+
+    drop(g1);
+    engine.sweep(Instant::now());
+    assert_eq!(turn.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
+
+    let doc = engine.in_force();
+    let room = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("room exists");
+    assert!(room.begin_unbook_hold());
+    let res = place(Some(t1));
+    room.end_unbook_hold();
+    let Err(Unplaced::Held(t1_again)) = res else {
+        panic!("returning turn must not pass while unbooking hold is active");
+    };
+    assert_eq!(t1_again.id, t1.id);
+
+    engine.sweep(Instant::now());
+    let mut turn_again = pin!(engine.turn(t1_again));
+    assert_eq!(
+        turn_again.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now)
+    );
+    drop(place(Some(t1_again)).expect("t1_again places once unbooking hold lifts"));
+    drop(g2);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn requeue_wake_defers_reentrant_load_panic_destructor_past_file_lock() {
+    struct GiveUpOnDrop {
+        engine: &'static InProcess,
+        other: Ticket,
+        dropped_unlocked: Arc<AtomicBool>,
+        saw_locked: Arc<AtomicBool>,
+    }
+    impl Drop for GiveUpOnDrop {
+        fn drop(&mut self) {
+            if self.engine.tickets.file_locked() {
+                self.saw_locked.store(true, Ordering::SeqCst);
+                return;
+            }
+            self.engine.give_up(self.other, ReleaseReason::ClientGone);
+            self.dropped_unlocked.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let load_limits = json!({ "single": [{
+        "limit": 4,
+        "metrics": [{ "name": "candidate.in_flight" }],
+        "reopen_at_percent": 100,
+    }] });
+    let queues = json!([
+        {
+            "priority": -100,
+            "size": 4,
+            "timeout_ms": 60_000,
+            "limit_percent": 50,
+            "order": "fifo",
+        },
+        {
+            "priority": -10,
+            "size": 4,
+            "timeout_ms": 60_000,
+            "starvation_threshold_ms": 59_000,
+            "limit_percent": 100,
+            "order": "first-fit",
+        },
+    ]);
+    let doc = queued(holding(stock("round_robin"), 1, load_limits, 8), queues);
+    let engine = counting_hosted(&doc);
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |priority: i32, ticket: Option<Ticket>| {
+        engine.place(&request(
+            priority,
+            0,
+            ticket,
+            WorkerLists::Single(members.lent()),
+        ))
+    };
+
+    drop(place(0, None).expect("staffs observable worker"));
+    let g1 = Placed::from(Arc::clone(&list[0])).guard(None);
+    let g2 = Placed::from(Arc::clone(&list[0])).guard(None);
+    let Err(Unplaced::Held(t_low)) = place(-100, None) else {
+        panic!("t_low must hold at 2/4 (50% band closed)");
+    };
+    let mut turn_low = pin!(engine.turn(t_low));
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert!(turn_low.as_mut().poll(&mut noop_cx).is_pending());
+
+    drop(g2);
+    assert_eq!(turn_low.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
+
+    // Close level 1 (2/4) while level 0 stays open behind t_low's turn.
+    let g3 = Placed::from(Arc::clone(&list[0])).guard(None);
+    let Err(Unplaced::Held(t_high)) = place(-10, None) else {
+        panic!("t_high must wait behind t_low's turn");
+    };
+    let Err(Unplaced::Held(t_other)) = place(-100, None) else {
+        panic!("t_other must wait behind t_high");
+    };
+
+    let dropped_unlocked = Arc::new(AtomicBool::new(false));
+    let saw_locked = Arc::new(AtomicBool::new(false));
+    let armed = Arc::new(AtomicBool::new(true));
+    let armed_cb = Arc::clone(&armed);
+    let dropped_cb = Arc::clone(&dropped_unlocked);
+    let saw_locked_cb = Arc::clone(&saw_locked);
+    let _hook = on_worker_load(move |_| {
+        if armed_cb.swap(false, Ordering::SeqCst) {
+            panic_any(GiveUpOnDrop {
+                engine,
+                other: t_other,
+                dropped_unlocked: Arc::clone(&dropped_cb),
+                saw_locked: Arc::clone(&saw_locked_cb),
+            });
+        }
+    });
+    let res = place(-100, Some(t_low)).map(|_| ());
+    drop(_hook);
+
+    assert!(
+        !saw_locked.load(Ordering::SeqCst),
+        "load-panic payload dropped while Tickets::file was still locked"
+    );
+    assert!(
+        dropped_unlocked.load(Ordering::SeqCst),
+        "reentrant GiveUpOnDrop destructor must have run after unlock"
+    );
+    let Err(Unplaced::Held(t_low_again)) = res else {
+        panic!("stale low-band turn must requeue when 50% band level is closed: {res:?}");
+    };
+    assert_eq!(t_low_again.id, t_low.id);
+    assert!(
+        engine.tickets.waiter(t_other.id).is_none(),
+        "reentrant give_up must have removed t_other"
+    );
+    engine.give_up(t_low_again, ReleaseReason::ClientGone);
+    engine.give_up(t_high, ReleaseReason::ClientGone);
+    drop((g1, g3));
+}
+
+struct ReentrantGiveUp {
+    engine: &'static InProcess,
+    other: Ticket,
+    dropped_unlocked: Arc<AtomicBool>,
+    saw_locked: Arc<AtomicBool>,
+}
+
+impl Drop for ReentrantGiveUp {
+    fn drop(&mut self) {
+        if self.engine.tickets.file_locked() {
+            self.saw_locked.store(true, Ordering::SeqCst);
+            return;
+        }
+        self.engine.give_up(self.other, ReleaseReason::ClientGone);
+        self.dropped_unlocked.store(true, Ordering::SeqCst);
+    }
+}
+
+fn first_fit_tokens_in_flight_limits() -> Value {
+    json!({
+        "single": [{
+            "limit": 100,
+            "metrics": [
+                { "name": "sent.tokens", "multiplier": 1.0 },
+                { "name": "candidate.in_flight", "multiplier": 10.0 },
+            ],
+        }]
+    })
+}
+
+fn open_first_fit_in_flight_bed(
+    gen_num: u64,
+    preempt: bool,
+) -> (
+    &'static InProcess,
+    PublishedList,
+    Placement<'static>,
+    Vec<Ticket>,
+) {
+    let load_limits = first_fit_tokens_in_flight_limits();
+    let low_q = json!({
+        "priority": -100,
+        "size": 4,
+        "timeout_ms": 600_000,
+    });
+    let mid_q = json!({
+        "priority": -50,
+        "size": 4,
+        "timeout_ms": 600_000,
+        "starvation_threshold_ms": 599_999,
+        "order": "first-fit",
+    });
+    let mut main_q = json!({
+        "priority": -10,
+        "size": 6,
+        "timeout_ms": 600_000,
+        "starvation_threshold_ms": 599_999,
+        "order": "first-fit",
+    });
+    if preempt {
+        main_q["can_preempt"] = json!(true);
+    }
+    let queues = json!([low_q, mid_q, main_q]);
+    let doc = queued(
+        holding(stock("round_robin"), gen_num, load_limits, 8),
+        queues,
+    );
+    let engine = counting_hosted(&doc);
+    let members = PublishedList::new(pool(1));
+    let ids = [7_u32; 100];
+    let place_tok = |priority: i32, tokens: usize| {
+        let mut p = engine
+            .place(&PlaceRequest {
+                prompt: Prompt {
+                    tokens: Some(&ids[..tokens]),
+                    ..Prompt::NONE
+                },
+                ..request(priority, 0, None, WorkerLists::Single(members.lent()))
+            })
+            .map(Placement::kept)
+            .expect("room");
+        p.sent(Side::Single);
+        p
+    };
+    // 50 sent + 10 in_flight each => 120 >= 100 (full) so tickets wait.
+    let kept = place_tok(0, 50);
+    let dropped = place_tok(0, 50);
+    let mut held = Vec::new();
+    for _ in 0..3 {
+        let Err(Unplaced::Held(t)) = engine
+            .place(&PlaceRequest {
+                prompt: Prompt {
+                    tokens: Some(&ids[..50]),
+                    ..Prompt::NONE
+                },
+                ..request(-10, 0, None, WorkerLists::Single(members.lent()))
+            })
+            .map(|_| ())
+        else {
+            panic!("50-token ticket must wait while worker is full");
+        };
+        held.push(t);
+    }
+    // Dropping half leaves 60/100 (open, free == 1) while 60 + 60 > 100 keeps tickets waiting.
+    drop(dropped);
+    (engine, members, kept, held)
+}
+
+fn arm_reentrant_give_up(
+    engine: &'static InProcess,
+    other: Ticket,
+) -> (impl Drop, Arc<AtomicBool>, Arc<AtomicBool>) {
+    let dropped_unlocked = Arc::new(AtomicBool::new(false));
+    let saw_locked = Arc::new(AtomicBool::new(false));
+    let armed = Arc::new(AtomicBool::new(true));
+    let dropped_cb = Arc::clone(&dropped_unlocked);
+    let saw_locked_cb = Arc::clone(&saw_locked);
+    let hook = on_worker_load(move |_| {
+        if engine.tickets.file_locked() && armed.swap(false, Ordering::SeqCst) {
+            panic_any(ReentrantGiveUp {
+                engine,
+                other,
+                dropped_unlocked: Arc::clone(&dropped_cb),
+                saw_locked: Arc::clone(&saw_locked_cb),
+            });
+        }
+    });
+    (hook, saw_locked, dropped_unlocked)
+}
+
+fn assert_dropped_unlocked(
+    label: &str,
+    engine: &'static InProcess,
+    other: Ticket,
+    saw_locked: &AtomicBool,
+    dropped_unlocked: &AtomicBool,
+) {
+    assert!(
+        !saw_locked.load(Ordering::SeqCst),
+        "{label}: load-panic payload dropped while Tickets::file was still locked"
+    );
+    assert!(
+        dropped_unlocked.load(Ordering::SeqCst),
+        "{label}: reentrant GiveUp destructor must run after unlock"
+    );
+    assert!(
+        engine.tickets.waiter(other.id).is_none(),
+        "{label}: reentrant give_up must have removed t_other"
+    );
+}
+
+#[derive(Clone, Copy)]
+enum WakePanicMode {
+    Reported,
+    Woken,
+    WakeOne,
+    Sweep,
+}
+
+impl WakePanicMode {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Reported => "reported",
+            Self::Woken => "woken",
+            Self::WakeOne => "wake_one",
+            Self::Sweep => "sweep",
+        }
+    }
+}
+
+fn assert_wake_or_sweep_defers_load_panic(mode: WakePanicMode) {
+    let (engine, _members, kept, held) = open_first_fit_in_flight_bed(1, false);
+    let [t1, t_other, t_extra] = [held[0], held[1], held[2]];
+    let doc = engine.in_force();
+    let room = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("room");
+    let now = Instant::now();
+    let (hook, saw_locked, dropped_unlocked) = arm_reentrant_give_up(engine, t_other);
+    match mode {
+        WakePanicMode::Reported => engine.tickets.reported(&*doc, now),
+        WakePanicMode::Woken => engine.tickets.woken(&*doc, now),
+        WakePanicMode::WakeOne => engine.tickets.wake_one((&room, MODEL), &*doc, now),
+        WakePanicMode::Sweep => engine.tickets.sweep(&*doc, now),
+    }
+    drop(hook);
+    assert_dropped_unlocked(
+        mode.label(),
+        engine,
+        t_other,
+        &saw_locked,
+        &dropped_unlocked,
+    );
+    engine.give_up(t1, ReleaseReason::ClientGone);
+    engine.give_up(t_extra, ReleaseReason::ClientGone);
+    drop(kept);
+}
+
+#[test]
+fn reported_defers_reentrant_load_panic_past_file_lock() {
+    assert_wake_or_sweep_defers_load_panic(WakePanicMode::Reported);
+}
+
+#[test]
+fn woken_defers_reentrant_load_panic_past_file_lock() {
+    assert_wake_or_sweep_defers_load_panic(WakePanicMode::Woken);
+}
+
+#[test]
+fn wake_deferred_orders_defers_reentrant_load_panic_past_file_lock() {
+    let load_limits = first_fit_tokens_in_flight_limits();
+    let queues = json!([
+        {
+            "priority": -50,
+            "size": 6,
+            "timeout_ms": 600_000,
+            "starvation_threshold_ms": 599_999,
+            "order": "first-fit",
+        },
+        {
+            "priority": -10,
+            "size": 6,
+            "timeout_ms": 600_000,
+            "starvation_threshold_ms": 599_999,
+            "order": "first-fit",
+        },
+    ]);
+    let doc = queued(holding(stock("round_robin"), 1, load_limits, 8), queues);
+    let engine = counting_hosted(&doc);
+    let members = PublishedList::new(pool(2));
+    let ids = [7_u32; 100];
+    let place_on = |at: usize, priority: i32, tokens: usize| {
+        let on_one = |worker: &dyn Worker| worker.url() == url(at);
+        let mut p = engine
+            .place(&PlaceRequest {
+                prompt: Prompt {
+                    tokens: Some(&ids[..tokens]),
+                    ..Prompt::NONE
+                },
+                admits: Some(&on_one),
+                ..request(priority, 0, None, WorkerLists::Single(members.lent()))
+            })
+            .map(Placement::kept)
+            .expect("room");
+        p.sent(Side::Single);
+        p
+    };
+    let ask = |priority: i32, tokens: usize, ticket: Option<Ticket>| {
+        engine.place(&PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&ids[..tokens]),
+                ..Prompt::NONE
+            },
+            ..request(priority, 0, ticket, WorkerLists::Single(members.lent()))
+        })
+    };
+    let kept = [place_on(0, 0, 50), place_on(1, 0, 50)];
+    let dropped = [place_on(0, 0, 50), place_on(1, 0, 50)];
+    let Err(Unplaced::Held(t_hi1)) = ask(-10, 10, None).map(|_| ()) else {
+        panic!("t_hi1 must wait");
+    };
+    let Err(Unplaced::Held(t_low1)) = ask(-50, 50, None).map(|_| ()) else {
+        panic!("t_low1 must wait");
+    };
+    let Err(Unplaced::Held(t_other)) = ask(-50, 50, None).map(|_| ()) else {
+        panic!("t_other must wait");
+    };
+    let doc_in_force = engine.in_force();
+    let room = Rooms::room(&*doc_in_force, "batch", MODEL, FIRST).expect("room");
+    // Reopen both workers at 60/100 without waking t_hi1 yet, so t_hi2 triggers fits_behind -> defer_order.
+    room.mark_unobservable_stale();
+    assert!(room.begin_unbook_hold());
+    drop(dropped);
+    let _ = room.end_unbook_hold_quiet();
+    let admitted = doc_in_force.spec.engine().admitted().expect("admitted");
+    let _ = admitted.recheck_unobservable_in_flight(&room);
+    let Err(Unplaced::Held(t_hi2)) = ask(-10, 10, None).map(|_| ()) else {
+        panic!("t_hi2 must file behind t_hi1 and trigger fits_behind");
+    };
+    let mut p_hi1 = ask(-10, 10, Some(t_hi1))
+        .map(Placement::kept)
+        .expect("t_hi1 turned");
+    p_hi1.sent(Side::Single);
+    let mut p_hi2 = ask(-10, 10, Some(t_hi2))
+        .map(Placement::kept)
+        .expect("t_hi2 turned");
+    p_hi2.sent(Side::Single);
+
+    let (hook, saw_locked, dropped_unlocked) = arm_reentrant_give_up(engine, t_other);
+    engine.wake_tickets(Instant::now());
+    drop(hook);
+    assert_dropped_unlocked(
+        "wake_deferred_orders",
+        engine,
+        t_other,
+        &saw_locked,
+        &dropped_unlocked,
+    );
+    engine.give_up(t_low1, ReleaseReason::ClientGone);
+    drop((kept, p_hi1, p_hi2));
+}
+
+#[test]
+fn wake_one_defers_reentrant_load_panic_past_file_lock() {
+    assert_wake_or_sweep_defers_load_panic(WakePanicMode::WakeOne);
+}
+
+#[test]
+fn sweep_defers_reentrant_load_panic_past_file_lock() {
+    assert_wake_or_sweep_defers_load_panic(WakePanicMode::Sweep);
+}
+
+#[derive(Clone, Copy)]
+enum ReleasePanicMode {
+    GiveUp,
+    GiveUpUntaken,
+    Waited,
+}
+
+impl ReleasePanicMode {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::GiveUp => "give_up",
+            Self::GiveUpUntaken => "give_up_untaken",
+            Self::Waited => "waited",
+        }
+    }
+}
+
+fn assert_release_defers_load_panic(mode: ReleasePanicMode) {
+    let (engine, _members, kept, held) = open_first_fit_in_flight_bed(1, false);
+    let [t_leave, t_stay, t_other] = [held[0], held[1], held[2]];
+    let doc = engine.in_force();
+    let now = Instant::now();
+    let (hook, saw_locked, dropped_unlocked) = arm_reentrant_give_up(engine, t_other);
+    match mode {
+        ReleasePanicMode::GiveUp => assert!(engine.tickets.give_up(t_leave.id, &*doc, now)),
+        ReleasePanicMode::GiveUpUntaken => {
+            assert!(engine.tickets.give_up_untaken(t_leave.id, &*doc, now));
+        }
+        ReleasePanicMode::Waited => {
+            let _ = engine.tickets.waited(t_leave.id, &*doc, now);
+        }
+    }
+    drop(hook);
+    assert_dropped_unlocked(
+        mode.label(),
+        engine,
+        t_other,
+        &saw_locked,
+        &dropped_unlocked,
+    );
+    engine.give_up(t_stay, ReleaseReason::ClientGone);
+    drop(kept);
+}
+
+#[test]
+fn give_up_defers_reentrant_load_panic_past_file_lock() {
+    assert_release_defers_load_panic(ReleasePanicMode::GiveUp);
+}
+
+#[test]
+fn give_up_untaken_defers_reentrant_load_panic_past_file_lock() {
+    assert_release_defers_load_panic(ReleasePanicMode::GiveUpUntaken);
+}
+
+#[test]
+fn waited_defers_reentrant_load_panic_past_file_lock() {
+    assert_release_defers_load_panic(ReleasePanicMode::Waited);
+}
+
+#[test]
+fn handed_defers_reentrant_load_panic_past_file_lock() {
+    let load_limits = first_fit_tokens_in_flight_limits();
+    let queues = json!([
+        {
+            "priority": -100,
+            "size": 4,
+            "timeout_ms": 600_000,
+            "preemptible": "before_first_byte",
+        },
+        {
+            "priority": -10,
+            "size": 6,
+            "timeout_ms": 600_000,
+            "starvation_threshold_ms": 599_999,
+            "order": "first-fit",
+            "can_preempt": true,
+        },
+    ]);
+    let doc = queued(holding(stock("round_robin"), 1, load_limits, 8), queues);
+    let engine = counting_hosted(&doc);
+    let members = PublishedList::new(pool(1));
+    let ids = [7_u32; 100];
+    let mut unheld = engine
+        .place(&PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&ids[..50]),
+                ..Prompt::NONE
+            },
+            ..request(0, 0, None, WorkerLists::Single(members.lent()))
+        })
+        .map(Placement::kept)
+        .expect("room");
+    unheld.sent(Side::Single);
+    let (victim, wait) = engine.preemptible(|| {
+        engine
+            .place(&PlaceRequest {
+                prompt: Prompt {
+                    tokens: Some(&ids[..50]),
+                    ..Prompt::NONE
+                },
+                ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+            })
+            .map(Placement::kept)
+    });
+    let mut victim = victim.expect("room");
+    victim.sent(Side::Single);
+    let _wait = wait.expect("listed");
+    // 30 sent + 10 in_flight fits beside 60/100 once the 50-token victim leaves.
+    let Err(Unplaced::Held(t1)) = engine
+        .place(&PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&ids[..30]),
+                ..Prompt::NONE
+            },
+            ..request(-10, 0, None, WorkerLists::Single(members.lent()))
+        })
+        .map(|_| ())
+    else {
+        panic!("t1 must wait and evict victim");
+    };
+    let Err(Unplaced::Held(t_other)) = engine
+        .place(&PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&ids[..30]),
+                ..Prompt::NONE
+            },
+            ..request(-10, 0, None, WorkerLists::Single(members.lent()))
+        })
+        .map(|_| ())
+    else {
+        panic!("t_other must wait");
+    };
+    let (hook, saw_locked, dropped_unlocked) = arm_reentrant_give_up(engine, t_other);
+    drop(victim);
+    drop(hook);
+    assert_dropped_unlocked("handed", engine, t_other, &saw_locked, &dropped_unlocked);
+    engine.give_up(t1, ReleaseReason::ClientGone);
+    drop(unheld);
+}
+
+#[test]
+fn filed_back_defers_reentrant_load_panic_past_file_lock() {
+    use crate::engine::{
+        framework::admission::{put_out::Carried, Part},
+        in_process::tickets::PutBack,
+    };
+
+    let (engine, _members, kept, held) = open_first_fit_in_flight_bed(1, false);
+    let [t_back, t_other, t_extra] = [held[0], held[1], held[2]];
+    let doc = engine.in_force();
+    let room = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("room");
+    let back = PutBack {
+        room: &room,
+        lent: Some(&*room),
+        model: MODEL,
+        band: -10,
+        part: Part::default(),
+        pools: FIRST,
+        carried: Carried::default(),
+    };
+    let (hook, saw_locked, dropped_unlocked) = arm_reentrant_give_up(engine, t_other);
+    engine
+        .tickets
+        .filed_back(t_back.id, &back, &*doc, Instant::now());
+    drop(hook);
+    assert_dropped_unlocked(
+        "filed_back",
+        engine,
+        t_other,
+        &saw_locked,
+        &dropped_unlocked,
+    );
+    engine.give_up(t_back, ReleaseReason::ClientGone);
+    engine.give_up(t_extra, ReleaseReason::ClientGone);
+    drop(kept);
+}
+
+#[test]
+fn pushing_applied_defers_reentrant_load_panic_past_file_lock() {
+    let (engine, _members, kept, held) = open_first_fit_in_flight_bed(1, false);
+    let [t1, t_other, t_extra] = [held[0], held[1], held[2]];
+    let doc = engine.in_force();
+    let (hook, saw_locked, dropped_unlocked) = arm_reentrant_give_up(engine, t_other);
+    let push = engine.tickets.pushing();
+    let _wakes = push.applied(&*doc, Instant::now());
+    drop(hook);
+    assert_dropped_unlocked("applied", engine, t_other, &saw_locked, &dropped_unlocked);
+    engine.give_up(t1, ReleaseReason::ClientGone);
+    engine.give_up(t_extra, ReleaseReason::ClientGone);
+    drop(kept);
+}
+
+#[derive(Clone, Copy)]
+enum ListedPanicMode {
+    Direct,
+    Nested,
+    WakeOrdersSeekAll,
+    SweepSeekAll,
+}
+
+impl ListedPanicMode {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Nested => "nested",
+            Self::WakeOrdersSeekAll => "wake_orders_seek_all",
+            Self::SweepSeekAll => "sweep_seek_all",
+        }
+    }
+}
+
+fn assert_listed_load_panic_deferred(mode: ListedPanicMode) {
+    use crate::engine::framework::admission::{DeferredPayloads, LoadDefer, Part, FIRST};
+
+    struct ReentrantSweep {
+        engine: &'static InProcess,
+        room: Arc<LoadLimits>,
+        saw_listed_locked: Arc<AtomicBool>,
+        saw_file_locked: Arc<AtomicBool>,
+        dropped_unlocked: Arc<AtomicBool>,
+    }
+    impl Drop for ReentrantSweep {
+        fn drop(&mut self) {
+            if self.room.listed_locked() {
+                self.saw_listed_locked.store(true, Ordering::SeqCst);
+                return;
+            }
+            if self.engine.tickets.file_locked() {
+                self.saw_file_locked.store(true, Ordering::SeqCst);
+                return;
+            }
+            let _ = self.engine.admitted_swept(Instant::now());
+            self.dropped_unlocked.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let load_limits = json!({
+        "single": [{
+            "limit": 2,
+            "metrics": [{ "name": "candidate.in_flight" }],
+        }],
+    });
+    let queues = json!([
+        {
+            "priority": -100,
+            "size": 4,
+            "timeout_ms": 600_000,
+            "preemptible": "before_first_byte",
+        },
+        {
+            "priority": -10,
+            "size": 4,
+            "timeout_ms": 600_000,
+            "starvation_threshold_ms": 599_999,
+            "order": "first-fit",
+            "can_preempt": true,
+        },
+    ]);
+    let doc = queued(holding(stock("round_robin"), 1, load_limits, 8), queues);
+    let engine = counting_hosted(&doc);
+    let members = PublishedList::new(pool(1));
+    let victims: Vec<_> = (0..2)
+        .map(|_| {
+            let (p, wait) = engine.preemptible(|| {
+                engine
+                    .place(&request(-100, 0, None, WorkerLists::Single(members.lent())))
+                    .map(Placement::kept)
+            });
+            (placed_guard(p.expect("room")), wait.expect("victim listed"))
+        })
+        .collect();
+    let doc_in_force = engine.in_force();
+    let room = Rooms::room(&*doc_in_force, "batch", MODEL, FIRST).expect("room");
+
+    let saw_listed = Arc::new(AtomicBool::new(false));
+    let saw_file = Arc::new(AtomicBool::new(false));
+    let dropped_unlocked = Arc::new(AtomicBool::new(false));
+    let armed = Arc::new(AtomicBool::new(true));
+
+    let make_hook = |room: Arc<LoadLimits>,
+                     armed: Arc<AtomicBool>,
+                     saw_listed: Arc<AtomicBool>,
+                     saw_file: Arc<AtomicBool>,
+                     dropped_unlocked: Arc<AtomicBool>| {
+        on_worker_load(move |_| {
+            if room.listed_locked() && armed.swap(false, Ordering::SeqCst) {
+                panic_any(ReentrantSweep {
+                    engine,
+                    room: Arc::clone(&room),
+                    saw_listed_locked: Arc::clone(&saw_listed),
+                    saw_file_locked: Arc::clone(&saw_file),
+                    dropped_unlocked: Arc::clone(&dropped_unlocked),
+                });
+            }
+        })
+    };
+
+    let label = mode.label();
+    match mode {
+        ListedPanicMode::Direct => {
+            let hook = make_hook(
+                Arc::clone(&room),
+                Arc::clone(&armed),
+                Arc::clone(&saw_listed),
+                Arc::clone(&saw_file),
+                Arc::clone(&dropped_unlocked),
+            );
+            let _ = room.put_out_checked((-10, false), Some((Part::default(), FIRST)), true);
+            drop(hook);
+        }
+        ListedPanicMode::Nested => {
+            let hook = make_hook(
+                Arc::clone(&room),
+                Arc::clone(&armed),
+                Arc::clone(&saw_listed),
+                Arc::clone(&saw_file),
+                Arc::clone(&dropped_unlocked),
+            );
+            let mut outer = DeferredPayloads::default();
+            {
+                let _outer_guard = LoadDefer::enter(&mut outer);
+                let _ = room.put_out_checked((-10, false), Some((Part::default(), FIRST)), true);
+                assert!(
+                    !dropped_unlocked.load(Ordering::SeqCst),
+                    "nested: inner put_out_checked guard must not drop payload before outer guard ends"
+                );
+            }
+            drop(outer);
+            drop(hook);
+        }
+        ListedPanicMode::WakeOrdersSeekAll | ListedPanicMode::SweepSeekAll => {
+            // Hold unbooking across filing so the waiting head marks Seek::Deferred for seek_all.
+            room.mark_unobservable_stale();
+            assert!(room.begin_unbook_hold());
+            let Err(Unplaced::Held(t_high)) = engine
+                .place(&request(-10, 0, None, WorkerLists::Single(members.lent())))
+                .map(|_| ())
+            else {
+                panic!("{label}: arrival must wait while worker is full");
+            };
+            let _ = room.end_unbook_hold_quiet();
+            let admitted = doc_in_force.spec.engine().admitted().expect("admitted");
+            let _ = admitted.recheck_unobservable_in_flight(&room);
+            let hook = make_hook(
+                Arc::clone(&room),
+                Arc::clone(&armed),
+                Arc::clone(&saw_listed),
+                Arc::clone(&saw_file),
+                Arc::clone(&dropped_unlocked),
+            );
+            if matches!(mode, ListedPanicMode::WakeOrdersSeekAll) {
+                engine.tickets.reported(&*doc_in_force, Instant::now());
+            } else {
+                engine.tickets.sweep(&*doc_in_force, Instant::now());
+            }
+            drop(hook);
+            engine.give_up(t_high, ReleaseReason::ClientGone);
+        }
+    }
+
+    assert!(
+        !saw_listed.load(Ordering::SeqCst),
+        "{label}: victim load-panic payload dropped while shard.listed was still locked"
+    );
+    assert!(
+        !saw_file.load(Ordering::SeqCst),
+        "{label}: victim load-panic payload dropped while Tickets::file was still locked"
+    );
+    assert!(
+        dropped_unlocked.load(Ordering::SeqCst),
+        "{label}: reentrant ReentrantSweep destructor must have run after locks released"
+    );
+    drop(victims);
+}
+
+#[test]
+fn put_out_checked_defers_reentrant_load_panic_past_listed_lock() {
+    assert_listed_load_panic_deferred(ListedPanicMode::Direct);
+    assert_listed_load_panic_deferred(ListedPanicMode::Nested);
+}
+
+#[test]
+fn wake_orders_seek_all_defers_reentrant_load_panic_past_listed_lock() {
+    assert_listed_load_panic_deferred(ListedPanicMode::WakeOrdersSeekAll);
+}
+
+#[test]
+fn sweep_seek_all_defers_reentrant_load_panic_past_listed_lock() {
+    assert_listed_load_panic_deferred(ListedPanicMode::SweepSeekAll);
+}
+
+fn run_bounded_sync(what: &'static str, body: impl FnOnce() + Send + 'static) {
+    let (tx, rx) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        body();
+        let _ = tx.send(());
+    });
+    match rx.recv_timeout(Duration::from_secs(60)) {
+        Ok(()) => worker.join().expect("bounded test thread exited cleanly"),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            panic!(
+                "{what} deadlocked on reentrant load-panic payload: timed out waiting on channel"
+            );
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            if let Err(payload) = worker.join() {
+                std::panic::resume_unwind(payload);
+            }
+            panic!("{what} exited without sending completion");
+        }
+    }
+}
+
+#[test]
+fn hand_evicted_room_defers_reentrant_load_panic_past_handoff_lock() {
+    run_bounded_sync("hand_evicted_room", || {
+        struct DropSecondGuard {
+            second: Option<WorkerLoadGuard>,
+            dropped_unlocked: Arc<AtomicBool>,
+        }
+        impl Drop for DropSecondGuard {
+            fn drop(&mut self) {
+                drop(self.second.take());
+                self.dropped_unlocked.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let noop = Waker::noop();
+        let mut noop_cx = Context::from_waker(noop);
+        let raw = pool(2);
+        let w_a = Arc::clone(&raw[0]);
+        let w_b = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[1]));
+        let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w_a), Arc::clone(&w_b)]);
+        let members = PublishedList::new(Arc::clone(&list));
+        let queues = json!([
+            {
+                "priority": -100,
+                "size": 4,
+                "timeout_ms": 600_000,
+                "preemptible": "before_first_byte",
+            },
+            {
+                "priority": -10,
+                "size": 4,
+                "timeout_ms": 600_000,
+                "starvation_threshold_ms": 599_999,
+                "order": "first-fit",
+                "can_preempt": true,
+            },
+        ]);
+        let load_limits = json!({
+            "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }]
+        });
+        let doc = queued(holding(stock("round_robin"), 1, load_limits, 4), queues);
+        let engine = counting_hosted(&doc);
+        let place = |priority: i32| {
+            engine.place(&request(
+                priority,
+                0,
+                None,
+                WorkerLists::Single(members.lent()),
+            ))
+        };
+        drop(place(-100).expect("staffs pool"));
+
+        let g_b1 = Placed::from(Arc::clone(&w_b)).guard(None);
+        let g_b2 = Placed::from(Arc::clone(&w_b)).guard(None);
+        let (batch_res, batch_preempted) = engine.preemptible(|| place(-100));
+        let batch_p = batch_res.expect("batch places on w_a");
+        assert!(Arc::ptr_eq(&batch_p.worker, &w_a));
+        let batch_side = Box::new(batch_p.kept().sides().0);
+        let batch_placed = Placed::by_engine(Arc::clone(&w_a), Some(batch_side), None);
+        let batch_g1 = batch_placed.guard(None);
+        let batch_g2 = batch_placed.guard(None);
+        assert_eq!(w_a.load(), 2);
+
+        let batch_preempted = batch_preempted.expect("batch is listed");
+        let t_evict = {
+            let mut batch_wait = pin!(batch_preempted.preempted());
+            assert!(batch_wait.as_mut().poll(&mut noop_cx).is_pending());
+
+            let Err(Unplaced::Held(t_evict)) = place(-10) else {
+                panic!("high-band arrival must queue and evict the 2-guard batch");
+            };
+            let Poll::Ready(Unplaced::Held(t_put_back)) = batch_wait.as_mut().poll(&mut noop_cx)
+            else {
+                panic!("batch must be evicted");
+            };
+            engine.give_up(t_put_back, ReleaseReason::ClientGone);
+            t_evict
+        };
+
+        let dropped_unlocked = Arc::new(AtomicBool::new(false));
+        let dropped_cb = Arc::clone(&dropped_unlocked);
+        let second = parking_lot::Mutex::new(Some(batch_g2));
+        let hook = on_worker_load(move |_| {
+            if engine.tickets.file_locked() {
+                if let Some(g2) = second.lock().take() {
+                    panic_any(DropSecondGuard {
+                        second: Some(g2),
+                        dropped_unlocked: Arc::clone(&dropped_cb),
+                    });
+                }
+            }
+        });
+        drop(batch_g1);
+        drop(hook);
+
+        assert!(
+            dropped_unlocked.load(Ordering::SeqCst),
+            "hand_evicted_room: second-guard destructor must run after handoff lock releases"
+        );
+        engine.give_up(t_evict, ReleaseReason::ClientGone);
+        drop((batch_preempted, g_b1, g_b2));
+    });
+}
+
+#[test]
+fn put_back_defers_reentrant_load_panic_past_back_oncelock() {
+    use crate::engine::Preemptible;
+
+    run_bounded_sync("put_back", || {
+        struct ReentrantPreempted {
+            preempted: Arc<Preemptible>,
+            nested_result: Arc<parking_lot::Mutex<Option<Unplaced>>>,
+            dropped_unlocked: Arc<AtomicBool>,
+        }
+        impl Drop for ReentrantPreempted {
+            fn drop(&mut self) {
+                let noop = Waker::noop();
+                let mut cx = Context::from_waker(noop);
+                let mut wait = pin!(self.preempted.preempted());
+                let Poll::Ready(res) = wait.as_mut().poll(&mut cx) else {
+                    panic!("nested preempted() must resolve immediately once OnceLock publishes");
+                };
+                *self.nested_result.lock() = Some(res);
+                self.dropped_unlocked.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let load_limits = first_fit_tokens_in_flight_limits();
+        let queues = json!([
+            {
+                "priority": -100,
+                "size": 4,
+                "timeout_ms": 600_000,
+                "starvation_threshold_ms": 599_999,
+                "order": "first-fit",
+                "preemptible": "before_first_byte",
+            },
+            {
+                "priority": -10,
+                "size": 4,
+                "timeout_ms": 600_000,
+                "starvation_threshold_ms": 599_999,
+                "order": "first-fit",
+                "can_preempt": true,
+            },
+        ]);
+        let doc = queued(holding(stock("round_robin"), 1, load_limits, 8), queues);
+        let engine = counting_hosted(&doc);
+        let members = PublishedList::new(pool(2));
+        let ids = [7_u32; 100];
+        let place_on = |at: usize, priority: i32, tokens: usize| {
+            let on_one = |worker: &dyn Worker| worker.url() == url(at);
+            let mut p = engine
+                .place(&PlaceRequest {
+                    prompt: Prompt {
+                        tokens: Some(&ids[..tokens]),
+                        ..Prompt::NONE
+                    },
+                    admits: Some(&on_one),
+                    ..request(priority, 0, None, WorkerLists::Single(members.lent()))
+                })
+                .map(Placement::kept)
+                .expect("room");
+            p.sent(Side::Single);
+            p
+        };
+        let kept0 = place_on(0, 0, 40);
+        let (victim, wait) = engine.preemptible(|| {
+            let on_zero = |worker: &dyn Worker| worker.url() == url(0);
+            engine
+                .place(&PlaceRequest {
+                    prompt: Prompt {
+                        tokens: Some(&ids[..60]),
+                        ..Prompt::NONE
+                    },
+                    admits: Some(&on_zero),
+                    ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+                })
+                .map(Placement::kept)
+        });
+        let mut victim = victim.expect("room");
+        victim.sent(Side::Single);
+        let preempted = Arc::new(wait.expect("victim listed"));
+        let kept1a = place_on(1, 0, 60);
+        let kept1b = place_on(1, 0, 40);
+
+        let Err(Unplaced::Held(t_evict)) = engine
+            .place(&PlaceRequest {
+                prompt: Prompt {
+                    tokens: Some(&ids[..50]),
+                    ..Prompt::NONE
+                },
+                ..request(-10, 0, None, WorkerLists::Single(members.lent()))
+            })
+            .map(|_| ())
+        else {
+            panic!("t_evict must wait and evict victim on w0");
+        };
+        // Drop kept1b so w1 opens at 60/100 (free == 1) while t_evict (50 tokens) still waits.
+        drop(kept1b);
+
+        let dropped_unlocked = Arc::new(AtomicBool::new(false));
+        let dropped_cb = Arc::clone(&dropped_unlocked);
+        let nested_result = Arc::new(parking_lot::Mutex::new(None));
+        let nested_cb = Arc::clone(&nested_result);
+        let armed = Arc::new(AtomicBool::new(true));
+        let preempted_cb = Arc::clone(&preempted);
+        let hook = on_worker_load(move |_| {
+            if engine.tickets.file_locked() && armed.swap(false, Ordering::SeqCst) {
+                panic_any(ReentrantPreempted {
+                    preempted: Arc::clone(&preempted_cb),
+                    nested_result: Arc::clone(&nested_cb),
+                    dropped_unlocked: Arc::clone(&dropped_cb),
+                });
+            }
+        });
+
+        let res = {
+            let noop = Waker::noop();
+            let mut cx = Context::from_waker(noop);
+            let mut wait = pin!(preempted.preempted());
+            let Poll::Ready(res) = wait.as_mut().poll(&mut cx) else {
+                panic!("evicted victim must resolve put_back immediately");
+            };
+            res
+        };
+        drop(hook);
+
+        assert!(
+            dropped_unlocked.load(Ordering::SeqCst),
+            "put_back: reentrant preempted() destructor must run after back OnceLock publishes"
+        );
+        let Unplaced::Held(t_back) = res else {
+            panic!("put back, and not refused: {res:?}");
+        };
+        assert_eq!(
+            *nested_result.lock(),
+            Some(Unplaced::Held(t_back)),
+            "put_back: nested poll must return the same held ticket as the outer poll"
+        );
+        engine.give_up(t_back, ReleaseReason::ClientGone);
+        engine.give_up(t_evict, ReleaseReason::ClientGone);
+        drop((preempted, victim, kept0, kept1a));
+    });
+}
+
+fn first_fit_in_flight_spec(generation: u64, queue_size: u16) -> PolicySpec {
+    let queues = json!([
+        { "priority": -100, "size": 4, "timeout_ms": 600_000 },
+        {
+            "priority": -10,
+            "size": queue_size,
+            "timeout_ms": 600_000,
+            "starvation_threshold_ms": 599_999,
+            "order": "first-fit",
+        },
+    ]);
+    queued(
+        holding(
+            stock("round_robin"),
+            generation,
+            first_fit_tokens_in_flight_limits(),
+            8,
+        ),
+        queues,
+    )
+}
+
+fn staff_reloaded_document_behind_store(
+    engine: &'static InProcess,
+    list: Arc<[Arc<dyn Worker>]>,
+) -> Rc<std::cell::Cell<Option<thread::JoinHandle<()>>>> {
+    use crate::engine::in_process::{
+        document::tests::behind_the_store, tickets::tests::at_the_file,
+    };
+
+    let handle = Rc::new(std::cell::Cell::new(None));
+    let slot = Rc::clone(&handle);
+    behind_the_store(move || {
+        let (tx, rx) = mpsc::channel();
+        // Wait until staff_pools finishes staffing gen 2 and parks at Tickets::file (held by push).
+        let staffing = thread::spawn(move || {
+            let members = PublishedList::new(list);
+            at_the_file(move || {
+                let _ = tx.send(());
+            });
+            let p = engine
+                .place(&request(0, 0, None, WorkerLists::Single(members.lent())))
+                .map(Placement::kept)
+                .expect("unqueued priority staffs new generation");
+            drop(p);
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_secs(30)).is_ok(),
+            "staffing thread must staff gen 2 and reach Tickets::file"
+        );
+        slot.set(Some(staffing));
+    });
+    handle
+}
+
+fn assert_reload_defers_load_panic<P: Send + 'static>(
+    what: &'static str,
+    make_payload: impl FnOnce(&'static InProcess, Arc<AtomicBool>) -> P + Send + 'static,
+    reload: impl FnOnce(&'static InProcess) + Send + 'static,
+) {
+    run_bounded_sync(what, move || {
+        let engine = counting_hosted(&first_fit_in_flight_spec(1, 6));
+        let list = pool(1);
+        let members = PublishedList::new(Arc::clone(&list));
+        let ids = [7_u32; 100];
+        let place_tok = |priority: i32, tokens: usize| {
+            let mut p = engine
+                .place(&PlaceRequest {
+                    prompt: Prompt {
+                        tokens: Some(&ids[..tokens]),
+                        ..Prompt::NONE
+                    },
+                    ..request(priority, 0, None, WorkerLists::Single(members.lent()))
+                })
+                .map(Placement::kept)
+                .expect("room");
+            p.sent(Side::Single);
+            p
+        };
+        let kept = place_tok(0, 50);
+        let dropped = place_tok(0, 50);
+        let Err(Unplaced::Held(t1)) = engine
+            .place(&PlaceRequest {
+                prompt: Prompt {
+                    tokens: Some(&ids[..50]),
+                    ..Prompt::NONE
+                },
+                ..request(-10, 0, None, WorkerLists::Single(members.lent()))
+            })
+            .map(|_| ())
+        else {
+            panic!("t1 must wait while worker is full");
+        };
+        drop(dropped);
+
+        let staffing = staff_reloaded_document_behind_store(engine, Arc::clone(&list));
+        let dropped_unlocked = Arc::new(AtomicBool::new(false));
+        let dropped_cb = Arc::clone(&dropped_unlocked);
+        // Built only inside the hook so an unfired hook leaves `dropped_unlocked` false.
+        let make_payload = std::cell::Cell::new(Some(make_payload));
+        let hook = on_worker_load(move |_| {
+            if engine.tickets.file_locked() {
+                if let Some(make) = make_payload.take() {
+                    panic_any(make(engine, Arc::clone(&dropped_cb)));
+                }
+            }
+        });
+        reload(engine);
+        drop(hook);
+        staffing
+            .take()
+            .expect("behind_the_store ran")
+            .join()
+            .expect("staffing thread exited cleanly");
+
+        assert!(
+            dropped_unlocked.load(Ordering::SeqCst),
+            "{what}: reentrant destructor must run after reload locks release"
+        );
+        engine.give_up(t1, ReleaseReason::ClientGone);
+        drop(kept);
+    });
+}
+
+#[test]
+fn apply_reload_defers_reentrant_load_panic_past_telling_lock() {
+    struct ReentrantJoined {
+        engine: &'static InProcess,
+        dropped_unlocked: Arc<AtomicBool>,
+    }
+    impl Drop for ReentrantJoined {
+        fn drop(&mut self) {
+            self.engine.joined("http://reentrant-worker:8000");
+            self.dropped_unlocked.store(true, Ordering::SeqCst);
+        }
+    }
+
+    assert_reload_defers_load_panic(
+        "apply_reload",
+        |engine, dropped_unlocked| ReentrantJoined {
+            engine,
+            dropped_unlocked,
+        },
+        |engine| {
+            engine
+                .apply(counting_validated(&first_fit_in_flight_spec(2, 7)))
+                .expect("gen 2 applies");
+        },
+    );
+}
+
+#[test]
+fn policy_labels_registered_defers_reentrant_load_panic_past_decided_lock() {
+    use std::{collections::BTreeMap, fmt};
+
+    use crate::engine::in_process::policy_labels::{PolicyLabelHost, PolicyLabels};
+
+    struct ReloadHost;
+    impl PolicyLabelHost for ReloadHost {
+        fn respec(
+            &self,
+            _: &BTreeMap<String, String>,
+            generation: u64,
+            _: Option<(&str, &str)>,
+        ) -> Option<(PolicySpec, AppliedSpec)> {
+            let doc = first_fit_in_flight_spec(generation, 7);
+            let spec = counting_validated(&doc);
+            Some((doc, spec))
+        }
+
+        fn before_apply(&self, _: PolicySpec, _: &AppliedSpec) -> Option<PolicySpec> {
+            None
+        }
+
+        fn applied(&self, _: u64, _: usize) {}
+
+        fn stale(&self, _: Option<PolicySpec>, _: &dyn fmt::Display) {}
+    }
+
+    struct ReentrantLabelRead {
+        engine: &'static InProcess,
+        labels: Arc<PolicyLabels<ReloadHost>>,
+        dropped_unlocked: Arc<AtomicBool>,
+    }
+    impl Drop for ReentrantLabelRead {
+        fn drop(&mut self) {
+            let _ = self
+                .labels
+                .places(self.engine, MODEL, "round_robin", "round_robin", false);
+            self.engine.joined("http://reentrant-worker:8000");
+            self.dropped_unlocked.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let labels = Arc::new(PolicyLabels::new(ReloadHost));
+    let labels_for_payload = Arc::clone(&labels);
+    assert_reload_defers_load_panic(
+        "policy_labels_registered",
+        move |engine, dropped_unlocked| ReentrantLabelRead {
+            engine,
+            labels: labels_for_payload,
+            dropped_unlocked,
+        },
+        move |engine| {
+            assert!(labels.registered(engine, MODEL, Some("round_robin")));
+        },
     );
 }

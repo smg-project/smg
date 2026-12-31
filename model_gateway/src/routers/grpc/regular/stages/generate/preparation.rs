@@ -3,7 +3,6 @@ use std::sync::Arc;
 use axum::response::Response;
 use llm_tokenizer::traits::Tokenizer;
 use openai_protocol::{common::InputIds, generate::GenerateRequest};
-use tracing::{error, warn};
 
 use crate::routers::{
     common::snapshot::WorkerRegistry,
@@ -100,11 +99,7 @@ impl GeneratePreparationStage {
                 // Only a refusal typed as the request's own gets WARN and the mark; a tokenizer
                 // failure keeps ERROR and stays unmarked.
                 let refused = e.is_refusal();
-                if refused {
-                    warn!(function = FUNCTION, error = %e, "Failed to resolve generate input");
-                } else {
-                    error!(function = FUNCTION, error = %e, "Failed to resolve generate input");
-                }
+                e.log(FUNCTION, "Failed to resolve generate input");
                 let answer = error::bad_request("resolve_input_failed", String::from(e));
                 return Err(if refused {
                     utils::reported(answer)

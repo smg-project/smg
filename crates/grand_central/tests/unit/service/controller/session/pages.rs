@@ -3,7 +3,7 @@ use std::{sync::mpsc::channel, thread};
 use tonic::codegen::tokio_stream::StreamExt as _;
 
 use super::*;
-use crate::service::controller::hello_pages::tests::counted;
+use crate::service::controller::hello_pages::{tests::counted, Pages};
 
 fn counting(leases: u32) -> proto::GatewayFrame {
     let Some(Frame::Hello(said)) = hello(GATEWAY).frame else {
@@ -699,28 +699,25 @@ async fn a_stream_that_drips_its_pages_is_ended_by_their_whole_wait() {
 
 #[tokio::test]
 async fn a_session_of_the_protocol_before_is_asked_for_no_page() {
-    let mut bed = bed(PATIENT).await;
-    bed.leads(1);
     let Some(Frame::Hello(said)) = counting(4).frame else {
         panic!("a Hello");
     };
+    assert!(
+        Pages::counted(&said, 2)
+            .expect("below paged protocol")
+            .is_none(),
+        "protocol 2 expects no page"
+    );
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
     let older = proto::Hello {
-        protocol_min: PROTOCOL_FLOOR,
-        protocol_max: PROTOCOL_FLOOR,
+        protocol_min: 2,
+        protocol_max: 2,
         ..said
     };
     let mut session = open(bed.addr).await;
     session.send(frame(0, Some(Frame::Hello(older)))).await;
-    let answer = session.frame().await;
-    let Some(controller_frame::Frame::Welcome(welcome)) = answer.frame else {
-        panic!("a Welcome answers the Hello: {answer:?}");
-    };
-    assert_eq!(
-        (welcome.protocol, welcome.leases_restored),
-        (PROTOCOL_FLOOR, 0)
-    );
-    session.send(paged(1, vec![single(1)], true)).await;
-    assert_eq!(session.status().await.0, Code::Unimplemented);
+    assert_eq!(session.status().await.0, Code::FailedPrecondition);
 }
 
 fn counting_nothing(whole: bool, protocol: u32) -> proto::GatewayFrame {
@@ -741,10 +738,10 @@ async fn a_hello_that_states_all_and_counts_nothing_releases_what_its_gateway_le
     let forms = [
         (false, PROTOCOL_VERSION, (1, 1)),
         (true, PROTOCOL_VERSION, (0, 0)),
-        (true, PROTOCOL_FLOOR, (1, 1)),
+        (true, PROTOCOL_FLOOR, (0, 0)),
     ];
     for (whole, protocol, left) in forms {
-        let mut bed = bed(PATIENT).await;
+        let mut bed = bed_with(PATIENT, Some((LONG_GRACE, PRESENT_MAX)), None).await;
         bed.leads(1);
         bed.store.set_term(1);
         let gateway = told(GATEWAY).gateway();
@@ -790,7 +787,7 @@ async fn a_hello_that_states_all_and_counts_nothing_releases_what_its_gateway_le
 
 #[tokio::test]
 async fn a_lease_no_hello_lists_is_freed_by_its_end_behind_the_welcome() {
-    let mut bed = bed(PATIENT).await;
+    let mut bed = bed_with(PATIENT, Some((LONG_GRACE, PRESENT_MAX)), None).await;
     bed.leads(1);
     bed.store.set_term(1);
     let gateway = told(GATEWAY).gateway();
@@ -843,7 +840,7 @@ async fn a_hello_that_states_all_behind_pages_releases_the_pair_no_page_lists() 
     use crate::service::controller::hello_pages::tests::{pin_page, sided};
 
     for (whole, left) in [(false, (1, 1, 1)), (true, (0, 0, 0))] {
-        let mut bed = bed(PATIENT).await;
+        let mut bed = bed_with(PATIENT, Some((LONG_GRACE, PRESENT_MAX)), None).await;
         bed.leads(1);
         bed.store.set_term(1);
         let gateway = told(GATEWAY).gateway();
@@ -986,4 +983,92 @@ async fn a_welcome_counts_the_listed_leases_and_pins_restored_and_not_restored()
     };
     assert_eq!((welcome.leases_restored, welcome.pins_restored), (1, 2));
     assert_eq!(counted(), [Some(1), Some(1), Some(2), Some(1)]);
+}
+
+#[tokio::test]
+async fn a_new_leader_restores_a_decode_dispatched_pair_with_waiting_prefill_over_session() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    bed.store.set_term(1);
+    let gateway = told(GATEWAY).gateway();
+    let objects = Arc::clone(&bed.shared.objects);
+    let prefill = ready(
+        &bed.store,
+        &objects,
+        "p",
+        "m",
+        Role::Prefill,
+        WireModes::HTTP,
+    );
+    let decode = ready(
+        &bed.store,
+        &objects,
+        "d",
+        "m",
+        Role::Decode,
+        WireModes::HTTP,
+    );
+    let load = |id: WorkerId| objects.object_of(id).expect("its object").load();
+    assert_eq!((load(prefill), load(decode)), (0, 0));
+
+    let pair_side = |worker: WorkerId, side: proto::Side, dispatched: bool| {
+        let mut said = single(1);
+        said.worker_id = worker.0;
+        said.dispatched = dispatched;
+        said.lease.as_mut().expect("a lease").side = side.into();
+        said
+    };
+    let mut session = open(bed.addr).await;
+    session.send(counting(2)).await;
+    session
+        .send(paged(
+            0,
+            vec![
+                pair_side(prefill, proto::Side::Prefill, false),
+                pair_side(decode, proto::Side::Decode, true),
+            ],
+            true,
+        ))
+        .await;
+    let answer = session.frame().await;
+    let Some(controller_frame::Frame::Welcome(welcome)) = answer.frame else {
+        panic!("a Welcome answers the last page: {answer:?}");
+    };
+    assert_eq!(welcome.leases_restored, 2);
+    assert_eq!(MemoryStore::live(&bed.store, gateway), 1);
+    assert_eq!((load(prefill), load(decode)), (1, 1));
+    let held = MemoryStore::sides(&bed.store, gateway, LeaseId(1)).expect("pair restored");
+    assert_eq!(held.record.state, LeaseState::ISSUED);
+    assert!(matches!(
+        held.decode.map(|d| d.state),
+        Some(LeaseState::Dispatched { .. })
+    ));
+
+    let prefill_dispatched = proto::Dispatched {
+        side: proto::Side::Prefill.into(),
+        ..a_dispatched(1)
+    };
+    let prefill_done = proto::Completed {
+        side: proto::Side::Prefill.into(),
+        ..a_completed(1, prefill)
+    };
+    let decode_done = proto::Completed {
+        side: proto::Side::Decode.into(),
+        ..a_completed(1, decode)
+    };
+    session
+        .send(frame(1, Some(Frame::Dispatched(prefill_dispatched))))
+        .await;
+    session
+        .send(frame(1, Some(Frame::Completed(prefill_done))))
+        .await;
+    session
+        .send(frame(1, Some(Frame::Completed(decode_done))))
+        .await;
+    // Flush the session by sending a forbidden second Hello after the three lifecycle frames.
+    session.send(hello(GATEWAY)).await;
+    assert_eq!(session.status().await.0, Code::FailedPrecondition);
+    assert_eq!(MemoryStore::sides(&bed.store, gateway, LeaseId(1)), None);
+    assert_eq!(MemoryStore::live(&bed.store, gateway), 0);
+    assert_eq!((load(prefill), load(decode)), (0, 0));
 }

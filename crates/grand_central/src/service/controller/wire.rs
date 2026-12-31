@@ -14,7 +14,7 @@ pub(crate) use crate::service::protocol::frame_ranges::{
 };
 use crate::{
     document::{
-        operator::{Document, NeedsRow, Status, Stored},
+        operator::{Document, NeedsRow, Status},
         spec::AppliedSpec,
     },
     engine::{
@@ -25,10 +25,13 @@ use crate::{
             Constraints, HashKind, Header, Identity, MediaCounts, ModelFingerprint, Phase,
             RequestFacts, Session, WireModes, WorkerId, TEXT_BYTES_PER_TOKEN,
         },
+        RefusalBlock,
     },
     service::{
         proto::{self, busy::Reason, decide_answer::Answer, decision::Outcome, identity::Form},
-        protocol::frame_ranges::named_profile,
+        protocol::frame_ranges::{
+            asked_mirror, canary_ring_positions, named_profile, tried_engines,
+        },
     },
     store::{DecodeIssue, Hand, MemoryStore},
     tracking::lease::{Lease, LeaseId, ReleaseReason, Said, Side},
@@ -58,6 +61,8 @@ const PROFILE: u8 = 1 << 5;
 
 const TICKET: u8 = 1 << 6;
 
+const MIRROR: u8 = 1 << 7;
+
 /// Made on the heap where its frame is checked; the decider frees it where it answers, or the
 /// stream where it refuses the frame.
 #[derive(Debug)]
@@ -78,6 +83,8 @@ pub(crate) struct Checked {
     ticket: u64,
     items: Option<Box<Items>>,
     named_profile: Box<[u8]>,
+    canary_ring_positions: Box<[u64]>,
+    tried_engines: Box<[u64]>,
 }
 
 #[derive(Debug)]
@@ -105,6 +112,7 @@ impl Checked {
             let placed = proto::EncodePlaced {
                 encoders: Vec::with_capacity(stated.keys.len()),
                 one: false,
+                overload_lifted: false,
             };
             Box::new(Items { stated, placed })
         });
@@ -119,13 +127,26 @@ impl Checked {
         };
         named_profile(&request.named_profile)?;
         let named_profile = request.named_profile.into_boxed_slice();
+        canary_ring_positions(&request.canary_ring_positions)?;
+        let canary_ring_positions = request.canary_ring_positions.into_boxed_slice();
+        if request.mirror {
+            asked_mirror(phase, decode_of, ticket, later, &named_profile)?;
+        }
+        tried_engines(
+            &request.tried_engines,
+            phase,
+            demands.native_realtime,
+            later,
+        )?;
+        let tried_engines = request.tried_engines.into_boxed_slice();
         let rare = (u8::from(text) * TEXT)
             | (u8::from(request.again) * AGAIN)
             | (u8::from(later) * DECODE_LATER)
             | (u8::from(decode_of != 0) * DECODE_OF)
             | (u8::from(items.is_some()) * ITEMS)
             | (u8::from(!named_profile.is_empty()) * PROFILE)
-            | (u8::from(ticket != 0 && holds) * TICKET);
+            | (u8::from(ticket != 0 && holds) * TICKET)
+            | (u8::from(request.mirror) * MIRROR);
         Ok(Box::new(Self {
             id: request.request_id,
             facts: request.facts.unwrap_or_default(),
@@ -142,6 +163,8 @@ impl Checked {
             ticket,
             items,
             named_profile,
+            canary_ring_positions,
+            tried_engines,
         }))
     }
 
@@ -198,6 +221,10 @@ impl Checked {
         self.rare & ITEMS != 0
     }
 
+    pub(crate) const fn is_mirror(&self) -> bool {
+        self.rare & MIRROR != 0
+    }
+
     /// The widest number is a text that was no number: it reaches no worker of any list.
     pub(crate) const fn named_worker(&self) -> Option<u32> {
         self.named
@@ -252,6 +279,7 @@ impl Checked {
             let room = &mut items.placed;
             room.encoders.extend(placed.encoders().iter().map(target));
             room.one = placed.one();
+            room.overload_lifted = placed.overload_lifted();
             ItemsPlaced(items)
         });
         (mem::take(&mut self.id), encode)
@@ -322,6 +350,11 @@ impl Checked {
     }
 
     #[inline]
+    pub(crate) fn tried_engines(&self) -> &[u64] {
+        &self.tried_engines
+    }
+
+    #[inline]
     pub(crate) fn media(&self) -> MediaCounts {
         let stated = self.facts.media.as_ref();
         stated
@@ -386,11 +419,16 @@ impl Checked {
             session_key_from_rid: facts.session_key_from_rid,
             held_tokens: 0,
             decode_kv: None,
+            estimates: false,
         }
     }
 
     pub(crate) fn ring_places(&self) -> &[u64] {
         &self.facts.ring_positions
+    }
+
+    pub(crate) fn canary_ring_places(&self) -> &[u64] {
+        &self.canary_ring_positions
     }
 
     #[inline]
@@ -549,6 +587,7 @@ pub(crate) enum Decided {
         /// The ticket the decision minted, given up where the answer does not leave.
         minted: Option<u64>,
         would_refuse: Option<LimitAmount>,
+        refusal: Option<RefusalBlock>,
     },
     Frame(proto::DecideAnswer),
 }
@@ -567,11 +606,13 @@ pub(crate) fn decided(
     lease: Option<&Leased>,
     encode: Option<ItemsPlaced>,
     would_refuse: Option<LimitAmount>,
+    refusal: Option<&RefusalBlock>,
 ) -> proto::DecideAnswer {
     let mut decision = self::decision(decision);
     if would_refuse.is_some() {
         decision.would_refuse = limit_amount(would_refuse).into();
     }
+    decision.refusal = refusal.map(|b| Box::new(refusal_block(b)));
     if let Some(leased) = lease {
         let decode = match leased.beside {
             Beside::Decode(session) => Some(session),
@@ -667,6 +708,21 @@ pub(super) fn decision(decision: &Decision) -> proto::Decision {
         outcome: Some(outcome),
         trace: Some(decision.trace().wire()),
         would_refuse: proto::LimitAmount::Unspecified.into(),
+        refusal: None,
+    }
+}
+
+fn refusal_block(block: &RefusalBlock) -> proto::RefusalBlock {
+    let pair = |(k, v): &(http::HeaderName, http::HeaderValue)| {
+        Some(proto::RefusalHeader {
+            name: k.as_str().into(),
+            value: v.to_str().ok()?.into(),
+        })
+    };
+    let headers = block.headers().iter().filter_map(pair).collect();
+    proto::RefusalBlock {
+        status: u32::from(block.status().as_u16()),
+        headers,
     }
 }
 
@@ -744,24 +800,6 @@ pub(super) fn spec_document(document: Document) -> proto::PolicySpecDocument {
         applied_unix_micros: unix_micros(document.applied),
         mode: mode_of(document.audit).into(),
         acks: Vec::new(),
-    }
-}
-
-pub(super) fn stored_document(stored: Stored) -> proto::PolicySpecDocument {
-    match stored {
-        Stored::Read(document) => spec_document(document),
-        Stored::Unread {
-            generation,
-            document,
-            format,
-            applied,
-        } => proto::PolicySpecDocument {
-            generation,
-            document,
-            format: format.as_str().to_owned(),
-            applied_unix_micros: unix_micros(applied),
-            ..proto::PolicySpecDocument::default()
-        },
     }
 }
 

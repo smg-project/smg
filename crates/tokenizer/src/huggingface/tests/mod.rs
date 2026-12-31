@@ -2,7 +2,7 @@ mod built;
 mod segment;
 mod structural;
 
-use std::{collections::HashMap, fs};
+use std::{cell::Cell, collections::HashMap, fs};
 
 use serde_json::json;
 use tempfile::TempDir;
@@ -15,6 +15,18 @@ use crate::{
     traits::{Decoder as _, Encoder as _, Tokenizer as _},
     HuggingFaceTokenizer,
 };
+
+thread_local! {
+    static V41_RESOLVE_CALLS: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(super) fn count_v41_resolve() {
+    V41_RESOLVE_CALLS.with(|c| c.set(c.get() + 1));
+}
+
+pub(super) fn take_v41_resolve_calls() -> usize {
+    V41_RESOLVE_CALLS.with(|c| c.replace(0))
+}
 
 const MIN_TOKENIZER_JSON: &str = r#"{
     "version": "1.0",
@@ -1698,4 +1710,178 @@ fn the_deepseek_renderers_write_the_requests_response_format() {
             }
         }
     }
+}
+
+#[test]
+fn encoder_core_encode_segments_rolls_back_mid_piece_fallback() {
+    use tokenizers::AddedVocabulary;
+
+    use crate::{
+        encoders::PromptSegment,
+        huggingface::EncoderCore,
+        native::{byte_level_tokenizer_without_0x7f, NativeEncoder},
+    };
+
+    // Native encoder has no `<unk>` in vocab so `model.tokenize` declines `0x7F` mid-piece
+    // after `"ok"` writes `[111, 107]`; the plain fallback tokenizer has `<unk> = 256` and
+    // succeeds, covering decline -> truncate rollback -> successful fallback append.
+    let hf_declining = byte_level_tokenizer_without_0x7f(Some("<missing>"), false, &["<|ctl|>"]);
+    let native = NativeEncoder::from_tokenizer(&hf_declining).unwrap();
+    let core = EncoderCore::new(hf_declining, Some(native), None, None, None, None);
+    let mut plain_fallback = byte_level_tokenizer_without_0x7f(Some("<unk>"), true, &[]);
+    plain_fallback.with_added_vocabulary(AddedVocabulary::new());
+    core.plain
+        .set(plain_fallback)
+        .expect("seed succeeding plain fallback");
+
+    // Verify up front that the native session genuinely declines `"ok \x7F"` and rolls back.
+    {
+        let mut probe = vec![99u32];
+        let mut session = core
+            .native
+            .as_ref()
+            .expect("native encoder")
+            .open_piece_session(32);
+        assert!(
+            session
+                .encode_into(
+                    Some(core.tokenizer.get_model()),
+                    "ok \x7F",
+                    false,
+                    false,
+                    &mut probe
+                )
+                .is_err(),
+            "native session must decline 0x7F so encode_segments takes the fallback"
+        );
+        assert_eq!(probe, [99], "native rollback must restore prefix");
+    }
+
+    let cases: [(&str, [PromptSegment; 5], &[u32]); 3] = [
+        (
+            "first",
+            [
+                PromptSegment::text("ok \x7F"),
+                PromptSegment::control("<|ctl|>"),
+                PromptSegment::text("ab"),
+                PromptSegment::control("<|ctl|>"),
+                PromptSegment::text("cd"),
+            ],
+            &[111, 107, 32, 256, 257, 97, 98, 257, 99, 100],
+        ),
+        (
+            "middle",
+            [
+                PromptSegment::text("ab"),
+                PromptSegment::control("<|ctl|>"),
+                PromptSegment::text("ok \x7F"),
+                PromptSegment::control("<|ctl|>"),
+                PromptSegment::text("cd"),
+            ],
+            &[97, 98, 257, 111, 107, 32, 256, 257, 99, 100],
+        ),
+        (
+            "last",
+            [
+                PromptSegment::text("ab"),
+                PromptSegment::control("<|ctl|>"),
+                PromptSegment::text("cd"),
+                PromptSegment::control("<|ctl|>"),
+                PromptSegment::text("ok \x7F"),
+            ],
+            &[97, 98, 257, 99, 100, 257, 111, 107, 32, 256],
+        ),
+    ];
+    for (pos, segs, want) in cases {
+        let got = core.encode_segments(&segs).unwrap();
+        assert_eq!(got, want, "hf encode_segments fallback rollback at {pos}");
+    }
+
+    // Without a succeeding fallback tokenizer, encode_plain returns Err and keeps the prefix.
+    let hf_no_unk = byte_level_tokenizer_without_0x7f(Some("<missing>"), false, &[]);
+    let nat_no_unk = NativeEncoder::from_tokenizer(&hf_no_unk).unwrap();
+    let core_no_unk = EncoderCore::new(hf_no_unk, Some(nat_no_unk), None, None, None, None);
+    for (pos, prefix) in [
+        ("first", &[][..]),
+        ("middle", &[97u32, 98][..]),
+        ("last", &[97u32, 98, 99, 100][..]),
+    ] {
+        let mut ids = prefix.to_vec();
+        let mut session = core_no_unk
+            .native
+            .as_ref()
+            .map(|n| n.open_piece_session(32));
+        let err = core_no_unk.encode_plain(session.as_mut(), "ok \x7F", false, &mut ids);
+        assert!(err.is_err(), "hf encode_plain must decline 0x7F at {pos}");
+        assert_eq!(ids, prefix, "hf encode_plain rollback at {pos}");
+    }
+}
+
+#[test]
+fn encode_segments_nfc_decomposed_after_control_matches_plain_tokenizer() {
+    use tokenizers::{
+        decoders::byte_level::ByteLevel as HfByteLevelDecoder,
+        models::bpe::{Vocab, BPE},
+        normalizers::{unicode::NFC, NormalizerWrapper},
+        pre_tokenizers::byte_level::ByteLevel as HfByteLevelPre,
+        AddedToken, Tokenizer as HfTokenizer,
+    };
+
+    use crate::{encoders::PromptSegment, huggingface::EncoderCore, native::NativeEncoder};
+
+    let mut vocab = Vocab::default();
+    let mut byte_chars = ['\0'; 256];
+    let mut next_escape = 0x100u32;
+    for b in 0u8..=255 {
+        let ch = if (b'!'..=b'~').contains(&b)
+            || (0xA1..=0xAC).contains(&b)
+            || (0xAE..=0xFF).contains(&b)
+        {
+            char::from(b)
+        } else {
+            let c = char::from_u32(next_escape).unwrap();
+            next_escape += 1;
+            c
+        };
+        byte_chars[usize::from(b)] = ch;
+        vocab.insert(ch.to_string(), u32::from(b));
+    }
+    // UTF-8 for NFC `"\u{e9}"` is `[0xC3, 0xA9]`: merge those two bytes into id 257 so NFC
+    // normalization of decomposed `"e\u{301}x"` produces `[257, b'x']`, distinct from raw bytes.
+    let c3 = byte_chars[0xC3].to_string();
+    let a9 = byte_chars[0xA9].to_string();
+    vocab.insert("<|ctl|>".to_owned(), 256);
+    vocab.insert(format!("{c3}{a9}"), 257);
+    let bpe = BPE::builder()
+        .vocab_and_merges(vocab, vec![(c3, a9)])
+        .build()
+        .unwrap();
+    let mut hf = HfTokenizer::new(bpe);
+    let _ = hf.with_normalizer(Some(NormalizerWrapper::NFC(NFC)));
+    hf.with_pre_tokenizer(Some(HfByteLevelPre::new(false, true, true)));
+    hf.with_decoder(Some(HfByteLevelDecoder::new(false, true, true)));
+    let _ = hf.add_special_tokens([AddedToken::from("<|ctl|>", true)]);
+
+    let native = NativeEncoder::from_tokenizer(&hf).expect("NFC ByteLevel accepted natively");
+    let core = EncoderCore::new(hf, Some(native), None, None, None, None);
+
+    let decomposed = "e\u{301}x";
+    let segs = [
+        PromptSegment::control("<|ctl|>"),
+        PromptSegment::text(decomposed),
+    ];
+    let got = core.encode_segments(&segs).unwrap();
+    assert!(
+        core.plain.get().is_none(),
+        "decomposed NFC segment must be answered natively without fallback"
+    );
+    let mut want = vec![256u32];
+    want.extend_from_slice(
+        core.plain_tokenizer(false)
+            .encode_fast(decomposed, false)
+            .unwrap()
+            .get_ids(),
+    );
+    assert_eq!(got, want, "segmented NFC encode must match plain_tokenizer");
+    assert_eq!(got, [256, 257, u32::from(b'x')], "must compose e+U+0301");
 }

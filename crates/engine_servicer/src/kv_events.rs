@@ -8,18 +8,27 @@
 //! big-endian, msgpack batch]`.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
-    ops::RangeInclusive,
-    sync::{Arc, Mutex, OnceLock, PoisonError, Weak},
+    collections::{hash_map::RandomState, BTreeMap, BTreeSet, VecDeque},
+    future::{poll_fn, Future},
+    ops::{Deref, DerefMut, RangeInclusive},
+    pin::{pin, Pin},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, OnceLock, PoisonError, Weak,
+    },
+    task::Poll,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use engine_zmq_adapter::ZmqEngineClient;
-use engine_zmq_client::codec::TrailingTolerant;
+use engine_zmq_client::{codec::TrailingTolerant, LoadSignal};
 use futures::stream;
 use parking_lot::MutexGuard;
 use smg_grpc_client::common_proto::{self as common};
-use tokio::sync::{broadcast, watch, Notify};
+use tokio::{
+    sync::{broadcast, watch, Notify},
+    task::coop::consume_budget,
+};
 use tonic::Status;
 use tracing::{debug, error, info, warn};
 use zeromq::{
@@ -79,7 +88,7 @@ const DEFAULT_REPLAY_IDLE: Duration = Duration::from_millis(250);
 /// bound only stops a publisher that outpaces the paging.
 const MAX_REPLAY_PAGES: usize = 64;
 /// One replay's time budget over all its pages, in replay timeouts: the
-/// publisher task reads no live batch meanwhile.
+/// live batches read meanwhile are relayed only after it.
 const REPLAY_BUDGET_TIMEOUTS: u32 = 4;
 /// ZMQ's default send high-water mark, which vLLM's replay ROUTER keeps before v0.33: a page that
 /// brought fewer messages cannot have lost any.
@@ -92,6 +101,8 @@ const DIAL_INTERVAL: Duration = Duration::from_secs(1);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const KNOCKS_PER_LOG: u64 = 60;
 const LIVE_CHANNEL: usize = 4_096;
+/// A replay's rank stops reading its live socket once it holds this or [`LIVE_CHANNEL`] messages.
+const HELD_LIVE_BYTES: usize = 64 << 20;
 const SNAPSHOT_COPY_STEP: usize = 16_384;
 
 #[cfg(test)]
@@ -116,6 +127,8 @@ const SUMMARY_EVERY_BATCHES: u64 = 500;
 pub(crate) const DEFAULT_LOAD_TICK: Duration = Duration::from_millis(100);
 pub(crate) const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) const DEFAULT_HEARTBEAT_BACKOFF: Duration = Duration::from_secs(5);
+const STAMP_CHANGE_FLOOR: Duration = Duration::from_millis(10);
+const STAMP_MAX_GAP: Duration = Duration::from_millis(20);
 /// The replay socket's end marker, eight 0xff bytes on both wires.
 const END_SEQUENCE: [u8; 8] = [0xff; 8];
 
@@ -143,6 +156,7 @@ pub struct RelayConfig {
 }
 
 impl RelayConfig {
+    #[cfg(not(feature = "test-util"))]
     pub(crate) fn for_publisher(
         kv_events_endpoint: &str,
         replay_endpoint: Option<&str>,
@@ -155,7 +169,15 @@ impl RelayConfig {
         )
     }
 
-    pub(crate) fn from_sources(sources: Vec<RankSource>, topic: &str) -> Self {
+    /// Build a relay config from a base publisher endpoint and contiguous rank count.
+    /// `history_batches` and `history_bytes` default from `SMG_KV_EVENT_HISTORY_BATCHES` and
+    /// `SMG_KV_EVENT_HISTORY_BYTES`.
+    #[cfg(feature = "test-util")]
+    pub fn for_publisher(endpoint: &str, replay: Option<&str>, topic: &str, ranks: u32) -> Self {
+        Self::from_sources(rank_sources(endpoint, replay, ranks), topic)
+    }
+
+    fn build_from_sources(sources: Vec<RankSource>, topic: &str) -> Self {
         Self {
             sources,
             topic: topic.to_string(),
@@ -167,6 +189,19 @@ impl RelayConfig {
             heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
             heartbeat_backoff: DEFAULT_HEARTBEAT_BACKOFF,
         }
+    }
+
+    #[cfg(not(feature = "test-util"))]
+    pub(crate) fn from_sources(sources: Vec<RankSource>, topic: &str) -> Self {
+        Self::build_from_sources(sources, topic)
+    }
+
+    /// Build a relay config from explicit per-rank publisher and replay sources.
+    /// `history_batches` and `history_bytes` default from `SMG_KV_EVENT_HISTORY_BATCHES` and
+    /// `SMG_KV_EVENT_HISTORY_BYTES`.
+    #[cfg(feature = "test-util")]
+    pub fn from_sources(sources: Vec<RankSource>, topic: &str) -> Self {
+        Self::build_from_sources(sources, topic)
     }
 
     fn label(&self) -> &str {
@@ -554,35 +589,132 @@ pub(crate) fn install_handshake_relay(
     }
 }
 
-pub(crate) struct LoadSample {
-    pub(crate) record: common::EngineLoad,
-    pub(crate) sampled_at: Option<Instant>,
-    pub(crate) measured_at: Option<tokio::time::Instant>,
+mod load_source {
+    use super::*;
+
+    /// One load measurement for a data-parallel rank together with its sampling timestamps.
+    pub struct LoadSample {
+        pub(crate) record: common::EngineLoad,
+        pub(crate) sampled_at: Option<Instant>,
+        pub(crate) measured_at: Option<tokio::time::Instant>,
+    }
+
+    /// Supplies per-rank engine load snapshots and receives live-batch progress notifications.
+    pub trait LoadSource: Send + Sync {
+        /// `None` while nothing is known (the engine is not up yet); `sample` and `load_only` are the
+        /// relay's to set.
+        fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad>;
+
+        /// `sampled_at` and `measured_at` are `None` for unreported placeholders.
+        fn load_sample(&self, dp_rank: Option<i32>) -> Option<LoadSample> {
+            self.load(dp_rank).map(|record| match record.dp_rank_count {
+                Some(0) => LoadSample::unmeasured(record),
+                _ => LoadSample::measured_now(record),
+            })
+        }
+
+        /// Turns `true` once the engine is gone for good: `subscribe` then refuses and open streams
+        /// end with `UNAVAILABLE`. Each stream asks once, so a `None` leaves it no death signal.
+        fn engine_closed(&self) -> Option<watch::Receiver<bool>> {
+            None
+        }
+
+        /// Bumped at every write that may move a record.
+        fn load_signal(&self) -> Option<LoadSignal> {
+            None
+        }
+
+        /// Called only for a batch read live off a publisher socket, never for a replayed batch, a
+        /// snapshot chunk or a `load_only` batch.
+        fn note_engine_progress(&self) {}
+    }
+}
+
+#[cfg(not(feature = "test-util"))]
+pub(crate) use load_source::{LoadSample, LoadSource};
+#[cfg(feature = "test-util")]
+pub use load_source::{LoadSample, LoadSource};
+
+#[cfg(any(test, feature = "test-util"))]
+mod frame_transport {
+    use bytes::Bytes;
+    use futures::future::BoxFuture;
+    use tonic::Status;
+
+    /// Raw multipart ZMQ message frames for live PUB/SUB or DEALER replay hops.
+    pub type FrameMessage = Vec<Bytes>;
+
+    /// Live PUB/SUB frame stream backed by an in-process [`ZmqFrameTransport`].
+    pub trait SubFrameStream: Send {
+        /// Receive `[topic, sequence (8 bytes, big-endian), payload]`; must be cancel-safe
+        /// (dropped when a replay starts or ends) and pend, never err, once exhausted
+        /// (the relay treats `Err` as transient and retries every 100 ms).
+        fn recv(&mut self) -> BoxFuture<'_, Result<FrameMessage, String>>;
+    }
+
+    /// Per-page DEALER replay frame stream backed by an in-process [`ZmqFrameTransport`].
+    pub trait ReplayFrameStream: Send {
+        /// Receive 3 frames (SGLang) or 4 (vLLM), whose last two frames are 8-byte big-endian
+        /// sequence and payload; sequence `[0xff; 8]` ends the page.
+        fn recv(&mut self) -> BoxFuture<'_, Result<FrameMessage, String>>;
+    }
+
+    /// In-process seam replacing `KvEventRelay`'s ZMQ SUB and DEALER replay sockets.
+    pub trait ZmqFrameTransport: Send + Sync + 'static {
+        /// Subscribe applying the `topic` prefix filter (`split_frames` never reads frame 0);
+        /// `Err` is permanent.
+        fn subscribe(
+            &self,
+            endpoint: &str,
+            topic: &str,
+        ) -> BoxFuture<'_, Result<Box<dyn SubFrameStream>, Status>>;
+
+        /// Open one replay page asked from `from`; pending past the page timeout fails the page.
+        fn open_replay(
+            &self,
+            endpoint: &str,
+            from: u64,
+        ) -> BoxFuture<'_, Result<Box<dyn ReplayFrameStream>, String>>;
+    }
+}
+
+#[cfg(any(test, feature = "test-util"))]
+pub use frame_transport::{FrameMessage, ReplayFrameStream, SubFrameStream, ZmqFrameTransport};
+
+#[cfg(any(test, feature = "test-util"))]
+tokio::task_local! {
+    static TASK_TRANSPORT: Arc<dyn ZmqFrameTransport>;
 }
 
 impl LoadSample {
-    pub(crate) fn measured_now(record: common::EngineLoad) -> Self {
+    /// Build a load sample stamped as measured now on Tokio's clock.
+    pub fn measured_now(record: common::EngineLoad) -> Self {
         Self {
             record,
             sampled_at: None,
             measured_at: Some(tokio::time::Instant::now()),
         }
     }
-}
 
-pub(crate) trait LoadSource: Send + Sync {
-    /// `None` while nothing is known (the engine is not up yet); `sample` and `load_only` are the
-    /// relay's to set.
-    fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad>;
-
-    /// `sampled_at` and `measured_at` are `None` for unreported placeholders.
-    fn load_sample(&self, dp_rank: Option<i32>) -> Option<LoadSample> {
-        self.load(dp_rank).map(LoadSample::measured_now)
+    /// Build an unmeasured placeholder load sample (`dp_rank_count = Some(0)`) that accrues no queue
+    /// age.
+    pub fn unmeasured(mut record: common::EngineLoad) -> Self {
+        record.dp_rank_count = Some(0);
+        Self::new(record, None, None)
     }
 
-    /// Called only for a batch read live off a publisher socket, never for a replayed batch, a
-    /// snapshot chunk or a `load_only` batch.
-    fn note_engine_progress(&self) {}
+    /// Build a load sample with explicit sampling and measurement timestamps.
+    pub fn new(
+        record: common::EngineLoad,
+        sampled_at: Option<Instant>,
+        measured_at: Option<tokio::time::Instant>,
+    ) -> Self {
+        Self {
+            record,
+            sampled_at,
+            measured_at,
+        }
+    }
 }
 
 pub(crate) trait RankLoads: Send + Sync {
@@ -613,6 +745,12 @@ pub(crate) trait RankLoads: Send + Sync {
             }
         }
     }
+
+    /// Worker-wide realtime session accounting, when a realtime backend is mounted; `None` on
+    /// unary-only servicers so `EngineLoad.values` remains empty.
+    fn realtime_load(&self) -> Option<crate::realtime::RealtimeAccountingSnapshot> {
+        None
+    }
 }
 
 /// Sets `waiting_uncached_tokens` from `queued`, the queued token-work each wire puts on its
@@ -636,15 +774,33 @@ pub(crate) fn add_queue_age(batch: &mut common::KvEventBatch, at: Option<tokio::
     }
 }
 
+/// Returns `Poll::Pending` once so tonic flushes buffered bytes before polling or sampling the
+/// next load under HTTP/2 backpressure. Load-bearing batches flush after themselves and flush
+/// any buffered unstamped bytes before sampling, while consecutive unstamped batches coalesce
+/// up to tonic's 32 KiB threshold.
+pub(crate) async fn yield_for_flush() {
+    let mut yielded = false;
+    poll_fn(|cx| {
+        if yielded {
+            Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    })
+    .await;
+}
+
 fn ceil_millis(duration: Duration) -> u32 {
     u32::try_from(duration.as_nanos().div_ceil(1_000_000)).unwrap_or(u32::MAX)
 }
 
 /// The relay's load source over a servicer state, held weakly (the relay
 /// outlives the state's last strong holder by nothing it should keep): the
-/// state's [`RankLoads::rank_load`] with the engine link's output silence,
-/// step reporting and prefill backlog on the record, the same way on every
-/// wire.
+/// state's [`RankLoads::rank_load_with_status`] with the engine link's output
+/// silence, step reporting and prefill backlog on the record, the same way on
+/// every wire.
 pub(crate) struct LoadFromState<S>(pub(crate) Weak<S>);
 
 impl<S: RankLoads> LoadSource for LoadFromState<S> {
@@ -667,11 +823,22 @@ impl<S: RankLoads> LoadSource for LoadFromState<S> {
             Some(0)
         };
         record.dp_rank_mask = state.rank_mask();
+        if let Some(realtime) = state.realtime_load() {
+            crate::realtime::append_load_values(&mut record.values, &realtime);
+        }
         Some(LoadSample {
             record,
             sampled_at: reported.map(|sample| sample.received_at),
             measured_at: reported.map(|sample| sample.measured_at),
         })
+    }
+
+    fn engine_closed(&self) -> Option<watch::Receiver<bool>> {
+        self.0.upgrade()?.engine_link().closed()
+    }
+
+    fn load_signal(&self) -> Option<LoadSignal> {
+        Some(self.0.upgrade()?.engine_link().load_signal.clone())
     }
 
     fn note_engine_progress(&self) {
@@ -681,11 +848,21 @@ impl<S: RankLoads> LoadSource for LoadFromState<S> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StampGate {
+    Skip,
+    IfChanged,
+    Always,
+}
+
 pub(crate) struct RankClock {
     last_record: Option<common::EngineLoad>,
     last_sampled_at: Option<Instant>,
     last_sent_at: Option<tokio::time::Instant>,
     idle_heartbeats: u32,
+    trailing_refresh_at: Option<tokio::time::Instant>,
+    /// When the rank was last sampled, and the [`LoadSignal`] version before that sample.
+    read: Option<(tokio::time::Instant, u64)>,
 }
 
 impl RankClock {
@@ -695,7 +872,18 @@ impl RankClock {
             last_sampled_at: None,
             last_sent_at: None,
             idle_heartbeats: 0,
+            trailing_refresh_at: None,
+            read: None,
         }
+    }
+
+    /// Whether a rank with a record has a write that no sample was taken behind, and its last
+    /// sample is [`STAMP_MAX_GAP`] old.
+    fn unread(&self, version: Option<u64>, now: tokio::time::Instant) -> bool {
+        self.last_record.is_some()
+            && self.read.is_some_and(|(at, seen)| {
+                version.is_some_and(|version| version != seen) && now >= at + STAMP_MAX_GAP
+            })
     }
 
     pub(crate) fn due(
@@ -706,17 +894,7 @@ impl RankClock {
         heartbeat_interval: Duration,
         heartbeat_backoff: Duration,
     ) -> bool {
-        let prefill = record
-            .estimated_running_prefill_tokens
-            .zip(record.estimated_prefill_token_rate);
-        let changed = self
-            .last_record
-            .as_ref()
-            .is_none_or(|last| load_changed(last, record))
-            || (sampled_at.is_some()
-                && sampled_at != self.last_sampled_at
-                && prefill
-                    .is_some_and(|(w, r)| w.is_finite() && w > 0.0 && r.is_finite() && r > 0.0));
+        let changed = self.changed_since_sent(record, sampled_at);
         let due_after = self.heartbeat_after(heartbeat_interval, heartbeat_backoff);
         let silent_for = self
             .last_sent_at
@@ -762,11 +940,69 @@ impl RankClock {
         self.last_record = Some(record.clone());
         self.last_sampled_at = sampled_at;
         self.last_sent_at = Some(now);
+        self.trailing_refresh_at = None;
     }
 
-    pub(crate) fn published(&mut self, now: tokio::time::Instant) {
-        self.last_sent_at = Some(now);
+    pub(crate) fn published(&mut self) {
         self.idle_heartbeats = 0;
+    }
+
+    pub(crate) fn schedule_trailing_refresh(&mut self, now: tokio::time::Instant) {
+        self.trailing_refresh_at.get_or_insert(now + STAMP_MAX_GAP);
+    }
+
+    pub(crate) fn trailing_refresh_at(&self) -> Option<tokio::time::Instant> {
+        self.trailing_refresh_at
+    }
+
+    pub(crate) fn take_trailing_refresh_if_due(&mut self, now: tokio::time::Instant) -> bool {
+        if self.trailing_refresh_at.is_some_and(|at| now >= at) {
+            self.trailing_refresh_at = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Whether fewer requests run than the last record says, which restarts the heartbeats.
+    fn freed(&mut self, current: &common::EngineLoad) -> bool {
+        let last = self.last_record.as_ref();
+        let freed = last.is_some_and(|last| last.running_requests > current.running_requests);
+        if freed {
+            self.published();
+        }
+        freed
+    }
+
+    pub(crate) fn stamp_gate(&self, now: tokio::time::Instant) -> StampGate {
+        let Some(at) = self.last_sent_at else {
+            return StampGate::Always;
+        };
+        let elapsed = now.saturating_duration_since(at);
+        if elapsed >= STAMP_MAX_GAP {
+            StampGate::Always
+        } else if elapsed >= STAMP_CHANGE_FLOOR {
+            StampGate::IfChanged
+        } else {
+            StampGate::Skip
+        }
+    }
+
+    pub(crate) fn changed_since_sent(
+        &self,
+        current: &common::EngineLoad,
+        sampled_at: Option<Instant>,
+    ) -> bool {
+        let prefill = current
+            .estimated_running_prefill_tokens
+            .zip(current.estimated_prefill_token_rate);
+        self.last_record
+            .as_ref()
+            .is_none_or(|last| load_changed(last, current))
+            || (sampled_at.is_some()
+                && sampled_at != self.last_sampled_at
+                && prefill
+                    .is_some_and(|(w, r)| w.is_finite() && w > 0.0 && r.is_finite() && r > 0.0))
     }
 }
 
@@ -797,6 +1033,35 @@ pub(crate) fn load_changed(last: &common::EngineLoad, current: &common::EngineLo
         || last.prefill_pending_tokens != current.prefill_pending_tokens
         || last.dp_rank_count != current.dp_rank_count
         || last.dp_rank_mask != current.dp_rank_mask
+        || values_changed(&last.values, &current.values)
+}
+
+/// Compare named values by `(name, unit, value)` ignoring `age_ms`; applies a dead-band to
+/// `realtime_buffered_bytes` and `realtime_backlog_ms` while comparing count gauges exactly.
+pub(crate) fn values_changed(last: &[common::NamedValue], current: &[common::NamedValue]) -> bool {
+    last.len() != current.len()
+        || last.iter().zip(current).any(|(prev, next)| {
+            if prev.name != next.name || prev.unit != next.unit {
+                return true;
+            }
+            match prev.name.as_str() {
+                crate::realtime::LOAD_VALUE_BUFFERED_BYTES => {
+                    crate::realtime::metric_crossed_deadband(
+                        prev.value,
+                        next.value,
+                        crate::realtime::LOAD_BUFFERED_BYTES_ABS_STEP as f64,
+                        crate::realtime::LOAD_BUFFERED_BYTES_FLOOR as f64,
+                    )
+                }
+                crate::realtime::LOAD_VALUE_BACKLOG_MS => crate::realtime::metric_crossed_deadband(
+                    prev.value,
+                    next.value,
+                    crate::realtime::LOAD_BACKLOG_MS_ABS_STEP as f64,
+                    crate::realtime::LOAD_BACKLOG_MS_FLOOR as f64,
+                ),
+                _ => prev.value.to_bits() != next.value.to_bits(),
+            }
+        })
 }
 
 /// Ignore rate noise while publishing meaningful absolute or relative movement.
@@ -880,6 +1145,28 @@ pub struct RelayCounts {
     pub live_duplicates: u64,
 }
 
+impl RelayCounts {
+    fn add_rank(&mut self, other: &Self) {
+        self.relayed += other.relayed;
+        self.undecodable_batches += other.undecodable_batches;
+        self.publisher_gaps += other.publisher_gaps;
+        self.gap_batches_recovered += other.gap_batches_recovered;
+        self.gap_batches_lost = self.gap_batches_lost.saturating_add(other.gap_batches_lost);
+        self.unknown_before_start = self
+            .unknown_before_start
+            .saturating_add(other.unknown_before_start);
+        self.primed_batches += other.primed_batches;
+        self.publisher_restarts += other.publisher_restarts;
+        self.live_duplicates += other.live_duplicates;
+    }
+}
+
+const EVENT_ID_CHUNK: u64 = 1_024;
+
+/// 128-byte alignment keeps each rank's mutex off adjacent ranks' cache lines.
+#[repr(align(128))]
+struct CachePadded<T>(T);
+
 struct RankRecord {
     history: History,
     cursor: Option<u64>,
@@ -890,10 +1177,12 @@ struct RankRecord {
     /// Unrecovered sequences since incarnation start or last clear.
     unknown_before: u64,
     /// What a replay relayed past the last live batch: the publisher's live
-    /// copies of those sequences may still be queued on the socket (the
-    /// start replay pages on to the engine's newest batch while the socket
-    /// is not read), and are duplicates, not a restart.
+    /// copies of those sequences may still be unread or held (the start
+    /// replay pages on to the engine's newest batch before they are
+    /// admitted), and are duplicates, not a restart.
     replayed_ahead: Option<ReplayedAhead>,
+    counts: RelayCounts,
+    wire: WireCounts,
 }
 
 /// The sequences a replay relayed past the last live batch of a rank, each with its payload's
@@ -950,19 +1239,36 @@ impl PayloadDigest {
     }
 }
 
-struct Shared {
-    /// Per source, in [`RelayConfig::sources`] order.
-    ranks: Vec<RankRecord>,
+fn next_incarnation(previous: u64) -> u64 {
+    use std::hash::BuildHasher;
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    loop {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let id = RandomState::new().hash_one((seq, previous));
+        if id != 0 && id != previous {
+            return id;
+        }
+    }
+}
+
+#[derive(Default)]
+struct GlobalState {
     state: LiveState,
     /// Counts the publishers' restarts; a rank's sequences compare within one.
     generation: u64,
+    /// Non-zero publisher incarnation stamped on batches; changes on relay start or restart.
+    incarnation: u64,
     counts: RelayCounts,
-    wire: Vec<WireCounts>,
-    /// A publisher task reserves its batch's run here and numbers the events off the lock.
-    event_id: u64,
     failed: Option<String>,
     subscribed: usize,
     snapshot_build: Weak<SnapshotBuild>,
+}
+
+/// Lock order is strictly `global` before `ranks[0] -> ranks[1] -> ... -> ranks[N - 1]`.
+struct RelayCore {
+    global: CachePadded<parking_lot::Mutex<GlobalState>>,
+    ranks: Box<[CachePadded<parking_lot::Mutex<RankRecord>>]>,
+    event_id: CachePadded<AtomicU64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1006,6 +1312,8 @@ impl RankRecord {
             started_at: None,
             unknown_before: 0,
             replayed_ahead: None,
+            counts: RelayCounts::default(),
+            wire: WireCounts::default(),
         }
     }
 
@@ -1017,13 +1325,15 @@ impl RankRecord {
         let Some(last) = self.cursor else {
             return Admission::Accept;
         };
-        if seq == last + 1 {
-            return Admission::Accept;
-        }
-        if seq > last + 1 {
-            return Admission::Gap {
-                from: last + 1,
-                to: seq - 1,
+        if seq > last {
+            let next = last + 1;
+            return if seq == next {
+                Admission::Accept
+            } else {
+                Admission::Gap {
+                    from: next,
+                    to: seq - 1,
+                }
             };
         }
         let restart = |reason| Admission::Restart { reason, last };
@@ -1072,44 +1382,162 @@ impl RankRecord {
     }
 }
 
-impl Shared {
-    fn restart_rank(&mut self, index: usize, dp_rank: Option<i32>) -> u64 {
-        self.generation += 1;
-        let record = &mut self.ranks[index];
+impl RelayCore {
+    fn new(ranks: usize, history_batches: usize, history_bytes: usize) -> Self {
+        let make = |_| {
+            CachePadded(parking_lot::Mutex::new(RankRecord::new(
+                history_batches,
+                history_bytes,
+            )))
+        };
+        Self {
+            global: CachePadded(parking_lot::Mutex::new(GlobalState {
+                incarnation: next_incarnation(0),
+                ..Default::default()
+            })),
+            ranks: (0..ranks).map(make).collect(),
+            event_id: CachePadded(AtomicU64::new(0)),
+        }
+    }
+
+    fn global(&self) -> MutexGuard<'_, GlobalState> {
+        self.global.0.lock()
+    }
+
+    fn rank(&self, index: usize) -> MutexGuard<'_, RankRecord> {
+        self.ranks[index].0.lock()
+    }
+
+    fn lock_all(&self) -> AllRanks<'_> {
+        let global = self.global();
+        let ranks = self.ranks.iter().map(|rank| rank.0.lock()).collect();
+        AllRanks { global, ranks }
+    }
+
+    fn reserve_event_ids(&self, range: &mut (u64, u64), count: u64) -> u64 {
+        if range.1.saturating_sub(range.0) < count {
+            let take = count.max(EVENT_ID_CHUNK);
+            range.0 = self.event_id.0.fetch_add(take, Ordering::Relaxed);
+            range.1 = range.0 + take;
+        }
+        let first = range.0;
+        range.0 += count;
+        first
+    }
+
+    fn restart_rank(&self, index: usize, dp_rank: Option<i32>) -> u64 {
+        let mut global = self.global();
+        let mut record = self.rank(index);
+        global.generation += 1;
+        global.incarnation = next_incarnation(global.incarnation);
+        let generation = global.generation;
         record.history.clear();
         record.cursor = None;
         record.started_at = None;
         record.unknown_before = 0;
         record.replayed_ahead = None;
-        self.state.clear_rank(dp_rank);
-        self.counts.publisher_restarts += 1;
-        self.generation
+        global.state.clear_rank(dp_rank);
+        record.counts.publisher_restarts += 1;
+        generation
     }
 
-    fn lose_range(&mut self, index: usize, dp_rank: Option<i32>, from: u64, to: u64) {
-        if to < from {
+    /// Sent under the lock subscribers join under, so each is refused or reads the failure. Only
+    /// the first failure is kept: a later one may be its consequence.
+    fn fail(&self, live: &broadcast::Sender<Live>, error: String) {
+        let mut global = self.global();
+        if global.failed.is_some() {
             return;
         }
+        global.failed = Some(error.clone());
+        let _ = live.send(Live::Failed(error));
+    }
+
+    fn counts(&self) -> RelayCounts {
+        let mut total = self.global().counts.clone();
+        for rank in &self.ranks {
+            total.add_rank(&rank.0.lock().counts);
+        }
+        total
+    }
+
+    fn wire_counts(&self) -> WireCounts {
+        let mut total = WireCounts::default();
+        for rank in &self.ranks {
+            total.add(&rank.0.lock().wire);
+        }
+        total
+    }
+
+    fn log_summary(&self, label: &str) {
+        if !tracing::enabled!(tracing::Level::INFO) {
+            return;
+        }
+        let (live_blocks, live_entries) = {
+            let g = self.global();
+            (g.state.blocks(), g.state.entries())
+        };
+        info!(
+            endpoint = %label,
+            counts = ?self.counts(),
+            wire = ?self.wire_counts(),
+            live_blocks,
+            live_entries,
+            "KV event relay summary"
+        );
+    }
+}
+
+impl GlobalState {
+    fn lose_range(
+        &mut self,
+        record: &mut RankRecord,
+        dp_rank: Option<i32>,
+        from: u64,
+        to: u64,
+    ) -> bool {
+        if to < from {
+            return false;
+        }
         let lost = (to - from).saturating_add(1);
-        let record = &mut self.ranks[index];
         record.history.push_lost_range(from, to);
         record.cursor = Some(to);
         record.unknown_before = record.unknown_before.saturating_add(lost);
-        self.counts.gap_batches_lost += lost;
-        if lost > GAP_CLEAR_THRESHOLD {
+        record.counts.gap_batches_lost = record.counts.gap_batches_lost.saturating_add(lost);
+        let cleared = lost > GAP_CLEAR_THRESHOLD;
+        if cleared {
             self.state.clear_rank(dp_rank);
         }
         self.snapshot_build = Weak::new();
+        cleared
     }
+}
 
-    /// Every source's normalizer counters summed.
-    fn wire_counts(&self) -> WireCounts {
-        self.wire
-            .iter()
-            .fold(WireCounts::default(), |mut total, counts| {
-                total.add(counts);
-                total
-            })
+struct AllRanks<'a> {
+    global: MutexGuard<'a, GlobalState>,
+    ranks: Vec<MutexGuard<'a, RankRecord>>,
+}
+
+impl Deref for AllRanks<'_> {
+    type Target = GlobalState;
+
+    fn deref(&self) -> &GlobalState {
+        &self.global
+    }
+}
+
+impl DerefMut for AllRanks<'_> {
+    fn deref_mut(&mut self) -> &mut GlobalState {
+        &mut self.global
+    }
+}
+
+impl AllRanks<'_> {
+    fn total_counts(&self) -> RelayCounts {
+        let mut total = self.global.counts.clone();
+        for record in &self.ranks {
+            total.add_rank(&record.counts);
+        }
+        total
     }
 
     fn relayed_anything(&self) -> bool {
@@ -1137,7 +1565,9 @@ impl Shared {
     }
 
     fn unknown_before(&self) -> u64 {
-        self.ranks.iter().map(RankRecord::unknown_before).sum()
+        self.ranks
+            .iter()
+            .fold(0, |total, rank| total.saturating_add(rank.unknown_before()))
     }
 
     fn oldest(&self) -> Option<u64> {
@@ -1146,12 +1576,6 @@ impl Shared {
             .filter_map(|record| record.history.oldest())
             .min()
     }
-}
-
-/// The relay's lock. A `parking_lot` mutex, so a snapshot copy can hand it
-/// over fairly between its steps ([`MutexGuard::unlock_fair`]).
-fn lock(shared: &parking_lot::Mutex<Shared>) -> MutexGuard<'_, Shared> {
-    shared.lock()
 }
 
 #[derive(Clone)]
@@ -1165,6 +1589,33 @@ fn relay_down(endpoint: &str, error: &str) -> Status {
     Status::failed_precondition(format!(
         "SubscribeKvEvents: the relay for {endpoint} is down: {error}"
     ))
+}
+
+pub(crate) fn engine_not_alive() -> Status {
+    Status::unavailable("engine is not alive")
+}
+
+pub(crate) fn is_engine_dead(closed: Option<&watch::Receiver<bool>>) -> bool {
+    closed.is_some_and(|rx| *rx.borrow())
+}
+
+pub(crate) async fn engine_dead(closed: &mut Option<watch::Receiver<bool>>) {
+    if let Some(rx) = closed.as_mut() {
+        if rx.wait_for(|&dead| dead).await.is_ok() {
+            return;
+        }
+        *closed = None;
+    }
+    std::future::pending::<()>().await;
+}
+
+/// Waits until [`RankClock::unread`] holds for the rank with the `oldest` read.
+async fn loads_moved(signal: Option<&LoadSignal>, oldest: Option<(tokio::time::Instant, u64)>) {
+    let Some((signal, (at, seen))) = signal.zip(oldest) else {
+        return std::future::pending().await;
+    };
+    signal.changed(seen).await;
+    tokio::time::sleep_until(at + STAMP_MAX_GAP).await;
 }
 
 /// The receiver count is exact because the send reads it under the lock in which subscribe adds a
@@ -1210,15 +1661,85 @@ impl LiveBatch {
     }
 }
 
+/// Subscribers must take a `watch::Receiver` via `subscribe` before their first `installed_at`
+/// check so a concurrent `set` wakes them; `set` ignores a send error (no open subscriber).
+struct LoadSourceSlot {
+    source: OnceLock<(Arc<dyn LoadSource>, tokio::time::Instant)>,
+    installed: watch::Sender<()>,
+}
+
+impl LoadSourceSlot {
+    fn new() -> Self {
+        Self {
+            source: OnceLock::new(),
+            installed: watch::channel(()).0,
+        }
+    }
+
+    fn get(&self) -> Option<&Arc<dyn LoadSource>> {
+        self.source.get().map(|(source, _)| source)
+    }
+
+    fn note_engine_progress(&self) {
+        if let Some(source) = self.get() {
+            source.note_engine_progress();
+        }
+    }
+
+    fn installed_at(&self) -> Option<tokio::time::Instant> {
+        self.source.get().map(|(_, at)| *at)
+    }
+
+    fn subscribe(&self) -> watch::Receiver<()> {
+        self.installed.subscribe()
+    }
+
+    fn set(&self, source: Arc<dyn LoadSource>) -> bool {
+        let at = tokio::time::Instant::now();
+        let ok = self.source.set((source, at)).is_ok();
+        if ok {
+            self.installed.send_replace(());
+        }
+        ok
+    }
+}
+
+struct RevocableLoadSource(Arc<dyn LoadSource>, Arc<AtomicBool>);
+
+impl LoadSource for RevocableLoadSource {
+    fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+        (!self.1.load(Ordering::Acquire)).then(|| self.0.load(dp_rank))?
+    }
+
+    fn load_sample(&self, dp_rank: Option<i32>) -> Option<LoadSample> {
+        (!self.1.load(Ordering::Acquire)).then(|| self.0.load_sample(dp_rank))?
+    }
+
+    fn engine_closed(&self) -> Option<watch::Receiver<bool>> {
+        (!self.1.load(Ordering::Acquire)).then(|| self.0.engine_closed())?
+    }
+
+    fn load_signal(&self) -> Option<LoadSignal> {
+        (!self.1.load(Ordering::Acquire)).then(|| self.0.load_signal())?
+    }
+
+    fn note_engine_progress(&self) {
+        let _ = (!self.1.load(Ordering::Acquire)).then(|| self.0.note_engine_progress());
+    }
+}
+
 /// One engine's KV-event relay: the publisher subscriptions (one per rank), their histories and the
 /// live channel its subscribers read.
 pub struct KvEventRelay {
     config: Arc<RelayConfig>,
-    shared: Arc<parking_lot::Mutex<Shared>>,
+    shared: Arc<RelayCore>,
     live: broadcast::Sender<Live>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     prime_requests: Vec<Arc<Notify>>,
-    load_source: Arc<OnceLock<Arc<dyn LoadSource>>>,
+    load_source: Arc<LoadSourceSlot>,
+    load_revoked: Arc<AtomicBool>,
+    #[cfg(any(test, feature = "test-util"))]
+    transport: Option<Arc<dyn ZmqFrameTransport>>,
 }
 
 impl Drop for KvEventRelay {
@@ -1231,13 +1752,14 @@ impl Drop for KvEventRelay {
         {
             task.abort();
         }
-        let counts = self.counts();
-        let shared = lock(&self.shared);
+        let wire = self.shared.wire_counts();
+        let shared = self.shared.lock_all();
+        let counts = shared.total_counts();
         info!(
             endpoint = %self.config.label(),
             ranks = self.config.sources.len(),
             ?counts,
-            wire = ?shared.wire_counts(),
+            ?wire,
             window = shared.window(),
             holes = shared.holes(),
             bytes = shared.bytes(),
@@ -1252,43 +1774,95 @@ impl Drop for KvEventRelay {
 impl KvEventRelay {
     /// A config without any source is a caller bug.
     pub fn new(config: RelayConfig) -> Arc<Self> {
+        Self::new_with_capacity(config, live_channel_capacity())
+    }
+
+    /// Create a relay with a custom live broadcast channel capacity; panics if `capacity` is `0`.
+    #[cfg(feature = "test-util")]
+    pub fn with_live_channel_capacity(config: RelayConfig, capacity: usize) -> Arc<Self> {
+        Self::new_with_capacity(config, capacity)
+    }
+
+    /// Create a relay backed by an in-process [`ZmqFrameTransport`] instead of ZMQ sockets.
+    /// `None` keeps the default live channel capacity; `Some(0)` panics.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn with_transport(
+        config: RelayConfig,
+        live_capacity: Option<usize>,
+        transport: Arc<dyn ZmqFrameTransport>,
+    ) -> Arc<Self> {
+        Self::build(
+            config,
+            live_capacity.unwrap_or_else(live_channel_capacity),
+            Some(transport),
+        )
+    }
+
+    fn new_with_capacity(config: RelayConfig, live_capacity: usize) -> Arc<Self> {
+        Self::build(
+            config,
+            live_capacity,
+            #[cfg(any(test, feature = "test-util"))]
+            None,
+        )
+    }
+
+    fn build(
+        config: RelayConfig,
+        live_capacity: usize,
+        #[cfg(any(test, feature = "test-util"))] transport: Option<Arc<dyn ZmqFrameTransport>>,
+    ) -> Arc<Self> {
         assert!(
             !config.sources.is_empty(),
             "a KV event relay needs at least one rank source"
         );
-        let (live, _) = broadcast::channel(live_channel_capacity());
-        let ranks = config
-            .sources
-            .iter()
-            .map(|_| RankRecord::new(config.history_batches, config.history_bytes))
-            .collect();
+        let (live, _) = broadcast::channel(live_capacity);
+        let shared = Arc::new(RelayCore::new(
+            config.sources.len(),
+            config.history_batches,
+            config.history_bytes,
+        ));
         let prime_requests = config
             .sources
             .iter()
             .map(|_| Arc::new(Notify::new()))
             .collect();
         Arc::new(Self {
-            shared: Arc::new(parking_lot::Mutex::new(Shared {
-                ranks,
-                state: LiveState::new(),
-                generation: 0,
-                counts: RelayCounts::default(),
-                wire: vec![WireCounts::default(); config.sources.len()],
-                event_id: 0,
-                failed: None,
-                subscribed: 0,
-                snapshot_build: Weak::new(),
-            })),
+            shared,
             config: Arc::new(config),
             live,
             tasks: Mutex::new(Vec::new()),
             prime_requests,
-            load_source: Arc::new(OnceLock::new()),
+            load_source: Arc::new(LoadSourceSlot::new()),
+            load_revoked: Arc::new(AtomicBool::new(false)),
+            #[cfg(any(test, feature = "test-util"))]
+            transport,
         })
     }
 
+    #[cfg(all(test, not(feature = "test-util")))]
     pub(crate) fn set_load_source(&self, source: Arc<dyn LoadSource>) {
         let _ = self.load_source.set(source);
+    }
+
+    /// Install the relay's load source once; returns `true` if installed or `false` if already set.
+    #[cfg(feature = "test-util")]
+    pub fn set_load_source(&self, source: Arc<dyn LoadSource>) -> bool {
+        self.load_source.set(source)
+    }
+
+    pub(crate) fn bind_load_source(&self, source: Arc<dyn LoadSource>) -> bool {
+        let src = Arc::new(RevocableLoadSource(source, Arc::clone(&self.load_revoked)));
+        !self.load_revoked.load(Ordering::Acquire) && self.load_source.set(src)
+    }
+
+    pub(crate) fn revoke_load_source(&self) {
+        self.load_revoked.store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn load_for_test(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+        self.load_source.get()?.load(dp_rank)
     }
 
     pub(crate) fn for_publisher(
@@ -1312,22 +1886,26 @@ impl KvEventRelay {
     }
 
     pub fn counts(&self) -> RelayCounts {
-        lock(&self.shared).counts.clone()
+        self.shared.counts()
+    }
+
+    pub fn incarnation(&self) -> u64 {
+        self.shared.global().incarnation
     }
 
     #[cfg(test)]
     pub(crate) fn wire_counts(&self) -> WireCounts {
-        lock(&self.shared).wire_counts()
+        self.shared.wire_counts()
     }
 
     #[cfg(test)]
     pub(crate) fn live_ranks(&self) -> usize {
-        lock(&self.shared).state.ranks()
+        self.shared.global().state.ranks()
     }
 
     #[cfg(test)]
     fn preload(&self, batches: impl IntoIterator<Item = common::KvEventBatch>) {
-        let mut shared = lock(&self.shared);
+        let mut global = self.shared.global();
         for batch in batches {
             let sequence = batch.sequence_number;
             let index = self
@@ -1336,7 +1914,7 @@ impl KvEventRelay {
                 .iter()
                 .position(|source| Some(source.rank) == batch.dp_rank)
                 .unwrap_or(0);
-            let record = &mut shared.ranks[index];
+            let mut record = self.shared.rank(index);
             record.history.push(sequence, EncodedBatch::new(&batch));
             if record.started_at.is_none() {
                 record.started_at = Some(sequence);
@@ -1345,8 +1923,8 @@ impl KvEventRelay {
             if clears_rank(&batch) {
                 record.unknown_before = 0;
             }
-            shared.state.apply(&batch);
-            shared.counts.relayed += 1;
+            global.state.apply(&batch);
+            record.counts.relayed += 1;
         }
     }
 
@@ -1373,15 +1951,15 @@ impl KvEventRelay {
         if !started {
             return true;
         }
-        let shared = lock(&self.shared);
-        shared.failed.is_some() || shared.subscribed == self.config.sources.len()
+        let global = self.shared.global();
+        global.failed.is_some() || global.subscribed == self.config.sources.len()
     }
 
     /// Starts one subscription task per rank's publisher, unless they are still running or the
     /// relay has failed.
     pub fn start(&self) {
         let mut tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
-        if tasks.iter().any(|task| !task.is_finished()) || lock(&self.shared).failed.is_some() {
+        if tasks.iter().any(|task| !task.is_finished()) || self.shared.global().failed.is_some() {
             return;
         }
         tasks.clear();
@@ -1391,11 +1969,21 @@ impl KvEventRelay {
             let live = self.live.clone();
             let prime_request = Arc::clone(prime_request);
             let load_source = Arc::clone(&self.load_source);
+            let task = run_or_fail(config, index, shared, live, prime_request, load_source);
             #[expect(
                 clippy::disallowed_methods,
                 reason = "the publisher subscription outlives any one RPC; aborted when the relay drops"
             )]
-            let handle = tokio::spawn(run(config, index, shared, live, prime_request, load_source));
+            let handle = {
+                #[cfg(any(test, feature = "test-util"))]
+                if let Some(transport) = self.transport.clone() {
+                    tokio::spawn(TASK_TRANSPORT.scope(transport, task))
+                } else {
+                    tokio::spawn(task)
+                }
+                #[cfg(not(any(test, feature = "test-util")))]
+                tokio::spawn(task)
+            };
             tasks.push(handle);
         }
     }
@@ -1406,21 +1994,45 @@ impl KvEventRelay {
         &self,
         request: common::SubscribeKvEventsRequest,
     ) -> Result<BoxStream<common::KvEventBatch>, Status> {
+        let source_installed = self.load_source.subscribe();
+        let initial_source = self.load_source.get();
+        let engine_closed = initial_source.and_then(|source| source.engine_closed());
+        if is_engine_dead(engine_closed.as_ref()) {
+            return Err(engine_not_alive());
+        }
         self.start();
         let cursor = request.start_sequence_number;
+        let requested_incarnation = request.publisher_incarnation;
         let records_before_first_batch = request.load_records_before_first_batch;
         let label = self.config.label();
         // Declared before the lock's guard, so dropped after it.
         let mut rejected_build = None;
-        let (rx, generation, serve) = {
-            let mut shared = lock(&self.shared);
+        let (rx, generation, incarnation, serve) = {
+            let mut shared = self.shared.lock_all();
             if let Some(error) = &shared.failed {
                 return Err(relay_down(label, error));
+            }
+            if requested_incarnation != 0 && requested_incarnation != shared.incarnation {
+                shared.counts.out_of_range += 1;
+                let message = format!(
+                    "SubscribeKvEvents: publisher incarnation {requested_incarnation} does not \
+                     match current incarnation {} at {label}: the publisher restarted; \
+                     resubscribe from zero",
+                    shared.incarnation
+                );
+                info!(
+                    counts = ?shared.total_counts(),
+                    window = shared.window(),
+                    holes = shared.holes(),
+                    "{message}"
+                );
+                return Err(Status::out_of_range(message));
             }
             // Subscribed under the lock that relays: no batch lands between the history read below
             // and the live stream, and every later batch counts this receiver.
             let rx = self.live.subscribe();
             let generation = shared.generation;
+            let incarnation = shared.incarnation;
             let serve = if cursor == 0 {
                 if shared.complete_from_start() {
                     shared.counts.served_from_history += 1;
@@ -1507,7 +2119,7 @@ impl KvEventRelay {
                      or a state snapshot",
                     self.config.sources.len()
                 );
-                info!(counts = ?shared.counts, "{message}");
+                info!(counts = ?shared.total_counts(), "{message}");
                 return Err(Status::out_of_range(message));
             } else {
                 let Some((source, record)) = self.config.sources.first().zip(shared.ranks.first())
@@ -1550,7 +2162,7 @@ impl KvEventRelay {
                             ),
                         };
                         info!(
-                            counts = ?shared.counts,
+                            counts = ?shared.total_counts(),
                             window = shared.window(),
                             holes = shared.holes(),
                             "{message}"
@@ -1559,7 +2171,7 @@ impl KvEventRelay {
                     }
                 }
             };
-            (rx, generation, serve)
+            (rx, generation, incarnation, serve)
         };
         let (replay, sent, snapshot) = match serve {
             Serve::History { batches, last_sent } => {
@@ -1597,8 +2209,11 @@ impl KvEventRelay {
         let subscriber = Subscriber {
             snapshot,
             replay: replay.into(),
+            refilled: false,
+            pending_live: None,
             rx,
             generation,
+            incarnation,
             sent,
             ranks: self
                 .config
@@ -1609,7 +2224,10 @@ impl KvEventRelay {
             shared: Arc::clone(&self.shared),
             endpoint: label.to_string(),
             done: false,
-            source: self.load_source.get().cloned(),
+            source: Arc::clone(&self.load_source),
+            source_installed,
+            engine_closed,
+            engine_closed_checked: initial_source.is_some(),
             records_before_first_batch,
             load_tick: self.config.load_tick,
             heartbeat_interval: self.config.heartbeat_interval,
@@ -1620,10 +2238,15 @@ impl KvEventRelay {
                 .iter()
                 .map(|_| RankClock::new())
                 .collect(),
-            next_tick: tokio::time::Instant::now() + self.config.load_tick,
+            subscribed_at: tokio::time::Instant::now(),
+            next_tick: None,
+            tick_sleep: None,
             due: VecDeque::new(),
+            prefer_live: false,
             sample: 0,
             last_telemetry_at: BTreeMap::new(),
+            yield_before_next: false,
+            has_unstamped_buffered: false,
         };
         Ok(Box::pin(stream::unfold(
             subscriber,
@@ -1636,7 +2259,7 @@ impl KvEventRelay {
     /// A refused build goes to `rejected`, dropped after the lock as it may be the last reference.
     fn join_snapshot(
         &self,
-        shared: &Shared,
+        shared: &AllRanks<'_>,
         rejected: &mut Option<Arc<SnapshotBuild>>,
     ) -> Option<(Arc<SnapshotBuild>, Vec<EncodedBatch>)> {
         let build = shared.snapshot_build.upgrade()?;
@@ -1649,7 +2272,7 @@ impl KvEventRelay {
         }
     }
 
-    fn since_cut(&self, shared: &Shared, build: &SnapshotBuild) -> Option<Vec<EncodedBatch>> {
+    fn since_cut(&self, shared: &AllRanks<'_>, build: &SnapshotBuild) -> Option<Vec<EncodedBatch>> {
         let failed = match &*build.built.borrow() {
             Some(built) => built.is_err(),
             // A build whose sender is gone without an outcome stopped.
@@ -1684,7 +2307,7 @@ struct SnapshotBuild {
 type Built = Result<Arc<SnapshotChunks>, String>;
 
 struct PendingCopy {
-    shared: Arc<parking_lot::Mutex<Shared>>,
+    shared: Arc<RelayCore>,
     copy: Option<SnapshotCopy>,
     build: Weak<SnapshotBuild>,
     done: watch::Sender<Option<Built>>,
@@ -1698,7 +2321,7 @@ impl Drop for PendingCopy {
     fn drop(&mut self) {
         if let Some(copy) = self.copy.take() {
             // Dropped after the lock is released.
-            let retired = lock(&self.shared).state.abandon_snapshot(&copy);
+            let retired = self.shared.global().state.abandon_snapshot(&copy);
             drop(retired);
         }
     }
@@ -1712,13 +2335,9 @@ impl PendingCopy {
             }
             Ok(None) => {}
             Err(panic) => {
-                let reason = panic
-                    .downcast_ref::<&str>()
-                    .map(|reason| (*reason).to_string())
-                    .or_else(|| panic.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "a panic without a message".to_string());
+                let reason = panic_reason(panic.as_ref());
                 {
-                    let mut shared = lock(&self.shared);
+                    let mut shared = self.shared.global();
                     shared.counts.snapshots_failed += 1;
                     // Under the lock joins are decided under: no subscriber
                     // joins the failed build after this.
@@ -1743,7 +2362,7 @@ impl PendingCopy {
         let (mut steps, mut longest_hold) = (0u64, Duration::ZERO);
         loop {
             let copy = self.copy.as_mut()?;
-            let mut shared = lock(&self.shared);
+            let mut shared = self.shared.global();
             if self.build.strong_count() == 0 {
                 let retired = shared.state.abandon_snapshot(copy);
                 shared.counts.snapshots_abandoned += 1;
@@ -1777,7 +2396,7 @@ impl PendingCopy {
             copied();
         }
         let Some(build) = self.build.upgrade() else {
-            lock(&self.shared).counts.snapshots_abandoned += 1;
+            self.shared.global().counts.snapshots_abandoned += 1;
             info!(
                 endpoint = %self.endpoint,
                 steps,
@@ -1825,7 +2444,7 @@ enum SnapshotPhase {
     None,
     Building(Arc<SnapshotBuild>),
     Serving {
-        _build: Arc<SnapshotBuild>,
+        build: Arc<SnapshotBuild>,
         chunks: Arc<SnapshotChunks>,
         next: u32,
     },
@@ -1843,39 +2462,60 @@ type Item = Result<common::KvEventBatch, Status>;
 struct Subscriber {
     snapshot: SnapshotPhase,
     replay: VecDeque<EncodedBatch>,
+    /// `replay` holds a lag refill: its batches are old by this subscriber's own delay, so the
+    /// refill adds no mark of its own (a batch taken from the engine's replay keeps its mark).
+    refilled: bool,
+    pending_live: Option<common::KvEventBatch>,
     rx: broadcast::Receiver<Live>,
     /// A lag refill refuses to bridge across a restart even if a new incarnation filled `history`
     /// past `sent`.
     generation: u64,
+    incarnation: u64,
     sent: BTreeMap<Option<i32>, u64>,
     ranks: Vec<i32>,
-    shared: Arc<parking_lot::Mutex<Shared>>,
+    shared: Arc<RelayCore>,
     endpoint: String,
     done: bool,
-    source: Option<Arc<dyn LoadSource>>,
+    source: Arc<LoadSourceSlot>,
+    source_installed: watch::Receiver<()>,
+    engine_closed: Option<watch::Receiver<bool>>,
+    engine_closed_checked: bool,
     records_before_first_batch: bool,
     load_tick: Duration,
     heartbeat_interval: Duration,
     heartbeat_backoff: Duration,
     /// A rank's `load_only` batch repeats the rank's last sequence in `sent`.
     clocks: Vec<RankClock>,
-    /// A deadline that stands across batches, so a rank that publishes faster than the tick cannot
-    /// keep the other ranks' records waiting.
-    next_tick: tokio::time::Instant,
+    subscribed_at: tokio::time::Instant,
+    /// Standing `load_tick` deadline across batches so a busy rank cannot starve other ranks.
+    next_tick: Option<tokio::time::Instant>,
+    /// Reused timer set to the earlier of `next_tick` and any rank's trailing refresh.
+    tick_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     due: VecDeque<(common::KvEventBatch, Option<tokio::time::Instant>)>,
+    /// Alternates biased `select!` order after each due-heartbeat round so slow subscribers still
+    /// observe queued live KV events/failures while overdue heartbeats cannot be starved.
+    prefer_live: bool,
     sample: u64,
     last_telemetry_at: BTreeMap<Option<i32>, tokio::time::Instant>,
+    yield_before_next: bool,
+    has_unstamped_buffered: bool,
 }
 
 enum Waited {
     Live(Result<Live, broadcast::error::RecvError>),
-    Tick,
+    Tick(tokio::time::Instant),
+    EngineDead,
 }
 
 enum RefillRefused {
     Failed(String),
     Restarted(u64),
     Behind,
+}
+
+enum Stamped {
+    Ready(common::KvEventBatch),
+    Deferred(common::KvEventBatch),
 }
 
 impl Subscriber {
@@ -1888,27 +2528,73 @@ impl Subscriber {
         )))
     }
 
-    fn stamped(&mut self, mut batch: common::KvEventBatch) -> common::KvEventBatch {
+    async fn stamped(&mut self, mut batch: common::KvEventBatch) -> Stamped {
+        batch.publisher_incarnation = self.incarnation;
+        if self.source.get().is_none() {
+            return Stamped::Ready(batch);
+        }
         let now = tokio::time::Instant::now();
         let rank = batch.dp_rank;
-        let current = self.current(rank);
-        let (sampled_at, measured_at) = current.as_ref().map_or((None, None), |sample| {
-            (sample.sampled_at, sample.measured_at)
-        });
-        batch.load = current.map(|sample| self.record(rank, sample.record, false, now));
         let index = self.ranks.iter().position(|&known| Some(known) == rank);
-        if let Some(clock) = index.and_then(|index| self.clocks.get_mut(index)) {
-            clock.published(now);
-            if let Some(record) = &batch.load {
-                clock.sent(record, sampled_at, now);
+        if let Some(clock) = index.and_then(|i| self.clocks.get_mut(i)) {
+            if clock.stamp_gate(now) == StampGate::Skip {
+                clock.published();
+                clock.schedule_trailing_refresh(now);
+                return Stamped::Ready(batch);
             }
         }
-        add_queue_age(&mut batch, measured_at);
-        batch
+        if self.has_unstamped_buffered {
+            self.has_unstamped_buffered = false;
+            yield_for_flush().await;
+            return Stamped::Deferred(batch);
+        }
+        let sample = self.current(index, rank);
+        let stamped_at = tokio::time::Instant::now();
+        if self.queue_overdue_refreshes(rank).await {
+            return Stamped::Deferred(batch);
+        }
+        if let Some(clock) = index.and_then(|i| self.clocks.get_mut(i)) {
+            clock.published();
+        }
+        let Some(sample) = sample else {
+            return Stamped::Ready(batch);
+        };
+        if let Some(clock) = index.and_then(|i| self.clocks.get_mut(i)) {
+            if clock.stamp_gate(stamped_at) == StampGate::IfChanged
+                && !clock.changed_since_sent(&sample.record, sample.sampled_at)
+            {
+                clock.schedule_trailing_refresh(now);
+                return Stamped::Ready(batch);
+            }
+        }
+        let record = self.record(rank, sample.record, false, false, stamped_at);
+        if let Some(clock) = index.and_then(|i| self.clocks.get_mut(i)) {
+            clock.sent(&record, sample.sampled_at, stamped_at);
+        }
+        batch.load = Some(record);
+        add_queue_age(&mut batch, sample.measured_at);
+        self.yield_before_next = true;
+        Stamped::Ready(batch)
     }
 
-    fn current(&self, rank: Option<i32>) -> Option<LoadSample> {
-        self.source.as_ref()?.load_sample(rank)
+    fn next_wake(&self, next_tick: tokio::time::Instant) -> tokio::time::Instant {
+        self.clocks
+            .iter()
+            .filter_map(RankClock::trailing_refresh_at)
+            .fold(next_tick, tokio::time::Instant::min)
+    }
+
+    fn signal_version(&self) -> Option<u64> {
+        Some(self.source.get()?.load_signal()?.version())
+    }
+
+    fn current(&mut self, index: Option<usize>, rank: Option<i32>) -> Option<LoadSample> {
+        // Ahead of the sample: a write that the sample may miss stays unread.
+        let version = self.signal_version();
+        if let Some(clock) = index.and_then(|i| self.clocks.get_mut(i)) {
+            clock.read = version.map(|version| (tokio::time::Instant::now(), version));
+        }
+        self.source.get()?.load_sample(rank)
     }
 
     fn record(
@@ -1916,6 +2602,7 @@ impl Subscriber {
         rank: Option<i32>,
         mut record: common::EngineLoad,
         load_only: bool,
+        force_telemetry: bool,
         now: tokio::time::Instant,
     ) -> common::EngineLoad {
         self.sample += 1;
@@ -1923,7 +2610,7 @@ impl Subscriber {
         record.load_only = load_only;
         // Full telemetry also goes once per heartbeat interval during continuous event streams so
         // capacity and fixed counts never starve under sustained load.
-        let send_telemetry = load_only
+        let send_telemetry = force_telemetry
             || self
                 .last_telemetry_at
                 .get(&rank)
@@ -1936,12 +2623,58 @@ impl Subscriber {
         record
     }
 
-    fn queue_due_records(&mut self) {
+    async fn queue_overdue_refreshes(&mut self, exclude_rank: Option<i32>) -> bool {
         let now = tokio::time::Instant::now();
+        // Behind a round of records the batch goes next, however often the counts fall.
+        let version = self.signal_version().filter(|_| !self.prefer_live);
+        if self.source.get().is_none()
+            || !self.clocks.iter().zip(&self.ranks).any(|(clock, &rank)| {
+                Some(rank) != exclude_rank
+                    && (clock.unread(version, now)
+                        || clock.trailing_refresh_at().is_some_and(|at| now >= at))
+            })
+        {
+            return false;
+        }
+        if self.has_unstamped_buffered {
+            self.has_unstamped_buffered = false;
+            yield_for_flush().await;
+        }
+        self.queue_due_records(
+            tokio::time::Instant::now(),
+            false,
+            version,
+            exclude_rank.as_slice(),
+            None,
+        );
+        self.prefer_live |= !self.due.is_empty();
+        !self.due.is_empty()
+    }
+
+    fn queue_due_records(
+        &mut self,
+        now: tokio::time::Instant,
+        on_tick: bool,
+        version: Option<u64>,
+        exclude: &[i32],
+        mut refreshed: Option<&mut Vec<i32>>,
+    ) {
         for index in 0..self.clocks.len() {
             let Some(&rank) = self.ranks.get(index) else {
                 continue;
             };
+            if exclude.contains(&rank) {
+                continue;
+            }
+            let trailing_due = self
+                .clocks
+                .get_mut(index)
+                .is_some_and(|clock| clock.take_trailing_refresh_if_due(now));
+            let clock = self.clocks.get(index);
+            let unread = clock.is_some_and(|clock| clock.unread(version, now));
+            if !on_tick && !trailing_due && !unread {
+                continue;
+            }
             // A gateway that predates `load_records_before_first_batch` would take the rank's first
             // batch for a duplicate of a heartbeat numbered 0, so without it the rank waits.
             let sequence_number = match self.sent.get(&Some(rank)).copied() {
@@ -1949,22 +2682,36 @@ impl Subscriber {
                 None if self.records_before_first_batch => 0,
                 None => continue,
             };
-            let Some(sample) = self.current(Some(rank)) else {
+            if let Some(refreshed) = refreshed.as_deref_mut() {
+                refreshed.push(rank);
+            }
+            let Some(sample) = self.current(Some(index), Some(rank)) else {
+                if trailing_due {
+                    if let Some(clock) = self.clocks.get_mut(index) {
+                        clock.schedule_trailing_refresh(tokio::time::Instant::now());
+                    }
+                }
                 continue;
             };
             let (current, sampled_at) = (sample.record, sample.sampled_at);
             let (interval, backoff) = (self.heartbeat_interval, self.heartbeat_backoff);
-            let due = self
-                .clocks
-                .get_mut(index)
-                .is_some_and(|clock| clock.due(&current, sampled_at, now, interval, backoff));
-            if !due {
+            let tick_due = on_tick
+                && !trailing_due
+                && self
+                    .clocks
+                    .get_mut(index)
+                    .is_some_and(|clock| clock.due(&current, sampled_at, now, interval, backoff));
+            // A request's end stores no block, so no KV event carries it.
+            let clock = self.clocks.get_mut(index);
+            let freed = clock.is_some_and(|clock| unread && clock.freed(&current));
+            if !tick_due && !trailing_due && !freed {
                 continue;
             }
             // The record read for the change check is the one sent: one build per rank and tick.
-            let record = self.record(Some(rank), current, true, now);
+            let rank_now = tokio::time::Instant::now();
+            let record = self.record(Some(rank), current, true, tick_due, rank_now);
             if let Some(clock) = self.clocks.get_mut(index) {
-                clock.sent(&record, sampled_at, now);
+                clock.sent(&record, sampled_at, rank_now);
             }
             let batch = common::KvEventBatch {
                 sequence_number,
@@ -1973,27 +2720,73 @@ impl Subscriber {
                 dp_rank: Some(rank),
                 snapshot: None,
                 load: Some(record),
+                publisher_incarnation: self.incarnation,
+                replayed: false,
             };
             self.due.push_back((batch, sample.measured_at));
         }
+    }
+
+    fn refresh_engine_closed(&mut self) {
+        if !self.engine_closed_checked {
+            if let Some(source) = self.source.get() {
+                self.engine_closed = source.engine_closed();
+                self.engine_closed_checked = true;
+            }
+        }
+    }
+
+    fn fail_engine_dead(&mut self) -> Item {
+        self.due.clear();
+        self.done = true;
+        Err(engine_not_alive())
+    }
+
+    fn emit(&mut self, batch: common::KvEventBatch) -> Item {
+        self.refresh_engine_closed();
+        if is_engine_dead(self.engine_closed.as_ref()) {
+            return self.fail_engine_dead();
+        }
+        if batch.load.is_none() {
+            self.has_unstamped_buffered = true;
+        }
+        Ok(batch)
     }
 
     async fn next(&mut self) -> Option<Item> {
         if self.done {
             return None;
         }
+        if self.yield_before_next {
+            self.yield_before_next = false;
+            yield_for_flush().await;
+        }
         loop {
+            self.refresh_engine_closed();
+            if is_engine_dead(self.engine_closed.as_ref()) {
+                return Some(self.fail_engine_dead());
+            }
             if let Some((mut batch, measured_at)) = self.due.pop_front() {
                 add_queue_age(&mut batch, measured_at);
+                self.yield_before_next = true;
                 return Some(Ok(batch));
             }
-            match &mut self.snapshot {
+            match &self.snapshot {
                 SnapshotPhase::Building(build) => {
                     let build = Arc::clone(build);
                     let mut built = build.built.clone();
-                    let outcome = match built.wait_for(Option::is_some).await {
-                        Ok(outcome) => outcome.clone(),
-                        Err(_) => None,
+                    let outcome = tokio::select! {
+                        biased;
+                        () = engine_dead(&mut self.engine_closed) => {
+                            return Some(self.fail_engine_dead());
+                        }
+                        Ok(()) = self.source_installed.changed(), if !self.engine_closed_checked => {
+                            continue;
+                        }
+                        waited = built.wait_for(Option::is_some) => match waited {
+                            Ok(outcome) => outcome.clone(),
+                            Err(_) => None,
+                        }
                     };
                     let chunks = match outcome {
                         Some(Ok(chunks)) => chunks,
@@ -2015,10 +2808,8 @@ impl Subscriber {
                         blocks = chunks.blocks(),
                         "SubscribeKvEvents: snapshot ordered"
                     );
-                    self.sent
-                        .extend(build.cuts.iter().map(|(rank, cut)| (*rank, cut.through)));
                     self.snapshot = SnapshotPhase::Serving {
-                        _build: build,
+                        build,
                         chunks,
                         next: 0,
                     };
@@ -2026,35 +2817,126 @@ impl Subscriber {
                 }
                 SnapshotPhase::Serving { chunks, next, .. } => {
                     if let Some(chunk) = chunks.chunk(*next) {
-                        *next += 1;
-                        return Some(Ok(self.stamped(chunk)));
+                        if self.queue_overdue_refreshes(chunk.dp_rank).await {
+                            continue;
+                        }
+                        let Stamped::Ready(chunk) = self.stamped(chunk).await else {
+                            continue;
+                        };
+                        if let SnapshotPhase::Serving { next, .. } = &mut self.snapshot {
+                            *next += 1;
+                        }
+                        self.prefer_live = false;
+                        self.sent.insert(chunk.dp_rank, chunk.sequence_number);
+                        return Some(self.emit(chunk));
                     }
-                    self.snapshot = SnapshotPhase::None;
+                    if let SnapshotPhase::Serving { build, .. } =
+                        std::mem::replace(&mut self.snapshot, SnapshotPhase::None)
+                    {
+                        self.sent
+                            .extend(build.cuts.iter().map(|(rank, cut)| (*rank, cut.through)));
+                    }
                 }
                 SnapshotPhase::None => {}
             }
             if let Some(encoded) = self.replay.pop_front() {
-                let Some(batch) = encoded.decode() else {
+                let Some(mut batch) = encoded.decode() else {
+                    continue;
+                };
+                if !self.refilled {
+                    batch.replayed = true;
+                }
+                if self.queue_overdue_refreshes(batch.dp_rank).await {
+                    self.replay.push_front(encoded);
+                    continue;
+                }
+                let Stamped::Ready(batch) = self.stamped(batch).await else {
+                    self.replay.push_front(encoded);
                     continue;
                 };
                 self.sent.insert(batch.dp_rank, batch.sequence_number);
-                return Some(Ok(self.stamped(batch)));
+                self.prefer_live = false;
+                return Some(self.emit(batch));
             }
-            let waited = if self.source.is_some() {
-                let next_tick = self.next_tick;
-                tokio::select! {
-                    received = self.rx.recv() => Waited::Live(received),
-                    () = tokio::time::sleep_until(next_tick) => Waited::Tick,
+            if let Some(batch) = self.pending_live.take() {
+                if self.queue_overdue_refreshes(batch.dp_rank).await {
+                    self.pending_live = Some(batch);
+                    continue;
+                }
+                match self.stamped(batch).await {
+                    Stamped::Ready(batch) => {
+                        self.sent.insert(batch.dp_rank, batch.sequence_number);
+                        self.prefer_live = false;
+                        return Some(self.emit(batch));
+                    }
+                    Stamped::Deferred(batch) => {
+                        self.pending_live = Some(batch);
+                        continue;
+                    }
+                }
+            }
+            let waited = if let Some(installed_at) = self.source.installed_at() {
+                self.refresh_engine_closed();
+                if is_engine_dead(self.engine_closed.as_ref()) {
+                    return Some(self.fail_engine_dead());
+                }
+                let first = self.subscribed_at.max(installed_at) + self.load_tick;
+                let next_tick = *self.next_tick.get_or_insert(first);
+                let wake = self.next_wake(next_tick);
+                let sleep = self
+                    .tick_sleep
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(wake)));
+                if sleep.deadline() != wake {
+                    sleep.as_mut().reset(wake);
+                }
+                let signal = self.source.get().and_then(|source| source.load_signal());
+                let recorded = self.clocks.iter().filter(|c| c.last_record.is_some());
+                let moved = loads_moved(signal.as_ref(), recorded.filter_map(|c| c.read).min());
+                if self.prefer_live {
+                    tokio::select! {
+                        biased;
+                        () = engine_dead(&mut self.engine_closed) => Waited::EngineDead,
+                        received = self.rx.recv() => Waited::Live(received),
+                        () = sleep.as_mut() => Waited::Tick(next_tick),
+                        () = moved => Waited::Tick(next_tick),
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        () = engine_dead(&mut self.engine_closed) => Waited::EngineDead,
+                        () = sleep.as_mut() => Waited::Tick(next_tick),
+                        () = moved => Waited::Tick(next_tick),
+                        received = self.rx.recv() => Waited::Live(received),
+                    }
                 }
             } else {
-                Waited::Live(self.rx.recv().await)
+                tokio::select! {
+                    received = self.rx.recv() => Waited::Live(received),
+                    Ok(()) = self.source_installed.changed() => continue,
+                }
             };
             let received = match waited {
-                Waited::Tick => {
-                    // The next tick a whole period from this one, whatever
-                    // batches arrive meanwhile.
-                    self.next_tick = tokio::time::Instant::now() + self.load_tick;
-                    self.queue_due_records();
+                Waited::EngineDead => return Some(self.fail_engine_dead()),
+                Waited::Tick(mut next_tick) => {
+                    if self.has_unstamped_buffered {
+                        self.has_unstamped_buffered = false;
+                        yield_for_flush().await;
+                    }
+                    let now = tokio::time::Instant::now();
+                    let mut refreshed = Vec::new();
+                    // A tick reads each rank by itself.
+                    let version = self.signal_version().filter(|_| now < next_tick);
+                    self.queue_due_records(now, false, version, &[], Some(&mut refreshed));
+                    if now >= next_tick {
+                        next_tick = now + self.load_tick;
+                        self.next_tick = Some(next_tick);
+                        self.queue_due_records(now, true, None, &refreshed, None);
+                    }
+                    let next_wake = self.next_wake(next_tick);
+                    if let Some(sleep) = self.tick_sleep.as_mut() {
+                        sleep.as_mut().reset(next_wake);
+                    }
+                    self.prefer_live = !self.due.is_empty() || self.load_tick.is_zero();
                     continue;
                 }
                 Waited::Live(received) => received,
@@ -2077,8 +2959,8 @@ impl Subscriber {
                         );
                         continue;
                     };
-                    self.sent.insert(live.rank, live.sequence);
-                    return Some(Ok(self.stamped(batch)));
+                    self.pending_live = Some(batch);
+                    continue;
                 }
                 Ok(Live::Restart { generation }) if generation <= self.generation => continue,
                 Ok(Live::Restart { generation }) => return Some(self.restarted(generation)),
@@ -2090,7 +2972,7 @@ impl Subscriber {
                     // A rank this stream sent nothing of yet is owed its whole window, which only a
                     // window from the publisher's start can be.
                     let refill: Result<Vec<EncodedBatch>, RefillRefused> = (|| {
-                        let mut shared = lock(&self.shared);
+                        let mut shared = self.shared.lock_all();
                         if let Some(error) = &shared.failed {
                             return Err(RefillRefused::Failed(error.clone()));
                         }
@@ -2124,6 +3006,7 @@ impl Subscriber {
                                 "SubscribeKvEvents: subscriber fell behind; refilled from history"
                             );
                             self.replay = batches.into();
+                            self.refilled = true;
                         }
                         Err(RefillRefused::Failed(error)) => {
                             self.done = true;
@@ -2164,28 +3047,71 @@ fn decode(payload: &[u8], sequence: u64) -> Decoded {
     }
 }
 
+fn panic_reason(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|reason| (*reason).to_string())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "a panic without a message".to_string())
+}
+
+/// Runs one rank's task. Nothing else reads that rank's publisher, so a panic fails the whole
+/// relay: its streams would otherwise stay open without the rank's batches.
+async fn run_or_fail(
+    config: Arc<RelayConfig>,
+    index: usize,
+    shared: Arc<RelayCore>,
+    live: broadcast::Sender<Live>,
+    prime_request: Arc<Notify>,
+    load_source: Arc<LoadSourceSlot>,
+) {
+    let task = run(
+        Arc::clone(&config),
+        index,
+        Arc::clone(&shared),
+        live.clone(),
+        prime_request,
+        load_source,
+    );
+    let ended = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(task)).await;
+    if let Err(panic) = ended {
+        let rank = config.sources[index].rank;
+        let reason = panic_reason(panic.as_ref());
+        shared.fail(&live, format!("rank {rank}'s task panicked: {reason}"));
+        error!(
+            endpoint = %config.sources[index].endpoint,
+            rank,
+            reason,
+            "a rank's KV event task panicked; the relay's subscribers end with FAILED_PRECONDITION"
+        );
+    }
+}
+
 async fn run(
     config: Arc<RelayConfig>,
     index: usize,
-    shared: Arc<parking_lot::Mutex<Shared>>,
+    shared: Arc<RelayCore>,
     live: broadcast::Sender<Live>,
     prime_request: Arc<Notify>,
-    load_source: Arc<OnceLock<Arc<dyn LoadSource>>>,
+    load_source: Arc<LoadSourceSlot>,
 ) {
     let source = &config.sources[index];
     let topic = source.topic.as_deref().unwrap_or(&config.topic);
-    let mut socket = match connect(&source.endpoint, topic).await {
+    let socket = match LiveSub::connect(&source.endpoint, topic).await {
         Ok(socket) => {
-            lock(&shared).subscribed += 1;
+            shared.global().subscribed += 1;
             socket
         }
         Err(status) => {
-            let error = status.message().to_string();
-            let mut shared = lock(&shared);
-            shared.failed = Some(error.clone());
-            let _ = live.send(Live::Failed(error));
+            shared.fail(&live, status.message().to_string());
             return;
         }
+    };
+    let mut reader = LiveReader {
+        socket,
+        held: VecDeque::new(),
+        held_bytes: 0,
+        progress: &load_source,
     };
     let mut relay = Relaying {
         config: &config,
@@ -2195,6 +3121,7 @@ async fn run(
         live: &live,
         normalizer: Normalizer::from_env(),
         progress: &load_source,
+        event_ids: (0, 0),
     };
     if index == 0 {
         if let Some(check) = relay.normalizer.hash_check() {
@@ -2210,15 +3137,15 @@ async fn run(
     let mut primed = source.replay_endpoint.is_none();
     let mut next_prime = tokio::time::Instant::now();
     loop {
-        let received = tokio::select! {
-            received = socket.recv() => received,
+        let (received, told) = tokio::select! {
+            received = reader.next() => received,
             () = tokio::time::sleep_until(next_prime), if !primed => {
-                primed = relay.prime_from_replay().await;
+                primed = reader.read_during(None, relay.prime_from_replay()).await;
                 next_prime = tokio::time::Instant::now() + PRIME_RETRY;
                 continue;
             }
             () = prime_request.notified(), if source.replay_endpoint.is_some() => {
-                if lock(&shared).ranks[index].cursor.is_none() {
+                if shared.rank(index).cursor.is_none() {
                     primed = false;
                     next_prime = tokio::time::Instant::now();
                 }
@@ -2252,17 +3179,22 @@ async fn run(
                     .is_some_and(is_unowned_clear)
         );
         let (first, mut admission) = {
-            let shared = lock(&shared);
-            let record = &shared.ranks[index];
+            let record = relay.rank();
             (
                 record.cursor.is_none(),
                 record.admit_live(sequence, startup_clear, payload),
             )
         };
+        // Told before a replay below, whose length is not the engine's silence.
+        if !told && admission != Admission::Duplicate {
+            relay.note_progress();
+        }
         if first && admission == Admission::Accept && joined_late(sequence, startup_clear) {
-            relay.recover_start(sequence).await;
+            reader
+                .read_during(Some(sequence), relay.recover_start(sequence))
+                .await;
             // The replay may have given this sequence too.
-            admission = lock(&shared).ranks[index].admit_live(sequence, startup_clear, payload);
+            admission = relay.rank().admit_live(sequence, startup_clear, payload);
         }
         // A batch that moves the cursor (or restarts the rank) settles the
         // start; a duplicate, an error or a malformed message does not.
@@ -2273,30 +3205,29 @@ async fn run(
             primed = true;
         }
         if let Admission::Gap { from, to } = admission {
-            relay.recover_gap(from..=to).await;
+            reader
+                .read_during(Some(sequence), relay.recover_gap(from..=to))
+                .await;
             // The replay may have run past the live sequence.
-            admission = lock(&shared).ranks[index].admit_live(sequence, startup_clear, payload);
+            admission = relay.rank().admit_live(sequence, startup_clear, payload);
         }
         match admission {
             Admission::Accept => relay.relay_live(sequence, decoded),
             Admission::Duplicate => {
                 let copy = {
-                    let mut shared = lock(&shared);
-                    shared.counts.live_duplicates += 1;
-                    shared.ranks[index].live_copy_read(sequence)
+                    let mut record = relay.rank();
+                    record.counts.live_duplicates += 1;
+                    record.live_copy_read(sequence)
                 };
                 // The live copy of a batch the replay gave back is progress, once per copy.
-                if copy {
+                if copy && !told {
                     relay.note_progress();
                 }
             }
             Admission::Gap { .. } => {}
             Admission::Restart { reason, last } => {
-                let (generation, counts) = {
-                    let mut shared = lock(&shared);
-                    let generation = shared.restart_rank(index, Some(source.rank));
-                    (generation, shared.counts.clone())
-                };
+                let generation = shared.restart_rank(index, Some(source.rank));
+                let counts = shared.counts();
                 warn!(
                     endpoint = %source.endpoint,
                     rank = source.rank,
@@ -2311,8 +3242,10 @@ async fn run(
                 relay.normalizer = Normalizer::from_env();
                 // The SUB re-joins a restarted publisher a moment late too.
                 if joined_late(sequence, startup_clear) {
-                    relay.recover_start(sequence).await;
-                    if lock(&shared).ranks[index].admit_live(sequence, startup_clear, payload)
+                    reader
+                        .read_during(Some(sequence), relay.recover_start(sequence))
+                        .await;
+                    if relay.rank().admit_live(sequence, startup_clear, payload)
                         != Admission::Accept
                     {
                         continue;
@@ -2347,24 +3280,38 @@ struct Relaying<'a> {
     config: &'a RelayConfig,
     source: &'a RankSource,
     index: usize,
-    shared: &'a parking_lot::Mutex<Shared>,
+    shared: &'a RelayCore,
     live: &'a broadcast::Sender<Live>,
     normalizer: Normalizer,
-    progress: &'a OnceLock<Arc<dyn LoadSource>>,
+    progress: &'a LoadSourceSlot,
+    event_ids: (u64, u64),
 }
 
 impl Relaying<'_> {
-    /// The load source is told of progress first, so the load record the batch carries already
-    /// counts from it; replayed batches are history, not progress.
+    fn rank(&self) -> MutexGuard<'_, RankRecord> {
+        self.shared.rank(self.index)
+    }
+
+    fn record_start(&self, unknown_before: u64, primed: u64) -> RelayCounts {
+        {
+            let mut record = self.rank();
+            record.counts.unknown_before_start = record
+                .counts
+                .unknown_before_start
+                .saturating_add(unknown_before);
+            record.counts.primed_batches += primed;
+        }
+        self.shared.counts()
+    }
+
     fn relay_live(&mut self, sequence: u64, decoded: Decoded) {
-        self.note_progress();
         self.relay_from(sequence, decoded, None);
     }
 
+    /// The load source is told of a live batch before it is relayed, so the load record the batch
+    /// carries already counts from it; replayed batches are history, not progress.
     fn note_progress(&self) {
-        if let Some(source) = self.progress.get() {
-            source.note_engine_progress();
-        }
+        self.progress.note_engine_progress();
     }
 
     fn relay(&mut self, sequence: u64, payload: &[u8]) {
@@ -2375,17 +3322,12 @@ impl Relaying<'_> {
     /// The socket's rank wins over the payload's, as in the Python relay: it is what the gateway
     /// keys its cursors by.
     fn relay_from(&mut self, sequence: u64, decoded: Decoded, replayed: Option<PayloadDigest>) {
-        let (batch, undecodable) = match decoded {
+        let (mut batch, undecodable) = match decoded {
             Decoded::Batch(mut batch) => {
                 batch.dp_rank = Some(self.source.rank);
-                // The batch's run of event ids, reserved under the lock;
-                // the normalization runs off it.
-                let mut event_id = {
-                    let mut shared = lock(self.shared);
-                    let first = shared.event_id;
-                    shared.event_id += batch.events.len() as u64;
-                    first
-                };
+                let mut event_id = self
+                    .shared
+                    .reserve_event_ids(&mut self.event_ids, batch.events.len() as u64);
                 (
                     self.normalizer
                         .normalize_batch(batch, sequence, &mut event_id),
@@ -2401,11 +3343,12 @@ impl Relaying<'_> {
                 true,
             ),
         };
+        batch.replayed = replayed.is_some();
         // Encoded off the lock, so the hold is only the push, the state's apply and the send.
         let encoded = EncodedBatch::new(&batch);
-        {
-            let mut shared = lock(self.shared);
-            let record = &mut shared.ranks[self.index];
+        let log_summary = {
+            let mut global = self.shared.global();
+            let mut record = self.rank();
             record.history.push(sequence, encoded);
             if record.started_at.is_none() {
                 record.started_at = Some(sequence);
@@ -2422,22 +3365,12 @@ impl Relaying<'_> {
             if clears_rank(&batch) {
                 record.unknown_before = 0;
             }
-            shared.state.apply(&batch);
-            shared.counts.relayed += 1;
+            global.state.apply(&batch);
+            record.counts.relayed += 1;
             if undecodable {
-                shared.counts.undecodable_batches += 1;
+                record.counts.undecodable_batches += 1;
             }
-            shared.wire[self.index] = self.normalizer.counts().clone();
-            if shared.counts.relayed.is_multiple_of(SUMMARY_EVERY_BATCHES) {
-                info!(
-                    endpoint = %self.config.label(),
-                    counts = ?shared.counts,
-                    wire = ?shared.wire_counts(),
-                    live_blocks = shared.state.blocks(),
-                    live_entries = shared.state.entries(),
-                    "KV event relay summary"
-                );
-            }
+            record.wire = self.normalizer.counts().clone();
             // Sent under the lock in which subscribers join, so the receivers counted here are the
             // ones this batch reaches and the last to claim takes it uncopied.
             let receivers = self.live.receiver_count();
@@ -2446,14 +3379,18 @@ impl Relaying<'_> {
                     .live
                     .send(Live::Batch(Arc::new(LiveBatch::new(batch, receivers))));
             }
+            record.counts.relayed.is_multiple_of(SUMMARY_EVERY_BATCHES)
+        };
+        if log_summary {
+            self.shared.log_summary(self.config.label());
         }
     }
 
     async fn recover_gap(&mut self, gap: RangeInclusive<u64>) {
         let (from, to) = (*gap.start(), *gap.end());
-        lock(self.shared).counts.publisher_gaps += 1;
+        self.rank().counts.publisher_gaps += 1;
         let filled = self.fill(gap).await;
-        let counts = lock(self.shared).counts.clone();
+        let counts = self.shared.counts();
         warn!(
             endpoint = %self.source.endpoint,
             rank = self.source.rank,
@@ -2472,11 +3409,7 @@ impl Relaying<'_> {
     /// no longer had as unknown before the record's start.
     async fn recover_start(&mut self, first_seen: u64) {
         let filled = self.fill(0..=first_seen - 1).await;
-        let counts = {
-            let mut shared = lock(self.shared);
-            shared.counts.unknown_before_start += filled.unknown_before;
-            shared.counts.clone()
-        };
+        let counts = self.record_start(filled.unknown_before, 0);
         if filled.lost == 0 {
             info!(
                 endpoint = %self.source.endpoint,
@@ -2542,12 +3475,9 @@ impl Relaying<'_> {
                     Some((_, anchor_payload))
                         if PayloadDigest::of(anchor_payload) == prev_digest => {}
                     Some(_) => {
-                        let (generation, counts) = {
-                            let mut shared = lock(self.shared);
-                            let generation =
-                                shared.restart_rank(self.index, Some(self.source.rank));
-                            (generation, shared.counts.clone())
-                        };
+                        let generation =
+                            self.shared.restart_rank(self.index, Some(self.source.rank));
+                        let counts = self.shared.counts();
                         warn!(
                             endpoint = %self.source.endpoint,
                             rank = self.source.rank,
@@ -2586,15 +3516,18 @@ impl Relaying<'_> {
                 };
                 // The publishers count from 0 (vLLM, SGLang) or 1 (the mock engine).
                 unknown_before = if head <= 1 { 0 } else { head };
-                {
-                    let mut shared = lock(self.shared);
-                    if shared.ranks[self.index].cursor.is_some() {
+                let cleared = {
+                    let mut global = self.shared.global();
+                    let mut record = self.rank();
+                    if record.cursor.is_some() {
                         // A live batch got in first and settled the start.
                         return true;
                     }
-                    if unknown_before > 0 {
-                        shared.lose_range(self.index, Some(self.source.rank), 0, head - 1);
-                    }
+                    unknown_before > 0
+                        && global.lose_range(&mut record, Some(self.source.rank), 0, head - 1)
+                };
+                if cleared {
+                    self.normalizer.clear_gap_blocks(Some(self.source.rank));
                 }
                 first = Some(head);
                 expected = head;
@@ -2626,7 +3559,7 @@ impl Relaying<'_> {
             }
         }
         let Some(first) = first else {
-            if lock(self.shared).ranks[self.index].cursor.is_some() {
+            if self.rank().cursor.is_some() {
                 return true;
             }
             if replay.complete() {
@@ -2641,12 +3574,7 @@ impl Relaying<'_> {
         // A replay ended at a roll may still have closed on the end marker:
         // what it skipped is not taken, so the start is not complete.
         let complete = replay.complete() && !rolled && anchor_confirmed;
-        let counts = {
-            let mut shared = lock(self.shared);
-            shared.counts.unknown_before_start += unknown_before;
-            shared.counts.primed_batches += taken;
-            shared.counts.clone()
-        };
+        let counts = self.record_start(unknown_before, taken);
         if unknown_before == 0 {
             info!(
                 endpoint = %self.source.endpoint,
@@ -2715,7 +3643,7 @@ impl Relaying<'_> {
                         first_known = Some(sequence);
                     }
                     if expected < sequence {
-                        filled.lost += sequence - expected;
+                        filled.lost = filled.lost.saturating_add(sequence - expected);
                         self.lose(expected, sequence - 1);
                     }
                     self.relay(sequence, &payload);
@@ -2724,18 +3652,29 @@ impl Relaying<'_> {
                 }
             }
         }
-        filled.unknown_before = first_known.map_or(to + 1 - from, |first| first - from);
+        filled.unknown_before =
+            first_known.map_or_else(|| (to - from).saturating_add(1), |first| first - from);
         if expected <= to {
-            filled.lost += to + 1 - expected;
+            filled.lost = filled
+                .lost
+                .saturating_add((to - expected).saturating_add(1));
             self.lose(expected, to);
         }
-        lock(self.shared).counts.gap_batches_recovered += filled.recovered;
+        self.rank().counts.gap_batches_recovered += filled.recovered;
         filled
     }
 
     /// `from..=to` passed without batches: holes in the rank's window.
     fn lose(&mut self, from: u64, to: u64) {
-        lock(self.shared).lose_range(self.index, Some(self.source.rank), from, to);
+        let dp_rank = Some(self.source.rank);
+        let cleared = {
+            let mut global = self.shared.global();
+            let mut record = self.rank();
+            global.lose_range(&mut record, dp_rank, from, to)
+        };
+        if cleared {
+            self.normalizer.clear_gap_blocks(dp_rank);
+        }
     }
 }
 
@@ -2923,27 +3862,7 @@ async fn replay_page(
     idle: Duration,
 ) -> Result<(Vec<(u64, Vec<u8>)>, PageEnd), String> {
     let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
-    let mut dealer = DealerSocket::new();
-    match tokio::time::timeout(timeout.min(left()), dealer.connect(endpoint)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => return Err(format!("could not connect to replay {endpoint}: {error}")),
-        Err(_) => return Err(format!("could not connect to replay {endpoint} in time")),
-    }
-    let mut request = ZmqMessage::from(Vec::new());
-    request.push_back(from.to_be_bytes().to_vec().into());
-    match tokio::time::timeout(left(), dealer.send(request)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => {
-            return Err(format!(
-                "could not send the replay request to {endpoint}: {error}"
-            ))
-        }
-        Err(_) => {
-            return Err(format!(
-                "could not send the replay request to {endpoint} in time"
-            ))
-        }
-    }
+    let mut session = ReplaySession::open(endpoint, from, timeout, deadline).await?;
     let mut batches: Vec<(u64, Vec<u8>)> = Vec::new();
     let mut expected = from;
     loop {
@@ -2951,7 +3870,7 @@ async fn replay_page(
         if wait.is_zero() {
             return Ok((batches, PageEnd::Open));
         }
-        let reply = match tokio::time::timeout(wait, dealer.recv()).await {
+        let reply = match tokio::time::timeout(wait, session.recv()).await {
             Ok(Ok(reply)) => reply,
             Ok(Err(error)) => return Err(format!("replay from {endpoint} failed: {error}")),
             Err(_) => return Ok((batches, PageEnd::Open)),
@@ -2968,13 +3887,13 @@ async fn replay_page(
         let (Some(sequence), Some(payload)) = (sequence, payload) else {
             return Err(format!("malformed replay reply from {endpoint}"));
         };
-        if sequence.as_ref() == &END_SEQUENCE[..] {
+        if sequence == &END_SEQUENCE[..] {
             return Ok((batches, PageEnd::Marker));
         }
         if sequence.len() != 8 {
             return Err(format!("malformed replay sequence from {endpoint}"));
         }
-        let sequence = low64_big_endian(sequence.as_ref());
+        let sequence = low64_big_endian(sequence);
         if sequence < expected {
             continue;
         }
@@ -2991,6 +3910,199 @@ async fn replay_page(
         expected = sequence + 1;
         if until.is_some_and(|until| sequence >= until) {
             return Ok((batches, PageEnd::Until));
+        }
+    }
+}
+
+enum RawFrames {
+    Zmq(ZmqMessage),
+    #[cfg(any(test, feature = "test-util"))]
+    Custom(FrameMessage),
+}
+
+impl RawFrames {
+    fn len(&self) -> usize {
+        match self {
+            Self::Zmq(message) => message.len(),
+            #[cfg(any(test, feature = "test-util"))]
+            Self::Custom(frames) => frames.len(),
+        }
+    }
+
+    fn get(&self, index: usize) -> Option<&[u8]> {
+        match self {
+            Self::Zmq(message) => message.get(index).map(AsRef::as_ref),
+            #[cfg(any(test, feature = "test-util"))]
+            Self::Custom(frames) => frames.get(index).map(AsRef::as_ref),
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        (0..self.len())
+            .filter_map(|index| self.get(index))
+            .map(<[u8]>::len)
+            .sum()
+    }
+
+    fn sequence(&self) -> Option<u64> {
+        split_frames(self).map(|(sequence, _)| sequence)
+    }
+}
+
+type Received = Result<RawFrames, String>;
+
+/// A rank's live socket and what was read off it during a replay, handed out in order after it.
+struct LiveReader<'a> {
+    socket: LiveSub,
+    held: VecDeque<(Received, bool)>,
+    held_bytes: usize,
+    progress: &'a LoadSourceSlot,
+}
+
+impl LiveReader<'_> {
+    /// The next message, and whether its progress was told when it was read.
+    async fn next(&mut self) -> (Received, bool) {
+        if !self.held.is_empty() {
+            // Before the pop: a caller that drops this future while it waits loses no message.
+            consume_budget().await;
+        }
+        if let Some((received, told)) = self.held.pop_front() {
+            self.held_bytes -= received.as_ref().map_or(0, RawFrames::bytes);
+            return (received, told);
+        }
+        (self.socket.recv().await, false)
+    }
+
+    /// Runs `replay` to its end and reads the live socket meanwhile; `after` is the live sequence
+    /// that asked for it. Past the bounds or an error, messages stay on the socket.
+    async fn read_during<T>(&mut self, after: Option<u64>, replay: impl Future<Output = T>) -> T {
+        let mut replay = pin!(replay);
+        // At or below it a sequence is a repeat or a restart, told when its admission says which.
+        let mut highest = self
+            .held
+            .iter()
+            .filter_map(|(held, _)| held.as_ref().ok()?.sequence())
+            .chain(after)
+            .max();
+        loop {
+            let room = !matches!(self.held.back(), Some((Err(_), _)))
+                && self.held.len() < LIVE_CHANNEL
+                && self.held_bytes < HELD_LIVE_BYTES;
+            tokio::select! {
+                biased;
+                done = &mut replay => return done,
+                received = self.socket.recv(), if room => {
+                    let mut told = false;
+                    if let Ok(message) = &received {
+                        self.held_bytes += message.bytes();
+                        let sequence = message.sequence();
+                        told = sequence > highest;
+                        if told {
+                            highest = sequence;
+                            self.progress.note_engine_progress();
+                        }
+                    }
+                    self.held.push_back((received, told));
+                }
+            }
+        }
+    }
+}
+
+enum LiveSub {
+    Zmq(SubSocket),
+    #[cfg(any(test, feature = "test-util"))]
+    Custom(Box<dyn SubFrameStream>),
+}
+
+impl LiveSub {
+    async fn connect(endpoint: &str, topic: &str) -> Result<Self, Status> {
+        #[cfg(any(test, feature = "test-util"))]
+        if let Ok(transport) = TASK_TRANSPORT.try_with(Arc::clone) {
+            return transport
+                .subscribe(endpoint, topic)
+                .await
+                .map(Self::Custom)
+                .map_err(|status| {
+                    Status::failed_precondition(format!(
+                        "SubscribeKvEvents: could not subscribe to {endpoint}: {}",
+                        status.message()
+                    ))
+                });
+        }
+        connect(endpoint, topic).await.map(Self::Zmq)
+    }
+
+    async fn recv(&mut self) -> Received {
+        match self {
+            Self::Zmq(socket) => socket
+                .recv()
+                .await
+                .map(RawFrames::Zmq)
+                .map_err(|error| error.to_string()),
+            #[cfg(any(test, feature = "test-util"))]
+            Self::Custom(stream) => stream.recv().await.map(RawFrames::Custom),
+        }
+    }
+}
+
+enum ReplaySession {
+    Zmq(DealerSocket),
+    #[cfg(any(test, feature = "test-util"))]
+    Custom(Box<dyn ReplayFrameStream>),
+}
+
+impl ReplaySession {
+    async fn open(
+        endpoint: &str,
+        from: u64,
+        timeout: Duration,
+        deadline: tokio::time::Instant,
+    ) -> Result<Self, String> {
+        let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
+        #[cfg(any(test, feature = "test-util"))]
+        if let Ok(transport) = TASK_TRANSPORT.try_with(Arc::clone) {
+            return match tokio::time::timeout(
+                timeout.min(left()),
+                transport.open_replay(endpoint, from),
+            )
+            .await
+            {
+                Ok(Ok(stream)) => Ok(Self::Custom(stream)),
+                Ok(Err(error)) => Err(format!("could not open replay {endpoint}: {error}")),
+                Err(_) => Err(format!("could not open replay {endpoint} in time")),
+            };
+        }
+        let mut dealer = DealerSocket::new();
+        match tokio::time::timeout(timeout.min(left()), dealer.connect(endpoint)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                return Err(format!("could not connect to replay {endpoint}: {error}"))
+            }
+            Err(_) => return Err(format!("could not connect to replay {endpoint} in time")),
+        }
+        let mut request = ZmqMessage::from(Vec::new());
+        request.push_back(from.to_be_bytes().to_vec().into());
+        match tokio::time::timeout(left(), dealer.send(request)).await {
+            Ok(Ok(())) => Ok(Self::Zmq(dealer)),
+            Ok(Err(error)) => Err(format!(
+                "could not send the replay request to {endpoint}: {error}"
+            )),
+            Err(_) => Err(format!(
+                "could not send the replay request to {endpoint} in time"
+            )),
+        }
+    }
+
+    async fn recv(&mut self) -> Result<RawFrames, String> {
+        match self {
+            Self::Zmq(dealer) => dealer
+                .recv()
+                .await
+                .map(RawFrames::Zmq)
+                .map_err(|error| error.to_string()),
+            #[cfg(any(test, feature = "test-util"))]
+            Self::Custom(stream) => stream.recv().await.map(RawFrames::Custom),
         }
     }
 }
@@ -3069,13 +4181,10 @@ async fn connect(endpoint: &str, topic: &str) -> Result<SubSocket, Status> {
     }
 }
 
-fn split_frames(message: &ZmqMessage) -> Option<(u64, &[u8])> {
-    if message.len() < 3 {
-        return None;
-    }
+fn split_frames(message: &RawFrames) -> Option<(u64, &[u8])> {
     let sequence = message.get(1)?;
     let payload = message.get(2)?;
-    Some((low64_big_endian(sequence), payload.as_ref()))
+    Some((low64_big_endian(sequence), payload))
 }
 
 #[cfg(test)]
@@ -3085,3 +4194,11 @@ pub(crate) mod golden;
 #[cfg(test)]
 #[path = "../tests/unit/kv_events/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/kv_events/sequence_overflow_tests.rs"]
+mod sequence_overflow_tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/kv_events/rank_panic_tests.rs"]
+mod rank_panic_tests;

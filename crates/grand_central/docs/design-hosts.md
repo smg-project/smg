@@ -9,7 +9,8 @@ The gateway and a controller keep it differently on main.
 
 - **At start.**
   The gateway takes steps 1 to 3 of section 8.1's start.
-  It hands no lists yet (step 4).
+  In single-router regular mode it hands its regular single lists for the load limits (step 4).
+  It hands no pair, encoder, multi-router (IGW) or warm-up list yet (IGW turns on via `--enable-igw`, discovery, or `--grand-central-address` outside providers and native SGLang EPD).
   A controller takes step 3 alone: its holder lends each role's list with its cell (section 4.1).
   Its store builds one engine object at its start, with no hand-over but the index of cache events the controller lends it (section 4.6), and puts each document it applies in force on it (section 10.2).
 
@@ -35,7 +36,7 @@ A host's start has these steps.
    A host with no load monitor or no index says `None`.
    The call returns the engine, which lives as long as the process, and the engine's own task.
 2. **It spawns that task, once,** on a runtime of its choice, which needs its timer on.
-   The task does five things:
+   The task does seven things:
 
    - it runs the upkeep once a second;
 
@@ -45,7 +46,11 @@ A host's start has these steps.
 
    - it tells each new load report to the policies that keep them;
 
-   - it fills the cells of the lists the host handed, ahead of their requests.
+   - it fills the cells of the lists the host handed, ahead of their requests;
+
+   - it wakes orders owed a deferred pass after a starved promotion or a filing pass that emptied its queue;
+
+   - it checks the workers every 100 ms while a request waits.
 
 3. **It keeps an empty cell beside each published worker list**: a `ListCell` in its value of a membership generation.
    The cell is lent with the list as a `LentList`, with `facts` where the host knows a fact of its workers that their objects do not hold.
@@ -55,7 +60,9 @@ A host's start has these steps.
 
 4. **It hands its worker lists by model, once**: `engine.set_lists(lists)`, beside the start, which does not take them yet.
    The host implements `ModelLists` over its registry.
-   The engine's task fills a list's cell after the registry's event of the membership change.
+   The engine's task fills a list's cell after the registry's event of the membership change (`ModelLists::lists_of`).
+   Its upkeep joins to a model's load limits the lists that a request of the model lends (`ModelLists::pools_of`).
+   The host says which lists those are at each phase, and the engine takes the phases that the document in force places.
    A later call is ignored.
 
 5. **It hands its load monitor's channel again where it builds another monitor**: `engine.set_loads(channel)`.
@@ -189,7 +196,7 @@ There is a trap for the lender: classic asks its ring for two different texts.
 
 | Policy | What classic asks its ring for |
 |---|---|
-| `prefix_hash` | the sixteen hex digits of the hash of the bytes a request is placed by, also where those bytes are a routing key's (`ring_key` and `find_worker_with_load_balance` in `model_gateway/src/policies/prefix_hash.rs`) |
+| `prefix_hash` | the sixteen hex digits of the hash of the bytes a request is placed by, also where those bytes are a routing key's (`ring_key` in `model_gateway/src/engine_host/hash_ring.rs` and `find_worker_with_load_balance` in `model_gateway/src/policies/prefix_hash.rs`) |
 | `consistent_hashing` | the routing key's own text (`find_by_consistent_hash` in `model_gateway/src/policies/consistent_hashing.rs`) |
 
 A lender that states a request's place from the wrong text sends routing keys to other workers than classic does, and no test in the crate sees it.
@@ -267,7 +274,7 @@ The start answers the task, and the host spawns it on a runtime of its choice: t
 The call is marked `#[must_use]`, with the reason that the task does nothing until it is spawned.
 So the compiler warns a caller that drops the whole answer.
 It does not warn a caller that keeps the engine and drops the task.
-That caller's engine keeps no load snapshot, runs no upkeep, tells no policy a load report and fills no cell ahead of a request.
+That caller's engine keeps no load snapshot, runs no upkeep, skips deferred order wakes, tells no policy a load report and fills no cell ahead of a request.
 By itself it tells the policies no worker either, with one exception: a later document put in force has the policies it builds new told the workers that stand (section 8.1, step 6).
 
 The start takes no worker lists.
@@ -275,7 +282,7 @@ Each request gives its own.
 The engine's task asks only the lists a host hands it beside the start, to fill their cells (the fifth job below).
 
 The engine's background task does what a host did by hand.
-Five of its jobs are built (`InProcess::run`), the five that section 8.1's step 2 lists:
+Seven of its jobs are built (`InProcess::run`), the seven that section 8.1's step 2 lists:
 
 1. the upkeep, once a second;
 
@@ -285,7 +292,11 @@ Five of its jobs are built (`InProcess::run`), the five that section 8.1's step 
 
 4. each new load report told to a policy that keeps a number of it;
 
-5. a model's cells filled ahead of its requests, for a host that handed its lists.
+5. a model's cells filled ahead of its requests, for a host that handed its lists;
+
+6. deferred passes woken on the orders owed one after a starved promotion or a filing pass that emptied its queue (a controller's `Gateways::run` runs the same wake);
+
+7. the workers checked every 100 ms while a request waits, by the admission's part of the upkeep (`Gateways::run` runs the same check).
 
 A host that builds another load monitor hands its channel again (`engine.set_loads`): a channel ends with its monitor.
 
@@ -341,12 +352,12 @@ The policies are told the event all the same.
 
 The host keeps one empty cell beside each worker list it publishes.
 That is one field in the host's `Generation` type.
-The engine fills the cell at the list's first ask: the task's where the host handed its lists (the fifth job above), and the first decision's otherwise.
+The engine fills the cell at the list's first ask: the task's where the host's `ModelLists::lists_of` hands the lists (the fifth job above; the gateway's hands none), upkeep's for a model with a load limit where its `ModelLists::pools_of` hands them, and the first decision's otherwise.
 
 The cell is built.
 A request's `WorkerLists` name each list as a `LentList`, and the decision that needs a list asks its cell.
 The start does not take the lists' trait yet.
-A host hands its lists by `InProcess::set_lists`, and the field of the start's data comes with the change in which the gateway hands its own lists.
+A host hands its lists by `InProcess::set_lists` once it has started; the gateway does so once its routers are mounted, and the start's data has no field for them.
 
 **2. For each request, one call.**
 
@@ -938,7 +949,7 @@ So is `least-cost` where it prices a worker with no report over the least cost, 
 So is `consistent-hash` under a bounded-load rule.
 So the `cache_aware`, `least_load`, `power_of_two` and `prefix_hash` presets hold such a request.
 
-A first attempt that states no demand and no budget is the exception over 16 workers or more, where every single place of the document is a draw of two.
+A first attempt that states no demand and no budget is the exception over 16 workers or more, where every single place of the document is a draw of two under no load limit.
 Its draw asks the rule of each worker drawn; the list is asked where the draws run out, and where it holds a data-parallel engine's ranks (section 5.6).
 
 A rule that takes none sheds the request ahead of a decision, under the rule's name.

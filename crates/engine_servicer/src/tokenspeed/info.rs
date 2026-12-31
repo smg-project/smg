@@ -11,7 +11,7 @@ use super::{generate, State};
 use crate::{
     health_probe::{self, Verdict},
     load_report::{mean, rank_entries_verified, rank_entry_with_status, RankFigures, Sample},
-    proto_json::{insert_capacity, struct_from_json},
+    proto_json::{insert_capacity, struct_from_json, value_from_json},
     servicer::{proto_token_ids, RequestOrigin},
 };
 
@@ -123,28 +123,19 @@ pub(super) fn server_info(state: &State) -> ts::GetServerInfoResponse {
     let max_total_num_tokens = state.shared.kv_capacity_tokens();
     let mut scheduler_info = struct_from_json(&model.scheduler_info_json);
     if let Some(ready) = ready {
-        let epochs = state
-            .shared
-            .engine
-            .client
-            .get()
+        let client = state.shared.engine.client.get();
+        let epochs = client
             .map(ZmqEngineClient::cache_trace_epochs)
             .unwrap_or_default();
-        scheduler_info.fields.insert(
-            "cache_trace_epochs".to_string(),
-            prost_types::Value {
-                kind: Some(prost_types::value::Kind::ListValue(
-                    prost_types::ListValue {
-                        values: epochs
-                            .into_iter()
-                            .map(|epoch| prost_types::Value {
-                                kind: Some(prost_types::value::Kind::StringValue(epoch)),
-                            })
-                            .collect(),
-                    },
-                )),
-            },
-        );
+        let mut report = |key: &str, value: serde_json::Value| {
+            let fields = &mut scheduler_info.fields;
+            fields.insert(key.to_string(), value_from_json(value));
+        };
+        report("cache_trace_epochs", epochs.into());
+        if let Some((endpoints, identity)) = client.and_then(ZmqEngineClient::peer_prefix) {
+            report("peer_prefix_endpoints", endpoints.into());
+            report("peer_prefix_identity", identity.into());
+        }
         insert_capacity(
             &mut scheduler_info,
             max_total_num_tokens,
@@ -186,7 +177,15 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<ts::GetLoadsR
         .shared
         .running_window(state.model.max_running_requests);
     let ranks = crate::kv_events::RankLoads::managed_ranks(state);
-    let mut snapshot = client.get_loads_by_rank();
+    let observed = client.rank_loads_by_rank();
+    let mut waiting_by_rank = vec![None; usize::try_from(observed.dp_rank_count).unwrap_or(0)];
+    for row in &observed.loads {
+        if let Ok(rank) = usize::try_from(row.snapshot.dp_rank) {
+            waiting_by_rank.resize(waiting_by_rank.len().max(rank + 1), None);
+            waiting_by_rank[rank] = row.waiting_uncached_tokens;
+        }
+    }
+    let mut snapshot = observed.into_worker_load_response();
     let now = std::time::Instant::now();
     for load in &mut snapshot.loads {
         if let Some(sampled_at) = load.sampled_at {
@@ -199,15 +198,16 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<ts::GetLoadsR
         &ranks,
         dp_rank,
         |load, figures| {
-            let waiting = client
-                .engine_load_by_rank(load.dp_rank as u32)
-                .and_then(|load| load.num_waiting_uncached_tokens);
+            let waiting = *waiting_by_rank.get(load.dp_rank as usize).unwrap_or(&None);
             reported_entry(state, load, figures, max_running_requests, waiting)
         },
         |dp_rank, max_total_num_tokens| {
             unreported_entry(state, dp_rank, max_running_requests, max_total_num_tokens)
         },
     );
+    if !client.is_alive() {
+        return Err(Status::unavailable("engine is not alive"));
+    }
     let aggregate = ts::AggregateMetrics {
         total_running_reqs: aggregate.running,
         total_waiting_reqs: aggregate.waiting,
@@ -232,7 +232,7 @@ pub(super) fn rank_load_with_status(
     state: &State,
     dp_rank: Option<i32>,
 ) -> Option<(ts::SchedulerLoad, Sample)> {
-    let client = state.shared.engine().ok()?;
+    let client = state.shared.live_engine().ok()?;
     if state.encode_role.is_some() {
         return None;
     }

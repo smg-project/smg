@@ -3,11 +3,15 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex, MutexGuard, PoisonError,
+    },
     time::Duration,
 };
 
 use engine_zmq_client::LoadSignal;
+use rustc_hash::FxHashMap;
 use tokio::time::Instant;
 
 use crate::servicer::WireState;
@@ -17,6 +21,8 @@ pub(crate) const HIT_RATE_SAMPLES: usize = 64;
 const PREFILL_ENTRIES: usize = 64;
 const PREFILL_ENTRY_SPAN: Duration = Duration::from_secs(1);
 const PREFILL_SAMPLE_TTL: Duration = Duration::from_secs(60);
+const PENDING_INDEX_THRESHOLD: usize = 16;
+const PENDING_COMPACT_SLACK: usize = 64;
 // The ring outlasts the window, so the window alone decides what the reading remembers of a
 // rank that never idles.
 const _: () =
@@ -35,6 +41,7 @@ struct Pending {
     request_id: Arc<str>,
     prompt_tokens: u32,
     rank: i32,
+    active: bool,
 }
 
 #[derive(Default)]
@@ -78,25 +85,23 @@ impl Rank {
     fn prefill_throughput(&mut self, now: Instant) -> Option<f64> {
         self.prefills
             .retain(|entry| now.saturating_duration_since(entry.observed) <= PREFILL_SAMPLE_TTL);
-        if self
-            .prefills
-            .iter()
-            .map(|entry| u64::from(entry.samples))
-            .sum::<u64>()
-            < 2
-        {
+        let mut intervals = [(0.0_f64, 0.0_f64); PREFILL_ENTRIES];
+        let len = self.prefills.len().min(PREFILL_ENTRIES);
+        let mut samples = 0_u64;
+        let mut tokens = 0.0_f64;
+        for (slot, entry) in intervals[..len].iter_mut().zip(&self.prefills) {
+            samples += u64::from(entry.samples);
+            tokens += entry.tokens as f64;
+            *slot = (entry.start, entry.end);
+        }
+        if samples < 2 {
             return None;
         }
-        let tokens: f64 = self.prefills.iter().map(|entry| entry.tokens as f64).sum();
-        let mut intervals: Vec<_> = self
-            .prefills
-            .iter()
-            .map(|entry| (entry.start, entry.end))
-            .collect();
-        intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let active = &mut intervals[..len];
+        active.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         let mut seconds = 0.0;
         let mut until = f64::NEG_INFINITY;
-        for (start, end) in intervals {
+        for &(start, end) in active.iter() {
             // Union concurrent intervals: each engine second counts once.
             seconds += (end - start.max(until)).max(0.0);
             until = until.max(end);
@@ -117,14 +122,19 @@ impl Rank {
 #[derive(Default)]
 struct Inner {
     pending: VecDeque<Pending>,
+    pending_head: u64,
+    live_pending: usize,
+    pending_index: FxHashMap<Arc<str>, u64>,
+    duplicate_pending: VecDeque<(Arc<str>, u64)>,
     ranks: BTreeMap<i32, Rank>,
 }
 
 pub(crate) struct LoadTracker {
     inner: Mutex<Inner>,
+    pending_count: AtomicUsize,
     /// One axis per tracker, so a rank's servicer-clock intervals union on it.
     epoch: Instant,
-    /// Bumped after every write here: the records-only stream reads when figures may have moved.
+    /// Bumped after every write here: a stream reads when figures may have moved.
     signal: LoadSignal,
 }
 
@@ -139,6 +149,7 @@ impl LoadTracker {
     pub(crate) fn new(signal: LoadSignal) -> Self {
         Self {
             inner: Mutex::default(),
+            pending_count: AtomicUsize::new(0),
             epoch: Instant::now(),
             signal,
         }
@@ -149,11 +160,29 @@ impl LoadTracker {
     }
 
     pub(crate) fn submitted(&self, rank: i32, request_id: &Arc<str>, prompt_tokens: u32) {
-        self.lock().pending.push_back(Pending {
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        let seq = inner.pending_head + inner.pending.len() as u64;
+        inner.pending.push_back(Pending {
             request_id: Arc::clone(request_id),
             prompt_tokens,
             rank,
+            active: true,
         });
+        inner.live_pending += 1;
+        if !inner.pending_index.is_empty() {
+            index_pending(
+                &mut inner.pending_index,
+                &mut inner.duplicate_pending,
+                request_id,
+                seq,
+            );
+        } else if inner.pending.len() > PENDING_INDEX_THRESHOLD {
+            compact_pending(inner);
+        }
+        self.pending_count
+            .store(inner.live_pending, Ordering::Release);
+        drop(guard);
         self.signal.bump();
     }
 
@@ -165,7 +194,10 @@ impl LoadTracker {
         cached_tokens: u32,
     ) {
         let mut inner = self.lock();
-        drop_pending(&mut inner, request_id);
+        if drop_pending(&mut inner, request_id) {
+            self.pending_count
+                .store(inner.live_pending, Ordering::Release);
+        }
         if prompt_tokens == 0 {
             drop(inner);
             self.signal.bump();
@@ -262,7 +294,13 @@ impl LoadTracker {
     /// Bumps even if not queued: an engine that failed every request at once moved its own figures
     /// without a batch.
     pub(crate) fn finished(&self, request_id: &str) {
-        drop_pending(&mut self.lock(), request_id);
+        if self.pending_count.load(Ordering::Acquire) != 0 {
+            let mut inner = self.lock();
+            if drop_pending(&mut inner, request_id) {
+                self.pending_count
+                    .store(inner.live_pending, Ordering::Release);
+            }
+        }
         self.signal.bump();
     }
 
@@ -294,7 +332,7 @@ impl LoadTracker {
             .pending
             .iter()
             .rev()
-            .filter(|pending| pending.rank == rank)
+            .filter(|pending| pending.active && pending.rank == rank)
             .take(waiting)
             .map(|pending| f64::from(pending.prompt_tokens) * (1.0 - hit_rate))
             .sum();
@@ -308,7 +346,17 @@ impl LoadTracker {
 
     #[cfg(test)]
     pub(crate) fn pending(&self) -> usize {
+        self.lock().live_pending
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_slots(&self) -> usize {
         self.lock().pending.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_indexed(&self) -> bool {
+        !self.lock().pending_index.is_empty()
     }
 
     #[cfg(test)]
@@ -468,13 +516,76 @@ impl<S: WireState> Drop for PendingGuard<S> {
     }
 }
 
-fn drop_pending(inner: &mut Inner, request_id: &str) {
-    if let Some(index) = inner
-        .pending
-        .iter()
-        .position(|pending| &*pending.request_id == request_id)
-    {
+fn drop_pending(inner: &mut Inner, request_id: &str) -> bool {
+    if inner.pending_index.is_empty() {
+        let Some(index) = inner
+            .pending
+            .iter()
+            .position(|pending| &*pending.request_id == request_id)
+        else {
+            return false;
+        };
         inner.pending.remove(index);
+        inner.live_pending -= 1;
+        return true;
+    }
+    let Some(seq) = inner.pending_index.remove(request_id) else {
+        return false;
+    };
+    let offset = (seq - inner.pending_head) as usize;
+    inner.pending[offset].active = false;
+    inner.live_pending -= 1;
+    if let Some(pos) = inner
+        .duplicate_pending
+        .iter()
+        .position(|(id, _)| &**id == request_id)
+    {
+        if let Some((id, next_seq)) = inner.duplicate_pending.remove(pos) {
+            inner.pending_index.insert(id, next_seq);
+        }
+    }
+    trim_or_compact_pending(inner);
+    true
+}
+
+fn trim_or_compact_pending(inner: &mut Inner) {
+    while inner.pending.front().is_some_and(|pending| !pending.active) {
+        inner.pending.pop_front();
+        inner.pending_head += 1;
+    }
+    while inner.pending.back().is_some_and(|pending| !pending.active) {
+        inner.pending.pop_back();
+    }
+    let dead = inner.pending.len() - inner.live_pending;
+    if dead >= PENDING_COMPACT_SLACK && dead > inner.live_pending {
+        compact_pending(inner);
+    }
+}
+
+fn index_pending(
+    pending_index: &mut FxHashMap<Arc<str>, u64>,
+    duplicate_pending: &mut VecDeque<(Arc<str>, u64)>,
+    request_id: &Arc<str>,
+    seq: u64,
+) {
+    pending_index
+        .entry(Arc::clone(request_id))
+        .and_modify(|_| duplicate_pending.push_back((Arc::clone(request_id), seq)))
+        .or_insert(seq);
+}
+
+fn compact_pending(inner: &mut Inner) {
+    inner.pending.retain(|pending| pending.active);
+    inner.pending_head = 0;
+    inner.pending_index.clear();
+    inner.duplicate_pending.clear();
+    for (index, pending) in inner.pending.iter().enumerate() {
+        index_pending(
+            &mut inner.pending_index,
+            &mut inner.duplicate_pending,
+            &pending.request_id,
+            index as u64,
+        );
     }
 }
 

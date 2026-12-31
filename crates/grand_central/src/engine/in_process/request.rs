@@ -1,11 +1,17 @@
 pub(crate) mod issued;
 
-use std::{cell::Cell, fmt, sync::OnceLock};
+use std::{
+    cell::Cell,
+    fmt,
+    sync::{Arc, OnceLock},
+};
 
 use smg_worker::identity::basic::Worker;
 
 use self::issued::IssuedSession;
-use super::{refusal::RefusalBlock, short_eq, WorkerLists};
+use super::{
+    place::target::numbered_under, refusal::RefusalBlock, short_eq, InProcess, WorkerLists,
+};
 use crate::{
     document::spec::{
         routing_key::{issued_under, KeptName, SourceRead},
@@ -21,7 +27,9 @@ use crate::{
             tokens_or_text, Header, Identity, MediaCounts, Phase, RequestFacts, WireModes, WorkerId,
         },
     },
+    fresh_seed,
     policies::consistent_hashing::LentRing,
+    Draw,
 };
 
 /// A request's headers as the engine reads them: only the spec's routing, client, target, priority
@@ -75,6 +83,61 @@ pub(super) struct ByKeptName<'a>(&'a dyn HeaderRead, Option<&'a IssuedSession<'a
 impl<'a> ByKeptName<'a> {
     pub(super) const fn of(request: &PlaceRequest<'a>) -> Self {
         Self(request.headers, request.issued_session)
+    }
+}
+
+/// The copies that a `shadow` asks for one request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Copied {
+    /// The binding, by its place in the document.
+    pub binding: u32,
+    /// Whether the `shadow` names its workers by `labels`: one copy, and else one for each set of
+    /// workers with the label `smg.ai/shadow`.
+    pub by_labels: bool,
+    /// Where it is some, a request gets a copy only if one of so many live workers serves it.
+    pub live_workers: Option<u32>,
+}
+
+impl InProcess {
+    /// What the `shadow` of `request`'s binding asks for it. Ask at the first send, with the
+    /// request as it was placed: one over a pair's lists and a retry get none. A request with no
+    /// routing key is drawn anew at each call.
+    #[must_use]
+    pub fn copied_under(&self, request: &PlaceRequest<'_>) -> Option<Copied> {
+        if !matches!(request.lists, WorkerLists::Single(_)) || request.is_retry() {
+            return None;
+        }
+        let spec = &self.in_force().spec;
+        let (at, shadow) = spec.copied_under(request.model)?;
+        let asked = Copied {
+            binding: at,
+            by_labels: !shadow.labels.is_empty(),
+            live_workers: shadow.live_workers,
+        };
+        let percent = shadow.percent.unwrap_or(100);
+        if percent < 100 {
+            let sources = spec.key_sources_at(at);
+            let read = ByKeptName::of(request);
+            let key = sources.and_then(|sources| sources.session_found(&read, request.request_id));
+            let key = key.map_or(0, |(found, _)| found.key.hash);
+            let opened = if key == 0 { fresh_seed() } else { key };
+            let drawn = Draw::for_stage(opened, "shadow").next_u64() % 100;
+            return (drawn < u64::from(percent)).then_some(asked);
+        }
+        Some(asked)
+    }
+
+    /// Whether a target entry holds `request` to one worker by its number. That counts the live
+    /// workers, so a set of shadow workers has no place for its copy.
+    #[must_use]
+    pub fn names_a_worker(&self, request: &PlaceRequest<'_>) -> bool {
+        let spec = &self.in_force().spec;
+        let at = spec
+            .engine()
+            .binding_position(request.model, request.phase());
+        // A binding with a `shadow` has no canary to ask.
+        spec.names_target() && at.is_some_and(|at| numbered_under(spec, at, request, |_| false))
     }
 }
 
@@ -132,17 +195,17 @@ impl<'a> SourceRead<'a> for &'a dyn HeaderRead {
     }
 }
 
-#[inline]
+#[inline(always)]
 pub(super) fn shown<'a>(
     spec: &AppliedSpec,
     read: &'a dyn HeaderRead,
-    own: impl Fn(&str) -> Option<&'a str>,
+    own: Option<(u8, &'a str)>,
 ) -> ShownHeaders<'a> {
     let mut bad = [0u64; 4];
     let stated = |((name, kept), at): ((&str, &KeptName), u8)| {
-        let value = match own(name) {
-            Some(text) => text,
-            None => std::str::from_utf8(kept.read(name, &read)?)
+        let value = match own {
+            Some((from, text)) if from == at => text,
+            _ => std::str::from_utf8(kept.read(name, &read)?)
                 .ok()
                 .or_else(|| {
                     bad[usize::from(at >> 6)] |= 1 << (at & 63);
@@ -179,6 +242,7 @@ impl<'a> ShownHeaders<'a> {
 }
 
 impl<'a> FromIterator<Header<'a>> for ShownList<'a> {
+    #[inline(always)]
     fn from_iter<I: IntoIterator<Item = Header<'a>>>(found: I) -> Self {
         let mut found = found.into_iter();
         let mut headers = [Header::default(); HEADERS_KEPT_INLINE];
@@ -256,9 +320,26 @@ impl fmt::Debug for Prompt<'_> {
 /// pick, and a rule panic there reaches the caller.
 pub type WorkerRule<'a> = &'a dyn Fn(&dyn Worker) -> bool;
 
+#[derive(Clone, Default)]
+pub(crate) struct BandCell(Cell<(u32, i32)>);
+
+impl BandCell {
+    #[inline(always)]
+    pub(crate) fn get(&self) -> Option<i32> {
+        let (set, band) = self.0.get();
+        (set != 0).then_some(band)
+    }
+
+    #[inline(always)]
+    pub(crate) fn set(&self, band: Option<i32>) {
+        self.0.set(band.map_or((0, 0), |band| (1, band)));
+    }
+}
+
 /// Lend empty refusal cells per call; calls never clear them. `PlacementSide::decode_again` holds
 /// the pair lock during callbacks, so sending or dropping either side from one deadlocks.
 #[non_exhaustive]
+#[repr(align(16))]
 pub struct PlaceRequest<'a> {
     pub model: &'a str,
     pub lists: WorkerLists<'a>,
@@ -286,6 +367,8 @@ pub struct PlaceRequest<'a> {
     pub asked_again: bool,
     #[cfg(feature = "follower")]
     pub without_controller: Option<super::series::ByHost>,
+    /// A retry keeps a pair already chosen by number. Its headers still select the policy.
+    pub pair_already_targeted: bool,
     pub decode_again: bool,
     pub counted_on_decode: bool,
     pub ring: Option<&'a dyn LentRing>,
@@ -297,15 +380,20 @@ pub struct PlaceRequest<'a> {
     pub refusal_amount_kept: Option<&'a Cell<Option<LimitAmount>>>,
     pub would_refuse_kept: Option<&'a Cell<Option<LimitAmount>>>,
     pub refusal_block_kept: Option<&'a Cell<Option<RefusalBlock>>>,
+    /// Admission name whose rate limits this request already paid; matching admissions skip
+    /// charging while load limits, scheduler queues, preemption, and token settlement still run.
+    /// The engine writes the name of each admission it charges back into the cell.
+    pub paid_admission: Option<&'a Cell<Option<Arc<str>>>>,
     /// In a call that sets a capped band, copy with `made: request.made.clone()` to
     /// preserve it. Outside a call use `made: Default::default()`.
-    pub(crate) made: Cell<Option<i32>>,
+    pub(crate) made: BandCell,
     pub(crate) passed: bool,
 }
 
 impl<'a> PlaceRequest<'a> {
     /// A first attempt with only the resolved model and lists: everything else starts absent, false
     /// or zero.
+    #[inline]
     #[must_use]
     pub fn of(model: &'a str, lists: WorkerLists<'a>) -> Self {
         Self {
@@ -332,6 +420,7 @@ impl<'a> PlaceRequest<'a> {
             asked_again: false,
             #[cfg(feature = "follower")]
             without_controller: None,
+            pair_already_targeted: false,
             decode_again: false,
             counted_on_decode: false,
             ring: None,
@@ -343,7 +432,8 @@ impl<'a> PlaceRequest<'a> {
             refusal_amount_kept: None,
             would_refuse_kept: None,
             refusal_block_kept: None,
-            made: Cell::new(None),
+            paid_admission: None,
+            made: BandCell(Cell::new((0, 0))),
             passed: false,
         }
     }
@@ -355,6 +445,14 @@ impl<'a> PlaceRequest<'a> {
         let block = kept.take();
         kept.set(block.clone());
         block
+    }
+
+    #[cfg(feature = "follower")]
+    #[inline]
+    pub(super) fn keep_refusal_block(&self, block: Option<RefusalBlock>) {
+        if let (Some(kept), Some(block)) = (self.refusal_block_kept, block) {
+            kept.set(Some(block));
+        }
     }
 
     #[inline]
@@ -383,8 +481,8 @@ impl<'a> PlaceRequest<'a> {
         }
     }
 
-    pub(super) fn note_decode(&self, first: LiftedVeto, decode: LiftedVeto) {
-        if decode != first {
+    pub(super) fn note_decode(&self, first: LiftedVeto, encode_overload: bool, decode: LiftedVeto) {
+        if decode != first && !(encode_overload && decode == LiftedVeto::Overload) {
             self.note_lifted(decode);
         }
     }

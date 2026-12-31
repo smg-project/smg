@@ -210,7 +210,7 @@ fn a_found_worker_takes_images_unless_its_label_says_false() {
 
 const MEDIA_SHEET: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/tests/classic/sheets/media_refs.json"
+    "/tests/unit/worker_host/found/media_refs.json"
 ));
 
 #[derive(Debug, Deserialize)]
@@ -933,6 +933,7 @@ fn a_registrations_write_states_the_http_version_and_an_update_keeps_the_rows() 
         (URL, http, false, HttpVersion::Http11),
         (URL, grpc, true, HttpVersion::Unknown),
         ("https://worker:8000", http, true, HttpVersion::Unknown),
+        ("HTTPS://worker:8000", http, true, HttpVersion::Unknown),
     ];
     for (url, mode, http2, answered) in cases {
         let worker = built(url, mode, http2);

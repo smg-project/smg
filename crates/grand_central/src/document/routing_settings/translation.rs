@@ -712,11 +712,20 @@ fn write_policy<'a>(
                 cache_boundaries.as_slice(),
                 "cache_boundaries",
             )?;
+            let unset = IndexSpec {
+                kind: *cache_index,
+                ..IndexSpec::default()
+            };
+            // Two sides agree where one states the default and the other nothing.
+            let ttl_s = cache_ttl_secs
+                .map(|secs| narrow("cache_ttl_secs", secs))
+                .transpose()?
+                .filter(|ttl_s| *ttl_s != unset.ttl_seconds());
             share(
                 &mut shared.index,
                 (
                     *cache_index,
-                    narrow("cache_ttl_secs", *cache_ttl_secs)?,
+                    ttl_s,
                     narrow("max_tree_size", *max_tree_size)?,
                     narrow("eviction_interval_secs", *eviction_interval_secs)?,
                 ),
@@ -795,7 +804,7 @@ fn pin_times(
 }
 
 /// Index kind, entry lifetime in seconds, size limit and sweep interval in seconds.
-type IndexNumbers = (IndexKind, u32, u64, u32);
+type IndexNumbers = (IndexKind, Option<u32>, u64, u32);
 
 #[derive(Default)]
 struct Shared<'a> {
@@ -875,6 +884,7 @@ fn index_spec((kind, ttl_s, max_size, sweep_s): IndexNumbers) -> IndexSpec {
         ttl_s,
         max_size,
         sweep_s,
+        peer_reads: None,
     }
 }
 

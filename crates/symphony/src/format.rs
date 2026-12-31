@@ -299,9 +299,11 @@ pub struct Format {
     unopened: Option<Unopened>,
     structural_tokens: Vec<String>,
     stop_tokens: Vec<String>,
+    extra_stop_tokens: Vec<String>,
     engine_stops: Vec<(String, u32)>,
     values: Values,
     thinks_first: bool,
+    admits_thought_before_calls: bool,
     addressed_messages: bool,
     close_ends_every_message: bool,
     reads_undeclared_calls: bool,
@@ -309,10 +311,14 @@ pub struct Format {
     needs_tool_descriptions: bool,
     one_call_a_message: bool,
     keeps_exits_out_of_json: bool,
+    thought_close_joins_after: bool,
+    json_call_closes_after_newline: bool,
     marker_tokens: Vec<String>,
     layout: Option<Box<Layout>>,
     answer_whitespace: Whitespace,
     handed_calls: Option<CallSyntax>,
+    /// The states [`Self::without_reasoning`] shows as content, one bit a state.
+    shown_thoughts: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -396,9 +402,11 @@ impl Format {
             unopened: None,
             structural_tokens: Vec::new(),
             stop_tokens: Vec::new(),
+            extra_stop_tokens: Vec::new(),
             engine_stops: Vec::new(),
             values: Values::Inferred,
             thinks_first: false,
+            admits_thought_before_calls: false,
             addressed_messages: false,
             close_ends_every_message: false,
             reads_undeclared_calls: false,
@@ -406,10 +414,13 @@ impl Format {
             needs_tool_descriptions: false,
             one_call_a_message: false,
             keeps_exits_out_of_json: false,
+            thought_close_joins_after: false,
+            json_call_closes_after_newline: true,
             marker_tokens: Vec::new(),
             layout: None,
             answer_whitespace: Whitespace::Free,
             handed_calls: None,
+            shown_thoughts: 0,
         }
     }
 
@@ -583,7 +594,8 @@ impl Format {
     }
 
     /// Marks `state`, a content or wrapper state, as text the template discards: every byte of it,
-    /// held bytes included, is `Dropped { Wrapper }` at every finish.
+    /// held bytes included, is `Dropped { Wrapper }` at every finish, except after a stop token
+    /// under [`Engine::past_the_end`](crate::Engine::past_the_end).
     #[must_use]
     pub fn framing(mut self, state: &str) -> Self {
         let state = self.state_named(state);
@@ -615,17 +627,24 @@ impl Format {
         self
     }
 
-    /// The texts among `stops` (the model's end-of-sequence and stop tokens) that are terminals of
-    /// the table, each kept once in the order given; other texts are not kept. The terminals must
-    /// already be in the table. Parsing does not change, since the stop decoder hides these
-    /// tokens; [`Self::is_stop_token`] tells a constraint derived from the table which closing
-    /// terminals the model's stop writes.
+    /// Records `stops` (the model's end-of-sequence and stop tokens), each once in the order
+    /// given. Those that are terminals of the table feed [`Self::is_stop_token`], which tells a
+    /// constraint derived from the table which closing terminals the model's stop writes. Parsing
+    /// does not change, since the stop decoder hides these tokens, except that each of them,
+    /// terminal or not, ends the turn under [`Engine::past_the_end`](crate::Engine::past_the_end).
     #[must_use]
     pub fn stop_tokens<'t>(mut self, stops: impl IntoIterator<Item = &'t str>) -> Self {
         for stop in stops {
+            if stop.is_empty() {
+                continue;
+            }
             let terminal = self.terminals.iter().any(|terminal| terminal.text == stop);
-            if terminal && !self.stop_tokens.iter().any(|known| known == stop) {
-                self.stop_tokens.push(stop.to_string());
+            if terminal {
+                if !self.stop_tokens.iter().any(|known| known == stop) {
+                    self.stop_tokens.push(stop.to_string());
+                }
+            } else if !self.extra_stop_tokens.iter().any(|known| known == stop) {
+                self.extra_stop_tokens.push(stop.to_string());
             }
         }
         self
@@ -639,6 +658,29 @@ impl Format {
 
     pub(crate) fn stop_token_texts(&self) -> &[String] {
         &self.stop_tokens
+    }
+
+    pub(crate) fn extra_stop_tokens(&self) -> &[String] {
+        &self.extra_stop_tokens
+    }
+
+    /// Whether the terminal's text holds one of [`Self::stop_tokens`]: the stop itself, or a
+    /// close marker that a template writes with the stop after it.
+    pub(crate) fn holds_a_stop(&self, index: usize) -> bool {
+        let text = self.terminals[index].text.as_str();
+        let mut stops = self.stop_tokens.iter().chain(&self.extra_stop_tokens);
+        stops.any(|stop| text.contains(stop.as_str()))
+    }
+
+    /// The stops that [`Engine::past_the_end`](crate::Engine::past_the_end) finds in the text of
+    /// a table with a state marked [`Self::framing`]: those that are no terminals. A caller that
+    /// decodes for such an engine must not let the decoder hide them.
+    pub fn stops_found_in_text(&self) -> &[String] {
+        if self.states.iter().any(|state| state.framing) {
+            &self.extra_stop_tokens
+        } else {
+            &[]
+        }
     }
 
     #[must_use]
@@ -745,6 +787,16 @@ impl Format {
     }
 
     #[must_use]
+    pub(crate) fn admits_thought_before_calls(mut self) -> Self {
+        self.admits_thought_before_calls = true;
+        self
+    }
+
+    pub(crate) fn may_think_before_calls(&self) -> bool {
+        self.admits_thought_before_calls
+    }
+
+    #[must_use]
     pub(crate) fn close_ends_every_message(mut self) -> Self {
         self.close_ends_every_message = true;
         self
@@ -782,6 +834,16 @@ impl Format {
 
     pub(crate) fn json_holds_no_exit(&self) -> bool {
         self.keeps_exits_out_of_json
+    }
+
+    #[must_use]
+    pub(crate) fn thought_close_joins_after(mut self) -> Self {
+        self.thought_close_joins_after = true;
+        self
+    }
+
+    pub(crate) fn joins_thought_close_with_after(&self) -> bool {
+        self.thought_close_joins_after
     }
 
     /// Limits the answer's JSON to runs of at most `run` whitespace characters between its tokens,
@@ -832,6 +894,9 @@ impl Format {
     /// The text of a call's header is the giver's to get right: nothing reads it back.
     #[must_use]
     pub fn with_layout(mut self, layout: Layout) -> Self {
+        self.json_call_closes_after_newline = layout
+            .json_call("")
+            .is_none_or(|(_, trailer)| trailer.ends_with('\n'));
         self.layout = Some(Box::new(layout));
         self
     }
@@ -852,6 +917,12 @@ impl Format {
 
     pub fn layout(&self) -> Option<&Layout> {
         self.layout.as_deref()
+    }
+
+    /// Whether a JSON call closes after a line break; kept across [`Self::without_reasoning`],
+    /// which drops the layout, and off when the variant reads no `CallSyntax::Json` calls.
+    pub(crate) fn json_call_closes_after_newline(&self) -> bool {
+        self.calls == Some(CallSyntax::Json) && self.json_call_closes_after_newline
     }
 
     /// The table for a request with `separate_reasoning: false`: the thought and every marker that
@@ -897,13 +968,18 @@ impl Format {
                 terminal.shown = true;
             }
         }
-        for state in &mut self.states {
+        for (index, state) in self.states.iter_mut().enumerate() {
             if state.emits == Emits::Reasoning {
                 state.emits = Emits::Content;
                 state.remade = true;
+                if index < 64 {
+                    self.shown_thoughts |= 1 << index;
+                }
             }
         }
         self.thinks_first = false;
+        self.thought_close_joins_after = false;
+        self.admits_thought_before_calls = false;
         self.layout = None;
         self
     }
@@ -948,6 +1024,7 @@ impl Format {
             }
         }
         self.calls = None;
+        self.thought_close_joins_after = false;
         self.layout = None;
         self
     }
@@ -1044,6 +1121,8 @@ impl Format {
             .filter(|row| row.state != 0);
         self.start = None;
         self.states = states;
+        // A thought shown as content is no state of the forced call's table.
+        self.shown_thoughts = 0;
         self.transitions = rows;
         self.leading_transitions = Vec::new();
         self.recovery_transitions = Vec::new();
@@ -1052,6 +1131,7 @@ impl Format {
             ForcedCall::List => CallSyntax::ForcedList,
         });
         self.call_id = CallId::Minted;
+        self.thought_close_joins_after = false;
         self.layout = None;
         self
     }
@@ -1626,6 +1706,54 @@ impl Format {
 
     pub(crate) fn emits(&self, index: usize) -> Emits {
         self.states[index].emits
+    }
+
+    /// The terminal that opens a thought as `opener` spells it, and the states it opens one from,
+    /// one bit a state. `None` unless where the engine stands says alone what the opener would do:
+    /// every row for it is plain, none leaves a call's arguments, the turn starts with no row of
+    /// its own, and no other terminal ends as the opener begins.
+    pub(crate) fn thought_opens_from(&self, opener: &str) -> Option<(usize, u64)> {
+        let on = self
+            .terminals
+            .iter()
+            .position(|terminal| terminal.text == opener)?;
+        let rows = self.leading_transitions.iter();
+        let own_rows = rows
+            .chain(&self.recovery_transitions)
+            .any(|row| row.on == on);
+        if own_rows || self.start.is_some() || self.generated_opener == Some(on) {
+            return None;
+        }
+        // Another terminal that ends as the opener begins could take the opener's first bytes.
+        let taken = self.terminals.iter().enumerate().any(|(other, terminal)| {
+            other != on
+                && (1..opener.len()).any(|len| {
+                    opener.is_char_boundary(len) && terminal.text.ends_with(&opener[..len])
+                })
+        });
+        if taken {
+            return None;
+        }
+        let mut from = 0;
+        for state in 0..self.states.len() {
+            let opens = self
+                .next(state, on)
+                .is_some_and(|to| self.thinks(to) && !self.thinks(state));
+            if !opens {
+                continue;
+            }
+            if state >= 64 || self.states[state].emits == Emits::Arguments {
+                return None;
+            }
+            from |= 1 << state;
+        }
+        Some((on, from))
+    }
+
+    /// Whether the model thinks in this state, as reasoning or shown as content.
+    pub(crate) fn thinks(&self, index: usize) -> bool {
+        self.states[index].emits == Emits::Reasoning
+            || (index < 64 && self.shown_thoughts & (1 << index) != 0)
     }
 
     pub(crate) fn states(&self) -> usize {

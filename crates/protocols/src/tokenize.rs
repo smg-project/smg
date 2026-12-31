@@ -50,6 +50,66 @@ impl<'v_a> ValidateArgs<'v_a> for TokenizeRequest {
 
 impl Normalizable for TokenizeRequest {}
 
+#[cfg(feature = "axum")]
+impl TokenizeRequest {
+    #[inline(always)]
+    pub(crate) fn wire_default() -> Self {
+        Self {
+            model: String::new(),
+            prompt: StringOrArray::Single(String::new()),
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn try_deserialize_fast(text: &str, req: &mut Self) -> Option<()> {
+        use crate::rerank::fast_json::{
+            mark, obj_next, read_key_slow, read_str, read_str_array, skip_unknown, skip_ws,
+        };
+
+        let mut s = skip_ws(skip_ws(text).strip_prefix('{')?);
+        let mut seen = 0u8;
+        loop {
+            let (key, val_s) = if let Some(a) = s.strip_prefix(r#""model":"#) {
+                (0u8, skip_ws(a))
+            } else if let Some(a) = s.strip_prefix(r#""prompt":"#) {
+                (1, skip_ws(a))
+            } else {
+                let (k, a) = read_key_slow(s)?;
+                (
+                    match &*k {
+                        "model" => 0,
+                        "prompt" => 1,
+                        _ => 2,
+                    },
+                    a,
+                )
+            };
+            s = match key {
+                0 => {
+                    mark(&mut seen, 1)?;
+                    read_str(val_s, &mut req.model)?
+                }
+                1 => {
+                    mark(&mut seen, 2)?;
+                    if let (true, StringOrArray::Single(slot)) =
+                        (val_s.starts_with('"'), &mut req.prompt)
+                    {
+                        read_str(val_s, slot)?
+                    } else {
+                        let (arr, rest) = read_str_array(val_s)?;
+                        req.prompt = StringOrArray::Array(arr);
+                        rest
+                    }
+                }
+                _ => skip_unknown(val_s)?,
+            };
+            let Some(n) = obj_next(s)? else { break };
+            s = n;
+        }
+        (seen == 3).then_some(())
+    }
+}
+
 /// Response schema for the /v1/tokenize endpoint
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct TokenizeResponse {

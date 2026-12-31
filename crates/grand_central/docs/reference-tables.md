@@ -76,8 +76,7 @@ The leader holds the election's *lease* and renews it.
 |---|---|---|
 | `--help`, `--version` | None | Shows help or the version, and exits. |
 | `--controller-id` | The value of `HOSTNAME` | The controller's name. |
-| `--spec-file` | None | The spec, as a YAML or JSON file that the controller watches for changes. |
-| `--spec-store` | None | The spec, as a directory that the controller manages through the calls `ApplyPolicySpec` and `RollbackPolicySpec`. |
+| `--spec-file` | None (required) | The spec, as a YAML or JSON file that the controller watches for changes. |
 | `--gateway-listen` | `0.0.0.0:30100` | The listener for gateways. |
 | `--control-listen` | `0.0.0.0:30101` | The listener for operators' calls. |
 | `--replication-listen` | `0.0.0.0:30102` | The listener for standbys. |
@@ -103,14 +102,14 @@ The leader holds the election's *lease* and renews it.
 | `--log-level` | `info` | The log level: `debug`, `info`, `warn` or `error`. |
 | `--log-json` | Off | Writes logs as JSON. |
 
-Choose exactly one of `--spec-file` and `--spec-store`.
+Pass `--spec-file` on every start.
 A controller built with worker discovery also accepts the gateway's discovery flags, under the same names.
 [The service page](service.md#start-the-service) has each flag's rules, and [the discovery flags](service.md#worker-discovery).
 
 ## What the gateway answers
 
 With a policy spec or a controller, an SMG gateway can also answer a request in these ways.
-When the gateway decides locally, a `refusal` block can change the status and add headers for the three 429 responses and overload refusals (default 503).
+A `refusal` block can change the status and add headers for the three 429 responses and overload refusals (default 503), both locally and under a controller.
 The JSON `error.type` follows the status.
 The error code and retry hint stay the same.
 
@@ -124,7 +123,7 @@ The error code and retry hint stay the same.
 | 429 | `policy_rate_limit_exceeded` | The request is over a rate limit of the spec. |
 | 500 | `grand_central_decision_failed` | Grand Central could not decide the request: a fault of the gateway, not a state of its workers. |
 | 501 | `no_policy_plan_for_model` | No binding takes the request: none matches it, or each that matches is passed over. A pair's request is refused too where a `single` binding matches it first. |
-| 503 | `policy_preempted` | A request of a queue with `can_preempt` put this placed request out before its answer's head. The answer bears `X-SMG-Preempted: true` and `Retry-After: 1`. Behind the head it ends instead. |
+| 503 | `policy_preempted` | A request of a queue with `can_preempt` put this placed request out before its first data frame (including on a stream). The answer bears `X-SMG-Preempted: true` and `Retry-After: 1`. |
 | 503 | `server_shutting_down` | At shutdown, a request that waits in a hold or would have waited in one gets the gateway's usual shutdown answer. |
 
 The gateway's own tenant rate limiter answers 429 under `tenant_rate_limit_exceeded`, so a client can tell it from a spec's limit.
@@ -172,7 +171,7 @@ Grand Central refuses under these names of its own, which no built-in stage has:
 | `decoding` | A retry with an output constraint found no worker that handles the constraint as its first worker did. |
 | `realtime` | The request sets up a realtime session, and no worker accepts one. |
 | `written-rows` | A worker is under a veto that a plugin stage of the profile cannot see, as on the prefill or decode side of an `epd` request. |
-| `shadow-frames` | A shadow profile with a plugin stage was skipped, because the request had too little time left for the plugin's calls; no request is refused by it. |
+| `shadow-frames` | A compare profile with a plugin stage was skipped, because the request had too little time left for the plugin's calls; no request is refused by it. |
 | `budget` | Earlier decisions of the same call used up the request's time budget. |
 | `controller` | On a gateway under a controller, the controller refused the request under a name that the gateway does not pass on. |
 
@@ -198,8 +197,7 @@ More messages can follow it, which list the gateway's requests in flight and its
 | The vetoes of one gateway | 4,096 |
 | The `WatchWorkers` streams that one caller keeps open at one replica | 4 |
 | The size of a spec | 128 KiB |
-| The dry runs of a spec that wait at once, and the writes | 32 each |
-| The specs that a spec store keeps | The newest 8 |
+| The dry runs of a spec that wait at once | 32 |
 | The keys in the table of pins | 4,194,304 |
 | The tenants that one rate limit counts | 65,536 |
 | The tenant ids that a spec's `tenants` lists | 65,536, and the key `"*"` beside them |

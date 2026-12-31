@@ -4,7 +4,11 @@ use std::sync::{
 };
 
 use tracing::{subscriber::DefaultGuard, Dispatch, Level};
-use tracing_subscriber::{layer::SubscriberExt, registry::LookupSpan, Layer, Registry};
+use tracing_subscriber::{
+    filter::Targets, layer::SubscriberExt, registry::LookupSpan, Layer, Registry,
+};
+
+use crate::observability::log_format::{JsonLine, SpanFields};
 
 /// With one live dispatcher, `tracing` caches interest in a new callsite using only the registering
 /// thread's default, so a thread with no subscriber can disable the callsite everywhere; a second
@@ -163,6 +167,34 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
     }
 }
 
+/// The lines of `smg::generation`, one JSON object each, that this thread writes until the drop.
+#[must_use = "dropping the value uninstalls the subscriber"]
+pub(crate) struct GenerationLines {
+    capture: Capture,
+    _subscriber: TestSubscriber,
+}
+
+pub(crate) fn generation_lines() -> GenerationLines {
+    let capture = Capture::default();
+    let layer = tracing_subscriber::fmt::layer()
+        .with_writer(capture.clone())
+        .fmt_fields(SpanFields)
+        .event_format(JsonLine::new())
+        .with_filter(Targets::new().with_target("smg::generation", Level::DEBUG));
+    GenerationLines {
+        capture,
+        _subscriber: test_subscriber(layer),
+    }
+}
+
+impl GenerationLines {
+    pub(crate) fn read(&self) -> Vec<serde_json::Value> {
+        let text = self.capture.text();
+        let lines = text.lines().map(serde_json::from_str);
+        lines.map(|line| line.expect("a JSON line")).collect()
+    }
+}
+
 /// Captures every crate's lines, where `traced_test` only buffers targets starting with this
 /// crate's name; only on this thread and threads started with [`EveryLine::on_thread_start`].
 #[must_use = "dropping the value uninstalls the subscriber"]
@@ -189,6 +221,23 @@ impl EveryLine {
 
     pub(crate) fn contain(&self, text: &str) -> bool {
         self.capture.text().lines().any(|line| line.contains(text))
+    }
+
+    /// A line quotes `text`, and every line that does is at DEBUG or below.
+    pub(crate) fn assert_only_debug_quotes(&self, text: &str) {
+        self.assert(|lines| {
+            let quoting: Vec<_> = lines.iter().filter(|line| line.contains(text)).collect();
+            if !quoting.is_empty()
+                && quoting.iter().all(|line| {
+                    let level = line.split_whitespace().nth(1);
+                    matches!(level, Some("DEBUG" | "TRACE"))
+                })
+            {
+                Ok(())
+            } else {
+                Err(format!("the lines that quote {text:?}: {quoting:?}"))
+            }
+        });
     }
 
     pub(crate) fn assert(&self, judge: impl Fn(&[&str]) -> Result<(), String>) {

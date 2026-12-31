@@ -1,0 +1,59 @@
+shows: A queued request that takes its turn after a live spec push refunds unused prompt tokens on a carried-over token budget, letting the next large prompt pass.
+
+workers:
+  # Each answer states a prompt of 1 token and 10 output tokens.
+  - name: a
+    args: [--output-tokens, "10"]
+
+script:
+  - send: { as: prime, headers: { x-smg-priority: bulk } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: gate }, is: 1 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 0 }
+  - state_load: { worker: a, load: { num_running_reqs: 2 } }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="gate"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  # 600 words: HTTP estimates 780 tokens of the 1000/min budget, then holds the request.
+  - send: { as: held, open: true, held: true, prompt_tokens: 600 }
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 1 }
+  # Push raises the load limit to 5 and carries over the 1000/min token limit.
+  - spec: { file: spec-2.yaml }
+  - until:
+      metric: { name: smg_policy_spec_generation, is: 2 }
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 1
+  - until:
+      metric:
+        name: smg_http_responses_total
+        labels: { path: /v1/chat/completions, status_code: "200", error_code: "" }
+        is: 2
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 0 }
+  # The canned worker reports 1 prompt token and 10 output tokens, so 769 tokens return to the
+  # carried-over counter and another 780-token prompt passes. Without the refund, ~791 tokens
+  # stay spent and this request is refused with 429.
+  - send: { as: after, prompt_tokens: 600 }
+
+expect:
+  - answers: { of: prime, status: 200 }
+  - answers: { of: after, status: 200, worker: { a: 1 } }
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 1
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: gate, result: passed }
+      is: 3
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: gate, result: refused }
+      is: 0

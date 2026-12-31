@@ -79,6 +79,8 @@ jobs:
       - name: Set up QEMU for aarch64 verification
         if: matrix.platform == 'linux' && matrix.target == 'aarch64' && matrix.manylinux == '2_28'
         uses: docker/setup-qemu-action@v4
+        with:
+          cache-image: false
 
       - name: Set up Python
         uses: actions/setup-python@v7

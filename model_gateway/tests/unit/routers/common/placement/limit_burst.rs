@@ -3,10 +3,9 @@ use smg_grand_central::document::{AppliedSpec, PolicySpec};
 use super::{
     hold::limited_spec,
     limit_refusal::{hint, refusal, single_asked, single_under},
-    tests::{engine_on, pd_registry},
+    tests::{engine_on, engine_registry, pd_registry},
     *,
 };
-use crate::config::types::PolicyConfig;
 
 fn bursting(unit: &str, amount: u32, seconds: u32) -> serde_json::Value {
     serde_json::json!([{ "by": "admission", unit: amount, "burst_s": seconds, "mode": "enforce" }])
@@ -45,7 +44,7 @@ fn a_request_over_a_gateways_share_is_placed_from_a_full_counter() {
         { "by": "admission", "tokens_per_minute": 60_000, "mode": "enforce" }
     ]);
     let registry = pd_registry(&[("http://w:1", WorkerType::Regular, None)]);
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     let stock = PolicySpec::preset("round_robin").expect("a stock preset");
     let mut document = limited_spec(stock, limits);
     for admission in document.admissions.values_mut() {

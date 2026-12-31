@@ -9,7 +9,8 @@ use super::{
     StaticTenantPolicyResolver, TenantPolicyResolver,
 };
 use crate::{
-    config::types::RouterConfig, middleware::token_bucket::TokenBucket,
+    config::types::RouterConfig,
+    middleware::{body_timeout::RequestBodyTimeouts, token_bucket::TokenBucket},
     routers::common::snapshot::WorkerRegistry,
 };
 
@@ -22,6 +23,8 @@ pub struct SchedulerState {
     /// before admission or concurrency would be limited twice. `None` disables the rate check.
     pub rate_limiter: Option<Arc<TokenBucket>>,
     pub tenant_labels: BoundedLabels,
+    /// Bound the read of a body whose request admission refuses.
+    pub refused_body: RequestBodyTimeouts,
 }
 
 /// Which admission path the protected routes use.
@@ -93,6 +96,7 @@ impl AdmissionMode {
             resolver,
             rate_limiter,
             tenant_labels: BoundedLabels::new(settings.tenant_metric_top_n as usize),
+            refused_body: RequestBodyTimeouts::from_config(rc),
         })))
     }
 }

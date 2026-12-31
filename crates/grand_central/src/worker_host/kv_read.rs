@@ -38,6 +38,18 @@ impl<G: Generation> EventIndexes<G> {
             objects: Arc::downgrade(objects),
         }
     }
+
+    pub(crate) fn for_copies(
+        tables: Arc<KvTables>,
+        objects: &Arc<Objects<G>>,
+        trees: &SentTrees,
+    ) -> Self {
+        Self {
+            tables,
+            trees: trees.for_copies(),
+            objects: Arc::downgrade(objects),
+        }
+    }
 }
 
 impl<G: Generation> CacheIndexes for EventIndexes<G> {
@@ -53,6 +65,10 @@ impl<G: Generation> CacheIndexes for EventIndexes<G> {
 
     fn token_tree(&self, model: &str, phase: Phase) -> Option<Arc<TokenTree>> {
         (phase == Phase::Single).then(|| self.trees.token_tree(model))
+    }
+
+    fn tree_generation(&self) -> u64 {
+        self.trees.generation()
     }
 }
 

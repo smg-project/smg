@@ -46,7 +46,7 @@ fn an_engine_holds_the_table_under_a_document_that_states_a_priority_or_reads_on
                 "queues":[{"priority":-1,"size":8,"timeout_ms":1000}]}}},
         "bindings":[{"match":{"model":"*"},"profile":"turns","admission":"batch"}]}"#;
     let admitted: PolicySpec = serde_json::from_str(admitted).expect("a well-formed document");
-    let admitted = admitted.validate_in(&StageRegistry::builtin(), &[]);
+    let admitted = admitted.validate_in(&StageRegistry::builtin().holding_requests(), &[]);
     let admitted = admitted.expect("the document validates");
     assert!(admitted.cuts_bands());
     assert_eq!(admitted.asks_of_callers(), (false, true));

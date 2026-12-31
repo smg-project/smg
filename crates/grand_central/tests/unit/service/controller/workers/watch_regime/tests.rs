@@ -231,12 +231,13 @@ fn a_worker_with_no_report_is_counted_and_adds_to_no_sum_of_the_reports() {
     reported.increment_load();
     silent.increment_load();
     silent.increment_load();
-    fleet.reports("http://reported:1", (3, 2, 8), now);
+    fleet.reports("http://reported:1", (3, 2, 4), now);
     let report = &mut fleet.reports[0].1;
     report.dp_rank_count = 2;
     report.loads[0].sampled_at = Some(now - Duration::from_millis(1_500));
     report.loads.push(SchedulerLoadSnapshot {
         dp_rank: 1,
+        max_running_requests: 4,
         sampled_at: Some(now),
         ..Default::default()
     });

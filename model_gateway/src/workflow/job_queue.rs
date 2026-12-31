@@ -17,6 +17,7 @@ use smg_worker::{
         WorkerJob, WorkerJobAsker,
     },
     registry::WorkerId,
+    workflow::find_workers_by_url,
 };
 use tracing::{debug, info, warn};
 use wfaas::{
@@ -34,8 +35,8 @@ use crate::{
         create_wasm_module_registration_workflow, create_wasm_registration_workflow_data,
         create_wasm_removal_workflow_data, create_worker_removal_workflow,
         create_worker_removal_workflow_data, create_worker_update_workflow,
-        create_worker_update_workflow_data, create_worker_workflow_data,
-        note_tokenizer_load_outcome, note_tokenizer_removed, registered_entries, registered_in,
+        create_worker_update_workflow_data, create_worker_workflow_data, note_tokenizer_removed,
+        registered_entries, registered_in, worker_events::finish_tokenizer_load,
         McpServerConfigRequest, TokenizerConfigRequest, TokenizerRemovalRequest,
         WasmModuleConfigRequest, WasmModuleRemovalRequest, WorkerRegistrationMode, WorkflowEngines,
     },
@@ -256,42 +257,54 @@ enum CleanupRemoval {
     Behind,
 }
 
-/// Returns how many registrations the `DELETE` ended; a mark left for a job that has not saved its
-/// state yet counts as one.
+/// Returns how many registrations the `DELETE` ended (non-`POST` jobs leave marks to removal).
+/// Counts one for a mark left for an unstarted job, or a mark gone when the second listing finds
+/// that the id no longer names the URL. `None` when a listing finds that and no job took this
+/// `DELETE`'s mark: the id was released while the `DELETE` waited, and the registrations at the
+/// URL now are another id's.
 pub(crate) async fn cancel_registration(
     queue: &JobQueue,
     worker_url: &str,
     worker_id: &WorkerId,
-) -> Result<usize, String> {
+) -> Result<Option<usize>, String> {
     let Some(context) = queue.host() else {
         return Err(format!(
             "Job queue shutting down: {} dropped",
             AppContext::NAME
         ));
     };
-    let (cancelled, upsert_running) = cancel_registration_states(&context, worker_url).await?;
-    if cancelled > 0 || upsert_running || !add_worker_in_flight(queue, worker_url) {
-        return Ok(cancelled);
+    let Some(cancelled) = cancel_registration_states(&context, worker_url, worker_id).await? else {
+        return Ok(None);
+    };
+    if cancelled > 0 || !add_worker_in_flight(queue, worker_url) {
+        return Ok(Some(cancelled));
     }
     // The job may have saved its state since the listing above: a second listing catches that, and
-    // the job's own read after its save catches the rest.
+    // a POST's own read after its save catches the rest; non-POST jobs leave it to removal.
     queue.set_cancel_mark(worker_id);
-    let (cancelled, upsert_running) = match cancel_registration_states(&context, worker_url).await {
-        Ok(found) => found,
-        Err(message) => {
-            queue.clear_cancel_mark(worker_id);
-            return Err(message);
-        }
-    };
-    if cancelled > 0
-        || upsert_running
-        || !add_worker_in_flight(queue, worker_url)
-        || context.worker_registry.get_url_by_id(worker_id).as_deref() != Some(worker_url)
-    {
-        queue.clear_cancel_mark(worker_id);
-        return Ok(cancelled);
+    cancel_registration_marked(queue, &context, worker_url, worker_id).await
+}
+
+/// The second listing of a `DELETE`, made with its mark set.
+async fn cancel_registration_marked(
+    queue: &JobQueue,
+    context: &AppContext,
+    worker_url: &str,
+    worker_id: &WorkerId,
+) -> Result<Option<usize>, String> {
+    let found = cancel_registration_states(context, worker_url, worker_id).await;
+    // The mark stays while AddWorker holds the URL; a non-POST ignores it and removal clears it.
+    if matches!(found, Ok(Some(0))) && add_worker_in_flight(queue, worker_url) {
+        return Ok(Some(1));
     }
-    Ok(1)
+    // A mark that is gone was taken by the job or by its end. With the id released as well, that
+    // job ended without a worker: this `DELETE` ended the registration. One answered `404`, or
+    // that fails, leaves the failure kept under the id to its poster.
+    let taken = !queue.take_back_cancel_mark(worker_id, matches!(found, Ok(Some(_))));
+    Ok(match found? {
+        None if taken => Some(1),
+        found => found,
+    })
 }
 
 pub(crate) fn add_worker_in_flight(queue: &JobQueue, url: &str) -> bool {
@@ -308,35 +321,37 @@ fn workflow_engines(context: &AppContext) -> Result<&WorkflowEngines, String> {
         .ok_or_else(|| "Workflow engines not initialized".to_string())
 }
 
+/// `None` when `worker_id` does not name the URL once the listing is back: the registrations there
+/// are then another id's, and none is ended.
 async fn cancel_registration_states(
     context: &AppContext,
     worker_url: &str,
-) -> Result<(usize, bool), String> {
+    worker_id: &WorkerId,
+) -> Result<Option<usize>, String> {
     let engine = &workflow_engines(context)?.worker_registration;
     let states = engine
         .state_store()
         .list_all()
         .await
         .map_err(|e| format!("Failed to list registration workflows: {e:?}"))?;
+    let named = context
+        .worker_registry
+        .get_id_by_url_or_reservation(worker_url);
+    if named.as_ref() != Some(worker_id) {
+        return Ok(None);
+    }
     let mut cancelled = 0;
-    let mut upsert_running = false;
     for state in states {
         if state.context.data.config.url != worker_url {
+            continue;
+        }
+        if state.context.data.asker != WorkerJobAsker::Api {
             continue;
         }
         if !matches!(
             state.context.data.registration_mode,
             WorkerRegistrationMode::CreateOnly
         ) {
-            // A `PUT`'s registration (`ReplaceById`) owns no id without a
-            // worker behind it, so it blocks no mark.
-            upsert_running |= matches!(
-                state.context.data.registration_mode,
-                WorkerRegistrationMode::Upsert
-            ) && matches!(
-                state.status,
-                WorkflowStatus::Pending | WorkflowStatus::Running
-            );
             continue;
         }
         match state.status {
@@ -357,7 +372,7 @@ async fn cancel_registration_states(
             WorkflowStatus::Paused | WorkflowStatus::Completed | WorkflowStatus::Failed => {}
         }
     }
-    Ok((cancelled, upsert_running))
+    Ok(Some(cancelled))
 }
 
 /// A `POST`'s job reads the id from the URL's mapping itself, since the reservation has no worker
@@ -368,6 +383,7 @@ fn own_mark_id(job: &Job, registry: &WorkerRegistry) -> Option<WorkerId> {
         Job::AddWorker {
             config,
             registration_mode: WorkerRegistrationMode::CreateOnly,
+            asker: WorkerJobAsker::Api,
             ..
         } => registry.get_id_by_url_or_reservation(&config.url),
         _ => None,
@@ -377,7 +393,7 @@ fn own_mark_id(job: &Job, registry: &WorkerRegistry) -> Option<WorkerId> {
 async fn queue_removal(
     context: &Arc<AppContext>,
     url: &str,
-    entries: HashMap<String, u64>,
+    entries: HashMap<String, Option<u64>>,
     asker: WorkerJobAsker,
 ) -> Result<CleanupRemoval, String> {
     let queue = context
@@ -386,12 +402,7 @@ async fn queue_removal(
         .ok_or_else(|| "Worker job queue not initialized".to_string())?;
     let job = Job::RemoveWorker {
         url: url.to_string(),
-        expected_revisions: Some(
-            entries
-                .into_iter()
-                .map(|(id, revision)| (id, Some(revision)))
-                .collect(),
-        ),
+        expected_revisions: Some(entries),
         asker,
     };
     if queue.claim_if_idle(&job) {
@@ -516,7 +527,11 @@ impl JobHost for AppContext {
 
     fn accepted(&self, job: &Job) {
         if let Job::AddTokenizer { config } = job {
-            self.tokenizer_load_failures.load_started(&config.name);
+            self.tokenizer_load_failures.load_started_job(
+                &config.name,
+                &config.id,
+                (config.source.clone(), config.chat_template_path.clone()),
+            );
         }
     }
 
@@ -524,6 +539,7 @@ impl JobHost for AppContext {
         if let Job::AddWorker {
             config,
             registration_mode: WorkerRegistrationMode::CreateOnly,
+            asker: WorkerJobAsker::Api,
             ..
         } = job
         {
@@ -659,8 +675,9 @@ impl JobHost for AppContext {
                         if state.status == WorkflowStatus::Cancelled {
                             run.ended_by_delete.store(true, Ordering::Relaxed);
                         }
-                        // A worker registered or replaced since is not this job's to remove, and
-                        // the step record alone can be read before the step's end.
+                        // A POST's acquired ids are pinned at no revision; a discovery run pins
+                        // each matching worker's revision. A worker claimed under a fresh id
+                        // stays, and the step record alone can be read before its end.
                         let entries = registered_entries(&context.worker_registry, &state);
                         Err(if entries.is_empty() {
                             if registered_in(&state) {
@@ -672,12 +689,8 @@ impl JobHost for AppContext {
                                 failure
                             }
                         } else {
-                            let asker = if state.status == WorkflowStatus::Cancelled {
-                                WorkerJobAsker::Api
-                            } else {
-                                asker.clone()
-                            };
-                            match queue_removal(context, &config.url, entries, asker).await {
+                            match queue_removal(context, &config.url, entries, asker.clone()).await
+                            {
                                 Ok(CleanupRemoval::Queued) => format!(
                                     "{failure}; its workers were registered and leave through \
                                     a queued removal"
@@ -769,10 +782,26 @@ impl JobHost for AppContext {
                     instance_id
                 );
 
-                engines
+                let removed = engines
                     .worker_removal
                     .wait_for_completion(instance_id, &Job::workflow_label(url), removal_wait())
-                    .await
+                    .await;
+                // The registrations it waited for have ended, so each None-pinned mark goes, bound
+                // or not. With no worker left at the URL, the id names nothing.
+                let registry = &context.worker_registry;
+                let marks = run.cancelled_before_start;
+                let pins = expected_revisions.as_ref().filter(|_| !marks.is_empty());
+                for (id, _) in pins.into_iter().flatten().filter(|(_, r)| r.is_none()) {
+                    marks.remove(&WorkerId::from_string(id.clone()));
+                }
+                let pin = |id: &WorkerId| expected_revisions.as_ref()?.get(id.as_str()).copied();
+                let named = registry.get_id_by_url_or_reservation(url);
+                if let Some(id) = named.filter(|id| pin(id) == Some(None)) {
+                    if find_workers_by_url(registry, url).is_empty() {
+                        registry.release_reservation_if_id(url, &id);
+                    }
+                }
+                removed
             }
             Job::AddWasmModule { config } => {
                 let engines = workflow_engines(context)?;
@@ -976,13 +1005,7 @@ impl JobHost for AppContext {
                     .await
                 }
                 .await;
-                note_tokenizer_load_outcome(
-                    &context.tokenizer_load_failures,
-                    &context.tokenizer_registry,
-                    &context.worker_registry,
-                    &config.name,
-                    &result,
-                );
+                finish_tokenizer_load(context, &config.name, &config.id, &result).await;
                 result
             }
             Job::RemoveTokenizer { request } => {

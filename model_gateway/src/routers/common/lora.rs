@@ -6,6 +6,10 @@ use smg_worker::inference_pool::InferencePoolKey;
 
 use crate::routers::{common::snapshot::WorkerRegistry, error};
 
+/// Set only when Chat stripped `:adapter`, never for a client-supplied `lora_path` alone.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NormalizedChatBase;
+
 pub(crate) fn has_sglang_grpc(
     registry: &WorkerRegistry,
     enable_igw: bool,

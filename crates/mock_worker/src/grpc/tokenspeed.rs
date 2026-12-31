@@ -239,13 +239,13 @@ impl TokenSpeedScheduler for MockScheduler {
             let mut info = ts::GetModelInfoResponse::decode(recorded)
                 .map_err(|e| Status::internal(format!("the recorded model info: {e}")))?;
             if super::own_tokenizer(&self.cfg) {
-                info.tokenizer_path.clone_from(&self.cfg.tokenizer_path);
+                info.tokenizer_path = self.cfg.advertised_tokenizer_path().to_string();
             }
             return Ok(Response::new(info));
         }
         let mut info = ts::GetModelInfoResponse {
             model_path: self.cfg.model_id.clone(),
-            tokenizer_path: self.cfg.tokenizer_path.clone(),
+            tokenizer_path: self.cfg.advertised_tokenizer_path().to_string(),
             served_model_name: self.cfg.model_id.clone(),
             model_type: "mock".to_string(),
             architectures: vec!["MockForCausalLM".to_string()],
@@ -380,7 +380,7 @@ impl TokenSpeedScheduler for MockScheduler {
         _request: Request<common::GetTokenizerRequest>,
     ) -> Result<Response<Self::GetTokenizerStream>, Status> {
         // The gateway's remote-tokenizer fallback treats Unimplemented as "not supported".
-        match super::recorded_tokenizer(&self.cfg, TOKENIZER_CALL)? {
+        match super::recorded_tokenizer(&self.cfg, TOKENIZER_CALL).await? {
             Some(chunks) => Ok(Response::new(chunks)),
             None => Err(Status::unimplemented("mock-worker")),
         }
@@ -388,31 +388,31 @@ impl TokenSpeedScheduler for MockScheduler {
 }
 
 fn stated_scheduler_info(args: Option<&prost_types::Struct>) -> Option<prost_types::Struct> {
-    let fields: BTreeMap<_, _> = ["shm_namespace_id", "cache_trace_epochs"]
+    let texts = ["shm_namespace_id", "peer_prefix_identity"].map(|key| (key, false));
+    let lists = ["cache_trace_epochs", "peer_prefix_endpoints"].map(|key| (key, true));
+    let fields: BTreeMap<_, _> = texts
         .into_iter()
-        .filter_map(|key| {
+        .chain(lists)
+        .filter_map(|(key, is_list)| {
             let value = args?.fields.get(key)?;
-            let listed = match key {
-                "cache_trace_epochs" => listed_epochs(value),
-                _ => None,
-            };
+            let listed = is_list.then(|| listed_strings(value)).flatten();
             Some((key.to_string(), listed.unwrap_or_else(|| value.clone())))
         })
         .collect();
     (!fields.is_empty()).then_some(prost_types::Struct { fields })
 }
 
-fn listed_epochs(value: &prost_types::Value) -> Option<prost_types::Value> {
+fn listed_strings(value: &prost_types::Value) -> Option<prost_types::Value> {
     use prost_types::value::Kind;
 
     let Some(Kind::StringValue(text)) = &value.kind else {
         return None;
     };
-    let epochs: Vec<String> = serde_json::from_str(text).ok()?;
-    let values = epochs
+    let texts: Vec<String> = serde_json::from_str(text).ok()?;
+    let values = texts
         .into_iter()
-        .map(|epoch| prost_types::Value {
-            kind: Some(Kind::StringValue(epoch)),
+        .map(|text| prost_types::Value {
+            kind: Some(Kind::StringValue(text)),
         })
         .collect();
     Some(prost_types::Value {
@@ -1642,6 +1642,8 @@ mod tests {
         let stated = [
             ("shm_namespace_id", "boot-a:26"),
             ("cache_trace_epochs", r#"["epoch-a","epoch-b"]"#),
+            ("peer_prefix_identity", "0a1b"),
+            ("peer_prefix_endpoints", r#"["10.0.0.2:7100"]"#),
             ("constrained_decoding", "always"),
         ];
         let (service, _stop) = configured(65_386, &stated);
@@ -1660,12 +1662,9 @@ mod tests {
         }
         let labels = ServerInfo::TokenSpeed(Box::new(info)).to_labels();
         let label = |key: &str| labels.get(key).map(String::as_str);
-        assert_eq!(label("shm_namespace_id"), Some("boot-a:26"));
-        assert_eq!(
-            label("cache_trace_epochs"),
-            Some(r#"["epoch-a","epoch-b"]"#)
-        );
-        assert_eq!(label("constrained_decoding"), Some("always"));
+        for (key, text) in stated {
+            assert_eq!(label(key), Some(text));
+        }
     }
 
     #[tokio::test]

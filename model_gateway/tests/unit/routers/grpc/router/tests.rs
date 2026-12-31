@@ -17,6 +17,7 @@ use smg_grpc_client::{common_proto as common, tokenspeed_proto as ts};
 use smg_worker::{
     identity::basic::{BasicWorker, ConnectionMode, RuntimeType},
     jobs::WorkerJobAsker,
+    worker::WorkerModels,
     workflow::WorkerKind,
 };
 use tokio::sync::oneshot;
@@ -30,16 +31,20 @@ use crate::{
         test_support::{epd_routing_mode, pd_routing_mode, regular_routing_mode},
         GroupedDpSticky, RoutingMode,
     },
+    policies::PolicyRegistry,
     rate_limit::{
         RateLimitBackend, ReserveOutcome, ReserveRequest, SharedReservationHandle, UsageSettlement,
     },
-    routers::grpc::{
-        backend_client::BasicWorkerBuilder,
-        common::stages::RateLimitOutcome,
-        test_engine::serve_on_loopback,
-        testing::{
-            grpc_config, grpc_ctx, grpc_ctx_from, grpc_ctx_over_stores, grpc_ctx_with_tool_parser,
-            mcp_orchestrator, unreadable_model_dir,
+    routers::{
+        common::placement::tests::placing,
+        grpc::{
+            backend_client::BasicWorkerBuilder,
+            common::stages::RateLimitOutcome,
+            test_engine::serve_on_loopback,
+            testing::{
+                grpc_config, grpc_ctx, grpc_ctx_from, grpc_ctx_over_stores, grpc_ctx_placed_by,
+                grpc_ctx_with_tool_parser, mcp_orchestrator, unreadable_model_dir,
+            },
         },
     },
     tenant::TenantKey,
@@ -49,6 +54,8 @@ use crate::{
         WorkerWorkflowData, WorkflowEngines,
     },
 };
+
+mod resolved_profile;
 
 /// A mode that does not serve an endpoint refuses it with the JSON error
 /// object under the endpoint's code, as the router trait's default does.
@@ -646,6 +653,117 @@ async fn a_tokenizer_registered_after_a_failed_load_clears_the_failure() {
         .await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(ctx.tokenizer_load_failures.get("m"), None);
+}
+
+#[tokio::test]
+async fn submit_tokenizer_job_loads_every_advertised_card_with_per_card_chat_template() {
+    let tokenizer_dir = hello_tokenizer_dir();
+    let path = tokenizer_dir.path().to_str().expect("utf-8 path");
+    let cfg_tpl = tokenizer_dir.path().join("cfg.jinja");
+    let worker_tpl = tokenizer_dir.path().join("worker.jinja");
+    let default_tpl = tokenizer_dir.path().join("default.jinja");
+    fs::write(&cfg_tpl, "from-config").expect("cfg template");
+    fs::write(&worker_tpl, "from-worker").expect("worker template");
+    fs::write(&default_tpl, "from-router").expect("default template");
+
+    let config = grpc_config(regular_routing_mode())
+        .chat_template(default_tpl.to_str().expect("utf-8 path"))
+        .build_unchecked();
+    let ctx = grpc_ctx_from(&config, mcp_orchestrator().await);
+    ctx.worker_job_queue
+        .set(JobQueue::new(
+            JobQueueConfig::default(),
+            Arc::downgrade(&ctx),
+        ))
+        .ok();
+    ctx.workflow_engines
+        .set(WorkflowEngines::new(&ctx.router_config))
+        .ok();
+
+    let worker_tpl_str = worker_tpl.to_str().expect("utf-8 path");
+    let cfg_tpl_str = cfg_tpl.to_str().expect("utf-8 path");
+    let worker = Arc::new(
+        BasicWorkerBuilder::new("grpc://worker-multi:30000")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .models(vec![
+                ModelCard::new("card-a").with_chat_template(worker_tpl_str),
+                ModelCard::new("card-b").with_chat_template(worker_tpl_str),
+            ])
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    ctx.worker_registry
+        .register(worker.clone())
+        .expect("register multi-card worker");
+
+    let mut step = tokenizer_step_input(&ctx, &worker, &[("tokenizer_path", path)]);
+    step.data.config.models = WorkerModels::Multi(vec![
+        ModelCard::new("card-a").with_chat_template(cfg_tpl_str),
+        ModelCard::new("card-b"),
+    ]);
+    SubmitTokenizerJobStep
+        .execute(&mut step)
+        .await
+        .expect("multi-card step runs");
+
+    let fallback_worker = Arc::new(
+        BasicWorkerBuilder::new("grpc://worker-default-tpl:30000")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .models(vec![ModelCard::new("card-c"), ModelCard::new("card-d")])
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    ctx.worker_registry
+        .register(fallback_worker.clone())
+        .expect("register fallback worker");
+    let mut fallback_step =
+        tokenizer_step_input(&ctx, &fallback_worker, &[("tokenizer_path", path)]);
+    SubmitTokenizerJobStep
+        .execute(&mut fallback_step)
+        .await
+        .expect("fallback step runs");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while ["card-a", "card-b", "card-c", "card-d"]
+        .iter()
+        .any(|model| !ctx.tokenizer_registry.contains(model))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "all card tokenizers did not load"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let messages = [json!({"role": "user", "content": "hello"})];
+    for (model, expected) in [
+        ("card-a", "from-config"),
+        ("card-b", "from-worker"),
+        ("card-c", "from-router"),
+        ("card-d", "from-router"),
+    ] {
+        let entry = ctx
+            .tokenizer_registry
+            .get_by_name(model)
+            .unwrap_or_else(|| panic!("missing tokenizer for {model}"));
+        assert!(ctx.worker_loaded_tokenizers.contains(&entry.id));
+        assert_eq!(
+            entry
+                .tokenizer
+                .apply_chat_template(&messages, Default::default())
+                .expect("chat template"),
+            expected,
+            "wrong template for {model}"
+        );
+    }
 }
 
 /// Two registrations of one model: while worker A's tokenizer load is in
@@ -1287,8 +1405,9 @@ async fn responses_request_is_canonical_before_the_responses_layer_sees_it() {
     register_aliased_pd_workers(&ctx.worker_registry);
 
     let mut request = responses_request("model-alias");
-    let model_id =
+    let (model_id, _, effort_refusal) =
         canonicalize_responses_request(&ctx.worker_registry, &mut request, "model-alias");
+    assert!(effort_refusal.is_none());
     assert_eq!(
         request.model, "canonical-model",
         "the Responses layer must see the canonical model ID"
@@ -1300,11 +1419,12 @@ async fn responses_request_is_canonical_before_the_responses_layer_sees_it() {
 
     // The canonical ID is left alone, and costs no copy.
     let mut already_canonical = responses_request("canonical-model");
-    let model_id = canonicalize_responses_request(
+    let (model_id, _, effort_refusal) = canonicalize_responses_request(
         &ctx.worker_registry,
         &mut already_canonical,
         "canonical-model",
     );
+    assert!(effort_refusal.is_none());
     assert_eq!(already_canonical.model, "canonical-model");
     assert!(matches!(model_id, Cow::Borrowed(_)));
 }
@@ -1341,7 +1461,7 @@ async fn canonicalisation_rewrites_the_owned_request_in_place() {
             .as_deref()
             .expect("instructions")
             .as_ptr();
-        canonicalize_responses_request(&ctx.worker_registry, &mut request, model);
+        let _ = canonicalize_responses_request(&ctx.worker_registry, &mut request, model);
         let after = request
             .instructions
             .as_deref()
@@ -2095,12 +2215,14 @@ async fn a_responses_answer_bears_the_session_id_the_chat_route_bears() {
     use smg_grand_central::document::PolicySpec;
 
     use crate::{
-        config::RouterConfig, middleware::request_id::OWN_REQUEST_ID,
-        routers::common::placement::tests::engine_on,
+        config::RouterConfig,
+        middleware::request_id::OWN_REQUEST_ID,
+        routers::common::placement::tests::{engine_on, engine_registry},
     };
 
     let mode = Mode::Regular;
-    let ctx = grpc_ctx(routing_mode(mode)).await;
+    let config = grpc_config(routing_mode(mode)).build_unchecked();
+    let ctx = grpc_ctx_placed_by(|_| engine_registry(), &config, mcp_orchestrator().await);
     register_tokenizer_for(
         &ctx,
         KNOWN_MODEL,
@@ -2545,6 +2667,7 @@ async fn a_streamed_regular_response_persists_under_the_request_s_storage_contex
     .await
     .expect("the hooked in-memory stores");
     let ctx = grpc_ctx_over_stores(
+        |_| placing("random"),
         &grpc_config(regular_routing_mode()).build_unchecked(),
         mcp_orchestrator().await,
         stores.response_storage,
@@ -2624,13 +2747,14 @@ async fn a_router_built_inside_a_storage_context_scope_stores_no_request_context
 }
 
 #[tokio::test]
-async fn a_streamed_answer_files_its_first_token_under_its_cache_aware_pick() {
+async fn classic_a_streamed_answer_files_its_first_token_under_its_cache_aware_pick() {
     let config = grpc_config(regular_routing_mode())
         .policy(crate::config::PolicyConfig::cache_aware(
             0.5, 32, 1.1, 0, 4096,
         ))
         .build_unchecked();
-    let ctx = grpc_ctx_from(&config, mcp_orchestrator().await);
+    let policies = PolicyRegistry::new(config.policy.clone());
+    let ctx = grpc_ctx_placed_by(|_| policies, &config, mcp_orchestrator().await);
     register_tokenizer_for(
         &ctx,
         KNOWN_MODEL,
@@ -2685,6 +2809,107 @@ async fn a_streamed_answer_files_its_first_token_under_its_cache_aware_pick() {
             line
             == "smg_selection_decisions_total{selection=\"cache-aware-default\",outcome=\"miss\"} 1"
         }),
+        "{rendered}"
+    );
+}
+
+#[tokio::test]
+async fn a_streamed_answer_under_grand_central_files_its_first_token_under_engine_selection() {
+    use llm_tokenizer::{mock::MockTokenizer, traits::Tokenizer};
+
+    use crate::routers::common::placement::tests::{engine_registry, lending_engine_on};
+
+    let config = grpc_config(regular_routing_mode())
+        .policy(crate::config::PolicyConfig::cache_aware(
+            0.5, 32, 1.1, 0, 4096,
+        ))
+        .build_unchecked();
+    let ctx = grpc_ctx_placed_by(|_| engine_registry(), &config, mcp_orchestrator().await);
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(
+        MockTokenizer::new()
+            .with_chat_template(CHAT_TEMPLATE)
+            .expect("chat template")
+            .with_deferred_chat_ids((1..=64).collect())
+            .with_tokens(&[(TABLE_OUTPUT, TABLE_OUTPUT_ID)]),
+    );
+    ctx.tokenizer_registry
+        .load(
+            KNOWN_MODEL,
+            KNOWN_MODEL,
+            "mock",
+            || async move { Ok(tokenizer) },
+        )
+        .await
+        .expect("register tokenizer");
+    for _ in 0..2 {
+        let port = spawn_engine(vec![TABLE_OUTPUT_ID]).await;
+        register_worker(
+            &ctx,
+            &format!("grpc://127.0.0.1:{port}"),
+            WorkerType::Regular,
+            ModelCard::new(KNOWN_MODEL),
+        );
+    }
+    let document = config.policy_document().expect("policy document");
+    lending_engine_on(&ctx.policy_registry, &document, &ctx.worker_registry);
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("router");
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let guard = metrics::set_default_local_recorder(&recorder);
+    let tenant_meta = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let prompt = "hello world repeated prompt tokens for cache aware tree match ".repeat(4);
+    for _ in 0..2 {
+        let body: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": KNOWN_MODEL, "stream": true,
+            "messages": [{"role": "user", "content": prompt}]
+        }))
+        .expect("chat request");
+        let response = router
+            .route_chat(None, &tenant_meta, Arc::new(body), KNOWN_MODEL)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+    }
+    let rendered = handle.render();
+    drop(guard);
+    let lines_of = |prefix: &str| -> Vec<&str> {
+        let mut lines: Vec<&str> = rendered
+            .lines()
+            .filter(|line| line.starts_with(prefix))
+            .collect();
+        lines.sort_unstable();
+        lines
+    };
+    assert_eq!(
+        lines_of("smg_cache_aware_policy_branch_total"),
+        [
+            r#"smg_cache_aware_policy_branch_total{selection="engine",branch="expected_wait_fallback"} 1"#,
+            r#"smg_cache_aware_policy_branch_total{selection="engine",branch="tree_match"} 1"#,
+        ],
+        "{rendered}"
+    );
+    assert_eq!(
+        lines_of("smg_selection_decisions_total"),
+        [
+            r#"smg_selection_decisions_total{selection="engine",outcome="deepest_holder"} 1"#,
+            r#"smg_selection_decisions_total{selection="engine",outcome="miss"} 1"#,
+        ],
+        "{rendered}"
+    );
+    assert_eq!(
+        lines_of("smg_selection_time_to_first_token_seconds_count"),
+        [
+            format!(
+                "smg_selection_time_to_first_token_seconds_count{{model=\"{KNOWN_MODEL}\",\
+                 selection=\"engine\",outcome=\"deepest_holder\"}} 1"
+            ),
+            format!(
+                "smg_selection_time_to_first_token_seconds_count{{model=\"{KNOWN_MODEL}\",\
+                 selection=\"engine\",outcome=\"miss\"}} 1"
+            ),
+        ],
         "{rendered}"
     );
 }
@@ -2930,10 +3155,15 @@ async fn m31_flash_batching_follows_the_requested_alias() {
             ModelCard::new(canonical).with_alias(alias),
         );
         let router = GrpcRouter::new(&app, Mode::Regular).expect("router");
-        let (body, id) = router
-            .chat_request_for_pipeline(Arc::new(chat_request(alias, true)), alias)
+        let (body, id, provider) = router
+            .chat_request_for_pipeline(
+                &TenantRequestMeta::new(TenantKey::new("test-tenant")),
+                Arc::new(chat_request(alias, true)),
+                alias,
+            )
             .expect("valid chat request");
-        let mut ctx = RequestContext::for_resolved_chat(body, None, id, router.shared_components);
+        let mut ctx =
+            RequestContext::for_resolved_chat(body, None, id, provider, router.shared_components);
         assert_eq!(ctx.chat_request_arc().model, canonical);
         ChatPreparationStage::new(&[])
             .prepare(&mut ctx)
@@ -2977,6 +3207,26 @@ async fn route_chat_and_responses_resolve_aliases_and_reject_unknown_or_removed_
     let resp_body: serde_json::Value = serde_json::from_str(&resp_text).expect("json body");
     assert_eq!(resp_body["model"], CANONICAL, "{resp_body}");
 
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let gen_req: GenerateRequest =
+        serde_json::from_value(serde_json::json!({"model": ALIAS, "text": "Hello"})).unwrap();
+    let gen_resp = router
+        .route_generate(Some(&headers), &tenant, gen_req, ALIAS)
+        .await;
+    assert_eq!(gen_resp.status(), StatusCode::OK);
+
+    let comp_req: CompletionRequest =
+        serde_json::from_value(serde_json::json!({"model": ALIAS, "prompt": "Hello"})).unwrap();
+    let comp_resp = router
+        .route_completion(Some(&headers), &tenant, comp_req, ALIAS)
+        .await;
+    assert_eq!(comp_resp.status(), StatusCode::OK);
+    let comp_bytes = axum::body::to_bytes(comp_resp.into_body(), usize::MAX)
+        .await
+        .expect("completion body");
+    let comp_body: serde_json::Value = serde_json::from_slice(&comp_bytes).expect("json");
+    assert_eq!(comp_body["model"], CANONICAL, "{comp_body}");
+
     let (unknown_status, _, unknown_text) =
         responses(&router, UNKNOWN_MODEL_ID, &headers, false).await;
     assert_eq!(unknown_status, StatusCode::NOT_FOUND, "{unknown_text}");
@@ -2991,6 +3241,55 @@ async fn route_chat_and_responses_resolve_aliases_and_reject_unknown_or_removed_
     assert_eq!(gone_resp_status, StatusCode::NOT_FOUND, "{gone_resp_text}");
     let (gone_chat_status, _, gone_chat_body) = chat(&router, ALIAS, &headers).await;
     assert_eq!(gone_chat_status, StatusCode::NOT_FOUND, "{gone_chat_body}");
+    let gone_gen: GenerateRequest =
+        serde_json::from_value(serde_json::json!({"model": ALIAS, "text": "Hello"})).unwrap();
+    assert_eq!(
+        router
+            .route_generate(Some(&headers), &tenant, gone_gen, ALIAS)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let gone_comp: CompletionRequest =
+        serde_json::from_value(serde_json::json!({"model": ALIAS, "prompt": "Hello"})).unwrap();
+    assert_eq!(
+        router
+            .route_completion(Some(&headers), &tenant, gone_comp, ALIAS)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn route_generate_pd_resolves_alias_with_canonical_only_tokenizer() {
+    const CANONICAL: &str = "pd-canonical-model";
+    const ALIAS: &str = "pd-served-alias";
+
+    let ctx = grpc_ctx(pd_routing_mode()).await;
+    register_tokenizer_for(&ctx, CANONICAL, CHAT_TEMPLATE, ("Hello", 100)).await;
+    let prefill_port = spawn_engine(vec![100]).await;
+    let decode_port = spawn_engine(vec![100]).await;
+    register_worker(
+        &ctx,
+        &format!("grpc://127.0.0.1:{prefill_port}"),
+        WorkerType::Prefill,
+        ModelCard::new(CANONICAL).with_alias(ALIAS),
+    );
+    register_worker(
+        &ctx,
+        &format!("grpc://127.0.0.1:{decode_port}"),
+        WorkerType::Decode,
+        ModelCard::new(CANONICAL).with_alias(ALIAS),
+    );
+    let router = GrpcRouter::new(&ctx, Mode::PrefillDecode).expect("pd router");
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let req: GenerateRequest =
+        serde_json::from_value(serde_json::json!({"model": ALIAS, "text": "Hello"})).unwrap();
+    let resp = router
+        .route_generate(Some(&HeaderMap::new()), &tenant, req, ALIAS)
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
 }
 
 #[tokio::test]

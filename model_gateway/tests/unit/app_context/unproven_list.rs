@@ -7,7 +7,7 @@ const HOLDS_LONG: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
     "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
     "admissions":{"batch":{
         "load_limits":{"single":[{"limit":4,"metrics":[{"name":"sent.requests"}]}]},
-        "scheduler":{"mode":"enforce","retry_after_s":{"min":3,"max":3},
+        "scheduler":{"retry_after_s":{"min":3,"max":3},
             "queues":[{"priority":0,"size":4,"timeout_ms":30000}]}}},
     "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch"}]}"#;
 
@@ -15,7 +15,7 @@ const HOLDS_ONE: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
     "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
     "admissions":{"batch":{
         "load_limits":{"single":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
-        "scheduler":{"mode":"enforce","retry_after_s":{"min":3,"max":3},
+        "scheduler":{"retry_after_s":{"min":3,"max":3},
             "queues":[{"priority":0,"size":4,"timeout_ms":30000}]}}},
     "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch"}]}"#;
 
@@ -115,9 +115,7 @@ async fn a_held_request_waits_for_a_worker_its_unproven_controller_was_not_told_
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -134,7 +132,7 @@ async fn a_held_request_waits_for_a_worker_its_unproven_controller_was_not_told_
         let spec: PolicySpec = serde_json::from_str(HOLDS_LONG).expect("a policy spec");
         let pushed = spec.digest().expect("the spec's digest");
         let engine = app.policy_registry.engine().expect("the engine runs");
-        let taken = || engine.spec().digest() == Some(pushed);
+        let taken = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
         until("the controller's spec in force", taken).await;
         let (kept_url, kept) = counting_worker().await;
         hold_here(&app, &kept_url);
@@ -182,9 +180,7 @@ async fn a_held_http_request_whose_model_is_absent_once_proven_answers_503() {
     let mut first_ready = first.readiness();
     let (store1, holder1) = (first.store(), first.workers());
     let (stop1, stopped1) = oneshot::channel::<()>();
-    let served1 = first.serve(async {
-        let _ = stopped1.await;
-    });
+    let served1 = first.serve(controller_shutdown(stopped1));
 
     let gateway = async {
         assert_eq!(
@@ -212,7 +208,7 @@ async fn a_held_http_request_whose_model_is_absent_once_proven_answers_503() {
         .await;
         let engine = app.policy_registry.engine().expect("the engine runs");
         until("the controller's spec in force", || {
-            engine.spec().digest() == Some(pushed)
+            spec_applied(engine, |spec| spec.digest() == Some(pushed))
         })
         .await;
         let router = Router::new(&app).await.expect("the HTTP router");
@@ -235,9 +231,7 @@ async fn a_held_http_request_whose_model_is_absent_once_proven_answers_503() {
         let mut second_ready = second.readiness();
         let (store2, holder2) = (second.store(), second.workers());
         let (stop2, stopped2) = oneshot::channel::<()>();
-        let served2 = second.serve(async {
-            let _ = stopped2.await;
-        });
+        let served2 = second.serve(controller_shutdown(stopped2));
 
         let under_second = async {
             assert_eq!(
@@ -329,9 +323,7 @@ async fn a_held_streamed_http_request_whose_model_is_absent_once_proven_answers_
     let mut first_ready = first.readiness();
     let (store1, holder1) = (first.store(), first.workers());
     let (stop1, stopped1) = oneshot::channel::<()>();
-    let served1 = first.serve(async {
-        let _ = stopped1.await;
-    });
+    let served1 = first.serve(controller_shutdown(stopped1));
 
     let gateway = async {
         assert_eq!(
@@ -359,7 +351,7 @@ async fn a_held_streamed_http_request_whose_model_is_absent_once_proven_answers_
         .await;
         let engine = app.policy_registry.engine().expect("the engine runs");
         until("the controller's spec in force", || {
-            engine.spec().digest() == Some(pushed)
+            spec_applied(engine, |spec| spec.digest() == Some(pushed))
         })
         .await;
         let router = Router::new(&app).await.expect("the HTTP router");
@@ -376,9 +368,7 @@ async fn a_held_streamed_http_request_whose_model_is_absent_once_proven_answers_
         let mut second_ready = second.readiness();
         let (store2, holder2) = (second.store(), second.workers());
         let (stop2, stopped2) = oneshot::channel::<()>();
-        let served2 = second.serve(async {
-            let _ = stopped2.await;
-        });
+        let served2 = second.serve(controller_shutdown(stopped2));
 
         let under_second = async {
             assert_eq!(
@@ -442,9 +432,7 @@ async fn a_request_queued_before_restart_answers_503_when_resumed_after_relist()
     let mut first_ready = first.readiness();
     let (store1, holder1) = (first.store(), first.workers());
     let (stop1, stopped1) = oneshot::channel::<()>();
-    let served1 = first.serve(async {
-        let _ = stopped1.await;
-    });
+    let served1 = first.serve(controller_shutdown(stopped1));
 
     let gateway = async {
         assert_eq!(
@@ -472,7 +460,7 @@ async fn a_request_queued_before_restart_answers_503_when_resumed_after_relist()
         .await;
         let engine = app.policy_registry.engine().expect("the engine runs");
         until("the controller's spec in force", || {
-            engine.spec().digest() == Some(pushed)
+            spec_applied(engine, |spec| spec.digest() == Some(pushed))
         })
         .await;
         let router = Router::new(&app).await.expect("the HTTP router");
@@ -509,9 +497,7 @@ async fn a_request_queued_before_restart_answers_503_when_resumed_after_relist()
         let mut second_ready = second.readiness();
         let (store2, holder2) = (second.store(), second.workers());
         let (stop2, stopped2) = oneshot::channel::<()>();
-        let served2 = second.serve(async {
-            let _ = stopped2.await;
-        });
+        let served2 = second.serve(controller_shutdown(stopped2));
 
         let under_second = async {
             assert_eq!(
@@ -604,9 +590,7 @@ async fn a_relist_during_the_first_controller_ask_keeps_candidate_evidence() {
     let mut first_ready = first.readiness();
     let (store1, holder1) = (first.store(), first.workers());
     let (stop1, stopped1) = oneshot::channel::<()>();
-    let served1 = first.serve(async {
-        let _ = stopped1.await;
-    });
+    let served1 = first.serve(controller_shutdown(stopped1));
 
     let gateway = async {
         assert_eq!(
@@ -634,7 +618,7 @@ async fn a_relist_during_the_first_controller_ask_keeps_candidate_evidence() {
         .await;
         let engine = app.policy_registry.engine().expect("the engine runs");
         until("the controller's spec in force", || {
-            engine.spec().digest() == Some(pushed)
+            spec_applied(engine, |spec| spec.digest() == Some(pushed))
         })
         .await;
         let led = link(&app).term_floor();
@@ -650,9 +634,7 @@ async fn a_relist_during_the_first_controller_ask_keeps_candidate_evidence() {
         let mut second_ready = second.readiness();
         let (store2, holder2) = (second.store(), second.workers());
         let (stop2, stopped2) = oneshot::channel::<()>();
-        let served2 = second.serve(async {
-            let _ = stopped2.await;
-        });
+        let served2 = second.serve(controller_shutdown(stopped2));
 
         let under_second = async {
             assert_eq!(
@@ -746,7 +728,7 @@ async fn a_relist_during_the_first_controller_ask_keeps_candidate_evidence() {
                     )
                     .expect_err("proven controller sheds absent model-b");
                 assert!(!hold.waits(), "proven controller answers with a shed, not a hold");
-                let failure = placement::miss_failure(miss.clone(), &[], MODEL_B, false);
+                let failure = placement::miss_failure(miss.clone(), &[], None, MODEL_B, false);
                 assert!(
                     matches!(failure, PlacementFailure::ShedUnder(_)),
                     "relist during first ask should shed 503, got {failure:?}"
@@ -756,7 +738,7 @@ async fn a_relist_during_the_first_controller_ask_keeps_candidate_evidence() {
                     .get_routing_snapshot(MODEL_A)
                     .pool(RoutingPool::HttpRegular)
                     .clone();
-                let non_empty = placement::miss_failure(miss, &rejoined, MODEL_B, false);
+                let non_empty = placement::miss_failure(miss, &rejoined, None, MODEL_B, false);
                 assert!(
                     matches!(non_empty, PlacementFailure::ShedUnder(_)),
                     "LostPoolShed must also classify as ShedUnder when candidates repopulate, got {non_empty:?}"
@@ -794,9 +776,7 @@ async fn an_unasked_hold_preserves_the_controller_wait_mark() {
     let mut first_ready = first.readiness();
     let (store1, holder1) = (first.store(), first.workers());
     let (stop1, stopped1) = oneshot::channel::<()>();
-    let served1 = first.serve(async {
-        let _ = stopped1.await;
-    });
+    let served1 = first.serve(controller_shutdown(stopped1));
 
     let gateway = async {
         assert_eq!(
@@ -824,7 +804,7 @@ async fn an_unasked_hold_preserves_the_controller_wait_mark() {
         .await;
         let engine = app.policy_registry.engine().expect("the engine runs");
         until("the controller's spec in force", || {
-            engine.spec().digest() == Some(pushed)
+            spec_applied(engine, |spec| spec.digest() == Some(pushed))
         })
         .await;
         let led = link(&app).term_floor();
@@ -840,9 +820,7 @@ async fn an_unasked_hold_preserves_the_controller_wait_mark() {
         let mut second_ready = second.readiness();
         let (store2, holder2) = (second.store(), second.workers());
         let (stop2, stopped2) = oneshot::channel::<()>();
-        let served2 = second.serve(async {
-            let _ = stopped2.await;
-        });
+        let served2 = second.serve(controller_shutdown(stopped2));
 
         let under_second = async {
             assert_eq!(
@@ -976,7 +954,7 @@ async fn an_unasked_hold_preserves_the_controller_wait_mark() {
                     placement::SingleMiss::UNSAID,
                     "proven controller must answer with a shed, not a hold"
                 );
-                let failure = placement::miss_failure(miss, &[], MODEL_B, false);
+                let failure = placement::miss_failure(miss, &[], None, MODEL_B, false);
                 assert!(
                     matches!(failure, PlacementFailure::ShedUnder(_)),
                     "unasked hold must not clear controller wait mark, got {failure:?}"
@@ -1021,9 +999,7 @@ async fn a_scoped_http_request_held_across_restart_keeps_inference_pool_unavaila
     let mut first_ready = first.readiness();
     let (store1, holder1) = (first.store(), first.workers());
     let (stop1, stopped1) = oneshot::channel::<()>();
-    let served1 = first.serve(async {
-        let _ = stopped1.await;
-    });
+    let served1 = first.serve(controller_shutdown(stopped1));
 
     let gateway = async {
         assert_eq!(
@@ -1072,7 +1048,7 @@ async fn a_scoped_http_request_held_across_restart_keeps_inference_pool_unavaila
         .await;
         let engine = app.policy_registry.engine().expect("the engine runs");
         until("the controller's spec in force", || {
-            engine.spec().digest() == Some(pushed)
+            spec_applied(engine, |spec| spec.digest() == Some(pushed))
         })
         .await;
         let router = Router::new(&app).await.expect("the HTTP router");
@@ -1089,9 +1065,7 @@ async fn a_scoped_http_request_held_across_restart_keeps_inference_pool_unavaila
         let mut second_ready = second.readiness();
         let (store2, holder2) = (second.store(), second.workers());
         let (stop2, stopped2) = oneshot::channel::<()>();
-        let served2 = second.serve(async {
-            let _ = stopped2.await;
-        });
+        let served2 = second.serve(controller_shutdown(stopped2));
 
         let under_second = async {
             assert_eq!(
@@ -1297,6 +1271,13 @@ pub(crate) mod scripted {
             &self,
             _request: Request<proto::DeregisterWorkerRequest>,
         ) -> Result<Response<proto::WorkerEvent>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
+        async fn flush_worker_cache(
+            &self,
+            _request: Request<proto::FlushWorkerCacheRequest>,
+        ) -> Result<Response<proto::FlushWorkerCacheResponse>, Status> {
             Err(Status::unimplemented(""))
         }
 
@@ -1576,7 +1557,7 @@ const HOLDS_PD_ONE: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
     "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
     "admissions":{"batch":{
         "load_limits":{"prefill":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
-        "scheduler":{"mode":"enforce","retry_after_s":{"min":3,"max":3},
+        "scheduler":{"retry_after_s":{"min":3,"max":3},
             "queues":[{"priority":0,"size":4,"timeout_ms":30000}]}}},
     "bindings":[{"match":{"model":"*"},"plan":"pd-pair",
         "profile":{"prefill":"p","decode":"p"},"admission":"batch"}]}"#;
@@ -1600,7 +1581,10 @@ async fn a_pd_pair_shed_by_controller_before_link_close_does_not_dispatch_locall
     );
     until("session open", || link(&app).stands()).await;
     let engine = app.policy_registry.engine().expect("engine runs");
-    until("pd spec applied", || engine.spec().digest() == Some(pushed)).await;
+    until("pd spec applied", || {
+        spec_applied(engine, |spec| spec.digest() == Some(pushed))
+    })
+    .await;
     register_grpc_pair(
         &app,
         "grpc://127.0.0.1:41001",
@@ -1736,7 +1720,10 @@ async fn a_streamed_http_relist_during_the_first_ask_preserves_503_refusal() {
     );
     until("session open", || link(&app).stands()).await;
     let engine = app.policy_registry.engine().expect("engine runs");
-    until("spec applied", || engine.spec().digest() == Some(pushed)).await;
+    until("spec applied", || {
+        spec_applied(engine, |spec| spec.digest() == Some(pushed))
+    })
+    .await;
     let (url_b, sent_b) = counting_worker().await;
     register_http_worker(&app, &url_b, MODEL_B);
     let router = Router::new(&app).await.expect("http router");
@@ -1821,7 +1808,10 @@ async fn credit_exhaustion_on_same_session_keeps_explicit_removal_404() {
     );
     until("session open", || link(&app).stands()).await;
     let engine = app.policy_registry.engine().expect("engine runs");
-    until("spec applied", || engine.spec().digest() == Some(pushed)).await;
+    until("spec applied", || {
+        spec_applied(engine, |spec| spec.digest() == Some(pushed))
+    })
+    .await;
     let (url_b, _) = counting_worker().await;
     register_http_worker(&app, &url_b, MODEL_B);
 
@@ -1932,7 +1922,7 @@ async fn credit_exhaustion_on_same_session_keeps_explicit_removal_404() {
             )
             .expect_err("same-session NoEndpoints sheds");
         assert!(!hold.waits(), "final refusal leaves no wait");
-        let failure = placement::miss_failure(miss, &[], MODEL_B, false);
+        let failure = placement::miss_failure(miss, &[], None, MODEL_B, false);
         assert!(
             matches!(failure, PlacementFailure::NoCandidates),
             "NoCredit on same session must keep explicit removal 404, got {failure:?}"
@@ -1966,7 +1956,10 @@ async fn single_queued_reask_shed(removal: RemovalPoint, reconnect: bool) -> Pla
     );
     until("session A open", || link(&app).stands()).await;
     let engine = app.policy_registry.engine().expect("engine");
-    until("spec applied", || engine.spec().digest() == Some(pushed)).await;
+    until("spec applied", || {
+        spec_applied(engine, |spec| spec.digest() == Some(pushed))
+    })
+    .await;
     let session_a = link(&app).session().expect("session A id");
     let (url_b, _) = counting_worker().await;
     register_http_worker(&app, &url_b, MODEL_B);
@@ -2065,7 +2058,7 @@ async fn single_queued_reask_shed(removal: RemovalPoint, reconnect: bool) -> Pla
             )
             .expect_err("same-session shed");
         assert!(!hold.waits(), "single refusal leaves no wait");
-        placement::miss_failure(miss, &[], MODEL_B, false)
+        placement::miss_failure(miss, &[], None, MODEL_B, false)
     })
     .await
 }
@@ -2096,7 +2089,7 @@ async fn same_session_removal_during_a_queued_requests_reask_stays_404() {
     until("pd session open", || link(&pd_app).stands()).await;
     let pd_engine = pd_app.policy_registry.engine().expect("pd engine");
     until("pd spec applied", || {
-        pd_engine.spec().digest() == Some(pd_pushed)
+        spec_applied(pd_engine, |spec| spec.digest() == Some(pd_pushed))
     })
     .await;
     let (p_url, d_url) = ("grpc://127.0.0.1:41011", "grpc://127.0.0.1:41012");
@@ -2229,7 +2222,7 @@ async fn a_newer_session_relist_after_a_same_session_shed_answers_503() {
     until("pd session A open", || link(&pd_app).stands()).await;
     let pd_engine = pd_app.policy_registry.engine().expect("pd engine");
     until("pd spec applied", || {
-        pd_engine.spec().digest() == Some(pd_pushed)
+        spec_applied(pd_engine, |spec| spec.digest() == Some(pd_pushed))
     })
     .await;
     let pd_session_a = link(&pd_app).session().expect("pd session A id");

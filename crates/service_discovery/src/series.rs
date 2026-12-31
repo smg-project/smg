@@ -24,7 +24,6 @@ pub(super) const SNAPSHOT_ERROR_INVALID: &str = "invalid";
 
 #[cfg(any(feature = "consul", feature = "slurm"))]
 pub(super) const DISCOVERY_SKIP_INVALID: &str = "invalid";
-#[cfg(any(test, feature = "consul", feature = "kubernetes", feature = "slurm"))]
 pub(super) const DISCOVERY_SKIP_CONFLICT: &str = "conflict";
 
 /// A host calls it once, where it describes its own.
@@ -89,7 +88,6 @@ pub(super) fn set_workers_discovered(source: &'static str, count: usize) {
     .set(count as f64);
 }
 
-#[cfg(any(test, feature = "consul", feature = "kubernetes", feature = "slurm"))]
 pub(super) fn record_skip(source: &'static str, reason: &'static str) {
     counter!(
         "smg_discovery_skipped_total",

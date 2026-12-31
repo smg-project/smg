@@ -5,7 +5,7 @@ use openai_protocol::common::{ChatLogProbs, ChatLogProbsContent};
 
 use super::proto_wrapper::{ProtoGenerateComplete, ProtoGenerateStreamChunk, ProtoOutputLogProbs};
 
-mod chat_utils;
+pub(crate) mod chat_utils;
 pub(crate) mod isolation;
 mod logprobs;
 pub(crate) mod message_utils;
@@ -20,8 +20,9 @@ pub(crate) use chat_utils::{
     completion_finish_reason, decode_blocking_in_batch, decode_ids_blocking, encode_blocking,
     encode_blocking_in_batch, encode_prompt_blocking, encode_texts_blocking,
     missing_tokenizer_response, parse_finish_reason, render_chat_blocking, request_as_rendered_for,
-    resolve_tokenizer, send_error_sse, validate_chat_template_content_parts, CallIdFamily,
-    CallTurns, InPlaceBudget, MediaListing, PromptError,
+    resolve_tokenizer, send_error_sse, validate_canonical_chat_template_content_parts,
+    validate_chat_template_content_parts, CallIdFamily, CallTurns, InPlaceBudget, MediaListing,
+    PromptError,
 };
 pub use chat_utils::{
     create_stop_decoder, process_chat_messages, process_chat_messages_with_encoding,

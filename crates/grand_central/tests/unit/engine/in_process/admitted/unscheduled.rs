@@ -98,10 +98,10 @@ fn sent_requests_without_scheduler_tracks_sends_and_steers_has_capacity() {
 }
 
 #[test]
-fn sent_in_flight_without_scheduler_tracks_worker_load_and_reopens_on_guard_drop() {
+fn candidate_in_flight_without_scheduler_tracks_worker_load_and_reopens_on_guard_drop() {
     let doc = cap_spec(json!({
         "load_limits": {
-            "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }]
+            "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }]
         }
     }));
     let catalog = StageRegistry::builtin().counting_worker_load();
@@ -147,7 +147,7 @@ fn sent_load_limits_without_scheduler_honor_fixed_and_auto_share() {
     let fixed_doc = cap_spec(json!({
         "share": 0.5,
         "load_limits": {
-            "single": [{ "limit": 4, "metrics": [{ "name": "sent.in_flight" }] }]
+            "single": [{ "limit": 4, "metrics": [{ "name": "candidate.in_flight" }] }]
         }
     }));
     let catalog = StageRegistry::builtin().counting_worker_load();
@@ -174,7 +174,7 @@ fn sent_load_limits_without_scheduler_honor_fixed_and_auto_share() {
 
     let auto_doc = cap_spec(json!({
         "load_limits": {
-            "single": [{ "limit": 4, "metrics": [{ "name": "sent.in_flight" }] }]
+            "single": [{ "limit": 4, "metrics": [{ "name": "candidate.in_flight" }] }]
         }
     }));
     let counted_catalog = StageRegistry::builtin()
@@ -204,7 +204,7 @@ fn sent_load_limits_without_scheduler_honor_fixed_and_auto_share() {
 fn unscheduled_auto_share_passes_one_request_before_first_host_count() {
     let in_flight_doc = cap_spec(json!({
         "load_limits": {
-            "single": [{ "limit": 4, "metrics": [{ "name": "sent.in_flight" }] }]
+            "single": [{ "limit": 4, "metrics": [{ "name": "candidate.in_flight" }] }]
         }
     }));
     let counted_catalog = StageRegistry::builtin()
@@ -347,7 +347,7 @@ fn unscheduled_auto_share_retry_places_on_other_worker_before_first_host_count()
         "admissions": {
             "batch": {
                 "load_limits": {
-                    "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }]
+                    "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }]
                 }
             }
         },

@@ -77,6 +77,7 @@ fn assert_drawn_as_written(
     assert_eq!(held(&drawn_pool).is_some(), converted);
     let mut scratch = Scratch::default();
     let (mut draws, mut drew) = (0, 0);
+    let mut widened = false;
     for seed in 0..seeds {
         let now = Instant::now();
         let request = RequestFacts {
@@ -102,7 +103,9 @@ fn assert_drawn_as_written(
             &mut facts,
             &cx,
         );
-        drew += usize::from(drawn.trace().drew_first());
+        let drew_first = drawn.trace().drew_first();
+        drew += usize::from(drew_first);
+        widened |= !drew_first;
 
         let live = Live::at(writing.engine(), &clock, now, Some(loads), None);
         let mut facts = request;
@@ -123,7 +126,7 @@ fn assert_drawn_as_written(
         );
     }
     if draws as u64 == seeds {
-        assert_eq!(drawn_pool.conversions(), 1);
+        assert_eq!(drawn_pool.conversions(), u64::from(converted || widened));
     }
     (draws, drew)
 }
@@ -703,7 +706,7 @@ fn with_second(
             document.bindings[0].canary = Some(serde_json::from_str(&text).expect("a canary"));
         }
         None => {
-            document.bindings[0].shadow = Some(ShadowSpec::Profile("next".into()));
+            document.bindings[0].compare = Some(ShadowSpec::Profile("next".into()));
         }
     }
     document
@@ -1222,7 +1225,7 @@ fn canary_and_shadow_draws_match_the_whole_write_seed_for_seed() {
         .insert("power_of_two".into(), p2_profile.clone());
     sessions_doc.profiles.insert("next".into(), p2_profile);
     sessions_doc.bindings[0].profile = Some(ProfileNames::One("power_of_two".into()));
-    sessions_doc.bindings[0].shadow = Some(ShadowSpec::Profile("next".into()));
+    sessions_doc.bindings[0].compare = Some(ShadowSpec::Profile("next".into()));
     check_shadow(
         "shadow-sessions-keyed",
         sessions_doc,

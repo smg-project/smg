@@ -139,6 +139,7 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     static SHELF_TAKES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SHELF_RETURNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SHELF_LEASE_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn active_f32_shelf() -> &'static Shelf<f32> {
@@ -170,6 +171,11 @@ pub(crate) fn take_f32_shelf_counts() -> (usize, usize) {
     )
 }
 
+#[cfg(test)]
+pub(crate) fn take_f32_shelf_lease_attempts() -> usize {
+    SHELF_LEASE_ATTEMPTS.with(|c| c.replace(0))
+}
+
 pub(crate) fn trim_shelf_if_quiet() -> usize {
     active_f32_shelf().trim_if_quiet()
 }
@@ -189,6 +195,11 @@ pub(crate) struct F32ShelfLease {
 }
 
 impl F32ShelfLease {
+    #[inline]
+    pub(crate) fn fresh(buf: Vec<f32>) -> Self {
+        Self { buf, shelf: None }
+    }
+
     #[inline]
     pub(crate) fn as_mut(&mut self) -> &mut Vec<f32> {
         &mut self.buf
@@ -330,6 +341,8 @@ pub(crate) fn try_take_f32_from_shelf(cap: usize) -> Result<Vec<f32>, TryReserve
 /// buffers on early drop and drops fresh miss reservations.
 #[inline]
 pub(crate) fn try_take_f32_from_shelf_lease(cap: usize) -> Result<F32ShelfLease, TryReserveError> {
+    #[cfg(test)]
+    SHELF_LEASE_ATTEMPTS.with(|c| c.set(c.get() + 1));
     let shelf = active_f32_shelf();
     if let Some(buf) = shelf.take(cap) {
         return Ok(F32ShelfLease {

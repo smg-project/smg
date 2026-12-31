@@ -15,7 +15,7 @@ Its proof is a case of its own (rule 7).
 
 A *sheet* is a file of recorded lines: for one set of workers and one request, the answer the classic code gave.
 A *recorder* is an ignored test beside classic's own code that runs it and writes the sheet.
-The sheets are in `crates/grand_central/tests/classic/sheets/`.
+The sheets are in `crates/grand_central/tests/classic/sheets/`, with `media_refs.json` in `crates/grand_central/tests/unit/worker_host/found/`.
 A crate test replays each line through the crate and compares.
 
 On main: 25 sheets, 656 lines.
@@ -99,7 +99,7 @@ Five things follow, and they are the first work of section 16.
    A single binding's shadow beside a live profile that reads no ring is lent it, and stated its own place.
    So is a pair side's shadow where neither live side reads a ring: two that cut a request by two head rules are each stated the places of their own heads.
 
-   Classic's key recipe and its ring lookup are functions that classic and the lender both call (`PrefixHashPolicy::ring_key` and `HashRing::walk_from` in `model_gateway/src/policies/`), and gateway tests place the policy's own requests through classic and through the engine, worker for worker (`model_gateway/tests/unit/routers/common/placement/tests.rs`) **[built]**.
+   Classic's key recipe and its ring lookup are functions that classic and the lender both call (`ring_key` and `HashRing::walk_from` in `model_gateway/src/engine_host/hash_ring.rs`), and gateway tests place the policy's own requests through classic and through the engine, worker for worker (`model_gateway/tests/unit/routers/common/placement/tests.rs`) **[built]**.
    A gateway test that puts all 47 lines through both is not written **[planned]**.
 
 Hosted CI's first test line of the crate enables `follower` and `controller`.

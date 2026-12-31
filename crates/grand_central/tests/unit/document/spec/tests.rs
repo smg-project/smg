@@ -1226,7 +1226,7 @@ fn a_document_with_every_section_round_trips_and_writes_the_stage_forms() {
                          "prompt_tokens": { "min": 1, "max": 4096 } },
               "labels": ["large"], "plan": "pd-pair",
               "profile": { "prefill": "least_load", "decode": "least_load" } },
-            { "match": { "model": "*" }, "profile": "cache_aware", "shadow": "spare",
+            { "match": { "model": "*" }, "profile": "cache_aware", "compare": "spare",
               "canary": { "profile": "least_load", "percent": 5 }, "override": "allowed",
               "overload": { "enabled": true, "shed_when_all_vetoed": false },
               "sessions": "sticky" }
@@ -1631,4 +1631,19 @@ fn every_catalog_stage_says_no_line_on_what_gateways_report_of_leases() {
         let (_, _, applies_first) = build(forms).reads_for("m", Phase::Single);
         assert!(!applies_first, "a stock stage says no line: {forms:?}");
     }
+}
+
+#[test]
+fn a_threshold_load_limit_uses_the_default_reopen_percent() {
+    let limit = AdmissionLoadLimit::for_threshold("load.active_kv_permille", 800.0);
+    assert_eq!(limit.reopen_at_percent.to_bits(), 90.0_f64.to_bits());
+    assert_eq!(limit.headroom_percent.to_bits(), 0.0_f64.to_bits());
+    let serialized = serde_json::to_value(&limit).expect("a load limit serializes");
+    assert_eq!(
+        serialized,
+        serde_json::json!({ "limit": 800.0, "metrics": [{ "name": "load.active_kv_permille" }] })
+    );
+    let round_tripped: AdmissionLoadLimit =
+        serde_json::from_value(serialized).expect("a load limit deserializes");
+    assert_eq!(round_tripped, limit);
 }

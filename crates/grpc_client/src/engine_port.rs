@@ -6,7 +6,8 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use async_trait::async_trait;
 use smg_worker::{
     connection::engine::{
-        AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, LoadRecordStream, ZmqLink,
+        AdminAnswer, EngineConnectError, EngineConnection, EngineConnector, HealthAnswer,
+        LoadRecordStream, ZmqLink,
     },
     worker::{EngineDial, ProfileOptions, RuntimeType, WorkerLoadResponse},
 };
@@ -20,6 +21,7 @@ use crate::{
     common_proto::{FlushCacheResponse, KvEventBatch, ProfileResponse, StartProfileRequest},
     engine_labels::{ModelInfo, ServerInfo},
     engine_load::LOAD_SECTIONS,
+    realtime::RealtimeClient,
     trtllm_service, MlxEngineClient, NoopTraceInjector, SglangSchedulerClient,
     TokenSpeedSchedulerClient, TrtllmServiceClient, VllmEngineClient,
 };
@@ -59,6 +61,14 @@ fn lacks(call: &str) -> Status {
     Status::unimplemented(format!("{call} RPC not supported for this backend"))
 }
 
+async fn probe_realtime(
+    channel: &Channel,
+) -> Result<Option<smg_worker::realtime::NativeRealtimeCapabilities>, Status> {
+    RealtimeClient::from_channel(channel.clone(), Arc::new(NoopTraceInjector))
+        .probe_capabilities()
+        .await
+}
+
 /// The words the gateway's dispatch answers on MLX's wire, which streams neither events nor load
 /// records.
 const NO_STREAM: &str = "SubscribeKvEvents RPC not supported for MLX backend";
@@ -68,7 +78,7 @@ const NO_STREAM: &str = "SubscribeKvEvents RPC not supported for MLX backend";
 pub async fn connect(
     base_url: &str,
     runtime: RuntimeType,
-) -> Result<Arc<dyn EngineConnection>, String> {
+) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
     connect_with(base_url, runtime, &EngineDial::default()).await
 }
 
@@ -77,13 +87,13 @@ pub async fn connect_with(
     base_url: &str,
     runtime: RuntimeType,
     dial: &EngineDial,
-) -> Result<Arc<dyn EngineConnection>, String> {
+) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
     fn port<C: EngineConnection>(
         connected: Result<C, Box<dyn std::error::Error + Send + Sync>>,
-    ) -> Result<Arc<dyn EngineConnection>, String> {
+    ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
         match connected {
             Ok(client) => Ok(Arc::new(client)),
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(EngineConnectError::from_boxed(e)),
         }
     }
     let traces = || -> crate::BoxedTraceInjector { Arc::new(NoopTraceInjector) };
@@ -99,16 +109,16 @@ pub async fn connect_with(
         RuntimeType::TokenSpeed => {
             port(TokenSpeedSchedulerClient::connect_with(base_url, traces(), dial).await)
         }
-        RuntimeType::Unspecified | RuntimeType::Generic | RuntimeType::External => {
-            Err(format!("Unknown runtime type: {runtime}"))
-        }
+        RuntimeType::Unspecified | RuntimeType::Generic | RuntimeType::External => Err(
+            EngineConnectError::not_dialed(format!("Unknown runtime type: {runtime}")),
+        ),
     }
 }
 
-type Conn = Result<Arc<dyn EngineConnection>, String>;
+type Conn = Result<Arc<dyn EngineConnection>, EngineConnectError>;
 type Build = fn(Channel, crate::BoxedTraceInjector) -> Arc<dyn EngineConnection>;
 
-fn client_for(runtime: RuntimeType) -> Result<Build, String> {
+fn client_for(runtime: RuntimeType) -> Result<Build, EngineConnectError> {
     match runtime {
         RuntimeType::Sglang => Ok(|c, t| Arc::new(SglangSchedulerClient::from_channel(c, t))),
         RuntimeType::Vllm => Ok(|c, t| Arc::new(VllmEngineClient::from_channel(c, t))),
@@ -117,9 +127,9 @@ fn client_for(runtime: RuntimeType) -> Result<Build, String> {
         RuntimeType::TokenSpeed => {
             Ok(|c, t| Arc::new(TokenSpeedSchedulerClient::from_channel(c, t)))
         }
-        RuntimeType::Unspecified | RuntimeType::Generic | RuntimeType::External => {
-            Err(format!("Unknown runtime type: {runtime}"))
-        }
+        RuntimeType::Unspecified | RuntimeType::Generic | RuntimeType::External => Err(
+            EngineConnectError::not_dialed(format!("Unknown runtime type: {runtime}")),
+        ),
     }
 }
 
@@ -133,7 +143,7 @@ pub async fn connect_with_tls(
     let build = client_for(runtime)?;
     let ch = connect_channel_with_tls(url, DEFAULT_CONNECT_TIMEOUT, dial, tls)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(EngineConnectError::from_boxed)?;
     tracing::debug!("Connected to {runtime} gRPC server at {}", ch.peer());
     Ok(build(ch, Arc::new(NoopTraceInjector)))
 }
@@ -174,7 +184,7 @@ impl EngineConnector for TlsGrpcConnector {
         connect_with_tls(url, rt, dial, Some(self.0.clone())).await
     }
 
-    async fn connect_zmq(&self, _link: ZmqLink) -> Conn {
+    async fn connect_zmq(&self, _link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
         Err(NO_HOST_LOCAL_WIRE.to_string())
     }
 
@@ -188,15 +198,15 @@ impl EngineConnector for TlsGrpcConnector {
     fn supports_tls(&self) -> bool {
         true
     }
+
+    fn is_key_independent_connect_failure(&self, reason: &str) -> bool {
+        crate::channel::is_key_independent_connect_failure(reason)
+    }
 }
 
 #[async_trait]
 impl EngineConnector for GrpcConnector {
-    async fn connect_grpc(
-        &self,
-        base_url: &str,
-        runtime: RuntimeType,
-    ) -> Result<Arc<dyn EngineConnection>, String> {
+    async fn connect_grpc(&self, base_url: &str, runtime: RuntimeType) -> Conn {
         connect(base_url, runtime).await
     }
 
@@ -205,7 +215,7 @@ impl EngineConnector for GrpcConnector {
         base_url: &str,
         runtime: RuntimeType,
         dial: &EngineDial,
-    ) -> Result<Arc<dyn EngineConnection>, String> {
+    ) -> Conn {
         connect_with(base_url, runtime, dial).await
     }
 
@@ -218,6 +228,10 @@ impl EngineConnector for GrpcConnector {
             .await
             .map(drop)
             .map_err(|e| e.to_string())
+    }
+
+    fn is_key_independent_connect_failure(&self, reason: &str) -> bool {
+        crate::channel::is_key_independent_connect_failure(reason)
     }
 }
 
@@ -265,8 +279,23 @@ impl EngineConnection for SglangSchedulerClient {
         Ok(ServerInfo::Sglang(Box::new(self.get_server_info().await?)).to_labels())
     }
 
+    async fn realtime_capabilities(
+        &self,
+    ) -> Result<Option<smg_worker::realtime::NativeRealtimeCapabilities>, Status> {
+        probe_realtime(self.channel()).await
+    }
+
     async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {
         self.subscribe_kv_events_with_load_records(start_seq).await
+    }
+
+    async fn subscribe_kv_events_at(
+        &self,
+        start_seq: u64,
+        publisher_incarnation: u64,
+    ) -> Result<Streaming<KvEventBatch>, Status> {
+        self.subscribe_kv_events_with_load_records_at(start_seq, publisher_incarnation)
+            .await
     }
 
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
@@ -320,8 +349,23 @@ impl EngineConnection for VllmEngineClient {
         Ok(ServerInfo::Vllm(Box::new(self.get_server_info().await?)).to_labels())
     }
 
+    async fn realtime_capabilities(
+        &self,
+    ) -> Result<Option<smg_worker::realtime::NativeRealtimeCapabilities>, Status> {
+        probe_realtime(self.channel()).await
+    }
+
     async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {
         self.subscribe_kv_events_with_load_records(start_seq).await
+    }
+
+    async fn subscribe_kv_events_at(
+        &self,
+        start_seq: u64,
+        publisher_incarnation: u64,
+    ) -> Result<Streaming<KvEventBatch>, Status> {
+        self.subscribe_kv_events_with_load_records_at(start_seq, publisher_incarnation)
+            .await
     }
 
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
@@ -373,8 +417,23 @@ impl EngineConnection for TrtllmServiceClient {
         Ok(ServerInfo::Trtllm(self.get_server_info().await?).to_labels())
     }
 
+    async fn realtime_capabilities(
+        &self,
+    ) -> Result<Option<smg_worker::realtime::NativeRealtimeCapabilities>, Status> {
+        probe_realtime(self.channel()).await
+    }
+
     async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {
         self.subscribe_kv_events_with_load_records(start_seq).await
+    }
+
+    async fn subscribe_kv_events_at(
+        &self,
+        start_seq: u64,
+        publisher_incarnation: u64,
+    ) -> Result<Streaming<KvEventBatch>, Status> {
+        self.subscribe_kv_events_with_load_records_at(start_seq, publisher_incarnation)
+            .await
     }
 
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
@@ -424,6 +483,12 @@ impl EngineConnection for MlxEngineClient {
 
     async fn server_labels(&self) -> Result<HashMap<String, String>, Status> {
         Ok(ServerInfo::Mlx(self.get_server_info().await?).to_labels())
+    }
+
+    async fn realtime_capabilities(
+        &self,
+    ) -> Result<Option<smg_worker::realtime::NativeRealtimeCapabilities>, Status> {
+        probe_realtime(self.channel()).await
     }
 
     async fn subscribe_kv_events(
@@ -482,8 +547,23 @@ impl EngineConnection for TokenSpeedSchedulerClient {
         Ok(ServerInfo::TokenSpeed(Box::new(self.get_server_info().await?)).to_labels())
     }
 
+    async fn realtime_capabilities(
+        &self,
+    ) -> Result<Option<smg_worker::realtime::NativeRealtimeCapabilities>, Status> {
+        probe_realtime(self.channel()).await
+    }
+
     async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {
         self.subscribe_kv_events_with_load_records(start_seq).await
+    }
+
+    async fn subscribe_kv_events_at(
+        &self,
+        start_seq: u64,
+        publisher_incarnation: u64,
+    ) -> Result<Streaming<KvEventBatch>, Status> {
+        self.subscribe_kv_events_with_load_records_at(start_seq, publisher_incarnation)
+            .await
     }
 
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {

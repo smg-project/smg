@@ -17,12 +17,15 @@ use super::{
     *,
 };
 use crate::{
-    config::PolicyConfig,
-    policies::{EngineCaches, PolicyFactory},
-    routers::grpc::{
-        backend_client::BasicWorkerBuilder,
-        multimodal::{
-            MediaBatch, MultimodalIntermediate, PrecomputedMultimodalIntermediate, PromptBinding,
+    policies::EngineCaches,
+    routers::{
+        common::placement::tests::engine_registry,
+        grpc::{
+            backend_client::BasicWorkerBuilder,
+            multimodal::{
+                MediaBatch, MultimodalIntermediate, PrecomputedMultimodalIntermediate,
+                PromptBinding,
+            },
         },
     },
 };
@@ -66,6 +69,7 @@ fn image_intermediate(hash: &str) -> MultimodalIntermediate {
         field_layouts: EncoderFieldLayouts::default(),
         keep_on_cpu_keys: vec![],
         encoder_input_key: None,
+        video_timestamps: None,
     }])
     .expect("valid image intermediate")
 }
@@ -103,7 +107,6 @@ fn register_sglang_pd_workers(
 fn gc_pd_stage(
     prefill_preset: &str,
     decode_preset: &str,
-    classic_prefill: PolicyConfig,
     prefills: usize,
     decodes: usize,
 ) -> (
@@ -114,9 +117,7 @@ fn gc_pd_stage(
 ) {
     let registry = Arc::new(WorkerRegistry::new());
     let (prefill_urls, decode_urls) = register_sglang_pd_workers(&registry, prefills, decodes);
-    let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
-    policies.set_prefill_policy(PolicyFactory::create_from_config(&classic_prefill));
-    policies.set_decode_policy(PolicyFactory::create_from_config(&PolicyConfig::RoundRobin));
+    let policies = Arc::new(engine_registry());
 
     let document = PolicySpec::pair_presets(prefill_preset, decode_preset).expect("pair presets");
     let spec = AppliedSpec::validate(&document).expect("valid policy spec");
@@ -194,8 +195,7 @@ async fn select_urls(
 
 #[tokio::test]
 async fn grand_central_pd_cache_aware_distinguishes_distinct_images_with_same_placeholders() {
-    let (stage, registry, prefills, _) =
-        gc_pd_stage("cache_aware", "round_robin", PolicyConfig::RoundRobin, 2, 1);
+    let (stage, registry, prefills, _) = gc_pd_stage("cache_aware", "round_robin", 2, 1);
 
     set_load(&registry, &prefills[0], 0);
     set_load(&registry, &prefills[1], 5);
@@ -223,8 +223,7 @@ async fn grand_central_pd_cache_aware_distinguishes_distinct_images_with_same_pl
 
 #[tokio::test]
 async fn grand_central_pd_cache_aware_both_sides_scopes_image_markers_to_prefill_tree() {
-    let (stage, registry, prefills, decodes) =
-        gc_pd_stage("cache_aware", "cache_aware", PolicyConfig::RoundRobin, 2, 2);
+    let (stage, registry, prefills, decodes) = gc_pd_stage("cache_aware", "cache_aware", 2, 2);
 
     set_load(&registry, &prefills[0], 0);
     set_load(&registry, &prefills[1], 5);
@@ -253,8 +252,7 @@ async fn grand_central_pd_cache_aware_both_sides_scopes_image_markers_to_prefill
 
 #[tokio::test]
 async fn grand_central_pd_non_cache_aware_prefill_retains_image_prefix_for_reload() {
-    let (stage, registry, _, _) =
-        gc_pd_stage("round_robin", "cache_aware", PolicyConfig::RoundRobin, 2, 2);
+    let (stage, registry, _, _) = gc_pd_stage("round_robin", "cache_aware", 2, 2);
     let (_, _, marked) = select_urls(&stage, &registry, Some("red-image")).await;
     assert!(
         marked,
@@ -266,8 +264,7 @@ async fn grand_central_pd_non_cache_aware_prefill_retains_image_prefix_for_reloa
 
 #[tokio::test]
 async fn grand_central_pd_retry_retains_image_prefix_affinity() {
-    let (stage, registry, prefills, _) =
-        gc_pd_stage("cache_aware", "round_robin", PolicyConfig::RoundRobin, 3, 1);
+    let (stage, registry, prefills, _) = gc_pd_stage("cache_aware", "round_robin", 3, 1);
 
     set_load(&registry, &prefills[0], 5);
     set_load(&registry, &prefills[1], 0);
@@ -339,8 +336,7 @@ async fn grand_central_pd_retry_retains_image_prefix_affinity() {
 
 #[tokio::test]
 async fn grand_central_pd_reload_from_round_robin_to_cache_aware_keeps_image_prefix_on_retry() {
-    let (stage, registry, prefills, _) =
-        gc_pd_stage("round_robin", "round_robin", PolicyConfig::RoundRobin, 3, 1);
+    let (stage, registry, prefills, _) = gc_pd_stage("round_robin", "round_robin", 3, 1);
 
     let mut red_ctx = multimodal_ctx(&registry, Some("red-image"));
     stage.execute(&mut red_ctx).await.expect("initial red");

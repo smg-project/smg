@@ -3,7 +3,7 @@ use std::{
     future::Future,
     io::Write,
     net::SocketAddr,
-    ops::{Range, RangeInclusive},
+    ops::Range,
     time::{Duration, Instant},
 };
 
@@ -14,77 +14,13 @@ use tokio::time;
 
 use crate::{
     bed::{
-        local_pick, Controllers, Decisions, Fleet, Gateway, KillAt, Recovery, Replication,
-        LOAD_POLL, OUTLASTS_SIGNAL, PACE,
+        check_takeover, leads_between, local_pick, spec_text, Controllers, Decisions, Fleet,
+        Gateway, KillAt, Recovery, Replication, Takeover, LIMIT, LOAD_POLL, OUTLASTS_SIGNAL, PACE,
     },
-    load::{held_over_room, Load, WriteTimes, REQUEST_WAIT},
+    load::{gateway_index, held_over_room, Load, WriteTimes},
     net::http_get,
     replicas::ROOM,
 };
-
-/// The standby first sees the last renewal up to one renew period after
-/// the kill (#11743). Only a follower out of sync then waits two more (#11570).
-fn leads_between(
-    lease: ElectionSettings,
-    took_unsynced: bool,
-    renewal_age: Duration,
-) -> Result<RangeInclusive<Duration>, &'static str> {
-    let remaining = lease
-        .duration
-        .checked_sub(renewal_age)
-        .filter(|left| !left.is_zero())
-        .ok_or("the lease expired before the kill")?;
-    let extra = if took_unsynced {
-        lease.renew_period * UNSYNCED_EXTRA_PERIODS
-    } else {
-        Duration::ZERO
-    };
-    Ok(remaining + extra..=lease.duration + lease.renew_period + extra)
-}
-
-const UNSYNCED_EXTRA_PERIODS: u32 = 2;
-const SYNC_ATTEMPTS: u32 = 3;
-
-#[derive(Debug, Eq, PartialEq)]
-enum Takeover {
-    Confirmed,
-    Retry,
-}
-
-fn check_takeover(
-    lease: ElectionSettings,
-    replication: Replication,
-    took_unsynced: bool,
-    renewal_age: Duration,
-    acquisition_to_log: RangeInclusive<Duration>,
-    attempt: u32,
-) -> Result<(Duration, Takeover), String> {
-    let bounds = leads_between(lease, took_unsynced, renewal_age)?;
-    if acquisition_to_log.is_empty()
-        || !bounds.contains(acquisition_to_log.start())
-        || !bounds.contains(acquisition_to_log.end())
-    {
-        return Err(format!(
-            "the standby must lead within {bounds:?} after the kill, acquisition to leading log {acquisition_to_log:?}"
-        ));
-    }
-    let outcome = match (replication, took_unsynced) {
-        (Replication::Off, true) => {
-            return Err("a replica with replication off waited for sync".to_owned())
-        }
-        (Replication::Refused, false) => {
-            return Err("the refused follower did not wait for sync".to_owned())
-        }
-        (Replication::Copying, true) if attempt < SYNC_ATTEMPTS => Takeover::Retry,
-        (Replication::Copying, true) => {
-            return Err(format!("no synced takeover in {attempt} attempts"))
-        }
-        (Replication::Copying | Replication::Off, false) | (Replication::Refused, true) => {
-            Takeover::Confirmed
-        }
-    };
-    Ok((*bounds.end(), outcome))
-}
 
 /// A link's redial: a wait cut to 1 s, plus up to 1 s (`LinkKeeper::start`).
 const REDIALS_WITHIN: Duration = Duration::from_secs(2);
@@ -106,7 +42,6 @@ fn meets_recovery_limits(controller: u64, local: u64) -> bool {
         && controller * 100 >= (controller + local) * LEADER_PERCENT_AFTER
 }
 
-const LIMIT: usize = 4;
 const WORKERS: usize = 4;
 const HOLD: Duration = Duration::from_millis(400);
 const STEADY_RATE: u32 = 20;
@@ -115,43 +50,7 @@ const OVER_RATE: u32 = 60;
 const STEADY: usize = 2 * STEADY_RATE as usize;
 const ANSWERS_PER_BATCH: usize = 40;
 
-const HELD: usize = 2000;
-
-/// A loopback poll can beat a dispatched request to its worker.
-const SEND_LAG_MS: u32 = 50;
-
-const CASE: Duration = Duration::from_secs(240);
-
-fn spec_text() -> String {
-    let timeout_ms = REQUEST_WAIT.as_millis();
-    format!(
-        r#"apiVersion: smg.policy/v1
-explain: {{ sample: 1 }}
-profiles:
-  default:
-    filter: [healthy, has-capacity]
-    score: [least-load]
-    pick: best
-    sent_report_delay_ms: {SEND_LAG_MS}
-admissions:
-  gate:
-    load_limits:
-      single:
-        - limit: {LIMIT}
-          metrics: [{{ name: load.running }}, {{ name: sent.requests }}]
-    scheduler:
-      mode: enforce
-      retry_after_s: {{ min: 1, max: 5 }}
-      queues:
-        - size: {HELD}
-          timeout_ms: {timeout_ms}
-bindings:
-  - match: {{ model: "*" }}
-    profile: default
-    admission: gate
-"#
-    )
-}
+pub const CASE: Duration = Duration::from_secs(240);
 
 #[test]
 fn the_fault_policy_picks_a_worker_with_capacity_even_when_lease_counts_tie() {
@@ -304,12 +203,23 @@ async fn an_unsynced_follower_takes_over_a_leader_killed_just_before_a_renewal()
 }
 
 async fn killed_under_load(replication: Replication, at: KillAt) {
+    lost_under_load(replication, Loss::Killed(at)).await;
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Loss {
+    Killed(KillAt),
+    /// Stopped, then woken as soon as the standby leads.
+    Paused,
+}
+
+pub async fn lost_under_load(replication: Replication, loss: Loss) {
     let run = |attempt| async move {
         let mut dir = tempfile::tempdir().expect("a temp dir");
         dir.disable_cleanup(true);
         writeln!(
             std::io::stdout().lock(),
-            "LEADER_KILLED replication={replication:?} at={at:?} attempt={attempt} logs={}",
+            "LEADER_LOST replication={replication:?} loss={loss:?} attempt={attempt} logs={}",
             dir.path().display()
         )
         .expect("stdout");
@@ -355,6 +265,13 @@ async fn killed_under_load(replication: Replication, at: KillAt) {
             time::sleep(PACE).await;
         }
         load.until_answered(STEADY).await.expect("the steady load");
+        let mut kept = None;
+        if matches!(loss, Loss::Paused) {
+            let id = workers.keep_next().await;
+            let sender = addresses[gateway_index(id)];
+            let lease = controllers.lease_of(id, sender).await;
+            kept = Some((id, sender, lease.expect("the leader lists its lease")));
+        }
         let over_from = Instant::now();
         load.set_rate(OVER_RATE);
         load.until_answered(ANSWERS_PER_BATCH)
@@ -374,10 +291,12 @@ async fn killed_under_load(replication: Replication, at: KillAt) {
             check_overload(under_load, served, &page)
         };
         let in_flight = async || workers.busy_within(HOLD - OUTLASTS_SIGNAL).await;
-        let ((signal, killed_wall, renewal_age), unused) = controllers
-            .kill_leader(at, overload, in_flight)
-            .await
-            .expect("the kill under overload");
+        let signaled = match loss {
+            Loss::Killed(at) => controllers.kill_leader(at, overload, in_flight).await,
+            Loss::Paused => controllers.pause_leader(overload, in_flight).await,
+        };
+        let ((signal, killed_wall, renewal_age), unused) =
+            signaled.expect("the signal under overload");
         let exited = Instant::now();
         let killed = *signal.start();
         let earliest = *leads_between(controllers.election(), false, renewal_age)
@@ -391,6 +310,15 @@ async fn killed_under_load(replication: Replication, at: KillAt) {
             .await
             .expect("the standby leads");
         let outage = exited..killed + acquired_after;
+        let woken = match loss {
+            Loss::Killed(_) => None,
+            Loss::Paused => Some(controllers.resume_leader().await),
+        }
+        .transpose()
+        .expect("the old leader wakes and does not lead");
+        if woken.is_some() {
+            controllers.rejoined().await.expect("one new leader");
+        }
         let (registered_after, ids) = if copies {
             (None, ids)
         } else {
@@ -404,17 +332,37 @@ async fn killed_under_load(replication: Replication, at: KillAt) {
             .picks(ids)
             .await
             .expect("the new leader holds the registered workers and serves Explain");
-        let (first, outcomes) = workers
-            .observe(
-                killed..outage.end,
-                killed_wall,
-                addresses,
-                local_pick,
-                picked,
-                load.stop_after(ANSWERS_PER_BATCH),
-            )
-            .await
-            .expect("the new leader places requests for both gateways through drain");
+        // Polled once both gateways place through the new leader, so each Welcome came before.
+        let drain = async {
+            if let Some((id, sender, lease)) = kept {
+                let restored = controllers.lease_now(id, sender).await;
+                assert_eq!(
+                    restored,
+                    Ok(Some(lease)),
+                    "the open request {id} keeps its lease"
+                );
+                workers.release();
+            }
+            load.stop_after(ANSWERS_PER_BATCH).await
+        };
+        let observed = workers.observe(
+            killed..outage.end,
+            killed_wall,
+            addresses,
+            local_pick,
+            picked,
+            drain,
+        );
+        let (first, outcomes) = match loss {
+            Loss::Killed(_) => observed.await,
+            Loss::Paused => Box::pin(controllers.leases_through(observed)).await,
+        }
+        .expect("the new leader places requests for both gateways through drain");
+        if let Some(woken) = woken {
+            let explained = workers.explained_since(woken);
+            explained.expect("the old leader picks nothing once awake");
+            controllers.rejoined().await.expect("the same after drain");
+        }
         let answered = first[0].max(first[1]);
         let ended = Instant::now();
         let totals = decisions(&gateways, "after drain").await;
@@ -452,7 +400,7 @@ async fn killed_under_load(replication: Replication, at: KillAt) {
         // Keep the kill on the worker logs' clock even if a check fails.
         writeln!(
             std::io::stdout().lock(),
-            "LEADER_KILLED replication={replication:?} took_unsynced={took_unsynced} at={at:?} attempt={attempt} \
+            "LEADER_LOST replication={replication:?} took_unsynced={took_unsynced} loss={loss:?} attempt={attempt} \
              killed={killed:?} unused_renewals={unused:?} signal_us={} renewal_age_ms={} acquired_ms={} \
              led_ms={} registered_ms={:?} proven_ms={:?} answered_ms={:?} requests={} \
              failed={} matched={} held={held:?} alone_during={alone_during:?} alone_after={alone_after:?} totals={totals:?}",
@@ -471,7 +419,7 @@ async fn killed_under_load(replication: Replication, at: KillAt) {
         let usage = usage.expect("overload traffic and worker receipts");
         usage
             .busy_through(signal)
-            .expect("a worker request in flight across SIGKILL");
+            .expect("a worker request in flight across the signal");
         let (peak_before, fleet_before) = usage
             .peaks(over_from..killed, LIMIT)
             .expect("worker limits before the kill");
@@ -484,7 +432,7 @@ async fn killed_under_load(replication: Replication, at: KillAt) {
         let fleet_from_kill = fleet_during.max(fleet_after);
         writeln!(
             std::io::stdout().lock(),
-            "LEADER_KILLED peak_before={peak_before} peak_during={peak_during} peak_after={peak_after} \
+            "LEADER_LOST peak_before={peak_before} peak_during={peak_during} peak_after={peak_after} \
              fleet_before={fleet_before} fleet_from_kill={fleet_from_kill}",
         )
         .expect("stdout");
@@ -539,6 +487,11 @@ async fn killed_under_load(replication: Replication, at: KillAt) {
         dir.disable_cleanup(false);
         takeover
     };
+    until_confirmed(run).await;
+}
+
+/// Runs a case again while its standby takes over out of sync.
+pub async fn until_confirmed(run: impl AsyncFn(u32) -> Takeover) {
     let case = async {
         let mut attempt = 1;
         while Box::pin(run(attempt)).await == Takeover::Retry {

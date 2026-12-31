@@ -634,7 +634,7 @@ mod judged {
         };
         let ended = MINUTE + SECOND;
         let charged = Charged::first(limits, 0, word, tenant, 60);
-        true_up(limits, false, charged, end, || ended);
+        true_up(limits, false, charged, end, false, || ended);
         let out_of_tokens = NoRoom {
             retry_after_secs: 5,
             amount: Some(LimitAmount::Tokens),

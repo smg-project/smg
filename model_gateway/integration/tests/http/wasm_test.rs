@@ -43,7 +43,10 @@ async fn create_test_context_with_wasm() -> Arc<AppContext> {
 
     let tokenizer_registry = Arc::new(TokenizerRegistry::new());
     let worker_registry = Arc::new(WorkerRegistry::new());
-    let policy_registry = Arc::new(PolicyRegistry::new(config.policy.clone()));
+    let policy_registry = Arc::new(PolicyRegistry::for_engine(
+        config.policy.clone(),
+        config.routing_key_override.clone(),
+    ));
 
     let response_storage = Arc::new(MemoryResponseStorage::new());
     let conversation_storage = Arc::new(MemoryConversationStorage::new());

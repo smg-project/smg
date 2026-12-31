@@ -1,8 +1,12 @@
 use std::{
     fs,
-    net::SocketAddr,
+    io::ErrorKind,
+    net::{Ipv6Addr, SocketAddr},
     path::Path,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -82,7 +86,7 @@ async fn spawn_mtls_server(
         time::sleep(Duration::from_millis(10)).await;
     }
 
-    (format!("https://localhost:{}/ping", addr.port()), handle)
+    (format!("https://{addr}/ping"), handle)
 }
 
 async fn spawn_tls_server(
@@ -129,7 +133,7 @@ async fn spawn_tls_server(
         time::sleep(Duration::from_millis(10)).await;
     }
 
-    (format!("https://localhost:{}/ping", addr.port()), handle)
+    (format!("https://{addr}/ping"), handle)
 }
 
 fn atomic_write(target: &Path, bytes: &[u8]) {
@@ -1941,4 +1945,110 @@ fn reloader_rejects_unmatched_ca_source_digest_naming_source_path() {
         err.contains(&ca_path_str),
         "error must name the mismatched CA source path ({ca_path_str}), got: {err}"
     );
+}
+
+#[tokio::test]
+async fn spawned_tls_servers_use_ipv4_loopback_and_ignore_ipv6_same_port_decoy() {
+    let certs = TestCertificates::generate().expect("certs");
+    let cert = fs::read(&certs.client_cert_path).expect("client cert");
+    let key = fs::read(&certs.client_key_path).expect("client key");
+    let ca = fs::read(&certs.ca_cert_path).expect("ca");
+
+    let cache = WorkerHttpClientCache::new(WorkerHttpClientSettings {
+        client_identity: Some(combine_client_identity_pem(cert, &key)),
+        ca_certificates: vec![ca],
+        upstream_http2: false,
+        request_timeout_secs: 10,
+        pool_idle_timeout_secs: 3,
+    });
+    let slot = cache.slot(&HttpPoolConfig::default(), false).expect("slot");
+    let has_ipv6 = tokio::net::TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, 0)))
+        .await
+        .is_ok();
+
+    for (mtls, expected_body) in [(false, "tls-ipv4"), (true, "mtls-ipv4")] {
+        let mut decoy_and_server = None;
+        for _ in 0..8 {
+            let (url, handle) = if mtls {
+                spawn_mtls_server(&certs, expected_body).await
+            } else {
+                spawn_tls_server(&certs, expected_body).await
+            };
+            let parsed = reqwest::Url::parse(&url).expect("parse server url");
+            let port = parsed.port().expect("server port");
+            if !has_ipv6 {
+                decoy_and_server = Some((url, parsed, handle, None));
+                break;
+            }
+            match tokio::net::TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, port))).await
+            {
+                Ok(decoy) => {
+                    decoy_and_server = Some((url, parsed, handle, Some(decoy)));
+                    break;
+                }
+                Err(err) if err.kind() == ErrorKind::AddrInUse => {
+                    handle.shutdown();
+                }
+                Err(err) => panic!("bind IPv6 loopback decoy on port {port}: {err}"),
+            }
+        }
+        let (url, parsed, handle, decoy) =
+            decoy_and_server.expect("spawn server and optional IPv6 decoy");
+        let decoy_state = decoy.map(|listener| {
+            let hit = Arc::new(AtomicBool::new(false));
+            let hit_flag = Arc::clone(&hit);
+            let mut tasks = task::JoinSet::new();
+            tasks.spawn(async move {
+                use tokio::io::AsyncWriteExt;
+
+                loop {
+                    match listener.accept().await {
+                        Ok((mut stream, _)) => {
+                            hit_flag.store(true, Ordering::SeqCst);
+                            let _ = stream
+                                .write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nplain",
+                                )
+                                .await;
+                            let _ = stream.shutdown().await;
+                        }
+                        Err(err) => return err,
+                    }
+                }
+            });
+            (hit, tasks)
+        });
+
+        let body = slot
+            .client()
+            .get(&url)
+            .send()
+            .await
+            .unwrap_or_else(|err| panic!("request to {url} must reach IPv4 TLS server: {err:?}"))
+            .text()
+            .await
+            .expect("response body");
+        assert_eq!(body, expected_body);
+        assert_eq!(
+            parsed.host_str(),
+            Some("127.0.0.1"),
+            "TLS test server URL must pin IPv4 loopback instead of localhost: {url}"
+        );
+        if let Some((hit, mut tasks)) = decoy_state {
+            assert!(
+                !hit.load(Ordering::SeqCst),
+                "client for {url} unexpectedly dialed plain TCP decoy on [::1]"
+            );
+            match tasks.try_join_next() {
+                None => {}
+                Some(Ok(err)) => {
+                    panic!("IPv6 decoy listener for {url} failed on accept: {err}");
+                }
+                Some(Err(err)) => {
+                    panic!("IPv6 decoy listener task for {url} failed: {err}");
+                }
+            }
+        }
+        handle.shutdown();
+    }
 }

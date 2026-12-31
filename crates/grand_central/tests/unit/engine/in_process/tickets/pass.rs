@@ -48,8 +48,8 @@ impl Chooses for Latest {
 fn every_turn() -> Spec {
     let entry = BandTerms {
         bands: (BAND, BAND),
-        queue_timeout_ms: 10_000,
-        starvation_threshold_ms: 500,
+        queue_timeout_ms: 1_000,
+        starvation_threshold_ms: 0,
         queue_size: 64,
         queue_order: QueueOrder::BestFit,
         limit_percent: 100,
@@ -121,6 +121,7 @@ fn a_starved_earliest_ticket_ends_the_pass_ahead_of_the_order() {
         part: Part {
             tokens: 64,
             uncached: 0,
+            output: 0,
         },
         ..asked(BAND, 1)
     };

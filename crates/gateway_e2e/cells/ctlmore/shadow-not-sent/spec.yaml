@@ -1,4 +1,4 @@
-# The live profile leaves out the overloaded worker; its shadow, twin,
+# The live profile leaves out the overloaded worker; its compare profile, twin,
 # reads no load and takes both workers in turn. A controller judges a
 # worker overloaded from 8 queued requests on, where no load limit says
 # otherwise.
@@ -12,4 +12,4 @@ profiles:
 bindings:
   - match: { model: "*" }
     profile: live
-    shadow: twin
+    compare: twin

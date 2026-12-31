@@ -1,5 +1,6 @@
 use std::{
     borrow::{Borrow, Cow},
+    cell::LazyCell,
     convert::Infallible,
     error::Error as _,
     future::Future,
@@ -23,7 +24,7 @@ use futures_util::{
 use openai_protocol::{
     chat::ChatCompletionRequest,
     classify::ClassifyRequest,
-    common::GenerationRequest,
+    common::{GenerationRequest, SecondSend},
     completion::CompletionRequest,
     decisions::DecisionsRequest,
     embedding::EmbeddingRequest,
@@ -41,7 +42,7 @@ use openai_protocol::{
 };
 use reqwest::multipart::{Form, Part};
 use smg_external_router::worker::ExternalWorker;
-use smg_grand_central::engine::RefusalBlock;
+use smg_grand_central::engine::{PlaceRequest, RefusalBlock};
 #[cfg(feature = "gateway-api")]
 use smg_worker::connection::http_client::WorkerHttpClientCache;
 use smg_worker::{
@@ -54,7 +55,7 @@ use smg_worker::{
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tower::{Layer, Service};
-use tracing::{error, warn};
+use tracing::{debug, error, warn};
 
 use crate::{
     app_context::AppContext,
@@ -70,10 +71,11 @@ use crate::{
     },
     observability::{
         events::{self, Event},
+        logging::logs_generations,
         metrics::{bool_to_static_str, error_reason_from_status, metrics_labels, Metrics},
         otel_trace::{inject_trace_context_http, with_trace_context_http},
     },
-    policies::{CacheNamespace, PolicyRegistry},
+    policies::PolicyRegistry,
     rate_limit::RateLimitManager,
     routers::{
         common::{
@@ -87,6 +89,8 @@ use crate::{
                 REASON_CONTENT_ENCODING, REASON_MODEL_AMBIGUOUS, REASON_MODEL_SELECTION,
                 REASON_NO_AVAILABLE_WORKER, REASON_POLICY_NEEDS_TEXT, REASON_WORKER_MUTATES_BODY,
             },
+            cache_namespace::CacheNamespace,
+            copies::{Copies, LiveMirror, RequestCopy},
             decisions::{SglangDecisionAdapter, UPSTREAM_ROUTE},
             header_utils,
             kv_transfer::DATA_PARALLEL_RANK_HEADER,
@@ -104,7 +108,9 @@ use crate::{
                 is_request_timeout, is_retryable_response, is_retryable_status, mark_non_retryable,
                 request_timeout_response, RetryExecutor,
             },
-            snapshot::{BodyFacts, RoutingPool, WorkerRegistry, WorkerRegistryExt},
+            snapshot::{
+                BodyFacts, ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt,
+            },
             stream::GuardedStream,
             worker_selection::{SelectWorkerRequest, WorkerSelector},
         },
@@ -112,6 +118,7 @@ use crate::{
         external::GatewayWorker,
         gateway::Gateway,
         grpc::{
+            common::stages::helpers::middleware_request_id,
             utils::{
                 error_reason_for_response, error_type_for_response, error_type_from_status,
                 route_to_endpoint,
@@ -119,15 +126,18 @@ use crate::{
             wire::Wire,
         },
         http::{
+            answer_times::{states_failure, AnswerTimes},
             request_body::{
                 ask_usage_frame, serialize_request_body, serialize_request_body_preserving_fields,
-                RequestBodyError,
+                with_model_len, RequestBodyError,
             },
             request_stream::{CappedBodyStream, StreamProgress},
-            stream_failure::{cause, head_success_recorded, RelaySource},
+            stream_failure::{self, cause, head_success_recorded, RelaySource},
             stream_relay::{relay_streaming_body, ChunkMode, Relay},
-            tenant_rate_limit::{self, TenantCharge, TenantEstimate, TenantReservation},
+            tenant_rate_limit::{self, TenantEstimate, TenantReservation},
+            token_estimate::TenantCharge,
             usage::{self, InterruptedUsage, StreamUsageObserver, TenantUsageTarget},
+            ResolvedModel,
         },
         inference_pool::{
             pool_route_unsupported, pool_unavailable, scope_of_extensions, scope_of_meta,
@@ -157,6 +167,7 @@ struct StreamRelayMode {
     /// Whether the route asked the stream's worker for its usage frame: the relay then keeps that
     /// frame from the client, which did not ask for it.
     keeps_frame: bool,
+    hides_first_token: bool,
 }
 
 struct TypedAttempt<'a, T> {
@@ -608,7 +619,29 @@ impl Router {
         )
     }
 
-    /// Route a typed request to a worker serving `model_id`, retried as the
+    pub(crate) fn route_typed_request_of<'a, T>(
+        &'a self,
+        headers: Option<&'a HeaderMap>,
+        tenant_meta: Option<&'a TenantRequestMeta>,
+        caller: Option<&'a TenantRequestMeta>,
+        typed_req: T,
+        route: &'static str,
+        model_id: &'a str,
+    ) -> impl Future<Output = Response> + Send + 'a
+    where
+        T: TenantCharge + serde::Serialize + Send + 'a,
+    {
+        self.route_resolved_request(
+            headers,
+            tenant_meta,
+            caller,
+            typed_req,
+            route,
+            ResolvedModel::new(&self.worker_registry, model_id),
+        )
+    }
+
+    /// Route a typed request to a worker serving `model`, retried as the
     /// model's retry config allows. With `tenant_meta` (the routes that take a
     /// tenant reservation) and the tenant rate limiter on, the request
     /// reserves its estimate once, before any dispatch, and the one answer the
@@ -627,14 +660,14 @@ impl Router {
     /// route charges: a route that takes no reservation still holds one.
     /// It is stated to Grand Central under a spec that reads a
     /// caller ([`Self::select_worker_for_attempt`]).
-    pub(crate) fn route_typed_request_of<'a, T>(
+    fn route_resolved_request<'a, T>(
         &'a self,
         headers: Option<&'a HeaderMap>,
         tenant_meta: Option<&'a TenantRequestMeta>,
         caller: Option<&'a TenantRequestMeta>,
         typed_req: T,
         route: &'static str,
-        model_id: &'a str,
+        model: ResolvedModel<'a>,
     ) -> impl Future<Output = Response> + Send + 'a
     where
         T: TenantCharge + serde::Serialize + Send + 'a,
@@ -643,11 +676,10 @@ impl Router {
         let is_stream = typed_req.is_stream();
         let samples = typed_req.samples_per_prompt();
         let routing = self.routing_derivatives(headers, &typed_req);
-        // Resolve once, here, so every registry, policy and metrics lookup
-        // below is keyed by the canonical model ID. Only `get_by_model`
-        // understands aliases; retry configs, hash rings and policies do not,
-        // and an alias would silently fall back to router defaults.
-        let canonical_model = self.worker_registry.resolve_model_alias(model_id);
+        let ResolvedModel {
+            requested: model_id,
+            canonical: canonical_model,
+        } = model;
         let estimate = tenant_rate_limit::estimate(
             self.rate_limit_manager.as_deref(),
             tenant_meta,
@@ -877,6 +909,7 @@ impl Router {
         let named_by;
         let mut carried_placed = None;
         let mut reselect = false;
+        let mut paid_admission = None;
         if own.0.is_some() {
             if route_id == UNKNOWN_MODEL_ID {
                 named_by = self.worker_of_the_served_model();
@@ -887,24 +920,32 @@ impl Router {
                 Some(Carried::Answer(answer)) => return answer,
                 Some(Carried::Placed(placed)) => carried_placed = Some(placed),
                 Some(Carried::Reselect) => reselect = true,
+                Some(Carried::Paid(paid)) => paid_admission = Some(paid),
                 None => {}
             }
         }
+        let reask = if reselect {
+            Reask::Reselect
+        } else if let Some(paid) = paid_admission.as_ref() {
+            Reask::Paid(paid)
+        } else {
+            Reask::Fresh
+        };
         let selected = if let Some(placed) = carried_placed {
             Ok(placed)
         } else if own.0.is_none() {
-            self.select_worker_for_attempt(attempt, own, served, None, false)
+            self.select_worker_for_attempt(attempt, own, served, None, Reask::Fresh)
         } else {
             let decider = own.decider(&self.policy_registry);
             let mut hold = placement::RequestHold::default();
             loop {
                 let selected = match &decider {
                     placement::Decider::Here(own) => {
-                        self.select_worker_for_attempt(attempt, *own, served, Some(&hold), reselect)
+                        self.select_worker_for_attempt(attempt, *own, served, Some(&hold), reask)
                     }
                     placement::Decider::Controller(asking) => {
                         let asked =
-                            self.ask_worker_for_attempt(attempt, asking, served, &hold, reselect);
+                            self.ask_worker_for_attempt(attempt, asking, served, &hold, reask);
                         asked.await
                     }
                 };
@@ -942,8 +983,10 @@ impl Router {
                 Err(response) => return response,
             };
 
+        // The guard drops behind the breaker's charge: the place it gives back wakes a held request.
+        let mut g = None;
         let response = self
-            .dispatch_attempt(attempt, &placed, &mut decision_adapter)
+            .dispatch_attempt(attempt, served, &placed, &mut decision_adapter, &mut g)
             .await;
 
         let head_success_recorded = head_success_recorded(&response);
@@ -967,9 +1010,9 @@ impl Router {
         own: placement::OwnPlacer,
         asked_under: &str,
         hold: Option<&placement::RequestHold>,
-        asked_again: bool,
+        reask: Reask<'_>,
     ) -> Result<placement::Placed, placement::SingleMiss> {
-        Self::with_attempt_inputs(attempt, asked_again, |inputs, request| {
+        Self::with_attempt_inputs(attempt, reask, |inputs, request| {
             let policies = &self.policy_registry;
             let stated = move || attempt.stated_of(policies.callers(), request);
             let inputs = PlacementInputs { hold, ..inputs };
@@ -985,16 +1028,16 @@ impl Router {
         asking: &placement::Asking,
         model_id: &str,
         hold: &placement::RequestHold,
-        asked_again: bool,
+        reask: Reask<'_>,
     ) -> Result<placement::Placed, placement::SingleMiss> {
         let hold = Some(hold);
-        let ask = Self::with_attempt_inputs(attempt, asked_again, |inputs, request| {
+        let ask = Self::with_attempt_inputs(attempt, reask, |inputs, request| {
             let stated = attempt.stated_of(self.policy_registry.callers(), request);
             let inputs = PlacementInputs { hold, ..inputs };
             self.ask_worker(asking, model_id, &inputs, attempt.scope, stated)
         });
         let asked = ask.await;
-        Self::with_attempt_inputs(attempt, asked_again, |inputs, request| {
+        Self::with_attempt_inputs(attempt, reask, |inputs, request| {
             let policies = &self.policy_registry;
             let stated = move || attempt.stated_of(policies.callers(), request);
             let inputs = PlacementInputs { hold, ..inputs };
@@ -1051,8 +1094,10 @@ impl Router {
 
     fn carried_handback<T>(&self, attempt: &TypedAttempt<'_, T>, served: &str) -> Option<Carried> {
         let carried = attempt.caller?.extension::<HandedBack>()?;
-        let (outcome, preemptible) = carried.take_all();
-        let outcome = outcome?;
+        let (outcome, preemptible, paid) = carried.take_all();
+        let Some(outcome) = outcome else {
+            return paid.map(Carried::Paid);
+        };
         let mut answer = if carried.model.as_ref() == served {
             match outcome {
                 HandedBackOutcome::Placed(placed) => {
@@ -1089,11 +1134,15 @@ impl Router {
                     drop(preemptible);
                     self.selection_answer(STREAMED_SITE, served, refusal)
                 }
+                HandedBackOutcome::Paid => {
+                    drop(preemptible);
+                    return paid.map(Carried::Paid);
+                }
             }
         } else {
             drop((outcome, preemptible));
             if self.has_selection_candidates(served, attempt.scope) {
-                return None;
+                return paid.map(Carried::Paid);
             }
             let model = attempt.model_id;
             let response = placement_response(model, attempt.scope, PlacementFailure::NoCandidates);
@@ -1151,7 +1200,8 @@ impl Router {
             _ => miss,
         };
         let shedding = self.worker_registry.overload_shed_enabled();
-        let failure = match placement::classify_miss(miss, pool.as_slice(), named, shedding) {
+        let (slice, sum) = (pool.as_slice(), pool.summary());
+        let failure = match placement::classify_miss(miss, slice, sum, named, shedding) {
             MissVerdict::AllOverloaded(block) => return SelectionRefusal::AllOverloaded(block),
             MissVerdict::Other(failure) => failure,
         };
@@ -1183,9 +1233,14 @@ impl Router {
 
     fn with_attempt_inputs<T: GenerationRequest, R>(
         attempt: &TypedAttempt<'_, T>,
-        asked_again: bool,
+        reask: Reask<'_>,
         place: impl FnOnce(PlacementInputs<'_>, &T) -> R,
     ) -> R {
+        let (asked_again, paid_admission) = match reask {
+            Reask::Fresh => (false, None),
+            Reask::Reselect => (true, None),
+            Reask::Paid(paid) => (false, Some(paid)),
+        };
         attempt.lease.with_view(|view| {
             let tried = attempt.tried.lock();
             attempt.ledger.with_candidate_filter(|candidate_filter| {
@@ -1202,6 +1257,9 @@ impl Router {
                     hold: None,
                     asked_again,
                     missed: None,
+                    paid_admission,
+                    paid_admission_kept: None,
+                    one_decode_room: Default::default(),
                 };
                 place(inputs, view.request)
             })
@@ -1236,8 +1294,10 @@ impl Router {
     async fn dispatch_attempt<T: GenerationRequest + serde::Serialize>(
         &self,
         attempt: &TypedAttempt<'_, T>,
+        served: &str,
         placed: &placement::Placed,
         decision_adapter: &mut Option<SglangDecisionAdapter>,
+        load_guard: &mut Option<WorkerLoadGuard>,
     ) -> Response {
         let worker = placed.worker();
         let headers = attempt.headers;
@@ -1249,9 +1309,9 @@ impl Router {
             route
         };
 
-        let load_guard = lease.with_view(|view| {
+        *load_guard = Some(lease.with_view(|view| {
             placed.guard_keeping_end(self.policy_registry.sticky_key(headers, view.rid_key))
-        });
+        }));
 
         events::RequestSentEvent {
             url: worker.redacted_url(),
@@ -1271,6 +1331,15 @@ impl Router {
             &mut mode.keeps_frame,
         ) {
             Ok(body) => {
+                let outbound = self.outbound_for(worker.as_ref(), upstream_route, attempt.scope);
+                let mut source = RelaySource::new(attempt.model_id, route, Arc::clone(worker));
+                if logs_generations() {
+                    source.logged_id = middleware_request_id(attempt.caller).map(str::to_owned);
+                }
+                if let (Some(copies), Ok(_)) = (self.policy_registry.copies.get(), &outbound) {
+                    let (worker, slot) = (worker.as_ref(), &mut source.mirror);
+                    self.copy_attempt(copies, attempt, served, worker, &body, slot);
+                }
                 lease.release_dispatch();
                 if let Some(adapter) = decision_adapter.as_mut() {
                     adapter.release_request();
@@ -1280,14 +1349,94 @@ impl Router {
                     body,
                     upstream_route,
                     mode,
-                    RelaySource::new(attempt.model_id, route, Arc::clone(worker)),
+                    source,
                     (load_guard, placed.take_count()),
-                    attempt.scope,
+                    outbound,
                 )
                 .await
             }
             Err(response) => response,
         }
+    }
+
+    /// Starts the copy that the request's binding asks for at its first send.
+    #[inline(never)]
+    fn copy_attempt<T: GenerationRequest>(
+        &self,
+        copies: &'static Copies,
+        attempt: &TypedAttempt<'_, T>,
+        served: &str,
+        worker: &dyn Worker,
+        body: &Bytes,
+        slot: &mut Option<LiveMirror>,
+    ) {
+        let policies = &self.policy_registry;
+        Self::with_attempt_inputs(attempt, Reask::Fresh, |inputs, request| {
+            let stated = placement::Stated::of_limit(request.max_output_tokens());
+            let live = policies.engine().filter(|_| inputs.tried.is_empty());
+            let under = live.and_then(|live| {
+                let ask = |request: &PlaceRequest<'_>| live.copied_under(request);
+                let list = self.worker_registry.get_routing_snapshot(served);
+                let copied = placement::with_copy_request(
+                    live, &list, policies, served, &inputs, stated, ask,
+                )?;
+                let followed = |count| list.routing().is_among_the_first(worker, count);
+                copied.live_workers.is_none_or(followed).then_some(copied)
+            });
+            let Some(copied) = under else {
+                return;
+            };
+            let (binding, sets) = (
+                copied.binding,
+                copies.sets((copied.binding, copied.by_labels), served),
+            );
+            let reason = match attempt.scope {
+                Some(_) => "inference_pool",
+                None if worker.mutates_request() => "worker_edit",
+                None if served == UNKNOWN_MODEL_ID
+                    || attempt.canonical_model == Some(UNKNOWN_MODEL_ID) =>
+                {
+                    "unjudged"
+                }
+                None => {
+                    let head = inputs.headers.into_iter().flatten();
+                    let head = head.map(|(name, value)| name.as_str().len() + value.len());
+                    let text = inputs.text.map_or(0, str::len) + inputs.rid.map_or(0, str::len);
+                    let held = body.len() + head.sum::<usize>() + text;
+                    let held = held + inputs.tokens.map_or(0, size_of_val);
+                    let named = request.get_model().is_some_and(|m| m != UNKNOWN_MODEL_ID);
+                    let edit = if named {
+                        0
+                    } else {
+                        with_model_len(body, served)
+                    };
+                    let harmless = LazyCell::new(|| request.second_send() == SecondSend::Harmless);
+                    let routing = LazyCell::new(|| {
+                        Arc::new(RoutingDerivatives {
+                            tokens: inputs.tokens.map(<[u32]>::to_vec),
+                            text: inputs.text.map(str::to_owned),
+                            rid_key: inputs.rid_key.map(str::to_owned),
+                            cache_namespace: inputs.cache_namespace,
+                        })
+                    });
+                    return copies.send(sets, binding, held + edit, policies, slot, || {
+                        harmless.then(|| RequestCopy {
+                            model: served.to_owned(),
+                            edit,
+                            route: attempt.route,
+                            headers: inputs.headers.cloned().unwrap_or_default(),
+                            body: body.clone(),
+                            routing: Arc::clone(&routing),
+                            rid: inputs.rid.map(str::to_owned),
+                            stated,
+                            is_stream: attempt.is_stream,
+                            hides_first_token: request.hides_first_token(),
+                        })
+                    });
+                }
+            };
+            sets.iter().for_each(|set| set.dropped(binding, reason));
+        });
     }
 
     /// Choose the chat wire while the lease still holds the requested model name.
@@ -1308,6 +1457,9 @@ impl Router {
             usage: attempt.usage_target.cloned(),
             samples: Some(attempt.samples),
             keeps_frame: false,
+            hides_first_token: attempt
+                .lease
+                .with_view(|view| view.request.hides_first_token()),
         }
     }
 
@@ -1447,7 +1599,10 @@ impl Router {
                 let method = method.clone();
 
                 let headers = filtered_headers.clone();
-                let client_auth = client_auth.clone();
+                // The caller's credential may be another provider's: a provider gets its own key.
+                let client_auth = client_auth
+                    .clone()
+                    .filter(|_| !RoutingPool::External.matches(worker.as_ref()));
                 let api_key = worker.api_key().cloned();
 
                 async move {
@@ -1490,7 +1645,20 @@ impl Router {
             .collect();
 
         let mut stream = stream::iter(futures).buffer_unordered(32);
-        let mut last_response: Option<Response> = None;
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        enum Rank {
+            NotFound,
+            Failure,
+            Refusal,
+        }
+        // The answers come in any order. A worker that refuses, or that could not be asked or
+        // read, may hold the call, so neither gives way to a 404 of another.
+        let mut fallback: Option<(Rank, Response)> = None;
+        let mut keep = |rank: Rank, response: Response| {
+            if fallback.as_ref().is_none_or(|&(held, _)| rank >= held) {
+                fallback = Some((rank, response));
+            }
+        };
 
         while let Some(result) = stream.next().await {
             match result {
@@ -1513,23 +1681,34 @@ impl Router {
                             *response.headers_mut() = response_headers;
                             response
                         }
-                        Err(refusal) => refusal,
+                        Err(unread) if status.is_success() => unread,
+                        Err(unread) => {
+                            keep(Rank::Failure, unread);
+                            continue;
+                        }
                     };
                     // A 2xx is from the worker that holds the call: it ends the fan-out, even when
                     // its body is over the limit, cut short or timed out.
                     if status.is_success() {
                         return answer;
                     }
-                    last_response = Some(answer);
+                    let rank = if status == StatusCode::NOT_FOUND {
+                        Rank::NotFound
+                    } else {
+                        Rank::Refusal
+                    };
+                    keep(rank, answer);
                 }
                 Err(e) => {
-                    last_response = Some(e);
+                    keep(Rank::Failure, e);
                 }
             }
         }
 
-        last_response
-            .unwrap_or_else(|| error::bad_gateway("no_worker_response", "No worker response"))
+        fallback.map_or_else(
+            || error::bad_gateway("no_worker_response", "No worker response"),
+            |(_, response)| response,
+        )
     }
 
     async fn route_multipart_transcription(
@@ -1800,7 +1979,7 @@ impl Router {
         if inputs.hold.is_some_and(placement::RequestHold::waits) {
             return Err(placement::decision_failed(model_id));
         }
-        placed.map_err(|miss| self.transcription_refusal(model_id, all_workers, scope, miss))
+        placed.map_err(|miss| self.transcription_refusal(model_id, &snapshot, pool, scope, miss))
     }
 
     async fn ask_transcription_worker(
@@ -1861,7 +2040,7 @@ impl Router {
             return Err(placement::decision_failed(model_id));
         }
         placed.map_err(|miss| {
-            self.transcription_refusal(model_id, snapshot.pool(pool), attempt.scope, miss)
+            self.transcription_refusal(model_id, &snapshot, pool, attempt.scope, miss)
         })
     }
 
@@ -1885,6 +2064,9 @@ impl Router {
                 hold: None,
                 asked_again: false,
                 missed: None,
+                paid_admission: None,
+                paid_admission_kept: None,
+                one_decode_room: Default::default(),
             })
         })
     }
@@ -1900,10 +2082,12 @@ impl Router {
     fn transcription_refusal(
         &self,
         model_id: &str,
-        all_workers: &[Arc<dyn Worker>],
+        snapshot: &ModelWorkerSnapshot,
+        pool: RoutingPool,
         scope: Option<&InferencePoolScope>,
         miss: placement::SingleMiss,
     ) -> Response {
+        let all_workers = snapshot.pool(pool);
         let scoped_workers: Option<Vec<Arc<dyn Worker>>> = if let Some(pool) = scope {
             let filtered: Vec<Arc<dyn Worker>> = all_workers
                 .iter()
@@ -1924,8 +2108,12 @@ impl Router {
             None
         };
         let candidates = scoped_workers.as_deref().unwrap_or(all_workers);
+        let summary = scoped_workers
+            .is_none()
+            .then(|| snapshot.routing().pool_summary(pool).map(Arc::as_ref))
+            .flatten();
         let unavailable = || {
-            if candidates.iter().any(|w| w.is_available()) {
+            if overload::any_available_with(candidates, summary) {
                 "Policy returned no eligible worker"
             } else {
                 "All workers are unavailable (circuit breaker open or unhealthy)"
@@ -1934,6 +2122,7 @@ impl Router {
         let resp = match placement::miss_failure(
             miss,
             candidates,
+            summary,
             model_id,
             self.worker_registry.overload_shed_enabled(),
         ) {
@@ -2027,6 +2216,7 @@ impl Router {
         match sent {
             Ok(res) => Ok(res),
             Err(e) => {
+                stream_failure::cool_down_if_disconnected(placed.worker(), &e);
                 error!(
                     "Failed to send multipart transcription request worker_url={} route={} error={}",
                     Endpoint::redacted_str(worker.url()),
@@ -2073,7 +2263,7 @@ impl Router {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "internal HTTP dispatch helper threading route, relay mode, and optional InferencePool scope"
+        reason = "internal HTTP dispatch helper threading route, relay mode, and the resolved outbound"
     )]
     async fn send_serialized_request(
         &self,
@@ -2081,13 +2271,13 @@ impl Router {
         body: Bytes,
         route: &'static str,
         mode: StreamRelayMode,
-        source: RelaySource,
-        (load_guard, count): (WorkerLoadGuard, CountAtSend),
-        scope: Option<&InferencePoolScope>,
+        mut source: RelaySource,
+        (load_guard, count): (&mut Option<WorkerLoadGuard>, CountAtSend),
+        outbound: Result<Outbound, Response>,
     ) -> Response {
         let worker = source.worker();
         let api_key = worker.api_key().cloned();
-        let outbound = match self.outbound_for(worker, route, scope) {
+        let outbound = match outbound {
             Ok(outbound) => outbound,
             Err(mut resp) => {
                 mark_non_retryable(&mut resp);
@@ -2120,9 +2310,11 @@ impl Router {
 
         WorkerMetrics::record_worker_request(worker);
         count.count();
+        let times = AnswerTimes::sent_now(source.route(), mode.hides_first_token);
         let res = match send_with_stale_conn_retry(request_builder).await {
             Ok(res) => res,
             Err(e) => {
+                source.cool_down_if_disconnected(&e);
                 error!(
                     "Failed to send typed request worker_url={} route={} error={}",
                     Endpoint::redacted_str(worker.url()),
@@ -2130,10 +2322,12 @@ impl Router {
                     cause(&e)
                 );
 
+                source.end_mirror("error");
                 return convert_reqwest_error(e);
             }
         };
 
+        source.times = times;
         self.forward_worker_response(res, mode, source, load_guard)
             .await
     }
@@ -2145,8 +2339,8 @@ impl Router {
         &self,
         res: reqwest::Response,
         mode: StreamRelayMode,
-        source: RelaySource,
-        load_guard: WorkerLoadGuard,
+        mut source: RelaySource,
+        load_guard: &mut Option<WorkerLoadGuard>,
     ) -> Response {
         let StreamRelayMode {
             is_stream,
@@ -2154,10 +2348,16 @@ impl Router {
             usage,
             samples,
             keeps_frame,
+            ..
         } = mode;
         let status = res.status();
+        let logs_usage = source.times.is_some() && source.logged_id.is_some();
 
+        debug_assert!(!is_stream || load_guard.is_some(), "streaming needs guard");
         if is_stream {
+            let Some(load_guard) = load_guard.take() else {
+                return error::internal_error("missing_load_guard", "Missing load guard");
+            };
             let mut response_headers = header_utils::preserve_response_headers(res.headers());
             header_utils::insert_routed_worker_id(
                 &mut response_headers,
@@ -2194,7 +2394,8 @@ impl Router {
                         keeps_frame,
                     )
                 })
-                .flatten();
+                .flatten()
+                .or_else(|| logs_usage.then(|| StreamUsageObserver::reading(None, route, None)));
             let mut response = relay_streaming_body(
                 res.bytes_stream(),
                 Relay {
@@ -2215,8 +2416,13 @@ impl Router {
         } else {
             let response_headers = header_utils::preserve_response_headers(res.headers());
 
+            let stream = res.bytes_stream().inspect(|item| {
+                if let Err(e) = item {
+                    source.cool_down_if_disconnected(e);
+                }
+            });
             let mut response = match Self::read_worker_body_capped(
-                res.bytes_stream(),
+                stream,
                 self.max_payload_size,
                 source.worker().url(),
             )
@@ -2224,6 +2430,11 @@ impl Router {
             {
                 Ok(body) => {
                     if status.is_success() {
+                        source.times.take_if(|_| states_failure(&body));
+                        let route = source.route();
+                        source.record_times(|| {
+                            logs_usage.then(|| usage::usage_of_whole(route, &body, samples))?
+                        });
                         // One reading for the tenant's metrics and for the
                         // request's end. Under a spec that limits tokens
                         // the end takes the answer's tokens, ahead of the
@@ -2232,11 +2443,15 @@ impl Router {
                         // answer nobody reads asks it nothing.
                         let callers = self.policy_registry.callers();
                         if usage.is_some() || callers.limits_tokens() {
-                            let end = placement::RequestEnd::of(&load_guard);
+                            let end = load_guard
+                                .as_ref()
+                                .map_or_else(Default::default, placement::RequestEnd::of);
                             let (route, cached) = (source.route(), usage::CachedPart::Stated);
                             let usage = usage.as_ref();
                             usage::read_whole(route, &body, usage, &end, callers, samples, cached);
                         }
+                    } else {
+                        source.end_mirror("error");
                     }
                     let mut response = Response::new(Body::from(body));
                     *response.status_mut() = status;
@@ -2245,6 +2460,7 @@ impl Router {
                     response
                 }
                 Err(mut error_response) => {
+                    source.end_mirror("error");
                     if status.is_success() {
                         if let Some(target) = usage {
                             InterruptedUsage::mark(&mut error_response, target);
@@ -2273,7 +2489,7 @@ impl Router {
         route: &'static str,
         usage: Option<TenantUsageTarget>,
         source: RelaySource,
-        (load_guard, count): (WorkerLoadGuard, CountAtSend),
+        (load_guard, count): (&mut Option<WorkerLoadGuard>, CountAtSend),
         scope: Option<&InferencePoolScope>,
     ) -> Response {
         let worker = source.worker();
@@ -2341,6 +2557,7 @@ impl Router {
                 );
             }
             Err(e) => {
+                source.cool_down_if_disconnected(&e);
                 error!(
                     "Failed to send streamed request worker_url={} route={} error={}",
                     Endpoint::redacted_str(worker.url()),
@@ -2364,6 +2581,7 @@ impl Router {
                 usage,
                 samples: None,
                 keeps_frame: false,
+                hides_first_token: false,
             },
             source,
             load_guard,
@@ -2419,7 +2637,13 @@ impl Router {
                     .get(CONTENT_TYPE)
                     .and_then(|value| value.to_str().ok())
                     .unwrap_or("no content type");
-                warn!(%status, content_type, "Rerank worker response is in no rerank shape: {e}");
+                warn!(
+                    %status,
+                    content_type,
+                    body_bytes = body_bytes.len(),
+                    "Rerank worker response is in no rerank shape"
+                );
+                debug!(error = %e, "Rerank worker response error text");
                 return keep_worker(error::bad_gateway(
                     "call_upstream_decode_error",
                     format!(
@@ -2679,17 +2903,27 @@ enum HandedBackOutcome {
     Placed(placement::Placed),
     PutOut(Response),
     Refusal(SelectionRefusal),
+    Paid,
 }
 
 enum Carried {
     Placed(placement::Placed),
     Answer(Response),
     Reselect,
+    Paid(Arc<str>),
+}
+
+#[derive(Clone, Copy)]
+enum Reask<'a> {
+    Fresh,
+    Reselect,
+    Paid(&'a Arc<str>),
 }
 
 struct HandedBackState {
     outcome: Option<HandedBackOutcome>,
     preemptible: Option<placement::Preemptible>,
+    paid_admission: Option<Arc<str>>,
 }
 
 #[derive(Clone)]
@@ -2699,7 +2933,12 @@ struct HandedBack {
 }
 
 impl HandedBack {
-    fn carry(req: &mut Request<Body>, model: &str, outcome: HandedBackOutcome) {
+    fn carry(
+        req: &mut Request<Body>,
+        model: &str,
+        outcome: HandedBackOutcome,
+        paid_admission: Option<Arc<str>>,
+    ) {
         let wait = matches!(outcome, HandedBackOutcome::Placed(_))
             .then(placement::take_preemptible)
             .flatten();
@@ -2707,6 +2946,7 @@ impl HandedBack {
             let state = HandedBackState {
                 outcome: Some(outcome),
                 preemptible: wait,
+                paid_admission,
             };
             caller.insert_extension(Self {
                 model: model.into(),
@@ -2715,12 +2955,20 @@ impl HandedBack {
         }
     }
 
-    fn carry_placed(req: &mut Request<Body>, model: &str, placed: placement::Placed) {
-        Self::carry(req, model, HandedBackOutcome::Placed(placed));
+    fn carry_paid(req: &mut Request<Body>, model: &str, paid: Option<Arc<str>>) {
+        if let Some(paid) = paid {
+            Self::carry(req, model, HandedBackOutcome::Paid, Some(paid));
+        }
     }
 
+    #[cfg(all(test, feature = "gateway-api"))]
+    fn carry_placed(req: &mut Request<Body>, model: &str, placed: placement::Placed) {
+        Self::carry(req, model, HandedBackOutcome::Placed(placed), None);
+    }
+
+    #[cfg(test)]
     fn carry_refusal(req: &mut Request<Body>, model: &str, refusal: SelectionRefusal) {
-        Self::carry(req, model, HandedBackOutcome::Refusal(refusal));
+        Self::carry(req, model, HandedBackOutcome::Refusal(refusal), None);
     }
 
     fn state_of(req: &Request<Body>) -> Option<Arc<parking_lot::Mutex<HandedBackState>>> {
@@ -2728,9 +2976,28 @@ impl HandedBack {
         Some(Arc::clone(&caller.extension::<Self>()?.state))
     }
 
-    fn take_all(&self) -> (Option<HandedBackOutcome>, Option<placement::Preemptible>) {
+    fn take_all(
+        &self,
+    ) -> (
+        Option<HandedBackOutcome>,
+        Option<placement::Preemptible>,
+        Option<Arc<str>>,
+    ) {
+        let mut state = self.state.lock();
+        (
+            state.outcome.take(),
+            state.preemptible.take(),
+            state.paid_admission.take(),
+        )
+    }
+
+    fn take_outcome(&self) -> (Option<HandedBackOutcome>, Option<placement::Preemptible>) {
         let mut state = self.state.lock();
         (state.outcome.take(), state.preemptible.take())
+    }
+
+    fn take_paid(&self) -> Option<Arc<str>> {
+        self.state.lock().paid_admission.take()
     }
 }
 
@@ -2741,6 +3008,10 @@ fn is_terminal_policy_refusal(answer: &Response) -> bool {
             | placement::PREEMPTED_CODE
             | placement::UNKNOWN_PROFILE_CODE
     )
+}
+
+pub(crate) fn take_paid_admission(caller: &TenantRequestMeta) -> Option<Arc<str>> {
+    caller.extension::<HandedBack>()?.take_paid()
 }
 
 pub(crate) fn take_handback(
@@ -2755,7 +3026,7 @@ pub(crate) fn take_handback(
         return None;
     }
     let carried = caller.extension::<HandedBack>()?;
-    let (outcome, wait) = carried.take_all();
+    let (outcome, wait) = carried.take_outcome();
     let canonical = registry.resolve_model_alias(model_id);
     let canonical = canonical.as_deref().unwrap_or(model_id);
     let same_model = carried.model.as_ref() == canonical;
@@ -2777,6 +3048,7 @@ pub(crate) fn take_handback(
     };
     drop(wait);
     let mut answer = answer?;
+    let _ = carried.take_paid();
     mark_non_retryable(&mut answer);
     let outcome = Router::begin_route_for(registry, route, canonical, is_stream);
     outcome.answered_typed(&answer, Instant::now());
@@ -2904,6 +3176,7 @@ fn worker_error(status: StatusCode) {
     }
 }
 
+const STREAM_RELAY_BUFFER: usize = 32;
 #[expect(
     clippy::too_many_arguments,
     reason = "the answer, its accounting and the request's end are passed separately"
@@ -2923,7 +3196,6 @@ fn relay_transcription_stream(
     let mut response_headers = header_utils::preserve_response_headers(res.headers());
     header_utils::insert_routed_worker_id(&mut response_headers, worker.redacted_url());
     let stream = res.bytes_stream();
-    const STREAM_RELAY_BUFFER: usize = 32;
     let (tx, rx) = mpsc::channel::<Result<Bytes, String>>(STREAM_RELAY_BUFFER);
     let worker_for_stream = worker.clone();
     let stream_header_status = status;
@@ -2932,7 +3204,7 @@ fn relay_transcription_stream(
         clippy::disallowed_methods,
         reason = "fire-and-forget stream relay; gateway shutdown need not wait for individual stream forwarding"
     )]
-    tokio::spawn(async move {
+    tokio::spawn(placement::scope_relay_outcome(async move {
         let mut stream = stream;
         let mut stream_failed = false;
         let mut client_disconnected = false;
@@ -2952,7 +3224,9 @@ fn relay_transcription_stream(
                         }
                     }
                     Some(Err(e)) => {
+                        stream_failure::cool_down_if_disconnected(&worker_for_stream, &e);
                         stream_failed = true;
+                        charges.record_outcome(worker_for_stream.as_ref(), 502);
                         let _ = tx.send(Err(format!("Stream error: {}", cause(&e)))).await;
                         break;
                     }
@@ -2969,9 +3243,9 @@ fn relay_transcription_stream(
         let effective_status = if stream_failed {
             StatusCode::BAD_GATEWAY
         } else {
+            charges.record_outcome(worker_for_stream.as_ref(), stream_header_status.as_u16());
             stream_header_status
         };
-        charges.record_outcome(worker_for_stream.as_ref(), effective_status.as_u16());
         worker_error(effective_status);
         if !(client_disconnected && stream_header_status.is_success()) {
             end.report(effective_status.as_u16(), || !stream_failed);
@@ -2982,7 +3256,7 @@ fn relay_transcription_stream(
             return;
         }
         outcome.answered(effective_status, start);
-    });
+    }));
     // The load guard rides in the body's own stream: released when
     // the body is dropped, at its end or when the client leaves.
     let body = Body::from_stream(GuardedStream::new(ReceiverStream::new(rx), load_guard));
@@ -3003,10 +3277,13 @@ async fn buffer_transcription_response(
 ) -> Response {
     let worker = placed.worker().as_ref();
     let response_headers = header_utils::preserve_response_headers(res.headers());
+    let stream = res.bytes_stream().inspect(|item| {
+        if let Err(e) = item {
+            stream_failure::cool_down_if_disconnected(placed.worker(), e);
+        }
+    });
     let (mut response, reason, read) =
-        match Router::read_worker_body_capped(res.bytes_stream(), max_payload_size, worker.url())
-            .await
-        {
+        match Router::read_worker_body_capped(stream, max_payload_size, worker.url()).await {
             Ok(body) => {
                 let mut response = Response::new(Body::from(body));
                 *response.status_mut() = status;
@@ -3041,7 +3318,7 @@ fn is_pre_response_transport_error(e: &reqwest::Error) -> bool {
 
 /// hyper spawns each new pooled connection with `in_current_span()`, so a connection created under
 /// a request span would enter it on every poll for its life; poll the send under no dispatcher.
-async fn untraced<F: Future>(future: F) -> F::Output {
+pub(crate) async fn untraced<F: Future>(future: F) -> F::Output {
     let mut future = std::pin::pin!(future);
     std::future::poll_fn(|cx| {
         tracing::dispatcher::with_default(&tracing::Dispatch::none(), || future.as_mut().poll(cx))
@@ -3052,14 +3329,21 @@ async fn untraced<F: Future>(future: F) -> F::Output {
 pub(crate) async fn send_with_stale_conn_retry(
     builder: reqwest::RequestBuilder,
 ) -> Result<reqwest::Response, reqwest::Error> {
+    send_with_stale_conn_retry_if(builder, || true).await
+}
+
+pub(crate) async fn send_with_stale_conn_retry_if(
+    builder: reqwest::RequestBuilder,
+    should_retry: impl FnOnce() -> bool,
+) -> Result<reqwest::Response, reqwest::Error> {
     let retry = builder.try_clone();
     match untraced(builder.send()).await {
         Err(e) if is_pre_response_transport_error(&e) => match retry {
-            Some(retry) => {
+            Some(retry) if should_retry() => {
                 Metrics::record_upstream_send_retry(metrics_labels::ROUTER_HTTP);
                 untraced(retry.send()).await
             }
-            None => Err(e),
+            _ => Err(e),
         },
         other => other,
     }
@@ -3111,16 +3395,8 @@ pub(super) fn convert_reqwest_error(e: reqwest::Error) -> Response {
 
 use async_trait::async_trait;
 
-fn names_an_alias(worker: &Arc<dyn Worker>) -> bool {
-    let models = &worker.metadata().spec.models;
-    models.iter().any(|card| !card.aliases.is_empty())
-}
-
 fn kept_body_facts(workers: &[Arc<dyn Worker>]) -> Option<BodyFacts> {
-    let mut facts = BodyFacts {
-        aliased: false,
-        mutates: false,
-    };
+    let mut facts = BodyFacts { mutates: false };
     for worker in workers {
         // The type of the object itself: `Worker::as_any` is a worker's own
         // answer, and one that wraps a built-in worker may give that one.
@@ -3128,7 +3404,6 @@ fn kept_body_facts(workers: &[Arc<dyn Worker>]) -> Option<BodyFacts> {
         if !object.is::<BasicWorker>() {
             return None;
         }
-        facts.aliased |= names_an_alias(worker);
         facts.mutates |= worker.mutates_request();
     }
     Some(facts)
@@ -3146,11 +3421,7 @@ impl Router {
                 .any_policy_needs_request_body(Some(headers)),
             // A worker knows a model's canonical id alone, and only a body
             // read here has an alias in it rewritten to that id.
-            model_ambiguous: self.worker_registry.model_count() > 1
-                || match kept {
-                    Some(facts) => facts.aliased,
-                    None => live().iter().any(names_an_alias),
-                },
+            model_ambiguous: self.model_ambiguous(&generation),
             worker_mutates_body: held_back_edit
                 || match kept {
                     Some(facts) => facts.mutates,
@@ -3160,7 +3431,9 @@ impl Router {
             content_length: header_utils::content_length(Some(headers)).map(|len| len as u64),
             // The model sits inside the unread body, so any per-model retry override that still
             // allows retries counts as retries-enabled.
-            retries_enabled: self.retry_config.max_retries > 1
+            // A `shadow`'s copy needs the whole body, as a retry does.
+            retries_enabled: self.policy_registry.copies.get().is_some()
+                || self.retry_config.max_retries > 1
                 || self
                     .worker_registry
                     .any_model_retry_override_enables_retries(),
@@ -3168,6 +3441,13 @@ impl Router {
             tenant_rate_limited: self.rate_limit_manager.is_some(),
             message_thread: header_utils::anthropic_beta_named(headers, "message-threads"),
         })
+    }
+
+    /// `fleet` answers for its own models and aliases, so no publication falls between the two;
+    /// `model_count` adds a model that a batch holds back.
+    fn model_ambiguous(&self, fleet: &ModelWorkerSnapshot) -> bool {
+        let several = fleet.routing().several_models() || self.worker_registry.model_count() > 1;
+        several || fleet.aliased()
     }
 
     fn worker_of_the_served_model(&self) -> Result<Arc<dyn Worker>, &'static str> {
@@ -3229,6 +3509,7 @@ impl Router {
         let mut served = model_id;
         let mut waited = false;
         let named_by;
+        let paid_admission = OnceLock::new();
         let selected = if own.0.is_none() {
             let selected = self.select_worker_for_model(own, model_id, inputs, scope, stated);
             selected.map_err(|_| None)
@@ -3252,6 +3533,7 @@ impl Router {
             loop {
                 let inputs = PlacementInputs {
                     hold: Some(&hold),
+                    paid_admission_kept: Some(&paid_admission),
                     ..inputs
                 };
                 let selected = match &decider {
@@ -3283,8 +3565,13 @@ impl Router {
                 stated = self.streamed_caller(&req).unwrap_or(stated);
             }
         };
+        let paid = paid_admission.into_inner();
         let of_model = !waited && matches!(selected, Err(Some(SelectionRefusal::OfModel(_))));
-        if of_model || self.worker_registry.model_count() > 1 {
+        let ambiguous = {
+            let (fleet, held_back) = self.worker_registry.fleet_and_held_back_body_edit();
+            held_back || self.model_ambiguous(&fleet)
+        };
+        if of_model || ambiguous {
             let reason = if of_model {
                 REASON_NO_AVAILABLE_WORKER
             } else {
@@ -3293,12 +3580,12 @@ impl Router {
             Metrics::record_request_body_path(BODY_PATH_BUFFERED, reason);
             match selected {
                 Ok(placed) if self.can_carry_placement(own, &placed) => {
-                    HandedBack::carry_placed(&mut req, served, placed);
+                    HandedBack::carry(&mut req, served, HandedBackOutcome::Placed(placed), paid);
                 }
                 Err(Some(refusal)) => {
-                    HandedBack::carry_refusal(&mut req, served, refusal);
+                    HandedBack::carry(&mut req, served, HandedBackOutcome::Refusal(refusal), paid);
                 }
-                Ok(_) | Err(None) => {}
+                Ok(_) | Err(None) => HandedBack::carry_paid(&mut req, served, paid),
             }
             return Err(req);
         }
@@ -3310,18 +3597,23 @@ impl Router {
             }
             Err(None) => {
                 Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_NO_AVAILABLE_WORKER);
+                HandedBack::carry_paid(&mut req, served, paid);
                 return Err(req);
             }
         };
-        let worker = placed.worker();
-        if self.igw_external(worker.as_ref()) {
+        if self.igw_external(placed.worker().as_ref()) {
             Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_MODEL_SELECTION);
+            drop(placed);
+            HandedBack::carry_paid(&mut req, served, paid);
             return Err(req);
         }
+        let worker = placed.worker();
         if worker.mutates_request() {
             Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_WORKER_MUTATES_BODY);
             if self.can_carry_placement(own, &placed) {
-                HandedBack::carry_placed(&mut req, served, placed);
+                HandedBack::carry(&mut req, served, HandedBackOutcome::Placed(placed), paid);
+            } else {
+                HandedBack::carry_paid(&mut req, served, paid);
             }
             return Err(req);
         }
@@ -3343,8 +3635,9 @@ impl Router {
             "false",
         );
 
-        let load_guard =
-            placed.guard_keeping_end(self.policy_registry.sticky_header_key(Some(req.headers())));
+        // As in `route_typed_request_once`, the guard drops behind the breaker's charge.
+        let key = self.policy_registry.sticky_header_key(Some(req.headers()));
+        let mut g = Some(placed.guard_keeping_end(key));
         events::RequestSentEvent {
             url: worker.redacted_url(),
         }
@@ -3369,7 +3662,7 @@ impl Router {
                 route,
                 usage_target,
                 RelaySource::new(model_id, route, Arc::clone(worker)),
-                (load_guard, placed.take_count()),
+                (&mut g, placed.take_count()),
                 scope,
             )
             .await;
@@ -3575,7 +3868,7 @@ async fn watch_handed_back<W: Future<Output = Response>>(
         return work.await;
     };
     let mut work = std::pin::pin!(work);
-    std::future::poll_fn(|cx| {
+    let (response, wait) = std::future::poll_fn(|cx| {
         let polled = work.as_mut().poll(cx);
         let wait = state.lock().preemptible.take();
         let put_out = wait
@@ -3593,22 +3886,22 @@ async fn watch_handed_back<W: Future<Output = Response>>(
                     let outcome = guard.outcome.take();
                     drop(guard);
                     drop((outcome, wait));
-                    Poll::Ready(answer)
+                    Poll::Ready((answer, None))
                 }
             }
             (Some(answer), Poll::Ready(response)) => {
                 let outcome = state.lock().outcome.take();
                 let provisional = matches!(outcome, Some(HandedBackOutcome::Placed(_)));
                 drop((outcome, wait));
-                Poll::Ready(if provisional { response } else { answer })
+                Poll::Ready((if provisional { response } else { answer }, None))
             }
-            (None, Poll::Ready(mut response)) => {
+            (None, Poll::Ready(response)) => {
                 let outcome = state.lock().outcome.take();
-                match (outcome, wait) {
-                    (None, Some(wait)) => placement::attach_preemptible(&mut response, wait),
-                    other => drop(other),
-                }
-                Poll::Ready(response)
+                let wait = match (outcome, wait) {
+                    (None, Some(wait)) => Some(wait),
+                    _ => None,
+                };
+                Poll::Ready((response, wait))
             }
             (None, Poll::Pending) => {
                 if let Some(wait) = wait {
@@ -3618,7 +3911,11 @@ async fn watch_handed_back<W: Future<Output = Response>>(
             }
         }
     })
-    .await
+    .await;
+    match wait {
+        Some(wait) => placement::await_first_frame(response, wait).await,
+        None => response,
+    }
 }
 
 async fn route_request<S>(mut route: S, req: Request<Body>) -> Response
@@ -3669,12 +3966,32 @@ impl RouterTrait for Router {
         body: Arc<ChatCompletionRequest>,
         model_id: &str,
     ) -> Response {
-        self.route_typed_request(
+        let model = ResolvedModel::new(&self.worker_registry, model_id);
+        let mut body = Arc::unwrap_or_clone(body);
+        if let Err(validation) = model.prepare_chat(&mut body) {
+            // A valid buffered request must reach carried_handback, even if its pool emptied.
+            let served = model.id();
+            let scope = scope_of_meta(Some(tenant_meta));
+            let response = if self.has_selection_candidates(served, scope) {
+                validation
+            } else {
+                self.report_refusal(
+                    "Router::route_typed_request",
+                    served,
+                    placement_response(served, scope, PlacementFailure::NoCandidates),
+                )
+            };
+            self.begin_route("/v1/chat/completions", served, body.stream)
+                .answered_typed(&response, Instant::now());
+            return response;
+        }
+        self.route_resolved_request(
             headers,
             Some(tenant_meta),
-            super::chat_for_upstream(Arc::unwrap_or_clone(body)),
+            Some(tenant_meta),
+            body,
             "/v1/chat/completions",
-            model_id,
+            model,
         )
         .await
     }
@@ -4027,6 +4344,10 @@ mod callers;
 mod counted_at_send;
 
 #[cfg(test)]
+#[path = "../../../tests/unit/routers/http/router/transport_cooldown.rs"]
+mod transport_cooldown;
+
+#[cfg(test)]
 #[path = "../../../tests/unit/routers/http/router/holds.rs"]
 mod holds;
 
@@ -4045,6 +4366,10 @@ mod realtime_sessions;
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/http/router/realtime_under_controller.rs"]
 mod realtime_under_controller;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/http/router/answer_times.rs"]
+mod answer_times;
 
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/http/router/usage_frame.rs"]
@@ -4076,10 +4401,12 @@ mod tests {
     use super::*;
     use crate::{
         app_context::testing::create_test_app_context,
-        config::types::{PolicyConfig, RoutingKeyOverrideConfig},
+        config::{
+            types::{PolicyConfig, RoutingKeyOverrideConfig},
+            RouterConfig,
+        },
         middleware::ReportedRefusal,
         observability::logging::test_support::{test_subscriber, RefusalLineCounter},
-        policies::as_cache_aware,
         routers::{
             common::{
                 body_policy::{
@@ -4088,7 +4415,10 @@ mod tests {
                     REASON_WASM_REQUEST_HOOK,
                 },
                 place_request::callers::limiting_tokens_on,
-                placement::tests::{engine_on, hearing_engine_on, Refusing},
+                placement::{
+                    hold::placing_by,
+                    tests::{engine_on, engine_registry, hearing_engine_on, placing, Refusing},
+                },
                 request_lease::test_probe::{spawn_release_gated_stub, DropProbeRequest},
                 test_support::fast_retry_config,
             },
@@ -4531,7 +4861,7 @@ mod tests {
 
     fn create_test_regular_router() -> Router {
         let worker_registry = Arc::new(WorkerRegistry::new());
-        let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        let policy_registry = Arc::new(placing("round_robin"));
 
         let worker1 = BasicWorkerBuilder::new("http://worker1:8080")
             .worker_type(WorkerType::Regular)
@@ -4720,6 +5050,150 @@ mod tests {
             let response = router.cancel_response(None, &tenant, id).await;
             assert_eq!(response.status(), StatusCode::NOT_FOUND, "{id}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_cancel_sends_the_callers_credential_to_no_provider_worker() {
+        use std::sync::Mutex;
+
+        use axum::http::{header::AUTHORIZATION, Uri};
+
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&seen);
+        let app = axum::Router::new().fallback(move |uri: Uri, headers: HeaderMap| {
+            let recorder = Arc::clone(&recorder);
+            async move {
+                let sent = headers.get_all(AUTHORIZATION).iter();
+                let sent: Vec<_> = sent.map(|value| value.to_str().unwrap()).collect();
+                recorder.lock().unwrap().push(format!("{uri}: {sent:?}"));
+                if sent.is_empty() {
+                    return StatusCode::UNAUTHORIZED;
+                }
+                // The others say that they do not know the response after the refusal.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                StatusCode::NOT_FOUND
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test stub server lives for the duration of the test process"
+        )]
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let worker = |name: &str, runtime: RuntimeType| {
+            BasicWorkerBuilder::new(format!("http://{addr}/{name}"))
+                .worker_type(WorkerType::Regular)
+                .runtime_type(runtime)
+                .health_config(no_health_check())
+        };
+        let router = streaming_router(
+            PolicyConfig::RoundRobin,
+            1024,
+            vec![
+                worker("engine", RuntimeType::Sglang)
+                    .api_key("engine-key")
+                    .build(),
+                worker("keyed", RuntimeType::External)
+                    .api_key("provider-key")
+                    .build(),
+                worker("keyless", RuntimeType::External).build(),
+            ],
+        );
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let caller =
+            HeaderMap::from_iter([(AUTHORIZATION, HeaderValue::from_static("Bearer caller-key"))]);
+
+        for (headers, engine_gets) in [(Some(&caller), "caller-key"), (None, "engine-key")] {
+            let response = router.cancel_response(headers, &tenant, "resp_1").await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            let mut sent = std::mem::take(&mut *seen.lock().unwrap());
+            sent.sort();
+            assert_eq!(
+                sent,
+                [
+                    format!("/engine/v1/responses/resp_1/cancel: [\"Bearer {engine_gets}\"]"),
+                    r#"/keyed/v1/responses/resp_1/cancel: ["Bearer provider-key"]"#.to_owned(),
+                    "/keyless/v1/responses/resp_1/cancel: []".to_owned(),
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancel_no_worker_accepts_answers_a_refusal_then_a_failure_then_a_404() {
+        use axum::http::Uri;
+
+        let refused = RefusedAddress::reserve();
+        // A worker's path says what it answers, and after how many milliseconds.
+        let app = axum::Router::new().fallback(|uri: Uri| async move {
+            let mut path = uri.path().split('/').skip(1);
+            let (answer, wait) = (path.next().unwrap(), path.next().unwrap());
+            tokio::time::sleep(Duration::from_millis(wait.parse().unwrap())).await;
+            // The head and the first byte go out before the cut.
+            let cut = stream::iter([0, 50]).then(|wait| async move {
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+                let first = (wait == 0).then_some(Bytes::from_static(b"{"));
+                first.ok_or_else(|| std::io::Error::other("cut"))
+            });
+            match answer {
+                "unknown" => StatusCode::NOT_FOUND.into_response(),
+                "refusal" => StatusCode::UNAUTHORIZED.into_response(),
+                "cut" => (StatusCode::NOT_FOUND, Body::from_stream(cut)).into_response(),
+                _ => std::future::pending().await,
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test stub server lives for the duration of the test process"
+        )]
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let worker = |path: &str| match path {
+            "closed" => plain_worker(&format!("http://{}", refused.addr())),
+            "silent" => BasicWorkerBuilder::new(format!("http://{addr}/silent/0"))
+                .worker_type(WorkerType::Regular)
+                .health_config(no_health_check())
+                .http_client(client_with_timeout(Duration::from_millis(300)))
+                .build(),
+            _ => plain_worker(&format!("http://{addr}/{path}")),
+        };
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+
+        let mut read = Vec::new();
+        for (first, second) in [
+            ("unknown/0", "cut/200"),
+            ("cut/0", "unknown/200"),
+            ("closed", "unknown/200"),
+            ("refusal/0", "silent"),
+        ] {
+            let workers = vec![worker(first), worker(second)];
+            let router = streaming_router(PolicyConfig::RoundRobin, 1024, workers);
+            let response = router.cancel_response(None, &tenant, "resp_1").await;
+            let code = extract_error_code_from_response(&response).to_owned();
+            read.push((first, second, response.status().as_u16(), code));
+        }
+
+        let of = |first, second, status, code: &str| (first, second, status, code.to_owned());
+        assert_eq!(
+            read,
+            [
+                of("unknown/0", "cut/200", 502, "read_response_body_failed"),
+                of("cut/0", "unknown/200", 502, "read_response_body_failed"),
+                of(
+                    "closed",
+                    "unknown/200",
+                    502,
+                    "call_upstream_connection_failed"
+                ),
+                of("refusal/0", "silent", 401, ""),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -5122,9 +5596,12 @@ mod tests {
     #[tokio::test]
     async fn the_typed_route_answers_a_single_request_by_the_engines_word() {
         let answered = |refusing: Option<Refusing>, model: &'static str| async move {
-            let router = create_test_regular_router();
+            let mut router = create_test_regular_router();
             match refusing {
-                Some(refusing) => refusing.single_on(&router.policy_registry),
+                Some(refusing) => {
+                    router = without_engine(router);
+                    refusing.single_on(&router.policy_registry);
+                }
                 None => router.worker_registry.get_all().iter().for_each(|worker| {
                     worker.set_status(openai_protocol::worker::WorkerStatus::NotReady);
                 }),
@@ -5181,7 +5658,7 @@ mod tests {
         );
         assert_eq!(
             placement::refusal_reason(&down),
-            Some("All workers are unavailable (circuit breaker open or unhealthy)")
+            Some("Grand Central shed the request under healthy")
         );
 
         for refusing in [Refusing::Unbound, Refusing::Faulted, Refusing::Nobody] {
@@ -5251,7 +5728,7 @@ mod tests {
         }
         Router {
             worker_registry,
-            policy_registry: Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+            policy_registry: Arc::new(placing("round_robin")),
             retry_config: retry,
             max_payload_size: 536_870_912,
             stream_stall_timeout: Some(Duration::from_secs(60)),
@@ -5390,8 +5867,13 @@ mod tests {
         let site = "Router::route_typed_request";
         let select = || {
             let own = own_placer(&router);
-            let selected =
-                router.select_worker_for_attempt(&attempt, own, UNKNOWN_MODEL_ID, None, false);
+            let selected = router.select_worker_for_attempt(
+                &attempt,
+                own,
+                UNKNOWN_MODEL_ID,
+                None,
+                Reask::Fresh,
+            );
             let worker = router
                 .selected_or_refusal(site, UNKNOWN_MODEL_ID, UNKNOWN_MODEL_ID, None, selected)
                 .expect("the pool has a worker to give");
@@ -5898,7 +6380,7 @@ mod tests {
         clippy::disallowed_methods,
         reason = "test-only server task; lives no longer than the test"
     )]
-    async fn spawn_close_after_headers_stub() -> String {
+    pub(super) async fn spawn_close_after_headers_stub() -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6029,16 +6511,40 @@ mod tests {
         PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096)
     }
 
+    fn classic_router(workers: Vec<BasicWorker>) -> Router {
+        let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        streaming_router_with_registry(policies, 1024 * 1024, workers)
+    }
+
+    pub(super) fn streaming_router_placed_by(
+        settings: &RouterConfig,
+        max_payload_size: usize,
+        workers: Vec<BasicWorker>,
+    ) -> Router {
+        let policies = Arc::new(engine_registry());
+        let mut router = streaming_router_with_registry(policies, max_payload_size, workers);
+        router.policy_registry = Arc::new(placing_by(settings, &router.worker_registry));
+        router
+    }
+
+    /// `router` with no engine yet, for a test that sets its own: a registry keeps its first one.
+    fn without_engine(router: Router) -> Router {
+        Router {
+            policy_registry: Arc::new(engine_registry()),
+            ..router
+        }
+    }
+
     pub(super) fn streaming_router(
         policy: PolicyConfig,
         max_payload_size: usize,
         workers: Vec<BasicWorker>,
     ) -> Router {
-        streaming_router_with_registry(
-            Arc::new(PolicyRegistry::new(policy)),
-            max_payload_size,
-            workers,
-        )
+        let settings = RouterConfig {
+            policy,
+            ..RouterConfig::default()
+        };
+        streaming_router_placed_by(&settings, max_payload_size, workers)
     }
 
     fn streaming_router_with_key_override(
@@ -6046,20 +6552,18 @@ mod tests {
         max_payload_size: usize,
         workers: Vec<BasicWorker>,
     ) -> Router {
-        streaming_router_with_registry(
-            Arc::new(PolicyRegistry::with_override(
-                policy,
-                RoutingKeyOverrideConfig {
-                    enabled: true,
-                    ..Default::default()
-                },
-            )),
-            max_payload_size,
-            workers,
-        )
+        let settings = RouterConfig {
+            policy,
+            routing_key_override: RoutingKeyOverrideConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            ..RouterConfig::default()
+        };
+        streaming_router_placed_by(&settings, max_payload_size, workers)
     }
 
-    fn streaming_router_with_registry(
+    pub(super) fn streaming_router_with_registry(
         policy_registry: Arc<PolicyRegistry>,
         max_payload_size: usize,
         workers: Vec<BasicWorker>,
@@ -6294,6 +6798,42 @@ mod tests {
             BodyPath::Buffer(REASON_MODEL_AMBIGUOUS),
             "a body that may name an alias is read first"
         );
+
+        router.worker_registry.publish_again();
+        assert_eq!(
+            router.request_body_path(&headers_with_content_length(Some("64")), false),
+            BodyPath::Buffer(REASON_MODEL_AMBIGUOUS),
+            "a fleet published again keeps its aliases"
+        );
+    }
+
+    #[test]
+    fn a_fleet_replaced_behind_its_read_still_answers_for_its_own_models() {
+        let declaring = |url: &str| {
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .health_config(no_health_check())
+                .model(ModelCard::new("model-a").with_alias("model-b"))
+                .build()
+        };
+        let shadowing = BasicWorkerBuilder::new("http://worker2:8080")
+            .worker_type(WorkerType::Regular)
+            .health_config(no_health_check())
+            .model(ModelCard::new("model-b"))
+            .build();
+        let router = streaming_router(
+            least_load_policy(),
+            1024 * 1024,
+            vec![declaring("http://worker1:8080"), shadowing],
+        );
+        let registry = &router.worker_registry;
+        let read = registry.global_generation();
+        assert!(!read.aliased(), "a served model shadows the alias");
+
+        registry.register_or_replace(Arc::new(declaring("http://worker2:8080")));
+        assert_eq!(registry.model_count(), 1);
+        assert!(router.model_ambiguous(&read));
+        assert!(router.model_ambiguous(&registry.global_generation()));
     }
 
     #[test]
@@ -6308,10 +6848,7 @@ mod tests {
             let generation = router.worker_registry.global_generation();
             generation.body_facts(|_| panic!("no decision kept the answers"))
         };
-        let plain = BodyFacts {
-            aliased: false,
-            mutates: false,
-        };
+        let plain = BodyFacts { mutates: false };
 
         assert_eq!(router.request_body_path(&headers, false), streamed);
         assert_eq!(kept(), Some(plain), "the first decision keeps the answers");
@@ -6329,25 +6866,21 @@ mod tests {
             router.request_body_path(&headers, false),
             BodyPath::Buffer(REASON_WORKER_MUTATES_BODY)
         );
-        assert_eq!(
-            kept(),
-            Some(BodyFacts {
-                mutates: true,
-                ..plain
-            })
-        );
+        assert_eq!(kept(), Some(BodyFacts { mutates: true }));
         router.worker_registry.remove(&joined).unwrap();
         assert_eq!(router.request_body_path(&headers, false), streamed);
         assert_eq!(kept(), Some(plain));
     }
 
+    /// The reads of a worker's models to let by, then the ends of the pause.
+    type ModelsPause = (usize, thread_mpsc::Sender<()>, thread_mpsc::Receiver<()>);
+
     #[derive(Debug)]
-    struct Wrapper {
+    pub(super) struct Wrapper {
         inner: BasicWorker,
         mutates: AtomicBool,
         asked: AtomicUsize,
-        metadata_pause:
-            parking_lot::Mutex<Option<(thread_mpsc::Sender<()>, thread_mpsc::Receiver<()>)>>,
+        models_pause: parking_lot::Mutex<Option<ModelsPause>>,
     }
 
     impl Wrapper {
@@ -6356,7 +6889,15 @@ mod tests {
                 inner: plain_worker(url),
                 mutates: AtomicBool::new(false),
                 asked: AtomicUsize::new(0),
-                metadata_pause: parking_lot::Mutex::new(None),
+                models_pause: parking_lot::Mutex::new(None),
+            }
+        }
+
+        pub(super) fn pausing(inner: BasicWorker, pause: ModelsPause) -> Self {
+            Self {
+                inner,
+                models_pause: parking_lot::Mutex::new(Some(pause)),
+                ..Self::around("http://unused:1")
             }
         }
     }
@@ -6412,14 +6953,20 @@ mod tests {
             self.inner.increment_processed();
         }
         fn metadata(&self) -> &WorkerMetadata {
-            let pause = self.metadata_pause.lock().take();
-            if let Some((reached, resume)) = pause {
-                reached.send(()).expect("the test waits for the pause");
-                resume
-                    .recv_timeout(Duration::from_secs(10))
-                    .expect("the test lets the read go");
-            }
             self.inner.metadata()
+        }
+        fn any_model(&self, pick: &mut dyn FnMut(&ModelCard) -> bool) -> bool {
+            let mut pause = self.models_pause.lock();
+            let due = pause.take_if(|(left, ..)| *left == 0);
+            if let Some((left, ..)) = pause.as_mut() {
+                *left -= 1;
+            }
+            drop(pause);
+            if let Some((_, reached, resume)) = due {
+                reached.send(()).expect("the test waits for the pause");
+                let _ = resume.recv_timeout(Duration::from_secs(10));
+            }
+            self.inner.any_model(pick)
         }
         fn circuit_breaker_state(&self) -> CircuitState {
             self.inner.circuit_breaker_state()
@@ -6481,10 +7028,7 @@ mod tests {
             .worker_registry
             .register_or_replace(Arc::clone(&counted) as Arc<dyn Worker>);
         let headers = headers_with_content_length(Some("64"));
-        let kept = BodyFacts {
-            aliased: false,
-            mutates: true,
-        };
+        let kept = BodyFacts { mutates: true };
         let generation = router.worker_registry.global_generation();
         assert_eq!(generation.body_facts(|_| Some(kept)), Some(kept));
 
@@ -6509,34 +7053,6 @@ mod tests {
         let path = registry.batch_membership(2, || {
             registry.register_or_replace(editing);
             router.request_body_path(&headers, false)
-        });
-        assert_eq!(path, BodyPath::Buffer(REASON_WORKER_MUTATES_BODY));
-    }
-
-    #[test]
-    fn the_body_decision_counts_a_body_edit_published_while_it_decides() {
-        let router = streaming_router(least_load_policy(), 1024 * 1024, vec![]);
-        let registry = &router.worker_registry;
-        let standing = Arc::new(Wrapper::around("http://worker1:8080"));
-        registry.register_or_replace(Arc::clone(&standing) as Arc<dyn Worker>);
-        let headers = headers_with_content_length(Some("64"));
-        let editing = Arc::new(Wrapper::around("http://worker2:8080"));
-        editing.mutates.store(true, AtomicOrdering::SeqCst);
-        let (reached, at_pause) = thread_mpsc::channel();
-        let (resume, paused) = thread_mpsc::channel();
-
-        let path = std::thread::scope(|scope| {
-            let decision = registry.batch_membership(2, || {
-                registry.register_or_replace(editing);
-                *standing.metadata_pause.lock() = Some((reached, paused));
-                let decision = scope.spawn(|| router.request_body_path(&headers, false));
-                at_pause
-                    .recv_timeout(Duration::from_secs(10))
-                    .expect("the decision reads the fleet");
-                decision
-            });
-            resume.send(()).expect("the decision waits");
-            decision.join().expect("the decision ends")
         });
         assert_eq!(path, BodyPath::Buffer(REASON_WORKER_MUTATES_BODY));
     }
@@ -7018,6 +7534,49 @@ mod tests {
         assert!(handed_back.is_err());
     }
 
+    #[tokio::test]
+    async fn an_active_alias_that_no_http_spec_names_is_not_streamed_to_the_worker() {
+        let plain = || ModelCard::new("model-a");
+        let aliased = || plain().with_alias("model-a-latest");
+        let worker = |url: &str, mode, card| {
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(mode)
+                .health_config(no_health_check())
+                .model(card)
+                .build()
+        };
+        let (url, captured) = spawn_capture_stub("application/json", r#"{"text":"ok"}"#).await;
+        let learned = worker(&url, ConnectionMode::Http, plain());
+        learned.set_models(vec![aliased()]);
+        let beside_grpc = vec![
+            worker(&url, ConnectionMode::Http, plain()),
+            worker("grpc://worker2:8080", ConnectionMode::Grpc, aliased()),
+        ];
+
+        let mut sent_the_alias = Vec::new();
+        for (case, workers) in [
+            ("a card set before the registration", vec![learned]),
+            ("a gRPC worker of the model", beside_grpc),
+        ] {
+            let router = streaming_router(least_load_policy(), 1024 * 1024, workers);
+            let named = router.worker_registry.resolve_model_alias("model-a-latest");
+            assert_eq!(named.as_deref(), Some("model-a"), "{case}");
+
+            let handed_back = router
+                .route_streaming_request(
+                    streamed_request(&[b"{\"model\":\"model-a-latest\",\"text\":\"hello\"}"]),
+                    "/generate",
+                    false,
+                )
+                .await;
+            if captured.lock().await.take().is_some() || handed_back.is_ok() {
+                sent_the_alias.push(case);
+            }
+        }
+        assert_eq!(sent_the_alias, [""; 0], "the worker was sent the alias of");
+    }
+
     fn with_header(mut req: Request<Body>, name: &'static str, value: &str) -> Request<Body> {
         req.headers_mut().insert(name, value.parse().unwrap());
         req
@@ -7067,10 +7626,6 @@ mod tests {
             1024 * 1024,
             vec![plain_worker(&url_a), plain_worker(&url_b)],
         );
-        let workers = router.worker_registry.get_all();
-        as_cache_aware(router.policy_registry.get_default_policy().as_ref())
-            .unwrap()
-            .init_workers(&workers);
 
         // The token tree pages by 16, so shorter hints train no affinity.
         let hint: String = (1..=32u32)
@@ -7985,7 +8540,7 @@ mod tests {
         format!("http://{addr}")
     }
 
-    fn half_open_worker(url: &str) -> BasicWorker {
+    pub(super) fn half_open_worker(url: &str) -> BasicWorker {
         half_open_worker_closing_after(url, 1)
     }
 
@@ -8006,7 +8561,7 @@ mod tests {
         worker
     }
 
-    fn fragile_worker(url: &str) -> BasicWorker {
+    pub(super) fn fragile_worker(url: &str) -> BasicWorker {
         BasicWorkerBuilder::new(url)
             .worker_type(WorkerType::Regular)
             .health_config(no_health_check())
@@ -8123,6 +8678,7 @@ mod tests {
             .body(reqwest::Body::wrap_stream(stream::iter(items)))
             .unwrap();
 
+        let mut load_guard = Some(WorkerLoadGuard::with_key(Arc::clone(&worker), None));
         let response = router
             .forward_worker_response(
                 reqwest::Response::from(upstream),
@@ -8132,11 +8688,14 @@ mod tests {
                     usage: None,
                     samples: None,
                     keeps_frame: false,
+                    hides_first_token: false,
                 },
                 RelaySource::new("m", "/v1/chat/completions", Arc::clone(&worker)),
-                WorkerLoadGuard::with_key(Arc::clone(&worker), None),
+                &mut load_guard,
             )
             .await;
+
+        assert!(load_guard.is_none(), "the body holds it");
 
         assert!(head_success_recorded(&response));
         assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
@@ -8569,14 +9128,14 @@ mod tests {
             errors: Arc::clone(&errors),
             refusal_lines: Arc::clone(&refusal_lines),
         });
+        let clock = placement::tests::refusal_log_clock();
         let router = create_test_regular_router();
         for worker in router.worker_registry.get_all() {
             worker.set_status(openai_protocol::worker::WorkerStatus::NotReady);
         }
         let allowance = usize::try_from(placement::REFUSAL_LINES_PER_SECOND).unwrap();
         let refusals = 5 * allowance;
-
-        for (model, status, code) in [
+        let cases = [
             (
                 UNKNOWN_MODEL_ID,
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -8587,8 +9146,10 @@ mod tests {
                 StatusCode::NOT_FOUND,
                 placement::MODEL_NOT_FOUND_CODE,
             ),
-        ] {
-            for _ in 0..refusals {
+        ];
+        let send = |model: &'static str, status: StatusCode, code: &'static str| {
+            let router = &router;
+            async move {
                 let response = router
                     .route_typed_request(
                         None,
@@ -8608,15 +9169,40 @@ mod tests {
                     "the {code} refusal is marked as reported, so the access log keeps quiet"
                 );
             }
+        };
+
+        for (i, &(model, status, code)) in cases.iter().enumerate() {
+            for _ in 0..refusals {
+                send(model, status, code).await;
+            }
+            assert_eq!(
+                refusal_lines.load(AtomicOrdering::Relaxed),
+                (i + 1) * allowance,
+                "{refusals} refusals of {code} inside one second write {allowance} lines"
+            );
         }
+        clock.advance(placement::REFUSAL_LOG_WINDOW - Duration::from_millis(1));
+        for (model, status, code) in cases {
+            send(model, status, code).await;
+        }
+        assert_eq!(
+            refusal_lines.load(AtomicOrdering::Relaxed),
+            2 * allowance,
+            "the allowance stays spent until the second ends"
+        );
+        clock.advance(Duration::from_millis(1));
+        for (model, status, code) in cases {
+            send(model, status, code).await;
+        }
+        assert_eq!(
+            refusal_lines.load(AtomicOrdering::Relaxed),
+            2 * allowance + 2,
+            "a new second opens a fresh allowance for each kind"
+        );
         assert_eq!(
             errors.load(AtomicOrdering::Relaxed),
             0,
             "a refusal is not an error of the gateway"
-        );
-        assert!(
-            refusal_lines.load(AtomicOrdering::Relaxed) <= 2 * allowance,
-            "{refusals} refusals of each kind inside one second write at most {allowance} lines each"
         );
     }
 
@@ -9343,9 +9929,61 @@ mod tests {
             .text
             .is_some());
 
+        let router =
+            streaming_router_with_registry(Arc::new(engine_registry()), 1024 * 1024, vec![]);
         let _heard = hearing_engine_on(&router.policy_registry);
         assert!(router.routing_derivatives(None, &request).text.is_none());
         assert!(router.routing_derivatives(None, &salted).text.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_decisions_request_routes_on_a_marker_at_the_place_of_each_image() {
+        let make = |parts: Value| -> DecisionsRequest {
+            serde_json::from_value(json!({
+                "model": "m",
+                "input": [{"role": "user", "content": parts}],
+                "questions": [{"type": "predicate", "instructions": "Is this positive?"}],
+            }))
+            .unwrap()
+        };
+        let round_robin = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![]);
+        let cache_aware = streaming_router(cache_aware_policy(), 1024 * 1024, vec![]);
+        let text = json!({"type": "input_text", "text": "what does it show"});
+        let image = |data: &str| {
+            json!({
+                "type": "input_image",
+                "image_url": format!("data:image/png;base64,{data}"),
+            })
+        };
+        let around = |part: Value| json!([text, part, text]);
+
+        let plain = make(json!([text, text]));
+        assert!(round_robin.routing_derivatives(None, &plain).text.is_none());
+        assert_eq!(
+            cache_aware
+                .routing_derivatives(None, &plain)
+                .text
+                .as_deref(),
+            Some("what does it show what does it show")
+        );
+
+        let with_a = make(around(image("AAAA")));
+        let with_b = make(around(image("BBBB")));
+        let first = cache_aware.routing_derivatives(None, &with_a).text.unwrap();
+        let other = cache_aware.routing_derivatives(None, &with_b).text.unwrap();
+        assert_eq!(
+            first,
+            cache_aware.routing_derivatives(None, &with_a).text.unwrap()
+        );
+        assert_eq!(first[..18], other[..18]);
+        assert_ne!(first[18..34], other[18..34]);
+        assert!(first.starts_with("what does it show ") && first.ends_with(" what does it show"));
+        assert_eq!(first.len(), 18 + 256 + 18);
+        assert_eq!(first[18..274], first[18..34].repeat(16));
+
+        let plain_words = plain.estimated_input_tokens(None);
+        assert_eq!(with_a.estimated_input_tokens(Some(&first)), plain_words);
+        assert_eq!(with_a.estimated_input_tokens(None), plain_words);
     }
 
     /// A typed request Grand Central placed reaches the engine by its
@@ -9355,8 +9993,8 @@ mod tests {
     #[tokio::test]
     async fn the_engine_hears_a_typed_request_by_its_load_guard() {
         let url = spawn_sized_worker(r#"{"choices":[]}"#, "application/json").await;
-        let router = streaming_router(
-            PolicyConfig::RoundRobin,
+        let router = streaming_router_with_registry(
+            Arc::new(engine_registry()),
             1024 * 1024,
             vec![plain_worker(&url)],
         );
@@ -9393,8 +10031,8 @@ mod tests {
             (STREAMED, "text/event-stream", true, true),
         ] {
             let url = spawn_sized_worker(body, content_type).await;
-            let router = streaming_router(
-                PolicyConfig::RoundRobin,
+            let router = streaming_router_with_registry(
+                Arc::new(engine_registry()),
                 1024 * 1024,
                 vec![plain_worker(&url)],
             );
@@ -9442,8 +10080,8 @@ mod tests {
             (OTHER, "completed Ok 200"),
         ] {
             let (url, _captured) = spawn_capture_stub("application/json", body).await;
-            let router = streaming_router(
-                PolicyConfig::RoundRobin,
+            let router = streaming_router_with_registry(
+                Arc::new(engine_registry()),
                 1024 * 1024,
                 vec![plain_worker(&url)],
             );
@@ -9472,8 +10110,8 @@ mod tests {
     #[tokio::test]
     async fn the_engine_reads_the_output_limit_a_typed_request_states() {
         let url = spawn_sized_worker(r#"{"choices":[]}"#, "application/json").await;
-        let router = streaming_router(
-            PolicyConfig::RoundRobin,
+        let router = streaming_router_with_registry(
+            Arc::new(engine_registry()),
             1024 * 1024,
             vec![plain_worker(&url)],
         );
@@ -9532,6 +10170,7 @@ mod tests {
         ] {
             let (url, hits) = fixed_status_upstream(&["/generate"], status).await;
             let router = breaker_router(&[&url], fast_retry_config(1), 5);
+            let router = without_engine(router);
             let heard = hearing_engine_on(&router.policy_registry);
 
             let response = generate(&router, "a prompt").await;
@@ -9553,6 +10192,7 @@ mod tests {
         let refused = RefusedAddress::reserve();
         let url = refused.http_url();
         let router = breaker_router(&[&url], fast_retry_config(1), 5);
+        let router = without_engine(router);
         let heard = hearing_engine_on(&router.policy_registry);
 
         let response = generate(&router, "a prompt").await;
@@ -9572,7 +10212,8 @@ mod tests {
             .runtime_type(RuntimeType::Sglang)
             .health_config(no_health_check())
             .build();
-        let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![worker]);
+        let mut router =
+            streaming_router_with_registry(Arc::new(engine_registry()), 1024 * 1024, vec![worker]);
         router.retry_config = fast_retry_config(1);
         let heard = hearing_engine_on(&router.policy_registry);
         let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
@@ -9615,7 +10256,8 @@ mod tests {
     #[tokio::test]
     async fn the_engine_hears_a_body_over_the_limit_as_the_servers_error() {
         let url = spawn_long_answer("/generate").await;
-        let mut router = breaker_router(&[&url], fast_retry_config(1), 5);
+        let router = breaker_router(&[&url], fast_retry_config(1), 5);
+        let mut router = without_engine(router);
         router.max_payload_size = REFUSED_OVER;
         let heard = hearing_engine_on(&router.policy_registry);
 
@@ -9636,7 +10278,8 @@ mod tests {
             .runtime_type(RuntimeType::Sglang)
             .health_config(no_health_check())
             .build();
-        let mut router = streaming_router(PolicyConfig::RoundRobin, REFUSED_OVER, vec![worker]);
+        let mut router =
+            streaming_router_with_registry(Arc::new(engine_registry()), REFUSED_OVER, vec![worker]);
         router.retry_config = fast_retry_config(1);
         let heard = hearing_engine_on(&router.policy_registry);
         let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
@@ -9664,6 +10307,7 @@ mod tests {
         let first = refusing_first("/generate", Arc::clone(&seen)).await;
         let second = refusing_first("/generate", Arc::clone(&seen)).await;
         let router = breaker_router(&[&first, &second], fast_retry_config(3), 5);
+        let router = without_engine(router);
         let heard = hearing_engine_on(&router.policy_registry);
 
         let response = generate(&router, "a prompt").await;
@@ -9723,6 +10367,7 @@ mod tests {
         ] {
             let (url, hits) = fixed_status_upstream(&[TRANSCRIPTIONS], status).await;
             let router = breaker_router(&[&url], fast_retry_config(1), 5);
+            let router = without_engine(router);
             let heard = hearing_engine_on(&router.policy_registry);
 
             let response = transcribe_clip(&router).await;
@@ -9743,7 +10388,8 @@ mod tests {
         let seen = Arc::new(AtomicUsize::new(0));
         let first = refusing_first(TRANSCRIPTIONS, Arc::clone(&seen)).await;
         let second = refusing_first(TRANSCRIPTIONS, Arc::clone(&seen)).await;
-        let mut router = breaker_router(&[&first, &second], fast_retry_config(3), 5);
+        let router = breaker_router(&[&first, &second], fast_retry_config(3), 5);
+        let mut router = without_engine(router);
         router.max_buffered_request_bytes = b"RIFF-clip".len() as u64;
         let heard = hearing_engine_on(&router.policy_registry);
 
@@ -9771,6 +10417,7 @@ mod tests {
         let refused = RefusedAddress::reserve();
         let url = refused.http_url();
         let router = breaker_router(&[&url], fast_retry_config(1), 5);
+        let router = without_engine(router);
         let heard = hearing_engine_on(&router.policy_registry);
 
         let response = transcribe_clip(&router).await;
@@ -9790,6 +10437,7 @@ mod tests {
         ] {
             let (url, _) = fixed_status_upstream(&[TRANSCRIPTIONS], status).await;
             let router = breaker_router(&[&url], fast_retry_config(1), 5);
+            let router = without_engine(router);
             let heard = hearing_engine_on(&router.policy_registry);
 
             let response = transcribe_clip_as(&router, true).await;
@@ -9832,6 +10480,7 @@ mod tests {
         }
         let url = parked().await;
         let router = breaker_router(&[&url], fast_retry_config(1), 5);
+        let router = without_engine(router);
         let heard = hearing_engine_on(&router.policy_registry);
 
         let response = transcribe_clip_as(&router, true).await;
@@ -9847,8 +10496,8 @@ mod tests {
     #[tokio::test]
     async fn the_engine_hears_a_streamed_answers_end_from_its_relay() {
         let url = spawn_sized_worker(SIZED_DELTA_BODY, "text/event-stream").await;
-        let router = streaming_router(
-            PolicyConfig::RoundRobin,
+        let router = streaming_router_with_registry(
+            Arc::new(engine_registry()),
             1024 * 1024,
             vec![plain_worker(&url)],
         );
@@ -9887,8 +10536,8 @@ mod tests {
                             data: [DONE]\n\n";
         let first = BODY.find("\n\n").unwrap() + 2;
         let url = test_support::spawn_sized_sse_worker_cut_after(BODY, first).await;
-        let router = streaming_router(
-            PolicyConfig::RoundRobin,
+        let router = streaming_router_with_registry(
+            Arc::new(engine_registry()),
             1024 * 1024,
             vec![plain_worker(&url)],
         );
@@ -9916,8 +10565,8 @@ mod tests {
     async fn the_engine_hears_a_client_that_left_as_cancelled() {
         let resume = Arc::new(tokio::sync::Notify::new());
         let url = spawn_parked_sse_worker(Arc::clone(&resume)).await;
-        let router = streaming_router(
-            PolicyConfig::RoundRobin,
+        let router = streaming_router_with_registry(
+            Arc::new(engine_registry()),
             1024 * 1024,
             vec![plain_worker(&url)],
         );
@@ -9948,6 +10597,7 @@ mod tests {
             fixed_status_upstream(&["/v1/chat/completions"], StatusCode::INTERNAL_SERVER_ERROR)
                 .await;
         let router = breaker_router(&[&url], fast_retry_config(1), 5);
+        let router = without_engine(router);
         let heard = hearing_engine_on(&router.policy_registry);
 
         let response = router
@@ -9972,8 +10622,8 @@ mod tests {
     async fn a_relays_hook_that_ends_the_stream_reports_its_end() {
         use crate::routers::http::stream_relay::ChunkStep;
 
-        let router = streaming_router(
-            PolicyConfig::RoundRobin,
+        let router = streaming_router_with_registry(
+            Arc::new(engine_registry()),
             1024 * 1024,
             vec![plain_worker("http://127.0.0.1:1")],
         );
@@ -10020,8 +10670,8 @@ mod tests {
             ),
         ] {
             let (url, hits) = fixed_status_upstream(&["/generate"], status).await;
-            let router = streaming_router(
-                PolicyConfig::RoundRobin,
+            let router = streaming_router_with_registry(
+                Arc::new(engine_registry()),
                 1024 * 1024,
                 vec![plain_worker(&url)],
             );
@@ -10046,8 +10696,8 @@ mod tests {
     #[tokio::test]
     async fn the_engine_hears_a_passed_through_streams_end_from_its_relay() {
         let (url, _captured) = spawn_capture_stub("text/event-stream", SIZED_DELTA_BODY).await;
-        let router = streaming_router(
-            PolicyConfig::RoundRobin,
+        let router = streaming_router_with_registry(
+            Arc::new(engine_registry()),
             1024 * 1024,
             vec![plain_worker(&url)],
         );
@@ -10073,8 +10723,8 @@ mod tests {
     #[tokio::test]
     async fn the_engine_hears_a_passed_through_body_over_the_limit_as_the_servers_error() {
         let url = spawn_long_answer("/generate").await;
-        let router = streaming_router(
-            PolicyConfig::RoundRobin,
+        let router = streaming_router_with_registry(
+            Arc::new(engine_registry()),
             REFUSED_OVER,
             vec![plain_worker(&url)],
         );
@@ -10095,7 +10745,11 @@ mod tests {
     #[tokio::test]
     async fn the_engine_hears_no_status_of_a_clients_own_body_fault() {
         let (url, _captured) = spawn_capture_stub("application/json", "{}").await;
-        let router = streaming_router(PolicyConfig::RoundRobin, 8, vec![plain_worker(&url)]);
+        let router = streaming_router_with_registry(
+            Arc::new(engine_registry()),
+            8,
+            vec![plain_worker(&url)],
+        );
         let heard = hearing_engine_on(&router.policy_registry);
 
         let response = router
@@ -10211,6 +10865,118 @@ mod tests {
         assert_eq!(router.policy_registry.classic_made_or_asked(), 0);
     }
 
+    #[tokio::test]
+    async fn output_only_load_limit_enforces_max_tokens_on_streamable_http_request_without_retries()
+    {
+        use smg_grand_central::document::{AppliedSpec, PolicySpec};
+
+        let (url, count) = fixed_status_upstream(&["/v1/chat/completions"], StatusCode::OK).await;
+        let worker = BasicWorkerBuilder::new(&url)
+            .worker_type(WorkerType::Regular)
+            .health_config(no_health_check())
+            .build();
+        let policies = PolicyRegistry::for_engine(
+            PolicyConfig::RoundRobin,
+            RoutingKeyOverrideConfig::default(),
+        );
+        let mut router =
+            streaming_router_with_registry(Arc::new(policies), 1024 * 1024, vec![worker]);
+        router.retry_config.max_retries = 1;
+
+        let doc: PolicySpec = serde_json::from_value(json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": {
+                "default": {
+                    "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
+                    "pick": "round-robin"
+                }
+            },
+            "admissions": {
+                "cap": {
+                    "load_limits": {
+                        "single": [{
+                            "limit": 1000,
+                            "metrics": [
+                                { "name": "sent.requests" },
+                                { "name": "request.max_output_tokens" }
+                            ]
+                        }]
+                    }
+                }
+            },
+            "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "cap" }]
+        }))
+        .expect("valid output-only spec");
+        engine_on(
+            &router.policy_registry,
+            AppliedSpec::validate(&doc).expect("valid"),
+        );
+
+        let plain_headers = headers_with_content_length(Some("64"));
+        let mut hinted_headers = plain_headers.clone();
+        hinted_headers.insert("x-smg-routing-tokens", HeaderValue::from_static("1,2,3"));
+        assert_eq!(
+            router.request_body_path(&plain_headers, false),
+            BodyPath::Buffer(REASON_POLICY_NEEDS_TEXT)
+        );
+        assert_eq!(
+            router.request_body_path(&hinted_headers, false),
+            BodyPath::Buffer(REASON_POLICY_NEEDS_TEXT)
+        );
+
+        let body =
+            r#"{"model":"mock","messages":[{"role":"user","content":"hi"}],"max_tokens":1000}"#;
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        for with_hint in [false, true] {
+            let mut req = Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+                .header(CONTENT_LENGTH, body.len());
+            if with_hint {
+                req = req.header("x-smg-routing-tokens", HeaderValue::from_static("1,2,3"));
+            }
+            let req = req.body(Body::from(body)).unwrap();
+            let Err(handed_back) = router
+                .route_streaming_request(req, "/v1/chat/completions", false)
+                .await
+            else {
+                panic!("with_hint={with_hint}: output-only load limit must not stream body unread");
+            };
+            let (parts, raw) = handed_back.into_parts();
+            let bytes = to_bytes(raw, usize::MAX).await.unwrap();
+            let typed: ChatCompletionRequest =
+                serde_json::from_slice(&bytes).expect("valid chat request");
+            let resp = router
+                .route_chat(
+                    Some(&parts.headers),
+                    &tenant,
+                    Arc::new(typed),
+                    UNKNOWN_MODEL_ID,
+                )
+                .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "with_hint={with_hint}: oversized max_tokens must shed 503"
+            );
+        }
+        assert_eq!(count.load(AtomicOrdering::SeqCst), 0);
+
+        let small: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "mock",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 100
+        }))
+        .unwrap();
+        let resp = router
+            .route_chat(None, &tenant, Arc::new(small), UNKNOWN_MODEL_ID)
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(count.load(AtomicOrdering::SeqCst), 1);
+    }
+
     pub(super) async fn two_counting_workers(
         model: Option<&str>,
     ) -> (Vec<BasicWorker>, Vec<Arc<AtomicUsize>>) {
@@ -10290,9 +11056,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_classic_streamed_body_is_placed_by_the_model_less_policy() {
+    async fn classic_a_streamed_body_is_placed_by_the_model_less_policy() {
         let (workers, counts) = two_counting_workers(Some("model-a")).await;
-        let router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers);
+        let router = classic_router(workers);
         let policies = &router.policy_registry;
         let of_the_model = policies.on_worker_added("model-a", Some("power_of_two"));
         assert_eq!(of_the_model.name(), "power_of_two");
@@ -10456,9 +11222,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_classic_typed_request_of_no_model_is_placed_by_the_model_less_policy() {
+    async fn classic_a_typed_request_of_no_model_is_placed_by_the_model_less_policy() {
         let (workers, counts) = two_counting_workers(Some("model-a")).await;
-        let router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers);
+        let router = classic_router(workers);
         let policies = &router.policy_registry;
         let of_the_model = policies.on_worker_added("model-a", Some("power_of_two"));
         assert_eq!(of_the_model.name(), "power_of_two");
@@ -10721,3 +11487,7 @@ mod upstream_span_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/http/router/copies.rs"]
+mod copies;

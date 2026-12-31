@@ -165,7 +165,7 @@ pub(crate) fn lent_with(
         Also::Shadow => {
             let twin = document.profiles[live].clone();
             document.profiles.insert("twin".into(), twin);
-            document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
+            document.bindings[0].compare = Some(ShadowSpec::Profile("twin".into()));
         }
         Also::Signal => {
             let tokens = serde_json::from_str(r#"{"unit":"tokens"}"#).expect("a signal");
@@ -987,7 +987,7 @@ fn a_request_its_sessions_rule_places_alone_is_recorded_by_the_rules_word() {
             if shadowed {
                 let twin = document.profiles["cache_aware"].clone();
                 document.profiles.insert("twin".into(), twin);
-                document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
+                document.bindings[0].compare = Some(ShadowSpec::Profile("twin".into()));
             }
             if whole {
                 let profile = document.profiles.get_mut("cache_aware");

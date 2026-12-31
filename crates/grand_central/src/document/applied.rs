@@ -2,13 +2,16 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+#[cfg(feature = "in-process")]
+use smg_worker::identity::basic::Worker;
+
 use super::{Build, BuildFor, NamedBuilds};
 #[cfg(doc)]
 use crate::document::spec::KeySourceSpec;
 #[cfg(feature = "in-process")]
 use crate::document::spec::{
-    index_matching, BindingSpec, IndexSpec, NamedPlugin, Override, ProfileNames, ProfileSpec,
-    ScoreSpec, ScoreStage, ShadowSpec, SignalSpec,
+    index_matching, selector, BindingSpec, CopySpec, IndexSpec, NamedPlugin, Override,
+    PeerReadSpec, ProfileNames, ProfileSpec, ScoreSpec, ScoreStage, ShadowSpec, SignalSpec,
 };
 #[cfg(feature = "in-process")]
 use crate::engine::{sticky_sessions::SessionTable, Refusals};
@@ -79,6 +82,7 @@ pub struct AppliedSpec {
     held_base: u64,
     names_target: bool,
     limits_tokens: bool,
+    reads_output_limit: bool,
     #[cfg(feature = "in-process")]
     named: Box<[NamedProfile]>,
     keys_whole: bool,
@@ -86,6 +90,10 @@ pub struct AppliedSpec {
     signal_columns: Arc<[SignalColumn]>,
     #[cfg(feature = "in-process")]
     refusals: Arc<Refusals>,
+    #[cfg(feature = "in-process")]
+    copied: (Vec<(u32, CopySpec)>, Option<Digest>),
+    #[cfg(feature = "controller")]
+    copies: Option<Box<AppliedSpec>>,
 }
 
 impl AppliedSpec {
@@ -138,6 +146,21 @@ impl AppliedSpec {
         let spec = Self::of(document, digest()?, built);
         #[cfg(feature = "in-process")]
         let spec = spec.naming(document, catalog, denied_headers, checked);
+        #[cfg(feature = "controller")]
+        let spec = if let Some(copies) = catalog
+            .states_places_by_frames()
+            .then(|| document.for_copies())
+            .flatten()
+        {
+            let copies = Some(Box::new(Self::validate_in(
+                &copies,
+                catalog,
+                denied_headers,
+            )?));
+            Self { copies, ..spec }
+        } else {
+            spec
+        };
         Ok(spec)
     }
 
@@ -153,7 +176,7 @@ impl AppliedSpec {
             && document
                 .bindings
                 .iter()
-                .all(|binding| binding.shadow.is_none());
+                .all(|binding| binding.compare.is_none());
         let no_block = depth.read == HashDepth::Unread && !engine.needs().affinity;
         Self {
             engine,
@@ -185,6 +208,7 @@ impl AppliedSpec {
                 .collect(),
             names_target: key_sources.iter().flatten().any(KeySources::names_target),
             limits_tokens: limits_tokens(document),
+            reads_output_limit: reads_output_limit(document),
             #[cfg(feature = "in-process")]
             named: Box::default(),
             keys_whole: key_sources
@@ -205,6 +229,10 @@ impl AppliedSpec {
             key_sources,
             #[cfg(feature = "in-process")]
             refusals: Arc::new(Refusals::of(document)),
+            #[cfg(feature = "in-process")]
+            copied: document.copied_bindings(),
+            #[cfg(feature = "controller")]
+            copies: None,
         }
     }
 
@@ -285,13 +313,23 @@ impl AppliedSpec {
             held_base: 0,
             names_target: false,
             limits_tokens: false,
+            reads_output_limit: false,
             #[cfg(feature = "in-process")]
             named: Box::default(),
             keys_whole: true,
             overload_switch: OverloadSwitch::On,
             #[cfg(feature = "in-process")]
             refusals: Arc::default(),
+            #[cfg(feature = "in-process")]
+            copied: Default::default(),
+            #[cfg(feature = "controller")]
+            copies: None,
         }
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn take_copies(&mut self) -> Option<Self> {
+        self.copies.take().map(|spec| *spec)
     }
 
     #[cfg(feature = "in-process")]
@@ -367,7 +405,7 @@ impl AppliedSpec {
             // Before the keep, else the count its own admission reads takes over the one a kept
             // profile reads, and the check below drops the variant.
             spec.engine.share_admitted(&self.engine);
-            spec.keep_from(self);
+            spec.engine.keep_from(&self.engine, |_| true, false);
             let (kept, own) = (spec.engine.profiles(), self.engine.profiles());
             let same = kept.len() == own.len()
                 && kept
@@ -398,7 +436,7 @@ impl AppliedSpec {
             });
             read_alike && block.is_some() && block == old.profiles.get(name) && !names_moved
         };
-        self.engine.keep_from(&standing.engine, same);
+        self.engine.keep_from(&standing.engine, same, true);
     }
 
     /// Fallback block size in tokens when neither the request nor a record specifies one.
@@ -411,6 +449,48 @@ impl AppliedSpec {
     #[inline]
     pub(crate) const fn view_block_size(&self) -> Option<u32> {
         self.built_from.view.block_size
+    }
+
+    /// The binding whose `shadow` gets copies of `model`'s requests, by its place, and that.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn copied_under(&self, model: &str) -> Option<(u32, &CopySpec)> {
+        let at = self.engine.binding_position(model, Phase::Single)?;
+        let copied = &self.copied.0;
+        let own = copied.binary_search_by_key(&at, |(copied, _)| *copied);
+        Some((at, &copied.get(own.ok()?)?.1))
+    }
+
+    /// What tells the sets of workers that the `shadow`s name from another document's.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn copied_sets(&self) -> Option<Digest> {
+        self.copied.1
+    }
+
+    /// Those sets, and whether `worker` is of one. It looks each label up, so ask at a join alone.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn side_of(&self, worker: &dyn Worker) -> Option<(Digest, bool)> {
+        let (copied, sets) = &self.copied;
+        let held = &worker.metadata().spec.labels;
+        let met = |label: &String| {
+            #[cfg(test)]
+            crate::tests::note_label_read();
+            let (key, value) = selector(label);
+            held.get(key)
+                .is_some_and(|held| value.is_none_or(|value| value == held))
+        };
+        let of_one = |(_, shadow): &(u32, CopySpec)| {
+            !shadow.labels.is_empty() && shadow.labels.iter().all(met)
+        };
+        sets.map(|sets| (sets, copied.iter().any(of_one)))
+    }
+
+    /// The peer reads of `model`'s index settings, or the default where they write none.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn peer_reads_for(&self, model: &str) -> &PeerReadSpec {
+        static DEFAULT: PeerReadSpec = PeerReadSpec::DEFAULT;
+        index_matching(&self.index, model)
+            .and_then(|(_, spec)| spec.peer_reads.as_ref())
+            .unwrap_or(&DEFAULT)
     }
 
     /// The most specific matching index settings, or the default.
@@ -577,6 +657,9 @@ impl AppliedSpec {
     pub(crate) fn hold_under(&mut self, number: u64, base: u64) {
         self.held_under = number;
         self.held_base = base;
+        if let Some(admitted) = self.engine.admitted() {
+            admitted.held_under(base);
+        }
     }
 
     #[cfg(feature = "in-process")]
@@ -605,6 +688,12 @@ impl AppliedSpec {
     #[must_use]
     pub const fn limits_tokens(&self) -> bool {
         self.limits_tokens
+    }
+
+    /// Where true, a host must read each request body for its output token limit.
+    #[must_use]
+    pub const fn reads_output_limit(&self) -> bool {
+        self.reads_output_limit
     }
 
     /// The unbound generation and a spec with no bindings both default to on.
@@ -663,6 +752,28 @@ fn limits_tokens(document: &PolicySpec) -> bool {
     })
 }
 
+fn reads_output_limit(doc: &PolicySpec) -> bool {
+    use super::spec::{AdmissionLoadLimit as Lim, FilterSpec, FilterStage};
+    let out = Lim::REQUEST_MAX_OUTPUT_TOKENS;
+    let has = |l: &Lim| l.metrics.iter().any(|m| m.name == out);
+    doc.admissions
+        .iter()
+        .any(|(n, a)| doc.names_admission(n) && a.load_limits.values().flatten().any(has))
+        || {
+            let has = |l: &super::spec::CapacityLimit| l.metrics.iter().any(|m| m.name == out);
+            let limits = |f: &FilterSpec| match f {
+                FilterSpec::Params(FilterStage::HasCapacity(c)) => c.limits.iter().any(has),
+                _ => false,
+            };
+            // The bindings' reach allocates: it is read only where a profile states such a limit.
+            let mut reached = None;
+            doc.profiles.iter().any(|(n, p)| {
+                p.filter.iter().any(limits)
+                    && reached.get_or_insert_with(|| doc.reached_profiles())(n)
+            })
+        }
+}
+
 /// Exclude the `epd` encode side even for shadows and canaries. Its ring places
 /// each item by content regardless of the request key.
 #[cfg(feature = "in-process")]
@@ -677,7 +788,7 @@ fn keyed_profiles(binding: &BindingSpec) -> Vec<&str> {
             .chain(named.sides().filter_map(keyed))
     }
     let mut names: Vec<&str> = binding.profile.iter().flat_map(keyed_of).collect();
-    match &binding.shadow {
+    match &binding.compare {
         Some(ShadowSpec::Profile(name)) => names.push(name),
         Some(ShadowSpec::Sides(sides)) => {
             let sides = sides

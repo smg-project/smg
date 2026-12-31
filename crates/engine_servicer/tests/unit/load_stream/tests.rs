@@ -586,3 +586,267 @@ async fn record_construction_delay_after_measurement_is_included_in_age_ms() {
         "unreported placeholder without measured_at stays at age_ms=0"
     );
 }
+
+/// Grand Central's `has-room` dates a lone rank's estimate by its arrival, for this order.
+#[tokio::test(start_paused = true)]
+async fn a_lone_ranks_estimate_leaves_on_the_poll_that_reads_it_and_no_other_does() {
+    /// Estimates of `ranks` ranks, each with the number of its read as its waiting tokens.
+    struct Estimates {
+        ranks: usize,
+        reads: AtomicUsize,
+    }
+    impl RankedLoads for Estimates {
+        fn rank_ids(&self, ranks: &mut Vec<i32>) {
+            ranks.extend(crate::load_report::rank_ids(self.ranks));
+        }
+
+        fn rank_record(&self, _: i32) -> Option<common::EngineLoad> {
+            let read = self.reads.fetch_add(1, Ordering::Relaxed) + 1;
+            Some(common::EngineLoad {
+                waiting_uncached_tokens: u32::try_from(read).ok(),
+                dp_rank_mask: Some((1 << self.ranks) - 1),
+                ..Default::default()
+            })
+        }
+
+        fn rank_sample(&self, rank: i32) -> Option<LoadSample> {
+            self.rank_record(rank).map(LoadSample::unmeasured)
+        }
+    }
+
+    // The reads ahead of the poll and behind it, and the read whose estimate it hands over.
+    for (ranks, polls) in [
+        (1, [(0, 1, 1), (1, 2, 2), (2, 3, 3), (3, 4, 4)]),
+        (2, [(0, 2, 1), (2, 2, 2), (2, 4, 3), (4, 4, 4)]),
+    ] {
+        let source = Arc::new(Estimates {
+            ranks,
+            reads: AtomicUsize::new(0),
+        });
+        let reads = || source.reads.load(Ordering::Relaxed);
+        let mut stream = load_records(Arc::clone(&source) as Arc<dyn RankedLoads>, None, cadence());
+        let mut seen = Vec::new();
+        for _ in 0..polls.len() {
+            tokio::time::advance(Duration::from_millis(20)).await;
+            let next = std::future::poll_fn(|cx| {
+                let before = reads();
+                stream.poll_next_unpin(cx).map(|batch| (before, batch))
+            });
+            let (before, batch) = next.await;
+            let load = batch.expect("open").expect("a batch").load.expect("a load");
+            assert_eq!((load.dp_rank_count, load.age_ms), (Some(0), 0));
+            let read = load.waiting_uncached_tokens.expect("an estimate");
+            seen.push((before, reads(), read));
+        }
+        assert_eq!(seen, polls, "{ranks} ranks");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn tonic_encode_body_flushes_one_load_batch_per_frame_under_backpressure() {
+    use std::{future::poll_fn, pin::Pin};
+
+    use bytes::{Buf as _, Bytes};
+    use prost::Message as _;
+    use tonic::{
+        codec::{EncodeBody, EncodeBuf, Encoder, SingleMessageCompressionOverride},
+        codegen::Body as _,
+    };
+
+    struct BatchEncoder;
+    impl Encoder for BatchEncoder {
+        type Item = common::KvEventBatch;
+        type Error = Status;
+
+        fn encode(&mut self, item: Self::Item, dst: &mut EncodeBuf<'_>) -> Result<(), Self::Error> {
+            item.encode(dst)
+                .map_err(|err| Status::internal(err.to_string()))
+        }
+    }
+
+    fn decode_frame(mut frame: Bytes) -> Vec<common::KvEventBatch> {
+        let mut batches = Vec::new();
+        while frame.has_remaining() {
+            assert_eq!(frame.get_u8(), 0);
+            let len = usize::try_from(frame.get_u32()).expect("len fits usize");
+            batches.push(common::KvEventBatch::decode(frame.split_to(len)).expect("valid batch"));
+        }
+        batches
+    }
+
+    let mut r0 = record(1, 0);
+    r0.age_ms = 10;
+    let mut r1 = record(2, 0);
+    r1.age_ms = 25;
+    let ranks = Ranks::new(vec![Some(r0), Some(r1)]);
+    let mut body: Pin<Box<EncodeBody<BatchEncoder, BoxStream<common::KvEventBatch>>>> =
+        Box::pin(EncodeBody::new_server(
+            BatchEncoder,
+            ranks.stream(cadence()),
+            None,
+            SingleMessageCompressionOverride::default(),
+            None,
+        ));
+
+    let first_frame = poll_fn(|cx| body.as_mut().poll_frame(cx))
+        .await
+        .expect("stream open")
+        .expect("first frame")
+        .into_data()
+        .expect("data frame");
+    let first = decode_frame(first_frame);
+    assert_eq!(
+        first.len(),
+        1,
+        "tonic must flush rank 0 without pre-encoding queued rank 1 into the same buffer"
+    );
+    assert_eq!(first[0].dp_rank, Some(0));
+    assert_eq!(first[0].load.as_ref().expect("rank 0 load").age_ms, 10);
+
+    tokio::time::advance(Duration::from_millis(200)).await;
+    let second_frame = poll_fn(|cx| body.as_mut().poll_frame(cx))
+        .await
+        .expect("stream open")
+        .expect("second frame")
+        .into_data()
+        .expect("data frame");
+    let second = decode_frame(second_frame);
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].dp_rank, Some(1));
+    assert_eq!(
+        second[0].load.as_ref().expect("rank 1 load").age_ms,
+        225,
+        "rank 1 must be stamped lazily after the 200ms transport backpressure wait"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_engine_disconnect_ends_load_stream_immediately_without_heartbeats() {
+    use std::sync::atomic::AtomicBool;
+
+    use tonic::Code;
+
+    struct LiveRanks {
+        inner: Arc<Ranks>,
+        alive: AtomicBool,
+        closed_tx: watch::Sender<bool>,
+    }
+
+    impl RankedLoads for LiveRanks {
+        fn rank_ids(&self, ranks: &mut Vec<i32>) {
+            self.inner.rank_ids(ranks);
+        }
+
+        fn rank_record(&self, rank: i32) -> Option<common::EngineLoad> {
+            self.alive
+                .load(Ordering::Acquire)
+                .then(|| self.inner.rank_record(rank))
+                .flatten()
+        }
+
+        fn engine_closed(&self) -> Option<watch::Receiver<bool>> {
+            Some(self.closed_tx.subscribe())
+        }
+    }
+
+    let (closed_tx, _) = watch::channel(false);
+    let source = Arc::new(LiveRanks {
+        inner: Ranks::new(vec![Some(idle(1)), Some(idle(2))]),
+        alive: AtomicBool::new(true),
+        closed_tx,
+    });
+    let mut queued = load_records(
+        Arc::clone(&source) as Arc<dyn RankedLoads>,
+        Some(source.inner.signal.clone()),
+        production(),
+    );
+    let first = read(&mut queued).await;
+    assert_eq!(rank_of(&first), 0);
+
+    let (parked_tx, _) = watch::channel(false);
+    let parked_source = Arc::new(LiveRanks {
+        inner: Ranks::new(vec![Some(idle(3))]),
+        alive: AtomicBool::new(true),
+        closed_tx: parked_tx,
+    });
+    let mut parked = load_records(
+        Arc::clone(&parked_source) as Arc<dyn RankedLoads>,
+        Some(parked_source.inner.signal.clone()),
+        production(),
+    );
+    let _ = read(&mut parked).await;
+
+    source.alive.store(false, Ordering::Release);
+    source.closed_tx.send_replace(true);
+    let queued_err = queued
+        .next()
+        .await
+        .expect("error item")
+        .expect_err("buffered rank 1 must be discarded on terminal disconnect");
+    assert_eq!(queued_err.code(), Code::Unavailable);
+    assert_eq!(queued_err.message(), "engine is not alive");
+    assert!(queued.next().await.is_none());
+
+    let (min_gap_tx, _) = watch::channel(false);
+    let min_gap_source = Arc::new(LiveRanks {
+        inner: Ranks::new(vec![Some(idle(4))]),
+        alive: AtomicBool::new(true),
+        closed_tx: min_gap_tx,
+    });
+    let mut min_gap_parked = load_records(
+        Arc::clone(&min_gap_source) as Arc<dyn RankedLoads>,
+        Some(min_gap_source.inner.signal.clone()),
+        production(),
+    );
+    let _ = read(&mut min_gap_parked).await;
+    {
+        let min_gap_next = min_gap_parked.next();
+        tokio::pin!(min_gap_next);
+        assert!(
+            futures::poll!(min_gap_next.as_mut()).is_pending(),
+            "stream must yield once before entering min_gap wait"
+        );
+        assert!(
+            futures::poll!(min_gap_next.as_mut()).is_pending(),
+            "stream must enter its min_gap wait before disconnect"
+        );
+        let dead_at = Instant::now();
+        min_gap_source.alive.store(false, Ordering::Release);
+        min_gap_source.closed_tx.send_replace(true);
+        let err = tokio::time::timeout(Duration::from_secs(1), min_gap_next)
+            .await
+            .expect("min_gap stream resolves immediately")
+            .expect("error item")
+            .expect_err("min_gap stream ends with Unavailable");
+        assert_eq!(err.code(), Code::Unavailable);
+        assert_eq!(err.message(), "engine is not alive");
+        assert_eq!(dead_at.elapsed(), Duration::ZERO);
+    }
+    assert!(min_gap_parked.next().await.is_none());
+
+    tokio::time::advance(production().min_gap).await;
+    {
+        let parked_next = parked.next();
+        tokio::pin!(parked_next);
+        assert!(
+            futures::poll!(parked_next.as_mut()).is_pending(),
+            "parked stream must yield once before entering its wait"
+        );
+        assert!(
+            futures::poll!(parked_next.as_mut()).is_pending(),
+            "parked stream must enter its wait before disconnect"
+        );
+        let dead_at = Instant::now();
+        parked_source.alive.store(false, Ordering::Release);
+        parked_source.closed_tx.send_replace(true);
+        let parked_err = tokio::time::timeout(Duration::from_secs(1), parked_next)
+            .await
+            .expect("parked stream resolves immediately")
+            .expect("error item")
+            .expect_err("parked stream ends with Unavailable");
+        assert_eq!(parked_err.code(), Code::Unavailable);
+        assert_eq!(parked_err.message(), "engine is not alive");
+        assert_eq!(dead_at.elapsed(), Duration::ZERO);
+    }
+    assert!(parked.next().await.is_none());
+}

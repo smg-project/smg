@@ -1018,3 +1018,50 @@ fn a_url_past_its_rules_is_refused_before_its_row_is_looked_up() {
     assert!(registration(&named(text(URL_BYTES)), lookup).is_ok());
     assert_eq!(looked.get(), 1);
 }
+
+#[test]
+fn a_standing_rows_http_version_stays_on_clear_http_and_clears_otherwise() {
+    use crate::store::HttpVersion;
+
+    let standing = WorkerFacts {
+        key: "http://10.0.0.5:8000".to_owned(),
+        engine: "http://10.0.0.5:8000".to_owned(),
+        wire_modes: WireModes::HTTP,
+        http_version: HttpVersion::Http2,
+        ..facts(&spec(), None).expect("a row")
+    };
+    let on_http = proto::WorkerSpec {
+        url: standing.key.clone(),
+        wire: proto::WireMode::Http as i32,
+        ..spec()
+    };
+    assert_eq!(
+        facts(&on_http, Some(&standing)).expect("http").http_version,
+        HttpVersion::Http2
+    );
+    let to_grpc = proto::WorkerSpec {
+        url: standing.key.clone(),
+        wire: proto::WireMode::Grpc as i32,
+        ..spec()
+    };
+    assert_eq!(
+        facts(&to_grpc, Some(&standing)).expect("grpc").http_version,
+        HttpVersion::Unknown
+    );
+    let https_standing = WorkerFacts {
+        key: "HTTPS://10.0.0.5:8000".to_owned(),
+        engine: "HTTPS://10.0.0.5:8000".to_owned(),
+        ..standing
+    };
+    let on_https = proto::WorkerSpec {
+        url: https_standing.key.clone(),
+        wire: proto::WireMode::Http as i32,
+        ..spec()
+    };
+    assert_eq!(
+        facts(&on_https, Some(&https_standing))
+            .expect("https")
+            .http_version,
+        HttpVersion::Unknown
+    );
+}

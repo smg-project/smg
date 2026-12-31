@@ -80,7 +80,7 @@ fn issued(store: &MemoryStore, file: u8, record: LeaseRecord) -> LeaseId {
 
 fn issued_pair(store: &MemoryStore, record: LeaseRecord, side: DecodeSide) -> LeaseId {
     let _acting = DecisionSlot::new(0).enter();
-    let lease = store.issue_decided_pair(record, side, (false, 0, 0), |_| ());
+    let lease = store.issue_decided_pair(record, side, (false, 0, 0, false), |_| ());
     lease.expect("minted under the store's term").id
 }
 

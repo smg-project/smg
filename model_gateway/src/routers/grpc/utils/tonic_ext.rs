@@ -1,4 +1,7 @@
+use std::{error::Error, fmt};
+
 use axum::response::Response;
+use engine_zmq_adapter::is_own_report;
 use http::StatusCode;
 use llm_multimodal::MediaErrorCode;
 use smg_grpc_client::{
@@ -53,6 +56,10 @@ pub(crate) trait TonicStatusExt {
     fn breaker_status(&self) -> Option<u16>;
 
     fn end_status(&self) -> Option<(u16, bool)>;
+
+    /// How the connection to the worker failed. `None` where the peer still spoke, a stream reset or
+    /// a GOAWAY included, and for a call that never left the gateway.
+    fn connection_failure(&self) -> Option<&'static str>;
 
     fn constraint_failure_response(&self) -> Option<Response>;
 
@@ -156,6 +163,7 @@ impl TonicStatusExt for tonic::Status {
             || self.code() == Code::Cancelled
             || dial_failure_without_peer(self).is_some()
             || is_keep_alive_timeout(self)
+            || engine_zmq_adapter::is_engine_lost_status(self)
     }
 
     fn client_message(&self) -> &str {
@@ -246,6 +254,25 @@ impl TonicStatusExt for tonic::Status {
             .map(|status| (status, !self.is_no_answer()))
     }
 
+    fn connection_failure(&self) -> Option<&'static str> {
+        if is_keep_alive_timeout(self) {
+            return Some("keep-alive timeout");
+        }
+        if engine_zmq_adapter::is_engine_lost_status(self) {
+            return Some("engine lost");
+        }
+        let mut cause = self.source();
+        while let Some(error) = cause {
+            let fault = error.downcast_ref::<smg_grpc_client::h2::Error>();
+            if fault.is_some_and(|fault| fault.is_io()) {
+                return Some("connection lost");
+            }
+            cause = error.source();
+        }
+        let dialed = policy_refusal(self).is_none() && dial_failure_without_peer(self).is_some();
+        dialed.then_some("connect failed")
+    }
+
     fn constraint_failure_response(&self) -> Option<Response> {
         if !is_constraint_failure(self) {
             return None;
@@ -263,6 +290,29 @@ impl TonicStatusExt for tonic::Status {
             self.to_http_error(UNSUPPORTED_CONSTRAINT_CODE, self.message().to_string());
         mark_non_retryable(&mut response);
         Some(response)
+    }
+}
+
+/// A status for a log line above DEBUG. An engine's message may quote the request, so only its length
+/// shows; the words of a failure of the connection, which carries a source, or of this gateway stay.
+/// A worker can send the request timeout's mark and tonic's size words, so both show as fixed words.
+pub(crate) struct LogStatus<'a>(pub(crate) &'a tonic::Status);
+
+impl fmt::Display for LogStatus<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self(status) = self;
+        let is_local =
+            status.source().is_some() || is_own_report(status) || is_the_engines_own_report(status);
+        write!(f, "{:?} ({})", status.code(), status.error_reason())?;
+        if is_request_timeout(status) {
+            write!(f, ": the request timeout passed")
+        } else if is_receive_bound_refusal(status) {
+            write!(f, ": a message is over the receiver's size limit")
+        } else if is_local {
+            write!(f, ": {}", status.message())
+        } else {
+            write!(f, ", message of {} bytes", status.message().len())
+        }
     }
 }
 

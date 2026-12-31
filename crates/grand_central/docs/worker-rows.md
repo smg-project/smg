@@ -204,6 +204,9 @@ The controller probes its workers while it leads.
 
 - A row that is taken out or failed and passes a probe short of its threshold has its next probe brought forward, to one timeout later where that is sooner.
 
+- A ready row vetoed unreachable by liveness is probed at once, or one timeout behind the last such probe where that is later.
+  While the veto stands, each probe that leaves the row ready brings the next to one timeout behind its launch where that is sooner.
+
 - A probe that moves a row's status starts both counts in a row again, of passes and of failures.
 
 | Probes | What follows |
@@ -222,9 +225,17 @@ The controller probes its workers while it leads.
   One with another role, wire or models is the URL's next life.
   Where the engine reports what the row states, nothing is written.
 
+- At an address with no scheme, a worker that now answers on another wire is registered under that wire's scheme.
+  The same write removes its rows under the old scheme.
+
 - That registration reads its engine twice, the second time strictly.
   Where a call of the strict read fails or the two reads differ, no row is written.
   The row stands as it was, and the worker's next return into service asks again.
+
+- Where a timeout cancels that registration before it writes, the source's next pass asks again while that same instance still stands.
+
+- Where the source publishes another instance at the address, the pass leaves the return refresh unspent and submits the standing row's removal alongside the new registration.
+  A return registration that meets another discovered instance at the address is refused before its dial.
 
 - A row registered over the membership door is not read again: its maker states its facts.
   A leader that changes before that pass reads nothing, and the worker's next return into service asks again.

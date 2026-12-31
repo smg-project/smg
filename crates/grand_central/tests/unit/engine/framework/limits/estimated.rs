@@ -35,7 +35,7 @@ fn ended(limits: &[Limit], word: Charged, counts: (u32, u32, u32), now: u64) {
         tokens_cached,
     };
     let by_kind = limits.iter().any(Limit::counts_by_kind);
-    true_up(limits, by_kind, word, counts, || now);
+    true_up(limits, by_kind, word, counts, false, || now);
 }
 
 fn spent(limit: &Limit) -> [f64; 6] {
@@ -134,21 +134,21 @@ fn a_look_neither_charges_a_tenant_nor_reserves_a_slot() {
         .enforcing(true)];
     let look = |tenant, tokens| look_ahead(&limits, tenant, tokens, MINUTE);
     let one = tenant(1);
-    assert_eq!(look(NOBODY, 101), None);
+    assert_eq!(look(NOBODY, 101), Some(out_of(LimitAmount::InputTokens, 0)));
     assert_eq!(look(one, 101), Some(out_of(LimitAmount::InputTokens, 0)));
     assert_eq!(look(one, 100), None);
-    assert_eq!(limits[0].tally(), ([0, 1, 0, 0, 0], 0));
+    assert_eq!(limits[0].tally(), ([0, 2, 0, 0, 0], 0));
     let charged = judge_estimated(&limits, one, Held::of(60, 0), MINUTE, |_| ());
     assert_eq!(charged, Ok(1));
     assert_eq!(look(one, 60), Some(out_of(LimitAmount::InputTokens, 12)));
     assert_eq!(look(one, 61), None, "the uncached part may lack room");
     assert_eq!(look(tenant(2), 60), None);
     assert_eq!(limits[0].spent(one), Some(60.0));
-    assert_eq!(limits[0].tally(), ([1, 2, 0, 0, 0], 1));
+    assert_eq!(limits[0].tally(), ([1, 3, 0, 0, 0], 1));
 }
 
 #[test]
-fn a_full_table_defers_a_new_tenants_refusal_until_the_estimate() {
+fn a_full_table_inspects_the_overflow_fallback_bucket_before_and_at_the_estimate() {
     use LimitAmount::{InputTokens, UncachedTokens};
 
     let count = u64::try_from(TENANTS).expect("a count that fits");
@@ -171,28 +171,34 @@ fn a_full_table_defers_a_new_tenants_refusal_until_the_estimate() {
         let mut limits = [by_tenant, shared];
         for (who, tokens, early) in [
             (new, 60, None),
-            (new, 50, None),
-            (NOBODY, 60, Some(out_of(InputTokens, 12))),
+            (new, 50, Some(out_of(InputTokens, 6))),
+            (NOBODY, 60, None),
+            (NOBODY, 50, Some(out_of(InputTokens, 6))),
             (tenant(0), 50, Some(out_of(InputTokens, 6))),
         ] {
             let answer = look_ahead(&limits, who, tokens, MINUTE);
             assert_eq!(answer, early, "{who} asking {tokens}");
         }
-        assert_eq!(limits[1].counted("refused"), 2);
+        assert_eq!(limits[1].counted("refused"), 3);
         let full = judge_estimated(&limits, new, Held::of(60, 0), MINUTE, |_| ());
-        assert_eq!(full, Err(out_of(InputTokens, 12)));
-        assert_eq!(limits[0].counted(result), 0);
+        let expected_full = if enforces {
+            out_of(UncachedTokens, 0)
+        } else {
+            out_of(InputTokens, 12)
+        };
+        assert_eq!(full, Err(expected_full));
+        assert_eq!(limits[0].counted(result), 1);
 
         limits.reverse();
         let [shared, by_tenant] = &limits;
         assert_eq!(look_ahead(&limits, new, 60, MINUTE), None);
-        assert_eq!(shared.counted("refused"), 3);
+        assert_eq!(shared.counted("refused"), 4);
         by_tenant.sweep(MINUTE);
         let judge = |tokens| judge_estimated(&limits, new, Held::of(tokens, 0), MINUTE, |_| ());
         assert_eq!(judge(20), Ok(0b11));
         assert_eq!(judge(60), Err(refusal));
-        assert_eq!(by_tenant.counted(result), 1);
-        assert_eq!(shared.counted("refused"), 4);
+        assert_eq!(by_tenant.counted(result), 2);
+        assert_eq!(shared.counted("refused"), 5);
         assert_eq!(by_tenant.spent(new), Some(20.0));
         assert_eq!(shared.spent(new), Some(80.0));
     }
@@ -539,4 +545,124 @@ fn a_refund_before_the_charge_leaves_both_parts_subject_to_their_limits() {
             );
         }
     }
+}
+
+#[test]
+fn an_early_end_charges_output_and_moves_unconfirmed_cached_estimate_to_uncached() {
+    let limits = [by_kind(
+        (None, Some(1_000)),
+        [Some(300), Some(1_000), Some(500)],
+    )];
+    let word = estimated(&limits, 60, 40, MINUTE);
+    assert_eq!(spent(&limits[0]), [1.0, 60.0, 0.0, 20.0, 40.0, 60.0]);
+    let counts = EndCounts {
+        tokens_in: 0,
+        tokens_out: 5,
+        tokens_cached: 0,
+    };
+    true_up(&limits, true, word, counts, true, || MINUTE);
+    assert_eq!(spent(&limits[0]), [1.0, 65.0, 5.0, 60.0, 0.0, 60.0]);
+    assert_eq!(limits[0].read().told, Some([0, 0, 5]));
+
+    let word = estimated(&limits, 60, 40, MINUTE);
+    let counts = EndCounts {
+        tokens_in: 50,
+        tokens_out: 7,
+        tokens_cached: 30,
+    };
+    true_up(&limits, true, word, counts, true, || MINUTE);
+    assert_eq!(spent(&limits[0]), [2.0, 132.0, 12.0, 120.0, 0.0, 120.0]);
+    assert_eq!(limits[0].read().told, Some([20, 30, 12]));
+
+    let _first = estimated(&limits, 60, 40, MINUTE);
+    let taking = Charged::again(&limits, 0, NOBODY, 60, false).holding(40);
+    let counts = EndCounts {
+        tokens_in: 10,
+        tokens_out: 8,
+        tokens_cached: 0,
+    };
+    true_up(&limits, true, taking, counts, true, || MINUTE);
+    assert_eq!(spent(&limits[0]), [3.0, 200.0, 20.0, 180.0, 40.0, 180.0]);
+}
+
+#[test]
+fn a_failed_attempt_reporting_cached_tokens_preserves_uncached_reservation_for_retry() {
+    let limits = [by_kind(
+        (None, Some(1_000)),
+        [Some(300), Some(1_000), Some(500)],
+    )];
+    let passed = judge_marking(&limits, NOBODY, 60, MINUTE, |_| ()).expect("room");
+    let first = Charged::first(&limits, 0, passed, NOBODY, 60);
+    assert_eq!(spent(&limits[0]), [1.0, 60.0, 0.0, 60.0, 0.0, 60.0]);
+    let failed = EndCounts {
+        tokens_in: 60,
+        tokens_out: 2,
+        tokens_cached: 50,
+    };
+    true_up(&limits, true, first, failed, true, || MINUTE);
+    assert_eq!(spent(&limits[0]), [1.0, 62.0, 2.0, 60.0, 0.0, 60.0]);
+
+    let retry = Charged::again(&limits, 0, NOBODY, 60, false);
+    ended(&limits, retry, (60, 0, 5), MINUTE);
+    assert_eq!(spent(&limits[0]), [1.0, 67.0, 7.0, 60.0, 0.0, 60.0]);
+
+    let second = estimated(&limits, 60, 40, MINUTE);
+    assert_eq!(spent(&limits[0]), [2.0, 127.0, 7.0, 80.0, 40.0, 120.0]);
+    true_up(&limits, true, second, failed, true, || MINUTE);
+    assert_eq!(spent(&limits[0]), [2.0, 129.0, 9.0, 120.0, 0.0, 120.0]);
+
+    let retry2 = Charged::again(&limits, 0, NOBODY, 60, false);
+    ended(&limits, retry2, (60, 0, 5), MINUTE);
+    assert_eq!(spent(&limits[0]), [2.0, 134.0, 14.0, 120.0, 0.0, 120.0]);
+}
+
+#[test]
+fn early_fallback_refusal_latches_warning_without_latching_speculative_checks() {
+    let limit = Limit::new(RateLimitBy::Tenant, None, None, 1.0)
+        .with_kinds([None, Some(120), Some(120), Some(100)], 1.0)
+        .enforcing(true);
+    let limits = [limit];
+    assert_eq!(look_ahead(&limits, NOBODY, 100, MINUTE), None);
+    assert!(
+        limits[0].says().is_empty(),
+        "speculative check must not latch no-tenant warning"
+    );
+    assert_eq!(
+        look_ahead(&limits, NOBODY, 101, MINUTE),
+        Some(out_of(LimitAmount::InputTokens, 0))
+    );
+    assert_eq!(
+        limits[0].says(),
+        [Answer::NoTenant],
+        "definitive early refusal on no-tenant fallback must latch warning"
+    );
+
+    let count = u64::try_from(TENANTS).expect("a count that fits");
+    let overflow = tenant(count);
+    let by_tenant = Limit::new(RateLimitBy::Tenant, None, None, 1.0)
+        .with_kinds([None, Some(120), Some(120), Some(100)], 1.0);
+    let shared = Limit::new(RateLimitBy::Admission, None, None, 1.0)
+        .with_kinds([None, Some(120), Some(120), Some(100)], 1.0)
+        .enforcing(true);
+    for number in 0..count {
+        assert_eq!(
+            by_tenant.charge(tenant(number), 1, MINUTE, |_| ()),
+            Answer::Passed
+        );
+    }
+    let limits = [by_tenant, shared];
+    assert_eq!(look_ahead(&limits, overflow, 100, MINUTE), None);
+    assert!(
+        limits[0].says().is_empty(),
+        "speculative check must not latch past-bound warning"
+    );
+    assert_eq!(
+        look_ahead(&limits, overflow, 101, MINUTE),
+        Some(out_of(LimitAmount::InputTokens, 0))
+    );
+    assert_eq!(
+        limits[0].says(),
+        [Answer::PastBound],
+        "definitive early would-refuse on overflow fallback must latch warning"
+    );
 }

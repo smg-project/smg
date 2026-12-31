@@ -339,7 +339,7 @@ async fn an_ask_no_later_one_mends_ends_the_hosts_own_ticket_as_a_turn() {
 async fn the_hosts_engine_counts_no_second_answer_of_a_request_on_the_hosts_own_ticket() {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
-    let mut tight = admitting("enforce");
+    let mut tight = admitting();
     let line = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let batch = tight.admissions.get_mut("batch").expect("the admission");
     batch.load_limits = serde_json::from_value(line).expect("a load limit");
@@ -415,7 +415,7 @@ async fn the_hosts_engine_counts_no_second_answer_of_a_request_on_the_hosts_own_
 async fn a_pick_given_up_at_its_turn_leaves_the_engines_own_ticket_to_the_engine() {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
-    let mut tight = admitting("enforce");
+    let mut tight = admitting();
     let line = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let batch = tight.admissions.get_mut("batch").expect("the admission");
     batch.load_limits = serde_json::from_value(line).expect("a load limit");
@@ -467,41 +467,6 @@ async fn a_pick_given_up_at_its_turn_leaves_the_engines_own_ticket_to_the_engine
     };
     assert_eq!(counted(&host), taken, "the engine's ticket ends as a turn");
     drop((second, third));
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_push_to_count_only_counts_the_request_on_the_hosts_own_ticket_by_its_mode() {
-    let mut peer = Peer::speaking(8, 3);
-    peer.read_hello().await;
-    let host = Host::of(holding(true), 2, &peer);
-    let request = host.request();
-    let own = own_ticket(&host, &mut peer, &request).await;
-
-    let mut next = admitting("count-only");
-    next.generation = 2;
-    let catalog = StageRegistry::builtin().holding_requests();
-    let next = AppliedSpec::validate_in(&next, &catalog, &[]);
-    let applied = host.engine.apply(next.expect("the document validates"));
-    applied.expect("a number above the standing one");
-
-    let again = PlaceRequest {
-        ticket: Some(own),
-        ..host.request()
-    };
-    let unasked = host
-        .engine
-        .place_asked(&host.link, &host.objects, &again, Duration::ZERO);
-    let asked = unasked.await;
-    let placement = asked.place(&again).expect("the host's engine decides");
-    assert!(host.decided_itself(&placement));
-    let told = page(&host);
-    let band = r#"{admission="batch",band="0","#;
-    let passed = format!(r#"smg_policy_admission_requests_total{band}result="passed"}}"#);
-    assert_eq!(read(&told, &passed), "1", "the later mode's row");
-    assert!(!told.contains(r#"result="held""#), "{told}");
-    let turn = format!(r#"smg_policy_admission_tickets_total{band}end="turn"}}"#);
-    assert_eq!(read(&told, &turn), "1", "the own ticket's one end");
-    assert!(silent(&mut peer), "no word of the host's own tickets");
 }
 
 #[tokio::test(start_paused = true)]

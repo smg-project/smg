@@ -330,20 +330,78 @@ def declare_server_args(server_args: Any, source: str, **fields: Any) -> bool:
     return True
 
 
-def standin_kv_freed() -> bool:
-    """Only enable the ladder if a stand-in sender accepts an empty final chunk."""
-    try:
-        from sglang.srt.disaggregation.fake.conn import FakeKVSender
+_FAKE_CONN_MODULES = frozenset(
+    {
+        "sglang",
+        "sglang.srt",
+        "sglang.srt.disaggregation",
+        "sglang.srt.disaggregation.fake",
+        "sglang.srt.disaggregation.fake.conn",
+    }
+)
+_PREFILL_DISAGG_MODULES = frozenset(
+    {
+        "sglang",
+        "sglang.srt",
+        "sglang.srt.disaggregation",
+        "sglang.srt.disaggregation.prefill",
+    }
+)
 
-        # The predicate needs no live transfer. Bind it once so a signature
-        # mismatch cannot shift last_chunk into the num_pages argument.
-        sender = FakeKVSender.__new__(FakeKVSender)
-        return sender.should_send_kv_chunk(0, True) is True
-    except (ImportError, AttributeError, TypeError) as error:
-        logging.getLogger(__name__).debug("SGLang stand-in KV probe unavailable: %r", error)
-        return False
+
+def standin_kv_freed() -> bool:
+    """Only enable the ladder if stand-in prefill requests send an empty final chunk.
+
+    A sender that has ``should_send_kv_chunk`` decides it. Without that predicate, a
+    prefill mixin with ``send_kv`` and no ``send_kv_chunk`` always sends the last chunk.
+    """
+    log = logging.getLogger(__name__)
+    try:
+        try:
+            fake_mod = importlib.import_module("sglang.srt.disaggregation.fake.conn")
+        except ModuleNotFoundError as error:
+            if error.name in _FAKE_CONN_MODULES:
+                log.debug("SGLang stand-in KV probe unavailable: %r", error)
+                return False
+            raise
+
+        sender_cls = getattr(fake_mod, "FakeKVSender", None)
+        if sender_cls is None:
+            log.debug("SGLang stand-in KV probe unavailable: FakeKVSender missing")
+            return False
+
+        if hasattr(sender_cls, "should_send_kv_chunk"):
+            try:
+                # The predicate needs no live transfer. Bind it once so a signature
+                # mismatch cannot shift last_chunk into the num_pages argument.
+                sender = sender_cls.__new__(sender_cls)
+                return sender.should_send_kv_chunk(0, True) is True
+            except (AttributeError, TypeError) as error:
+                log.debug("SGLang stand-in KV probe unavailable: %r", error)
+                return False
+
+        if not (
+            callable(getattr(sender_cls, "send", None))
+            and callable(getattr(sender_cls, "poll", None))
+        ):
+            return False
+
+        try:
+            prefill_mod = importlib.import_module("sglang.srt.disaggregation.prefill")
+        except ModuleNotFoundError as error:
+            if error.name in _PREFILL_DISAGG_MODULES:
+                log.debug("SGLang stand-in KV probe unavailable: %r", error)
+                return False
+            raise
+
+        mixin = getattr(prefill_mod, "SchedulerDisaggregationPrefillMixin", None)
+        if mixin is None:
+            log.debug(
+                "SGLang stand-in KV probe unavailable: SchedulerDisaggregationPrefillMixin missing"
+            )
+            return False
+
+        return callable(getattr(mixin, "send_kv", None)) and not hasattr(mixin, "send_kv_chunk")
     except Exception:
-        logging.getLogger(__name__).warning(
-            "SGLang stand-in KV probe failed, using minimal prefill warm-up", exc_info=True
-        )
+        log.warning("SGLang stand-in KV probe failed, using minimal prefill warm-up", exc_info=True)
         return False

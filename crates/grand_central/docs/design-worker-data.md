@@ -122,8 +122,8 @@ A new snapshot is published after each poll, and for pushed records at most once
 A snapshot is never changed after it is published.
 
 After a failed load call, the worker's entry stays, but its report is no longer live: `LoadSnapshot::get` and `LoadSnapshot::report` skip it.
-A recent report that shows running or waiting requests stays eligible for scoring, and any other is kept for admission only.
-Scoring loses that report no later than the first poll that finds the sample 30 seconds old (decision 12).
+A report whose running or waiting work was sampled in the last 30 seconds stays eligible for scoring, and any other is kept for admission only.
+Scoring loses that report no later than the first poll that finds the report or that work 30 seconds old (decision 12).
 `LoadSnapshot::report_or_kept` reads the live report or the one kept for scoring, by URL.
 Controller metrics use `LoadSnapshot::report_or_kept_for`, and the engine's signal cells and every row but a decode worker's use `LoadSnapshot::report_or_kept_for_worker` with its sample instant.
 A decode worker's row uses `LoadSnapshot::decode_report`, which gives the same report and sample instant with the row's decode position.
@@ -252,7 +252,10 @@ For what it sent itself it keeps a record of its own: a hash table behind one lo
 That record has three faults, each seen on a cluster (section 13.3):
 
 1. It holds at most the first `view.max_block_hashes` blocks of a prompt: 4,096 by default, 65,536 tokens at 16 tokens a block.
-   A match needs a 0.3 share of the prompt, so past 218,453 tokens a prompt stops matching (the cluster saw this at the earlier default of 256 blocks, past 13,653 tokens).
+   It cannot say where a match of them all ends in a longer prompt, so such a match counts as the whole prompt.
+   A long conversation goes back to its holder at any length.
+   So does another prompt that shares those blocks alone, where a tree would see the smaller share.
+   A match that ends ahead of the last block counts by its share of the prompt.
 
 2. Its write waits for no lock.
    On the cluster a write that met the lock held was lost, so writes were lost when many requests arrived at once.
@@ -537,7 +540,7 @@ A request that took the old life could find its entries there and no place.
 An engine id with a value, which a health loop writes among the labels, is not compared: a worker's object holds it as no label.
 An engine id with no value is a label like any other, and is compared.
 A spec that changes a model's `index` entry changes what the tree that stands is held to from its next pass on, and nothing leaves at the apply.
-A replica that stops leading keeps its trees, and one that leads again reads what it wrote before.
+A replica clears its trees and predictor records before serving a new leadership term, so a cache flush served by another leader in between is never undone.
 
 What it does not do.
 A prompt is matched by its hashed head alone, 4,096 blocks by default: two prompts alike that far tie.

@@ -133,9 +133,7 @@ async fn the_serve_runs_the_load_monitor_and_renders_its_counts() {
     ready_row(&holder, &store, &polled, WireModes::GRPC, None).expect("the polled row");
     ready_row(&holder, &store, &read, WireModes::HTTP, Some(4)).expect("the read row");
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let probe = async {
         let started = Instant::now();
         let page = loop {
@@ -184,7 +182,7 @@ async fn the_serve_renders_its_probers_count_beside_a_bindings_shadow_series() {
     const PATIENCE: Duration = Duration::from_secs(30);
     const PROBED: &str = "smg_worker_health_checks_total{worker_type=\"regular\",result=";
     const SHADOW: &str =
-        "smg_policy_shadow_decisions_total{binding=\"0\",side=\"single\",kind=\"agreed\"} 0\n";
+        "smg_policy_compare_decisions_total{binding=\"0\",side=\"single\",kind=\"agreed\"} 0\n";
 
     let (addr, _engine) = polled_engine(1).await.expect("a mock engine");
     let controller = Controller::bind(config())
@@ -197,7 +195,7 @@ async fn the_serve_renders_its_probers_count_beside_a_bindings_shadow_series() {
     document
         .profiles
         .insert("twin".to_owned(), twin.expect("the preset's profile"));
-    document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".to_owned()));
+    document.bindings[0].compare = Some(ShadowSpec::Profile("twin".to_owned()));
     document.generation = 1;
     let spec = AppliedSpec::validate(&document).expect("the document validates");
     store.apply(spec).expect("above the unbound start");
@@ -215,9 +213,7 @@ async fn the_serve_renders_its_probers_count_beside_a_bindings_shadow_series() {
     let written = holder.upsert(&store, pending, Registrant::Control);
     written.expect("the store takes the write");
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let probe = async {
         let started = Instant::now();
         let page = loop {
@@ -300,9 +296,7 @@ async fn a_start_states_the_overload_thresholds_a_worker_with_none_is_judged_by(
         let holder = controller.workers();
         ready_row(&holder, &store, worker, WireModes::HTTP, None).expect("the read row");
         let (stop, stopped) = oneshot::channel::<()>();
-        let serve = controller.serve(async {
-            let _ = stopped.await;
-        });
+        let serve = controller.serve(crate::shutdown::requested(stopped));
         let probe = async {
             let started = Instant::now();
             let page = loop {
@@ -404,9 +398,7 @@ async fn a_document_that_switches_the_default_off_lifts_a_served_controllers_ver
     let (store, holder) = (controller.store(), controller.workers());
     ready_row(&holder, &store, &worker, WireModes::HTTP, None).expect("the read row");
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let probe = async {
         let stands = |_: u64, flips: u64| flips % 2 == 1;
         let (_, stood) = counts(admin, "the start's count vetoes the worker", stands).await;
@@ -450,9 +442,7 @@ async fn a_served_controller_tells_the_overload_word_of_a_worker_its_monitor_jud
     let (store, holder) = (controller.store(), controller.workers());
     ready_row(&holder, &store, &worker, WireModes::HTTP, None).expect("the ready row");
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let probe = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let addr = addresses
@@ -559,9 +549,7 @@ async fn a_served_controller_tells_a_workers_report_and_health_in_a_snapshot() {
     let (store, holder) = (controller.store(), controller.workers());
     ready_row(&holder, &store, &worker, WireModes::HTTP, None).expect("the ready row");
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let probe = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let addr = addresses
@@ -715,9 +703,7 @@ bindings:
     ready_row(&holder, &store, &read, WireModes::HTTP, None).expect("the read row");
     let mut readiness = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let asked = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let mut client = GrandCentralClient::connect(format!("http://{gateway}"))
@@ -731,8 +717,8 @@ bindings:
             .into_inner();
         let mut hello = Hello::default();
         hello.gateway_id = GATEWAY.to_owned();
-        hello.protocol_min = 2;
-        hello.protocol_max = 2;
+        hello.protocol_min = 3;
+        hello.protocol_max = 3;
         frames
             .send({
                 let mut built = GatewayFrame::default();
@@ -803,9 +789,7 @@ async fn the_serve_renders_engine_kv_usage_gauges() {
 
     let mut readiness = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let probe = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let started = Instant::now();
@@ -888,9 +872,7 @@ async fn the_serve_renders_kv_index_and_event_series() {
 
     let mut readiness = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let probe = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let client = VllmEngineClient::connect(&streaming)
@@ -1006,9 +988,7 @@ async fn the_serve_renders_worker_stalled_when_liveness_vetoes_a_dead_engine() {
 
     let mut readiness = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let probe = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let started = Instant::now();

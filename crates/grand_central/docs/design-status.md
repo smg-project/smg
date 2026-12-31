@@ -39,7 +39,7 @@ The record writer and its tests are 3,354 more.
 | `canary` | **[partly]** | [below](#what-is-missing-part-by-part) |
 | An `admission` switched on | **[partly]** | [below](#what-is-missing-part-by-part) |
 | A request that names its profile (`override: allowed`) | **[partly]** | [below](#what-is-missing-part-by-part) |
-| `shadow`, `explain.sample` | **[partly]** | [below](#what-is-missing-part-by-part) |
+| `compare`, `explain.sample` | **[partly]** | [below](#what-is-missing-part-by-part) |
 | The ten presets and the conversion from routing settings | **[built]** | |
 | A worker's `policy` label names its model's policy | **[partly]** | [below](#what-is-missing-part-by-part) |
 | The stage interfaces and a builder's own stages | **[built]** | |
@@ -75,7 +75,7 @@ The record writer and its tests are 3,354 more.
   what makes such a request asks its places on a lent ring of the request's own binding, a gateway keeps a frame's places by the profile that decides its request, a controller reads them by that profile too, and a shadow of another rule than its live profile is lent no ring;
   a frame states the one list that the deciding profile's word reads, the routing key's own place or the places of the prompt's heads: that profile is the request's own binding's, or the one the request names;
   under a binding whose own profile places a routing key by its own text a named request's frame states that key's place alone, and the controller's own ring places a prompt named to `prefix_hash` there;
-  under a host that lends its ring and makes its own requests the profiles one model's requests can be decided or asked by read a hash ring by one rule, and in every host so do the two sides of one `pd-pair` or `epd` binding and a canary beside its binding's own profile;
+  under a host that lends its ring and makes its own requests the profiles one model's requests can be decided or asked by read a hash ring by one rule, and in every host so do the two sides of one `pd-pair` or `epd` binding;
   a match by the estimate (`match.uncached_tokens`) is built on a binding of any plan, in a host that asks by the placing calls, off the model's index of cache events alone, a pair's and an encode request's over the prefill list, whose decode decided again states the count of the request's first call, beside an admission that holds requests too, whose ticket keeps the depth a request's estimate read to its turn, and beside `override: allowed`, where the lookup of the binding that takes a named request takes its one estimate;
   through a served controller it is built on `single`, `pd-pair` and `epd` bindings: no frame carries an estimate, so the controller takes one where it decides the frame, off its own index of cache events, holds the bindings that the estimate tells apart to one key and one reading of a hash ring, and lets no request name its profile there;
   Hosts and controllers accept matches on prompt size, tenant, priority and headers under `pd-pair` and `epd` when they supply those facts.
@@ -121,22 +121,21 @@ The record writer and its tests are 3,354 more.
   refused by the field's own path: `tenants` over a catalog that does not say so, one name at `canary.profile` under a pair's plan, a pair's canary over a catalog that does not say the word of a later decode, as the stock table is, and a canary profile that reads affinity rows another way than its binding's profile;
   the canary profile of a binding of one profile may read affinity rows of its own behind an own profile that reads none: the place's holders are then the canary profile's (`Canary::holds_alone`), a request the canary takes is named its holders and its send is kept, and a request it leaves is named none and writes no record;
   such rows stay refused by the canary's path on a pair's side, in a document that matches by a fact of the request and beside a shadow;
-  the canary profile of a binding of one profile may read a hash ring by a place of its own, where no ring is lent and in a host that asks by the placing calls (`StageRegistry::asking_by_placing_calls`): a request the canary takes is stated that profile's places on the lent ring, in the place of the binding's own;
-  such a ring place stays refused by the canary's path on a pair's side, in a document that matches by a fact of the request, under a lender whose requests a maker of its own makes, and under a controller
+  the canary profile of a binding of one profile may read a hash ring by a place of its own, where no ring is lent, in a host that asks by the placing calls (`StageRegistry::asking_by_placing_calls`), and under a controller (whose frame carries the canary's places in `DecideRequest.canary_ring_positions`), beside a match on a fact of the request too: a request the canary takes is stated that profile's places on the lent ring, in the place of the binding's own, and an older gateway that omits them falls back to the canary stage's own ring;
+  such a ring place stays refused by the canary's path on a pair's side and under a lender whose requests a maker of its own makes
 
-- An `admission` switched on: `mode: count-only` runs in an SMG gateway, in the standalone service and in a host that links the library: the engine judges and counts, and holds nothing ([the admission step](admission.md));
+- An `admission` switched on: unscheduled `load_limits` run in an SMG gateway, in the standalone service and in a host that links the library, steering placement without holding requests ([the admission step](admission.md));
   the gateway's metrics page and the service's show the counts;
-  `enforce` runs in a host that says it holds requests: a host that links the library, and an SMG gateway whose priority scheduler is off, under a controller or under none, whose routes keep a held request until its turn;
-  a gateway beside its priority scheduler refuses `enforce` at its `mode`;
+  a written `scheduler` always enforces and runs in a host that says it holds requests: a host that links the library, and an SMG gateway whose priority scheduler is off, under a controller or under none, whose routes keep a held request until its turn;
+  a gateway beside its priority scheduler refuses a written `scheduler` at `admissions.<name>.scheduler`;
   the standalone service says that it holds requests, for the gateways that say they do: an ask that says so takes a ticket there, and any other ask is shed where it would be held;
   on an `epd` binding the service holds an encode request so too: a frame with an item takes a ticket
 
 - A request that names its profile (`override: allowed`): built under every plan, in a document that matches on a fact of the request too, on a binding of either pair plan there, beside a pair's canary too, for a host that links the library: it says that it hands names (`StageRegistry::naming_profiles`) and hands the engine one (`InProcess::place_overriding`);
   one name decides both sides of a pair, the encode side of `epd` stays the binding's, and a decode decided again goes by the name its placement kept;
-  an SMG gateway hands the name its client states in the header `x-smg-policy-profile`, in its own process and where it asks its controller (`InProcess::place_asked_overriding`), and the stock controller decides a frame by the name it states (`DecideRequest.named_profile`, protocol 3);
-  the stock controller refuses the word, as not in this build, on a binding that matches by `match.uncached_tokens` and on a later binding that can take the same request
+  an SMG gateway hands the name its client states in the header `x-smg-policy-profile`, in its own process and where it asks its controller (`InProcess::place_asked_overriding`), and the stock controller decides a frame by the name it states (`DecideRequest.named_profile`, protocol 3), beside `match.uncached_tokens` too
 
-- `shadow`, `explain.sample`: the engine runs a single request's shadow, but not one that reads affinity rows of its own;
+- `compare`, `explain.sample`: the engine runs a single request's shadow, as it calls the profile that `compare` names, but not one that reads affinity rows of its own;
   it runs a pair's shadows by side at the pair's first decision and at an encode request's, and the decode side's at a decode decided again, in a host's own process and through a served controller;
   a gateway takes a document that names them, and `explain.sample` is kept by the served controller and, for a single request and a pair's first decision, by the engine in a gateway's process, where the gateway answers a record at `GET /policy/explain/{request_id}` (decision 7)
 
@@ -212,8 +211,8 @@ The record writer and its tests are 3,354 more.
 
 - The gateway as a host: section 9, behind `--grand-central on`, which is off by default: single requests and pairs on the HTTP and gRPC routes, a realtime session's set-up, a pair's decode asked again, a host's table of stages at the start, an encode request that carries an item on the gRPC route (section 9 names its refusals);
   every classic test of the gateway with the engine on (the bar's fourth point) is not met yet;
-  it hands the engine no worker lists by model yet (section 8.1's step 4);
-  on the gRPC encode stage three parts are planned: the gateway's whole rule at the first ask of a request that names its worker, the class rule's read of a decode, which ends the stage's second ask, and one fleet that differs from classic still, an encoder over its thresholds beside one under them (section 9)
+  in single-router regular mode it hands the engine its regular single lists by model for the load limits, and no pair, encoder, multi-router (IGW, whether from `--enable-igw`, service discovery or `--grand-central-address` outside providers and native SGLang EPD) or warm-up list yet (section 8.1's step 4);
+  on the gRPC encode stage two parts are planned: the gateway's whole rule at the first ask of a request that names its worker, and the class rule's read of a decode, which ends the stage's second ask (section 9)
 
 - The controller: service, election, replication, document apply and roll back: a session restores a gateway's single leases and its pairs' sides from the pages behind its hello (the `HelloPage` frames that follow its `Hello`), and the reference client's link lists both;
   a session restores the pins those pages list too, and the reference link lists them, for at least the 32,768 keys it sent last and 65,536 at the most;
@@ -221,12 +220,12 @@ The record writer and its tests are 3,354 more.
   a standby serves the snapshot's worker rows, spec status, plugins and cache index summary, and refuses its leader's health, loads, sessions, leases and gateways by name, since no entry of the log carries them (section 10.1)
 
 - The controller on the one engine and the worker crate's structures: a single request, a pair at its prefill, its decode call and an encode request that carries its items are decided by `InProcess` over the registry's lists;
-  a decision reads no load report under a document that holds a stage that keeps reports, as no stock stage does (section 10.2)
+  the controller's load task delivers each new load report to stages that declare `Lifecycle::keeps_loads` before keeping that snapshot for decisions (section 10.2)
 
 - The controller finding its own workers: a found gRPC worker's channel is clear text, so the start's client identity and its private CAs reach found HTTP workers alone
 
-- A gateway under a controller: behind `--grand-central-address` the gateway follows the controller's worker list, runs the document the controller pushes, and asks the controller for a single request's worker on the regular HTTP router, a realtime session's set-up among them, and on the gRPC routes, a retry and a request held to one runtime and transport among them, for a pair's two on the HTTP pair router and on the gRPC routes, and for an encode request on the gRPC encode stage unless it carries an item and names its worker, the gRPC pair and the encode request at a first attempt and at a retry, held to one runtime and transport or to none, for a pair's later decode on both pair routes, and for an encode request's later decode on the gRPC encode stage;
-  an encode request with an item that names its worker, and a pair or an encode request whose held workers the controller reads by two numbers, are decided by the gateway's own engine (section 11);
+- A gateway under a controller: behind `--grand-central-address` the gateway follows the controller's worker list, runs the document the controller pushes, and asks the controller for a single request's worker on the regular HTTP router, a realtime session's set-up among them, and on the gRPC routes, a retry and a request held to one runtime and transport among them, for a pair's two on the HTTP pair router and on the gRPC routes, and for an encode request on the gRPC encode stage, naming a worker or not, the gRPC pair and the encode request at a first attempt and at a retry, held to one runtime and transport or to none, for a pair's later decode on both pair routes, and for an encode request's later decode on the gRPC encode stage;
+  a pair or an encode request whose held workers the controller reads by two numbers is decided by the gateway's own engine (section 11);
   the gateway polls no load under a controller and propagates the controller's published overload bit onto followed worker objects under the pushed document's `overload.enabled` switch (section 11)
 
 - User stages in WebAssembly and over gRPC: a document names a plugin of either kind that its host loaded in code (section 12);

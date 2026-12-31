@@ -639,6 +639,53 @@ async fn a_keyed_http2_only_worker_registers_from_a_bare_address() {
 }
 
 #[tokio::test]
+async fn a_host_requiring_http1_refuses_keyed_bare_http2_only_without_sending_key_on_http1() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use axum::{extract::Request, Router};
+    use http::Version;
+
+    use crate::workflow::host::testing::serve_router;
+
+    const KEY: &str = "made-up-key-of-this-case";
+    let saw_key_on_http1 = Arc::new(AtomicBool::new(false));
+    let saw_key = Arc::clone(&saw_key_on_http1);
+    let router = Router::new().fallback(move |request: Request| {
+        let saw_key = Arc::clone(&saw_key);
+        async move {
+            if request.version() != Version::HTTP_2 {
+                if request.headers().contains_key("authorization") {
+                    saw_key.store(true, Ordering::Release);
+                }
+                return StatusCode::HTTP_VERSION_NOT_SUPPORTED;
+            }
+            StatusCode::OK
+        }
+    });
+    let base = serve_router(router).await;
+    let bare = base.trim_start_matches("http://").to_owned();
+    let mut spec = WorkerSpec::new(bare);
+    spec.api_key = Some(KEY.to_owned());
+    let probing = ProbingHost::requiring_http1(ScriptedConnector::default());
+    let mut ctx = local_context(probing, spec);
+
+    let err = DetectConnectionModeStep
+        .execute(&mut ctx)
+        .await
+        .expect_err("HTTP/2-only bare worker must be refused when HTTP/1.1 is required");
+    assert!(
+        err.to_string().contains("HTTP/1.1"),
+        "expected HTTP/1.1 error: {err}"
+    );
+    assert!(
+        !saw_key_on_http1.load(Ordering::Acquire),
+        "API key must not be sent over HTTP/1.1 when keyless HTTP/1.1 preflight fails"
+    );
+    assert_eq!(ctx.data.connection_mode, None);
+    assert_eq!(ctx.data.http2, None);
+}
+
+#[tokio::test]
 async fn an_explicit_grpc_address_no_engine_answers_at_fails_the_step() {
     let spec = WorkerSpec::new("grpc://user:secret@worker-a:9000");
     let mut ctx = local_context(host(false), spec);
@@ -1067,4 +1114,93 @@ async fn superseded_pool_tls_and_plaintext_refusal_are_non_retryable() {
         message: "HTTP health check failed: connection refused".to_string(),
     };
     assert!(is_retryable(&transient));
+}
+
+#[tokio::test]
+async fn keyed_grpcs_connection_detection_honors_connector_tls() {
+    let mut spec = WorkerSpec::new("grpcs://worker-a:9000");
+    spec.api_key = Some("worker-secret".to_owned());
+
+    let tls_host = ProbingHost::new(false, grpc_engine(true).with_tls());
+    let mut tls_ctx = local_context(Arc::clone(&tls_host), spec.clone());
+    assert_eq!(
+        DetectConnectionModeStep
+            .execute(&mut tls_ctx)
+            .await
+            .expect("TLS-capable connector detects keyed grpcs://"),
+        StepResult::Success
+    );
+    assert_eq!(tls_ctx.data.connection_mode, Some(ConnectionMode::Grpc));
+    let dials = tls_host.grpc_dials();
+    assert!(!dials.is_empty());
+    assert_eq!(dials.len(), tls_host.connects());
+    assert!(
+        dials.iter().all(|(url, key)| {
+            url == "grpcs://worker-a:9000" && key.as_deref() == Some("worker-secret")
+        }),
+        "{dials:?}"
+    );
+
+    let plain_host = ProbingHost::new(false, grpc_engine(true));
+    let mut plain_ctx = local_context(Arc::clone(&plain_host), spec);
+    let plain_err = DetectConnectionModeStep
+        .execute(&mut plain_ctx)
+        .await
+        .expect_err("plaintext connector refuses keyed grpcs://");
+    assert!(
+        plain_err.to_string().contains(KEYED_GRPC_NEEDS_TLS),
+        "{plain_err}"
+    );
+    assert!(!is_retryable(&plain_err));
+    assert_eq!(plain_host.connects(), 0);
+
+    let refused_host = ProbingHost::new(false, grpc_engine(true).with_tls());
+    for (url, dp_base, key, reason) in [
+        (
+            "GRPCS://worker-a:9000",
+            None,
+            "worker-secret",
+            KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL,
+        ),
+        (
+            "GRPC://worker-a:9000",
+            None,
+            "worker-secret",
+            KEYED_GRPC_NEEDS_EXPLICIT_URL_WITH_TLS,
+        ),
+        (
+            "grpcs://worker-a:9000@0",
+            Some("grpc://worker-a:9000"),
+            "worker-secret",
+            KEYED_GRPC_TLS_DOWNGRADE,
+        ),
+        ("grpcs://worker-a:9000", None, "worker-secret ", UNSENT_KEY),
+    ] {
+        let mut bad = WorkerSpec::new(url);
+        bad.dp_base_url = dp_base.map(str::to_owned);
+        bad.api_key = Some(key.to_owned());
+        let mut ctx = local_context(Arc::clone(&refused_host), bad);
+        let err = DetectConnectionModeStep
+            .execute(&mut ctx)
+            .await
+            .expect_err("refused");
+        assert!(err.to_string().contains(reason), "{url}: {err}");
+        assert!(!is_retryable(&err), "{url}: {err}");
+    }
+    assert_eq!(refused_host.connects(), 0);
+
+    let keyed_http = spawn_keyed_server("worker-secret").await;
+    let mut http_spec = WorkerSpec::new(keyed_http);
+    http_spec.api_key = Some("worker-secret".to_owned());
+    let http_host = ProbingHost::new(false, ScriptedConnector::default().with_tls());
+    let mut http_ctx = local_context(Arc::clone(&http_host), http_spec);
+    assert_eq!(
+        DetectConnectionModeStep
+            .execute(&mut http_ctx)
+            .await
+            .expect("a TLS host keeps a keyed http:// worker on HTTP"),
+        StepResult::Success
+    );
+    assert_eq!(http_ctx.data.connection_mode, Some(ConnectionMode::Http));
+    assert_eq!(http_host.connects(), 0);
 }

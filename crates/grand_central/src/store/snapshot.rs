@@ -6,9 +6,15 @@ use std::{mem, sync::Arc, time::Instant};
 use rustc_hash::FxHashMap;
 #[cfg(feature = "controller")]
 use rustc_hash::FxHashSet;
+#[cfg(any(feature = "in-process", feature = "worker-host"))]
+use smg_worker::UNKNOWN_MODEL_ID;
+#[cfg(not(any(feature = "in-process", feature = "worker-host")))]
+const UNKNOWN_MODEL_ID: &str = "unknown";
 
 #[cfg(feature = "in-process")]
 use crate::engine::in_process::Loaded;
+#[cfg(feature = "controller")]
+use crate::engine::CacheIndexes;
 use crate::{
     document::spec::AppliedSpec,
     engine::view::WorkerId,
@@ -168,11 +174,15 @@ impl GatewayVetoes<'_> {
         self.run.map(|run| PinnedRun(Arc::clone(run)))
     }
 
-    /// Read at an instant it equals what `standing_among` hands, only while the run and the list's
-    /// ids are the ones joined.
-    pub(crate) fn kept_among(self, listed: &[(WorkerId, u32)]) -> Kept {
+    /// Read at an instant it equals the subset of what `standing_among` hands that `takes` keeps,
+    /// only while the run and the list's ids are the ones joined.
+    pub(crate) fn kept_among(
+        self,
+        listed: &[(WorkerId, u32)],
+        takes: impl Fn(u32) -> bool,
+    ) -> Kept {
         let mut kept = Vec::new();
-        let handed = |ends: &VetoEnds, place| Some((place, *ends));
+        let handed = |ends: &VetoEnds, place| takes(place).then_some((place, *ends));
         let each = |(), veto| kept.push(veto);
         StandingAmong::joined(self.vetoes(), listed, handed, (), each);
         kept.sort_unstable_by_key(|&(place, _)| place);
@@ -414,6 +424,8 @@ pub struct StoreSnapshot {
     /// generation.
     #[cfg(feature = "controller")]
     samples_decisions: bool,
+    #[cfg(feature = "controller")]
+    copies: Option<Arc<StoreSnapshot>>,
 }
 
 impl std::fmt::Debug for StoreSnapshot {
@@ -447,6 +459,19 @@ impl StoreSnapshot {
         self.samples_decisions
     }
 
+    #[cfg(feature = "controller")]
+    pub(crate) fn copies_world(&self) -> Option<&StoreSnapshot> {
+        self.copies.as_deref()
+    }
+
+    pub(crate) fn each_world(&self, mut f: impl FnMut(&StoreSnapshot)) {
+        f(self);
+        #[cfg(feature = "controller")]
+        if let Some(copies) = self.copies_world() {
+            f(copies);
+        }
+    }
+
     /// `at` in the store's clock: microseconds since the store's origin.
     pub fn micros(&self, at: Instant) -> u64 {
         micros(self.origin, at)
@@ -477,6 +502,21 @@ impl StoreSnapshot {
 pub(super) fn left_models(old: &mut WorkerFacts, new: &WorkerFacts) -> Vec<String> {
     let moved = old.role != new.role;
     let left = |model: &mut String| moved || !new.models.contains(model);
+    if old.models.is_empty() {
+        let old_m = old
+            .labels
+            .get("model_id")
+            .map_or(UNKNOWN_MODEL_ID, String::as_str);
+        let new_m = new
+            .labels
+            .get("model_id")
+            .map_or(UNKNOWN_MODEL_ID, String::as_str);
+        let same =
+            new.models.iter().any(|m| m == old_m) || (new.models.is_empty() && new_m == old_m);
+        return (!moved && same)
+            .then(Vec::new)
+            .unwrap_or_else(|| vec![old_m.to_owned()]);
+    }
     old.models.extract_if(.., left).collect()
 }
 
@@ -496,6 +536,8 @@ pub(super) struct Writer {
     /// The generation before the standing one, kept one apply longer: the publication letting
     /// go of its last world frees no stage; the next apply does ([`Self::apply`]).
     retired: Option<Arc<Applied>>,
+    #[cfg(feature = "controller")]
+    copy_indexes: Option<Arc<dyn CacheIndexes>>,
 }
 
 impl Writer {
@@ -510,10 +552,23 @@ impl Writer {
             runs: Arc::default(),
             spec: Arc::new(Applied::unbound(origin)),
             retired: None,
+            #[cfg(feature = "controller")]
+            copy_indexes: None,
         }
     }
 
     pub(super) fn world(&self) -> Arc<StoreSnapshot> {
+        #[cfg(feature = "controller")]
+        let copies = self.spec.copies().map(|spec| {
+            Arc::new(StoreSnapshot {
+                origin: self.origin,
+                members: Arc::clone(&self.members),
+                vetoes: Arc::clone(&self.runs),
+                spec: Arc::clone(spec),
+                samples_decisions: false,
+                copies: None,
+            })
+        });
         Arc::new(StoreSnapshot {
             origin: self.origin,
             #[cfg(feature = "controller")]
@@ -522,12 +577,15 @@ impl Writer {
             spec: Arc::clone(&self.spec),
             #[cfg(feature = "controller")]
             samples_decisions: self.spec.engine().explain_sample() != 0,
+            #[cfg(feature = "controller")]
+            copies,
         })
     }
 
     /// The cell's swap pays each reader's borrow of the outgoing world into its count before it
     /// returns, so the count read here is every reader's.
     pub(super) fn replaced(&mut self, world: Arc<StoreSnapshot>) {
+        self.publications += 1;
         if let Err(held) = Arc::try_unwrap(world) {
             self.worlds.push(held);
         }
@@ -539,9 +597,20 @@ impl Writer {
         &mut self,
         spec: AppliedSpec,
     ) -> Result<(Arc<StoreSnapshot>, Option<Arc<Applied>>), StaleGeneration> {
+        #[cfg(feature = "controller")]
+        let next = Arc::new(self.spec.next(spec, self.copy_indexes.as_ref())?);
+        #[cfg(not(feature = "controller"))]
         let next = Arc::new(self.spec.next(spec)?);
         let before = self.retired.replace(mem::replace(&mut self.spec, next));
         Ok((self.publish(), before))
+    }
+
+    #[cfg(feature = "controller")]
+    pub(super) fn set_copy_indexes(&mut self, indexes: Arc<dyn CacheIndexes>) {
+        if let Some(copies) = self.spec.copies() {
+            copies.front().affinity().set_indexes(Arc::clone(&indexes));
+        }
+        self.copy_indexes = Some(indexes);
     }
 
     #[cfg(feature = "controller")]
@@ -656,7 +725,6 @@ impl Writer {
     fn publish(&mut self) -> Arc<StoreSnapshot> {
         self.worlds
             .retain_mut(|world| Arc::get_mut(world).is_none());
-        self.publications += 1;
         self.world()
     }
 

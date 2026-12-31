@@ -38,6 +38,7 @@ pub(crate) struct Assignment {
     pub opener: Option<u8>,
     pub forced_ids: Option<(CallIdFamily, usize)>,
     pub json_answer: bool,
+    pub(crate) fold_reasoning: bool,
     pub span: Span,
     pub marked: Option<Arc<AtomicBool>>,
 }
@@ -53,6 +54,7 @@ impl Assignment {
             opener: None,
             forced_ids: None,
             json_answer: false,
+            fold_reasoning: false,
             span: Span::none(),
             marked: None,
         }
@@ -85,6 +87,7 @@ pub(super) fn assignment(
         opener: None,
         forced_ids,
         json_answer: false,
+        fold_reasoning: false,
         span,
         marked,
     }
@@ -217,6 +220,11 @@ pub(crate) fn assign(
     ))
 }
 
+fn folds_reasoning(format: &Format) -> bool {
+    format.name() == symphony::formats::Table::GptOss.name()
+        || format.name() == symphony::formats::Table::Beam.name()
+}
+
 pub(crate) fn assign_for(
     read: Reading,
     asks: Asks<'_>,
@@ -229,27 +237,29 @@ pub(crate) fn assign_for(
     // Read once for its two uses below (`Asks::no_calls_for`, `Asks::forbids_for`); request
     // building reads it for the table as assigned (its variant without calls answers `false`).
     let table_reads = format.reads_calls_without_tools();
+    // Harmony turns frame every message with a header; folding reasoning events into content
+    // keeps those headers out of chat without changing the parse routes' variants.
+    let fold_reasoning = asks.no_reasoning() && folds_reasoning(&format);
+    let no_reasoning = asks.no_reasoning() && !fold_reasoning;
     let schema_alone = constraint.is_some_and(|(kind, _)| kind == "json_schema");
     let (format, forcing, is_forced) = if schema_alone {
         match asks.choice().as_deref() {
             Some(ToolChoice::Function { function, .. }) => (
-                forced(format, ForcedCall::Arguments, asks.no_reasoning()),
+                forced(format, ForcedCall::Arguments, no_reasoning),
                 Some(function.name.clone()),
                 true,
             ),
-            Some(choice) if choice.forces_call() => (
-                forced(format, ForcedCall::List, asks.no_reasoning()),
-                None,
-                true,
-            ),
-            _ => (asked(format, true, asks.no_reasoning()), None, false),
+            Some(choice) if choice.forces_call() => {
+                (forced(format, ForcedCall::List, no_reasoning), None, true)
+            }
+            _ => (asked(format, true, no_reasoning), None, false),
         }
     } else {
         (
             asked(
                 format,
                 asks.no_calls_for(provider, table_reads),
-                asks.no_reasoning(),
+                no_reasoning,
             ),
             None,
             false,
@@ -280,6 +290,7 @@ pub(crate) fn assign_for(
     Assignment {
         opener,
         json_answer: asks.json_answer(),
+        fold_reasoning,
         ..assignment(
             format,
             asks.model(),
@@ -415,6 +426,110 @@ struct Undecided {
     held: Delta,
 }
 
+#[derive(Default)]
+struct FoldedLead {
+    prompt_begun: bool,
+    continuing: bool,
+    begun: bool,
+    held: Option<Text<'static>>,
+    continued: Option<Text<'static>>,
+    pending: Vec<Event<'static>>,
+}
+
+impl FoldedLead {
+    fn for_assignment(assignment: &Assignment) -> Self {
+        Self {
+            prompt_begun: prompt_thought_begun(&assignment.format, &assignment.prompt),
+            ..Self::default()
+        }
+    }
+
+    fn hold(&mut self, text: Text<'_>) {
+        hold_option(&mut self.held, text);
+    }
+
+    fn hold_continued(&mut self, text: Text<'_>) {
+        hold_option(&mut self.continued, text);
+    }
+
+    fn push_pending(&mut self, event: Event<'_>) {
+        match (event, self.pending.last_mut()) {
+            (Event::Dropped { text, .. }, _) if text.text.is_empty() && text.tokens.is_none() => {}
+            (
+                Event::Dropped { text, why },
+                Some(Event::Dropped {
+                    text: prev,
+                    why: prev_why,
+                }),
+            ) if why == *prev_why => append_text(prev, text),
+            (event, _) => self.pending.push(event.into_owned()),
+        }
+    }
+
+    fn take_continued(&mut self) -> Option<(Text<'static>, Vec<Event<'static>>)> {
+        self.continued
+            .take()
+            .map(|cont| (cont, std::mem::take(&mut self.pending)))
+    }
+
+    fn take_with<'d>(&mut self, text: Text<'d>) -> Text<'d> {
+        match self.held.take() {
+            Some(mut held) => {
+                append_text(&mut held, text);
+                held
+            }
+            None => text,
+        }
+    }
+}
+
+fn hold_option(slot: &mut Option<Text<'static>>, text: Text<'_>) {
+    match slot {
+        Some(held) => append_text(held, text),
+        None => *slot = Some(text.into_owned()),
+    }
+}
+
+/// Whether `prompt` already wrote non-whitespace text inside the reasoning segment it left open.
+fn prompt_thought_begun(format: &Arc<Format>, prompt: &str) -> bool {
+    if !format.reasoning_open(prompt) {
+        return false;
+    }
+    let mut engine = Engine::shared(asked(Arc::clone(format), false, true), Declared::default());
+    let mut out = Events::new();
+    let _ = engine.feed(
+        Input::Prompt {
+            token_ids: &[],
+            text: prompt,
+        },
+        &mut out,
+    );
+    let _ = engine.feed(
+        Input::Delta {
+            token_ids: &[],
+            text: "\t",
+            spans: &[],
+        },
+        &mut out,
+    );
+    let _ = engine.feed(
+        Input::End {
+            finish: EngineFinish::Stop,
+        },
+        &mut out,
+    );
+    out.iter().any(|event| matches!(event, Event::Content(_)))
+}
+
+fn append_text(dst: &mut Text<'static>, src: Text<'_>) {
+    dst.text.to_mut().push_str(&src.text);
+    dst.tokens = dst.tokens.zip(src.tokens).map(|(a, b)| a + b);
+}
+
+fn is_strip_space(c: char) -> bool {
+    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
+}
+
 pub(crate) struct Reader {
     engine: Engine,
     table: &'static str,
@@ -422,6 +537,7 @@ pub(crate) struct Reader {
     last_token: Option<u32>,
     read: usize,
     ended: bool,
+    fold: Option<FoldedLead>,
     first_call_only: bool,
     forbidden: ForbiddenCalls,
     forced_ids: Option<(CallIdFamily, usize)>,
@@ -448,18 +564,23 @@ impl Reader {
             Some(name) => Declared::shared(tools).forcing(name.clone()),
             None => Declared::shared(tools),
         };
-        let engine = Engine::shared(Arc::clone(&assignment.format), declared);
+        let mut engine = Engine::shared(Arc::clone(&assignment.format), declared);
+        if assignment.json_answer {
+            engine = engine.reads_json_answer();
+        }
+        if assignment.past_the_end {
+            engine = engine.past_the_end();
+        }
         let mut reader = Self {
             table: assignment.table(),
-            engine: if assignment.json_answer {
-                engine.reads_json_answer()
-            } else {
-                engine
-            },
+            engine,
             tally: Tally::new(assignment.past_the_end),
             last_token: None,
             read: 0,
             ended: false,
+            fold: assignment
+                .fold_reasoning
+                .then(|| FoldedLead::for_assignment(assignment)),
             first_call_only: false,
             forbidden: ForbiddenCalls {
                 any: forbids != Forbids::Nothing,
@@ -710,6 +831,7 @@ impl Reader {
     }
 
     fn feed<'d>(&mut self, input: Input<'d>, out: &mut Events<'d>) -> Result<(), SymphonyError> {
+        let is_prompt = matches!(input, Input::Prompt { .. });
         let before = out.len();
         let last = out.as_slice().last().map_or(0, telemetry::bytes_of);
         self.engine.feed(input, out).map_err(|e| {
@@ -736,6 +858,87 @@ impl Reader {
         }
         if fresh.is_empty() {
             return Ok(());
+        }
+        if let Some(fold) = &mut self.fold {
+            for idx in 0..fresh.len() {
+                match &mut fresh[idx] {
+                    Event::Reasoning(text)
+                        if fold.continuing && text.text.chars().all(is_strip_space) =>
+                    {
+                        self.tally.hold(text.text.len());
+                        fold.hold_continued(std::mem::take(text));
+                        fresh[idx] = Event::Dropped {
+                            text: Text::default(),
+                            why: DropReason::Wrapper,
+                        };
+                    }
+                    Event::Reasoning(text)
+                        if !fold.begun && text.text.chars().all(is_strip_space) =>
+                    {
+                        fold.hold(std::mem::take(text));
+                        fresh[idx] = Event::Dropped {
+                            text: Text::default(),
+                            why: DropReason::Wrapper,
+                        };
+                    }
+                    Event::Reasoning(text) => {
+                        let was_continuing = fold.continuing;
+                        fold.begun = true;
+                        fold.continuing = false;
+                        let mut content = fold.take_with(std::mem::take(text));
+                        if was_continuing {
+                            if let Some((mut cont, _)) = fold.take_continued() {
+                                self.tally.unhold(cont.text.len());
+                                append_text(&mut cont, content);
+                                content = cont;
+                            }
+                        }
+                        fresh[idx] = Event::Content(content);
+                    }
+                    Event::ReasoningStart => {
+                        if is_prompt {
+                            fold.continuing = fold.prompt_begun;
+                        }
+                        fresh[idx] = Event::Dropped {
+                            text: Text::default(),
+                            why: DropReason::Wrapper,
+                        };
+                    }
+                    Event::ReasoningEnd => {
+                        fold.begun = false;
+                        fold.continuing = false;
+                        match fold.held.take() {
+                            Some(held) => {
+                                fresh[idx] = Event::Dropped {
+                                    text: held,
+                                    why: DropReason::Whitespace,
+                                };
+                                if idx > 0
+                                    && matches!(
+                                        &fresh[idx - 1],
+                                        Event::Dropped {
+                                            text,
+                                            why: DropReason::Wrapper,
+                                        } if !text.text.is_empty()
+                                    )
+                                {
+                                    fresh.swap(idx - 1, idx);
+                                }
+                            }
+                            None => {
+                                fresh[idx] = Event::Dropped {
+                                    text: Text::default(),
+                                    why: DropReason::Wrapper,
+                                };
+                            }
+                        }
+                    }
+                    Event::Finish {
+                        reasoning_tokens, ..
+                    } => *reasoning_tokens = 0,
+                    _ => {}
+                }
+            }
         }
         let start = self.tally.at();
         // Under a choice that forbids calls the step is tallied where they are dropped
@@ -783,32 +986,6 @@ impl Reader {
                 at += bytes;
             }
         }
-        if !self.shown {
-            for event in fresh.iter() {
-                match event {
-                    Event::Dropped {
-                        text,
-                        why: DropReason::Whitespace,
-                    } => {
-                        hold_text(&mut self.unshown, &text.text);
-                    }
-                    Event::Content(_)
-                    | Event::Reasoning(_)
-                    | Event::Malformed { .. }
-                    | Event::ToolCallStart { .. }
-                    | Event::ToolCallArguments { .. }
-                    | Event::ToolCallEnd { .. } => {
-                        self.shown = true;
-                        self.unshown = String::new();
-                        break;
-                    }
-                    Event::Dropped { .. }
-                    | Event::ReasoningStart
-                    | Event::ReasoningEnd
-                    | Event::Finish { .. } => {}
-                }
-            }
-        }
         if self.forbidden.any {
             let (tally, first_call_only) = (&mut self.tally, self.first_call_only);
             self.forbidden.drop_from(fresh, |event, forbidden| {
@@ -836,10 +1013,82 @@ impl Reader {
         if self.first_call_only {
             symphony::event::first_call_only(fresh);
         }
+        if let Some(fold) = &mut self.fold {
+            if fold.continued.is_some() {
+                let mut substantive = false;
+                let mut finished = false;
+                for event in &out.as_slice()[before..] {
+                    match event {
+                        Event::Content(_)
+                        | Event::Reasoning(_)
+                        | Event::Malformed { .. }
+                        | Event::ToolCallStart { .. }
+                        | Event::ToolCallArguments { .. }
+                        | Event::ToolCallEnd { .. } => substantive = true,
+                        Event::Finish { .. } => finished = true,
+                        Event::Dropped { .. } | Event::ReasoningStart | Event::ReasoningEnd => {}
+                    }
+                }
+                if !substantive && !finished {
+                    for event in take_fresh(out, before) {
+                        fold.push_pending(event);
+                    }
+                    return Ok(());
+                }
+                if let Some((cont, pending)) = fold.take_continued() {
+                    self.tally.classify_held(&cont, substantive);
+                    let head = if substantive {
+                        Event::Content(cont)
+                    } else {
+                        Event::Dropped {
+                            text: cont,
+                            why: DropReason::Whitespace,
+                        }
+                    };
+                    let tail = take_fresh(out, before);
+                    out.push(head);
+                    for event in pending {
+                        out.push(event);
+                    }
+                    for event in tail {
+                        out.push(event);
+                    }
+                }
+            }
+        }
+        if !self.shown {
+            for event in &out.as_slice()[before..] {
+                match event {
+                    Event::Dropped {
+                        text,
+                        why: DropReason::Whitespace,
+                    } => {
+                        hold_text(&mut self.unshown, &text.text);
+                    }
+                    Event::Content(_)
+                    | Event::Reasoning(_)
+                    | Event::Malformed { .. }
+                    | Event::ToolCallStart { .. }
+                    | Event::ToolCallArguments { .. }
+                    | Event::ToolCallEnd { .. } => {
+                        self.shown = true;
+                        self.unshown = String::new();
+                        break;
+                    }
+                    Event::Dropped { .. }
+                    | Event::ReasoningStart
+                    | Event::ReasoningEnd
+                    | Event::Finish { .. } => {}
+                }
+            }
+        }
         Ok(())
     }
 
     fn hold_framing(&mut self, text: &str, at: usize, marker: bool) {
+        if text.is_empty() {
+            return;
+        }
         let start = self.framing_text.len();
         hold_text(&mut self.framing_text, text);
         if self.framing.capacity() == 0 {
@@ -924,6 +1173,13 @@ impl ForbiddenCalls {
                             };
                             false
                         }
+                        Event::Dropped {
+                            why: why @ DropReason::Whitespace,
+                            ..
+                        } if self.dropping.is_some() => {
+                            *why = DropReason::ForbiddenCall;
+                            false
+                        }
                         Event::ToolCallArguments { index, .. } => {
                             let forbidden = self.dropping == Some(*index);
                             if !forbidden {
@@ -970,6 +1226,15 @@ struct Framing {
     text: std::ops::Range<usize>,
     at: usize,
     marker: bool,
+}
+
+fn take_fresh<'d>(out: &mut Events<'d>, before: usize) -> Vec<Event<'d>> {
+    let mut all = out.drain();
+    let tail = all.split_off(before);
+    for event in all {
+        out.push(event);
+    }
+    tail
 }
 
 fn release_before_the_finish(released: String, out: &mut Events<'_>) {

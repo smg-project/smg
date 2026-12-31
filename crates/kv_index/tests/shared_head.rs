@@ -637,31 +637,43 @@ mod chain_walk_invariants {
 
     #[test]
     fn partial_holder_is_scored_when_alive_and_full_holders_partition_word() {
-        let (index, mut maps) = fleet_index(64);
-        let contents = chain_contents(1, 4);
-        let blocks = blocks_of(&contents);
+        // One partial holder stays inline; two promote to a table and hit the `alive & !held` check.
+        for partial_holders in [1usize, 2] {
+            let (index, mut maps) = fleet_index(64);
+            let contents = chain_contents(1, 4);
+            let blocks = blocks_of(&contents);
 
-        store_prefix(&index, &mut maps, 0, &blocks[..2]);
-        for worker in 1..64 {
-            store_prefix(&index, &mut maps, worker, &blocks);
+            for worker in 0..partial_holders {
+                store_prefix(&index, &mut maps, worker, &blocks[..2]);
+            }
+            for worker in partial_holders..64 {
+                store_prefix(&index, &mut maps, worker, &blocks);
+            }
+            for (worker, map) in maps.iter_mut().enumerate().take(partial_holders) {
+                index
+                    .apply_stored(worker as u32, &blocks[2..3], Some(blocks[1].seq_hash), map)
+                    .expect("partial child store");
+            }
+
+            let head = seq_hashes(&blocks[..2]);
+            for (worker, map) in maps.iter_mut().enumerate().skip(partial_holders) {
+                index.apply_removed(worker as u32, &head, map);
+            }
+
+            let stats = index.stats();
+            assert_eq!(stats.runs_live, 2);
+            assert_eq!(stats.partial_entries, partial_holders);
+            let expected: BTreeMap<u32, u32> =
+                (0..partial_holders as u32).map(|w| (w, 3)).collect();
+            assert_eq!(scores(&index, &contents), expected);
+
+            let mut kept = Vec::new();
+            index.deepest_into(&contents, |c| c.0, &EVERY, 4, |_| 0, &mut kept);
+            kept.sort_unstable();
+            let expected_kept: Vec<(u32, u32)> =
+                (0..partial_holders as u32).map(|w| (w, 3)).collect();
+            assert_eq!(kept, expected_kept);
         }
-        index
-            .apply_stored(0, &blocks[2..3], Some(blocks[1].seq_hash), &mut maps[0])
-            .expect("partial child store");
-
-        let head = seq_hashes(&blocks[..2]);
-        for (worker, map) in maps.iter_mut().enumerate().skip(1) {
-            index.apply_removed(worker as u32, &head, map);
-        }
-
-        let stats = index.stats();
-        assert_eq!(stats.runs_live, 2);
-        assert_eq!(stats.partial_entries, 1);
-        assert_eq!(scores(&index, &contents), BTreeMap::from([(0, 3)]));
-
-        let mut kept = Vec::new();
-        index.deepest_into(&contents, |c| c.0, &EVERY, 4, |_| 0, &mut kept);
-        assert_eq!(kept, vec![(0, 3)]);
     }
 
     #[test]

@@ -20,12 +20,15 @@ use smg_worker::{
         metadata::check_worker_key,
     },
     jobs::{queue::QueueJob, WorkerJobAsker},
-    labels::has_control_character,
+    labels::{has_control_character, DECLARED_PROVIDER_LABEL, SHADOW_LABEL},
     registry::WorkerId,
-    workflow::find_workers_by_url,
+    worker::JobStatus,
+    workflow::{find_workers_by_url, WorkerRemovalRequest},
 };
 use tracing::warn;
 
+#[cfg(test)]
+use crate::workflow::steps::shared::registration_hold;
 use crate::{
     config::{
         unused_credentials_warning, validate_worker_url, validation::ConfigValidator,
@@ -236,29 +239,34 @@ fn shown_key(key: &str) -> String {
     format!("{head:?}... ({} bytes)", key.len())
 }
 
+/// Labels a client set; the gateway's own mark is not counted against the cap.
+pub(crate) fn client_label_count(labels: &HashMap<String, String>) -> usize {
+    labels.len() - usize::from(labels.contains_key(DECLARED_PROVIDER_LABEL))
+}
+
 /// An update that does not grow the count passes, so a worker over the cap through labels
 /// discovered at registration can still be updated; the queued merge holds the cap again.
 fn validate_merged_labels(
     existing: &HashMap<String, String>,
     update: &HashMap<String, String>,
 ) -> Result<(), WorkerServiceError> {
-    let merged = merge_labels(existing, update).len();
-    if merged > existing.len() && merged > MAX_WORKER_LABELS {
+    let merged = client_label_count(&merge_labels(existing, update));
+    if merged > client_label_count(existing) && merged > MAX_WORKER_LABELS {
         return Err(bad_request(format!(
             "{merged} labels on the worker after this update ({} now, {} new); at most \
              {MAX_WORKER_LABELS} are accepted",
-            existing.len(),
-            merged - existing.len()
+            client_label_count(existing),
+            merged - client_label_count(existing)
         )));
     }
     Ok(())
 }
 
 fn validate_labels(labels: &HashMap<String, String>) -> Result<(), WorkerServiceError> {
-    if labels.len() > MAX_WORKER_LABELS {
+    if client_label_count(labels) > MAX_WORKER_LABELS {
         return Err(bad_request(format!(
             "{} labels; at most {MAX_WORKER_LABELS} are accepted",
-            labels.len()
+            client_label_count(labels)
         )));
     }
     for (key, value) in labels {
@@ -278,6 +286,12 @@ fn validate_labels(labels: &HashMap<String, String>) -> Result<(), WorkerService
             return Err(bad_request(format!(
                 "label '{key}' is under '{DISCOVERY_LABEL_PREFIX}', a prefix reserved for \
                  worker discovery"
+            )));
+        }
+        if key == SHADOW_LABEL && value.is_empty() {
+            return Err(bad_request(format!(
+                "label '{key}' must name the worker's set of shadow workers: with an empty name \
+                 it would serve no client and get no copy"
             )));
         }
         if value.len() > MAX_LABEL_VALUE_BYTES || has_control_character(value) {
@@ -669,9 +683,11 @@ impl WorkerService {
         {
             Some(id) => match self.worker_registry.get(&id) {
                 Some(worker) => Some((id, worker)),
-                None if add_worker_in_flight(queue, &worker_url) => {
+                None if add_worker_in_flight(queue, &worker_url)
+                    || queue.has_registration_in_flight(&worker_url) =>
+                {
                     return Err(WorkerServiceError::CreateInProgress {
-                        url: worker_url,
+                        url: config.redacted_url(),
                         worker_id: Some(id),
                     });
                 }
@@ -722,7 +738,8 @@ impl WorkerService {
         // The stable id for the 202, reserved behind the claim. A mapping
         // found here has no job behind it: a reservation left over (a
         // data-parallel registration leaves its base URL's once its ranks are
-        // registered under their own URLs), adopted as it always was.
+        // registered under their own URLs). That group's removal gives it back: it is not adopted.
+        self.worker_registry.release_reservation(&worker_url);
         let worker_id = self.worker_registry.reserve_id_for_url(&worker_url);
 
         queue.submit_claimed(job).await.map_err(|e| {
@@ -884,9 +901,19 @@ impl WorkerService {
         // A failed registration has released its id; the queue keeps its failed status under the id
         // until finished statuses age out.
         let url = self.worker_registry.get_url_by_id(&worker_id);
-        let in_flight = url
-            .as_deref()
-            .and_then(|worker_url| job_queue.get_status(worker_url));
+        let in_flight = url.as_deref().and_then(|worker_url| {
+            let status = job_queue.get_status(worker_url);
+            let own = status.as_ref().is_some_and(|status| {
+                status.job_type == Job::REGISTRATION_TYPE
+                    && matches!(status.status.as_str(), "pending" | "processing")
+            });
+            // Another job's entry, or none, can stand there while the registration is counted. The
+            // count is read last: read first, it can miss one that takes its slot meanwhile.
+            if !own && job_queue.has_registration_in_flight(worker_url) {
+                return Some(JobStatus::pending(Job::REGISTRATION_TYPE, worker_url));
+            }
+            status
+        });
         let failed = || {
             job_queue
                 .get_status(worker_id.as_str())
@@ -933,26 +960,45 @@ impl WorkerService {
             })?;
         let job_queue = self.get_job_queue()?;
 
-        // An id with no worker is a POST's registration still in flight; removing it cancels that
+        // An id with no worker is a group's, or a POST's still in flight: removing that cancels its
         // job, which releases the id and the URL when it ends.
+        let mut in_flight = false;
         if self.worker_registry.get(&worker_id).is_none() {
-            let cancelled = cancel_registration(job_queue, &url, &worker_id)
+            let ended = cancel_registration(job_queue, &url, &worker_id)
                 .await
                 .map_err(|message| WorkerServiceError::QueueSubmitFailed { message })?;
-            if cancelled > 0 && self.worker_registry.get(&worker_id).is_none() {
-                return Ok(DeleteWorkerResult { worker_id, url });
+            if ended.is_none() {
+                return Err(WorkerServiceError::NotFound {
+                    worker_id: worker_id_raw.to_string(),
+                });
             }
+            in_flight = job_queue.has_registration_in_flight(&url);
         }
 
+        #[cfg(test)]
+        registration_hold::honour(worker_id.as_str()).await;
+        // While a registration is in flight, the ranks can be its own. The removal waits for its
+        // end, and then takes the group if it is this id's.
+        let standing = if in_flight {
+            Vec::new()
+        } else {
+            find_workers_by_url(&self.worker_registry, &url)
+        };
         // The removal is pinned by id at no revision: a worker rebuilt under its id meanwhile still
         // goes, one registered under a fresh id stays.
-        let mut entries = find_workers_by_url(&self.worker_registry, &url)
+        let mut entries = standing
             .into_iter()
             .filter_map(|worker| {
                 let id = self.worker_registry.get_id_by_url(worker.url())?;
                 Some((id.as_str().to_string(), None))
             })
             .collect::<HashMap<String, Option<u64>>>();
+        // Read after the ranks: once the id is given back, they are another registration's.
+        let named = self.worker_registry.get_id_by_url_or_reservation(&url);
+        if named.as_ref() != Some(&worker_id) {
+            entries.clear();
+        }
+        entries.extend(in_flight.then(|| (WorkerRemovalRequest::group_pin(&worker_id), None)));
         // The named worker's own id, not one read back through the URL: a registration landing at
         // the URL between the two reads is not this request's to remove.
         entries.insert(worker_id.as_str().to_string(), None);

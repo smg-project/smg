@@ -34,9 +34,7 @@ async fn a_gateway_gone_past_its_grace_period_is_let_go_by_the_run_loop() {
     let gateway = GatewayId(fingerprint(GATEWAY.as_bytes()));
 
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let probe = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let addr = addresses
@@ -53,8 +51,8 @@ async fn a_gateway_gone_past_its_grace_period_is_let_go_by_the_run_loop() {
             .into_inner();
         let mut hello = Hello::default();
         hello.gateway_id = GATEWAY.to_owned();
-        hello.protocol_min = 2;
-        hello.protocol_max = 2;
+        hello.protocol_min = 3;
+        hello.protocol_max = 3;
         frames
             .send({
                 let mut built = GatewayFrame::default();
@@ -134,9 +132,7 @@ async fn a_future_floor_leaves_the_lone_controller_leading_until_a_retry_can_rai
     let mut readiness = controller.readiness();
 
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let probe = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let addr = addresses
@@ -167,8 +163,8 @@ async fn a_future_floor_leaves_the_lone_controller_leading_until_a_retry_can_rai
                         built.frame = Some(gateway_frame::Frame::Hello({
                             let mut hello = Hello::default();
                             hello.gateway_id = gateway.to_owned();
-                            hello.protocol_min = 2;
-                            hello.protocol_max = 2;
+                            hello.protocol_min = 3;
+                            hello.protocol_max = 3;
                             hello
                         }));
                         built
@@ -270,8 +266,8 @@ async fn a_serve_dropped_under_an_open_session_closes_the_fence_at_the_drop() {
                 built.frame = Some(gateway_frame::Frame::Hello({
                     let mut hello = Hello::default();
                     hello.gateway_id = GATEWAY.to_owned();
-                    hello.protocol_min = 2;
-                    hello.protocol_max = 2;
+                    hello.protocol_min = 3;
+                    hello.protocol_max = 3;
                     hello
                 }));
                 built
@@ -343,9 +339,7 @@ async fn a_link_is_pushed_the_policy_spec_behind_its_welcome_and_at_the_files_ne
     let mut readiness = controller.readiness();
 
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let probe = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let at = |scope| {
@@ -444,9 +438,7 @@ async fn a_link_welcomed_ahead_of_its_documents_bytes_is_pushed_them_when_the_fi
     let mut readiness = controller.readiness();
 
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let probe = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let addr = addresses.of(Scope::Gateway).expect("the gateway listener");
@@ -536,9 +528,7 @@ async fn a_hosts_engine_comes_to_run_each_spec_its_served_controller_pushes() {
     let mut readiness = controller.readiness();
 
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let host = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let at = |scope| addresses.of(scope).expect("every scope is mounted");

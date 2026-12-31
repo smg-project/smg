@@ -2,6 +2,8 @@ use smg_grpc_client::common_proto::{kv_cache_event, KvCacheCleared, KvCacheEvent
 
 use super::*;
 
+mod encoded_bytes;
+
 fn batch(seq: u64, events: usize) -> KvEventBatch {
     KvEventBatch {
         sequence_number: seq,
@@ -15,6 +17,8 @@ fn batch(seq: u64, events: usize) -> KvEventBatch {
         dp_rank: None,
         snapshot: None,
         load: None,
+        publisher_incarnation: 0,
+        replayed: false,
     }
 }
 

@@ -11,12 +11,17 @@ use std::{
 use image::DynamicImage;
 use ndarray::Array4;
 
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+use crate::pixel_convert::F32Formula;
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+use crate::vision::rgb_runs::avx2::{deinterleave16, kernel_or_plain};
 use crate::{
     buffer_pool,
     encoder_inputs::{
         f16c_kernel_runs, f32_to_bf16_bits, f32_to_f16_bits, EncoderDtype, EncoderInput,
         ModelSpecificValue, PixelNorm, PreprocessedEncoderInputs,
     },
+    media::composite_over_white_rgb,
     pixel_convert::{F16Formula, F16FormulaVerdict, PatchFormula, StripWriter, WireWriter},
     vision::{
         preprocessor_config::PreProcessorConfig,
@@ -24,7 +29,11 @@ use crate::{
         processors::qwen_vl_base::pixel_norm,
         rgb_runs::RgbSplitter,
         scratch,
-        transforms::{plain_buffer, resize_bicubic_torch_aa_rgb, rgb_bytes, TransformError},
+        transforms::{
+            check_inter_area_cell, plain_buffer, resize_bicubic_torch_aa_rgb,
+            resize_inter_area_f32_rgb_into_chw, rgb_bytes, InterAreaPixelNorm, InterAreaRescale,
+            TransformError,
+        },
     },
 };
 
@@ -69,17 +78,29 @@ fn with_strip_scratch<R>(need: usize, f: impl FnOnce(&mut [u8], &mut [u8], &mut 
     })
 }
 
+/// `image_processor_type` marker selecting `mistral_common` image preprocessing (`tekken.json`).
+pub(crate) const MISTRAL_COMMON_IMAGE_PROCESSOR_TYPE: &str = "MistralCommonImageProcessor";
+
 /// Default normalization mean values (CLIP)
-const DEFAULT_IMAGE_MEAN: [f64; 3] = [0.48145466, 0.4578275, 0.40821073];
+pub(crate) const DEFAULT_IMAGE_MEAN: [f64; 3] = [0.48145466, 0.4578275, 0.40821073];
 
 /// Default normalization std values (CLIP)
-const DEFAULT_IMAGE_STD: [f64; 3] = [0.26862954, 0.26130258, 0.27577711];
+pub(crate) const DEFAULT_IMAGE_STD: [f64; 3] = [0.26862954, 0.26130258, 0.27577711];
 
 /// Default longest edge for resize
 const DEFAULT_LONGEST_EDGE: u32 = 1024;
 
 /// Default patch size
 const DEFAULT_PATCH_SIZE: u32 = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PixtralBackend {
+    /// HF `PixtralImageProcessor`: `floor` sizing, antialiased `uint8` bicubic, fused norm.
+    HuggingFace,
+    /// `mistral_common` `ImageEncoder`: `round_ties_even` sizing, white-composited RGB, OpenCV
+    /// `INTER_AREA` on `float32`, and three-step `((px / 255.0) - mean) / std`.
+    MistralCommon,
+}
 
 /// Pixtral/Mistral3 Vision image processor.
 ///
@@ -88,6 +109,7 @@ const DEFAULT_PATCH_SIZE: u32 = 16;
 /// natural resolution (up to a maximum), preserving aspect ratio.
 #[derive(Debug, Clone)]
 pub struct PixtralProcessor {
+    backend: PixtralBackend,
     /// The box an image is fit into: the bounds of its height and its width
     max_size: (u32, u32),
     /// Patch size for calculating output dimensions
@@ -98,9 +120,13 @@ pub struct PixtralProcessor {
     /// the reference's fused arithmetic; its channel block is one image plane
     /// of the batch, set per call.
     norm: PixelNorm,
+    mistral_common_norm: InterAreaPixelNorm,
     /// Precomputed AVX2 `bfloat16` interleaved-RGB plane formula where it
     /// reproduces `PixelNorm::table_f32` bit-for-bit.
     bf16_formula: Option<PatchFormula>,
+    /// Precomputed runtime-dispatched AVX2 `float32` planar formula where it reproduces
+    /// `table_f32`; `None` on static `+avx2` builds, non-AVX2 hosts, and non-x86 targets.
+    f32_planes: Option<F32PlanesFormula>,
     bf16_writer: Option<Arc<WireWriter>>,
     f32_writer: Option<Arc<WireWriter>>,
     /// Validated `float16` strip formula populated on first `float16` wire request.
@@ -156,19 +182,58 @@ impl PixtralProcessor {
             .map(|s| [s[0], s[1], s[2]])
             .unwrap_or(DEFAULT_IMAGE_STD);
 
+        let backend = match config.image_processor_type.as_deref() {
+            Some(MISTRAL_COMMON_IMAGE_PROCESSOR_TYPE) => PixtralBackend::MistralCommon,
+            _ => PixtralBackend::HuggingFace,
+        };
+
         let norm = pixel_norm(config, DEFAULT_IMAGE_MEAN, DEFAULT_IMAGE_STD, 1);
+        let do_rescale = config.do_rescale.unwrap_or(true);
+        let rescale_factor = config.get_rescale_factor();
+        let rescale = if !do_rescale {
+            InterAreaRescale::None
+        } else if rescale_factor == 1.0 / 255.0 {
+            InterAreaRescale::Div255
+        } else {
+            InterAreaRescale::Mul(rescale_factor as f32)
+        };
+        let normalize = config.do_normalize.unwrap_or(true).then(|| {
+            (
+                [
+                    image_mean[0] as f32,
+                    image_mean[1] as f32,
+                    image_mean[2] as f32,
+                ],
+                [
+                    image_std[0] as f32,
+                    image_std[1] as f32,
+                    image_std[2] as f32,
+                ],
+            )
+        });
+        let mistral_common_norm = InterAreaPixelNorm { rescale, normalize };
         let table_f32 = norm.table_f32();
         let bf16_formula = PatchFormula::of_table(&table_f32, &norm);
         let bf16_writer = WireWriter::new(&norm, EncoderDtype::BFloat16).map(Arc::new);
         let f32_writer = WireWriter::new(&norm, EncoderDtype::Float32).map(Arc::new);
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        let f32_planes = f32_writer
+            .as_deref()
+            .and_then(WireWriter::f32_formula)
+            .map(F32PlanesFormula);
+        #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+        let f32_planes = None;
 
         Self {
+            backend,
             max_size,
             patch_size,
             image_mean,
             image_std,
             norm,
+            mistral_common_norm,
             bf16_formula,
+            f32_planes,
             bf16_writer,
             f32_writer,
             f16_formula: OnceLock::new(),
@@ -192,11 +257,29 @@ impl PixtralProcessor {
         }
     }
 
-    /// Refuse a patch size of zero: the output size divides by it.
+    /// Refuse zero `patch_size`, rounded `max_size` overflowing `u32`, and `MistralCommon`
+    /// rescale/normalize settings that can produce non-finite `f32` values after `INTER_AREA`.
     pub(crate) fn validate(&self) -> Result<(), TransformError> {
         if self.patch_size == 0 {
             return Err(TransformError::ShapeError(
                 "Pixtral patch_size must be positive".to_string(),
+            ));
+        }
+        let (max_height, max_width) = self.max_size;
+        if checked_ceil_multiple(max_height, self.patch_size).is_none()
+            || checked_ceil_multiple(max_width, self.patch_size).is_none()
+        {
+            return Err(TransformError::ShapeError(format!(
+                "Pixtral rounded max_size {max_height}x{max_width} for patch_size {} overflows u32",
+                self.patch_size
+            )));
+        }
+        if self.backend == PixtralBackend::MistralCommon
+            && !self.mistral_common_norm.is_finite_over_area_range()
+        {
+            return Err(TransformError::ShapeError(
+                "Pixtral rescale_factor, image_mean and image_std must produce finite f32 values across 0..=256"
+                    .to_string(),
             ));
         }
         Ok(())
@@ -206,9 +289,18 @@ impl PixtralProcessor {
     ///
     /// The image is resized to fit within the box of `max_size` while preserving aspect ratio.
     /// The output dimensions are then adjusted to be multiples of `patch_size`.
-    fn get_resize_output_size(&self, height: u32, width: u32) -> (u32, u32) {
+    fn get_resize_output_size(
+        &self,
+        height: u32,
+        width: u32,
+    ) -> Result<(u32, u32), TransformError> {
         let (max_height, max_width) = self.max_size;
         let patch_size = self.patch_size;
+        if patch_size == 0 {
+            return Err(TransformError::ShapeError(
+                "Pixtral patch_size must be positive".to_string(),
+            ));
+        }
 
         // Calculate ratio for scaling down (only if a side is over its bound)
         let ratio = f64::max(
@@ -217,35 +309,46 @@ impl PixtralProcessor {
         );
 
         let (new_height, new_width) = if ratio > 1.0 {
-            // Scale down using floor to ensure we don't exceed max_size
-            let new_height = (height as f64 / ratio).floor() as u32;
-            let new_width = (width as f64 / ratio).floor() as u32;
-            (new_height, new_width)
+            match self.backend {
+                PixtralBackend::HuggingFace => {
+                    // Scale down using floor to ensure we don't exceed max_size
+                    let new_height = (height as f64 / ratio).floor() as u32;
+                    let new_width = (width as f64 / ratio).floor() as u32;
+                    (new_height, new_width)
+                }
+                PixtralBackend::MistralCommon => {
+                    // `mistral_common` uses Python `round()` (ties-to-even), clamped to >= 1.
+                    let new_height = ((height as f64 / ratio).round_ties_even() as u32).max(1);
+                    let new_width = ((width as f64 / ratio).round_ties_even() as u32).max(1);
+                    (new_height, new_width)
+                }
+            }
         } else {
             (height, width)
         };
 
-        // Calculate number of patches in each dimension
-        // Using: num_tokens = (dim - 1) / patch_size + 1 (i.e., ceiling division)
-        let num_height_tokens = (new_height.max(1) - 1) / patch_size + 1;
-        let num_width_tokens = (new_width.max(1) - 1) / patch_size + 1;
-
-        // Final size is patches * patch_size
-        (
-            num_height_tokens * patch_size,
-            num_width_tokens * patch_size,
-        )
+        let out_height = checked_ceil_multiple(new_height, patch_size).ok_or_else(|| {
+            TransformError::ShapeError(format!(
+                "Pixtral rounded height for {new_height} with patch_size {patch_size} overflows u32"
+            ))
+        })?;
+        let out_width = checked_ceil_multiple(new_width, patch_size).ok_or_else(|| {
+            TransformError::ShapeError(format!(
+                "Pixtral rounded width for {new_width} with patch_size {patch_size} overflows u32"
+            ))
+        })?;
+        Ok((out_height, out_width))
     }
 
     /// The `(height, width)` an image has behind its resize.
-    fn resized_size(&self, image: &DynamicImage) -> (usize, usize) {
-        let (height, width) = self.get_resize_output_size(image.height(), image.width());
-        (height as usize, width as usize)
+    fn resized_size(&self, image: &DynamicImage) -> Result<(usize, usize), TransformError> {
+        let (height, width) = self.get_resize_output_size(image.height(), image.width())?;
+        Ok((height as usize, width as usize))
     }
 
     fn planes_of(&self, image: &DynamicImage) -> Result<(Vec<u8>, (usize, usize)), TransformError> {
         let resized = self.resized(image)?;
-        let (height, width) = self.resized_size(image);
+        let (height, width) = self.resized_size(image)?;
         let mut planes = plain_buffer(3 * height * width);
         split_planes(&resized, &mut planes);
         Ok((planes, (height, width)))
@@ -282,12 +385,16 @@ impl PixtralProcessor {
         if images.is_empty() {
             return Some(Err(TransformError::EmptyBatch));
         }
-        let (max_height, max_width) = self.resized_size(images[0]);
-        if !images[1..]
-            .iter()
-            .all(|image| self.resized_size(image) == (max_height, max_width))
-        {
-            return None;
+        let (max_height, max_width) = match self.resized_size(images[0]) {
+            Ok(size) => size,
+            Err(err) => return Some(Err(err)),
+        };
+        for image in &images[1..] {
+            match self.resized_size(image) {
+                Ok(size) if size == (max_height, max_width) => {}
+                Ok(_) => return None,
+                Err(err) => return Some(Err(err)),
+            }
         }
         // Refuse empty inputs ahead of layout validation, the batch guard, and
         // any storage reservation, delegating to `self.resized` so the error
@@ -356,10 +463,18 @@ impl PixtralProcessor {
             let mut wire = buffer_pool::try_take(total)
                 .map_err(|e| TransformError::ReserveRefused(e.to_string()))?;
             if let (EncoderDtype::BFloat16, Some(formula)) = (dtype, &self.bf16_formula) {
-                self.write_wire_images_bf16_formula(
+                self.write_wire_images_planes(
                     first,
                     &images[1..],
-                    formula,
+                    PlanesFormula::Bf16(formula),
+                    image_bytes,
+                    &mut wire,
+                )?;
+            } else if let (EncoderDtype::Float32, Some(formula)) = (dtype, self.f32_planes) {
+                self.write_wire_images_planes(
+                    first,
+                    &images[1..],
+                    PlanesFormula::F32(formula),
                     image_bytes,
                     &mut wire,
                 )?;
@@ -469,16 +584,21 @@ impl PixtralProcessor {
     }
 
     #[inline(never)]
-    fn write_wire_images_bf16_formula(
+    fn write_wire_images_planes(
         &self,
         first: Cow<'_, [u8]>,
         rest: &[&DynamicImage],
-        formula: &PatchFormula,
+        formula: PlanesFormula<'_>,
         image_bytes: usize,
         wire: &mut [u8],
     ) -> Result<(), TransformError> {
         #[cfg(test)]
-        tests::record_road(|v| v.striped += 1);
+        tests::record_road(|v| {
+            v.striped += 1;
+            if matches!(formula, PlanesFormula::F32(_)) {
+                v.f32_fused += 1;
+            }
+        });
         let mut slots = wire.chunks_exact_mut(image_bytes.max(1));
         if let Some(slot) = slots.next() {
             formula.write_planes(slot, &first);
@@ -533,11 +653,99 @@ impl PixtralProcessor {
         })
     }
 
+    /// `mistral_common` image preprocessing: white-composited RGB, `INTER_AREA` on `f32`,
+    /// three-step `f32` normalization, and `+0.0` top-left padding for mixed-size batches.
+    fn preprocess_mistral_common(
+        &self,
+        images: &[&DynamicImage],
+    ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        TransformError::if_empty(images)?;
+        for image in images {
+            if image.width() == 0 || image.height() == 0 {
+                return Err(TransformError::ShapeError(format!(
+                    "INTER_AREA RGB image {}x{} must be non-empty",
+                    image.width(),
+                    image.height()
+                )));
+            }
+        }
+
+        let sizes: Vec<_> = images
+            .iter()
+            .map(|image| self.resized_size(image))
+            .collect::<Result<_, _>>()?;
+        let max_height = sizes.iter().map(|(h, _)| *h).max().unwrap_or(0);
+        let max_width = sizes.iter().map(|(_, w)| *w).max().unwrap_or(0);
+        let batch_size = images.len();
+        let (plane, image_len, total) = validated_f32_layout(batch_size, max_height, max_width)?;
+        let mut batch = scratch::try_take_f32_cap(total).map_err(|e| {
+            TransformError::ReserveRefused(format!("cannot reserve pixtral f32 output: {e}"))
+        })?;
+        batch.resize(total, 0.0);
+        let original_sizes = images
+            .iter()
+            .map(|image| (image.height(), image.width()))
+            .collect();
+        let mut feature_token_counts = Vec::with_capacity(batch_size);
+        for ((image, &(target_h, target_w)), dst_slot) in images
+            .iter()
+            .zip(&sizes)
+            .zip(batch.chunks_exact_mut(image_len))
+        {
+            feature_token_counts.push(self.calculate_num_tokens(image.width(), image.height())?);
+            if image.color().has_alpha() {
+                let rgb = composite_over_white_rgb(image);
+                let (src_w, src_h) = rgb.dimensions();
+                resize_inter_area_f32_rgb_into_chw(
+                    &rgb.as_raw()[..3 * src_w as usize * src_h as usize],
+                    src_w,
+                    src_h,
+                    target_w as u32,
+                    target_h as u32,
+                    self.mistral_common_norm,
+                    dst_slot,
+                    plane,
+                    max_width,
+                )?;
+            } else {
+                let (src_w, src_h, rgb) = rgb_bytes(image);
+                resize_inter_area_f32_rgb_into_chw(
+                    &rgb,
+                    src_w as u32,
+                    src_h as u32,
+                    target_w as u32,
+                    target_h as u32,
+                    self.mistral_common_norm,
+                    dst_slot,
+                    plane,
+                    max_width,
+                )?;
+            }
+        }
+
+        let shape = (batch_size, 3, max_height, max_width);
+        let encoder_input = EncoderInput::from(
+            Array4::from_shape_vec(shape, batch)
+                .map_err(|e| TransformError::ShapeError(e.to_string()))?,
+        );
+        let image_sizes = sizes
+            .iter()
+            .flat_map(|(h, w)| [*h as i64, *w as i64])
+            .collect();
+        Ok(
+            PreprocessedEncoderInputs::new(encoder_input, feature_token_counts, original_sizes)
+                .with_extra(
+                    "image_sizes",
+                    ModelSpecificValue::int_2d(image_sizes, batch_size, 2),
+                ),
+        )
+    }
+
     /// One image's RGB bytes at its size behind its resize. An image already
     /// at its target size passes through, as the reference's resize does.
     fn resized<'a>(&self, image: &'a DynamicImage) -> Result<Cow<'a, [u8]>, TransformError> {
         let (width, height, rgb) = rgb_bytes(image);
-        let (target_h, target_w) = self.get_resize_output_size(height as u32, width as u32);
+        let (target_h, target_w) = self.get_resize_output_size(height as u32, width as u32)?;
         if (width, height) == (target_w as usize, target_h as usize) {
             return Ok(rgb);
         }
@@ -546,6 +754,12 @@ impl PixtralProcessor {
                 .into_raw(),
         ))
     }
+}
+
+/// Rounds `dim.max(1)` up to a multiple of `patch` (`patch > 0`), or `None` on `u32` overflow.
+fn checked_ceil_multiple(dim: u32, patch: u32) -> Option<u32> {
+    let tokens = (dim.max(1) - 1) / patch + 1;
+    tokens.checked_mul(patch)
 }
 
 /// Validates the byte arithmetic and allocation layout of a
@@ -575,6 +789,29 @@ fn validated_wire_layout(
         )));
     }
     Ok((plane, image_bytes, total))
+}
+
+/// Validates `[batch_size, 3, height, width]` F32 layout, returning `(plane, image_len, total)`.
+fn validated_f32_layout(
+    batch_size: usize,
+    height: usize,
+    width: usize,
+) -> Result<(usize, usize, usize), TransformError> {
+    let plane = height
+        .checked_mul(width)
+        .ok_or_else(|| TransformError::ReserveRefused("pixtral f32 plane overflow".to_string()))?;
+    let image_len = plane.checked_mul(3).ok_or_else(|| {
+        TransformError::ReserveRefused("pixtral f32 image size overflow".to_string())
+    })?;
+    let total = batch_size
+        .checked_mul(image_len)
+        .ok_or_else(|| TransformError::ReserveRefused("pixtral f32 length overflow".to_string()))?;
+    if Layout::array::<f32>(total).is_err() {
+        return Err(TransformError::ReserveRefused(format!(
+            "pixtral f32 layout overflow ({total} elements)"
+        )));
+    }
+    Ok((plane, image_len, total))
 }
 
 /// Returns `true` when `images.len() >= 2` and any trailing image
@@ -651,6 +888,184 @@ fn append_planes_direct(
     }
 }
 
+#[derive(Clone, Copy)]
+enum PlanesFormula<'a> {
+    Bf16(&'a PatchFormula),
+    F32(F32PlanesFormula),
+}
+
+impl PlanesFormula<'_> {
+    #[inline]
+    fn write_planes(self, dst: &mut [u8], rgb: &[u8]) {
+        match self {
+            Self::Bf16(formula) => formula.write_planes(dst, rgb),
+            Self::F32(formula) => formula.write_planes(dst, rgb),
+        }
+    }
+}
+
+/// Interleaved-RGB to planar `float32` writer of `(v * scale - offset) / divisor`, dropping
+/// the multiply when `scale == 1.0`, made only where `F32Formula` reproduces `table_f32`.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[derive(Debug, Clone, Copy)]
+struct F32PlanesFormula(F32Formula);
+
+#[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+#[derive(Debug, Clone, Copy)]
+enum F32PlanesFormula {}
+
+impl F32PlanesFormula {
+    fn write_planes(self, dst: &mut [u8], rgb: &[u8]) {
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        {
+            let (scale, offset, divisor) = self.0.params();
+            write_f32_planes_fused(dst, rgb, scale, offset, divisor);
+        }
+        #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+        {
+            let _ = (dst, rgb);
+            match self {}
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[multiversion::multiversion(targets("x86_64+avx2"))]
+fn write_f32_planes_fused(
+    dst: &mut [u8],
+    rgb: &[u8],
+    scale: f32,
+    offset: [f32; 3],
+    divisor: [f32; 3],
+) {
+    kernel_or_plain!(
+        write_f32_planes_avx2(dst, rgb, scale, offset, divisor),
+        write_f32_planes_scalar(dst, rgb, scale, offset, divisor)
+    );
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[target_feature(enable = "avx2")]
+fn write_f32_planes_avx2(
+    dst: &mut [u8],
+    rgb: &[u8],
+    scale: f32,
+    offset: [f32; 3],
+    divisor: [f32; 3],
+) {
+    if scale == 1.0 {
+        write_f32_planes_loop::<true>(dst, rgb, scale, offset, divisor);
+    } else {
+        write_f32_planes_loop::<false>(dst, rgb, scale, offset, divisor);
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[inline]
+#[target_feature(enable = "avx2")]
+fn write_f32_planes_loop<const UNIT_SCALE: bool>(
+    dst: &mut [u8],
+    rgb: &[u8],
+    scale: f32,
+    offset: [f32; 3],
+    divisor: [f32; 3],
+) {
+    use core::arch::x86_64::_mm256_set1_ps;
+
+    use crate::pixel_convert::avx2::f32_words;
+
+    let pixels = rgb.len() / 3;
+    let plane_bytes = pixels * 4;
+    assert!(
+        rgb.len() == pixels * 3 && dst.len() == 3 * plane_bytes,
+        "float32 plane slices disagree with interleaved RGB length"
+    );
+    if dst.is_empty() {
+        return;
+    }
+    let (r_dst, rest) = dst.split_at_mut(plane_bytes);
+    let (g_dst, b_dst) = rest.split_at_mut(plane_bytes);
+    let sc = _mm256_set1_ps(if UNIT_SCALE { 1.0 } else { scale });
+    let off = offset.map(|v| _mm256_set1_ps(v));
+    let div = divisor.map(|v| _mm256_set1_ps(v));
+
+    let (rgb_chunks, rgb_tail) = rgb.as_chunks::<48>();
+    #[cfg(test)]
+    tests::record_road(|v| v.f32_avx2_blocks += rgb_chunks.len());
+    let (r_chunks, r_tail) = r_dst.as_chunks_mut::<64>();
+    let (g_chunks, g_tail) = g_dst.as_chunks_mut::<64>();
+    let (b_chunks, b_tail) = b_dst.as_chunks_mut::<64>();
+
+    for (((chunk, ro), go), bo) in rgb_chunks
+        .iter()
+        .zip(r_chunks.iter_mut())
+        .zip(g_chunks.iter_mut())
+        .zip(b_chunks.iter_mut())
+    {
+        let [r, g, b] = deinterleave16(*chunk);
+        *ro = f32_words(r, sc, off[0], div[0]);
+        *go = f32_words(g, sc, off[1], div[1]);
+        *bo = f32_words(b, sc, off[2], div[2]);
+    }
+    if !rgb_tail.is_empty() {
+        write_f32_planes_split(
+            [r_tail, g_tail, b_tail],
+            rgb_tail.as_chunks::<3>().0,
+            scale,
+            offset,
+            divisor,
+        );
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[inline]
+fn write_f32_planes_split(
+    planes: [&mut [u8]; 3],
+    pixels: &[[u8; 3]],
+    scale: f32,
+    offset: [f32; 3],
+    divisor: [f32; 3],
+) {
+    for (c, plane) in planes.into_iter().enumerate() {
+        let (off, div) = (offset[c], divisor[c]);
+        for (word, px) in plane.as_chunks_mut::<4>().0.iter_mut().zip(pixels) {
+            let v = if scale == 1.0 {
+                f32::from(px[c])
+            } else {
+                f32::from(px[c]) * scale
+            };
+            *word = ((v - off) / div).to_le_bytes();
+        }
+    }
+}
+
+// Required by kernel_or_plain! and called by unit tests; no production build reaches it.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+fn write_f32_planes_scalar(
+    dst: &mut [u8],
+    rgb: &[u8],
+    scale: f32,
+    offset: [f32; 3],
+    divisor: [f32; 3],
+) {
+    let pixels = rgb.len() / 3;
+    let plane_bytes = pixels * 4;
+    assert!(
+        rgb.len() == pixels * 3 && dst.len() == 3 * plane_bytes,
+        "float32 plane slices disagree with interleaved RGB length"
+    );
+    let (r_dst, rest) = dst.split_at_mut(plane_bytes);
+    let (g_dst, b_dst) = rest.split_at_mut(plane_bytes);
+    write_f32_planes_split(
+        [r_dst, g_dst, b_dst],
+        rgb.as_chunks::<3>().0,
+        scale,
+        offset,
+        divisor,
+    );
+}
+
 #[inline]
 fn append_writer_plane<W: StripWriter>(
     wire: &mut Vec<u8>,
@@ -675,7 +1090,7 @@ impl VisionPreProcessor for PixtralProcessor {
     /// floats ([`EncoderInput::F32`]) and such a destination has no bytes to
     /// take for it.
     fn emits_pixel_bytes(&self) -> bool {
-        true
+        matches!(self.backend, PixtralBackend::HuggingFace)
     }
 
     fn default_mean(&self) -> [f64; 3] {
@@ -690,6 +1105,9 @@ impl VisionPreProcessor for PixtralProcessor {
         &self,
         images: &[&DynamicImage],
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        if self.backend == PixtralBackend::MistralCommon {
+            return self.preprocess_mistral_common(images);
+        }
         TransformError::if_empty(images)?;
 
         // Every image's size behind its resize, read ahead of the pixel work:
@@ -698,10 +1116,12 @@ impl VisionPreProcessor for PixtralProcessor {
         let sizes: Vec<_> = images
             .iter()
             .map(|image| self.resized_size(image))
-            .collect();
+            .collect::<Result<_, _>>()?;
         let max_height = sizes.iter().map(|(h, _)| *h).max().unwrap_or(0);
         let max_width = sizes.iter().map(|(_, w)| *w).max().unwrap_or(0);
-        let plane = max_height * max_width;
+        let plane = max_height
+            .checked_mul(max_width)
+            .ok_or_else(|| TransformError::ReserveRefused("pixtral plane overflow".to_string()))?;
         let batch_size = images.len();
         let original_sizes = images
             .iter()
@@ -739,6 +1159,12 @@ impl VisionPreProcessor for PixtralProcessor {
             // padding is 0.0, a value no byte maps to. The batch is the
             // floats: every byte through the table a float destination would
             // apply, 0.0 beyond each image's own grid.
+            let (_plane, image_len, total) =
+                validated_f32_layout(batch_size, max_height, max_width)?;
+            let mut batch = scratch::try_take_f32_cap(total).map_err(|e| {
+                TransformError::ReserveRefused(format!("cannot reserve pixtral f32 output: {e}"))
+            })?;
+            batch.resize(total, 0.0);
             let mut planes = Vec::with_capacity(batch_size);
             for image in images {
                 planes.push(self.planes_of(image)?);
@@ -746,9 +1172,8 @@ impl VisionPreProcessor for PixtralProcessor {
                     .push(self.calculate_num_tokens(image.width(), image.height())?);
             }
             let table = norm.table_f32();
-            let mut batch = scratch::take_f32(batch_size * 3 * plane);
             for ((image_planes, (height, width)), image) in
-                planes.iter().zip(batch.chunks_exact_mut(3 * plane))
+                planes.iter().zip(batch.chunks_exact_mut(image_len))
             {
                 let channels = image_planes
                     .chunks_exact(height * width)
@@ -788,17 +1213,27 @@ impl VisionPreProcessor for PixtralProcessor {
         images: &[&DynamicImage],
         dtype: EncoderDtype,
     ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
+        if self.backend == PixtralBackend::MistralCommon {
+            return None;
+        }
         self.preprocess_into_wire(images, dtype)
     }
 
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {
-        let (target_h, target_w) = self.get_resize_output_size(height, width);
+        let (target_h, target_w) = self.get_resize_output_size(height, width)?;
+        if self.backend == PixtralBackend::MistralCommon {
+            check_inter_area_cell(width, height, target_w, target_h)?;
+        }
         let patch_size = self.patch_size;
 
         // Number of tokens = num_patches_h * num_patches_w
-        let num_patches_h = target_h / patch_size;
-        let num_patches_w = target_w / patch_size;
-        Ok((num_patches_h * num_patches_w) as usize)
+        let num_patches_h = (target_h / patch_size) as usize;
+        let num_patches_w = (target_w / patch_size) as usize;
+        num_patches_h.checked_mul(num_patches_w).ok_or_else(|| {
+            TransformError::ShapeError(format!(
+                "Pixtral token count {num_patches_h}x{num_patches_w} overflows usize"
+            ))
+        })
     }
 
     fn model_name(&self) -> &'static str {
@@ -830,6 +1265,8 @@ mod tests {
         pub(super) direct: usize,
         pub(super) striped: usize,
         pub(super) append_striped: usize,
+        pub(super) f32_fused: usize,
+        pub(super) f32_avx2_blocks: usize,
     }
 
     thread_local! {
@@ -838,6 +1275,8 @@ mod tests {
                 direct: 0,
                 striped: 0,
                 append_striped: 0,
+                f32_fused: 0,
+                f32_avx2_blocks: 0,
             })
         };
     }
@@ -885,7 +1324,7 @@ mod tests {
 
         // Small image that doesn't need resizing - just pad to patch boundary
         // 100x100 -> patches: ceil(100/16) = 7, output: 7*16 = 112
-        let (h, w) = processor.get_resize_output_size(100, 100);
+        let (h, w) = processor.get_resize_output_size(100, 100).unwrap();
         assert_eq!((h, w), (112, 112));
     }
 
@@ -898,7 +1337,7 @@ mod tests {
         // scaled: 2048/2 = 1024, 1024/2 = 512
         // patches h: ceil(1024/16) = 64, patches w: ceil(512/16) = 32
         // output: 64*16 = 1024, 32*16 = 512
-        let (h, w) = processor.get_resize_output_size(2048, 1024);
+        let (h, w) = processor.get_resize_output_size(2048, 1024).unwrap();
         assert_eq!((h, w), (1024, 512));
     }
 
@@ -911,7 +1350,7 @@ mod tests {
         // No resize needed
         // patches h: ceil(1024/16) = 64, patches w: ceil(768/16) = 48
         // output: 64*16 = 1024, 48*16 = 768
-        let (h, w) = processor.get_resize_output_size(1024, 768);
+        let (h, w) = processor.get_resize_output_size(1024, 768).unwrap();
         assert_eq!((h, w), (1024, 768));
     }
 
@@ -1524,11 +1963,29 @@ mod tests {
         let bright = DynamicImage::ImageRgb8(RgbImage::from_pixel(256, 256, Rgb([255, 254, 253])));
         let small_dark = DynamicImage::ImageRgb8(RgbImage::from_pixel(48, 48, Rgb([1, 2, 3])));
         let odd_dark = DynamicImage::ImageRgb8(RgbImage::from_pixel(112, 80, Rgb([4, 5, 6])));
-        for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
+        let mut stale_dtypes = vec![EncoderDtype::BFloat16, EncoderDtype::Float32];
+        if f16c_kernel_runs() {
+            stale_dtypes.push(EncoderDtype::Float16);
+        }
+        for dtype in stale_dtypes {
+            WIRE_STRIP_SCRATCH.with(|c| c.borrow_mut().clear());
             let _ = default_proc
                 .preprocess_wire(&[&bright], dtype)
                 .unwrap()
                 .unwrap();
+            let scratch_len = WIRE_STRIP_SCRATCH.with(|c| c.borrow().len());
+            let want_scratch_len = if (dtype == EncoderDtype::BFloat16
+                && default_proc.bf16_formula.is_some())
+                || (dtype == EncoderDtype::Float32 && default_proc.f32_planes.is_some())
+            {
+                0
+            } else {
+                3 * WIRE_STRIP_PIXELS
+            };
+            assert_eq!(
+                scratch_len, want_scratch_len,
+                "{dtype} strip scratch len after 256x256 bright image"
+            );
             for (label, img) in [("48x48 dark", &small_dark), ("112x80 dark", &odd_dark)] {
                 let expected = default_proc
                     .preprocess(&[img])
@@ -1672,7 +2129,9 @@ mod tests {
                 );
                 let want_scratch = if want_append == 1 {
                     max_scratch
-                } else if dtype == EncoderDtype::BFloat16 && unit_proc.bf16_formula.is_some() {
+                } else if (dtype == EncoderDtype::BFloat16 && unit_proc.bf16_formula.is_some())
+                    || (dtype == EncoderDtype::Float32 && unit_proc.f32_planes.is_some())
+                {
                     0
                 } else {
                     max_scratch
@@ -1720,6 +2179,515 @@ mod tests {
                 })
                 .join()
                 .expect("sequential growth thread");
+        });
+    }
+
+    fn f32_fused_runs() -> bool {
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        {
+            std::arch::is_x86_feature_detected!("avx2")
+        }
+        #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+        {
+            false
+        }
+    }
+
+    fn f32_planes_from_table(
+        norm: &PixelNorm,
+        table: &[[f32; 256]; 3],
+    ) -> Option<F32PlanesFormula> {
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        {
+            F32Formula::for_table(norm, table).map(F32PlanesFormula)
+        }
+        #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+        {
+            let _ = (norm, table);
+            None
+        }
+    }
+
+    #[test]
+    fn pixtral_f32_fused_planes_matches_reference_at_every_byte_lane_and_tail() {
+        let ref_planes = |rgb: &[u8], norm: &PixelNorm| -> Vec<u8> {
+            let pixels = rgb.len() / 3;
+            let mut out = vec![0u8; pixels * 3 * 4];
+            for c in 0..3 {
+                let plane = &mut out[c * pixels * 4..(c + 1) * pixels * 4];
+                for (i, px) in rgb.as_chunks::<3>().0.iter().enumerate() {
+                    let v = (f32::from(px[c]) * norm.scale - norm.offset[c]) / norm.divisor[c];
+                    plane[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            out
+        };
+
+        let clip_cfg = checkpoint_config();
+        let mut scaled_cfg = checkpoint_config();
+        scaled_cfg.do_normalize = Some(false);
+        scaled_cfg.rescale_factor = Some(0.5 / 255.0);
+        let mut no_norm_cfg = checkpoint_config();
+        no_norm_cfg.do_normalize = Some(false);
+        let mut scaled_norm_cfg = checkpoint_config();
+        scaled_norm_cfg.rescale_factor = Some(0.3 / 255.0);
+        let mut half_mean_cfg = checkpoint_config();
+        half_mean_cfg.image_mean = Some(vec![0.5, 0.5, 0.5]);
+        half_mean_cfg.image_std = Some(vec![0.5, 0.5, 0.5]);
+
+        let clip_norm = pixel_norm(&clip_cfg, DEFAULT_IMAGE_MEAN, DEFAULT_IMAGE_STD, 1);
+        let scaled_norm = pixel_norm(&scaled_cfg, DEFAULT_IMAGE_MEAN, DEFAULT_IMAGE_STD, 1);
+        let default_clip_norm = pixel_norm(
+            &PreProcessorConfig::default(),
+            DEFAULT_IMAGE_MEAN,
+            DEFAULT_IMAGE_STD,
+            1,
+        );
+        let no_norm_1_255 = pixel_norm(&no_norm_cfg, DEFAULT_IMAGE_MEAN, DEFAULT_IMAGE_STD, 1);
+        let clip_scaled_03_255 =
+            pixel_norm(&scaled_norm_cfg, DEFAULT_IMAGE_MEAN, DEFAULT_IMAGE_STD, 1);
+        let half_mean_std = pixel_norm(&half_mean_cfg, DEFAULT_IMAGE_MEAN, DEFAULT_IMAGE_STD, 1);
+        let non_unit_nonzero_offset = PixelNorm {
+            scale: 0.3_f32,
+            offset: DEFAULT_IMAGE_MEAN.map(|v| (v * 255.0) as f32),
+            divisor: DEFAULT_IMAGE_STD.map(|v| v as f32),
+            channel_block: 1,
+        };
+        assert_ne!(
+            scaled_norm.scale, 1.0,
+            "scaled_cfg must exercise non-unit scale"
+        );
+
+        let has_avx2 = f32_fused_runs();
+        let want_fused = usize::from(has_avx2);
+
+        for (label, norm) in [
+            ("clip_unit_scale", clip_norm),
+            ("non_unit_scale", scaled_norm),
+            ("default_clip", default_clip_norm),
+            ("no_normalize_1_255", no_norm_1_255),
+            ("clip_scaled_03_255", clip_scaled_03_255),
+            ("half_mean_std", half_mean_std),
+            ("non_unit_scale_nonzero_offset", non_unit_nonzero_offset),
+        ] {
+            let table = norm.table_f32();
+            let formula = f32_planes_from_table(&norm, &table);
+            assert_eq!(
+                formula.is_some(),
+                has_avx2,
+                "{label}: reproducing verdict must match AVX2 availability"
+            );
+
+            // Every lane position 0..16 with distinct per-channel values across all 256 bytes.
+            for shift in 0..16usize {
+                let pixels = 256 + shift;
+                let mut rgb = Vec::with_capacity(pixels * 3);
+                for i in 0..pixels {
+                    let v = ((i + 256 - shift) & 0xff) as u8;
+                    rgb.extend_from_slice(&[v, v ^ 0x55, 255u8.wrapping_sub(v)]);
+                }
+                let expected = ref_planes(&rgb, &norm);
+                if let Some(f) = formula {
+                    let before_blocks = wire_road_counts().f32_avx2_blocks;
+                    let mut got = vec![0xA5u8; expected.len()];
+                    f.write_planes(&mut got, &rgb);
+                    assert_eq!(
+                        wire_road_counts().f32_avx2_blocks - before_blocks,
+                        pixels / 16,
+                        "{label}: AVX2 block count for lane shift {shift}"
+                    );
+                    assert_eq!(got, expected, "{label}: lane shift {shift}");
+                }
+                #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+                {
+                    let before_blocks = wire_road_counts().f32_avx2_blocks;
+                    let mut scalar = vec![0xA5u8; expected.len()];
+                    write_f32_planes_scalar(
+                        &mut scalar,
+                        &rgb,
+                        norm.scale,
+                        norm.offset,
+                        norm.divisor,
+                    );
+                    assert_eq!(
+                        wire_road_counts().f32_avx2_blocks,
+                        before_blocks,
+                        "{label}: plain writer must not count AVX2 blocks (shift {shift})"
+                    );
+                    assert_eq!(scalar, expected, "{label}: scalar lane shift {shift}");
+                }
+            }
+
+            // Every tail remainder 0..16 across 0..=33, plus the 48-pixel boundary.
+            for pixels in (0..=33usize).chain([47, 48, 49]) {
+                let mut rgb = Vec::with_capacity(pixels * 3);
+                for i in 0..pixels {
+                    let v = ((i * 29 + 7) & 0xff) as u8;
+                    rgb.extend_from_slice(&[v, v.wrapping_mul(3).wrapping_add(11), 255 - v]);
+                }
+                let expected = ref_planes(&rgb, &norm);
+                if let Some(f) = formula {
+                    let mut got = vec![0xA5u8; expected.len()];
+                    f.write_planes(&mut got, &rgb);
+                    assert_eq!(got, expected, "{label}: pixels={pixels}");
+                }
+            }
+
+            // One-field-at-a-time guard rejections with each mutated norm's own `table_f32()`.
+            if has_avx2 {
+                let mut bad_table = table;
+                bad_table[1][127] = f32::from_bits(bad_table[1][127].to_bits() ^ 1);
+                assert!(
+                    f32_planes_from_table(&norm, &bad_table).is_none(),
+                    "{label}: 1-ULP table mismatch must decline"
+                );
+
+                for (tag, bad_s) in [("NaN", f32::NAN), ("inf", f32::INFINITY)] {
+                    let mut bad_scale = norm;
+                    bad_scale.scale = bad_s;
+                    assert!(
+                        f32_planes_from_table(&bad_scale, &bad_scale.table_f32()).is_none(),
+                        "{label}: non-finite scale ({tag}) must decline"
+                    );
+                }
+
+                for ch in 0..3 {
+                    let mut bad_off = norm;
+                    bad_off.offset[ch] = f32::INFINITY;
+                    assert!(
+                        f32_planes_from_table(&bad_off, &bad_off.table_f32()).is_none(),
+                        "{label} ch={ch}: non-finite offset must decline"
+                    );
+
+                    let mut bad_div_zero = norm;
+                    bad_div_zero.divisor[ch] = 0.0;
+                    assert!(
+                        f32_planes_from_table(&bad_div_zero, &bad_div_zero.table_f32()).is_none(),
+                        "{label} ch={ch}: zero divisor must decline"
+                    );
+
+                    let mut bad_div_nan = norm;
+                    bad_div_nan.divisor[ch] = f32::NAN;
+                    assert!(
+                        f32_planes_from_table(&bad_div_nan, &bad_div_nan.table_f32()).is_none(),
+                        "{label} ch={ch}: NaN divisor must decline"
+                    );
+                }
+            }
+        }
+
+        // Exercise `scale != 1.0` end-to-end through `PixtralProcessor::preprocess_wire`.
+        scaled_cfg.patch_size = Some(PatchSize {
+            height: Some(1),
+            width: Some(1),
+        });
+        let scaled_proc = PixtralProcessor::from_preprocessor_config(&scaled_cfg);
+        let scaled_img = lcg_rgb_image(161, 145, 59);
+        let before = wire_road_counts();
+        let scaled_got = scaled_proc
+            .preprocess_wire(&[&scaled_img], EncoderDtype::Float32)
+            .expect("non-unit-scale f32 one-pass")
+            .expect("non-unit-scale f32 ok")
+            .encoder_input
+            .write_as(EncoderDtype::Float32);
+        assert_eq!(
+            wire_road_counts().f32_fused - before.f32_fused,
+            want_fused,
+            "non-unit-scale preprocess_wire road count"
+        );
+        assert_eq!(
+            scaled_got,
+            scaled_proc
+                .preprocess(&[&scaled_img])
+                .expect("non-unit-scale two-pass")
+                .encoder_input
+                .write_as(EncoderDtype::Float32),
+            "non-unit-scale preprocess_wire bytes"
+        );
+    }
+
+    #[test]
+    fn pixtral_f32_fused_road_selection_and_fallbacks() {
+        let mut unit_cfg = checkpoint_config();
+        unit_cfg.size = Some(HashMap::from([("longest_edge".to_string(), 16_384)]));
+        unit_cfg.patch_size = Some(PatchSize {
+            height: Some(1),
+            width: Some(1),
+        });
+        let unit_proc = PixtralProcessor::from_preprocessor_config(&unit_cfg);
+        let default_proc = PixtralProcessor::from_preprocessor_config(&checkpoint_config());
+        let want_fused = usize::from(f32_fused_runs());
+
+        let big = lcg_rgb_image(336, 336, 17);
+        let before = wire_road_counts();
+        let got = default_proc
+            .preprocess_wire(&[&big], EncoderDtype::Float32)
+            .expect("f32 one-pass")
+            .expect("f32 ok")
+            .encoder_input
+            .write_as(EncoderDtype::Float32);
+        let after = wire_road_counts();
+        assert_eq!(after.f32_fused - before.f32_fused, want_fused);
+        assert_eq!(
+            got,
+            default_proc
+                .preprocess(&[&big])
+                .expect("two-pass")
+                .encoder_input
+                .write_as(EncoderDtype::Float32)
+        );
+
+        // Threshold 1: exact `WIRE_STRIP_PIXELS` (8,192x1) stays on append; +1 (8,193x1) enters fused.
+        let at_strip = lcg_rgb_image(WIRE_STRIP_PIXELS as u32, 1, 21);
+        let before = wire_road_counts();
+        let _ = unit_proc
+            .preprocess_wire(&[&at_strip], EncoderDtype::Float32)
+            .expect("f32 at strip")
+            .expect("ok");
+        assert_eq!(
+            wire_road_counts().f32_fused - before.f32_fused,
+            0,
+            "8192x1 must stay on append road"
+        );
+        assert_eq!(
+            wire_road_counts().f32_avx2_blocks - before.f32_avx2_blocks,
+            0,
+            "8192x1 must process 0 AVX2 fused blocks"
+        );
+
+        let over_strip = lcg_rgb_image((WIRE_STRIP_PIXELS + 1) as u32, 1, 23);
+        let before = wire_road_counts();
+        let got_over = unit_proc
+            .preprocess_wire(&[&over_strip], EncoderDtype::Float32)
+            .expect("f32 over strip")
+            .expect("ok")
+            .encoder_input
+            .write_as(EncoderDtype::Float32);
+        let after = wire_road_counts();
+        assert_eq!(
+            after.f32_fused - before.f32_fused,
+            want_fused,
+            "8193x1 must enter pooled f32_fused road"
+        );
+        assert_eq!(
+            after.f32_avx2_blocks - before.f32_avx2_blocks,
+            if f32_fused_runs() { 512 } else { 0 },
+            "8193x1 must run 512 AVX2 16-pixel blocks when runtime AVX2 dispatch is active"
+        );
+        assert_eq!(
+            got_over,
+            unit_proc
+                .preprocess(&[&over_strip])
+                .expect("two-pass over strip")
+                .encoder_input
+                .write_as(EncoderDtype::Float32),
+            "8193x1 bytes"
+        );
+
+        // Threshold 2: `total < APPEND_WIRE_MAX_BYTES` with `plane <= WIRE_STRIP_PIXELS`.
+        // 5 * 4,369 * 12 = 262,140 B (< 256 KiB); 6 * 3,641 * 12 = 262,152 B (>= 256 KiB).
+        let under_cap = lcg_rgb_image(4_369, 1, 27);
+        let before = wire_road_counts();
+        let _ = unit_proc
+            .preprocess_wire(&[&under_cap; 5], EncoderDtype::Float32)
+            .expect("f32 under 256 KiB")
+            .expect("ok");
+        assert_eq!(
+            wire_road_counts().f32_fused - before.f32_fused,
+            0,
+            "262,140 B batch must stay on append road"
+        );
+
+        let at_cap = lcg_rgb_image(3_641, 1, 29);
+        let before = wire_road_counts();
+        let got_cap = unit_proc
+            .preprocess_wire(&[&at_cap; 6], EncoderDtype::Float32)
+            .expect("f32 over 256 KiB")
+            .expect("ok")
+            .encoder_input
+            .write_as(EncoderDtype::Float32);
+        assert_eq!(
+            wire_road_counts().f32_fused - before.f32_fused,
+            want_fused,
+            "262,152 B batch must enter pooled f32_fused road"
+        );
+        assert_eq!(
+            got_cap,
+            unit_proc
+                .preprocess(&[&at_cap; 6])
+                .expect("two-pass over 256 KiB")
+                .encoder_input
+                .write_as(EncoderDtype::Float32),
+            "262,152 B batch bytes"
+        );
+
+        // Multi-image same-size batch exercises the trailing-images loop with odd width tail.
+        let b1 = lcg_rgb_image(161, 145, 31);
+        let b2 = lcg_rgb_image(161, 145, 37);
+        let before = wire_road_counts();
+        let got_batch = unit_proc
+            .preprocess_wire(&[&b1, &b2], EncoderDtype::Float32)
+            .expect("batch f32")
+            .expect("ok")
+            .encoder_input
+            .write_as(EncoderDtype::Float32);
+        assert_eq!(wire_road_counts().f32_fused - before.f32_fused, want_fused);
+        assert_eq!(
+            got_batch,
+            unit_proc
+                .preprocess(&[&b1, &b2])
+                .expect("two-pass batch")
+                .encoder_input
+                .write_as(EncoderDtype::Float32)
+        );
+
+        // Non-Float32 wires, small append Float32 images, and MistralCommon must not enter f32_fused.
+        for dtype in [
+            EncoderDtype::BFloat16,
+            EncoderDtype::Float16,
+            EncoderDtype::Uint8,
+        ] {
+            let before = wire_road_counts();
+            let _ = default_proc.preprocess_wire(&[&big], dtype);
+            assert_eq!(
+                wire_road_counts().f32_fused - before.f32_fused,
+                0,
+                "{dtype} must not enter f32_fused"
+            );
+        }
+        for (label, img) in [
+            ("48x48", lcg_rgb_image(48, 48, 41)),
+            ("15x1", lcg_rgb_image(15, 1, 43)),
+        ] {
+            let before = wire_road_counts();
+            let _ = unit_proc.preprocess_wire(&[&img], EncoderDtype::Float32);
+            assert_eq!(
+                wire_road_counts().f32_fused - before.f32_fused,
+                0,
+                "{label} must not enter f32_fused"
+            );
+        }
+        let mut mistral_cfg = checkpoint_config();
+        mistral_cfg.image_processor_type = Some(MISTRAL_COMMON_IMAGE_PROCESSOR_TYPE.to_string());
+        let mistral_proc = PixtralProcessor::from_preprocessor_config(&mistral_cfg);
+        let before = wire_road_counts();
+        assert!(mistral_proc
+            .preprocess_wire(&[&big], EncoderDtype::Float32)
+            .is_none());
+        assert_eq!(
+            wire_road_counts().f32_fused - before.f32_fused,
+            0,
+            "MistralCommon must not enter f32_fused"
+        );
+
+        // Zero divisor declines `F32PlanesFormula` and falls back to `write_wire_images_striped`.
+        let mut zero_std_cfg = checkpoint_config();
+        zero_std_cfg.image_std = Some(vec![0.0, 0.26130258, 0.27577711]);
+        let zero_std_proc = PixtralProcessor::from_preprocessor_config(&zero_std_cfg);
+        assert!(zero_std_proc.f32_planes.is_none());
+        let before = wire_road_counts();
+        let fallback_got = zero_std_proc
+            .preprocess_wire(&[&big], EncoderDtype::Float32)
+            .expect("fallback f32")
+            .expect("ok")
+            .encoder_input
+            .write_as(EncoderDtype::Float32);
+        let after = wire_road_counts();
+        assert_eq!(after.f32_fused - before.f32_fused, 0);
+        assert_eq!(after.striped - before.striped, 1);
+        assert_eq!(
+            fallback_got,
+            zero_std_proc
+                .preprocess(&[&big])
+                .expect("two-pass zero-std")
+                .encoder_input
+                .write_as(EncoderDtype::Float32)
+        );
+    }
+
+    #[test]
+    fn pixtral_f32_fused_overwrites_dirty_pool_buffer_completely() {
+        static DIRTY_F32_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        let mut unit_cfg = checkpoint_config();
+        unit_cfg.patch_size = Some(PatchSize {
+            height: Some(1),
+            width: Some(1),
+        });
+        let unit_proc = PixtralProcessor::from_preprocessor_config(&unit_cfg);
+        let b1 = lcg_rgb_image(161, 145, 73);
+        let b2 = lcg_rgb_image(161, 145, 79);
+        let expected1 = unit_proc
+            .preprocess(&[&b1])
+            .expect("single two-pass reference")
+            .encoder_input
+            .write_as(EncoderDtype::Float32);
+        let expected2 = unit_proc
+            .preprocess(&[&b1, &b2])
+            .expect("batch two-pass reference")
+            .encoder_input
+            .write_as(EncoderDtype::Float32);
+        let want_fused = usize::from(f32_fused_runs());
+
+        buffer_pool::with_pool(&DIRTY_F32_POOL, || {
+            let _ = DIRTY_F32_POOL.trim_if_quiet() + DIRTY_F32_POOL.trim_if_quiet();
+
+            // Single 161x145 wire is 280,140 B -> 512 KiB class; assert pool pop and pointer reuse.
+            let seeded1 = vec![0xA5u8; 1usize << 19];
+            let ptr1 = seeded1.as_ptr();
+            buffer_pool::recycle(seeded1);
+            let before = wire_road_counts();
+            let out1 = unit_proc
+                .preprocess_wire(&[&b1], EncoderDtype::Float32)
+                .expect("dirty-pool single f32")
+                .expect("ok");
+            assert_eq!(wire_road_counts().f32_fused - before.f32_fused, want_fused);
+            assert_eq!(
+                DIRTY_F32_POOL.held(),
+                0,
+                "single wire must pop seeded 512 KiB buffer"
+            );
+            let got1 = out1
+                .encoder_input
+                .into_bytes_as(EncoderDtype::Float32)
+                .expect("single f32 bytes");
+            assert_eq!(
+                got1.as_ptr(),
+                ptr1,
+                "single wire must reuse seeded dirty 512 KiB allocation"
+            );
+            assert_eq!(got1, expected1);
+            drop(got1);
+
+            // 2-image 161x145 batch wire is 560,280 B -> 1 MiB class; assert pop and pointer reuse.
+            let _ = DIRTY_F32_POOL.trim_if_quiet() + DIRTY_F32_POOL.trim_if_quiet();
+            let seeded2 = vec![0xA5u8; 1usize << 20];
+            let ptr2 = seeded2.as_ptr();
+            buffer_pool::recycle(seeded2);
+            let before = wire_road_counts();
+            let out2 = unit_proc
+                .preprocess_wire(&[&b1, &b2], EncoderDtype::Float32)
+                .expect("dirty-pool batch f32")
+                .expect("ok");
+            assert_eq!(wire_road_counts().f32_fused - before.f32_fused, want_fused);
+            assert_eq!(
+                DIRTY_F32_POOL.held(),
+                0,
+                "batch wire must pop seeded 1 MiB buffer"
+            );
+            let got2 = out2
+                .encoder_input
+                .into_bytes_as(EncoderDtype::Float32)
+                .expect("batch f32 bytes");
+            assert_eq!(
+                got2.as_ptr(),
+                ptr2,
+                "batch wire must reuse seeded dirty 1 MiB allocation"
+            );
+            assert_eq!(got2, expected2);
+            drop(got2);
+
+            let _ = DIRTY_F32_POOL.trim_if_quiet() + DIRTY_F32_POOL.trim_if_quiet();
+            assert_eq!(DIRTY_F32_POOL.held(), 0);
         });
     }
 
@@ -1861,5 +2829,366 @@ mod tests {
             &table,
         );
         assert_eq!(got, want, "non-reproducing norm keeps scalar f16 bytes");
+    }
+
+    #[test]
+    fn mistral_common_refuses_unrepresentable_f32_layout_before_resize() {
+        let img = DynamicImage::ImageRgb8(RgbImage::new(1, 1));
+        let empty = DynamicImage::ImageRgb8(RgbImage::new(16, 0));
+
+        for (label, dim) in [
+            ("1 << 30 exceeds isize::MAX (12 EiB)", 1u32 << 30),
+            ("1 << 29 exceeds physical RAM (3 EiB)", 1u32 << 29),
+        ] {
+            let tekken = format!(
+                r#"{{"image": {{"image_patch_size": {dim}, "max_image_size": {dim}, "spatial_merge_size": 1}}}}"#
+            );
+            let (_config, pp) = crate::mistral3_config_from_tekken_json(&tekken)
+                .expect("tekken parses")
+                .expect("image block present");
+            let proc = PixtralProcessor::from_preprocessor_config(&pp)
+                .with_patch_merge(1)
+                .expect("patch fits max_size");
+            proc.validate().expect("positive patch size");
+
+            for batch in [vec![&img], vec![&img, &img]] {
+                let err = proc
+                    .preprocess(&batch)
+                    .expect_err("unallocatable f32 tensor must be refused");
+                assert!(
+                    matches!(err, TransformError::ReserveRefused(_)),
+                    "{label} (batch {}): expected ReserveRefused, got {err:?}",
+                    batch.len()
+                );
+            }
+
+            let empty_err = proc
+                .preprocess(&[&empty])
+                .expect_err("empty image must be refused");
+            assert!(
+                matches!(empty_err, TransformError::ShapeError(_)),
+                "{label}: empty image keeps ShapeError ahead of layout check, got {empty_err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mistral_common_honors_rescale_and_normalize_overrides_while_keeping_default_bit_exact() {
+        let base_config =
+            |do_rescale: Option<bool>, rescale_factor: Option<f64>, do_normalize: Option<bool>| {
+                PreProcessorConfig {
+                    image_processor_type: Some(MISTRAL_COMMON_IMAGE_PROCESSOR_TYPE.to_string()),
+                    do_rescale,
+                    rescale_factor,
+                    do_normalize,
+                    image_mean: Some(DEFAULT_IMAGE_MEAN.to_vec()),
+                    image_std: Some(DEFAULT_IMAGE_STD.to_vec()),
+                    size: Some(HashMap::from([("longest_edge".to_string(), 112)])),
+                    patch_size: Some(PatchSize {
+                        height: Some(14),
+                        width: Some(14),
+                    }),
+                    ..Default::default()
+                }
+            };
+
+        let mean = [
+            DEFAULT_IMAGE_MEAN[0] as f32,
+            DEFAULT_IMAGE_MEAN[1] as f32,
+            DEFAULT_IMAGE_MEAN[2] as f32,
+        ];
+        let std = [
+            DEFAULT_IMAGE_STD[0] as f32,
+            DEFAULT_IMAGE_STD[1] as f32,
+            DEFAULT_IMAGE_STD[2] as f32,
+        ];
+
+        // Identity (28x28 -> 28x28), exact 2x downscale (224x224 -> 112x112), and zoom (20x20 -> 28x28).
+        let images = [
+            ("identity", lcg_rgb_image(28, 28, 5)),
+            ("area_fast", lcg_rgb_image(224, 224, 11)),
+            ("zoom", lcg_rgb_image(20, 20, 17)),
+        ];
+
+        let raw_proc = PixtralProcessor::from_preprocessor_config(&base_config(
+            Some(false),
+            None,
+            Some(false),
+        ));
+        let div255_only =
+            PixtralProcessor::from_preprocessor_config(&base_config(Some(true), None, Some(false)));
+        let no_rescale_norm =
+            PixtralProcessor::from_preprocessor_config(&base_config(Some(false), None, Some(true)));
+        let custom_rescale_only = PixtralProcessor::from_preprocessor_config(&base_config(
+            Some(true),
+            Some(0.5),
+            Some(false),
+        ));
+        let custom_rescale_norm = PixtralProcessor::from_preprocessor_config(&base_config(
+            Some(true),
+            Some(0.5),
+            Some(true),
+        ));
+        let default_implicit =
+            PixtralProcessor::from_preprocessor_config(&base_config(None, None, None));
+        let default_explicit = PixtralProcessor::from_preprocessor_config(&base_config(
+            Some(true),
+            Some(1.0 / 255.0),
+            Some(true),
+        ));
+
+        for (label, image) in &images {
+            let raw = raw_proc.preprocess(&[image]).unwrap();
+            let raw_vals = raw.encoder_input.as_f32();
+            let (h, w) = (raw_vals.shape()[2], raw_vals.shape()[3]);
+
+            // Identity path preserves exact u8 byte values as f32 when both are off.
+            if *label == "identity" {
+                let rgb = image.to_rgb8();
+                for y in 0..h {
+                    for x in 0..w {
+                        let px = rgb.get_pixel(x as u32, y as u32).0;
+                        for ch in 0..3 {
+                            assert_eq!(
+                                raw_vals[[0, ch, y, x]].to_bits(),
+                                f32::from(px[ch]).to_bits(),
+                                "identity raw pixel ({x},{y},{ch})"
+                            );
+                        }
+                    }
+                }
+            }
+
+            let div255 = div255_only.preprocess(&[image]).unwrap();
+            let no_rescale = no_rescale_norm.preprocess(&[image]).unwrap();
+            let mul_only = custom_rescale_only.preprocess(&[image]).unwrap();
+            let mul_norm = custom_rescale_norm.preprocess(&[image]).unwrap();
+            let def_imp = default_implicit.preprocess(&[image]).unwrap();
+            let def_exp = default_explicit.preprocess(&[image]).unwrap();
+
+            let div255_vals = div255.encoder_input.as_f32();
+            let no_rescale_vals = no_rescale.encoder_input.as_f32();
+            let mul_only_vals = mul_only.encoder_input.as_f32();
+            let mul_norm_vals = mul_norm.encoder_input.as_f32();
+            let def_imp_vals = def_imp.encoder_input.as_f32();
+            let def_exp_vals = def_exp.encoder_input.as_f32();
+
+            for ch in 0..3 {
+                for y in 0..h {
+                    for x in 0..w {
+                        let idx = [0, ch, y, x];
+                        let px = raw_vals[idx];
+                        assert_eq!(
+                            div255_vals[idx].to_bits(),
+                            (px / 255.0_f32).to_bits(),
+                            "{label}: do_normalize=false keeps exact px / 255.0"
+                        );
+                        assert_eq!(
+                            no_rescale_vals[idx].to_bits(),
+                            ((px - mean[ch]) / std[ch]).to_bits(),
+                            "{label}: do_rescale=false skips /255 before normalize"
+                        );
+                        assert_eq!(
+                            mul_only_vals[idx].to_bits(),
+                            (px * 0.5_f32).to_bits(),
+                            "{label}: custom rescale_factor=0.5 with do_normalize=false"
+                        );
+                        assert_eq!(
+                            mul_norm_vals[idx].to_bits(),
+                            (((px * 0.5_f32) - mean[ch]) / std[ch]).to_bits(),
+                            "{label}: custom rescale_factor=0.5 with do_normalize=true"
+                        );
+                        let expected_default = ((px / 255.0_f32) - mean[ch]) / std[ch];
+                        assert_eq!(
+                            def_imp_vals[idx].to_bits(),
+                            expected_default.to_bits(),
+                            "{label}: implicit default stays bit-exact"
+                        );
+                        assert_eq!(
+                            def_exp_vals[idx].to_bits(),
+                            expected_default.to_bits(),
+                            "{label}: explicit 1/255 default stays bit-exact"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mistral_common_validate_rejects_non_finite_active_rescale_factors() {
+        let cfg = |do_rescale: bool, rescale_factor: f64, do_normalize: bool| PreProcessorConfig {
+            image_processor_type: Some(MISTRAL_COMMON_IMAGE_PROCESSOR_TYPE.to_string()),
+            do_rescale: Some(do_rescale),
+            rescale_factor: Some(rescale_factor),
+            do_normalize: Some(do_normalize),
+            image_mean: Some(DEFAULT_IMAGE_MEAN.to_vec()),
+            image_std: Some(DEFAULT_IMAGE_STD.to_vec()),
+            size: Some(HashMap::from([("longest_edge".to_string(), 1540)])),
+            patch_size: Some(PatchSize {
+                height: Some(14),
+                width: Some(14),
+            }),
+            ..Default::default()
+        };
+
+        for (label, factor, do_normalize) in [
+            ("NaN", f64::NAN, false),
+            ("+inf", f64::INFINITY, false),
+            ("-inf", f64::NEG_INFINITY, true),
+            ("1e39 narrows to f32::INFINITY", 1e39, true),
+            ("2e36 overflows 255 * factor in f32", 2e36, false),
+            ("-2e36 overflows 255 * factor in f32", -2e36, false),
+            ("1e36 overflows (255 * factor - mean) / std", 1e36, true),
+        ] {
+            let proc = PixtralProcessor::from_preprocessor_config(&cfg(true, factor, do_normalize));
+            let err = proc
+                .validate()
+                .expect_err("non-finite active rescale must be refused");
+            assert!(
+                matches!(err, TransformError::ShapeError(_)),
+                "{label}: expected ShapeError, got {err:?}"
+            );
+        }
+
+        let inactive = PixtralProcessor::from_preprocessor_config(&cfg(false, 1e39, true));
+        inactive
+            .validate()
+            .expect("inactive rescale_factor with do_rescale=false must pass");
+
+        let finite = PixtralProcessor::from_preprocessor_config(&cfg(true, 0.5, true));
+        finite
+            .validate()
+            .expect("finite active rescale_factor must pass");
+    }
+
+    /// 7x1 -> 2x1 white under `INTER_AREA` `f32` rounds one ULP above `255.0`, overflowing
+    /// `rescale_factor = f32::MAX / 255.0`; both `validate()` and `preprocess()` must reject it.
+    #[test]
+    fn mistral_common_rejects_non_finite_sample_after_area_interpolation() {
+        let cfg = PreProcessorConfig {
+            image_processor_type: Some(MISTRAL_COMMON_IMAGE_PROCESSOR_TYPE.to_string()),
+            do_rescale: Some(true),
+            rescale_factor: Some(f64::from(f32::MAX / 255.0_f32)),
+            do_normalize: Some(false),
+            size: Some(HashMap::from([("longest_edge".to_string(), 2)])),
+            patch_size: Some(PatchSize {
+                height: Some(1),
+                width: Some(1),
+            }),
+            ..Default::default()
+        };
+        let proc = PixtralProcessor::from_preprocessor_config(&cfg);
+        assert!(
+            matches!(proc.validate(), Err(TransformError::ShapeError(_))),
+            "validate must refuse f32::MAX / 255.0 due to INTER_AREA rounding headroom"
+        );
+
+        let white_7x1 = DynamicImage::ImageRgb8(RgbImage::from_pixel(7, 1, Rgb([255, 255, 255])));
+        let err = proc
+            .preprocess(&[&white_7x1])
+            .expect_err("7x1 -> 2x1 white downscale with f32::MAX / 255.0 must fail");
+        assert!(
+            matches!(err, TransformError::ShapeError(_)),
+            "expected ShapeError on non-finite post-interpolation sample, got {err:?}"
+        );
+    }
+
+    /// An integer-area cell sums exactly in `f32` up to 65793 samples: 256x256 -> 1x1 white stays
+    /// exactly white, 257x257 -> 1x1 is refused, and a 1-row cell pins the bound at 65793.
+    #[test]
+    fn mistral_common_refuses_an_integer_area_cell_too_large_to_sum_exactly() {
+        let cfg = PreProcessorConfig {
+            image_processor_type: Some(MISTRAL_COMMON_IMAGE_PROCESSOR_TYPE.to_string()),
+            do_normalize: Some(false),
+            size: Some(HashMap::from([("longest_edge".to_string(), 1)])),
+            patch_size: Some(PatchSize {
+                height: Some(1),
+                width: Some(1),
+            }),
+            ..Default::default()
+        };
+        let proc = PixtralProcessor::from_preprocessor_config(&cfg);
+        let white = |side| DynamicImage::ImageRgb8(RgbImage::from_pixel(side, side, Rgb([255; 3])));
+        // The token count refuses the same size, so the router refuses it before decoding.
+        assert_eq!(proc.calculate_num_tokens(256, 256).unwrap(), 1);
+        assert!(matches!(
+            proc.calculate_num_tokens(257, 257),
+            Err(TransformError::ShapeError(_))
+        ));
+
+        let out = proc
+            .preprocess(&[&white(256)])
+            .expect("a 65536-sample cell sums exactly");
+        let one = 1.0_f32.to_le_bytes().repeat(3);
+        assert_eq!(out.encoder_input.write_as(EncoderDtype::Float32), one);
+
+        let err = proc
+            .preprocess(&[&white(257)])
+            .expect_err("a 66049-sample cell must be refused");
+        assert!(matches!(err, TransformError::ShapeError(_)), "{err:?}");
+
+        // The kernel takes any geometry, so a 1-row cell sits on the bound itself.
+        let norm = InterAreaPixelNorm {
+            rescale: InterAreaRescale::Div255,
+            normalize: None,
+        };
+        let mut out = [0.0_f32; 3];
+        for (cell, refused) in [(65_793_u32, false), (65_794, true)] {
+            let row = vec![255_u8; 3 * cell as usize];
+            let result =
+                resize_inter_area_f32_rgb_into_chw(&row, cell, 1, 1, 1, norm, &mut out, 1, 1);
+            assert_eq!(result.is_err(), refused, "{cell}-sample cell");
+        }
+    }
+
+    #[test]
+    fn pixtral_rejects_u32_overflow_in_patch_rounded_output_size() {
+        let cfg = |longest_edge: u32, patch_size: u32| PreProcessorConfig {
+            image_processor_type: Some(MISTRAL_COMMON_IMAGE_PROCESSOR_TYPE.to_string()),
+            size: Some(HashMap::from([("longest_edge".to_string(), longest_edge)])),
+            patch_size: Some(PatchSize {
+                height: Some(patch_size),
+                width: Some(patch_size),
+            }),
+            ..Default::default()
+        };
+
+        // u32::MAX = 4_294_967_295; largest multiple of 28 <= u32::MAX is 4_294_967_292.
+        for edge in [u32::MAX, u32::MAX - 2] {
+            let proc = PixtralProcessor::from_preprocessor_config(&cfg(edge, 14))
+                .with_patch_merge(2)
+                .expect("28 <= max_size");
+            assert!(
+                matches!(proc.validate(), Err(TransformError::ShapeError(_))),
+                "edge={edge}: rounded max edge overflows u32 and must be refused by validate"
+            );
+            assert!(
+                matches!(
+                    proc.get_resize_output_size(edge, 28),
+                    Err(TransformError::ShapeError(_))
+                ),
+                "edge={edge}: get_resize_output_size must return ShapeError without wrapping"
+            );
+            assert!(
+                matches!(
+                    proc.calculate_num_tokens(28, edge),
+                    Err(TransformError::ShapeError(_))
+                ),
+                "edge={edge}: calculate_num_tokens must propagate ShapeError"
+            );
+        }
+
+        // Exact multiple of 28 below u32::MAX (4_294_967_292) fits u32 when rounded.
+        let exact = PixtralProcessor::from_preprocessor_config(&cfg(u32::MAX - 3, 14))
+            .with_patch_merge(2)
+            .expect("28 <= max_size");
+        exact
+            .validate()
+            .expect("exact multiple 4_294_967_292 fits u32");
+        assert_eq!(
+            exact.get_resize_output_size(u32::MAX - 3, 28).unwrap(),
+            (u32::MAX - 3, 28)
+        );
     }
 }

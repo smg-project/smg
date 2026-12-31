@@ -25,9 +25,9 @@ use crate::{
         },
         elector::{ElectionSettings, Elector, TickOutcome},
     },
-    store::{GatewayId, LeaseRecord, LeaseState, MemoryStore, PickRecord},
+    store::{GatewayId, LeaseRecord, LeaseState, MemoryStore, PickRecord, WorkerStatus},
     tracking::lease::{Lease, LeaseId},
-    worker_host::{KvTables, Members, Objects, SentTrees},
+    worker_host::{tests::stand, KvTables, Members, Objects, SentTrees},
 };
 
 mod block_sizes;
@@ -1559,7 +1559,17 @@ fn decide_held(
     ticket: Option<u64>,
     now: Instant,
 ) -> Decision {
-    let mut frame = slot_tests::frame_for("m", id, u64::from(id));
+    decide_held_for("m", (store, objects), (gateway, term), (id, ticket), now)
+}
+
+fn decide_held_for(
+    model: &str,
+    (store, objects): (&Arc<MemoryStore>, &Objects<Members>),
+    (gateway, term): (GatewayId, u64),
+    (id, ticket): (u8, Option<u64>),
+    now: Instant,
+) -> Decision {
+    let mut frame = slot_tests::frame_for(model, id, u64::from(id));
     frame.facts.as_mut().expect("facts").priority = -1;
     frame.holds_requests = true;
     frame.ticket = ticket;
@@ -1734,4 +1744,228 @@ fn a_delayed_demotion_from_an_older_term_does_not_drain_a_newer_terms_tickets() 
         0,
         "current term demotion still drops its own held tickets"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_controller_wake_grants_a_first_fit_follower_after_starved_promotion_before_the_sweep() {
+    use crate::{
+        document::spec::Admission,
+        service::controller::{frame_loads::tests::silent, lifecycle},
+        stages::registry::StageRegistry,
+        store::Hand,
+        tracking::lease::{ReleaseReason, Said, Side},
+    };
+
+    let (_elector, store, gateways, _) = leading(GRACE);
+    let objects = slot_tests::holder(&store);
+    assert!(lifecycle::tells(&store, &objects, silent()));
+    slot_tests::ready(&store, &objects, "w0", "m", Role::Single, WireModes::HTTP);
+    slot_tests::ready(&store, &objects, "w1", "m", Role::Single, WireModes::HTTP);
+
+    let mut document = PolicySpec::preset("round_robin").expect("preset");
+    document.generation = 1;
+    let admission: Admission = serde_json::from_value(serde_json::json!({
+        "load_limits": {
+            "single": [{
+                "limit": 10,
+                "metrics": [{ "name": "sent.tokens" }],
+                "reopen_at_percent": 100,
+            }],
+        },
+        "scheduler": {
+            "retry_after_s": { "min": 1, "max": 2 },
+            "size": 8,
+            "queues": [
+                {
+                    "priority": -10,
+                    "size": 8,
+                    "timeout_ms": 100,
+                    "starvation_threshold_ms": 60,
+                    "order": "first-fit",
+                },
+                { "priority": -100, "size": 8, "timeout_ms": 1000 },
+            ],
+        },
+    }))
+    .expect("valid admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some("batch".to_owned());
+    let catalog = StageRegistry::builtin().holding_requests();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("valid spec");
+    store.apply(spec).expect("apply spec");
+    assert!(taken(&store, TERM, true));
+
+    let (stop, stopped) = watch::channel(false);
+    let mut task = JoinSet::new();
+    let sweeper = Arc::clone(&gateways);
+    task.spawn(async move { sweeper.run(stopped).await });
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+
+    let decide = |gateway: GatewayId, priority: i32, tokens: u32, id: u8| {
+        let mut frame = slot_tests::frame_for("m", id, u64::from(id));
+        let facts = frame.facts.as_mut().expect("facts");
+        facts.priority = priority;
+        facts.prompt_tokens = tokens;
+        frame.holds_requests = true;
+        let request = Checked::new(frame).expect("valid frame");
+        let now = tokio::time::Instant::now().into_std();
+        let call = slot_tests::taken_under(&request, gateway, TERM, now);
+        let (mut frames, own) = (FrameBuffers::default(), Part::default());
+        let loads = Arc::new(LoadSnapshot::default());
+        store.deciding(|world| {
+            let (decision, booked) =
+                frame_decision::decide(&store, world, &objects, &call, &mut frames, &loads, &own)
+                    .expect("engine decides");
+            let lease = filing::issue(&store, world, &objects, &call, TERM, &decision, booked)
+                .expect("store files lease");
+            (decision, lease)
+        })
+    };
+
+    let turns_a = store.with_snapshot(|world| world.front().turned_of(A));
+    let turns_b = store.with_snapshot(|world| world.front().turned_of(B));
+
+    let (_, l0a) = decide(C, -10, 5, 1);
+    let (_, l1a) = decide(C, -10, 5, 2);
+    let (_, l0b) = decide(C, -10, 5, 3);
+    let (_, l1b) = decide(C, -10, 5, 4);
+    assert!(l0a.is_some() && l1a.is_some());
+    let l0b = l0b.expect("w0 10/10");
+    let l1b = l1b.expect("w1 10/10");
+
+    let Decision::Queue(head_8) = decide(A, -10, 8, 5).0 else {
+        panic!("8-token head must queue");
+    };
+
+    tokio::time::advance(Duration::from_millis(40)).await;
+    let Decision::Queue(follower_2) = decide(B, -10, 2, 6).0 else {
+        panic!("2-token follower must queue");
+    };
+
+    tokio::time::advance(Duration::from_millis(15)).await;
+    let hand = Hand::new(C);
+    store.hand(
+        &hand,
+        l0b.id,
+        Said::Released(Some(Side::Single), ReleaseReason::Abandoned),
+    );
+    store.hand(
+        &hand,
+        l1b.id,
+        Said::Released(Some(Side::Single), ReleaseReason::Abandoned),
+    );
+    store.hand_back(hand);
+    assert!(turns_a.take().is_empty(), "8 tokens does not fit");
+    assert!(
+        turns_b.take().is_empty(),
+        "passing stopped at half timeout (50 ms)"
+    );
+
+    tokio::time::advance(Duration::from_millis(5)).await;
+    assert!(matches!(decide(D, -100, 2, 7).0, Decision::Queue(_)));
+    assert_eq!(turns_a.take(), [head_8.ticket], "head promoted at 60 ms");
+
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        turns_b.take(),
+        [follower_2.ticket],
+        "controller task must wake runnable 2-token follower off-request before the 1 s sweep"
+    );
+
+    stop.send_replace(true);
+    timeout(Duration::from_secs(5), task.join_next())
+        .await
+        .expect("task ends")
+        .expect("one task")
+        .expect("clean stop");
+}
+
+/// The table's own tick is a tenth of the grace period: four seconds here.
+#[tokio::test(start_paused = true)]
+async fn a_held_request_gets_its_turn_within_100_ms_of_a_workers_recovery() {
+    let (_elector, store, gateways, _) = leading(4 * GRACE);
+    let objects = slot_tests::holder(&store);
+    let worker = slot_tests::ready(&store, &objects, "w0", "m", Role::Single, WireModes::HTTP);
+    let status = |to| stand(&objects, &store, worker, to);
+    store
+        .apply(slot_tests::holding_requests(1))
+        .expect("apply holding spec");
+    assert!(taken(&store, TERM, true));
+    let (stop, stopped) = watch::channel(false);
+    let mut task = JoinSet::new();
+    let sweeper = Arc::clone(&gateways);
+    task.spawn(async move { sweeper.run(stopped).await });
+    tokio::time::sleep(MS).await;
+
+    status(WorkerStatus::NotReady);
+    let now = tokio::time::Instant::now().into_std();
+    let Decision::Queue(waits) = decide_held(&store, &objects, A, TERM, 1, None, now) else {
+        panic!("no worker is ready");
+    };
+    let turns = store.with_snapshot(|world| world.front().turned_of(A));
+    tokio::time::sleep(250 * MS).await;
+    assert!(turns.take().is_empty(), "no worker is ready yet");
+    status(WorkerStatus::Ready);
+    tokio::time::sleep(100 * MS).await;
+    assert_eq!(turns.take(), [waits.ticket]);
+
+    stop.send_replace(true);
+    timeout(Duration::from_secs(5), task.join_next())
+        .await
+        .expect("task ends")
+        .expect("one task")
+        .expect("clean stop");
+}
+
+/// The table's own tick is due each second here, with the tenth early check.
+#[tokio::test(start_paused = true)]
+async fn an_early_check_and_a_sweep_due_together_behind_a_reload_give_one_turn() {
+    let (_elector, store, gateways, _) = leading(GRACE);
+    let objects = slot_tests::holder(&store);
+    let ready = |name, model| {
+        slot_tests::ready(&store, &objects, name, model, Role::Single, WireModes::HTTP)
+    };
+    let (worker, idle) = (ready("w0", "m"), ready("w1", "other"));
+    let holding = |generation| {
+        let spec = slot_tests::holding_requests(generation);
+        store.apply(spec).expect("apply holding spec");
+    };
+    holding(1);
+    assert!(taken(&store, TERM, true));
+    let (stop, stopped) = watch::channel(false);
+    let mut task = JoinSet::new();
+    let sweeper = Arc::clone(&gateways);
+    task.spawn(async move { sweeper.run(stopped).await });
+    tokio::time::sleep(MS).await;
+
+    stand(&objects, &store, worker, WorkerStatus::NotReady);
+    tokio::time::sleep(950 * MS).await;
+    let now = tokio::time::Instant::now().into_std();
+    for id in [1, 2] {
+        let held = decide_held(&store, &objects, A, TERM, id, None, now);
+        assert!(matches!(held, Decision::Queue(_)), "no worker is ready");
+    }
+    let turns = store.with_snapshot(|world| world.front().turned_of(A));
+    holding(2);
+    tokio::time::sleep(60 * MS).await;
+    assert_eq!(turns.take().len(), 1, "no request has asked the list");
+    let now = tokio::time::Instant::now().into_std();
+    let other = decide_held_for("other", (&store, &objects), (A, TERM), (3, None), now);
+    let picked = other
+        .pick()
+        .and_then(|pick| pick.targets.first().map(|target| target.id));
+    assert_eq!(picked, Some(idle), "over the list that joined");
+    tokio::time::sleep(900 * MS).await;
+    assert_eq!(turns.take().len(), 0, "another model's list gives none");
+
+    stop.send_replace(true);
+    timeout(Duration::from_secs(5), task.join_next())
+        .await
+        .expect("task ends")
+        .expect("one task")
+        .expect("clean stop");
 }

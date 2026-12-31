@@ -99,7 +99,7 @@ fn a_repeat_can_compare_the_ranks_in_their_last_input_order() {
         for (rank, id) in report.loads.iter_mut().zip(order) {
             rank.dp_rank = id;
         }
-        assert_eq!(report_samples(&report, at, &mut samples), step == 0);
+        assert_eq!(report_samples(&report, at, 0, &mut samples), step == 0);
         let expected = order.map(|id| ReportSample::Rank {
             id,
             at: None,
@@ -107,7 +107,7 @@ fn a_repeat_can_compare_the_ranks_in_their_last_input_order() {
         });
         assert_eq!(samples[1..], expected);
         let storage = samples.as_ptr();
-        assert!(!report_samples(&report, at, &mut samples));
+        assert!(!report_samples(&report, at, 0, &mut samples));
         assert_eq!(samples.as_ptr(), storage);
     }
 }
@@ -555,12 +555,80 @@ fn report_samples_notices_a_verdict_exclusion_change() {
     let mut excluded = live.clone();
     excluded.verdict_excluded = true;
     let mut previous = Vec::new();
-    assert!(report_samples(&report(vec![live]), at, &mut previous));
+    assert!(report_samples(&report(vec![live]), at, 0, &mut previous));
     assert!(
-        report_samples(&report(vec![excluded.clone()]), at, &mut previous),
+        report_samples(&report(vec![excluded.clone()]), at, 0, &mut previous),
         "flipping verdict_excluded changes the sample"
     );
-    assert!(!report_samples(&report(vec![excluded]), at, &mut previous));
+    assert!(!report_samples(
+        &report(vec![excluded]),
+        at,
+        0,
+        &mut previous
+    ));
+}
+
+#[test]
+fn max_running_requires_a_complete_report() {
+    let now = Instant::now();
+    let of = |dp_rank, window| SchedulerLoadSnapshot {
+        dp_rank,
+        max_running_requests: window,
+        ..Default::default()
+    };
+
+    let four = report((0..4).map(|r| of(r, 64)).collect());
+    let row = load_row(&four, Role::Single, now, now, SignalSource::Events);
+    assert_eq!(row.max_running, 256);
+
+    let mut partial = report(vec![of(0, 64)]);
+    partial.dp_rank_count = 4;
+    let row = load_row(&partial, Role::Single, now, now, SignalSource::Events);
+    assert_eq!(
+        row.max_running, 0,
+        "one rank of four must not state a worker window"
+    );
+
+    let mut excluded = of(0, 64);
+    excluded.verdict_excluded = true;
+    let with_excluded = report(vec![excluded, of(1, 64)]);
+    let row = load_row(&with_excluded, Role::Single, now, now, SignalSource::Events);
+    assert_eq!(
+        row.max_running, 0,
+        "an excluded rank makes the report incomplete"
+    );
+
+    let narrowed = report((0..2).map(|r| of(r, 64)).collect());
+    let row = load_row(&narrowed, Role::Single, now, now, SignalSource::Events);
+    assert_eq!(row.max_running, 128);
+}
+
+#[test]
+fn mixed_and_negative_rank_windows_state_no_window() {
+    let now = Instant::now();
+    let of = |dp_rank, window| SchedulerLoadSnapshot {
+        dp_rank,
+        max_running_requests: window,
+        ..Default::default()
+    };
+
+    let mixed = report(vec![of(0, 64), of(1, 0)]);
+    let row = load_row(&mixed, Role::Single, now, now, SignalSource::Events);
+    assert_eq!(
+        row.max_running, 0,
+        "a zero-window rank leaves the worker window unknown"
+    );
+
+    let negative = report(vec![of(0, 64), of(1, -1)]);
+    let row = load_row(&negative, Role::Single, now, now, SignalSource::Events);
+    assert_eq!(
+        row.max_running, 0,
+        "a negative rank window must not subtract from the sum"
+    );
+
+    let all_zero = report(vec![of(0, 0), of(1, 0)]);
+    let row = load_row(&all_zero, Role::Single, now, now, SignalSource::Events);
+    assert_eq!(row.max_running, 0);
 }
 
 #[test]
@@ -769,4 +837,83 @@ async fn pushed_grpc_complete_rank_set_satisfies_queue_complete_and_backlog_spil
     );
     assert_eq!(full_peer.complete_queue_tokens(), Some(0));
     assert_eq!(full_scores, [0.0, 0.5]);
+}
+
+#[tokio::test]
+async fn equal_age_buffered_burst_reports_carry_distinct_revisions() {
+    use smg_worker::{
+        common_proto::EngineLoad,
+        identity::basic::Worker,
+        load::monitor::WorkerMonitor,
+        test_support::{BasicWorkerBuilder, LoadReaders, WorkerRegistry},
+        worker::{ConnectionMode, RuntimeType, WorkerStatus},
+    };
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://burst-revision.invalid:50051")
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Sglang)
+            .build(),
+    );
+    worker.set_status(WorkerStatus::Ready);
+    registry.register(Arc::clone(&worker)).expect("register");
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        1,
+        false,
+        false,
+    ));
+
+    let burst_start = Instant::now();
+    let rec1 = EngineLoad {
+        running_requests: 1,
+        age_ms: 0,
+        load_only: true,
+        ..Default::default()
+    };
+    monitor.apply_pushed_load_sent_by(
+        &worker,
+        0,
+        &rec1,
+        burst_start + Duration::from_millis(20),
+        burst_start,
+    );
+    monitor.flush_pushed_for_test();
+    let snap1 = monitor.load_snapshot();
+    let (r1, at1, rev1, _) = snap1
+        .report_with_revision(worker.url())
+        .expect("first report");
+
+    let mut previous = Vec::new();
+    assert!(report_samples(r1, at1, rev1, &mut previous));
+    assert!(!report_samples(r1, at1, rev1, &mut previous));
+
+    let rec2 = EngineLoad {
+        running_requests: 5,
+        age_ms: 0,
+        load_only: true,
+        ..Default::default()
+    };
+    monitor.apply_pushed_load_sent_by(
+        &worker,
+        0,
+        &rec2,
+        burst_start + Duration::from_millis(80),
+        burst_start,
+    );
+    monitor.flush_pushed_for_test();
+    let snap2 = monitor.load_snapshot();
+    let (r2, at2, rev2, _) = snap2
+        .report_with_revision(worker.url())
+        .expect("second report");
+
+    assert_eq!(at1, at2, "conservative sampled_at stays anchored");
+    assert_ne!(rev1, rev2, "distinct burst push carries a new revision");
+    assert!(
+        report_samples(r2, at2, rev2, &mut previous),
+        "equal-age report with new running count must not be deduplicated"
+    );
+    assert_eq!(r2.loads[0].num_running_reqs, 5);
 }

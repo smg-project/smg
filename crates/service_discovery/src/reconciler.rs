@@ -4,9 +4,10 @@ use openai_protocol::worker::{WorkerSpec, WorkerStatus};
 use smg_worker::{
     identity::{
         basic::ConnectionMode,
-        endpoint::{Endpoint, EndpointKey},
+        endpoint::{endpoint_key, Endpoint, EndpointKey},
     },
     jobs::{WorkerJobAsker, WorkerRegistrationMode},
+    labels::shadow_set,
     registry::{WorkerId, WorkerOrigin},
 };
 use tokio::time;
@@ -131,22 +132,12 @@ pub(super) struct ReconcileActions {
     pub(super) remove: Vec<RemovalTarget>,
 }
 
-#[cfg(test)]
+/// A same-instance worker with stale configuration is removed only as a leftover beside a
+/// registration with the published configuration; else the Upsert replaces it in place, as a
+/// removal would later delete the updated worker at that URL.
 pub(super) fn compute_actions(
     desired: &DesiredState,
     registered: &[OwnedWorker],
-) -> ReconcileActions {
-    compute_actions_with_refresh(desired, registered, &HashSet::new())
-}
-
-/// A same-instance worker with stale configuration is removed only as a leftover beside a
-/// registration with the published configuration; else the Upsert replaces it in place, as a
-/// removal would later delete the updated worker at that URL. A worker not draining whose key
-/// is in `refresh_owed` is not current, so the pass registers it again.
-pub(super) fn compute_actions_with_refresh(
-    desired: &DesiredState,
-    registered: &[OwnedWorker],
-    refresh_owed: &HashSet<EndpointKey>,
 ) -> ReconcileActions {
     let mut actions = ReconcileActions::default();
 
@@ -168,7 +159,6 @@ pub(super) fn compute_actions_with_refresh(
             {
                 if worker.spec_hash.as_deref() == fingerprints.get(&key).map(String::as_str) {
                     match worker.drain {
-                        Drain::None if refresh_owed.contains(&key) => false,
                         Drain::None => has_current.insert(key),
                         Drain::Reclaimable => draining.insert(key),
                         Drain::Final => leaving.insert(key),
@@ -297,19 +287,22 @@ pub(super) fn drop_foreign_addresses(
         return;
     }
     desired.workers.retain(|key, worker| {
-        if foreign_keys.contains(key) {
-            warn!(
-                provider = kind.as_label(),
-                discovery_id = %worker.discovery_id,
-                endpoint = %worker.endpoint.redacted(),
-                "Skipping discovered worker because address is already owned by another source"
-            );
-            series::record_skip(kind.metric_label(), series::DISCOVERY_SKIP_CONFLICT);
-            false
-        } else {
-            true
+        let foreign = foreign_keys.contains(key);
+        if foreign {
+            skip_owned_address(worker, kind);
         }
+        !foreign
     });
+}
+
+fn skip_owned_address(worker: &DiscoveredWorker, kind: DiscoveryKind) {
+    warn!(
+        provider = kind.as_label(),
+        discovery_id = %worker.discovery_id,
+        endpoint = %worker.endpoint.redacted(),
+        "Skipping discovered worker because address is already owned by another source"
+    );
+    series::record_skip(kind.metric_label(), series::DISCOVERY_SKIP_CONFLICT);
 }
 
 pub(super) async fn reconcile(
@@ -319,8 +312,26 @@ pub(super) async fn reconcile(
     started_at: time::Instant,
 ) {
     let registered = owned_workers(host, kind);
-    let owed = host.refresh_owed(&|key| desired.workers.contains_key(key));
-    let actions = compute_actions_with_refresh(desired, &registered, &owed);
+    let mut actions = compute_actions(desired, &registered);
+    if let Some(jobs) = host.jobs() {
+        let mut present: HashSet<_> = registered.iter().map(|w| w.endpoint.key()).collect();
+        for target in &actions.remove {
+            present.remove(&target.endpoint.key());
+        }
+        for w in registered.iter().filter(|w| w.drain == Drain::Final) {
+            present.remove(&w.endpoint.key());
+        }
+        let added: HashSet<_> = actions.add.iter().map(|w| w.endpoint.key()).collect();
+        for (key, d) in &desired.workers {
+            if present.contains(key)
+                && !jobs.job_in_flight(&d.endpoint.render())
+                && host.take_refresh(key, &d.discovery_id)
+                && !added.contains(key)
+            {
+                actions.add.push(d.clone());
+            }
+        }
+    }
 
     let desired_count = desired.workers.len();
     if actions.add.is_empty() && actions.remove.is_empty() {
@@ -352,9 +363,21 @@ pub(super) async fn reconcile(
         .filter(|worker| worker.drain == Drain::Reclaimable)
         .map(|worker| worker.endpoint.key())
         .collect();
+    // An addition would replace a shadow worker by one without its label, which serves clients.
+    let mut shadows = host.workers();
+    shadows.retain(|(_, worker)| shadow_set(worker.as_ref()).is_some());
+    let shadows = shadows.iter().map(|(_, worker)| endpoint_key(worker.url()));
+    let shadows: HashSet<_> = shadows.flatten().collect();
     let additions: Vec<&DiscoveredWorker> = actions
         .add
         .iter()
+        .filter(|worker| {
+            let held = shadows.contains(&worker.endpoint.key());
+            if held {
+                skip_owned_address(worker, kind);
+            }
+            !held
+        })
         .filter(|worker| {
             draining.contains(&worker.endpoint.key()) || !in_flight(&worker.endpoint.render())
         })

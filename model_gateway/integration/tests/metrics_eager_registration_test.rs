@@ -75,6 +75,14 @@ async fn protection_retry_and_breaker_families_start_at_zero() {
             vec![("worker_type", "prefill"), ("endpoint", "responses")],
         ),
         (
+            "smg_worker_retries_total",
+            vec![("worker_type", "regular"), ("endpoint", "embeddings")],
+        ),
+        (
+            "smg_worker_retries_exhausted_total",
+            vec![("worker_type", "regular"), ("endpoint", "classify")],
+        ),
+        (
             "smg_worker_retry_backoff_seconds_count",
             vec![("attempt", "1")],
         ),

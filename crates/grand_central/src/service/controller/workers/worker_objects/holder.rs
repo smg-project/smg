@@ -88,6 +88,9 @@ impl WorkerObjects {
         // over it keeps objects that no lease of the store counts on.
         let counts = Arc::clone(&objects);
         let _ = store.counted_by(move |row| counts.count_of(row));
+        let holder = Arc::downgrade(&objects);
+        let owner = move |id: &_| holder.upgrade()?.standing(id).map(|at| at.row);
+        let _ = objects.idle.owner.set(Box::new(owner));
         Self {
             store,
             objects,
@@ -110,6 +113,11 @@ impl WorkerObjects {
             &self.objects,
             Arc::clone(&self.trees),
         ))
+    }
+
+    pub(crate) fn copy_cache_indexes(&self) -> Arc<dyn CacheIndexes> {
+        let tables = Arc::clone(&self.tables);
+        Arc::new(EventIndexes::for_copies(tables, &self.objects, &self.trees))
     }
 
     pub(crate) fn holder(&self) -> Arc<Objects<Members>> {

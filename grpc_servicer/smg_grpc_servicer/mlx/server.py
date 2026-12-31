@@ -174,6 +174,10 @@ async def serve_grpc(args):
     )
     mlx_engine_pb2_grpc.add_MlxEngineServicer_to_server(servicer, server)
 
+    from smg_grpc_servicer.realtime import register_unsupported_realtime
+
+    register_unsupported_realtime(server, "mlx")
+
     SERVICE_NAMES = (
         mlx_engine_pb2.DESCRIPTOR.services_by_name["MlxEngine"].full_name,
         "grpc.health.v1.Health",

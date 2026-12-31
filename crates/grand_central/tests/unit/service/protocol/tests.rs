@@ -185,8 +185,28 @@ struct OlderPin {
 }
 
 #[test]
-fn this_build_speaks_protocol_three_and_the_one_before_it() {
-    assert_eq!((PROTOCOL_FLOOR, PROTOCOL_VERSION), (2, 3));
+fn this_build_speaks_protocol_four_and_the_one_before_it() {
+    assert_eq!((PROTOCOL_FLOOR, PROTOCOL_VERSION), (3, 4));
+}
+
+#[test]
+fn a_frame_states_mirror_and_an_older_peer_reads_past_it() {
+    let plain = proto::DecideRequest {
+        request_id: vec![7],
+        decode_later: true,
+        ..Default::default()
+    };
+    let before = OlderRequest {
+        request_id: vec![7],
+        decode_later: true,
+    };
+    let stated = proto::DecideRequest {
+        mirror: true,
+        ..plain.clone()
+    };
+    let bytes = crossed(&stated);
+    assert_ne!(bytes, crossed(&plain));
+    assert_eq!(OlderRequest::decode(bytes.as_slice()), Ok(before));
 }
 
 /// Profile names are bytes. The 256-byte case deliberately uses invalid UTF-8.
@@ -585,3 +605,11 @@ fn certificate_subject_extracts_uri_dns_or_cn_and_refuses_ambiguous_or_invalid()
     trailing.push(0x00);
     assert_eq!(certificate_subject(&CertificateDer::from(trailing)), None);
 }
+
+// gRPC writes five bytes ahead of each message.
+#[cfg(any(feature = "controller", feature = "follower"))]
+const _: () = assert!(
+    super::frame_ranges::MAX_FRAME + 5 <= super::HTTP2_MAX_FRAME_SIZE as usize
+        && super::HTTP2_MAX_FRAME_SIZE <= super::HTTP2_STREAM_WINDOW
+        && super::HTTP2_STREAM_WINDOW <= super::HTTP2_CONNECTION_WINDOW
+);

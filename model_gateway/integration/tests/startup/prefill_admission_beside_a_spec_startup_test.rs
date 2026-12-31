@@ -23,9 +23,8 @@ admissions:
       prefill:
         - limit: 4
           metrics:
-            - name: sent.in_flight
+            - name: candidate.in_flight
     scheduler:
-      mode: enforce
       retry_after_s: { min: 1, max: 5 }
       queues:
         - size: 50

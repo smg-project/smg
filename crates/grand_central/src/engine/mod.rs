@@ -53,6 +53,8 @@ pub use framework::{
     ScoreSpread, Scorer, Scratch, Shortlist, TieBand, WeightedScorer, DRAW_BOUND, DRAW_FROM,
 };
 #[cfg(feature = "in-process")]
+pub use in_process::charge::TokenCharge;
+#[cfg(feature = "in-process")]
 pub use in_process::encode::EncodeLists;
 #[cfg(feature = "in-process")]
 pub use in_process::lent_trees::{EngineCaches, LentTree, LentTrees, TreeHost, TreeWord};
@@ -64,6 +66,10 @@ pub use in_process::membership::Members;
 pub use in_process::overlap::{self, Affinity, CacheIndex, CacheIndexes, PoolAffinity};
 #[cfg(feature = "in-process")]
 pub use in_process::pair::{prefills_full, PairAdmission, PairLists};
+#[cfg(feature = "in-process")]
+pub use in_process::peer_groups::{PeerGroup, PeerGroups};
+#[cfg(feature = "in-process")]
+pub use in_process::peer_source::PeerSource;
 #[cfg(feature = "in-process")]
 pub use in_process::place::Asked;
 #[cfg(feature = "follower")]
@@ -81,7 +87,9 @@ pub use in_process::request::issued::IssuedSession;
 #[cfg(feature = "in-process")]
 pub use in_process::request::RuleCell;
 #[cfg(feature = "in-process")]
-pub use in_process::request::{HeaderRead, PlaceRequest, Prompt, PromptEntry, Ticket, WorkerRule};
+pub use in_process::request::{
+    Copied, HeaderRead, PlaceRequest, Prompt, PromptEntry, Ticket, WorkerRule,
+};
 #[cfg(feature = "in-process")]
 pub use in_process::request_hold::RequestHold;
 #[cfg(feature = "in-process")]

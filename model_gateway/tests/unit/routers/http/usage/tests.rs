@@ -1,11 +1,10 @@
 use super::*;
 use crate::{
-    config::types::PolicyConfig,
     observability::metrics::test_support::render_with_recorder,
     policies::PolicyRegistry,
     routers::common::{
         place_request::callers::limiting_tokens_on,
-        placement::tests::{heard_request, Heard},
+        placement::tests::{engine_registry, heard_request, placing, Heard},
     },
 };
 
@@ -713,7 +712,7 @@ fn last_heard(heard: &Heard) -> String {
 }
 
 fn limiting_tokens() -> PolicyRegistry {
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     limiting_tokens_on(&policies);
     policies
 }
@@ -894,7 +893,7 @@ fn a_whole_generate_answer_states_its_tokens_by_the_limiters_reader() {
 
 #[test]
 fn a_heard_end_under_no_limit_of_tokens_states_none() {
-    let unlimited = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let unlimited = placing("round_robin");
     let (callers, cached) = (unlimited.callers(), CachedPart::Stated);
     let route = CHAT_COMPLETIONS_ROUTE;
 
@@ -954,7 +953,7 @@ fn a_count_past_the_room_of_a_requests_end_saturates() {
 #[test]
 fn a_route_asks_its_end_before_it_builds_a_reading() {
     let limited = limiting_tokens();
-    let unlimited = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let unlimited = placing("round_robin");
     let (_heard, guard, end) = heard_request();
     let empty = RequestEnd::default();
 
@@ -1145,6 +1144,261 @@ fn a_generate_stream_reports_the_counts_of_each_samples_last_frame() {
     }
 }
 
+#[tokio::test]
+async fn a_realistic_http_mock_generate_answer_is_read_by_usage_parsers() {
+    use std::time::Duration;
+
+    use mock_worker::{
+        config::Config,
+        engine::{EngineParams, TimingModel},
+        http::serve_with_listener_until,
+    };
+    use serde_json::json;
+    use tokio::{net::TcpListener, sync::oneshot};
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let cfg = Arc::new(Config {
+        http_base_port: port,
+        http_count: 1,
+        grpc_count: 0,
+        realistic: true,
+        output_tokens: 4,
+        engine: EngineParams {
+            timing: TimingModel::Linear {
+                prefill_tps: 1e9,
+                decode_base_ms: 0.0,
+                decode_per_req_ms: 0.0,
+            },
+            ..EngineParams::default()
+        },
+        ..Config::default()
+    });
+    let (stop, stopped) = oneshot::channel::<()>();
+    let server = serve_with_listener_until(cfg, listener, async move {
+        let _ = stopped.await;
+    });
+    let client = crate::server::http_client_builder()
+        .no_proxy()
+        .build()
+        .expect("client");
+    let url = format!("http://127.0.0.1:{port}/generate");
+    let post = |body: serde_json::Value| {
+        let client = &client;
+        let url = &url;
+        async move {
+            let resp = client.post(url).json(&body).send().await.expect("send");
+            assert!(resp.status().is_success(), "{body}: {}", resp.status());
+            resp.bytes().await.expect("bytes")
+        }
+    };
+    let requests = async {
+        for (base, want_in) in [
+            (json!({"text": "one two three four five"}), 5u64),
+            (json!({"input_ids": [1, 2, 3]}), 3u64),
+        ] {
+            let mut plain = base.clone();
+            plain["stream"] = json!(false);
+            let counts = generate_counts(&post(plain).await).expect("generate_counts");
+            assert_eq!(
+                (
+                    counts.entries,
+                    counts.prompt_tokens,
+                    counts.completion_tokens
+                ),
+                (1, want_in, 4),
+                "{base}"
+            );
+
+            let mut streamed = base.clone();
+            streamed["stream"] = json!(true);
+            let raw = post(streamed).await;
+            let mut tracker = SseUsageTracker::new(GENERATE_ROUTE);
+            tracker.feed(&raw);
+            let expected = ReportedUsage {
+                input_tokens: want_in,
+                output_tokens: 4,
+                cached_tokens: None,
+                cache_write_tokens: None,
+            };
+            assert_eq!(
+                tracker.finish_clean(),
+                UsageOutcome::Reported(expected),
+                "{base}"
+            );
+        }
+        let _ = stop.send(());
+    };
+    tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(server, requests);
+    })
+    .await
+    .expect("realistic mock /generate usage test completes");
+}
+
+#[tokio::test]
+async fn a_scripted_http_mock_generate_answer_is_read_by_usage_parsers() {
+    use std::time::Duration;
+
+    use mock_worker::{config::Config, http::serve_with_listener_until, script};
+    use serde_json::json;
+    use tokio::{net::TcpListener, sync::oneshot};
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let worker = format!("http:{port}");
+    let cfg = Arc::new(Config {
+        http_base_port: port,
+        http_count: 1,
+        grpc_count: 0,
+        ..Config::default()
+    });
+    let (stop, stopped) = oneshot::channel::<()>();
+    let server = serve_with_listener_until(cfg, listener, async move {
+        let _ = stopped.await;
+    });
+    let client = crate::server::http_client_builder()
+        .no_proxy()
+        .build()
+        .expect("client");
+    let base = format!("http://127.0.0.1:{port}");
+    let url = format!("{base}/generate");
+    let post = |body: serde_json::Value| {
+        let client = &client;
+        let url = &url;
+        async move {
+            let resp = client.post(url).json(&body).send().await.expect("send");
+            assert!(resp.status().is_success(), "{body}: {}", resp.status());
+            resp.bytes().await.expect("bytes")
+        }
+    };
+    let enqueue = |specs: &[serde_json::Value]| {
+        let parsed = specs
+            .iter()
+            .map(|s| script::Answer::parse(s).expect("scripted answer"))
+            .collect();
+        script::enqueue(&worker, parsed).expect("registered worker");
+    };
+    let requests = async {
+        let ready = client
+            .get(format!("{base}/health"))
+            .send()
+            .await
+            .expect("health");
+        assert!(ready.status().is_success());
+
+        let one = json!({
+            "output_ids": [10, 11, 12],
+            "output_text": ["a", " b", " c"],
+            "chunk_tokens": 2,
+        });
+        enqueue(&[one.clone(), one]);
+        let plain = post(json!({"text": "one two three four five", "stream": false})).await;
+        let counts = generate_counts(&plain).expect("generate_counts");
+        assert_eq!(
+            (
+                counts.entries,
+                counts.prompt_tokens,
+                counts.completion_tokens
+            ),
+            (1, 5, 3)
+        );
+        let settled = usage_from_body(GENERATE_ROUTE, 1, &plain).expect("usage_from_body");
+        assert_eq!(
+            (settled.actual_input_tokens, settled.completion_tokens),
+            (5, 3)
+        );
+
+        let raw = post(json!({"text": "one two three four five", "stream": true})).await;
+        let mut tracker = SseUsageTracker::new(GENERATE_ROUTE);
+        tracker.feed(&raw);
+        assert_eq!(
+            tracker.finish_clean(),
+            UsageOutcome::Reported(ReportedUsage {
+                input_tokens: 5,
+                output_tokens: 3,
+                cached_tokens: None,
+                cache_write_tokens: None,
+            })
+        );
+
+        let ids = [9101u32, 9102, 9103];
+        enqueue(&[json!({
+            "input_ids": ids,
+            "output_text": ["ok"],
+            "completion_tokens": 4,
+        })]);
+        let plain = post(json!({"input_ids": ids, "stream": false})).await;
+        let counts = generate_counts(&plain).expect("generate_counts for input_ids");
+        assert_eq!(
+            (
+                counts.entries,
+                counts.prompt_tokens,
+                counts.completion_tokens
+            ),
+            (1, 3, 4)
+        );
+        let raw = post(json!({"input_ids": ids, "stream": true})).await;
+        let mut tracker = SseUsageTracker::new(GENERATE_ROUTE);
+        tracker.feed(&raw);
+        assert_eq!(
+            tracker.finish_clean(),
+            UsageOutcome::Reported(ReportedUsage {
+                input_tokens: 3,
+                output_tokens: 4,
+                cached_tokens: None,
+                cache_write_tokens: None,
+            })
+        );
+
+        let two = [
+            json!({"output_text": "one"}),
+            json!({"output_text": ["two", " more"]}),
+        ];
+        enqueue(&two);
+        let plain =
+            post(json!({"text": "pick two", "sampling_params": {"n": 2}, "stream": false})).await;
+        let counts = generate_counts(&plain).expect("generate_counts for two choices");
+        assert_eq!(
+            (
+                counts.entries,
+                counts.prompt_tokens,
+                counts.completion_tokens
+            ),
+            (2, 4, 3)
+        );
+        let settled = usage_from_body(GENERATE_ROUTE, 2, &plain).expect("usage_from_body n=2");
+        assert_eq!(
+            (settled.actual_input_tokens, settled.completion_tokens),
+            (2, 3)
+        );
+
+        enqueue(&two);
+        let raw =
+            post(json!({"text": "pick two", "sampling_params": {"n": 2}, "stream": true})).await;
+        let mut tracker = SseUsageTracker::new(GENERATE_ROUTE);
+        tracker.feed(&raw);
+        assert_eq!(
+            tracker.finish_clean(),
+            UsageOutcome::Reported(ReportedUsage {
+                input_tokens: 0,
+                output_tokens: 3,
+                cached_tokens: None,
+                cache_write_tokens: None,
+            })
+        );
+
+        let status = script::status(&worker).expect("worker status");
+        assert_eq!((&status["hits"], &status["misses"]), (&json!(8), &json!(0)));
+        let _ = stop.send(());
+    };
+    tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(server, requests);
+    })
+    .await
+    .expect("scripted mock /generate usage test completes");
+}
+
 #[test]
 fn a_generate_sample_whose_last_frame_is_over_the_bound_reports_its_counts() {
     let text = "x".repeat(MAX_SSE_USAGE_EVENT_BYTES + 64);
@@ -1268,7 +1522,7 @@ fn a_generate_frame_scan_reads_as_the_frame_parse() {
 #[test]
 fn a_generate_stream_states_its_tokens_on_a_heard_end() {
     let limited = limiting_tokens();
-    let unlimited = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let unlimited = placing("round_robin");
     let empty = RequestEnd::default();
     let observer = |end: &RequestEnd, policies: &PolicyRegistry| {
         let (callers, cached) = (policies.callers(), CachedPart::Stated);
@@ -1315,10 +1569,9 @@ const NULL_STREAM: [&str; 4] = [
 ];
 
 fn keeping(route: &'static str) -> StreamUsageObserver {
-    let unlimited = PolicyRegistry::new(PolicyConfig::RoundRobin);
     let empty = RequestEnd::default();
-    let (callers, cached) = (unlimited.callers(), CachedPart::Stated);
-    StreamUsageObserver::for_stream(None, route, &empty, callers, cached, true)
+    let callers = Callers::default();
+    StreamUsageObserver::for_stream(None, route, &empty, &callers, CachedPart::Stated, true)
         .expect("an asked stream is scanned whoever reads")
 }
 
@@ -1494,7 +1747,7 @@ fn an_event_over_the_scans_bound_goes_on_unread() {
 #[test]
 fn an_observer_of_an_unasked_stream_answers_each_chunk_as_it_came() {
     let limited = limiting_tokens();
-    let unlimited = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let unlimited = placing("round_robin");
     let empty = RequestEnd::default();
     let (route, cached) = (CHAT_COMPLETIONS_ROUTE, CachedPart::Stated);
     let callers = unlimited.callers();
@@ -1522,7 +1775,7 @@ fn an_observer_of_an_unasked_stream_answers_each_chunk_as_it_came() {
 #[test]
 fn a_chat_or_completions_streams_worker_is_asked_under_a_limit_of_tokens_alone() {
     let limited = limiting_tokens();
-    let unlimited = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let unlimited = placing("round_robin");
     for route in [CHAT_COMPLETIONS_ROUTE, COMPLETIONS_ROUTE] {
         assert!(asks_frame(route, limited.callers()), "{route}");
         assert!(!asks_frame(route, unlimited.callers()), "{route}");

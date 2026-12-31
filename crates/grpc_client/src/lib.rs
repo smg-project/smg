@@ -14,6 +14,7 @@ pub mod media_fault;
 pub mod media_hints;
 pub mod media_identity;
 pub mod mlx_engine;
+pub mod realtime;
 pub mod request_deadline;
 mod request_fields;
 pub mod sglang_managed;
@@ -31,7 +32,7 @@ pub use channel::{
     connect_channel, connect_channel_with, connect_channel_with_timeout, connect_channel_with_tls,
     dial_failure_without_peer, is_keep_alive_timeout, is_transport_failure,
     keep_alive_timeout_status, normalize_grpc_endpoint, Channel, GrpcTlsConfig,
-    DEFAULT_CONNECT_TIMEOUT,
+    DEFAULT_CONNECT_TIMEOUT, INSTANCE_ID_METADATA_KEY,
 };
 pub use constraint_failure::{
     constraint_failed_status, constraint_refused_status, is_constraint_failure,
@@ -41,6 +42,10 @@ pub use h2;
 pub use media_fault::{media_code, stamp_media_code, WorkerMediaFault, MEDIA_CODE_METADATA_KEY};
 pub use media_hints::MediaItemHints;
 pub use mlx_engine::{proto as mlx_proto, MlxEngineClient};
+pub use realtime::{
+    proto as realtime_proto, OpenOutcome as RealtimeOpenOutcome, RealtimeClient, RealtimeSession,
+    RealtimeSessionReceiver, RealtimeSessionSender,
+};
 pub use request_deadline::{is_request_timeout, RequestDeadline};
 pub use request_fields::{FormatSetAside, OutputConstraint};
 pub use sglang_scheduler::{
@@ -180,7 +185,7 @@ macro_rules! impl_subscribe_kv_events {
             &self,
             start_sequence_number: u64,
         ) -> Result<tonic::Streaming<$crate::common_proto::KvEventBatch>, tonic::Status> {
-            self.subscribe_kv_events_asking(start_sequence_number, false)
+            self.subscribe_kv_events_asking(start_sequence_number, 0, false)
                 .await
         }
 
@@ -190,7 +195,18 @@ macro_rules! impl_subscribe_kv_events {
             &self,
             start_sequence_number: u64,
         ) -> Result<tonic::Streaming<$crate::common_proto::KvEventBatch>, tonic::Status> {
-            self.subscribe_kv_events_asking(start_sequence_number, true)
+            self.subscribe_kv_events_with_load_records_at(start_sequence_number, 0)
+                .await
+        }
+
+        /// Like [`Self::subscribe_kv_events_with_load_records`], echoing the publisher incarnation
+        /// `start_sequence_number` belongs to so a restarted relay rejects the stale cursor.
+        pub async fn subscribe_kv_events_with_load_records_at(
+            &self,
+            start_sequence_number: u64,
+            publisher_incarnation: u64,
+        ) -> Result<tonic::Streaming<$crate::common_proto::KvEventBatch>, tonic::Status> {
+            self.subscribe_kv_events_asking(start_sequence_number, publisher_incarnation, true)
                 .await
         }
 
@@ -202,6 +218,8 @@ macro_rules! impl_subscribe_kv_events {
                 start_sequence_number: 0,
                 load_records_before_first_batch: true,
                 loads_only: true,
+                content_hashes_only: false,
+                publisher_incarnation: 0,
             })
             .await
         }
@@ -209,12 +227,15 @@ macro_rules! impl_subscribe_kv_events {
         async fn subscribe_kv_events_asking(
             &self,
             start_sequence_number: u64,
+            publisher_incarnation: u64,
             load_records_before_first_batch: bool,
         ) -> Result<tonic::Streaming<$crate::common_proto::KvEventBatch>, tonic::Status> {
             self.subscribe($crate::common_proto::SubscribeKvEventsRequest {
                 start_sequence_number,
                 load_records_before_first_batch,
                 loads_only: false,
+                content_hashes_only: false,
+                publisher_incarnation,
             })
             .await
         }

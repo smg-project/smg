@@ -443,16 +443,17 @@ async fn a_superseded_grpc_probe_stops_registration_even_when_the_call_fails() {
             &self,
             _: &str,
             _: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
+        ) -> Result<Arc<dyn EngineConnection>, crate::worker::EngineConnectError> {
+            use crate::worker::EngineConnectError;
             // Only the last runtime can report that the policy changed.
             if self.remaining.fetch_sub(1, Ordering::SeqCst) > 1 {
-                return Err("another runtime".to_owned());
+                return Err(EngineConnectError::not_dialed("another runtime"));
             }
             if matches!(self.revoke, Revoke::Connect | Revoke::ConnectFailure) {
                 self.registry.replace(HashMap::new());
             }
             if self.revoke == Revoke::ConnectFailure {
-                return Err("connect failed".to_owned());
+                return Err(EngineConnectError::failed("connect failed"));
             }
             Ok(Arc::new(self.clone()))
         }
@@ -561,4 +562,108 @@ async fn a_keyed_reach_checks_the_original_address_and_key_before_the_transport_
         assert!(error.contains(reason), "{url} {error}");
         assert!(!error.contains("secret"));
     }
+}
+
+#[tokio::test]
+async fn connect_grpc_for_probe_and_reach_honor_connector_tls_for_keyed_grpcs() {
+    use crate::identity::metadata::{
+        KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL, KEYED_GRPC_NEEDS_EXPLICIT_URL_WITH_TLS,
+        KEYED_GRPC_NEEDS_TLS, UNSENT_KEY,
+    };
+
+    let dial = EngineDial::for_key(Some("secret"));
+
+    let tls = CountingConnector::default().with_tls();
+    connect_grpc_for_probe(&tls, "grpcs://engine:9000", RuntimeType::Vllm, &dial)
+        .await
+        .expect("TLS-capable connector accepts keyed grpcs://");
+    assert_eq!(tls.connects(), 1);
+    assert_eq!(tls.keys(), [Some("secret".to_owned())]);
+
+    let healthy = Arc::new(ScriptedAnswers::answering_health(Ok(HealthAnswer {
+        healthy: true,
+        message: String::new(),
+    })));
+    let tls_reach = ScriptedConnector::default()
+        .with_tls()
+        .with_engine(GRPC_RUNTIMES[0], Arc::clone(&healthy));
+    try_grpc_reachable_with(&tls_reach, "grpcs://engine:9000", 5, &dial)
+        .await
+        .expect("TLS-capable connector reaches keyed grpcs://");
+    let reach_dials = tls_reach.dials();
+    assert!(!reach_dials.is_empty());
+    assert!(
+        reach_dials
+            .iter()
+            .all(|(url, key)| url == "grpcs://engine:9000" && key.as_deref() == Some("secret")),
+        "{reach_dials:?}"
+    );
+
+    let plain = CountingConnector::default();
+    let plain_err = connect_grpc_for_probe(&plain, "grpcs://engine:9000", RuntimeType::Vllm, &dial)
+        .await
+        .err()
+        .expect("plaintext connector refuses keyed grpcs://");
+    assert_eq!(plain_err, KEYED_GRPC_NEEDS_TLS);
+    assert_eq!(plain.connects(), 0);
+
+    let plain_reach =
+        ScriptedConnector::default().with_engine(GRPC_RUNTIMES[0], Arc::clone(&healthy));
+    let plain_reach_err = try_grpc_reachable_with(&plain_reach, "grpcs://engine:9000", 5, &dial)
+        .await
+        .expect_err("plaintext connector refuses keyed grpcs:// reach probe");
+    assert_eq!(plain_reach_err, KEYED_GRPC_NEEDS_TLS);
+    assert_eq!(plain_reach.connects(), 0);
+
+    let tls_refusal = CountingConnector::default().with_tls();
+    for (url, key, expected) in [
+        (
+            "GRPCS://engine:9000",
+            "secret",
+            KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL,
+        ),
+        (
+            "Grpcs://engine:9000",
+            "secret",
+            KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL,
+        ),
+        (
+            "https://engine:9000",
+            "secret",
+            KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL,
+        ),
+        (
+            "GRPC://engine:9000",
+            "secret",
+            KEYED_GRPC_NEEDS_EXPLICIT_URL_WITH_TLS,
+        ),
+        (
+            "grpcs:engine:9000",
+            "secret",
+            KEYED_GRPC_NEEDS_EXPLICIT_URL_WITH_TLS,
+        ),
+        (
+            " grpcs://engine:9000",
+            "secret",
+            KEYED_GRPC_NEEDS_EXPLICIT_URL_WITH_TLS,
+        ),
+        (
+            "engine:9000",
+            "secret",
+            KEYED_GRPC_NEEDS_EXPLICIT_URL_WITH_TLS,
+        ),
+        ("grpcs://engine:9000", "secret ", UNSENT_KEY),
+    ] {
+        let case_dial = EngineDial::for_key(Some(key));
+        let err = connect_grpc_for_probe(&tls_refusal, url, RuntimeType::Vllm, &case_dial)
+            .await
+            .err()
+            .expect("refused");
+        assert_eq!(err, expected, "{url}");
+        let reach_err = try_grpc_reachable_with(&tls_refusal, url, 5, &case_dial)
+            .await
+            .expect_err("refused");
+        assert_eq!(reach_err, expected, "{url}");
+    }
+    assert_eq!(tls_refusal.connects(), 0);
 }

@@ -37,18 +37,21 @@ use smg_worker::{
     workflow::WorkflowHost,
 };
 use tokio::sync::broadcast::error::RecvError;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::{
     admin::worker_service::WorkerService,
     config::{validation::ConfigValidator, RouterConfig},
+    engine_host::labels::Respec,
+    kv_events::event_monitor::KvEventMonitor,
     middleware::{scheduler::SchedulerSettings, AuthConfig, TokenBucket},
     observability::inflight_tracker::InFlightRequestTracker,
-    policies::{kv_index::event_monitor::KvEventMonitor, EngineCaches, PolicyRegistry},
+    policies::{EngineCaches, PolicyRegistry},
     rate_limit::RateLimitManager,
     rl_adapter,
     routers::{
         common::{
+            copies::{Copies, CopySpecs},
             openai_bridge::FormatRegistry,
             overload, pd_admission,
             placement::NO_PLAN_BOUND_CODE,
@@ -65,7 +68,10 @@ use crate::{
     },
     server::worker_client_builder,
     wasm::{config::WasmRuntimeConfig, module_manager::WasmModuleManager},
-    workflow::{data::RegistrationNotes, JobQueue, TokenizerLoadFailures, WorkflowEngines},
+    workflow::{
+        data::RegistrationNotes, steps::shared::follow_spec, JobQueue, TokenizerLoadFailures,
+        WorkflowEngines,
+    },
 };
 
 fn left_out_line(left: &[LeftOut]) -> String {
@@ -741,6 +747,10 @@ impl AppContextBuilder {
             .and_then(|follower| follower.http_client_cache())
             .unwrap_or_else(|| Arc::clone(&worker_client_cache));
         let rl = rl_adapter::build_rl_state(&worker_registry, &rl_client_cache, &router_config);
+        if let Some(ref rl) = rl {
+            let remote = router_config.grand_central_address.is_some();
+            rl.set_cache_flush_hook(crate::server::rl_flush_hook(&policy_registry, remote));
+        }
         let tokenizer_registry = self
             .tokenizer_registry
             .ok_or(AppContextBuildError::MissingField("tokenizer_registry"))?;
@@ -830,9 +840,24 @@ impl AppContextBuilder {
         // The policy document is checked first, before the stores, storage hooks and listeners, so
         // a refused document ends the start in its own words.
         let (policy, policy_stages, caps) = Self::spec_checked(&router_config, policy_stages)?;
+        let policy_stages = policy_stages.map(Arc::new);
         ConfigValidator::validate_grand_central_address(&router_config)
             .map_err(|refused| format!("Grand Central: {refused}"))?;
         let under_controller = router_config.grand_central_address.is_some();
+        let mut copies = None;
+        if let Some(document) = policy.as_ref().and_then(|(spec, _)| spec.for_copies()) {
+            let stock = || Arc::new(router_config.stage_table(None));
+            let stages = policy_stages.clone().unwrap_or_else(stock);
+            let spec = router_config.hosted_policy(&document, &stages);
+            spec.map_err(|refused| format!("Grand Central: {refused}"))?;
+            let config = router_config.clone();
+            let specs: CopySpecs = Box::new(move |own| {
+                let spec = config.hosted_policy(own, &stages);
+                spec.inspect_err(|error| warn!("A set of shadow workers gets no copies: {error}"))
+                    .ok()
+            });
+            copies = Some((document, specs));
+        }
         let supplied = router_config.policy_spec.is_some();
         let (respec, pushed_stages) = match (policy.is_some(), under_controller) {
             (true, false) if supplied => (
@@ -874,7 +899,7 @@ impl AppContextBuilder {
             .await?
             .with_wasm_manager(&router_config)
             .with_kv_event_monitor()
-            .with_engine(policy, respec, under_controller)?
+            .with_engine(policy, copies, respec, under_controller)?
             .with_worker_follower(&router_config, pushed_stages, caps)?
             .webrtc_bind_addr(
                 webrtc_bind_addr.or_else(|| Some(default_bind_addr(&router_config.host))),
@@ -1141,7 +1166,8 @@ impl AppContextBuilder {
     fn with_engine(
         self,
         policy: Option<(PolicySpec, AppliedSpec)>,
-        respec: Option<crate::policies::Respec>,
+        copies: Option<(PolicySpec, CopySpecs)>,
+        respec: Option<Respec>,
         pushed: bool,
     ) -> Result<Self, String> {
         let Some((document, spec)) = policy else {
@@ -1172,16 +1198,21 @@ impl AppContextBuilder {
             Self::engine_caches(&document, &spec, events, policies, registry, later),
         );
         Self::start_engine(spec, data, policies, registry, respec)?;
+        if let Some((document, specs)) = copies {
+            let (workers, loads) = (Arc::clone(registry), monitor.subscribe());
+            let copies = Copies::of(document, specs, workers, Some(loads), events.cloned());
+            policies.copies.get_or_init(|| Box::leak(Box::new(copies)));
+        }
         Ok(self)
     }
 
     fn respec(
         config: &RouterConfig,
-        stages: Option<StageRegistry>,
+        stages: Option<Arc<StageRegistry>>,
         caps: Option<SchedulerSettings>,
-    ) -> crate::policies::Respec {
+    ) -> Respec {
         let config = config.clone();
-        let stages = stages.unwrap_or_else(|| config.stage_table(None));
+        let stages = stages.unwrap_or_else(|| Arc::new(config.stage_table(None)));
         Box::new(move |labels, generation| {
             config.hosted_policy_with_caps(labels, generation, &stages, caps.as_ref())
         })
@@ -1207,7 +1238,7 @@ impl AppContextBuilder {
         data: WorkerData,
         policies: &PolicyRegistry,
         workers: &Arc<WorkerRegistry>,
-        respec: Option<crate::policies::Respec>,
+        respec: Option<Respec>,
     ) -> Result<(), String> {
         let runtime = tokio::runtime::Handle::try_current().map_err(|error| {
             format!("Grand Central: the engine's task needs a Tokio runtime: {error}")
@@ -1228,7 +1259,7 @@ impl AppContextBuilder {
     fn with_worker_follower(
         mut self,
         config: &RouterConfig,
-        stages: Option<StageRegistry>,
+        stages: Option<Arc<StageRegistry>>,
         caps: Option<SchedulerSettings>,
     ) -> Result<Self, String> {
         let Some(address) = &config.grand_central_address else {
@@ -1287,6 +1318,8 @@ impl AppContextBuilder {
             let mut keeper = LinkKeeper::start(peer, store, Arc::clone(&objects), move || {
                 followed_windows.drain(&followed_registry, &followed_objects);
             });
+            // Under a controller there are no copies, which alone would share the stages.
+            let stages = stages.and_then(Arc::into_inner);
             let stages = stages.unwrap_or_else(|| config.stage_table(None));
             let denied = config.denied_view_headers().map(str::to_owned);
             keeper.link().say_breaker_vetoes();
@@ -1309,7 +1342,7 @@ impl AppContextBuilder {
     fn with_spec_watch(
         mut self,
         config: &RouterConfig,
-        stages: Option<StageRegistry>,
+        stages: Option<Arc<StageRegistry>>,
         caps: Option<SchedulerSettings>,
     ) -> Self {
         let (Some(_), Some(path)) = (&config.policy_spec, &config.policy_spec_path) else {
@@ -1321,12 +1354,17 @@ impl AppContextBuilder {
             return self;
         };
         let pairing = config.pd_pairing_in_force();
+        let for_copies = |spec: &PolicySpec| spec.for_copies().map(|copies| copies.digest().ok());
+        let copied = config.policy_spec.as_ref().and_then(for_copies);
         let mut edited = config.clone();
         let check = move |document: PolicySpec| {
             let asks =
                 document.explain.sample != 0 || document.issued_session_headers().next().is_some();
             edited.policy_spec = Some(document);
-            let checked = Self::policy_in_force(&edited, stages.as_ref(), caps.as_ref())?;
+            let checked = Self::policy_in_force(&edited, stages.as_deref(), caps.as_ref())?;
+            if edited.policy_spec.as_ref().and_then(for_copies) != copied {
+                return Err("Grand Central: the edit changes the workers of a `shadow`, or what its copies are placed by: this gateway reads both at its start alone: restart it".to_owned());
+            }
             if edited.pd_pairing_in_force() != pairing
                 || asks && !engine.keeps_sample() && !engine.issues_session_ids()
             {
@@ -1334,7 +1372,22 @@ impl AppContextBuilder {
             }
             Ok(checked)
         };
-        let put = move |document, spec| policies.put_pushed(engine, &workers, document, spec);
+        let streams = self
+            .kv_event_monitor
+            .clone()
+            .zip(self.worker_monitor.clone());
+        let runtime = tokio::runtime::Handle::current();
+        let put = move |document, spec| {
+            policies.put_pushed(engine, &workers, document, spec)?;
+            if let Some((events, loads)) = streams.clone() {
+                let (policies, workers) = (Arc::clone(&policies), Arc::clone(&workers));
+                // No shutdown waits for it: a stream it has not moved yet ends with the process.
+                runtime.spawn(async move {
+                    follow_spec(&events, &loads, &policies, &workers).await;
+                });
+            }
+            Ok(())
+        };
         let watch = SpecFileWatch::start(path.into(), engine, check, put);
         self.spec_file_watch = Some(Arc::new(watch));
         self
@@ -1409,6 +1462,10 @@ impl AppContextBuilder {
         let orchestrator = McpOrchestrator::new(config)
             .await
             .map_err(|e| format!("Failed to initialize MCP orchestrator: {e}"))?;
+        if let Some(mcp_config) = router_config.mcp_config.as_ref() {
+            orchestrator
+                .note_configured_static_servers(mcp_config.servers.iter().map(|s| s.name.clone()));
+        }
 
         mcp_orchestrator_lock
             .set(Arc::new(orchestrator))
@@ -1432,6 +1489,7 @@ impl AppContextBuilder {
 
         if let Some(ref registry) = self.policy_registry {
             registry.set_kv_event_monitor(Some(Arc::clone(&monitor)));
+            monitor.follow_peers(registry);
         }
 
         self.kv_event_monitor = Some(monitor);
@@ -1676,7 +1734,7 @@ mod tests {
             overlap_decay: 1.0,
             selection_temperature: 0.0,
             cache_index: Default::default(),
-            cache_ttl_secs: 180,
+            cache_ttl_secs: None,
             cache_boundaries: Vec::new(),
             selection_policy: None,
             selection_accounting_ttl_ms: 0,
@@ -2079,7 +2137,7 @@ mod tests {
         use openai_protocol::worker::RuntimeType;
 
         use crate::{
-            policies::kv_index::index_backend::{KvIndex, WorkerBlocks},
+            kv_events::index_backend::{KvIndex, WorkerBlocks},
             routers::common::{
                 placement::{select_single, PlacementInputs, Stated},
                 snapshot::{test_support::grpc_worker, RoutingPool},

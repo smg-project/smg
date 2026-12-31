@@ -567,6 +567,8 @@ impl Scanner {
         text: &str,
         f: &mut F,
     ) {
+        #[cfg(test)]
+        super::CASED_GENERAL_UNITS.with(|n| n.set(n.get() + 1));
         // The closure stays inside the encoder's loop; out of line, the call per piece would be
         // back.
         each_match(
@@ -575,5 +577,192 @@ impl Scanner {
             |pos| self.match_at::<WORDS>(classes, text, pos),
             f,
         );
+    }
+
+    #[inline(always)]
+    fn ascii_lower(
+        &self,
+        classes: &[Class],
+        text: &str,
+        q: usize,
+        upper: Role,
+        lower: Role,
+        clitics: &[Vec<usize>],
+    ) -> Option<usize> {
+        let (p, last_lower_end) =
+            self.roles
+                .run_end_marked_ascii(text, q, upper.bit(), lower.bit());
+        if self
+            .roles
+            .at_by::<true>(text, p)
+            .is_some_and(|(bits, _)| bits & lower.bit() != 0)
+        {
+            let end = self
+                .roles
+                .run_end_ascii::<{ WordScan::LOWER }>(text, p + 1, lower.bit());
+            return Some(self.clitic_end(classes, text, end, clitics));
+        }
+        last_lower_end.map(|end| self.clitic_end(classes, text, end, clitics))
+    }
+
+    #[inline(always)]
+    fn ascii_upper(
+        &self,
+        classes: &[Class],
+        text: &str,
+        q: usize,
+        upper: Role,
+        lower: Role,
+        clitics: &[Vec<usize>],
+    ) -> Option<usize> {
+        if !self
+            .roles
+            .at_by::<true>(text, q)
+            .is_some_and(|(bits, _)| bits & upper.bit() != 0)
+        {
+            return None;
+        }
+        let end = self
+            .roles
+            .run_end_ascii::<{ WordScan::UPPER }>(text, q + 1, upper.bit());
+        let end = self
+            .roles
+            .run_end_ascii::<{ WordScan::LOWER }>(text, end, lower.bit());
+        Some(self.clitic_end(classes, text, end, clitics))
+    }
+
+    #[inline(always)]
+    fn match_at_ascii(&self, classes: &[Class], text: &str, pos: usize) -> Option<usize> {
+        let roles = &self.roles;
+        let has = |p: usize, bit| {
+            roles
+                .at_by::<true>(text, p)
+                .is_some_and(|(d, _)| d & bit != 0)
+        };
+        let (c, _) = roles.at_by::<true>(text, pos)?;
+        let after = pos + 1;
+        // A custom pattern can give an ASCII byte both a lead and a letter role (shipped cased
+        // patterns keep the two ASCII sets disjoint), so the body is tried at pos as well.
+        if c & Role::Lead1.bit() != 0 {
+            if let Some(end) = self.ascii_lower(
+                classes,
+                text,
+                after,
+                Role::Upper1,
+                Role::Lower1,
+                &self.clitics1,
+            ) {
+                return Some(end);
+            }
+        }
+        if c & (Role::Upper1.bit() | Role::Lower1.bit()) != 0 {
+            if let Some(end) = self.ascii_lower(
+                classes,
+                text,
+                pos,
+                Role::Upper1,
+                Role::Lower1,
+                &self.clitics1,
+            ) {
+                return Some(end);
+            }
+        }
+        if c & Role::Lead2.bit() != 0 {
+            if let Some(end) = self.ascii_upper(
+                classes,
+                text,
+                after,
+                Role::Upper2,
+                Role::Lower2,
+                &self.clitics2,
+            ) {
+                return Some(end);
+            }
+        }
+        if c & Role::Upper2.bit() != 0 {
+            return self.ascii_upper(
+                classes,
+                text,
+                pos,
+                Role::Upper2,
+                Role::Lower2,
+                &self.clitics2,
+            );
+        }
+        if c & (Role::Digit.bit() | Role::Run.bit()) != 0 {
+            if c & Role::Run.bit() != 0 {
+                return Some(roles.run_end_of::<true>(text, after, Role::Run.bit()));
+            }
+            let (mut end, mut count) = (after, 1);
+            while count < self.digit_cap && has(end, Role::Digit.bit()) {
+                end += 1;
+                count += 1;
+            }
+            return Some(end);
+        }
+        if c & Role::PunctPrefix.bit() != 0 && has(after, Role::Punct.bit()) {
+            let end = roles.run_end_of::<true>(text, after + 1, Role::Punct.bit());
+            return Some(roles.run_end_of::<true>(text, end, Role::PunctBreak.bit()));
+        }
+        if c & Role::Punct.bit() != 0 {
+            let end = roles.run_end_of::<true>(text, after, Role::Punct.bit());
+            return Some(roles.run_end_of::<true>(text, end, Role::PunctBreak.bit()));
+        }
+        // The greedy whitespace run gives back to the last position where a line break stands,
+        // inside the run or right after it.
+        let (mut end, mut last_break) = (pos, None);
+        while let Some((d, _)) = roles.at_by::<true>(text, end) {
+            if d & Role::Break.bit() != 0 {
+                last_break = Some(end);
+            }
+            if d & Role::BreakSpace.bit() == 0 {
+                break;
+            }
+            end += 1;
+        }
+        if let Some(start) = last_break {
+            return Some(roles.run_end_of::<true>(text, start, Role::Break.bit()));
+        }
+        // The greedy run gives back its last character while a non-space follows it, down to one.
+        if c & Role::TrailSpace.bit() != 0 {
+            let mut end =
+                roles.run_end_ascii::<{ WordScan::SPACES }>(text, after, Role::TrailSpace.bit());
+            while has(end, Role::NotTrail.bit()) {
+                end -= 1;
+                if end == pos {
+                    break;
+                }
+            }
+            if end > pos {
+                return Some(end);
+            }
+        }
+        if c & Role::Space.bit() != 0 {
+            return Some(roles.run_end_ascii::<{ WordScan::SPACES }>(
+                text,
+                after,
+                Role::Space.bit(),
+            ));
+        }
+        None
+    }
+
+    #[inline(always)]
+    pub(super) fn for_each_ascii_match<F: FnMut(usize, usize)>(
+        &self,
+        classes: &[Class],
+        text: &str,
+        f: &mut F,
+    ) {
+        let mut pos = 0;
+        while pos < text.len() {
+            match self.match_at_ascii(classes, text, pos) {
+                Some(end) if end > pos => {
+                    f(pos, end);
+                    pos = end;
+                }
+                _ => pos += 1,
+            }
+        }
     }
 }

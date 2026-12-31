@@ -6,10 +6,16 @@ use std::{ops::Deref, time::Instant};
 
 #[cfg(feature = "in-process")]
 use smg_worker::load::state::LoadSnapshot;
+#[cfg(feature = "controller")]
+use tokio::sync::watch;
+#[cfg(feature = "in-process")]
+use tokio::sync::Notify;
 
 #[cfg(feature = "in-process")]
 use crate::engine::in_process::{InProcess, Loaded, SpecHandle};
-#[cfg(not(feature = "in-process"))]
+#[cfg(feature = "controller")]
+use crate::engine::{in_process::RevisionChange, view::WorkerId, CacheIndexes};
+#[cfg(any(not(feature = "in-process"), feature = "controller"))]
 use crate::stages::Lifecycle;
 use crate::{document::spec::AppliedSpec, store::StaleGeneration, tracking::lease::Membership};
 
@@ -32,6 +38,10 @@ pub(crate) struct Applied {
     spec: SpecHandle,
     #[cfg(not(feature = "in-process"))]
     spec: AppliedSpec,
+    #[cfg(feature = "controller")]
+    origin: Instant,
+    #[cfg(feature = "controller")]
+    copies: Option<Arc<Self>>,
 }
 
 impl Applied {
@@ -42,7 +52,14 @@ impl Applied {
         let applied = {
             let engine = Arc::new(InProcess::with_origin(spec, origin));
             let spec = engine.spec();
-            Self { engine, spec }
+            Self {
+                engine,
+                spec,
+                #[cfg(feature = "controller")]
+                origin,
+                #[cfg(feature = "controller")]
+                copies: None,
+            }
         };
         #[cfg(not(feature = "in-process"))]
         let applied = {
@@ -54,13 +71,41 @@ impl Applied {
 
     /// Take the workers lock then the loads lock and, with both held, call this after the last
     /// check that can refuse the generation; publish the spec on success.
-    pub(crate) fn next(&self, spec: AppliedSpec) -> Result<Self, StaleGeneration> {
+    pub(crate) fn next(
+        &self,
+        #[cfg_attr(not(feature = "controller"), expect(unused_mut))] mut spec: AppliedSpec,
+        #[cfg(feature = "controller")] copy_indexes: Option<&Arc<dyn CacheIndexes>>,
+    ) -> Result<Self, StaleGeneration> {
         #[cfg(feature = "in-process")]
         let next = {
+            #[cfg(feature = "controller")]
+            let copies_spec = spec.take_copies();
+            #[cfg(feature = "controller")]
+            let clear_loads = self.spec.engine().keeps_loads() || spec.engine().keeps_loads();
             self.engine.apply(spec)?;
+            #[cfg(feature = "controller")]
+            if clear_loads {
+                self.engine.clear_kept_loads();
+            }
+            #[cfg(feature = "controller")]
+            let copies = match (self.copies.as_ref(), copies_spec) {
+                (Some(standing), Some(cs)) => Some(Arc::new(standing.next(cs, None)?)),
+                (None, Some(cs)) => {
+                    let next = Self::unbound(self.origin).next(cs, None)?;
+                    if let Some(indexes) = copy_indexes {
+                        next.front().affinity().set_indexes(Arc::clone(indexes));
+                    }
+                    Some(Arc::new(next))
+                }
+                (_, None) => None,
+            };
             Self {
                 engine: Arc::clone(&self.engine),
                 spec: self.engine.spec(),
+                #[cfg(feature = "controller")]
+                origin: self.origin,
+                #[cfg(feature = "controller")]
+                copies,
             }
         };
         #[cfg(not(feature = "in-process"))]
@@ -75,11 +120,37 @@ impl Applied {
         Ok(next)
     }
 
+    #[cfg(feature = "controller")]
+    pub(crate) fn copies(&self) -> Option<&Arc<Self>> {
+        self.copies.as_ref()
+    }
+
+    #[cfg(not(feature = "controller"))]
     pub(crate) fn tell_built_new(&self, word: &Membership<'_>) {
         #[cfg(feature = "in-process")]
         self.engine.on_membership_built_new(word);
         #[cfg(not(feature = "in-process"))]
         self.spec.engine().on_membership(word);
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn tell_built_new_controller(
+        &self,
+        word: &Membership<'_>,
+        revisions: Vec<(WorkerId, u64)>,
+        generation: u64,
+        notify: Arc<watch::Sender<u64>>,
+    ) {
+        if let Some(copies) = &self.copies {
+            copies.engine.on_membership_built_new(word);
+        }
+        self.engine
+            .on_membership_built_new_controller(word, revisions, generation, notify);
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn drain_keepers(&self) {
+        self.engine.drain_keepers();
     }
 
     #[cfg(feature = "in-process")]
@@ -111,11 +182,21 @@ impl Applied {
     }
 
     /// Call under the workers lock.
+    #[cfg(not(feature = "controller"))]
     pub(crate) fn on_membership(&self, word: &Membership<'_>) {
         #[cfg(feature = "in-process")]
         self.engine.on_membership(word);
         #[cfg(not(feature = "in-process"))]
         self.spec.engine().on_membership(word);
+    }
+
+    /// Call under the workers lock.
+    #[cfg(feature = "controller")]
+    pub(crate) fn on_membership_revised(&self, word: &Membership<'_>, rev: RevisionChange) {
+        if let Some(copies) = &self.copies {
+            copies.engine.on_membership(word);
+        }
+        self.engine.on_membership_revised(word, rev);
     }
 
     #[cfg(feature = "in-process")]
@@ -125,6 +206,10 @@ impl Applied {
     )]
     pub(crate) fn sweep(&self, now: Instant) {
         self.engine.upkeep(now);
+        #[cfg(feature = "controller")]
+        if let Some(copies) = &self.copies {
+            copies.engine.upkeep(now);
+        }
     }
 
     #[cfg(feature = "in-process")]
@@ -139,10 +224,30 @@ impl Applied {
     #[cfg(feature = "in-process")]
     #[cfg_attr(
         not(feature = "controller"),
+        expect(dead_code, reason = "a controller's task awaits it")
+    )]
+    pub(crate) fn ticket_wake(&self) -> Arc<Notify> {
+        self.engine.ticket_wake()
+    }
+
+    #[cfg(feature = "in-process")]
+    #[cfg_attr(
+        not(feature = "controller"),
+        expect(dead_code, reason = "a controller's task asks it")
+    )]
+    pub(crate) fn wake_tickets(&self, now: Instant) {
+        self.engine.wake_tickets(now);
+    }
+
+    #[cfg(feature = "in-process")]
+    #[cfg_attr(
+        not(feature = "controller"),
         expect(dead_code, reason = "a controller's metrics page asks it")
     )]
     pub(crate) fn render_series(&self, out: &mut String) {
         self.engine.render_admissions(out);
+        #[cfg(feature = "controller")]
+        self.engine.render_preempt_tries(out);
         self.engine.render_hosts(out);
         self.engine.render_sessions(out);
     }

@@ -1,11 +1,12 @@
-//! The grammar without `optional`, `plus` and `star`, which xgrammar reads from 0.1.33 on and an
-//! older grammar compiler refuses at compile time.
+//! The grammar without `optional`, `plus`, `star` or an unlimited element before a sequence's end
+//! (xgrammar added `optional`, `plus` and `star` in 0.1.33 and allowed an unlimited element before
+//! a sequence's end in 0.1.34).
 
 use super::{Bound, Grammar, Tag};
 
 impl Grammar {
-    /// The same language as a grammar without `optional`, `plus` and `star`, which an older grammar
-    /// compiler refuses.
+    /// The grammar without `optional`, `plus`, `star` or words after an unlimited element, which
+    /// xgrammar before 0.1.34 refuses.
     #[must_use]
     pub fn in_older_vocabulary(self) -> Grammar {
         older(self, &[], true)
@@ -29,11 +30,13 @@ fn older(grammar: Grammar, ends: &[String], tail: bool) -> Grammar {
         Grammar::Tag(tag) => Grammar::Tag(in_tag(tag)),
         Grammar::TriggeredTags {
             triggers,
+            excludes,
             tags,
             at_least_one,
             stop_after_first,
         } => Grammar::TriggeredTags {
             triggers,
+            excludes,
             tags: tags.into_iter().map(in_tag).collect(),
             at_least_one,
             stop_after_first,
@@ -156,8 +159,10 @@ fn tags_of(grammar: &Grammar) -> Option<Vec<Tag>> {
 }
 
 /// An unlimited element that does not end the sequence, which the older analyzer refuses, goes
-/// under a tag whose end is the text after it, where that text is all constant.
+/// under a tag whose end is the text after it, where that text is all constant. Words that may
+/// follow such an element have no spelling there and are left out.
 fn sequence(elements: Vec<Grammar>, ends: &[String], tail: bool) -> Grammar {
+    let elements = without_words_after_unlimited(elements);
     let last = elements.len().saturating_sub(1);
     let mut out: Vec<Grammar> = Vec::with_capacity(elements.len());
     let mut elements = elements.into_iter().peekable();
@@ -204,6 +209,17 @@ fn sequence(elements: Vec<Grammar>, ends: &[String], tail: bool) -> Grammar {
         }
     }
     one_or_all(out)
+}
+
+fn without_words_after_unlimited(elements: Vec<Grammar>) -> Vec<Grammar> {
+    let mut kept: Vec<Grammar> = Vec::with_capacity(elements.len());
+    for element in elements {
+        let words = matches!(&element, Grammar::Optional(content) if matches!(**content, Grammar::AnyText { .. }));
+        if !(words && kept.last().is_some_and(unlimited)) {
+            kept.push(element);
+        }
+    }
+    kept
 }
 
 fn one_or_all(mut elements: Vec<Grammar>) -> Grammar {
@@ -556,6 +572,47 @@ mod tests {
     }
 
     #[test]
+    fn words_after_a_list_are_left_out_and_the_list_ends_its_sequence() {
+        let list = Grammar::Plus(Box::new(Grammar::Tag(tag("<i>", text("1"), "</i>"))));
+        let words = Grammar::Optional(Box::new(free(&["<i>"])));
+        for (with_words, without) in [
+            (vec![list.clone(), words.clone()], vec![list.clone()]),
+            (
+                vec![list.clone(), words.clone(), text("</turn>")],
+                vec![list.clone(), text("</turn>")],
+            ),
+        ] {
+            assert_eq!(
+                Grammar::Sequence(with_words).in_older_vocabulary(),
+                Grammar::Sequence(without).in_older_vocabulary()
+            );
+        }
+        assert_eq!(
+            Grammar::Sequence(vec![text("a"), words.clone()]).in_older_vocabulary(),
+            Grammar::Sequence(vec![text("a"), Grammar::Or(vec![free(&["<i>"]), text("")])]),
+            "words after a limited element stay"
+        );
+        assert_eq!(
+            Grammar::Sequence(vec![list.clone(), Grammar::Optional(Box::new(text("!")))])
+                .in_older_vocabulary(),
+            Grammar::Sequence(vec![
+                list.clone().in_older_vocabulary(),
+                Grammar::Or(vec![text("!"), text("")]),
+            ]),
+            "an optional that is not free text stays after a list"
+        );
+        assert_eq!(
+            Grammar::Sequence(vec![list.clone(), text("a"), words]).in_older_vocabulary(),
+            Grammar::Sequence(vec![
+                list.in_older_vocabulary(),
+                text("a"),
+                Grammar::Or(vec![free(&["<i>"]), text("")]),
+            ]),
+            "words after a limited element stay even with an earlier list"
+        );
+    }
+
+    #[test]
     fn a_wrapped_item_carries_the_enclosing_end_into_its_texts() {
         let item = Grammar::Sequence(vec![
             text("<k>"),
@@ -606,6 +663,7 @@ mod tests {
     fn tokens_triggers_and_leaves_are_left_as_derived() {
         let grammar = Grammar::TriggeredTags {
             triggers: vec!["<t>".to_string()],
+            excludes: vec!["<x>".to_string()],
             tags: vec![tag(
                 "<t>",
                 Grammar::Sequence(vec![

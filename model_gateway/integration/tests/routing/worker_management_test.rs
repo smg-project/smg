@@ -789,8 +789,8 @@ mod pending_registration_tests {
         let (status, body) = send(&app, "DELETE", &format!("/workers/{id}"), None).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
 
-        // A retried DELETE before the cancelled job has ended is 202 (404 once it has) and queues
-        // no removal.
+        // A retried DELETE before the cancelled job has ended is 202 (404 once it has). Its removal
+        // waits for that end and finds nothing.
         let (status, body) = send(&app, "DELETE", &format!("/workers/{id}"), None).await;
         assert!(
             status == StatusCode::ACCEPTED || status == StatusCode::NOT_FOUND,
@@ -1078,6 +1078,16 @@ mod under_a_controller_tests {
         let worker = json!({"url": "http://new:30000"});
         for (method, uri, body) in [
             ("POST", "/workers", Some(worker.clone())),
+            (
+                "POST",
+                "/workers",
+                Some(json!({"url": "ipc:///tmp/smg-zmq/new.ipc"})),
+            ),
+            (
+                "POST",
+                "/workers",
+                Some(json!({"url": "tcp://127.0.0.1:5555"})),
+            ),
             (
                 "PUT",
                 one.as_str(),

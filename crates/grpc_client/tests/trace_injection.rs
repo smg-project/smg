@@ -1,24 +1,27 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use smg_grpc_client::{
-    common_proto, sglang_proto, vllm_proto as proto, SglangSchedulerClient, TraceInjector,
-    VllmEngineClient,
+    common_proto, sglang_encoder_proto, sglang_proto, vllm_proto as proto, SglangSchedulerClient,
+    TraceInjector, VllmEngineClient,
 };
 use tonic::metadata::{MetadataMap, MetadataValue};
 
 mod common;
-use common::{generate_request, spawn_mock, spawn_sglang_mock, MockState, TRACE_HEADER};
+use common::{
+    generate_request, spawn_mock, spawn_sglang_mock, MockState, TRACESTATE_HEADER, TRACE_HEADER,
+};
 
 const TRACE_PARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+const UNSAMPLED_PARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00";
 
-struct ProbeInjector;
+struct ProbeInjector(&'static str);
 
 impl TraceInjector for ProbeInjector {
     fn inject(
         &self,
         metadata: &mut MetadataMap,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        metadata.insert(TRACE_HEADER, MetadataValue::from_static(TRACE_PARENT));
+        metadata.insert(TRACE_HEADER, MetadataValue::from_static(self.0));
         Ok(())
     }
 }
@@ -27,8 +30,11 @@ type Failure = Box<dyn std::error::Error + Send + Sync>;
 
 async fn traced_client() -> Result<(VllmEngineClient, Arc<MockState>), Failure> {
     let (endpoint, state) = spawn_mock().await?;
-    let client =
-        VllmEngineClient::connect_with_trace_injector(&endpoint, Arc::new(ProbeInjector)).await?;
+    let client = VllmEngineClient::connect_with_trace_injector(
+        &endpoint,
+        Arc::new(ProbeInjector(TRACE_PARENT)),
+    )
+    .await?;
     Ok((client, state))
 }
 
@@ -54,20 +60,24 @@ async fn generate_framed_carries_the_trace_context() {
 }
 
 #[tokio::test]
-async fn the_sglang_framed_generate_carries_the_trace_context() {
-    let (endpoint, state) = spawn_sglang_mock().await.unwrap();
-    let client =
-        SglangSchedulerClient::connect_with_trace_injector(&endpoint, Arc::new(ProbeInjector))
-            .await
-            .unwrap();
-    let _stream = client
-        .generate_framed(sglang_proto::GenerateRequest {
-            request_id: "traced-sglang".to_string(),
-            ..Default::default()
-        })
+async fn the_sglang_framed_generate_preserves_sampled_and_unsampled_parents() {
+    for parent in [TRACE_PARENT, UNSAMPLED_PARENT] {
+        let (endpoint, state) = spawn_sglang_mock().await.unwrap();
+        let client = SglangSchedulerClient::connect_with_trace_injector(
+            &endpoint,
+            Arc::new(ProbeInjector(parent)),
+        )
         .await
         .unwrap();
-    assert_eq!(state.traced(), carried("Generate"));
+        let _stream = client
+            .generate_framed(sglang_proto::GenerateRequest {
+                request_id: "traced-sglang".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(state.traced(), [("Generate", Some(parent.to_owned()))]);
+    }
 }
 
 #[tokio::test]
@@ -107,4 +117,75 @@ async fn the_plain_connect_injects_nothing() {
     let client = VllmEngineClient::connect(&endpoint).await.unwrap();
     let _stream = client.generate(generate_request("plain-1")).await.unwrap();
     assert_eq!(state.traced(), [("Generate", None)]);
+}
+
+#[tokio::test]
+async fn encode_native_carries_sampled_and_unsampled_trace_context() {
+    struct StateInjector(&'static str, &'static str);
+    impl TraceInjector for StateInjector {
+        fn inject(
+            &self,
+            metadata: &mut MetadataMap,
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            metadata.insert(TRACE_HEADER, MetadataValue::from_static(self.0));
+            metadata.insert(TRACESTATE_HEADER, MetadataValue::from_static(self.1));
+            Ok(())
+        }
+    }
+
+    struct FailingInjector;
+    impl TraceInjector for FailingInjector {
+        fn inject(
+            &self,
+            _metadata: &mut MetadataMap,
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            Err("injector error".into())
+        }
+    }
+
+    let make_req = |id: &str| sglang_encoder_proto::EncodeRequest {
+        req_id: id.to_string(),
+        ..Default::default()
+    };
+
+    for parent in [TRACE_PARENT, UNSAMPLED_PARENT] {
+        let (endpoint, state) = spawn_sglang_mock().await.unwrap();
+        let client = SglangSchedulerClient::connect_with_trace_injector(
+            &endpoint,
+            Arc::new(StateInjector(parent, "vendor=a")),
+        )
+        .await
+        .unwrap();
+        client
+            .encode_native(make_req("enc-traced"), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(
+            state.traced_headers(),
+            [(
+                "Encode",
+                Some(parent.to_owned()),
+                Some("vendor=a".to_owned()),
+            )]
+        );
+    }
+
+    let (endpoint, state) = spawn_sglang_mock().await.unwrap();
+    let plain = SglangSchedulerClient::connect(&endpoint).await.unwrap();
+    plain
+        .encode_native(make_req("enc-plain"), Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(state.traced_headers(), [("Encode", None, None)]);
+
+    let (endpoint, state) = spawn_sglang_mock().await.unwrap();
+    let failing =
+        SglangSchedulerClient::connect_with_trace_injector(&endpoint, Arc::new(FailingInjector))
+            .await
+            .unwrap();
+    failing
+        .encode_native(make_req("enc-failing-injector"), Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(state.traced_headers(), [("Encode", None, None)]);
 }

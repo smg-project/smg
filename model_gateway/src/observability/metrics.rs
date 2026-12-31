@@ -3,7 +3,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::{
     borrow::Cow,
     collections::HashMap,
-    sync::{atomic::Ordering, Arc},
+    sync::{atomic::Ordering, Arc, LazyLock},
     time::Duration,
 };
 
@@ -11,17 +11,19 @@ use llm_tokenizer::{
     cache::{cache_activity_stats, CacheActivityStats},
     decode_activity_stats, encode_fallbacks, encode_path_loads,
 };
-use metrics::{counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram};
+use metrics::{
+    counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram, Label,
+};
 use metrics_exporter_prometheus::{
     DistributionBuilder, Matcher, PrometheusBuilder, PrometheusHandle,
 };
 use metrics_util::parse_quantiles;
 use parking_lot::Mutex;
-use smg_external_router::metrics::Metrics as RouterMetrics;
 pub use smg_external_router::metrics::{
     bool_to_static_str, error_reason_from_status, intern_model_label, intern_tool_label,
     metrics_labels, STREAMING_FALSE, STREAMING_TRUE,
 };
+use smg_external_router::metrics::{BoundedLabels, Metrics as RouterMetrics};
 use smg_grand_central::engine::{
     DecisionEngine, InProcess, ShadowKind, ShadowSide, POLICY_FAULTS_HELP, POLICY_FAULTS_TOTAL,
     POLICY_FAULT_KINDS,
@@ -34,11 +36,12 @@ use smg_worker::metrics::{
         KV_EVENT_LAG_SECONDS, PD_ADMISSION_WINDOW,
     },
 };
+use tracing::debug;
 
 use crate::{
     config::{ConfigError, ConfigResult},
-    policies::selection_tag::PickClass,
-    routers::grpc::regular::symphony::telemetry as symphony_telemetry,
+    observability::selection_tag::PickClass,
+    routers::{common::placement, grpc::regular::symphony::telemetry as symphony_telemetry},
 };
 
 mod handles {
@@ -673,7 +676,7 @@ pub(crate) fn init_metrics() {
 
     describe_histogram!(
         "smg_router_ttft_seconds",
-        "Time to first token of streamed answers by router_type, backend_type, model, endpoint (gRPC only; a collected answer records no first token); the clock starts at the answering attempt's RPC dispatch (the prefill dispatch of a prefill-decode pair, after the encode call when encode pushes), so a refused attempt's wait and its backoff are in smg_router_request_duration_seconds, the backoff alone in smg_worker_retry_backoff_seconds, and the refused attempt counted by smg_worker_retries_total, not here"
+        "Time to first token of streamed answers by router_type, backend_type, model, endpoint (gRPC, and single HTTP workers, where it is the first event with text; a collected answer records no first token, nor does an HTTP answer on /v1/messages or /v1/responses, or to a request passed on unread); the clock starts at the answering attempt's RPC dispatch or HTTP send (the prefill dispatch of a prefill-decode pair, after the encode call when encode pushes), so a refused attempt's wait and its backoff are in smg_router_request_duration_seconds, the backoff alone in smg_worker_retry_backoff_seconds, and the refused attempt counted by smg_worker_retries_total, not here"
     );
     describe_histogram!(
         DISPATCH_WAIT_SECONDS,
@@ -689,15 +692,15 @@ pub(crate) fn init_metrics() {
     );
     describe_histogram!(
         "smg_router_tpot_seconds",
-        "Time per output token of streamed answers by router_type, backend_type, model, endpoint (gRPC only; a collected answer records no first token, so no time per token)"
+        "Time per output token of streamed answers by router_type, backend_type, model, endpoint (gRPC, and single HTTP workers where the gateway read the usage; an answer without a first token in smg_router_ttft_seconds has no time per token)"
     );
     describe_histogram!(
         TIME_TO_FIRST_TOKEN_SECONDS,
-        "Time to first token of streamed answers by router_type, backend_type, model, endpoint (gRPC only; a collected answer records no first token): the observations of smg_router_ttft_seconds on buckets that resolve them (six per decade from 10 ms to 10 s; the request-duration bucket flag does not apply), on the same clock from the answering attempt's RPC dispatch"
+        "Time to first token of streamed answers by router_type, backend_type, model, endpoint (gRPC, and single HTTP workers): the observations of smg_router_ttft_seconds on buckets that resolve them (six per decade from 10 ms to 10 s; the request-duration bucket flag does not apply), on the same clock from the answering attempt's RPC dispatch or HTTP send"
     );
     describe_histogram!(
         REQUEST_TIME_PER_OUTPUT_TOKEN_SECONDS,
-        "Per-request mean time per output token of streamed answers by router_type, backend_type, model, endpoint (gRPC only; a collected answer records no first token, so no time per token): the observations of smg_router_tpot_seconds on buckets that resolve them (six per decade from 1 ms to 1 s; the request-duration bucket flag does not apply); a per-request mean, as the servicer's request_time_per_output_token family, not the per-interval gap"
+        "Per-request mean time per output token of streamed answers by router_type, backend_type, model, endpoint (gRPC, and single HTTP workers where the gateway read the usage; an answer without a first token in smg_router_ttft_seconds has no time per token): the observations of smg_router_tpot_seconds on buckets that resolve them (six per decade from 1 ms to 1 s; the request-duration bucket flag does not apply); a per-request mean, as the servicer's request_time_per_output_token family, not the per-interval gap"
     );
     describe_counter!(
         "smg_router_tokens_total",
@@ -713,7 +716,7 @@ pub(crate) fn init_metrics() {
     );
     describe_histogram!(
         "smg_router_generation_duration_seconds",
-        "Total generation time by router_type, backend_type, model, endpoint (gRPC only): from the answering attempt's RPC dispatch (the prefill dispatch of a prefill-decode pair, after the encode call when encode pushes) to the answer's end, so a refused attempt's wait and its backoff are in smg_router_request_duration_seconds, the backoff alone in smg_worker_retry_backoff_seconds, and the refused attempt counted by smg_worker_retries_total, not here"
+        "Total generation time by router_type, backend_type, model, endpoint (gRPC, and single HTTP workers outside /v1/responses and requests passed on unread): from the answering attempt's RPC dispatch or HTTP send (the prefill dispatch of a prefill-decode pair, after the encode call when encode pushes) to the answer's end, so a refused attempt's wait and its backoff are in smg_router_request_duration_seconds, the backoff alone in smg_worker_retry_backoff_seconds, and the refused attempt counted by smg_worker_retries_total, not here"
     );
     describe_counter!(
         "smg_router_local_stop_aborts_total",
@@ -894,17 +897,36 @@ pub(crate) fn init_metrics() {
          kept on their holder by the price of the prefix it holds (--balance-prefix-margin-tokens)"
     );
     describe_counter!(
+        "smg_peer_prefix_sources_total",
+        "Prompts given a peer that their worker may read a cached prefix from \
+         (index.<model>.peer_reads of the policy spec), retries included, and once for all the \
+         samples of a prompt; one whose send then fails is counted too"
+    );
+    describe_counter!(
+        "smg_peer_prefix_source_tokens_total",
+        "Tokens the named peers held past their workers' own share of the prompts, by the KV index \
+         at the send: what the reads could add, not what the engines read"
+    );
+    describe_counter!(
         "smg_policy_inflight_reconciled_total",
         "Policy bookings released at the per-poll in-flight reconciliation because their \
          completion never arrived, by policy"
     );
     describe_counter!(
-        "smg_policy_shadow_decisions_total",
-        "Shadow decisions of Grand Central beside live ones, by the binding's place in the \
+        "smg_policy_compare_decisions_total",
+        "Compare profiles' decisions beside the live ones, by the binding's place in the \
          policy document from 0 (15 stands for every binding from the sixteenth on), by the side \
-         the shadow is asked beside (single, prefill, decode, decode-again) and by kind \
-         (agreed, other-target, other-outcome, skipped); a shadow that panicked is not counted"
+         the profile is asked beside (single, prefill, decode, decode-again) and by kind \
+         (agreed, other-target, other-outcome, skipped); a decision that panicked is not counted"
     );
+    describe_counter!(
+        "smg_mirror_dropped_total",
+        "Copies of a `shadow` that were not sent or ended early, by the binding's place from 0 \
+         and by reason"
+    );
+    describe_counter!("smg_mirror_answers_total", "Copied answers by side");
+    describe_histogram!("smg_mirror_first_token_seconds", "Copied first-token time");
+    describe_histogram!("smg_mirror_duration_seconds", "Copied generation time");
     describe_counter!(POLICY_FAULTS_TOTAL, POLICY_FAULTS_HELP);
     describe_histogram!(
         "smg_cache_aware_match_ratio",
@@ -1044,9 +1066,10 @@ pub(crate) fn init_metrics() {
 /// Call after recorder installation (see [`start_prometheus`]).
 pub fn init_startup_series() {
     use metrics_labels::{
-        ENDPOINT_AUDIO_TRANSCRIPTIONS, ENDPOINT_CHAT, ENDPOINT_COMPLETIONS, ENDPOINT_DECISIONS,
-        ENDPOINT_GENERATE, ENDPOINT_MESSAGES, ENDPOINT_RERANK, ENDPOINT_RESPONSES,
-        ENDPOINT_SYSTEMONE, WORKER_DECODE, WORKER_PREFILL, WORKER_REGULAR,
+        ENDPOINT_AUDIO_TRANSCRIPTIONS, ENDPOINT_CHAT, ENDPOINT_CLASSIFY, ENDPOINT_COMPLETIONS,
+        ENDPOINT_DECISIONS, ENDPOINT_EMBEDDINGS, ENDPOINT_GENERATE, ENDPOINT_MESSAGES,
+        ENDPOINT_RERANK, ENDPOINT_RESPONSES, ENDPOINT_SYSTEMONE, WORKER_DECODE, WORKER_PREFILL,
+        WORKER_REGULAR,
     };
     use smg_worker::health::overload::{STAGE_DISPATCH, STAGE_PD_ADMISSION, STAGE_SELECTION};
 
@@ -1064,6 +1087,8 @@ pub fn init_startup_series() {
             ENDPOINT_GENERATE,
             ENDPOINT_COMPLETIONS,
             ENDPOINT_RERANK,
+            ENDPOINT_EMBEDDINGS,
+            ENDPOINT_CLASSIFY,
             ENDPOINT_RESPONSES,
             ENDPOINT_DECISIONS,
             ENDPOINT_SYSTEMONE,
@@ -1137,7 +1162,7 @@ pub(super) fn record_policy_shadow_activity(engine: &InProcess, published: &Shad
         let grew = count.count.saturating_sub(*last);
         *last = count.count;
         counter!(
-            "smg_policy_shadow_decisions_total",
+            "smg_policy_compare_decisions_total",
             "binding" => count.binding.to_string(),
             "side" => count.side.as_str(),
             "kind" => count.kind.as_str()
@@ -1276,6 +1301,10 @@ fn histogram_bucket_overrides(duration_buckets: Option<Vec<f64>>) -> HashMap<Mat
             REQUEST_TIME_PER_OUTPUT_TOKEN_BUCKETS.to_vec(),
         ),
         (
+            Matcher::Full("smg_mirror_first_token_seconds".into()),
+            TIME_TO_FIRST_TOKEN_BUCKETS.to_vec(),
+        ),
+        (
             canary_matcher,
             super::runtime_metrics::EVENT_LOOP_DELAY_BUCKETS.to_vec(),
         ),
@@ -1324,8 +1353,12 @@ pub struct LocalStopAbort<'a> {
     pub tail_tokens: u64,
 }
 
-/// What [`Metrics::record_streaming_metrics`] records for one gRPC answer.
+/// What [`Metrics::record_streaming_metrics`] records for one answer.
+#[derive(Default)]
 pub struct StreamingMetricsParams<'a> {
+    /// The ID on the answer's log line: over gRPC the one of its `grpc_execute` span, over HTTP the
+    /// request's own. `None` writes no line, as for a gRPC stream that ended without its token counts.
+    pub request_id: Option<&'a str>,
     pub router_type: &'static str,
     pub backend_type: &'static str,
     pub model_id: &'a str,
@@ -1335,6 +1368,7 @@ pub struct StreamingMetricsParams<'a> {
     /// Supply with `dispatch_wait`, subtracting only time spent waiting for the client upload.
     pub dispatch_wait_after_body: Option<Duration>,
     pub generation_duration: Duration,
+    /// `None` where it is not known. Then an `output_tokens` of 0 is left out too.
     pub input_tokens: Option<u64>,
     pub cached_tokens: Option<u64>,
     pub output_tokens: u64,
@@ -1342,6 +1376,8 @@ pub struct StreamingMetricsParams<'a> {
 }
 
 impl Metrics {
+    /// Records a router request and notes its labels for the preemption watch, which counts a put-out
+    /// once. Must be called on the watched task itself, not in a spawned one.
     pub fn record_router_request(
         router_type: &'static str,
         backend_type: &'static str,
@@ -1350,6 +1386,13 @@ impl Metrics {
         endpoint: &'static str,
         streaming: &'static str,
     ) {
+        placement::note_router_request(
+            router_type,
+            backend_type,
+            connection_mode,
+            model_id,
+            endpoint,
+        );
         RouterMetrics::record_router_request(
             router_type,
             backend_type,
@@ -1359,6 +1402,9 @@ impl Metrics {
             streaming,
         );
     }
+    /// Records a terminal router duration. Inside a preemption watch it waits for the watch to
+    /// pick the answer, in one slot with the request's error and under the labels that
+    /// `record_router_request` noted: the last outcome recorded counts, and a put-out replaces it.
     pub fn record_router_duration(
         router_type: &'static str,
         backend_type: &'static str,
@@ -1367,6 +1413,9 @@ impl Metrics {
         endpoint: &'static str,
         duration: Duration,
     ) {
+        if placement::defer_router_duration(duration) {
+            return;
+        }
         RouterMetrics::record_router_duration(
             router_type,
             backend_type,
@@ -1376,6 +1425,9 @@ impl Metrics {
             duration,
         );
     }
+    /// Records a terminal router error. Inside a preemption watch it waits for the watch to
+    /// pick the answer, in one slot with the request's duration and under the labels that
+    /// `record_router_request` noted: the last outcome recorded counts, and a put-out replaces it.
     pub fn record_router_error(
         router_type: &'static str,
         backend_type: &'static str,
@@ -1385,6 +1437,9 @@ impl Metrics {
         error_type: &'static str,
         reason: &'static str,
     ) {
+        if placement::defer_router_error(error_type, reason) {
+            return;
+        }
         RouterMetrics::record_router_error(
             router_type,
             backend_type,
@@ -1845,10 +1900,11 @@ impl Metrics {
         .increment(tail_tokens);
     }
 
-    /// Record once per gRPC answer (once per Responses tool turn), at stream end or when building a
-    /// collected response.
+    /// Record once per answer (once per Responses tool turn on gRPC), at stream end or when building
+    /// a collected response.
     pub fn record_streaming_metrics(params: StreamingMetricsParams<'_>) {
         let StreamingMetricsParams {
+            request_id,
             router_type,
             backend_type,
             model_id,
@@ -1862,13 +1918,29 @@ impl Metrics {
             output_tokens,
             selection,
         } = params;
+        if let Some(request_id) = request_id {
+            debug!(
+                target: "smg::generation",
+                request_id,
+                model = model_id,
+                endpoint,
+                ttft_us = ttft.map(|ttft| ttft.as_micros() as u64),
+                duration_us = generation_duration.as_micros() as u64,
+                input_tokens,
+                cached_tokens,
+                output_tokens = (input_tokens.is_some() || output_tokens > 0).then_some(output_tokens),
+                "generation finished"
+            );
+        }
         if let (Some(class), Some(ttft)) = (selection, ttft) {
             Self::record_selection_first_token(model_id, class, ttft);
         }
 
         let tpot = ttft.and_then(|ttft| {
-            (output_tokens > 1)
-                .then(|| generation_duration.saturating_sub(ttft) / (output_tokens as u32 - 1))
+            let later_tokens = u32::try_from(output_tokens).ok()?.checked_sub(1)?;
+            generation_duration
+                .saturating_sub(ttft)
+                .checked_div(later_tokens)
         });
 
         let model = || intern_model_label(model_id);
@@ -1904,6 +1976,8 @@ impl Metrics {
         let output_counter = || tokens_counter(metrics_labels::TOKEN_OUTPUT);
         let cached_counter = || tokens_counter(metrics_labels::TOKEN_CACHED);
 
+        // The HTTP router knows the counts of some answers only, so its answers join no token series.
+        let counted = router_type != metrics_labels::ROUTER_HTTP;
         if !handles::keep_handles() {
             if let Some(ttft) = ttft {
                 let seconds = ttft.as_secs_f64();
@@ -1922,6 +1996,9 @@ impl Metrics {
                 per_output_token_histogram().record(seconds);
             }
             generation_histogram().record(generation_duration.as_secs_f64());
+            if !counted {
+                return;
+            }
             if let Some(input) = input_tokens {
                 input_counter().increment(input);
             }
@@ -1970,6 +2047,9 @@ impl Metrics {
                     kept.generation
                         .get_or_init(generation_histogram)
                         .record(generation_duration.as_secs_f64());
+                    if !counted {
+                        return;
+                    }
                     if let Some(input) = input_tokens {
                         kept.input_tokens
                             .get_or_init(input_counter)
@@ -2174,6 +2254,39 @@ impl Metrics {
         handles::SPECS_APPLIED.fetch_add(1, Ordering::Relaxed);
     }
 
+    fn copied_labels((binding, set): (u32, &str)) -> Vec<Label> {
+        static SETS: LazyLock<BoundedLabels> = LazyLock::new(|| BoundedLabels::new(1024));
+        let binding = Label::new("binding", binding.min(15).to_string());
+        let set = (!set.is_empty()).then(|| Label::new("set", SETS.intern(set)));
+        std::iter::once(binding).chain(set).collect()
+    }
+
+    pub(crate) fn record_copy_dropped(of: (u32, &str), reason: &'static str) {
+        let mut labels = Self::copied_labels(of);
+        labels.push(Label::new("reason", reason));
+        counter!("smg_mirror_dropped_total", labels).increment(1);
+    }
+
+    pub(crate) fn record_mirror_answer(
+        model_id: &str,
+        of: (u32, &str),
+        side: &'static str,
+        (outcome, times): (&'static str, Option<(Option<Duration>, Duration)>),
+    ) {
+        let mut labels = vec![Label::new("model", intern_model_label(model_id))];
+        labels.extend(Self::copied_labels(of));
+        labels.push(Label::new("side", side));
+        let mut answers = labels.clone();
+        answers.push(Label::new("outcome", outcome));
+        counter!("smg_mirror_answers_total", answers).increment(1);
+        let Some((ttft, whole)) = times else { return };
+        let h = |n| histogram!(n, labels.clone());
+        h("smg_mirror_duration_seconds").record(whole.as_secs_f64());
+        if let Some(ttft) = ttft {
+            h("smg_mirror_first_token_seconds").record(ttft.as_secs_f64());
+        }
+    }
+
     pub fn record_worker_error(
         worker_type: &'static str,
         connection_mode: &'static str,
@@ -2327,6 +2440,12 @@ impl Metrics {
                 |first_token| first_token.record(seconds),
             );
         });
+    }
+
+    /// Count a prompt given a peer to read `tokens` tokens of its prefix from.
+    pub fn record_peer_source(tokens: u32) {
+        counter!("smg_peer_prefix_sources_total").increment(1);
+        counter!("smg_peer_prefix_source_tokens_total").increment(tokens.into());
     }
 
     /// Count an affinity pick the held prefix's price kept on its holder when the spill gate's

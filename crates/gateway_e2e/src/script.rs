@@ -20,9 +20,10 @@ use crate::{
     trace::Trace,
 };
 
+mod fault;
 mod health;
 mod membership;
-mod open;
+pub(crate) mod open;
 pub(crate) mod send;
 mod spec_change;
 mod state_load;
@@ -120,6 +121,10 @@ pub struct Answer {
     pub headers: BTreeMap<String, String>,
     pub body: String,
     pub worker: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub encodes: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub encodes_incomplete: bool,
     pub took_ms: u64,
     #[serde(skip)]
     pub sent_at: Duration,
@@ -143,6 +148,14 @@ impl Answer {
         error_code(&self.body)
     }
 
+    pub fn param(&self) -> Option<String> {
+        error_param(&self.body)
+    }
+
+    pub fn message(&self) -> Option<String> {
+        error_message(&self.body)
+    }
+
     pub fn in_short(&self) -> String {
         const WIDTH: usize = 160;
         let body: String = self.body.chars().take(WIDTH).collect();
@@ -159,6 +172,16 @@ pub(crate) fn error_code(body: &str) -> Option<String> {
     body["error"]["code"].as_str().map(str::to_string)
 }
 
+pub(crate) fn error_param(body: &str) -> Option<String> {
+    let body: Value = serde_json::from_str(body).ok()?;
+    body["error"]["param"].as_str().map(str::to_string)
+}
+
+pub(crate) fn error_message(body: &str) -> Option<String> {
+    let body: Value = serde_json::from_str(body).ok()?;
+    body["error"]["message"].as_str().map(str::to_string)
+}
+
 #[derive(Debug, Clone)]
 pub struct SpecEdit {
     pub step_index: usize,
@@ -172,6 +195,8 @@ pub struct SpecEdit {
 pub struct Seen {
     pub answers: BTreeMap<String, Vec<Answer>>,
     pub received: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub calls: BTreeMap<String, BTreeMap<String, u64>>,
     pub own: BTreeMap<String, u64>,
     #[serde(skip)]
     pub own_before_replace: BTreeMap<String, u64>,
@@ -436,6 +461,7 @@ async fn run_steps<'a>(
             }
             Step::StateLoad(state) => state_load::run(state, bed, client).await.with_context(at)?,
             Step::Health(health) => health::run(health, bed, client).await.with_context(at)?,
+            Step::Fault(fault) => fault::run(fault, bed, client).await.with_context(at)?,
             Step::Spec(spec) => {
                 if let Some(edit) = spec_change::run(spec, index, started, bed, client, open)
                     .await
@@ -578,14 +604,17 @@ async fn finish_seen(
     seen: &mut Seen,
 ) -> Result<()> {
     for worker in &bed.workers {
-        let all = bed.received(client, worker).await?;
+        let (all, calls) = bed.ops_counts(client, worker).await?;
         let own = own.get(worker.name.as_str()).copied().unwrap_or(0);
         seen.received
             .insert(worker.name.clone(), gateways_share(&worker.name, all, own)?);
+        if !calls.is_empty() {
+            seen.calls.insert(worker.name.clone(), calls);
+        }
         seen.own.insert(worker.name.clone(), own);
     }
     let gateways = bed.gateway_names();
-    if gateways.is_empty() {
+    if gateways.is_empty() && bed.controller_name().is_none() {
         bail!("the bed has no gateway");
     }
     seen.gateways.clone_from(&gateways);

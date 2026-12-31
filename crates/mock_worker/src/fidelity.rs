@@ -882,6 +882,11 @@ mod tests {
                 "ref/requests.csv",
                 "ref/requests.csv:2",
             ),
+            (
+                format!("{H},worker\n0,ok,100,10,50,10.0,100.0,5.0,w,1\n"),
+                "extra/requests.csv",
+                "extra/requests.csv:2: expected 9 columns, got 10",
+            ),
             (String::new(), "empty.csv", "empty.csv:1"),
         ];
         for (csv, label, want) in cases {

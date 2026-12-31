@@ -4,14 +4,17 @@ use std::{
     cell::{Cell, RefCell},
     future::Future,
     mem,
+    panic::panic_any,
     pin::{pin, Pin},
     rc::Rc,
-    task::{Context, Poll, Waker},
+    sync::atomic::{AtomicBool, Ordering},
+    task::{Context, Poll, Wake, Waker},
 };
 
 use prost::{length_delimiter_len, Message as _};
 use rustc_hash::FxHashSet;
 use tokio::{
+    sync::Notify,
     task::JoinHandle,
     time::{advance, timeout},
 };
@@ -37,9 +40,13 @@ use crate::{
 
 mod asked_again;
 mod breaker_tells;
+mod channel_sends;
 mod counts;
+mod detached_open;
 mod documents;
+mod h2_windows;
 mod sessions;
+mod shared_drop;
 mod tells;
 mod vetoes;
 
@@ -370,6 +377,66 @@ async fn within<T>(future: impl Future<Output = T>) -> T {
 
 pub(crate) fn poll<T>(future: Pin<&mut impl Future<Output = T>>) -> Poll<T> {
     future.poll(&mut Context::from_waker(Waker::noop()))
+}
+
+struct FnWaker<F: Fn() + Send + Sync> {
+    ran: AtomicBool,
+    done: Notify,
+    f: F,
+}
+
+impl<F: Fn() + Send + Sync + 'static> Wake for FnWaker<F> {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.ran.store(true, Ordering::SeqCst);
+        (self.f)();
+        self.done.notify_one();
+    }
+}
+
+fn fn_waker<F: Fn() + Send + Sync + 'static>(f: F) -> (Arc<FnWaker<F>>, Waker) {
+    let state = Arc::new(FnWaker {
+        ran: AtomicBool::new(false),
+        done: Notify::new(),
+        f,
+    });
+    let waker = Waker::from(Arc::clone(&state));
+    (state, waker)
+}
+
+struct PanicWaker {
+    msg: &'static str,
+    ran: AtomicBool,
+}
+
+impl Wake for PanicWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.ran.store(true, Ordering::SeqCst);
+        panic_any(self.msg);
+    }
+}
+
+fn panic_waker(msg: &'static str) -> (Arc<PanicWaker>, Waker) {
+    let state = Arc::new(PanicWaker {
+        msg,
+        ran: AtomicBool::new(false),
+    });
+    let waker = Waker::from(Arc::clone(&state));
+    (state, waker)
+}
+
+fn panic_str(payload: &(dyn Any + Send)) -> Option<&str> {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
 }
 
 pub(crate) fn key_of(link: &Link, worker: WorkerId) -> u64 {
@@ -895,6 +962,128 @@ async fn an_ask_states_its_named_profile_to_a_session_that_reads_one() {
     }
 }
 
+#[tokio::test]
+async fn a_mirror_ask_is_refused_unsent_below_protocol_four_and_out_of_range() {
+    let mirror = |id: u8| DecideRequest {
+        mirror: true,
+        ..request(id)
+    };
+    for protocol in [3, 2, 1, 0] {
+        let mut peer = Peer::speaking(1, protocol);
+        let refused = peer.link.ask(mirror(1), WAIT).await;
+        assert!(
+            matches!(
+                refused,
+                Err(DecisionUnavailable::Unsent(Error::OutOfRange("mirror")))
+            ),
+            "protocol {protocol}: {refused:?}"
+        );
+        assert!(poll(Box::pin(peer.requests.next()).as_mut()).is_pending());
+        assert!(peer.link.stands() && peer.link.ended().is_none());
+    }
+
+    let mut peer = Peer::speaking(1, 4);
+    let invalid = [
+        DecideRequest {
+            decode_later: true,
+            ..mirror(2)
+        },
+        DecideRequest {
+            decode_of: Some(7),
+            ..mirror(3)
+        },
+        DecideRequest {
+            ticket: Some(9),
+            ..mirror(4)
+        },
+        DecideRequest {
+            named_profile: b"next".to_vec(),
+            ..mirror(5)
+        },
+        DecideRequest {
+            facts: Some(RequestFacts {
+                phase: FramePhase::Prefill.into(),
+                ..RequestFacts::default()
+            }),
+            ..mirror(6)
+        },
+    ];
+    for frame in invalid {
+        let refused = peer.link.ask(frame, WAIT).await;
+        assert!(
+            matches!(
+                refused,
+                Err(DecisionUnavailable::Unsent(Error::OutOfRange("mirror")))
+            ),
+            "{refused:?}"
+        );
+    }
+    assert!(poll(Box::pin(peer.requests.next()).as_mut()).is_pending());
+
+    let valid = mirror(7);
+    let mut asked = Box::pin(peer.link.ask(valid.clone(), WAIT));
+    assert!(poll(asked.as_mut()).is_pending());
+    assert_eq!(within(peer.requests.next()).await, Some(valid));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mirror_ask_after_reconnect_does_not_consume_a_live_retry_marker() {
+    let mut peer = Peer::speaking(4, 4);
+    peer.read_hello().await;
+    let mirror = |id: u8| DecideRequest {
+        mirror: true,
+        ..request(id)
+    };
+
+    // Unanswered live ask (id 20) and unanswered mirror ask (id 21) when the stream drops.
+    let mut live_dropped = Box::pin(peer.link.ask(request(20), WAIT));
+    assert!(poll(live_dropped.as_mut()).is_pending());
+    let _ = within(peer.requests.next()).await;
+    let mut mirror_dropped = Box::pin(peer.link.ask(mirror(21), WAIT));
+    assert!(poll(mirror_dropped.as_mut()).is_pending());
+    let _ = within(peer.requests.next()).await;
+    peer.decide.take();
+    assert!(matches!(
+        within(live_dropped).await,
+        Err(DecisionUnavailable::Ended)
+    ));
+    assert!(matches!(
+        within(mirror_dropped).await,
+        Err(DecisionUnavailable::Ended)
+    ));
+
+    // Reconnect on protocol 4: a mirror ask reusing id 20 must not consume the live retry marker.
+    let _prev = peer.redial_speaking(4, 4);
+    peer.read_hello().await;
+    let mut mirror_first = Box::pin(peer.link.ask(mirror(20), WAIT));
+    assert!(poll(mirror_first.as_mut()).is_pending());
+    let sent_mirror = within(peer.requests.next()).await.expect("mirror sent");
+    assert!(sent_mirror.mirror && !sent_mirror.again);
+    peer.answer(
+        20,
+        WELCOME_TERM,
+        decide_answer::Answer::Decision(Decision::default()),
+    );
+    let _ = within(mirror_first).await;
+
+    let mut live_retry = Box::pin(peer.link.ask(request(20), WAIT));
+    assert!(poll(live_retry.as_mut()).is_pending());
+    let sent_live = within(peer.requests.next()).await.expect("live retry sent");
+    assert!(
+        sent_live.again,
+        "live retry after mirror must still carry again"
+    );
+
+    // A live ask reusing id 21 from the dropped mirror ask must not get a spurious again.
+    let mut live_fresh = Box::pin(peer.link.ask(request(21), WAIT));
+    assert!(poll(live_fresh.as_mut()).is_pending());
+    let sent_fresh = within(peer.requests.next()).await.expect("fresh live sent");
+    assert!(
+        !sent_fresh.again,
+        "dropped mirror ask must not leave a retry marker for live requests"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_ask_hands_where_an_encode_requests_items_go() {
     let mut peer = Peer::new(3);
@@ -906,6 +1095,7 @@ async fn an_ask_hands_where_an_encode_requests_items_go() {
     let placed = EncodePlaced {
         encoders: vec![encoder(9), encoder(4)],
         one: false,
+        overload_lifted: true,
     };
     let pair = [Side::Prefill, Side::Decode];
     let mut asked = Box::pin(peer.link.ask(request(1), WAIT));
@@ -1660,10 +1850,17 @@ async fn a_hashing_push_takes_the_place_of_the_block_sizes_its_welcome_told() {
 
 thread_local! {
     static AT_THE_MAKING: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static AT_THE_CLOSE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
 pub(super) fn run_at_the_making() {
     if let Some(step) = AT_THE_MAKING.with(RefCell::take) {
+        step();
+    }
+}
+
+pub(super) fn run_at_the_close() {
+    if let Some(step) = AT_THE_CLOSE.with(RefCell::take) {
         step();
     }
 }
@@ -1716,4 +1913,217 @@ async fn a_links_block_sizes_are_made_with_its_lock_free() {
     link.shared.read_session(first, push);
     assert_eq!(taken.get(), Some(true), "push built outside lock");
     assert_eq!(link.hashing_block_size("model"), Some(64));
+}
+
+#[tokio::test]
+async fn dispatched_on_session_records_known_lease_and_rejects_full_or_stale_without_replay() {
+    use crate::service::{
+        client::SessionGone,
+        proto::{Dispatched, Pick},
+        protocol::PROTOCOL_VERSION,
+    };
+
+    let frame = |lease_id| {
+        gateway_frame::Frame::Dispatched(Dispatched {
+            lease_id,
+            target_index: 0,
+            side: Side::Single.into(),
+            since_decision_micros: 0,
+        })
+    };
+
+    let idle = Link::idle();
+    assert_eq!(
+        idle.queue_dispatched_on_session(1, frame(1)),
+        Err(SessionGone::Closed)
+    );
+
+    let mut peer = Peer::speaking(2, PROTOCOL_VERSION);
+    let link = peer.link.clone();
+    let first = link.session().expect("first session");
+    peer.read_hello().await;
+
+    // Register a known lease with a session key so record_dispatched records both lease and pin.
+    let mut ask = Box::pin(link.ask(request(1), WAIT));
+    assert!(poll(ask.as_mut()).is_pending());
+    assert_eq!(within(peer.requests.next()).await, Some(request(1)));
+    let decision = Decision {
+        leases: vec![Lease {
+            id: 10,
+            side: Side::Single.into(),
+            session_key: 77,
+            ..Lease::default()
+        }],
+        outcome: Some(decision::Outcome::Pick(Pick {
+            targets: vec![Target {
+                id: 501,
+                dp_rank: 1,
+                ..Target::default()
+            }],
+        })),
+        ..Decision::default()
+    };
+    peer.answer(1, WELCOME_TERM, decide_answer::Answer::Decision(decision));
+    let _ = within(ask).await.expect("decision arrives");
+
+    assert_eq!(link.queue_dispatched_on_session(first, frame(10)), Ok(()));
+    let sent = within(peer.reports.next()).await.expect("dispatched frame");
+    assert!(matches!(
+        sent.frame,
+        Some(gateway_frame::Frame::Dispatched(ref d)) if d.lease_id == 10
+    ));
+    let hello_frames = link.shared.hello(GATEWAY, LEADER_TERM, PROTOCOL_VERSION);
+    let has_dispatched_lease = hello_frames.iter().any(|f| match &f.frame {
+        Some(gateway_frame::Frame::HelloPage(page)) => page.leases.iter().any(|l| {
+            l.lease.as_ref().is_some_and(|lease| lease.id == 10)
+                && l.dispatched
+                && l.worker_id == 501
+        }),
+        _ => false,
+    });
+    let has_pin = hello_frames.iter().any(|f| match &f.frame {
+        Some(gateway_frame::Frame::HelloPage(page)) => page
+            .pins
+            .iter()
+            .any(|p| p.key == 77 && p.worker_id == 501 && p.dp_rank == 1),
+        _ => false,
+    });
+    assert!(
+        has_dispatched_lease,
+        "known lease must be marked dispatched"
+    );
+    assert!(has_pin, "known lease dispatch must record its session pin");
+
+    // Replacing the session makes `first` stale; the frame must be rejected, not queued.
+    let _old = peer.redial(2);
+    peer.read_hello().await;
+    let second = link.session().expect("second session");
+    assert_ne!(first, second);
+    assert_eq!(
+        link.queue_dispatched_on_session(first, frame(11)),
+        Err(SessionGone::Changed)
+    );
+
+    // A full report channel closes the session with FrameQueueFull and drops the frame without replay.
+    for _ in 0..FRAME_QUEUE {
+        link.queue_frame(gone(7));
+    }
+    closes(&link, || {
+        assert_eq!(
+            link.queue_dispatched_on_session(second, frame(99)),
+            Err(SessionGone::Closed)
+        );
+    })
+    .await;
+    assert!(matches!(
+        link.ended().as_deref(),
+        Some(Error::FrameQueueFull)
+    ));
+    drop(peer.redial(2));
+    peer.read_hello().await;
+    let mut next_report = Box::pin(peer.reports.next());
+    assert!(
+        poll(next_report.as_mut()).is_pending(),
+        "rejected Dispatched must not replay after redial"
+    );
+}
+
+#[tokio::test]
+async fn tried_engines_ask_respects_welcome_capability_and_in_range_guards() {
+    use crate::service::{
+        proto::Demands,
+        protocol::{frame_ranges::MAX_TRIED_ENGINES, PROTOCOL_VERSION},
+    };
+
+    let native_with_tried = |id, tried| DecideRequest {
+        demands: Some(Demands {
+            native_realtime: true,
+            ..Demands::default()
+        }),
+        tried_engines: tried,
+        ..request(id)
+    };
+
+    // Welcome with supports_tried_engines == false refuses unsent and keeps the link standing.
+    let link = Link::idle();
+    let told = Welcome {
+        protocol: PROTOCOL_VERSION,
+        supports_tried_engines: false,
+        ..welcome(2, Duration::ZERO)
+    };
+    let mut peer = Peer::session(link.clone(), Endpoint::from_static(NOWHERE), told);
+    let refused = link.ask(native_with_tried(1, vec![42]), WAIT).await;
+    assert!(
+        matches!(
+            refused,
+            Err(DecisionUnavailable::Unsent(Error::OutOfRange(
+                "tried_engines"
+            )))
+        ),
+        "unsupported welcome must reject tried_engines unsent: {refused:?}"
+    );
+    assert!(poll(Box::pin(peer.requests.next()).as_mut()).is_pending());
+    assert!(link.stands() && link.ended().is_none());
+
+    // Welcome with supports_tried_engines == true forwards valid tried_engines unchanged.
+    let link_ok = Link::idle();
+    let told_ok = Welcome {
+        protocol: PROTOCOL_VERSION,
+        supports_tried_engines: true,
+        ..welcome(4, Duration::ZERO)
+    };
+    let mut peer_ok = Peer::session(link_ok.clone(), Endpoint::from_static(NOWHERE), told_ok);
+    let valid = native_with_tried(2, vec![42, 99]);
+    let mut ask = Box::pin(link_ok.ask(valid.clone(), WAIT));
+    assert!(poll(ask.as_mut()).is_pending());
+    assert_eq!(within(peer_ok.requests.next()).await, Some(valid));
+
+    // Each client-side in_range violation is refused unsent without tearing down the link.
+    let invalid_cases = [
+        native_with_tried(3, (1..=(MAX_TRIED_ENGINES as u64 + 1)).collect()),
+        DecideRequest {
+            tried_engines: vec![42],
+            ..request(4)
+        },
+        DecideRequest {
+            facts: Some(RequestFacts {
+                phase: FramePhase::Prefill.into(),
+                ..RequestFacts::default()
+            }),
+            ..native_with_tried(5, vec![42])
+        },
+        DecideRequest {
+            facts: Some(RequestFacts {
+                phase: FramePhase::Encode.into(),
+                ..RequestFacts::default()
+            }),
+            encode: Some(EncodeItems {
+                keys: vec![Identity::default()],
+                ..EncodeItems::default()
+            }),
+            ..native_with_tried(6, vec![42])
+        },
+        DecideRequest {
+            decode_of: Some(9),
+            ..native_with_tried(7, vec![42])
+        },
+        DecideRequest {
+            decode_later: true,
+            ..native_with_tried(8, vec![42])
+        },
+    ];
+    for wrong in invalid_cases {
+        let refused = link_ok.ask(wrong, WAIT).await;
+        assert!(
+            matches!(
+                refused,
+                Err(DecisionUnavailable::Unsent(Error::OutOfRange(
+                    "tried_engines"
+                )))
+            ),
+            "invalid tried_engines frame must fail unsent: {refused:?}"
+        );
+    }
+    assert!(poll(Box::pin(peer_ok.requests.next()).as_mut()).is_pending());
+    assert!(link_ok.stands() && link_ok.ended().is_none());
 }

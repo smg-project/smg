@@ -29,8 +29,8 @@ use crate::{
         error,
         grpc::{
             common::responses::{
-                collect_user_function_names, ensure_mcp_connection, load_history_mapped,
-                persist_response_if_needed, LoadedHistory, NotStored, ResponsesContext,
+                collect_user_function_names, persist_response_if_needed, LoadedHistory, NotStored,
+                ResponsesContext,
             },
             utils,
         },
@@ -46,16 +46,11 @@ pub(super) async fn route_responses_internal(
     params: ResponsesCallContext,
 ) -> Result<(ResponsesResponse, Option<IssuedHeader>), Response> {
     let tenant = storage_tenant(&params.tenant_request_meta);
-    let loaded = load_history_mapped(ctx.history_stores(), &request, tenant.as_deref()).await?;
+    let (loaded, servers) = params
+        .load_and_connect(ctx, &request, tenant.as_deref())
+        .await?;
 
-    let (has_mcp_tools, mcp_servers) = ensure_mcp_connection(
-        &ctx.mcp_orchestrator,
-        &ctx.mcp_format_registry,
-        loaded.request.tools.as_deref(),
-    )
-    .await?;
-
-    let (responses_response, issued) = if has_mcp_tools {
+    let (responses_response, issued) = if let Some(mcp_servers) = servers {
         debug!("MCP tools detected, using tool loop");
 
         execute_tool_loop(ctx, loaded, &request, &params, mcp_servers).await?
@@ -84,16 +79,7 @@ async fn execute_without_mcp(
     original_request: &ResponsesRequest,
     params: ResponsesCallContext,
 ) -> Result<(ResponsesResponse, Option<IssuedHeader>), Response> {
-    let converted =
-        conversions::responses_to_chat_mapped(&loaded.request, &loaded.input_item_indices);
-    let (chat_request, input_indices) = converted.map_err(|e| {
-        warn!(
-            function = "execute_without_mcp",
-            error = %e,
-            "Failed to convert ResponsesRequest to ChatCompletionRequest"
-        );
-        utils::reported(error::bad_request(e.code(), e.to_string()))
-    })?;
+    let (chat_request, input_indices) = params.to_chat(ctx, loaded)?;
 
     let (chat_response, issued) = ctx
         .pipeline
@@ -102,6 +88,7 @@ async fn execute_without_mcp(
             Some(Arc::new(input_indices)),
             params.headers,
             params.model_id,
+            params.profile.provider,
             ctx.components.clone(),
             Some(params.tenant_request_meta),
         )
@@ -177,6 +164,7 @@ pub(super) async fn execute_tool_loop(
             &mcp_chat_tools,
             &mut folded,
             &input_item_indices,
+            params.profile,
         )
         .map_err(|e| {
             warn!(
@@ -199,6 +187,7 @@ pub(super) async fn execute_tool_loop(
             Some(Arc::clone(&input_indices)),
             params.headers.clone(),
             params.model_id.clone(),
+            params.profile.provider,
             ctx.components.clone(),
             Some(params.tenant_request_meta.clone()),
         );

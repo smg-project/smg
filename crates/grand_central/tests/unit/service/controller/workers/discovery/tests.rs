@@ -24,6 +24,7 @@ use crate::{
     },
     stages::registry::StageRegistry,
     store::{MemoryStore, Registrant, WorkerFacts, WorkerRow},
+    tests::{logs::subscribe, shutdown},
     worker_host::DISCOVERY,
 };
 
@@ -241,9 +242,7 @@ async fn a_leading_controller_registers_what_its_source_names_and_removes_what_i
     let workers = controller.workers();
 
     let (stop, stopped) = oneshot::channel();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(shutdown::requested(stopped));
     let passes = async {
         let found = until(SERVED, || workers.read_row_under(&url)).await;
         let dropped = file.publish(&[]);
@@ -286,9 +285,7 @@ async fn a_controller_bound_with_a_hosts_connector_registers_a_found_worker_thro
     let workers = controller.workers();
 
     let (stop, stopped) = oneshot::channel();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(shutdown::requested(stopped));
     let passes = async {
         let found = until(SERVED, || workers.read_row_under(&url)).await;
         let _ = stop.send(());
@@ -368,9 +365,7 @@ async fn a_leading_controller_calls_a_found_worker_with_its_worker_key(
     let objects = controller.workers.holder();
 
     let (stop, stopped) = oneshot::channel();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(shutdown::requested(stopped));
     let passes = async {
         let found = until(SERVED, || objects.read_row_under(&url)).await;
         let _ = stop.send(());
@@ -405,9 +400,7 @@ async fn a_controller_with_no_worker_key_registers_no_worker_that_asks_for_one(
     let objects = controller.workers.holder();
 
     let (stop, stopped) = oneshot::channel();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(shutdown::requested(stopped));
     let passes = async {
         let asked = until(SERVED, || (refused() > 0).then_some(())).await;
         time::sleep(PASS).await;
@@ -843,7 +836,6 @@ async fn stopping_waits_for_the_provider_to_release_the_host() -> Result<(), Box
 async fn a_failed_start_retries_at_the_check_interval_only_while_leading(
 ) -> Result<(), Box<dyn Error>> {
     use tokio::sync::mpsc;
-    use tracing::instrument::WithSubscriber as _;
 
     let mut bed = Bed::new()?;
     bed.take()?;
@@ -859,14 +851,13 @@ async fn a_failed_start_retries_at_the_check_interval_only_while_leading(
         .with_ansi(false)
         .with_writer(fs::File::create(&log)?)
         .finish();
+    let _kept = subscribe(subscriber);
     let (attempted, mut attempts) = mpsc::unbounded_channel();
     let refused = || async {
         let _ = attempted.send(time::Instant::now());
         Err(io::Error::other("start refused").into())
     };
-    let retry = discovery
-        .start(term, refused, false)
-        .with_subscriber(subscriber);
+    let retry = discovery.start(term, refused, false);
     let lead = async {
         let first = attempts.recv().await.expect("first attempt");
         assert!(
@@ -894,7 +885,6 @@ async fn a_provider_that_ends_by_itself_is_said_and_starts_again_after_the_check
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use tokio::sync::mpsc;
-    use tracing::instrument::WithSubscriber as _;
 
     let mut bed = Bed::new()?;
     bed.take()?;
@@ -905,6 +895,7 @@ async fn a_provider_that_ends_by_itself_is_said_and_starts_again_after_the_check
         .with_ansi(false)
         .with_writer(fs::File::create(&log)?)
         .finish();
+    let _kept = subscribe(subscriber);
     let count = AtomicUsize::new(0);
     let (started, mut starts) = mpsc::unbounded_channel();
     let start = || {
@@ -921,9 +912,7 @@ async fn a_provider_that_ends_by_itself_is_said_and_starts_again_after_the_check
             Started::Ok(task)
         }
     };
-    let serve = discovery
-        .run_with(bed.standing.subscribe(), bed.stop.subscribe(), start)
-        .with_subscriber(subscriber);
+    let serve = discovery.run_with(bed.standing.subscribe(), bed.stop.subscribe(), start);
     let said = async {
         let said = until(WAIT, || {
             let text = fs::read_to_string(&log).ok()?;
@@ -1043,9 +1032,7 @@ async fn a_leading_controller_dials_a_found_worker_with_its_client_identity(
     let objects = controller.workers.holder();
 
     let (stop, stopped) = oneshot::channel();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(shutdown::requested(stopped));
     let passes = async {
         let found = until(SERVED, || objects.read_row_under(&url)).await;
         let object = found
@@ -1086,9 +1073,7 @@ async fn a_controller_with_no_client_certificate_registers_no_worker_behind_mutu
     let objects = controller.workers.holder();
 
     let (stop, stopped) = oneshot::channel();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(shutdown::requested(stopped));
     let passes = async {
         // Two passes of the source, and the registration's first dial.
         time::sleep(PASS * 2).await;
@@ -1143,9 +1128,7 @@ async fn leading_over(
     let mut readiness = controller.readiness();
     let (stop, stopped) = oneshot::channel();
     served.spawn(async move {
-        let ended = controller.serve(async {
-            let _ = stopped.await;
-        });
+        let ended = controller.serve(shutdown::requested(stopped));
         ended.await.expect("the serve");
     });
     assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -1259,9 +1242,7 @@ async fn a_found_worker_back_in_service_states_its_engines_label_in_place(
     let registry = Arc::clone(workers.registry());
 
     let (stop, stopped) = oneshot::channel();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(shutdown::requested(stopped));
     let passes = async {
         let row = |url: &str| workers.read_row_under(url);
         let ready = |url: &str| row(url).filter(|row| row.status == WorkerStatus::Ready);
@@ -1422,7 +1403,7 @@ async fn a_pass_while_a_job_holds_an_owed_address_keeps_it_owed() -> Result<(), 
     assert!(bed.stays_at(1).await, "a registered worker was asked again");
 
     bed.jobs.hold_for_another_job(WORKER);
-    assert!(bed.host.owed().owe(WORKER));
+    assert!(bed.host.owed().owe(WORKER, None));
     assert!(bed.stays_at(1).await, "a pass in the window asked a job");
     bed.jobs.release(WORKER);
     let Some(Queued::Add { spec, mode, .. }) = bed.wait_for_job(1).await else {
@@ -1452,9 +1433,7 @@ async fn a_found_worker_whose_engine_fails_an_info_call_is_registered_by_a_later
     let workers = controller.workers();
 
     let (stop, stopped) = oneshot::channel();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(shutdown::requested(stopped));
     let passes = async {
         let unread = until(Duration::from_secs(3), || workers.read_row_under(&url)).await;
         engine.set_model_info(InfoAnswer::Served);
@@ -1475,6 +1454,248 @@ async fn a_found_worker_whose_engine_fails_an_info_call_is_registered_by_a_later
     );
     let read = read.expect("the worker is registered once its engine serves its cards");
     assert_eq!(read.facts.models, ["served"]);
+    Ok(())
+}
+
+#[cfg(feature = "follower")]
+#[tokio::test]
+async fn a_bare_discovered_worker_is_dialed_over_http2_by_a_follower_under_the_switch(
+) -> Result<(), Box<dyn Error>> {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+
+    use axum::{
+        extract::Request,
+        http::{StatusCode, Version},
+        response::IntoResponse,
+        Json, Router,
+    };
+    use smg_service_discovery::DiscoveryHost;
+    use smg_worker::{
+        connection::http_client::{WorkerHttpClientCache, WorkerHttpClientSettings},
+        registry::WorkerRegistry,
+        worker::ConnectionMode,
+    };
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        net::TcpListener,
+    };
+
+    use crate::{
+        service::{
+            controller::{Scope, State},
+            worker_follower::{LinkKeeper, WorkerFollowerSettings},
+        },
+        worker_host::{Members, Objects},
+    };
+
+    let models = serde_json::json!({
+        "object": "list",
+        "data": [{ "id": "served", "object": "model", "owned_by": "vllm" }],
+    });
+    let mut servers = JoinSet::new();
+
+    let (dual_tx, dual_rx) = mpsc::channel::<Version>();
+    let dual_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let dual_bare = dual_listener.local_addr()?.to_string();
+    let dual_url = format!("http://{dual_bare}");
+    let dual_models = models.clone();
+    servers.spawn(async move {
+        let routes = Router::new().fallback(move |request: Request| {
+            let dual_tx = dual_tx.clone();
+            let dual_models = dual_models.clone();
+            async move {
+                match request.uri().path() {
+                    "/health" => StatusCode::OK.into_response(),
+                    "/v1/models" => Json(dual_models).into_response(),
+                    "/generate" => {
+                        let _ = dual_tx.send(request.version());
+                        (StatusCode::OK, r#"{"text":"ok"}"#).into_response()
+                    }
+                    _ => StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        });
+        let _ = axum::serve(dual_listener, routes).await;
+    });
+
+    let (h1_tx, h1_rx) = mpsc::channel::<Version>();
+    let h1_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let h1_bare = h1_listener.local_addr()?.to_string();
+    let h1_url = format!("http://{h1_bare}");
+    let h1_models = models.to_string();
+    servers.spawn(async move {
+        let mut callers = JoinSet::new();
+        while let Ok((mut caller, _)) = h1_listener.accept().await {
+            let h1_tx = h1_tx.clone();
+            let h1_models = h1_models.clone();
+            callers.spawn(async move {
+                let (mut head, mut chunk) = (Vec::new(), [0_u8; 1024]);
+                while !head.windows(4).any(|end| end == b"\r\n\r\n") {
+                    match caller.read(&mut chunk).await {
+                        Ok(read) if read > 0 => head.extend_from_slice(&chunk[..read]),
+                        _ => return,
+                    }
+                }
+                let head = String::from_utf8_lossy(&head);
+                let body = match head.split(' ').nth(1) {
+                    _ if head.starts_with("PRI ") => return,
+                    Some("/health") => Some(String::new()),
+                    Some("/v1/models") => Some(h1_models),
+                    Some("/generate") => {
+                        let _ = h1_tx.send(Version::HTTP_11);
+                        Some(r#"{"text":"ok"}"#.to_owned())
+                    }
+                    _ => None,
+                };
+                let (status, body) = match body {
+                    Some(body) => ("200 OK", body),
+                    None => ("404 Not Found", String::new()),
+                };
+                let answer = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                     connection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = caller.write_all(answer.as_bytes()).await;
+            });
+        }
+    });
+
+    let (grpc_url, _grpc_stop, _grpc_task) = grpc_engine("served").await;
+    let grpc_bare = grpc_url
+        .strip_prefix("grpc://")
+        .expect("grpc scheme")
+        .to_owned();
+
+    let h2_only_h1_rejects = Arc::new(AtomicUsize::new(0));
+    let h2_only_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let h2_only_bare = h2_only_listener.local_addr()?.to_string();
+    let h2_only_url = format!("http://{h2_only_bare}");
+    let h2_only_models = models.clone();
+    let h2_only_rejects = Arc::clone(&h2_only_h1_rejects);
+    servers.spawn(async move {
+        let routes = Router::new().fallback(move |request: Request| {
+            let h2_only_models = h2_only_models.clone();
+            let h2_only_rejects = Arc::clone(&h2_only_rejects);
+            async move {
+                if request.version() != Version::HTTP_2 {
+                    h2_only_rejects.fetch_add(1, Ordering::Relaxed);
+                    return StatusCode::HTTP_VERSION_NOT_SUPPORTED.into_response();
+                }
+                match request.uri().path() {
+                    "/health" => StatusCode::OK.into_response(),
+                    "/v1/models" => Json(h2_only_models).into_response(),
+                    "/generate" => (StatusCode::OK, r#"{"text":"ok"}"#).into_response(),
+                    _ => StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        });
+        let _ = axum::serve(h2_only_listener, routes).await;
+    });
+
+    let file = ManifestFile(tempfile::tempdir()?);
+    file.publish(&[
+        dual_bare.as_str(),
+        h1_bare.as_str(),
+        grpc_bare.as_str(),
+        h2_only_bare.as_str(),
+    ])?;
+    let mut config = valid();
+    let timing = StartTiming {
+        timeout_secs: 2,
+        delay_secs: 0,
+        check_interval_secs: 1,
+    };
+    config.discovery =
+        Some(DiscoverySettings::new(file.settings(), None, None)?.starting_by(timing));
+    let mut controller = Controller::bind(config).await?;
+    controller.identity_as_told("gateway")?;
+    let jobs = controller
+        .discovery
+        .as_ref()
+        .expect("configured discovery")
+        .host
+        .jobs()
+        .expect("the queue of the bind");
+    let gateway_addr = controller
+        .addresses()
+        .of(Scope::Gateway)
+        .expect("gateway listener");
+    let mut readiness = controller.readiness();
+
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(shutdown::requested(stopped));
+    let follow = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let h2_only_ended = until(SERVED, || {
+            (h2_only_h1_rejects.load(Ordering::Relaxed) >= 1 && !jobs.job_in_flight(&h2_only_bare))
+                .then_some(())
+        })
+        .await;
+        assert!(
+            h2_only_ended.is_some(),
+            "HTTP/2-only bare worker registration did not finish"
+        );
+        for (switch, expected_dual) in [(false, Version::HTTP_11), (true, Version::HTTP_2)] {
+            let store = Arc::new(MemoryStore::new());
+            let registry = Arc::new(WorkerRegistry::<Members>::new());
+            let clients = Arc::new(WorkerHttpClientCache::new(WorkerHttpClientSettings {
+                client_identity: None,
+                ca_certificates: Vec::new(),
+                upstream_http2: switch,
+                request_timeout_secs: 10,
+                pool_idle_timeout_secs: 30,
+            }));
+            let objects = Arc::new(Objects::new(Arc::clone(&registry)).with_http_clients(clients));
+            let name = format!("gw-http2-{switch}");
+            let peer = WorkerFollowerSettings::of(gateway_addr.to_string(), None, name);
+            let keeper = LinkKeeper::start(peer, store, objects, || {});
+            let ready = until(SERVED, || {
+                let dual = registry.get_by_url(&dual_url)?;
+                let h1 = registry.get_by_url(&h1_url)?;
+                let grpc = registry.get_by_url(&grpc_url)?;
+                (dual.is_healthy() && h1.is_healthy() && grpc.is_healthy())
+                    .then_some((dual, h1, grpc))
+            })
+            .await;
+            let (dual, h1, grpc) = ready.expect("all three bare-discovered workers followed");
+            assert!(
+                registry.get_by_url(&h2_only_url).is_none(),
+                "HTTP/2-only worker must not be followed, switch {switch}"
+            );
+            assert!(h2_only_h1_rejects.load(Ordering::Relaxed) >= 3);
+            assert_eq!(grpc.connection_mode(), &ConnectionMode::Grpc);
+            assert_eq!(dual.http2(), switch, "bare dual worker, switch {switch}");
+            assert!(!h1.http2(), "bare http1-only worker, switch {switch}");
+
+            let dual_resp = dual
+                .http_client()
+                .post(dual.endpoint_url("/generate"))
+                .send()
+                .await
+                .expect("dial bare dual worker");
+            assert_eq!(dual_resp.status().as_u16(), 200);
+            assert_eq!(dual_rx.try_recv(), Ok(expected_dual), "switch {switch}");
+
+            let h1_resp = h1
+                .http_client()
+                .post(h1.endpoint_url("/generate"))
+                .send()
+                .await
+                .expect("dial bare http1-only worker");
+            assert_eq!(h1_resp.status().as_u16(), 200);
+            assert_eq!(h1_rx.try_recv(), Ok(Version::HTTP_11), "switch {switch}");
+
+            keeper.stop().await;
+        }
+        let _ = stop.send(());
+    };
+    let (served, ()) = tokio::join!(serve, follow);
+    served?;
+    servers.abort_all();
     Ok(())
 }
 
@@ -1558,9 +1779,7 @@ async fn a_discovered_http2_worker_downgrading_to_http1_only_without_not_ready_r
     let mut readiness = controller.readiness();
 
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(shutdown::requested(stopped));
     let run = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let found = until(SERVED, || {
@@ -1708,13 +1927,13 @@ async fn an_unpublished_worker_repeatedly_marked_owed_is_still_removed(
     assert!(bed.stays_at(1).await, "a registered worker was asked again");
 
     let owed = bed.host.owed();
-    assert!(owed.owe(WORKER));
+    assert!(owed.owe(WORKER, None));
     let mut probes = JoinSet::new();
     probes.spawn(async move {
         let mut tick = time::interval(Duration::from_millis(50));
         loop {
             tick.tick().await;
-            owed.owe(WORKER);
+            owed.owe(WORKER, None);
         }
     });
     bed.file.publish(&[])?;
@@ -1727,4 +1946,129 @@ async fn an_unpublished_worker_repeatedly_marked_owed_is_still_removed(
     bed.stop().await
 }
 
+fn parse_flags(args: &[&str]) -> Result<DiscoveryFlags, clap::Error> {
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Args {
+        #[command(flatten)]
+        flags: DiscoveryFlags,
+    }
+    Args::try_parse_from(std::iter::once("controller").chain(args.iter().copied()))
+        .map(|args| args.flags)
+}
+
+#[tokio::test]
+async fn a_leading_controller_registers_pd_workers_from_a_file_manifest_with_pd_disaggregation(
+) -> Result<(), Box<dyn Error>> {
+    use crate::engine::view::Role;
+
+    let (prefill_url, _p_stop, _p_engine) = grpc_engine("served").await;
+    let (decode_url, _d_stop, _d_engine) = grpc_engine("served").await;
+    let file = ManifestFile(tempfile::tempdir()?);
+    file.publish_text(
+        &json!({
+            "version": 1,
+            "workers": [
+                { "url": prefill_url, "worker_type": "prefill", "bootstrap_port": 8998 },
+                { "url": decode_url, "worker_type": "decode" },
+            ]
+        })
+        .to_string(),
+    )?;
+    let path = file.path();
+    let path_str = path.to_str().expect("UTF-8 manifest path");
+    let flags = parse_flags(&[
+        "--discovery-provider",
+        "file",
+        "--discovery-file",
+        path_str,
+        "--discovery-check-interval-secs",
+        "1",
+        "--pd-disaggregation",
+    ])?;
+    let mut config = valid();
+    config.discovery = flags.configured(|_| None)?;
+    let controller = Controller::bind(config).await?;
+    let workers = controller.workers();
+
+    let (stop, stopped) = oneshot::channel();
+    let serve = controller.serve(shutdown::requested(stopped));
+    let passes = async {
+        let prefill = until(SERVED, || workers.read_row_under(&prefill_url)).await;
+        let decode = until(SERVED, || workers.read_row_under(&decode_url)).await;
+        let _ = stop.send(());
+        (prefill, decode)
+    };
+    let (served, (prefill, decode)) = tokio::join!(serve, passes);
+    served?;
+    let prefill = prefill.expect("prefill worker registered");
+    let decode = decode.expect("decode worker registered");
+    assert_eq!(prefill.facts.role, Role::Prefill);
+    assert_eq!(prefill.facts.bootstrap_port, Some(8998));
+    assert_eq!(prefill.facts.models, ["served"]);
+    assert_eq!(decode.facts.role, Role::Decode);
+    assert_eq!(decode.facts.bootstrap_port, None);
+    assert_eq!(decode.facts.models, ["served"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_leading_controller_registers_epd_workers_from_a_file_manifest_with_epd_disaggregation(
+) -> Result<(), Box<dyn Error>> {
+    use crate::engine::view::Role;
+
+    let (encode_url, _e_stop, _e_engine) = grpc_engine("served").await;
+    let (prefill_url, _p_stop, _p_engine) = grpc_engine("served").await;
+    let (decode_url, _d_stop, _d_engine) = grpc_engine("served").await;
+    let file = ManifestFile(tempfile::tempdir()?);
+    file.publish_text(
+        &json!({
+            "version": 1,
+            "workers": [
+                { "url": encode_url, "worker_type": "encode", "bootstrap_port": 8997 },
+                { "url": prefill_url, "worker_type": "prefill", "bootstrap_port": 8998 },
+                { "url": decode_url, "worker_type": "decode" },
+            ]
+        })
+        .to_string(),
+    )?;
+    let path = file.path();
+    let path_str = path.to_str().expect("UTF-8 manifest path");
+    let flags = parse_flags(&[
+        "--discovery-provider",
+        "file",
+        "--discovery-file",
+        path_str,
+        "--discovery-check-interval-secs",
+        "1",
+        "--epd-disaggregation",
+    ])?;
+    let mut config = valid();
+    config.discovery = flags.configured(|_| None)?;
+    let controller = Controller::bind(config).await?;
+    let workers = controller.workers();
+
+    let (stop, stopped) = oneshot::channel();
+    let serve = controller.serve(shutdown::requested(stopped));
+    let passes = async {
+        let encode = until(SERVED, || workers.read_row_under(&encode_url)).await;
+        let prefill = until(SERVED, || workers.read_row_under(&prefill_url)).await;
+        let decode = until(SERVED, || workers.read_row_under(&decode_url)).await;
+        let _ = stop.send(());
+        (encode, prefill, decode)
+    };
+    let (served, (encode, prefill, decode)) = tokio::join!(serve, passes);
+    served?;
+    let encode = encode.expect("encode worker registered");
+    let prefill = prefill.expect("prefill worker registered");
+    let decode = decode.expect("decode worker registered");
+    assert_eq!(encode.facts.role, Role::Encode);
+    assert_eq!(encode.facts.bootstrap_port, Some(8997));
+    assert_eq!(prefill.facts.role, Role::Prefill);
+    assert_eq!(prefill.facts.bootstrap_port, Some(8998));
+    assert_eq!(decode.facts.role, Role::Decode);
+    assert_eq!(decode.facts.bootstrap_port, None);
+    Ok(())
+}
 mod written_rows;

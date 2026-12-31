@@ -31,6 +31,9 @@ pub(crate) const MAX_ITEMS: usize = 256;
 
 pub(crate) const MAX_RING_POSITIONS: usize = 64;
 
+/// Maximum representative engine IDs carried in `DecideRequest.tried_engines`.
+pub(crate) const MAX_TRIED_ENGINES: usize = VETOES_MAX;
+
 /// The wire and the host's header reader must enforce the same byte limit.
 pub(crate) use crate::engine::in_process::MAX_NAMED_PROFILE;
 
@@ -118,6 +121,54 @@ pub(crate) fn named_profile(named: &[u8]) -> Result<(), Refusal> {
     Ok(())
 }
 
+#[inline(always)]
+pub(crate) fn canary_ring_positions(places: &[u64]) -> Result<(), Refusal> {
+    if places.len() > MAX_RING_POSITIONS {
+        return Err(Refusal::OutOfRange("canary_ring_positions"));
+    }
+    Ok(())
+}
+
+#[inline(always)]
+pub(crate) fn tried_engines(
+    engines: &[u64],
+    phase: Phase,
+    native_realtime: bool,
+    decode_later: bool,
+) -> Result<(), Refusal> {
+    if engines.is_empty() {
+        return Ok(());
+    }
+    if engines.len() > MAX_TRIED_ENGINES
+        || phase != Phase::Single
+        || !native_realtime
+        || decode_later
+    {
+        return Err(Refusal::OutOfRange("tried_engines"));
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn asked_mirror(
+    phase: Phase,
+    decode_of: u64,
+    ticket: u64,
+    decode_later: bool,
+    named_profile: &[u8],
+) -> Result<(), Refusal> {
+    if phase != Phase::Single
+        || decode_of != 0
+        || ticket != 0
+        || decode_later
+        || !named_profile.is_empty()
+    {
+        return Err(Refusal::OutOfRange("mirror"));
+    }
+    Ok(())
+}
+
 #[cold]
 #[inline(never)]
 pub(crate) fn stated_demands(stated: &proto::Demands) -> Result<Demands, Refusal> {
@@ -136,6 +187,7 @@ pub(crate) fn stated_demands(stated: &proto::Demands) -> Result<Demands, Refusal
         references_unless_stripped,
         media_hints,
         media_detail,
+        native_realtime,
     } = *stated;
     let read = |value: i32, path| match proto::demands::References::try_from(value) {
         Ok(proto::demands::References::None) => Ok(References::None),
@@ -166,5 +218,6 @@ pub(crate) fn stated_demands(stated: &proto::Demands) -> Result<Demands, Refusal
         references_unless_stripped,
         media_hints,
         media_detail,
+        native_realtime,
     })
 }
