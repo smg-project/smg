@@ -2138,7 +2138,7 @@ fn mixed_stream_snapshot_preserves_unknown_rejected() {
 }
 
 fn walked_usage(tracker: &ChatStreamUsage) -> Usage {
-    let choices = || tracker.choices.values();
+    let choices = || tracker.choice_counts();
     let counts = TokenCounts {
         prompt: choices().map(|c| c.prompt).max().unwrap_or(0),
         completion: choices().map(|c| c.completion).sum(),

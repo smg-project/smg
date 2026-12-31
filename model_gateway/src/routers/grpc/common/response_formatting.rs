@@ -34,14 +34,14 @@ impl Default for TokenCounts {
 /// Scalar proto zeros have no presence: all-zero legacy usage keeps schema defaults, but a zero
 /// mixed with measured speculation makes rejections unknown.
 pub(crate) fn known_spec_drafted(counts: impl Iterator<Item = (u32, u32)>) -> Option<u32> {
-    let mut total = 0;
+    let mut total = 0u32;
     let mut has_unknown = false;
     for (accepted, drafted) in counts {
         if drafted < accepted {
             return None;
         }
         has_unknown |= drafted == 0;
-        total += drafted;
+        total = total.saturating_add(drafted);
     }
     if has_unknown && total > 0 {
         None

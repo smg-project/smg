@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     future::Future,
     sync::{atomic::AtomicBool, Arc},
     task::Poll,
@@ -86,10 +86,20 @@ use crate::routers::grpc::common::responses::DrivenBody;
 
 #[derive(Default)]
 struct ChatStreamUsage {
-    choices: HashMap<u32, ChatStreamTokenCounts>,
+    first: Option<ChatStreamTokenCounts>,
+    extra: Option<HashMap<u32, ChatStreamTokenCounts>>,
     reasoning_parsed: bool,
     totals: TokenCounts,
+    sums: StreamTokenSums,
     reasoning_parsed_total: u32,
+}
+
+#[derive(Default, Clone, Copy)]
+struct StreamTokenSums {
+    completion: u64,
+    reasoning: u64,
+    spec_accepted: u64,
+    reasoning_parsed: u64,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -106,9 +116,12 @@ struct ChatStreamTokenCounts {
 impl ChatStreamUsage {
     fn new(expected_choices: u32) -> Self {
         Self {
-            choices: (0..expected_choices)
-                .map(|index| (index, ChatStreamTokenCounts::default()))
-                .collect(),
+            first: (expected_choices > 0).then(ChatStreamTokenCounts::default),
+            extra: (expected_choices > 1).then(|| {
+                (1..expected_choices)
+                    .map(|index| (index, ChatStreamTokenCounts::default()))
+                    .collect()
+            }),
             ..Self::default()
         }
     }
@@ -119,7 +132,9 @@ impl ChatStreamUsage {
             counts.cached = chunk.cached_tokens();
             counts.reasoning = chunk.reasoning_tokens();
             if chunk.chunk_semantics().is_delta() {
-                counts.completion += chunk.token_ids().len() as u32;
+                counts.completion = counts
+                    .completion
+                    .saturating_add(u32::try_from(chunk.token_ids().len()).unwrap_or(u32::MAX));
             } else {
                 counts.completion = chunk.completion_tokens();
             }
@@ -142,23 +157,43 @@ impl ChatStreamUsage {
     }
 
     fn record_reasoning(&mut self, index: u32, tokens: u32) {
-        self.record(index, |counts| counts.reasoning_parsed += tokens);
+        self.record(index, |counts| {
+            counts.reasoning_parsed = counts.reasoning_parsed.saturating_add(tokens);
+        });
     }
 
     fn record(&mut self, index: u32, update: impl FnOnce(&mut ChatStreamTokenCounts)) {
-        let known = self.choices.len();
-        let counts = self.choices.entry(index).or_default();
+        let mut joined = false;
+        let counts = if index == 0 {
+            joined = self.first.is_none();
+            self.first.get_or_insert_default()
+        } else {
+            self.extra
+                .get_or_insert_with(HashMap::new)
+                .entry(index)
+                .or_insert_with(|| {
+                    joined = true;
+                    ChatStreamTokenCounts::default()
+                })
+        };
         let old = *counts;
         update(counts);
         let new = *counts;
-        let joined = self.choices.len() > known;
+
+        let sums = &mut self.sums;
+        sums.completion = sums.completion - u64::from(old.completion) + u64::from(new.completion);
+        sums.reasoning = sums.reasoning - u64::from(old.reasoning) + u64::from(new.reasoning);
+        sums.spec_accepted =
+            sums.spec_accepted - u64::from(old.spec_accepted) + u64::from(new.spec_accepted);
+        sums.reasoning_parsed = sums.reasoning_parsed - u64::from(old.reasoning_parsed)
+            + u64::from(new.reasoning_parsed);
 
         let totals = &mut self.totals;
-        totals.completion = totals.completion - old.completion + new.completion;
-        totals.reasoning = totals.reasoning - old.reasoning + new.reasoning;
-        totals.spec_accepted = totals.spec_accepted - old.spec_accepted + new.spec_accepted;
-        self.reasoning_parsed_total =
-            self.reasoning_parsed_total - old.reasoning_parsed + new.reasoning_parsed;
+        totals.completion = u32::try_from(sums.completion).unwrap_or(u32::MAX);
+        totals.reasoning = u32::try_from(sums.reasoning).unwrap_or(u32::MAX);
+        totals.spec_accepted = u32::try_from(sums.spec_accepted).unwrap_or(u32::MAX);
+        self.reasoning_parsed_total = u32::try_from(sums.reasoning_parsed).unwrap_or(u32::MAX);
+
         // Choices share one prompt/cache but each generates its own output.
         self.totals.prompt = if new.prompt < old.prompt && old.prompt == self.totals.prompt {
             self.walk().map(|c| c.prompt).max().unwrap_or(0)
@@ -179,10 +214,20 @@ impl ChatStreamUsage {
         }
     }
 
+    fn choice_counts(&self) -> impl Iterator<Item = &ChatStreamTokenCounts> {
+        self.first
+            .iter()
+            .chain(self.extra.iter().flat_map(HashMap::values))
+    }
+
     fn walk(&self) -> impl Iterator<Item = &ChatStreamTokenCounts> {
         #[cfg(test)]
-        CHOICES_WALKED.set(CHOICES_WALKED.get() + self.choices.len());
-        self.choices.values()
+        CHOICES_WALKED.set(
+            CHOICES_WALKED.get()
+                + usize::from(self.first.is_some())
+                + self.extra.as_ref().map_or(0, HashMap::len),
+        );
+        self.choice_counts()
     }
 
     fn snapshot(&self, unbilled_prompt_tokens: u32, image_tokens: Option<u32>) -> Usage {
@@ -200,52 +245,88 @@ thread_local! {
     static CHOICES_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[derive(Default, Clone, Copy)]
+struct GenerateChoiceUsage {
+    completion: u32,
+    reasoning: u32,
+    completed: bool,
+}
+
 #[derive(Default)]
 struct GenerateStreamUsage {
-    completion: HashMap<u32, u32>,
+    first: GenerateChoiceUsage,
+    extra: Option<HashMap<u32, GenerateChoiceUsage>>,
     prompt: u32,
     cached: u32,
-    reasoning: HashMap<u32, u32>,
-    completed: HashSet<u32>,
+    completed_count: u32,
 }
 
 impl GenerateStreamUsage {
+    fn choice_mut(&mut self, index: u32) -> &mut GenerateChoiceUsage {
+        if index == 0 {
+            &mut self.first
+        } else {
+            self.extra
+                .get_or_insert_with(HashMap::new)
+                .entry(index)
+                .or_default()
+        }
+    }
+
     fn record_chunk(&mut self, chunk: &ProtoGenerateStreamChunk) -> u32 {
-        let count = self.completion.entry(chunk.index()).or_insert(0);
-        *count += chunk.token_ids().len() as u32;
-        *count
+        let delta = u32::try_from(chunk.token_ids().len()).unwrap_or(u32::MAX);
+        let choice = self.choice_mut(chunk.index());
+        choice.completion = choice.completion.saturating_add(delta);
+        choice.completion
     }
 
     /// The reasoning count is kept no higher than the completion count: the terminal frame can
     /// count more tokens than the stream delivered for the index.
     fn record_complete(&mut self, complete: &ProtoGenerateComplete) -> u32 {
         let index = complete.index();
-        let delivered = self.completion.get(&index).copied().unwrap_or(0);
+        let reasoning_tokens = complete.reasoning_tokens();
         self.prompt = complete.prompt_tokens();
         self.cached = self.cached.max(complete.cached_tokens());
-        self.reasoning
-            .insert(index, complete.reasoning_tokens().min(delivered));
-        self.completed.insert(index);
+        let choice = self.choice_mut(index);
+        let delivered = choice.completion;
+        choice.reasoning = reasoning_tokens.min(delivered);
+        let newly_completed = !choice.completed;
+        choice.completed = true;
+        if newly_completed {
+            self.completed_count = self.completed_count.saturating_add(1);
+        }
         delivered
     }
 
     fn completion_total(&self) -> u32 {
-        self.completion.values().sum()
+        self.extra
+            .iter()
+            .flat_map(HashMap::values)
+            .fold(self.first.completion, |acc, c| {
+                acc.saturating_add(c.completion)
+            })
     }
 
     fn counts(&self) -> TokenCounts {
+        let reasoning = self
+            .extra
+            .iter()
+            .flat_map(HashMap::values)
+            .fold(self.first.reasoning, |acc, c| {
+                acc.saturating_add(c.reasoning)
+            });
         TokenCounts {
             prompt: self.prompt,
             completion: self.completion_total(),
             cached: self.cached,
-            reasoning: self.reasoning.values().sum(),
+            reasoning,
             spec_accepted: 0,
             spec_drafted: Some(0),
         }
     }
 
     fn is_whole(&self, expected_choices: u32) -> bool {
-        self.completed.len() as u32 >= expected_choices
+        self.completed_count >= expected_choices
     }
 
     async fn settle(

@@ -23,6 +23,7 @@ mod symphony_stop_sequence;
 mod thinking_display;
 mod usage;
 mod usage_chunk;
+mod usage_inline;
 
 use openai_protocol::chat::ChatCompletionStreamResponse;
 
