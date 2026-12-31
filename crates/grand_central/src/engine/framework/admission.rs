@@ -2754,8 +2754,8 @@ pub(super) struct RetiredRoom {
     retired_log: Option<(Arc<str>, Box<[edges::Said]>)>,
 }
 
-/// Retired workers and rooms, pending staffing wakes, and caught panic payloads deferred past
-/// `kept` so wakes run before drops.
+/// Retired workers and rooms, swept put-out listings, pending staffing wakes, and caught panic
+/// payloads deferred past `kept` so wakes run before drops.
 #[derive(Default)]
 pub(crate) struct DeferredDrops {
     pub(crate) workers: Vec<Arc<dyn Worker>>,
@@ -4427,13 +4427,17 @@ impl Admitted {
     ) {
         let mut candidates = Vec::new();
         for (idx, entry) in known.iter().enumerate() {
-            if !entry.lists.iter().all(Vec::is_empty) {
+            if !entry.lists.iter().all(Vec::is_empty)
+                || Arc::strong_count(&entry.load_limits) != 2
+                || !entry.load_limits.is_quiescent()
+            {
                 continue;
             }
             if defer_staffed && entry.load_limits.was_staffed() {
+                // Kept for the sweep: take its ended listings now, or a request reusing the room
+                // before then drops their host wakers in `List::list_as` under `shard.listed`.
                 entry.load_limits.sweep_put_out(deferred_listings, false);
-            } else if Arc::strong_count(&entry.load_limits) == 2 && entry.load_limits.is_quiescent()
-            {
+            } else {
                 candidates.push(idx);
             }
         }
