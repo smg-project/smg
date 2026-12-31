@@ -10,6 +10,12 @@ use std::{
 
 use super::*;
 
+const OVERLAP_ROUNDS: usize = if cfg!(miri) { 1 } else { 20 };
+const READERS: usize = if cfg!(miri) { 2 } else { 6 };
+const WRITERS: usize = if cfg!(miri) { 1 } else { 2 };
+const READER_MIN_ITERS: usize = if cfg!(miri) { 6 } else { 200 };
+const WRITE_ITERS: usize = if cfg!(miri) { 6 } else { 300 };
+
 fn key_of(tokens: &[u32]) -> (usize, u64) {
     (tokens.len(), hash_token_head(NONE, tokens))
 }
@@ -35,7 +41,7 @@ fn assert_two_readers_overlap(
                     *arrived += 1;
                     cvar.notify_all();
                     let (guard, _) = cvar
-                        .wait_timeout_while(arrived, Duration::from_millis(500), |n| *n < 2)
+                        .wait_timeout_while(arrived, Duration::from_secs(5), |n| *n < 2)
                         .unwrap();
                     if *guard < 2 {
                         both_entered.store(false, Ordering::Release);
@@ -123,7 +129,7 @@ fn two_readers_enter_live_holders_in_concurrently_on_the_same_hot_key() {
     store.record("m", NONE, &tokens, &[16], "w2", start, TTL);
     let map = store.get("m").unwrap();
 
-    for round in 0..20usize {
+    for round in 0..OVERLAP_ROUNDS {
         let now = match round % 3 {
             0 => start,
             1 => start + Duration::from_secs(1),
@@ -157,17 +163,17 @@ fn concurrent_expiry_pruning_removal_and_reinsert_stays_consistent() {
     store.record("m", NONE, &tokens, &[16], "w0", base, short_ttl);
     let map = store.get("m").unwrap();
 
-    let barrier = Arc::new(Barrier::new(8));
+    let barrier = Arc::new(Barrier::new(READERS + WRITERS));
     let stop = Arc::new(AtomicBool::new(false));
-    let mut handles = Vec::with_capacity(8);
+    let mut handles = Vec::with_capacity(READERS + WRITERS);
 
-    for reader_id in 0..6usize {
+    for reader_id in 0..READERS {
         let (m, b, s) = (Arc::clone(&map), Arc::clone(&barrier), Arc::clone(&stop));
         let start = base;
         handles.push(thread::spawn(move || {
             b.wait();
             let mut iter = 0usize;
-            while !s.load(Ordering::Relaxed) || iter < 200 {
+            while !s.load(Ordering::Relaxed) || iter < READER_MIN_ITERS {
                 let now = start + Duration::from_secs(((iter + reader_id) % 30) as u64);
                 let invocations = AtomicUsize::new(0);
                 let res = live_holders_in(&m, key, now, short_ttl, |holders| {
@@ -189,14 +195,14 @@ fn concurrent_expiry_pruning_removal_and_reinsert_stays_consistent() {
         }));
     }
 
-    for writer_id in 0..2usize {
+    for writer_id in 0..WRITERS {
         let (st, m, b) = (Arc::clone(&store), Arc::clone(&map), Arc::clone(&barrier));
         let toks = tokens.clone();
         let start = base;
         handles.push(thread::spawn(move || {
             b.wait();
             let worker = format!("w{writer_id}");
-            for iter in 0..300usize {
+            for iter in 0..WRITE_ITERS {
                 let now = start + Duration::from_secs((iter % 30) as u64);
                 match iter % 5 {
                     0..=2 => record_in(&m, NONE, &toks, &[16], &worker, now, short_ttl),
@@ -209,7 +215,7 @@ fn concurrent_expiry_pruning_removal_and_reinsert_stays_consistent() {
         }));
     }
 
-    for h in handles.drain(6..) {
+    for h in handles.drain(READERS..) {
         h.join().unwrap();
     }
     stop.store(true, Ordering::Relaxed);
