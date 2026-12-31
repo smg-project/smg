@@ -3992,11 +3992,15 @@ mod tests {
         );
 
         // Case (c): opener fails AFTER burst is dispatched -> drain entire burst and return opener error.
+        use tokio::sync::watch;
+
         let listener_c = TcpListener::bind("127.0.0.1:0").await.expect("bind c");
         let port_c = listener_c.local_addr().unwrap().port();
         let seen_c = Arc::new(AtomicUsize::new(0));
         let drained_c = Arc::new(AtomicUsize::new(0));
         let burst_arrived = Arc::new(tokio::sync::Notify::new());
+        let (opener_sent_tx, mut opener_sent_rx) = watch::channel(false);
+        let (release_burst_tx, release_burst_rx) = watch::channel(false);
         let seen_c_srv = Arc::clone(&seen_c);
         let drained_c_srv = Arc::clone(&drained_c);
         let arrived_srv = Arc::clone(&burst_arrived);
@@ -4010,6 +4014,8 @@ mod tests {
                         let seen = Arc::clone(&seen_c_srv);
                         let drained = Arc::clone(&drained_c_srv);
                         let arrived = Arc::clone(&arrived_srv);
+                        let opener_sent = opener_sent_tx.clone();
+                        let mut release_burst = release_burst_rx.clone();
                         conns.push(tokio::spawn(async move {
                             let _ = read_http_json_body(&mut s).await;
                             let idx = seen.fetch_add(1, AtomicOrdering::SeqCst);
@@ -4020,17 +4026,21 @@ mod tests {
                                     }
                                 }).await;
                                 let _ = s.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nlate").await;
+                                let _ = s.flush().await;
+                                let _ = s.shutdown().await;
+                                let _ = opener_sent.send(true);
                             } else {
                                 if seen.load(AtomicOrdering::SeqCst) >= 3 {
                                     arrived.notify_waiters();
                                 }
+                                let _ = release_burst.wait_for(|&go| go).await;
                                 let body = "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":32,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n";
                                 let hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
                                 let _ = s.write_all(hdr.as_bytes()).await;
-                                tokio::time::sleep(Duration::from_millis(30)).await;
-                                let _ = s.write_all(body.as_bytes()).await;
+                                if s.write_all(body.as_bytes()).await.is_ok() {
+                                    drained.fetch_add(1, AtomicOrdering::SeqCst);
+                                }
                                 let _ = s.shutdown().await;
-                                drained.fetch_add(1, AtomicOrdering::SeqCst);
                             }
                         }));
                     }
@@ -4045,16 +4055,37 @@ mod tests {
         let burst_c: Vec<Value> = (0..2)
             .map(|i| chat_body(&cfg_c, unique_prompt(32, i + 2, 32), 2))
             .collect();
-        let err_c = stream_batched_prefill_wave(
+        let url_c = format!("http://127.0.0.1:{port_c}/v1/chat/completions");
+        let wave_fut = stream_batched_prefill_wave(
             &client,
-            &format!("http://127.0.0.1:{port_c}/v1/chat/completions"),
+            &url_c,
             &opener_c,
             &burst_c,
             Duration::from_millis(5),
             timeout,
-        )
-        .await
-        .expect_err("late opener 503 must return opener error");
+        );
+        tokio::pin!(wave_fut);
+        let early_exit = tokio::select! {
+            res = &mut wave_fut => Some(res),
+            res = tokio::time::timeout(Duration::from_secs(10), opener_sent_rx.wait_for(|&sent| sent)) => {
+                res.expect("opener 503 written within 10s").expect("opener_sent watch");
+                None
+            }
+        };
+        assert!(
+            early_exit.is_none(),
+            "wave returned before burst responses were released: {early_exit:?}"
+        );
+        // Correct code cannot return while burst responses are held, so a stall cannot fail this check.
+        let held = tokio::time::timeout(Duration::from_millis(300), &mut wave_fut).await;
+        assert!(
+            held.is_err(),
+            "wave returned on late opener 503 while burst responses were still held: {held:?}"
+        );
+        let _ = release_burst_tx.send(true);
+        let err_c = wave_fut
+            .await
+            .expect_err("late opener 503 must return opener error");
         let _ = stop_c_tx.send(());
         let _ = srv_c.await;
         assert_eq!(err_c.to_string(), "HTTP 503: late");
