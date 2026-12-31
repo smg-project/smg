@@ -623,13 +623,13 @@ async fn session(
     let mut pushed = push(shared, term, 0, answers).await;
 
     let turns = if protocol >= TAKES_TICKETS {
-        match shared.turned_for_session(gateway, seat.session()) {
-            (list, Some(wake)) => Some((list, wake)),
-            (_, None) => {
-                hand.back();
-                return Some(replaced());
-            }
-        }
+        let Some((list, wake)) =
+            shared.turned_for_session_unless(gateway, seat.session(), || seat.replaced())
+        else {
+            hand.back();
+            return Some(replaced());
+        };
+        Some((list, wake))
     } else {
         None
     };
