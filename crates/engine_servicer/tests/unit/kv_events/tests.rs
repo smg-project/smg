@@ -444,6 +444,7 @@ struct Lab {
     publisher: PubSocket,
     router: Option<RouterSocket>,
     relay: Arc<KvEventRelay>,
+    prime_payload: Option<Vec<u8>>,
 }
 
 async fn start_lab(history_batches: usize, with_replay: bool) -> Lab {
@@ -493,6 +494,7 @@ async fn start_lab_unanswered(history_batches: usize, with_replay: bool) -> Lab 
         publisher,
         router,
         relay,
+        prime_payload: None,
     }
 }
 
@@ -611,6 +613,7 @@ async fn start_lab_with_loads_at(
         publisher,
         router: None,
         relay,
+        prime_payload: None,
     };
     if prime {
         lab.prime().await;
@@ -3104,6 +3107,7 @@ async fn start_lab_without_replay_socket_yet() -> (Lab, String) {
             publisher,
             router: None,
             relay,
+            prime_payload: None,
         },
         replay_endpoint,
     )
@@ -3131,15 +3135,23 @@ impl Lab {
     }
 
     async fn prime(&mut self) {
-        let batch1 = golden::bytes(golden::BATCH1);
+        let payload = self
+            .prime_payload
+            .clone()
+            .unwrap_or_else(|| golden::bytes(golden::BATCH1));
         for _ in 0..250 {
-            self.publish(0, &batch1).await;
+            self.publish(0, &payload).await;
             if self.relay.counts().relayed >= 1 {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!("the relay never saw sequence 0");
+    }
+
+    async fn prime_with(&mut self, payload: &[u8]) {
+        self.prime_payload = Some(payload.to_vec());
+        self.prime().await;
     }
 
     fn subscribe(&self, cursor: u64) -> Result<BoxStream<common::KvEventBatch>, Status> {
@@ -11437,9 +11449,13 @@ async fn in_process_transport_with_small_live_capacity_triggers_lag_refill() {
     assert_eq!(run_burst(None).await, 0);
 }
 
-async fn read_wire(stream: &mut BoxStream<WireKvEventBatch>) -> WireKvEventBatch {
+async fn read_wire(
+    stream: &mut BoxStream<WireKvEventBatch>,
+    skipped_loads: Option<&mut u64>,
+) -> WireKvEventBatch {
     use prost::Message;
 
+    let mut skipped_loads = skipped_loads;
     timeout(Duration::from_secs(5), async {
         loop {
             let item = stream
@@ -11449,6 +11465,9 @@ async fn read_wire(stream: &mut BoxStream<WireKvEventBatch>) -> WireKvEventBatch
                 .expect("wire batch ok");
             if let WireKvEventBatch::Batch(ref batch) = item {
                 if load_only_marker(batch) {
+                    if let Some(counter) = skipped_loads.as_deref_mut() {
+                        *counter += 1;
+                    }
                     let encoded = encode_wire(item);
                     let decoded =
                         common::KvEventBatch::decode(encoded.as_slice()).expect("decodes");
@@ -11662,7 +11681,7 @@ async fn wire_stream_shares_one_buffer_and_releases_when_last_subscriber_drops()
                 publisher_incarnation,
                 replayed,
                 ..
-            } = read_wire(stream).await
+            } = read_wire(stream, None).await
             else {
                 panic!("expected pre-encoded history batch");
             };
@@ -11705,7 +11724,7 @@ async fn wire_stream_shares_one_buffer_and_releases_when_last_subscriber_drops()
                 publisher_incarnation,
                 replayed,
                 ..
-            } = read_wire(stream).await
+            } = read_wire(stream, None).await
             else {
                 panic!("expected pre-encoded live batch");
             };
@@ -11827,13 +11846,7 @@ async fn wire_streams_match_prost_for_1_2_and_8_subscribers_slow_lagged_and_leav
 
         // Publish seq 0..=2 with known payloads so every batch is checked against an independent
         // reference KvEventBatch rather than its own decoded output.
-        for _ in 0..250 {
-            lab.publish(0, &store_payload(1.0, &[10], None)).await;
-            if lab.relay.counts().relayed >= 1 {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+        lab.prime_with(&store_payload(1.0, &[10], None)).await;
         assert_eq!(lab.relay.counts().relayed, 1);
         for seq in 1..=2u64 {
             lab.publish(
@@ -11924,8 +11937,9 @@ async fn wire_streams_match_prost_for_1_2_and_8_subscribers_slow_lagged_and_leav
             let hashes = [10 + seq as i64];
             let mut shared_ptr = None;
             for (idx, stream) in fast.iter_mut().enumerate() {
+                let wire = read_wire(stream, Some(&mut fast_samples[idx])).await;
                 let ptr = check_against_reference(
-                    read_wire(stream).await,
+                    wire,
                     seq,
                     ts,
                     &hashes,
@@ -11939,8 +11953,9 @@ async fn wire_streams_match_prost_for_1_2_and_8_subscribers_slow_lagged_and_leav
                     shared_ptr = Some(ptr);
                 }
             }
+            let slow_wire = read_wire(&mut slow, Some(&mut slow_samples)).await;
             let sptr = check_against_reference(
-                read_wire(&mut slow).await,
+                slow_wire,
                 seq,
                 ts,
                 &hashes,
@@ -11950,8 +11965,10 @@ async fn wire_streams_match_prost_for_1_2_and_8_subscribers_slow_lagged_and_leav
             );
             assert_eq!(Some(sptr), shared_ptr);
 
+            let leaving_wire =
+                read_wire(leaving.as_mut().expect("open"), Some(&mut leaving_samples)).await;
             let lptr = check_against_reference(
-                read_wire(leaving.as_mut().expect("open")).await,
+                leaving_wire,
                 seq,
                 ts,
                 &hashes,
@@ -11970,8 +11987,9 @@ async fn wire_streams_match_prost_for_1_2_and_8_subscribers_slow_lagged_and_leav
             lab.publish(seq, &store_payload(ts, &hashes, None)).await;
             let mut shared_ptr = None;
             for (idx, stream) in fast.iter_mut().enumerate() {
+                let wire = read_wire(stream, Some(&mut fast_samples[idx])).await;
                 let ptr = check_against_reference(
-                    read_wire(stream).await,
+                    wire,
                     seq,
                     ts,
                     &hashes,
@@ -11989,8 +12007,10 @@ async fn wire_streams_match_prost_for_1_2_and_8_subscribers_slow_lagged_and_leav
                 }
             }
             if seq < 5 {
+                let leaving_wire =
+                    read_wire(leaving.as_mut().expect("open"), Some(&mut leaving_samples)).await;
                 let lptr = check_against_reference(
-                    read_wire(leaving.as_mut().expect("open")).await,
+                    leaving_wire,
                     seq,
                     ts,
                     &hashes,
@@ -12006,8 +12026,9 @@ async fn wire_streams_match_prost_for_1_2_and_8_subscribers_slow_lagged_and_leav
         for seq in 3..=12u64 {
             let ts = seq as f64 + 1.0;
             let hashes = [100 + seq as i64, 200 + seq as i64];
+            let slow_wire = read_wire(&mut slow, Some(&mut slow_samples)).await;
             let _ = check_against_reference(
-                read_wire(&mut slow).await,
+                slow_wire,
                 seq,
                 ts,
                 &hashes,
@@ -12028,13 +12049,7 @@ async fn wire_streams_match_prost_for_1_2_and_8_subscribers_slow_lagged_and_leav
     LIVE_CHANNEL_FOR_TEST.with(|cap| cap.set(2));
     let mut lab = start_lab(3, false).await;
     LIVE_CHANNEL_FOR_TEST.with(|cap| cap.set(LIVE_CHANNEL));
-    for _ in 0..250 {
-        lab.publish(0, &store_payload(1.0, &[10], None)).await;
-        if lab.relay.counts().relayed >= 1 {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
+    lab.prime_with(&store_payload(1.0, &[10], None)).await;
     assert_eq!(lab.relay.counts().relayed, 1);
     let inc = lab.relay.shared.global().incarnation;
     let mut fast = lab
@@ -12046,18 +12061,18 @@ async fn wire_streams_match_prost_for_1_2_and_8_subscribers_slow_lagged_and_leav
         .subscribe_wire(common::SubscribeKvEventsRequest::default())
         .expect("lagged");
     assert_eq!(
-        encode_wire(read_wire(&mut fast).await),
+        encode_wire(read_wire(&mut fast, None).await),
         expected_store_batch(0, 1, 1.0, &[10], inc, true, None).encode_to_vec()
     );
     assert_eq!(
-        encode_wire(read_wire(&mut lagged).await),
+        encode_wire(read_wire(&mut lagged, None).await),
         expected_store_batch(0, 1, 1.0, &[10], inc, true, None).encode_to_vec()
     );
     for seq in 1..=8u64 {
         let ts = seq as f64 + 1.0;
         let hashes = [seq as i64];
         lab.publish(seq, &store_payload(ts, &hashes, None)).await;
-        let bytes = encode_wire(read_wire(&mut fast).await);
+        let bytes = encode_wire(read_wire(&mut fast, None).await);
         assert_eq!(
             bytes,
             expected_store_batch(seq, seq + 1, ts, &hashes, inc, false, None).encode_to_vec()
@@ -13022,4 +13037,113 @@ async fn wire_mounted_route_resolves_relay_after_admission_across_replacement_an
             status_d.message()
         );
     }
+}
+
+#[tokio::test]
+async fn zero_subscriber_relay_skips_live_send() {
+    let mut lab = start_lab(16, false).await;
+    assert!(!lab.relay.shared.has_subscribers());
+    lab.prime_with(&store_payload(1.0, &[10], None)).await;
+    for seq in 1..=5u64 {
+        lab.publish(
+            seq,
+            &store_payload(seq as f64 + 1.0, &[10 + seq as i64], None),
+        )
+        .await;
+    }
+    wait_relayed(&lab.relay, 6).await;
+    assert!(
+        !lab.relay.shared.has_subscribers(),
+        "no subscribers should be active"
+    );
+    assert_eq!(
+        lab.relay.live.len(),
+        0,
+        "relay must not enqueue batches onto the broadcast channel with zero subscribers"
+    );
+
+    // Subscribe, verify live channel receives batches while active, then drop and verify zero-sub
+    // relays skip broadcasting again.
+    let mut sub = lab
+        .relay
+        .subscribe_wire(common::SubscribeKvEventsRequest::default())
+        .expect("subscribe");
+    assert!(lab.relay.shared.has_subscribers());
+    for _ in 0..6 {
+        let _ = read_wire(&mut sub, None).await;
+    }
+    lab.publish(6, &store_payload(7.0, &[16], None)).await;
+    wait_relayed(&lab.relay, 7).await;
+    assert_eq!(lab.relay.live.len(), 1);
+    let _ = read_wire(&mut sub, None).await;
+    drop(sub);
+    assert!(!lab.relay.shared.has_subscribers());
+
+    lab.publish(7, &store_payload(8.0, &[17], None)).await;
+    wait_relayed(&lab.relay, 8).await;
+    assert_eq!(
+        lab.relay.live.len(),
+        0,
+        "after last subscriber drops, relay must skip live channel sends again"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn subscriber_releases_replay_capacity_after_catch_up() {
+    let (live_tx, _) = broadcast::channel(4);
+    let (closed_tx, closed_rx) = watch::channel(false);
+    let _keep_closed = closed_tx;
+    let source_slot = Arc::new(LoadSourceSlot::new());
+    let (_, source_installed) = watch::channel(());
+    let mut replay = VecDeque::with_capacity(64);
+    replay.push_back(EncodedBatch::new(&expected_store_batch(
+        0,
+        1,
+        1.0,
+        &[10],
+        1,
+        false,
+        None,
+    )));
+    assert!(replay.capacity() >= 64);
+    let mut direct = Subscriber {
+        snapshot: SnapshotPhase::None,
+        replay,
+        refilled: false,
+        pending_live: None,
+        rx: live_tx.subscribe(),
+        generation: 0,
+        incarnation: 1,
+        sent: BTreeMap::new(),
+        ranks: vec![0],
+        shared: Arc::new(RelayCore::new(1, 16, 64 << 20)),
+        endpoint: "test".to_string(),
+        done: false,
+        source: source_slot,
+        source_installed,
+        engine_closed: Some(closed_rx),
+        engine_closed_checked: true,
+        records_before_first_batch: false,
+        load_tick: Duration::from_secs(60),
+        heartbeat_interval: Duration::from_secs(60),
+        heartbeat_backoff: Duration::from_secs(60),
+        clocks: vec![RankClock::new()],
+        subscribed_at: tokio::time::Instant::now(),
+        next_tick: None,
+        tick_sleep: None,
+        due: VecDeque::new(),
+        prefer_live: false,
+        sample: 0,
+        last_telemetry_at: BTreeMap::new(),
+        yield_before_next: false,
+        has_unstamped_buffered: false,
+    };
+    let item = direct.next().await.expect("replayed item").expect("ok");
+    assert!(matches!(item, WireKvEventBatch::PreEncoded { .. }));
+    assert!(direct.replay.is_empty());
+    assert_eq!(
+        direct.replay.capacity(),
+        0,
+        "empty replay VecDeque must release its catch-up capacity"
+    );
 }

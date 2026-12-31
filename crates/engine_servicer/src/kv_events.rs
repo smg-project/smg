@@ -2946,6 +2946,9 @@ impl Subscriber {
                     self.replay.push_front(encoded);
                     continue;
                 };
+                if self.replay.is_empty() {
+                    self.replay = VecDeque::new();
+                }
                 return Some(self.emit_wire(encoded, load, !self.refilled));
             }
             if let Some(batch) = self.pending_live.take() {
