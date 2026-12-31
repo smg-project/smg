@@ -18,7 +18,7 @@
 use std::{
     borrow::Borrow,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -30,8 +30,8 @@ use smg_worker::identity::basic::Worker;
 use tracing::info;
 
 use super::{
-    get_healthy_worker_indices, utils::PeriodicTask, LoadBalancingPolicy, SelectWorkerInfo,
-    WorkerRole,
+    get_healthy_worker_indices, is_pre_admitted, utils::PeriodicTask, LoadBalancingPolicy,
+    SelectWorkerInfo, WorkerRole,
 };
 use crate::{
     config::ManualAssignmentMode, observability::metrics::Metrics,
@@ -104,13 +104,65 @@ impl Default for ManualConfig {
     }
 }
 
-#[derive(Debug, Clone)]
+/// Coalesce shared-read timestamp updates within 1 ms so concurrent hits on one hot key keep
+/// the entry's cache line shared instead of write-bouncing on every nanosecond.
+const TOUCH_COALESCE_NS: u64 = 1_000_000;
+
+const STACK_KEY_CAP: usize = 128;
+
+fn elapsed_ns(origin: Instant, now: Instant) -> u64 {
+    u64::try_from(now.saturating_duration_since(origin).as_nanos()).unwrap_or(u64::MAX)
+}
+
+fn with_namespaced_key<R>(role: WorkerRole, routing_id: &str, f: impl FnOnce(&str) -> R) -> R {
+    let prefix = role.routing_id_prefix();
+    if prefix.is_empty() {
+        return f(routing_id);
+    }
+    let total = prefix.len().saturating_add(routing_id.len());
+    if total <= STACK_KEY_CAP {
+        let mut buf = [0u8; STACK_KEY_CAP];
+        buf[..prefix.len()].copy_from_slice(prefix.as_bytes());
+        buf[prefix.len()..total].copy_from_slice(routing_id.as_bytes());
+        if let Ok(key) = std::str::from_utf8(&buf[..total]) {
+            return f(key);
+        }
+    }
+    let namespaced = format!("{prefix}{routing_id}");
+    f(&namespaced)
+}
+
+#[derive(Debug)]
 struct Node {
     candi_worker_urls: Vec<String>,
-    last_access: Instant,
+    last_access_ns: AtomicU64,
 }
 
 impl Node {
+    fn new(url: String, now_ns: u64) -> Self {
+        Self {
+            candi_worker_urls: vec![url],
+            last_access_ns: AtomicU64::new(now_ns),
+        }
+    }
+
+    fn touch(&self, now_ns: u64) {
+        let prev = self.last_access_ns.load(Ordering::Relaxed);
+        if now_ns.saturating_sub(prev) >= TOUCH_COALESCE_NS {
+            self.last_access_ns.fetch_max(now_ns, Ordering::Relaxed);
+        }
+    }
+
+    fn touch_mut(&mut self, now_ns: u64) {
+        let slot = self.last_access_ns.get_mut();
+        *slot = (*slot).max(now_ns);
+    }
+
+    #[cfg(test)]
+    fn last_access(&self, origin: Instant) -> Instant {
+        origin + Duration::from_nanos(self.last_access_ns.load(Ordering::Relaxed))
+    }
+
     fn push_bounded(&mut self, url: String) {
         while self.candi_worker_urls.len() >= MAX_CANDIDATE_WORKERS {
             self.candi_worker_urls.remove(0);
@@ -125,6 +177,7 @@ pub struct ManualPolicy {
     /// Entry count, kept where the map changes (new key, idle eviction) and published to the size
     /// gauge from there: `DashMap::len` locks and walks every shard, so selection does not call it.
     entries: Arc<AtomicUsize>,
+    origin: Instant,
     assignment_mode: ManualAssignmentMode,
     _eviction_task: Option<PeriodicTask>,
 }
@@ -155,6 +208,7 @@ impl ManualPolicy {
     pub fn with_config(config: ManualConfig) -> Self {
         let routing_map = Arc::new(DashMap::<RoutingId, Node>::new());
         let entries = Arc::new(AtomicUsize::new(0));
+        let origin = Instant::now();
 
         let eviction_task = if config.eviction_interval_secs > 0 && config.max_idle_secs > 0 {
             let routing_map_clone = Arc::clone(&routing_map);
@@ -165,7 +219,13 @@ impl ManualPolicy {
                 config.eviction_interval_secs,
                 "ManualPolicyEviction",
                 move || {
-                    evict_idle(&routing_map_clone, &entries_clone, max_idle, Instant::now());
+                    evict_idle(
+                        &routing_map_clone,
+                        &entries_clone,
+                        origin,
+                        max_idle,
+                        Instant::now(),
+                    );
                 },
             ))
         } else {
@@ -175,9 +235,14 @@ impl ManualPolicy {
         Self {
             routing_map,
             entries,
+            origin,
             assignment_mode: config.assignment_mode,
             _eviction_task: eviction_task,
         }
+    }
+
+    fn now_ns(&self) -> u64 {
+        elapsed_ns(self.origin, Instant::now())
     }
 
     fn is_full(&self) -> bool {
@@ -221,9 +286,9 @@ impl ManualPolicy {
         key: &str,
         eligible: impl Fn(usize) -> bool,
     ) -> PinState {
-        match self.routing_map.get_mut(key) {
-            Some(mut entry) => {
-                entry.last_access = Instant::now();
+        match self.routing_map.get(key) {
+            Some(entry) => {
+                entry.touch(self.now_ns());
                 match find_healthy_worker(&entry.candi_worker_urls, workers, eligible) {
                     Some(idx) => PinState::Pinned(idx),
                     None => PinState::Stale,
@@ -234,11 +299,20 @@ impl ManualPolicy {
     }
 
     pub(crate) fn pin_front(&self, key: &str, url: &str) {
+        let now_ns = self.now_ns();
+        if let Some(entry) = self.routing_map.get(key) {
+            if entry.candi_worker_urls.first().is_some_and(|u| u == url)
+                && !entry.candi_worker_urls[1..].iter().any(|u| u == url)
+            {
+                entry.touch(now_ns);
+                return;
+            }
+        }
         let front = |node: &mut Node| {
             node.candi_worker_urls.retain(|u| u != url);
             node.candi_worker_urls.insert(0, url.to_string());
             node.candi_worker_urls.truncate(MAX_CANDIDATE_WORKERS);
-            node.last_access = Instant::now();
+            node.touch_mut(now_ns);
         };
         if let Some(mut entry) = self.routing_map.get_mut(key) {
             front(&mut entry);
@@ -256,10 +330,7 @@ impl ManualPolicy {
             Entry::Occupied(mut entry) => front(entry.get_mut()),
             Entry::Vacant(entry) => {
                 if self.admits_new_entry() {
-                    entry.insert(Node {
-                        candi_worker_urls: vec![url.to_string()],
-                        last_access: Instant::now(),
-                    });
+                    entry.insert(Node::new(url.to_string(), now_ns));
                 }
             }
         }
@@ -282,6 +353,18 @@ impl ManualPolicy {
         self.select_new_worker(workers, healthy_indices)
     }
 
+    fn try_occupied_hit(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        routing_id: &str,
+        eligible: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
+        let entry = self.routing_map.get(routing_id)?;
+        let idx = find_healthy_worker(&entry.candi_worker_urls, workers, eligible)?;
+        entry.touch(self.now_ns());
+        Some(idx)
+    }
+
     fn select_by_routing_id(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -289,8 +372,12 @@ impl ManualPolicy {
         healthy_indices: &[usize],
     ) -> (usize, ExecutionBranch) {
         let eligible = |idx: usize| healthy_indices.contains(&idx);
+        if let Some(idx) = self.try_occupied_hit(workers, routing_id, eligible) {
+            return (idx, ExecutionBranch::OccupiedHit);
+        }
+        let now_ns = self.now_ns();
         let occupied = |node: &mut Node| {
-            node.last_access = Instant::now();
+            node.touch_mut(now_ns);
             if let Some(idx) = find_healthy_worker(&node.candi_worker_urls, workers, eligible) {
                 (idx, ExecutionBranch::OccupiedHit)
             } else {
@@ -315,10 +402,7 @@ impl ManualPolicy {
             Entry::Vacant(entry) => {
                 let selected_idx = self.select_new_worker(workers, healthy_indices);
                 if self.admits_new_entry() {
-                    entry.insert(Node {
-                        candi_worker_urls: vec![workers[selected_idx].url().to_string()],
-                        last_access: Instant::now(),
-                    });
+                    entry.insert(Node::new(workers[selected_idx].url().to_string(), now_ns));
                 }
                 (selected_idx, ExecutionBranch::Vacant)
             }
@@ -330,8 +414,7 @@ impl ManualPolicy {
         workers: &[Arc<dyn Worker>],
         info: &SelectWorkerInfo,
     ) -> (Option<usize>, ExecutionBranch) {
-        let healthy_indices = get_healthy_worker_indices(workers, info);
-        if healthy_indices.is_empty() {
+        if workers.is_empty() {
             return (None, ExecutionBranch::NoHealthyWorkers);
         }
 
@@ -342,16 +425,26 @@ impl ManualPolicy {
             .or_else(|| extract_routing_key_hint(info.headers))
             .or(info.rid_key);
         if let Some(routing_id) = routing_id {
+            let pre_admitted = is_pre_admitted();
+            let eligible = |idx: usize| pre_admitted || info.admits(workers[idx].routing_state());
             // PD roles namespace the key so prefill and decode stick independently.
-            let (idx, branch) = if info.role == WorkerRole::Single {
-                self.select_by_routing_id(workers, routing_id, &healthy_indices)
-            } else {
-                let namespaced = format!("{}{}", info.role.routing_id_prefix(), routing_id);
-                self.select_by_routing_id(workers, &namespaced, &healthy_indices)
-            };
-            return (Some(idx), branch);
+            return with_namespaced_key(info.role, routing_id, |key| {
+                if let Some(idx) = self.try_occupied_hit(workers, key, eligible) {
+                    return (Some(idx), ExecutionBranch::OccupiedHit);
+                }
+                let healthy_indices = get_healthy_worker_indices(workers, info);
+                if healthy_indices.is_empty() {
+                    return (None, ExecutionBranch::NoHealthyWorkers);
+                }
+                let (idx, branch) = self.select_by_routing_id(workers, key, &healthy_indices);
+                (Some(idx), branch)
+            });
         }
 
+        let healthy_indices = get_healthy_worker_indices(workers, info);
+        if healthy_indices.is_empty() {
+            return (None, ExecutionBranch::NoHealthyWorkers);
+        }
         (
             Some(self.select_new_worker(workers, &healthy_indices)),
             ExecutionBranch::NoRoutingId,
@@ -386,12 +479,16 @@ impl LoadBalancingPolicy for ManualPolicy {
 fn evict_idle(
     routing_map: &DashMap<RoutingId, Node>,
     entries: &AtomicUsize,
+    origin: Instant,
     max_idle: Duration,
     now: Instant,
 ) -> usize {
+    let now_ns = elapsed_ns(origin, now);
+    let max_idle_ns = max_idle.as_nanos();
     let mut evicted = 0;
     routing_map.retain(|_, node| {
-        let kept = now.duration_since(node.last_access) < max_idle;
+        let last_ns = *node.last_access_ns.get_mut();
+        let kept = u128::from(now_ns.saturating_sub(last_ns)) < max_idle_ns;
         if !kept {
             evicted += 1;
         }

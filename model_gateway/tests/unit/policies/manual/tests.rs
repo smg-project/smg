@@ -6,6 +6,8 @@ use openai_protocol::worker::WorkerStatus;
 use super::*;
 use crate::policies::test_support::{headers_with_routing_key, make_workers, with_headers};
 
+mod atomic_read_tests;
+
 #[test]
 fn test_manual_role_namespaces_sticky_entries() {
     let policy = ManualPolicy::new();
@@ -343,10 +345,7 @@ fn test_manual_policy_name() {
 
 #[test]
 fn test_manual_routing_info_push_bounded() {
-    let mut info = Node {
-        candi_worker_urls: vec!["http://w1:8000".to_string()],
-        last_access: Instant::now(),
-    };
+    let mut info = Node::new("http://w1:8000".to_string(), 0);
 
     info.push_bounded("http://w2:8000".to_string());
     assert_eq!(info.candi_worker_urls.len(), 2);
@@ -476,6 +475,7 @@ fn a_full_map_records_no_new_key_and_answers_the_keys_it_holds() {
     evict_idle(
         &policy.routing_map,
         &policy.entries,
+        policy.origin,
         Duration::ZERO,
         Instant::now(),
     );
@@ -513,16 +513,18 @@ fn the_idle_eviction_takes_the_count_and_the_gauge_down_by_what_it_removed() {
         // Two entries used an hour later: a pass then removes the other two, not everything; a
         // reset to zero would read the same as a full pass.
         let later = Instant::now() + Duration::from_secs(3600);
+        let later_ns = elapsed_ns(policy.origin, later);
         for key in ["conv-3", "conv-4"] {
             policy
                 .routing_map
                 .get_mut(&RoutingId(key.to_string()))
                 .expect("a kept key")
-                .last_access = later;
+                .touch_mut(later_ns);
         }
         let evicted = evict_idle(
             &policy.routing_map,
             &policy.entries,
+            policy.origin,
             Duration::from_secs(60),
             later,
         );
@@ -536,7 +538,13 @@ fn the_idle_eviction_takes_the_count_and_the_gauge_down_by_what_it_removed() {
             "the pass moved the gauge down by what it removed"
         );
 
-        let evicted = evict_idle(&policy.routing_map, &policy.entries, Duration::ZERO, later);
+        let evicted = evict_idle(
+            &policy.routing_map,
+            &policy.entries,
+            policy.origin,
+            Duration::ZERO,
+            later,
+        );
         assert_eq!(evicted, 2);
         assert_eq!(policy.entry_count(), 0);
         assert_eq!(policy.routing_map.len(), 0);
@@ -571,14 +579,22 @@ fn test_manual_last_access_updates() {
     let (result, branch) = policy.select_worker_impl(&workers, &info);
     assert_eq!(branch, ExecutionBranch::Vacant);
     let first_idx = result.unwrap();
-    let access_after_vacant = policy.routing_map.get(&routing_id).unwrap().last_access;
+    let access_after_vacant = policy
+        .routing_map
+        .get(&routing_id)
+        .unwrap()
+        .last_access(policy.origin);
     assert!(access_after_vacant.elapsed().as_millis() < 100);
 
     std::thread::sleep(Duration::from_millis(10));
 
     let (_, branch) = policy.select_worker_impl(&workers, &info);
     assert_eq!(branch, ExecutionBranch::OccupiedHit);
-    let access_after_hit = policy.routing_map.get(&routing_id).unwrap().last_access;
+    let access_after_hit = policy
+        .routing_map
+        .get(&routing_id)
+        .unwrap()
+        .last_access(policy.origin);
     assert!(access_after_hit > access_after_vacant);
 
     std::thread::sleep(Duration::from_millis(10));
@@ -586,7 +602,11 @@ fn test_manual_last_access_updates() {
     workers[first_idx].set_status(WorkerStatus::NotReady);
     let (_, branch) = policy.select_worker_impl(&workers, &info);
     assert_eq!(branch, ExecutionBranch::OccupiedMiss);
-    let access_after_miss = policy.routing_map.get(&routing_id).unwrap().last_access;
+    let access_after_miss = policy
+        .routing_map
+        .get(&routing_id)
+        .unwrap()
+        .last_access(policy.origin);
     assert!(access_after_miss > access_after_hit);
 }
 
