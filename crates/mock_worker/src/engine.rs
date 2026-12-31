@@ -1263,7 +1263,7 @@ impl Engine {
     }
 
     pub(crate) fn reap_closed(&self) {
-        // Queued entries are scanned by a pending reap; requests queued behind it are skipped on arrival.
+        // A pending reap scans queued entries; closed requests arriving behind it are skipped.
         if !self.shared.reap_pending.swap(true, Ordering::AcqRel) {
             #[cfg(test)]
             run_reap_hook(&self.shared.reap_test.on_send);
@@ -5529,11 +5529,6 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn reap_closed_coalesces_burst_re_scans_mid_scan_drop_and_skips_no_op_publish() {
         let engine = linear_engine(1e9, 10.0);
-        let fence = || async {
-            let n = engine.fault_status().restarts;
-            engine.restart_publisher().await;
-            assert!(engine.fault_status().restarts > n);
-        };
         let mut rxs: Vec<_> = (0..32)
             .map(|i| submit_with(&engine, &format!("b-{i}"), vec![1; 16], 4096))
             .collect();
@@ -5541,7 +5536,7 @@ mod tests {
             assert!(matches!(recv_event(rx).await, GenEvent::Token { .. }));
         }
         engine.pause();
-        fence().await;
+        fence(&engine).await;
         assert_eq!(engine.load().num_running_reqs, 32);
         let scans = || engine.shared.reap_test.scans.load(Ordering::Relaxed);
         let s0 = scans();
@@ -5549,7 +5544,7 @@ mod tests {
             drop(rx);
             engine.reap_closed();
         }
-        fence().await;
+        fence(&engine).await;
         let l = engine.load();
         assert_eq!(
             (
@@ -5570,7 +5565,7 @@ mod tests {
         assert!(matches!(recv_event(&mut rx2).await, GenEvent::Token { .. }));
         assert!(matches!(recv_event(&mut rx1).await, GenEvent::Token { .. }));
         engine.pause();
-        fence().await;
+        fence(&engine).await;
         let saw_clear = Arc::new(AtomicBool::new(false));
         let saw = Arc::clone(&saw_clear);
         let e2 = engine.clone();
@@ -5584,7 +5579,7 @@ mod tests {
         }));
         drop(rx1);
         engine.reap_closed();
-        fence().await;
+        fence(&engine).await;
         assert!(
             saw_clear.load(Ordering::Acquire),
             "reap_pending must clear before scan"
@@ -5594,28 +5589,23 @@ mod tests {
         let before = engine.load();
         assert!(before.gen_throughput > 0.0);
         engine.reap_closed();
-        fence().await;
+        fence(&engine).await;
         assert_same_gen_tp(before.gen_throughput, engine.load().gen_throughput);
         let _open = submit_with(&engine, "open-w", vec![4; 16], 4);
-        fence().await;
+        fence(&engine).await;
         assert_eq!(engine.load().num_waiting_reqs, 0);
         engine.reap_closed();
-        fence().await;
+        fence(&engine).await;
         assert_eq!((engine.load().num_waiting_reqs, engine.in_flight()), (0, 1));
     }
 
     #[tokio::test(start_paused = true)]
     async fn closed_request_behind_pending_reap_is_skipped_on_arrival() {
         let engine = linear_engine(1e9, 10.0);
-        let fence = || async {
-            let n = engine.fault_status().restarts;
-            engine.restart_publisher().await;
-            assert!(engine.fault_status().restarts > n);
-        };
         let mut x = submit_with(&engine, "x", vec![1; 16], 4096);
         assert!(matches!(recv_event(&mut x).await, GenEvent::Token { .. }));
         engine.pause();
-        fence().await;
+        fence(&engine).await;
         assert_eq!(engine.load().num_running_reqs, 1);
 
         drop(x);
@@ -5623,7 +5613,7 @@ mod tests {
         let y = submit_with(&engine, "y", vec![2; 16], 4);
         drop(y);
         engine.reap_closed();
-        fence().await;
+        fence(&engine).await;
         let l = engine.load();
         assert_eq!(
             (engine.in_flight(), l.num_running_reqs, l.num_waiting_reqs),
@@ -5645,7 +5635,7 @@ mod tests {
 
         let mut z = submit_with(&engine, "z", vec![3; 16], 1);
         engine.abort("y".into());
-        fence().await;
+        fence(&engine).await;
         engine.resume();
         assert_eq!(drain_to_done(&mut z).await, (1, "length"));
     }
@@ -5653,13 +5643,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn back_to_back_submit_and_drop_pairs_leave_paused_engine_empty() {
         let engine = linear_engine(1e9, 10.0);
-        let fence = || async {
-            let n = engine.fault_status().restarts;
-            engine.restart_publisher().await;
-            assert!(engine.fault_status().restarts > n);
-        };
         engine.pause();
-        fence().await;
+        fence(&engine).await;
 
         let a = submit_with(&engine, "a", vec![1; 16], 4);
         drop(a);
@@ -5667,7 +5652,7 @@ mod tests {
         let b = submit_with(&engine, "b", vec![2; 16], 4);
         drop(b);
         engine.reap_closed();
-        fence().await;
+        fence(&engine).await;
 
         let l = engine.load();
         assert_eq!(
@@ -5676,7 +5661,7 @@ mod tests {
         );
         engine.abort("a".into());
         engine.abort("b".into());
-        fence().await;
+        fence(&engine).await;
         assert_eq!(engine.in_flight(), 0);
         assert!(engine.output_silence().is_none());
     }
@@ -13112,6 +13097,12 @@ mod tests {
         let (request, rx) = req(id, prompt, max_new);
         engine.submit(request);
         rx
+    }
+
+    async fn fence(engine: &Engine) {
+        let n = engine.fault_status().restarts;
+        engine.restart_publisher().await;
+        assert!(engine.fault_status().restarts > n);
     }
 
     async fn sleep_ms(ms: u64) {
