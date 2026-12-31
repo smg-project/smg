@@ -13,6 +13,7 @@ pub mod multimodal;
 mod pin_yield;
 mod sglang;
 pub mod sglang_encode;
+mod sglang_grid_items;
 mod sglang_mm_hash;
 mod sglang_v41_items;
 mod sockets;
@@ -27,9 +28,10 @@ mod vllm;
 mod vllm_cache_salt;
 
 pub use client::{
-    connect_for_worker, connect_with_eos, is_own_report, kv_transfer_rejection_params, AtSend,
-    ManagedDecodeInput, ManagedExternalEncode, ObservedRankLoad, RankLoadSample, RankLoadsSnapshot,
-    ZmqDialect, ZmqEngineClient, ZmqModelInfo, ZmqServerInfo,
+    connect_for_worker, connect_with_eos, is_engine_lost_status, is_own_report,
+    kv_transfer_rejection_params, AtSend, EngineLost, ManagedDecodeInput, ManagedExternalEncode,
+    ObservedRankLoad, RankLoadSample, RankLoadsSnapshot, ZmqDialect, ZmqEngineClient, ZmqModelInfo,
+    ZmqServerInfo,
 };
 pub use embed::translate_embed_request;
 pub use engine_zmq_client::{

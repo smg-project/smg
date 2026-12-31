@@ -890,6 +890,7 @@ async fn an_idle_shims_record_stays_zero_filled_once_a_sibling_reports() {
         );
         let mut from_push = openai_protocol::worker::SchedulerLoadSnapshot::from(&pushed);
         from_push.dp_rank = load.dp_rank;
+        assert_eq!(from_push.prefill_pending_tokens.take(), Some(0));
         assert_eq!(
             format!(
                 "{:?}",

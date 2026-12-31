@@ -8,19 +8,21 @@ use std::{
     },
 };
 
-use axum::http::header::CONTENT_LENGTH;
+use axum::http::{header::CONTENT_LENGTH, HeaderName};
 use http_body_util::BodyExt;
 use openai_protocol::model_card::ModelCard;
 use serde_json::{json, Value};
 use smg_grand_central::{
     document::PolicySpec,
-    engine::{InProcess, WorkerData},
+    engine::{Candidate, Constraints, Filter, InProcess, RequestFacts, WorkerData},
+    stages::StageRegistry,
 };
 use smg_worker::{
     connection::backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
     health::{circuit_breaker::CircuitBreakerConfig, resilience::ResolvedResilience},
     identity::basic::RequestCompletionSink,
     inference_pool::InferencePoolKey,
+    labels::SHADOW_LABEL,
     test_support::no_health_check,
 };
 use tokio::{
@@ -28,14 +30,19 @@ use tokio::{
     sync::Notify,
 };
 
-use super::{tests::streaming_router, *};
+use super::{tests::streaming_router_with_registry, *};
 use crate::{
-    config::{types::PolicyConfig, RouterConfig},
+    config::RouterConfig,
+    middleware::request_id::OWN_REQUEST_ID,
     observability::metrics::test_support::render_with_recorder,
     routers::{
         common::{
             bench_support::thread_allocated_bytes,
-            copies::tests::{free, hold},
+            copies::{
+                tests::{copy_tree_chars, free, free_of, hold, hold_in},
+                MAX_SETS,
+            },
+            placement::tests::engine_registry,
         },
         grpc::backend_client::BasicWorkerBuilder,
     },
@@ -72,6 +79,7 @@ enum Does {
 struct Stub {
     url: String,
     seen: Arc<parking_lot::Mutex<Vec<HeaderMap>>>,
+    bodies: Arc<parking_lot::Mutex<Vec<Bytes>>>,
     finished: Arc<AtomicUsize>,
     closed: Arc<AtomicUsize>,
     gate: Arc<Notify>,
@@ -93,6 +101,8 @@ impl Drop for OnClose {
 
 async fn stub(does: Does) -> Stub {
     let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let bodies = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let read = Arc::clone(&bodies);
     let (finished, closed) = (Arc::<AtomicUsize>::default(), Arc::<AtomicUsize>::default());
     let gate = Arc::new(Notify::new());
     let (sent, ends, leaves, release) = (
@@ -101,8 +111,9 @@ async fn stub(does: Does) -> Stub {
         Arc::clone(&closed),
         Arc::clone(&gate),
     );
-    let app =
-        axum::Router::new().fallback(axum::routing::any(move |headers: HeaderMap, _: Bytes| {
+    let app = axum::Router::new().fallback(axum::routing::any(
+        move |headers: HeaderMap, body: Bytes| {
+            read.lock().push(body);
             sent.lock().push(headers);
             let (ends, leaves, release) =
                 (Arc::clone(&ends), Arc::clone(&leaves), Arc::clone(&release));
@@ -189,7 +200,8 @@ async fn stub(does: Does) -> Stub {
                 };
                 (head, body).into_response()
             }
-        }));
+        },
+    ));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await;
     let listener = listener.expect("a loopback port");
     let address = listener.local_addr().expect("the port's address");
@@ -201,6 +213,7 @@ async fn stub(does: Does) -> Stub {
     Stub {
         url: format!("http://{address}"),
         seen,
+        bodies,
         finished,
         closed,
         gate,
@@ -249,18 +262,44 @@ fn document() -> PolicySpec {
     serde_json::from_value(written).expect("a policy document")
 }
 
+/// `document()` split by model: `m` keeps the `shadow`, and `*` keeps it only where `any_shadowed`.
+fn split_by_model(any_shadowed: bool) -> PolicySpec {
+    let mut written = serde_json::to_value(document()).expect("it writes");
+    let (mut exact, mut any) = (
+        written["bindings"][0].clone(),
+        written["bindings"][0].clone(),
+    );
+    exact["match"] = json!({ "model": "m" });
+    any["match"] = json!({ "model": "*" });
+    if !any_shadowed {
+        any.as_object_mut().expect("object").remove("shadow");
+    }
+    written["bindings"] = json!([exact, any]);
+    serde_json::from_value(written).expect("a policy document")
+}
+
 /// A router under `document`, with the engine of its copies as the start makes it.
 fn router_under(document: &PolicySpec, workers: Vec<BasicWorker>) -> Router {
-    let router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers);
+    router_under_with_stages(document, workers, |_, _| {})
+}
+
+fn router_under_with_stages(
+    document: &PolicySpec,
+    workers: Vec<BasicWorker>,
+    add_stages: impl FnOnce(&mut StageRegistry, &mut StageRegistry),
+) -> Router {
+    let router = streaming_router_with_registry(Arc::new(engine_registry()), 1024 * 1024, workers);
     let config = RouterConfig::default();
-    let stages = config.stage_table(None);
-    let spec_of = |document: &PolicySpec| {
-        let spec = config.hosted_policy(document, &stages);
+    let mut live_stages = config.stage_table(None);
+    let mut copy_stages = config.stage_table(None);
+    add_stages(&mut live_stages, &mut copy_stages);
+    let spec_of = move |document: &PolicySpec, stages: &StageRegistry| {
+        let spec = config.hosted_policy(document, stages);
         spec.expect("the document validates")
     };
     let members = Arc::clone(&router.worker_registry);
     let data = WorkerData::of(members, None, None);
-    let (engine, task) = InProcess::start(spec_of(document), data);
+    let (engine, task) = InProcess::start(spec_of(document, &live_stages), data);
     #[expect(
         clippy::disallowed_methods,
         reason = "a case's engine: its task ends with the case's runtime"
@@ -270,7 +309,8 @@ fn router_under(document: &PolicySpec, workers: Vec<BasicWorker>) -> Router {
     policies.set_engine(engine);
     if let Some(copied) = document.for_copies() {
         let workers = Arc::clone(&router.worker_registry);
-        let copies = Copies::start(&copied, spec_of(&copied), workers, None, None);
+        let specs = Box::new(move |own: &PolicySpec| Some(spec_of(own, &copy_stages)));
+        let copies = Copies::of(copied, specs, workers, None, None);
         policies.copies.get_or_init(|| Box::leak(Box::new(copies)));
     }
     router
@@ -328,6 +368,16 @@ async fn answered(router: &Router, headers: &HeaderMap) -> (StatusCode, String) 
     let body = body.expect("the live answer ends").expect("the live body");
     let text = String::from_utf8(body.to_bytes().to_vec()).expect("text");
     (status, text)
+}
+
+/// The status and response headers of a live answer, after draining its streamed body cleanly.
+async fn answered_headers(router: &Router, headers: &HeaderMap) -> (StatusCode, HeaderMap) {
+    let answer = chat(router, headers).await;
+    let status = answer.status();
+    let response_headers = answer.headers().clone();
+    let body = tokio::time::timeout(Duration::from_secs(10), answer.into_body().collect()).await;
+    let _ = body.expect("the live answer ends").expect("the live body");
+    (status, response_headers)
 }
 
 async fn until(what: &str, holds: impl Fn() -> bool) {
@@ -407,6 +457,197 @@ fn a_live_answer_waits_for_no_copy_and_fails_by_none() {
         };
         assert_eq!(dropped(&page), expected, "{does:?}");
     }
+}
+
+fn in_set(url: &str, name: &str) -> BasicWorker {
+    built(url, "live").label(SHADOW_LABEL, name).build()
+}
+
+/// A router whose `shadow` names no workers, over one live worker and a worker in each set.
+fn named_sets(live: &Stub, sets: &[(&str, &Stub)]) -> Router {
+    sets_with_a_share(live, sets, 100)
+}
+
+fn sets_with_a_share(live: &Stub, sets: &[(&str, &Stub)], percent: u8) -> Router {
+    let mut document = document();
+    let shadow = document.bindings[0].shadow.as_mut().expect("a shadow");
+    (shadow.labels, shadow.percent) = (Vec::new(), Some(percent));
+    let sets = sets.iter().map(|(name, stub)| in_set(&stub.url, name));
+    let live = std::iter::once(worker(&live.url, "live"));
+    router_under(&document, live.chain(sets).collect())
+}
+
+#[test]
+fn each_set_of_shadow_workers_gets_a_copy_and_none_serves_a_client() {
+    let page = page_of(async {
+        let [live, new, flags] = [(); 3].map(|()| stub(Does::Answers));
+        let (live, new, flags) = (live.await, new.await, flags.await);
+        let router = named_sets(&live, &[("new", &new)]);
+        let done = |stub: &Stub| stub.finished.load(Ordering::SeqCst);
+        let workers = &router.worker_registry;
+        let ask = || async {
+            let answer = answered(&router, &HeaderMap::new()).await;
+            assert_eq!(answer, (StatusCode::OK, whole()));
+        };
+        ask().await;
+        until("the set has its copy", || done(&new) == 1).await;
+        workers.register(Arc::new(in_set(&flags.url, "flags")));
+        ask().await;
+        until("both have theirs", || done(&new) == 2 && done(&flags) == 1).await;
+        let copies = copies_of(&router);
+        until("they have ended", || free_of(copies, "new").0 == 1024).await;
+        workers.remove_by_url(&new.url);
+        ask().await;
+        until("one is left", || done(&flags) == 2).await;
+        assert_eq!((live.seen(), new.seen(), flags.seen()), (3, 2, 2));
+        until("every copy has ended", || {
+            ["new", "flags"]
+                .iter()
+                .all(|set| free_of(copies, set).0 == 1024)
+        })
+        .await;
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
+    for (set, side) in [
+        ("new", "live"),
+        ("new", "shadow"),
+        ("flags", "live"),
+        ("flags", "shadow"),
+    ] {
+        let row = format!(
+            r#"smg_mirror_answers_total{{model="m",binding="0",set="{set}",side="{side}",outcome="ok"}} 2"#
+        );
+        assert!(page.contains(&row), "{row}\n{page}");
+    }
+}
+
+fn request_ids(stub: &Stub) -> HashSet<HeaderValue> {
+    let seen = stub.seen.lock();
+    let ids = seen.iter().map(|sent| sent["x-request-id"].clone());
+    ids.collect()
+}
+
+/// Sends 60 requests at once, with ids of their own that start with `name`.
+async fn ask_sixty(router: &Router, name: &str) {
+    let asks = (0..60).map(|request| async move {
+        let id = HeaderValue::from_str(&format!("{name}-{request}"));
+        let headers = HeaderMap::from_iter([(
+            HeaderName::from_static("x-request-id"),
+            id.expect("a header value"),
+        )]);
+        let answer = answered(router, &headers).await;
+        assert_eq!(answer, (StatusCode::OK, whole()));
+    });
+    futures::future::join_all(asks).await;
+}
+
+#[test]
+fn one_draw_gives_every_set_the_same_requests() {
+    let page = page_of(async {
+        let [live, new, flags] = [(); 3].map(|()| stub(Does::Answers));
+        let (live, new, flags) = (live.await, new.await, flags.await);
+        let router = sets_with_a_share(&live, &[("new", &new), ("flags", &flags)], 50);
+        ask_sixty(&router, "request").await;
+        let copies = copies_of(&router);
+        until("the copies have ended", || {
+            let free = |set| free_of(copies, set).0 == 1024;
+            free("new") && free("flags")
+        })
+        .await;
+        assert_eq!(request_ids(&new), request_ids(&flags));
+        assert!((1..60).contains(&new.seen()), "{} of 60", new.seen());
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
+}
+
+#[test]
+fn a_gateway_copies_to_so_many_sets_and_drops_the_copies_to_one_more() {
+    let page = page_of(async {
+        let [live, new, known] = [(); 3].map(|()| stub(Does::Answers));
+        let (live, new, known) = (live.await, new.await, known.await);
+        let router = named_sets(&live, &[("one-more", &new), ("set-0", &known)]);
+        let copies = copies_of(&router);
+        // The set that a `shadow` names by `labels` takes no name's place.
+        assert_eq!(free(copies).0, 1024);
+        for set in 0..MAX_SETS {
+            assert_eq!(free_of(copies, &format!("set-{set}")).0, 1024);
+        }
+        let answer = answered(&router, &HeaderMap::new()).await;
+        assert_eq!(answer, (StatusCode::OK, whole()));
+        until("the copy to a known set", || known.seen() == 1).await;
+        assert_eq!((live.seen(), new.seen()), (1, 0));
+    });
+    let row = r#"smg_mirror_dropped_total{binding="0",set="one-more",reason="too_many_sets"} 1"#;
+    assert_eq!(dropped(&page), [row]);
+}
+
+#[test]
+fn a_set_gets_every_request_of_as_many_live_workers_as_the_shadow_says() {
+    for (count, followed) in [(1, 1), (2, 2), (9, 3)] {
+        let page = page_of(async {
+            let live = [(); 3].map(|()| stub(Does::Answers));
+            let [one, two, three] = live;
+            let live = [one.await, two.await, three.await];
+            let trial = stub(Does::Answers).await;
+            let mut document = document();
+            let binding = &mut document.bindings[0];
+            binding.labels.clear();
+            let shadow = binding.shadow.as_mut().expect("a shadow");
+            shadow.labels.clear();
+            shadow.live_workers = Some(count);
+            let workers = live.iter().map(|stub| worker(&stub.url, "live"));
+            let workers = workers.chain([in_set(&trial.url, "new")]);
+            let router = router_under(&document, workers.collect());
+            let mut ranked: Vec<_> = live.iter().collect();
+            ranked.sort_by_key(|stub| smg_worker::registry::url_fingerprint(&stub.url));
+
+            ask_sixty(&router, "first").await;
+            let copied = ranked.iter().take(followed);
+            let mut copied: HashSet<_> = copied.flat_map(|stub| request_ids(stub)).collect();
+            assert!(!copied.is_empty(), "the live workers share the requests");
+            until("the set has its copies", || trial.seen() == copied.len()).await;
+            assert_eq!(request_ids(&trial), copied, "{count} live workers");
+
+            // Where a followed worker leaves, the next one takes its place.
+            router.worker_registry.remove_by_url(&ranked[0].url);
+            ask_sixty(&router, "then").await;
+            let left = ranked.iter().skip(1).take(followed);
+            let then = left.flat_map(|stub| request_ids(stub));
+            copied.extend(then.filter(|id| id.as_bytes().starts_with(b"then")));
+            until("the set has these too", || trial.seen() == copied.len()).await;
+            assert_eq!(request_ids(&trial), copied, "{count} live workers");
+        });
+        assert!(dropped(&page).is_empty(), "{page}");
+    }
+}
+
+#[test]
+fn a_full_set_keeps_no_copy_from_another_and_a_leaving_client_cuts_all() {
+    let page = page_of(async {
+        let [live, full, free, last] = [
+            Does::NeverEnds,
+            Does::Answers,
+            Does::NeverEnds,
+            Does::NeverEnds,
+        ]
+        .map(stub);
+        let (live, full, free, last) = (live.await, full.await, free.await, last.await);
+        let router = named_sets(&live, &[("full", &full), ("free", &free), ("last", &last)]);
+        let held = hold_in(copies_of(&router), "full", 1024, 0);
+        let answer = chat(&router, &HeaderMap::new()).await;
+        until("two copies fly", || free.seen() + last.seen() == 2).await;
+        drop(answer);
+        until("both are cut", || {
+            [&free, &last]
+                .iter()
+                .all(|stub| stub.closed.load(Ordering::SeqCst) == 1)
+        })
+        .await;
+        assert_eq!(full.seen(), 0);
+        drop(held);
+    });
+    let row = r#"smg_mirror_dropped_total{binding="0",set="full",reason="too_many"} 1"#;
+    assert_eq!(dropped(&page), [row]);
 }
 
 #[test]
@@ -1061,7 +1302,14 @@ fn an_unsent_copy_cancelled_before_send_records_no_worker_request() {
         trial_w.set_completion_sink(Some(Arc::clone(&spy) as Arc<dyn RequestCompletionSink>));
         let (copies, policies) = (copies_of(&router), &router.policy_registry);
         let mut live_guard = None;
-        copies.send(0, 2, policies, &mut live_guard, || Some(copy_for("m")));
+        copies.send(
+            copies.sets((0, true), "m"),
+            0,
+            2,
+            policies,
+            &mut live_guard,
+            || Some(copy_for("m")),
+        );
         // Cancel before the spawned copy task polls `select!`.
         drop(live_guard);
         until("copy released", || free(copies) == (1024, 64 << 20)).await;
@@ -1086,10 +1334,11 @@ fn an_unsent_copy_cancelled_before_send_records_no_worker_request() {
 fn copy_for(model: &str) -> RequestCopy {
     RequestCopy {
         model: model.to_owned(),
+        edit: 0,
         route: "/v1/chat/completions",
         headers: HeaderMap::new(),
         body: Bytes::from_static(b"{}"),
-        routing: RoutingDerivatives::default(),
+        routing: Arc::default(),
         rid: None,
         stated: placement::Stated::nothing(),
         is_stream: true,
@@ -1107,7 +1356,14 @@ fn no_copy_goes_to_a_worker_that_has_moved_to_the_live_side() {
 
         // The copy's task has not run yet when its worker moves.
         let mut first = None;
-        copies.send(0, 2, policies, &mut first, || Some(copy_for("m")));
+        copies.send(
+            copies.sets((0, true), "m"),
+            0,
+            2,
+            policies,
+            &mut first,
+            || Some(copy_for("m")),
+        );
         workers.register_or_replace(Arc::new(worker(&trial.url, "live")));
         until("the copy is dropped", || free(copies).0 == 1024).await;
         assert_eq!(trial.seen(), 0);
@@ -1116,7 +1372,14 @@ fn no_copy_goes_to_a_worker_that_has_moved_to_the_live_side() {
         // It runs when its worker moves.
         workers.register_or_replace(Arc::new(worker(&trial.url, "trial")));
         let mut second = None;
-        copies.send(0, 2, policies, &mut second, || Some(copy_for("m")));
+        copies.send(
+            copies.sets((0, true), "m"),
+            0,
+            2,
+            policies,
+            &mut second,
+            || Some(copy_for("m")),
+        );
         until("the copy is sent", || trial.seen() == 1).await;
         workers.register_or_replace(Arc::new(worker(&trial.url, "live")));
         until("its connection is closed", || {
@@ -1177,18 +1440,20 @@ fn a_request_that_is_not_known_to_be_harmless_is_not_copied() {
     let server = json!({ "type": "url", "name": "mail", "url": "https://mcp.example/sse",
         "authorization_token": "the client's token" });
     let search = json!({ "type": "web_search_20250305", "name": "web_search" });
-    let picture = json!([{ "role": "user", "content": [
-        { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "AA==" } }] }]);
+    let picture = |source: Value| json!({ "messages": [{ "role": "user", "content": [{ "type": "image", "source": source }] }] });
+    let held = json!({ "type": "base64", "media_type": "image/png", "data": "AA==" });
+    let remote = json!({ "type": "url", "url": "https://files.example/a?signature=s" });
     let own = json!({ "name": "Bash", "input_schema": { "type": "object" } });
     for (more, copied) in [
         (json!({ "mcp_servers": [server] }), false),
         (json!({ "tools": [own, search] }), false),
-        (json!({ "messages": picture }), false),
+        (picture(remote), false),
         (json!({ "x_new": "y" }), false),
         (
             json!({ "tools": [own], "metadata": { "user_id": "u" } }),
             true,
         ),
+        (picture(held), true),
         (json!({}), true),
     ] {
         let page = page_of(async {
@@ -1209,15 +1474,7 @@ fn a_request_that_is_not_known_to_be_harmless_is_not_copied() {
 
 #[test]
 fn a_request_that_names_no_model_gets_no_copy() {
-    let mut written = serde_json::to_value(document()).expect("it writes");
-    let (mut exact, mut any) = (
-        written["bindings"][0].clone(),
-        written["bindings"][0].clone(),
-    );
-    exact["match"] = json!({ "model": "m" });
-    any["match"] = json!({ "model": "*" });
-    written["bindings"] = json!([exact, any]);
-    let document = serde_json::from_value(written).expect("a policy document");
+    let document = split_by_model(true);
     let page = page_of(async {
         let (live, trial) = (stub(Does::Answers).await, stub(Does::Answers).await);
         // With a second model served, the request is placed as `unknown`, by the second binding.
@@ -1244,13 +1501,185 @@ fn a_request_that_names_no_model_gets_no_copy() {
 }
 
 #[test]
-fn an_igw_request_that_names_no_model_gets_no_copy() {
+fn a_model_less_generate_is_copied_when_one_model_is_served() {
+    let page = page_of(async {
+        let (live, trial) = (stub(Does::Answers).await, stub(Does::Answers).await);
+        let router = router_under(
+            &split_by_model(false),
+            vec![worker(&live.url, "live"), worker(&trial.url, "trial")],
+        );
+        let request: GenerateRequest = serde_json::from_value(json!({
+            "text": "hello",
+            "stream": true
+        }))
+        .expect("a generate request");
+        let answer = router
+            .route_typed_request(None, None, request, "/generate", UNKNOWN_MODEL_ID)
+            .await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        let _ = answer.into_body().collect().await.expect("live body");
+        until("copy finished", || {
+            trial.finished.load(Ordering::SeqCst) == 1
+                && free(copies_of(&router)) == (1024, 64 << 20)
+        })
+        .await;
+        assert_eq!((live.seen(), trial.seen()), (1, 1));
+        let copied: Value = serde_json::from_slice(&trial.bodies.lock()[0]).expect("a JSON body");
+        assert_eq!(copied["model"], "m", "a copy by `labels` names it too");
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_answers_total{"),
+        [
+            mirror_answer("live", "ok", 1),
+            mirror_answer("shadow", "ok", 1)
+        ]
+    );
+}
+
+#[test]
+fn a_copy_to_a_set_by_name_names_the_model_that_its_request_leaves_out() {
+    let page = page_of(async {
+        let [live, new, wide] = [(); 3].map(|()| stub(Does::Answers));
+        let (live, new, wide) = (live.await, new.await, wide.await);
+        let router = named_sets(&live, &[("new", &new)]);
+        let both = built(&wide.url, "live").models(vec![ModelCard::new("n"), ModelCard::new("m")]);
+        let both = both.label(SHADOW_LABEL, "wide").build();
+        router.worker_registry.register(Arc::new(both));
+        let unnamed: GenerateRequest =
+            serde_json::from_value(json!({ "text": "no model" })).expect("a generate request");
+        let unknown: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": UNKNOWN_MODEL_ID,
+            "messages": [{ "role": "user", "content": "hello" }],
+        }))
+        .expect("a chat request");
+        let answers = [
+            router
+                .route_typed_request(None, None, unnamed, "/generate", UNKNOWN_MODEL_ID)
+                .await,
+            router
+                .route_typed_request(
+                    None,
+                    None,
+                    unknown,
+                    "/v1/chat/completions",
+                    UNKNOWN_MODEL_ID,
+                )
+                .await,
+        ];
+        for answer in answers {
+            assert_eq!(answer.status(), StatusCode::OK);
+            let _ = answer.into_body().collect().await.expect("live body");
+        }
+        until("each set has both copies", || {
+            (new.seen(), wide.seen()) == (2, 2)
+        })
+        .await;
+        let models = |stub: &Stub| {
+            let bodies = stub.bodies.lock();
+            let mut models: Vec<_> = bodies
+                .iter()
+                .map(|body| {
+                    let text = std::str::from_utf8(body).expect("text");
+                    let body: Value = serde_json::from_str(text).expect("a JSON body");
+                    (text.matches("\"model\":").count(), body["model"].clone())
+                })
+                .collect();
+            models.sort_by_key(|(named, _)| *named);
+            models
+        };
+        assert_eq!(
+            models(&live),
+            [(0, Value::Null), (1, json!(UNKNOWN_MODEL_ID))]
+        );
+        for set in [&new, &wide] {
+            assert_eq!(models(set), [(1, json!("m")), (1, json!("m"))]);
+        }
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
+}
+
+#[test]
+fn a_copy_takes_the_room_to_add_a_model_at_once_and_then_gives_it_back() {
+    let page = page_of(async {
+        let (live, new) = (stub(Does::Answers).await, stub(Does::NeverAnswers).await);
+        let router = named_sets(&live, &[("new", &new)]);
+        let copies = copies_of(&router);
+        let send = || async {
+            let request = serde_json::from_value(json!({ "text": "hello" }));
+            let request: GenerateRequest = request.expect("a generate request");
+            let sent =
+                router.route_typed_request(None, None, request, "/generate", UNKNOWN_MODEL_ID);
+            let answer = sent.await;
+            assert_eq!(answer.status(), StatusCode::OK);
+            let _ = answer.into_body().collect().await.expect("live body");
+        };
+        let leave = |bytes: usize| {
+            let others = u32::try_from(free_of(copies, "new").1 - bytes).expect("bytes");
+            hold_in(copies, "new", 0, others)
+        };
+        send().await;
+        until("the copy is sent", || new.seen() == 1).await;
+        let body = live.bodies.lock()[0].len();
+        let named = new.bodies.lock()[0].len();
+        assert_eq!(
+            free_of(copies, "new").1,
+            (64 << 20) - named,
+            "a sent copy holds the body that it sent, and no other"
+        );
+        let others = leave(body + named);
+        send().await;
+        until("a copy with just enough room is sent", || new.seen() == 2).await;
+        drop(others);
+        let _others = leave(body + named - 1);
+        let mut last = std::pin::pin!(send());
+        assert!(futures::poll!(&mut last).is_pending());
+        assert_eq!(
+            free_of(copies, "new"),
+            (1022, body + named - 1),
+            "a copy with a byte too little is dropped before its task starts"
+        );
+        last.await;
+        assert_eq!((live.seen(), new.seen()), (3, 2));
+    });
+    let row = r#"smg_mirror_dropped_total{binding="0",set="new",reason="too_many_bytes"} 1"#;
+    assert_eq!(dropped(&page), [row], "{page}");
+}
+
+#[test]
+fn a_model_less_generate_stays_unjudged_on_an_untagged_fleet() {
+    let page = page_of(async {
+        let (live, trial) = (stub(Does::Answers).await, stub(Does::Answers).await);
+        let live_w = built(&live.url, "live")
+            .models(vec![ModelCard::new(UNKNOWN_MODEL_ID)])
+            .build();
+        let trial_w = built(&trial.url, "trial")
+            .models(vec![ModelCard::new(UNKNOWN_MODEL_ID)])
+            .build();
+        let router = router_under(&document(), vec![live_w, trial_w]);
+        let request: GenerateRequest =
+            serde_json::from_value(json!({ "text": "hello" })).expect("a generate request");
+        let answer = router
+            .route_typed_request(None, None, request, "/generate", UNKNOWN_MODEL_ID)
+            .await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        until("no copy is in flight", || {
+            free(copies_of(&router)).0 == 1024
+        })
+        .await;
+        assert_eq!((live.seen(), trial.seen()), (1, 0));
+    });
+    assert_eq!(dropped(&page), [dropped_as("unjudged", 1)]);
+}
+
+#[test]
+fn an_igw_request_that_names_no_model_is_copied_when_one_model_is_served() {
     let page = page_of(async {
         let (live, trial) = (stub(Does::Answers).await, stub(Does::Answers).await);
         let config = RouterConfig {
             grand_central: true,
             enable_igw: true,
-            policy_spec: Some(document()),
+            policy_spec: Some(split_by_model(false)),
             ..RouterConfig::default()
         };
         let ctx = Arc::new(
@@ -1265,21 +1694,35 @@ fn an_igw_request_that_names_no_model_gets_no_copy() {
         let gateway = Box::pin(Gateway::from_config(&ServerConfig::minimal(config), &ctx))
             .await
             .expect("igw gateway");
-        let request: GenerateRequest =
-            serde_json::from_value(json!({ "text": "hello" })).expect("a generate request");
+        let request: GenerateRequest = serde_json::from_value(json!({
+            "text": "hello",
+            "stream": true
+        }))
+        .expect("a generate request");
         let answer = gateway
             .route_generate(None, &tenant(), request, UNKNOWN_MODEL_ID)
             .await;
         assert_eq!(answer.status(), StatusCode::OK);
+        let _ = answer.into_body().collect().await.expect("live body");
         let copies = ctx
             .policy_registry
             .copies
             .get()
             .expect("the copies' engine");
-        until("no copy is in flight", || free(copies).0 == 1024).await;
-        assert_eq!((live.seen(), trial.seen()), (1, 0));
+        until("copy finished", || {
+            trial.finished.load(Ordering::SeqCst) == 1 && free(copies) == (1024, 64 << 20)
+        })
+        .await;
+        assert_eq!((live.seen(), trial.seen()), (1, 1));
     });
-    assert_eq!(dropped(&page), [dropped_as("unjudged", 1)]);
+    assert!(dropped(&page).is_empty(), "{page}");
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_answers_total{"),
+        [
+            mirror_answer("live", "ok", 1),
+            mirror_answer("shadow", "ok", 1)
+        ]
+    );
 }
 
 #[test]
@@ -1304,6 +1747,40 @@ fn an_alias_that_resolves_to_unknown_gets_no_copy() {
         assert_eq!(answer.status(), StatusCode::OK);
         until("no copy is in flight", || {
             free(copies_of(&router)).0 == 1024
+        })
+        .await;
+        assert_eq!((live.seen(), trial.seen()), (1, 0));
+    });
+    assert_eq!(dropped(&page), [dropped_as("unjudged", 1)]);
+}
+
+#[test]
+fn an_alias_to_unknown_gets_no_copy_when_its_worker_leaves_before_placement() {
+    let page = page_of(async {
+        let (live, trial) = (stub(Does::Answers).await, stub(Does::Answers).await);
+        let aliased_url = "http://127.0.0.1:1";
+        let aliased = built(aliased_url, "live")
+            .models(vec![ModelCard::new(UNKNOWN_MODEL_ID).with_alias("a")])
+            .build();
+        let router = router_under(
+            &split_by_model(false),
+            vec![
+                worker(&live.url, "live"),
+                worker(&trial.url, "trial"),
+                aliased,
+            ],
+        );
+        let request: GenerateRequest = serde_json::from_value(json!({
+            "model": "a",
+            "text": "hello"
+        }))
+        .expect("a generate request");
+        // Constructing the future resolves alias `a` to `unknown` before placement runs.
+        let answer = router.route_typed_request(None, None, request, "/generate", "a");
+        assert!(router.worker_registry.remove_by_url(aliased_url).is_some());
+        assert_eq!(answer.await.status(), StatusCode::OK);
+        until("no copy is in flight", || {
+            free(copies_of(&router)) == (1024, 64 << 20)
         })
         .await;
         assert_eq!((live.seen(), trial.seen()), (1, 0));
@@ -1357,12 +1834,30 @@ fn a_copy_that_a_header_holds_to_a_live_worker_is_refused() {
     written["view"]["headers"] = json!([SESSION, "x-worker"]);
     written["view"]["routing_key"]["sources"] =
         json!([{ "header": SESSION }, { "header": "x-worker", "target": true }]);
-    let document = serde_json::from_value(written).expect("a policy document");
+    let mut document: PolicySpec = serde_json::from_value(written).expect("a policy document");
     let mut headers = HeaderMap::new();
     headers.insert("x-worker", HeaderValue::from_static("0"));
     assert_not_copied("refused", &document, &headers, &tenant(), |worker, _| {
         worker.build()
     });
+
+    // A set's own list has a worker with that number too, and it is another one.
+    let shadow = document.bindings[0].shadow.as_mut().expect("a shadow");
+    (shadow.labels, shadow.percent) = (Vec::new(), Some(100));
+    let page = page_of(async {
+        let (live, new) = (stub(Does::Answers).await, stub(Does::Answers).await);
+        let workers = vec![worker(&live.url, "live"), in_set(&new.url, "new")];
+        let router = router_under(&document, workers);
+        let answer = answered(&router, &headers).await;
+        assert_eq!(answer, (StatusCode::OK, whole()));
+        until("the copy has ended", || {
+            free_of(copies_of(&router), "new").0 == 1024
+        })
+        .await;
+        assert_eq!((live.seen(), new.seen()), (1, 0));
+    });
+    let row = r#"smg_mirror_dropped_total{binding="0",set="new",reason="refused"} 1"#;
+    assert_eq!(dropped(&page), [row]);
 }
 
 /// `worker` under an `InferencePool`'s TLS policy that was rotated away.
@@ -1481,14 +1976,21 @@ fn a_body_counts_as_held_until_its_connection_lets_go_of_it() {
         let mut live_guards = Vec::new();
         for _ in 0..4 {
             let mut slot = None;
-            copies.send(0, EACH, policies, &mut slot, || {
-                held.fetch_add(EACH, Ordering::SeqCst);
-                let body = Bytes::from_owner(Counted(vec![b'a'; EACH], Arc::clone(&held)));
-                Some(RequestCopy {
-                    body,
-                    ..copy_for("m")
-                })
-            });
+            copies.send(
+                copies.sets((0, true), "m"),
+                0,
+                EACH,
+                policies,
+                &mut slot,
+                || {
+                    held.fetch_add(EACH, Ordering::SeqCst);
+                    let body = Bytes::from_owner(Counted(vec![b'a'; EACH], Arc::clone(&held)));
+                    Some(RequestCopy {
+                        body,
+                        ..copy_for("m")
+                    })
+                },
+            );
             live_guards.push(slot);
             tokio::time::sleep(Duration::from_millis(100)).await;
             let counted = (64 << 20) - free(copies).1;
@@ -1726,4 +2228,486 @@ fn a_gateway_that_sends_copies_reads_a_body_it_could_pass_on() {
             assert!(matches!(path(&large), BodyPath::Stream(_)));
         }
     }));
+}
+
+/// A router as the gateway's start makes it, under `profile` and a `shadow` for all requests.
+async fn started_with(
+    profile: Value,
+    shadow: Value,
+    workers: Vec<BasicWorker>,
+) -> (Arc<AppContext>, Router) {
+    let written = json!({
+        "apiVersion": "smg.policy/v1",
+        "view": {
+            "labels": ["lane=live", "lane=trial"],
+            "headers": [SESSION],
+            "routing_key": { "sources": [{ "header": SESSION }] },
+        },
+        "profiles": { "p": profile },
+        "bindings": [{ "labels": ["lane=live"], "profile": "p", "shadow": shadow }],
+    });
+    let config = RouterConfig {
+        grand_central: true,
+        policy_spec: Some(serde_json::from_value(written).expect("a policy document")),
+        ..RouterConfig::default()
+    };
+    let context = Box::pin(AppContext::from_config(config, 60, None, None)).await;
+    let context = Arc::new(context.expect("app context"));
+    for worker in workers {
+        context
+            .worker_registry
+            .register_or_replace(Arc::new(worker));
+    }
+    let router = Router::new(&context).await.expect("http router");
+    (context, router)
+}
+
+#[test]
+fn a_named_set_under_consistent_hash_is_picked_from_by_a_ring_of_its_own() {
+    drop(page_of(async {
+        let (live, new) = (stub(Does::Answers).await, stub(Does::Answers).await);
+        let profile =
+            json!({ "filter": ["healthy"], "score": ["consistent-hash"], "pick": "best" });
+        let workers = vec![worker(&live.url, "live"), in_set(&new.url, "new")];
+        let (context, router) = started_with(profile, json!({ "percent": 100 }), workers).await;
+        let mut headers = HeaderMap::new();
+        headers.insert(SESSION, HeaderValue::from_static("talk"));
+        assert_eq!(answered(&router, &headers).await.0, StatusCode::OK);
+        until("the copy", || new.seen() == 1).await;
+        let sets = context.worker_registry.shadow_sets("m").expect("sets");
+        assert!(sets["new"].hash_ring_is_filled());
+    }));
+}
+
+#[test]
+fn a_cache_flush_clears_the_copies_sent_prefixes() {
+    flush_clears(&[""], json!({ "labels": ["lane=trial"], "percent": 100 }));
+    flush_clears(&["new", "flags"], json!({ "percent": 100 }));
+}
+
+fn flush_clears(sets: &[&str], shadow: Value) {
+    drop(page_of(async {
+        let live = stub(Does::Answers).await;
+        let (mut stubs, mut workers) = (Vec::new(), vec![worker(&live.url, "live")]);
+        for set in sets {
+            let copied = stub(Does::Answers).await;
+            workers.push(match *set {
+                "" => worker(&copied.url, "trial"),
+                name => in_set(&copied.url, name),
+            });
+            stubs.push(copied);
+        }
+        let profile =
+            json!({ "filter": ["healthy"], "score": ["prefix-affinity"], "pick": "best" });
+        let (_context, router) = started_with(profile, shadow, workers).await;
+        let copies = copies_of(&router);
+        free_of(copies, "not started");
+        assert_eq!(answered(&router, &HeaderMap::new()).await.0, StatusCode::OK);
+        let kept = || -> Vec<bool> {
+            let chars = sets.iter().map(|set| copy_tree_chars(copies, set, "m"));
+            chars.map(|chars| chars > 0).collect()
+        };
+        until("each set keeps the prompt", || !kept().contains(&false)).await;
+        for (flushed, copied) in stubs.iter().enumerate() {
+            let flush = std::slice::from_ref(&copied.url);
+            router.policy_registry.clear_cache_for_workers(flush);
+            let left: Vec<bool> = (0..sets.len()).map(|at| at > flushed).collect();
+            assert_eq!(kept(), left, "the flushed set alone loses its prompts");
+        }
+    }));
+}
+
+#[test]
+fn a_gateway_issued_session_id_reaches_the_copy_and_keeps_the_session_pinned() {
+    use smg_worker::identity::basic::WorkerLoadGuard;
+
+    drop(page_of(async {
+        let (live, trial_a, trial_b) = (
+            stub(Does::Answers).await,
+            stub(Does::Answers).await,
+            stub(Does::Answers).await,
+        );
+        let written = json!({
+            "apiVersion": "smg.policy/v1",
+            "view": {
+                "headers": [SESSION],
+                "routing_key": { "sources": [{ "header": SESSION }] },
+                "labels": ["lane=live", "lane=trial"]
+            },
+            "profiles": {
+                "p": { "filter": ["healthy"], "score": ["least-requests"], "pick": "best" }
+            },
+            "sessions": { "sticky": { "issue_session_id": true } },
+            "bindings": [{
+                "labels": ["lane=live"],
+                "profile": "p",
+                "sessions": "sticky",
+                "shadow": { "labels": ["lane=trial"], "percent": 100 }
+            }]
+        });
+        let doc: PolicySpec = serde_json::from_value(written).expect("session spec");
+        let router = router_under(
+            &doc,
+            vec![
+                worker(&live.url, "live"),
+                worker(&trial_a.url, "trial"),
+                worker(&trial_b.url, "trial"),
+            ],
+        );
+        let wa = router.worker_registry.get_by_url(&trial_a.url).expect("a");
+        let wb = router.worker_registry.get_by_url(&trial_b.url).expect("b");
+
+        // Hold load on trial_a so turn 1 picks trial_b and pins the issued session id there.
+        let hold_a = WorkerLoadGuard::with_key(Arc::clone(&wa), None);
+        let mut first_headers = HeaderMap::new();
+        first_headers.insert(&OWN_REQUEST_ID, HeaderValue::from_static("talk-1"));
+        let (status, first_resp_headers) = answered_headers(&router, &first_headers).await;
+        assert_eq!(status, StatusCode::OK);
+        let issued = first_resp_headers
+            .get(SESSION)
+            .expect("gateway issues session id")
+            .clone();
+        until("first copy pinned on trial_b", || {
+            trial_b.seen() == 1 && free(copies_of(&router)).0 == 1024
+        })
+        .await;
+        drop(hold_a);
+
+        // Hold load on trial_b: without turn 1's pin, least-requests would pick trial_a.
+        let hold_b = WorkerLoadGuard::with_key(Arc::clone(&wb), None);
+        let mut follow = HeaderMap::new();
+        follow.insert(SESSION, issued);
+        assert_eq!(answered(&router, &follow).await.0, StatusCode::OK);
+        until("follow-up copy finished", || {
+            trial_a.seen() + trial_b.seen() == 2 && free(copies_of(&router)).0 == 1024
+        })
+        .await;
+        drop(hold_b);
+        assert_eq!((trial_a.seen(), trial_b.seen()), (0, 2));
+    }));
+
+    // Partial share (percent: 50): for every session, Turn 1 (keyless, issued id) and Turn 2
+    // (returning with that issued id) are copied together or skipped together, and both included
+    // and excluded sessions appear.
+    drop(page_of(async {
+        let (live, trial) = (stub(Does::Answers).await, stub(Does::Answers).await);
+        let written = json!({
+            "apiVersion": "smg.policy/v1",
+            "view": {
+                "headers": [SESSION],
+                "routing_key": { "sources": [{ "header": SESSION }] },
+                "labels": ["lane=live", "lane=trial"]
+            },
+            "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+            "sessions": { "sticky": { "issue_session_id": true } },
+            "bindings": [{
+                "labels": ["lane=live"],
+                "profile": "p",
+                "sessions": "sticky",
+                "shadow": { "labels": ["lane=trial"], "percent": 50 }
+            }]
+        });
+        let doc: PolicySpec = serde_json::from_value(written).expect("half spec");
+        let router = router_under(
+            &doc,
+            vec![worker(&live.url, "live"), worker(&trial.url, "trial")],
+        );
+        let (mut included, mut excluded) = (0_u32, 0_u32);
+        for i in 0..24 {
+            let before = trial.seen();
+            let mut h1 = HeaderMap::new();
+            h1.insert(
+                &OWN_REQUEST_ID,
+                HeaderValue::from_str(&format!("talk-{i}")).expect("id"),
+            );
+            let (status, first_resp_headers) = answered_headers(&router, &h1).await;
+            assert_eq!(status, StatusCode::OK);
+            let id = first_resp_headers.get(SESSION).expect("issued").clone();
+            until("turn 1 settled", || free(copies_of(&router)).0 == 1024).await;
+            let got1 = trial.seen() - before;
+
+            let mut h2 = HeaderMap::new();
+            h2.insert(SESSION, id);
+            assert_eq!(answered(&router, &h2).await.0, StatusCode::OK);
+            until("turn 2 settled", || free(copies_of(&router)).0 == 1024).await;
+            let got2 = trial.seen() - before - got1;
+
+            assert_eq!(
+                got1, got2,
+                "talk-{i}: first and returning turns must share copy decision"
+            );
+            if got1 == 1 {
+                included += 1;
+            } else {
+                excluded += 1;
+            }
+        }
+        assert!(
+            included > 0 && excluded > 0,
+            "need both included ({included}) and excluded ({excluded})"
+        );
+    }));
+}
+
+#[test]
+fn issued_session_stays_in_placement_and_x_smg_request_id_stays_targetable() {
+    use smg_worker::identity::basic::WorkerLoadGuard;
+
+    // With tracestate as the session source (and tracing off), Turn 1 pins via
+    // PlaceRequest.issued_session without exposing a synthetic header, Turn 2 keeps its real
+    // tracestate through placement so it stays on trial_b, and neither turn forwards tracestate.
+    drop(page_of(async {
+        type SeenFacts = Arc<parking_lot::Mutex<Vec<(Option<String>, Option<String>)>>>;
+
+        #[derive(Debug)]
+        struct RecordFacts(Option<SeenFacts>);
+
+        impl Filter for RecordFacts {
+            fn name(&self) -> &'static str {
+                "record-facts"
+            }
+
+            fn keep(&self, facts: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+                if let Some(seen) = &self.0 {
+                    let tracestate = facts
+                        .headers
+                        .iter()
+                        .find(|header| header.name == 0)
+                        .map(|header| header.value.to_owned());
+                    seen.lock()
+                        .push((facts.session_key.plain.map(str::to_owned), tracestate));
+                }
+                true
+            }
+        }
+
+        let (live, trial_a, trial_b) = (
+            stub(Does::Answers).await,
+            stub(Does::Answers).await,
+            stub(Does::Answers).await,
+        );
+        let written = json!({
+            "apiVersion": "smg.policy/v1",
+            "view": {
+                "headers": ["tracestate"],
+                "routing_key": { "sources": [{ "header": "tracestate" }] },
+                "labels": ["lane=live", "lane=trial"]
+            },
+            "profiles": {
+                "p": {
+                    "filter": ["healthy", "record-facts"],
+                    "score": ["least-requests"],
+                    "pick": "best"
+                }
+            },
+            "sessions": { "sticky": { "issue_session_id": true } },
+            "bindings": [{
+                "labels": ["lane=live"],
+                "profile": "p",
+                "sessions": "sticky",
+                "shadow": { "labels": ["lane=trial"], "percent": 100 }
+            }]
+        });
+        let doc: PolicySpec = serde_json::from_value(written).expect("tracestate spec");
+        let copy_facts: SeenFacts = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&copy_facts);
+        let router = router_under_with_stages(
+            &doc,
+            vec![
+                worker(&live.url, "live"),
+                worker(&trial_a.url, "trial"),
+                worker(&trial_b.url, "trial"),
+            ],
+            move |live_stages, copy_stages| {
+                live_stages
+                    .filter("record-facts", || Box::new(RecordFacts(None)))
+                    .expect("register live filter");
+                copy_stages
+                    .filter("record-facts", move || {
+                        Box::new(RecordFacts(Some(Arc::clone(&recorded))))
+                    })
+                    .expect("register copy filter");
+            },
+        );
+        let wa = router.worker_registry.get_by_url(&trial_a.url).expect("a");
+        let wb = router.worker_registry.get_by_url(&trial_b.url).expect("b");
+        let hold_a = WorkerLoadGuard::with_key(Arc::clone(&wa), None);
+        let mut h1 = HeaderMap::new();
+        h1.insert(&OWN_REQUEST_ID, HeaderValue::from_static("talk-trace"));
+        let (status, first_resp_headers) = answered_headers(&router, &h1).await;
+        assert_eq!(status, StatusCode::OK);
+        let issued = first_resp_headers
+            .get("tracestate")
+            .expect("issued under tracestate")
+            .clone();
+        let issued_text = issued.to_str().expect("ascii issued id").to_owned();
+        until("turn 1 pinned on trial_b", || {
+            trial_b.seen() == 1 && free(copies_of(&router)).0 == 1024
+        })
+        .await;
+        drop(hold_a);
+        let turn1 = std::mem::take(&mut *copy_facts.lock());
+        assert!(
+            !turn1.is_empty(),
+            "test filter must run during first copy placement"
+        );
+        for (session_key, tracestate) in turn1 {
+            assert_eq!(
+                session_key.as_deref(),
+                Some(issued_text.as_str()),
+                "first copy placement must carry the issued session key"
+            );
+            assert!(
+                tracestate.is_none(),
+                "first copy placement must not expose a synthetic tracestate header"
+            );
+        }
+
+        // Returning turn carries tracestate: placement must read it (staying on trial_b even with
+        // load on trial_b), and forwarding must still strip tracestate from outbound headers.
+        let hold_b = WorkerLoadGuard::with_key(Arc::clone(&wb), None);
+        let mut h2 = HeaderMap::new();
+        h2.insert("tracestate", issued);
+        assert_eq!(answered(&router, &h2).await.0, StatusCode::OK);
+        until("turn 2 pinned on trial_b", || {
+            trial_a.seen() + trial_b.seen() == 2 && free(copies_of(&router)).0 == 1024
+        })
+        .await;
+        drop(hold_b);
+        assert_eq!((trial_a.seen(), trial_b.seen()), (0, 2));
+
+        // A fresh unpinned client tracestate header reaches RequestFacts.headers during copy
+        // placement, proving the filter observes tracestate when present, and is still stripped.
+        copy_facts.lock().clear();
+        let mut h3 = HeaderMap::new();
+        h3.insert("tracestate", HeaderValue::from_static("k=v"));
+        assert_eq!(answered(&router, &h3).await.0, StatusCode::OK);
+        until("turn 3 copied", || {
+            trial_a.seen() + trial_b.seen() == 3 && free(copies_of(&router)).0 == 1024
+        })
+        .await;
+        let turn3 = std::mem::take(&mut *copy_facts.lock());
+        assert!(
+            !turn3.is_empty(),
+            "test filter must run during fresh client-tracestate copy placement"
+        );
+        for (session_key, tracestate) in turn3 {
+            assert_eq!(session_key.as_deref(), Some("k=v"));
+            assert_eq!(tracestate.as_deref(), Some("k=v"));
+        }
+        for sent in trial_a.seen.lock().iter().chain(trial_b.seen.lock().iter()) {
+            assert!(
+                sent.get("tracestate").is_none(),
+                "tracestate must be stripped before forwarding to trial worker"
+            );
+        }
+    }));
+
+    // Issuing under a protocol header (anthropic-version) pins the copy without forwarding the
+    // synthetic 32-hex value to the trial worker.
+    drop(page_of(async {
+        let (live, trial_a, trial_b) = (
+            stub(Does::Answers).await,
+            stub(Does::Answers).await,
+            stub(Does::Answers).await,
+        );
+        let written = json!({
+            "apiVersion": "smg.policy/v1",
+            "view": {
+                "headers": ["anthropic-version"],
+                "routing_key": { "sources": [{ "header": "anthropic-version" }] },
+                "labels": ["lane=live", "lane=trial"]
+            },
+            "profiles": {
+                "p": { "filter": ["healthy"], "score": ["least-requests"], "pick": "best" }
+            },
+            "sessions": { "sticky": { "issue_session_id": true } },
+            "bindings": [{
+                "labels": ["lane=live"],
+                "profile": "p",
+                "sessions": "sticky",
+                "shadow": { "labels": ["lane=trial"], "percent": 100 }
+            }]
+        });
+        let doc: PolicySpec = serde_json::from_value(written).expect("proto hdr spec");
+        let router = router_under(
+            &doc,
+            vec![
+                worker(&live.url, "live"),
+                worker(&trial_a.url, "trial"),
+                worker(&trial_b.url, "trial"),
+            ],
+        );
+        let wa = router.worker_registry.get_by_url(&trial_a.url).expect("a");
+        let wb = router.worker_registry.get_by_url(&trial_b.url).expect("b");
+        let hold_a = WorkerLoadGuard::with_key(Arc::clone(&wa), None);
+        let mut first_headers = HeaderMap::new();
+        first_headers.insert(&OWN_REQUEST_ID, HeaderValue::from_static("talk-proto"));
+        let (status, first_resp_headers) = answered_headers(&router, &first_headers).await;
+        assert_eq!(status, StatusCode::OK);
+        let issued = first_resp_headers
+            .get("anthropic-version")
+            .expect("issued under anthropic-version")
+            .clone();
+        until("first copy on trial_b", || {
+            trial_b.seen() == 1 && free(copies_of(&router)).0 == 1024
+        })
+        .await;
+        drop(hold_a);
+        assert!(
+            trial_b.seen.lock()[0].get("anthropic-version").is_none(),
+            "synthetic issued session id must not leak into outbound protocol headers"
+        );
+        let hold_b = WorkerLoadGuard::with_key(Arc::clone(&wb), None);
+        let mut follow = HeaderMap::new();
+        follow.insert("anthropic-version", issued);
+        assert_eq!(answered(&router, &follow).await.0, StatusCode::OK);
+        until("follow-up pinned on trial_b", || {
+            trial_a.seen() + trial_b.seen() == 2 && free(copies_of(&router)).0 == 1024
+        })
+        .await;
+        drop(hold_b);
+        assert_eq!((trial_a.seen(), trial_b.seen()), (0, 2));
+    }));
+
+    // With neither explain.sample nor issue_session_id, x-smg-request-id is a normal client
+    // header: using it as target: true keeps a targeted live worker out of copies (refused).
+    let page = page_of(async {
+        let (live, trial) = (stub(Does::Answers).await, stub(Does::Answers).await);
+        let written = json!({
+            "apiVersion": "smg.policy/v1",
+            "view": {
+                "headers": [OWN_REQUEST_ID.as_str(), SESSION],
+                "routing_key": {
+                    "sources": [
+                        { "header": OWN_REQUEST_ID.as_str(), "target": true },
+                        { "header": SESSION }
+                    ]
+                },
+                "labels": ["lane=live", "lane=trial"]
+            },
+            "profiles": {
+                "p": { "filter": ["healthy"], "score": ["consistent-hash"], "pick": "best" }
+            },
+            "bindings": [{
+                "labels": ["lane=live"],
+                "profile": "p",
+                "shadow": { "labels": ["lane=trial"], "percent": 100 }
+            }]
+        });
+        let doc: PolicySpec = serde_json::from_value(written).expect("target spec");
+        let router = router_under(
+            &doc,
+            vec![worker(&live.url, "live"), worker(&trial.url, "trial")],
+        );
+        let mut hdr = HeaderMap::new();
+        hdr.insert(&OWN_REQUEST_ID, HeaderValue::from_static("0"));
+        assert_eq!(answered(&router, &hdr).await.0, StatusCode::OK);
+        until("targeted copy settled", || {
+            free(copies_of(&router)).0 == 1024
+        })
+        .await;
+        assert_eq!((live.seen(), trial.seen()), (1, 0));
+    });
+    assert_eq!(dropped(&page), [dropped_as("refused", 1)]);
 }

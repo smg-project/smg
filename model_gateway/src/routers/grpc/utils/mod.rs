@@ -5,7 +5,7 @@ use openai_protocol::common::{ChatLogProbs, ChatLogProbsContent};
 
 use super::proto_wrapper::{ProtoGenerateComplete, ProtoGenerateStreamChunk, ProtoOutputLogProbs};
 
-mod chat_utils;
+pub(crate) mod chat_utils;
 pub(crate) mod isolation;
 mod logprobs;
 pub(crate) mod message_utils;

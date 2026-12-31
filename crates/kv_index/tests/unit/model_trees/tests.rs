@@ -1,6 +1,9 @@
 use super::*;
 use crate::string_tree::NODE_WEIGHT;
 
+#[path = "evict_guard_tests.rs"]
+mod evict_guard_tests;
+
 fn tenant(name: &str) -> TenantId {
     TenantId::from(name)
 }

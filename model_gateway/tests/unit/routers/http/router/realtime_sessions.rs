@@ -5,14 +5,14 @@ use openai_protocol::model_card::ModelCard;
 use smg_grand_central::document::{AppliedSpec, OverloadSpec, PolicySpec};
 use smg_worker::test_support::no_health_check;
 
-use super::{tests::streaming_router, *};
+use super::{tests::streaming_router_with_registry, *};
 use crate::{
-    config::types::{PolicyConfig, RouterConfig},
+    config::RouterConfig,
     observability::metrics::test_support::render_with_recorder,
     routers::{
         common::placement::{
             hold::holding_engine,
-            tests::{engine_on, hearing_engine_on, Refusing},
+            tests::{engine_on, engine_registry, hearing_engine_on, Refusing},
         },
         grpc::backend_client::BasicWorkerBuilder,
     },
@@ -37,7 +37,7 @@ fn worker(url: &str, realtime: bool) -> BasicWorker {
 }
 
 fn router(workers: Vec<BasicWorker>) -> Router {
-    streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers)
+    streaming_router_with_registry(Arc::new(engine_registry()), 1024 * 1024, workers)
 }
 
 fn two_realtime_and_one_plain() -> Router {

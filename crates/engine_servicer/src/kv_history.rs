@@ -4,8 +4,13 @@
 use std::collections::VecDeque;
 
 use bytes::Bytes;
-use prost::Message;
-use smg_grpc_client::common_proto::KvEventBatch;
+use prost::{
+    encoding::{encode_key, encode_varint, encoded_len_varint, key_len, WireType},
+    Message,
+};
+use smg_grpc_client::common_proto::{
+    kv_cache_event, EngineLoad, KvBlock, KvBlocksStored, KvCacheEvent, KvEventBatch,
+};
 use tracing::error;
 
 enum Entry {
@@ -15,33 +20,290 @@ enum Entry {
 
 const ENTRY_OVERHEAD: usize = 96;
 
-/// A relayed batch as the window keeps it: encoded once, decoded by each stream that replays it.
+/// A relayed batch as the window keeps it: encoded once, shared by history and live subscribers.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EncodedBatch(Bytes);
+pub struct EncodedBatch {
+    pub(crate) bytes: Bytes,
+    pub(crate) dp_rank: Option<i32>,
+    pub(crate) sequence: u64,
+    pub(crate) replayed: bool,
+    /// Length of fields 1..=7; both encoders write fields 8..=10 last.
+    prefix_len: usize,
+}
 
 impl EncodedBatch {
     /// Encodes `batch` into the bytes the window keeps; call it outside any lock.
     pub fn new(batch: &KvEventBatch) -> Self {
-        Self(Bytes::from(batch.encode_to_vec()))
+        let bytes = if has_blocks(batch) {
+            encode(batch)
+        } else {
+            batch.encode_to_vec()
+        };
+        let b = batch;
+        let tail = tail_len(b.load.as_ref(), b.publisher_incarnation, b.replayed).1;
+        Self {
+            prefix_len: bytes.len() - tail,
+            bytes: Bytes::from(bytes),
+            dp_rank: b.dp_rank,
+            sequence: b.sequence_number,
+            replayed: b.replayed,
+        }
     }
 
     fn len(&self) -> usize {
-        self.0.len()
+        self.bytes.len()
     }
 
-    /// The batch. `None` for bytes that do not decode: this module encoded them itself, so that
-    /// is a defect, logged; the stream passes the slot over as it passes a hole.
-    pub(crate) fn decode(&self) -> Option<KvEventBatch> {
-        match KvEventBatch::decode(self.0.as_ref()) {
+    /// Shared encoded fields 1..=7 without per-stream tail fields (8..=10).
+    pub(crate) fn wire_bytes(self) -> Bytes {
+        let mut bytes = self.bytes;
+        bytes.truncate(self.prefix_len);
+        bytes
+    }
+
+    /// Decodes `bytes` into a `KvEventBatch`, logging and returning `None` on corruption.
+    pub(crate) fn decode_bytes(bytes: &[u8]) -> Option<KvEventBatch> {
+        match KvEventBatch::decode(bytes) {
             Ok(batch) => Some(batch),
             Err(error) => {
                 error!(
                     %error,
-                    bytes = self.0.len(),
+                    bytes = bytes.len(),
                     "a KV-event batch kept by the history does not decode"
                 );
                 None
             }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decode(&self) -> Option<KvEventBatch> {
+        Self::decode_bytes(self.bytes.as_ref())
+    }
+}
+
+pub(crate) fn tail_len(load: Option<&EngineLoad>, inc: u64, rep: bool) -> (Option<usize>, usize) {
+    let load_len = load.map(Message::encoded_len);
+    let total = load_len.map_or(0, |n| key_len(8) + encoded_len_varint(n as u64) + n)
+        + usize::from(inc != 0) * (key_len(9) + encoded_len_varint(inc))
+        + usize::from(rep) * (key_len(10) + encoded_len_varint(1));
+    (load_len, total)
+}
+
+fn has_blocks(batch: &KvEventBatch) -> bool {
+    batch.events.iter().any(|event| {
+        matches!(
+            &event.data,
+            Some(kv_cache_event::Data::Stored(stored)) if !stored.blocks.is_empty()
+        )
+    })
+}
+
+/// `batch.encode_to_vec()`, byte for byte, written from the last field to the first. A message's
+/// length stands before it, so prost, which writes forward, counts a block's token ids again for
+/// each of the five lengths around them; here the length is known once the message is written.
+#[inline(never)]
+fn encode(batch: &KvEventBatch) -> Vec<u8> {
+    let mut bytes = vec![0; batch.encoded_len()];
+    let mut out = Backward {
+        at: bytes.len(),
+        bytes: &mut bytes,
+    };
+    let KvEventBatch {
+        sequence_number,
+        timestamp,
+        ref events,
+        dp_rank,
+        snapshot,
+        ref load,
+        publisher_incarnation,
+        replayed,
+    } = *batch;
+    if replayed {
+        out.put_varint(10, 1);
+    }
+    if publisher_incarnation != 0 {
+        out.put_varint(9, publisher_incarnation);
+    }
+    if let Some(load) = load {
+        out.field(8, |out| out.put(load));
+    }
+    if let Some(snapshot) = snapshot {
+        out.field(7, |out| out.put(&snapshot));
+    }
+    if let Some(dp_rank) = dp_rank {
+        out.put_varint(4, dp_rank as i64 as u64);
+    }
+    for event in events.iter().rev() {
+        let KvCacheEvent { event_id, ref data } = *event;
+        out.field(3, |out| {
+            if let Some(kv_cache_event::Data::Stored(stored)) = data {
+                out.field(2, |out| out.put_stored(stored));
+                if event_id != 0 {
+                    out.put_varint(1, event_id);
+                }
+            } else {
+                out.put(event);
+            }
+        });
+    }
+    out.put(&KvEventBatch {
+        sequence_number,
+        timestamp,
+        ..KvEventBatch::default()
+    });
+    debug_assert_eq!(out.at, 0);
+    bytes
+}
+
+/// Fills `bytes` from its end; what is written stands from `at` on.
+struct Backward<'a> {
+    bytes: &'a mut [u8],
+    at: usize,
+}
+
+impl Backward<'_> {
+    fn before(&mut self, len: usize) -> &mut [u8] {
+        self.at -= len;
+        &mut self.bytes[self.at..][..len]
+    }
+
+    fn put(&mut self, fields: &impl Message) {
+        let mut place = self.before(fields.encoded_len());
+        fields.encode_raw(&mut place);
+    }
+
+    fn put_varint(&mut self, tag: u32, value: u64) {
+        let mut place = self.before(key_len(tag) + encoded_len_varint(value));
+        encode_key(tag, WireType::Varint, &mut place);
+        encode_varint(value, &mut place);
+    }
+
+    fn put_opt_str(&mut self, tag: u32, value: Option<&String>) {
+        if let Some(value) = value {
+            let bytes = value.as_bytes();
+            self.field(tag, |out| out.before(bytes.len()).copy_from_slice(bytes));
+        }
+    }
+
+    /// The length-delimited field `tag` around what `content` writes.
+    fn field(&mut self, tag: u32, content: impl FnOnce(&mut Self)) {
+        let end = self.at;
+        content(self);
+        let len = (end - self.at) as u64;
+        let mut place = self.before(key_len(tag) + encoded_len_varint(len));
+        encode_key(tag, WireType::LengthDelimited, &mut place);
+        encode_varint(len, &mut place);
+    }
+
+    fn put_stored(&mut self, stored: &KvBlocksStored) {
+        let KvBlocksStored {
+            ref blocks,
+            parent_block_hash,
+            tier,
+            ref medium,
+            group_idx,
+            ref kv_cache_spec_kind,
+            kv_cache_spec_sliding_window,
+            locality,
+            ref ownership,
+            ref session_id,
+            ref lora_name,
+            ref cache_salt,
+            group_mask,
+            ref block_hashes,
+            ref content_hashes,
+            block_size,
+        } = *stored;
+        if block_size != 0 {
+            self.put_varint(16, u64::from(block_size));
+        }
+        if !content_hashes.is_empty() {
+            self.field(15, |out| {
+                for &hash in content_hashes.iter().rev() {
+                    out.before(8).copy_from_slice(&hash.to_le_bytes());
+                }
+            });
+        }
+        if !block_hashes.is_empty() {
+            self.field(14, |out| {
+                for &hash in block_hashes.iter().rev() {
+                    out.before(8).copy_from_slice(&hash.to_le_bytes());
+                }
+            });
+        }
+        if let Some(v) = group_mask {
+            self.put_varint(13, v);
+        }
+        self.put_opt_str(12, cache_salt.as_ref());
+        self.put_opt_str(11, lora_name.as_ref());
+        self.put_opt_str(10, session_id.as_ref());
+        self.put_opt_str(9, ownership.as_ref());
+        if let Some(v) = locality {
+            self.put_varint(8, v as i64 as u64);
+        }
+        if let Some(v) = kv_cache_spec_sliding_window {
+            self.put_varint(7, u64::from(v));
+        }
+        self.put_opt_str(6, kv_cache_spec_kind.as_ref());
+        if let Some(v) = group_idx {
+            self.put_varint(5, u64::from(v));
+        }
+        self.put_opt_str(4, medium.as_ref());
+        if let Some(v) = tier {
+            self.put_varint(3, v as i64 as u64);
+        }
+        if let Some(v) = parent_block_hash {
+            self.put_varint(2, v as u64);
+        }
+        for block in blocks.iter().rev() {
+            self.field(1, |out| out.put_block(block));
+        }
+    }
+
+    fn put_block(&mut self, block: &KvBlock) {
+        let KvBlock {
+            block_hash,
+            ref token_ids,
+            block_size,
+            lora_id,
+            cache_level,
+            ref extra_keys,
+        } = *block;
+        for key in extra_keys.iter().rev() {
+            self.field(6, |out| out.put(key));
+        }
+        if let Some(v) = cache_level {
+            self.put_varint(5, v as i64 as u64);
+        }
+        if let Some(v) = lora_id {
+            self.put_varint(4, v as u64);
+        }
+        if block_size != 0 {
+            self.put_varint(3, block_size as i64 as u64);
+        }
+        if !token_ids.is_empty() {
+            self.field(2, |out| out.put_ids(token_ids));
+        }
+        if block_hash != 0 {
+            self.put_varint(1, block_hash as u64);
+        }
+    }
+
+    /// Each id as one word that ends where the id's varint ends. The bytes under it are of what
+    /// stands before, which is written later; the keys and lengths of the four fields around the
+    /// ids are always there, so the word never starts before the buffer.
+    fn put_ids(&mut self, ids: &[u32]) {
+        const MORE: u64 = 0x0080_8080_8080_8080;
+        for &id in ids.iter().rev() {
+            let width = encoded_len_varint(id.into());
+            // Opens a gap at the top of each byte: 7 bits of the id a byte.
+            let groups = [0x7f_u64, 0x7fff, 0x7f_ffff, 0x7fff_ffff]
+                .iter()
+                .fold(u64::from(id), |word, low| word + (word & !low));
+            let word = (groups << (64 - 8 * width)) + MORE;
+            self.bytes[self.at - 8..][..8].copy_from_slice(&word.to_le_bytes());
+            self.at -= width;
         }
     }
 }
