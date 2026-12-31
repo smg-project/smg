@@ -4,7 +4,6 @@
 //! than its models (`Held::tell_a_list_left`).
 
 use std::{
-    collections::HashMap,
     mem,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -13,10 +12,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+use arc_swap::ArcSwap;
 use kv_index::{TenantId, TokenTree};
 use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
 
 use crate::document::AppliedSpec;
+
+type ModelMap = FxHashMap<Box<str>, Arc<TokenTree>>;
 
 struct Kept {
     tree: Arc<TokenTree>,
@@ -25,7 +28,7 @@ struct Kept {
 
 #[derive(Default)]
 struct Standing {
-    models: HashMap<Box<str>, Kept>,
+    models: FxHashMap<Box<str>, Kept>,
     left: Vec<TenantId>,
     retired: Vec<Arc<TokenTree>>,
 }
@@ -33,6 +36,8 @@ struct Standing {
 #[derive(Default)]
 pub(crate) struct SentTrees {
     standing: Mutex<Standing>,
+    /// Wait-free read mirror of `standing.models`, replaced under `standing`.
+    models_read: ArcSwap<ModelMap>,
     passing: Arc<AtomicBool>,
     generation: AtomicU64,
     copies: OnceLock<Arc<SentTrees>>,
@@ -43,16 +48,25 @@ impl SentTrees {
     pub(crate) const PAGE: usize = 2;
 
     pub(crate) fn token_tree(&self, model: &str) -> Arc<TokenTree> {
+        if let Some(tree) = self.models_read.load().get(model) {
+            return Arc::clone(tree);
+        }
         let mut standing = self.standing.lock();
         if let Some(kept) = standing.models.get(model) {
             return Arc::clone(&kept.tree);
         }
         let tree = Arc::new(TokenTree::with_config(Self::PAGE, Default::default()));
+        let key: Box<str> = model.into();
         let kept = Kept {
             tree: Arc::clone(&tree),
             met: Instant::now(),
         };
-        standing.models.insert(model.into(), kept);
+        standing.models.insert(key.clone(), kept);
+        let current = self.models_read.load();
+        let mut next = (**current).clone();
+        next.insert(key, Arc::clone(&tree));
+        drop(current);
+        self.models_read.store(Arc::new(next));
         tree
     }
 
@@ -70,11 +84,10 @@ impl SentTrees {
     }
 
     fn trees_for(&self, model: Option<&str>) -> Vec<Arc<TokenTree>> {
-        let s = self.standing.lock();
-        let pick = |k: &Kept| Arc::clone(&k.tree);
+        let models = self.models_read.load();
         match model {
-            Some(n) => s.models.get(n).map(pick).into_iter().collect(),
-            None => s.models.values().map(pick).collect(),
+            Some(n) => models.get(n).map(Arc::clone).into_iter().collect(),
+            None => models.values().map(Arc::clone).collect(),
         }
     }
 
@@ -109,6 +122,8 @@ impl SentTrees {
         s.left.clear();
         let old = mem::take(&mut s.models);
         s.retired.extend(old.into_values().map(|kept| kept.tree));
+        // `s.retired` keeps every tree alive so dropping the old map frees only the table.
+        self.models_read.store(Arc::default());
         self.generation.fetch_add(1, Ordering::Release);
     }
 
