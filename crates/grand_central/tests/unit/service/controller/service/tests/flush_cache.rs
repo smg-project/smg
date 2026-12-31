@@ -1270,3 +1270,398 @@ async fn flush_worker_cache_purges_copies_tree_decisions_without_touching_live_t
     assert_eq!(reply.workers_flushed, 1);
     assert_eq!(copy_tree.tenant_token_size(&A.into()), 0);
 }
+
+#[tokio::test]
+async fn election_taken_without_prior_loss_clears_copies_affinity() {
+    use smg_worker::load::state::LoadSnapshot;
+
+    use crate::{
+        document::spec::{AppliedSpec, CopySpec, IndexKind, PolicySpec},
+        service::controller::{
+            decision_slots::{DecisionCall, Part},
+            frame_decision::{self, FrameBuffers},
+            replication::election,
+        },
+    };
+
+    let (_elector, _standing, leader) = service_alone(&[Scope::Control]);
+    leader.shared.store.set_term(1);
+    let trees = lend_trees(&leader);
+    let objects = &leader.shared.objects;
+    let tables = objects.kv_tables().expect("tables");
+    let copy_indexes = EventIndexes::for_copies(tables, objects, &trees);
+    leader
+        .shared
+        .store
+        .lend_copy_cache_indexes(Arc::new(copy_indexes));
+
+    let catalog = StageRegistry::builtin()
+        .holding_labels()
+        .sending_copies()
+        .stating_places_by_frames();
+    let mut doc = PolicySpec::preset("cache_aware").expect("cache_aware preset");
+    doc.generation = 1;
+    doc.view.labels = vec!["lane=live".into(), "lane=trial".into()];
+    doc.view.boundaries = vec![16, 32, 48, 64];
+    doc.index.entry("*".into()).or_default();
+    for index in doc.index.values_mut() {
+        index.kind = IndexKind::Hash;
+    }
+    doc.bindings[0].labels = vec!["lane=live".into()];
+    doc.bindings[0].shadow = Some(CopySpec {
+        labels: vec!["lane=trial".into()],
+        percent: 100,
+    });
+    let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid shadow spec");
+    leader.shared.store.apply(spec).expect("applied");
+
+    let mut trial_facts = WorkerFacts {
+        key: A.to_owned(),
+        engine: A.to_owned(),
+        incarnation: 1,
+        role: Role::Single,
+        wire_modes: WireModes::HTTP,
+        models: vec!["m".to_owned()],
+        dp_size: 1,
+        max_running: Some(4),
+        ..WorkerFacts::default()
+    };
+    trial_facts
+        .labels
+        .insert("lane".to_owned(), "trial".to_owned());
+    let id_a = bed::written_ready(&leader.shared.store, &leader.shared.objects, trial_facts);
+
+    let mut frame = bed::hashed(1, 101);
+    let facts = frame.facts.as_mut().expect("facts");
+    facts.model = "m".to_owned();
+    facts.block_hashes = vec![11, 12, 13, 14];
+    facts.prompt_tokens = 64;
+    let checked = Checked::new(frame).expect("checked");
+    let taken = DecisionCall {
+        request: checked.as_ref(),
+        gateway: gateway_id("gateway-a"),
+        now: Instant::now(),
+        left: Duration::from_secs(5),
+        place: None,
+        term: 1,
+    };
+    let mut buffers = FrameBuffers::default();
+    let own = Part::default();
+    let loads = Arc::new(LoadSnapshot::default());
+    let _ = leader.shared.store.deciding(|world| {
+        let copies = world.copies_world().expect("copies world stands");
+        frame_decision::decide(
+            &leader.shared.store,
+            copies,
+            &leader.shared.objects,
+            &taken,
+            &mut buffers,
+            &loads,
+            &own,
+        )
+    });
+
+    let copies_held = || -> Vec<WorkerId> {
+        let held = leader.shared.store.deciding(|world| {
+            world
+                .copies_world()
+                .expect("copies world")
+                .front()
+                .affinity()
+                .held()
+        });
+        let mut ids = held
+            .into_iter()
+            .find(|(m, _)| m.as_ref() == "m")
+            .map(|(_, workers)| workers)
+            .unwrap_or_default();
+        ids.sort_unstable();
+        ids
+    };
+    assert_eq!(copies_held(), vec![id_a]);
+
+    // Call election::taken directly with no preceding lead_left/loss.
+    assert!(election::taken(&leader.shared.store, 2, true));
+    assert!(
+        copies_held().is_empty(),
+        "election::taken must clear copies engine Affinity predictor records without a prior loss"
+    );
+}
+
+#[tokio::test]
+async fn gateways_sweep_after_fence_close_clears_copies_affinity() {
+    use smg_worker::load::state::LoadSnapshot;
+
+    use crate::{
+        document::spec::{AppliedSpec, CopySpec, IndexKind, PolicySpec},
+        service::controller::{
+            decision_slots::{DecisionCall, Part},
+            frame_decision::{self, FrameBuffers},
+        },
+    };
+
+    let (mut elector, _standing, leader) = service_alone(&[Scope::Control]);
+    let start = Instant::now();
+    elector.lead_at(start);
+    leader.shared.store.set_term(1);
+    let _ = leader.shared.gateways.sweep(start);
+    let trees = lend_trees(&leader);
+    let objects = &leader.shared.objects;
+    let tables = objects.kv_tables().expect("tables");
+    let copy_indexes = EventIndexes::for_copies(tables, objects, &trees);
+    leader
+        .shared
+        .store
+        .lend_copy_cache_indexes(Arc::new(copy_indexes));
+
+    let catalog = StageRegistry::builtin()
+        .holding_labels()
+        .sending_copies()
+        .stating_places_by_frames();
+    let mut doc = PolicySpec::preset("cache_aware").expect("cache_aware preset");
+    doc.generation = 1;
+    doc.view.labels = vec!["lane=live".into(), "lane=trial".into()];
+    doc.view.boundaries = vec![16, 32, 48, 64];
+    doc.index.entry("*".into()).or_default();
+    for index in doc.index.values_mut() {
+        index.kind = IndexKind::Hash;
+    }
+    doc.bindings[0].labels = vec!["lane=live".into()];
+    doc.bindings[0].shadow = Some(CopySpec {
+        labels: vec!["lane=trial".into()],
+        percent: 100,
+    });
+    let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid shadow spec");
+    leader.shared.store.apply(spec).expect("applied");
+
+    let mut trial_facts = WorkerFacts {
+        key: A.to_owned(),
+        engine: A.to_owned(),
+        incarnation: 1,
+        role: Role::Single,
+        wire_modes: WireModes::HTTP,
+        models: vec!["m".to_owned()],
+        dp_size: 1,
+        max_running: Some(4),
+        ..WorkerFacts::default()
+    };
+    trial_facts
+        .labels
+        .insert("lane".to_owned(), "trial".to_owned());
+    let id_a = bed::written_ready(&leader.shared.store, &leader.shared.objects, trial_facts);
+
+    let mut frame = bed::hashed(1, 101);
+    let facts = frame.facts.as_mut().expect("facts");
+    facts.model = "m".to_owned();
+    facts.block_hashes = vec![11, 12, 13, 14];
+    facts.prompt_tokens = 64;
+    let checked = Checked::new(frame).expect("checked");
+    let taken = DecisionCall {
+        request: checked.as_ref(),
+        gateway: gateway_id("gateway-a"),
+        now: Instant::now(),
+        left: Duration::from_secs(5),
+        place: None,
+        term: 1,
+    };
+    let mut buffers = FrameBuffers::default();
+    let own = Part::default();
+    let loads = Arc::new(LoadSnapshot::default());
+    let _ = leader.shared.store.deciding(|world| {
+        let copies = world.copies_world().expect("copies world stands");
+        frame_decision::decide(
+            &leader.shared.store,
+            copies,
+            &leader.shared.objects,
+            &taken,
+            &mut buffers,
+            &loads,
+            &own,
+        )
+    });
+
+    let copies_held = || -> Vec<WorkerId> {
+        let held = leader.shared.store.deciding(|world| {
+            world
+                .copies_world()
+                .expect("copies world")
+                .front()
+                .affinity()
+                .held()
+        });
+        let mut ids = held
+            .into_iter()
+            .find(|(m, _)| m.as_ref() == "m")
+            .map(|(_, workers)| workers)
+            .unwrap_or_default();
+        ids.sort_unstable();
+        ids
+    };
+    assert_eq!(copies_held(), vec![id_a]);
+
+    // Closing the fence without running election::lead_left must still clear copy affinity on sweep.
+    elector.release().expect("release");
+    let _ = leader.shared.gateways.sweep(Instant::now());
+    assert!(
+        copies_held().is_empty(),
+        "Gateways::sweep after fence close must clear copies engine Affinity predictor records"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn election_loss_without_retake_clears_copies_affinity() {
+    use smg_worker::load::state::LoadSnapshot;
+
+    use crate::{
+        document::spec::{AppliedSpec, CopySpec, IndexKind, PolicySpec},
+        service::controller::{
+            decision_slots::{DecisionCall, Part},
+            frame_decision::{self, FrameBuffers},
+        },
+    };
+
+    let lease = MemoryLease::new();
+    let settings = ElectionSettings {
+        duration: Duration::from_secs(60),
+        renew_period: Duration::from_millis(20),
+        renew_deadline: Duration::from_millis(400),
+    };
+    let elector = Elector::new(Box::new(lease.clone()), IDENTITY, settings)
+        .expect("the settings are in order");
+    let mut rival =
+        Elector::new(Box::new(lease.clone()), "other@host:9999", settings).expect("rival elector");
+    let (standing, stood) = watch::channel(ElectionObservation::default());
+    let (store, log, feed) = journaled_at(&LeasePlace::Process, 0, 2);
+    let shared = Arc::new(
+        Shared::new(
+            ID.to_owned(),
+            ADDRESS.to_owned(),
+            &elector,
+            bed::unserved(stood),
+            bed::followed((Arc::clone(&store), log, feed)),
+            (Arc::new(StageRegistry::builtin()), &LeasePlace::Process),
+            2,
+        )
+        .expect("the deciders start"),
+    );
+    let leader = Service::new(vec![Scope::Gateway, Scope::Control], Arc::clone(&shared));
+    let trees = lend_trees(&leader);
+    let objects = &leader.shared.objects;
+    let tables = objects.kv_tables().expect("tables");
+    let copy_indexes = EventIndexes::for_copies(tables, objects, &trees);
+    store.lend_copy_cache_indexes(Arc::new(copy_indexes));
+
+    let catalog = StageRegistry::builtin()
+        .holding_labels()
+        .sending_copies()
+        .stating_places_by_frames();
+    let mut doc = PolicySpec::preset("cache_aware").expect("cache_aware preset");
+    doc.generation = 1;
+    doc.view.labels = vec!["lane=live".into(), "lane=trial".into()];
+    doc.view.boundaries = vec![16, 32, 48, 64];
+    doc.index.entry("*".into()).or_default();
+    for index in doc.index.values_mut() {
+        index.kind = IndexKind::Hash;
+    }
+    doc.bindings[0].labels = vec!["lane=live".into()];
+    doc.bindings[0].shadow = Some(CopySpec {
+        labels: vec!["lane=trial".into()],
+        percent: 100,
+    });
+    let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid shadow spec");
+    store.apply(spec).expect("applied");
+
+    let mut trial_facts = WorkerFacts {
+        key: A.to_owned(),
+        engine: A.to_owned(),
+        incarnation: 1,
+        role: Role::Single,
+        wire_modes: WireModes::HTTP,
+        models: vec!["m".to_owned()],
+        dp_size: 1,
+        max_running: Some(4),
+        ..WorkerFacts::default()
+    };
+    trial_facts
+        .labels
+        .insert("lane".to_owned(), "trial".to_owned());
+    let id_a = bed::written_ready(&leader.shared.store, &leader.shared.objects, trial_facts);
+
+    let mut running = shared.elect(elector, standing).expect("election thread");
+    let wait = Duration::from_secs(10);
+    let begun = Instant::now();
+    while shared.leading(Instant::now()) != Some(1) {
+        assert!(begun.elapsed() < wait, "replica did not acquire term 1");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let mut frame = bed::hashed(1, 101);
+    let facts = frame.facts.as_mut().expect("facts");
+    facts.model = "m".to_owned();
+    facts.block_hashes = vec![11, 12, 13, 14];
+    facts.prompt_tokens = 64;
+    let checked = Checked::new(frame).expect("checked");
+    let taken = DecisionCall {
+        request: checked.as_ref(),
+        gateway: gateway_id("gateway-a"),
+        now: Instant::now(),
+        left: Duration::from_secs(5),
+        place: None,
+        term: 1,
+    };
+    let mut buffers = FrameBuffers::default();
+    let own = Part::default();
+    let loads = Arc::new(LoadSnapshot::default());
+    let _ = store.deciding(|world| {
+        let copies = world.copies_world().expect("copies world stands");
+        frame_decision::decide(
+            &store,
+            copies,
+            &leader.shared.objects,
+            &taken,
+            &mut buffers,
+            &loads,
+            &own,
+        )
+    });
+
+    let copies_held = || -> Vec<WorkerId> {
+        let held = store.deciding(|world| {
+            world
+                .copies_world()
+                .expect("copies world")
+                .front()
+                .affinity()
+                .held()
+        });
+        let mut ids = held
+            .into_iter()
+            .find(|(m, _)| m.as_ref() == "m")
+            .map(|(_, workers)| workers)
+            .unwrap_or_default();
+        ids.sort_unstable();
+        ids
+    };
+    assert_eq!(copies_held(), vec![id_a]);
+
+    // A rival claims the lease for 60s so this replica loses term 1 via election::lead_left
+    // without retaking leadership.
+    lease.lose();
+    let _ = rival
+        .tick(Instant::now() + Duration::from_secs(120))
+        .expect("rival claims lease");
+    let lost = Instant::now();
+    while shared.leading(Instant::now()).is_some() {
+        assert!(lost.elapsed() < wait, "replica did not step down");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        copies_held().is_empty(),
+        "election::lead_left on leadership loss without retake must clear copies engine Affinity"
+    );
+
+    running.stop();
+    tokio::time::timeout(Duration::from_secs(20), running.ended())
+        .await
+        .expect("election thread ends");
+}

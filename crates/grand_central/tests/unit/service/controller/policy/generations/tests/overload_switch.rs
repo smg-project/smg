@@ -144,6 +144,74 @@ fn a_controllers_door_refuses_a_shadow_whatever_its_catalog_says() {
     );
 }
 
+#[test]
+fn a_controllers_door_refuses_a_load_keeping_stage_beside_a_shadow() {
+    use crate::{
+        document::spec::Needs,
+        engine::{
+            framework::{Scorer, TieBand},
+            view::{Candidate, RequestFacts},
+        },
+        stages::Lifecycle,
+    };
+
+    #[derive(Debug)]
+    struct LoadKeeper;
+
+    impl Lifecycle for LoadKeeper {
+        fn keeps_loads(&self) -> bool {
+            true
+        }
+    }
+
+    impl Scorer for LoadKeeper {
+        fn name(&self) -> &'static str {
+            "load-keeper"
+        }
+
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            out.fill(0.0);
+            TieBand::NORMALIZED
+        }
+
+        fn needs(&self) -> Needs {
+            Needs::default()
+        }
+    }
+
+    let mut base = StageRegistry::builtin().sending_copies();
+    base.scorer("load-keeper", || Box::new(LoadKeeper))
+        .expect("free scorer name");
+    let served = Controller::served_catalog(base);
+    let door = Generations::new(Arc::new(MemoryStore::new()), Arc::new(served));
+    let text = "\
+apiVersion: smg.policy/v1
+view: { labels: [lane=live, lane=trial] }
+profiles:
+  plain: { pick: round-robin }
+  keeping: { score: [load-keeper], pick: best }
+bindings:
+  - match: { model: a }
+    labels: [lane=live]
+    profile: plain
+    shadow: { labels: [lane=trial] }
+  - match: { model: b }
+    labels: [lane=live]
+    profile: keeping
+    shadow: { labels: [lane=trial] }
+";
+    let refused = yaml(&door, text.to_owned())
+        .expect_err("controller door must refuse a load-keeping stage on a shadowed binding");
+    let refused = refused.to_string();
+    assert!(refused.contains(".shadow:"), "{refused}");
+}
+
 const START: OverloadThresholds = OverloadThresholds {
     waiting_requests: Some(8),
     token_usage: Some(0.8),

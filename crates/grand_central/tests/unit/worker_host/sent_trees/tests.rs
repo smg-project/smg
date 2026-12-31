@@ -369,3 +369,80 @@ fn stale_no_shadow_tick_does_not_reset_copy_trees() {
     assert_eq!(copy_m.total_token_size(), 0);
     assert!(copies.standing.lock().left.is_empty());
 }
+
+#[cfg(feature = "controller")]
+#[test]
+fn stale_no_shadow_store_snapshot_does_not_reset_copy_trees() {
+    use crate::{
+        document::{AppliedSpec, PolicySpec},
+        stages::StageRegistry,
+        store::{MemoryStore, StoreSnapshot},
+    };
+
+    let catalog = StageRegistry::builtin()
+        .holding_labels()
+        .sending_copies()
+        .stating_places_by_frames();
+    let plain_doc = |generation: u64| {
+        let mut doc = PolicySpec::preset("round_robin").expect("preset");
+        doc.generation = generation;
+        AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid plain spec")
+    };
+    let shadow_doc = |generation: u64| {
+        let mut doc: PolicySpec = serde_yaml::from_str(
+            "\
+apiVersion: smg.policy/v1
+view:
+  labels: [lane=live, lane=trial]
+profiles:
+  current: { pick: round-robin }
+bindings:
+  - match: { model: \"*\" }
+    labels: [lane=live]
+    profile: current
+    shadow: { labels: [lane=trial], percent: 100 }
+",
+        )
+        .expect("shadow spec");
+        doc.generation = generation;
+        AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid shadow spec")
+    };
+
+    let store = MemoryStore::new();
+    store.apply(plain_doc(1)).expect("apply gen 1");
+    let stale = store.snapshot();
+
+    // Gen 2 enables shadow and populates copy trees before the stale gen-1 tick calls due_all.
+    store.apply(shadow_doc(2)).expect("apply gen 2");
+    let trees = SentTrees::default();
+    let copies = trees.for_copies();
+    let copy_m = copies.token_tree("m");
+    filled(&copy_m);
+    let now = Instant::now();
+
+    assert!(trees
+        .due_all(
+            stale.spec(),
+            stale.copies_world().map(StoreSnapshot::spec),
+            now,
+            || stale.front().still_in_force(),
+        )
+        .is_none());
+    assert_eq!(copies.models(), 1);
+    assert_eq!(copy_m.total_token_size(), 8);
+
+    // Gen 3 removes shadow; an in-force gen-3 snapshot retires and drains the copy trees.
+    store.apply(plain_doc(3)).expect("apply gen 3");
+    let current = store.snapshot();
+    trees
+        .due_all(
+            current.spec(),
+            current.copies_world().map(StoreSnapshot::spec),
+            now,
+            || current.front().still_in_force(),
+        )
+        .expect("in-force no-shadow snapshot retires copy trees")
+        .run();
+    assert_eq!(copies.models(), 0);
+    assert_eq!(copy_m.total_token_size(), 0);
+}

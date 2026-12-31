@@ -464,11 +464,11 @@ impl StoreSnapshot {
         self.copies.as_deref()
     }
 
-    #[cfg(feature = "controller")]
-    pub(crate) fn each_front(&self, mut f: impl FnMut(Loaded<'_, '_>)) {
-        f(self.front());
+    pub(crate) fn each_world(&self, mut f: impl FnMut(&StoreSnapshot)) {
+        f(self);
+        #[cfg(feature = "controller")]
         if let Some(copies) = self.copies_world() {
-            f(copies.front());
+            f(copies);
         }
     }
 

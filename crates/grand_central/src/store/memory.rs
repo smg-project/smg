@@ -1045,21 +1045,15 @@ impl MemoryStore {
         if ids.is_empty() {
             return;
         }
-        let world = self.world.load();
-        world.spec().engine().pins_forget(ids);
-        #[cfg(feature = "controller")]
-        if let Some(copies) = world.copies_world() {
-            copies.spec().engine().pins_forget(ids);
-        }
+        self.world
+            .load()
+            .each_world(|w| w.spec().engine().pins_forget(ids));
     }
 
     fn pins_follow(&self, old: WorkerId, new: WorkerId) {
-        let world = self.world.load();
-        world.spec().engine().pins_follow(old, new);
-        #[cfg(feature = "controller")]
-        if let Some(copies) = world.copies_world() {
-            copies.spec().engine().pins_follow(old, new);
-        }
+        self.world
+            .load()
+            .each_world(|w| w.spec().engine().pins_follow(old, new));
     }
 
     fn pins_absence(&self) -> Duration {

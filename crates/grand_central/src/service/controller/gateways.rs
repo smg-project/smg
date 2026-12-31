@@ -929,7 +929,7 @@ impl Gateways {
         if term.is_none() && closed && last > table.left {
             table.left = last;
             self.store
-                .with_snapshot(|w| w.each_front(|f| f.lead_left(last)));
+                .with_snapshot(|w| w.each_world(|w| w.front().lead_left(last)));
         }
         term
     }

@@ -147,18 +147,17 @@ impl AppliedSpec {
         #[cfg(feature = "in-process")]
         let spec = spec.naming(document, catalog, denied_headers, checked);
         #[cfg(feature = "controller")]
-        let spec = if catalog.states_places_by_frames() {
-            match document.for_copies() {
-                Some(copies) => Self {
-                    copies: Some(Box::new(Self::validate_in(
-                        &copies,
-                        catalog,
-                        denied_headers,
-                    )?)),
-                    ..spec
-                },
-                None => spec,
-            }
+        let spec = if let Some(copies) = catalog
+            .states_places_by_frames()
+            .then(|| document.for_copies())
+            .flatten()
+        {
+            let copies = Some(Box::new(Self::validate_in(
+                &copies,
+                catalog,
+                denied_headers,
+            )?));
+            Self { copies, ..spec }
         } else {
             spec
         };

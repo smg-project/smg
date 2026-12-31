@@ -104,12 +104,42 @@ impl SentTrees {
         self.generation.load(Ordering::Acquire)
     }
 
-    pub(crate) fn reset(&self) {
-        let mut s = self.standing.lock();
+    /// Caller holds `standing`.
+    fn retire(&self, s: &mut Standing) {
         s.left.clear();
         let old = mem::take(&mut s.models);
         s.retired.extend(old.into_values().map(|kept| kept.tree));
         self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    fn retire_if_unused(&self, still_in_force: impl FnOnce() -> bool) -> Option<Pass> {
+        let mut s = self.standing.lock();
+        if !still_in_force() {
+            return None;
+        }
+        if !s.models.is_empty() {
+            self.retire(&mut s);
+        }
+        if self.passing.load(Ordering::Acquire) {
+            return None;
+        }
+        s.left.clear();
+        let retired = mem::take(&mut s.retired);
+        (!retired.is_empty()).then(|| {
+            self.passing.store(true, Ordering::Release);
+            Pass {
+                left: Vec::new(),
+                trees: Vec::new(),
+                sized: Vec::new(),
+                retired,
+                passing: Arc::clone(&self.passing),
+                next: None,
+            }
+        })
+    }
+
+    pub(crate) fn reset(&self) {
+        self.retire(&mut self.standing.lock());
         if let Some(copies) = self.copies.get() {
             copies.reset();
         }
@@ -125,29 +155,11 @@ impl SentTrees {
         let live = self.due(spec, now);
         let copy = self.copies.get().and_then(|trees| match copies {
             Some(spec) => trees.due(spec, now),
-            None => {
-                {
-                    let mut s = trees.standing.lock();
-                    if !still_in_force() {
-                        return None;
-                    }
-                    if !s.models.is_empty() {
-                        s.left.clear();
-                        let old = mem::take(&mut s.models);
-                        s.retired.extend(old.into_values().map(|kept| kept.tree));
-                        trees.generation.fetch_add(1, Ordering::Release);
-                    }
-                }
-                trees.due(spec, now)
-            }
+            None => trees.retire_if_unused(still_in_force),
         });
-        match (live, copy) {
-            (Some(mut live), copy) => {
-                live.next = copy.map(Box::new);
-                Some(live)
-            }
-            (None, copy) => copy,
-        }
+        let Some(mut live) = live else { return copy };
+        live.next = copy.map(Box::new);
+        Some(live)
     }
 
     /// `None` if nothing is due or a pass is outstanding; `u32::MAX` for `sweep_s` disables sizing.
