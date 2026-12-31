@@ -1263,7 +1263,7 @@ impl Engine {
     }
 
     pub(crate) fn reap_closed(&self) {
-        // Receivers close before this call, so a pending message scans after them.
+        // Queued entries are scanned by a pending reap; requests queued behind it are skipped on arrival.
         if !self.shared.reap_pending.swap(true, Ordering::AcqRel) {
             #[cfg(test)]
             run_reap_hook(&self.shared.reap_test.on_send);
@@ -2183,6 +2183,9 @@ fn handle_msg(
 ) {
     match msg {
         EngineMsg::Request(req, key_ids, cache_salt) => {
+            if req.events.is_closed() {
+                return;
+            }
             let cache_salt = normalize_salt(cache_salt);
             let seed = salt_seed(cache_salt.as_deref());
             let ids = key_ids.as_deref().unwrap_or(&req.prompt_token_ids);
@@ -5599,6 +5602,83 @@ mod tests {
         engine.reap_closed();
         fence().await;
         assert_eq!((engine.load().num_waiting_reqs, engine.in_flight()), (0, 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closed_request_behind_pending_reap_is_skipped_on_arrival() {
+        let engine = linear_engine(1e9, 10.0);
+        let fence = || async {
+            let n = engine.fault_status().restarts;
+            engine.restart_publisher().await;
+            assert!(engine.fault_status().restarts > n);
+        };
+        let mut x = submit_with(&engine, "x", vec![1; 16], 4096);
+        assert!(matches!(recv_event(&mut x).await, GenEvent::Token { .. }));
+        engine.pause();
+        fence().await;
+        assert_eq!(engine.load().num_running_reqs, 1);
+
+        drop(x);
+        engine.reap_closed();
+        let y = submit_with(&engine, "y", vec![2; 16], 4);
+        drop(y);
+        engine.reap_closed();
+        fence().await;
+        let l = engine.load();
+        assert_eq!(
+            (engine.in_flight(), l.num_running_reqs, l.num_waiting_reqs),
+            (0, 0, 0)
+        );
+
+        let mut st = SchedulerState::new();
+        let p = EngineParams::default();
+        let (closed, rx) = req("y", vec![2; 16], 4);
+        drop(rx);
+        handle_msg(
+            &mut st,
+            &engine.shared,
+            &p,
+            EngineMsg::Request(closed, None, None),
+        );
+        assert!(st.in_flight() == 0 && st.waiting.is_empty() && st.held_ids.is_empty());
+        assert!(st.abort("y", &p).is_empty());
+
+        let mut z = submit_with(&engine, "z", vec![3; 16], 1);
+        engine.abort("y".into());
+        fence().await;
+        engine.resume();
+        assert_eq!(drain_to_done(&mut z).await, (1, "length"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn back_to_back_submit_and_drop_pairs_leave_paused_engine_empty() {
+        let engine = linear_engine(1e9, 10.0);
+        let fence = || async {
+            let n = engine.fault_status().restarts;
+            engine.restart_publisher().await;
+            assert!(engine.fault_status().restarts > n);
+        };
+        engine.pause();
+        fence().await;
+
+        let a = submit_with(&engine, "a", vec![1; 16], 4);
+        drop(a);
+        engine.reap_closed();
+        let b = submit_with(&engine, "b", vec![2; 16], 4);
+        drop(b);
+        engine.reap_closed();
+        fence().await;
+
+        let l = engine.load();
+        assert_eq!(
+            (engine.in_flight(), l.num_running_reqs, l.num_waiting_reqs),
+            (0, 0, 0)
+        );
+        engine.abort("a".into());
+        engine.abort("b".into());
+        fence().await;
+        assert_eq!(engine.in_flight(), 0);
+        assert!(engine.output_silence().is_none());
     }
 
     #[test]

@@ -4215,6 +4215,19 @@ mod tests {
             .unwrap();
     }
 
+    async fn drain_ready(
+        s: &mut Pin<Box<dyn Stream<Item = Result<ts::GenerateResponse, Status>> + Send>>,
+    ) {
+        loop {
+            match futures::poll!(s.next()) {
+                Poll::Ready(Some(Ok(_))) => {}
+                Poll::Ready(Some(Err(err))) => panic!("buffered blocker frame failed: {err}"),
+                Poll::Ready(None) => panic!("blocker stream ended unexpectedly while draining"),
+                Poll::Pending => break,
+            }
+        }
+    }
+
     async fn finish_reason_of(
         mut s: Pin<Box<dyn Stream<Item = Result<ts::GenerateResponse, Status>> + Send>>,
     ) -> String {
@@ -4262,7 +4275,7 @@ mod tests {
         let mut blk = open_ts(&svc1, "blk", 4096, 1, true).await;
         assert!(blk.next().await.unwrap().is_ok());
         pause(e).await;
-        while futures::poll!(blk.next()).is_ready() {}
+        drain_ready(&mut blk).await;
         let waiter = open_ts(&svc1, "wait-drop", 4, 1, false).await;
         fence(e).await;
         e.resume();
@@ -4278,7 +4291,7 @@ mod tests {
         assert_eq!(l.num_waiting_uncached_tokens, 0);
         let recs = engine::records_since(0, usize::MAX);
         assert!(!recs.iter().any(|rec| rec.request_id == "wait-drop"));
-        while futures::poll!(blk.next()).is_ready() {}
+        drain_ready(&mut blk).await;
         let waiter2 = open_ts(&svc1, "wait-keep", 2, 1, false).await;
         fence(e).await;
         e.resume();
