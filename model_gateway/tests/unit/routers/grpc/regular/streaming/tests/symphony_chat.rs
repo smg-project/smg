@@ -837,6 +837,7 @@ pub(super) fn assigned_message(
         has_tools: true,
         chat_tools: tools().into(),
         stop_sequences: None,
+        stop_token_ids: None,
         symphony: Assignment {
             format: Arc::new(format),
             prompt: prompt.to_string(),

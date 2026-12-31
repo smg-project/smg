@@ -2391,6 +2391,7 @@ async fn messages_stream_stop_reason_follows_what_the_engine_matched() {
             has_tools: false,
             chat_tools: Vec::new().into(),
             stop_sequences: Some(StringOrArray::Array(vec!["###".to_string()])),
+            stop_token_ids: None,
             symphony: Assignment::plain(),
             stop_rest: None,
             first_tool_call_only: false,

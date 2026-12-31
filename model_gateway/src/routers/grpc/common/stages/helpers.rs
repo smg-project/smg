@@ -941,6 +941,7 @@ pub(crate) fn finish_generate_request(
     if ctx.state.response.stop_rest.is_some() {
         proto_request.take_stop_strings();
     }
+    proto_request.extend_stop_token_ids(ctx.state.response.next_turn_stop.as_slice());
     ctx.state.response.router_stop_obligations =
         builder.finalize_generate_request(proto_request, ctx.tokenizer_arc().as_ref());
 

@@ -204,6 +204,8 @@ pub(crate) struct MessagesResponseSpec {
     pub has_tools: bool,
     pub chat_tools: Arc<[Tool]>,
     pub stop_sequences: Option<StringOrArray>,
+    /// The gateway's own: the Messages API has none.
+    pub stop_token_ids: Option<Vec<u32>>,
     pub symphony: Assignment,
     pub stop_rest: Option<Arc<StopRest>>,
     pub first_tool_call_only: bool,
@@ -258,6 +260,7 @@ impl MessagesResponseSpec {
             has_tools: tools.declared,
             chat_tools: tools.chat_tools,
             stop_sequences: request.stop_sequences.clone().map(StringOrArray::Array),
+            stop_token_ids: None,
             symphony: Assignment::plain(),
             stop_rest: None,
             first_tool_call_only: request.disables_parallel_tool_use(),

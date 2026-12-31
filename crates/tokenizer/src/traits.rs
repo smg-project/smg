@@ -1080,6 +1080,12 @@ pub trait Tokenizer: Encoder + Decoder {
         &[]
     }
 
+    /// The token that opens another assistant turn, for a model that can run on into one past the
+    /// end of its answer.
+    fn next_turn_token_id(&self) -> Option<TokenIdType> {
+        None
+    }
+
     /// A cache that splits text at special tokens must not split inside one of these, since a
     /// special token can be a substring of a longer added token.
     fn added_token_strings(&self) -> Vec<String> {

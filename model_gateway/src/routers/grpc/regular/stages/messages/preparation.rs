@@ -61,7 +61,7 @@ impl MessagePreparationStage {
 
         // count_tokens shares the narrowed chat tools so both render the same prompt; the parsers
         // read all tools from the spec.
-        let spec = Box::new(MessagesResponseSpec::with_tools(
+        let mut spec = Box::new(MessagesResponseSpec::with_tools(
             request,
             ctx.state.messages_tools.clone(),
         ));
@@ -177,10 +177,13 @@ impl MessagePreparationStage {
                 )
         };
 
+        ctx.state.response.next_turn_stop =
+            processed_messages.next_turn_stop(tokenizer.as_ref(), false);
+        spec.stop_token_ids = ctx.state.response.next_turn_stop.map(|id| vec![id]);
         let stop_decoder = utils::create_stop_decoder(
             &tokenizer,
             spec.stop_sequences.as_ref(),
-            None, // no stop_token_ids in Messages API
+            spec.stop_token_ids.as_ref(),
             skip_special_tokens,
             false, // no_stop_trim default
             false, // ignore_eos — not available in Messages API

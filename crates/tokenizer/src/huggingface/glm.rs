@@ -1111,26 +1111,25 @@ mod tests {
         );
     }
 
-    /// GLM-4 models open `<|assistant|>` between the tool calls of one output.
+    /// GLM-4-0414 (`glm4`) opens `<|assistant|>` between the tool calls of one output. No answer of
+    /// a `glm4_moe` checkpoint is known to run on.
     #[test]
-    fn another_assistant_turn_ends_the_output_of_glm_5_but_not_of_glm_4() {
-        for (model_type, architecture, ends) in [
+    fn glm_5_but_not_glm_4_names_the_token_of_another_assistant_turn() {
+        for (model_type, architecture, named) in [
             ("glm_moe_dsa", "GlmMoeDsaForCausalLM", true),
             ("glm5_next", "Glm5NextForConditionalGeneration", true),
             ("glm_loop", "GlmLoopForConditionalGeneration", true),
             ("glm4", "Glm4ForCausalLM", false),
             ("glm4_moe", "Glm4MoeForCausalLM", false),
         ] {
-            let config = serde_json::json!({
-                "model_type": model_type, "architectures": [architecture], "eos_token_id": 7,
-            });
+            let config =
+                serde_json::json!({"model_type": model_type, "architectures": [architecture]});
             let tok = flash_tokenizer_with(FlashFixture {
                 config: Some(&config.to_string()),
                 ..Default::default()
             });
-            let mut expected = vec![7];
-            expected.extend(ends.then(|| tok.token_to_id("<|assistant|>").unwrap()));
-            assert_eq!(tok.eos_token_ids(), expected, "{model_type}");
+            let opener = tok.token_to_id("<|assistant|>").filter(|_| named);
+            assert_eq!(tok.next_turn_token_id(), opener, "{model_type}");
         }
     }
 

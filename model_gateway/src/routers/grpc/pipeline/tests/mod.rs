@@ -145,6 +145,9 @@ struct GatedScheduler {
     seen_mm_placeholders: Arc<Mutex<Vec<PlaceholderRanges>>>,
     seen_request_ids: Arc<Mutex<Vec<String>>>,
     seen_stops: Arc<Mutex<Vec<Vec<String>>>>,
+    seen_stop_token_ids: Arc<Mutex<Vec<Vec<u32>>>>,
+    /// What every call answers; token 100 when `None`.
+    output_ids: Option<Vec<u32>>,
     seen_logit_bias: Arc<Mutex<Vec<ReceivedBias>>>,
     aborted_request_ids: Arc<Mutex<Vec<String>>>,
 }
@@ -163,15 +166,17 @@ fn generate_frames(
     request_id: &str,
     prompt_tokens: u32,
     cached_tokens: u32,
+    output_ids: Vec<u32>,
 ) -> Vec<Result<ts::GenerateResponse, Status>> {
     use ts::generate_response::Response as GenResp;
+    let completion_tokens = output_ids.len() as u32;
     vec![
         Ok(ts::GenerateResponse {
             request_id: request_id.to_string(),
             response: Some(GenResp::Chunk(ts::GenerateStreamChunk {
-                token_ids: vec![100],
+                token_ids: output_ids.clone(),
                 prompt_tokens,
-                completion_tokens: 1,
+                completion_tokens,
                 cached_tokens,
                 output_logprobs: None,
                 index: 0,
@@ -181,10 +186,10 @@ fn generate_frames(
         Ok(ts::GenerateResponse {
             request_id: request_id.to_string(),
             response: Some(GenResp::Complete(ts::GenerateComplete {
-                output_ids: vec![100],
+                output_ids,
                 finish_reason: "stop".to_string(),
                 prompt_tokens,
-                completion_tokens: 1,
+                completion_tokens,
                 cached_tokens,
                 output_logprobs: None,
                 matched_stop: None,
@@ -253,6 +258,16 @@ impl TokenSpeedScheduler for GatedScheduler {
                     .sampling_params
                     .as_ref()
                     .map(|params| params.stop.clone())
+                    .unwrap_or_default(),
+            );
+        self.seen_stop_token_ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(
+                request
+                    .sampling_params
+                    .as_ref()
+                    .map(|params| params.stop_token_ids.clone())
                     .unwrap_or_default(),
             );
         self.seen_logit_bias
@@ -337,11 +352,12 @@ impl TokenSpeedScheduler for GatedScheduler {
         let hold_after_first = self.hold_after_first;
         let gate_after_first = self.gate_after_first.clone();
         let cached = self.cached;
+        let output_ids = self.output_ids.clone().unwrap_or_else(|| vec![100]);
         tokio::spawn(async move {
             if let Some(probe) = probe {
                 Self::await_probe(&probe, &released).await;
             }
-            for (index, frame) in generate_frames(&request_id, prompt_tokens, cached)
+            for (index, frame) in generate_frames(&request_id, prompt_tokens, cached, output_ids)
                 .into_iter()
                 .enumerate()
             {

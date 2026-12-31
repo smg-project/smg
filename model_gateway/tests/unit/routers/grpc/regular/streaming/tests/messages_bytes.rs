@@ -117,6 +117,7 @@ async fn stream_bytes(scenario: &MessagesScenario) -> Vec<u8> {
             Vec::new().into()
         },
         stop_sequences: None,
+        stop_token_ids: None,
         symphony: Assignment {
             format: if scenario.qwen_framing || scenario.thinking {
                 Table::Qwen3.shared()

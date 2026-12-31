@@ -304,10 +304,14 @@ pub(crate) async fn prepare_chat_like(
             preserve_reasoning_special_tokens,
         );
 
+        ctx.state.response.next_turn_stop =
+            processed_messages.next_turn_stop(tokenizer.as_ref(), request.ignore_eos);
+        let mut stop_token_ids = request.stop_token_ids.clone().unwrap_or_default();
+        stop_token_ids.extend(ctx.state.response.next_turn_stop);
         let stop_decoder = utils::create_stop_decoder(
             &tokenizer,
             request.stop.as_ref(),
-            request.stop_token_ids.as_ref(),
+            Some(&stop_token_ids),
             skip_special_tokens,
             request.no_stop_trim,
             request.ignore_eos,

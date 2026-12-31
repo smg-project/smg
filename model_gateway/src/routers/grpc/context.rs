@@ -1020,6 +1020,10 @@ pub(crate) struct ResponseState {
 
     pub router_stop_obligations: Vec<String>,
 
+    /// `ProcessedMessages::next_turn_stop`, sent to the engine beside the request's own stop token
+    /// ids.
+    pub next_turn_stop: Option<u32>,
+
     /// Stored here because `PreparationOutput` is consumed by request building before response
     /// processing runs.
     pub skip_special_tokens: Option<bool>,

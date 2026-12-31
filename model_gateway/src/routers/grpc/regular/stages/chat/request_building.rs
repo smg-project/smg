@@ -223,6 +223,9 @@ impl ChatRequestBuildingStage {
         spec.image_tokens = image_tokens;
         spec.stop_rest.clone_from(&ctx.state.response.stop_rest);
         spec.engine_stop_ids = engine_stop_ids;
+        spec.stop_token_ids
+            .get_or_insert_default()
+            .extend(ctx.state.response.next_turn_stop);
 
         Ok(BuildOutput {
             plan,

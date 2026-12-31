@@ -486,6 +486,104 @@ async fn glm53_flash_continues_an_answer_after_a_literal_think_opener() {
     );
 }
 
+/// `<|assistant|>` ends an answer whose turn the prompt opened, and begins one whose turn it did not.
+#[tokio::test]
+async fn glm53_flash_ends_an_answer_where_the_model_opens_another_turn() {
+    use serde_json::json;
+
+    const TURN: u32 = 101;
+    let prefilled =
+        json!([{"role": "user", "content": "hi"}, {"role": "assistant", "content": "a"}]);
+    let cases = [
+        (Endpoint::Chat, json!({}), vec![1, TURN, 2], true),
+        (Endpoint::Messages, json!({}), vec![1, TURN, 2], true),
+        (
+            Endpoint::Chat,
+            json!({"messages": prefilled, "continue_final_message": true, "add_generation_prompt": false}),
+            vec![1, TURN, 2],
+            true,
+        ),
+        (
+            Endpoint::Chat,
+            json!({"add_generation_prompt": false}),
+            vec![TURN, 1, 2],
+            false,
+        ),
+        (
+            Endpoint::Chat,
+            json!({"ignore_eos": true}),
+            vec![1, TURN, 2],
+            false,
+        ),
+    ];
+    for ((endpoint, extra, output_ids, ends), stream) in cases
+        .into_iter()
+        .flat_map(|case| [(case.clone(), false), (case, true)])
+    {
+        let scheduler = GatedScheduler {
+            output_ids: Some(output_ids),
+            ..Default::default()
+        };
+        let seen_stops = Arc::clone(&scheduler.seen_stop_token_ids);
+        let port = spawn_stub(scheduler).await;
+        let registry = Arc::new(WorkerRegistry::new());
+        register_worker_with_labels(&registry, port, WorkerType::Regular, LANGUAGE_MODEL_ONLY);
+        let deps = PipelineDeps::new(
+            registry.clone(),
+            placing_by("random"),
+            None,
+            None,
+            Duration::from_secs(60),
+        );
+        let pipeline = RequestPipeline::build(endpoint, Mode::Regular, &deps).unwrap();
+        let components = glm53_checkpoint_components(
+            registry,
+            json!({"model_type":"glm5_next","architectures":["Glm5NextForConditionalGeneration"]}),
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../crates/tokenizer/tests/fixtures/glm53/chat_template_flash.jinja"
+            )),
+        )
+        .await;
+        let mut request = json!({
+            "model": MODEL, "max_tokens": 32, "stream": stream,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let case = request.to_string();
+        let response = if matches!(endpoint, Endpoint::Chat) {
+            chat_response(&pipeline, components, request).await
+        } else {
+            let request: Arc<CreateMessageRequest> =
+                Arc::new(serde_json::from_value(request).unwrap());
+            let tools = MessagesTools::from(&*request);
+            pipeline
+                .execute_messages(
+                    request,
+                    tools,
+                    None,
+                    MODEL.to_string(),
+                    components,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+        };
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(body.contains("token1"), "{case}: {body}");
+        assert_eq!(body.contains("token2"), !ends, "{case}: {body}");
+        let sent: &[u32] = if ends { &[TURN] } else { &[] };
+        assert_eq!(*seen_stops.lock().unwrap(), [sent], "{case}");
+    }
+}
+
 #[tokio::test]
 async fn glm53_flash_tool_reference_reaches_the_prompt() {
     use axum::{body::Body, extract::FromRequest, http::Request};

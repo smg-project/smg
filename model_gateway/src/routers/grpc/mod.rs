@@ -1,4 +1,5 @@
 use axum::response::Response;
+use llm_tokenizer::traits::Tokenizer;
 use openai_protocol::chat::ChatCompletionRequest;
 
 use crate::routers::error;
@@ -88,6 +89,21 @@ pub struct ProcessedMessages {
     pub continued_final_message: bool,
     /// False for a continued message or when the renderer honored a request to omit the header.
     pub generation_prompt: bool,
+}
+
+impl ProcessedMessages {
+    /// Stops the model from running on into another assistant turn. A prompt that opened no turn
+    /// leaves the same token to begin the answer.
+    pub(crate) fn next_turn_stop(
+        &self,
+        tokenizer: &dyn Tokenizer,
+        ignore_eos: bool,
+    ) -> Option<u32> {
+        let turn_is_open = self.generation_prompt || self.continued_final_message;
+        (turn_is_open && !ignore_eos)
+            .then(|| tokenizer.next_turn_token_id())
+            .flatten()
+    }
 }
 
 #[cfg(test)]

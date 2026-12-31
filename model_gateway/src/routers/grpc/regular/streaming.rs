@@ -1986,7 +1986,7 @@ impl StreamingProcessor {
         let guards = body_guards(load_guards, reservation.as_ref());
         let stop_params = (
             messages_request.stop_sequences.take(),
-            None::<Vec<u32>>, // No stop_token_ids in Messages API
+            messages_request.stop_token_ids.take(),
             skip_special_tokens,
             false, // no_stop_trim
             false, // ignore_eos — not available in Messages API

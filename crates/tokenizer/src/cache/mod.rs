@@ -618,6 +618,10 @@ impl Tokenizer for CachedTokenizer {
         self.inner.eos_token_ids()
     }
 
+    fn next_turn_token_id(&self) -> Option<TokenIdType> {
+        self.inner.next_turn_token_id()
+    }
+
     fn max_token_id(&self) -> Option<TokenIdType> {
         self.inner.max_token_id()
     }
