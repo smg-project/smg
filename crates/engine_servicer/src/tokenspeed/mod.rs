@@ -257,6 +257,10 @@ impl WireState for State {
     fn shared(&self) -> &Shared {
         &self.shared
     }
+
+    fn kv_events_service(&self) -> Option<&'static str> {
+        Some(SERVICE_NAME)
+    }
 }
 
 impl State {

@@ -9,7 +9,7 @@ use prost::{
     Message,
 };
 use smg_grpc_client::common_proto::{
-    kv_cache_event, KvBlock, KvBlocksStored, KvCacheEvent, KvEventBatch,
+    kv_cache_event, EngineLoad, KvBlock, KvBlocksStored, KvCacheEvent, KvEventBatch,
 };
 use tracing::error;
 
@@ -20,9 +20,9 @@ enum Entry {
 
 const ENTRY_OVERHEAD: usize = 96;
 
-/// A relayed batch as the window keeps it: encoded once, decoded by each stream that replays it.
+/// A relayed batch as the window keeps it: encoded once, shared by history and live subscribers.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EncodedBatch(Bytes);
+pub struct EncodedBatch(Bytes, Option<i32>, u64, bool, usize);
 
 impl EncodedBatch {
     /// Encodes `batch` into the bytes the window keeps; call it outside any lock.
@@ -32,28 +32,68 @@ impl EncodedBatch {
         } else {
             batch.encode_to_vec()
         };
-        Self(Bytes::from(bytes))
+        let tail = tail_encoded_len(
+            batch.load.as_ref(),
+            batch.publisher_incarnation,
+            batch.replayed,
+        )
+        .1;
+        let body_len = bytes.len() - tail;
+        Self(
+            Bytes::from(bytes),
+            batch.dp_rank,
+            batch.sequence_number,
+            batch.replayed,
+            body_len,
+        )
     }
 
     fn len(&self) -> usize {
         self.0.len()
     }
 
-    /// The batch. `None` for bytes that do not decode: this module encoded them itself, so that
-    /// is a defect, logged; the stream passes the slot over as it passes a hole.
-    pub(crate) fn decode(&self) -> Option<KvEventBatch> {
-        match KvEventBatch::decode(self.0.as_ref()) {
+    pub(crate) fn meta(&self) -> (Option<i32>, u64, bool) {
+        (self.1, self.2, self.3)
+    }
+
+    /// Shared encoded fields 1..=7 without per-stream tail fields (8..=10).
+    pub(crate) fn wire_bytes(self) -> Bytes {
+        let mut bytes = self.0;
+        bytes.truncate(self.4);
+        bytes
+    }
+
+    /// Decodes `bytes` into a `KvEventBatch`, logging and returning `None` on corruption.
+    pub(crate) fn decode_bytes(bytes: &[u8]) -> Option<KvEventBatch> {
+        match KvEventBatch::decode(bytes) {
             Ok(batch) => Some(batch),
             Err(error) => {
                 error!(
                     %error,
-                    bytes = self.0.len(),
+                    bytes = bytes.len(),
                     "a KV-event batch kept by the history does not decode"
                 );
                 None
             }
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn decode(&self) -> Option<KvEventBatch> {
+        Self::decode_bytes(self.0.as_ref())
+    }
+}
+
+pub(crate) fn tail_encoded_len(
+    load: Option<&EngineLoad>,
+    inc: u64,
+    replayed: bool,
+) -> (Option<usize>, usize) {
+    let load_len = load.map(Message::encoded_len);
+    let total = load_len.map_or(0, |n| key_len(8) + encoded_len_varint(n as u64) + n)
+        + usize::from(inc != 0) * (key_len(9) + encoded_len_varint(inc))
+        + usize::from(replayed) * (key_len(10) + encoded_len_varint(1));
+    (load_len, total)
 }
 
 fn has_blocks(batch: &KvEventBatch) -> bool {

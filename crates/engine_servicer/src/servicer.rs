@@ -3,6 +3,7 @@
 
 use std::{
     future::Future,
+    pin::Pin,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, OnceLock, PoisonError, RwLock,
@@ -10,24 +11,41 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+use axum::{extract::Request as HttpRequest, response::IntoResponse};
+use bytes::BufMut;
 use engine_zmq_adapter::{is_leftover_handshake_socket, ZmqEngineClient};
 use engine_zmq_client::protocol::handshake::EngineCoreReadyResponse;
 use futures::FutureExt;
+use prost::{
+    encoding::{encode_key, encode_varint, WireType},
+    Message,
+};
+use smg_grpc_client::{
+    codec::{FrameDecoder, SizedProstCodec},
+    common_proto as common,
+};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_stream::{wrappers::TcpListenerStream, Stream, StreamExt};
-use tonic::{service::Routes, transport, Status};
+use tonic::{
+    body::Body,
+    codec::{Codec, EncodeBuf, Encoder},
+    codegen::{http::uri::PathAndQuery, Service},
+    server::{Grpc, ServerStreamingService},
+    service::Routes,
+    transport, Request, Status,
+};
 use tonic_health::pb::health_server::HealthServer;
 use tracing::{info, warn};
 
 use crate::{
     engine_link::{ConnectInputs, EngineLink},
     health::HealthReporter,
-    kv_events::{KvEventRelay, LoadFromState, LoadSource, RankLoads},
+    kv_events::{KvEventRelay, LoadFromState, LoadSource, RankLoads, WireKvEventBatch},
     load_tracker::LoadTracker,
     metrics::{MetricsListener, ServicerMetrics, ServicerState, Snapshot},
     realtime::{RealtimeAccounting, RealtimeAccountingSnapshot},
     requests::RequestRegistry,
-    ServerThread, ServicerConfig, ServicerError, Shutdown, STOP_MARGIN,
+    BoxStream, ServerThread, ServicerConfig, ServicerError, Shutdown, STOP_MARGIN,
 };
 
 #[cfg(test)]
@@ -96,6 +114,11 @@ pub(crate) fn proto_token_ids(ids: &[u32]) -> Vec<i32> {
 
 pub(crate) trait WireState: Send + Sync + 'static {
     fn shared(&self) -> &Shared;
+
+    /// Service name hosting `SubscribeKvEvents` when it differs from the health `service_name`.
+    fn kv_events_service(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// The servicer's own health probe goes into neither the request metrics nor the load tracker.
@@ -523,6 +546,11 @@ impl Server {
             &["", service_name],
             Arc::new(move || health_state.shared().is_serving()),
         );
+        let routes = mount_subscribe_kv_events(
+            routes,
+            state.kv_events_service().unwrap_or(service_name),
+            Arc::clone(state),
+        );
         let kv_relay = shared.kv_relay();
         let silence = config.silence_bounds();
         let ServicerConfig {
@@ -625,6 +653,150 @@ impl Server {
         }
         stopped
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct KvEventCodec;
+
+impl Codec for KvEventCodec {
+    type Encode = WireKvEventBatch;
+    type Decode = common::SubscribeKvEventsRequest;
+    type Encoder = KvEventEncoder;
+    type Decoder = FrameDecoder<common::SubscribeKvEventsRequest>;
+
+    fn encoder(&mut self) -> Self::Encoder {
+        KvEventEncoder
+    }
+
+    fn decoder(&mut self) -> Self::Decoder {
+        Default::default()
+    }
+}
+
+/// Encode `item` into `buf` after a single exact `reserve`.
+pub(crate) fn write_wire_batch<B: BufMut>(
+    item: WireKvEventBatch,
+    buf: &mut B,
+    reserve: impl FnOnce(&mut B, usize),
+) {
+    match item {
+        WireKvEventBatch::PreEncoded(bytes, load, inc, replayed) => {
+            let (load_len, tail) =
+                crate::kv_history::tail_encoded_len(load.as_ref(), inc, replayed);
+            reserve(buf, bytes.len() + tail);
+            buf.put_slice(&bytes);
+            if let (Some(record), Some(len)) = (load, load_len) {
+                encode_key(8, WireType::LengthDelimited, buf);
+                encode_varint(len as u64, buf);
+                record.encode_raw(buf);
+            }
+            if inc != 0 {
+                encode_key(9, WireType::Varint, buf);
+                encode_varint(inc, buf);
+            }
+            if replayed {
+                encode_key(10, WireType::Varint, buf);
+                encode_varint(1, buf);
+            }
+        }
+        WireKvEventBatch::Batch(batch) => {
+            reserve(buf, batch.encoded_len());
+            batch.encode_raw(buf);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct KvEventEncoder;
+
+impl Encoder for KvEventEncoder {
+    type Item = WireKvEventBatch;
+    type Error = Status;
+
+    fn encode(&mut self, item: Self::Item, buf: &mut EncodeBuf<'_>) -> Result<(), Status> {
+        write_wire_batch(item, buf, EncodeBuf::reserve);
+        Ok(())
+    }
+}
+
+struct SubscribeKvEventsMethod<S>(Arc<S>, Arc<KvEventRelay>, axum::Router, PathAndQuery);
+
+impl<S: WireState + RankLoads> ServerStreamingService<common::SubscribeKvEventsRequest>
+    for SubscribeKvEventsMethod<S>
+{
+    type Response = WireKvEventBatch;
+    type ResponseStream = BoxStream<WireKvEventBatch>;
+    type Future =
+        Pin<Box<dyn Future<Output = Result<tonic::Response<Self::ResponseStream>, Status>> + Send>>;
+
+    fn call(&mut self, request: Request<common::SubscribeKvEventsRequest>) -> Self::Future {
+        let (state, relay, fallback, path) = (
+            Arc::clone(&self.0),
+            Arc::clone(&self.1),
+            self.2.clone(),
+            self.3.clone(),
+        );
+        Box::pin(async move {
+            state.shared().serving_engine()?;
+            if request.get_ref().loads_only {
+                let mut client = tonic::client::Grpc::new(fallback)
+                    .max_decoding_message_size(usize::MAX)
+                    .max_encoding_message_size(usize::MAX);
+                let Ok(()) = client.ready().await;
+                let stream = client
+                    .server_streaming(request, path, SizedProstCodec::default())
+                    .await?
+                    .into_inner()
+                    .map(|item| item.map(WireKvEventBatch::Batch));
+                return Ok(tonic::Response::new(
+                    Box::pin(stream) as Self::ResponseStream
+                ));
+            }
+            relay
+                .subscribe_wire(request.into_inner())
+                .map(tonic::Response::new)
+        })
+    }
+}
+
+/// Mount `/{service_name}/SubscribeKvEvents` with [`KvEventCodec`] to share pre-encoded batches,
+/// falling back to the tonic service for `loads_only`, pending, or disabled relays.
+fn mount_subscribe_kv_events<S: WireState + RankLoads>(
+    routes: Routes,
+    service_name: &str,
+    state: Arc<S>,
+) -> Routes {
+    let route_path = format!("/{service_name}/SubscribeKvEvents");
+    let Ok(path) = PathAndQuery::try_from(route_path.as_str()) else {
+        return routes;
+    };
+    let fallback = routes.clone().into_axum_router();
+    let router = routes.into_axum_router().route(
+        &route_path,
+        axum::routing::any(move |req: HttpRequest| {
+            let (state, mut fallback, path) = (Arc::clone(&state), fallback.clone(), path.clone());
+            async move {
+                let KvRelayState::Ready(relay) = state.shared().kv_relay_state() else {
+                    let Ok(()) = std::future::poll_fn(|cx| {
+                        <axum::Router as Service<HttpRequest>>::poll_ready(&mut fallback, cx)
+                    })
+                    .await;
+                    let Ok(response) = fallback.call(req).await;
+                    return response;
+                };
+                Grpc::new(KvEventCodec)
+                    .max_decoding_message_size(usize::MAX)
+                    .max_encoding_message_size(usize::MAX)
+                    .server_streaming(
+                        SubscribeKvEventsMethod(state, relay, fallback, path),
+                        req.map(Body::new),
+                    )
+                    .await
+                    .into_response()
+            }
+        }),
+    );
+    Routes::from(router)
 }
 
 #[cfg(test)]

@@ -849,12 +849,27 @@ fn load_slot(source: Option<Arc<dyn LoadSource>>) -> (Arc<LoadSourceSlot>, watch
     (slot, installed)
 }
 
+fn wire_to_batch(wire: WireKvEventBatch) -> common::KvEventBatch {
+    match wire {
+        WireKvEventBatch::Batch(batch) => batch,
+        WireKvEventBatch::PreEncoded(bytes, load, inc, replayed) => {
+            let mut batch = EncodedBatch::decode_bytes(&bytes).expect("decodes");
+            batch.load = load;
+            batch.publisher_incarnation = inc;
+            batch.replayed = replayed;
+            batch
+        }
+    }
+}
+
 async fn next_batch(subscriber: &mut Subscriber) -> common::KvEventBatch {
-    timeout(Duration::from_secs(10), subscriber.next())
-        .await
-        .expect("subscriber yielded in time")
-        .expect("stream open")
-        .expect("a batch")
+    wire_to_batch(
+        timeout(Duration::from_secs(10), subscriber.next())
+            .await
+            .expect("subscriber yielded in time")
+            .expect("stream open")
+            .expect("a batch"),
+    )
 }
 
 // Its name sorts early: without this guard most stream tests spin and hold every test thread.
@@ -1035,7 +1050,7 @@ async fn subscriber_stamped_rate_limits_and_reused_tick_sleep_fires() {
             dp_rank: Some(0),
             ..Default::default()
         };
-        let _ = tx.send(Live::Batch(Arc::new(LiveBatch::new(batch, 1))));
+        let _ = tx.send(Live::Batch(EncodedBatch::new(&batch)));
     };
 
     send(1);
@@ -1180,7 +1195,7 @@ async fn suppressed_final_batch_schedules_trailing_refresh_cancelled_by_newer_st
             dp_rank: Some(0),
             ..Default::default()
         };
-        let _ = tx.send(Live::Batch(Arc::new(LiveBatch::new(batch, 1))));
+        let _ = tx.send(Live::Batch(EncodedBatch::new(&batch)));
     };
 
     // Steady 12 ms batches stamp on event batches without racing a trailing refresh.
@@ -1388,7 +1403,7 @@ async fn slow_if_changed_read_crossing_max_gap_stamps_instead_of_suppressing() {
             dp_rank: Some(0),
             ..Default::default()
         };
-        let _ = tx.send(Live::Batch(Arc::new(LiveBatch::new(batch, 1))));
+        let _ = tx.send(Live::Batch(EncodedBatch::new(&batch)));
     };
 
     send(1);
@@ -1497,7 +1512,7 @@ async fn overdue_trailing_refresh_runs_before_routine_tick_heartbeat_on_late_wak
             dp_rank: Some(rank),
             ..Default::default()
         };
-        let _ = tx.send(Live::Batch(Arc::new(LiveBatch::new(batch, 1))));
+        let _ = tx.send(Live::Batch(EncodedBatch::new(&batch)));
     };
 
     send(0, 1);
@@ -1656,7 +1671,7 @@ async fn coincident_trailing_refresh_and_tick_do_not_duplicate_rank_on_concurren
             dp_rank: Some(rank),
             ..Default::default()
         };
-        let _ = tx.send(Live::Batch(Arc::new(LiveBatch::new(batch, 1))));
+        let _ = tx.send(Live::Batch(EncodedBatch::new(&batch)));
     };
 
     send(0, 1);
@@ -1774,7 +1789,7 @@ async fn busy_rank_trailing_refreshes_cannot_starve_overdue_routine_load_tick() 
             dp_rank: Some(rank),
             ..Default::default()
         };
-        let _ = tx.send(Live::Batch(Arc::new(LiveBatch::new(batch, 1))));
+        let _ = tx.send(Live::Batch(EncodedBatch::new(&batch)));
     };
 
     send(0, 1);
@@ -1958,7 +1973,7 @@ async fn unavailable_load_sample_retries_trailing_refresh_without_spinning() {
             dp_rank: Some(rank),
             ..Default::default()
         };
-        let _ = tx.send(Live::Batch(Arc::new(LiveBatch::new(batch, 1))));
+        let _ = tx.send(Live::Batch(EncodedBatch::new(&batch)));
     };
 
     send(0, 1);
@@ -2310,7 +2325,7 @@ async fn overdue_trailing_refresh_preempts_another_ranks_live_batch_under_backpr
             dp_rank: Some(rank),
             ..Default::default()
         };
-        let _ = tx.send(Live::Batch(Arc::new(LiveBatch::new(batch, 1))));
+        let _ = tx.send(Live::Batch(EncodedBatch::new(&batch)));
     };
 
     let mut seq0 = 0u64;
@@ -2485,7 +2500,7 @@ async fn slow_load_read_defers_batch_for_another_ranks_overdue_refresh() {
             dp_rank: Some(rank),
             ..Default::default()
         };
-        let _ = tx.send(Live::Batch(Arc::new(LiveBatch::new(batch, 1))));
+        let _ = tx.send(Live::Batch(EncodedBatch::new(&batch)));
     };
     let encoded = |rank: i32, seq: u64| {
         EncodedBatch::new(&common::KvEventBatch {
@@ -2830,7 +2845,7 @@ async fn rate_limited_stamps_and_trailing_refreshes_preserve_age_ms() {
             dp_rank: Some(rank),
             ..Default::default()
         };
-        let _ = tx.send(Live::Batch(Arc::new(LiveBatch::new(batch, 1))));
+        let _ = tx.send(Live::Batch(EncodedBatch::new(&batch)));
     };
     let set_measured = |at: tokio::time::Instant| {
         *source
@@ -4295,13 +4310,10 @@ async fn start_rank_lab(ranks: i32, history_batches: usize) -> RankLab {
 }
 
 fn emit_batch(relay: &KvEventRelay, batch: &common::KvEventBatch) {
+    let encoded = EncodedBatch::new(batch);
     relay.preload([batch.clone()]);
-    let receivers = relay.live.receiver_count();
-    if receivers > 0 {
-        let _ = relay.live.send(Live::Batch(Arc::new(LiveBatch::new(
-            batch.clone(),
-            receivers,
-        ))));
+    if relay.live.receiver_count() > 0 {
+        let _ = relay.live.send(Live::Batch(encoded));
     }
 }
 
@@ -7566,17 +7578,10 @@ async fn buffered_due_rank_age_excludes_earlier_rank_read_time() {
         yield_before_next: false,
         has_unstamped_buffered: false,
     };
-    let Stamped::Ready(first_evt) = evt_sub
-        .stamped(common::KvEventBatch {
-            sequence_number: 1,
-            dp_rank: Some(0),
-            ..Default::default()
-        })
-        .await
-    else {
+    let Stamped::Ready(first_load) = evt_sub.stamp_rank(Some(0)).await else {
         panic!("single-rank event should not defer");
     };
-    assert!(first_evt.load.is_some());
+    assert!(first_load.is_some());
     assert_eq!(
         evt_sub.clocks[0].stamp_gate(t_evt + Duration::from_millis(95)),
         StampGate::Skip,
@@ -8049,20 +8054,9 @@ async fn tonic_encode_body_flushes_unstamped_batches_before_due_load_only_record
     use bytes::{Buf as _, Bytes};
     use prost::Message as _;
     use tonic::{
-        codec::{EncodeBody, EncodeBuf, Encoder, SingleMessageCompressionOverride},
+        codec::{EncodeBody, SingleMessageCompressionOverride},
         codegen::Body as _,
     };
-
-    struct BatchEncoder;
-    impl Encoder for BatchEncoder {
-        type Item = common::KvEventBatch;
-        type Error = Status;
-
-        fn encode(&mut self, item: Self::Item, dst: &mut EncodeBuf<'_>) -> Result<(), Self::Error> {
-            item.encode(dst)
-                .map_err(|err| Status::internal(err.to_string()))
-        }
-    }
 
     fn decode_frame(mut frame: Bytes) -> Vec<common::KvEventBatch> {
         let mut batches = Vec::new();
@@ -8164,18 +8158,19 @@ async fn tonic_encode_body_flushes_unstamped_batches_before_due_load_only_record
         has_unstamped_buffered: false,
     };
     tick_sub.clocks[1].sent(&common::EngineLoad::default(), None, t0);
-    let tick_stream: BoxStream<common::KvEventBatch> =
+    let tick_stream: BoxStream<WireKvEventBatch> =
         Box::pin(stream::unfold(tick_sub, |mut sub| async move {
             sub.next().await.map(|item| (item, sub))
         }));
-    let mut tick_body: Pin<Box<EncodeBody<BatchEncoder, BoxStream<common::KvEventBatch>>>> =
-        Box::pin(EncodeBody::new_server(
-            BatchEncoder,
-            tick_stream,
-            None,
-            SingleMessageCompressionOverride::default(),
-            None,
-        ));
+    let mut tick_body: Pin<
+        Box<EncodeBody<crate::servicer::KvEventEncoder, BoxStream<WireKvEventBatch>>>,
+    > = Box::pin(EncodeBody::new_server(
+        crate::servicer::KvEventEncoder,
+        tick_stream,
+        None,
+        SingleMessageCompressionOverride::default(),
+        None,
+    ));
 
     let t1 = decode_frame(
         poll_fn(|cx| tick_body.as_mut().poll_frame(cx))
@@ -8254,26 +8249,31 @@ async fn tonic_encode_body_flushes_unstamped_batches_before_due_load_only_record
         .await
         .expect("suppressed batch")
         .expect("suppressed ok");
+    let suppressed_decoded = wire_to_batch(suppressed.clone());
     assert_eq!(
-        (suppressed.dp_rank, suppressed.sequence_number),
+        (
+            suppressed_decoded.dp_rank,
+            suppressed_decoded.sequence_number
+        ),
         (Some(0), 2)
     );
-    assert!(suppressed.load.is_none());
+    assert!(suppressed_decoded.load.is_none());
     assert!(refresh_sub.has_unstamped_buffered);
     tokio::time::advance(Duration::from_millis(20)).await;
-    let refresh_stream: BoxStream<common::KvEventBatch> = Box::pin(
+    let refresh_stream: BoxStream<WireKvEventBatch> = Box::pin(
         stream::iter([Ok(suppressed)]).chain(stream::unfold(refresh_sub, |mut sub| async move {
             sub.next().await.map(|item| (item, sub))
         })),
     );
-    let mut refresh_body: Pin<Box<EncodeBody<BatchEncoder, BoxStream<common::KvEventBatch>>>> =
-        Box::pin(EncodeBody::new_server(
-            BatchEncoder,
-            refresh_stream,
-            None,
-            SingleMessageCompressionOverride::default(),
-            None,
-        ));
+    let mut refresh_body: Pin<
+        Box<EncodeBody<crate::servicer::KvEventEncoder, BoxStream<WireKvEventBatch>>>,
+    > = Box::pin(EncodeBody::new_server(
+        crate::servicer::KvEventEncoder,
+        refresh_stream,
+        None,
+        SingleMessageCompressionOverride::default(),
+        None,
+    ));
 
     let r1 = decode_frame(
         poll_fn(|cx| refresh_body.as_mut().poll_frame(cx))
@@ -11432,4 +11432,950 @@ async fn in_process_transport_with_small_live_capacity_triggers_lag_refill() {
 
     assert!(run_burst(Some(2)).await >= 1);
     assert_eq!(run_burst(None).await, 0);
+}
+
+async fn read_wire(stream: &mut BoxStream<WireKvEventBatch>) -> WireKvEventBatch {
+    use prost::Message;
+
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let item = stream
+                .next()
+                .await
+                .expect("wire stream open")
+                .expect("wire batch ok");
+            if let WireKvEventBatch::Batch(ref batch) = item {
+                if load_only_marker(batch) {
+                    let encoded = encode_wire(item);
+                    let decoded =
+                        common::KvEventBatch::decode(encoded.as_slice()).expect("decodes");
+                    assert_eq!(encoded, decoded.encode_to_vec());
+                    continue;
+                }
+            }
+            return item;
+        }
+    })
+    .await
+    .expect("wire batch in time")
+}
+
+fn encode_wire(item: WireKvEventBatch) -> Vec<u8> {
+    let mut buf = bytes::BytesMut::new();
+    let mut reserved = None;
+    crate::servicer::write_wire_batch(item, &mut buf, |buf, len| {
+        reserved = Some(len);
+        buf.reserve(len);
+    });
+    assert_eq!(
+        reserved,
+        Some(buf.len()),
+        "write_wire_batch must reserve the exact encoded length"
+    );
+    buf.to_vec()
+}
+
+#[test]
+fn wire_codec_matches_prost_encoding_byte_for_byte() {
+    use prost::Message;
+
+    let rich_load = common::EngineLoad {
+        running_requests: 5,
+        waiting_requests: 2,
+        waiting_uncached_tokens: Some(128),
+        token_usage: 0.42,
+        active_token_usage: Some(0.31),
+        gen_throughput: 912.5,
+        max_running_requests: 256,
+        age_ms: 4,
+        sample: 77,
+        load_only: false,
+        cache_hit_rate: Some(0.8),
+        num_used_tokens: Some(4096),
+        max_total_num_tokens: Some(65536),
+        engine_silence_ms: Some(12),
+        engine_reports_steps: Some(true),
+        prefill_pending_tokens: Some(64),
+        prefill_throughput: Some(2048.0),
+        num_resident_tokens: Some(8192),
+        values: vec![common::NamedValue {
+            name: "kv_used".to_string(),
+            unit: "tokens".to_string(),
+            value: 4096.0,
+            age_ms: Some(1),
+        }],
+        dp_rank_count: Some(2),
+        estimated_running_prefill_tokens: Some(32.0),
+        estimated_prefill_token_rate: Some(512.0),
+        ..Default::default()
+    };
+
+    let with_blocks = common::KvEventBatch {
+        sequence_number: 42,
+        timestamp: 1_700_000_123.5,
+        events: vec![
+            common::KvCacheEvent {
+                event_id: 1,
+                data: Some(kv_cache_event::Data::Cleared(common::KvCacheCleared {
+                    ownership: Some("engine".to_string()),
+                })),
+            },
+            common::KvCacheEvent {
+                event_id: 2,
+                data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
+                    blocks: vec![common::KvBlock {
+                        block_hash: 99,
+                        token_ids: vec![1, 2, 3, 4, 16384, 2_097_152],
+                        block_size: 6,
+                        lora_id: Some(7),
+                        cache_level: Some(0),
+                        extra_keys: vec![common::KvBlockExtraKey {
+                            key: Some(common::kv_block_extra_key::Key::Text("salt-a".to_string())),
+                        }],
+                    }],
+                    parent_block_hash: Some(98),
+                    tier: Some(KvCacheTier::Device as i32),
+                    medium: Some("GPU".to_string()),
+                    group_idx: Some(0),
+                    kv_cache_spec_kind: Some("full_attention".to_string()),
+                    locality: Some(KvCacheLocality::Local as i32),
+                    ownership: Some("engine".to_string()),
+                    ..Default::default()
+                })),
+            },
+            common::KvCacheEvent {
+                event_id: 3,
+                data: Some(kv_cache_event::Data::Removed(common::KvBlocksRemoved {
+                    block_hashes: vec![98],
+                    tier: Some(KvCacheTier::Device as i32),
+                    medium: Some("GPU".to_string()),
+                    ..Default::default()
+                })),
+            },
+        ],
+        dp_rank: Some(1),
+        snapshot: Some(common::KvSnapshotChunk {
+            index: 0,
+            count: 2,
+            blocks: 1,
+            unknown_before: 0,
+        }),
+        load: None,
+        publisher_incarnation: 0,
+        replayed: false,
+    };
+
+    let without_blocks = common::KvEventBatch {
+        sequence_number: 7,
+        timestamp: 1_700_000_001.25,
+        events: vec![common::KvCacheEvent {
+            event_id: 1,
+            data: Some(kv_cache_event::Data::Cleared(common::KvCacheCleared {
+                ownership: Some("engine".to_string()),
+            })),
+        }],
+        dp_rank: Some(0),
+        snapshot: None,
+        load: None,
+        publisher_incarnation: 0,
+        replayed: false,
+    };
+
+    let loads = [None, Some(common::EngineLoad::default()), Some(rich_load)];
+    for base in [&with_blocks, &without_blocks] {
+        // Test both clean inputs and inputs that already carried tail fields 8..=10.
+        let seeded_with_tail = common::KvEventBatch {
+            load: loads[2].clone(),
+            publisher_incarnation: 999,
+            replayed: true,
+            ..base.clone()
+        };
+        for encoded_source in [base, &seeded_with_tail] {
+            for load in &loads {
+                for incarnation in [0u64, 1, 77, u64::MAX] {
+                    for replayed in [false, true] {
+                        let expected_batch = common::KvEventBatch {
+                            load: load.clone(),
+                            publisher_incarnation: incarnation,
+                            replayed,
+                            ..base.clone()
+                        };
+                        let expected_bytes = expected_batch.encode_to_vec();
+                        let wire_bytes = encode_wire(WireKvEventBatch::PreEncoded(
+                            EncodedBatch::new(encoded_source).wire_bytes(),
+                            load.clone(),
+                            incarnation,
+                            replayed,
+                        ));
+                        assert_eq!(wire_bytes, expected_bytes);
+                        assert_eq!(
+                            common::KvEventBatch::decode(wire_bytes.as_slice()).expect("decodes"),
+                            expected_batch
+                        );
+                        let full_bytes = encode_wire(WireKvEventBatch::Batch(expected_batch));
+                        assert_eq!(full_bytes, expected_bytes);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn wire_stream_shares_one_buffer_and_releases_when_last_subscriber_drops() {
+    let loads = StubLoads::new(3, 1);
+    LIVE_CHANNEL_FOR_TEST.with(|cap| cap.set(2));
+    let mut lab = start_lab_with_loads_at(
+        Arc::clone(&loads),
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        false,
+    )
+    .await;
+    LIVE_CHANNEL_FOR_TEST.with(|cap| cap.set(LIVE_CHANNEL));
+    {
+        let mut rank = lab.relay.shared.rank(0);
+        rank.history = History::new(2, usize::MAX);
+    }
+    lab.prime().await;
+    lab.publish(1, &store_payload(2.0, &[10, 11], None)).await;
+    wait_relayed(&lab.relay, 2).await;
+
+    let mut streams: Vec<_> = (0..4)
+        .map(|_| {
+            lab.relay
+                .subscribe_wire(common::SubscribeKvEventsRequest::default())
+                .expect("subscribed")
+        })
+        .collect();
+
+    let mut seq0_held = Vec::new();
+    for expected_seq in 0..=1u64 {
+        let mut ptr_and_len = None;
+        for (sub_idx, stream) in streams.iter_mut().enumerate() {
+            let WireKvEventBatch::PreEncoded(bytes, _, publisher_incarnation, replayed) =
+                read_wire(stream).await
+            else {
+                panic!("expected pre-encoded history batch");
+            };
+            let current = (bytes.as_ptr(), bytes.len());
+            if let Some(first) = ptr_and_len {
+                assert_eq!(
+                    current, first,
+                    "subscriber {sub_idx} must share the exact history buffer for seq {expected_seq}"
+                );
+            } else {
+                ptr_and_len = Some(current);
+            }
+            assert_ne!(publisher_incarnation, 0);
+            assert!(replayed, "history catch-up batch at join must set replayed");
+            let decoded = EncodedBatch::decode_bytes(&bytes).expect("decodes");
+            assert_eq!(decoded.sequence_number, expected_seq);
+            assert_eq!(decoded.load, None);
+            if expected_seq == 0 {
+                seq0_held.push(bytes);
+            }
+        }
+    }
+
+    // Publish 4 more batches so seq 0 is evicted from both history (cap 2) and live channel (cap 2).
+    for expected_seq in 2..=5u64 {
+        loads.set(expected_seq as u32, 0);
+        lab.publish(
+            expected_seq,
+            &store_payload(
+                expected_seq as f64 + 1.0,
+                &[100 + expected_seq as i64],
+                None,
+            ),
+        )
+        .await;
+        let mut ptr_and_len = None;
+        for (sub_idx, stream) in streams.iter_mut().enumerate() {
+            let WireKvEventBatch::PreEncoded(bytes, _, publisher_incarnation, replayed) =
+                read_wire(stream).await
+            else {
+                panic!("expected pre-encoded live batch");
+            };
+            let current = (bytes.as_ptr(), bytes.len());
+            if let Some(first) = ptr_and_len {
+                assert_eq!(
+                    current, first,
+                    "subscriber {sub_idx} must share the exact live buffer for seq {expected_seq}"
+                );
+            } else {
+                ptr_and_len = Some(current);
+            }
+            assert_ne!(publisher_incarnation, 0);
+            assert!(!replayed);
+            let decoded = EncodedBatch::decode_bytes(&bytes).expect("decodes");
+            assert_eq!(decoded.sequence_number, expected_seq);
+            assert_eq!(
+                stored_hashes(&decoded),
+                vec![(None, vec![100 + expected_seq as i64])]
+            );
+        }
+    }
+
+    // Only the 4 held subscriber references remain for seq 0.
+    assert_eq!(seq0_held.len(), 4);
+    assert!(!seq0_held[0].is_unique());
+    seq0_held.pop();
+    assert!(!seq0_held[0].is_unique());
+    seq0_held.pop();
+    assert!(!seq0_held[0].is_unique());
+    seq0_held.pop();
+    assert!(
+        seq0_held[0].is_unique(),
+        "shared batch buffer must drop to refcount 1 as soon as earlier subscribers finish"
+    );
+}
+
+fn expected_store_batch(
+    seq: u64,
+    event_id: u64,
+    ts: f64,
+    hashes: &[i64],
+    incarnation: u64,
+    replayed: bool,
+    load: Option<common::EngineLoad>,
+) -> common::KvEventBatch {
+    let blocks = hashes
+        .iter()
+        .enumerate()
+        .map(|(i, &block_hash)| common::KvBlock {
+            block_hash,
+            token_ids: vec![(i as u32) * 2, (i as u32) * 2 + 1],
+            block_size: 2,
+            lora_id: None,
+            cache_level: None,
+            extra_keys: Vec::new(),
+        })
+        .collect();
+    common::KvEventBatch {
+        sequence_number: seq,
+        timestamp: ts,
+        events: vec![common::KvCacheEvent {
+            event_id,
+            data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
+                blocks,
+                parent_block_hash: None,
+                tier: Some(KvCacheTier::Device as i32),
+                medium: Some("GPU".to_string()),
+                locality: Some(KvCacheLocality::Local as i32),
+                ..Default::default()
+            })),
+        }],
+        dp_rank: Some(0),
+        snapshot: None,
+        load,
+        publisher_incarnation: incarnation,
+        replayed,
+    }
+}
+
+fn expected_stub_load(sample: u64, running: u32, waiting: u32, age_ms: u32) -> common::EngineLoad {
+    let mut record = common::EngineLoad {
+        running_requests: running,
+        waiting_requests: waiting,
+        waiting_uncached_tokens: Some(4_096),
+        token_usage: 0.25,
+        gen_throughput: 1_200.0,
+        max_running_requests: 64,
+        age_ms,
+        sample,
+        load_only: false,
+        cache_hit_rate: Some(0.5),
+        num_used_tokens: Some(1_024),
+        max_total_num_tokens: Some(4_096),
+        ..Default::default()
+    };
+    if sample > 1 {
+        smg_grpc_client::engine_load::core_only(&mut record);
+    }
+    record
+}
+
+#[tokio::test]
+async fn wire_streams_match_prost_for_1_2_and_8_subscribers_slow_lagged_and_leaving() {
+    use prost::Message;
+
+    for subscribers in [1usize, 2, 8] {
+        LIVE_CHANNEL_FOR_TEST.with(|cap| cap.set(4));
+        let loads = StubLoads::new(4, 1);
+        let mut lab = start_lab_with_loads_at(
+            Arc::clone(&loads),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            false,
+        )
+        .await;
+        LIVE_CHANNEL_FOR_TEST.with(|cap| cap.set(LIVE_CHANNEL));
+
+        // Publish seq 0..=2 with known payloads so every batch is checked against an independent
+        // reference KvEventBatch rather than its own decoded output.
+        for _ in 0..250 {
+            lab.publish(0, &store_payload(1.0, &[10], None)).await;
+            if lab.relay.counts().relayed >= 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(lab.relay.counts().relayed, 1);
+        for seq in 1..=2u64 {
+            lab.publish(
+                seq,
+                &store_payload(seq as f64 + 1.0, &[10 + seq as i64], None),
+            )
+            .await;
+        }
+        wait_relayed(&lab.relay, 3).await;
+        let expected_incarnation = lab.relay.shared.global().incarnation;
+        assert_ne!(expected_incarnation, 0);
+
+        let mut fast: Vec<_> = (0..subscribers)
+            .map(|_| {
+                lab.relay
+                    .subscribe_wire(common::SubscribeKvEventsRequest::default())
+                    .expect("fast subscribe")
+            })
+            .collect();
+        let mut slow = lab
+            .relay
+            .subscribe_wire(common::SubscribeKvEventsRequest::default())
+            .expect("slow subscribe");
+        let mut leaving = Some(
+            lab.relay
+                .subscribe_wire(common::SubscribeKvEventsRequest::default())
+                .expect("leaving subscribe"),
+        );
+
+        let mut fast_samples = vec![0u64; subscribers];
+        let mut slow_samples = 0u64;
+        let mut leaving_samples = 0u64;
+
+        let check_against_reference = |wire: WireKvEventBatch,
+                                       seq: u64,
+                                       ts: f64,
+                                       hashes: &[i64],
+                                       replayed: bool,
+                                       sample_counter: &mut u64,
+                                       must_carry_load: bool|
+         -> *const u8 {
+            let WireKvEventBatch::PreEncoded(ref bytes, ref load, _, _) = wire else {
+                panic!("expected PreEncoded event batch for seq {seq}");
+            };
+            let ptr = bytes.as_ptr();
+            let expected_load = if let Some(actual_load) = load {
+                assert!(actual_load.age_ms <= 5_000, "unexpected queue age");
+                *sample_counter += 1;
+                Some(expected_stub_load(
+                    *sample_counter,
+                    4,
+                    1,
+                    actual_load.age_ms,
+                ))
+            } else {
+                assert!(
+                    !must_carry_load,
+                    "seq {seq} must carry an initial load stamp"
+                );
+                None
+            };
+            let expected = expected_store_batch(
+                seq,
+                seq + 1,
+                ts,
+                hashes,
+                expected_incarnation,
+                replayed,
+                expected_load,
+            );
+            let encoded = encode_wire(wire);
+            assert_eq!(
+                encoded,
+                expected.encode_to_vec(),
+                "wire bytes for seq {seq} must match independent prost reference ({subscribers} subs)"
+            );
+            ptr
+        };
+
+        // Drain initial history 0..=2 on all streams.
+        for seq in 0..=2u64 {
+            let ts = seq as f64 + 1.0;
+            let hashes = [10 + seq as i64];
+            let mut shared_ptr = None;
+            for (idx, stream) in fast.iter_mut().enumerate() {
+                let ptr = check_against_reference(
+                    read_wire(stream).await,
+                    seq,
+                    ts,
+                    &hashes,
+                    true,
+                    &mut fast_samples[idx],
+                    seq == 0,
+                );
+                if let Some(first) = shared_ptr {
+                    assert_eq!(ptr, first);
+                } else {
+                    shared_ptr = Some(ptr);
+                }
+            }
+            let sptr = check_against_reference(
+                read_wire(&mut slow).await,
+                seq,
+                ts,
+                &hashes,
+                true,
+                &mut slow_samples,
+                seq == 0,
+            );
+            assert_eq!(Some(sptr), shared_ptr);
+
+            let lptr = check_against_reference(
+                read_wire(leaving.as_mut().expect("open")).await,
+                seq,
+                ts,
+                &hashes,
+                true,
+                &mut leaving_samples,
+                seq == 0,
+            );
+            assert_eq!(Some(lptr), shared_ptr);
+        }
+
+        // Publish 10 live batches (>2x live channel capacity 4) while `slow` does not read.
+        // Drop `leaving` halfway through batch 5 after half of `fast` have read it.
+        for seq in 3..=12u64 {
+            let ts = seq as f64 + 1.0;
+            let hashes = [100 + seq as i64, 200 + seq as i64];
+            lab.publish(seq, &store_payload(ts, &hashes, None)).await;
+            let mut shared_ptr = None;
+            for (idx, stream) in fast.iter_mut().enumerate() {
+                let ptr = check_against_reference(
+                    read_wire(stream).await,
+                    seq,
+                    ts,
+                    &hashes,
+                    false,
+                    &mut fast_samples[idx],
+                    false,
+                );
+                if let Some(first) = shared_ptr {
+                    assert_eq!(ptr, first);
+                } else {
+                    shared_ptr = Some(ptr);
+                }
+                if seq == 5 && idx == subscribers / 2 {
+                    drop(leaving.take());
+                }
+            }
+            if seq < 5 {
+                let lptr = check_against_reference(
+                    read_wire(leaving.as_mut().expect("open")).await,
+                    seq,
+                    ts,
+                    &hashes,
+                    false,
+                    &mut leaving_samples,
+                    false,
+                );
+                assert_eq!(Some(lptr), shared_ptr);
+            }
+        }
+
+        // `slow` lagged on the broadcast channel and refills from history with `replayed = false`.
+        for seq in 3..=12u64 {
+            let ts = seq as f64 + 1.0;
+            let hashes = [100 + seq as i64, 200 + seq as i64];
+            let _ = check_against_reference(
+                read_wire(&mut slow).await,
+                seq,
+                ts,
+                &hashes,
+                false,
+                &mut slow_samples,
+                false,
+            );
+        }
+        assert!(
+            lab.relay.counts().subscribers_lagged >= 1,
+            "slow subscriber must lag and refill ({subscribers} subscribers)"
+        );
+        assert!(fast_samples.iter().all(|&n| n >= 1));
+        assert!(slow_samples >= 1);
+    }
+
+    // A subscriber lagged past the evicted history window receives DATA_LOSS while fast streams go on.
+    LIVE_CHANNEL_FOR_TEST.with(|cap| cap.set(2));
+    let mut lab = start_lab(3, false).await;
+    LIVE_CHANNEL_FOR_TEST.with(|cap| cap.set(LIVE_CHANNEL));
+    for _ in 0..250 {
+        lab.publish(0, &store_payload(1.0, &[10], None)).await;
+        if lab.relay.counts().relayed >= 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(lab.relay.counts().relayed, 1);
+    let inc = lab.relay.shared.global().incarnation;
+    let mut fast = lab
+        .relay
+        .subscribe_wire(common::SubscribeKvEventsRequest::default())
+        .expect("fast");
+    let mut lagged = lab
+        .relay
+        .subscribe_wire(common::SubscribeKvEventsRequest::default())
+        .expect("lagged");
+    assert_eq!(
+        encode_wire(read_wire(&mut fast).await),
+        expected_store_batch(0, 1, 1.0, &[10], inc, true, None).encode_to_vec()
+    );
+    assert_eq!(
+        encode_wire(read_wire(&mut lagged).await),
+        expected_store_batch(0, 1, 1.0, &[10], inc, true, None).encode_to_vec()
+    );
+    for seq in 1..=8u64 {
+        let ts = seq as f64 + 1.0;
+        let hashes = [seq as i64];
+        lab.publish(seq, &store_payload(ts, &hashes, None)).await;
+        let bytes = encode_wire(read_wire(&mut fast).await);
+        assert_eq!(
+            bytes,
+            expected_store_batch(seq, seq + 1, ts, &hashes, inc, false, None).encode_to_vec()
+        );
+    }
+    let err = timeout(Duration::from_secs(5), lagged.next())
+        .await
+        .expect("lagged ends")
+        .expect("error item")
+        .err()
+        .expect("DATA_LOSS expected");
+    assert_eq!(err.code(), tonic::Code::DataLoss);
+}
+
+#[derive(Clone, Copy, Default)]
+struct RawRequestBytesCodec;
+
+impl tonic::codec::Codec for RawRequestBytesCodec {
+    type Encode = Vec<u8>;
+    type Decode = common::KvEventBatch;
+    type Encoder = RawVecEncoder;
+    type Decoder = smg_grpc_client::codec::FrameDecoder<common::KvEventBatch>;
+
+    fn encoder(&mut self) -> Self::Encoder {
+        RawVecEncoder
+    }
+
+    fn decoder(&mut self) -> Self::Decoder {
+        Default::default()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RawVecEncoder;
+
+impl tonic::codec::Encoder for RawVecEncoder {
+    type Item = Vec<u8>;
+    type Error = Status;
+
+    fn encode(
+        &mut self,
+        item: Self::Item,
+        buf: &mut tonic::codec::EncodeBuf<'_>,
+    ) -> Result<(), Status> {
+        use bytes::BufMut as _;
+        buf.reserve(item.len());
+        buf.put_slice(&item);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn wire_grpc_accepts_over_64k_request_for_events_and_loads_only() {
+    use engine_zmq_client::{
+        mock_engine::{connect_to_frontend, default_ready_response},
+        protocol::handshake::EngineCoreReadyResponse,
+        EngineId,
+    };
+    use prost::Message;
+    use tonic::codegen::http::uri::PathAndQuery;
+
+    use crate::{ServicerConfig, VllmModelInfo, VllmServicerConfig, VllmServicerServer};
+
+    let mut publisher = PubSocket::new();
+    let pub_endpoint = publisher
+        .bind("tcp://127.0.0.1:0")
+        .await
+        .expect("bind")
+        .to_string();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let handshake = format!("ipc://{}", dir.path().join("handshake").display());
+    let servicer = ServicerConfig {
+        engine_startup_timeout: Duration::from_secs(30),
+        engine_startup_ceiling: None,
+        engine_count: 1,
+        ..ServicerConfig::new(
+            "127.0.0.1:0",
+            format!("ipc://{}", dir.path().join("engine").display()),
+            handshake.clone(),
+        )
+    };
+    let model = VllmModelInfo {
+        model_path: "org/model".to_string(),
+        served_model_name: "served".to_string(),
+        tokenizer_path: "org/model".to_string(),
+        is_generation: true,
+        max_context_length: 4096,
+        vocab_size: 1024,
+        data_parallel_size: 1,
+        kv_events_endpoint: pub_endpoint,
+        kv_events_topic: "kv".to_string(),
+        ..Default::default()
+    };
+    let server = VllmServicerServer::start(VllmServicerConfig {
+        parallel_config: Default::default(),
+        servicer,
+        model,
+        media_processor: None,
+    })
+    .expect("start");
+    let _engine = connect_to_frontend(
+        &handshake,
+        EngineId::from_engine_index(0),
+        EngineCoreReadyResponse {
+            data_parallel_rank: 0,
+            vllm_version: "0.33.0".to_string(),
+            ..default_ready_response()
+        },
+    )
+    .await
+    .expect("handshake");
+    timeout(Duration::from_secs(10), async {
+        while !server.engine_ready() || !server.kv_relay_subscribed() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("ready");
+
+    let channel = tonic::transport::Channel::from_shared(format!("http://{}", server.address()))
+        .expect("uri")
+        .connect()
+        .await
+        .expect("connect");
+
+    let padded_request = |loads_only: bool| -> Vec<u8> {
+        let mut raw = common::SubscribeKvEventsRequest {
+            loads_only,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        // Append 70,000 bytes as unknown protobuf field 99 (length-delimited).
+        prost::encoding::encode_key(99, prost::encoding::WireType::LengthDelimited, &mut raw);
+        prost::encoding::encode_varint(70_000, &mut raw);
+        raw.resize(raw.len() + 70_000, 0);
+        raw
+    };
+
+    // Unrelated/bogus service paths must not mount SubscribeKvEvents.
+    for bogus in ["//SubscribeKvEvents", "/xyzzy/SubscribeKvEvents"] {
+        let mut grpc = tonic::client::Grpc::new(channel.clone());
+        grpc.ready().await.expect("ready");
+        let err = grpc
+            .server_streaming(
+                tonic::Request::new(Vec::new()),
+                PathAndQuery::from_static(bogus),
+                RawRequestBytesCodec,
+            )
+            .await
+            .expect_err("bogus path must be rejected");
+        assert_eq!(err.code(), tonic::Code::Unimplemented, "{bogus}");
+    }
+
+    let path = PathAndQuery::from_static("/vllm.grpc.engine.VllmEngine/SubscribeKvEvents");
+
+    // 1. Over-64 KiB request with loads_only = false must succeed and stream live batches.
+    let mut grpc_ev = tonic::client::Grpc::new(channel.clone());
+    grpc_ev.ready().await.expect("ready");
+    let mut ev_stream = grpc_ev
+        .server_streaming(
+            tonic::Request::new(padded_request(false)),
+            path.clone(),
+            RawRequestBytesCodec,
+        )
+        .await
+        .expect("70 KB event SubscribeKvEvents must succeed")
+        .into_inner();
+    let payload = store_payload(1.0, &[42], None);
+    let mut saw_seq0 = false;
+    for _ in 0..500 {
+        let mut msg = ZmqMessage::from(b"kv".to_vec());
+        msg.push_back(0u64.to_be_bytes().to_vec().into());
+        msg.push_back(payload.clone().into());
+        publisher.send(msg).await.expect("publish");
+        if let Ok(Ok(Some(batch))) = timeout(Duration::from_millis(20), ev_stream.message()).await {
+            if !batch.events.is_empty() && batch.sequence_number == 0 {
+                assert_eq!(stored_hashes(&batch), vec![(None, vec![42])]);
+                saw_seq0 = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_seq0, "70 KB SubscribeKvEvents received seq 0");
+
+    // 2. Over-64 KiB request with loads_only = true must succeed and emit a load_only record.
+    let mut grpc_load = tonic::client::Grpc::new(channel);
+    grpc_load.ready().await.expect("ready");
+    let mut load_stream = grpc_load
+        .server_streaming(
+            tonic::Request::new(padded_request(true)),
+            path,
+            RawRequestBytesCodec,
+        )
+        .await
+        .expect("70 KB loads_only SubscribeKvEvents must succeed")
+        .into_inner();
+    let record = timeout(Duration::from_secs(5), load_stream.message())
+        .await
+        .expect("load record in time")
+        .expect("load stream ok")
+        .expect("load stream open");
+    assert!(
+        load_only_marker(&record),
+        "expected load_only batch: {record:?}"
+    );
+    assert!(record.events.is_empty());
+
+    drop(ev_stream);
+    drop(load_stream);
+    server.stop(Duration::from_secs(5)).expect("stop");
+}
+
+#[tokio::test]
+async fn wire_tokenspeed_encode_role_mounts_kv_events_only_on_scheduler() {
+    use engine_zmq_client::{
+        mock_engine::{connect_to_frontend, default_ready_response},
+        protocol::handshake::EngineCoreReadyResponse,
+        EngineId,
+    };
+    use tonic::codegen::http::uri::PathAndQuery;
+
+    use crate::{
+        ServicerConfig, TokenSpeedModelInfo, TokenSpeedServicerConfig, TokenSpeedServicerServer,
+    };
+
+    let mut publisher = PubSocket::new();
+    let pub_endpoint = publisher
+        .bind("tcp://127.0.0.1:0")
+        .await
+        .expect("bind")
+        .to_string();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let handshake = format!("ipc://{}", dir.path().join("handshake").display());
+    let servicer = ServicerConfig {
+        engine_startup_timeout: Duration::from_secs(30),
+        engine_startup_ceiling: None,
+        engine_count: 1,
+        ..ServicerConfig::new(
+            "127.0.0.1:0",
+            format!("ipc://{}", dir.path().join("engine").display()),
+            handshake.clone(),
+        )
+    };
+    let model = TokenSpeedModelInfo {
+        model_path: "org/model".to_string(),
+        served_model_name: "served".to_string(),
+        tokenizer_path: "org/model".to_string(),
+        max_context_length: 4096,
+        vocab_size: 1024,
+        data_parallel_size: 1,
+        kv_events_endpoint: pub_endpoint,
+        kv_events_topic: "kv".to_string(),
+        server_args_json: r#"{"model":"org/model","disaggregation_mode":"encode","encode_bootstrap_host":"10.0.0.9","disaggregation_bootstrap_port":8998}"#
+            .to_string(),
+        ..Default::default()
+    };
+    let server = TokenSpeedServicerServer::start(TokenSpeedServicerConfig { servicer, model })
+        .expect("start");
+    let _engine = connect_to_frontend(
+        &handshake,
+        EngineId::from_engine_index(0),
+        EngineCoreReadyResponse {
+            data_parallel_rank: 0,
+            num_gpu_blocks: 0,
+            request_types: vec!["encode".to_string()],
+            ..default_ready_response()
+        },
+    )
+    .await
+    .expect("handshake");
+    timeout(Duration::from_secs(10), async {
+        while !server.engine_ready() || !server.kv_relay_subscribed() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("ready");
+
+    let channel = tonic::transport::Channel::from_shared(format!("http://{}", server.address()))
+        .expect("uri")
+        .connect()
+        .await
+        .expect("connect");
+
+    // TokenSpeedEncoder defines no SubscribeKvEvents RPC; bogus paths must also be Unimplemented.
+    for rejected in [
+        "/tokenspeed.grpc.encoder.TokenSpeedEncoder/SubscribeKvEvents",
+        "//SubscribeKvEvents",
+        "/xyzzy/SubscribeKvEvents",
+    ] {
+        let mut grpc = tonic::client::Grpc::new(channel.clone());
+        grpc.ready().await.expect("ready");
+        let err = grpc
+            .server_streaming(
+                tonic::Request::new(Vec::new()),
+                PathAndQuery::from_static(rejected),
+                RawRequestBytesCodec,
+            )
+            .await
+            .expect_err("path must not expose SubscribeKvEvents");
+        assert_eq!(err.code(), tonic::Code::Unimplemented, "{rejected}");
+    }
+
+    // TokenSpeedScheduler/SubscribeKvEvents must work on the scheduler service name.
+    let mut grpc = tonic::client::Grpc::new(channel);
+    grpc.ready().await.expect("ready");
+    let mut stream = grpc
+        .server_streaming(
+            tonic::Request::new(Vec::new()),
+            PathAndQuery::from_static(
+                "/tokenspeed.grpc.scheduler.TokenSpeedScheduler/SubscribeKvEvents",
+            ),
+            RawRequestBytesCodec,
+        )
+        .await
+        .expect("scheduler SubscribeKvEvents must succeed")
+        .into_inner();
+    let payload = store_payload(1.0, &[77], None);
+    let mut saw_seq0 = false;
+    for _ in 0..500 {
+        let mut msg = ZmqMessage::from(b"kv".to_vec());
+        msg.push_back(0u64.to_be_bytes().to_vec().into());
+        msg.push_back(payload.clone().into());
+        publisher.send(msg).await.expect("publish");
+        if let Ok(Ok(Some(batch))) = timeout(Duration::from_millis(20), stream.message()).await {
+            if !batch.events.is_empty() && batch.sequence_number == 0 {
+                assert_eq!(stored_hashes(&batch), vec![(None, vec![77])]);
+                saw_seq0 = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_seq0, "scheduler SubscribeKvEvents received seq 0");
+
+    drop(stream);
+    server.stop(Duration::from_secs(5)).expect("stop");
 }
