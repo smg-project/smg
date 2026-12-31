@@ -7579,7 +7579,12 @@ mod tests {
                     body["bootstrap_room"] = json!(61);
                     body["bootstrap_port"] = json!(8998);
                 }
-                let resp = handle(Route::Generate, state, Bytes::from(body.to_string())).await;
+                let resp = handle(
+                    Route::Generate,
+                    Arc::clone(&state),
+                    Bytes::from(body.to_string()),
+                )
+                .await;
                 assert_eq!(resp.status(), StatusCode::OK);
                 let frame = json_of(resp).await;
                 let entries = frame["meta_info"]["input_token_logprobs"]
@@ -7598,6 +7603,28 @@ mod tests {
                 assert_eq!(entries[2][0], json!(-0.1));
                 assert_eq!(entries[2][2], json!("x"));
                 assert_eq!(entries[3], json!([-0.1, 25_511, "beta"]));
+
+                // With a leading `system` text before messages + media, every token's label stays aligned.
+                let mut with_system = body;
+                with_system["system"] = json!("sys");
+                let resp =
+                    handle(Route::Generate, state, Bytes::from(with_system.to_string())).await;
+                assert_eq!(resp.status(), StatusCode::OK);
+                let frame = json_of(resp).await;
+                let entries = frame["meta_info"]["input_token_logprobs"]
+                    .as_array()
+                    .expect("system input_token_logprobs array");
+                assert_eq!(entries.len(), 5, "{role_tag}/{mode_tag} system: {frame}");
+                if realistic || role == Some(Role::Prefill) {
+                    assert_eq!(frame["meta_info"]["prompt_tokens"], 5);
+                }
+                assert_eq!(entries[0], json!([null, 15_014, "sys"]));
+                assert_eq!(entries[1], json!([-0.1, 28_667, "alpha"]));
+                assert_eq!(entries[2][0], json!(-0.1));
+                assert_eq!(entries[2][2], json!("x"));
+                assert_eq!(entries[3][0], json!(-0.1));
+                assert_eq!(entries[3][2], json!("x"));
+                assert_eq!(entries[4], json!([-0.1, 25_511, "beta"]));
             }
         }
 
@@ -7990,6 +8017,69 @@ mod tests {
         let st = script::status(sname).expect("known worker");
         assert_eq!(st["queued"], 1);
         assert_eq!(st["hits"], 0);
+    }
+
+    #[tokio::test]
+    async fn openai_routes_ignore_generate_logprob_fields() {
+        let strip_ephemeral = |mut body: Value| -> Value {
+            if let Some(obj) = body.as_object_mut() {
+                if obj.contains_key("id") {
+                    obj.insert("id".to_string(), json!("normalized"));
+                }
+                if obj.contains_key("created") {
+                    obj.insert("created".to_string(), json!(0));
+                }
+            }
+            body
+        };
+
+        let state = state_of(None, None, "http:logprob-openai-guard");
+        for (route, label, plain) in [
+            (
+                Route::Chat,
+                "chat",
+                json!({
+                    "model": "m",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "stream": false,
+                }),
+            ),
+            (
+                Route::Completions,
+                "completions",
+                json!({
+                    "model": "m",
+                    "prompt": "hi",
+                    "stream": false,
+                }),
+            ),
+        ] {
+            let baseline_resp =
+                handle(route, Arc::clone(&state), Bytes::from(plain.to_string())).await;
+            assert_eq!(baseline_resp.status(), StatusCode::OK, "{label} baseline");
+            let baseline = strip_ephemeral(json_of(baseline_resp).await);
+
+            for (case, start) in [
+                ("valid-k0", json!(0)),
+                ("above-prompt", json!(99)),
+                ("non-integer", json!("bad")),
+            ] {
+                let mut req = plain.clone();
+                req["return_logprob"] = json!(true);
+                req["logprob_start_len"] = start;
+                let resp = handle(route, Arc::clone(&state), Bytes::from(req.to_string())).await;
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::OK,
+                    "{label}/{case}: OpenAI route must ignore generate logprob fields"
+                );
+                assert_eq!(
+                    strip_ephemeral(json_of(resp).await),
+                    baseline,
+                    "{label}/{case}: body must match baseline apart from id/created"
+                );
+            }
+        }
     }
 
     #[tokio::test]
