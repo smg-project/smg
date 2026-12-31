@@ -11,6 +11,10 @@ const BESIDE_A_CANARY: &str = "a canary beside a `shadow`";
 const BESIDE_A_NAME: &str = "a request that names its profile beside a `shadow`";
 const BESIDE_A_MATCH: &str = "a match by more than the model in a document with a `shadow`";
 const APART: &str = "a set of workers apart from that `shadow`'s: the two lists must give one key two different values, as `lane=live` and `lane=trial` do";
+const SHARE: &str =
+    "a share from 1 to 100: a `shadow` with no `labels` writes this, or `live_workers` where its binding has none either";
+const ONE_AMOUNT: &str = "written alone: a `shadow` has a `percent` or `live_workers`";
+const LIVE_BY_LABELS: &str = "a `shadow` with `live_workers` on a binding with `labels`";
 const ONE_VALUE: &str = "a list that a worker can carry whole: it has one value of a key";
 
 /// Whether no worker carries both sets: it holds one value of a key, and they ask for two.
@@ -51,11 +55,25 @@ pub(super) fn check_shadows(
             deferred.note(own.field("override"), BESIDE_A_NAME);
         }
         let own = own.sub("shadow");
-        if !(1..=100).contains(&shadow.percent) {
-            return Err(own.bad("percent", shadow.percent, "between 1 and 100"));
+        if let Some(percent) = shadow.percent.filter(|share| !(1..=100).contains(share)) {
+            return Err(own.bad("percent", percent, "between 1 and 100"));
+        }
+        if let Some(count) = shadow.live_workers {
+            if shadow.percent.is_some() {
+                return Err(own.bad("live_workers", count, ONE_AMOUNT));
+            }
+            if count == 0 {
+                return Err(own.bad("live_workers", count, "1 or more"));
+            }
+            if !binding.labels.is_empty() {
+                deferred.note(own.field("live_workers"), LIVE_BY_LABELS);
+            }
         }
         if shadow.labels.is_empty() {
-            return Err(own.bad("labels", "[]", "a list of one label or more"));
+            if shadow.percent.is_none() && shadow.live_workers.is_none() {
+                return Err(own.bad("percent", "null", SHARE));
+            }
+            continue;
         }
         let path = own.field("labels");
         check_unique(&shadow.labels, &path)?;
@@ -89,9 +107,8 @@ pub(super) fn check_shadows(
 #[cfg(feature = "in-process")]
 impl PolicySpec {
     /// The document of the engine that places the copies, or `None` where no binding has a
-    /// `shadow`. It holds no live binding, so that engine can pick no live worker, and no
-    /// admission, so a copy waits nowhere and is charged to nobody. Validate it as it is: written
-    /// out and read again, it no longer says whose it is.
+    /// `shadow`. It holds no live binding, and no admission, so a copy waits nowhere and is charged
+    /// to nobody. Validate it as it is: written out and read again, it no longer says whose it is.
     #[must_use]
     pub fn for_copies(&self) -> Option<Self> {
         let copied = |binding: &BindingSpec| {
@@ -133,20 +150,22 @@ impl PolicySpec {
         })
     }
 
-    /// The bindings with a `shadow`, each by its place, and a digest of the sets of workers they
-    /// name. The copies' own document names the same sets by its bindings' `labels`, and copies no
-    /// request again: its share is 0.
+    /// The bindings with a `shadow`, each by its place, and a digest of the sets of workers named
+    /// by `labels`. The copies' own document names the same sets by its bindings' `labels`, and
+    /// copies no request again: its share is 0.
     pub(crate) fn copied_bindings(&self) -> (Vec<(u32, CopySpec)>, Option<Digest>) {
         let own = |binding: &BindingSpec| CopySpec {
             labels: binding.labels.clone(),
-            percent: 0,
+            percent: Some(0),
+            live_workers: None,
         };
         let copied = |(at, binding): (u32, &BindingSpec)| {
             let own = self.for_copies.then(|| own(binding));
             Some((at, own.or_else(|| binding.shadow.clone())?))
         };
         let copied: Vec<_> = (0..).zip(&self.bindings).filter_map(copied).collect();
-        let sets: Vec<_> = copied.iter().map(|(_, shadow)| &shadow.labels).collect();
+        let sets = copied.iter().map(|(_, shadow)| &shadow.labels);
+        let sets: Vec<_> = sets.filter(|labels| !labels.is_empty()).collect();
         let sets = (!sets.is_empty()).then(|| Digest::of(format!("{sets:?}").as_bytes()));
         (copied, sets)
     }

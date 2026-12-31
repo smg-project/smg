@@ -8902,37 +8902,40 @@ mod tests {
         assert_eq!(counter.load(Ordering::Relaxed), 0);
     }
 
-    #[tokio::test]
-    async fn a_delayed_prefill_fault_beyond_the_rewake_budget_wakes_a_parked_lockstep_group() {
-        struct HandOverGate {
-            engine_index: u32,
-            tx: watch::Sender<bool>,
-        }
-        impl HandOverGate {
-            fn hold(engine_index: u32) -> Self {
-                let (tx, rx) = watch::channel(false);
-                HANDOVER_GATES
-                    .get_or_init(|| Mutex::new(HashMap::new()))
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(engine_index, rx);
-                Self { engine_index, tx }
-            }
-            fn release(&self) {
-                let _ = self.tx.send(true);
-            }
-        }
-        impl Drop for HandOverGate {
-            fn drop(&mut self) {
-                let _ = self.tx.send(true);
-                if let Some(map) = HANDOVER_GATES.get() {
-                    map.lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .remove(&self.engine_index);
-                }
-            }
+    struct HandOverGate {
+        engine_index: u32,
+        tx: watch::Sender<bool>,
+    }
+
+    impl HandOverGate {
+        fn hold(engine_index: u32) -> Self {
+            let (tx, rx) = watch::channel(false);
+            HANDOVER_GATES
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(engine_index, rx);
+            Self { engine_index, tx }
         }
 
+        fn release(&self) {
+            let _ = self.tx.send(true);
+        }
+    }
+
+    impl Drop for HandOverGate {
+        fn drop(&mut self) {
+            let _ = self.tx.send(true);
+            if let Some(map) = HANDOVER_GATES.get() {
+                map.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&self.engine_index);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_delayed_prefill_fault_beyond_the_rewake_budget_wakes_a_parked_lockstep_group() {
         for (tag, start, prefill_engine) in [("short", 4_724u32, false), ("engine", 4_726, true)] {
             let dir = tempfile::tempdir().expect("tempdir");
             let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
@@ -10146,7 +10149,7 @@ mod tests {
         let mut cfg = linear_cfg(false, 20.0);
         cfg.engine.max_running = 1;
         cfg.output_tokens = 20;
-        cfg.zmq_add_delay_ms = 200;
+        cfg.zmq_add_delay_ms = 1;
         let cfg = Arc::new(cfg);
 
         let (_stop1, mut tasks1) = spawn_ranks(Arc::clone(&cfg), &ep("hs1.sock"), &[4_695]);
@@ -10186,6 +10189,7 @@ mod tests {
         assert_eq!(post("fault/zmq:4695/pause").await.0, 200);
         assert!(old.fault_status().paused);
 
+        let gate = HandOverGate::hold(4_695);
         send_raw_add(
             &mut t1.input_send,
             &engine_id1,
@@ -10228,11 +10232,34 @@ mod tests {
         let live = wait_live_rank_engine("zmq:4695").await;
         assert!(live.is_live());
 
+        // Hold `delayed-req` unsubmitted through retirement, intervening pause, replacement
+        // registration, and `running-req` draining to idle, then release it.
         let mut finished = BTreeMap::new();
+        while !finished.contains_key("running-req") {
+            let frames = tokio::time::timeout(Duration::from_secs(3), t1.output_socket.recv())
+                .await
+                .expect("detached running forwarder must finish despite intervening pause")
+                .expect("recv")
+                .into_vec();
+            let batch = VllmProtocol::decode_batch(&frames, &layout1).expect("decode");
+            for out in batch.outputs {
+                if let Some(reason) = out.finish_reason {
+                    finished.insert(out.request_id.to_string(), reason);
+                }
+            }
+        }
+        assert!(
+            !finished.contains_key("delayed-req"),
+            "HandOverGate must hold delayed-req unsubmitted until released"
+        );
+        wait_engine_idle(&old).await;
+        gate.release();
+        drop(gate);
+
         while finished.len() < 2 {
             let frames = tokio::time::timeout(Duration::from_secs(3), t1.output_socket.recv())
                 .await
-                .expect("detached delayed forwarder must finish despite intervening pause")
+                .expect("detached delayed forwarder must finish after gate release")
                 .expect("recv")
                 .into_vec();
             let batch = VllmProtocol::decode_batch(&frames, &layout1).expect("decode");

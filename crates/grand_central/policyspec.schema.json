@@ -2650,27 +2650,34 @@
       "type": "object",
       "properties": {
         "labels": {
-          "description": "The labels a worker must carry to get the copies, each one a selector\nof the view's `labels`. They and the `labels` of every binding give one\nkey two different values, so that no worker serves both.",
+          "description": "The labels a worker must carry to get the copies, each one a selector\nof the view's `labels`. They and the `labels` of every binding give one\nkey two different values, so that no worker serves both. Left out, the\ncopies go to the workers registered with the label `smg.ai/shadow`: its\nvalue names a set of workers, and each set gets a copy of its own.",
           "type": "array",
           "items": {
             "type": "string"
           },
-          "minItems": 1,
           "uniqueItems": true
         },
         "percent": {
-          "description": "A share in a hundred, 1 to 100 (the default), drawn as a canary's is:\nthe requests of one routing key are all copied or none is.",
-          "type": "integer",
+          "description": "A share in a hundred, 1 to 100, drawn as a canary's is: the requests\nof one routing key are all copied or none is. Left out beside `labels`,\nevery request is copied; without `labels` it or `live_workers` must be\nwritten.",
+          "type": [
+            "integer",
+            "null"
+          ],
           "format": "uint8",
           "minimum": 1,
-          "maximum": 100,
-          "default": 100
+          "maximum": 100
+        },
+        "live_workers": {
+          "description": "Every request of this many live workers of the model, in place of a\n`percent`. A hash of the workers' addresses picks them, so each gateway\npicks the same ones. A number over the model's workers means all.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1
         }
       },
-      "additionalProperties": false,
-      "required": [
-        "labels"
-      ]
+      "additionalProperties": false
     },
     "CanarySpec": {
       "description": "A second profile deciding a share of the binding's requests, the\ndeciding profile named in the decision's trace. Exactly one of\n`percent`, `tenants` and `header` chooses the share. Its profile is\nnamed as its binding's own is: by one name under the `single` plan, and\nby side under a plan of several sides. This build decides the canary of\na binding of one profile, and a `pd-pair` binding's in a host's own\nprocess, and refuses every other canary by its path.",

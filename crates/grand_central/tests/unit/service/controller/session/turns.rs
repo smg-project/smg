@@ -1,4 +1,7 @@
+use std::future::Future as _;
+
 use super::*;
+use crate::{service::controller::session::session as run_session, store::GatewayId};
 
 fn turns_of(frame: proto::ControllerFrame) -> (u64, Vec<u64>) {
     match frame.frame {
@@ -142,4 +145,168 @@ async fn a_hand_given_back_hands_on_for_its_gateway() {
         None,
         "the release reached the gateway's lease"
     );
+}
+
+fn has_turned(bed: &Bed, gateway: GatewayId) -> bool {
+    bed.store
+        .with_snapshot(|world| world.front().has_turned(gateway))
+}
+
+fn inbound_with(
+    frame: &proto::GatewayFrame,
+) -> (
+    mpsc::Sender<Result<http_body::Frame<Bytes>, Status>>,
+    Streaming<proto::GatewayFrame>,
+) {
+    let (sender, sent) = mpsc::channel(1);
+    let size = u32::try_from(frame.encoded_len()).expect("a small frame");
+    let mut bytes = vec![0];
+    bytes.extend_from_slice(&size.to_be_bytes());
+    frame.encode(&mut bytes).expect("a vector takes it");
+    sender
+        .try_send(Ok(http_body::Frame::data(Bytes::from(bytes))))
+        .expect("the stream takes the frame");
+    let inbound = Streaming::new_request(
+        ProstCodec::<proto::ControllerFrame, proto::GatewayFrame>::default().decoder(),
+        StreamBody::new(ReceiverStream::new(sent)),
+        None,
+        None,
+    );
+    (sender, inbound)
+}
+
+#[tokio::test]
+async fn a_superseded_session_paused_past_the_sweep_does_not_recreate_a_turned_entry() {
+    let grace = Duration::from_millis(20);
+    let mut bed = bed_with(PATIENT, Some((grace, PRESENT_MAX)), None).await;
+    bed.leads(1);
+    applied(&bed, &spec(false));
+    let principal = told(GATEWAY);
+    let gateway = principal.gateway();
+    assert!(!has_turned(&bed, gateway));
+
+    // A 1-slot outbound channel fills on Welcome so `push(...).await` pauses right between
+    // `seat.send_welcome` and `turned_for_session_unless`.
+    let (_old_in, inbound) = inbound_with(&hello(GATEWAY));
+    let (old_tx, mut old_out) = mpsc::channel(1);
+    let mut old_answers = Answers::over(old_tx, &bed.shared.gateways);
+    let mut old_fut = Box::pin(run_session(
+        &bed.shared,
+        &principal,
+        inbound,
+        &mut old_answers,
+    ));
+    assert!(
+        old_fut
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending(),
+        "old session paused after Welcome while push waits for outbound room"
+    );
+    assert!(
+        !has_turned(&bed, gateway),
+        "old session has not attached its Turned list yet"
+    );
+
+    // A replacement session supersedes the paused one, gets its entry and wake, then drops.
+    let mut newer = Driven::over(&bed.shared);
+    newer.hand(&hello(GATEWAY));
+    match newer.poll() {
+        Poll::Ready(Some(Ok(frame)))
+            if matches!(frame.frame, Some(controller_frame::Frame::Welcome(_))) => {}
+        other => panic!("replacement Welcome: {other:?}"),
+    }
+    match newer.poll() {
+        Poll::Ready(Some(Ok(frame)))
+            if matches!(frame.frame, Some(controller_frame::Frame::Spec(_))) => {}
+        other => panic!("replacement Spec push: {other:?}"),
+    }
+    assert!(newer.poll().is_pending(), "replacement attached and parked");
+    assert!(
+        has_turned(&bed, gateway),
+        "non-replaced session gets its entry"
+    );
+    bed.shared.turned_of(gateway).tell(7);
+    match newer.poll() {
+        Poll::Ready(Some(Ok(frame))) => assert_eq!(turns_of(frame), (1, vec![7])),
+        other => panic!("non-replaced session gets its wake and turn: {other:?}"),
+    }
+    drop(newer);
+
+    // Two grace periods sweep the gateway and remove its `Turned` entry even while `old_fut` lives.
+    assert_eq!(
+        bed.shared
+            .gateways
+            .sweep(Instant::now() + grace.saturating_mul(2) + Duration::from_millis(5)),
+        1,
+        "sweep lets the gateway go after two grace periods"
+    );
+    assert!(
+        !has_turned(&bed, gateway),
+        "let_go removed the Turned entry"
+    );
+
+    // Unblock `old_fut`'s `push(...).await`: it reaches attach while already replaced.
+    let welcome = old_out.try_recv().expect("Welcome buffered").expect("ok");
+    assert!(matches!(
+        welcome.frame,
+        Some(controller_frame::Frame::Welcome(_))
+    ));
+    let ended = old_fut
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()));
+    match ended {
+        Poll::Ready(Some(status)) => assert_eq!(status.code(), Code::Aborted),
+        other => panic!("superseded session must end replaced on attach: {other:?}"),
+    }
+    assert!(
+        !has_turned(&bed, gateway),
+        "superseded session must not recreate a Turned entry after let_go"
+    );
+    drop(old_fut);
+    assert!(!has_turned(&bed, gateway));
+
+    // A fresh non-replaced session after the sweep still gets its entry and wake.
+    let mut fresh = Driven::over(&bed.shared);
+    fresh.hand(&hello(GATEWAY));
+    match fresh.poll() {
+        Poll::Ready(Some(Ok(frame)))
+            if matches!(frame.frame, Some(controller_frame::Frame::Welcome(_))) => {}
+        other => panic!("fresh Welcome: {other:?}"),
+    }
+    match fresh.poll() {
+        Poll::Ready(Some(Ok(frame)))
+            if matches!(frame.frame, Some(controller_frame::Frame::Spec(_))) => {}
+        other => panic!("fresh Spec push: {other:?}"),
+    }
+    assert!(fresh.poll().is_pending(), "fresh session parked");
+    assert!(has_turned(&bed, gateway));
+    bed.shared.turned_of(gateway).tell(9);
+    match fresh.poll() {
+        Poll::Ready(Some(Ok(frame))) => assert_eq!(turns_of(frame), (1, vec![9])),
+        other => panic!("fresh session gets its turn: {other:?}"),
+    }
+
+    // Direct boundary checks: session 0 or `replaced == true` never creates an entry.
+    let absent = GatewayId(9_999);
+    assert!(bed
+        .shared
+        .turned_for_session_unless(absent, 0, || false)
+        .is_none());
+    assert!(!has_turned(&bed, absent));
+    assert!(bed
+        .shared
+        .turned_for_session_unless(absent, 1, || true)
+        .is_none());
+    assert!(!has_turned(&bed, absent));
+    let (list, wake) = bed
+        .shared
+        .turned_for_session_unless(absent, 1, || false)
+        .expect("unreplaced positive session creates entry");
+    assert!(has_turned(&bed, absent));
+    list.tell(11);
+    timeout(Duration::from_secs(5), wake.notified())
+        .await
+        .expect("wake fires for non-replaced attach");
+    assert_eq!(list.take(), [11]);
 }

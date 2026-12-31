@@ -2,8 +2,9 @@ use std::{
     io,
     net::SocketAddr,
     pin::Pin,
-    sync::Arc,
+    sync::{mpsc as sync_mpsc, Arc},
     task::{Context, Poll, Waker},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -14,6 +15,7 @@ use prost::Message as _;
 use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
 use tokio::{
     net::TcpListener,
+    runtime::Builder,
     sync::{mpsc, watch},
     task::JoinSet,
     time::timeout,
@@ -798,6 +800,51 @@ impl Driven {
             other => panic!("run {run}: the deadline's word was not said: {other:?}"),
         }
     }
+}
+
+#[tokio::test]
+async fn a_connected_session_waits_in_told_without_spinning() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    let shared = Arc::clone(&bed.shared);
+    let (tx, rx) = sync_mpsc::channel();
+    // Drive the stream on its own thread so a non-yielding `told` arm fails at the timeout
+    // instead of starving the single-threaded test runtime.
+    let driver = thread::spawn(move || {
+        let rt = Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("a driver runtime");
+        let _entered = rt.enter();
+        let mut stream = Driven::over(&shared);
+        stream.hand(&hello(GATEWAY));
+        let welcomed = matches!(
+            stream.poll(),
+            Poll::Ready(Some(Ok(proto::ControllerFrame {
+                frame: Some(controller_frame::Frame::Welcome(_)),
+                ..
+            })))
+        );
+        let idle = stream.poll().is_pending();
+        shared.turned_of(told(GATEWAY).gateway()).tell(7);
+        let woke = matches!(
+            stream.poll(),
+            Poll::Ready(Some(Ok(proto::ControllerFrame {
+                frame: Some(controller_frame::Frame::Turns(turns)),
+                ..
+            }))) if turns.tickets == [7]
+        );
+        let parked_again = stream.poll().is_pending();
+        let _ = tx.send((welcomed, idle, woke, parked_again));
+    });
+    let (welcomed, idle, woke, parked_again) = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("a welcomed session waits in told instead of spinning");
+    driver.join().expect("the driver thread ended");
+    assert!(welcomed, "the first poll delivers Welcome");
+    assert!(idle, "with no wake given, the session loop stays pending");
+    assert!(woke, "one wake delivers the queued turn");
+    assert!(parked_again, "behind the turn, the session parks again");
 }
 
 #[tokio::test]

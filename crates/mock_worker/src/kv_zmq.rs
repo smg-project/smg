@@ -160,11 +160,11 @@ pub(crate) fn check_compat(
 
 pub(crate) type Sub = (
     std::pin::Pin<Box<dyn futures::Stream<Item = Published> + Send>>,
-    crate::engine::PublisherControls,
+    std::sync::Arc<std::sync::Mutex<crate::engine::ControlState>>,
 );
 
 pub(crate) fn subscribe(e: &Engine) -> Sub {
-    (e.subscribe_published(), e.publisher_controls())
+    (e.subscribe_published(), e.controls())
 }
 
 pub(crate) async fn run_logged(e: Engine, sub: Sub, b: Bound, s: impl Future<Output = ()>) {
@@ -243,7 +243,7 @@ async fn run(
         cfg.wire,
     );
     let (mut generation, start_seq) = crate::engine::locked(&ctrl).generation;
-    state.restart_at(start_seq);
+    (state.ctrl, state.seq) = (ctrl, start_seq);
     // A restart keeps the cache, so a publisher that starts after one is no engine startup.
     let clear = cfg.wire == Wire::Sglang && generation == 0;
     if let Some(message) = clear.then(|| state.publish(&startup_cleared())).flatten() {
@@ -256,12 +256,12 @@ async fn run(
         tokio::select! {
             item = events.next() => {
                 let Some(item) = item else { break };
-                forward(&ctrl, &mut state, &mut generation, publisher, &item).await;
+                forward(&mut state, &mut generation, publisher, &item).await;
             }
             request = recv_replay(replay) => {
                 let Ok(request) = request else { continue };
                 let Some(router) = replay.as_mut() else { continue };
-                'replies: for reply in state.replay(&request, &ctrl, &mut generation) {
+                'replies: for reply in state.replay(&request, &mut generation) {
                     let mut send = std::pin::pin!(router.send(reply));
                     #[cfg(test)]
                     let mut send = std::pin::pin!(bind::replay_stall::watch(cfg.port, send.as_mut()));
@@ -269,7 +269,7 @@ async fn run(
                         tokio::select! {
                             ev = events.next() => {
                                 let Some(item) = ev else { break 'outer };
-                                forward(&ctrl, &mut state, &mut generation, publisher, &item).await;
+                                forward(&mut state, &mut generation, publisher, &item).await;
                             }
                             res = &mut send => {
                                 let Err(e) = res else { break };
@@ -284,21 +284,13 @@ async fn run(
     }
 }
 
-fn sync_generation((current, start_seq): (u64, u64), state: &mut Publisher, generation: &mut u64) {
-    if current > *generation {
-        *generation = current;
-        state.restart_at(start_seq);
-    }
-}
-
 async fn forward(
-    ctrl: &crate::engine::PublisherControls,
     state: &mut Publisher,
     generation: &mut u64,
     publisher: &mut PubSocket,
     item: &Published,
 ) {
-    sync_generation(crate::engine::locked(ctrl).generation, state, generation);
+    state.sync(None, generation);
     if item.generation < *generation {
         return;
     }
@@ -316,17 +308,15 @@ async fn recv_replay(replay: &mut Option<RouterSocket>) -> Result<ZmqMessage, Zm
     }
 }
 
-/// An encoded batch, whether a drop hook lost it, and whether it is unreplayable.
-type Held = (Vec<u8>, bool, bool);
-
 struct Publisher {
     topic: Vec<u8>,
     seq: u64,
+    ctrl: std::sync::Arc<std::sync::Mutex<crate::engine::ControlState>>,
     /// The engine's last batch, and what it was numbered here since the restart, if it was.
     last: (u64, Option<u64>),
     /// The second of a swapped pair takes no sequence and no buffer place until the first follows,
     /// so no replay holds the second without the first.
-    ahead: Option<(u64, Held)>,
+    ahead: Option<(u64, Vec<u8>, bool, bool)>,
     buffer: VecDeque<(u64, Vec<u8>)>,
     buffer_steps: usize,
     dp_rank: Option<i32>,
@@ -338,6 +328,7 @@ impl Publisher {
         Self {
             topic,
             seq: 0,
+            ctrl: Default::default(),
             last: (0, None),
             ahead: None,
             buffer: VecDeque::new(),
@@ -372,8 +363,8 @@ impl Publisher {
 
     /// [`Self::keep`], the message going to `live` unless a drop hook lost
     /// the batch.
-    fn keep_into(&mut self, (payload, lost, unreplayable): Held, live: &mut Vec<ZmqMessage>) {
-        let message = self.keep(payload, unreplayable);
+    fn keep_into(&mut self, (p, lost, unrep): (Vec<u8>, bool, bool), live: &mut Vec<ZmqMessage>) {
+        let message = self.keep(p, unrep);
         if !lost {
             live.extend(message);
         }
@@ -396,20 +387,20 @@ impl Publisher {
         let original = self.last.1.filter(|_| self.last.0 == batch);
         self.last = (batch, original);
         match (item.place, self.ahead.take()) {
-            (Place::Behind, Some((ahead, second))) if batch.checked_add(1) == Some(ahead) => {
+            (Place::Behind, Some((ahead, p, l, u))) if batch.checked_add(1) == Some(ahead) => {
                 let first = self.keep(payload, item.unreplayable);
-                self.keep_into(second, &mut live);
+                self.keep_into((p, l, u), &mut live);
                 if !item.dropped {
                     live.extend(first);
                 }
             }
             (place, stray) => {
-                if let Some((_, second)) = stray {
-                    self.keep_into(second, &mut live);
+                if let Some((_, p, l, u)) = stray {
+                    self.keep_into((p, l, u), &mut live);
                 }
                 let held = (payload, item.dropped, item.unreplayable);
                 match (place, original) {
-                    (Place::Ahead, _) => self.ahead = Some((batch, held)),
+                    (Place::Ahead, _) => self.ahead = Some((batch, held.0, held.1, held.2)),
                     (Place::Again, Some(seq)) => live.push(frame(&self.topic, seq, held.0)),
                     _ => self.keep_into(held, &mut live),
                 }
@@ -418,20 +409,23 @@ impl Publisher {
         live
     }
 
-    fn restart_at(&mut self, start_seq: u64) {
-        (self.seq, self.last.1) = (start_seq, None);
+    fn sync(&mut self, next: Option<(u64, u64)>, gen: &mut u64) {
+        let (g, s) = next.unwrap_or_else(|| crate::engine::locked(&self.ctrl).generation);
+        let true = g > *gen else { return };
+        (*gen, self.seq, self.last.1) = (g, s, None);
         self.ahead = None;
+        self.buffer.clear();
+    }
+
+    #[cfg(test)]
+    fn restart_at(&mut self, start_seq: u64) {
+        (self.seq, self.last.1, self.ahead) = (start_seq, None, None);
         self.buffer.clear();
     }
 
     /// Replies to a replay request as vLLM frames them (see the module doc);
     /// a request without an 8-byte start sequence gets no reply.
-    fn replay(
-        &mut self,
-        request: &ZmqMessage,
-        ctrl: &crate::engine::PublisherControls,
-        generation: &mut u64,
-    ) -> Vec<ZmqMessage> {
+    fn replay(&mut self, request: &ZmqMessage, generation: &mut u64) -> Vec<ZmqMessage> {
         let frames: Vec<Vec<u8>> = request.iter().map(|f| f.to_vec()).collect();
         let Some((start, routing)) = frames.split_last() else {
             return Vec::new();
@@ -442,12 +436,11 @@ impl Publisher {
         let start = u64::from_be_bytes([
             start[0], start[1], start[2], start[3], start[4], start[5], start[6], start[7],
         ]);
-        let Some(now) = crate::engine::take_replay_action(ctrl) else {
+        let Some(((g, s), cap)) = crate::engine::take_replay_action(&self.ctrl) else {
             return Vec::new();
         };
-        sync_generation(now.generation, self, generation);
+        self.sync(Some((g, s)), generation);
         let first = self.buffer.partition_point(|(seq, _)| *seq < start);
-        let cap = now.replay_page_cap.unwrap_or(usize::MAX);
         let mut replies = Vec::new();
         for (seq, payload) in self.buffer.range(first..).take(cap) {
             let mut message = routed(routing);
@@ -458,16 +451,13 @@ impl Publisher {
             message.push_back(payload.clone().into());
             replies.push(message);
         }
-        if first + replies.len() < self.buffer.len() {
-            return replies;
-        }
         let mut end = routed(routing);
         if self.wire == Wire::Vllm {
             end.push_back(Vec::new().into());
         }
         end.push_back(END_SEQ.to_vec().into());
         end.push_back(Vec::new().into());
-        replies.push(end);
+        let _ = (first + replies.len() == self.buffer.len()).then(|| replies.push(end));
         replies
     }
 }
@@ -2874,9 +2864,8 @@ mod tests {
         let mut request = ZmqMessage::from(b"peer".to_vec());
         request.push_back(Vec::new().into());
         request.push_back(0u64.to_be_bytes().to_vec().into());
-        let ctrl = crate::engine::PublisherControls::default();
         let mut generation = 0;
-        let replies = publisher.replay(&request, &ctrl, &mut generation);
+        let replies = publisher.replay(&request, &mut generation);
         assert_eq!(replies.len(), 3, "two batches and the end marker");
         assert_eq!(replies[0].len(), 4, "[peer, empty, seq, payload]");
         assert_eq!(
@@ -3527,7 +3516,7 @@ mod fault_tests {
 
     use super::*;
     use crate::engine::{
-        locked, take_replay_action, Engine, EngineParams, FaultStatus, GenEvent, NewRequest,
+        locked, take_replay_action, Armed, Engine, EngineParams, FaultStatus, GenEvent, NewRequest,
         TimingModel,
     };
 
@@ -3611,10 +3600,9 @@ mod fault_tests {
     }
 
     fn replies(publisher: &mut Publisher, start: u64, page_cap: Option<usize>) -> Vec<ZmqMessage> {
-        let ctrl = crate::engine::PublisherControls::default();
-        locked(&ctrl).replay_page_cap = page_cap;
+        locked(&publisher.ctrl).replay_page_cap = page_cap;
         let mut generation = 0;
-        publisher.replay(&replay_request(start), &ctrl, &mut generation)
+        publisher.replay(&replay_request(start), &mut generation)
     }
 
     fn replayed(
@@ -3779,34 +3767,34 @@ mod fault_tests {
     #[test]
     fn a_replay_request_needs_a_routing_frame_and_an_eight_byte_start() {
         let mut publisher = Publisher::new(b"kv".to_vec(), 4, None, Wire::Vllm);
-        let ctrl = crate::engine::PublisherControls::default();
-        locked(&ctrl).drops[2].0 = 1;
+        locked(&publisher.ctrl).replay.pending = 1;
         let mut gen = 0;
 
         let unrouted = ZmqMessage::from(7u64.to_be_bytes().to_vec());
-        assert!(publisher.replay(&unrouted, &ctrl, &mut gen).is_empty());
+        assert!(publisher.replay(&unrouted, &mut gen).is_empty());
         for len in [0, 4, 7, 9] {
             let mut bad = ZmqMessage::from(b"peer".to_vec());
             bad.push_back(vec![1; len].into());
-            assert!(
-                publisher.replay(&bad, &ctrl, &mut gen).is_empty(),
-                "{len} bytes"
-            );
+            assert!(publisher.replay(&bad, &mut gen).is_empty(), "{len} bytes");
         }
         assert_eq!(
-            locked(&ctrl).drops[2],
-            (1, 0),
+            locked(&publisher.ctrl).replay,
+            Armed {
+                pending: 1,
+                taken: 0
+            },
             "malformed requests must not consume armed replay drops"
         );
         // Valid request consumes the armed drop silently, next one gets the end marker.
-        assert!(publisher
-            .replay(&replay_request(7), &ctrl, &mut gen)
-            .is_empty());
-        assert_eq!(locked(&ctrl).drops[2], (0, 1));
+        assert!(publisher.replay(&replay_request(7), &mut gen).is_empty());
         assert_eq!(
-            publisher.replay(&replay_request(7), &ctrl, &mut gen).len(),
-            1
+            locked(&publisher.ctrl).replay,
+            Armed {
+                pending: 0,
+                taken: 1
+            }
         );
+        assert_eq!(publisher.replay(&replay_request(7), &mut gen).len(), 1);
     }
 
     #[test]
@@ -4093,10 +4081,18 @@ mod fault_tests {
         assert_eq!(sent(&next), [50]);
 
         let mut gen = 0;
-        sync_generation((0, 0), &mut publisher, &mut gen);
+        locked(&publisher.ctrl).generation = (0, 0);
+        let kept = publisher.replay(&replay_request(0), &mut gen);
+        assert_eq!(kept.len(), 2);
         assert_eq!(gen, 0);
         assert_eq!(publisher.next_seq(), 51);
         assert_eq!(replayed(&mut publisher, 0, None), (vec![50], true));
+
+        locked(&publisher.ctrl).generation = (1, 70);
+        let after = publisher.replay(&replay_request(0), &mut gen);
+        assert_eq!(after.len(), 1);
+        assert_eq!(gen, 1);
+        assert_eq!(publisher.next_seq(), 70);
     }
 
     #[tokio::test]
@@ -4317,8 +4313,9 @@ mod fault_tests {
     async fn a_replay_request_reads_the_controls_of_one_moment() {
         const ROUNDS: usize = 10_000;
         let engine = fast_engine();
-        let controls = engine.publisher_controls();
-        let (written, met) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let controls = engine.controls();
+        let written = AtomicUsize::new(0);
+        let met = AtomicUsize::new(0);
         let aborted = AtomicBool::new(false);
         let peer_lives = || assert!(!aborted.load(Ordering::Acquire), "the peer panicked");
         let torn = std::thread::scope(|scope| {
@@ -4347,8 +4344,8 @@ mod fault_tests {
                     tries += usize::from(written.load(Ordering::Acquire) == round);
                     match take_replay_action(&controls) {
                         None => dropped = true,
-                        Some(now) if now.replay_page_cap == Some(round) => {
-                            generation = Some(now.generation.0);
+                        Some(((gen, _), cap)) if cap == round => {
+                            generation = Some(gen);
                         }
                         Some(_) => std::thread::yield_now(),
                     }

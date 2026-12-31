@@ -12,6 +12,7 @@ use kv_index::{
 use openai_protocol::model_card::ModelCard;
 use smg_worker::{
     identity::builder::BasicWorkerBuilder,
+    labels::SHADOW_LABEL,
     test_support::no_health_check,
     worker::{WorkerStatus, WorkerType},
 };
@@ -482,7 +483,7 @@ fn a_side_told_under_one_spec_says_nothing_under_the_next() {
     // An edit that leaves each `shadow`'s workers as they are moves nobody.
     let bed = Bed::under(by_lane(), Index::default(), None, &MOVED);
     let mut share = by_lane();
-    share.bindings[0].shadow.as_mut().expect("a shadow").percent = 5;
+    share.bindings[0].shadow.as_mut().expect("a shadow").percent = Some(5);
     bed.push(&share);
     assert_eq!(bed.peer(), one_side);
 }
@@ -583,6 +584,29 @@ fn deeper_holders_of_another_group_hide_no_peer() {
 }
 
 #[test]
+fn a_shadow_worker_reads_from_its_own_set_alone() {
+    let of = |label: &'static str| -> &'static [(&'static str, &'static str)] {
+        match label {
+            "new" => &[(SHADOW_LABEL, "new")],
+            "flags" => &[(SHADOW_LABEL, "flags")],
+            _ => &[],
+        }
+    };
+    let found = |reader: &'static str, holder: &'static str| {
+        let holds = [
+            Holds("reader", 0, of(reader)),
+            Holds("holder", 40, of(holder)),
+        ];
+        Bed::new(Some(PeerReadSpec::default()), &holds).peer()
+    };
+    for own in ["live", "new"] {
+        assert_eq!(found(own, own), named("holder:7100", 40));
+        assert_eq!(found(own, "flags"), None);
+    }
+    assert_eq!(found("new", "live"), None);
+}
+
+#[test]
 fn a_worker_reads_in_a_group_for_each_way_its_models_tell_peers_apart() {
     let mut document = PolicySpec::preset("passthrough").expect("a built-in preset");
     let by = |key: Option<&str>, enabled| IndexSpec {
@@ -610,6 +634,7 @@ fn a_worker_reads_in_a_group_for_each_way_its_models_tell_peers_apart() {
             inference_pool,
             domain,
             side: None,
+            shadow_set: None,
         }
     });
     assert_eq!(spec.peer_groups(&*in_rack), [plain.clone(), racked.clone()]);
