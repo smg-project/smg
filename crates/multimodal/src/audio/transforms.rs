@@ -423,7 +423,11 @@ pub(super) fn bandlimited_resample_into(
     }
 
     #[cfg(target_arch = "x86_64")]
-    if convolve_rows(output, samples, &kernel, orig_freq, width, target_len)? {
+    if uses_wide_polyphase_rows(orig_freq, kernel.key.1, samples.len().div_ceil(orig_freq)) {
+        if convolve_rows_wide_polyphase(output, samples, &kernel, orig_freq, width, target_len)? {
+            return Ok(());
+        }
+    } else if convolve_rows(output, samples, &kernel, orig_freq, width, target_len)? {
         return Ok(());
     }
     convolve_blocks(output, samples, &kernel, orig_freq, width, target_len)
@@ -849,6 +853,146 @@ fn emit_row_tiles(
             on_tile(tile_start, phase, &acc[..tail]);
         }
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+const WIDE_POLYPHASE_MIN_FREQ: usize = 8;
+
+#[cfg(target_arch = "x86_64")]
+const WIDE_POLYPHASE_MIN_BLOCKS: usize = RESAMPLE_TILE_BLOCKS * 2 + 1;
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn uses_wide_polyphase_rows(orig_freq: usize, new_freq: usize, blocks: usize) -> bool {
+    orig_freq >= WIDE_POLYPHASE_MIN_FREQ
+        && new_freq >= WIDE_POLYPHASE_MIN_FREQ
+        && blocks >= WIDE_POLYPHASE_MIN_BLOCKS
+}
+
+/// Walk the source sequentially in 8-block strips to avoid strided gather cache misses across wide
+/// polyphase rows.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn fill_strands_seq_8blk(strands: &mut [f32], src: &[f32], orig_freq: usize, strand_len: usize) {
+    assert!(src.len() == strand_len * orig_freq && strands.len() == orig_freq * strand_len);
+    let full_blocks = strand_len / 8;
+    for (b_tile, block8) in src[..full_blocks * 8 * orig_freq]
+        .chunks_exact(8 * orig_freq)
+        .enumerate()
+    {
+        let b0 = b_tile * 8;
+        let (r0, rest) = block8.split_at(orig_freq);
+        let (r1, rest) = rest.split_at(orig_freq);
+        let (r2, rest) = rest.split_at(orig_freq);
+        let (r3, rest) = rest.split_at(orig_freq);
+        let (r4, rest) = rest.split_at(orig_freq);
+        let (r5, rest) = rest.split_at(orig_freq);
+        let (r6, r7) = rest.split_at(orig_freq);
+        for (s, dst_row) in strands.chunks_exact_mut(strand_len).enumerate() {
+            dst_row[b0..b0 + 8]
+                .copy_from_slice(&[r0[s], r1[s], r2[s], r3[s], r4[s], r5[s], r6[s], r7[s]]);
+        }
+    }
+    for b in (full_blocks * 8)..strand_len {
+        let src_row = &src[b * orig_freq..(b + 1) * orig_freq];
+        for (dst_row, &val) in strands.chunks_exact_mut(strand_len).zip(src_row) {
+            dst_row[b] = val;
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+thread_local! {
+    static WIDE_POLYPHASE_ROW_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Out-of-line AVX2/FMA path for wide polyphase rate pairs using source-order strand fills.
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+#[multiversion::multiversion(targets("x86_64+avx2+fma"))]
+fn convolve_rows_wide_polyphase(
+    output: &mut Vec<f32>,
+    samples: &[f32],
+    kernel: &PolyphaseKernel<f32>,
+    orig_freq: usize,
+    width: usize,
+    target_len: usize,
+) -> Result<bool, TransformError> {
+    let fused = multiversion::target::match_target! { "x86_64+avx2+fma" => true, _ => false };
+    if !fused {
+        return Ok(false);
+    }
+    #[cfg(test)]
+    WIDE_POLYPHASE_ROW_ENTRIES.with(|c| c.set(c.get() + 1));
+    let (_, new_freq) = kernel.key;
+    let kernel_len = kernel.kernel_len;
+    let blocks = samples.len().div_ceil(orig_freq);
+    let row_limit = RESAMPLE_TILE_BLOCKS;
+    let strand_len = blocks.min(row_limit) + (kernel_len - 1) / orig_freq;
+    let total_strands = orig_freq.checked_mul(strand_len).ok_or_else(|| {
+        TransformError::ShapeError("resample strand buffer size overflow".to_string())
+    })?;
+    let mut strands: Vec<f32> = Vec::new();
+    strands
+        .try_reserve_exact(total_strands)
+        .map_err(|error| reserve_refused("failed to allocate resample input rows", error))?;
+    strands.resize(total_strands, 0.0);
+    output.resize(target_len, 0.0);
+
+    for first_block in (0..blocks).step_by(row_limit) {
+        let row_blocks = (blocks - first_block).min(row_limit);
+        let filled = first_block
+            .checked_mul(orig_freq)
+            .and_then(|start| start.checked_sub(width))
+            .and_then(|src_base| {
+                strand_len
+                    .checked_mul(orig_freq)
+                    .and_then(|n| src_base.checked_add(n))
+                    .and_then(|end| samples.get(src_base..end))
+            });
+        if let Some(src) = filled {
+            fill_strands_seq_8blk(&mut strands, src, orig_freq, strand_len);
+        } else {
+            fill_strands(
+                &mut strands,
+                samples,
+                orig_freq,
+                width,
+                strand_len,
+                first_block,
+            );
+        }
+        let row_out = &mut output[first_block * new_freq..];
+        emit_row_tiles(
+            &strands,
+            strand_len,
+            kernel,
+            orig_freq,
+            row_blocks,
+            |tile_start, phase, vals| {
+                let Some(tail) = row_out.get_mut(tile_start * new_freq..) else {
+                    return;
+                };
+                let mut chunks = tail.chunks_exact_mut(new_freq);
+                let mut vals_iter = vals.iter();
+                for (block_out, &value) in (&mut chunks).zip(&mut vals_iter) {
+                    block_out[phase] = value;
+                }
+                if let Some(&value) = vals_iter.next() {
+                    if let Some(slot) = chunks.into_remainder().get_mut(phase) {
+                        *slot = value;
+                    }
+                }
+            },
+        );
+    }
+
+    debug_assert_eq!(
+        output.len(),
+        target_len,
+        "convolve_rows_wide_polyphase must write target_len output samples"
+    );
+    Ok(true)
 }
 
 /// Fills `output` and returns `true`, or returns `false` so that [`convolve_blocks`] runs instead.
@@ -3518,6 +3662,227 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn convolve_rows_wide_polyphase_bounds_tails_and_parity() {
+        use super::{
+            build_polyphase_kernel, convolve_blocks, convolve_rows, convolve_rows_wide_polyphase,
+            fill_strands, fill_strands_seq_8blk, uses_wide_polyphase_rows,
+            WIDE_POLYPHASE_MIN_BLOCKS, WIDE_POLYPHASE_MIN_FREQ,
+        };
+
+        // Selection bounds observed directly on both sides without timing.
+        assert!(!uses_wide_polyphase_rows(
+            WIDE_POLYPHASE_MIN_FREQ - 1,
+            WIDE_POLYPHASE_MIN_FREQ,
+            WIDE_POLYPHASE_MIN_BLOCKS
+        ));
+        assert!(!uses_wide_polyphase_rows(
+            WIDE_POLYPHASE_MIN_FREQ,
+            WIDE_POLYPHASE_MIN_FREQ - 1,
+            WIDE_POLYPHASE_MIN_BLOCKS
+        ));
+        assert!(!uses_wide_polyphase_rows(
+            WIDE_POLYPHASE_MIN_FREQ,
+            WIDE_POLYPHASE_MIN_FREQ,
+            WIDE_POLYPHASE_MIN_BLOCKS - 1
+        ));
+        assert!(uses_wide_polyphase_rows(
+            WIDE_POLYPHASE_MIN_FREQ,
+            WIDE_POLYPHASE_MIN_FREQ,
+            WIDE_POLYPHASE_MIN_BLOCKS
+        ));
+
+        // Direct fill_strands_seq_8blk parity across non-multiple-of-8 strands and short tails.
+        for orig_freq in [8_usize, 9, 13, 17, 441] {
+            for strand_len in [1_usize, 7, 8, 9, 15, 64, 65, 67] {
+                let width = orig_freq + 3;
+                let first_block = 4_usize;
+                let src_base = first_block * orig_freq - width;
+                let total = src_base + strand_len * orig_freq + 5;
+                let samples: Vec<f32> = (0..total)
+                    .map(|i| ((i * 37 + 13) % 997) as f32 * 0.01 - 5.0)
+                    .collect();
+                let mut want = vec![f32::NAN; orig_freq * strand_len];
+                fill_strands(
+                    &mut want,
+                    &samples,
+                    orig_freq,
+                    width,
+                    strand_len,
+                    first_block,
+                );
+                let mut got = vec![f32::NAN; orig_freq * strand_len];
+                fill_strands_seq_8blk(
+                    &mut got,
+                    &samples[src_base..src_base + strand_len * orig_freq],
+                    orig_freq,
+                    strand_len,
+                );
+                assert!(
+                    got.iter()
+                        .map(|v| v.to_bits())
+                        .eq(want.iter().map(|v| v.to_bits())),
+                    "fill_strands_seq_8blk mismatch orig_freq={orig_freq} strand_len={strand_len}"
+                );
+            }
+        }
+
+        // Bit-exact parity against convolve_rows and convolve_blocks across odd ratios and tails.
+        let make_sig = |n: usize, channels: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| {
+                    let mut sum = 0.0_f32;
+                    for ch in 0..channels {
+                        let k = i * channels + ch;
+                        let s = if k.is_multiple_of(5) {
+                            -1.0_f32
+                        } else {
+                            1.0_f32
+                        };
+                        sum += s * (((k * 29 + 7) % 101) as f32 + 1.0) * 0.01;
+                    }
+                    sum / channels as f32
+                })
+                .collect()
+        };
+        for (orig_freq, new_freq, width, block_counts) in [
+            (8_usize, 8_usize, 13_usize, &[128_usize, 129, 135, 193][..]),
+            (9, 11, 17, &[128, 129, 133, 200][..]),
+            (13, 17, 29, &[129, 131, 195][..]),
+            (441, 160, 17, &[128, 129, 135, 193][..]),
+        ] {
+            let kernel_len = 2 * width + orig_freq;
+            let kernel = build_polyphase_kernel(
+                (orig_freq, new_freq),
+                width,
+                kernel_len,
+                0.0_f32,
+                |p, k| (((p * 131 + k * 43 + 19) % 257) as f32) / 257.0 - 0.5,
+            )
+            .unwrap();
+            for &bc in block_counts {
+                for (channels, delta) in [(1_usize, 0_usize), (2, 1)] {
+                    let len = bc * orig_freq - delta;
+                    let samples = make_sig(len, channels);
+                    let target_len = (len * new_freq).div_ceil(orig_freq);
+                    let mut got = Vec::new();
+                    got.try_reserve_exact(target_len).unwrap();
+                    if !convolve_rows_wide_polyphase(
+                        &mut got, &samples, &kernel, orig_freq, width, target_len,
+                    )
+                    .unwrap()
+                    {
+                        return;
+                    }
+                    let mut want_rows = Vec::new();
+                    want_rows.try_reserve_exact(target_len).unwrap();
+                    assert!(convolve_rows(
+                        &mut want_rows,
+                        &samples,
+                        &kernel,
+                        orig_freq,
+                        width,
+                        target_len
+                    )
+                    .unwrap());
+                    let mut want_blocks = Vec::new();
+                    convolve_blocks(
+                        &mut want_blocks,
+                        &samples,
+                        &kernel,
+                        orig_freq,
+                        width,
+                        target_len,
+                    )
+                    .unwrap();
+                    assert!(
+                        got.iter()
+                            .map(|v| v.to_bits())
+                            .eq(want_rows.iter().map(|v| v.to_bits())),
+                        "wide vs rows {orig_freq}:{new_freq} blocks={bc} ch={channels}"
+                    );
+                    assert!(
+                        got.iter()
+                            .map(|v| v.to_bits())
+                            .eq(want_blocks.iter().map(|v| v.to_bits())),
+                        "wide vs blocks {orig_freq}:{new_freq} blocks={bc} ch={channels}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn bandlimited_resample_dispatches_wide_polyphase_only_above_border() {
+        use super::{
+            WIDE_POLYPHASE_MIN_BLOCKS, WIDE_POLYPHASE_MIN_FREQ, WIDE_POLYPHASE_ROW_ENTRIES,
+        };
+
+        let has_avx2_fma =
+            std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
+        let want_wide = usize::from(has_avx2_fma);
+        let run = |src_rate: usize, dst_rate: usize, len: usize| -> usize {
+            let sig: Vec<f32> = (0..len)
+                .map(|i| (((i * 17 + 3) % 61) as f32) / 61.0 - 0.5)
+                .collect();
+            let before = WIDE_POLYPHASE_ROW_ENTRIES.with(std::cell::Cell::get);
+            let out = bandlimited_resample(&sig, src_rate, dst_rate).unwrap();
+            assert_eq!(
+                out.len(),
+                super::resampled_len(len, src_rate, dst_rate).unwrap()
+            );
+            WIDE_POLYPHASE_ROW_ENTRIES.with(std::cell::Cell::get) - before
+        };
+
+        // Below each border: must NOT enter the wide polyphase walk.
+        assert_eq!(
+            run(44_100, 16_000, (WIDE_POLYPHASE_MIN_BLOCKS - 1) * 441),
+            0,
+            "blocks just below border must take main convolve_rows"
+        );
+        assert_eq!(
+            run(
+                (WIDE_POLYPHASE_MIN_FREQ - 1) * 1_000,
+                WIDE_POLYPHASE_MIN_FREQ * 1_000,
+                WIDE_POLYPHASE_MIN_BLOCKS * (WIDE_POLYPHASE_MIN_FREQ - 1),
+            ),
+            0,
+            "orig_freq just below border must take main convolve_rows"
+        );
+        assert_eq!(
+            run(
+                WIDE_POLYPHASE_MIN_FREQ * 1_000,
+                (WIDE_POLYPHASE_MIN_FREQ - 1) * 1_000,
+                WIDE_POLYPHASE_MIN_BLOCKS * WIDE_POLYPHASE_MIN_FREQ,
+            ),
+            0,
+            "new_freq just below border must take main convolve_rows"
+        );
+        assert_eq!(
+            run(48_000, 16_000, WIDE_POLYPHASE_MIN_BLOCKS * 3),
+            0,
+            "narrow 3:1 ratio must take main convolve_rows"
+        );
+
+        // At and above every border: must enter the wide walk on AVX2+FMA hosts.
+        assert_eq!(
+            run(
+                WIDE_POLYPHASE_MIN_FREQ * 1_000,
+                (WIDE_POLYPHASE_MIN_FREQ + 1) * 1_000,
+                WIDE_POLYPHASE_MIN_BLOCKS * WIDE_POLYPHASE_MIN_FREQ,
+            ),
+            want_wide,
+            "ratio at border must dispatch to convolve_rows_wide_polyphase"
+        );
+        assert_eq!(
+            run(44_100, 16_000, WIDE_POLYPHASE_MIN_BLOCKS * 441),
+            want_wide,
+            "44.1 -> 16 kHz at block border must dispatch to convolve_rows_wide_polyphase"
+        );
     }
 
     fn exact_resample_scalar_ref(samples: &[f32], src: usize, dst: usize) -> Vec<f32> {
