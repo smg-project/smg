@@ -355,11 +355,15 @@ impl RequestCopy {
         let list = copies.list(pair.set, &self.model).ok_or("no_worker")?;
         let of_a_name = !pair.set.name.is_empty();
         if !self.names_model {
+            let room = |bytes: usize| {
+                let bytes = u32::try_from(bytes).unwrap_or(u32::MAX);
+                let room = pair.set.bytes.try_acquire_many(bytes);
+                room.map_err(|_| "too_many_bytes")
+            };
+            // Both bodies are in memory until the edited one replaces the other.
+            let _both = room(self.body.len())?;
             let named = with_model(&self.body, &self.model).ok_or("unjudged")?;
-            let added = named.len().saturating_sub(self.body.len());
-            let added = u32::try_from(added).unwrap_or(u32::MAX);
-            let added = pair.set.bytes.try_acquire_many(added);
-            bytes.merge(added.map_err(|_| "too_many_bytes")?);
+            bytes.merge(room(named.len().saturating_sub(self.body.len()))?);
             self.body = named.into();
         }
         if of_a_name && engine.needs_ring(&[Phase::Single]) {

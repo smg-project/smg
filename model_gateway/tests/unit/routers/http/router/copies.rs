@@ -1572,7 +1572,9 @@ fn a_model_that_a_copy_adds_counts_in_the_bytes_of_its_set() {
                 places, 1023,
                 "the copy is taken on, and its task has not run"
             );
-            let others = u32::try_from(bytes - spare).expect("bytes");
+            // The copy holds its body alone, which counts twice while the edit runs.
+            let body = (64 << 20) - bytes;
+            let others = u32::try_from(bytes - body - spare).expect("bytes");
             let others = hold_in(copies, "new", 0, others);
             let answer = sent.await;
             assert_eq!(answer.status(), StatusCode::OK);
