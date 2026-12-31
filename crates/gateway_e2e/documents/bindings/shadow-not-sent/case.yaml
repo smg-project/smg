@@ -1,6 +1,7 @@
 kind: refused
-command: smg-grand-central --spec-file
+command: smg --check-policy-spec
 spec: spec.yaml
+flags: ["--pd-disaggregation"]
 exit: 1
 contains:
   - "bindings[0].shadow"

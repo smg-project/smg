@@ -549,8 +549,9 @@ impl StageRegistry {
         self.holds_labels
     }
 
-    /// The registry of a host that sends the copies of a `shadow`: it asks `InProcess::copied_under`
-    /// at a request's first send, and runs a second engine under [`PolicySpec::for_copies`].
+    /// The registry of a host that sends or places the copies of a `shadow`: a gateway asks
+    /// `InProcess::copied_under` at a request's first send and runs a second engine under
+    /// [`PolicySpec::for_copies`], and a controller answers `DecideRequest.mirror` from its own.
     #[cfg(feature = "in-process")]
     #[must_use]
     pub fn sending_copies(mut self) -> Self {

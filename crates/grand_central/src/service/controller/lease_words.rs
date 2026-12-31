@@ -34,10 +34,20 @@ pub(crate) fn told(
     // Read the generation off a world, never the engine's cell: the store's writer keeps a
     // replaced world a reader holds, so no telling frees a replaced generation's stages here.
     let word = || {
+        let mirror = found.record.picked.is_mirror();
+        let dispatch = |standing: &StoreSnapshot| {
+            if mirror {
+                if let Some(copies) = standing.copies_world() {
+                    tell(copies, found, said, &listed);
+                }
+            } else {
+                tell(standing, found, said, &listed);
+            }
+        };
         if world.front().still_in_force() {
-            tell(world, found, said, &listed);
+            dispatch(world);
         } else {
-            store.with_snapshot(|standing| tell(standing, found, said, &listed));
+            store.with_snapshot(dispatch);
         }
     };
     let told = catch_unwind(AssertUnwindSafe(word));

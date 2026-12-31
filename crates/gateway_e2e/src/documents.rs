@@ -61,7 +61,7 @@ enum CaseFile {
 }
 
 enum RefusalTarget {
-    GatewayCheck { input: &'static str, bytes: Vec<u8> },
+    GatewayCheck(&'static str, Vec<u8>, Vec<String>),
     ControllerStart { input: &'static str, bytes: Vec<u8> },
     GatewayPrint { flags: Vec<String> },
 }
@@ -136,8 +136,8 @@ fn read_case(dir: &Path) -> Result<Case> {
             );
             let target = match command.as_str() {
                 "smg --check-policy-spec" => {
-                    let (input, bytes) = read_spec(spec, &flags)?;
-                    RefusalTarget::GatewayCheck { input, bytes }
+                    let (input, bytes) = read_spec(spec, &None)?;
+                    RefusalTarget::GatewayCheck(input, bytes, flags.unwrap_or_default())
                 }
                 "smg-grand-central --spec-file" => {
                     let (input, bytes) = read_spec(spec, &flags)?;
@@ -341,12 +341,12 @@ impl Case {
         files::own_folders().recursive(true).create(dir)?;
         match self {
             Self::Refused {
-                target: RefusalTarget::GatewayCheck { input, bytes },
+                target: RefusalTarget::GatewayCheck(input, bytes, flags),
                 exit,
                 contains,
             } => {
                 files::publish(&dir.join(input), bytes)?;
-                check_gateway_spec(&programs.gateway, dir, input, *exit, contains).await
+                check_gateway_spec(&programs.gateway, dir, input, flags, *exit, contains).await
             }
             Self::Refused {
                 target: RefusalTarget::ControllerStart { input, bytes },
@@ -359,7 +359,7 @@ impl Case {
                     .context("no controller binary is configured")?;
                 files::publish(&dir.join(input), bytes)?;
                 // A controller-only refusal is one the gateway accepts.
-                check_gateway_spec(&programs.gateway, dir, input, 0, &[]).await?;
+                check_gateway_spec(&programs.gateway, dir, input, &[], 0, &[]).await?;
                 check_controller_spec(controller, dir, input, *exit, contains).await
             }
             Self::Refused {
@@ -373,7 +373,7 @@ impl Case {
                 decisions,
             } => {
                 print_spec(&programs.gateway, dir, flags, expected).await?;
-                check_gateway_spec(&programs.gateway, dir, PRINTED, 0, &[]).await?;
+                check_gateway_spec(&programs.gateway, dir, PRINTED, &[], 0, &[]).await?;
                 if let Some(decisions) = decisions {
                     let mock_worker = programs
                         .mock_worker
@@ -399,6 +399,7 @@ async fn check_gateway_spec(
     gateway: &Path,
     dir: &Path,
     spec: &str,
+    flags: &[String],
     exit: u8,
     contains: &[String],
 ) -> Result<()> {
@@ -408,7 +409,8 @@ async fn check_gateway_spec(
     check
         .current_dir(dir)
         .args([CHECK, "--grand-central", "on", "--policy-spec"])
-        .arg(spec);
+        .arg(spec)
+        .args(flags);
     invoke(&mut check, &dir.join("check.stdout"), &stderr, exit)
         .await
         .context(CHECK)?;

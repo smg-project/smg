@@ -82,6 +82,18 @@ pub(crate) fn issue(
     decision: &Decision,
     booked: Booked,
 ) -> Result<Option<Lease>, LeaseRefused> {
+    issue_as::<false>(store, world, objects, taken, term, decision, booked)
+}
+
+pub(crate) fn issue_as<const MIRROR: bool>(
+    store: &MemoryStore,
+    world: &StoreSnapshot,
+    objects: &Objects<Members>,
+    taken: &DecisionCall<'_, Checked>,
+    term: u64,
+    decision: &Decision,
+    booked: Booked,
+) -> Result<Option<Lease>, LeaseRefused> {
     let front = world.front();
     let Booked {
         session,
@@ -98,9 +110,10 @@ pub(crate) fn issue(
     let hears = lease_events::stages_hear(decision, Side::Single);
     let counted = hears && stages.counts_issued_singles() && front.still_in_force();
     let filed = record_of(front, taken, term, (pick, first), Side::Single, sized);
+    let picked = filed.picked.counting_issue(counted);
     let record = LeaseRecord {
         untold: !hears,
-        picked: filed.picked.counting_issue(counted),
+        picked: if MIRROR { picked.as_mirror() } else { picked },
         ..filed
     };
     let booked = pick.targets.booked();

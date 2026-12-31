@@ -407,10 +407,20 @@ pub(crate) fn completed(
             count.completed(rank, (w.micros(at), ended), (g, delay), latest, || s);
         }
     };
+    let mirror = picked.is_mirror();
+    let dispatch = |standing: &StoreSnapshot| {
+        if mirror {
+            if let Some(copies) = standing.copies_world() {
+                record(copies);
+            }
+        } else {
+            record(standing);
+        }
+    };
     if world.front().still_in_force() {
-        record(world);
+        dispatch(world);
     } else {
-        store.with_snapshot(record);
+        store.with_snapshot(dispatch);
     }
 }
 
@@ -421,6 +431,10 @@ pub(crate) fn tell(
     now: Instant,
 ) {
     world.applied().reported(newest, now);
+    world.each_world(|w| tell_ended(w, objects, newest));
+}
+
+fn tell_ended(world: &StoreSnapshot, objects: &Objects<Members>, newest: &Arc<LoadSnapshot>) {
     if world.spec().engine().counting_ended().next().is_none() {
         return;
     }

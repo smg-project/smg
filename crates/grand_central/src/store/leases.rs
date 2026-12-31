@@ -89,6 +89,8 @@ impl PickRecord {
     const ISSUE_COUNTED: u8 = 1 << 2;
     #[cfg(feature = "controller")]
     const REPLAYED: u8 = 1 << 3;
+    #[cfg(feature = "controller")]
+    const MIRROR: u8 = 1 << 5;
 
     /// What a record keeps of the pick `targets`.
     pub fn of(targets: &Targets) -> Self {
@@ -139,6 +141,18 @@ impl PickRecord {
             self.marks &= !Self::ISSUE_COUNTED;
         }
         self
+    }
+
+    #[cfg(feature = "controller")]
+    #[must_use]
+    pub(crate) const fn as_mirror(mut self) -> Self {
+        self.marks |= Self::MIRROR;
+        self
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) const fn is_mirror(&self) -> bool {
+        self.marks & Self::MIRROR != 0
     }
 
     /// What a pair's decode side keeps of the pick `targets`: the decode of each target behind the
@@ -205,12 +219,13 @@ impl PickRecord {
 
 #[cfg(feature = "controller")]
 const _: () = {
-    const MARKS: [u8; 5] = [
+    const MARKS: [u8; 6] = [
         PickRecord::BOOKED,
         PickRecord::UNTAKEN,
         PickRecord::ISSUE_COUNTED,
         PickRecord::REPLAYED,
         PickRecord::RESTORED,
+        PickRecord::MIRROR,
     ];
     let (mut seen, mut at) = (0_u8, 0);
     while at < MARKS.len() {

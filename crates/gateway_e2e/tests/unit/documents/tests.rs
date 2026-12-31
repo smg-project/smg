@@ -342,7 +342,7 @@ async fn every_controller_refusal_passes_gateway_and_fails_when_valid() -> Resul
         let gw_dir = out.path().join("gateway").join(name);
         files::own_folders().recursive(true).create(&gw_dir)?;
         files::publish(&gw_dir.join(input), bytes)?;
-        check_gateway_spec(&gateway, &gw_dir, input, 0, &[])
+        check_gateway_spec(&gateway, &gw_dir, input, &[], 0, &[])
             .await
             .with_context(|| format!("gateway should accept controller refusal {name}"))?;
     }
@@ -438,10 +438,7 @@ async fn refusals_require_the_exact_status_and_every_phrase_on_stderr() -> Resul
         "echo reason\necho 'bad field' >&2\nexit 1",
     )?;
     let refusal = |exit, text: &str| Case::Refused {
-        target: RefusalTarget::GatewayCheck {
-            input: "input.yaml",
-            bytes: b"unknown: field".to_vec(),
-        },
+        target: RefusalTarget::GatewayCheck("input.yaml", b"unknown: field".to_vec(), Vec::new()),
         exit,
         contains: vec!["bad".to_owned(), text.to_owned()],
     };
@@ -1858,10 +1855,7 @@ async fn an_invocation_retries_while_the_gateway_file_is_open_for_writing() -> R
         drop(writer);
     });
     let case = Case::Refused {
-        target: RefusalTarget::GatewayCheck {
-            input: "input.yaml",
-            bytes: b"unknown: field".to_vec(),
-        },
+        target: RefusalTarget::GatewayCheck("input.yaml", b"unknown: field".to_vec(), Vec::new()),
         exit: 1,
         contains: vec!["bad field".to_owned()],
     };

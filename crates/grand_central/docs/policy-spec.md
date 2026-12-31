@@ -2731,9 +2731,9 @@ bindings:
 bindings[0].shadow: sending a request's copy to other workers is not in this build
 ```
 
-An SMG gateway sends the copies of requests that its HTTP router places on single workers.
+An SMG gateway sends the copies of requests that its HTTP router places on single workers, and the standalone controller places copies asked with `DecideRequest.mirror`.
 The words above are what a program that sends none answers.
-That is a gateway under a controller, one whose only router serves gRPC workers, pairs or a provider, and the standalone controller.
+That is a gateway under a controller, or one whose only router serves gRPC workers, pairs or a provider.
 A program that embeds the engine can send copies too: [The embedding page](embedding.md#keys-and-compare-profiles-a-hosts-calls) says how.
 
 With `--api-key`, a worker that the gateway's flags or its discovery name is registered with that key, which is the one that clients send.
@@ -2795,6 +2795,8 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
 
 - A `shadow` stands on a `single` binding, with no `canary` and no `override: allowed`.
   Every binding of its spec matches by the model alone.
+
+- A standalone controller requires `labels` on a `shadow` and refuses one whose profile runs a stage that keeps worker load reports.
 
 **What a gateway does with a copy.**
 

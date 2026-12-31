@@ -553,6 +553,7 @@ fn deciding(bed: &Bed) -> Deciding {
         shared: Arc::default(),
         backlog: Arc::default(),
         service_ns: None,
+        mirror_part: Part::default(),
     }
 }
 
