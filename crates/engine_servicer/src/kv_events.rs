@@ -2422,6 +2422,7 @@ impl KvEventRelay {
             }
             Serve::Live => (Vec::new(), BTreeMap::new(), SnapshotPhase::None),
         };
+        let subscribed_at = tokio::time::Instant::now();
         let subscriber = Subscriber {
             snapshot,
             replay: replay.into(),
@@ -2454,8 +2455,8 @@ impl KvEventRelay {
                 .iter()
                 .map(|_| RankClock::new())
                 .collect(),
-            subscribed_at: tokio::time::Instant::now(),
-            next_tick: None,
+            subscribed_at,
+            next_tick: initial_source.map(|_| subscribed_at + self.config.load_tick),
             tick_sleep: None,
             due: VecDeque::new(),
             prefer_live: false,

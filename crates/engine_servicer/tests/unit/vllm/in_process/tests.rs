@@ -854,21 +854,22 @@ impl ZmqFrameTransport for FailingTransport {
     }
 }
 
-async fn first_heartbeat_of(relay: &KvEventRelay) -> common::EngineLoad {
+async fn first_heartbeat_of(relay: &KvEventRelay, pre_poll: Duration) -> common::EngineLoad {
     let req = common::SubscribeKvEventsRequest {
         load_records_before_first_batch: true,
         ..Default::default()
     };
     let mut stream = relay.subscribe(req).expect("subscribe");
+    tokio::time::advance(pre_poll).await;
     let batch = stream.next().bounded().await.expect("an open stream");
     batch.expect("a heartbeat").load.expect("a load record")
 }
 
-type HeartbeatReply = std_mpsc::Sender<(common::EngineLoad, Duration)>;
+type Beat = (common::EngineLoad, Duration);
 
 enum AheadCmd {
     Start(Arc<KvEventRelay>, oneshot::Sender<()>),
-    Heartbeat(Arc<KvEventRelay>, HeartbeatReply),
+    Heartbeat(Arc<KvEventRelay>, Duration, std_mpsc::Sender<Beat>),
 }
 
 struct AheadRuntime {
@@ -891,10 +892,10 @@ impl AheadRuntime {
                             tokio::task::yield_now().await;
                             let _ = done.send(());
                         }
-                        AheadCmd::Heartbeat(relay, done) => {
+                        AheadCmd::Heartbeat(relay, wait, done) => {
                             let started = Instant::now();
-                            let _ =
-                                done.send((first_heartbeat_of(&relay).await, started.elapsed()));
+                            let load = first_heartbeat_of(&relay, wait).await;
+                            let _ = done.send((load, started.elapsed()));
                         }
                     }
                 }
@@ -907,15 +908,15 @@ impl AheadRuntime {
     async fn start_relay(&self, relay: &Arc<KvEventRelay>) {
         let (done_tx, done_rx) = oneshot::channel();
         let tx = self.tx.as_ref().expect("ahead runtime alive");
-        let sent = tx.send(AheadCmd::Start(Arc::clone(relay), done_tx));
-        sent.expect("send start");
+        tx.send(AheadCmd::Start(Arc::clone(relay), done_tx))
+            .expect("send start");
         done_rx.bounded().await.expect("ahead started relay");
     }
-    fn first_heartbeat(&self, relay: &Arc<KvEventRelay>) -> (common::EngineLoad, Duration) {
+    fn first_heartbeat(&self, relay: &Arc<KvEventRelay>, wait: Duration) -> Beat {
         let (done_tx, done_rx) = std_mpsc::channel();
         let tx = self.tx.as_ref().expect("ahead runtime alive");
-        let sent = tx.send(AheadCmd::Heartbeat(Arc::clone(relay), done_tx));
-        sent.expect("send heartbeat");
+        tx.send(AheadCmd::Heartbeat(Arc::clone(relay), wait, done_tx))
+            .expect("send heartbeat");
         done_rx.recv_timeout(MOCK_DEADLINE).expect("heartbeat")
     }
 }
@@ -1080,7 +1081,7 @@ async fn a_relay_reads_the_clock_that_serves_it() {
         let _engine = sockets.engine(&served).await;
         tokio::time::pause();
         let started = Instant::now();
-        let load = first_heartbeat_of(&relay).await;
+        let load = first_heartbeat_of(&relay, Duration::ZERO).await;
         assert!(load.load_only && load.sample == 1);
         let waited = started.elapsed();
         let expected = if supplied { tick } else { DEFAULT_LOAD_TICK };
@@ -1124,7 +1125,7 @@ async fn a_direct_subscriber_on_an_ahead_runtime_keeps_serving_throughput() {
     let (mut gen_stream, id) = open_generate(address, &mut engine_in, &mut engine_out).await;
     assert!(gen_throughput(&mut client).await > 0.0);
     tokio::time::pause();
-    let (heartbeat, _) = ahead.first_heartbeat(&relay);
+    let (heartbeat, _) = ahead.first_heartbeat(&relay, Duration::ZERO);
     tokio::time::resume();
     assert!(gen_throughput(&mut client).await > 0.0);
     let ok = heartbeat.load_only && heartbeat.gen_throughput > 0.0;
@@ -1136,14 +1137,14 @@ async fn a_direct_subscriber_on_an_ahead_runtime_keeps_serving_throughput() {
     let idle_ready = || relay.load_for_test(Some(0)).is_some_and(|l| is_idle(&l));
     until("confirmed idle load", idle_ready).await;
     tokio::time::pause();
-    let (idle, _) = ahead.first_heartbeat(&relay);
+    let (idle, _) = ahead.first_heartbeat(&relay, Duration::ZERO);
     let stamped = Instant::now();
     tokio::time::advance(Duration::from_millis(50)).await;
     let aged_relay = tick_relay(&endpoint, Duration::from_millis(50));
     let aged_src = Arc::new(AgedLoads(stamped));
     let claimed = aged_relay.claim_serving_runtime(Handle::current(), aged_src);
     assert_eq!(claimed, Ok(()));
-    let (aged, _) = ahead.first_heartbeat(&aged_relay);
+    let (aged, _) = ahead.first_heartbeat(&aged_relay, Duration::ZERO);
     tokio::time::resume();
     assert!(idle.load_only && is_idle(&idle), "{idle:?}");
     assert_eq!(aged.age_ms, 50, "{aged:?}");
@@ -1154,24 +1155,28 @@ async fn a_direct_subscriber_on_an_ahead_runtime_keeps_serving_throughput() {
 
 #[tokio::test]
 async fn a_direct_subscriber_on_a_behind_runtime_is_not_delayed_by_the_serving_clock() {
-    let subscriber = AheadRuntime::spawn(Duration::ZERO);
-    let sockets = Sockets::new();
+    let (subscriber, sockets) = (AheadRuntime::spawn(Duration::ZERO), Sockets::new());
     let tick = Duration::from_millis(50);
     let endpoint = format!("ipc://{}", sockets.path("unbound").display());
     let relay = tick_relay(&endpoint, tick);
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(10)).await;
     let served = serve(sockets.servicer_with(&relay));
-    while !relay.is_started() {
-        tokio::task::yield_now().await;
-    }
+    until("relay claimed", || {
+        assert!(!served.server.is_finished(), "servicer exited early");
+        relay.is_started()
+    })
+    .await;
     tokio::time::resume();
     let _engine = sockets.engine(&served).await;
     tokio::time::pause();
-    let (load, waited) = subscriber.first_heartbeat(&relay);
+    let beats = [Duration::ZERO, tick].map(|wait| subscriber.first_heartbeat(&relay, wait));
     tokio::time::resume();
-    assert!(load.load_only && load.sample == 1, "{load:?}");
-    assert!(waited >= tick && waited < tick * 2, "{waited:?}");
+    assert_eq!(beats[1].1, tick, "late poll must deliver immediately");
+    for (load, waited) in beats {
+        assert!(load.load_only && load.sample == 1, "{load:?}");
+        assert!(waited >= tick && waited < tick * 2, "{waited:?}");
+    }
     drop((_engine, subscriber));
     served.stop_clean().await;
     sockets.assert_released();
