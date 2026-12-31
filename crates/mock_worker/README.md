@@ -723,19 +723,19 @@ experiments against it transfer to engines:
 |------|---------|---------|
 | `--timing` | polynomial | `polynomial`, `linear`, or `fit:<path>` (a hardware calibration JSON, below) |
 | `--output-seed` | request-id | `prompt` selects output from normalized input tokens for cross-router/retry comparisons |
-| `--prefill-poly a,b,c` | AISimulate | prefill ms = a + b·T + c·T² |
-| `--decode-poly a,b,c` | AISimulate | decode ms = max(1, a + b·u + c·u²) |
-| `--request-overhead-ms` | 0 | fixed per-request latency added to every event of a stream (TTFT and e2e grow by it, ITL does not) |
-| `--prefill-tps` | 8000 | linear model: prefill tokens/s (selects `linear`) |
-| `--decode-base-ms` | 6.0 | linear model: fixed decode-pass ms |
-| `--decode-per-req-ms` | 0.35 | linear model: decode ms per running request |
+| `--prefill-poly a,b,c` | AISimulate | prefill ms = a + b·T + c·T² (finite, within ±86400000) |
+| `--decode-poly a,b,c` | AISimulate | decode ms = max(1, a + b·u + c·u²) (finite, within ±86400000) |
+| `--request-overhead-ms` | 0 | fixed per-request latency added to every event of a stream (TTFT and e2e grow by it, ITL does not; 0 to 86400000) |
+| `--prefill-tps` | 8000 | linear model: prefill tokens/s (selects `linear`; finite, at least 1) |
+| `--decode-base-ms` | 6.0 | linear model: fixed decode-pass ms (0 to 86400000) |
+| `--decode-per-req-ms` | 0.35 | linear model: decode ms per running request (0 to 86400000) |
 | `--max-batched-tokens` | 8192 | token budget per pass (must be at least `1` with `--engine realistic`) |
 | `--max-running` | 256 | sequences per pass (must be at least `1` with `--engine realistic`) |
 | `--kv-tokens` / `--kv-blocks` | 524288 tokens | KV pool capacity |
 | `--worker-kv-tokens` | none | `worker=tokens,...`: the named workers' pool capacity instead, at most the fleet's or a calibration's pool, whichever is larger (any size under `--timing linear` or a calibration with `decode_table_vs_batch_ms`, whose decode reads no utilisation; workers named `grpc:<port>`, `http:<port>` or `zmq:<index>`; a data-parallel worker is named once and every rank takes the override). The pool's size is room, not speed: the worker's decode keeps the fleet's pool as its utilisation reference (a calibration's reference when one gave it), so it steps as fast as its peers on the same context. Generating workers only: a prefill or encode worker answers without running its engine, but a gRPC prefill worker or ZMQ prefill rank under `--prefill-engine true` takes it |
 | `--worker-pass-time-scale` | none | `worker=factor,...`: every pass of the named workers takes `factor` times the timing model's duration (0.001 to 1000; above 1 a slower engine, below 1 a faster one); the rates the worker reports follow, as a servicer measures them. Named and limited as `--worker-kv-tokens` |
 | `--global-l3-blocks` | 0 (off) | capacity of the process-wide shared KV tier, in blocks (above) |
-| `--global-l3-ms-per-token` | 0 | pass time per token restored from the shared tier |
+| `--global-l3-ms-per-token` | 0 | pass time per token restored from the shared tier (0 to 86400000) |
 | `--block-size` | 16 | cache block/page size (tokens); must match the worker's `kv_block_size` |
 | `--prefix-cache` | true | prefix caching + KV events |
 | `--prefix-hit-step` | off (block size) | models an engine that reuses a cached prefix in multiples of `<tokens>` (a positive multiple of `--block-size`), coarser than its KV page. With it set, each request's reused prefix (local match plus any shared-tier restore, after the last-block rule) is rounded down to a multiple of the step, governing `cached_tokens` (responses and `/admin/requests`), the prefilled tokens and prefill time, `num_waiting_uncached_tokens`, and `POST /admin/truth/{worker}`; the arrival-time oracle rounds down to the same step. The KV pool's page size, the KV events' `block_size`, and the block size reported by workers and `/admin/fleet` stay `--block-size` |
@@ -774,8 +774,9 @@ value of its largest request; or, without a table, from the polynomial
 point table that repeats a token count fails the load. Decode comes
 either from an optional point table over the number of requests decoding
 together (`decode_table_vs_batch_ms: [[batch, ms], ...]`, at least two
-two-number pairs with distinct `batch >= 1` and `ms >= 0`, paired with a
-prefill point table; malformed entries fail loudly instead of being ignored),
+two-number pairs with distinct `batch >= 1` and `ms` from `0` to `86400000`,
+paired with a prefill point table; malformed entries fail loudly instead of
+being ignored),
 interpolated linearly by the same rule as prefill (the first value below the
 first point, linear between points, and the last segment's slope clamped to at
 least zero beyond the last point) — when present it replaces the utilisation
@@ -795,7 +796,18 @@ against the file's `kv_capacity_tokens` so a smaller pool changes how much
 fits, not how long a decode step takes, while a file with
 `decode_table_vs_batch_ms` does not read utilisation at all (`--worker-pass-time-scale`
 still multiplies every pass). The defaults stay AISimulate's uncalibrated
-baseline.
+baseline. Calibration timing bounds enforced at load (exit 2): polynomial
+coefficients (`prefill_fit_ms`/`prefill_ms`/`prefill`,
+`decode_fit_vs_utilisation_ms`/`decode_ms`/`decode`) and
+`prefill_pass_ms`/`batched_prefill_ms` `intercept_ms` must be finite and within
+±86400000; prefill table times (`prefill_table_ms`/`prefill_points`/`prefill_points_ms`),
+`decode_table_vs_batch_ms` times, `prefill_pass_ms`/`batched_prefill_ms`
+`ms_per_token`, and `request_overhead_ms`/`per_request_overhead_ms` must be
+finite from `0` to `86400000` (non-numeric `request_overhead_ms` or
+`prefill_pass_ms` fields are refused rather than defaulted). Startup likewise
+refuses float timing flags outside their stated bounds (exit 2), and the engine
+caps computed pass durations and request overheads at 24 hours (`86400000` ms)
+rather than panicking its task on extreme combinations.
 
 Example calibration file with a decode batch table (illustrative round numbers):
 
@@ -1204,12 +1216,16 @@ rendezvous, so there is none to read. The encode role stays the gRPC wire's.
   prefill answers as zero-token `"stop"` (including when `kv_transfer_params`
   is also present), keeps vLLM gRPC prefill answers at 0 output tokens and
   `"stop"` (the gateway's sequential PD path ignores those fields and reads
-  `cached_tokens` and `kv_transfer_params_json`), serves a malformed or
-  non-object `kv_transfer_params_json` on vLLM gRPC without parameters where
-  SMG's vLLM servicer refuses it with `INVALID_ARGUMENT`, emits MoRI-IO
+  `cached_tokens` and `kv_transfer_params_json`), emits MoRI-IO
   parameters on vLLM gRPC as the engine does even though the gateway refuses MoRI-IO on gRPC
   with HTTP 501 (so no gateway gRPC test reaches it), omits NIXL push mode,
-  and does not yet emit `kv_transfer_params` on ZMQ prefill ranks.
+  and does not yet emit `kv_transfer_params` on ZMQ prefill ranks. As SMG's
+  vLLM servicers do, a vLLM gRPC worker of any role (prefill, decode, encode,
+  or regular) answers `InvalidArgument` to a set `kv_transfer_params_json`
+  that is empty, not JSON, or JSON other than an object, before the encode
+  branch, rendezvous checks, fault hooks, or engine see the request, and
+  does not fall back to the legacy `kv_transfer_params` field; it does not
+  check the types of the fields inside an object.
 
 No KV moves between the two: the decode side has the prompt. One process
 gives the role to its HTTP workers alone or to its gRPC workers and ZMQ ranks

@@ -49,6 +49,7 @@ impl From<&common::EngineLoad> for SchedulerLoadSnapshot {
             num_running_reqs: signed(record.running_requests),
             num_waiting_reqs: signed(record.waiting_requests),
             num_waiting_uncached_tokens: record.waiting_uncached_tokens.map_or(0, signed),
+            prefill_pending_tokens: record.prefill_pending_tokens,
             num_total_reqs: signed(
                 record
                     .running_requests
@@ -248,6 +249,18 @@ mod tests {
         ] {
             let snapshot = record(held, capacity).snapshot();
             assert!(offered(&snapshot).is_empty(), "{held:?} {capacity:?}");
+        }
+    }
+
+    #[test]
+    fn prefill_pending_tokens_copies_directly_from_engine_load() {
+        for tokens in [None, Some(0), Some(6_000), Some(u32::MAX)] {
+            let rec = common::EngineLoad {
+                prefill_pending_tokens: tokens,
+                ..Default::default()
+            };
+            assert_eq!(rec.prefill_pending(), tokens.map(u64::from));
+            assert_eq!(rec.snapshot().prefill_pending_tokens, tokens);
         }
     }
 

@@ -1,6 +1,8 @@
 use super::{arena::*, slab::*, *};
 use crate::reference::{request_prefix_hashes, ReferenceIndexer};
 
+mod shared_content_tests;
+
 pub(crate) fn content(stream: u64, position: usize) -> ContentHash {
     crate::compute_content_hash(&[stream as u32, (stream >> 32) as u32, position as u32])
 }
@@ -4748,7 +4750,7 @@ fn forwarded_suffix_removal_frees_slab_slot_before_earlier_run_split() {
 }
 
 #[test]
-fn lock_free_store_plan_reuses_held_state_and_preserves_landing_mismatches() {
+fn lock_free_store_plan_reuses_held_state_and_counts_landing_mismatches() {
     let index = ChainIndex::with_max_workers(8);
     let mut reference = ReferenceIndexer::new();
     let a = index.intern_worker("a").expect("a");
@@ -4795,11 +4797,11 @@ fn lock_free_store_plan_reuses_held_state_and_preserves_landing_mismatches() {
                 a,
                 run_id,
                 run,
-                writer,
                 coverage,
                 &mut meta,
                 0,
                 &blocks,
+                Some(index.match_run(&blocks, &window, 0)),
                 0,
                 &mut pending,
             ),
@@ -4822,7 +4824,7 @@ fn lock_free_store_plan_reuses_held_state_and_preserves_landing_mismatches() {
     reference
         .apply_stored(b, &diverge_at_held, Some(blocks[1].seq_hash))
         .expect("ref b diverge at held");
-    assert_eq!(index.stats().landing_mismatches, 0);
+    assert_eq!(index.stats().landing_mismatches, 1);
     assert_eq!(scores(&index, &chain), vec![(a, 4), (b, 2), (c, 3)]);
     assert_eq!(
         scores(&index, &[chain[0], chain[1], content(75, 2)]),
@@ -4863,7 +4865,7 @@ fn lock_free_store_plan_reuses_held_state_and_preserves_landing_mismatches() {
     reference
         .apply_stored(b, &skip_impostor, None)
         .expect("ref b skip impostor");
-    assert_eq!(index.stats().landing_mismatches, 0);
+    assert_eq!(index.stats().landing_mismatches, 2);
     assert_eq!(scores(&index, &chain2), vec![(a, 4), (b, 1), (c, 3)]);
     assert_eq!(
         scores(&index, &[chain2[0], content(79, 1)]),
@@ -6609,7 +6611,7 @@ fn inline_root_slot_promotes_and_preserves_recycled_generation() {
         let meta = slot.writer.0.meta.lock();
         let mut pending = PendingRuns::Empty;
         let before_alloc = index.stats().runs_allocated;
-        let Ok(found) = index.store_at(w, root_id, &meta, 0, &b1, 0, &mut pending) else {
+        let Ok(found) = index.store_at(w, root_id, &meta, 0, &b1, 0, None, &mut pending) else {
             panic!("existing inline child");
         };
         assert_eq!(found, Some((run1, 1)));

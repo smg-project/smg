@@ -366,10 +366,9 @@ fn a_name_past_what_is_held_neither_gives_nor_takes_a_block() {
     }
 }
 
-/// Parent runs are popped before their forwarded children so freed child tables are reused.
+/// A run cuts its own blocks before draining the removals it forwards to its children.
 #[test]
-fn parent_run_splits_before_forwarded_child_in_either_order_of_the_ids() {
-    // `A | B | CD | EF` with two peers on `ABCDE` and 26 arena words: `CD` splits before `EF`.
+fn a_run_cuts_its_own_blocks_before_draining_its_forwarded_children() {
     let index = ChainIndex::with_max_workers(16);
     let w = index.intern_worker("w").expect("w");
     let v = index.intern_worker("v").expect("v");
@@ -390,28 +389,97 @@ fn parent_run_splits_before_forwarded_child_in_either_order_of_the_ids() {
     for kept in [0, 3, 5] {
         assert!(holds(&index, w, chain[kept].content_hash));
     }
+}
 
-    // `A | BCDE | F` with 0 free run ids: leaf `F` unlinks first, freeing the id `BCDE` needs.
-    for swapped in [false, true] {
+/// Multi-target forwarded removals follow `FxHashMap` bucket order.
+#[test]
+fn forwarded_targets_follow_hash_bucket_order() {
+    // Two splits (`A | BC | DE`, 32 words): `BC` runs before `DE` and frees its child table for `DE`.
+    {
+        let index = ChainIndex::with_max_workers(16);
+        let w = index.intern_worker("w").expect("w");
+        let v = index.intern_worker("v").expect("v");
+        let mut map = ChainBlockMap::default();
+        let chain = [0, 1, 2, 3, 4].map(|i| blk(1 + i as u64, content(751, i)));
+        index.apply_stored(w, &chain, None, &mut map).expect("w");
+        cut_run(&index, v, &chain, 3);
+        cut_run(&index, v, &chain, 1);
+        leave_run_ids(&index, 2);
+        drain_arena(&index);
+        leave_words(&index, 32);
+        index.apply_removed(w, &hashes([chain[1], chain[3]]), &mut map);
+        assert_eq!(index.worker_block_count(w), 3);
+        for kept in [0, 2, 4] {
+            assert!(holds(&index, w, chain[kept].content_hash));
+        }
+    }
+
+    // Table reuse (`AB | CD | EF`, drained arena): `CD` runs before `EF` and frees its 2-slot table
+    // for `EF`'s second partial entry.
+    {
+        let index = ChainIndex::with_max_workers(16);
+        let w = index.intern_worker("w").expect("w");
+        let mut map = ChainBlockMap::default();
+        let chain = [0, 1, 2, 3, 4, 5].map(|i| blk(1 + i as u64, content(755, i)));
+        index.apply_stored(w, &chain, None, &mut map).expect("w");
+        index.apply_removed(w, &hashes([chain[1], chain[3]]), &mut map);
+        let (p, mut pm) = hold_prefix(&index, "p", &chain[..3]);
+        index.apply_removed(p, &[chain[2].seq_hash], &mut pm);
+        let _ = hold_prefix(&index, "q", &chain[..5]);
+        drain_arena(&index);
+        index.apply_removed(w, &hashes([chain[2], chain[5]]), &mut map);
+        assert_eq!(index.worker_block_count(w), 2);
+        for kept in [0, 4] {
+            assert!(holds(&index, w, chain[kept].content_hash));
+        }
+    }
+
+    // Compaction avoidance (`A | BC | D`, 26 words): `BC` splits before `D` unlinks and compacts `BC`'s table.
+    {
+        let index = ChainIndex::with_max_workers(16);
+        let w = index.intern_worker("w").expect("w");
+        let v = index.intern_worker("v").expect("v");
+        let (mut map, mut theirs) = (ChainBlockMap::default(), ChainBlockMap::default());
+        let chain = [0, 1, 2, 3].map(|i| blk(1 + i as u64, content(756, i)));
+        index.apply_stored(w, &chain, None, &mut map).expect("w");
+        cut_run(&index, v, &chain, 3);
+        cut_run(&index, v, &chain, 1);
+        index
+            .apply_stored(v, &chain[..3], None, &mut theirs)
+            .expect("v");
+        for k in 0..5u64 {
+            let child = blk(300 + k, content(757 + k, 0));
+            index
+                .apply_stored(v, &[child], Some(chain[2].seq_hash), &mut theirs)
+                .expect("alt");
+        }
+        for k in 0..4u64 {
+            index.apply_removed(v, &[SequenceHash(300 + k)], &mut theirs);
+        }
+        leave_run_ids(&index, 2);
+        drain_arena(&index);
+        leave_words(&index, 26);
+        index.apply_removed(w, &hashes([chain[1], chain[3]]), &mut map);
+        assert_eq!(index.worker_block_count(w), 2);
+        for kept in [0, 2] {
+            assert!(holds(&index, w, chain[kept].content_hash));
+        }
+    }
+
+    // Lower-id leaf (`A | BCDE | F`, 0 free ids): `F` has a lower run id than `BCDE` yet pops first
+    // in bucket order, unlinking to free its run id before `BCDE` splits.
+    {
         let index = ChainIndex::with_max_workers(8);
         let w = index.intern_worker("w").expect("w");
         let v = index.intern_worker("v").expect("v");
         let (mut map, mut theirs) = (ChainBlockMap::default(), ChainBlockMap::default());
-        let spare = [50, 51].map(|h| blk(h, content(h, 0)));
-        for block in spare {
-            index
-                .apply_stored(v, &[block], None, &mut theirs)
-                .expect("v");
-        }
-        let chain = [0, 1, 2, 3, 4, 5].map(|i| blk(1 + i as u64, content(751, i)));
+        index
+            .apply_stored(v, &[blk(50, content(50, 0))], None, &mut theirs)
+            .expect("spare");
+        let chain = [0, 1, 2, 3, 4, 5].map(|i| blk(1 + i as u64, content(758, i)));
         index.apply_stored(w, &chain, None, &mut map).expect("w");
-        index.apply_stored(v, &chain, None, &mut theirs).expect("v");
-        if swapped {
-            index.apply_removed(v, &[spare[1].seq_hash], &mut theirs);
-            index.apply_removed(v, &[spare[0].seq_hash], &mut theirs);
-        }
-        index.apply_removed(v, &hashes([chain[0], chain[4]]), &mut theirs);
-        index.apply_cleared(v, &mut theirs);
+        cut_run(&index, v, &chain, 5);
+        cut_run(&index, v, &chain, 1);
         let run = |i: usize| {
             index
                 .resolve(map.get(chain[i].seq_hash).expect("named"))
@@ -419,13 +487,12 @@ fn parent_run_splits_before_forwarded_child_in_either_order_of_the_ids() {
                 .0
                 .run
         };
-        assert_eq!(run(1) < run(5), swapped);
-
+        assert!(run(5) < run(1));
         leave_run_ids(&index, 0);
         drain_arena(&index);
         leave_words(&index, 16);
         index.apply_removed(w, &hashes([chain[2], chain[3], chain[5]]), &mut map);
-        assert_eq!(index.worker_block_count(w), 3, "swapped={swapped}");
+        assert_eq!(index.worker_block_count(w), 3);
         for kept in [0, 1, 4] {
             assert!(holds(&index, w, chain[kept].content_hash));
         }
@@ -599,4 +666,68 @@ fn a_batch_near_the_caps_matches_the_reference_or_clears_its_worker() {
             assert_eq!(scores(&index, chain), expected, "seed={seed}");
         }
     }
+}
+
+#[test]
+fn a_queued_forwarded_removal_follows_a_later_split_into_its_new_suffix() {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("w");
+    let v = index.intern_worker("v").expect("v");
+    let (mut mw, mut mv) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let chain_w: Vec<StoredBlock> = (0..9).map(|i| blk(1 + i as u64, content(759, i))).collect();
+    let chain_v: Vec<StoredBlock> = (0..9)
+        .map(|i| blk(101 + i as u64, content(759, i)))
+        .collect();
+    let mut reference = ReferenceIndexer::new();
+    index.apply_stored(w, &chain_w, None, &mut mw).expect("w");
+    index.apply_stored(v, &chain_v, None, &mut mv).expect("v");
+    reference.apply_stored(w, &chain_w, None).expect("ref w");
+    reference.apply_stored(v, &chain_v, None).expect("ref v");
+    let cuts = [chain_v[0].seq_hash, chain_v[4].seq_hash];
+    index.apply_removed(v, &cuts, &mut mv);
+    reference.apply_removed(v, &cuts);
+    for p in [1usize, 5] {
+        index
+            .apply_stored(
+                v,
+                &chain_v[p + 1..p + 2],
+                Some(chain_v[p].seq_hash),
+                &mut mv,
+            )
+            .expect("direct");
+    }
+
+    let w_gone = [chain_w[3].seq_hash, chain_w[7].seq_hash];
+    let mut refs = Vec::new();
+    mw.remove_all(&w_gone, |at| refs.push(packed(at)));
+    refs.sort_unstable();
+    let run0 = unpacked(refs[0]).run;
+    let removal = Removal {
+        run: run0,
+        generation: index.slab.run(run0).generation(),
+        base: 0,
+        blocks: &refs,
+    };
+    let (mut todo, mut freed) = (InlineTwo::Empty, FreedRuns::Empty);
+    assert!(!index.remove_from_run(w, removal, &mut todo, &mut freed));
+    assert_eq!(todo.as_slice().len(), 2);
+
+    let v_gone = [chain_v[2].seq_hash, chain_v[6].seq_hash];
+    let splits_before = index.stats().splits_by_hole;
+    index.apply_removed(v, &v_gone, &mut mv);
+    reference.apply_removed(v, &v_gone);
+    assert_eq!(index.stats().splits_by_hole - splits_before, 2);
+
+    while let Some(item) = todo.pop() {
+        assert!(!index.remove_from_run(w, item, &mut todo, &mut freed));
+        index.recycle(&mut freed);
+    }
+    reference.apply_removed(w, &w_gone);
+    assert_eq!(index.stats().splits_by_hole - splits_before, 4);
+    assert_eq!(index.debug_blocks(), reference.blocks());
+    assert_eq!(index.worker_block_count(w), 7);
+    assert_eq!(index.worker_block_count(v), 5);
+    let rest: Vec<SequenceHash> = mw.iter().map(|(h, _)| h).collect();
+    index.apply_removed(w, &rest, &mut mw);
+    assert_eq!(index.worker_block_count(w), 0);
 }
