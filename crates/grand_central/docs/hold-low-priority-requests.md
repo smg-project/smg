@@ -21,7 +21,7 @@ An admission can also set rate limits: [Rate limit tenants](rate-limit-tenants.m
    A request can pass when each required pool has a worker under those limits and no request for its model waits ahead.
 6. Otherwise the gateway holds the request, and sends its client nothing yet.
 7. The queue with the higher priority goes first, then the earlier arrival under `fifo`, the default.
-   Once the first held request of a queue has waited the queue's `starvation_threshold_ms`, it goes ahead of that order.
+   Once a queue's first held request has waited `starvation_threshold_ms`, at most one aged turn per interval goes ahead of that order.
 8. When a worker has capacity again, the first held request is placed like any other.
    Under `order: first-fit`, if the first request does not fit that worker, the earliest requests in its queue that fit go ahead.
    Under `order: smallest-first`, that queue's smallest requests go first.
@@ -261,7 +261,7 @@ The scheduler's own `size` bounds every queue together.
 Left out, that cap is the sum of the queues' sizes.
 
 A queue can also state `starvation_threshold_ms`: the age at which its first waiting request is starved.
-Where a worker has capacity again, a starved request goes ahead of every higher band, and ahead of a request that arrives.
+Where a worker has capacity, at most one starved request per queue per `starvation_threshold_ms` goes ahead of higher bands and arrivals.
 A queue that states no threshold does not age.
 
 A queue's `order` says which of its waiting requests goes next: `fifo`, the default, or `first-fit`, `best-fit`, `smallest-first` or `tenant-fair`.
@@ -415,7 +415,7 @@ The cap of 100 lets an `interactive` request reach band 100 in the queue that ca
 | Field | Here | What it does |
 |---|---|---|
 | a queue's `limit_percent` | 80 | A request of the lower queue passes while a worker's load is under four fifths of its ceiling. A fifth stays free for the bands above. |
-| a queue's `starvation_threshold_ms` | 10000 | A request that has waited ten seconds is starved: it is tried ahead of every higher band. |
+| a queue's `starvation_threshold_ms` | 10000 | After ten seconds, at most one starved request per ten seconds is tried ahead of higher bands. |
 | a queue's `order` | `first-fit` | Where the first waiting request does not fit one worker's remaining capacity, the earliest of the queue's first 32 that fits goes. |
 | a queue's `can_preempt` | `true` | A request of bands 0 to 100 that would wait puts out one placed request of a band below 0. |
 | a queue's `preemptible` | `before_first_byte` | A placed request of a band below 0 can be put out until its first byte. |

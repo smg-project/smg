@@ -752,7 +752,7 @@ It judges by the whole limit for a request whose priority has no queue.
 
 **`starvation_threshold_ms`, with numbers.**
 The lower queue writes 30000.
-Once its first request has waited 30 seconds, that request goes ahead of the upper queue's requests.
+Once its first request has waited 30 seconds, at most one aged request per 30 seconds goes ahead of the upper queue.
 It is then judged against the whole limit, and not against its queue's percent.
 The key is optional on every queue, and it has this one job.
 

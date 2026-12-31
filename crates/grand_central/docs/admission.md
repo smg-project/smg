@@ -939,7 +939,7 @@ Decision 57 gave the block these three parts.
 | `priority` | A table from a band to its queue, built where the spec is applied. | One lookup of its queue. | It reads the band on each ask. |
 | `size`, `timeout_ms` | A count of tickets by queue. A ticket states its wait already. | One compare where a ticket is issued. | It keeps one count for the fleet, and the wait runs on the gateway's clock. With no controller each gateway counts alone. |
 | `limit_percent` | One percent for each level, nine at the most, fixed where the spec is applied: no entry of the hold. A worker's word keeps one bit for each level. | One read of its band's level, in the latch and in each pool's count. Without the word, a passing request is tested for nothing. | A band's mark on a worker is one number for the fleet. With no controller each gateway takes it inside its `share`. |
-| `starvation_threshold_ms` | Nothing more: a ticket keeps its arrival. | For each queue that ages: one read of the order and one compare of its first ticket's age, where an order is woken or a request arrives behind a ticket. | It ages a ticket by its own clock, from the ticket's filing. |
+| `starvation_threshold_ms` | A ticket keeps its arrival, and each waiting order keeps the last aged turn's time per ageing queue. | For each queue that ages: one cooldown check, and when ready one read of the order and compare of its first ticket's age. | It ages a ticket by its own clock, from the ticket's filing. |
 | `max_priority` | A cap by tenant. | One lookup to cut the requested band before matching. | It cuts the number its gateway sends. |
 | `can_preempt` | A list, by band, of the placed requests that may be put out, for the bands under a queue with the right. | One listing and one un-listing for a request that may be put out. An arrival that would wait reads the counts, and looks at 32 requests at the most. | It chooses among its leases, and tells the gateway that holds the one it names. |
 | `preemptible` | One word for each queue: how far a put-out reaches into its requests. | Nothing more. Under `before_first_byte` a request leaves the list at its first byte, and under `always` it stays listed. | It keeps `never`, and reads `always` as `before_first_byte`. |
@@ -983,7 +983,7 @@ Decision 57 gave the block these three parts.
 
 - **Ageing.**
   A queue's first ticket in the order is starved once it has waited the queue's threshold.
-  The scheduler tries starved tickets first, starting with the lowest band.
+  Each ageing queue gets at most one aged turn per `starvation_threshold_ms`, lowest band first.
   It checks each worker's whole ceiling and skips the queue's size test.
 
 - **A starved ticket that finds a worker with capacity** goes ahead of every higher band, and ahead of an arriving request.
@@ -1027,10 +1027,10 @@ Decision 57 gave the block these three parts.
   It has waited its queue's threshold, and ageing gave it that turn.
 
 - **A starved ticket** that stands first in its order may put a request out too.
-  It looks as it takes its turn: at each worker's whole ceiling, whatever its queue's `limit_percent`, and with no test of its size.
+  When its queue's aged interval is open, it reads each worker's whole ceiling and skips the size test.
   So where a worker has capacity under its whole ceiling, it puts nobody out.
   Where a load limit reads `request.` metrics, `first-fit` and `best-fit` keep the size test for that look.
-  While another starved ticket waits behind it, the first ticket puts nobody out: that one would take the room.
+  While another eligible starved ticket waits behind it, the first ticket puts nobody out: that one would take the room.
 
 - **The choice** is a request that has sent nothing, then the lowest queue's, then the one placed last, among 32 looked at.
   Inside a queue the number of a request's band plays no part.

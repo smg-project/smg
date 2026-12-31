@@ -1526,6 +1526,12 @@ impl File {
         while went {
             went = entries.ageing().any(|entry| {
                 let (lowest, highest) = entry.bands;
+                let sf = entry.queue_order == QueueOrder::SmallestFirst;
+                let threshold = Duration::from_millis(entry.starvation_threshold_ms.into());
+                let starved = Starved::of((highest, now, threshold));
+                if !sf && !order.can_age(highest, starved) {
+                    return false;
+                }
                 let first = match order.first().copied() {
                     Some((Reverse(band), _)) if band > highest => {
                         let run = (Reverse(highest), u64::MIN)..=(Reverse(lowest), u64::MAX);
@@ -1533,7 +1539,6 @@ impl File {
                     }
                     first => first.filter(|&(Reverse(band), _)| band >= lowest),
                 };
-                let sf = entry.queue_order == QueueOrder::SmallestFirst;
                 let Some((band, id)) = first else {
                     if let Some(bs) = order.by_size_mut().filter(|_| sf) {
                         bs.set_interleave(highest, 0);
@@ -1543,8 +1548,6 @@ impl File {
                 let Some(ticket) = tickets.get(&id) else {
                     return false;
                 };
-                let threshold = Duration::from_millis(entry.starvation_threshold_ms.into());
-                let starved = Starved::of((band.0, now, threshold));
                 if !starved.at(ticket.issued) {
                     let until = Duration::from_millis(entry.passed_until_ms().into());
                     if sf && now.saturating_duration_since(ticket.ordered) < until {
@@ -1554,24 +1557,31 @@ impl File {
                     }
                     return false;
                 }
+                if sf && !order.can_age(highest, starved) {
+                    return false;
+                }
+                let higher = order.first().is_some_and(|&(Reverse(top), _)| top > band.0)
+                    || arrival_band.is_some_and(|ab| ab > band.0);
                 let by_size_head = sf
                     && !put_back(id)
                     && order
                         .by_size()
                         .is_some_and(|bs| bs.holds(band, ticket.part, id));
                 if by_size_head {
-                    let higher = order.first().is_some_and(|&(Reverse(top), _)| top > band.0)
-                        || arrival_band.is_some_and(|ab| ab > band.0);
                     let head = (band, smallest_first::size(ticket.part));
                     let pair = (&mut *order, &mut *waiting);
                     let aged = higher.then_some(starved);
                     if Self::interleave_smallest((tickets, turned), pair, (room, now), head, aged) {
+                        if aged.is_some() {
+                            order.record_aged(highest, now);
+                        }
                         return true;
                     }
                 }
                 let Some(ticket) = tickets.get_mut(&id) else {
                     return false;
                 };
+                let bypassed = higher || !room.candidate(ticket.part, ticket.pools, band.0);
                 if !room.book(ticket.part, ticket.pools, None) {
                     return false;
                 }
@@ -1580,6 +1590,9 @@ impl File {
                 ticket.turn(now, TurnBooking::Aged(room.number()));
                 Self::tell(turned, ticket, id);
                 order.leave(&(band, id), ticket);
+                if bypassed {
+                    order.record_aged(highest, now);
+                }
                 *waiting = waiting.saturating_sub(1);
                 if by_size_head {
                     if let Some(bs) = order.by_size_mut() {
@@ -1711,7 +1724,7 @@ impl File {
         if !looks {
             return None;
         }
-        let (admission, model, band, part, pools, stated) = {
+        let (admission, model, band, part, pools, stated, issued) = {
             let ticket = self.tickets.get(&id)?;
             if ticket.stands != Stands::Waiting
                 || ticket.under != self.under
@@ -1725,7 +1738,8 @@ impl File {
                 ticket.band,
                 ticket.part,
                 ticket.pools,
-                (ticket.stated, ticket.aged(entries, now)),
+                ticket.stated,
+                ticket.issued,
             )
         };
         let held = self.held.get(&admission)?;
@@ -1735,10 +1749,11 @@ impl File {
         {
             return None;
         }
+        let aged = order.ticket_aged(band, issued, entries, now);
         if let Some(ticket) = self.tickets.get_mut(&id) {
             ticket.seek = Seek::Claimed;
         }
-        Some((self.under, (part, pools, stated)))
+        Some((self.under, (part, pools, (stated, aged))))
     }
 
     /// Leaves out the order's first ticket: it is the one that seeks, and starved it takes the room.
@@ -1750,12 +1765,15 @@ impl File {
     ) -> bool {
         entries.ageing().any(|entry| {
             let (lowest, highest) = entry.bands;
+            let threshold = Duration::from_millis(entry.starvation_threshold_ms.into());
+            let starved = Starved::of((highest, now, threshold));
+            if !order.can_age(highest, starved) {
+                return false;
+            }
             let run = (Reverse(highest), u64::MIN)..=(Reverse(lowest), u64::MAX);
             let first = order.range(run).next();
             let first = first.filter(|&key| Some(key) != order.first());
             let first = first.and_then(|(_, id)| tickets.get(id));
-            let threshold = Duration::from_millis(entry.starvation_threshold_ms.into());
-            let starved = Starved::of((highest, now, threshold));
             first.is_some_and(|first| starved.at(first.issued))
         })
     }
@@ -1781,7 +1799,7 @@ impl File {
             return None;
         }
         let now = tokio::time::Instant::now().into_std().max(now);
-        let (admission, model, band, part, pools, stated) = {
+        let (admission, model, band, part, pools, stated, issued) = {
             let ticket = self.tickets.get(&id)?;
             if ticket.stands != Stands::Waiting
                 || ticket.under != self.under
@@ -1796,28 +1814,27 @@ impl File {
                 ticket.band,
                 ticket.part,
                 ticket.pools,
-                (ticket.stated, ticket.aged(room.entries(), now)),
+                ticket.stated,
+                ticket.issued,
             )
         };
-        if room.unbooking_closed() {
+        if room.unbooking_closed() || !room.sought(stated).1 {
             return None;
         }
-        let eligible = room.sought(stated.0).1
-            && self
-                .held
-                .get(&admission)
-                .and_then(|held| held.orders.get(&model))
-                .is_some_and(|order| {
-                    order.first() == Some(&(Reverse(band), id))
-                        && !Self::order_has_starved(&self.tickets, order, room.entries(), now)
-                });
-        if !eligible {
-            return None;
-        }
+        let entries = room.entries();
+        let order = self
+            .held
+            .get(&admission)
+            .and_then(|held| held.orders.get(&model))
+            .filter(|order| {
+                order.first() == Some(&(Reverse(band), id))
+                    && !Self::order_has_starved(&self.tickets, order, entries, now)
+            })?;
+        let aged = order.ticket_aged(band, issued, entries, now);
         if let Some(ticket) = self.tickets.get_mut(&id) {
             ticket.seek = Seek::Claimed;
         }
-        Some((part, pools, stated))
+        Some((part, pools, (stated, aged)))
     }
 
     /// Does not mutate [`Ticket::seek`], so an unwind during a multi-order pass never consumes
@@ -2236,6 +2253,9 @@ impl File {
         }
         self.each_order((rooms, None), |tickets, _, (order, _), room| {
             let entries = room.as_ref().map(Room::entries);
+            order.prune_aged(|band| {
+                entries.is_some_and(|e| e.ageing().any(|entry| entry.bands.1 == band))
+            });
             let says = entries.is_some_and(BandEntries::by_size);
             if !says && !order.keeps_by_size() {
                 return;
@@ -2853,8 +2873,8 @@ impl Tickets {
     ///   ([`Held::of_entry`]), or its host holds no requests ([`Asked::holds`], refused as at
     ///   the cap). The ticket waits the admission's or band entry's timeout, or the request's
     ///   `wait_left` if shorter.
-    /// - Under entries that age, a starved ticket that fits goes before a new arrival of any
-    ///   band ([`File::starved_ahead`]).
+    /// - Under entries that age, at most one starved ticket per queue per
+    ///   `starvation_threshold_ms` goes before a new arrival of any band ([`File::starved_ahead`]).
     /// - Under a controller, an arrival may state a number an older leader minted
     ///   ([`of_an_older_term`]) that this file does not hold. It keeps that number, so it sorts
     ///   ahead of every ticket this leader mints in its band. No other stated number is kept: a

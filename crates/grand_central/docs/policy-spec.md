@@ -513,7 +513,7 @@ A queue at its `size` sheds the same way, while the other queues still take tick
 A queue's `limit_percent` is the percent of each worker's ceiling under which a request of its bands passes.
 What the queue leaves over that part stays free for the bands above, and no queue states more than the queue above it.
 
-A queue may state `starvation_threshold_ms` too: once its bands' first ticket has waited that long, it goes ahead of every higher band.
+A queue may state `starvation_threshold_ms` too: once its first ticket has waited that long, one aged turn per interval goes ahead of higher bands.
 Such a ticket is judged by each worker's whole ceiling, whatever its queue's `limit_percent`.
 
 A queue that ages may also state `order`.
@@ -757,9 +757,9 @@ A queue states what the scheduler keeps for the priorities it holds:
   The later queues count the tickets that wait, each by its band.
   A queue over its later `size` takes no new ticket until enough of them leave.
 
-- Once the first ticket of a queue's bands has waited the queue's `starvation_threshold_ms`, it is starved.
-  Only that ticket is asked its age: a ticket behind it in the queue waits.
-  Where a worker has capacity again, the starved tickets are tried first, the lowest band's before the others.
+- Once a queue's first ticket has waited `starvation_threshold_ms`, it is starved.
+  Only that ticket is asked its age: tickets behind it wait.
+  At most one aged turn per queue promotes per `starvation_threshold_ms`, lowest band first.
 
 - A starved ticket that finds a worker with capacity takes its turn ahead of every higher band, and ahead of a request that arrives.
   Where none does, the order goes on without them.
@@ -824,7 +824,7 @@ A queue states what the scheduler keeps for the priorities it holds:
   While such a ticket is the queue's earliest, the ring gives no turn.
 
 - Under `smallest-first`, after each aged or half-timeout turn at a queue's head, up to 3 smaller tickets may go before the next arrival-order turn.
-  Where a higher queue waits or arrives, only tickets that also reached `starvation_threshold_ms` may interleave ahead of it.
+  Where a higher queue waits or arrives, only an aged ticket may interleave, subject to the queue's aged rate cap.
 
 - Under `first-fit`, `best-fit` and `tenant-fair`, no ticket passes one that waited half of its queue's `timeout_ms`, rounded up to a whole millisecond.
   Past that age those orders go by arrival until that ticket leaves.

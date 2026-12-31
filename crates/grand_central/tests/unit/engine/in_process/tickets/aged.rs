@@ -367,7 +367,7 @@ fn between_two_lists_a_starved_ticket_keeps_its_place_in_the_order() {
 }
 
 #[test]
-fn the_next_ticket_of_an_entry_is_tried_behind_a_starved_turn() {
+fn the_next_ticket_of_an_entry_waits_for_the_next_starvation_interval() {
     let spec = ageing(&[entry((-100, -100), 500)]);
     let (tickets, now) = (Tickets::default(), Instant::now());
     let first = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
@@ -376,9 +376,25 @@ fn the_next_ticket_of_an_entry_is_tried_behind_a_starved_turn() {
 
     spec.pool().free.set(2);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
-    assert_eq!(stands(&tickets, first), Some(Wait::Now));
-    assert_eq!(stands(&tickets, second), Some(Wait::Now), "starved too");
-    assert_eq!(stands(&tickets, high), None, "both went ahead of it");
+    assert_eq!(stands(&tickets, first), Some(Wait::Now), "first aged turn");
+    assert_eq!(
+        stands(&tickets, high),
+        Some(Wait::Now),
+        "higher band takes remaining room during cooldown"
+    );
+    assert_eq!(
+        stands(&tickets, second),
+        None,
+        "second aged ticket waits for next starvation interval"
+    );
+
+    spec.pool().free.set(3);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE + AGE);
+    assert_eq!(
+        stands(&tickets, second),
+        Some(Wait::Now),
+        "second ticket promotes once the next interval starts"
+    );
 }
 
 #[test]
@@ -766,4 +782,515 @@ fn a_ticket_of_an_entry_with_no_threshold_goes_ahead_of_no_higher_band() {
         None,
         "lower ordered queue without threshold never goes ahead of higher band"
     );
+}
+
+#[test]
+fn aged_backlog_cannot_invert_sustained_high_priority_flood() {
+    let entries = [
+        BandTerms {
+            bands: (-10, 100),
+            queue_timeout_ms: 30_000,
+            starvation_threshold_ms: 0,
+            queue_size: 200,
+            queue_order: QueueOrder::Fifo,
+            limit_percent: 100,
+        },
+        BandTerms {
+            bands: (-100, -100),
+            queue_timeout_ms: 60_000,
+            starvation_threshold_ms: 500,
+            queue_size: 200,
+            queue_order: QueueOrder::Fifo,
+            limit_percent: 60,
+        },
+    ];
+    let pool = Pool {
+        entries: BandEntries::of(entries).over([100, -100]),
+        top: 100,
+        terms: Terms {
+            queue_size: 400,
+            queue_timeout: Duration::from_secs(60),
+            ..TERMS
+        },
+        ..Pool::with_room(0)
+    };
+    let spec = Spec::default().with(ADMISSION, MODEL, pool);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+
+    let lows: Vec<u64> = (1..=50_u64)
+        .map(|seed| held(tickets.admit(&asked(-100, seed), spec.pool(), &spec, now)))
+        .collect();
+    let mut highs = Vec::new();
+    let mut low_turns = Vec::new();
+    let mut high_turns = 0usize;
+
+    for step in 0..=30_u32 {
+        let at = now + AGE + Duration::from_millis(u64::from(step) * 50);
+        let h = held(tickets.admit(&asked(100, 1_000 + u64::from(step)), spec.pool(), &spec, at));
+        highs.push(h);
+        spec.pool().free.set(step + 1);
+        wake(&tickets, ADMISSION, MODEL, spec.pool(), at);
+        let low_now = lows
+            .iter()
+            .filter(|&&id| stands(&tickets, id) == Some(Wait::Now))
+            .count();
+        let high_now = highs
+            .iter()
+            .filter(|&&id| stands(&tickets, id) == Some(Wait::Now))
+            .count();
+        if low_now > low_turns.len() {
+            low_turns.push(step);
+        }
+        high_turns = high_now;
+    }
+
+    assert_eq!(
+        low_turns,
+        vec![0, 10, 20, 30],
+        "aged low-priority queue gets exactly one promotion per starvation_threshold_ms"
+    );
+    assert_eq!(
+        high_turns, 27,
+        "sustained high-priority flood must receive every other slot without inversion"
+    );
+}
+
+#[test]
+fn multi_worker_aged_backlog_caps_limit_percent_bypass_per_interval() {
+    let entries = [
+        BandTerms {
+            bands: (-10, 100),
+            queue_timeout_ms: 30_000,
+            starvation_threshold_ms: 0,
+            queue_size: 200,
+            queue_order: QueueOrder::Fifo,
+            limit_percent: 100,
+        },
+        BandTerms {
+            bands: (-100, -100),
+            queue_timeout_ms: 60_000,
+            starvation_threshold_ms: 500,
+            queue_size: 200,
+            queue_order: QueueOrder::Fifo,
+            limit_percent: 60,
+        },
+    ];
+    let pool = Pool {
+        entries: BandEntries::of(entries).over([100, -100]),
+        top: 100,
+        terms: Terms {
+            queue_size: 400,
+            queue_timeout: Duration::from_secs(60),
+            ..TERMS
+        },
+        ..Pool::with_room(20)
+    };
+    let spec = Spec::default().with(ADMISSION, MODEL, pool);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    spec.pool().booked.set(12);
+
+    let lows: Vec<u64> = (1..=50_u64)
+        .map(|seed| held(tickets.admit(&asked(-100, seed), spec.pool(), &spec, now)))
+        .collect();
+
+    let first_high = tickets.admit(&asked(100, 100), spec.pool(), &spec, now + AGE);
+    assert!(
+        matches!(
+            first_high,
+            Admitted::Arrived {
+                booked: Some(_),
+                ..
+            }
+        ),
+        "high-priority arrival keeps headroom after one aged promotion: {first_high:?}"
+    );
+    assert_eq!(stands(&tickets, lows[0]), Some(Wait::Now));
+    assert_eq!(
+        stands(&tickets, lows[1]),
+        None,
+        "second aged low ticket must not flood open workers past limit_percent"
+    );
+    assert_eq!(spec.pool().booked.get(), 14);
+
+    for step in 1..=5_u64 {
+        let at = now + AGE + Duration::from_millis(step * 80);
+        let arrived = tickets.admit(&asked(100, 100 + step), spec.pool(), &spec, at);
+        assert!(
+            matches!(
+                arrived,
+                Admitted::Arrived {
+                    booked: Some(_),
+                    ..
+                }
+            ),
+            "step {step}: high-priority arrival passes during aged cooldown: {arrived:?}"
+        );
+    }
+    assert_eq!(
+        lows.iter()
+            .filter(|&&id| stands(&tickets, id) == Some(Wait::Now))
+            .count(),
+        1,
+        "no additional aged bypass may occur inside starvation_threshold_ms"
+    );
+    assert_eq!(spec.pool().booked.get(), 19);
+
+    let next_window = now + AGE + AGE;
+    let last_high = tickets.admit(&asked(100, 200), spec.pool(), &spec, next_window);
+    assert!(matches!(last_high, Admitted::Held { .. }));
+    assert_eq!(
+        stands(&tickets, lows[1]),
+        Some(Wait::Now),
+        "second aged low ticket promotes once the next interval begins"
+    );
+    assert_eq!(stands(&tickets, lows[2]), None);
+    assert_eq!(spec.pool().booked.get(), 20);
+}
+
+#[test]
+fn steady_low_priority_stream_cannot_reset_aged_rate_cap_when_next_head_is_young() {
+    let entries = [
+        BandTerms {
+            bands: (-10, 100),
+            queue_timeout_ms: 30_000,
+            starvation_threshold_ms: 0,
+            queue_size: 100,
+            queue_order: QueueOrder::Fifo,
+            limit_percent: 100,
+        },
+        BandTerms {
+            bands: (-100, -100),
+            queue_timeout_ms: 60_000,
+            starvation_threshold_ms: 500,
+            queue_size: 100,
+            queue_order: QueueOrder::Fifo,
+            limit_percent: 60,
+        },
+    ];
+    let pool = Pool {
+        entries: BandEntries::of(entries).over([100, -100]),
+        top: 100,
+        terms: Terms {
+            queue_size: 200,
+            queue_timeout: Duration::from_secs(60),
+            ..TERMS
+        },
+        ..Pool::with_room(10)
+    };
+    let spec = Spec::default().with(ADMISSION, MODEL, pool);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    spec.pool().booked.set(6);
+
+    let lows: Vec<u64> = (0..10_u64)
+        .map(|i| {
+            let at = now + Duration::from_millis(i * 50);
+            held(tickets.admit(&asked(-100, i + 1), spec.pool(), &spec, at))
+        })
+        .collect();
+
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
+    assert_eq!(stands(&tickets, lows[0]), Some(Wait::Now));
+    assert_eq!(spec.pool().booked.get(), 7);
+
+    let t_young = now + AGE + Duration::from_millis(10);
+    spec.pool().booked.set(10);
+    let h1 = held(tickets.admit(&asked(100, 101), spec.pool(), &spec, t_young));
+    spec.pool().booked.set(9);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), t_young);
+    assert_eq!(stands(&tickets, h1), Some(Wait::Now));
+    assert_eq!(stands(&tickets, lows[1]), None);
+
+    let t_second_aged = now + AGE + Duration::from_millis(50);
+    let h2 = held(tickets.admit(&asked(100, 102), spec.pool(), &spec, t_second_aged));
+    spec.pool().booked.set(9);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), t_second_aged);
+    assert_eq!(
+        stands(&tickets, h2),
+        Some(Wait::Now),
+        "young head between wakes must not clear the aged cooldown"
+    );
+    assert_eq!(stands(&tickets, lows[1]), None);
+
+    spec.pool().booked.set(9);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE + AGE);
+    assert_eq!(stands(&tickets, lows[1]), Some(Wait::Now));
+}
+
+#[test]
+fn multi_queue_starvation_paces_each_queue_independently_without_starving_either() {
+    let entries = [
+        BandTerms {
+            bands: (-10, 100),
+            queue_timeout_ms: 30_000,
+            starvation_threshold_ms: 0,
+            queue_size: 16,
+            queue_order: QueueOrder::Fifo,
+            limit_percent: 100,
+        },
+        BandTerms {
+            bands: (-50, -50),
+            queue_timeout_ms: 30_000,
+            starvation_threshold_ms: 500,
+            queue_size: 16,
+            queue_order: QueueOrder::Fifo,
+            limit_percent: 100,
+        },
+        BandTerms {
+            bands: (-100, -100),
+            queue_timeout_ms: 30_000,
+            starvation_threshold_ms: 500,
+            queue_size: 16,
+            queue_order: QueueOrder::Fifo,
+            limit_percent: 100,
+        },
+    ];
+    let pool = Pool {
+        entries: BandEntries::of(entries).over([100, -50, -100]),
+        top: 100,
+        terms: Terms {
+            queue_size: 48,
+            queue_timeout: Duration::from_secs(30),
+            ..TERMS
+        },
+        ..Pool::with_room(0)
+    };
+    let spec = Spec::default().with(ADMISSION, MODEL, pool);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+
+    let bulk1 = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    let bulk2 = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+    let batch1 = held(tickets.admit(&asked(-50, 3), spec.pool(), &spec, now));
+    let batch2 = held(tickets.admit(&asked(-50, 4), spec.pool(), &spec, now));
+    let high1 = held(tickets.admit(&asked(100, 5), spec.pool(), &spec, now));
+    let high2 = held(tickets.admit(&asked(100, 6), spec.pool(), &spec, now));
+
+    spec.pool().free.set(4);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
+    assert_eq!(stands(&tickets, bulk1), Some(Wait::Now));
+    assert_eq!(stands(&tickets, batch1), Some(Wait::Now));
+    assert_eq!(stands(&tickets, high1), Some(Wait::Now));
+    assert_eq!(stands(&tickets, high2), Some(Wait::Now));
+    assert_eq!(stands(&tickets, bulk2), None);
+    assert_eq!(stands(&tickets, batch2), None);
+
+    spec.pool().free.set(6);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE + AGE);
+    assert_eq!(stands(&tickets, bulk2), Some(Wait::Now));
+    assert_eq!(stands(&tickets, batch2), Some(Wait::Now));
+}
+
+#[test]
+fn aged_cooldown_still_allows_normal_draining_below_limit_percent() {
+    let entries = [BandTerms {
+        bands: (-100, -100),
+        queue_timeout_ms: 30_000,
+        starvation_threshold_ms: 500,
+        queue_size: 16,
+        queue_order: QueueOrder::Fifo,
+        limit_percent: 50,
+    }];
+    let pool = Pool {
+        entries: BandEntries::of(entries).over([-100]),
+        terms: Terms {
+            queue_size: 16,
+            queue_timeout: Duration::from_secs(30),
+            ..TERMS
+        },
+        ..Pool::with_room(4)
+    };
+    let spec = Spec::default().with(ADMISSION, MODEL, pool);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    spec.pool().booked.set(2);
+
+    let t1 = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    let t2 = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+    let t3 = held(tickets.admit(&asked(-100, 3), spec.pool(), &spec, now));
+
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
+    assert_eq!(stands(&tickets, t1), Some(Wait::Now));
+    assert_eq!(stands(&tickets, t2), None);
+    assert_eq!(stands(&tickets, t3), None);
+    assert_eq!(spec.pool().booked.get(), 3);
+
+    spec.pool().booked.set(0);
+    let under = now + AGE + Duration::from_millis(10);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), under);
+    assert_eq!(stands(&tickets, t2), Some(Wait::Now));
+    assert_eq!(stands(&tickets, t3), Some(Wait::Now));
+    assert_eq!(spec.pool().booked.get(), 2);
+
+    assert!(matches!(
+        tickets.admit(&again(-100, t1), spec.pool(), &spec, under),
+        Admitted::Passed { booked: Some(_) }
+    ));
+    assert!(matches!(
+        tickets.admit(&again(-100, t2), spec.pool(), &spec, under),
+        Admitted::Passed { booked: Some(_) }
+    ));
+    assert!(matches!(
+        tickets.admit(&again(-100, t3), spec.pool(), &spec, under),
+        Admitted::Passed { booked: Some(_) }
+    ));
+    let ends: Vec<_> = ended(spec.pool())
+        .into_iter()
+        .map(|(_, end, _)| end)
+        .collect();
+    assert_eq!(ends, [TicketEnd::Aged, TicketEnd::Turn, TicketEnd::Turn]);
+}
+
+#[test]
+fn spec_reload_preserves_recalculates_or_prunes_aged_cooldown() {
+    let make = |starves_ms: u32| {
+        let entries = [
+            BandTerms {
+                bands: (-10, 100),
+                queue_timeout_ms: 30_000,
+                starvation_threshold_ms: 0,
+                queue_size: 16,
+                queue_order: QueueOrder::Fifo,
+                limit_percent: 100,
+            },
+            BandTerms {
+                bands: (-100, -100),
+                queue_timeout_ms: 30_000,
+                starvation_threshold_ms: starves_ms,
+                queue_size: 16,
+                queue_order: QueueOrder::Fifo,
+                limit_percent: 100,
+            },
+        ];
+        let pool = Pool {
+            entries: BandEntries::of(entries).over([100, -100]),
+            top: 100,
+            terms: Terms {
+                queue_size: 32,
+                queue_timeout: Duration::from_secs(30),
+                ..TERMS
+            },
+            ..Pool::with_room(0)
+        };
+        Spec::default().with(ADMISSION, MODEL, pool)
+    };
+    let s1 = make(500);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let l1 = held(tickets.admit(&asked(-100, 1), s1.pool(), &s1, now));
+    let l2 = held(tickets.admit(&asked(-100, 2), s1.pool(), &s1, now));
+    let l3 = held(tickets.admit(&asked(-100, 3), s1.pool(), &s1, now));
+    let h1 = held(tickets.admit(&asked(100, 4), s1.pool(), &s1, now));
+    let h2 = held(tickets.admit(&asked(100, 5), s1.pool(), &s1, now));
+
+    s1.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, s1.pool(), now + AGE);
+    assert_eq!(stands(&tickets, l1), Some(Wait::Now));
+
+    let s2 = make(500).later();
+    s2.pool().free.set(1);
+    let t_same = now + AGE + Duration::from_millis(100);
+    tickets.pushing().applied(&s2, t_same);
+    assert_eq!(
+        stands(&tickets, h1),
+        Some(Wait::Now),
+        "reloading with same threshold must preserve aged cooldown"
+    );
+    assert_eq!(stands(&tickets, l2), None);
+
+    let s3 = make(100).later().later();
+    s3.pool().free.set(1);
+    tickets.pushing().applied(&s3, t_same);
+    assert_eq!(
+        stands(&tickets, l2),
+        Some(Wait::Now),
+        "lowering starvation_threshold_ms takes effect immediately against last aged time"
+    );
+    assert_eq!(stands(&tickets, h2), None);
+
+    let s4 = make(0).later().later().later();
+    tickets.pushing().applied(&s4, t_same);
+    assert_eq!(stands(&tickets, l3), None);
+    let s5 = make(500).later().later().later().later();
+    s5.pool().free.set(1);
+    tickets.pushing().applied(&s5, t_same);
+    assert_eq!(
+        stands(&tickets, l3),
+        Some(Wait::Now),
+        "removing ageing pruned stale cooldown before ageing was re-enabled"
+    );
+}
+
+#[test]
+fn idle_order_reset_and_reversed_clock_keep_aged_rate_cap_sound() {
+    let entries = [
+        BandTerms {
+            bands: (-10, 100),
+            queue_timeout_ms: 30_000,
+            starvation_threshold_ms: 0,
+            queue_size: 16,
+            queue_order: QueueOrder::Fifo,
+            limit_percent: 100,
+        },
+        BandTerms {
+            bands: (-100, -100),
+            queue_timeout_ms: 30_000,
+            starvation_threshold_ms: 500,
+            queue_size: 16,
+            queue_order: QueueOrder::Fifo,
+            limit_percent: 100,
+        },
+    ];
+    let pool = Pool {
+        entries: BandEntries::of(entries).over([100, -100]),
+        top: 100,
+        terms: Terms {
+            queue_size: 32,
+            queue_timeout: Duration::from_secs(30),
+            ..TERMS
+        },
+        ..Pool::with_room(0)
+    };
+    let spec = Spec::default().with(ADMISSION, MODEL, pool);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+
+    let l1 = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    let l2 = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+    let h1 = held(tickets.admit(&asked(100, 3), spec.pool(), &spec, now));
+
+    let first_at = now + AGE + Duration::from_millis(10);
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), first_at);
+    assert_eq!(stands(&tickets, l1), Some(Wait::Now));
+
+    // Reversed clock earlier than last_aged_at (while l2 is still aged) must not bypass cooldown.
+    spec.pool().free.set(2);
+    wake(
+        &tickets,
+        ADMISSION,
+        MODEL,
+        spec.pool(),
+        first_at - Duration::from_millis(5),
+    );
+    assert_eq!(stands(&tickets, h1), Some(Wait::Now));
+    assert_eq!(stands(&tickets, l2), None);
+
+    // Drain the order completely to verify idle reset prunes held state.
+    spec.pool().free.set(3);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), first_at + AGE);
+    assert_eq!(stands(&tickets, l2), Some(Wait::Now));
+    assert!(tickets.file.lock().held.is_empty());
+
+    let fresh_at = first_at + AGE + Duration::from_millis(1);
+    let l3 = held(tickets.admit(&asked(-100, 4), spec.pool(), &spec, fresh_at));
+    let h2 = held(tickets.admit(&asked(100, 5), spec.pool(), &spec, fresh_at));
+    spec.pool().free.set(4);
+    wake(
+        &tickets,
+        ADMISSION,
+        MODEL,
+        spec.pool(),
+        fresh_at + AGE - Duration::from_millis(1),
+    );
+    assert_eq!(stands(&tickets, h2), Some(Wait::Now));
+    assert_eq!(stands(&tickets, l3), None);
+    spec.pool().free.set(5);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), fresh_at + AGE);
+    assert_eq!(stands(&tickets, l3), Some(Wait::Now));
 }

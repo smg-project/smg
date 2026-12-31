@@ -1119,8 +1119,17 @@ fn interleave_respects_limit_percent_and_falls_back_to_aged_head() {
     assert_eq!(stands(&tickets, e1), Some(Wait::Now), "whole ceiling");
     assert_eq!(
         stands(&tickets, e2),
+        None,
+        "second aged head waits for next starvation interval"
+    );
+    assert_eq!(stands(&tickets, m1), None, "cannot exceed limit_percent");
+    assert_eq!(spec.pool().booked.get(), 3);
+
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE + AGE);
+    assert_eq!(
+        stands(&tickets, e2),
         Some(Wait::Now),
-        "fallback whole ceiling"
+        "fallback whole ceiling in next interval"
     );
     assert_eq!(stands(&tickets, m1), None, "cannot exceed limit_percent");
     assert_eq!(spec.pool().booked.get(), 4);
@@ -1151,10 +1160,12 @@ fn interleave_never_lets_young_lower_band_jump_ahead_of_higher_band() {
     let spec = make_spec();
     let (tickets, now) = (Tickets::default(), Instant::now());
     let young = now + Duration::from_millis(400);
+    let younger = now + AGE + Duration::from_millis(400);
     let e1 = filed(&tickets, &spec, &of_size(-100, 1, 20_000), now);
     let e2 = filed(&tickets, &spec, &of_size(-100, 2, 20_000), now);
-    let m_young = filed(&tickets, &spec, &of_size(-100, 3, 200), young);
+    let m_young = filed(&tickets, &spec, &of_size(-100, 3, 200), younger);
     let h1 = filed(&tickets, &spec, &of_size(-10, 4, 200), young);
+    let h2 = filed(&tickets, &spec, &of_size(-10, 5, 200), young);
 
     spec.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
@@ -1162,15 +1173,24 @@ fn interleave_never_lets_young_lower_band_jump_ahead_of_higher_band() {
     spec.pool().free.set(2);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
     assert_eq!(
-        stands(&tickets, e2),
+        stands(&tickets, h1),
         Some(Wait::Now),
-        "young mouse waits behind h1"
+        "higher band goes during aged cooldown"
     );
+    assert_eq!(stands(&tickets, e2), None);
     assert_eq!(stands(&tickets, m_young), None);
     spec.pool().free.set(3);
-    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE + AGE);
     assert_eq!(
-        stands(&tickets, h1),
+        stands(&tickets, e2),
+        Some(Wait::Now),
+        "young mouse waits behind h2 while aged e2 promotes in next interval"
+    );
+    assert_eq!(stands(&tickets, m_young), None);
+    spec.pool().free.set(4);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE + AGE);
+    assert_eq!(
+        stands(&tickets, h2),
         Some(Wait::Now),
         "higher band goes before young mouse"
     );
@@ -1180,17 +1200,32 @@ fn interleave_never_lets_young_lower_band_jump_ahead_of_higher_band() {
     let tickets = Tickets::default();
     let e1 = filed(&tickets, &spec, &of_size(-100, 11, 20_000), now);
     let e2 = filed(&tickets, &spec, &of_size(-100, 12, 20_000), now);
-    let m_young = filed(&tickets, &spec, &of_size(-100, 13, 200), young);
+    let m_young = filed(&tickets, &spec, &of_size(-100, 13, 200), younger);
+    let h0 = filed(&tickets, &spec, &of_size(-10, 10, 200), young);
     spec.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
     assert_eq!(stands(&tickets, e1), Some(Wait::Now));
+    assert_eq!(stands(&tickets, h0), None);
+    assert!(tickets.give_up(h0, &spec, now + AGE));
     spec.pool().free.set(2);
     let h_arr = tickets.admit(&of_size(-10, 14, 200), spec.pool(), &spec, now + AGE);
-    assert!(matches!(h_arr, Admitted::Held { .. }));
+    assert!(
+        matches!(
+            h_arr,
+            Admitted::Arrived {
+                booked: Some(_),
+                ..
+            }
+        ),
+        "higher arrival passes during aged cooldown: {h_arr:?}"
+    );
+    spec.pool().free.set(3);
+    let h_arr2 = tickets.admit(&of_size(-10, 15, 200), spec.pool(), &spec, now + AGE + AGE);
+    assert!(matches!(h_arr2, Admitted::Held { .. }));
     assert_eq!(
         stands(&tickets, e2),
         Some(Wait::Now),
-        "aged e2 goes ahead of h_arr"
+        "aged e2 goes ahead of h_arr2 in next interval"
     );
     assert_eq!(
         stands(&tickets, m_young),
@@ -1204,23 +1239,41 @@ fn interleave_never_lets_young_lower_band_jump_ahead_of_higher_band() {
     let e2 = filed(&tickets, &spec, &of_size(-100, 22, 20_000), now);
     let m_aged = filed(&tickets, &spec, &of_size(-100, 23, 200), now);
     let h1 = filed(&tickets, &spec, &of_size(-10, 24, 200), young);
+    let h2 = filed(&tickets, &spec, &of_size(-10, 25, 200), young);
     spec.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
     assert_eq!(stands(&tickets, e1), Some(Wait::Now));
     spec.pool().free.set(2);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
     assert_eq!(
+        stands(&tickets, h1),
+        Some(Wait::Now),
+        "higher band goes while aged cooldown is active"
+    );
+    spec.pool().free.set(3);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE + AGE);
+    assert_eq!(
         stands(&tickets, m_aged),
         Some(Wait::Now),
-        "aged smaller ticket interleaves"
+        "aged smaller ticket interleaves in next interval"
     );
     assert!(tickets.reserved_room(m_aged, GatewayId::LOCAL).is_some());
-    spec.pool().free.set(3);
-    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
-    assert_eq!(stands(&tickets, e2), Some(Wait::Now));
     spec.pool().free.set(4);
-    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
-    assert_eq!(stands(&tickets, h1), Some(Wait::Now));
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE + AGE);
+    assert_eq!(
+        stands(&tickets, h2),
+        Some(Wait::Now),
+        "aged smaller interleave also starts cooldown so higher band goes next"
+    );
+    spec.pool().free.set(5);
+    wake(
+        &tickets,
+        ADMISSION,
+        MODEL,
+        spec.pool(),
+        now + AGE + AGE + AGE,
+    );
+    assert_eq!(stands(&tickets, e2), Some(Wait::Now));
 }
 
 #[test]
