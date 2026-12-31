@@ -2679,8 +2679,8 @@ class RouterArgs:
                 "Standing concurrent requests; permits last through streaming"
                 " responses. -1 (default) bounds single-model standalone fleets"
                 " to 90%% of healthy servers' max_running_requests per gateway"
-                " (fallback 1024/core, min 4096, on missing windows,"
-                " multi-model, holding specs, or controller); 0 disables it."
+                " (fallback 1024/core, min 4096, when none reports,"
+                " multi-model, holding spec, or controller); 0 disables it."
             ),
         )
         rate_limit_group.add_argument(

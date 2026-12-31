@@ -160,10 +160,11 @@ impl WorkerCapacity {
         // construction remain buffered for the event loop.
         let mut events = registry.subscribe_events();
 
-        let workers = healthy_workers(&registry);
+        let live = live_workers(&registry);
+        let workers: Vec<_> = live.iter().filter(|w| w.is_healthy()).cloned().collect();
         let mut moves = window_moves(&workers);
         if let Some(cb) = &on_windows {
-            cb(reported_window_sum(&workers));
+            cb(reported_window_sum(&live));
         }
         let (initial_capacity, initial_source) = recompute(&settings, &workers);
 
@@ -266,7 +267,7 @@ fn worker_window(w: &dyn Worker) -> Option<u64> {
 }
 
 pub(super) fn reported_window_sum(workers: &[Arc<dyn Worker>]) -> Option<u64> {
-    let (mut sum, mut count, mut model) = (0u64, 0usize, None::<String>);
+    let (mut sum, mut reported, mut unreported, mut model) = (0u64, 0u64, 0u64, None::<String>);
     for w in workers {
         if !matches!(w.worker_type(), WorkerType::Regular | WorkerType::Decode) {
             continue;
@@ -280,18 +281,30 @@ pub(super) fn reported_window_sum(workers: &[Arc<dyn Worker>]) -> Option<u64> {
         if differs {
             return None;
         }
-        sum = sum.saturating_add(worker_window(w.as_ref())?);
-        count += 1;
+        if !w.is_healthy() {
+            continue;
+        }
+        match worker_window(w.as_ref()) {
+            Some(window) => {
+                sum = sum.saturating_add(window);
+                reported += 1;
+            }
+            None => unreported += 1,
+        }
     }
-    (count > 0).then_some(sum)
+    if reported == 0 {
+        return None;
+    }
+    let estimate = (sum / reported).max(1);
+    Some(sum.saturating_add(estimate.saturating_mul(unreported)))
 }
 
 /// Collected into a Vec so the registry's internal locks are not held while iterating.
-fn healthy_workers<G: Generation>(registry: &WorkerRegistry<G>) -> Vec<Arc<dyn Worker>> {
+fn live_workers<G: Generation>(registry: &WorkerRegistry<G>) -> Vec<Arc<dyn Worker>> {
     registry
         .get_all()
         .into_iter()
-        .filter(|w| w.is_healthy() && shadow_set(w.as_ref()).is_none())
+        .filter(|w| shadow_set(w.as_ref()).is_none())
         .collect()
 }
 
@@ -370,12 +383,13 @@ async fn run_event_loop<G: Generation>(
             "test panic before capacity recompute"
         );
 
-        let workers = healthy_workers(&r);
+        let live = live_workers(&r);
+        let workers: Vec<_> = live.iter().filter(|w| w.is_healthy()).cloned().collect();
         *moves = window_moves(&workers);
         #[cfg(test)]
         t.recompute_count.fetch_add(1, Ordering::Relaxed);
         if let Some(cb) = &t.on_windows {
-            cb(reported_window_sum(&workers));
+            cb(reported_window_sum(&live));
         }
         let (new_capacity, new_source) = recompute(&settings, &workers);
 
@@ -697,7 +711,9 @@ mod tests {
         }
 
         let typed = |url: &str, wt: WorkerType, cap: Option<u16>| -> Arc<dyn Worker> {
-            let mut b = BasicWorkerBuilder::new(url).worker_type(wt);
+            let mut b = BasicWorkerBuilder::new(url)
+                .status(WorkerStatus::Ready)
+                .worker_type(wt);
             if let Some(n) = cap {
                 b = b.label("max_running_requests", n.to_string());
             }
@@ -710,13 +726,18 @@ mod tests {
         let regular = typed("http://r1", WorkerType::Regular, Some(64));
         let zero: Arc<dyn Worker> = Arc::new(ZeroWindow(
             BasicWorkerBuilder::new("http://z1")
+                .status(WorkerStatus::Ready)
                 .worker_type(WorkerType::Regular)
                 .build(),
         ));
 
         assert_eq!(reported_window_sum(&[]), None);
         assert_eq!(reported_window_sum(&[Arc::clone(&prefill_reported)]), None);
-        assert_eq!(reported_window_sum(&[Arc::clone(&regular), zero]), None);
+        assert_eq!(reported_window_sum(&[Arc::clone(&zero)]), None);
+        assert_eq!(
+            reported_window_sum(&[Arc::clone(&regular), zero]),
+            Some(128)
+        );
         assert_eq!(
             reported_window_sum(&[
                 prefill_reported,
@@ -728,30 +749,46 @@ mod tests {
             Some(192)
         );
 
-        let with_models = |url: &str, models: &[&str], cap: u16| -> Arc<dyn Worker> {
-            let cards: Vec<crate::model_card::ModelCard> = models
-                .iter()
-                .map(|m| crate::model_card::ModelCard::new(*m))
-                .collect();
-            Arc::new(
-                BasicWorkerBuilder::new(url)
-                    .worker_type(WorkerType::Regular)
-                    .models(cards)
-                    .label("max_running_requests", cap.to_string())
-                    .build(),
-            )
-        };
-        let ma1 = with_models("http://a1", &["model-a"], 100);
-        let ma2 = with_models("http://a2", &["model-a"], 50);
-        let mb = with_models("http://b1", &["model-b"], 100);
-        let multi_card = with_models("http://ab", &["model-a", "model-b"], 100);
+        let with_models =
+            |url: &str, status: WorkerStatus, models: &[&str], cap: u16| -> Arc<dyn Worker> {
+                let cards: Vec<crate::model_card::ModelCard> = models
+                    .iter()
+                    .map(|m| crate::model_card::ModelCard::new(*m))
+                    .collect();
+                Arc::new(
+                    BasicWorkerBuilder::new(url)
+                        .status(status)
+                        .worker_type(WorkerType::Regular)
+                        .models(cards)
+                        .label("max_running_requests", cap.to_string())
+                        .build(),
+                )
+            };
+        let ma1 = with_models("http://a1", WorkerStatus::Ready, &["model-a"], 100);
+        let ma2 = with_models("http://a2", WorkerStatus::Ready, &["model-a"], 50);
+        let ma_draining = with_models("http://a3", WorkerStatus::Draining, &["model-a"], 50);
+        let mb = with_models("http://b1", WorkerStatus::Ready, &["model-b"], 100);
+        let mb_draining = with_models("http://b2", WorkerStatus::Draining, &["model-b"], 100);
+        let mb_pending = with_models("http://b3", WorkerStatus::Pending, &["model-b"], 100);
+        let multi_card = with_models(
+            "http://ab",
+            WorkerStatus::Ready,
+            &["model-a", "model-b"],
+            100,
+        );
         let unknown = typed("http://u1", WorkerType::Regular, Some(100));
 
         assert_eq!(
             reported_window_sum(&[Arc::clone(&ma1), Arc::clone(&ma2)]),
             Some(150)
         );
+        assert_eq!(
+            reported_window_sum(&[Arc::clone(&ma1), ma_draining]),
+            Some(100)
+        );
         assert_eq!(reported_window_sum(&[Arc::clone(&ma1), mb]), None);
+        assert_eq!(reported_window_sum(&[Arc::clone(&ma1), mb_draining]), None);
+        assert_eq!(reported_window_sum(&[Arc::clone(&ma1), mb_pending]), None);
         assert_eq!(reported_window_sum(&[multi_card]), None);
         assert_eq!(reported_window_sum(&[ma1, unknown]), None);
     }
@@ -760,6 +797,7 @@ mod tests {
     fn reported_window_sum_scales_grouped_discovered_dp_windows() {
         let grouped_vllm: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::new("http://v1")
+                .status(WorkerStatus::Ready)
                 .worker_type(WorkerType::Decode)
                 .label("dp_size", "2")
                 .label("max_num_seqs", "64")
@@ -773,6 +811,7 @@ mod tests {
 
         let operator_override: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::new("http://v2")
+                .status(WorkerStatus::Ready)
                 .worker_type(WorkerType::Decode)
                 .label("dp_size", "2")
                 .label("max_num_seqs", "80")
@@ -783,6 +822,7 @@ mod tests {
 
         let attn_dp: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::new("http://s1")
+                .status(WorkerStatus::Ready)
                 .worker_type(WorkerType::Regular)
                 .label("dp_size", "8")
                 .label("enable_dp_attention", "true")
@@ -800,6 +840,7 @@ mod tests {
 
         let replicas_of_attn_groups: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::new("http://s2")
+                .status(WorkerStatus::Ready)
                 .worker_type(WorkerType::Regular)
                 .label("dp_size", "2")
                 .label("attn_dp_size", "4")
@@ -817,6 +858,7 @@ mod tests {
         zmq_spec.dp_size = Some(4);
         let zmq_group: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::from_spec(zmq_spec)
+                .status(WorkerStatus::Ready)
                 .worker_type(WorkerType::Regular)
                 .label("attn_dp_size", "4")
                 .label("max_num_seqs", "160")
@@ -830,6 +872,7 @@ mod tests {
 
         let rank0: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::new("http://v3@0")
+                .status(WorkerStatus::Ready)
                 .worker_type(WorkerType::Decode)
                 .dp_config(0, 2)
                 .label("dp_size", "2")
@@ -842,6 +885,7 @@ mod tests {
         );
         let rank1: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::new("http://v3@1")
+                .status(WorkerStatus::Ready)
                 .worker_type(WorkerType::Decode)
                 .dp_config(1, 2)
                 .label("dp_size", "2")

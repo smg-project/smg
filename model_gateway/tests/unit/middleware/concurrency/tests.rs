@@ -442,7 +442,7 @@ async fn auto_bound_follows_join_leave_and_load_record_moves() {
     wait_for_tokens(&bucket, 90.0).await;
 
     assert!(registry.replace(&id2, ready_window_worker("http://w2:8000", None)));
-    wait_for_tokens(&bucket, 4096.0).await;
+    wait_for_tokens(&bucket, 36.0).await;
 
     registry.transition_status(&id2, WorkerStatus::NotReady);
     wait_for_tokens(&bucket, 18.0).await;
@@ -490,10 +490,10 @@ async fn auto_bound_keeps_host_fallback_on_multiple_models() {
 
     use crate::routers::grpc::backend_client::BasicWorkerBuilder;
 
-    let named = |url: &str, model: &str, window: u16| -> Arc<dyn Worker> {
+    let named = |url: &str, status: WorkerStatus, model: &str, window: u16| -> Arc<dyn Worker> {
         Arc::new(
             BasicWorkerBuilder::new(url)
-                .status(WorkerStatus::Ready)
+                .status(status)
                 .model(ModelCard::new(model))
                 .label("max_running_requests", window.to_string())
                 .build(),
@@ -506,12 +506,25 @@ async fn auto_bound_keeps_host_fallback_on_multiple_models() {
     bound.watch_workers(Arc::clone(&registry));
 
     registry
-        .register(named("http://a1:8000", "model-a", 100))
+        .register(named("http://a1:8000", WorkerStatus::Ready, "model-a", 100))
         .expect("register a1");
     wait_for_tokens(&bucket, 90.0).await;
 
+    let id_b_draining = registry
+        .register(named(
+            "http://b0:8000",
+            WorkerStatus::Draining,
+            "model-b",
+            100,
+        ))
+        .expect("register draining b0");
+    wait_for_tokens(&bucket, 4096.0).await;
+
+    registry.remove(&id_b_draining);
+    wait_for_tokens(&bucket, 90.0).await;
+
     let id_b = registry
-        .register(named("http://b1:8000", "model-b", 100))
+        .register(named("http://b1:8000", WorkerStatus::Ready, "model-b", 100))
         .expect("register b1");
     wait_for_tokens(&bucket, 4096.0).await;
 
@@ -528,11 +541,23 @@ async fn auto_bound_keeps_host_fallback_on_multiple_models() {
 }
 
 #[tokio::test]
-async fn auto_bound_keeps_host_fallback_when_any_worker_reports_no_window() {
+async fn auto_bound_estimates_unreported_peer_and_falls_back_when_none_reports() {
+    use smg_worker::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
+
     let registry = Arc::new(WorkerRegistry::new());
     let bucket = Arc::new(TokenBucket::new(4096, 0));
     let bound = AutoAdmissionBound::new(Arc::clone(&bucket), 4096);
     bound.watch_workers(Arc::clone(&registry));
+
+    let id_u1 = registry
+        .register(ready_window_worker("http://u1:8000", None))
+        .expect("register u1");
+    let id_u2 = registry
+        .register(ready_window_worker("http://u2:8000", None))
+        .expect("register u2");
+    assert_eq!(bucket.available_tokens(), 4096.0);
+    registry.remove(&id_u1);
+    registry.remove(&id_u2);
 
     registry
         .register(ready_window_worker("http://w1:8000", Some(100)))
@@ -540,8 +565,18 @@ async fn auto_bound_keeps_host_fallback_when_any_worker_reports_no_window() {
     wait_for_tokens(&bucket, 90.0).await;
 
     let w2 = ready_window_worker("http://w2:8000", None);
-    let id2 = registry.register(w2).expect("register w2");
-    wait_for_tokens(&bucket, 4096.0).await;
+    let id2 = registry.register(Arc::clone(&w2)).expect("register w2");
+    wait_for_tokens(&bucket, 180.0).await;
+
+    w2.record_running_window(&WorkerLoadResponse {
+        dp_rank_count: 1,
+        loads: vec![SchedulerLoadSnapshot {
+            max_running_requests: 200,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    wait_for_tokens(&bucket, 270.0).await;
 
     registry.remove(&id2);
     wait_for_tokens(&bucket, 90.0).await;

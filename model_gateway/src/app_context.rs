@@ -1006,7 +1006,7 @@ impl AppContextBuilder {
             }
             Some(bound) if auto => {
                 info!(
-                    "Admission bound: automatic, starting at {bound} in-flight requests (90% of single-model healthy servers' max_running_requests shared across gateways when all report; fallback: {DEFAULT_INFLIGHT_PER_CORE} per core, at least {DEFAULT_INFLIGHT_FLOOR}; --max-concurrent-requests overrides it, 0 disables it)"
+                    "Admission bound: automatic, starting at {bound} in-flight requests (90% of single-model healthy servers' max_running_requests shared across gateways when any reports; fallback: {DEFAULT_INFLIGHT_PER_CORE} per core, at least {DEFAULT_INFLIGHT_FLOOR}; --max-concurrent-requests overrides it, 0 disables it)"
                 );
                 bound
             }

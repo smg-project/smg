@@ -30,7 +30,7 @@ class TestRouterArgs:
         parser = argparse.ArgumentParser()
         RouterArgs.add_cli_args(parser, use_router_prefix=use_prefix)
         rendered = parser.format_help()
-        assert "90% of" in rendered
+        assert "90% of" in " ".join(rendered.split())
 
     @pytest.mark.parametrize("use_prefix", [False, True])
     def test_role_engine_counts_and_hidden_legacy_flags(self, use_prefix):

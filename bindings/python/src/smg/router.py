@@ -466,8 +466,8 @@ class Router:
             default): the bound is opt-in. Default: 0
         max_concurrent_requests: Standing concurrent requests; -1 bounds
             single-model standalone fleets to 90% of healthy servers'
-            max_running_requests per gateway (fallback 1024/core, min 4096, on
-            missing windows, multi-model, holding specs, or controller); 0 = off. Default: -1
+            max_running_requests per gateway (fallback 1024/core, min 4096, when
+            none reports, multi-model, holding spec, or controller); 0 = off. Default: -1
         queue_size: Queue size for pending requests when max concurrent limit reached
             (0 = no queue, return 429 immediately). Default: 100
         queue_timeout_secs: Maximum time (in seconds) a request can wait in queue
