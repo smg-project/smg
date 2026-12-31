@@ -759,8 +759,9 @@ fn churned_fleet() -> (ShardedChainIndex, Vec<Vec<ContentHash>>) {
     (index, requests)
 }
 
-/// Both lookups on the gateway's shape (1 shard, 1,024 slots): 20-holder chain and 128-worker
-/// churned fleet (built lazily so runs filtering out the fleet rows skip the fill).
+/// Both lookups on the gateway's shape (1 shard, 1,024 slots): 20-holder chain, one whole holder
+/// with 8 prefix holders (a partial-table read on every lookup), and 128-worker churned fleet
+/// (built lazily so runs filtering out the fleet rows skip the fill).
 fn bench_find_matches(c: &mut Criterion) {
     let mut group = c.benchmark_group("find_matches");
     group.throughput(Throughput::Elements(1));
@@ -785,6 +786,24 @@ fn bench_find_matches(c: &mut Criterion) {
         b.iter(|| lookup_matches(&index, &request));
     });
 
+    let partial_index = ShardedChainIndex::new(1, 1024);
+    let mut partial_ref = ReferenceIndexer::new();
+    for w in 0..9 {
+        let worker = partial_index.intern_worker(&tenant(w)).expect("worker id");
+        let len = if w == 0 { 88 } else { w * 8 };
+        let mut map = ChainBlockMap::default();
+        partial_index
+            .apply_stored(worker, &blocks[..len], None, &mut map)
+            .expect("store");
+        partial_ref
+            .apply_stored(worker, &blocks[..len], None)
+            .expect("reference store");
+    }
+    assert_eq!(holders_checked(&partial_index, &partial_ref, &request), 9);
+    group.bench_function("88_blocks/8_partial_holders", |b| {
+        b.iter(|| lookup_matches(&partial_index, &request));
+    });
+
     let mut fleet = None;
     let mut next = 0usize;
     group.bench_function("fleet_128_workers/1_holder", |b| {
@@ -802,6 +821,9 @@ fn bench_find_matches(c: &mut Criterion) {
     let mut scores = Vec::new();
     group.bench_function("88_blocks/20_holders", |b| {
         b.iter(|| lookup_scores(&index, &request, &mut scores));
+    });
+    group.bench_function("88_blocks/8_partial_holders", |b| {
+        b.iter(|| lookup_scores(&partial_index, &request, &mut scores));
     });
     let mut next = 0usize;
     group.bench_function("fleet_128_workers/1_holder", |b| {
