@@ -11,7 +11,7 @@ use tokio::sync::{broadcast, watch};
 use crate::{
     identity::{basic::Worker, running_window::WINDOW_LABELS},
     labels::shadow_set,
-    registry::{event::WorkerEvent, Generation, WorkerRegistry},
+    registry::{event::WorkerEvent, snapshot::any_model_shown, Generation, WorkerRegistry},
     worker::WorkerType,
 };
 
@@ -159,6 +159,7 @@ impl WorkerCapacity {
         // Subscribe before taking the initial snapshot so mutations during
         // construction remain buffered for the event loop.
         let mut events = registry.subscribe_events();
+        let mut model_refreshes = registry.subscribe_model_refreshes();
 
         let live = live_workers(&registry);
         let workers: Vec<_> = live.iter().filter(|w| w.is_healthy()).cloned().collect();
@@ -198,6 +199,7 @@ impl WorkerCapacity {
                     weak_registry.clone(),
                     task_settings.clone(),
                     &mut events,
+                    &mut model_refreshes,
                     &mut moves,
                     resync,
                 ))
@@ -272,31 +274,19 @@ pub(super) fn reported_window_sum(workers: &[Arc<dyn Worker>]) -> Option<u64> {
         if !matches!(w.worker_type(), WorkerType::Regular | WorkerType::Decode) {
             continue;
         }
-        let mut has_card = false;
-        let mut same = |id: &str| model.get_or_insert_with(|| id.to_owned()) == id;
-        let differs = w.any_model(&mut |c| {
-            has_card = true;
-            !same(&c.id)
-        }) || (!has_card && !same(w.model_id()));
-        if differs {
+        if any_model_shown(w.as_ref(), &mut |id| {
+            model.get_or_insert_with(|| id.to_owned()) != id
+        }) {
             return None;
         }
-        if !w.is_healthy() {
-            continue;
-        }
-        match worker_window(w.as_ref()) {
-            Some(window) => {
-                sum = sum.saturating_add(window);
-                reported += 1;
+        if w.is_healthy() {
+            match worker_window(w.as_ref()) {
+                Some(window) => (sum, reported) = (sum.saturating_add(window), reported + 1),
+                None => unreported += 1,
             }
-            None => unreported += 1,
         }
     }
-    if reported == 0 {
-        return None;
-    }
-    let estimate = (sum / reported).max(1);
-    Some(sum.saturating_add(estimate.saturating_mul(unreported)))
+    (reported > 0).then(|| sum.saturating_add((sum / reported).max(1).saturating_mul(unreported)))
 }
 
 /// Collected into a Vec so the registry's internal locks are not held while iterating.
@@ -313,6 +303,7 @@ async fn run_event_loop<G: Generation>(
     registry: Weak<WorkerRegistry<G>>,
     settings: CapacityTrackerSettings,
     events: &mut broadcast::Receiver<WorkerEvent>,
+    model_refreshes: &mut watch::Receiver<u64>,
     moves: &mut Vec<watch::Receiver<u16>>,
     resync: bool,
 ) {
@@ -328,6 +319,10 @@ async fn run_event_loop<G: Generation>(
         if wait_for_event {
             let received = tokio::select! {
                 received = events.recv() => received.map(|_event| ()),
+                changed = model_refreshes.changed() => {
+                    let _ = model_refreshes.borrow_and_update();
+                    changed.map_err(|_| RecvError::Closed)
+                }
                 () = window_moved(moves) => Ok(()),
             };
             match received {
@@ -790,7 +785,62 @@ mod tests {
         assert_eq!(reported_window_sum(&[Arc::clone(&ma1), mb_draining]), None);
         assert_eq!(reported_window_sum(&[Arc::clone(&ma1), mb_pending]), None);
         assert_eq!(reported_window_sum(&[multi_card]), None);
-        assert_eq!(reported_window_sum(&[ma1, unknown]), None);
+        assert_eq!(reported_window_sum(&[Arc::clone(&ma1), unknown]), None);
+
+        let diverged: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://div")
+                .status(WorkerStatus::Ready)
+                .worker_type(WorkerType::Regular)
+                .model(crate::model_card::ModelCard::new("model-b"))
+                .build(),
+        );
+        diverged.set_models(vec![crate::model_card::ModelCard::new("model-a")]);
+        assert_eq!(reported_window_sum(&[ma1, diverged]), None);
+    }
+
+    #[tokio::test]
+    async fn spawn_windows_recomputes_when_refresh_models_adds_a_second_model() {
+        use crate::model_card::ModelCard;
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let reporting: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://a1:8000")
+                .status(WorkerStatus::Ready)
+                .model(ModelCard::new("model-a"))
+                .label("max_running_requests", "100")
+                .build(),
+        );
+        let unstated: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://ext:8000")
+                .status(WorkerStatus::Ready)
+                .model(ModelCard::new("model-a"))
+                .build(),
+        );
+        registry.register(reporting).expect("register a1");
+        registry
+            .register(Arc::clone(&unstated))
+            .expect("register ext");
+
+        let (tx, mut rx) = watch::channel(None);
+        let _cap = WorkerCapacity::spawn_windows(Arc::clone(&registry), move |sum| {
+            let _ = tx.send(sum);
+        });
+        assert_eq!(*rx.borrow_and_update(), Some(200));
+
+        assert!(registry.refresh_models(
+            &unstated,
+            vec![ModelCard::new("model-a"), ModelCard::new("model-b")],
+        ));
+        timeout(Duration::from_secs(2), rx.wait_for(|v| v.is_none()))
+            .await
+            .expect("refresh adding model-b must wake tracker")
+            .expect("watch open");
+
+        assert!(registry.refresh_models(&unstated, vec![ModelCard::new("model-a")]));
+        timeout(Duration::from_secs(2), rx.wait_for(|v| *v == Some(200)))
+            .await
+            .expect("refresh back to model-a must restore estimate")
+            .expect("watch open");
     }
 
     #[test]

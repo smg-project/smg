@@ -1540,8 +1540,9 @@ struct ServingArgs {
 
     /// Standing concurrent requests; permits last through streaming responses.
     /// -1 (default) bounds single-model standalone fleets to 90% of healthy
-    /// servers' max_running_requests per gateway (fallback 1024/core, min 4096,
-    /// when none reports, multi-model, holding spec, or controller); 0 = off.
+    /// servers' max_running_requests per gateway (unstated peers take the
+    /// reporting mean; fallback 1024/core, min 4096, when none reports,
+    /// multi-model, holding spec, or controller); 0 = off.
     #[arg(long, default_value_t = -1, allow_negative_numbers = true, help_heading = "Rate Limiting")]
     max_concurrent_requests: i32,
 

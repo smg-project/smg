@@ -53,7 +53,7 @@
         "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
         "maxConcurrentRequests": {
           "type": "integer",
-          "description": "In-flight requests the gateway admits before shedding with 429 or 503 (--max-concurrent-requests), each permit held for the whole response. -1 automatically bounds single-model standalone fleets to 90% of healthy servers' reported max_running_requests shared across gateways (estimating peers awaiting a report from the reporting mean, and falling back to 1024 per available core, at least 4096, when no healthy server reports a window, multiple models are served, a holding policy spec is active, or under a remote controller); 0 lifts the bound; a positive value is the bound."
+          "description": "In-flight requests the gateway admits before shedding with 429 or 503 (--max-concurrent-requests), each permit held for the whole response. -1 automatically bounds single-model standalone fleets to 90% of healthy servers' reported max_running_requests shared across gateways (estimating servers that state no window from the reporting mean, and falling back to 1024 per available core, at least 4096, when no healthy server reports a window, multiple models are served, a holding policy spec is active, or under a remote controller); 0 lifts the bound; a positive value is the bound."
         },
         "replicas": { "type": "integer", "minimum": 1 },
         "progressDeadlineSeconds": { "type": "integer", "minimum": 1 },

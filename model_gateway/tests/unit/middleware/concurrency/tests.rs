@@ -538,6 +538,43 @@ async fn auto_bound_keeps_host_fallback_on_multiple_models() {
 
     registry.remove(&id_u);
     wait_for_tokens(&bucket, 90.0).await;
+
+    let ext: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://ext:8000")
+            .status(WorkerStatus::Ready)
+            .model(ModelCard::new("model-a"))
+            .build(),
+    );
+    let id_ext = registry
+        .register(Arc::clone(&ext))
+        .expect("register external model-a");
+    wait_for_tokens(&bucket, 180.0).await;
+
+    assert!(registry.refresh_models(
+        &ext,
+        vec![ModelCard::new("model-a"), ModelCard::new("model-b")],
+    ));
+    wait_for_tokens(&bucket, 4096.0).await;
+
+    assert!(registry.refresh_models(&ext, vec![ModelCard::new("model-a")]));
+    wait_for_tokens(&bucket, 180.0).await;
+    registry.remove(&id_ext);
+    wait_for_tokens(&bucket, 90.0).await;
+
+    let diverged: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://div:8000")
+            .status(WorkerStatus::Ready)
+            .model(ModelCard::new("model-b"))
+            .build(),
+    );
+    diverged.set_models(vec![ModelCard::new("model-a")]);
+    let id_div = registry
+        .register(diverged)
+        .expect("register primary-b active-a");
+    wait_for_tokens(&bucket, 4096.0).await;
+
+    registry.remove(&id_div);
+    wait_for_tokens(&bucket, 90.0).await;
 }
 
 #[tokio::test]
@@ -549,23 +586,21 @@ async fn auto_bound_estimates_unreported_peer_and_falls_back_when_none_reports()
     let bound = AutoAdmissionBound::new(Arc::clone(&bucket), 4096);
     bound.watch_workers(Arc::clone(&registry));
 
-    let id_u1 = registry
-        .register(ready_window_worker("http://u1:8000", None))
-        .expect("register u1");
-    let id_u2 = registry
-        .register(ready_window_worker("http://u2:8000", None))
-        .expect("register u2");
-    assert_eq!(bucket.available_tokens(), 4096.0);
-    registry.remove(&id_u1);
-    registry.remove(&id_u2);
-
-    registry
+    let id1 = registry
         .register(ready_window_worker("http://w1:8000", Some(100)))
         .expect("register w1");
     wait_for_tokens(&bucket, 90.0).await;
 
     let w2 = ready_window_worker("http://w2:8000", None);
     let id2 = registry.register(Arc::clone(&w2)).expect("register w2");
+    wait_for_tokens(&bucket, 180.0).await;
+
+    registry.remove(&id1);
+    wait_for_tokens(&bucket, 4096.0).await;
+
+    registry
+        .register(ready_window_worker("http://w3:8000", Some(100)))
+        .expect("register w3");
     wait_for_tokens(&bucket, 180.0).await;
 
     w2.record_running_window(&WorkerLoadResponse {

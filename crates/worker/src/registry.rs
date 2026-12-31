@@ -18,7 +18,7 @@ use arc_swap::ArcSwap;
 use dashmap::{mapref::entry::Entry, DashMap};
 use parking_lot::MutexGuard;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
-use tokio::sync::{broadcast, mpsc, Notify};
+use tokio::sync::{broadcast, mpsc, watch, Notify};
 use uuid::Uuid;
 
 pub use self::{
@@ -53,7 +53,7 @@ use crate::{
 mod alias_claims;
 pub mod event;
 mod pool;
-mod snapshot;
+pub(crate) mod snapshot;
 #[cfg(feature = "workflow")]
 mod zmq_ranks;
 
@@ -830,6 +830,8 @@ pub struct WorkerRegistry<G> {
 
     monitor_event_tx: broadcast::Sender<MonitorEvent>,
 
+    model_refresh_tx: watch::Sender<u64>,
+
     connect_signal_tx: mpsc::UnboundedSender<WorkerSignal>,
 
     connect_signal_rx: parking_lot::Mutex<Option<mpsc::UnboundedReceiver<WorkerSignal>>>,
@@ -909,6 +911,7 @@ impl<G: Generation> WorkerRegistry<G> {
             // exceed realistic worker counts.
             event_tx: broadcast::Sender::new(1024),
             monitor_event_tx: broadcast::Sender::new(1024),
+            model_refresh_tx: watch::channel(0).0,
             connect_signal_tx,
             connect_signal_rx: parking_lot::Mutex::new(Some(connect_signal_rx)),
             connect_signal_home: Notify::new(),
@@ -959,6 +962,10 @@ impl<G: Generation> WorkerRegistry<G> {
 
     pub(crate) fn subscribe_monitor_events(&self) -> broadcast::Receiver<MonitorEvent> {
         self.monitor_event_tx.subscribe()
+    }
+
+    pub(crate) fn subscribe_model_refreshes(&self) -> watch::Receiver<u64> {
+        self.model_refresh_tx.subscribe()
     }
 
     /// A sender through which a worker signals the manager's loop, such as when its backend
@@ -4002,6 +4009,7 @@ impl<G: Generation> WorkerRegistry<G> {
     }
 
     fn publish_global(&self, mut update: MutexGuard<'_, FleetUpdate>) {
+        let cards_refreshed = update.cards_changed;
         let previous_models = self.flush_pending_model_indexes(&mut update, true);
         let previous = self.publish_global_snapshot(&mut update);
         let sampling_workers = std::mem::take(&mut update.pending_sampling_checks);
@@ -4009,10 +4017,7 @@ impl<G: Generation> WorkerRegistry<G> {
             drop(update);
             drop(previous);
             drop(previous_models);
-            self.run_pending_sampling_checks(sampling_workers);
-            return;
-        }
-        if update.pending_ready_promotions.is_empty() {
+        } else if update.pending_ready_promotions.is_empty() {
             for (event, indexed_models) in std::mem::take(&mut update.events) {
                 self.send_event(event, indexed_models);
             }
@@ -4022,6 +4027,10 @@ impl<G: Generation> WorkerRegistry<G> {
             drop(previous_models);
         } else {
             self.flush_promotions_and_events(update, Some(previous), previous_models);
+        }
+        if cards_refreshed {
+            self.model_refresh_tx
+                .send_modify(|n| *n = n.wrapping_add(1));
         }
         self.run_pending_sampling_checks(sampling_workers);
     }
