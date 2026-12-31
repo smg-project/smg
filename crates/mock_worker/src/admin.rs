@@ -18,7 +18,7 @@ use tokio::{net::TcpListener, time::Instant};
 use crate::{
     admin_ops::AdminOps,
     config::Config,
-    engine::{self, Engine, FaultScope, RequestFault},
+    engine::{self, Engine, ErrorCause, FaultScope, RequestFault},
     overrides::for_port,
     script, stated_load,
     zmq::{rank_output_counts, send_engine_dead},
@@ -223,7 +223,7 @@ fn select(worker: &str) -> Result<Vec<Engine>, Response> {
 fn status_json(e: &Engine) -> Value {
     let s = e.fault_status();
     let fail = s.fail;
-    let (fail_pending, fail_secs_left) = match fail.map(|f| f.scope) {
+    let (fail_pending, fail_secs_left) = match fail.as_ref().map(|f| f.scope) {
         Some(FaultScope::Requests(n)) => (Some(n), None),
         Some(FaultScope::Until(at)) => (
             None,
@@ -231,6 +231,7 @@ fn status_json(e: &Engine) -> Value {
         ),
         Some(FaultScope::Open) | None => (None, None),
     };
+    let fail_error = fail.as_ref().and_then(|f| f.error.as_ref());
     json!({
         "worker": e.name(),
         "drop_pending": s.drop_pending,
@@ -250,12 +251,15 @@ fn status_json(e: &Engine) -> Value {
         "paused": s.paused,
         "generation": s.generation,
         "restarts": s.restarts,
-        "fail_status": fail.map_or(0, |f| f.status),
+        "fail_status": fail.as_ref().map_or(0, |f| f.status),
         "fail_pending": fail_pending,
         "fail_secs_left": fail_secs_left,
-        "fail_after_tokens": fail.and_then(|f| f.after_tokens),
-        "fail_finish_error": fail.is_some_and(|f| f.finish_error),
-        "fail_stall_ms": fail.map_or(0, |f| f.stall.as_millis() as u64),
+        "fail_after_tokens": fail.as_ref().and_then(|f| f.after_tokens),
+        "fail_finish_error": fail.as_ref().is_some_and(|f| f.finish_error),
+        "fail_error_code": fail_error.map(|e| e.code.as_str()),
+        "fail_error_message": fail_error.map(|e| e.message.as_str()),
+        "fail_error_retryable": fail_error.map(|e| e.retryable),
+        "fail_stall_ms": fail.as_ref().map_or(0, |f| f.stall.as_millis() as u64),
         "failed_total": s.failed_total,
         "cut_total": s.cut_total,
         "stalled_total": s.stalled_total,
@@ -307,12 +311,37 @@ fn fail_query(q: &HashMap<String, String>) -> Result<Option<RequestFault>, Strin
         Some("error") => true,
         Some(other) => return Err(format!("finish must be \"error\", got {other}")),
     };
+    let error_code = q.get("error_code").map(String::as_str);
+    let error_message = q.get("error_message").map(String::as_str);
+    let error_retryable: Option<bool> = optional(q, "error_retryable")?;
     check_status(status)?;
     if finish_error {
         after_tokens = Some(after_tokens.unwrap_or(0));
     } else if status == 0 && after_tokens.is_some() {
         return Err("after_tokens needs a status to cut the stream with".to_string());
     }
+    let error = match error_code {
+        None => {
+            if error_message.is_some() {
+                return Err("error_message requires error_code".to_string());
+            }
+            if error_retryable.is_some() {
+                return Err("error_retryable requires error_code".to_string());
+            }
+            None
+        }
+        Some("") => return Err("error_code must not be empty".to_string()),
+        Some(code) => {
+            if status == 0 && !finish_error {
+                return Err("error_code needs a status or finish=error".to_string());
+            }
+            Some(ErrorCause {
+                code: code.to_string(),
+                message: error_message.unwrap_or("injected").to_string(),
+                retryable: error_retryable.unwrap_or(false),
+            })
+        }
+    };
     if status == 0 && stall_ms == 0 && !finish_error {
         return Ok(None);
     }
@@ -333,6 +362,7 @@ fn fail_query(q: &HashMap<String, String>) -> Result<Option<RequestFault>, Strin
         stall: Duration::from_millis(stall_ms),
         after_tokens,
         finish_error,
+        error,
         scope,
     }))
 }
@@ -696,7 +726,7 @@ async fn fault_fail(
         Ok(fault) => fault,
         Err(why) => return (StatusCode::BAD_REQUEST, why).into_response(),
     };
-    apply(&worker, |e| e.fault_fail(fault))
+    apply(&worker, |e| e.fault_fail(fault.clone()))
 }
 
 async fn fault_load_fail(
@@ -1278,6 +1308,208 @@ mod tests {
         ] {
             assert!(fail_query(&bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn fail_query_handles_error_cause_fields_and_status_json() {
+        let default_msg = fail_query(&query(&[
+            ("status", "400"),
+            ("error_code", "validation_error"),
+        ]))
+        .unwrap()
+        .expect("armed");
+        assert_eq!(
+            default_msg.error,
+            Some(ErrorCause {
+                code: "validation_error".to_string(),
+                message: "injected".to_string(),
+                retryable: false,
+            })
+        );
+
+        let paused = fail_query(&query(&[
+            ("status", "503"),
+            ("error_code", "engine_paused"),
+            ("error_message", "Generation is paused."),
+            ("error_retryable", "true"),
+            ("count", "1"),
+        ]))
+        .unwrap()
+        .expect("armed");
+        assert_eq!(
+            (paused.status, paused.scope, paused.error.clone()),
+            (
+                503,
+                FaultScope::Requests(1),
+                Some(ErrorCause {
+                    code: "engine_paused".to_string(),
+                    message: "Generation is paused.".to_string(),
+                    retryable: true,
+                }),
+            )
+        );
+
+        let finish_cause = fail_query(&query(&[
+            ("finish", "error"),
+            ("error_code", "validation_error"),
+            ("error_message", "Invalid structured outputs: bad schema"),
+            ("error_retryable", "false"),
+        ]))
+        .unwrap()
+        .expect("armed");
+        assert_eq!(
+            (
+                finish_cause.status,
+                finish_cause.finish_error,
+                finish_cause.after_tokens,
+                finish_cause.error.clone(),
+            ),
+            (
+                0,
+                true,
+                Some(0),
+                Some(ErrorCause {
+                    code: "validation_error".to_string(),
+                    message: "Invalid structured outputs: bad schema".to_string(),
+                    retryable: false,
+                }),
+            )
+        );
+
+        let empty_msg = fail_query(&query(&[
+            ("status", "400"),
+            ("error_code", "custom_code"),
+            ("error_message", ""),
+        ]))
+        .unwrap()
+        .expect("armed");
+        assert_eq!(empty_msg.error.as_ref().unwrap().message, "");
+
+        for bad in [
+            query(&[("status", "400"), ("error_code", "")]),
+            query(&[("status", "400"), ("error_message", "orphan")]),
+            query(&[("status", "400"), ("error_retryable", "true")]),
+            query(&[("status", "400"), ("error_retryable", "false")]),
+            query(&[
+                ("status", "400"),
+                ("error_code", "validation_error"),
+                ("error_retryable", "yes"),
+            ]),
+            query(&[("error_code", "validation_error")]),
+            query(&[
+                ("status", "0"),
+                ("stall_ms", "50"),
+                ("error_code", "validation_error"),
+            ]),
+        ] {
+            assert!(fail_query(&bad).is_err(), "{bad:?}");
+        }
+
+        let engine = Engine::spawn(engine::EngineParams::default());
+        let unarmed = status_json(&engine);
+        assert_eq!(
+            (
+                &unarmed["fail_error_code"],
+                &unarmed["fail_error_message"],
+                &unarmed["fail_error_retryable"],
+            ),
+            (&Value::Null, &Value::Null, &Value::Null)
+        );
+
+        engine.fault_fail(Some(paused.clone()));
+        let armed = status_json(&engine);
+        assert_eq!(
+            (
+                &armed["fail_error_code"],
+                &armed["fail_error_message"],
+                &armed["fail_error_retryable"],
+            ),
+            (
+                &json!("engine_paused"),
+                &json!("Generation is paused."),
+                &json!(true),
+            )
+        );
+        let injected = engine.inject().expect("count=1 armed");
+        assert_eq!(injected.error, paused.error);
+        assert_eq!(engine.inject(), None);
+        let spent = status_json(&engine);
+        assert_eq!(
+            (
+                &spent["fail_error_code"],
+                &spent["fail_error_message"],
+                &spent["fail_error_retryable"],
+            ),
+            (&Value::Null, &Value::Null, &Value::Null)
+        );
+
+        engine.fault_fail(Some(default_msg));
+        let def_status = status_json(&engine);
+        assert_eq!(
+            (
+                &def_status["fail_error_code"],
+                &def_status["fail_error_message"],
+                &def_status["fail_error_retryable"],
+            ),
+            (
+                &json!("validation_error"),
+                &json!("injected"),
+                &json!(false),
+            )
+        );
+        engine.fault_fail(fail_query(&query(&[("status", "0")])).unwrap());
+        let cleared = status_json(&engine);
+        assert_eq!(
+            (
+                &cleared["fail_error_code"],
+                &cleared["fail_error_message"],
+                &cleared["fail_error_retryable"],
+            ),
+            (&Value::Null, &Value::Null, &Value::Null)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_error_cause_survives_multiple_injects_and_clears_at_expiry() {
+        let engine = Engine::spawn(engine::EngineParams::default());
+        let fault = fail_query(&query(&[
+            ("status", "503"),
+            ("secs", "10"),
+            ("error_code", "engine_paused"),
+            ("error_message", "timed pause"),
+            ("error_retryable", "true"),
+        ]))
+        .unwrap()
+        .expect("armed");
+        let want = fault.error.clone();
+        engine.fault_fail(Some(fault));
+
+        for step in 0..3 {
+            let injected = engine.inject().expect("still armed before expiry");
+            assert_eq!(injected.error, want, "inject #{step} must keep error cause");
+            let mid = status_json(&engine);
+            assert_eq!(
+                (
+                    &mid["fail_error_code"],
+                    &mid["fail_error_message"],
+                    &mid["fail_error_retryable"],
+                ),
+                (&json!("engine_paused"), &json!("timed pause"), &json!(true),)
+            );
+            tokio::time::advance(Duration::from_secs(3)).await;
+        }
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let expired = status_json(&engine);
+        assert_eq!(
+            (
+                &expired["fail_error_code"],
+                &expired["fail_error_message"],
+                &expired["fail_error_retryable"],
+            ),
+            (&Value::Null, &Value::Null, &Value::Null)
+        );
+        assert_eq!(engine.inject(), None);
     }
 
     #[tokio::test(start_paused = true)]

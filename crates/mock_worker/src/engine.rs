@@ -908,13 +908,21 @@ struct Faults {
     load_standing: Mutex<Option<LoadSnapshot>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ErrorCause {
+    pub code: String,
+    pub message: String,
+    pub retryable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RequestFault {
     /// 0 serves the request after the stall.
     pub status: u16,
     pub stall: Duration,
     pub after_tokens: Option<u32>,
     pub finish_error: bool,
+    pub error: Option<ErrorCause>,
     pub scope: FaultScope,
 }
 
@@ -925,12 +933,13 @@ pub(crate) enum FaultScope {
     Until(Instant),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Injected {
     pub status: u16,
     pub stall: Duration,
     pub after_tokens: Option<u32>,
     pub finish_error: bool,
+    pub error: Option<ErrorCause>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1598,7 +1607,7 @@ impl Engine {
     pub(crate) fn inject(&self) -> Option<Injected> {
         let faults = &self.shared.faults;
         let mut armed = faults.fail.lock().unwrap_or_else(|p| p.into_inner());
-        let fault = (*armed)?;
+        let fault = armed.as_ref()?.clone();
         let next_scope = match fault.scope {
             FaultScope::Until(at) if Instant::now() >= at => {
                 *armed = None;
@@ -1610,6 +1619,7 @@ impl Engine {
                 .map(FaultScope::Requests),
             scope => Some(scope),
         };
+        let error = fault.error.clone();
         *armed = next_scope.map(|scope| RequestFault { scope, ..fault });
         drop(armed);
         if !fault.stall.is_zero() {
@@ -1620,6 +1630,7 @@ impl Engine {
             stall: fault.stall,
             after_tokens: fault.after_tokens,
             finish_error: fault.finish_error,
+            error,
         })
     }
 
@@ -1641,13 +1652,13 @@ impl Engine {
             if let Some(RequestFault {
                 scope: FaultScope::Until(at),
                 ..
-            }) = *armed
+            }) = armed.as_ref()
             {
-                if Instant::now() >= at {
+                if Instant::now() >= *at {
                     *armed = None;
                 }
             }
-            *armed
+            armed.clone()
         };
         FaultStatus {
             drop_pending: f.drop_batches.load(Ordering::Relaxed),
@@ -13117,6 +13128,7 @@ mod tests {
             stall: Duration::ZERO,
             after_tokens: None,
             finish_error: false,
+            error: None,
             scope: FaultScope::Requests(2),
         }));
         let injected = Injected {
@@ -13124,8 +13136,9 @@ mod tests {
             stall: Duration::ZERO,
             after_tokens: None,
             finish_error: false,
+            error: None,
         };
-        assert_eq!(engine.inject(), Some(injected));
+        assert_eq!(engine.inject(), Some(injected.clone()));
         assert_eq!(
             engine.fault_status().fail.map(|f| f.scope),
             Some(FaultScope::Requests(1)),
@@ -13153,6 +13166,7 @@ mod tests {
             stall: Duration::from_millis(5),
             after_tokens: Some(3),
             finish_error: false,
+            error: None,
             scope: FaultScope::Until(Instant::now() + Duration::from_millis(100)),
         }));
         let injected = engine.inject().expect("armed");
@@ -13182,6 +13196,7 @@ mod tests {
             stall: Duration::ZERO,
             after_tokens: None,
             finish_error: false,
+            error: None,
             scope: FaultScope::Open,
         }));
         assert!(engine.inject().is_some());
@@ -17535,6 +17550,7 @@ mod tests {
             stall: Duration::ZERO,
             after_tokens: None,
             finish_error: false,
+            error: None,
             scope: FaultScope::Until(Instant::now() + Duration::from_secs(30)),
         }));
         assert!(engine.inject().is_some());

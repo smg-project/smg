@@ -1244,7 +1244,7 @@ impl MockScheduler {
             let rank = &self.ranks[rank];
             let engine = &rank.engine;
             let injected = engine.inject();
-            if let Some(fault) = injected {
+            if let Some(fault) = &injected {
                 if !fault.stall.is_zero() {
                     tokio::time::sleep(fault.stall).await;
                 }
@@ -4023,6 +4023,7 @@ mod tests {
             stall: Duration::ZERO,
             after_tokens: Some(1),
             finish_error: true,
+            error: None,
             scope: FaultScope::Requests(1),
         }));
         let mut request = generate_request("two-choices-cut", None, 4);
@@ -4080,6 +4081,7 @@ mod tests {
             stall: Duration::ZERO,
             after_tokens: Some(1),
             finish_error: true,
+            error: None,
             scope: FaultScope::Requests(1),
         }));
         let mut request = generate_request("aborted-prompt-side", None, 4);
@@ -4343,6 +4345,7 @@ mod tests {
                 stall: Duration::ZERO,
                 after_tokens: Some(0),
                 finish_error,
+                error: None,
                 scope: FaultScope::Requests(1),
             }));
             let mut cut = open_ts(&svc, "cut-req", 4096, n, true).await;
@@ -5894,6 +5897,7 @@ mod tests {
             stall: Duration::ZERO,
             after_tokens: None,
             finish_error: false,
+            error: None,
             scope: FaultScope::Requests(1),
         }));
         let mut request = generate_request("too-many-choices", None, 2);

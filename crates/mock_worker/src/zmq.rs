@@ -21,7 +21,7 @@ use engine_zmq_client::{
             output::{
                 DpControlMessage, DpControlOutput, EngineCoreEvent, EngineCoreEventType,
                 EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs,
-                StopReason, UtilityCallOutput, UtilityOutput,
+                RequestError, StopReason, UtilityCallOutput, UtilityOutput,
             },
             stats::{PrefillStats, SchedulerStats},
         },
@@ -41,7 +41,9 @@ use crate::{
     bootstrap::{accept_and_close, bind},
     config::{Config, Role, ZmqWire},
     drain::InFlight,
-    engine::{Engine, GenEvent, Injected, LoadSnapshot, NewRequest, SchedEvent, SchedKind},
+    engine::{
+        Engine, ErrorCause, GenEvent, Injected, LoadSnapshot, NewRequest, SchedEvent, SchedKind,
+    },
     kv_zmq,
     script::{self, Answer, MatchedStop},
     stated_load,
@@ -1741,8 +1743,9 @@ async fn run_rank_until_with_kv(
                 let mut cut = None;
                 let fault = prefill_fault.or_else(|| take_request_fault(engine.as_ref()));
                 if let Some((fault_engine, fault)) = fault {
+                    let wire_err = fault.error.as_ref().and_then(wire_error);
                     if let Some((finish, include_set, count)) = pre_engine_terminal(
-                        fault,
+                        &fault,
                         is_prefill,
                         prefill_short_circuit,
                         include_finished,
@@ -1750,7 +1753,13 @@ async fn run_rank_until_with_kv(
                         let on_push = count.into_pending(fault_engine);
                         if matches!(hand_over, HandOver::Now(_)) && fault.stall.is_zero() {
                             let _ = sink.send_counted(
-                                terminal_batch(engine_index, request_id, finish, include_set),
+                                terminal_batch_with_error(
+                                    engine_index,
+                                    request_id,
+                                    finish,
+                                    include_set,
+                                    wire_err,
+                                ),
                                 on_push,
                             );
                             continue;
@@ -1764,7 +1773,13 @@ async fn run_rank_until_with_kv(
                                 tokio::time::sleep(hold).await;
                             }
                             let _ = sink.send_counted(
-                                terminal_batch(engine_index, fail_id, finish, include_set),
+                                terminal_batch_with_error(
+                                    engine_index,
+                                    fail_id,
+                                    finish,
+                                    include_set,
+                                    wire_err,
+                                ),
                                 on_push,
                             );
                         });
@@ -1780,7 +1795,11 @@ async fn run_rank_until_with_kv(
                     stall = fault.stall;
                     if let Some(after) = fault.after_tokens {
                         max_new = max_new.min(after.saturating_add(1));
-                        cut = Some((after, fault_engine.cut_counter()));
+                        cut = Some(CutFault {
+                            after,
+                            counter: fault_engine.cut_counter(),
+                            error: wire_err,
+                        });
                     }
                 }
                 let (gen_tx, gen_rx) = mpsc::unbounded_channel::<GenEvent>();
@@ -1996,13 +2015,29 @@ impl FaultCount {
     }
 }
 
+struct CutFault {
+    after: u32,
+    counter: Arc<AtomicU64>,
+    error: Option<Box<RequestError>>,
+}
+
+fn wire_error(cause: &ErrorCause) -> Option<Box<RequestError>> {
+    serde_json::from_value(serde_json::json!({
+        "code": cause.code,
+        "message": cause.message,
+        "retryable": cause.retryable,
+    }))
+    .ok()
+    .map(Box::new)
+}
+
 fn take_request_fault(engine: Option<&Engine>) -> Option<(&Engine, Injected)> {
     let engine = engine?;
     Some((engine, engine.inject()?))
 }
 
 fn pre_engine_terminal(
-    fault: Injected,
+    fault: &Injected,
     is_prefill: bool,
     prefill_short_circuit: bool,
     include_finished: bool,
@@ -2045,7 +2080,7 @@ async fn forward_request(
     engine: Option<Engine>,
     prefill_only: bool,
     include_finished: bool,
-    cut: Option<(u32, Arc<AtomicU64>)>,
+    cut: Option<CutFault>,
     _in_flight: InFlight,
 ) {
     let mut prefill_reported = engine.is_none();
@@ -2065,8 +2100,8 @@ async fn forward_request(
                 cached_tokens,
                 scheduling,
             } => {
-                if let Some((after, _)) = &cut {
-                    if emitted >= *after {
+                if let Some(cut_fault) = &cut {
+                    if emitted >= cut_fault.after {
                         cut_triggered = true;
                         cut_scheduling.extend(scheduling);
                         continue;
@@ -2085,6 +2120,7 @@ async fn forward_request(
                     load,
                     prefill,
                     events,
+                    None,
                 );
                 if !out.send(batch) {
                     return;
@@ -2113,9 +2149,13 @@ async fn forward_request(
                         finish = EngineCoreFinishReason::Stop;
                     }
                 }
-                let on_push = cut_applied
-                    .then(|| cut.map(|(_, cut_total)| PendingCount::Cut(cut_total)))
-                    .flatten();
+                let (on_push, error) = match cut {
+                    Some(cut_fault) => (
+                        cut_applied.then_some(PendingCount::Cut(cut_fault.counter)),
+                        cut_fault.error,
+                    ),
+                    None => (None, None),
+                };
                 let include_set = include_finished || finish == EngineCoreFinishReason::Abort;
                 let prefill = (!prefill_reported && prefill_completed(finish))
                     .then(|| prefill_stats(prompt_tokens, cached_tokens));
@@ -2135,6 +2175,7 @@ async fn forward_request(
                     load,
                     prefill,
                     events,
+                    error,
                 );
                 let _ = out.send_counted(batch, on_push);
                 return;
@@ -2311,10 +2352,12 @@ fn token_batch(
     scheduler_stats: Option<SchedulerStats>,
     prefill_stats: Option<PrefillStats>,
     events: Option<Vec<EngineCoreEvent>>,
+    error: Option<Box<RequestError>>,
 ) -> EngineCoreOutputs {
     let finished_requests = finish_reason
         .filter(|_| include_finished)
         .map(|_| BTreeSet::from([request_id.clone()]));
+    let error = error.filter(|_| finish_reason == Some(EngineCoreFinishReason::Error));
     EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
         engine_index,
         outputs: vec![EngineCoreOutput {
@@ -2323,6 +2366,7 @@ fn token_batch(
             finish_reason,
             events,
             prefill_stats,
+            error,
             ..Default::default()
         }],
         scheduler_stats,
@@ -2510,6 +2554,22 @@ fn terminal_batch(
     finish_reason: EngineCoreFinishReason,
     include_finished: bool,
 ) -> EngineCoreOutputs {
+    terminal_batch_with_error(
+        engine_index,
+        request_id,
+        finish_reason,
+        include_finished,
+        None,
+    )
+}
+
+fn terminal_batch_with_error(
+    engine_index: u32,
+    request_id: String,
+    finish_reason: EngineCoreFinishReason,
+    include_finished: bool,
+    error: Option<Box<RequestError>>,
+) -> EngineCoreOutputs {
     token_batch(
         engine_index,
         request_id,
@@ -2519,6 +2579,7 @@ fn terminal_batch(
         None,
         None,
         None,
+        error,
     )
 }
 
@@ -2675,6 +2736,7 @@ mod tests {
             stats,
             None,
             None,
+            None,
         )
         .as_request_batch()
         .cloned()
@@ -2806,10 +2868,20 @@ mod tests {
     fn step_queue_keeps_finished_requests_only_when_input_sets_it() {
         let mut queue = StepQueue::default();
         let push = |q: &mut StepQueue, seq, id: &str, tok, r, set| {
-            let b = token_batch(0, id.into(), vec![tok], Some(r), set, None, None, None)
-                .as_request_batch()
-                .cloned()
-                .expect("batch");
+            let b = token_batch(
+                0,
+                id.into(),
+                vec![tok],
+                Some(r),
+                set,
+                None,
+                None,
+                None,
+                None,
+            )
+            .as_request_batch()
+            .cloned()
+            .expect("batch");
             q.push_for(Some(seq), b, None);
         };
         push(
@@ -2991,7 +3063,11 @@ mod tests {
             Some(engine.clone()),
             false,
             false,
-            Some((1, Arc::clone(&cuts))),
+            Some(CutFault {
+                after: 1,
+                counter: Arc::clone(&cuts),
+                error: None,
+            }),
             InFlight::enter(),
         ));
 
@@ -3373,6 +3449,7 @@ mod tests {
             vec![4],
             None,
             false,
+            None,
             None,
             None,
             None,
@@ -7214,6 +7291,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
         };
         let tok =
@@ -7588,6 +7666,25 @@ mod tests {
         assert_eq!(batch.finished_request_ids, want, "{tag}");
     }
 
+    fn arm_fault_with_error(
+        engine: &Engine,
+        status: u16,
+        stall_ms: u64,
+        after: Option<u32>,
+        err: bool,
+        error: Option<ErrorCause>,
+        n: u32,
+    ) {
+        engine.fault_fail(Some(RequestFault {
+            status,
+            stall: Duration::from_millis(stall_ms),
+            after_tokens: after,
+            finish_error: err,
+            error,
+            scope: FaultScope::Requests(n),
+        }));
+    }
+
     fn arm_fault(
         engine: &Engine,
         status: u16,
@@ -7596,13 +7693,16 @@ mod tests {
         err: bool,
         n: u32,
     ) {
-        engine.fault_fail(Some(RequestFault {
-            status,
-            stall: Duration::from_millis(stall_ms),
-            after_tokens: after,
-            finish_error: err,
-            scope: FaultScope::Requests(n),
-        }));
+        arm_fault_with_error(engine, status, stall_ms, after, err, None, n);
+    }
+
+    fn want_request_error(code: &str, message: &str, retryable: bool) -> RequestError {
+        serde_json::from_value(serde_json::json!({
+            "code": code,
+            "message": message,
+            "retryable": retryable,
+        }))
+        .expect("RequestError fixture")
     }
 
     #[tokio::test]
@@ -9136,6 +9236,812 @@ mod tests {
                 res.expect("clean stop");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_realistic_rank_emits_structured_request_error_causes_across_roles_and_handshakes() {
+        use zeromq::prelude::SocketRecv;
+
+        let modes = [
+            ("regular/default", None, false, None, false, 4_730u32),
+            (
+                "decode/coordinator",
+                Some(Role::Decode),
+                false,
+                Some("ipc://coord-out.sock"),
+                true,
+                4_731,
+            ),
+            (
+                "prefill-short/default",
+                Some(Role::Prefill),
+                false,
+                None,
+                false,
+                4_732,
+            ),
+            (
+                "prefill-short/coordinator",
+                Some(Role::Prefill),
+                false,
+                Some("ipc://coord-out.sock"),
+                true,
+                4_733,
+            ),
+            (
+                "prefill-engine/default",
+                Some(Role::Prefill),
+                true,
+                None,
+                false,
+                4_734,
+            ),
+            (
+                "prefill-engine/coordinator",
+                Some(Role::Prefill),
+                true,
+                Some("ipc://coord-out.sock"),
+                true,
+                4_735,
+            ),
+        ];
+
+        for (tag, role, prefill_engine, coord, want_set, index) in modes {
+            let mut cfg = linear_cfg(false, 0.0);
+            cfg.role = role;
+            cfg.prefill_engine = prefill_engine;
+            let (mut rank, engine) = start_rank(cfg, index, coord).await;
+            let ids: Vec<u32> = (1..=32).collect();
+            let is_prefill = role == Some(Role::Prefill);
+            let want_ids = |id: &'static str| -> Vec<&'static str> {
+                if want_set {
+                    vec![id]
+                } else {
+                    Vec::new()
+                }
+            };
+
+            // Pre-engine status fault with default "injected" message and retryable=false, count=1.
+            arm_fault_with_error(
+                &engine,
+                400,
+                0,
+                None,
+                false,
+                Some(ErrorCause {
+                    code: "validation_error".to_string(),
+                    message: "injected".to_string(),
+                    retryable: false,
+                }),
+                1,
+            );
+            let val = run_req(&mut rank, "cause-val", &ids, 4).await;
+            assert_eq!(val.len(), 1, "{tag}: pre-engine validation_error");
+            assert_eq!(
+                val[0].outputs[0].finish_reason,
+                Some(EngineCoreFinishReason::Error),
+                "{tag}"
+            );
+            assert_eq!(val[0].finished_request_ids, vec!["cause-val"], "{tag}");
+            assert_eq!(
+                val[0].outputs[0].error.as_deref(),
+                Some(&want_request_error("validation_error", "injected", false)),
+                "{tag}: default message & retryable=false"
+            );
+            assert_ne!(
+                val[0].outputs[0].error.as_deref(),
+                Some(&want_request_error("validation_error", "injected", true)),
+                "{tag}: PartialEq distinguishes retryable"
+            );
+            assert!(val[0].outputs[0].prefill_stats.is_none(), "{tag}");
+            assert!(val[0].outputs[0].events.is_none(), "{tag}");
+            assert_eq!(
+                (
+                    engine.fault_status().fail.is_none(),
+                    engine.fault_status().failed_total
+                ),
+                (true, 1),
+                "{tag}: count=1 spent"
+            );
+
+            let ok = run_req(&mut rank, "cause-after-c1", &ids, 2).await;
+            assert!(
+                ok.iter()
+                    .all(|b| b.outputs.iter().all(|o| o.error.is_none())),
+                "{tag}: unarmed request carries no error"
+            );
+
+            // Spawned pre-engine path (stall_ms > 0) with engine_paused & retryable=true.
+            arm_fault_with_error(
+                &engine,
+                503,
+                15,
+                None,
+                false,
+                Some(ErrorCause {
+                    code: "engine_paused".to_string(),
+                    message: "Generation is paused. Please retry after it resumes.".to_string(),
+                    retryable: true,
+                }),
+                1,
+            );
+            let paused = run_req(&mut rank, "cause-paused", &ids, 4).await;
+            assert_eq!(paused.len(), 1, "{tag}: stalled pre-engine engine_paused");
+            assert_eq!(
+                paused[0].outputs[0].finish_reason,
+                Some(EngineCoreFinishReason::Error),
+                "{tag}"
+            );
+            assert_eq!(
+                paused[0].finished_request_ids,
+                vec!["cause-paused"],
+                "{tag}"
+            );
+            assert_eq!(
+                paused[0].outputs[0].error.as_deref(),
+                Some(&want_request_error(
+                    "engine_paused",
+                    "Generation is paused. Please retry after it resumes.",
+                    true,
+                )),
+                "{tag}: retryable=true through decoder"
+            );
+            assert_eq!(engine.fault_status().failed_total, 2, "{tag}");
+
+            // Prefill status + after_tokens is a pre-engine refusal counted under cut_total.
+            let mut want_cuts = 0u64;
+            if is_prefill {
+                arm_fault_with_error(
+                    &engine,
+                    400,
+                    0,
+                    Some(2),
+                    false,
+                    Some(ErrorCause {
+                        code: "validation_error".to_string(),
+                        message: "prefill bad param".to_string(),
+                        retryable: false,
+                    }),
+                    1,
+                );
+                let pf_cut = run_req(&mut rank, "cause-pf-after", &ids, 4).await;
+                assert_eq!(pf_cut.len(), 1, "{tag}: prefill status+after_tokens");
+                assert_eq!(
+                    pf_cut[0].outputs[0].finish_reason,
+                    Some(EngineCoreFinishReason::Error),
+                    "{tag}"
+                );
+                assert_eq!(
+                    pf_cut[0].finished_request_ids,
+                    vec!["cause-pf-after"],
+                    "{tag}"
+                );
+                assert_eq!(
+                    pf_cut[0].outputs[0].error.as_deref(),
+                    Some(&want_request_error(
+                        "validation_error",
+                        "prefill bad param",
+                        false,
+                    )),
+                    "{tag}: prefill status+after_tokens cause"
+                );
+                want_cuts += 1;
+                assert_eq!(engine.fault_status().cut_total, want_cuts, "{tag}");
+            }
+
+            // finish=error with grammar compile message; obeys include_finished_set and keeps
+            // error off non-terminal token batches.
+            let after_k = if is_prefill { 0 } else { 2 };
+            arm_fault_with_error(
+                &engine,
+                0,
+                0,
+                Some(after_k),
+                true,
+                Some(ErrorCause {
+                    code: "validation_error".to_string(),
+                    message: "Invalid structured outputs: bad schema".to_string(),
+                    retryable: false,
+                }),
+                1,
+            );
+            let cut = run_req(&mut rank, "cause-cut", &ids, 6).await;
+            let want_len = if is_prefill { 1 } else { 3 };
+            assert_eq!(cut.len(), want_len, "{tag}: finish=error batches");
+            for tok_batch in &cut[..want_len - 1] {
+                assert_eq!(
+                    tok_batch.outputs[0].error, None,
+                    "{tag}: non-terminal token must carry no error"
+                );
+            }
+            let term = cut.last().expect("terminal");
+            assert_eq!(
+                term.outputs[0].finish_reason,
+                Some(EngineCoreFinishReason::Error),
+                "{tag}"
+            );
+            assert_eq!(
+                term.finished_request_ids,
+                want_ids("cause-cut"),
+                "{tag}: finish=error obeys include_finished_set"
+            );
+            assert_eq!(
+                term.outputs[0].error.as_deref(),
+                Some(&want_request_error(
+                    "validation_error",
+                    "Invalid structured outputs: bad schema",
+                    false,
+                )),
+                "{tag}: finish=error cause"
+            );
+            want_cuts += 1;
+            assert_eq!(engine.fault_status().cut_total, want_cuts, "{tag}");
+
+            // Non-Error terminals must never carry output.error even when a fault carried a cause.
+            let bogus = Some(ErrorCause {
+                code: "validation_error".to_string(),
+                message: "must not leak".to_string(),
+                retryable: false,
+            });
+            if !is_prefill {
+                arm_fault_with_error(&engine, 400, 0, Some(2), false, bogus, 1);
+                let within_k = run_req(&mut rank, "cause-within-k", &ids, 2).await;
+                let end = within_k.last().expect("end");
+                assert_eq!(
+                    end.outputs[0].finish_reason,
+                    Some(EngineCoreFinishReason::Length),
+                    "{tag}: within-k stays Length"
+                );
+                assert_eq!(
+                    end.outputs[0].error, None,
+                    "{tag}: Length terminal must not carry error"
+                );
+                assert_eq!(engine.fault_status().cut_total, want_cuts, "{tag}");
+            } else if prefill_engine {
+                engine.pause();
+                arm_fault_with_error(&engine, 0, 0, Some(0), true, bogus, 1);
+                rank.add("cause-pf-abort", &ids, 4).await;
+                wait_in_flight(&engine, 1).await;
+                engine.abort("cause-pf-abort".to_string());
+                engine.resume();
+                let ab = rank.recv_batch().await;
+                assert_eq!(
+                    ab.outputs[0].finish_reason,
+                    Some(EngineCoreFinishReason::Abort),
+                    "{tag}: engine abort stays Abort"
+                );
+                assert_eq!(
+                    ab.outputs[0].error, None,
+                    "{tag}: Abort terminal must not carry error"
+                );
+                wait_engine_idle(&engine).await;
+                assert_eq!(engine.fault_status().cut_total, want_cuts, "{tag}");
+            } else {
+                arm_fault_with_error(&engine, 0, 10, None, false, bogus, 1);
+                let stop = run_req(&mut rank, "cause-pf-stop", &ids, 4).await;
+                assert_eq!(
+                    stop[0].outputs[0].finish_reason,
+                    Some(EngineCoreFinishReason::Stop),
+                    "{tag}: stall-only stays Stop"
+                );
+                assert_eq!(
+                    stop[0].outputs[0].error, None,
+                    "{tag}: Stop terminal must not carry error"
+                );
+            }
+            rank.drain_shutdown().await;
+        }
+
+        // HTTP admin route round-trip and stepped delivery preserve RequestError through StepQueue.
+        let mut step_cfg = linear_cfg(false, 0.0);
+        step_cfg.zmq_step_ms = 10;
+        let (mut step_rank, step_engine) = start_rank(step_cfg, 4_740, None).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind admin");
+        let admin_port = listener.local_addr().expect("addr").port();
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "stopped and joined before returning"
+        )]
+        let admin_task = tokio::spawn(admin::serve_with_listener_until(
+            Arc::new(test_config()),
+            listener,
+            async move {
+                let _ = stop_rx.await;
+            },
+        ));
+        tls::install_crypto_provider();
+        #[expect(clippy::disallowed_methods, reason = "crypto provider installed above")]
+        let http = reqwest::Client::builder().no_proxy().build().expect("http");
+        let base = format!("http://127.0.0.1:{admin_port}/admin/fault/zmq:4740");
+        let bad_resp = within(
+            http.post(format!("{base}/fail?status=400&error_message=orphan"))
+                .send(),
+            "bad fail query",
+        )
+        .await
+        .expect("bad fail");
+        assert_eq!(bad_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+        within(
+            http.post(format!(
+                "{base}/fail?status=400&count=1&error_code=validation_error&error_message=bad%20schema&error_retryable=true"
+            ))
+            .send(),
+            "arm stepped cause",
+        )
+        .await
+        .expect("arm")
+        .error_for_status()
+        .expect("200");
+        let status_body: serde_json::Value = within(http.get(&base).send(), "get fault status")
+            .await
+            .expect("get")
+            .error_for_status()
+            .expect("200")
+            .json()
+            .await
+            .expect("json");
+        assert_eq!(
+            (
+                &status_body["workers"][0]["fail_error_code"],
+                &status_body["workers"][0]["fail_error_message"],
+                &status_body["workers"][0]["fail_error_retryable"],
+            ),
+            (
+                &serde_json::json!("validation_error"),
+                &serde_json::json!("bad schema"),
+                &serde_json::json!(true),
+            )
+        );
+        let stepped = run_req(&mut step_rank, "cause-stepped", &[1, 2, 3, 4], 4).await;
+        assert_eq!(stepped.len(), 1, "stepped error terminal");
+        assert_eq!(
+            stepped[0].outputs[0].error.as_deref(),
+            Some(&want_request_error("validation_error", "bad schema", true)),
+            "StepQueue preserves RequestError"
+        );
+        assert_eq!(step_engine.fault_status().failed_total, 1);
+        let _ = stop_tx.send(());
+        let _ = within(admin_task, "admin stop").await;
+        step_rank.drain_shutdown().await;
+
+        // Raw msgpack frame inspection with rmpv: confirms wire map at output index 18 for
+        // omitted cause (Nil), retryable=true, and retryable=false.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ep = |n: &str| format!("ipc://{}", dir.path().join(n).display());
+        let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+        let (stop, mut tasks) = spawn_ranks(Arc::new(linear_cfg(false, 0.0)), &hs, &[4_736]);
+        let task = tasks.pop().expect("rank task");
+        let mut transport = connect_handshake(&hs, 1, &inp, &out, Duration::from_secs(10))
+            .await
+            .expect("handshake");
+        let engine_id = transport.engines[0].engine_id.clone();
+        let layout = VllmProtocol::read_layout(&transport.engines[0].ready_response);
+        let mut input_recv = transport.input_recv;
+        #[expect(clippy::disallowed_methods, reason = "aborted before test returns")]
+        let recv_driver = tokio::spawn(async move { while input_recv.recv().await.is_ok() {} });
+        let engine = find_rank_engine("zmq:4736").await;
+
+        let recv_error_col = |frames: &[bytes::Bytes]| -> rmpv::Value {
+            let root: rmpv::Value = rmp_serde::from_slice(&frames[0]).expect("msgpack root");
+            let outputs = root.as_array().expect("outputs array")[1]
+                .as_array()
+                .expect("outputs vec");
+            let fields = outputs[0].as_array().expect("output tuple");
+            fields.get(18).cloned().unwrap_or(rmpv::Value::Nil)
+        };
+
+        arm_fault(&engine, 503, 0, None, false, 1);
+        send_raw_add(
+            &mut transport.input_send,
+            &engine_id,
+            &layout,
+            "raw-bare",
+            &[1, 2, 3],
+            4,
+        )
+        .await;
+        let bare_frames = within(transport.output_socket.recv(), "raw bare")
+            .await
+            .expect("recv")
+            .into_vec();
+        assert_eq!(recv_error_col(&bare_frames), rmpv::Value::Nil);
+
+        for (id, code, msg, retryable) in [
+            ("raw-paused", "engine_paused", "Generation is paused.", true),
+            ("raw-val", "validation_error", "injected", false),
+        ] {
+            arm_fault_with_error(
+                &engine,
+                503,
+                0,
+                None,
+                false,
+                Some(ErrorCause {
+                    code: code.to_string(),
+                    message: msg.to_string(),
+                    retryable,
+                }),
+                1,
+            );
+            send_raw_add(
+                &mut transport.input_send,
+                &engine_id,
+                &layout,
+                id,
+                &[1, 2, 3],
+                4,
+            )
+            .await;
+            let frames = within(transport.output_socket.recv(), id)
+                .await
+                .expect("recv")
+                .into_vec();
+            let err_val = recv_error_col(&frames);
+            let entries = err_val.as_map().expect("RequestError msgpack map");
+            let find_key = |k: &str| {
+                entries
+                    .iter()
+                    .find(|(key, _)| key.as_str() == Some(k))
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_else(|| panic!("{id}: missing key {k} in {entries:?}"))
+            };
+            assert_eq!(find_key("code").as_str(), Some(code), "{id}");
+            assert_eq!(find_key("message").as_str(), Some(msg), "{id}");
+            assert_eq!(find_key("retryable").as_bool(), Some(retryable), "{id}");
+        }
+        recv_driver.abort();
+        let _ = stop.send(true);
+        drop(transport.input_send);
+        drop(transport.output_socket);
+        let _ = within(task, "raw rank stop").await;
+    }
+
+    #[tokio::test]
+    async fn a_zmq_request_error_cause_maps_through_the_servicer() {
+        let prompt: Vec<u32> = (28_100..28_132).collect();
+        let gen_req = |id: &str| vllm::GenerateRequest {
+            request_id: id.to_string(),
+            input: Some(vllm::generate_request::Input::Tokenized(
+                vllm::TokenizedInput {
+                    input_ids: prompt.clone(),
+                    ..Default::default()
+                },
+            )),
+            sampling_params: Some(vllm::SamplingParams {
+                max_tokens: Some(4),
+                ..Default::default()
+            }),
+            stream: true,
+            ..Default::default()
+        };
+
+        let configs = [
+            ("regular", None, false, 4_737u32),
+            ("prefill-short", Some(Role::Prefill), false, 4_738),
+            ("prefill-engine", Some(Role::Prefill), true, 4_739),
+        ];
+
+        for (tag, role, prefill_engine, index) in configs {
+            let mut cfg = linear_cfg(false, 0.0);
+            cfg.role = role;
+            cfg.prefill_engine = prefill_engine;
+            let mut srv = ServicerRank::start(cfg, index).await;
+            let engine = find_rank_engine(&format!("zmq:{index}")).await;
+
+            let cases = [
+                (
+                    "srv-val",
+                    400u16,
+                    None,
+                    false,
+                    "validation_error",
+                    "bad param at /tmp/secret.py",
+                    false,
+                    tonic::Code::InvalidArgument,
+                    false,
+                    "bad param at <path>",
+                ),
+                (
+                    "srv-grammar",
+                    0,
+                    Some(0),
+                    true,
+                    "validation_error",
+                    "Invalid structured outputs: /project/schema.cc:12: bad range",
+                    false,
+                    tonic::Code::InvalidArgument,
+                    true,
+                    "Invalid structured outputs: the grammar failed to compile: <path>:12: bad range",
+                ),
+                (
+                    "srv-paused",
+                    503,
+                    None,
+                    false,
+                    "engine_paused",
+                    "Generation is paused. Please retry after it resumes.",
+                    true,
+                    tonic::Code::Internal,
+                    false,
+                    "engine finished the request with an error (see engine logs)",
+                ),
+                (
+                    "srv-unknown",
+                    500,
+                    None,
+                    false,
+                    "some_unknown_code",
+                    "opaque detail",
+                    false,
+                    tonic::Code::Internal,
+                    false,
+                    "engine finished the request with an error (see engine logs)",
+                ),
+            ];
+
+            for (
+                case,
+                status,
+                after,
+                finish_err,
+                code,
+                msg,
+                retryable,
+                want_code,
+                want_refusal,
+                want_msg,
+            ) in cases
+            {
+                arm_fault_with_error(
+                    &engine,
+                    status,
+                    0,
+                    after,
+                    finish_err,
+                    Some(ErrorCause {
+                        code: code.to_string(),
+                        message: msg.to_string(),
+                        retryable,
+                    }),
+                    1,
+                );
+                let mut stream = srv
+                    .client
+                    .generate(gen_req(case))
+                    .await
+                    .expect("generate rpc")
+                    .into_inner();
+                let err_status = loop {
+                    match within(stream.message(), case).await {
+                        Ok(Some(_)) => continue,
+                        Ok(None) => panic!("{tag}/{case}: expected stream error"),
+                        Err(status) => break status,
+                    }
+                };
+                assert_eq!(err_status.code(), want_code, "{tag}/{case}: {err_status}");
+                assert_eq!(
+                    smg_grpc_client::is_constraint_refusal(&err_status),
+                    want_refusal,
+                    "{tag}/{case}: {err_status:?}"
+                );
+                assert_eq!(err_status.message(), want_msg, "{tag}/{case}");
+            }
+
+            let ok = ServicerRank::send(&mut srv.client, "srv-cause-ok", &prompt, 4).await;
+            let want_finish = if role == Some(Role::Prefill) {
+                "stop"
+            } else {
+                "length"
+            };
+            match ok.last().and_then(|f| f.response.as_ref()) {
+                Some(vllm::generate_response::Response::Complete(c)) => {
+                    assert_eq!(c.finish_reason, want_finish, "{tag}");
+                }
+                other => panic!("{tag}: expected Complete, got {other:?}"),
+            }
+            srv.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_multi_request_and_timed_fault_keeps_its_error_cause_across_requests() {
+        let (mut rank, engine) = start_rank(linear_cfg(false, 0.0), 4_741, None).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind admin");
+        let admin_port = listener.local_addr().expect("addr").port();
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "stopped and joined before returning"
+        )]
+        let admin_task = tokio::spawn(admin::serve_with_listener_until(
+            Arc::new(test_config()),
+            listener,
+            async move {
+                let _ = stop_rx.await;
+            },
+        ));
+        tls::install_crypto_provider();
+        #[expect(clippy::disallowed_methods, reason = "crypto provider installed above")]
+        let http = reqwest::Client::builder().no_proxy().build().expect("http");
+        let base = format!("http://127.0.0.1:{admin_port}/admin/fault/zmq:4741");
+        let ids: Vec<u32> = (1..=16).collect();
+
+        // Count-scoped fault (count=3): all three requests must carry the cause; status keeps all
+        // three fields after request 1 and clears all three after request 3.
+        within(
+            http.post(format!(
+                "{base}/fail?status=400&count=3&error_code=validation_error&error_message=multi%20count&error_retryable=true"
+            ))
+            .send(),
+            "arm count=3",
+        )
+        .await
+        .expect("arm")
+        .error_for_status()
+        .expect("200");
+
+        let want_count = want_request_error("validation_error", "multi count", true);
+        for (i, id) in ["multi-c1", "multi-c2", "multi-c3"].into_iter().enumerate() {
+            let got = run_req(&mut rank, id, &ids, 4).await;
+            assert_eq!(got.len(), 1, "{id}");
+            assert_eq!(
+                got[0].outputs[0].finish_reason,
+                Some(EngineCoreFinishReason::Error),
+                "{id}"
+            );
+            assert_eq!(
+                got[0].outputs[0].error.as_deref(),
+                Some(&want_count),
+                "{id}: request {} must carry cause",
+                i + 1
+            );
+            if i == 0 {
+                let mid: serde_json::Value = within(http.get(&base).send(), "status after c1")
+                    .await
+                    .expect("get")
+                    .error_for_status()
+                    .expect("200")
+                    .json()
+                    .await
+                    .expect("json");
+                assert_eq!(
+                    (
+                        &mid["workers"][0]["fail_pending"],
+                        &mid["workers"][0]["fail_error_code"],
+                        &mid["workers"][0]["fail_error_message"],
+                        &mid["workers"][0]["fail_error_retryable"],
+                    ),
+                    (
+                        &serde_json::json!(2),
+                        &serde_json::json!("validation_error"),
+                        &serde_json::json!("multi count"),
+                        &serde_json::json!(true),
+                    )
+                );
+            }
+        }
+        let after_count: serde_json::Value = within(http.get(&base).send(), "status after c3")
+            .await
+            .expect("get")
+            .error_for_status()
+            .expect("200")
+            .json()
+            .await
+            .expect("json");
+        assert_eq!(
+            (
+                &after_count["workers"][0]["fail_pending"],
+                &after_count["workers"][0]["fail_error_code"],
+                &after_count["workers"][0]["fail_error_message"],
+                &after_count["workers"][0]["fail_error_retryable"],
+            ),
+            (
+                &serde_json::Value::Null,
+                &serde_json::Value::Null,
+                &serde_json::Value::Null,
+                &serde_json::Value::Null,
+            )
+        );
+        assert_eq!(engine.fault_status().failed_total, 3);
+        let ok_after_count = run_req(&mut rank, "multi-c4", &ids, 2).await;
+        assert!(ok_after_count
+            .iter()
+            .all(|b| b.outputs.iter().all(|o| o.error.is_none())));
+
+        // Time-scoped fault (secs=30): every covered request carries the cause; status keeps all
+        // three fields after request 1 and clears all three once cleared.
+        within(
+            http.post(format!(
+                "{base}/fail?status=503&secs=30&error_code=engine_paused&error_message=timed%20pause&error_retryable=true"
+            ))
+            .send(),
+            "arm secs=30",
+        )
+        .await
+        .expect("arm")
+        .error_for_status()
+        .expect("200");
+
+        let want_timed = want_request_error("engine_paused", "timed pause", true);
+        for (i, id) in ["multi-t1", "multi-t2", "multi-t3"].into_iter().enumerate() {
+            let got = run_req(&mut rank, id, &ids, 4).await;
+            assert_eq!(got.len(), 1, "{id}");
+            assert_eq!(
+                got[0].outputs[0].finish_reason,
+                Some(EngineCoreFinishReason::Error),
+                "{id}"
+            );
+            assert_eq!(
+                got[0].outputs[0].error.as_deref(),
+                Some(&want_timed),
+                "{id}: timed request {} must carry cause",
+                i + 1
+            );
+            if i == 0 {
+                let mid: serde_json::Value = within(http.get(&base).send(), "status after t1")
+                    .await
+                    .expect("get")
+                    .error_for_status()
+                    .expect("200")
+                    .json()
+                    .await
+                    .expect("json");
+                assert!(mid["workers"][0]["fail_secs_left"].as_f64().is_some());
+                assert_eq!(
+                    (
+                        &mid["workers"][0]["fail_error_code"],
+                        &mid["workers"][0]["fail_error_message"],
+                        &mid["workers"][0]["fail_error_retryable"],
+                    ),
+                    (
+                        &serde_json::json!("engine_paused"),
+                        &serde_json::json!("timed pause"),
+                        &serde_json::json!(true),
+                    )
+                );
+            }
+        }
+        within(
+            http.post(format!("{base}/fail?status=0")).send(),
+            "clear timed",
+        )
+        .await
+        .expect("clear")
+        .error_for_status()
+        .expect("200");
+        let after_timed: serde_json::Value = within(http.get(&base).send(), "status after clear")
+            .await
+            .expect("get")
+            .error_for_status()
+            .expect("200")
+            .json()
+            .await
+            .expect("json");
+        assert_eq!(
+            (
+                &after_timed["workers"][0]["fail_error_code"],
+                &after_timed["workers"][0]["fail_error_message"],
+                &after_timed["workers"][0]["fail_error_retryable"],
+            ),
+            (
+                &serde_json::Value::Null,
+                &serde_json::Value::Null,
+                &serde_json::Value::Null,
+            )
+        );
+        let ok_after_timed = run_req(&mut rank, "multi-t4", &ids, 2).await;
+        assert!(ok_after_timed
+            .iter()
+            .all(|b| b.outputs.iter().all(|o| o.error.is_none())));
+
+        let _ = stop_tx.send(());
+        let _ = within(admin_task, "admin stop").await;
+        rank.drain_shutdown().await;
     }
 
     async fn send_raw_add(
