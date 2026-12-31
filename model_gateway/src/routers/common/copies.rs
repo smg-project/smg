@@ -131,6 +131,8 @@ pub(crate) struct Copies {
 
 pub(crate) struct RequestCopy {
     pub(crate) model: String,
+    /// Whether the client named it. If not, a worker of several models would choose one.
+    pub(crate) names_model: bool,
     pub(crate) route: &'static str,
     pub(crate) headers: HeaderMap,
     pub(crate) body: Bytes,
@@ -239,8 +241,8 @@ impl Copies {
     pub(crate) fn clear_cache(&self, worker_urls: &[String]) {
         let sets: Vec<_> = self.sets.read().values().copied().collect();
         for (engine, trees) in sets.iter().filter_map(|set| set.engine.get()?.as_ref()) {
-            engine.forget_prefixes(worker_urls);
             if let Some(trees) = trees.get() {
+                engine.forget_prefixes(worker_urls);
                 trees.forget_workers(worker_urls);
             }
         }
@@ -327,7 +329,9 @@ impl RequestCopy {
         pair: Arc<MirrorPair>,
         mut cut_rx: watch::Receiver<bool>,
     ) -> Result<(), &'static str> {
-        use crate::routers::http::{answer_times::AnswerTimes, stream_failure::UpstreamCut};
+        use crate::routers::http::{
+            answer_times::AnswerTimes, request_body::with_model, stream_failure::UpstreamCut,
+        };
         // The client's key may be the live worker's; keep other headers intact for placement so
         // the copies' engine sees the same view as the live engine (including `tracestate`).
         self.headers.remove(AUTHORIZATION);
@@ -350,6 +354,10 @@ impl RequestCopy {
         // no copy.
         let list = copies.list(pair.set, &self.model).ok_or("no_worker")?;
         let of_a_name = !pair.set.name.is_empty();
+        if of_a_name && !self.names_model {
+            let named = with_model(&self.body, &self.model).ok_or("unjudged")?;
+            self.body = named.into();
+        }
         if of_a_name && engine.needs_ring(&[Phase::Single]) {
             list.fill_hash_ring(None);
         }

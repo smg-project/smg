@@ -262,17 +262,20 @@ fn a_batch_waits_for_the_last_write_of_another_at_the_same_address() {
         let (sender, receiver) = mpsc::channel();
         let (second, other) = (ranks(!shadow_first), Arc::clone(&context));
         registration_hold::on_after_register(&format!("{base}@0"), move || {
-            let (done, end) = mpsc::channel();
+            let ((begun, began), (done, end)) = (mpsc::channel(), mpsc::channel());
             let thread = thread::spawn(move || {
+                assert!(WRITES.try_lock().is_none(), "the first batch holds it");
+                let _ = begun.send(());
                 let written = upsert(&other, &second);
                 let _ = done.send(());
                 written
             });
+            began.recv().expect("the thread runs");
             let waits = end.recv_timeout(Duration::from_millis(300)).is_err();
             sender.send((thread, waits)).expect("the test listens");
         });
         assert!(upsert(&context, &ranks(shadow_first)));
-        let (thread, waits) = receiver.recv().expect("the hook ran");
+        let (thread, waits) = receiver.try_recv().expect("the hook ran");
         let written = thread.join().expect("the second batch ends");
         assert!(waits, "a batch wrote between two writes of another");
         assert_eq!(written, !shadow_first, "no live worker replaces a shadow");

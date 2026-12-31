@@ -174,6 +174,13 @@ fn append_last_field(
     Ok(true)
 }
 
+/// `None` where `body` is no JSON object.
+pub(crate) fn with_model(body: &[u8], model: &str) -> Option<Vec<u8>> {
+    let mut fields = RawBody::parse(body).ok()?;
+    fields.insert("model", to_raw_value(model).ok()?);
+    serialize_json_sized(&fields, Some(body.len())).ok()
+}
+
 const STREAM_OPTIONS: &str = "stream_options";
 
 /// Answers whether the gateway wrote `stream_options.include_usage`: a request that asks for the

@@ -1399,6 +1399,9 @@ impl Router {
                     let text = inputs.text.map_or(0, str::len) + inputs.rid.map_or(0, str::len);
                     let held = body.len() + head.sum::<usize>() + text;
                     let held = held + inputs.tokens.map_or(0, size_of_val);
+                    let names_model = request.get_model().is_some_and(|m| m != UNKNOWN_MODEL_ID);
+                    let field = r#","model":"""#.len() + served.len();
+                    let held = held + if names_model { 0 } else { field };
                     let harmless = LazyCell::new(|| request.second_send() == SecondSend::Harmless);
                     let routing = LazyCell::new(|| {
                         Arc::new(RoutingDerivatives {
@@ -1411,6 +1414,7 @@ impl Router {
                     return copies.send(sets, binding, held, policies, slot, || {
                         harmless.then(|| RequestCopy {
                             model: served.to_owned(),
+                            names_model,
                             route: attempt.route,
                             headers: inputs.headers.cloned().unwrap_or_default(),
                             body: body.clone(),

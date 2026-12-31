@@ -489,7 +489,7 @@ pub struct RoutingSnapshot {
     http_pd_paired: [bool; PdPairingMode::COUNT],
     on_wire: FxHashMap<(RoutingPool, Wire), WirePool>,
     ranks: [RanksByUrl; RoutingPool::COUNT],
-    http_places: FxHashMap<u64, u32>,
+    http_places: FxHashMap<Box<str>, u32>,
     empty: Workers,
     sglang_grpc: [usize; RoutingPool::COUNT],
     scoped: FxHashMap<InferencePoolKey, InferencePoolCounts>,
@@ -614,9 +614,10 @@ impl Generation for RoutingSnapshot {
             })
             .collect();
         let http_urls = ranks[RoutingPool::HttpRegular.index()].keys();
-        let mut http_hashes: Vec<_> = http_urls.map(|url| url_fingerprint(url)).collect();
-        http_hashes.sort_unstable();
-        http_hashes.dedup();
+        let mut http_urls: Vec<&str> = http_urls.copied().collect();
+        http_urls.sort_unstable_by_key(|url| (url_fingerprint(url), *url));
+        let http_urls = http_urls.into_iter().map(Into::into);
+        let http_places = http_urls.zip(0..).collect();
         let ranks = ranks.map(|engines| {
             engines
                 .into_iter()
@@ -638,7 +639,7 @@ impl Generation for RoutingSnapshot {
             http_pd_paired,
             on_wire,
             ranks,
-            http_places: http_hashes.into_iter().zip(0..).collect(),
+            http_places,
             empty,
             sglang_grpc,
             scoped,
@@ -821,7 +822,7 @@ impl RoutingSnapshot {
     /// Whether `worker` is one of the first `count` HTTP workers in the order that a hash of their
     /// addresses gives. The ranks of one address are one worker.
     pub fn is_among_the_first(&self, worker: &dyn Worker, count: u32) -> bool {
-        let place = self.http_places.get(&url_fingerprint(worker.base_url()));
+        let place = self.http_places.get(worker.base_url());
         place.is_some_and(|place| *place < count)
     }
 
@@ -1029,15 +1030,15 @@ mod tests {
         }
 
         let one_hash = ["blb-0328q2f5c3p1a1aa", "u-o98606nzij-19ulq2i"];
-        let two = one_hash.map(|host| -> Arc<dyn Worker> {
+        let mut two = one_hash.map(|host| -> Arc<dyn Worker> {
             Arc::new(worker(&format!("http://{host}.test:8000")).build())
         });
-        let list = RoutingSnapshot::of(two.to_vec().into());
-        let followed = two.map(|worker| list.is_among_the_first(worker.as_ref(), 1));
-        assert_eq!(
-            followed, [true; 2],
-            "two addresses of one hash are one place"
-        );
+        for followed in [[true, false], [false, true]] {
+            let list = RoutingSnapshot::of(two.to_vec().into());
+            let first = |worker: &Arc<dyn Worker>| list.is_among_the_first(worker.as_ref(), 1);
+            assert_eq!(two.each_ref().map(first), followed, "one of one hash");
+            two.reverse();
+        }
     }
 
     #[test]
