@@ -275,7 +275,7 @@ where
                 }
             }
             if good_head && upstream_sse && ended_cleanly {
-                source.record_times(usage.as_ref().and_then(StreamUsageObserver::reported));
+                source.record_times(|| usage.as_ref()?.reported());
             }
             if !client_cut {
                 source.end_mirror(if good_head && ended_cleanly { "ok" } else { "error" });

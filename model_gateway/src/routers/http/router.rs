@@ -2408,10 +2408,10 @@ impl Router {
                 Ok(body) => {
                     if status.is_success() {
                         source.times.take_if(|_| states_failure(&body));
-                        let logged = logs_usage
-                            .then(|| usage::usage_of_whole(source.route(), &body, samples))
-                            .flatten();
-                        source.record_times(logged);
+                        let route = source.route();
+                        source.record_times(|| {
+                            logs_usage.then(|| usage::usage_of_whole(route, &body, samples))?
+                        });
                         // One reading for the tenant's metrics and for the
                         // request's end. Under a spec that limits tokens
                         // the end takes the answer's tokens, ahead of the

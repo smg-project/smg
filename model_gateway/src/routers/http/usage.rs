@@ -81,6 +81,12 @@ pub(crate) enum CachedPart {
 }
 
 impl ReportedUsage {
+    /// `None` for a 0 on `/generate`: a stream of a batch or of several samples leaves its prompts
+    /// uncounted.
+    pub(crate) fn known_input(&self, route: &str) -> Option<u64> {
+        (self.input_tokens > 0 || route != GENERATE_ROUTE).then_some(self.input_tokens)
+    }
+
     /// Each count saturates at `u32::MAX`; tokens an answer wrote to a cache are no cached part.
     fn state(&self, end: &RequestEnd, cached: CachedPart) {
         let count = |tokens: u64| u32::try_from(tokens).unwrap_or(u32::MAX);

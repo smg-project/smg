@@ -218,14 +218,15 @@ impl RelaySource {
         );
     }
 
-    /// Call at the end of an answer that ended well, with its usage where that was read.
-    pub(crate) fn record_times(&mut self, usage: Option<ReportedUsage>) {
+    /// Call at the end of an answer that ended well. `read_usage` runs after the clock stopped.
+    pub(crate) fn record_times(&mut self, read_usage: impl FnOnce() -> Option<ReportedUsage>) {
         let Some((first_token, whole)) = self.times.take().and_then(AnswerTimes::ended) else {
             return self.end_mirror("error");
         };
         if let Some(mirror) = self.mirror.take() {
             mirror.finish(("ok", Some((first_token, whole))));
         }
+        let usage = read_usage();
         Metrics::record_streaming_metrics(StreamingMetricsParams {
             request_id: self.logged_id.as_deref(),
             router_type: metrics_labels::ROUTER_HTTP,
@@ -234,12 +235,9 @@ impl RelaySource {
             endpoint: route_to_endpoint(self.route),
             ttft: first_token,
             generation_duration: whole,
-            input_tokens: usage.map(|usage| usage.input_tokens),
+            input_tokens: usage.and_then(|usage| usage.known_input(self.route)),
             cached_tokens: usage.and_then(|usage| usage.cached_tokens),
-            output_tokens: usage
-                .map(|usage| usage.output_tokens)
-                .filter(|&count| count <= u32::MAX.into())
-                .unwrap_or(0),
+            output_tokens: usage.map_or(0, |usage| usage.output_tokens),
             ..Default::default()
         });
     }

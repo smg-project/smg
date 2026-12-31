@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use smg_worker::test_support::no_health_check;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
+use tracing_subscriber::filter::LevelFilter;
 
 use super::{
     tests::{streamed_request, streaming_router},
@@ -15,7 +16,8 @@ use crate::{
     config::types::PolicyConfig,
     middleware::RequestId,
     observability::{
-        logging::test_support::generation_lines, metrics::test_support::render_with_recorder,
+        logging::test_support::{generation_lines, test_subscriber},
+        metrics::test_support::render_with_recorder,
     },
     routers::{
         common::place_request::callers::limiting_tokens_on,
@@ -86,7 +88,8 @@ async fn chat(router: &Router, more: Value) -> Response {
     let members = written.as_object_mut().expect("an object");
     members.extend(more.as_object().expect("members").clone());
     let request: ChatCompletionRequest = serde_json::from_value(written).expect("a chat request");
-    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"))
+        .with_extension(RequestId("request".to_owned()));
     let routed = router.route_chat(None, &tenant, Arc::new(request), "m1");
     let response = routed.await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -266,6 +269,16 @@ fn a_body_passed_on_unread_has_no_times() {
 }
 
 #[test]
+fn a_streams_usage_is_not_read_for_a_log_that_is_off() {
+    let _subscriber = test_subscriber(LevelFilter::INFO);
+    let says = format!("{TEXT}{USAGE}").leak();
+    let rendered = rendered_by_answer(STREAM, says, &json!({"stream": true}));
+    let count = |series| stated(&rendered, series, "count");
+    assert_eq!(count("smg_router_ttft_seconds"), Some(1.0), "{rendered}");
+    assert_eq!(count("smg_router_tpot_seconds"), None, "{rendered}");
+}
+
+#[test]
 fn each_whole_answer_writes_one_generation_line_with_the_usage_its_worker_stated() {
     const COLLECTED: &str = r#"{"choices":[{"message":{"content":"a"}}],"usage":{"prompt_tokens":7,
         "completion_tokens":9,"prompt_tokens_details":{"cached_tokens":4}}}"#;
@@ -276,12 +289,20 @@ fn each_whole_answer_writes_one_generation_line_with_the_usage_its_worker_stated
     const MESSAGE: &str = "data: {\"type\":\"message_start\",\"message\":{\"usage\":\
         {\"input_tokens\":3,\"cache_read_input_tokens\":4,\"output_tokens\":0}}}\n\n\
         data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9}}\n\n";
+    const NO_PROMPT: &str =
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":9}}\n\n";
     const FAILED: &str = "data: {\"error\":{\"message\":\"out of memory\"}}\n\n";
     let with_usage: &'static str = format!("{TEXT}{USAGE}").leak();
     let (counted, cached) = ([Some(7), None, Some(9)], [Some(7), Some(4), Some(9)]);
     let cases = [
         ("chat", STREAM, with_usage, Some((true, counted))),
         ("chat", STREAM, TEXT, Some((true, [None; 3]))),
+        (
+            "chat",
+            STREAM,
+            NO_PROMPT,
+            Some((false, [Some(0), None, Some(9)])),
+        ),
         ("chat", STREAM, FAILED, None),
         ("chat", JSON, COLLECTED, Some((false, cached))),
         (
