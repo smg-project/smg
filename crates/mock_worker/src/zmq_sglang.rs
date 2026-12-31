@@ -3,6 +3,7 @@ use std::{
     future::Future,
     pin::{pin, Pin},
     sync::{atomic::Ordering, Arc},
+    time::Duration,
 };
 
 use bytes::Bytes;
@@ -16,8 +17,8 @@ use engine_zmq_client::{
         sglang::{
             output::{BatchTokenIDSlimOutput, ControlReplySlim},
             request::{
-                SglangRequestType, TokenizedGenerateReqInput, ENCODER_DISPATCH_ERROR_REQ_TAG,
-                TOKENIZED_EMBEDDING_REQ_INPUT_TAG,
+                EncoderDispatchErrorReq, SglangRequestType, TokenizedGenerateReqInput,
+                ENCODER_DISPATCH_ERROR_REQ_TAG, TOKENIZED_EMBEDDING_REQ_INPUT_TAG,
             },
         },
     },
@@ -26,6 +27,7 @@ use engine_zmq_client::{
 use tokio::{
     sync::{mpsc, watch},
     task::{AbortHandle, JoinSet},
+    time::Instant,
 };
 
 use crate::{
@@ -92,6 +94,7 @@ const LAYOUTS_0_5_21: &[(&str, &str)] = &[
 
 enum Inbound {
     Add(Box<TokenizedGenerateReqInput>),
+    DispatchError(EncoderDispatchErrorReq),
     Reject {
         rid: String,
         message: String,
@@ -101,7 +104,20 @@ enum Inbound {
     Control {
         call_id: i64,
         method: String,
+        args: Vec<OpaqueValue>,
     },
+}
+
+#[derive(Clone, Copy)]
+struct LiveEntry {
+    seq: u64,
+    prompt: u32,
+}
+
+enum Work {
+    Input(Result<Vec<Bytes>, Error>),
+    Output(u64, Box<BatchTokenIDSlimOutput>),
+    Joined(Option<Result<(), tokio::task::JoinError>>),
 }
 
 struct Row<'a> {
@@ -247,8 +263,17 @@ fn classify_unparsed_add(idx: u32, body: &[u8], error: &Error) -> Option<Inbound
     if let Ok(rmpv::Value::Array(arr)) = decode_msgpack::<rmpv::Value>(body) {
         let tag = arr.first().and_then(rmpv::Value::as_str);
         if tag == Some(ENCODER_DISPATCH_ERROR_REQ_TAG) {
-            tracing::debug!("zmq sglang {idx}: ignoring {ENCODER_DISPATCH_ERROR_REQ_TAG}");
-            return None;
+            return match decode_msgpack::<EncoderDispatchErrorReq>(body) {
+                Ok(notice) => Some(Inbound::DispatchError(notice)),
+                Err(err) => {
+                    tracing::warn!(
+                        "zmq sglang {idx}: dropping malformed {ENCODER_DISPATCH_ERROR_REQ_TAG} ({} bytes)",
+                        body.len()
+                    );
+                    tracing::debug!(error = %err, "zmq sglang {idx}: malformed dispatch error");
+                    None
+                }
+            };
         }
         if let Some(rid) = arr.get(1).and_then(rmpv::Value::as_str) {
             let message = if tag == Some(TOKENIZED_EMBEDDING_REQ_INPUT_TAG) {
@@ -302,7 +327,11 @@ fn decode_inbound(idx: u32, frames: &[Bytes]) -> Option<Inbound> {
         },
         Some(SglangRequestType::Control) => {
             match decode_msgpack::<(i64, String, Vec<OpaqueValue>)>(body) {
-                Ok((call_id, method, _args)) => Some(Inbound::Control { call_id, method }),
+                Ok((call_id, method, args)) => Some(Inbound::Control {
+                    call_id,
+                    method,
+                    args,
+                }),
                 Err(error) => {
                     tracing::warn!(
                         "zmq sglang {idx}: dropping malformed control ({} bytes)",
@@ -324,41 +353,32 @@ fn decode_inbound(idx: u32, frames: &[Bytes]) -> Option<Inbound> {
     }
 }
 
-fn control_reply(idx: u32, call_id: i64, method: &str, live_count: usize) -> ControlReplySlim {
-    let (success, message) = match method {
-        "flush_cache" if live_count == 0 => (true, None),
-        "flush_cache" => (
-            false,
-            Some(format!(
-                "Cache not flushed because there are pending requests. \
-                 #queue-req: 0, #running-req: {live_count}"
-            )),
-        ),
-        "start_profile" | "stop_profile" => (
-            false,
-            Some(format!(
-                "{method} is not served on canned --zmq-wire sglang"
-            )),
-        ),
-        _ => (false, Some(format!("unknown control method '{method}'"))),
+fn parse_flush_timeout(args: &[OpaqueValue]) -> Result<f64, String> {
+    let Some(first) = args.first() else {
+        return Ok(0.0);
     };
-    ControlReplySlim {
-        call_id,
-        success,
-        message,
-        engine_index: idx,
+    if first.is_nil() {
+        return Ok(0.0);
     }
+    let Some(secs) = first.as_f64() else {
+        return Err("flush_cache: timeout_s must be a number".to_string());
+    };
+    if !secs.is_finite() {
+        return Err("flush_cache: timeout_s must be finite".to_string());
+    }
+    Ok(secs)
 }
 
 fn cancel_live(
     rid: &str,
-    live: &mut HashMap<String, u64>,
+    live: &mut HashMap<String, LiveEntry>,
     inflight: &mut HashMap<String, AbortHandle>,
-) {
-    live.remove(rid);
+) -> Option<LiveEntry> {
+    let entry = live.remove(rid);
     if let Some(handle) = inflight.remove(rid) {
         handle.abort();
     }
+    entry
 }
 
 async fn push_batch(
@@ -410,17 +430,91 @@ struct RankState<'a> {
     output: &'a mut MockEngineOutput,
     counts: &'a OutputCounts,
     out_tx: &'a mpsc::Sender<(u64, BatchTokenIDSlimOutput)>,
-    stopped: bool,
     next_seq: u64,
-    forwarders: JoinSet<()>,
     inflight: HashMap<String, AbortHandle>,
-    live: HashMap<String, u64>,
+    live: HashMap<String, LiveEntry>,
+    pending_flush: Option<(i64, Instant)>,
 }
 
 impl RankState<'_> {
-    async fn handle_add(&mut self, req: TokenizedGenerateReqInput) -> bool {
-        let prompt = u32::try_from(req.input_ids.len()).unwrap_or(u32::MAX);
-        let rejection = if self.stopped {
+    async fn send_control(&mut self, call_id: i64, success: bool, message: Option<String>) -> bool {
+        let reply = ControlReplySlim {
+            call_id,
+            success,
+            message,
+            engine_index: self.idx,
+        };
+        push_control_reply(self.idx, self.output, &reply).await
+    }
+
+    async fn check_pending_flush(&mut self) -> bool {
+        if !self.live.is_empty() {
+            return true;
+        }
+        let Some((call_id, _)) = self.pending_flush.take() else {
+            return true;
+        };
+        self.send_control(call_id, true, None).await
+    }
+
+    async fn expire_pending_flush(&mut self) -> bool {
+        let Some((call_id, _)) = self.pending_flush.take() else {
+            return true;
+        };
+        let (success, message) = if self.live.is_empty() {
+            (true, None)
+        } else {
+            (false, Some("Timed out waiting for idle state.".to_string()))
+        };
+        self.send_control(call_id, success, message).await
+    }
+
+    async fn handle_flush_cache(&mut self, call_id: i64, args: &[OpaqueValue]) -> bool {
+        let timeout_s = match parse_flush_timeout(args) {
+            Ok(secs) => secs,
+            Err(message) => return self.send_control(call_id, false, Some(message)).await,
+        };
+        if self.pending_flush.is_some() {
+            return self
+                .send_control(
+                    call_id,
+                    false,
+                    Some("Another flush_cache is already in progress.".to_string()),
+                )
+                .await;
+        }
+        if self.live.is_empty() {
+            return self.send_control(call_id, true, None).await;
+        }
+        if timeout_s <= 0.0 {
+            return self
+                .send_control(
+                    call_id,
+                    false,
+                    Some(format!(
+                        "Cache not flushed because there are pending requests. \
+                         #queue-req: 0, #running-req: {}",
+                        self.live.len()
+                    )),
+                )
+                .await;
+        }
+        let wait =
+            Duration::try_from_secs_f64(timeout_s).unwrap_or(Duration::from_secs(365 * 86_400));
+        let deadline = Instant::now()
+            .checked_add(wait)
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(365 * 86_400));
+        self.pending_flush = Some((call_id, deadline));
+        true
+    }
+
+    async fn handle_add(
+        &mut self,
+        req: TokenizedGenerateReqInput,
+        stopped: bool,
+        forwarders: &mut JoinSet<()>,
+    ) -> bool {
+        let rejection = if stopped {
             Some(("rank is shutting down".to_string(), None))
         } else if req.sampling_params.n != 1 {
             Some((
@@ -437,9 +531,14 @@ impl RankState<'_> {
         };
         if let Some((message, status)) = rejection {
             cancel_live(&req.rid, &mut self.live, &mut self.inflight);
-            let batch = abort_batch(self.idx, &req.rid, message, status, prompt);
-            return push_batch(self.idx, self.output, self.counts, &batch).await;
+            // Plugin rejections route through `send_terminal_abort`, which writes prompt_tokens=[0].
+            let batch = abort_batch(self.idx, &req.rid, message, status, 0);
+            if !push_batch(self.idx, self.output, self.counts, &batch).await {
+                return false;
+            }
+            return self.check_pending_flush().await;
         }
+        let prompt = u32::try_from(req.input_ids.len()).unwrap_or(u32::MAX);
         self.inflight.retain(|_, h| !h.is_finished());
         let (seq, rid) = (self.next_seq, req.rid);
         self.next_seq = self.next_seq.wrapping_add(1);
@@ -448,7 +547,7 @@ impl RankState<'_> {
             None => (self.cfg.output_tokens, "stop"),
         };
         cancel_live(&rid, &mut self.live, &mut self.inflight);
-        self.live.insert(rid.clone(), seq);
+        self.live.insert(rid.clone(), LiveEntry { seq, prompt });
         let job = Job {
             idx: self.idx,
             seq,
@@ -457,7 +556,7 @@ impl RankState<'_> {
             max_new,
             finish_reason,
         };
-        let handle = self.forwarders.spawn(forward_canned(
+        let handle = forwarders.spawn(forward_canned(
             job,
             Arc::clone(self.cfg),
             self.out_tx.clone(),
@@ -467,9 +566,41 @@ impl RankState<'_> {
         true
     }
 
-    async fn handle_inbound(&mut self, inbound: Inbound) -> bool {
+    async fn handle_inbound(
+        &mut self,
+        inbound: Inbound,
+        stopped: bool,
+        forwarders: &mut JoinSet<()>,
+    ) -> bool {
         match inbound {
-            Inbound::Add(req) => self.handle_add(*req).await,
+            Inbound::Add(req) => self.handle_add(*req, stopped, forwarders).await,
+            Inbound::DispatchError(err) => {
+                // Mirrors receiver.py:2315-2326, request_receiver.py:240-249, schedule_batch.py:318-331.
+                let Some(entry) = cancel_live(&err.rid, &mut self.live, &mut self.inflight) else {
+                    tracing::debug!(
+                        "zmq sglang {}: ignoring {ENCODER_DISPATCH_ERROR_REQ_TAG} for inactive {}",
+                        self.idx,
+                        err.rid
+                    );
+                    return true;
+                };
+                let message = if err.error_msg.is_empty() {
+                    "Aborted".to_string()
+                } else {
+                    err.error_msg
+                };
+                let batch = abort_batch(
+                    self.idx,
+                    &err.rid,
+                    message,
+                    Some(err.error_code),
+                    entry.prompt,
+                );
+                if !push_batch(self.idx, self.output, self.counts, &batch).await {
+                    return false;
+                }
+                self.check_pending_flush().await
+            }
             Inbound::Reject {
                 rid,
                 message,
@@ -477,7 +608,10 @@ impl RankState<'_> {
             } => {
                 cancel_live(&rid, &mut self.live, &mut self.inflight);
                 let batch = abort_batch(self.idx, &rid, message, status, 0);
-                push_batch(self.idx, self.output, self.counts, &batch).await
+                if !push_batch(self.idx, self.output, self.counts, &batch).await {
+                    return false;
+                }
+                self.check_pending_flush().await
             }
             Inbound::Abort(prefixes) => {
                 // SGLang's scheduler matches AbortReq by `rid.startswith(prefix)` and
@@ -498,28 +632,46 @@ impl RankState<'_> {
                         }
                     }
                 }
-                true
+                self.check_pending_flush().await
             }
-            Inbound::Control { call_id, method } => {
-                let reply = control_reply(self.idx, call_id, &method, self.live.len());
-                push_control_reply(self.idx, self.output, &reply).await
+            Inbound::Control {
+                call_id,
+                method,
+                args,
+            } => {
+                if method == "flush_cache" {
+                    return self.handle_flush_cache(call_id, &args).await;
+                }
+                let message = match method.as_str() {
+                    "start_profile" | "stop_profile" => {
+                        format!("{method} is not served on canned --zmq-wire sglang")
+                    }
+                    _ => format!("unknown control method '{method}'"),
+                };
+                self.send_control(call_id, false, Some(message)).await
             }
         }
     }
 
     async fn flush_live_batch(&mut self, seq: u64, batch: &BatchTokenIDSlimOutput) -> bool {
         let rid = batch.rids.first().map_or("", FrameStr::as_str);
-        if self.live.get(rid) != Some(&seq) {
+        if self.live.get(rid).map(|e| e.seq) != Some(seq) {
             return true;
         }
-        if batch
+        let finished = batch
             .finished_reasons
             .first()
-            .is_some_and(|r| !r.is_empty())
-        {
+            .is_some_and(|r| !r.is_empty());
+        if finished {
             self.live.remove(rid);
         }
-        push_batch(self.idx, self.output, self.counts, batch).await
+        if !push_batch(self.idx, self.output, self.counts, batch).await {
+            return false;
+        }
+        if finished {
+            return self.check_pending_flush().await;
+        }
+        true
     }
 }
 
@@ -597,18 +749,18 @@ async fn serve_connected(
     let counts = register_output_counts(name);
     let (out_tx, mut out_rx) =
         mpsc::channel::<(u64, BatchTokenIDSlimOutput)>(OUTPUT_CHANNEL_CAPACITY);
-    let (mut dead, mut closed) = (false, false);
+    let (mut dead, mut closed, mut stopped) = (false, false, false);
+    let mut forwarders = JoinSet::new();
     let mut state = RankState {
         cfg: &cfg,
         idx,
         output: &mut output,
         counts: &counts,
         out_tx: &out_tx,
-        stopped: false,
         next_seq: 0,
-        forwarders: JoinSet::new(),
         inflight: HashMap::new(),
         live: HashMap::new(),
+        pending_flush: None,
     };
 
     loop {
@@ -616,37 +768,59 @@ async fn serve_connected(
             dead = true;
             break;
         }
-        tokio::select! {
+        let can_join = (stopped && out_rx.is_empty()) || !forwarders.is_empty();
+        let flush_deadline = state.pending_flush.map(|(_, at)| at);
+        let flush_due = async {
+            match flush_deadline {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        let work = tokio::select! {
             biased;
             () = wait_dead(&mut die_rx) => { dead = true; break; }
-            () = &mut shutdown, if !state.stopped => state.stopped = true,
-            received = input.recv_frames() => match received {
-                Err(Error::HandshakeTimeout { .. }) => {}
-                Err(error) => {
-                    tracing::info!("zmq sglang {idx}: input closed: {error}");
+            () = &mut shutdown, if !stopped => { stopped = true; continue; }
+            () = flush_due, if flush_deadline.is_some() => {
+                if !state.expire_pending_flush().await {
                     closed = true;
                     break;
                 }
-                Ok(frames) => {
-                    if let Some(inbound) = decode_inbound(idx, &frames) {
-                        if !state.handle_inbound(inbound).await {
-                            closed = true;
-                            break;
-                        }
+                continue;
+            }
+            work = async {
+                tokio::select! {
+                    received = input.recv_frames() => Work::Input(received),
+                    Some((seq, batch)) = out_rx.recv() => Work::Output(seq, Box::new(batch)),
+                    joined = forwarders.join_next(), if can_join => Work::Joined(joined),
+                }
+            } => work,
+        };
+        match work {
+            Work::Input(Err(Error::HandshakeTimeout { .. })) => {}
+            Work::Input(Err(error)) => {
+                tracing::info!("zmq sglang {idx}: input closed: {error}");
+                closed = true;
+                break;
+            }
+            Work::Input(Ok(frames)) => {
+                if let Some(inbound) = decode_inbound(idx, &frames) {
+                    if !state
+                        .handle_inbound(inbound, stopped, &mut forwarders)
+                        .await
+                    {
+                        closed = true;
+                        break;
                     }
                 }
-            },
-            Some((seq, batch)) = out_rx.recv() => {
+            }
+            Work::Output(seq, batch) => {
                 if !state.flush_live_batch(seq, &batch).await {
                     closed = true;
                     break;
                 }
             }
-            joined = state.forwarders.join_next(), if state.stopped || !state.forwarders.is_empty() => {
-                if joined.is_none() {
-                    break;
-                }
-            }
+            Work::Joined(None) => break,
+            Work::Joined(Some(_)) => {}
         }
     }
 
@@ -654,8 +828,8 @@ async fn serve_connected(
         dead = true;
     }
     if dead {
-        state.forwarders.abort_all();
-        while state.forwarders.join_next().await.is_some() {}
+        forwarders.abort_all();
+        while forwarders.join_next().await.is_some() {}
         if let Err(error) = state
             .output
             .send_frames(vec![Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)])
@@ -665,12 +839,12 @@ async fn serve_connected(
         }
         tokio::time::sleep(OUTPUT_LINGER).await;
     } else if !closed {
-        // Biased select drains out_rx ahead of join_next(), so every joined
-        // forwarder's queued rows were already flushed before the loop broke.
+        // `join_next()` can only return `None` when `stopped && out_rx.is_empty()` and
+        // `forwarders` is empty, so every queued row was already flushed before exiting.
         drop(state);
         tokio::time::sleep(OUTPUT_LINGER).await;
     } else {
-        state.forwarders.abort_all();
+        forwarders.abort_all();
         drop(state);
     }
     drop(output);

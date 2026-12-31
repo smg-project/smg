@@ -1,4 +1,9 @@
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    future::Future,
+    sync::Arc,
+    time::Duration,
+};
 
 use bytes::Bytes;
 use engine_zmq_adapter::{EosTokenIds, ZmqEngineClient};
@@ -7,7 +12,7 @@ use engine_zmq_client::{
     connect_handshake,
     protocol::{
         sglang::{
-            output::BATCH_TOKEN_ID_SLIM_OUTPUT_TAG,
+            output::{SglangOutput, BATCH_TOKEN_ID_SLIM_OUTPUT_TAG},
             request::{
                 EncoderDispatchErrorReq, RequestMeta, SglangRequest, SglangRequestType,
                 TokenizedEmbeddingReqInput, TokenizedGenerateReqInput,
@@ -17,9 +22,9 @@ use engine_zmq_client::{
             sampling::SamplingParams as SglangSamplingParams,
             SglangLayout, SglangProtocol,
         },
-        EngineProtocol,
+        EngineBatch, EngineProtocol,
     },
-    transport::{send_message, ConnectedTransport},
+    transport::{send_message, ConnectedTransport, EngineCount},
     EngineId, Error, SglangClient, ENGINE_CORE_DEAD_SENTINEL,
 };
 use futures::StreamExt;
@@ -217,7 +222,7 @@ async fn sglang_handshake_layouts_pass_client_check_and_single_request_streams_w
         .expect("n=2 item")
         .expect("n=2 ok");
     assert!(bad_n_out.output_ids.is_empty());
-    assert_eq!(bad_n_out.prompt_tokens, 2);
+    assert_eq!(bad_n_out.prompt_tokens, 0);
     assert_eq!(bad_n_out.completion_tokens, 0);
     assert_eq!(bad_n_out.finish_reason.as_deref(), Some("abort"));
     assert_eq!(bad_n_out.finish_status, Some(400));
@@ -488,7 +493,7 @@ async fn sglang_abort_matches_by_prefix_and_emits_terminal_abort_without_status(
     let (mut after_1, mut after_10) = (0u32, 0u32);
     let mut r2_tokens_after_both_aborts = 0u32;
     timeout(TIMEOUT, async {
-        while !(abort_1 && abort_10 && r2_tokens_after_both_aborts > 0) {
+        while !(abort_1 && abort_10 && r2_tokens_after_both_aborts > 64) {
             let msg = transport
                 .output_socket
                 .recv()
@@ -949,7 +954,7 @@ async fn sglang_control_calls_answer_flush_cache_idle_busy_and_refuse_profiler_a
     assert_eq!(bad_b.outputs[0].request_id.as_str(), "dup-rej");
     assert_eq!(bad_b.outputs[0].finish_reason.as_deref(), Some("abort"));
     assert_eq!(bad_b.outputs[0].finish_status, Some(400));
-    assert_eq!(bad_b.outputs[0].prompt_tokens, 2);
+    assert_eq!(bad_b.outputs[0].prompt_tokens, 0);
     assert_eq!(bad_b.outputs[0].completion_tokens, 0);
 
     let (fc_frame2, fc_idle_payload) = SglangProtocol::encode_utility(44, "flush_cache", &[])
@@ -1168,7 +1173,7 @@ async fn sglang_clean_shutdown_drains_inflight_and_aborts_late_add() {
         .expect("late item")
         .expect("late ok");
     assert!(late_out.output_ids.is_empty());
-    assert_eq!(late_out.prompt_tokens, 2);
+    assert_eq!(late_out.prompt_tokens, 0);
     assert_eq!(late_out.completion_tokens, 0);
     assert_eq!(late_out.finish_reason.as_deref(), Some("abort"));
     assert_eq!(late_out.finish_status, None);
@@ -1655,4 +1660,1028 @@ async fn sglang_rank_refuses_unserved_configs_before_dialing() {
     let mut cfg_role = (*sg_config(327, 1, Duration::ZERO)).clone();
     cfg_role.role = Some(Role::Prefill);
     check_refused("role-prefill", cfg_role, 327, None).await;
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "test helper - panicking on missing utility reply fields is intentional"
+)]
+fn utility_outcome(batch: EngineBatch<SglangOutput>) -> (i64, bool, Option<String>) {
+    let utility = batch.utility.expect("utility reply");
+    let map = utility.outcome.expect("outcome map");
+    let entries = map.as_map().expect("map entries");
+    let ok = entries
+        .iter()
+        .find(|(k, _)| *k == OpaqueValue::from("success"))
+        .and_then(|(_, v)| v.as_bool())
+        .expect("success bool");
+    let msg = entries
+        .iter()
+        .find(|(k, _)| *k == OpaqueValue::from("message"))
+        .and_then(|(_, v)| v.as_str())
+        .map(str::to_string);
+    (utility.call_id, ok, msg)
+}
+
+#[tokio::test]
+async fn sglang_encoder_dispatch_error_aborts_live_request_and_ignores_inactive() {
+    let dir = TempDir::new().expect("tempdir");
+    let (hs, inp, out) = ipc_endpoints(&dir);
+    let idx = 329u32;
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let rank = spawn_rank(zmq::serve_until(
+        sg_config(idx, 5, Duration::from_secs(60)),
+        hs.clone(),
+        idx,
+        async move {
+            let _ = stop_rx.await;
+        },
+    ));
+
+    let mut t = timeout(TIMEOUT, connect_handshake(&hs, 1, &inp, &out, TIMEOUT))
+        .await
+        .expect("hs")
+        .expect("hs ok");
+    let eid = t.engines[0].engine_id.clone();
+    let layout = SglangProtocol::read_layout(&t.engines[0].ready_response);
+
+    // 1. Unknown rid is ignored silently (next output is the following 0-token probe).
+    let unknown = encode_msgpack(&EncoderDispatchErrorReq {
+        rid: "enc-unknown".into(),
+        error_msg: "no such req".into(),
+        error_code: 502,
+    })
+    .expect("encode unknown");
+    send_message(
+        &mut t.input_send,
+        &eid,
+        SglangProtocol::add_frame(),
+        Bytes::from(unknown),
+        Vec::new(),
+    )
+    .await
+    .expect("send unknown");
+    let (p0, a0) = SglangProtocol::encode_add(
+        &SglangRequest::Generate(sg_request("probe-unknown", vec![1], Some(0))),
+        &layout,
+    )
+    .expect("encode probe0");
+    send_message(
+        &mut t.input_send,
+        &eid,
+        SglangProtocol::add_frame(),
+        Bytes::from(p0),
+        a0,
+    )
+    .await
+    .expect("send probe0");
+    let m0 = timeout(TIMEOUT, t.output_socket.recv())
+        .await
+        .expect("probe0 recv")
+        .expect("probe0 ok")
+        .into_vec();
+    let b0 = SglangProtocol::decode_batch(&m0, &layout).expect("decode probe0");
+    assert_eq!(b0.outputs[0].request_id.as_str(), "probe-unknown");
+
+    // 2. Live rid is cancelled and answered with one terminal abort row carrying notice msg, code,
+    //    and the live request's original prompt_tokens (with completion_tokens = 0).
+    for req in [
+        sg_request("enc-live", vec![10, 20, 30, 40], Some(5)),
+        sg_request("sync-live", vec![1], Some(0)),
+    ] {
+        let (p, a) =
+            SglangProtocol::encode_add(&SglangRequest::Generate(req), &layout).expect("encode");
+        send_message(
+            &mut t.input_send,
+            &eid,
+            SglangProtocol::add_frame(),
+            Bytes::from(p),
+            a,
+        )
+        .await
+        .expect("send");
+    }
+    let ms = timeout(TIMEOUT, t.output_socket.recv())
+        .await
+        .expect("sync recv")
+        .expect("sync ok")
+        .into_vec();
+    assert_eq!(
+        SglangProtocol::decode_batch(&ms, &layout)
+            .expect("decode sync")
+            .outputs[0]
+            .request_id
+            .as_str(),
+        "sync-live"
+    );
+
+    let live_err = encode_msgpack(&EncoderDispatchErrorReq {
+        rid: "enc-live".into(),
+        error_msg: "encoder upstream timed out".into(),
+        error_code: 502,
+    })
+    .expect("encode live err");
+    send_message(
+        &mut t.input_send,
+        &eid,
+        SglangProtocol::add_frame(),
+        Bytes::from(live_err),
+        Vec::new(),
+    )
+    .await
+    .expect("send live err");
+    let ml = timeout(TIMEOUT, t.output_socket.recv())
+        .await
+        .expect("live err recv")
+        .expect("live err ok")
+        .into_vec();
+    let bl = SglangProtocol::decode_batch(&ml, &layout).expect("decode live err");
+    assert_eq!(bl.outputs[0].request_id.as_str(), "enc-live");
+    assert!(bl.outputs[0].output_ids.is_empty());
+    assert_eq!(bl.outputs[0].finish_reason.as_deref(), Some("abort"));
+    assert_eq!(
+        bl.outputs[0].finish_message.as_deref(),
+        Some("encoder upstream timed out")
+    );
+    assert_eq!(bl.outputs[0].finish_status, Some(502));
+    assert_eq!(bl.outputs[0].prompt_tokens, 4);
+    assert_eq!(bl.outputs[0].completion_tokens, 0);
+
+    // Confirm enc-live was removed from live state: flush_cache(0.0) succeeds.
+    let (fcf, fcp) = SglangProtocol::encode_utility(1, "flush_cache", &[OpaqueValue::F64(0.0)])
+        .expect("encode flush")
+        .expect("control");
+    send_message(&mut t.input_send, &eid, fcf, Bytes::from(fcp), Vec::new())
+        .await
+        .expect("send flush");
+    let mf = timeout(TIMEOUT, t.output_socket.recv())
+        .await
+        .expect("flush recv")
+        .expect("flush ok")
+        .into_vec();
+    let (cid, ok, _) = utility_outcome(SglangProtocol::decode_batch(&mf, &layout).expect("decode"));
+    assert_eq!((cid, ok), (1, true));
+
+    // 3. Empty error_msg falls back to "Aborted" (matching schedule_batch.py::FINISH_ABORT).
+    for req in [
+        sg_request("enc-empty-msg", vec![7, 8], Some(5)),
+        sg_request("sync-empty", vec![1], Some(0)),
+    ] {
+        let (p, a) =
+            SglangProtocol::encode_add(&SglangRequest::Generate(req), &layout).expect("encode");
+        send_message(
+            &mut t.input_send,
+            &eid,
+            SglangProtocol::add_frame(),
+            Bytes::from(p),
+            a,
+        )
+        .await
+        .expect("send");
+    }
+    let _ = timeout(TIMEOUT, t.output_socket.recv())
+        .await
+        .expect("sync2")
+        .expect("sync2 ok");
+    let empty_msg_err = encode_msgpack(&EncoderDispatchErrorReq {
+        rid: "enc-empty-msg".into(),
+        error_msg: String::new(),
+        error_code: 500,
+    })
+    .expect("encode empty msg");
+    send_message(
+        &mut t.input_send,
+        &eid,
+        SglangProtocol::add_frame(),
+        Bytes::from(empty_msg_err),
+        Vec::new(),
+    )
+    .await
+    .expect("send empty msg");
+    let me = timeout(TIMEOUT, t.output_socket.recv())
+        .await
+        .expect("empty msg recv")
+        .expect("empty msg ok")
+        .into_vec();
+    let be = SglangProtocol::decode_batch(&me, &layout).expect("decode empty msg");
+    assert_eq!(be.outputs[0].request_id.as_str(), "enc-empty-msg");
+    assert_eq!(be.outputs[0].finish_message.as_deref(), Some("Aborted"));
+    assert_eq!(be.outputs[0].finish_status, Some(500));
+    assert_eq!(be.outputs[0].prompt_tokens, 2);
+    assert_eq!(be.outputs[0].completion_tokens, 0);
+
+    // 4. Notice arriving after a request has already finished is ignored without a row.
+    let (pd, ad) = SglangProtocol::encode_add(
+        &SglangRequest::Generate(sg_request("enc-done", vec![1, 2], Some(0))),
+        &layout,
+    )
+    .expect("encode done");
+    send_message(
+        &mut t.input_send,
+        &eid,
+        SglangProtocol::add_frame(),
+        Bytes::from(pd),
+        ad,
+    )
+    .await
+    .expect("send done");
+    let md = timeout(TIMEOUT, t.output_socket.recv())
+        .await
+        .expect("done recv")
+        .expect("done ok")
+        .into_vec();
+    let bd = SglangProtocol::decode_batch(&md, &layout).expect("decode done");
+    assert_eq!(bd.outputs[0].request_id.as_str(), "enc-done");
+    assert_eq!(bd.outputs[0].finish_reason.as_deref(), Some("length"));
+
+    let late_err = encode_msgpack(&EncoderDispatchErrorReq {
+        rid: "enc-done".into(),
+        error_msg: "too late".into(),
+        error_code: 502,
+    })
+    .expect("encode late err");
+    send_message(
+        &mut t.input_send,
+        &eid,
+        SglangProtocol::add_frame(),
+        Bytes::from(late_err),
+        Vec::new(),
+    )
+    .await
+    .expect("send late err");
+    let (p2, a2) = SglangProtocol::encode_add(
+        &SglangRequest::Generate(sg_request("probe-after-done", vec![9], Some(0))),
+        &layout,
+    )
+    .expect("encode probe2");
+    send_message(
+        &mut t.input_send,
+        &eid,
+        SglangProtocol::add_frame(),
+        Bytes::from(p2),
+        a2,
+    )
+    .await
+    .expect("send probe2");
+    let m2 = timeout(TIMEOUT, t.output_socket.recv())
+        .await
+        .expect("probe2 recv")
+        .expect("probe2 ok")
+        .into_vec();
+    let b2 = SglangProtocol::decode_batch(&m2, &layout).expect("decode probe2");
+    assert_eq!(b2.outputs[0].request_id.as_str(), "probe-after-done");
+
+    let _ = stop_tx.send(());
+    timeout(TIMEOUT, rank)
+        .await
+        .expect("rank stop")
+        .expect("rank join");
+}
+
+#[tokio::test]
+async fn sglang_flush_cache_honors_positive_timeout_concurrency_abort_shutdown_and_dead() {
+    // A. Wait-for-idle success + concurrent second flush refusal (order-based, freeze-safe).
+    {
+        let dir = TempDir::new().expect("tempdir a");
+        let (hs, inp, out) = ipc_endpoints(&dir);
+        let idx = 330u32;
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let rank = spawn_rank(zmq::serve_until(
+            sg_config(idx, 2, Duration::from_millis(120)),
+            hs.clone(),
+            idx,
+            async move {
+                let _ = stop_rx.await;
+            },
+        ));
+        let mut t = timeout(TIMEOUT, connect_handshake(&hs, 1, &inp, &out, TIMEOUT))
+            .await
+            .expect("hs a")
+            .expect("hs a ok");
+        let eid = t.engines[0].engine_id.clone();
+        let layout = SglangProtocol::read_layout(&t.engines[0].ready_response);
+
+        for req in [
+            sg_request("r-wait", vec![1, 2], Some(2)),
+            sg_request("sync-a", vec![3], Some(0)),
+        ] {
+            let (p, a) =
+                SglangProtocol::encode_add(&SglangRequest::Generate(req), &layout).expect("enc");
+            send_message(
+                &mut t.input_send,
+                &eid,
+                SglangProtocol::add_frame(),
+                Bytes::from(p),
+                a,
+            )
+            .await
+            .expect("send");
+        }
+        let ms = timeout(TIMEOUT, t.output_socket.recv())
+            .await
+            .expect("sync-a")
+            .expect("sync-a ok")
+            .into_vec();
+        assert_eq!(
+            SglangProtocol::decode_batch(&ms, &layout)
+                .expect("dec sync-a")
+                .outputs[0]
+                .request_id
+                .as_str(),
+            "sync-a"
+        );
+
+        let (f1, p1) = SglangProtocol::encode_utility(10, "flush_cache", &[OpaqueValue::F64(30.0)])
+            .expect("enc f1")
+            .expect("ctrl");
+        let (f2, p2) = SglangProtocol::encode_utility(11, "flush_cache", &[OpaqueValue::F64(0.0)])
+            .expect("enc f2")
+            .expect("ctrl");
+        send_message(&mut t.input_send, &eid, f1, Bytes::from(p1), Vec::new())
+            .await
+            .expect("send f1");
+        send_message(&mut t.input_send, &eid, f2, Bytes::from(p2), Vec::new())
+            .await
+            .expect("send f2");
+
+        let mut saw_second_refusal_before_finish = false;
+        let mut r_wait_finished = false;
+        let mut first_flush_ok = false;
+        timeout(TIMEOUT, async {
+            while !first_flush_ok {
+                let msg = t.output_socket.recv().await.expect("recv a").into_vec();
+                let batch = SglangProtocol::decode_batch(&msg, &layout).expect("dec a");
+                if batch.utility.is_some() {
+                    let (cid, ok, text) = utility_outcome(batch);
+                    if cid == 11 {
+                        assert!(!ok);
+                        assert_eq!(
+                            text.as_deref(),
+                            Some("Another flush_cache is already in progress.")
+                        );
+                        if !r_wait_finished {
+                            saw_second_refusal_before_finish = true;
+                        }
+                    } else {
+                        assert_eq!(cid, 10);
+                        assert!(r_wait_finished, "flush 10 must wait for r-wait to finish");
+                        assert!(ok);
+                        assert_eq!(text, None);
+                        first_flush_ok = true;
+                    }
+                } else if batch.outputs[0].request_id.as_str() == "r-wait"
+                    && batch.outputs[0].finish_reason.as_deref() == Some("length")
+                {
+                    r_wait_finished = true;
+                }
+            }
+        })
+        .await
+        .expect("case A timeout");
+        assert!(saw_second_refusal_before_finish);
+
+        let _ = stop_tx.send(());
+        timeout(TIMEOUT, rank)
+            .await
+            .expect("rank a stop")
+            .expect("rank a join");
+    }
+
+    // B & C. Deadline timeout on stuck request, invalid timeout_s, and abort waking a waiting flush.
+    {
+        let dir = TempDir::new().expect("tempdir bc");
+        let (hs, inp, out) = ipc_endpoints(&dir);
+        let idx = 331u32;
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let rank = spawn_rank(zmq::serve_until(
+            sg_config(idx, 5, Duration::from_secs(60)),
+            hs.clone(),
+            idx,
+            async move {
+                let _ = stop_rx.await;
+            },
+        ));
+        let mut t = timeout(TIMEOUT, connect_handshake(&hs, 1, &inp, &out, TIMEOUT))
+            .await
+            .expect("hs bc")
+            .expect("hs bc ok");
+        let eid = t.engines[0].engine_id.clone();
+        let layout = SglangProtocol::read_layout(&t.engines[0].ready_response);
+
+        for req in [
+            sg_request("r-stuck", vec![1, 2], Some(5)),
+            sg_request("sync-bc", vec![3], Some(0)),
+        ] {
+            let (p, a) =
+                SglangProtocol::encode_add(&SglangRequest::Generate(req), &layout).expect("enc");
+            send_message(
+                &mut t.input_send,
+                &eid,
+                SglangProtocol::add_frame(),
+                Bytes::from(p),
+                a,
+            )
+            .await
+            .expect("send");
+        }
+        let _ = timeout(TIMEOUT, t.output_socket.recv())
+            .await
+            .expect("sync-bc")
+            .expect("sync-bc ok");
+
+        // Short positive timeout against a 60s stuck request expires with SGLang's timeout message.
+        let (ft, pt) = SglangProtocol::encode_utility(20, "flush_cache", &[OpaqueValue::F64(0.05)])
+            .expect("enc ft")
+            .expect("ctrl");
+        send_message(&mut t.input_send, &eid, ft, Bytes::from(pt), Vec::new())
+            .await
+            .expect("send ft");
+        let mt = timeout(TIMEOUT, t.output_socket.recv())
+            .await
+            .expect("ft recv")
+            .expect("ft ok")
+            .into_vec();
+        let (cid, ok, text) =
+            utility_outcome(SglangProtocol::decode_batch(&mt, &layout).expect("dec"));
+        assert_eq!(cid, 20);
+        assert!(!ok);
+        assert_eq!(text.as_deref(), Some("Timed out waiting for idle state."));
+
+        // Invalid non-numeric timeout_s fails fast.
+        let (fb, pb) =
+            SglangProtocol::encode_utility(21, "flush_cache", &[OpaqueValue::from("not-a-number")])
+                .expect("enc fb")
+                .expect("ctrl");
+        send_message(&mut t.input_send, &eid, fb, Bytes::from(pb), Vec::new())
+            .await
+            .expect("send fb");
+        let mb = timeout(TIMEOUT, t.output_socket.recv())
+            .await
+            .expect("fb recv")
+            .expect("fb ok")
+            .into_vec();
+        let (cid, ok, text) =
+            utility_outcome(SglangProtocol::decode_batch(&mb, &layout).expect("dec"));
+        assert_eq!(cid, 21);
+        assert!(!ok);
+        assert!(text.as_deref().is_some_and(|m| m.contains("timeout_s")));
+
+        // C. Waiting flush wakes and succeeds as soon as Abort clears the stuck request.
+        let (fa, pa) = SglangProtocol::encode_utility(22, "flush_cache", &[OpaqueValue::F64(30.0)])
+            .expect("enc fa")
+            .expect("ctrl");
+        send_message(&mut t.input_send, &eid, fa, Bytes::from(pa), Vec::new())
+            .await
+            .expect("send fa");
+        let abort_p = SglangProtocol::encode_abort("r-stuck").expect("enc abort");
+        send_message(
+            &mut t.input_send,
+            &eid,
+            SglangProtocol::abort_frame(),
+            Bytes::from(abort_p),
+            Vec::new(),
+        )
+        .await
+        .expect("send abort");
+
+        let (mut saw_abort, mut saw_flush_ok) = (false, false);
+        timeout(TIMEOUT, async {
+            while !(saw_abort && saw_flush_ok) {
+                let m = t.output_socket.recv().await.expect("recv c").into_vec();
+                let b = SglangProtocol::decode_batch(&m, &layout).expect("dec c");
+                if b.utility.is_some() {
+                    let (cid, ok, text) = utility_outcome(b);
+                    assert_eq!((cid, ok, text), (22, true, None));
+                    saw_flush_ok = true;
+                } else if b.outputs[0].request_id.as_str() == "r-stuck"
+                    && b.outputs[0].finish_reason.as_deref() == Some("abort")
+                {
+                    saw_abort = true;
+                }
+            }
+        })
+        .await
+        .expect("case C timeout");
+
+        let _ = stop_tx.send(());
+        timeout(TIMEOUT, rank)
+            .await
+            .expect("rank bc stop")
+            .expect("rank bc join");
+    }
+
+    // D. Clean shutdown while a flush waits: in-flight drains, waiting flush succeeds before exit.
+    {
+        let dir = TempDir::new().expect("tempdir d");
+        let (hs, inp, out) = ipc_endpoints(&dir);
+        let idx = 332u32;
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let rank = spawn_rank(zmq::serve_until(
+            sg_config(idx, 2, Duration::from_millis(120)),
+            hs.clone(),
+            idx,
+            async move {
+                let _ = stop_rx.await;
+            },
+        ));
+        let mut t = timeout(TIMEOUT, connect_handshake(&hs, 1, &inp, &out, TIMEOUT))
+            .await
+            .expect("hs d")
+            .expect("hs d ok");
+        let eid = t.engines[0].engine_id.clone();
+        let layout = SglangProtocol::read_layout(&t.engines[0].ready_response);
+
+        for req in [
+            sg_request("r-shut", vec![1, 2], Some(2)),
+            sg_request("sync-d", vec![3], Some(0)),
+        ] {
+            let (p, a) =
+                SglangProtocol::encode_add(&SglangRequest::Generate(req), &layout).expect("enc");
+            send_message(
+                &mut t.input_send,
+                &eid,
+                SglangProtocol::add_frame(),
+                Bytes::from(p),
+                a,
+            )
+            .await
+            .expect("send");
+        }
+        let _ = timeout(TIMEOUT, t.output_socket.recv())
+            .await
+            .expect("sync-d")
+            .expect("sync-d ok");
+
+        let (f1, p1) = SglangProtocol::encode_utility(30, "flush_cache", &[OpaqueValue::F64(30.0)])
+            .expect("enc f1")
+            .expect("ctrl");
+        let (f2, p2) = SglangProtocol::encode_utility(31, "flush_cache", &[OpaqueValue::F64(0.0)])
+            .expect("enc f2")
+            .expect("ctrl");
+        send_message(&mut t.input_send, &eid, f1, Bytes::from(p1), Vec::new())
+            .await
+            .expect("send f1");
+        send_message(&mut t.input_send, &eid, f2, Bytes::from(p2), Vec::new())
+            .await
+            .expect("send f2");
+
+        // Wait for call 31 refusal so call 30 is guaranteed parked before shutdown triggers.
+        let mut saw_31 = false;
+        let mut saw_shut_finish = false;
+        let mut saw_30_ok = false;
+        let mut stop_tx = Some(stop_tx);
+        timeout(TIMEOUT, async {
+            while !(saw_shut_finish && saw_30_ok) {
+                let m = t.output_socket.recv().await.expect("recv d").into_vec();
+                let b = SglangProtocol::decode_batch(&m, &layout).expect("dec d");
+                if b.utility.is_some() {
+                    let (cid, ok, text) = utility_outcome(b);
+                    if cid == 31 {
+                        assert!(!ok);
+                        saw_31 = true;
+                        if let Some(tx) = stop_tx.take() {
+                            let _ = tx.send(());
+                        }
+                    } else {
+                        assert_eq!((cid, ok, text), (30, true, None));
+                        saw_30_ok = true;
+                    }
+                } else if b.outputs[0].request_id.as_str() == "r-shut"
+                    && b.outputs[0].finish_reason.as_deref() == Some("length")
+                {
+                    saw_shut_finish = true;
+                }
+            }
+        })
+        .await
+        .expect("case D timeout");
+        assert!(saw_31);
+        timeout(TIMEOUT, rank)
+            .await
+            .expect("rank d exit")
+            .expect("rank d join");
+    }
+
+    // E. Engine-dead while a flush waits: drops pending flush, emits ENGINE_CORE_DEAD, fails caller.
+    {
+        let dir = TempDir::new().expect("tempdir e");
+        let (hs, inp, out) = ipc_endpoints(&dir);
+        let idx = 333u32;
+        let rank = spawn_rank(zmq::serve(
+            sg_config(idx, 5, Duration::from_secs(60)),
+            hs.clone(),
+            idx,
+        ));
+        let runtime = "sglang".parse().expect("RuntimeType::Sglang");
+        let client = Arc::new(
+            timeout(
+                TIMEOUT,
+                ZmqEngineClient::connect(
+                    &hs,
+                    &inp,
+                    &out,
+                    1,
+                    "mock-sglang".into(),
+                    EosTokenIds::default(),
+                    runtime,
+                    TIMEOUT,
+                ),
+            )
+            .await
+            .expect("conn e")
+            .expect("conn e ok"),
+        );
+        let _stuck = client
+            .generate_sglang(sg::GenerateRequest {
+                request_id: "r-dead-flush".into(),
+                tokenized: Some(sg::TokenizedInput {
+                    input_ids: vec![1, 2],
+                    original_text: String::new(),
+                }),
+                sampling_params: Some(sg::SamplingParams {
+                    max_new_tokens: Some(5),
+                    ..Default::default()
+                }),
+                stream: true,
+                ..Default::default()
+            })
+            .await
+            .expect("submit stuck");
+        let mut sync = client
+            .generate_sglang(sg::GenerateRequest {
+                request_id: "sync-e".into(),
+                tokenized: Some(sg::TokenizedInput {
+                    input_ids: vec![3],
+                    original_text: String::new(),
+                }),
+                sampling_params: Some(sg::SamplingParams {
+                    max_new_tokens: Some(0),
+                    ..Default::default()
+                }),
+                stream: true,
+                ..Default::default()
+            })
+            .await
+            .expect("submit sync-e");
+        let _ = timeout(TIMEOUT, sync.next())
+            .await
+            .expect("sync-e")
+            .expect("sync-e item")
+            .expect("sync-e ok");
+
+        let c_wait = Arc::clone(&client);
+        let waiting = spawn_rank(async move {
+            let _ = c_wait
+                .flush_cache_control(30.0, TIMEOUT)
+                .await
+                .expect_err("waiting flush_cache must fail when engine-dead fires");
+        });
+        // Poll with 0-timeout flush until the 30s flush is observed as in progress.
+        timeout(TIMEOUT, async {
+            loop {
+                if let Ok((false, msg)) = client
+                    .flush_cache_control(0.0, Duration::from_secs(2))
+                    .await
+                {
+                    if msg.contains("Another flush_cache is already in progress") {
+                        return;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("waiting flush must park before engine-dead");
+
+        assert!(zmq::send_engine_dead(&format!("zmq:{idx}")));
+        timeout(TIMEOUT, waiting)
+            .await
+            .expect("waiting flush join")
+            .expect("waiting flush ok");
+        timeout(TIMEOUT, rank)
+            .await
+            .expect("rank e exit")
+            .expect("rank e join");
+    }
+}
+
+#[tokio::test]
+async fn sglang_shutdown_drains_all_queued_rows_above_coop_budget() {
+    let dir = TempDir::new().expect("tempdir");
+    let (hs, inp, out) = ipc_endpoints(&dir);
+    let idx = 334u32;
+    const REQUESTS: usize = 4;
+    const TOKENS_PER_REQ: u32 = 2_500;
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    // 4 fast forwarders x 2,500 tokens = 10,000 rows (>> 128 coop budget) with only 4 tasks:
+    // stop_tx fires early while thousands of rows remain, and when the 4th forwarder pushes its
+    // last row and exits, ~60 rows still sit in the 64-slot `out_rx`.
+    let rank = spawn_rank(zmq::serve_until(
+        sg_config(idx, TOKENS_PER_REQ, Duration::ZERO),
+        hs.clone(),
+        idx,
+        async move {
+            let _ = stop_rx.await;
+        },
+    ));
+
+    let mut t = timeout(TIMEOUT, connect_handshake(&hs, 1, &inp, &out, TIMEOUT))
+        .await
+        .expect("hs")
+        .expect("hs ok");
+    let eid = t.engines[0].engine_id.clone();
+    let layout = SglangProtocol::read_layout(&t.engines[0].ready_response);
+
+    for i in 0..REQUESTS {
+        let (p, a) = SglangProtocol::encode_add(
+            &SglangRequest::Generate(sg_request(
+                &format!("drain-{i}"),
+                vec![1, 2],
+                Some(TOKENS_PER_REQ),
+            )),
+            &layout,
+        )
+        .expect("encode drain req");
+        send_message(
+            &mut t.input_send,
+            &eid,
+            SglangProtocol::add_frame(),
+            Bytes::from(p),
+            a,
+        )
+        .await
+        .expect("send drain req");
+    }
+
+    let mut started = HashSet::new();
+    let mut counts = HashMap::<String, u32>::new();
+    let mut finished = HashSet::new();
+    let mut stop_tx = Some(stop_tx);
+    timeout(TIMEOUT, async {
+        while finished.len() < REQUESTS {
+            let msg = t.output_socket.recv().await.expect("recv").into_vec();
+            let batch = SglangProtocol::decode_batch(&msg, &layout).expect("decode");
+            for item in batch.outputs {
+                let rid = item.request_id.as_str().to_string();
+                started.insert(rid.clone());
+                if started.len() == REQUESTS {
+                    if let Some(tx) = stop_tx.take() {
+                        let _ = tx.send(());
+                    }
+                }
+                let count = counts.entry(rid.clone()).or_insert(0);
+                *count += item.output_ids.len() as u32;
+                assert_eq!(item.completion_tokens, *count);
+                if let Some(reason) = item.finish_reason.as_deref() {
+                    assert_eq!(reason, "length");
+                    assert_eq!(*count, TOKENS_PER_REQ);
+                    assert!(finished.insert(rid), "duplicate finish");
+                }
+            }
+        }
+    })
+    .await
+    .expect("every queued row above coop budget must drain on clean shutdown");
+    assert!(stop_tx.is_none(), "shutdown must have fired while draining");
+    assert_eq!(finished.len(), REQUESTS);
+
+    timeout(TIMEOUT, rank)
+        .await
+        .expect("rank stop")
+        .expect("rank join");
+}
+
+#[tokio::test]
+async fn sglang_sustained_input_does_not_starve_running_outputs_or_abort() {
+    let dir = TempDir::new().expect("tempdir");
+    let (hs, inp, out) = ipc_endpoints(&dir);
+    let idx = 335u32;
+    const HALF_BURST: i64 = 256;
+    const TOTAL_BURST: i64 = HALF_BURST * 2;
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let rank = spawn_rank(zmq::serve_until(
+        sg_config(idx, 10_000, Duration::ZERO),
+        hs.clone(),
+        idx,
+        async move {
+            let _ = stop_rx.await;
+        },
+    ));
+
+    let mut t = timeout(TIMEOUT, connect_handshake(&hs, 1, &inp, &out, TIMEOUT))
+        .await
+        .expect("hs")
+        .expect("hs ok");
+    let eid = t.engines[0].engine_id.clone();
+    let layout = SglangProtocol::read_layout(&t.engines[0].ready_response);
+
+    let (rp, ra) = SglangProtocol::encode_add(
+        &SglangRequest::Generate(sg_request("runner", vec![1, 2], Some(10_000))),
+        &layout,
+    )
+    .expect("encode runner");
+    send_message(
+        &mut t.input_send,
+        &eid,
+        SglangProtocol::add_frame(),
+        Bytes::from(rp),
+        ra,
+    )
+    .await
+    .expect("send runner");
+    // Wait for first token so `runner` is actively filling `out_rx`.
+    let first = timeout(TIMEOUT, t.output_socket.recv())
+        .await
+        .expect("first token")
+        .expect("first ok")
+        .into_vec();
+    let first_b = SglangProtocol::decode_batch(&first, &layout).expect("decode first");
+    assert_eq!(first_b.outputs[0].request_id.as_str(), "runner");
+
+    // Push a sustained back-to-back burst of control calls with Abort(runner) in the middle.
+    for call_id in 1..=HALF_BURST {
+        let (f, p) = SglangProtocol::encode_utility(call_id, "no_such_method", &[])
+            .expect("enc ctrl")
+            .expect("ctrl");
+        send_message(&mut t.input_send, &eid, f, Bytes::from(p), Vec::new())
+            .await
+            .expect("send ctrl");
+    }
+    let abort_p = SglangProtocol::encode_abort("runner").expect("enc abort");
+    send_message(
+        &mut t.input_send,
+        &eid,
+        SglangProtocol::abort_frame(),
+        Bytes::from(abort_p),
+        Vec::new(),
+    )
+    .await
+    .expect("send abort");
+    for call_id in (HALF_BURST + 1)..=TOTAL_BURST {
+        let (f, p) = SglangProtocol::encode_utility(call_id, "no_such_method", &[])
+            .expect("enc ctrl")
+            .expect("ctrl");
+        send_message(&mut t.input_send, &eid, f, Bytes::from(p), Vec::new())
+            .await
+            .expect("send ctrl");
+    }
+
+    let mut saw_first_ctrl = false;
+    let mut saw_last_ctrl = false;
+    let mut saw_abort = false;
+    let mut runner_tokens_during_burst = 0u64;
+    let mut max_ctrl_before_abort = 0i64;
+    timeout(TIMEOUT, async {
+        while !(saw_last_ctrl && saw_abort) {
+            let msg = t.output_socket.recv().await.expect("recv").into_vec();
+            let batch = SglangProtocol::decode_batch(&msg, &layout).expect("decode");
+            if batch.utility.is_some() {
+                let (cid, _, _) = utility_outcome(batch);
+                if cid == 1 {
+                    saw_first_ctrl = true;
+                }
+                if cid == TOTAL_BURST {
+                    saw_last_ctrl = true;
+                }
+                if !saw_abort {
+                    max_ctrl_before_abort = max_ctrl_before_abort.max(cid);
+                }
+            } else {
+                for item in batch.outputs {
+                    assert_eq!(item.request_id.as_str(), "runner");
+                    if item.finish_reason.as_deref() == Some("abort") {
+                        saw_abort = true;
+                    } else if saw_first_ctrl && !saw_abort {
+                        runner_tokens_during_burst += 1;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("burst drain timeout");
+
+    assert!(
+        runner_tokens_during_burst > 0,
+        "running request outputs were starved during sustained input"
+    );
+    assert!(
+        max_ctrl_before_abort < TOTAL_BURST,
+        "runner abort was not served before input burst ended (max_ctrl_before_abort={max_ctrl_before_abort})"
+    );
+
+    let _ = stop_tx.send(());
+    timeout(TIMEOUT, rank)
+        .await
+        .expect("rank stop")
+        .expect("rank join");
+}
+
+#[tokio::test]
+async fn sglang_two_rank_declared_handshake_reports_dp_metadata_and_both_serve() {
+    let dir = TempDir::new().expect("tempdir");
+    let (hs, inp, out) = ipc_endpoints(&dir);
+    let start_idx = 336u32;
+    let mut cfg = (*sg_config(start_idx, 2, Duration::ZERO)).clone();
+    cfg.zmq_count = 2;
+    cfg.zmq_start_index = start_idx;
+    let cfg = Arc::new(cfg);
+
+    let (stop0_tx, stop0_rx) = oneshot::channel::<()>();
+    let (stop1_tx, stop1_rx) = oneshot::channel::<()>();
+    let rank0 = spawn_rank(zmq::serve_until(
+        Arc::clone(&cfg),
+        hs.clone(),
+        start_idx,
+        async move {
+            let _ = stop0_rx.await;
+        },
+    ));
+    let rank1 = spawn_rank(zmq::serve_until(
+        Arc::clone(&cfg),
+        hs.clone(),
+        start_idx + 1,
+        async move {
+            let _ = stop1_rx.await;
+        },
+    ));
+
+    let mut t = timeout(
+        TIMEOUT,
+        connect_handshake(&hs, EngineCount::Declared, &inp, &out, TIMEOUT),
+    )
+    .await
+    .expect("declared hs timeout")
+    .expect("declared hs ok");
+    assert_eq!(
+        t.engines.len(),
+        2,
+        "EngineCount::Declared must connect both ranks declared in HELLO"
+    );
+
+    let mut dp_ranks = Vec::new();
+    let mut indices = Vec::new();
+    for eng in &t.engines {
+        let ready = &eng.ready_response;
+        assert_eq!(ready.data_parallel_size, 2);
+        assert_eq!(ready.world_size, 2);
+        SglangProtocol::check_layouts(ready).expect("layout check");
+        dp_ranks.push(ready.data_parallel_rank);
+        indices.push(eng.engine_id.engine_index().expect("engine_index"));
+    }
+    dp_ranks.sort_unstable();
+    indices.sort_unstable();
+    assert_eq!(dp_ranks, vec![0, 1]);
+    assert_eq!(indices, vec![start_idx, start_idx + 1]);
+
+    // Submit one request to each rank and confirm both serve with their own engine_index.
+    let layout = SglangProtocol::read_layout(&t.engines[0].ready_response);
+    let mut expected_by_rid = HashMap::new();
+    for eng in &t.engines {
+        let idx = eng.engine_id.engine_index().expect("idx");
+        let rid = format!("dp-req-{idx}");
+        expected_by_rid.insert(rid.clone(), idx);
+        let (p, a) = SglangProtocol::encode_add(
+            &SglangRequest::Generate(sg_request(&rid, vec![1, 2, 3], Some(1))),
+            &layout,
+        )
+        .expect("encode dp req");
+        send_message(
+            &mut t.input_send,
+            &eng.engine_id,
+            SglangProtocol::add_frame(),
+            Bytes::from(p),
+            a,
+        )
+        .await
+        .expect("send dp req");
+    }
+
+    let mut served = HashSet::new();
+    timeout(TIMEOUT, async {
+        while served.len() < 2 {
+            let msg = t.output_socket.recv().await.expect("recv dp").into_vec();
+            let batch = SglangProtocol::decode_batch(&msg, &layout).expect("decode dp");
+            let item = &batch.outputs[0];
+            let rid = item.request_id.as_str();
+            assert_eq!(batch.engine_index, expected_by_rid[rid]);
+            assert_eq!(item.output_ids, vec![100]);
+            assert_eq!(item.finish_reason.as_deref(), Some("length"));
+            served.insert(batch.engine_index);
+        }
+    })
+    .await
+    .expect("both ranks must serve");
+    assert_eq!(served, HashSet::from([start_idx, start_idx + 1]));
+
+    let _ = stop0_tx.send(());
+    let _ = stop1_tx.send(());
+    timeout(TIMEOUT, rank0)
+        .await
+        .expect("rank0 stop")
+        .expect("rank0 join");
+    timeout(TIMEOUT, rank1)
+        .await
+        .expect("rank1 stop")
+        .expect("rank1 join");
 }

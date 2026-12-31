@@ -898,6 +898,18 @@ impl Config {
     }
 
     pub(crate) fn check_sglang_zmq_rank(&self) -> Result<(), String> {
+        if self.zmq_count > 0 {
+            let last = u64::from(self.zmq_start_index) + u64::from(self.zmq_count) - 1;
+            if last > u64::from(u16::MAX) {
+                return Err(format!(
+                    "--zmq-start-index ({}) with --zmq-count ({}) exceeds u16::MAX ({}) on \
+                     --zmq-wire sglang",
+                    self.zmq_start_index,
+                    self.zmq_count,
+                    u16::MAX
+                ));
+            }
+        }
         if self.zmq_lockstep {
             return Err(
                 "--zmq-lockstep is not served on --zmq-wire sglang: SGLang has no lockstep waves"
@@ -4152,6 +4164,40 @@ mod tests {
             assert!(
                 err.contains(needle) && err.contains("--zmq-wire sglang"),
                 "expected {needle:?} and --zmq-wire sglang in {err:?}"
+            );
+        }
+
+        // Last valid and first invalid (start_index, count) pairs against u16::MAX.
+        for (start, count) in [("65534", "2"), ("65535", "1")] {
+            let ok = parse(&[
+                "--zmq-handshake",
+                "ipc://unused",
+                "--zmq-wire",
+                "sglang",
+                "--zmq-start-index",
+                start,
+                "--zmq-count",
+                count,
+            ]);
+            assert!(ok.is_ok(), "pair ({start}, {count}) must succeed: {ok:?}");
+        }
+        for (start, count) in [("65535", "2"), ("65536", "1")] {
+            let err = parse(&[
+                "--zmq-handshake",
+                "ipc://unused",
+                "--zmq-wire",
+                "sglang",
+                "--zmq-start-index",
+                start,
+                "--zmq-count",
+                count,
+            ])
+            .expect_err(&format!("pair ({start}, {count}) must be refused"));
+            assert!(
+                err.contains("--zmq-start-index")
+                    && err.contains("--zmq-count")
+                    && err.contains("--zmq-wire sglang"),
+                "expected both flags and wire name in {err:?}"
             );
         }
     }

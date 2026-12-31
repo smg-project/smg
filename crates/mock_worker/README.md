@@ -468,25 +468,36 @@ with `vllm_version = "sglang-0.5.21"`, `dtype = bfloat16`,
 `TokenizedGenerateReqInput` (accepting and ignoring trailing aux tensor and
 `RequestMeta` frames, and answering `n != 1`, empty `input_ids`, embedding
 requests, or readable-rid malformed `Add` frames with a terminal `"abort"` row
-carrying `finished_status = [400]`), `0x01` `Abort` (`list[str]`, matched by
+carrying `finished_status = [400]` and `prompt_tokens = [0]` matching
+`zmq_msgpack.py::MsgpackSendSocket.send_terminal_abort`; an
+`EncoderDispatchErrorReq` cancels a matching live request and emits one
+terminal `"abort"` row carrying its `error_msg` (`"Aborted"` if empty),
+`finished_status = [Some(error_code)]`, the live request's `prompt_tokens`, and
+`completion_tokens = [0]` while ignoring inactive ids, matching SGLang
+`receiver.py` / `request_receiver.py`), `0x01` `Abort` (`list[str]`, matched by
 prefix `rid.starts_with(prefix)` as SGLang's scheduler does, cancelling every
 matched live request and pushing a terminal `"abort"` row with
 `finished_status = [None]`), and `0x02` `Control` (`[call_id, method, args]`:
-`flush_cache` answers `ControlReplySlim(success = true)` when idle and
-`success = false` with the scheduler's pending-request message when requests
-are live; profiler calls and unknown methods answer `success = false`). Each
+`flush_cache` follows `SchedulerFlushWrapper`, answering
+`ControlReplySlim(success = true)` when idle, failing immediately with the
+scheduler's pending-request message when `timeout_s <= 0` and requests are live,
+waiting until idle or `timeout_s` expiry when `timeout_s > 0`, and refusing a
+concurrent second flush while one is waiting; profiler calls and unknown methods
+answer `success = false`). Each
 generated token emits one 24-slot `BatchTokenIDSlimOutput` row, with the final
 token's row carrying the finish reason (`"length"` when the request's
 `max_new_tokens` ends generation, `"stop"` when `max_new_tokens` is omitted and
 `--output-tokens` ends it; `max_new_tokens = 0` emits one empty-id row with the
-reason, and an `Add` after shutdown emits `"abort"`), cumulative
+reason, and an `Add` after shutdown emits `"abort"` with `prompt_tokens = [0]`),
+cumulative
 `completion_tokens`, `cached_tokens = 0`, and `kv_total_tokens = 0` (along with
 zero running, waiting, and used-token counts) so `SglangProtocol::decode_batch`
 reports no load (`None`). `GET /admin/zmq/zmq:<index>` tracks pushed
 request-batch message and output counts (control replies are not counted, as on
 vLLM), and `POST /admin/zmq/zmq:<index>/engine-dead` sends
-`ENGINE_CORE_DEAD` and stops the rank. Parse-time validation refuses
-`--zmq-lockstep` (SGLang has no lockstep waves), `--engine realistic`,
+`ENGINE_CORE_DEAD` and stops the rank (dropping any pending `flush_cache`).
+Parse-time validation refuses `--zmq-start-index` + `--zmq-count` exceeding
+`u16::MAX`, `--zmq-lockstep` (SGLang has no lockstep waves), `--engine realistic`,
 `--zmq-step-ms`, `--zmq-add-delay-ms`, `--worker-type` (`prefill`, `decode`,
 `encode`), `--script`, and `--kv-events-zmq-base-port` on `--zmq-wire sglang`.
 
