@@ -53,9 +53,10 @@
 # more and a copy over 256 bytes still follow an operand's alignment, by one turn of the
 # library's loop. The cache-aware cells differed by 6 to 13 instructions, 0.05 %.
 #
-# `cache-aware-text` copies prompts of 4 to 8 KB. Twelve counts of one build moved by steps
-# of 118 instructions: 1.32 % of a decision at 8 workers, 0.48 % at 64 and 0.54 % at 512
-# (2026-12-29). So it has a threshold of its own at 8 workers, twice that and rounded up.
+# `cache-aware-text` and `cache-aware-text-shared` copy the same prompts of 4 to 8 KB over the
+# same tree. Twelve counts of one build of `cache-aware-text` moved by steps of 118 instructions:
+# 1.32 % of a decision at 8 workers, 0.48 % at 64 and 0.54 % at 512 (2026-12-29). So both cells
+# share a threshold of their own at 8 workers, twice that and rounded up.
 #
 # The anonymous set of a bench process is 1 to 16 MB, and up to 0.27 MB of it moves from
 # run to run with the allocator's caches. Unpinned on a shared machine, a set near 1 MB
@@ -73,14 +74,14 @@ threshold = 0.01
 note = "the project's bar: 1 percent of a cell; present where perf stat counts instructions"
 
 [[gate]]
-pattern = "^(?!(?:eviction|ticket|scheduler-pass|rate-limit-refused|turn-fifo|turn-first-fit|turn-best-fit|turn-smallest-first|turn-tenant-fair|cache-aware-text/8)/)[^/]+/[^/]+/valgrind_instructions_per_decision$"
+pattern = "^(?!(?:eviction|ticket|scheduler-pass|rate-limit-refused|turn-fifo|turn-first-fit|turn-best-fit|turn-smallest-first|turn-tenant-fair|cache-aware-text(?:-shared)?/8)/)[^/]+/[^/]+/valgrind_instructions_per_decision$"
 threshold = 0.01
 note = "the project's bar: 1 percent of a steady cell under valgrind; the 9 clock and queue cells stay report only"
 
 [[gate]]
-pattern = "^cache-aware-text/8/valgrind_instructions_per_decision$"
+pattern = "^cache-aware-text(?:-shared)?/8/valgrind_instructions_per_decision$"
 threshold = 0.03
-note = "twice what twelve counts of one build moved by, 1.32 percent"
+note = "twice what twelve counts of one build moved by, 1.32 percent; both text cells copy the same 4 to 8 KB prompts"
 
 [[gate]]
 pattern = "/allocation_calls_per_decision$"

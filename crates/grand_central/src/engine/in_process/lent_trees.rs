@@ -436,26 +436,43 @@ impl<H: TreeHost> LentTrees<H> {
     pub fn keep_sent(&self) {
         // Raised ahead of the copy: a tree made beside this call reads it, or is in the copy.
         self.keeps_sent.store(true, Ordering::Release);
-        for (_, tree) in self.string_trees() {
-            tree.keep_ends(SENT_KEPT);
+        let stores: Vec<_> = self.stores.lock().iter().map(SizedTrees::maps).collect();
+        for (trees, _) in &stores {
+            for (_, tree) in trees.string_trees_by_model() {
+                tree.keep_ends(SENT_KEPT);
+            }
         }
     }
 
     /// Hands `each` each sent prompt since the last call, hashed on this thread, and returns
     /// how many full end logs left out.
     pub fn take_sent(&self, mut each: impl FnMut(&str, u64, &TenantId)) -> u64 {
-        self.string_trees()
-            .into_iter()
-            .map(|(m, t)| t.take_ends(|h, w| each(&m, h, w)))
-            .sum()
-    }
-
-    fn string_trees(&self) -> Vec<(String, Arc<StringTree>)> {
-        let stores: Vec<_> = self.stores.lock().iter().map(SizedTrees::maps).collect();
-        stores
-            .iter()
-            .flat_map(|(trees, _)| trees.string_trees_by_model())
-            .collect()
+        let unnamed = self.host.unnamed_key();
+        let stores: Vec<_> = {
+            let stores = self.stores.lock();
+            let tree = |m| {
+                let (p, e) = self.sized_by(m);
+                (e.kind == IndexKind::Tree).then_some((p, e.max_size, e.ttl_seconds(), e.sweep_s))
+            };
+            let star = tree("").filter(|n| tree(unnamed).as_ref() != Some(n));
+            let snap = |s: &SizedTrees| {
+                let key = (s.page, s.max_size, s.ttl_s, s.sweep_s);
+                (star == Some(key), Arc::clone(&s.trees))
+            };
+            stores.iter().map(snap).collect()
+        };
+        let mut out = 0;
+        for (as_empty, trees) in stores {
+            for (model, tree) in trees.string_trees_by_model() {
+                let key = if as_empty && model == unnamed {
+                    ""
+                } else {
+                    &model
+                };
+                out += tree.take_ends(|h, w| each(key, h, w));
+            }
+        }
+        out
     }
 
     /// The lent string tree of `model` and its clock, or `None` when its index is not a tree.

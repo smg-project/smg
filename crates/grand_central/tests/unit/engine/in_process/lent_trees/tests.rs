@@ -1031,14 +1031,81 @@ fn a_reload_beside_a_take_ends_the_old_tree_with_it_and_the_new_one_keeps_what_i
 fn a_model_whose_index_is_no_tree_has_no_dated_text_tree() {
     let mut stated = document(1_000, 0);
     stated.index.insert("hashed".to_owned(), hashed(180, 60));
+    stated
+        .index
+        .insert("other".to_owned(), entry(512, u32::MAX));
     let trees = owner(stated);
     assert!(trees.dated_text_tree("hashed").is_none());
     assert!(trees.stores.lock().is_empty(), "no store for hash index");
+    let _ = trees.string_tree("other");
+    trees.stores.lock()[0]
+        .trees
+        .evict_idle(Duration::from_secs(60), Instant::now());
     let (clock, dated) = trees.dated_text_tree(MODEL).expect("a dated tree");
     assert!(Arc::ptr_eq(&dated, &trees.string_tree(MODEL)));
+    let (other, own) = {
+        let stores = trees.stores.lock();
+        (stores[0].trees.stamp_clock(), stores[1].trees.stamp_clock())
+    };
+    assert_eq!(format!("{clock:?}"), format!("{own:?}"));
+    assert_ne!(format!("{clock:?}"), format!("{other:?}"));
     let now = Instant::now();
     let old = clock.stamp(StampKind::String, 60, now);
     assert!(clock.idle_secs(StampKind::String, old, now) >= 60);
+}
+
+#[test]
+fn take_sent_and_dated_text_tree_distinguish_empty_model_from_unnamed_key() {
+    let mut stated = document(1_000, 0);
+    stated
+        .index
+        .insert(UNKNOWN_MODEL_ID.to_owned(), entry(64, u32::MAX));
+    let trees = owner(stated);
+    trees.keep_sent();
+    sent_text(&trees, "", "for-star");
+    sent_text(&trees, UNKNOWN_MODEL_ID, "for-named");
+    let star_tree = trees.string_tree("");
+    let named_tree = trees.string_tree(UNKNOWN_MODEL_ID);
+    assert!(!Arc::ptr_eq(&star_tree, &named_tree));
+
+    let mut seen = Vec::new();
+    assert_eq!(
+        trees.take_sent(|model, hash, _| seen.push((model.to_owned(), hash))),
+        0
+    );
+    seen.sort();
+    assert_eq!(
+        seen,
+        named(&[("", "for-star"), (UNKNOWN_MODEL_ID, "for-named")])
+    );
+    for (model, hash) in &seen {
+        let (_, tree) = trees
+            .dated_text_tree(model)
+            .expect("each drained model key resolves back to a dated tree");
+        assert!(
+            tree.insert_tenant_by_hash(*hash, "w-check"),
+            "dated_text_tree({model:?}) must return the store that recorded the prompt"
+        );
+    }
+
+    let mut hash_named = document(1_000, 0);
+    hash_named
+        .index
+        .insert(UNKNOWN_MODEL_ID.to_owned(), hashed(180, 60));
+    let trees = owner(hash_named);
+    trees.keep_sent();
+    sent_text(&trees, "", "only-star");
+    let mut seen = Vec::new();
+    assert_eq!(
+        trees.take_sent(|model, hash, _| seen.push((model.to_owned(), hash))),
+        0
+    );
+    assert_eq!(seen, named(&[("", "only-star")]));
+    assert!(trees.dated_text_tree(UNKNOWN_MODEL_ID).is_none());
+    let (_, tree) = trees
+        .dated_text_tree("")
+        .expect("empty model uses `*` tree");
+    assert!(tree.insert_tenant_by_hash(seen[0].1, "w-check"));
 }
 
 #[test]

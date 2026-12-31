@@ -244,7 +244,7 @@ Ids are `<cell>/<workers>/<metric>`.
 | Metric | What it is | Judged |
 |---|---|---|
 | `user_instructions_per_decision` | User instructions of the whole process, by `perf stat`. | Gate, 1 % |
-| `valgrind_instructions_per_decision` | Instructions of the whole process, counted under valgrind (`--counters valgrind`). | Gate, 1 %; 3 % for `cache-aware-text` at 8 workers |
+| `valgrind_instructions_per_decision` | Instructions of the whole process, counted under valgrind (`--counters valgrind`). | Gate, 1 %; 3 % for `cache-aware-text` and `cache-aware-text-shared` at 8 workers |
 | `allocation_calls_per_decision` | Allocation calls of the callers' threads, as the bench prints them, to four decimals. | Gate, 1 % |
 | `rss_anon_peak_mb` | The largest anonymous resident set read while the long run ran. | Gate, 35 % |
 | `hwm_mb`, `rss_file_mb` | The kernel's high-water mark, and the file-backed part. | Report only |

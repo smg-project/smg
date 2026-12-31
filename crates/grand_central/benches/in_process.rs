@@ -287,7 +287,7 @@ const CELLS: &[Cell] = &[
         document: || preset("cache_aware"),
         behind: texts::lends_shared,
         caller: Some(texts::caller),
-        fits: texts::fits,
+        fits: texts::fits_shared,
         words: texts::words,
         ..Cell::PLAIN
     },

@@ -77,8 +77,14 @@ pub(super) fn fits(run: &Run) {
         run.entry == "place",
         "a conversation's text takes the entry `place`"
     );
+    conversations::fits(run);
+}
+
+pub(super) fn fits_shared(run: &Run) {
+    fits(run);
+    let turns = conversations::prepared_for(run.decisions).saturating_mul(run.callers as u64);
     assert!(
-        conversations::prepared_for(run.decisions) * run.callers as u64 <= KEPT as u64,
+        turns <= KEPT as u64,
         "the callers' turns outgrow the ends the shared tree keeps"
     );
 }
