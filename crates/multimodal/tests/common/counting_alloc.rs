@@ -36,6 +36,8 @@ thread_local! {
 
     pub static HELD_BYTES: Cell<[usize; 2]> = const { Cell::new([0; 2]) };
 
+    pub static ALL_HELD_BYTES: Cell<[usize; 2]> = const { Cell::new([0; 2]) };
+
     static REFUSED: Cell<usize> = const { Cell::new(0) };
 
     static REFUSE_SKIP: Cell<usize> = const { Cell::new(0) };
@@ -134,11 +136,24 @@ fn refused(size: usize) -> bool {
 fn count_own(size: usize) {
     OWN.with(|own| {
         let [calls, bytes, large] = own.get();
-        own.set([calls + 1, bytes + size, large + usize::from(size >= LARGE)]);
+        own.set([
+            calls + 1,
+            bytes.saturating_add(size),
+            large + usize::from(size >= LARGE),
+        ]);
     });
 }
 
 fn hold(size: usize, taken: bool) {
+    let _ = ALL_HELD_BYTES.try_with(|held| {
+        let [now, most] = held.get();
+        let now = if taken {
+            now.saturating_add(size)
+        } else {
+            now.saturating_sub(size)
+        };
+        held.set([now, most.max(now)]);
+    });
     if size < LARGE {
         return;
     }
@@ -154,14 +169,26 @@ fn hold(size: usize, taken: bool) {
     HELD_BYTES.with(|held| {
         let [now, most] = held.get();
         let now = if taken {
-            now + size
+            now.saturating_add(size)
         } else {
             now.saturating_sub(size)
         };
         held.set([now, most.max(now)]);
     });
     if taken {
-        let now = PROCESS_HELD_BYTES.fetch_add(size, Ordering::Relaxed) + size;
+        let mut cur = PROCESS_HELD_BYTES.load(Ordering::Relaxed);
+        let now = loop {
+            let next = cur.saturating_add(size);
+            match PROCESS_HELD_BYTES.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break next,
+                Err(actual) => cur = actual,
+            }
+        };
         let _ = PROCESS_PEAK_BYTES.fetch_max(now, Ordering::Relaxed);
     } else {
         let mut cur = PROCESS_HELD_BYTES.load(Ordering::Relaxed);

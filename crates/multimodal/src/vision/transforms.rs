@@ -916,6 +916,25 @@ fn pil_bilinear(x: f64) -> f64 {
     }
 }
 
+fn fixed_kernel_capacities(
+    in_size: usize,
+    out_size: usize,
+    filter: PilResizeFilter,
+) -> (usize, usize, usize, usize) {
+    let scale = in_size as f64 / out_size.max(1) as f64;
+    let filterscale = if scale >= 1.0 { scale } else { 1.0 };
+    let support = filter.support() * filterscale;
+    let reach = ((2.0 * support).ceil() as usize)
+        .saturating_add(1)
+        .min(in_size);
+    (
+        out_size,
+        out_size.saturating_mul(reach),
+        out_size.saturating_add(1),
+        reach,
+    )
+}
+
 fn pil_normalized_weights(
     in_size: usize,
     out_size: usize,
@@ -926,12 +945,11 @@ fn pil_normalized_weights(
     let support = filter.support() * filterscale;
     let inv = 1.0 / filterscale;
 
-    let reach = ((2.0 * support).ceil() as usize)
-        .saturating_add(1)
-        .min(in_size);
-    let mut bounds = Vec::with_capacity(out_size);
-    let mut weights = Vec::with_capacity(out_size.saturating_mul(reach));
-    let mut starts = Vec::with_capacity(out_size + 1);
+    let (bounds_cap, weights_cap, starts_cap, _) =
+        fixed_kernel_capacities(in_size, out_size, filter);
+    let mut bounds = Vec::with_capacity(bounds_cap);
+    let mut weights = Vec::with_capacity(weights_cap);
+    let mut starts = Vec::with_capacity(starts_cap);
     starts.push(0);
     for xx in 0..out_size {
         let center = (xx as f64 + 0.5) * scale;
@@ -1427,13 +1445,16 @@ struct FourStarts {
 #[cfg(target_arch = "x86_64")]
 const NEAR_STEPS: usize = u8::MAX as usize;
 
-#[cfg(target_arch = "x86_64")]
 const SPLIT_FOURS_MAX_GROUPS: usize = 6;
+
+fn four_starts_len(outputs: usize) -> usize {
+    outputs / 4
+}
 
 #[cfg(target_arch = "x86_64")]
 fn four_starts<const C: usize>(bounds: &[(usize, usize)]) -> Vec<FourStarts> {
     let fours = bounds.as_chunks::<4>().0;
-    let mut starts = Vec::with_capacity(fours.len());
+    let mut starts = Vec::with_capacity(four_starts_len(bounds.len()));
     for four in fours {
         let Some(start) = four_start::<C>(four) else {
             return Vec::new();
@@ -1457,6 +1478,10 @@ fn four_start<const C: usize>(
     })
 }
 
+fn split_taps_wide_len(outputs: usize, pairs: usize) -> usize {
+    outputs.div_ceil(2).saturating_mul(pairs).saturating_mul(8)
+}
+
 #[cfg(target_arch = "x86_64")]
 impl SplitTaps {
     fn of_width<const C: usize>(kernel: &FixedKernel) -> Self {
@@ -1464,7 +1489,7 @@ impl SplitTaps {
         let mut split = Self::build(kernel, 0, kernel.bounds.len(), 4, whole_step, C != 1);
         if split.whole && C != 1 {
             let pairs = split.pairs;
-            let mut wide = Vec::with_capacity(kernel.bounds.len().div_ceil(2) * pairs * 8);
+            let mut wide = Vec::with_capacity(split_taps_wide_len(kernel.bounds.len(), pairs));
             wide.extend(split.lo.chunks(2 * pairs).flat_map(|two| {
                 let (even, odd) = two.split_at(pairs);
                 even.iter().enumerate().flat_map(move |(pair, &a)| {
@@ -6940,12 +6965,29 @@ struct BandedPasses<'a, const C: usize> {
     buffers: Buffers,
 }
 
+fn band_rows_for(
+    in_h: usize,
+    out_w: usize,
+    channels: usize,
+    max_taps: usize,
+    band_bytes: usize,
+) -> usize {
+    let row_bytes = out_w.saturating_mul(channels).max(1);
+    let budget = band_bytes / row_bytes;
+    let rows = max_taps.max(budget);
+    rows.saturating_add(PIL_WIDTH_ROWS - 1).min(in_h)
+}
+
 impl<const C: usize> BandedPasses<'_, C> {
     fn band_rows(&self) -> usize {
-        let window = self.height.bounds.iter().map(|&(_, taps)| taps).max();
-        let budget = self.band_bytes / (self.out_w * C);
-        let rows = window.unwrap_or(0).max(budget);
-        rows.saturating_add(PIL_WIDTH_ROWS - 1).min(self.in_h)
+        let window = self
+            .height
+            .bounds
+            .iter()
+            .map(|&(_, taps)| taps)
+            .max()
+            .unwrap_or(0);
+        band_rows_for(self.in_h, self.out_w, C, window, self.band_bytes)
     }
 
     fn rows(&self, y0: usize, mut out: &mut [u8], shared_mid: Option<&mut Vec<u8>>) {
@@ -7730,6 +7772,16 @@ impl KeptKernels {
         }
         dropped
     }
+
+    #[cfg(test)]
+    fn clear_for_test(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.sets = [const { None }; KEPT_SETS];
+        state.seen = [None; KEPT_SETS];
+    }
 }
 
 impl KeptState {
@@ -8173,25 +8225,256 @@ fn spread_grey(levels: &[u8], rgb: &mut [u8]) {
     }
 }
 
+fn pooled_kept_capacity(len: u64) -> u64 {
+    if len == 0 {
+        return 0;
+    }
+    let clamped = len.max(buffer_pool::SMALLEST as u64);
+    usize::try_from(clamped).map_or(clamped, |n| buffer_pool::allocation_capacity(n) as u64)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TargetPlan {
+    out_w: u32,
+    out_h: u32,
+    out_len: usize,
+    mid_len: usize,
+}
+
+/// Sized working-memory plan for one exact `uint8` bilinear call.
+#[derive(Clone, Debug)]
+pub(crate) struct ExactPlan<const N: usize> {
+    converts_to_rgb: bool,
+    mid_len: usize,
+    targets: [TargetPlan; N],
+    pub(crate) peak_bytes: u64,
+}
+
+impl<const N: usize> ExactPlan<N> {
+    pub(crate) fn for_image(image: &DynamicImage, targets: [(u32, u32); N]) -> Self {
+        Self::for_shape(
+            matches!(image, DynamicImage::ImageLuma8(_)),
+            matches!(image, DynamicImage::ImageRgb8(_)),
+            image.width(),
+            image.height(),
+            targets,
+        )
+    }
+
+    pub(crate) fn for_shape(
+        is_luma8: bool,
+        is_rgb8: bool,
+        in_w: u32,
+        in_h: u32,
+        targets: [(u32, u32); N],
+    ) -> Self {
+        let pixels = u64::from(in_w).saturating_mul(u64::from(in_h));
+        let converts_to_rgb = !(is_rgb8 || is_luma8 || pixels == 0);
+        let rgb_conv = if converts_to_rgb {
+            pixels.saturating_mul(3)
+        } else {
+            0
+        };
+        let planned = targets.map(|(w, h)| plan_target(in_w, in_h, w, h));
+        let mid_len = planned
+            .iter()
+            .map(|(tp, _, _)| tp.mid_len)
+            .max()
+            .unwrap_or(0);
+        let base = rgb_conv.saturating_add(pooled_kept_capacity(mid_len as u64));
+        let (mut prior, mut peak_bytes) = (0_u64, base);
+        for &(_, out_cap, t_peak) in &planned {
+            peak_bytes = peak_bytes.max(base.saturating_add(prior).saturating_add(t_peak));
+            prior = prior.saturating_add(out_cap);
+        }
+        Self {
+            converts_to_rgb,
+            mid_len,
+            targets: planned.map(|(tp, _, _)| tp),
+            peak_bytes,
+        }
+    }
+}
+
+fn plan_target(in_w: u32, in_h: u32, out_w: u32, out_h: u32) -> (TargetPlan, u64, u64) {
+    let (ow, oh) = (u64::from(out_w), u64::from(out_h));
+    let out_raw = ow.saturating_mul(oh).saturating_mul(3);
+    let out_len = usize::try_from(out_raw).unwrap_or(usize::MAX);
+    let same = (in_w, in_h) == (out_w, out_h);
+    let out_cap = if out_raw == 0 || same {
+        out_raw
+    } else {
+        pooled_kept_capacity(out_raw)
+    };
+    let mut tp = TargetPlan {
+        out_w,
+        out_h,
+        out_len,
+        mid_len: 0,
+    };
+    if out_raw == 0 || same || in_w == 0 || in_h == 0 {
+        return (tp, out_cap, out_cap);
+    }
+    let axis = |ins: u32, outs: u32| -> (u64, u64, usize) {
+        if ins == outs || ins == 0 || outs == 0 {
+            return (0, 0, 0);
+        }
+        let (b, w, s, r) =
+            fixed_kernel_capacities(ins as usize, outs as usize, PilResizeFilter::Bilinear);
+        let kept = (b as u64)
+            .saturating_mul(size_of::<(usize, usize)>() as u64)
+            .saturating_add((s as u64).saturating_mul(size_of::<usize>() as u64))
+            .saturating_add((w as u64).saturating_mul(4));
+        (kept, (w as u64).saturating_mul(8), r)
+    };
+    let (w_kept, w_temp, w_reach) = axis(in_w, out_w);
+    let (h_kept, h_temp, h_reach) = axis(in_h, out_h);
+    let w_pairs = if w_reach == 0 {
+        0
+    } else {
+        w_reach.max(1).next_multiple_of(4) / 2
+    };
+    let w_fours = if w_pairs > 0 && w_pairs / 2 <= SPLIT_FOURS_MAX_GROUPS {
+        (four_starts_len(out_w as usize) as u64).saturating_mul(8)
+    } else {
+        0
+    };
+    let w_split = ow
+        .saturating_mul(w_pairs as u64)
+        .saturating_mul(4)
+        .saturating_add((split_taps_wide_len(out_w as usize, w_pairs) as u64).saturating_mul(4))
+        .saturating_add(w_fours);
+    if in_w != out_w && in_h != out_h {
+        let rows = band_rows_for(in_h as usize, out_w as usize, 3, h_reach, PIL_BAND_BYTES) as u64;
+        tp.mid_len =
+            usize::try_from(rows.saturating_mul(ow).saturating_mul(3)).unwrap_or(usize::MAX);
+    }
+    let scratch_bytes = if w_pairs > 0 {
+        let reach_b = 12_u64
+            .saturating_mul((w_pairs / 2).saturating_sub(1) as u64)
+            .saturating_add(16);
+        u64::from(in_w)
+            .saturating_mul(3)
+            .min(reach_b)
+            .saturating_add(reach_b)
+            .saturating_mul(2)
+    } else {
+        0
+    };
+    let h_split_bytes = if h_reach > 0 {
+        let row_len = ow.saturating_mul(3);
+        let elems = if row_len < 32 {
+            row_len
+        } else {
+            oh.saturating_mul(h_reach.max(1).div_ceil(2) as u64)
+        };
+        elems.saturating_mul(4)
+    } else {
+        0
+    };
+    let p_ws = w_kept.saturating_add(w_split);
+    let peak = w_kept
+        .saturating_add(w_temp)
+        .max(p_ws)
+        .max(p_ws.saturating_add(h_kept).saturating_add(h_temp))
+        .max(
+            p_ws.saturating_add(h_kept)
+                .saturating_add(scratch_bytes)
+                .saturating_add(h_split_bytes),
+        );
+    let arc_bytes = size_of::<(AtomicUsize, AtomicUsize, ResampleKernels)>() as u64;
+    (
+        tp,
+        out_cap,
+        out_cap.saturating_add(peak).saturating_add(arc_bytes),
+    )
+}
+
 pub(crate) fn resize_bilinear_torch_aa_image<const N: usize>(
     image: &DynamicImage,
     targets: [(u32, u32); N],
 ) -> [Vec<u8>; N] {
+    let plan = ExactPlan::for_image(image, targets);
+    resize_bilinear_torch_aa_with_plan(image, &plan)
+}
+
+pub(crate) fn resize_bilinear_torch_aa_with_plan<const N: usize>(
+    image: &DynamicImage,
+    plan: &ExactPlan<N>,
+) -> [Vec<u8>; N] {
+    debug_assert!(
+        plan.peak_bytes >= plan.mid_len as u64,
+        "exact plan peak_bytes must cover the shared intermediate band"
+    );
     let (in_w, in_h) = image.dimensions();
     if let DynamicImage::ImageLuma8(grey) = image {
         let levels = &grey.as_raw()[..in_w as usize * in_h as usize];
         let kernel = (PilResizeFilter::Bilinear, KernelQuantization::TorchUint8);
-        return targets.map(|target| {
-            let resized =
-                resize_pil_bytes_in::<1>(levels, (in_w, in_h), target, kernel, Buffers::Pooled);
+        return plan.targets.map(|target| {
+            let resized = resize_pil_bytes_in::<1>(
+                levels,
+                (in_w, in_h),
+                (target.out_w, target.out_h),
+                kernel,
+                Buffers::Pooled,
+            );
             let mut rgb = buffer_pool::take(3 * resized.len());
             spread_grey(&resized, &mut rgb);
             buffer_pool::recycle(resized);
             rgb
         });
     }
-    let (_, _, rgb) = rgb_bytes(image);
-    targets.map(|(out_w, out_h)| resize_bilinear_torch_aa_rgb_bytes(&rgb, in_w, in_h, out_w, out_h))
+    let rgb = if plan.converts_to_rgb {
+        std::borrow::Cow::Owned(image.to_rgb8().into_raw())
+    } else {
+        rgb_bytes(image).2
+    };
+    let kernel = (PilResizeFilter::Bilinear, KernelQuantization::TorchUint8);
+    #[cfg(target_arch = "x86_64")]
+    let mut shared_mid = (plan.mid_len > 0).then(|| Buffers::Pooled.band(|| plan.mid_len));
+    let outputs = plan.targets.map(|target| {
+        if target.out_len == 0 {
+            return Vec::new();
+        }
+        if (in_w, in_h) == (target.out_w, target.out_h) {
+            return rgb.to_vec();
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut out = Buffers::Pooled.output(target.out_len);
+            let key = KernelKey::of::<3>(((in_w, in_h), (target.out_w, target.out_h)), kernel);
+            let (src_size, dst_size) = key.sides();
+            KEPT_KERNELS.with_kernels::<3, _>(&key, |kernels| {
+                let mid = shared_mid.as_mut().filter(|_| target.mid_len > 0);
+                kernels.resample_into_with_mid::<3>(
+                    &rgb,
+                    src_size,
+                    dst_size,
+                    Buffers::Pooled,
+                    mid,
+                    &mut out,
+                );
+            });
+            out
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (kernel, plan.mid_len, target.mid_len);
+            super::torch_resample::resize_rgb(
+                &rgb,
+                in_w as usize,
+                in_h as usize,
+                target.out_w as usize,
+                target.out_h as usize,
+                PilResizeFilter::Bilinear,
+            )
+        }
+    });
+    #[cfg(target_arch = "x86_64")]
+    if let Some(mid) = shared_mid {
+        Buffers::Pooled.release(mid);
+    }
+    outputs
 }
 
 const BILINEAR_TRAILS_ABOVE: u64 = 4_000_000;
@@ -14161,6 +14444,160 @@ mod tests {
         }
         #[cfg(not(target_arch = "x86_64"))]
         assert!(!WidthPass::runs_avx2_rows());
+    }
+
+    #[test]
+    fn exact_bilinear_peak_live_bytes_stay_within_plan() {
+        use image::{GrayAlphaImage, GrayImage, ImageBuffer, Rgb, RgbaImage};
+
+        use crate::{counting_alloc::ALL_HELD_BYTES, vision::execution};
+
+        #[cfg(target_arch = "x86_64")]
+        let on_avx2 = matches!(WidthArm::here(), WidthArm::Avx2);
+        #[cfg(not(target_arch = "x86_64"))]
+        let on_avx2 = false;
+
+        // Private pool + cleared KEPT_KERNELS + unique shapes isolate each case under parallel libtest.
+        static POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        fn run_case<const N: usize>(
+            on_avx2: bool,
+            label: &str,
+            img: &DynamicImage,
+            targets: [(u32, u32); N],
+            check_tight: bool,
+        ) {
+            let _ = POOL.trim_if_quiet() + POOL.trim_if_quiet();
+            KEPT_KERNELS.clear_for_test();
+            let (plan_peak, peak_all, lens_ok) = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        buffer_pool::with_pool(&POOL, || {
+                            execution::on_caller(|| {
+                                let plan = ExactPlan::for_image(img, targets);
+                                let [held, _] = ALL_HELD_BYTES.get();
+                                ALL_HELD_BYTES.set([held, held]);
+                                let outs = resize_bilinear_torch_aa_with_plan(img, &plan);
+                                let [_, peak] = ALL_HELD_BYTES.get();
+                                let ok = outs
+                                    .iter()
+                                    .zip(plan.targets.iter())
+                                    .all(|(buf, tp)| buf.len() == tp.out_len);
+                                drop(outs);
+                                (plan.peak_bytes, peak.saturating_sub(held) as u64, ok)
+                            })
+                        })
+                    })
+                    .join()
+                    .expect("counting thread")
+            });
+            assert!(lens_ok, "{label}: output byte lengths must match plan");
+            if on_avx2 && !matches!(img, DynamicImage::ImageLuma8(_)) {
+                let ratio = peak_all as f64 / plan_peak.max(1) as f64;
+                assert!(
+                    peak_all <= plan_peak,
+                    "{label}: measured peak {peak_all} > plan {plan_peak} (ratio {ratio:.4})"
+                );
+                if check_tight {
+                    assert!(
+                        ratio >= 0.90,
+                        "{label}: measured peak {peak_all} < 90% of plan {plan_peak} (ratio {ratio:.4})"
+                    );
+                }
+            }
+        }
+
+        run_case(
+            on_avx2,
+            "rgb8_168x300_eq_and_small",
+            &DynamicImage::ImageRgb8(RgbImage::new(168, 300)),
+            [(168, 300), (168, 168)],
+            true,
+        );
+        run_case(
+            on_avx2,
+            "rgb8_250x250_eq_only",
+            &DynamicImage::ImageRgb8(RgbImage::new(250, 250)),
+            [(250, 250)],
+            true,
+        );
+        run_case(
+            on_avx2,
+            "rgb8_100x100_1t",
+            &DynamicImage::ImageRgb8(RgbImage::new(100, 100)),
+            [(168, 168)],
+            true,
+        );
+        run_case(
+            on_avx2,
+            "rgb8_700x525_43",
+            &DynamicImage::ImageRgb8(RgbImage::new(700, 525)),
+            [(672, 504), (168, 168)],
+            true,
+        );
+        run_case(
+            on_avx2,
+            "rgba8_701x526",
+            &DynamicImage::ImageRgba8(RgbaImage::new(701, 526)),
+            [(672, 504), (168, 168)],
+            true,
+        );
+        run_case(
+            on_avx2,
+            "lumaa8_702x527",
+            &DynamicImage::ImageLumaA8(GrayAlphaImage::new(702, 527)),
+            [(672, 504), (168, 168)],
+            true,
+        );
+        run_case(
+            on_avx2,
+            "rgb16_101x101",
+            &DynamicImage::ImageRgb16(ImageBuffer::<Rgb<u16>, Vec<u16>>::new(101, 101)),
+            [(168, 168)],
+            true,
+        );
+        run_case(
+            on_avx2,
+            "rgb8_8x300_narrow_row",
+            &DynamicImage::ImageRgb8(RgbImage::new(8, 300)),
+            [(4, 168)],
+            true,
+        );
+        run_case(
+            on_avx2,
+            "rgb8_32x4096_scaled_tall",
+            &DynamicImage::ImageRgb8(RgbImage::new(32, 4096)),
+            [(21, 2688), (168, 168)],
+            false,
+        );
+        run_case(
+            on_avx2,
+            "rgb8_4096x32_scaled_wide",
+            &DynamicImage::ImageRgb8(RgbImage::new(4096, 32)),
+            [(2688, 21), (168, 168)],
+            false,
+        );
+        run_case(
+            on_avx2,
+            "luma8_300x200",
+            &DynamicImage::ImageLuma8(GrayImage::new(300, 200)),
+            [(168, 112)],
+            false,
+        );
+
+        // Plan accounting invariants (prior outputs, RGB conversion, shared mid, pool rounding).
+        let one = ExactPlan::for_shape(false, true, 4096, 2304, [(1344, 1008)]);
+        let two = ExactPlan::for_shape(false, true, 4096, 2304, [(1344, 1008), (1344, 1008)]);
+        assert!(two.peak_bytes > one.peak_bytes);
+        let rgba_one = ExactPlan::for_shape(false, false, 4096, 2304, [(1344, 1008)]);
+        assert_eq!(rgba_one.peak_bytes - one.peak_bytes, 4096 * 2304 * 3);
+        let no_mid = ExactPlan::for_shape(false, true, 1344, 2304, [(1344, 1008)]);
+        assert_eq!(no_mid.mid_len, 0);
+        assert!(one.mid_len > 0 && one.peak_bytes > no_mid.peak_bytes);
+        assert_eq!(
+            pooled_kept_capacity(64 * 64 * 3),
+            buffer_pool::SMALLEST as u64
+        );
+        assert_eq!(pooled_kept_capacity(336 * 336 * 3), 512 << 10);
     }
 
     fn pil_resample_horizontal<const C: usize>(

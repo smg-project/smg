@@ -62,6 +62,18 @@ pub use vision::{
 pub use wire_bytes::WireBytes;
 
 #[cfg(test)]
+#[expect(
+    dead_code,
+    reason = "lib unit tests use only Counting and ALL_HELD_BYTES from counting_alloc"
+)]
+#[path = "../tests/common/counting_alloc.rs"]
+pub(crate) mod counting_alloc;
+
+#[cfg(test)]
+#[global_allocator]
+static TEST_ALLOC: counting_alloc::Counting = counting_alloc::Counting;
+
+#[cfg(test)]
 pub(crate) mod test_support {
     use std::process::Command;
 
