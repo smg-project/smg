@@ -16,6 +16,39 @@ use tonic::Status;
 
 type Instant = tokio::time::Instant;
 
+pub(crate) const MAX_TIMING_MS: f64 = 86_400_000.0;
+const MAX_TIMING_DURATION: Duration = Duration::from_secs(86_400);
+
+pub(crate) fn check_nonneg_timing_ms(name: &str, value: f64) -> Result<f64, String> {
+    if value.is_finite() && (0.0..=MAX_TIMING_MS).contains(&value) {
+        Ok(value)
+    } else {
+        Err(format!(
+            "{name} must be a finite number from 0 to {MAX_TIMING_MS}, got {value}"
+        ))
+    }
+}
+
+pub(crate) fn check_signed_timing_ms(name: &str, value: f64) -> Result<f64, String> {
+    if value.is_finite() && (-MAX_TIMING_MS..=MAX_TIMING_MS).contains(&value) {
+        Ok(value)
+    } else {
+        Err(format!(
+            "{name} must be a finite number from -{MAX_TIMING_MS} to {MAX_TIMING_MS}, got {value}"
+        ))
+    }
+}
+
+fn ms_to_duration(ms: f64) -> Duration {
+    if ms.is_nan() || ms <= 0.0 {
+        return Duration::ZERO;
+    }
+    if ms >= MAX_TIMING_MS {
+        return MAX_TIMING_DURATION;
+    }
+    Duration::try_from_secs_f64(ms / 1000.0).unwrap_or(MAX_TIMING_DURATION)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum TimingModel {
     /// Prefill `a + b·T + c·T²` ms with `T` the uncached tokens of the pass; decode
@@ -202,15 +235,17 @@ impl Calibration {
     }
 
     pub(crate) fn from_value(v: &serde_json::Value) -> Result<Self, String> {
-        let poly = |keys: [&str; 3], names: [&str; 3]| -> Result<[f64; 3], String> {
-            let node = keys
+        let poly = |keys: [&'static str; 3],
+                    names: [&str; 3]|
+         -> Result<(&'static str, [f64; 3]), String> {
+            let (key, node) = keys
                 .iter()
-                .find_map(|k| v.get(*k))
+                .find_map(|&k| v.get(k).map(|node| (k, node)))
                 .ok_or_else(|| format!("missing {}", keys[0]))?;
             if let Some(arr) = node.as_array() {
                 let got: Vec<f64> = arr.iter().filter_map(serde_json::Value::as_f64).collect();
                 return match got.as_slice() {
-                    [a, b, c] => Ok([*a, *b, *c]),
+                    [a, b, c] => Ok((key, [*a, *b, *c])),
                     _ => Err(format!("{} needs three numbers", keys[0])),
                 };
             }
@@ -221,7 +256,7 @@ impl Calibration {
                     .and_then(serde_json::Value::as_f64)
                     .ok_or_else(|| format!("{} is missing {name}", keys[0]))?;
             }
-            Ok(out)
+            Ok((key, out))
         };
         let prefill_table = Self::table_of(v)?;
         let decode_table = Self::decode_table_of(v)?;
@@ -232,39 +267,57 @@ impl Calibration {
                     .to_string(),
             );
         }
-        let prefill_pass = v
+        let prefill_pass = match v
             .get("prefill_pass_ms")
-            .or_else(|| v.get("batched_prefill_ms"))
-            .and_then(|node| {
-                Some((
-                    node.get("intercept_ms")?.as_f64()?,
-                    node.get("ms_per_token")?.as_f64()?,
-                ))
-            });
-        let prefill = poly(
+            .map(|node| ("prefill_pass_ms", node))
+            .or_else(|| {
+                v.get("batched_prefill_ms")
+                    .map(|node| ("batched_prefill_ms", node))
+            }) {
+            None => None,
+            Some((key, node)) => match (
+                node.get("intercept_ms").and_then(serde_json::Value::as_f64),
+                node.get("ms_per_token").and_then(serde_json::Value::as_f64),
+            ) {
+                (Some(intercept), Some(per_token)) => Some((
+                    check_signed_timing_ms(&format!("{key}.intercept_ms"), intercept)?,
+                    check_nonneg_timing_ms(&format!("{key}.ms_per_token"), per_token)?,
+                )),
+                _ => {
+                    return Err(format!("{key} needs numeric intercept_ms and ms_per_token"));
+                }
+            },
+        };
+        let (prefill_key, prefill) = poly(
             ["prefill_fit_ms", "prefill_ms", "prefill"],
             ["a_ms", "b_ms_per_token", "c_ms_per_token2"],
         )
         .or_else(|_| poly(["prefill_ms", "prefill", "prefill_fit_ms"], ["a", "b", "c"]))
         .or_else(|e| {
             if prefill_table.is_some() {
-                Ok([0.0; 3])
+                Ok(("prefill", [0.0; 3]))
             } else {
                 Err(e)
             }
         })?;
+        for c in prefill {
+            check_signed_timing_ms(prefill_key, c)?;
+        }
         let decode_keys = ["decode_fit_vs_utilisation_ms", "decode_ms", "decode"];
-        let decode = poly(decode_keys, ["d_ms", "e_ms_per_u", "f_ms_per_u2"])
+        let (decode_key, decode) = poly(decode_keys, ["d_ms", "e_ms_per_u", "f_ms_per_u2"])
             .or_else(|_| poly(decode_keys, ["d", "e", "f"]))
             .or_else(|_| poly(decode_keys, ["a", "b", "c"]))
             .or_else(|e| {
                 let absent = decode_keys.iter().all(|k| v.get(*k).is_none());
                 if decode_table.is_some() && absent {
-                    Ok([0.0; 3])
+                    Ok(("decode", [0.0; 3]))
                 } else {
                     Err(e)
                 }
             })?;
+        for c in decode {
+            check_signed_timing_ms(decode_key, c)?;
+        }
         let block_size = v
             .get("block_size")
             .and_then(serde_json::Value::as_u64)
@@ -276,11 +329,21 @@ impl Calibration {
                 let blocks = v.get("kv_capacity_blocks")?.as_u64()?;
                 Some(blocks * u64::from(block_size?))
             });
-        let request_overhead_ms = v
+        let request_overhead_ms = match v
             .get("request_overhead_ms")
-            .or_else(|| v.get("per_request_overhead_ms"))
-            .and_then(serde_json::Value::as_f64)
-            .unwrap_or(0.0);
+            .map(|node| ("request_overhead_ms", node))
+            .or_else(|| {
+                v.get("per_request_overhead_ms")
+                    .map(|node| ("per_request_overhead_ms", node))
+            }) {
+            None => 0.0,
+            Some((key, node)) => {
+                let ms = node.as_f64().ok_or_else(|| {
+                    format!("{key} must be a finite number from 0 to {MAX_TIMING_MS}, got {node}")
+                })?;
+                check_nonneg_timing_ms(key, ms)?
+            }
+        };
         Ok(Self {
             prefill,
             decode,
@@ -313,9 +376,7 @@ impl Calibration {
             if !(batch.is_finite() && batch >= 1.0) {
                 return Err(format!("{KEY}[{i}] batch must be >= 1, got {batch}"));
             }
-            if !(ms.is_finite() && ms >= 0.0) {
-                return Err(format!("{KEY}[{i}] time must be >= 0, got {ms}"));
-            }
+            check_nonneg_timing_ms(&format!("{KEY}[{i}] time"), ms)?;
             points.push((batch, ms + 0.0));
         }
         if points.len() < 2 {
@@ -377,6 +438,9 @@ impl Calibration {
             }
         } else {
             return Ok(None);
+        }
+        for &(_, ms) in &points {
+            check_nonneg_timing_ms(key, ms)?;
         }
         if points.len() < 2 {
             return Ok(None);
@@ -878,6 +942,8 @@ enum EngineMsg {
         ack: oneshot::Sender<bool>,
     },
     RestartPublisher(oneshot::Sender<()>),
+    #[cfg(test)]
+    StopForTest,
 }
 
 #[derive(Clone, Debug)]
@@ -898,6 +964,12 @@ pub(crate) struct RequestRecord {
 fn fleet() -> &'static Mutex<Arc<Vec<Engine>>> {
     static FLEET: OnceLock<Mutex<Arc<Vec<Engine>>>> = OnceLock::new();
     FLEET.get_or_init(|| Mutex::new(Arc::new(Vec::new())))
+}
+
+static ORACLE_ONLY: OnceLock<Mutex<Arc<Vec<Engine>>>> = OnceLock::new();
+
+fn oracle_only() -> &'static Mutex<Arc<Vec<Engine>>> {
+    ORACLE_ONLY.get_or_init(|| Mutex::new(Arc::new(Vec::new())))
 }
 
 fn records() -> &'static Mutex<(u64, VecDeque<RequestRecord>)> {
@@ -1065,6 +1137,16 @@ fn fleet_shared() -> Arc<Vec<Engine>> {
     Arc::clone(&fleet().lock().unwrap_or_else(|p| p.into_inner()))
 }
 
+pub(crate) fn oracle_only_engines() -> Vec<Engine> {
+    oracle_only_shared().map_or_else(Vec::new, |list| list.to_vec())
+}
+
+fn oracle_only_shared() -> Option<Arc<Vec<Engine>>> {
+    ORACLE_ONLY
+        .get()
+        .map(|m| Arc::clone(&m.lock().unwrap_or_else(|p| p.into_inner())))
+}
+
 #[cfg(test)]
 thread_local! {
     static FLEET_HANDLES_CLONED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1159,6 +1241,13 @@ impl Engine {
         engine
     }
 
+    pub(crate) fn spawn_oracle_only(params: EngineParams, name: String) -> Engine {
+        let engine = Self::spawn_named(params, name, false);
+        let mut list = oracle_only().lock().unwrap_or_else(|p| p.into_inner());
+        Arc::make_mut(&mut list).push(engine.clone());
+        engine
+    }
+
     pub fn submit(&self, req: NewRequest) {
         self.submit_keyed_salted(req, None, None);
     }
@@ -1190,6 +1279,12 @@ impl Engine {
 
     pub(crate) fn retire_from_oracle(&self) {
         self.shared.oracle_retired.store(true, Ordering::Release);
+        if let Some(list) = ORACLE_ONLY.get() {
+            let mut guard = list.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.iter().any(|e| Arc::ptr_eq(&e.shared, &self.shared)) {
+                Arc::make_mut(&mut guard).retain(|e| !Arc::ptr_eq(&e.shared, &self.shared));
+            }
+        }
     }
 
     pub(crate) fn clock(&self) -> Instant {
@@ -1199,6 +1294,11 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn in_flight(&self) -> usize {
         self.shared.in_flight.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stop_for_test(&self) {
+        let _ = self.tx.send(EngineMsg::StopForTest);
     }
 
     pub fn reset(&self) {
@@ -1768,6 +1868,10 @@ async fn run(
     let mut schedule = PassSchedule::default();
     loop {
         while let Ok(msg) = rx.try_recv() {
+            #[cfg(test)]
+            if matches!(msg, EngineMsg::StopForTest) {
+                return;
+            }
             handle_msg(&mut state, &shared, &params, msg);
         }
         if state.is_idle() {
@@ -1777,6 +1881,10 @@ async fn run(
                 Some(msg) => msg,
                 None => return, // all handles dropped
             };
+            #[cfg(test)]
+            if matches!(msg, EngineMsg::StopForTest) {
+                return;
+            }
             schedule.arm(tokio::time::Instant::now());
             handle_msg(&mut state, &shared, &params, msg);
             continue;
@@ -1786,7 +1894,13 @@ async fn run(
             tokio::select! {
                 () = shared.resume.notified() => {}
                 msg = rx.recv() => match msg {
-                    Some(msg) => handle_msg(&mut state, &shared, &params, msg),
+                    Some(msg) => {
+                        #[cfg(test)]
+                        if matches!(msg, EngineMsg::StopForTest) {
+                            return;
+                        }
+                        handle_msg(&mut state, &shared, &params, msg);
+                    }
                     None => return,
                 },
             }
@@ -1857,7 +1971,7 @@ async fn run(
             release_kv_batch(&shared, batch, step.spans);
         }
         if params.request_overhead_ms > 0.0 {
-            let overhead = Duration::from_secs_f64(params.request_overhead_ms / 1000.0);
+            let overhead = ms_to_duration(params.request_overhead_ms);
             let at = Instant::now() + overhead;
             state.deliver_sends(step.sends, |tx, mut ev| {
                 ev.shift_scheduling(overhead);
@@ -2000,8 +2114,11 @@ fn arrival_oracle_tokens(
     let mut own_local: Option<usize> = None;
     let mut other_classes: Vec<((u32, usize, bool), usize)> = Vec::new();
     let fleet = fleet_shared();
+    let extra = oracle_only_shared();
+    let extra_slice = extra.as_deref().map_or(&[][..], Vec::as_slice);
     for engine in fleet
         .iter()
+        .chain(extra_slice.iter())
         .map(|e| e.shared.as_ref())
         .filter(|e| !e.oracle_retired.load(Ordering::Acquire))
         .chain(std::iter::once(shared))
@@ -2168,6 +2285,8 @@ fn handle_msg(
             shared.kv_incarnation.store(next, Ordering::Release);
             let _ = ack.send(());
         }
+        #[cfg(test)]
+        EngineMsg::StopForTest => {}
     }
 }
 
@@ -3185,11 +3304,11 @@ impl SchedulerState {
             p.decode_reference_tokens.unwrap_or(p.kv_capacity_tokens),
         ) * p.pass_time_scale;
         let restore_ms = f64::from(restored_tokens) * p.global_l3_ms_per_token;
-        let mut secs = (prefill_ms + decode_ms + restore_ms) / 1000.0;
-        if secs <= 0.0 && !self.is_idle() {
-            secs = 0.001; // never busy-spin while work remains
+        let mut duration = ms_to_duration(prefill_ms + decode_ms + restore_ms);
+        if duration.is_zero() && !self.is_idle() {
+            duration = Duration::from_millis(1); // never busy-spin while work remains
         }
-        let duration = Duration::from_secs_f64(secs.max(0.0));
+        let secs = duration.as_secs_f64();
         let throughput_sample = if secs > 0.0 && decode_tokens > 0 {
             f64::from(decode_tokens) / secs
         } else {
@@ -3197,7 +3316,7 @@ impl SchedulerState {
         };
         self.gen_tp_ewma = ewma(self.gen_tp_ewma, throughput_sample, 0.3);
         let prefill_sample = (prefill_tokens > 0 && prefill_ms > 0.0)
-            .then(|| f64::from(prefill_tokens) / (prefill_ms / 1000.0));
+            .then(|| f64::from(prefill_tokens) / (prefill_ms.min(MAX_TIMING_MS) / 1000.0));
 
         let batch = self.build_kv_batch(kv, p);
         // Reconcile against the post-pass pool so a key inserted and evicted in
@@ -5788,6 +5907,25 @@ mod tests {
         assert!(is_cleared(&second_clear.batch.events[0]));
     }
 
+    #[tokio::test]
+    async fn spawn_oracle_only_is_listed_until_retire_from_oracle_removes_it() {
+        let engine =
+            Engine::spawn_oracle_only(EngineParams::default(), "zmq:unit-oracle-prune".to_string());
+        assert!(
+            oracle_only_engines()
+                .iter()
+                .any(|e| Arc::ptr_eq(&e.shared, &engine.shared)),
+            "live oracle-only engine must appear in oracle_only_engines"
+        );
+        engine.retire_from_oracle();
+        assert!(
+            oracle_only_engines()
+                .iter()
+                .all(|e| !Arc::ptr_eq(&e.shared, &engine.shared)),
+            "retire_from_oracle must remove the engine from oracle_only_engines"
+        );
+    }
+
     #[test]
     fn admitted_records_carry_cached_and_oracle_tokens() {
         let p = EngineParams::default();
@@ -7658,6 +7796,161 @@ mod tests {
     }
 
     #[test]
+    fn calibration_refuses_timing_fields_outside_bounds() {
+        let load = |raw: &str| Calibration::from_value(&serde_json::from_str(raw).unwrap());
+        for raw in [
+            r#"{"prefill":[-86400000,0,86400000],"decode":[-86400000,0,86400000],"request_overhead_ms":0}"#,
+            r#"{"prefill":[0,0,0],"decode":[0,0,0],"request_overhead_ms":86400000}"#,
+            r#"{"prefill_table_ms":[[1,0],[16,86400000]],"prefill_pass_ms":{"intercept_ms":-86400000,"ms_per_token":86400000},"decode_table_vs_batch_ms":[[1,0],[8,86400000]],"per_request_overhead_ms":86400000}"#,
+            r#"{"prefill_points":[{"tokens":1,"ms":0},{"tokens":16,"ms":86400000}],"batched_prefill_ms":{"intercept_ms":86400000,"ms_per_token":0},"decode":[1,0,0]}"#,
+            r#"{"prefill_points_ms":{"1":0,"16":{"median_ms":86400000}},"decode":[1,0,0]}"#,
+        ] {
+            load(raw).unwrap_or_else(|e| panic!("edge {raw} rejected: {e}"));
+        }
+        let fit = crate::calibrate::fit_calibration(&crate::calibrate::Measurements {
+            prefill: vec![(128.0, 20.0), (1024.0, 60.0)],
+            batched_prefill: vec![(2048.0, 75.0), (4096.0, 175.0)],
+            ..Default::default()
+        })
+        .expect("fit calibration with convex batched prefill");
+        let round_trip =
+            Calibration::from_value(&fit.json).expect("loader accepts negative fitted intercept");
+        let (intercept, per_token) = round_trip.prefill_pass.expect("fitted pass form loaded");
+        assert!(
+            (intercept + 25.0).abs() < 1e-9 && (per_token - 100.0 / 2048.0).abs() < 1e-12,
+            "got ({intercept}, {per_token})"
+        );
+        let refuse = |key: &str, reason: &str, raw: &str| {
+            let err = load(raw).expect_err(raw);
+            assert!(
+                err.contains(key) && err.contains(reason),
+                "{raw}: want {key:?} and {reason:?}, got {err}"
+            );
+        };
+        let signed = "from -86400000 to 86400000";
+        let nonneg = "from 0 to 86400000";
+        let pass_need = "needs numeric intercept_ms and ms_per_token";
+        let p_ok = r#""prefill":[1,0,0]"#;
+        let d_ok = r#""decode":[1,0,0]"#;
+        let t_ok = r#""prefill_table_ms":[[1,10],[16,20]]"#;
+        refuse(
+            "prefill",
+            signed,
+            &format!(r#"{{"prefill":[86400001,0,0],{d_ok}}}"#),
+        );
+        refuse(
+            "prefill",
+            signed,
+            &format!(r#"{{"prefill":[0,-86400001,0],{d_ok}}}"#),
+        );
+        refuse(
+            "prefill_ms",
+            signed,
+            &format!(r#"{{{t_ok},"prefill_ms":[1e30,0,0],{d_ok}}}"#),
+        );
+        refuse(
+            "decode",
+            signed,
+            &format!(r#"{{{p_ok},"decode":[0,0,86400001]}}"#),
+        );
+        refuse(
+            "decode_fit_vs_utilisation_ms",
+            signed,
+            &format!(
+                r#"{{{p_ok},"decode_fit_vs_utilisation_ms":{{"d_ms":-86400001,"e_ms_per_u":0,"f_ms_per_u2":0}}}}"#
+            ),
+        );
+        refuse(
+            "prefill_table_ms",
+            nonneg,
+            &format!(r#"{{"prefill_table_ms":[[1,-1],[16,20]],{d_ok}}}"#),
+        );
+        refuse(
+            "prefill_table_ms",
+            nonneg,
+            &format!(r#"{{"prefill_table_ms":[[1,10],[16,86400001]],{d_ok}}}"#),
+        );
+        refuse(
+            "prefill_points",
+            nonneg,
+            &format!(
+                r#"{{"prefill_points":[{{"tokens":1,"ms":86400001}},{{"tokens":16,"ms":20}}],{d_ok}}}"#
+            ),
+        );
+        refuse(
+            "prefill_points_ms",
+            nonneg,
+            &format!(r#"{{"prefill_points_ms":{{"1":-0.5,"16":20}},{d_ok}}}"#),
+        );
+        refuse(
+            "prefill_pass_ms.intercept_ms",
+            signed,
+            &format!(
+                r#"{{{t_ok},"prefill_pass_ms":{{"intercept_ms":-86400001,"ms_per_token":0.01}},{d_ok}}}"#
+            ),
+        );
+        refuse(
+            "prefill_pass_ms.ms_per_token",
+            nonneg,
+            &format!(
+                r#"{{{t_ok},"prefill_pass_ms":{{"intercept_ms":10,"ms_per_token":-0.01}},{d_ok}}}"#
+            ),
+        );
+        refuse(
+            "prefill_pass_ms.ms_per_token",
+            nonneg,
+            &format!(
+                r#"{{{t_ok},"prefill_pass_ms":{{"intercept_ms":10,"ms_per_token":86400001}},{d_ok}}}"#
+            ),
+        );
+        refuse(
+            "batched_prefill_ms.intercept_ms",
+            signed,
+            &format!(
+                r#"{{{t_ok},"batched_prefill_ms":{{"intercept_ms":86400001,"ms_per_token":0.01}},{d_ok}}}"#
+            ),
+        );
+        for key in ["prefill_pass_ms", "batched_prefill_ms"] {
+            for malformed in [
+                r#"{"intercept_ms":10}"#,
+                r#"{"intercept_ms":10,"ms_per_tok":0.01}"#,
+                r#"{"intercept_ms":"10","ms_per_token":0.01}"#,
+                r#"{"intercept_ms":10,"ms_per_token":"0.01"}"#,
+                r#"{"intercept_ms":null,"ms_per_token":0.01}"#,
+                r#"{"intercept_ms":86400001,"ms_per_token":null}"#,
+            ] {
+                refuse(
+                    key,
+                    pass_need,
+                    &format!(r#"{{{t_ok},"{key}":{malformed},{d_ok}}}"#),
+                );
+            }
+        }
+        refuse(
+            "decode_table_vs_batch_ms",
+            nonneg,
+            &format!(r#"{{{t_ok},"decode_table_vs_batch_ms":[[1,6],[8,86400001]]}}"#),
+        );
+        refuse(
+            "decode_table_vs_batch_ms",
+            nonneg,
+            &format!(r#"{{{t_ok},"decode_table_vs_batch_ms":[[1,1e30],[8,7]]}}"#),
+        );
+        for bad in ["-1", "86400001", "1e30", r#""fast""#, "null"] {
+            refuse(
+                "request_overhead_ms",
+                nonneg,
+                &format!(r#"{{{p_ok},{d_ok},"request_overhead_ms":{bad}}}"#),
+            );
+        }
+        refuse(
+            "per_request_overhead_ms",
+            nonneg,
+            &format!(r#"{{{p_ok},{d_ok},"per_request_overhead_ms":"fast"}}"#),
+        );
+    }
+
+    #[test]
     fn calibrated_decode_table_interpolates_extrapolates_and_ignores_utilisation() {
         let model = TimingModel::Calibrated {
             table: vec![(1.0, 20.0), (1024.0, 70.0)],
@@ -7936,6 +8229,118 @@ mod tests {
         assert!(
             itl_slow.abs_diff(itl_quick) <= Duration::from_millis(1),
             "and not to the inter-token gap: {itl_quick:?} vs {itl_slow:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn extreme_pass_time_and_overhead_cap_without_panicking_and_nan_does_not_spin() {
+        async fn serve_one(engine: &Engine, id: &str, max_new: u32) -> (usize, Duration) {
+            let (r, mut rx) = req(id, vec![1; 16], max_new);
+            let t0 = Instant::now();
+            engine.submit(r);
+            let mut tokens = 0usize;
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    GenEvent::Token { .. } => tokens += 1,
+                    GenEvent::Done { .. } => return (tokens, t0.elapsed()),
+                }
+            }
+            panic!("engine closed channel before Done for {id}");
+        }
+
+        const CAP: Duration = Duration::from_secs(86_400);
+        assert_eq!(MAX_TIMING_DURATION, CAP);
+        assert_eq!(
+            MAX_TIMING_DURATION,
+            Duration::from_secs_f64(MAX_TIMING_MS / 1000.0)
+        );
+
+        for bad in [1e30, 1e22, f64::INFINITY] {
+            let pass_engine = Engine::spawn(EngineParams {
+                timing: TimingModel::Linear {
+                    prefill_tps: 1e9,
+                    decode_base_ms: bad,
+                    decode_per_req_ms: 0.0,
+                },
+                ..Default::default()
+            });
+            let (t1, d1) = serve_one(&pass_engine, "pass-1", 2).await;
+            assert_eq!(t1, 2);
+            assert!(
+                d1 >= CAP && d1 <= CAP + Duration::from_secs(1),
+                "pass time {bad} capped to 24h: got {d1:?}"
+            );
+            let (t2, d2) = serve_one(&pass_engine, "pass-2", 2).await;
+            assert_eq!(t2, 2);
+            assert!(d2 >= CAP, "second request served: {d2:?}");
+
+            let overhead_engine = Engine::spawn(EngineParams {
+                timing: TimingModel::Linear {
+                    prefill_tps: 1e9,
+                    decode_base_ms: 0.0,
+                    decode_per_req_ms: 0.0,
+                },
+                request_overhead_ms: bad,
+                ..Default::default()
+            });
+            let (o1, od1) = serve_one(&overhead_engine, "oh-1", 1).await;
+            assert_eq!(o1, 1);
+            assert!(
+                od1 >= CAP && od1 <= CAP + Duration::from_secs(1),
+                "overhead {bad} capped to 24h: got {od1:?}"
+            );
+            let (o2, od2) = serve_one(&overhead_engine, "oh-2", 1).await;
+            assert_eq!(o2, 1);
+            assert!(od2 >= CAP, "second request served: {od2:?}");
+        }
+
+        for floor_ms in [f64::NAN, -50.0] {
+            let floor_engine = Engine::spawn(EngineParams {
+                timing: TimingModel::Linear {
+                    prefill_tps: 1e9,
+                    decode_base_ms: floor_ms,
+                    decode_per_req_ms: 0.0,
+                },
+                request_overhead_ms: floor_ms,
+                ..Default::default()
+            });
+            // 11 tokens = 10 non-idle passes (1 ms floor each) + 1 final idle pass.
+            let (tokens, elapsed) = serve_one(&floor_engine, "floor", 11).await;
+            assert_eq!(tokens, 11);
+            assert!(
+                elapsed >= Duration::from_millis(10) && elapsed < Duration::from_secs(1),
+                "{floor_ms} pass keeps 1 ms floor and overhead adds no wait: got {elapsed:?}"
+            );
+        }
+
+        let capped_prefill = Engine::spawn(EngineParams {
+            timing: TimingModel::Polynomial {
+                prefill: [0.0, 86_400_000.0, 0.0],
+                decode: [0.0, 0.0, 0.0],
+            },
+            prefix_cache: false,
+            ..Default::default()
+        });
+        let (r, mut rx) = req("prefill-cap", vec![1, 2], 1);
+        let t0 = Instant::now();
+        capped_prefill.submit(r);
+        while let Some(ev) = rx.recv().await {
+            if matches!(ev, GenEvent::Done { .. }) {
+                break;
+            }
+        }
+        let prefill_elapsed = t0.elapsed();
+        assert!(
+            prefill_elapsed >= CAP && prefill_elapsed <= CAP + Duration::from_secs(1),
+            "48 h prefill pass capped to 24 h: got {prefill_elapsed:?}"
+        );
+        let rate = capped_prefill
+            .load_truth()
+            .prefill_throughput
+            .expect("prefill throughput sample reported");
+        assert!(
+            (rate - 2.0 / 86_400.0).abs() < 1e-12,
+            "capped prefill sample should match scheduled 24 h duration: got {rate}"
         );
     }
 

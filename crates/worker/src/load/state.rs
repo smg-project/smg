@@ -312,6 +312,7 @@ pub(super) struct Reading {
     /// instants (`None` when all current ranks are idle or the reading was not built `Live`).
     retention_at: Option<Instant>,
     placeholder_waiting: bool,
+    prefill_pending: bool,
     replayed: bool,
     decode_slot: Option<NonZeroU32>,
     decode_mean: Option<DecodeMeanSample>,
@@ -336,9 +337,9 @@ impl Reading {
         // A gateway rollup can hold a whole fleet. Classify it once before publication.
         let has_pushed = load.source == LoadReportSource::Events;
         let mut window = WindowAccumulator::default();
-        let (busy_at, n, lo, has_ph, has_wait) = load.current_ranks().fold(
-            (None, 0, None, false, false),
-            |(busy_at, n, lo, has_ph, has_wait), r| {
+        let (busy_at, n, lo, has_ph, has_wait, prefill_pending) = load.current_ranks().fold(
+            (None, 0, None, false, false, false),
+            |(busy_at, n, lo, has_ph, has_wait, has_pp), r| {
                 let at = r.sampled_at.unwrap_or(sampled_at);
                 let busy_at = if r.num_running_reqs > 0 || r.num_waiting_reqs > 0 {
                     Some(busy_at.map_or(at, |p: Instant| p.max(at)))
@@ -354,6 +355,7 @@ impl Reading {
                     Some(lo.map_or(at, |p: Instant| p.min(at))),
                     has_ph || r.is_placeholder,
                     has_wait || wait,
+                    has_pp || r.prefill_pending_tokens.is_some(),
                 )
             },
         );
@@ -432,6 +434,7 @@ impl Reading {
             state,
             retention_at,
             placeholder_waiting,
+            prefill_pending,
             replayed: false,
             decode_slot: None,
             decode_mean: None,
@@ -713,6 +716,12 @@ impl LoadEntry {
         self.sample
             .as_ref()
             .is_some_and(|s| s.scored() && s.placeholder_waiting)
+    }
+
+    fn has_prefill_pending(&self) -> bool {
+        self.sample
+            .as_ref()
+            .is_some_and(|s| s.scored() && s.prefill_pending)
     }
 }
 
@@ -1220,6 +1229,7 @@ pub struct LoadSnapshot {
     scored_rows: ScoredRows,
     counts: DecodeCounts,
     placeholder_waiting: usize,
+    prefill_pending: usize,
     baselines: LocalBaselines,
     latest_complete_at: Option<Instant>,
     stream: u64,
@@ -1397,6 +1407,12 @@ impl LoadSnapshot {
     #[inline]
     pub fn has_placeholder_waiting(&self) -> bool {
         self.placeholder_waiting > 0
+    }
+
+    /// Whether a current rank of any scored report carries `prefill_pending_tokens`.
+    #[inline]
+    pub fn has_prefill_pending(&self) -> bool {
+        self.prefill_pending > 0
     }
 
     fn decode_bucket(&self, model: &str) -> Option<&DecodeModelTotals> {
@@ -1737,6 +1753,7 @@ impl LoadSnapshot {
         let publication = next_publication();
         let mut counts = DecodeCounts::default();
         let mut placeholder_waiting = 0usize;
+        let mut prefill_pending = 0usize;
         let mut baselines = LocalBaselines::default();
         let mut scored_rows = ScoredRows::default();
         let mut latest_complete_at = None;
@@ -1783,6 +1800,7 @@ impl LoadSnapshot {
                 };
                 sync_scored_row(&mut scored_rows, &entry);
                 placeholder_waiting += usize::from(entry.has_placeholder_waiting());
+                prefill_pending += usize::from(entry.has_prefill_pending());
                 advance_complete(&mut latest_complete_at, entry.sample.as_ref());
                 (Arc::<str>::from(url.as_str()), entry)
             })
@@ -1793,6 +1811,7 @@ impl LoadSnapshot {
             scored_rows,
             counts,
             placeholder_waiting,
+            prefill_pending,
             baselines,
             latest_complete_at,
             ..Self::default()
@@ -1842,6 +1861,7 @@ impl TestFeed {
         let publication = next_publication();
         let mut counts = DecodeCounts::default();
         let mut placeholder_waiting = 0usize;
+        let mut prefill_pending = 0usize;
         let mut scored_rows = ScoredRows::default();
         let mut latest_complete_at = None;
         let entries = loads
@@ -1861,6 +1881,7 @@ impl TestFeed {
                 };
                 sync_scored_row(&mut scored_rows, &entry);
                 placeholder_waiting += usize::from(entry.has_placeholder_waiting());
+                prefill_pending += usize::from(entry.has_prefill_pending());
                 advance_complete(&mut latest_complete_at, entry.sample.as_ref());
                 (Arc::<str>::from(url.as_str()), entry)
             })
@@ -1870,6 +1891,7 @@ impl TestFeed {
             scored_rows,
             counts,
             placeholder_waiting,
+            prefill_pending,
             latest_complete_at,
             ..LoadSnapshot::default()
         });
@@ -1910,6 +1932,7 @@ impl TestFeed {
                 )
             });
         let mut placeholder_waiting = 0usize;
+        let mut prefill_pending = 0usize;
         let mut scored_rows = ScoredRows::default();
         let mut latest_complete_at = None;
         let entries = reported
@@ -1924,6 +1947,7 @@ impl TestFeed {
                 };
                 sync_scored_row(&mut scored_rows, &entry);
                 placeholder_waiting += usize::from(entry.has_placeholder_waiting());
+                prefill_pending += usize::from(entry.has_prefill_pending());
                 advance_complete(&mut latest_complete_at, entry.sample.as_ref());
                 (Arc::<str>::from(url), entry)
             })
@@ -1932,6 +1956,7 @@ impl TestFeed {
             entries,
             scored_rows,
             placeholder_waiting,
+            prefill_pending,
             latest_complete_at,
             ..LoadSnapshot::default()
         });
@@ -1953,6 +1978,7 @@ impl TestFeed {
         let published_at = tokio::time::Instant::now().into_std();
         let publication = next_publication();
         let mut placeholder_waiting = 0usize;
+        let mut prefill_pending = 0usize;
         let mut counts = DecodeCounts::default();
         let mut baselines = LocalBaselines::default();
         let mut scored_rows = ScoredRows::default();
@@ -1988,6 +2014,7 @@ impl TestFeed {
                 };
                 sync_scored_row(&mut scored_rows, &entry);
                 placeholder_waiting += usize::from(entry.has_placeholder_waiting());
+                prefill_pending += usize::from(entry.has_prefill_pending());
                 advance_complete(&mut latest_complete_at, entry.sample.as_ref());
                 (Arc::<str>::from(url.as_str()), entry)
             })
@@ -1997,6 +2024,7 @@ impl TestFeed {
             scored_rows,
             counts,
             placeholder_waiting,
+            prefill_pending,
             baselines,
             latest_complete_at,
             ..LoadSnapshot::default()
@@ -2244,11 +2272,14 @@ impl<G: Generation> LoadState<G> {
                         {
                             let was_scored = old.is_scored();
                             let was_ph = old.has_placeholder_waiting();
+                            let was_pp = old.has_prefill_pending();
                             let key = snapshot.entries.key(url);
                             if let Some(slot) = snapshot.entries.get_mut(url) {
                                 if slot.sample.as_mut().is_some_and(|s| s.retain(Some(now))) {
                                     snapshot.placeholder_waiting -=
                                         usize::from(was_ph && !slot.has_placeholder_waiting());
+                                    snapshot.prefill_pending -=
+                                        usize::from(was_pp && !slot.has_prefill_pending());
                                     if was_scored && !slot.is_scored() {
                                         if let Some(sample) = slot.sample.as_mut() {
                                             snapshot.counts.retire_mean(sample);
@@ -2270,6 +2301,7 @@ impl<G: Generation> LoadState<G> {
                             snapshot.counts.remove(old);
                             snapshot.placeholder_waiting -=
                                 usize::from(old.has_placeholder_waiting());
+                            snapshot.prefill_pending -= usize::from(old.has_prefill_pending());
                             snapshot.baselines.remove(old);
                             snapshot.scored_rows.clear(old.key.slot());
                             snapshot.entries.remove(url);
@@ -2297,17 +2329,20 @@ impl<G: Generation> LoadState<G> {
             };
             advance_complete(&mut snapshot.latest_complete_at, entry.sample.as_ref());
             let now_placeholder = entry.has_placeholder_waiting();
+            let now_prefill_pending = entry.has_prefill_pending();
             sync_scored_row(&mut snapshot.scored_rows, &entry);
             let mut was_scored = false;
             snapshot.entries.upsert(url, entry, |old| {
                 snapshot.counts.remove(old);
                 snapshot.placeholder_waiting -= usize::from(old.has_placeholder_waiting());
+                snapshot.prefill_pending -= usize::from(old.has_prefill_pending());
                 if old.sample.as_ref().and_then(|s| s.baseline_slot) != kept_baseline_slot {
                     snapshot.baselines.remove(old);
                 }
                 was_scored = old.is_scored();
             });
             snapshot.placeholder_waiting += usize::from(now_placeholder);
+            snapshot.prefill_pending += usize::from(now_prefill_pending);
             if let Some(key) = snapshot.entries.key(url) {
                 if now_scored || was_scored {
                     touched.push(Arc::clone(&key));
@@ -2407,12 +2442,14 @@ impl<G: Generation> LoadState<G> {
                 }
                 let was_scored = entry.is_scored();
                 let was_placeholder = entry.has_placeholder_waiting();
+                let was_prefill_pending = entry.has_prefill_pending();
                 if let Some(key) = snapshot.entries.key(url) {
                     snapshot.counts.remove(entry);
                     snapshot.baselines.remove(entry);
                     snapshot.scored_rows.clear(entry.key.slot());
                     if snapshot.entries.remove(url) {
                         snapshot.placeholder_waiting -= usize::from(was_placeholder);
+                        snapshot.prefill_pending -= usize::from(was_prefill_pending);
                         if was_scored {
                             cleared.push(Arc::clone(&key));
                         }
@@ -2441,9 +2478,12 @@ impl<G: Generation> LoadState<G> {
                 if current {
                     let was_scored = entry.is_scored();
                     let was_ph = entry.has_placeholder_waiting();
+                    let was_pp = entry.has_prefill_pending();
                     if entry.sample.as_mut().is_some_and(|s| s.retain(None)) {
                         snapshot.placeholder_waiting -=
                             usize::from(was_ph && !entry.has_placeholder_waiting());
+                        snapshot.prefill_pending -=
+                            usize::from(was_pp && !entry.has_prefill_pending());
                         if was_scored && !entry.is_scored() {
                             if let Some(sample) = entry.sample.as_mut() {
                                 snapshot.counts.retire_mean(sample);
@@ -2456,6 +2496,7 @@ impl<G: Generation> LoadState<G> {
                 } else {
                     snapshot.counts.remove(entry);
                     snapshot.placeholder_waiting -= usize::from(entry.has_placeholder_waiting());
+                    snapshot.prefill_pending -= usize::from(entry.has_prefill_pending());
                     snapshot.baselines.remove(entry);
                     snapshot.scored_rows.clear(entry.key.slot());
                     if entry.is_scored() {
@@ -2488,6 +2529,7 @@ impl<G: Generation> LoadState<G> {
                 snapshot.scored_rows = ScoredRows::default();
                 snapshot.counts = DecodeCounts::default();
                 snapshot.placeholder_waiting = 0;
+                snapshot.prefill_pending = 0;
                 snapshot.baselines = LocalBaselines::default();
                 snapshot.latest_complete_at = None;
                 changed.record_all();
@@ -2609,6 +2651,7 @@ fn same_published_push(old: &Reading, new: &Reading) -> bool {
                         && o.num_running_reqs == n.num_running_reqs
                         && o.num_waiting_reqs == n.num_waiting_reqs
                         && o.num_waiting_uncached_tokens == n.num_waiting_uncached_tokens
+                        && o.prefill_pending_tokens == n.prefill_pending_tokens
                         && o.max_running_requests == n.max_running_requests
                 })
         })

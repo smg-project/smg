@@ -55,7 +55,7 @@ def test_server_info_carries_where_the_engine_starts_a_grammar(
 
 def test_server_info_carries_the_structural_tag_vocabulary(tokenspeed_servicer_mod, monkeypatch):
     labels = tokenspeed_servicer_mod.grammar_backend_entry.__globals__
-    # An xgrammar before 0.1.33 takes the older structural-tag nodes alone, so
+    # An xgrammar before 0.1.34 takes the older structural-tag spelling, so
     # the Router spells this worker's tags in the older vocabulary.
     monkeypatch.setitem(labels, "installed_xgrammar_version", lambda: "0.1.32")
     older = _server_info(
