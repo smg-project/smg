@@ -6,32 +6,41 @@ stop strings, a piece of its schema, the URL of its media.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import traceback
 from collections.abc import Iterator
 
 
 def log_failure(
-    logger: logging.Logger, level: int, line: str, *args: object, exc: BaseException
+    logger: logging.Logger,
+    level: int,
+    line: str,
+    *args: object,
+    exc: BaseException,
+    stack: bool = False,
 ) -> None:
     """Log ``line % args`` with the class of ``exc``, the classes it was raised
-    from and the length of its text, and from ERROR up their stacks. The text
-    itself is logged at DEBUG."""
+    from and the length of its text, and from ERROR up or with `stack` their
+    stacks. The text itself is logged at DEBUG."""
     chain = list(raised_from(exc))
     classes = " from ".join(type(raised).__name__ for raised in chain)
     stacks = ""
-    if level >= logging.ERROR:
+    if stack or level >= logging.ERROR:
         stacks = "".join(
             f"\nTraceback (most recent call last):\n"
             f"{''.join(traceback.format_tb(raised.__traceback__))}{type(raised).__name__}"
             for raised in reversed(chain)
         )
+    length: object = "?"
+    with contextlib.suppress(Exception):  # its `__str__` can raise
+        length = len(str(exc))
     logger.log(
         level,
-        f"{line}: %s, message of %d characters%s",
+        f"{line}: %s, message of %s characters%s",
         *args,
         classes,
-        len(str(exc)),
+        length,
         stacks,
         stacklevel=2,
     )

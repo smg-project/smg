@@ -43,6 +43,14 @@ def test_an_error_line_keeps_the_stacks_of_the_exception_and_of_its_cause(caplog
     assert "in the_engine" in shown and shown.count("Traceback") == 2
 
 
+def test_an_exception_whose_text_cannot_be_read_still_gets_its_line(caplog):
+    class Unreadable(Exception):
+        __str__ = None
+
+    log_failure(logging.getLogger(), logging.WARNING, "Request failed", exc=Unreadable())
+    assert "Request failed: Unreadable, message of ? characters" in caplog.text
+
+
 @pytest.mark.parametrize("error", [ValueError, RuntimeError])
 def test_a_failed_sglang_request_is_quoted_at_debug_alone(servicer, caplog, error):  # noqa: F811
     servicer._convert_generate_request = servicer._convert_embed_request = _raises(error)
@@ -77,7 +85,8 @@ def test_a_failed_vllm_request_is_quoted_at_debug_alone(monkeypatch, caplog, err
     engine.notify_kv_transfer_request_rejected.side_effect = ConnectionError
     failing = vllm._servicer(monkeypatch, engine)
     asyncio.run(vllm._drive_to_the_end(failing, vllm._decode_request()))
-    assert f"{error.__name__}, message of 21 characters" in lines_above_debug(caplog)
+    shown = lines_above_debug(caplog)
+    assert f"{error.__name__}, message of 21 characters" in shown and "Traceback" in shown
 
 
 def _raises(error):

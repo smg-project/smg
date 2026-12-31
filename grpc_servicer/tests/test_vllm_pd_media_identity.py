@@ -243,7 +243,7 @@ async def test_an_identity_that_cannot_be_built_does_not_fail_the_request(monkey
     assert list(complete.output_ids) == [42]
     assert not complete.HasField("media_identity")
     assert any(
-        "media identity not built" in r.getMessage() and "equal size" in r.getMessage()
+        "media identity not built" in r.getMessage() and "RuntimeError" in r.getMessage()
         for r in caplog.records
     )
 

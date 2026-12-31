@@ -577,8 +577,8 @@ class InProcessMediaProcessor:
                 raise mark_client_media(
                     ValueError(f"media_refs[{index}]: {e}"), INVALID_MULTIMODAL_REQUEST
                 ) from e
-            line = "media_refs[%d]: fetch failed for %s (HTTP status %s)"
-            status = getattr(e, "status", None)
+            line = "media_refs[%d]: fetch failed for %s%s"
+            status = f" (HTTP status {e.status})" if hasattr(e, "status") else ""
             log_failure(logger, logging.WARNING, line, index, item.modality, status, exc=e)
             fault = self._fetch_fault(e, item.url)
             if fault is not None:

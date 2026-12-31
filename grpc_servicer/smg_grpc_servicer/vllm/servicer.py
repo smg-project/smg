@@ -826,14 +826,8 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
             raise
         except MmProcessorUnavailable as e:
             # Retryable: the router re-selects a worker on UNAVAILABLE.
-            log_failure(
-                logger,
-                logging.WARNING,
-                "Media processing unavailable for request %s (%s)",
-                request_id,
-                e.reason,
-                exc=e,
-            )
+            line = "Media processing unavailable for request %s (%s)"
+            log_failure(logger, logging.WARNING, line, request_id, e.reason, exc=e)
             await self._notify_kv_transfer_rejected(
                 request_id, kv_transfer_params, handed_to_engine
             )
@@ -845,14 +839,8 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
                     logger, logging.ERROR, "Error in Generate for request %s", request_id, exc=e
                 )
             else:
-                log_failure(
-                    logger,
-                    logging.WARNING,
-                    "Generate request %s rejected (%s)",
-                    request_id,
-                    code.name,
-                    exc=e,
-                )
+                line = "Generate request %s rejected (%s)"
+                log_failure(logger, logging.WARNING, line, request_id, code.name, exc=e)
             # A refusal before the first output is generate()'s rejection of
             # the request's inputs (the prompt plus max_tokens over the model
             # length, bad sampling params: a VLLMClientError, the ValueError
@@ -950,7 +938,7 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
             await notify(request_id, kv_transfer_params)
         except Exception as e:
             line = "Failed to notify KV connector about rejected request %s"
-            log_failure(logger, logging.WARNING, line, request_id, exc=e)
+            log_failure(logger, logging.WARNING, line, request_id, exc=e, stack=True)
 
     async def Embed(
         self,
@@ -1012,14 +1000,8 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
             if code is grpc.StatusCode.INTERNAL:
                 log_failure(logger, logging.ERROR, "Embed failed for request %s", request_id, exc=e)
             else:
-                log_failure(
-                    logger,
-                    logging.WARNING,
-                    "Embed request %s rejected (%s)",
-                    request_id,
-                    code.name,
-                    exc=e,
-                )
+                line = "Embed request %s rejected (%s)"
+                log_failure(logger, logging.WARNING, line, request_id, code.name, exc=e)
             await context.abort(code, str(e))
 
     async def HealthCheck(
