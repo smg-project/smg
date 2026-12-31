@@ -155,12 +155,6 @@ pub(crate) const DEFAULT_MAX_WORKERS: usize = 256;
 const MAX_PARTIAL: usize = MAX_WORDS * 64;
 const PARTIAL_CAP: usize = 16;
 
-thread_local! {
-    /// Never cleared, so a lookup does not zero 8 KB of stack first.
-    static PARTIAL_BUFFER: std::cell::RefCell<[u64; MAX_PARTIAL]> =
-        const { std::cell::RefCell::new([0; MAX_PARTIAL]) };
-}
-
 enum Hop {
     Next(BlockRef, u32),
     Here(u32),
