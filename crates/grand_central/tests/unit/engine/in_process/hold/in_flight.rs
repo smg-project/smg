@@ -12423,6 +12423,10 @@ async fn unobservable_empty_order_deferred_refresh_wakes_concurrent_fifo_arrival
             json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
             1,
         );
+        let spec = queued(
+            spec,
+            json!([{ "priority": -1, "size": 1, "timeout_ms": 30_000 }]),
+        );
         let engine = counting_hosted(&spec);
         let mut noop_cx = Context::from_waker(Waker::noop());
         let place_model = |model: &str,
