@@ -39,6 +39,25 @@ fn disabling_protection_prints_the_switch_on_every_binding_without_limits() {
 }
 
 #[test]
+fn shed_only_print_warns_on_stderr_while_keeping_stdout_yaml_only() {
+    let answer = print(&["--worker-overload-shed"]).expect("the binary runs");
+    assert_eq!(answer.status.code(), Some(0));
+    let spec: PolicySpec = serde_yaml::from_slice(&answer.stdout).expect("stdout stays pure YAML");
+    assert!(spec.admissions.is_empty());
+    let stderr = text(&answer.stderr);
+    assert!(
+        stderr.contains("WARNING: Grand Central: --worker-overload-shed"),
+        "{stderr}"
+    );
+
+    let protected = print(&["--worker-overload-shed", "--worker-overload-protection"])
+        .expect("the binary runs");
+    assert_eq!(protected.status.code(), Some(0));
+    assert!(serde_yaml::from_slice::<PolicySpec>(&protected.stdout).is_ok());
+    assert_eq!(text(&protected.stderr), "");
+}
+
+#[test]
 fn the_print_is_the_document_alone_on_stdout_and_a_zero_exit() {
     let workers = ["http://worker-a:8000", "http://worker-b:8000"];
     let answer = print(&[

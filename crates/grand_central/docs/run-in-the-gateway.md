@@ -125,7 +125,8 @@ A supplied spec states its own load limits.
 Without one, the gateway writes active thresholds under `worker_load_<plan>`:
 
 - for `pd-pair` and `epd` roles, 8 queued requests and 0.8 KV usage by default;
-- for `single`, only thresholds you state (or both with `--worker-overload-protection`).
+- for `single`, only thresholds you state (or both with `--worker-overload-protection`);
+- for HTTP PD's `single` binding without `--enable-igw`, which sends token counts to prefill workers, both by default, as on pairs.
 
 `--print-policy-spec` shows these limits.
 

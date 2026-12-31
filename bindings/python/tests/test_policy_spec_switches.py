@@ -202,6 +202,28 @@ def test_explicit_none_disables_individual_signal_on_pd(capfd):
     assert [entry["metrics"][0]["name"] for entry in limits] == ["load.active_kv_permille"]
 
 
+def test_print_shed_only_warns_on_stderr_and_keeps_stdout_yaml_only(capfd):
+    _Router(worker_urls=[], print_policy_spec=True, worker_overload_shed=True).start()
+    captured = capfd.readouterr()
+    document = yaml.safe_load(captured.out)
+    assert not document.get("admissions")
+    assert document["bindings"][0]["overload"] == {
+        "enabled": False,
+        "shed_when_all_vetoed": True,
+    }
+    assert "WARNING: Grand Central: --worker-overload-shed" in captured.err
+
+    _Router(
+        worker_urls=[],
+        print_policy_spec=True,
+        worker_overload_shed=True,
+        worker_overload_protection=True,
+    ).start()
+    protected = capfd.readouterr()
+    assert yaml.safe_load(protected.out)["admissions"]["worker_load_single"]
+    assert protected.err == ""
+
+
 def test_the_print_holds_the_schedulers_default_cap():
     # A start caps every tenant at the default class: the print states that cap.
     line = [*WORKER, "--policy", "round_robin", "--priority-scheduler-default-max-class"]

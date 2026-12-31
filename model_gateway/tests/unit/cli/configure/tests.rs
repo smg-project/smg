@@ -469,6 +469,33 @@ fn a_line_that_states_the_address_alone_is_warned_of_no_setting() {
         ConfigValidator::grand_central_address_scope_warning(&config),
         None
     );
+
+    for (extra, expected) in [
+        (
+            &["--worker-overload-waiting-requests", "8"][..],
+            &["worker_overload_waiting_requests"][..],
+        ),
+        (
+            &["--worker-overload-token-usage", "0.8"][..],
+            &["worker_overload_token_usage"][..],
+        ),
+        (
+            &["--worker-overload-protection"][..],
+            &[
+                "worker_overload_waiting_requests",
+                "worker_overload_token_usage",
+            ][..],
+        ),
+    ] {
+        let mut with_flag: Vec<String> = argv.iter().map(|s| (*s).to_owned()).collect();
+        with_flag.extend(extra.iter().map(|s| (*s).to_owned()));
+        let cfg = router_config(&with_flag).expect("valid line");
+        let warning = ConfigValidator::grand_central_address_scope_warning(&cfg)
+            .unwrap_or_else(|| panic!("expected warning for {extra:?}"));
+        for name in expected {
+            assert!(warning.contains(name), "{extra:?}: {warning}");
+        }
+    }
 }
 
 fn one_routing_part(argv: &[String], whole: &Converted) -> Result<(), String> {
@@ -1053,13 +1080,49 @@ fn read_back(answer: &PolicySpecPrint) -> PolicySpec {
 fn the_print_propagates_a_failure_to_flush_the_document() {
     use std::io::{BufWriter, ErrorKind};
 
-    let answer = PolicySpecPrint::Document("profiles: {}\n".to_owned());
+    let answer = PolicySpecPrint::Document("profiles: {}\n".to_owned(), Vec::new());
     let mut storage = [];
     let buffered = BufWriter::with_capacity(64, storage.as_mut_slice());
     let error = answer
         .write_document(buffered)
         .expect_err("the document fits the buffer but cannot be flushed");
     assert_eq!(error.kind(), ErrorKind::WriteZero);
+}
+
+#[test]
+fn printed_shed_only_carries_overload_warning_while_keeping_document() {
+    let shed_only = printed(&[
+        "smg",
+        "launch",
+        "--worker-urls",
+        "http://worker-a:8000",
+        "--worker-overload-shed",
+        "--print-policy-spec",
+    ]);
+    assert_eq!(shed_only.refusal(), None);
+    assert!(read_back(&shed_only).admissions.is_empty());
+    assert_eq!(shed_only.warnings().len(), 1, "{:?}", shed_only.warnings());
+    assert!(
+        shed_only.warnings()[0].contains("--worker-overload-shed"),
+        "{:?}",
+        shed_only.warnings()
+    );
+
+    let protected = printed(&[
+        "smg",
+        "launch",
+        "--worker-urls",
+        "http://worker-a:8000",
+        "--worker-overload-shed",
+        "--worker-overload-protection",
+        "--print-policy-spec",
+    ]);
+    assert_eq!(protected.refusal(), None);
+    assert!(
+        protected.warnings().is_empty(),
+        "{:?}",
+        protected.warnings()
+    );
 }
 
 #[test]

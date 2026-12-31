@@ -651,143 +651,169 @@ async fn mixed_http_pd_keeps_pair_overload_shed_on_controller_timeout() {
         routers::http::pd_router::PDRouter,
     };
 
-    let pd_config = RouterConfig {
-        grand_central: true,
-        mode: RoutingMode::PrefillDecode {
-            prefill_urls: Vec::new(),
-            decode_urls: Vec::new(),
-            prefill_policy: Some(PolicyConfig::RoundRobin),
-            decode_policy: Some(PolicyConfig::RoundRobin),
-        },
-        connection_mode: ConnectionMode::Http,
-        worker_overload_shed: true,
-        ..RouterConfig::default()
-    };
-    let mixed = pd_config
-        .policy_document_in_force()
-        .expect("mixed HTTP PD spec");
-    assert_eq!(mixed.bindings.len(), 2);
-    assert!(mixed.admissions.contains_key("worker_load_pd_pair"));
-    let printed = serde_yaml::to_string(&mixed).expect("prints as YAML");
-
-    let file = tempfile::NamedTempFile::new().expect("a spec file");
-    std::fs::write(file.path(), printed).expect("spec written");
-    let mut controller = Controller::bind(fast_poll_controller())
-        .await
-        .expect("controller binds");
-    controller
-        .identity_as_told("gateway")
-        .expect("gateway listener");
-    controller
-        .spec_file(file.path())
-        .await
-        .expect("controller takes mixed HTTP PD spec");
-    let address = controller
-        .addresses()
-        .of(Scope::Gateway)
-        .expect("gateway address");
-    let mut readiness = controller.readiness();
-    let (store, holder) = (controller.store(), controller.workers());
-    let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(controller_shutdown(stopped));
-
-    let gateway = async {
-        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
-        let (prefill_url, prefill_sent) = load_reporting_worker(Arc::new(AtomicU32::new(16))).await;
-        let (decode_url, decode_sent) = load_reporting_worker(Arc::new(AtomicU32::new(0))).await;
-        for (url, role) in [(&prefill_url, Role::Prefill), (&decode_url, Role::Decode)] {
-            let stated = WorkerFacts {
-                key: url.clone(),
-                engine: url.clone(),
-                incarnation: 1,
-                role,
-                models: vec![MODEL.to_owned()],
-                dp_size: 1,
-                health: HealthPolicy {
-                    probes: false,
-                    ..HealthPolicy::default()
-                },
-                ..WorkerFacts::default()
-            };
-            let id = holder
-                .upsert(&store, stated, Registrant::Control)
-                .expect("upsert")
-                .id();
-            let rev = holder.read_row(id).expect("row").revision;
-            holder.connect_row(&store, id, rev);
-        }
-
-        let app = Arc::new(
-            AppContext::from_config(
-                RouterConfig {
-                    grand_central_address: Some(address.to_string()),
-                    grand_central_answer_wait_ms: ANSWER_WAIT_MS,
-                    ..pd_config
-                },
-                60,
-                None,
-                None,
-            )
-            .await
-            .expect("HTTP PD gateway starts"),
-        );
-        let router = PDRouter::new(&app).await.expect("PD router");
-        until("pair workers followed", || {
-            let workers = app.worker_registry.get_all();
-            workers.len() == 2 && workers.iter().all(|w| w.is_healthy())
-        })
-        .await;
-        until("session stands", || link(&app).stands()).await;
-        let expected_digest = store.with_snapshot(|world| world.spec().digest());
-        until("pushed mixed spec applied", || {
-            app.policy_registry
-                .engine()
-                .expect("engine")
-                .spec()
-                .digest()
-                == expected_digest
-        })
-        .await;
-        until("controller published prefill overload", || {
-            controller_row_overloaded(&store, &holder, &prefill_url)
-        })
-        .await;
-        sync_watch(&store, &holder, &app, &prefill_url, "pd-prefill").await;
+    for enable_igw in [false, true] {
+        let pd_config = RouterConfig {
+            grand_central: true,
+            enable_igw,
+            mode: RoutingMode::PrefillDecode {
+                prefill_urls: Vec::new(),
+                decode_urls: Vec::new(),
+                prefill_policy: Some(PolicyConfig::RoundRobin),
+                decode_policy: Some(PolicyConfig::RoundRobin),
+            },
+            connection_mode: ConnectionMode::Http,
+            worker_overload_shed: true,
+            ..RouterConfig::default()
+        };
+        let mixed = pd_config
+            .policy_document_in_force()
+            .expect("mixed HTTP PD spec");
+        assert_eq!(mixed.bindings.len(), 2, "enable_igw={enable_igw}");
+        let pair_admission = if enable_igw {
+            "worker_load_epd"
+        } else {
+            "worker_load_pd_pair"
+        };
         assert!(
-            worker_overloaded(&app, &prefill_url),
-            "default-judged prefill worker must keep published overload verdict in mixed HTTP PD"
+            mixed.admissions.contains_key(pair_admission),
+            "enable_igw={enable_igw}"
         );
-
-        let body: GenerateRequest =
-            serde_json::from_value(serde_json::json!({ "text": "hello", "model": MODEL }))
-                .expect("a generate request");
-        let response = placement::controller_answers_within(
-            Duration::ZERO,
-            router.route_generate(
-                None,
-                &RouteRequestMeta::new(TenantKey::new("test-tenant")),
-                body,
-                MODEL,
-            ),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let payload = http_body_util::BodyExt::collect(response.into_body())
-            .await
-            .expect("body")
-            .to_bytes();
-        let text = String::from_utf8_lossy(&payload);
-        assert!(text.contains("worker_overload_protection_shed"), "{text}");
         assert_eq!(
-            (
-                prefill_sent.load(Ordering::SeqCst),
-                decode_sent.load(Ordering::SeqCst),
-            ),
-            (0, 0)
+            mixed.bindings[1].admission.is_none(),
+            enable_igw,
+            "IGW single binding must carry no admission while non-IGW HTTP PD keeps it"
         );
+        let printed = serde_yaml::to_string(&mixed).expect("prints as YAML");
 
-        stop.send(()).expect("controller serves");
-    };
-    let (served, ()) = tokio::join!(served, gateway);
-    served.expect("controller stops clean");
+        let file = tempfile::NamedTempFile::new().expect("a spec file");
+        std::fs::write(file.path(), printed).expect("spec written");
+        let mut controller = Controller::bind(fast_poll_controller())
+            .await
+            .expect("controller binds");
+        controller
+            .identity_as_told("gateway")
+            .expect("gateway listener");
+        controller
+            .spec_file(file.path())
+            .await
+            .expect("controller takes mixed HTTP PD spec");
+        let address = controller
+            .addresses()
+            .of(Scope::Gateway)
+            .expect("gateway address");
+        let mut readiness = controller.readiness();
+        let (store, holder) = (controller.store(), controller.workers());
+        let (stop, stopped) = oneshot::channel::<()>();
+        let served = controller.serve(controller_shutdown(stopped));
+
+        let gateway = async {
+            assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+            let (prefill_url, prefill_sent) =
+                load_reporting_worker(Arc::new(AtomicU32::new(16))).await;
+            let (decode_url, decode_sent) =
+                load_reporting_worker(Arc::new(AtomicU32::new(0))).await;
+            for (url, role) in [(&prefill_url, Role::Prefill), (&decode_url, Role::Decode)] {
+                let stated = WorkerFacts {
+                    key: url.clone(),
+                    engine: url.clone(),
+                    incarnation: 1,
+                    role,
+                    models: vec![MODEL.to_owned()],
+                    dp_size: 1,
+                    health: HealthPolicy {
+                        probes: false,
+                        ..HealthPolicy::default()
+                    },
+                    ..WorkerFacts::default()
+                };
+                let id = holder
+                    .upsert(&store, stated, Registrant::Control)
+                    .expect("upsert")
+                    .id();
+                let rev = holder.read_row(id).expect("row").revision;
+                holder.connect_row(&store, id, rev);
+            }
+
+            let app = Arc::new(
+                AppContext::from_config(
+                    RouterConfig {
+                        grand_central_address: Some(address.to_string()),
+                        grand_central_answer_wait_ms: ANSWER_WAIT_MS,
+                        ..pd_config
+                    },
+                    60,
+                    None,
+                    None,
+                )
+                .await
+                .expect("HTTP PD gateway starts"),
+            );
+            let router = PDRouter::new(&app).await.expect("PD router");
+            until("pair workers followed", || {
+                let workers = app.worker_registry.get_all();
+                workers.len() == 2 && workers.iter().all(|w| w.is_healthy())
+            })
+            .await;
+            until("session stands", || link(&app).stands()).await;
+            let expected_digest = store.with_snapshot(|world| world.spec().digest());
+            until("pushed mixed spec applied", || {
+                app.policy_registry
+                    .engine()
+                    .expect("engine")
+                    .spec()
+                    .digest()
+                    == expected_digest
+            })
+            .await;
+            until("controller published prefill overload", || {
+                controller_row_overloaded(&store, &holder, &prefill_url)
+            })
+            .await;
+            sync_watch(&store, &holder, &app, &prefill_url, "pd-prefill").await;
+            assert!(
+                worker_overloaded(&app, &prefill_url),
+                "default-judged prefill worker must keep published overload verdict (enable_igw={enable_igw})"
+            );
+
+            let body: GenerateRequest =
+                serde_json::from_value(serde_json::json!({ "text": "hello", "model": MODEL }))
+                    .expect("a generate request");
+            let response = placement::controller_answers_within(
+                Duration::ZERO,
+                router.route_generate(
+                    None,
+                    &RouteRequestMeta::new(TenantKey::new("test-tenant")),
+                    body,
+                    MODEL,
+                ),
+            )
+            .await;
+            assert_eq!(
+                response.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "enable_igw={enable_igw}"
+            );
+            let payload = http_body_util::BodyExt::collect(response.into_body())
+                .await
+                .expect("body")
+                .to_bytes();
+            let text = String::from_utf8_lossy(&payload);
+            assert!(
+                text.contains("worker_overload_protection_shed"),
+                "enable_igw={enable_igw}: {text}"
+            );
+            assert_eq!(
+                (
+                    prefill_sent.load(Ordering::SeqCst),
+                    decode_sent.load(Ordering::SeqCst),
+                ),
+                (0, 0),
+                "enable_igw={enable_igw}"
+            );
+
+            stop.send(()).expect("controller serves");
+        };
+        let (served, ()) = tokio::join!(served, gateway);
+        served.expect("controller stops clean");
+    }
 }

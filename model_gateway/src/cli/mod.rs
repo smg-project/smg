@@ -2219,6 +2219,9 @@ pub(super) fn print_policy_spec(answer: &PolicySpecPrint) -> bool {
         );
         return false;
     }
+    for warning in answer.warnings() {
+        let _ = writeln!(io::stderr().lock(), "WARNING: Grand Central: {warning}");
+    }
     if let Some(refusal) = answer.refusal() {
         let _ = writeln!(io::stderr().lock(), "error: {refusal}");
         return false;
