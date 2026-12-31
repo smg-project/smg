@@ -307,8 +307,13 @@ impl RouterConfig {
                 return Vec::new();
             }
             if let Some((_, role)) = spec.overload_without_load_limits(document).first() {
+                let remedy = if self.worker_overload_protection {
+                    "pass --worker-overload-protection, --worker-overload-waiting-requests, or --worker-overload-token-usage"
+                } else {
+                    "remove --disable-worker-overload-protection before enabling --worker-overload-protection, --worker-overload-waiting-requests, or --worker-overload-token-usage"
+                };
                 return vec![format!(
-                    "--worker-overload-shed has no overload limit for {role} workers; pass --worker-overload-protection, --worker-overload-waiting-requests, or --worker-overload-token-usage"
+                    "--worker-overload-shed has no overload limit for {role} workers; {remedy}"
                 )];
             }
             return Vec::new();

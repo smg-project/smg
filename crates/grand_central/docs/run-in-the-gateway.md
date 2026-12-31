@@ -139,6 +139,7 @@ Set the limits in the policy instead.
 
 When no binding of the generated spec has a load limit, the spec writes `overload.enabled: false` on each binding.
 This keeps a standalone controller's default thresholds off.
+Where a pair has limits beside a `single` binding, as under `--enable-igw`, the switch stays on, and a standalone controller judges plain workers by its own defaults.
 A standalone gateway ignores that switch in supplied overload blocks, even where it defaults to true, and names all such switches in one startup warning.
 Under a controller, the gateway honors that switch for default-judged followed workers.
 

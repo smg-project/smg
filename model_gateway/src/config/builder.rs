@@ -424,11 +424,10 @@ impl RouterConfigBuilder {
     }
 
     pub fn worker_overload_protection(mut self, enabled: bool) -> Self {
-        let c = &mut self.config;
-        c.worker_overload_protection = enabled;
-        c.worker_overload_stated = (
-            enabled && c.worker_overload_waiting_requests.is_some(),
-            enabled && c.worker_overload_token_usage.is_some(),
+        self.config.worker_overload_protection = enabled;
+        self.config.worker_overload_stated = (
+            enabled && self.config.worker_overload_waiting_requests.is_some(),
+            enabled && self.config.worker_overload_token_usage.is_some(),
         );
         self
     }

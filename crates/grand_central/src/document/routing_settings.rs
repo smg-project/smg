@@ -666,7 +666,9 @@ impl RoutingSettings {
 
     pub(super) fn overload_thresholds_for(&self, plan: PlanName) -> (Option<usize>, Option<f64>) {
         let (w, u) = self.overload_thresholds();
-        if plan != PlanName::Single {
+        if plan != PlanName::Single
+            || (!self.enable_igw && matches!(self.mode, ModeSettings::PrefillDecode { .. }))
+        {
             return (w, u);
         }
         let (ws, us) = self.worker_overload_stated;

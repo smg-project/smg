@@ -116,6 +116,9 @@ fn each_overload_flag_turns_on_only_what_it_states() {
     .policy_document()
     .expect("mixed HTTP PD shed");
     assert_eq!(mixed_shed.bindings.len(), 2);
+    assert_eq!(mixed_shed.admissions.len(), 2);
+    assert!(mixed_shed.admissions.contains_key("worker_load_pd_pair"));
+    assert!(mixed_shed.admissions.contains_key("worker_load_single"));
     for binding in &mixed_shed.bindings {
         assert_eq!(
             binding.overload,

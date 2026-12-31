@@ -43,14 +43,16 @@ pub(crate) fn with_limits(
         if !config.worker_overload_protection {
             return limits;
         }
-        let keep_w = !single
+        let plain = single
+            && (config.enable_igw || !matches!(config.mode, RoutingMode::PrefillDecode { .. }));
+        let keep_w = !plain
             || config.worker_overload_stated.0
             || config.worker_overload_waiting_requests != Some(8);
         if let Some(waiting) = config.worker_overload_waiting_requests.filter(|_| keep_w) {
             let waiting = f64::from(u32::try_from(waiting).unwrap_or(u32::MAX));
             limits.push(json!({ "limit": waiting, "metrics": [{ "name": "load.queued" }] }));
         }
-        let keep_kv = !single
+        let keep_kv = !plain
             || config.worker_overload_stated.1
             || config.worker_overload_token_usage.map(f64::to_bits) != Some(0.8_f64.to_bits());
         if let Some(usage) = config.worker_overload_token_usage.filter(|_| keep_kv) {

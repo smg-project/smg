@@ -22,6 +22,11 @@ admissions:
       prefill:
         - { limit: 8.0, metrics: [{ name: load.queued }] }
         - { limit: 800.0, metrics: [{ name: load.active_kv_permille }] }
+  worker_load_single:
+    load_limits:
+      single:
+        - { limit: 8.0, metrics: [{ name: load.queued }] }
+        - { limit: 800.0, metrics: [{ name: load.active_kv_permille }] }
 plans:
   pd-pair: { pairing: strict, decode: with-prefill }
 bindings:
@@ -31,3 +36,4 @@ bindings:
     admission: worker_load_pd_pair
   - match: { model: "*" }
     profile: random
+    admission: worker_load_single

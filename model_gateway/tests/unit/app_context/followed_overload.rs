@@ -694,7 +694,7 @@ async fn mixed_http_pd_keeps_pair_overload_shed_on_controller_timeout() {
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let (prefill_url, prefill_sent) = load_reporting_worker(Arc::new(AtomicU32::new(16))).await;
-        let (decode_url, _) = load_reporting_worker(Arc::new(AtomicU32::new(0))).await;
+        let (decode_url, decode_sent) = load_reporting_worker(Arc::new(AtomicU32::new(0))).await;
         for (url, role) in [(&prefill_url, Role::Prefill), (&decode_url, Role::Decode)] {
             let stated = WorkerFacts {
                 key: url.clone(),
@@ -772,7 +772,19 @@ async fn mixed_http_pd_keeps_pair_overload_shed_on_controller_timeout() {
         )
         .await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(prefill_sent.load(Ordering::SeqCst), 0);
+        let payload = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .expect("body")
+            .to_bytes();
+        let text = String::from_utf8_lossy(&payload);
+        assert!(text.contains("worker_overload_protection_shed"), "{text}");
+        assert_eq!(
+            (
+                prefill_sent.load(Ordering::SeqCst),
+                decode_sent.load(Ordering::SeqCst),
+            ),
+            (0, 0)
+        );
 
         stop.send(()).expect("controller serves");
     };

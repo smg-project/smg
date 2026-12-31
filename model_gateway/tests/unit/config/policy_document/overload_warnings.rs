@@ -331,7 +331,27 @@ fn generated_shed_without_limits_warns_at_startup() {
             prefill_policy: None,
             decode_policy: None,
         },
-        ..shed_only
+        ..shed_only.clone()
     };
     assert!(warned(&pure_pair, "Grand Central:").is_empty());
+
+    let http_pair = RouterConfig {
+        connection_mode: smg_worker::worker::ConnectionMode::Http,
+        ..pure_pair
+    };
+    assert!(
+        warned(&http_pair, "Grand Central:").is_empty(),
+        "HTTP PD without IGW keeps defaults on its prefill token-count binding and must not warn"
+    );
+
+    let disabled_shed = RouterConfig {
+        worker_overload_protection: false,
+        ..shed_only
+    };
+    let disabled_lines = warned(&disabled_shed, "--worker-overload-shed");
+    assert_eq!(disabled_lines.len(), 1, "{disabled_lines:?}");
+    assert!(
+        disabled_lines[0].contains("--disable-worker-overload-protection"),
+        "{disabled_lines:?}"
+    );
 }
