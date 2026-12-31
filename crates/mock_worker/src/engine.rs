@@ -2654,7 +2654,7 @@ fn handle_msg(
             if let Some(batch) = replay_batch {
                 release_kv_batch(shared, batch, Vec::new());
             }
-            let pass_load = state.pass_load(params);
+            let pass_load = PassLoad::default();
             for (tx, event) in aborted.sends {
                 if params.request_overhead_ms > 0.0 {
                     // Keep the terminal event behind tokens awaiting delivery.
@@ -19207,5 +19207,160 @@ mod tests {
         assert_eq!(mk(0).reported_kv_pages(), 0);
         assert_eq!(mk(8).reported_kv_pages(), 1);
         assert_eq!(mk(16 * 64).reported_kv_pages(), 64);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn submit_with_pass_load_reap_closed_frees_paused_running_waiting_and_arriving() {
+        let p = EngineParams {
+            block_size: 16,
+            kv_capacity_tokens: 16 * 8,
+            max_running: 1,
+            max_batched_tokens: 256,
+            timing: TimingModel::Linear {
+                prefill_tps: 1e9,
+                decode_base_ms: 10.0,
+                decode_per_req_ms: 0.0,
+            },
+            ..EngineParams::default()
+        };
+        let engine = Engine::spawn_named(p, "test-pass-load-reap-paused".into(), false);
+
+        let (tx_run, mut rx_run) = mpsc::unbounded_channel();
+        engine.submit_with_pass_load("run-p".into(), vec![1; 8], 4096, tx_run);
+        assert!(matches!(
+            rx_run.recv().await,
+            Some((GenEvent::Token { .. }, _))
+        ));
+
+        let (tx_wait, rx_wait) = mpsc::unbounded_channel();
+        engine.submit_with_pass_load("wait-p".into(), vec![2; 8], 4096, tx_wait);
+        while let Some((ev, load)) = rx_run.recv().await {
+            assert!(matches!(ev, GenEvent::Token { .. }));
+            if load.num_waiting == 1 {
+                break;
+            }
+        }
+
+        engine.pause();
+        fence(&engine).await;
+        let before = engine.load();
+        assert_eq!(
+            (
+                engine.in_flight(),
+                before.num_running_reqs,
+                before.num_waiting_reqs,
+            ),
+            (2, 1, 1)
+        );
+        assert!(before.num_used_tokens >= 16);
+
+        drop(rx_run);
+        drop(rx_wait);
+        engine.reap_closed();
+        fence(&engine).await;
+        let after = engine.load();
+        assert_eq!(
+            (
+                engine.in_flight(),
+                after.num_running_reqs,
+                after.num_waiting_reqs,
+                after.num_used_tokens,
+            ),
+            (0, 0, 0, 0)
+        );
+
+        let (tx_closed, rx_closed) = mpsc::unbounded_channel();
+        engine.submit_with_pass_load("arrived-closed".into(), vec![3; 8], 4, tx_closed);
+        drop(rx_closed);
+        engine.reap_closed();
+        fence(&engine).await;
+        let after_arrival = engine.load();
+        assert_eq!(
+            (
+                engine.in_flight(),
+                after_arrival.num_running_reqs,
+                after_arrival.num_waiting_reqs,
+            ),
+            (0, 0, 0)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn submit_with_pass_load_step_pass_retires_dropped_running_and_waiting() {
+        let p = EngineParams {
+            block_size: 16,
+            kv_capacity_tokens: 16 * 8,
+            max_running: 1,
+            max_batched_tokens: 256,
+            timing: TimingModel::Linear {
+                prefill_tps: 1e9,
+                decode_base_ms: 10.0,
+                decode_per_req_ms: 0.0,
+            },
+            ..EngineParams::default()
+        };
+        let engine = Engine::spawn_named(p, "test-pass-load-reap-step".into(), false);
+
+        let (tx_run, mut rx_run) = mpsc::unbounded_channel();
+        engine.submit_with_pass_load("run-s".into(), vec![1; 8], 4096, tx_run);
+        assert!(matches!(
+            rx_run.recv().await,
+            Some((GenEvent::Token { .. }, _))
+        ));
+
+        let (tx_wait, rx_wait) = mpsc::unbounded_channel();
+        engine.submit_with_pass_load("wait-s".into(), vec![2; 8], 4096, tx_wait);
+        while let Some((ev, load)) = rx_run.recv().await {
+            assert!(matches!(ev, GenEvent::Token { .. }));
+            if load.num_waiting == 1 {
+                break;
+            }
+        }
+
+        // Pause so both receivers drop while `run-s` is in `running` and `wait-s` is in `waiting`,
+        // then resume without `reap_closed` so `step_pass` must retire both itself.
+        engine.pause();
+        fence(&engine).await;
+        drop(rx_run);
+        drop(rx_wait);
+
+        let (tx_keep, mut rx_keep) = mpsc::unbounded_channel();
+        engine.submit_with_pass_load("survivor".into(), vec![3; 8], 1, tx_keep);
+        let t0 = tokio::time::Instant::now();
+        engine.resume();
+
+        let mut done_load = None;
+        while let Some((ev, load)) = rx_keep.recv().await {
+            if matches!(ev, GenEvent::Done { .. }) {
+                done_load = Some(load);
+                break;
+            }
+        }
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "dropped WithLoad requests held the slot for {elapsed:?} instead of retiring in step_pass"
+        );
+        assert_eq!(
+            done_load,
+            Some(PassLoad {
+                num_running: 1,
+                num_waiting: 0,
+                kv_active_pages: 1,
+                kv_total_pages: 8,
+            })
+        );
+
+        fence(&engine).await;
+        let idle = engine.load();
+        assert_eq!(
+            (
+                engine.in_flight(),
+                idle.num_running_reqs,
+                idle.num_waiting_reqs,
+                idle.num_used_tokens,
+            ),
+            (0, 0, 0, 0)
+        );
     }
 }
