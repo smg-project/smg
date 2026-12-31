@@ -1356,8 +1356,8 @@ pub struct LocalStopAbort<'a> {
 /// What [`Metrics::record_streaming_metrics`] records for one answer.
 #[derive(Default)]
 pub struct StreamingMetricsParams<'a> {
-    /// The ID on the answer's log line, the one of its `grpc_execute` span. `None` writes no line,
-    /// as for a stream that ended without its token counts.
+    /// The ID on the answer's log line: over gRPC the one of its `grpc_execute` span, over HTTP the
+    /// request's own. `None` writes no line, as for a gRPC stream that ended without its token counts.
     pub request_id: Option<&'a str>,
     pub router_type: &'static str,
     pub backend_type: &'static str,
@@ -1368,6 +1368,7 @@ pub struct StreamingMetricsParams<'a> {
     /// Supply with `dispatch_wait`, subtracting only time spent waiting for the client upload.
     pub dispatch_wait_after_body: Option<Duration>,
     pub generation_duration: Duration,
+    /// `None` where it is not known. Then an `output_tokens` of 0 is left out too.
     pub input_tokens: Option<u64>,
     pub cached_tokens: Option<u64>,
     pub output_tokens: u64,
@@ -1927,7 +1928,7 @@ impl Metrics {
                 duration_us = generation_duration.as_micros() as u64,
                 input_tokens,
                 cached_tokens,
-                output_tokens,
+                output_tokens = (input_tokens.is_some() || output_tokens > 0).then_some(output_tokens),
                 "generation finished"
             );
         }
@@ -1936,8 +1937,10 @@ impl Metrics {
         }
 
         let tpot = ttft.and_then(|ttft| {
-            (output_tokens > 1)
-                .then(|| generation_duration.saturating_sub(ttft) / (output_tokens as u32 - 1))
+            let later_tokens = u32::try_from(output_tokens).ok()?.checked_sub(1)?;
+            generation_duration
+                .saturating_sub(ttft)
+                .checked_div(later_tokens)
         });
 
         let model = || intern_model_label(model_id);

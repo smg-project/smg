@@ -1179,7 +1179,6 @@ impl InProcess {
 
     /// The store holds its worker lock. Acquire `telling` next, then the sent-prefix record locks;
     /// decisions can take a record lock but neither outer lock.
-    #[cfg(any(test, not(feature = "controller")))]
     pub(crate) fn on_membership(&self, word: &Membership<'_>) {
         let _held = self.telling.lock();
         let document = self.document.load();
@@ -1207,7 +1206,6 @@ impl InProcess {
         }
     }
 
-    #[cfg(not(feature = "controller"))]
     pub(crate) fn on_membership_built_new(&self, word: &Membership<'_>) {
         let _held = self.telling.lock();
         let document = self.document.load();

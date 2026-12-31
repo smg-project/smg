@@ -2808,7 +2808,7 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
 - A copy is placed by its request's headers.
   Where a [target entry](#the-requests-key) holds the request to a live worker, the copy is refused.
 
-- No worker [reads a cached prefix](route-by-cache.md#read-a-prefix-from-another-worker) from a worker of the other side, or of another set.
+- No worker [reads a cached prefix](route-by-cache.md#read-a-prefix-from-another-worker) from a worker of the other side, or from one whose `smg.ai/shadow` names another set.
 
 - A `shadow` stands on a `single` binding, with no `canary` and no `override: allowed`.
   Every binding of its spec matches by the model alone.
