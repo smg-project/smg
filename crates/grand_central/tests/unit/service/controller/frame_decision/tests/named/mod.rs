@@ -123,6 +123,119 @@ fn a_number_that_reaches_no_worker_is_shed_under_target_worker() {
     }
 }
 
+#[test]
+fn native_hard_exclusions_skip_excluded_workers_during_named_target_count() {
+    use smg_worker::realtime::{
+        NativeRealtimeCapabilities, RealtimeAudioEncoding, RealtimeAudioFormat, RealtimeOperation,
+        RealtimeSessionLimits, RealtimeTurnDetection, REALTIME_NATIVE_CAPABILITIES_LABEL,
+        REALTIME_PROTOCOL_VERSION,
+    };
+
+    use crate::store::{Registrant, WorkerFacts};
+
+    let store = ring_store();
+    let objects = holder(&store);
+    let pcm = RealtimeAudioFormat {
+        encoding: RealtimeAudioEncoding::PcmS16le,
+        sample_rate_hz: 16_000,
+        channels: 1,
+    };
+    let encoded = NativeRealtimeCapabilities {
+        protocol_version: REALTIME_PROTOCOL_VERSION,
+        min_protocol_version: REALTIME_PROTOCOL_VERSION,
+        max_protocol_version: REALTIME_PROTOCOL_VERSION,
+        engine: "vllm".to_owned(),
+        model_id: PAIRED.to_owned(),
+        model_revision: String::new(),
+        operations: vec![RealtimeOperation::Transcription],
+        supported_input_formats: vec![pcm],
+        native_input_format: pcm,
+        supported_turn_detection: vec![RealtimeTurnDetection::Manual],
+        max_sessions: 4,
+        data_parallel_size: 1,
+        available_dp_ranks: vec![0],
+        limits: RealtimeSessionLimits::default(),
+        emits_provisional_partials: false,
+        supports_language_hint: false,
+        supports_prompt_hint: false,
+        emits_pre_commit_partials: false,
+        segment_duration_ms: None,
+    }
+    .encode_label()
+    .expect("encode caps");
+    let mut members = Vec::new();
+    for name in ["n0", "n1", "n2"] {
+        let key = format!("grpc://{name}:50051");
+        let mut facts = WorkerFacts {
+            key: key.clone(),
+            engine: key,
+            incarnation: 1,
+            wire_modes: WireModes::GRPC,
+            models: vec![PAIRED.to_owned()],
+            dp_size: 1,
+            ..WorkerFacts::default()
+        };
+        facts.labels.insert(
+            REALTIME_NATIVE_CAPABILITIES_LABEL.to_owned(),
+            encoded.clone(),
+        );
+        let id = objects
+            .upsert(&store, facts, Registrant::Control)
+            .expect("upsert")
+            .id();
+        let row = objects.read_row(id).expect("row");
+        objects.connect_row(&store, id, row.revision);
+        members.push((name, id));
+    }
+    let generation = objects
+        .registry()
+        .model_generation(PAIRED)
+        .expect("generation");
+    let lent = objects.lent(&generation, Role::Single);
+    let order: Vec<WorkerId> = lent
+        .workers
+        .iter()
+        .map(|w| {
+            members
+                .iter()
+                .find(|(name, _)| format!("grpc://{name}:50051") == w.url())
+                .expect("member")
+                .1
+        })
+        .collect();
+    let now = Instant::now();
+    let ask_named = |number: u32, tried: Vec<u64>, tried_engines: Vec<u64>| {
+        let mut frame = naming(keyed(frame_for(PAIRED, 1, 11), 11), number);
+        frame.demands = Some(proto::Demands {
+            native_realtime: true,
+            ..proto::Demands::default()
+        });
+        frame.facts.as_mut().expect("facts").tried = tried;
+        frame.tried_engines = tried_engines;
+        served(&store, &objects, frame, GATEWAY, (now, now), None)
+    };
+    // Excluding order[0] via `tried`: ordinal 0 reaches order[1], ordinal 1 reaches order[2],
+    // ordinal 2 sheds under target-worker (matching local `target::single`).
+    assert_eq!(
+        first(&ask_named(0, vec![order[0].0], vec![])),
+        Some(order[1])
+    );
+    assert_eq!(
+        first(&ask_named(1, vec![order[0].0], vec![])),
+        Some(order[2])
+    );
+    assert_eq!(shed_of(&ask_named(2, vec![order[0].0], vec![])), MISSED);
+    // Same via `tried_engines`:
+    assert_eq!(
+        first(&ask_named(0, vec![], vec![order[0].0])),
+        Some(order[1])
+    );
+    assert_eq!(
+        first(&ask_named(1, vec![], vec![order[0].0])),
+        Some(order[2])
+    );
+}
+
 /// The number counts, in list order, the workers the asking gateway can be sent to, passing over
 /// one another gateway alone dials, one under this gateway's standing veto, an unavailable one.
 #[test]
@@ -650,5 +763,403 @@ fn the_number_passes_over_a_worker_that_takes_no_media_by_reference() {
         let one = Ok(members[takes].1);
         assert_eq!(reached(0, by_reference), one, "worker {takes} takes it");
         assert_eq!(reached(1, by_reference), Err(MISSED), "one is counted");
+    }
+}
+
+#[test]
+fn reached_standing_matches_reached_for_single_and_dp_pools() {
+    use smg_worker::{
+        identity::basic::Worker, test_support::BasicWorkerBuilder, worker::WorkerStatus,
+    };
+
+    use crate::{
+        document::{AppliedSpec, PolicySpec},
+        engine::{
+            in_process::named_worker::{reached, reached_standing},
+            records::{DecisionClock, PoolRecords},
+            view::HardExclusions,
+        },
+    };
+
+    let spec = AppliedSpec::validate(&PolicySpec::preset("round_robin").expect("preset"))
+        .expect("valid spec");
+    let clock = DecisionClock::new();
+
+    // Single-rank pool: verify all combinations of counted, stalled, and hard place exclusions.
+    let workers: Vec<Arc<dyn Worker>> = (0..16)
+        .map(|i| {
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(format!("http://named-stand-{i}:8000"))
+                    .status(WorkerStatus::Ready)
+                    .build(),
+            );
+            w
+        })
+        .collect();
+    let records = PoolRecords::new(&workers, &spec, &clock);
+
+    let counted_cases: [Option<&[u32]>; 3] = [None, Some(&[1, 3, 5, 7, 9, 11]), Some(&[2, 4, 99])];
+    let stalled_cases: [&[u32]; 3] = [
+        &[],
+        &[1, 7],
+        &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    ];
+    let excluded_cases: [&[u32]; 3] = [&[], &[3, 7, 15], &[1, 2, 4, 5, 9, 11]];
+    let numbers = [
+        None,
+        Some(0),
+        Some(1),
+        Some(2),
+        Some(5),
+        Some(15),
+        Some(10_000),
+    ];
+
+    for counted in counted_cases {
+        for stalled in stalled_cases {
+            for excluded in excluded_cases {
+                let hard = HardExclusions {
+                    places: excluded,
+                    ..HardExclusions::default()
+                };
+                for number in numbers {
+                    let expected = {
+                        let mut may = counted.map(|p| p.iter().copied().peekable());
+                        let mut st = stalled.iter().copied().peekable();
+                        let mut ex = excluded.iter().copied().peekable();
+                        reached(&workers, number, |place, worker| {
+                            let taken = may.as_mut().is_none_or(|m| m.next_if_eq(&place).is_some());
+                            let is_stalled = st.next_if_eq(&place).is_some();
+                            let is_excluded = ex.next_if_eq(&place).is_some();
+                            taken && !is_stalled && !is_excluded && worker.is_available()
+                        })
+                    };
+                    let got = reached_standing(&records, counted, number, stalled, Some(&hard));
+                    assert_eq!(
+                        got, expected,
+                        "counted={counted:?} stalled={stalled:?} excluded={excluded:?} number={number:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Multi-rank DP pools: binary-search and fallback paths must match `reached` without expanding ranks.
+    use std::cell::Cell;
+
+    use rustc_hash::FxHashMap;
+
+    use crate::{
+        engine::{
+            in_process::named_worker::{
+                reached_standing_with_hint, Reached, STANDING_ENGINE_READS, STANDING_RANK_READS,
+            },
+            view::{EngineIndex, ProjectedEngines, PROJECTED_ENGINES_BUILDS},
+        },
+        policies::round_robin::RoundRobin,
+        service::controller::gateway_places::StalledEngineLookup,
+    };
+    for dp_size in [4usize, 32, 128] {
+        let mut dp_workers: Vec<Arc<dyn Worker>> = Vec::new();
+        for group in 0..3usize {
+            let base = format!("http://named-dp-{dp_size}-g{group}:8000");
+            for rank in 0..dp_size {
+                let w: Arc<dyn Worker> = Arc::new(
+                    BasicWorkerBuilder::new(base.clone())
+                        .dp_config(rank, dp_size)
+                        .status(WorkerStatus::Ready)
+                        .build(),
+                );
+                dp_workers.push(w);
+            }
+        }
+        let dp_records = PoolRecords::new(&dp_workers, &spec, &clock);
+        let place_engines = dp_records.place_engines();
+        let every_even: Vec<u32> = (0..dp_workers.len() as u32).step_by(2).collect();
+        let large_stalled: Vec<u32> = (0..dp_workers.len() as u32).step_by(2).collect();
+        type Case<'a> = (Option<&'a [u32]>, &'a [u32], &'a [u32], &'a [u32]);
+        let cases: [Case<'_>; 7] = [
+            (None, &[], &[], &[]),
+            (None, &large_stalled, &[1], &[]),
+            (None, &[], &[], &[0]),
+            (None, &[0, dp_size as u32], &[dp_size as u32 + 1], &[0, 2]),
+            (Some(&every_even), &[], &[4], &[1]),
+            (Some(&every_even), &[0, 2], &[4], &[1]),
+            (None, &large_stalled, &[1], &[0]),
+        ];
+        for (counted, stalled, places, engines) in cases {
+            let hard = HardExclusions {
+                places,
+                engines,
+                ..HardExclusions::default()
+            };
+            let all_stalled_in_counted =
+                counted.is_some_and(|p| stalled.iter().all(|s| p.binary_search(s).is_ok()));
+            for number in [None, Some(0), Some(1), Some(dp_size as u32), Some(10_000)] {
+                let expected = {
+                    let mut may = counted.map(|p| p.iter().copied().peekable());
+                    let mut st = stalled.iter().copied().peekable();
+                    reached(&dp_workers, number, |place, worker| {
+                        let taken = may.as_mut().is_none_or(|m| m.next_if_eq(&place).is_some());
+                        let is_stalled = st.next_if_eq(&place).is_some();
+                        let eng = place_engines.get(place as usize).copied().unwrap_or(place);
+                        taken && !is_stalled && hard.admits(place, eng) && worker.is_available()
+                    })
+                };
+                let got = reached_standing(&dp_records, counted, number, stalled, Some(&hard));
+                assert_eq!(
+                    got, expected,
+                    "dp_size={dp_size} counted={} stalled_len={} places={places:?} engines={engines:?} number={number:?}",
+                    counted.is_some(),
+                    stalled.len(),
+                );
+                if all_stalled_in_counted {
+                    let fixed = dp_records.fixed();
+                    let proj_eng = counted.map(|p| {
+                        ProjectedEngines::build(p, place_engines, |pos| {
+                            RoundRobin::name_of(&fixed[pos as usize])
+                        })
+                    });
+                    let mut stalled_eng: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+                    for &s in stalled {
+                        let eng = place_engines[s as usize];
+                        stalled_eng.entry(eng).or_default().push(s);
+                    }
+                    STANDING_RANK_READS.with(|r| r.set(0));
+                    let got_hint = reached_standing_with_hint(
+                        &dp_records,
+                        counted,
+                        proj_eng.as_ref().map(EngineIndex::Single),
+                        number,
+                        stalled,
+                        Some(StalledEngineLookup::Sorted(&stalled_eng)),
+                        Some(&hard),
+                        true,
+                    );
+                    assert_eq!(
+                        got_hint, expected,
+                        "hint=true dp_size={dp_size} stalled_len={} places={places:?} engines={engines:?} number={number:?}",
+                        stalled.len(),
+                    );
+                    assert_eq!(
+                        STANDING_RANK_READS.with(Cell::get),
+                        0,
+                        "indexed DP standing lookup must not walk engine ranks (dp_size={dp_size})"
+                    );
+                }
+            }
+        }
+        // Whole-pool and projected DP lookup with large stalled sets do zero rank/engine scans.
+        let fixed = dp_records.fixed();
+        let proj_eng = ProjectedEngines::build(&every_even, place_engines, |pos| {
+            RoundRobin::name_of(&fixed[pos as usize])
+        });
+        let mut whole_stalled_eng: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        let mut proj_stalled_eng: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        let proj_stalled: Vec<u32> = every_even.iter().copied().step_by(2).collect();
+        for &s in &large_stalled {
+            whole_stalled_eng
+                .entry(place_engines[s as usize])
+                .or_default()
+                .push(s);
+        }
+        for &s in &proj_stalled {
+            proj_stalled_eng
+                .entry(place_engines[s as usize])
+                .or_default()
+                .push(s);
+        }
+        STANDING_ENGINE_READS.with(|r| r.set(0));
+        STANDING_RANK_READS.with(|r| r.set(0));
+        let whole_dp = reached_standing_with_hint(
+            &dp_records,
+            None,
+            None,
+            Some(0),
+            &large_stalled,
+            Some(StalledEngineLookup::Sorted(&whole_stalled_eng)),
+            Some(&HardExclusions {
+                engines: &[0],
+                ..HardExclusions::default()
+            }),
+            true,
+        );
+        assert_eq!(whole_dp, Reached::Place(dp_size as u32 + 1));
+        assert_eq!(STANDING_ENGINE_READS.with(Cell::get), 0);
+        assert_eq!(STANDING_RANK_READS.with(Cell::get), 0);
+
+        STANDING_ENGINE_READS.with(|r| r.set(0));
+        STANDING_RANK_READS.with(|r| r.set(0));
+        let proj_dp = reached_standing_with_hint(
+            &dp_records,
+            Some(&every_even),
+            Some(EngineIndex::Single(&proj_eng)),
+            Some(0),
+            &proj_stalled,
+            Some(StalledEngineLookup::Sorted(&proj_stalled_eng)),
+            Some(&HardExclusions {
+                engines: &[0],
+                ..HardExclusions::default()
+            }),
+            true,
+        );
+        assert_eq!(proj_dp, Reached::Place(dp_size as u32 + 2));
+        assert_eq!(STANDING_ENGINE_READS.with(Cell::get), 0);
+        assert_eq!(STANDING_RANK_READS.with(Cell::get), 0);
+    }
+
+    // Cold multi-kind DP demand cuts compose published per-kind indexes without rebuilding
+    // ProjectedEngines on plain named or hard-excluded named/RR requests.
+    {
+        use crate::engine::{
+            demands::{DemandFacts, Demands},
+            records::EXCLUDED_RANK_READS,
+            view::FixedFacts,
+        };
+        for dp_size in [8usize, 32, 128] {
+            let mut workers: Vec<Arc<dyn Worker>> = Vec::with_capacity(dp_size * 3);
+            let mut fixed_facts = Vec::with_capacity(dp_size * 3);
+            for group in 0..3usize {
+                let base = format!("http://named-mk-{dp_size}-g{group}:8000");
+                for rank in 0..dp_size {
+                    workers.push(Arc::new(
+                        BasicWorkerBuilder::new(base.clone())
+                            .dp_config(rank, dp_size)
+                            .status(WorkerStatus::Ready)
+                            .build(),
+                    ));
+                    // Three distinct demand kinds: ranks % 3 == 0 (1024), 1 (2048), 2 (128).
+                    let window = match rank % 3 {
+                        0 => 1024,
+                        1 => 2048,
+                        _ => 128,
+                    };
+                    fixed_facts.push(FixedFacts {
+                        demands: DemandFacts {
+                            window,
+                            ..DemandFacts::default()
+                        },
+                        ..FixedFacts::default()
+                    });
+                }
+            }
+            let mut fact_iter = fixed_facts.into_iter();
+            let mk_records = PoolRecords::with_fixed_facts(&workers, &spec, &clock, |_| {
+                fact_iter.next().expect("fact")
+            });
+            let all_met_demands = Demands {
+                input_window: 64,
+                ..Demands::default()
+            };
+            // All-qualifying multi-kind demands short-circuit cleanly with no allocation or cut.
+            let (all_unmet, all_cut) = mk_records.held_to_cached(all_met_demands);
+            assert!(all_unmet.is_none());
+            assert!(all_cut.is_none());
+
+            let multi_demands = Demands {
+                input_window: 512,
+                ..Demands::default()
+            };
+            PROJECTED_ENGINES_BUILDS.with(|n| n.set(0));
+            let (unmet_plain, cut_plain) = mk_records.held_to_cached(multi_demands);
+            assert!(unmet_plain.is_some());
+            let (plain_places, _, _) = cut_plain.expect("cached cut for plain named");
+            assert_eq!(
+                PROJECTED_ENGINES_BUILDS.with(Cell::get),
+                0,
+                "plain multi-kind demand cut must not build ProjectedEngines (dp_size={dp_size})"
+            );
+            // Second call reuses the exact same cached Arc slice without reallocating.
+            let (_, cut_plain_again) = mk_records.held_to_cached(multi_demands);
+            let (plain_places_again, _, _) = cut_plain_again.expect("reused cached cut");
+            assert_eq!(plain_places.as_ptr(), plain_places_again.as_ptr());
+
+            PROJECTED_ENGINES_BUILDS.with(|n| n.set(0));
+            EXCLUDED_RANK_READS.with(|r| r.set(0));
+            STANDING_RANK_READS.with(|r| r.set(0));
+            STANDING_ENGINE_READS.with(|r| r.set(0));
+            let (unmet, cut) = mk_records.held_to_cached(multi_demands);
+            assert!(unmet.is_some());
+            let (places, digest, engines) = cut.expect("multi-kind cut");
+            assert!(digest.is_some());
+            assert!(engines.is_some());
+            let _excl = mk_records.excluded_digest(Some(places.as_ref()), engines, &[], &[0]);
+            let got = reached_standing_with_hint(
+                &mk_records,
+                Some(places.as_ref()),
+                engines,
+                Some(0),
+                &[],
+                None,
+                Some(&HardExclusions {
+                    engines: &[0],
+                    ..HardExclusions::default()
+                }),
+                true,
+            );
+            assert_eq!(got, Reached::Place(dp_size as u32));
+            assert_eq!(PROJECTED_ENGINES_BUILDS.with(Cell::get), 0);
+            assert_eq!(EXCLUDED_RANK_READS.with(Cell::get), 0);
+            assert_eq!(STANDING_RANK_READS.with(Cell::get), 0);
+            assert_eq!(STANDING_ENGINE_READS.with(Cell::get), 0);
+        }
+    }
+
+    // Bounded metadata reads as pool grows: >32 stalls and projected off-projection engine exclusions.
+    for size in [64usize, 256, 1024] {
+        let mut fleet: Vec<Arc<dyn Worker>> = Vec::with_capacity(size);
+        for i in 0..size {
+            fleet.push(Arc::new(
+                BasicWorkerBuilder::new(format!("http://named-scale-{size}-{i:04}:8000"))
+                    .status(WorkerStatus::Ready)
+                    .build(),
+            ));
+        }
+        let fleet_records = PoolRecords::new(&fleet, &spec, &clock);
+        let many_stalled: Vec<u32> = (0..size as u32).step_by(2).collect();
+        let last_ordinal = (size / 2 - 2) as u32;
+        STANDING_ENGINE_READS.with(|r| r.set(0));
+        let whole_got = reached_standing_with_hint(
+            &fleet_records,
+            None,
+            None,
+            Some(last_ordinal),
+            &many_stalled,
+            None,
+            Some(&HardExclusions {
+                engines: &[1],
+                ..HardExclusions::default()
+            }),
+            true,
+        );
+        assert_eq!(whole_got, Reached::Place((size - 1) as u32));
+        assert_eq!(
+            STANDING_ENGINE_READS.with(Cell::get),
+            0,
+            "whole-pool standing named lookup with >32 stalls must not scan place_engines (size={size})"
+        );
+
+        let proj: Vec<u32> = (0..(size - 1) as u32).collect();
+        let proj_stalled: Vec<u32> = (0..(size - 2) as u32).step_by(2).collect();
+        STANDING_ENGINE_READS.with(|r| r.set(0));
+        let proj_got = reached_standing_with_hint(
+            &fleet_records,
+            Some(&proj),
+            None,
+            Some((proj.len() - proj_stalled.len() - 1) as u32),
+            &proj_stalled,
+            None,
+            Some(&HardExclusions {
+                engines: &[(size - 1) as u32],
+                ..HardExclusions::default()
+            }),
+            true,
+        );
+        assert_eq!(proj_got, Reached::Place((size - 2) as u32));
+        assert_eq!(
+            STANDING_ENGINE_READS.with(Cell::get),
+            0,
+            "projected standing named lookup with off-projection engine exclusion must not scan place_engines (size={size})"
+        );
     }
 }

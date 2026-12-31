@@ -298,7 +298,10 @@ fn merged_projection_builds_outside_write_lock() {
     let reach = ListReach::new([any(HTTP), any(HTTP), local(1, HTTP), local(2, HTTP)]);
     let mut hold = None;
     let first = reach.project(GatewayId(1), Some(HTTP), None, &mut hold);
-    assert!(matches!(first, super::Projected::Narrowed(&[0, 1, 2], 0)));
+    assert!(matches!(
+        first,
+        super::Projected::Narrowed(&[0, 1, 2], 0, None, None)
+    ));
     assert_eq!(reach.merges(), 1);
 
     let local_reach = reach.local.as_ref().expect("host-local index");
@@ -310,7 +313,7 @@ fn merged_projection_builds_outside_write_lock() {
             started.wait();
             let got = reach.project(GatewayId(2), Some(HTTP), None, &mut other_hold);
             match got {
-                super::Projected::Narrowed(places, undialed) => (places.to_vec(), undialed),
+                super::Projected::Narrowed(places, undialed, _, _) => (places.to_vec(), undialed),
                 other => panic!("expected narrowed places, got {other:?}"),
             }
         });

@@ -7,7 +7,7 @@ use std::{
     collections::HashMap,
     fmt::Debug,
     ops::{ControlFlow, Deref, Range},
-    sync::{atomic::AtomicU64, Arc},
+    sync::{atomic::AtomicU64, Arc, OnceLock},
 };
 
 use rustc_hash::FxHashMap;
@@ -33,8 +33,8 @@ use crate::{
         masks::AscendingMask,
         sticky_sessions::{self, Claim, SessionPins, SessionRule, SessionTable, SessionVerdict},
         view::{
-            mean_in_flight, AffinityRows, Candidate, Constraints, Phase, PoolFacts, RequestFacts,
-            Session, WorkerId,
+            mean_in_flight, AffinityRows, Candidate, Constraints, HardExclusions, MaskDigest,
+            ModelFingerprint, Phase, PoolFacts, RequestFacts, Session, WorkerId,
         },
         warm_up::WarmUpRule,
     },
@@ -1562,7 +1562,7 @@ impl Buffers {
         mut stands: impl FnMut(&Candidate) -> bool,
     ) {
         self.reserve_empty(read.len());
-        self.open(read.len(), cx);
+        self.open(read, cx);
         self.retain(|at| stands(&read[at as usize]));
         self.lifted = lifted;
     }
@@ -1575,8 +1575,8 @@ impl Buffers {
     }
 
     #[inline(always)]
-    fn open(&mut self, rows: usize, cx: &Constraints<'_>) {
-        places::open(&mut self.kept, rows, cx);
+    fn open(&mut self, candidates: &[Candidate], cx: &Constraints<'_>) {
+        places::open(&mut self.kept, candidates, cx);
     }
 
     #[inline(always)]
@@ -2642,7 +2642,7 @@ fn open_set(
     let mut intact = false;
     match class {
         Some(classes) if places::stated(cx) => {
-            buf.open(candidates.len(), cx);
+            buf.open(candidates, cx);
             buf.retain(|i| classed(classes, candidates[i as usize].pair_class));
             if buf.is_empty() {
                 return ControlFlow::Break(Some(PARTNERS));
@@ -2679,7 +2679,7 @@ fn open_set(
         }
     }
     if buf.is_empty() {
-        return ControlFlow::Break(Some(NO_STAGE));
+        return ControlFlow::Break(Some(empty_open_stage(candidates, cx)));
     }
     if let Some(p) = partnered {
         intact = false;
@@ -3653,7 +3653,7 @@ fn side_fold<'a>(facts: &RequestFacts<'_>, set: Set<'a>, cx: &Constraints<'_>) -
         return SideFold::Stages;
     }
     if places::stated(cx) {
-        if cx.target_worker.is_some() {
+        if cx.target_worker.is_some() || cx.has_hard_exclusions() {
             return SideFold::Stages;
         }
         return SideFold::Held(tests.asked(facts, cx), classes);
@@ -3974,7 +3974,7 @@ fn run_whole(
 }
 
 #[inline(always)]
-fn run_whole_for_caller(
+fn run_whole_for_caller<const HARD: bool>(
     engine: &Engine,
     index: u16,
     facts: &RequestFacts<'_>,
@@ -3983,10 +3983,61 @@ fn run_whole_for_caller(
     cx: &Constraints<'_>,
     buf: &mut Buffers,
 ) -> Decision {
+    if HARD && cx.has_hard_exclusions() {
+        return run_whole_hard(engine, index, facts, pool, set, cx, buf);
+    }
     if buf.first_alone {
         return run_whole_first(engine, index, facts, pool, set, cx, buf);
     }
     run_whole(engine, index, facts, pool, set, cx, buf)
+}
+
+#[cold]
+#[inline(never)]
+fn run_whole_hard(
+    engine: &Engine,
+    index: u16,
+    facts: &RequestFacts<'_>,
+    pool: &PoolFacts<'_>,
+    mut set: Set<'_>,
+    cx: &Constraints<'_>,
+    buf: &mut Buffers,
+) -> Decision {
+    let at = usize::from(index);
+    let profile = || engine.planned_at(index);
+    set.fold = engine.row_tests[at].map(|t| if set.healthy { t.with_healthy() } else { t });
+    let by_rank = buf.first_alone
+        && engine.marks[at].ranked()
+        && engine.orders[at].fronts != 0
+        && pool.reported;
+    if by_rank {
+        return run_ranked(engine, index, facts, pool, set, cx, buf);
+    }
+    if let (Some(hard), Some(turns)) = (cx.hard_excluded, engine.hard_retry_turns(at)) {
+        let candidates = set.candidates;
+        let has_rows = cx.places.map_or(!candidates.is_empty(), |p| {
+            !valid_places(candidates.len(), p).is_empty()
+        });
+        if has_rows {
+            let eff_tests = set.fold;
+            let profile_has_healthy =
+                eff_tests.map_or_else(|| engine.unfolded_has_healthy(index), RowTests::has_healthy);
+            let has_healthy = set.healthy || profile_has_healthy;
+            let key = hard_retry_turn_key(
+                buf.turnless,
+                &engine.profiles[at],
+                facts,
+                pool,
+                candidates,
+                cx,
+                has_healthy,
+                eff_tests,
+                hard,
+            );
+            return run_whole_hard_turns(engine, turns, index, facts, pool, set, cx, buf, key, &[]);
+        }
+    }
+    run_single(profile(), index, facts, pool, set, cx, buf)
 }
 
 #[inline(never)]
@@ -3999,7 +4050,7 @@ fn run_whole_behind_draw(
     cx: &Constraints<'_>,
     buf: &mut Buffers,
 ) -> Decision {
-    run_whole_for_caller(engine, index, facts, pool, set, cx, buf)
+    run_whole_for_caller::<true>(engine, index, facts, pool, set, cx, buf)
 }
 
 #[inline(never)]
@@ -4038,7 +4089,7 @@ fn whole_pass(
     set.fold = rows;
     let candidates = set.candidates;
     let led = match rows {
-        Some(tests) if set.plain() => leads(tests, facts, candidates, cx, buf),
+        Some(tests) if set.plain() => leads_places(tests, facts, candidates, cx, buf),
         _ => None,
     };
     if let Some(tests) = led {
@@ -4074,7 +4125,25 @@ fn leads(
     cx: &Constraints<'_>,
     buf: &mut Buffers,
 ) -> Option<RowTests> {
-    if places::stated(cx) {
+    if cx.has_hard_exclusions() {
+        return None;
+    }
+    leads_places(tests, facts, candidates, cx, buf)
+}
+
+#[inline(always)]
+fn leads_places(
+    tests: RowTests,
+    facts: &RequestFacts<'_>,
+    candidates: &[Candidate],
+    cx: &Constraints<'_>,
+    buf: &mut Buffers,
+) -> Option<RowTests> {
+    debug_assert!(
+        !cx.has_hard_exclusions(),
+        "hard exclusions bypass whole-pool folding"
+    );
+    if cx.places.is_some() {
         return None;
     }
     let tests = tests.asked(facts, cx);
@@ -4209,12 +4278,14 @@ fn open_held(
     buf: &mut Buffers,
     set: &Set<'_>,
 ) -> bool {
-    if let Some(tests) = set.fold {
-        if set.plain() && buf.keep_held(tests.asked(facts, cx), facts, set.candidates, cx) {
-            return true;
+    if !cx.has_hard_exclusions() {
+        if let Some(tests) = set.fold {
+            if set.plain() && buf.keep_held(tests.asked(facts, cx), facts, set.candidates, cx) {
+                return true;
+            }
         }
     }
-    buf.open(set.candidates.len(), cx);
+    buf.open(set.candidates, cx);
     false
 }
 
@@ -4458,6 +4529,619 @@ fn run_drawn_written_four_alike(
     finish_drawn_four_alike(index, profile, facts, pool, rows, buf)
 }
 
+/// Whole-pass fallback for catalog `RoundRobin` profiles that started in `draw_turns_hard`,
+/// advancing the same cursor so probe exhaustion never repeats a primary on the next draw.
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "whole-pass fallback sharing the hard-retry rotation cursor"
+)]
+fn run_whole_hard_turns(
+    engine: &Engine,
+    turns: &RoundRobin,
+    index: u16,
+    facts: &RequestFacts<'_>,
+    pool: &PoolFacts<'_>,
+    mut set: Set<'_>,
+    cx: &Constraints<'_>,
+    buf: &mut Buffers,
+    retry_key: u64,
+    defer_turns_for: &[u32],
+) -> Decision {
+    let at = usize::from(index);
+    let profile = engine.planned_at(index);
+    set.fold = engine.row_tests[at].map(|t| if set.healthy { t.with_healthy() } else { t });
+    let candidates = set.candidates;
+    if let Some(emptied_by) = filter(profile, facts, cx, buf, set) {
+        return single_emptied(
+            profile, index, facts, pool, candidates, emptied_by, buf, None,
+        );
+    }
+    let rows = candidates.len();
+    let mut targets = Targets::new();
+    score_and(
+        profile,
+        facts,
+        candidates,
+        buf,
+        &mut targets,
+        |kept, _, _, targets| {
+            if kept.is_empty() {
+                return;
+            }
+            debug_assert!(
+                kept.windows(2).all(|w| w[0] < w[1]),
+                "survivor indices must remain sorted ascending for retry-cursor lookup"
+            );
+            // A soft-restored session pin is reused without consuming a turn for fresh keys.
+            let chosen = if let Some(idx) = defer_turns_for
+                .iter()
+                .find_map(|&pos| kept.binary_search(&pos).ok())
+            {
+                idx
+            } else if let Some(places) = cx
+                .places
+                .map(|p| valid_places(rows, p))
+                .filter(|p| !p.is_empty())
+            {
+                let total = places.len();
+                turns.advance_to(retry_key, |cur| {
+                    let at = (cur as usize) % total;
+                    let start_pos = places[at];
+                    let idx = kept.partition_point(|&pos| pos < start_pos) % kept.len();
+                    let pos = kept[idx];
+                    let chosen_slot = places.binary_search(&pos).unwrap_or(at);
+                    let step = (chosen_slot + total - at) % total + 1;
+                    (idx, step as u64)
+                })
+            } else {
+                turns.advance_to(retry_key, |cur| {
+                    let at = (cur as usize) % rows;
+                    let idx = kept.partition_point(|&pos| (pos as usize) < at) % kept.len();
+                    let pos = kept[idx] as usize;
+                    let step = (pos + rows - at) % rows + 1;
+                    (idx, step as u64)
+                })
+            };
+            push_turn(candidates, kept, chosen, targets);
+        },
+    );
+    let trace = trace_of(index, facts, pool, candidates, &buf.kept, buf.traced());
+    if targets.is_empty() {
+        return shed(ShedReason::PolicyDeclined, profile.picker.name(), trace);
+    }
+    Decision::Pick(Pick {
+        targets,
+        trace,
+        session_verdict: SessionVerdict::None,
+    })
+}
+
+#[cfg(feature = "in-process")]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "returned by value on the cold claim_hard path to avoid boxing Decision"
+)]
+pub(crate) enum HardClaimOutcome {
+    Decided(Decision),
+    ScanPool,
+    ReuseRows { reported: bool },
+}
+
+#[inline]
+fn valid_places(candidates_len: usize, places: &[u32]) -> &[u32] {
+    let end = places.partition_point(|&p| (p as usize) < candidates_len);
+    &places[..end]
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static HARD_CANDIDATE_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[inline(always)]
+pub(crate) fn count_hard_candidate_read() {
+    #[cfg(test)]
+    HARD_CANDIDATE_READS.with(|reads| reads.set(reads.get().saturating_add(1)));
+}
+
+/// Domain-separated turn key for hard-excluded catalog `RoundRobin` retries, distinguishing
+/// ordered membership identity, exclusions, vetoes, and request-dependent filter asks.
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "turn key hashes turn mode, profile filters, facts, pool, candidates, constraints, health flag, folded tests, and hard exclusions"
+)]
+fn hard_retry_turn_key(
+    turnless: bool,
+    profile: &Profile,
+    facts: &RequestFacts<'_>,
+    pool: &PoolFacts<'_>,
+    candidates: &[Candidate],
+    cx: &Constraints<'_>,
+    has_healthy: bool,
+    tests: Option<RowTests>,
+    hard: &HardExclusions<'_>,
+) -> u64 {
+    use std::hash::Hasher;
+
+    use rustc_hash::FxHasher;
+
+    use crate::stages::filters::hash_request_filter_asks;
+
+    let mut key = FxHasher::default();
+    key.write_u64(0x6861_7264_7265_7472);
+    key.write_u8(u8::from(turnless));
+    key.write_u8(u8::from(cx.overload_lifted));
+    if facts.model_fingerprint == ModelFingerprint::NONE {
+        key.write_u8(0);
+        key.write_usize(facts.model.len());
+        key.write(facts.model.as_bytes());
+    } else {
+        key.write_u8(1);
+        key.write_u64(facts.model_fingerprint.get());
+    }
+    key.write_u8(facts.phase as u8);
+    let projected = cx.places.map(|p| valid_places(candidates.len(), p));
+    // Pin candidate order in O(1) via the snapshot's order key so permuted lists with the same
+    // worker set cannot collide on slot-indexed retry cursors.
+    if let Some(order_key) = pool.order_key {
+        key.write_u8(1);
+        key.write_u64(order_key);
+    } else {
+        key.write_u8(0);
+        let ordered = match projected {
+            Some(places) => MaskDigest::ordered_places(candidates, places),
+            None => MaskDigest::ordered_all(candidates),
+        };
+        key.write_u64(ordered);
+    }
+    let list_digest = hard
+        .list_digest
+        .and_then(|kd| kd.for_projection(projected))
+        .unwrap_or_else(|| match projected {
+            Some(places) => MaskDigest::from_places(candidates, places),
+            None => MaskDigest::from_all(candidates),
+        });
+    key.write_u32(list_digest.count);
+    key.write_u64(list_digest.xor);
+    key.write_u64(list_digest.sum);
+    let mut removed = hard
+        .excluded_digest
+        .and_then(|kd| kd.for_projection(projected))
+        .unwrap_or_else(|| {
+            MaskDigest::from_hard_excluded(candidates, projected, &pool.engines, *hard)
+        });
+    let stalled = if !has_healthy || (cx.stalled.is_empty() && !hard.written_stalled) {
+        MaskDigest::EMPTY
+    } else if let Some(digest) = hard
+        .stalled_digest
+        .and_then(|kd| kd.for_projection(projected))
+    {
+        digest
+    } else if let Some(places) = projected {
+        MaskDigest::from_admitted_places(candidates, places, cx.stalled, *hard)
+    } else {
+        MaskDigest::from_admitted(candidates, cx.stalled, *hard)
+    };
+    removed.add_digest(stalled);
+    key.write_u32(removed.count);
+    key.write_u64(removed.xor);
+    key.write_u64(removed.sum);
+    let tests_tried = tests.map_or_else(
+        || {
+            profile
+                .filters
+                .iter()
+                .any(|f| (f.as_ref() as &dyn Any).is::<NotTried>())
+        },
+        RowTests::tests_tried,
+    );
+    let (mut excl_count, mut excl_xor, mut excl_sum) = (0usize, 0u64, 0u64);
+    if tests_tried {
+        for &id in cx.excluded {
+            let mixed = id.0.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(27);
+            excl_count += 1;
+            excl_xor ^= mixed;
+            excl_sum = excl_sum.wrapping_add(mixed);
+        }
+    }
+    key.write_usize(excl_count);
+    key.write_u64(excl_xor);
+    key.write_u64(excl_sum);
+    if tests.is_none() {
+        hash_request_filter_asks(&profile.filters, facts, cx.overload_lifted, &mut key);
+    }
+    key.finish()
+}
+
+/// Bounded draw for hard-excluded catalog `RoundRobin` pickers, skipping excluded and veto-masked
+/// slots before probing live worker state while sharing one cursor with [`run_whole_hard_turns`].
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared retry cursor, key, candidates, optional places, exclusions, veto mask, soft-excluded ids, probe callback, and kept buffer"
+)]
+fn draw_turns_hard(
+    turns: &RoundRobin,
+    retry_key: u64,
+    candidates: &[Candidate],
+    places: Option<&[u32]>,
+    hard: &HardExclusions<'_>,
+    masked_cx: Option<&Constraints<'_>>,
+    excluded_ids: &[WorkerId],
+    keep: &mut dyn FnMut(&Candidate) -> bool,
+    kept: &mut Vec<u32>,
+) -> bool {
+    use super::view::contains_sorted_u32;
+
+    let places = places.map(|p| valid_places(candidates.len(), p));
+    let total = places.map_or(candidates.len(), <[u32]>::len);
+    if total == 0 {
+        return false;
+    }
+    let row_at = |slot: usize| places.map_or(slot, |p| p[slot] as usize);
+    let probes = (DRAW_BOUND as usize).min(total.saturating_sub(1));
+    let mut picked = None;
+    let mut contended = false;
+    for _ in 0..2 {
+        let cur = turns.peek(retry_key);
+        let start = (cur as usize) % total;
+        let mut step = 0usize;
+        let mut misses = 0usize;
+        let mut candidate = None;
+        while step < total && misses <= probes {
+            let slot = (start + step) % total;
+            let at = row_at(slot);
+            let Some(row) = candidates.get(at) else {
+                step += 1;
+                misses += 1;
+                continue;
+            };
+            count_hard_candidate_read();
+            if hard.admits(row.position, row.engine)
+                && masked_cx.is_none_or(|cx| !cx.masks(row.position))
+                && keep(row)
+            {
+                candidate = Some((slot, at, step + 1));
+                break;
+            }
+            let skip = if !hard.engines.is_empty() && contains_sorted_u32(hard.engines, row.engine)
+            {
+                hard.contiguous_engine_run_from(places, row.engine, slot as u32)
+                    .clamp(1, total - step)
+            } else {
+                1
+            };
+            step += skip;
+            misses += 1;
+        }
+        let Some((slot, row, advance)) = candidate else {
+            return false;
+        };
+        if turns.commit_step(retry_key, cur, advance as u64) {
+            picked = Some((slot, row));
+            break;
+        }
+        contended = true;
+    }
+    // Under heavy contention on a healthy pool, claim each probed slot atomically via wait-free
+    // `advance` (outside any CAS loop) and skip excluded engine runs with one tagged CAS.
+    if picked.is_none() && contended {
+        let mut misses = 0usize;
+        while misses <= probes {
+            let cur = turns.advance(retry_key);
+            let slot = (cur as usize) % total;
+            let at = row_at(slot);
+            let Some(row) = candidates.get(at) else {
+                misses += 1;
+                continue;
+            };
+            count_hard_candidate_read();
+            if hard.admits(row.position, row.engine)
+                && masked_cx.is_none_or(|cx| !cx.masks(row.position))
+                && !excluded_ids.contains(&row.id)
+                && keep(row)
+            {
+                picked = Some((slot, at));
+                break;
+            }
+            if !hard.engines.is_empty() && contains_sorted_u32(hard.engines, row.engine) {
+                let run = hard
+                    .contiguous_engine_run_from(places, row.engine, slot as u32)
+                    .clamp(1, total);
+                if run > 1 {
+                    let _ = turns.commit_step(retry_key, cur.wrapping_add(1), (run - 1) as u64);
+                }
+            }
+            misses += 1;
+        }
+    }
+    let Some((pick_slot, pick_row)) = picked else {
+        return false;
+    };
+    kept.push(pick_row as u32);
+    let mut refused = 0;
+    let mut step = 1usize;
+    while step < total {
+        if kept.len() == MAX_TARGETS || refused == DRAW_BOUND {
+            break;
+        }
+        let slot = (pick_slot + step) % total;
+        let at = row_at(slot);
+        let mut skip = 1usize;
+        if let Some(row) = candidates.get(at) {
+            count_hard_candidate_read();
+            if keep(row) {
+                kept.push(at as u32);
+            } else {
+                refused += 1;
+                if !hard.engines.is_empty() && contains_sorted_u32(hard.engines, row.engine) {
+                    skip = hard
+                        .contiguous_engine_run_from(places, row.engine, slot as u32)
+                        .clamp(1, total - step);
+                }
+            }
+        }
+        step += skip;
+    }
+    true
+}
+
+fn draw_kept_places(
+    draw: &mut Draw,
+    candidates: &[Candidate],
+    places: &[u32],
+    except: Option<usize>,
+    keep: &mut dyn FnMut(&Candidate) -> bool,
+    refused: &mut u32,
+) -> Option<usize> {
+    let rows = places.len() - usize::from(except.is_some());
+    if rows == 0 {
+        return None;
+    }
+    while *refused < DRAW_BOUND {
+        let mut slot = draw.below(rows);
+        if except.is_some_and(|taken| slot >= taken) {
+            slot += 1;
+        }
+        if let Some(row) = candidates.get(places[slot] as usize) {
+            count_hard_candidate_read();
+            if keep(row) {
+                return Some(slot);
+            }
+        }
+        *refused += 1;
+    }
+    None
+}
+
+#[cold]
+#[inline(never)]
+fn draw_places_hard(
+    picker_name: &str,
+    candidates: &[Candidate],
+    places: &[u32],
+    keep: &mut dyn FnMut(&Candidate) -> bool,
+    kept: &mut Vec<u32>,
+    draw: &mut Draw,
+) -> bool {
+    let places = valid_places(candidates.len(), places);
+    if places.is_empty() {
+        return false;
+    }
+    if picker_name == PICKS_IN_ORDER {
+        let mut refused = 0u32;
+        for &place in places {
+            if kept.len() == MAX_TARGETS || refused == DRAW_BOUND {
+                break;
+            }
+            if let Some(row) = candidates.get(place as usize) {
+                count_hard_candidate_read();
+                if keep(row) {
+                    kept.push(place);
+                } else {
+                    refused += 1;
+                }
+            }
+        }
+        return !kept.is_empty();
+    }
+    if picker_name == "random" {
+        let Some(pick_slot) = draw_kept_places(draw, candidates, places, None, keep, &mut 0) else {
+            return false;
+        };
+        kept.push(places[pick_slot]);
+        let mut drawn = [pick_slot; MAX_TARGETS];
+        for len in 1..MAX_TARGETS.min(places.len()) {
+            let mut slot = draw.below(places.len() - len);
+            for &taken in &drawn[..len] {
+                if slot >= taken {
+                    slot += 1;
+                }
+            }
+            let at = drawn[..len].partition_point(|&taken| taken < slot);
+            drawn.copy_within(at..len, at + 1);
+            drawn[at] = slot;
+            if let Some(row) = candidates.get(places[slot] as usize) {
+                count_hard_candidate_read();
+                if keep(row) {
+                    kept.push(places[slot]);
+                }
+            }
+        }
+        return true;
+    }
+    if DRAWS_TWO.contains(&picker_name) {
+        if places.len() < 2 {
+            return false;
+        }
+        // Advance `draw` directly so any refusal leaves an independent stream for fallback.
+        let mut refused = if places.len() < DRAW_FROM {
+            use crate::policies::power_of_two::SMALL_POOL_BOUND;
+
+            DRAW_BOUND - SMALL_POOL_BOUND
+        } else {
+            0
+        };
+        let Some(first) = draw_kept_places(draw, candidates, places, None, keep, &mut refused)
+        else {
+            return false;
+        };
+        let Some(second) =
+            draw_kept_places(draw, candidates, places, Some(first), keep, &mut refused)
+        else {
+            return false;
+        };
+        kept.extend([places[first], places[second]]);
+        return true;
+    }
+    false
+}
+
+struct HardDraw<'e> {
+    drew: bool,
+    retry_turns: Option<(&'e RoundRobin, u64)>,
+}
+
+#[inline]
+fn soft_excluded_ids<'a>(
+    profile: &Profile,
+    tests: Option<RowTests>,
+    cx: &'a Constraints<'a>,
+) -> &'a [WorkerId] {
+    let tests_tried = tests.map_or_else(
+        || {
+            profile
+                .filters
+                .iter()
+                .any(|f| (f.as_ref() as &dyn Any).is::<NotTried>())
+        },
+        RowTests::tests_tried,
+    );
+    if tests_tried {
+        cx.excluded
+    } else {
+        &[]
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "keeps hard-exclusion draw setup and cursor dispatch out of `run_drawn`'s hot frame"
+)]
+fn draw_with_hard<'e>(
+    engine: &'e Engine,
+    at: usize,
+    facts: &RequestFacts<'_>,
+    pool: &PoolFacts<'_>,
+    set: Set<'_>,
+    cx: &Constraints<'_>,
+    hard: &HardExclusions<'_>,
+    buf: &mut Buffers,
+    draw: &mut Draw,
+) -> HardDraw<'e> {
+    let (profile, rows) = (&engine.profiles[at], engine.row_tests[at]);
+    let candidates = set.candidates;
+    let eff_tests = rows.map(|t| if set.healthy { t.with_healthy() } else { t });
+    let profile_has_healthy = rows.map_or_else(
+        || {
+            u16::try_from(at)
+                .ok()
+                .is_some_and(|i| engine.unfolded_has_healthy(i))
+        },
+        RowTests::has_healthy,
+    );
+    let has_healthy = set.healthy || profile_has_healthy;
+    let masked_cx = (has_healthy && !cx.stalled.is_empty()).then_some(cx);
+    let has_rows = cx.places.map_or(!candidates.is_empty(), |p| {
+        !valid_places(candidates.len(), p).is_empty()
+    });
+    let retry_turns = has_rows
+        .then(|| {
+            let turns = engine.hard_retry_turns(at)?;
+            let key = hard_retry_turn_key(
+                buf.turnless,
+                profile,
+                facts,
+                pool,
+                candidates,
+                cx,
+                has_healthy,
+                eff_tests,
+                hard,
+            );
+            Some((turns, key))
+        })
+        .flatten();
+    let excluded_ids = soft_excluded_ids(profile, eff_tests, cx);
+    let mut draw_by = |ask: &mut dyn FnMut(&Candidate) -> bool| {
+        if engine.set_turns[at] {
+            retry_turns.is_some_and(|(turns, key)| {
+                draw_turns_hard(
+                    turns,
+                    key,
+                    candidates,
+                    cx.places,
+                    hard,
+                    masked_cx,
+                    excluded_ids,
+                    ask,
+                    &mut buf.kept,
+                )
+            })
+        } else if profile.picker.takes_turns() {
+            false
+        } else if let Some(places) = cx.places {
+            draw_places_hard(
+                profile.picker.name(),
+                candidates,
+                places,
+                ask,
+                &mut buf.kept,
+                draw,
+            )
+        } else {
+            buf.draw_first(&*profile.picker, facts, pool, candidates, ask, draw)
+        }
+    };
+    let drew = match eff_tests {
+        Some(tests) => draw_by(&mut |c| {
+            cx.admits_place(c.position, c.engine)
+                && tests.keeps(facts, c, cx)
+                && !(tests.masked(cx) && cx.masks(c.position))
+        }),
+        None => draw_by(&mut |c| {
+            cx.admits_place(c.position, c.engine)
+                && (!set.healthy || profile_has_healthy || Healthy.keep(facts, c, cx))
+                && profile.filters.iter().all(|f| f.keep(facts, c, cx))
+        }),
+    };
+    HardDraw { drew, retry_turns }
+}
+
+#[cold]
+#[inline(never)]
+fn empty_open_stage(candidates: &[Candidate], cx: &Constraints<'_>) -> &'static str {
+    if cx
+        .hard_excluded
+        .is_some_and(|h| !h.places.is_empty() || !h.engines.is_empty())
+        && !candidates.is_empty()
+        && cx
+            .places
+            .is_none_or(|p| !valid_places(candidates.len(), p).is_empty())
+    {
+        NotTried.name()
+    } else {
+        NO_STAGE
+    }
+}
+
 /// The seed's stream is continued, never restarted: a pass that read the refused draws' values
 /// again would skew the picker's law.
 #[inline(never)]
@@ -4470,25 +5154,68 @@ fn run_drawn(
     cx: &Constraints<'_>,
     buf: &mut Buffers,
 ) -> Decision {
+    if cx.hard_excluded.is_some() {
+        return run_drawn_hard(engine, index, facts, pool, set, cx, buf);
+    }
+    run_drawn_inner::<false>(engine, index, facts, pool, set, cx, buf)
+}
+
+#[cold]
+#[inline(never)]
+fn run_drawn_hard(
+    engine: &Engine,
+    index: u16,
+    facts: &RequestFacts<'_>,
+    pool: &PoolFacts<'_>,
+    set: Set<'_>,
+    cx: &Constraints<'_>,
+    buf: &mut Buffers,
+) -> Decision {
+    run_drawn_inner::<true>(engine, index, facts, pool, set, cx, buf)
+}
+
+#[inline(always)]
+fn run_drawn_inner<const HARD: bool>(
+    engine: &Engine,
+    index: u16,
+    facts: &RequestFacts<'_>,
+    pool: &PoolFacts<'_>,
+    set: Set<'_>,
+    cx: &Constraints<'_>,
+    buf: &mut Buffers,
+) -> Decision {
     let at = usize::from(index);
     let (profile, rows) = (&engine.profiles[at], engine.row_tests[at]);
     let candidates = set.candidates;
-    if !places::stated(cx) && draws_four_alike(engine, at, profile, facts, candidates.len()) {
+    if !HARD
+        && cx.places.is_none()
+        && draws_four_alike(engine, at, profile, facts, candidates.len())
+    {
         return run_drawn_four_alike(index, profile, facts, pool, candidates, buf);
     }
     buf.reserve_empty(candidates.len());
     buf.reserve_exclusions(rows, facts.tried, cx.excluded);
     let mut draw = Draw::new(facts.seed);
-    let mut draw_by = |ask: &mut dyn FnMut(&Candidate) -> bool| {
-        buf.draw_first(&*profile.picker, facts, pool, candidates, ask, &mut draw)
-    };
-    let drew = match rows {
-        _ if places::stated(cx) => false,
-        Some(tests) if tests.masked(cx) => {
-            draw_by(&mut |c| tests.keeps(facts, c, cx) && !cx.masks(c.position))
+    let (drew, retry_turns) = if HARD {
+        if let Some(hard) = cx.hard_excluded {
+            let out = draw_with_hard(engine, at, facts, pool, set, cx, hard, buf, &mut draw);
+            (out.drew, out.retry_turns)
+        } else {
+            (false, None)
         }
-        Some(tests) => draw_by(&mut |c| tests.keeps(facts, c, cx)),
-        None => draw_by(&mut |c| profile.filters.iter().all(|f| f.keep(facts, c, cx))),
+    } else {
+        let mut draw_by = |ask: &mut dyn FnMut(&Candidate) -> bool| {
+            buf.draw_first(&*profile.picker, facts, pool, candidates, ask, &mut draw)
+        };
+        let drew = match rows {
+            _ if cx.places.is_some() => false,
+            Some(tests) if tests.masked(cx) => {
+                draw_by(&mut |c| tests.keeps(facts, c, cx) && !cx.masks(c.position))
+            }
+            Some(tests) => draw_by(&mut |c| tests.keeps(facts, c, cx)),
+            None => draw_by(&mut |c| profile.filters.iter().all(|f| f.keep(facts, c, cx))),
+        };
+        (drew, None)
     };
     debug_assert!(
         facts.named.is_none_or(|named| {
@@ -4516,7 +5243,10 @@ fn run_drawn(
         let mut targets = Targets::new();
         match after.named {
             Some(named) if profile.picker.joined_by_named() => {
-                let mut keep = |c: &Candidate| profile.filters.iter().all(|f| f.keep(facts, c, cx));
+                let mut keep = |c: &Candidate| {
+                    (!HARD || cx.admits_place(c.position, c.engine))
+                        && profile.filters.iter().all(|f| f.keep(facts, c, cx))
+                };
                 order_joined::<false>(
                     engine.planned_at(index),
                     after,
@@ -4548,7 +5278,16 @@ fn run_drawn(
             });
         }
     }
-    let mut decision = run_whole_behind_draw(engine, index, after, pool, set, cx, buf);
+    let mut decision = if HARD {
+        match retry_turns {
+            Some((turns, key)) => {
+                run_whole_hard_turns(engine, turns, index, after, pool, set, cx, buf, key, &[])
+            }
+            None => run_whole_behind_draw(engine, index, after, pool, set, cx, buf),
+        }
+    } else {
+        run_whole_behind_draw(engine, index, after, pool, set, cx, buf)
+    };
     match &mut decision {
         Decision::Pick(pick) => pick.trace.seed = facts.seed,
         Decision::Shed(shed) => shed.trace.seed = facts.seed,
@@ -4589,10 +5328,31 @@ impl OwnPicker {
 
 impl Engine {
     pub(crate) fn made_by_a_catalog(&mut self) {
+        let mut any_turns = false;
         let tables = self.own_pickers.iter_mut().zip(self.set_turns.iter_mut());
         for ((own, turns), profile) in tables.zip(&self.profiles) {
             *own = OwnPicker::named(profile.picker.name());
             *turns = *own == Some(OwnPicker::Turns);
+            any_turns |= *turns;
+        }
+        if any_turns {
+            use crate::stages::filters::filters_represented_by_retry_key;
+
+            if self.hard_retry_turns.is_empty() {
+                self.hard_retry_turns = vec![None; self.profiles.len()].into_boxed_slice();
+            }
+            for ((retry, &turns), profile) in self
+                .hard_retry_turns
+                .iter_mut()
+                .zip(&self.set_turns)
+                .zip(&self.profiles)
+            {
+                if turns && filters_represented_by_retry_key(&profile.filters) {
+                    retry.get_or_insert_with(|| Arc::new(OnceLock::new()));
+                } else {
+                    *retry = None;
+                }
+            }
         }
         #[cfg(feature = "in-process")]
         {
@@ -4643,6 +5403,15 @@ impl Engine {
             .is_some_and(|in_order| *in_order)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn hard_retry_turns(&self, at: usize) -> Option<&RoundRobin> {
+        self.hard_retry_turns
+            .get(at)?
+            .as_deref()
+            .map(|cell| cell.get_or_init(RoundRobin::new))
+    }
+
     #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(crate) fn turns_a_set(&self) -> bool {
@@ -4671,7 +5440,6 @@ const SCORES_BY_ITS_BOOK: &str = "bucket";
 
 const PICKS_THE_BEST_SCORE: &str = "best";
 
-#[cfg(feature = "in-process")]
 const DRAWS_TWO: [&str; 2] = ["power-of-two", "power-of-two-count-first"];
 
 #[cfg(feature = "in-process")]
@@ -4890,6 +5658,7 @@ fn write_unmarked(
     fixed: &[Candidate],
     rows: &mut [Candidate],
     write: &mut dyn FnMut(&Candidate, &mut Candidate),
+    skip_cx: Option<&Constraints<'_>>,
 ) -> bool {
     debug_assert_eq!(fixed.len(), rows.len());
     debug_assert!(
@@ -4900,6 +5669,18 @@ fn write_unmarked(
     let len = fixed.len().min(rows.len());
     let (fixed, rows) = (&fixed[..len], &mut rows[..len]);
     let mut reported = true;
+    let mut write_range = |rows: &mut [Candidate], fixed: &[Candidate], reported: &mut bool| {
+        for (row, src) in rows.iter_mut().zip(fixed) {
+            if skip_cx.is_some_and(|cx| !cx.admits_place(src.position, src.engine)) {
+                row.id = src.id;
+                row.position = src.position;
+                row.engine = src.engine;
+                continue;
+            }
+            write(src, row);
+            *reported &= row.load.is_some();
+        }
+    };
     let mut start = 0usize;
     for &skip in written.iter() {
         let at = skip as usize;
@@ -4909,17 +5690,11 @@ fn write_unmarked(
         if at >= len {
             break;
         }
-        for (row, src) in rows[start..at].iter_mut().zip(&fixed[start..at]) {
-            write(src, row);
-            reported &= row.load.is_some();
-        }
+        write_range(&mut rows[start..at], &fixed[start..at], &mut reported);
         reported &= rows[at].load.is_some();
         start = at + 1;
     }
-    for (row, src) in rows[start..].iter_mut().zip(&fixed[start..]) {
-        write(src, row);
-        reported &= row.load.is_some();
-    }
+    write_range(&mut rows[start..], &fixed[start..], &mut reported);
     reported
 }
 
@@ -4953,6 +5728,96 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
     on_fallback: &mut dyn FnMut(),
     cx: &Constraints<'_>,
     buf: &mut Buffers,
+    defer_turns_for: &[u32],
+) -> Decision {
+    if cx.hard_excluded.is_some() {
+        return run_drawn_written_hard::<AGAIN, IMPLICIT_HEALTHY>(
+            engine,
+            index,
+            vetoed,
+            facts,
+            pool,
+            fixed,
+            rows,
+            write,
+            on_fallback,
+            cx,
+            buf,
+            defer_turns_for,
+        );
+    }
+    run_drawn_written_inner::<AGAIN, IMPLICIT_HEALTHY, false>(
+        engine,
+        index,
+        vetoed,
+        facts,
+        pool,
+        fixed,
+        rows,
+        write,
+        on_fallback,
+        cx,
+        buf,
+        &[],
+    )
+}
+
+#[cfg(feature = "in-process")]
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "cold out-of-line specialization isolating hard-exclusion retry code from the hot draw frame"
+)]
+fn run_drawn_written_hard<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
+    engine: &Engine,
+    index: u16,
+    vetoed: AllVetoed,
+    facts: &RequestFacts<'_>,
+    pool: &PoolFacts<'_>,
+    fixed: &[Candidate],
+    rows: &mut [Candidate],
+    write: &mut dyn FnMut(&Candidate, &mut Candidate),
+    on_fallback: &mut dyn FnMut(),
+    cx: &Constraints<'_>,
+    buf: &mut Buffers,
+    defer_turns_for: &[u32],
+) -> Decision {
+    run_drawn_written_inner::<AGAIN, IMPLICIT_HEALTHY, true>(
+        engine,
+        index,
+        vetoed,
+        facts,
+        pool,
+        fixed,
+        rows,
+        write,
+        on_fallback,
+        cx,
+        buf,
+        defer_turns_for,
+    )
+}
+
+#[cfg(feature = "in-process")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared body monomorphized by `HARD` so the unexcluded draw path has zero extra frame state"
+)]
+#[inline(always)]
+fn run_drawn_written_inner<const AGAIN: bool, const IMPLICIT_HEALTHY: bool, const HARD: bool>(
+    engine: &Engine,
+    index: u16,
+    vetoed: AllVetoed,
+    facts: &RequestFacts<'_>,
+    pool: &PoolFacts<'_>,
+    fixed: &[Candidate],
+    rows: &mut [Candidate],
+    write: &mut dyn FnMut(&Candidate, &mut Candidate),
+    on_fallback: &mut dyn FnMut(),
+    cx: &Constraints<'_>,
+    buf: &mut Buffers,
+    defer_turns_for: &[u32],
 ) -> Decision {
     let at = usize::from(index);
     let (profile, raw_tests) = (&engine.profiles[at], engine.row_tests[at]);
@@ -4965,9 +5830,9 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
     });
     debug_assert_eq!(fixed.len(), rows.len(), "one buffer row a fixed row");
     debug_assert_named(facts, fixed);
-    if !IMPLICIT_HEALTHY && draws_four_alike(engine, at, profile, facts, fixed.len()) {
+    if !IMPLICIT_HEALTHY && !HARD && draws_four_alike(engine, at, profile, facts, fixed.len()) {
         debug_assert!(
-            !places::stated(cx),
+            cx.places.is_none(),
             "a request held to places is asked no draw over rows written when asked"
         );
         return run_drawn_written_four_alike(index, profile, facts, pool, fixed, rows, write, buf);
@@ -4990,11 +5855,43 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
         buf.reserve_exclusions(tests, facts.tried, cx.excluded);
         buf.before_soft.clear();
     }
+    let masked = !cx.stalled.is_empty()
+        && (IMPLICIT_HEALTHY
+            || match raw_tests {
+                Some(t) => t.has_healthy(),
+                None => engine.unfolded_has_healthy(index),
+            });
+    let retry_turns = if HARD {
+        cx.hard_excluded
+            .filter(|_| {
+                cx.places.map_or(!fixed.is_empty(), |p| {
+                    !valid_places(fixed.len(), p).is_empty()
+                })
+            })
+            .and_then(|hard| {
+                let turns = engine.hard_retry_turns(at)?;
+                let has_healthy = IMPLICIT_HEALTHY || engine.has_healthy(index);
+                let key = hard_retry_turn_key(
+                    buf.turnless,
+                    profile,
+                    facts,
+                    pool,
+                    fixed,
+                    cx,
+                    has_healthy,
+                    tests,
+                    hard,
+                );
+                Some((turns, key))
+            })
+    } else {
+        None
+    };
     let mut draw = Draw::new(facts.seed);
-    let masked = tests.is_some_and(|tests| tests.masked(cx));
+    let hard = HARD && cx.has_hard_exclusions();
     debug_assert!(
-        !places::stated(cx),
-        "a request held to places is asked no draw over rows written when asked"
+        cx.places.is_none() || hard,
+        "a request held to places is asked no draw over rows written when asked without hard exclusions"
     );
     let drew = if let Some(left) = left {
         draw = Draw::new(left.state);
@@ -5004,7 +5901,7 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
         let picker = &*profile.picker;
         let asked = tests.map(|tests| tests.asked(facts, cx));
         match asked {
-            Some(asked) if asked == RowTests::none() && !masked && fixed.len() >= 2 => {
+            Some(asked) if asked == RowTests::none() && !masked && !hard && fixed.len() >= 2 => {
                 let rows_ref = &mut *rows;
                 let write_ref = &mut *write;
                 let mut ask = move |fixed: &Candidate| {
@@ -5016,7 +5913,7 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
                 };
                 picker.draw_first(facts, pool, fixed, &mut ask, kept, &mut draw)
             }
-            Some(asked) if !masked && !asked.tests_tried() => {
+            Some(asked) if !masked && !hard && !asked.tests_tried() => {
                 let rows_ref = &mut *rows;
                 let write_ref = &mut *write;
                 let written_ref = &mut *written;
@@ -5050,10 +5947,20 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
                 let rows_ref = &mut *rows;
                 let write_ref = &mut *write;
                 let written_ref = &mut *written;
+                let lacks_healthy = IMPLICIT_HEALTHY && !engine.unfolded_has_healthy(index);
                 let mut marked = false;
                 let mut last_kept = u32::MAX;
                 let mut ask = move |fixed: &Candidate| {
                     let pos = fixed.position;
+                    if hard && !cx.admits_place(pos, fixed.engine) {
+                        if !marked {
+                            marked = true;
+                            if last_kept != u32::MAX {
+                                written_ref.push(last_kept);
+                            }
+                        }
+                        return false;
+                    }
                     let Some(row) = rows_ref.get_mut(pos as usize) else {
                         return false;
                     };
@@ -5067,7 +5974,10 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
                         Some(tests) => {
                             tests.keeps(facts, row, cx) && !(masked && cx.masks(row.position))
                         }
-                        None => profile.filters.iter().all(|f| f.keep(facts, row, cx)),
+                        None => {
+                            (!lacks_healthy || Healthy.keep(facts, row, cx))
+                                && profile.filters.iter().all(|f| f.keep(facts, row, cx))
+                        }
                     };
                     if ok {
                         last_kept = pos;
@@ -5080,7 +5990,40 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
                         false
                     }
                 };
-                picker.draw_first(facts, pool, fixed, &mut ask, kept, &mut draw)
+                if HARD {
+                    match cx.hard_excluded {
+                        Some(hard) if engine.set_turns[at] => {
+                            let excluded_ids = soft_excluded_ids(profile, asked, cx);
+                            retry_turns.is_some_and(|(turns, key)| {
+                                draw_turns_hard(
+                                    turns,
+                                    key,
+                                    fixed,
+                                    cx.places,
+                                    hard,
+                                    masked.then_some(cx),
+                                    excluded_ids,
+                                    &mut ask,
+                                    kept,
+                                )
+                            })
+                        }
+                        Some(_) if engine.takes_turns[at] => false,
+                        Some(_) if cx.places.is_some() => cx.places.is_some_and(|places| {
+                            draw_places_hard(
+                                picker.name(),
+                                fixed,
+                                places,
+                                &mut ask,
+                                kept,
+                                &mut draw,
+                            )
+                        }),
+                        _ => picker.draw_first(facts, pool, fixed, &mut ask, kept, &mut draw),
+                    }
+                } else {
+                    picker.draw_first(facts, pool, fixed, &mut ask, kept, &mut draw)
+                }
             }
         }
     };
@@ -5110,7 +6053,10 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
                 } else {
                     write_named_plain(named, fixed, rows, write, buf);
                 }
-                let mut keep = |c: &Candidate| profile.filters.iter().all(|f| f.keep(facts, c, cx));
+                let mut keep = |c: &Candidate| {
+                    (!HARD || cx.admits_place(c.position, c.engine))
+                        && profile.filters.iter().all(|f| f.keep(facts, c, cx))
+                };
                 order_joined::<AGAIN>(
                     engine.planned_at(index),
                     after,
@@ -5154,6 +6100,9 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
                 let (Some(fixed), Some(row)) = (fixed.get(at), rows.get_mut(at)) else {
                     return false;
                 };
+                if hard && !cx.admits_place(place, fixed.engine) {
+                    return false;
+                }
                 if mark_row_fresh(written, place) {
                     write(fixed, row);
                 }
@@ -5171,16 +6120,45 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
     #[cfg(test)]
     DRAWN_FALLBACK_SCANS.with(|scans| scans.set(scans.get() + 1));
     on_fallback();
-    let reported = if buf.before_soft.is_empty() && buf.kept.is_empty() {
+    let skip_cx = (hard && !engine.reads_for(facts.model, facts.phase).1).then_some(cx);
+    let reported = if let Some(places) = cx.places.filter(|_| skip_cx.is_some()) {
+        mark_kept_rows(&mut buf.before_soft, &buf.kept);
+        buf.before_soft.sort_unstable();
+        let mut reported = true;
+        for &place in places {
+            let at = place as usize;
+            let (Some(src), Some(row)) = (fixed.get(at), rows.get_mut(at)) else {
+                continue;
+            };
+            if !cx.admits_place(src.position, src.engine) {
+                row.id = src.id;
+                row.position = src.position;
+                row.engine = src.engine;
+                continue;
+            }
+            if buf.before_soft.binary_search(&place).is_err() {
+                write(src, row);
+            }
+            reported &= row.load.is_some();
+        }
+        buf.before_soft.clear();
+        reported
+    } else if buf.before_soft.is_empty() && buf.kept.is_empty() {
         let mut reported = true;
         for (row, fixed) in rows.iter_mut().zip(fixed) {
+            if skip_cx.is_some_and(|cx| !cx.admits_place(fixed.position, fixed.engine)) {
+                row.id = fixed.id;
+                row.position = fixed.position;
+                row.engine = fixed.engine;
+                continue;
+            }
             write(fixed, row);
             reported &= row.load.is_some();
         }
         reported
     } else {
         mark_kept_rows(&mut buf.before_soft, &buf.kept);
-        let reported = write_unmarked(&mut buf.before_soft, fixed, rows, write);
+        let reported = write_unmarked(&mut buf.before_soft, fixed, rows, write, skip_cx);
         buf.before_soft.clear();
         reported
     };
@@ -5192,10 +6170,24 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
         partnered: None,
         fold: None,
         encode: false,
-        healthy: IMPLICIT_HEALTHY && raw_tests.is_none_or(|t| !t.has_healthy()),
+        healthy: IMPLICIT_HEALTHY && !engine.has_healthy(index),
         vetoed,
     };
-    let mut decision = run_whole_behind_draw(engine, index, after, pool, set, cx, buf);
+    let mut decision = match retry_turns {
+        Some((turns, key)) => run_whole_hard_turns(
+            engine,
+            turns,
+            index,
+            after,
+            pool,
+            set,
+            cx,
+            buf,
+            key,
+            defer_turns_for,
+        ),
+        None => run_whole_behind_draw(engine, index, after, pool, set, cx, buf),
+    };
     match &mut decision {
         Decision::Pick(pick) => pick.trace.seed = facts.seed,
         Decision::Shed(shed) => shed.trace.seed = facts.seed,
@@ -5943,6 +6935,7 @@ pub struct Engine {
     #[cfg(feature = "in-process")]
     held_masks: Vec<u64>,
     set_turns: Box<[bool]>,
+    hard_retry_turns: Box<[Option<Arc<OnceLock<RoundRobin>>>]>,
     #[cfg(feature = "in-process")]
     turns_a_set: bool,
     #[cfg(feature = "in-process")]
@@ -7440,6 +8433,7 @@ impl Engine {
             unasked,
             #[cfg(feature = "in-process")]
             held_masks: Vec::new(),
+            hard_retry_turns: Box::default(),
             set_turns,
             #[cfg(feature = "in-process")]
             turns_a_set: false,
@@ -7700,6 +8694,12 @@ impl Engine {
             let Some(stood) = stood else { continue };
             self.profiles[at] = Arc::clone(&standing.profiles[stood]);
             self.born[at] = standing.born[stood];
+            if let Some(Some(existing)) = standing.hard_retry_turns.get(stood) {
+                if self.hard_retry_turns.is_empty() {
+                    self.hard_retry_turns = vec![None; self.profiles.len()].into_boxed_slice();
+                }
+                self.hard_retry_turns[at] = Some(Arc::clone(existing));
+            }
         }
     }
 
@@ -8017,6 +9017,178 @@ impl Engine {
     /// ([`Profile::scoped`]), shadow included, and whether one refuses by reports.
     pub fn reads_for(&self, model: &str, phase: Phase) -> (Needs, bool, bool) {
         self.reads_as::<true>(model, phase)
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HardRetryNeeds {
+    /// Selected profile uses a catalog `round-robin` picker (needs retry turn/projection keys).
+    pub(crate) turn_key: bool,
+    /// Selected profile is catalog `round-robin` with `Healthy` filtering (needs `stalled_digest`).
+    pub(crate) stalled_digest: bool,
+}
+
+#[cfg(feature = "in-process")]
+impl HardRetryNeeds {
+    #[inline]
+    const fn or(self, other: Self) -> Self {
+        Self {
+            turn_key: self.turn_key || other.turn_key,
+            stalled_digest: self.stalled_digest || other.stalled_digest,
+        }
+    }
+}
+
+impl Engine {
+    #[cfg(feature = "in-process")]
+    fn profile_hard_retry_needs(&self, at: usize, implicit_healthy: bool) -> HardRetryNeeds {
+        let turn_key = self.hard_retry_turns.get(at).is_some_and(Option::is_some);
+        let stalled_digest = turn_key
+            && (implicit_healthy
+                || u16::try_from(at)
+                    .ok()
+                    .is_some_and(|index| self.has_healthy(index)));
+        HardRetryNeeds {
+            turn_key,
+            stalled_digest,
+        }
+    }
+
+    #[cfg(feature = "in-process")]
+    fn entry_own_hard_retry_needs(&self, entry: &Entry, phase: Phase) -> HardRetryNeeds {
+        let implicit_healthy = entry
+            .binding
+            .sessions
+            .as_ref()
+            .is_some_and(|rule| rule.sides.covers(phase == Phase::Decode));
+        let main = profile_index(&entry.binding, phase)
+            .map(|i| self.profile_hard_retry_needs(usize::from(i), implicit_healthy))
+            .unwrap_or_default();
+        let shadow = shadow_index(&entry.binding, phase)
+            .map(|i| self.profile_hard_retry_needs(usize::from(i), implicit_healthy))
+            .unwrap_or_default();
+        main.or(shadow)
+    }
+
+    #[cfg(feature = "in-process")]
+    fn entry_hard_retry_needs(
+        &self,
+        entry: &Entry,
+        phase: Phase,
+        facts: &RequestFacts<'_>,
+    ) -> HardRetryNeeds {
+        if let Some(canary) = entry.canary.as_ref() {
+            if canary.takes(facts) {
+                let implicit_healthy = entry
+                    .binding
+                    .sessions
+                    .as_ref()
+                    .is_some_and(|rule| rule.sides.covers(phase == Phase::Decode));
+                return self.profile_hard_retry_needs(canary.at(), implicit_healthy);
+            }
+        }
+        self.entry_own_hard_retry_needs(entry, phase)
+    }
+
+    /// Whether the profile selected on this post-override engine for `(model, phase)` is a catalog
+    /// `round-robin` picker (needing retry turn/projection keys) and whether it applies `Healthy`
+    /// filtering (needing `stalled_digest`). Evaluates `facts` and `estimate` only when ambiguous.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn hard_retry_needs_for<'a>(
+        &self,
+        model: &str,
+        phase: Phase,
+        facts: impl FnOnce() -> RequestFacts<'a>,
+        estimate: impl FnOnce(&RequestFacts<'a>) -> u32,
+    ) -> HardRetryNeeds {
+        if !self.turns_a_set {
+            return HardRetryNeeds::default();
+        }
+        if phase != Phase::Single {
+            let has_sessions = self.bindings.iter().any(|e| e.binding.sessions.is_some());
+            return (0..self.set_turns.len()).fold(HardRetryNeeds::default(), |acc, at| {
+                acc.or(self.profile_hard_retry_needs(at, has_sessions))
+            });
+        }
+        match self.binding_position(model, phase) {
+            Some(at) => {
+                let Some(entry) = self.bindings.get(at as usize) else {
+                    return HardRetryNeeds::default();
+                };
+                let own = self.entry_own_hard_retry_needs(entry, phase);
+                let Some(canary) = entry.canary.as_ref() else {
+                    return own;
+                };
+                let implicit_healthy = entry
+                    .binding
+                    .sessions
+                    .as_ref()
+                    .is_some_and(|rule| rule.sides.covers(phase == Phase::Decode));
+                let canary_needs = self.profile_hard_retry_needs(canary.at(), implicit_healthy);
+                if own == canary_needs {
+                    return own;
+                }
+                let req = facts();
+                if canary.takes(&req) {
+                    canary_needs
+                } else {
+                    own
+                }
+            }
+            None if self.matches_requests() => {
+                let mut req = facts();
+                if self.matches_by_estimate() {
+                    let size = req.prompt_size();
+                    let mut first: Option<HardRetryNeeds> = None;
+                    let mut differs = false;
+                    let mut any_gate = false;
+                    let mut last_uncond = false;
+                    for at in self.estimate_takers(&req, phase) {
+                        let gated = self.binding_has_uncached_gate(at, size);
+                        any_gate |= gated;
+                        last_uncond = !gated;
+                        let needs = self
+                            .bindings
+                            .get(at)
+                            .map(|e| self.entry_hard_retry_needs(e, phase, &req))
+                            .unwrap_or_default();
+                        match first {
+                            None => first = Some(needs),
+                            Some(prev) if prev != needs => differs = true,
+                            Some(_) => {}
+                        }
+                    }
+                    let none = HardRetryNeeds::default();
+                    if !last_uncond && first.is_some_and(|prev| prev != none) {
+                        differs = true;
+                    }
+                    if !differs {
+                        return first.unwrap_or_default();
+                    }
+                    if any_gate {
+                        req.held_tokens = estimate(&req);
+                    }
+                }
+                self.binding_position_of(&req, phase)
+                    .and_then(|at| self.bindings.get(at as usize))
+                    .map(|entry| self.entry_hard_retry_needs(entry, phase, &req))
+                    .unwrap_or_default()
+            }
+            None => HardRetryNeeds::default(),
+        }
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn needs_hard_retry_digest_for<'a>(
+        &self,
+        model: &str,
+        phase: Phase,
+        facts: impl FnOnce() -> RequestFacts<'a>,
+        estimate: impl FnOnce(&RequestFacts<'a>) -> u32,
+    ) -> bool {
+        self.hard_retry_needs_for(model, phase, facts, estimate)
+            .stalled_digest
     }
 
     #[cfg(any(test, feature = "controller"))]
@@ -9240,6 +10412,7 @@ impl Engine {
 
     /// Decides a request by one profile over `candidates`, under the `single` plan or for an encode
     /// item of the `epd` plan; a `single` binding's sessions rule places a keyed request first.
+    /// In-crate callers carrying `cx.hard_excluded` enter through `decide_hard` instead.
     pub fn decide(
         &self,
         facts: &RequestFacts<'_>,
@@ -9248,7 +10421,26 @@ impl Engine {
         cx: &Constraints<'_>,
         scratch: &mut Scratch,
     ) -> Decision {
-        self.decide_as::<false, OWN>(facts, pool, candidates, cx, scratch)
+        debug_assert!(
+            !cx.has_hard_exclusions(),
+            "in-crate callers with hard_excluded must enter through decide_hard"
+        );
+        self.decide_as::<false, OWN, false>(facts, pool, candidates, cx, scratch)
+    }
+
+    /// Same as [`Self::decide`] when `cx.hard_excluded` may be populated.
+    #[cfg(feature = "in-process")]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn decide_hard(
+        &self,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        candidates: &[Candidate],
+        cx: &Constraints<'_>,
+        scratch: &mut Scratch,
+    ) -> Decision {
+        self.decide_as::<false, OWN, true>(facts, pool, candidates, cx, scratch)
     }
 
     /// A host that shadows a request decides it through this entry, each time it decides it.
@@ -9261,7 +10453,7 @@ impl Engine {
         scratch: &mut Scratch,
     ) -> Decision {
         scratch.sessions_found.forget();
-        self.decide_as::<true, OWN>(facts, pool, candidates, cx, scratch)
+        self.decide_as::<true, OWN, true>(facts, pool, candidates, cx, scratch)
     }
 
     #[cfg(feature = "in-process")]
@@ -9436,6 +10628,39 @@ impl Engine {
         self.row_tests[usize::from(drawn.index)].is_some()
     }
 
+    #[cfg(feature = "in-process")]
+    pub(crate) fn draws_size(&self, drawn: Drawn, rows: usize) -> bool {
+        rows >= self
+            .written_from
+            .get(usize::from(drawn.index))
+            .copied()
+            .unwrap_or(usize::MAX)
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn can_draw_hard_places(
+        &self,
+        drawn: Drawn,
+        pool_len: usize,
+        cx: &Constraints<'_>,
+    ) -> bool {
+        let at = usize::from(drawn.index);
+        let Some(places) = cx
+            .places
+            .map(|p| valid_places(pool_len, p))
+            .filter(|p| !p.is_empty())
+        else {
+            return false;
+        };
+        if self.set_turns[at] {
+            return true;
+        }
+        let name = self.profiles[at].picker.name();
+        name == "random"
+            || name == PICKS_IN_ORDER
+            || (places.len() >= 2 && DRAWS_TWO.contains(&name))
+    }
+
     #[cfg(all(test, feature = "in-process"))]
     #[expect(
         clippy::too_many_arguments,
@@ -9484,6 +10709,38 @@ impl Engine {
         cx: &Constraints<'_>,
         scratch: &mut Scratch,
     ) -> Decision {
+        self.decide_drawn_inner::<AGAIN>(
+            drawn,
+            facts,
+            pool,
+            fixed,
+            rows,
+            write,
+            on_fallback,
+            cx,
+            scratch,
+            &[],
+        )
+    }
+
+    #[cfg(feature = "in-process")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared drawn decision body carrying optional soft-excluded pin positions"
+    )]
+    fn decide_drawn_inner<const AGAIN: bool>(
+        &self,
+        drawn: Drawn,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        fixed: &[Candidate],
+        rows: &mut [Candidate],
+        write: &mut dyn FnMut(&Candidate, &mut Candidate),
+        on_fallback: &mut dyn FnMut(),
+        cx: &Constraints<'_>,
+        scratch: &mut Scratch,
+        defer_turns_for: &[u32],
+    ) -> Decision {
         #[cfg(debug_assertions)]
         {
             scratch.kept_last = false;
@@ -9506,6 +10763,7 @@ impl Engine {
             on_fallback,
             cx,
             &mut scratch.single,
+            defer_turns_for,
         )
     }
 
@@ -9707,6 +10965,258 @@ impl Engine {
         Some(decision)
     }
 
+    /// O(1) session-aware hard-exclusion draw preserving implicit `Healthy`, gateway stall masks,
+    /// live pin reuse, cap bailout, and replacement claiming without scanning the whole pool.
+    #[cfg(feature = "in-process")]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors decide_claimed_with plus the unique worker-id index for O(1) pin lookup"
+    )]
+    pub(crate) fn decide_claimed_hard_with<const AGAIN: bool>(
+        &self,
+        drawn: Drawn,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        fixed: &[Candidate],
+        places: &FxHashMap<WorkerId, u32>,
+        rows: &mut [Candidate],
+        write: &mut dyn FnMut(&Candidate, &mut Candidate),
+        on_fallback: &mut dyn FnMut(),
+        cx: &Constraints<'_>,
+        scratch: &mut Scratch,
+    ) -> HardClaimOutcome {
+        use super::view::contains_sorted_u32;
+
+        let Some(hard) = cx.hard_excluded else {
+            return HardClaimOutcome::ScanPool;
+        };
+        let at = usize::from(drawn.index);
+        let Some(tests) = self.row_tests[at].map(RowTests::with_healthy) else {
+            return HardClaimOutcome::ScanPool;
+        };
+        if self.marks[at].session_affinity() {
+            return HardClaimOutcome::ScanPool;
+        }
+        if cx.places.is_some() && !self.can_draw_hard_places(drawn, fixed.len(), cx) {
+            return HardClaimOutcome::ScanPool;
+        }
+        let Some((entry, ..)) = self.resolve_lent(facts) else {
+            return HardClaimOutcome::ScanPool;
+        };
+        let Some(rule) = entry.binding.sessions.as_ref() else {
+            return HardClaimOutcome::ScanPool;
+        };
+        let key = facts.session();
+        let allowed_places = cx.places.map(|p| valid_places(fixed.len(), p));
+        let row_admitted = |head: &Candidate| {
+            allowed_places.is_none_or(|p| contains_sorted_u32(p, head.position))
+                && hard.admits(head.position, head.engine)
+        };
+        let row_kept = |row: &Candidate| {
+            row_admitted(row) && tests.keeps(facts, row, cx) && !cx.masks(row.position)
+        };
+        let pinned_pick = |c: Candidate, survivors: Survivors| {
+            let mut targets = Targets::new();
+            targets.push(Target {
+                position: c.position,
+                id: c.id,
+                dp_rank: c.dp_rank,
+                pair: None,
+            });
+            targets.by_rule(rule.rule_placed);
+            let mut trace = Trace {
+                profile: drawn.index,
+                survivors,
+                seed: facts.seed,
+                generation: pool.generation,
+                ..Trace::default()
+            };
+            trace.top[0] = (c.id, 1.0);
+            trace.top_len = 1;
+            Decision::Pick(Pick {
+                targets,
+                trace,
+                session_verdict: SessionVerdict::Pinned,
+            })
+        };
+
+        let peek_pins = self.sessions.pins_at(key, facts.now_micros);
+        let mut cached_pins: [Option<(u32, Candidate)>; 2] = [None; 2];
+        let mut cached_len = 0usize;
+        let mut eligible_pin: Option<Candidate> = None;
+        for pin in peek_pins {
+            if pin == WorkerId(0) {
+                continue;
+            }
+            let Some(&pos) = places.get(&pin) else {
+                continue;
+            };
+            let Some(head) = fixed.get(pos as usize) else {
+                continue;
+            };
+            if !row_admitted(head) || cx.masks(pos) {
+                continue;
+            }
+            let Some(row) = rows.get_mut(pos as usize) else {
+                return HardClaimOutcome::ScanPool;
+            };
+            write(head, row);
+            let saved = *row;
+            if cached_len < cached_pins.len() {
+                cached_pins[cached_len] = Some((pos, saved));
+                cached_len += 1;
+            }
+            if row_kept(&saved) {
+                if Self::at_cap(rule, &saved) {
+                    return HardClaimOutcome::ScanPool;
+                }
+                eligible_pin = Some(saved);
+                break;
+            }
+        }
+        if let Some(c) = eligible_pin {
+            let pins = self.sessions.lookup(key, facts.now_micros, rule);
+            if pins != peek_pins {
+                if rule.ttl_micros.is_none() && pins == [WorkerId(0); 2] {
+                    self.sessions.unplaced(key, pins, facts.now_micros);
+                }
+                return HardClaimOutcome::ScanPool;
+            }
+            return HardClaimOutcome::Decided(pinned_pick(c, Survivors::NOT_COUNTED));
+        }
+        let mut defer_pins = [0u32; 2];
+        let mut defer_len = 0usize;
+        for (pos, _) in cached_pins[..cached_len].iter().flatten() {
+            defer_pins[defer_len] = *pos;
+            defer_len += 1;
+        }
+
+        let mut once = |head: &Candidate, row: &mut Candidate| {
+            if let Some((_, saved)) = cached_pins[..cached_len]
+                .iter()
+                .flatten()
+                .find(|(p, _)| *p == head.position)
+            {
+                *row = *saved;
+            } else {
+                write(head, row);
+            }
+        };
+        let mut decision = self.decide_drawn_inner::<AGAIN>(
+            drawn,
+            facts,
+            pool,
+            fixed,
+            rows,
+            &mut once,
+            on_fallback,
+            cx,
+            scratch,
+            &defer_pins[..defer_len],
+        );
+        let Decision::Pick(pick) = &mut decision else {
+            return HardClaimOutcome::Decided(decision);
+        };
+        if pick.trace.lifted != LiftedVeto::None {
+            return HardClaimOutcome::ReuseRows {
+                reported: scratch.single.fallback_reported,
+            };
+        }
+        let drew_first = pick.trace.drew_first();
+        // `run_whole_hard_turns` preserves ascending `buf.kept`, while custom pickers may permute
+        // it in `narrow`; resolve via `places` and `keeps_row` before reading live rows.
+        let kept_sorted = self.set_turns[at];
+        let kept_by_id = |buf: &Buffers, rows: &[Candidate], id: WorkerId| -> Option<Candidate> {
+            let &pos = places.get(&id)?;
+            buf.keeps_row(pos, rows.len(), kept_sorted)
+                .then(|| rows.get(pos as usize).copied())
+                .flatten()
+        };
+        if !drew_first {
+            let restored_pin = peek_pins
+                .iter()
+                .filter(|p| **p != WorkerId(0))
+                .find_map(|&p| kept_by_id(&scratch.single, rows, p));
+            if let Some(c) = restored_pin {
+                if Self::at_cap(rule, &c) {
+                    return HardClaimOutcome::ReuseRows {
+                        reported: scratch.single.fallback_reported,
+                    };
+                }
+                let pins = self.sessions.lookup(key, facts.now_micros, rule);
+                if pins != peek_pins {
+                    if rule.ttl_micros.is_none() && pins == [WorkerId(0); 2] {
+                        self.sessions.unplaced(key, pins, facts.now_micros);
+                    }
+                    return HardClaimOutcome::ReuseRows {
+                        reported: scratch.single.fallback_reported,
+                    };
+                }
+                return HardClaimOutcome::Decided(pinned_pick(c, scratch.single.survivors()));
+            }
+        }
+        let bail = if drew_first {
+            HardClaimOutcome::ScanPool
+        } else {
+            HardClaimOutcome::ReuseRows {
+                reported: scratch.single.fallback_reported,
+            }
+        };
+        let Some(&first_target) = pick.targets.first() else {
+            return bail;
+        };
+        let pins = self.sessions.lookup(key, facts.now_micros, rule);
+        if pins != peek_pins {
+            if rule.ttl_micros.is_none() && pins == [WorkerId(0); 2] {
+                self.sessions.unplaced(key, pins, facts.now_micros);
+            }
+            return bail;
+        }
+        let first = first_target.id;
+        pick.session_verdict = SessionVerdict::Pinned;
+        match self
+            .sessions
+            .claim(key, pins, first, facts.now_micros, rule)
+        {
+            Claim::Made(id) => pick.session_verdict = SessionVerdict::Claimed(id),
+            Claim::NoRoom => pick.session_verdict = SessionVerdict::None,
+            Claim::Standing(owner, _) => {
+                let stands = if drew_first {
+                    places.get(&owner).and_then(|&pos| {
+                        let head = fixed.get(pos as usize)?;
+                        if !row_admitted(head) {
+                            return None;
+                        }
+                        let row = rows.get_mut(pos as usize)?;
+                        if !scratch.single.keeps(pos) {
+                            once(head, row);
+                        }
+                        let saved = *row;
+                        row_kept(&saved).then_some(saved)
+                    })
+                } else {
+                    kept_by_id(&scratch.single, rows, owner)
+                };
+                if let Some(saved) = stands {
+                    if Self::at_cap(rule, &saved) {
+                        return bail;
+                    }
+                    if owner != first {
+                        pick.targets.lead(Target {
+                            position: saved.position,
+                            id: saved.id,
+                            dp_rank: saved.dp_rank,
+                            pair: None,
+                        });
+                    }
+                    Self::drop_alternates_at_cap(rule, rows, &mut pick.targets);
+                }
+            }
+        }
+        HardClaimOutcome::Decided(decision)
+    }
+
     /// Mirrors `drawn_as` and the draw arms of `decide_as` and `shadow_as`: they change together. A
     /// rotation profile declines a retry, which keeps the whole-write path.
     #[cfg(feature = "in-process")]
@@ -9718,6 +11228,7 @@ impl Engine {
         pool: &PoolFacts<'_>,
         rows: usize,
         unnamed: bool,
+        hard: bool,
     ) -> bool {
         let at = usize::from(index);
         if rows < self.written_from.get(at).copied().unwrap_or(usize::MAX) {
@@ -9727,7 +11238,8 @@ impl Engine {
         if !marks.asks_nothing_first()
             || (marks.first() & (Marks::ENGINES | Marks::OWNS) != 0 && !pool.engines.is_empty())
             || ((facts.attempt != 0 || !facts.tried.is_empty())
-                && (marks.turns() || self.set_turns[at]))
+                && (marks.turns() || self.set_turns[at])
+                && !(hard && self.set_turns[at]))
         {
             return false;
         }
@@ -9762,8 +11274,8 @@ impl Engine {
         let b = &entry.binding;
         if (b.sessions.is_some() && !facts.session_key.is_none())
             || matches!((b.plan, facts.phase), (Plan::Epd { .. }, Phase::Encode))
-            || !self.profile_draws(live_index, facts, pool, rows, false)
-            || !self.profile_draws(shadow_index, facts, pool, rows, unnamed)
+            || !self.profile_draws(live_index, facts, pool, rows, false, false)
+            || !self.profile_draws(shadow_index, facts, pool, rows, unnamed, false)
         {
             return None;
         }
@@ -9849,11 +11361,12 @@ impl Engine {
             on_fallback,
             cx,
             &mut scratch.single,
+            &[],
         )
     }
 
     #[inline(always)]
-    fn decide_as<const KEEPS: bool, const CANARY: u8>(
+    fn decide_as<const KEEPS: bool, const CANARY: u8, const HARD: bool>(
         &self,
         facts: &RequestFacts<'_>,
         pool: &PoolFacts<'_>,
@@ -10041,7 +11554,7 @@ impl Engine {
                 return run_drawn(self, index, facts, pool, set, cx, buf);
             }
         }
-        run_whole_for_caller(self, index, facts, pool, set, cx, buf)
+        run_whole_for_caller::<HARD>(self, index, facts, pool, set, cx, buf)
     }
 
     /// Make the live decision through [`Self::decide_keeping`] and hand this call its scratch
@@ -10205,7 +11718,9 @@ impl Engine {
                 return Some(run_ranked(self, index, facts, pool, set, cx, buf));
             }
         }
-        Some(run_whole_for_caller(self, index, facts, pool, set, cx, buf))
+        Some(run_whole_for_caller::<true>(
+            self, index, facts, pool, set, cx, buf,
+        ))
     }
 
     #[cold]
@@ -10438,7 +11953,7 @@ impl Engine {
         {
             return run_ranked(self, index, facts, pool, set, cx, buf);
         }
-        run_whole_for_caller(self, index, facts, pool, set, cx, buf)
+        run_whole_for_caller::<true>(self, index, facts, pool, set, cx, buf)
     }
 
     #[inline(always)]

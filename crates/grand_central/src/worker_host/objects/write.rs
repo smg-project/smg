@@ -209,12 +209,23 @@ impl<G: Generation> Objects<G> {
         } else {
             OldLife::Ends
         };
+        #[cfg(feature = "controller")]
+        let rank_changed = in_place
+            && before
+                .as_deref()
+                .is_none_or(|old| old.facts.dp_rank != row.facts.dp_rank);
         if next_life {
             self.leaving.fetch_add(1, Release);
         }
+        #[cfg(feature = "controller")]
+        let rank_write = rank_changed.then(|| self.begin_rank_write());
         let told = store.follow_objects(change, Some(row.clone()), seen, before, term, &|| true);
         if told {
             self.put(row, built, old);
+        }
+        #[cfg(feature = "controller")]
+        if let Some(prev_raw) = rank_write {
+            self.end_rank_write(store, told, prev_raw);
         }
         if next_life {
             self.leaving.fetch_sub(1, Release);

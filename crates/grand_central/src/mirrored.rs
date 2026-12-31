@@ -249,7 +249,8 @@ pub fn constraints() -> &'static [&'static str] {
             held,
             places,
             target_worker,
-            counted
+            counted,
+            hard_excluded
         }
     )
 }
@@ -270,6 +271,7 @@ pub fn pool_facts() -> &'static [&'static str] {
             engines,
             word,
             places,
+            order_key,
         }
     )
 }

@@ -1,3 +1,5 @@
+#[cfg(test)]
+use std::cell::Cell;
 use std::{
     hash::Hasher,
     sync::atomic::{AtomicU64, Ordering},
@@ -10,7 +12,7 @@ use crate::{
     engine::{
         decision::{Targets, MAX_TARGETS},
         framework::{Picker, PoolWord, TieBand, DRAW_BOUND},
-        view::{Candidate, ModelFingerprint, PoolFacts, RequestFacts},
+        view::{Candidate, MaskDigest, ModelFingerprint, PoolFacts, RequestFacts},
     },
     policies::standard_filters,
     stages::{
@@ -74,6 +76,12 @@ impl Default for RoundRobin {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SET_KEY_READS: Cell<u32> = const { Cell::new(0) };
+    pub(crate) static FORCE_COMMIT_LOSSES: Cell<u32> = const { Cell::new(0) };
+}
+
 impl RoundRobin {
     pub fn new() -> Self {
         Self {
@@ -85,19 +93,21 @@ impl RoundRobin {
     }
 
     pub(crate) fn set_key(candidates: &[Candidate], kept: &[u32]) -> u64 {
-        Self::key_of(kept.iter().map(|&i| &candidates[i as usize]))
+        Self::key_of(kept.iter().filter_map(|&i| candidates.get(i as usize)))
     }
 
     #[cfg(feature = "in-process")]
-    pub(crate) fn whole_key(rows: &[Candidate]) -> u64 {
-        Self::key_of(rows.iter())
+    pub(crate) fn snapshot_whole_key(rows: &[Candidate]) -> u64 {
+        rows.iter().fold(Self::KEY_OF_NONE, |key, row| {
+            Self::key_with(key, Self::name_of(row))
+        })
     }
 
     pub(crate) const KEY_OF_NONE: u64 = 0xcbf2_9ce4_8422_2325;
 
     #[inline(always)]
     pub(crate) fn name_of(row: &Candidate) -> u64 {
-        row.id.0 ^ (u64::from(row.dp_rank) << 48)
+        MaskDigest::member_key(row.id, row.dp_rank)
     }
 
     /// For lists the engine tracks, whole decisions and in-process passes must fold each
@@ -110,6 +120,8 @@ impl RoundRobin {
     #[inline(always)]
     fn key_of<'a>(rows: impl Iterator<Item = &'a Candidate>) -> u64 {
         rows.fold(Self::KEY_OF_NONE, |key, row| {
+            #[cfg(test)]
+            SET_KEY_READS.with(|reads| reads.set(reads.get().saturating_add(1)));
             Self::key_with(key, Self::name_of(row))
         })
     }
@@ -146,7 +158,7 @@ impl RoundRobin {
         key.finish()
     }
 
-    fn advance(&self, key: u64) -> u64 {
+    pub(crate) fn advance(&self, key: u64) -> u64 {
         let (index, tag) = Self::bucket_of(key);
         let ways = &self.buckets[index].ways;
         loop {
@@ -177,6 +189,115 @@ impl RoundRobin {
                 .is_ok()
             {
                 return start;
+            }
+        }
+    }
+
+    /// Reads `key`'s rotation cursor, seeding an empty slot without advancing it.
+    pub(crate) fn peek(&self, key: u64) -> u64 {
+        let (index, tag) = Self::bucket_of(key);
+        let ways = &self.buckets[index].ways;
+        loop {
+            let mut empty = None;
+            for way in ways {
+                let word = way.load(Ordering::Relaxed);
+                if word & !POSITION_MASK == tag {
+                    return word & POSITION_MASK;
+                }
+                if word == EMPTY_SLOT && empty.is_none() {
+                    empty = Some((way, word));
+                }
+            }
+            let claim = self.claims.fetch_add(1, Ordering::Relaxed);
+            let start = Self::start_of(claim) & POSITION_MASK;
+            let (way, word) = empty.unwrap_or_else(|| {
+                let way = &ways[(claim as usize) % WAYS];
+                (way, way.load(Ordering::Relaxed))
+            });
+            if way
+                .compare_exchange(word, tag | start, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                return start;
+            }
+        }
+    }
+
+    /// Advances `key`'s rotation cursor by `step` when it still stands at `expected`.
+    pub(crate) fn commit_step(&self, key: u64, expected: u64, step: u64) -> bool {
+        #[cfg(test)]
+        if FORCE_COMMIT_LOSSES.with(|left| {
+            let n = left.get();
+            if n > 0 {
+                left.set(n - 1);
+                true
+            } else {
+                false
+            }
+        }) {
+            return false;
+        }
+        let (index, tag) = Self::bucket_of(key);
+        let expected_word = tag | (expected & POSITION_MASK);
+        let next_word = tag | (expected.wrapping_add(step) & POSITION_MASK);
+        for way in &self.buckets[index].ways {
+            if way.load(Ordering::Relaxed) == expected_word {
+                return way
+                    .compare_exchange(
+                        expected_word,
+                        next_word,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok();
+            }
+        }
+        false
+    }
+
+    /// Atomically reads `key`'s cursor, runs `next(cur) -> (value, step)`, and advances by `step`
+    /// so bounded draws and fallback scans share one rotation cursor.
+    pub(crate) fn advance_to<T>(&self, key: u64, next: impl Fn(u64) -> (T, u64)) -> T {
+        let (index, tag) = Self::bucket_of(key);
+        let ways = &self.buckets[index].ways;
+        loop {
+            let mut empty = None;
+            for way in ways {
+                let mut word = way.load(Ordering::Relaxed);
+                while word & !POSITION_MASK == tag {
+                    let cur = word & POSITION_MASK;
+                    let (value, step) = next(cur);
+                    match way.compare_exchange_weak(
+                        word,
+                        tag | (cur.wrapping_add(step) & POSITION_MASK),
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => return value,
+                        Err(actual) => word = actual,
+                    }
+                }
+                if word == EMPTY_SLOT && empty.is_none() {
+                    empty = Some((way, word));
+                }
+            }
+            let claim = self.claims.fetch_add(1, Ordering::Relaxed);
+            let start = Self::start_of(claim);
+            let (value, step) = next(start);
+            let (way, word) = empty.unwrap_or_else(|| {
+                let way = &ways[(claim as usize) % WAYS];
+                (way, way.load(Ordering::Relaxed))
+            });
+            if way
+                .compare_exchange(
+                    word,
+                    tag | (start.wrapping_add(step) & POSITION_MASK),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                return value;
             }
         }
     }

@@ -1472,21 +1472,27 @@ async fn a_stream_reads_whether_its_gateway_takes_tickets_off_its_sessions_versi
 }
 
 #[tokio::test]
-async fn a_stream_refuses_tried_engines_while_unsupported() {
+async fn a_stream_accepts_native_tried_engines_and_rejects_plain_tried_engines() {
     let bed = bed().await;
     let _seat = bed.welcomed(NAME, 1);
     let mut stream = bed.opened(NAME).await;
-    let mut req = frame(1, 1);
-    req.demands = Some(proto::Demands {
+    let mut native = frame(1, 1);
+    native.demands = Some(proto::Demands {
         native_realtime: true,
         ..proto::Demands::default()
     });
-    req.tried_engines = vec![bed.workers[0].0];
-    stream.send(req).await;
+    native.tried_engines = vec![bed.workers[0].0];
+    stream.send(native).await;
+    let answer = stream.answer().await;
+    assert_eq!(answer.request_id, [1]);
+
+    let mut plain = frame(2, 2);
+    plain.tried_engines = vec![bed.workers[0].0];
+    stream.send(plain).await;
     let status = stream
         .next()
         .await
-        .expect_err("controller must reject tried_engines while unsupported");
+        .expect_err("controller must reject tried_engines without native_realtime demand");
     assert_eq!(status.code(), Code::InvalidArgument);
     assert!(
         status.message().contains("tried_engines"),

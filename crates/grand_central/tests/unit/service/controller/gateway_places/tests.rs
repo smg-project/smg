@@ -91,6 +91,8 @@ impl From<Taken<'_>> for Answer {
         match taken {
             Taken::Held(Held {
                 places,
+                places_digest: _,
+                places_engines: _,
                 stalled,
                 held,
             }) => Self::Held {

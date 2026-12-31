@@ -1542,7 +1542,7 @@ fn scorerless_best_matches_push_alike_with_shadows_canaries_and_filters() {
                     );
 
                     let mut cscratch = Scratch::new();
-                    let by_canary = canaried.decide_as::<false, TAKEN>(
+                    let by_canary = canaried.decide_as::<false, TAKEN, true>(
                         &facts,
                         &PoolFacts::default(),
                         &pool,
@@ -1558,4 +1558,171 @@ fn scorerless_best_matches_push_alike_with_shadows_canaries_and_filters() {
             }
         }
     }
+}
+
+#[test]
+fn concurrent_hard_draws_synchronized_at_first_probe_receive_distinct_primaries() {
+    use std::sync::{Arc, Barrier};
+
+    let turns = Arc::new(RoundRobin::new());
+    let pool = pool_of(8, |_| false);
+    let hard = HardExclusions {
+        places: &[0],
+        ..HardExclusions::default()
+    };
+    let retry_key = 0x51a7_cafe_1234_5678u64;
+    let barrier = Arc::new(Barrier::new(2));
+
+    let primaries: Vec<u32> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let turns = Arc::clone(&turns);
+                let pool = &pool;
+                let barrier = Arc::clone(&barrier);
+                scope.spawn(move || {
+                    let mut kept = Vec::new();
+                    let mut synced = false;
+                    let drew = draw_turns_hard(
+                        &turns,
+                        retry_key,
+                        pool,
+                        None,
+                        &hard,
+                        None,
+                        &[],
+                        &mut |_| {
+                            if !synced {
+                                synced = true;
+                                barrier.wait();
+                            }
+                            true
+                        },
+                        &mut kept,
+                    );
+                    assert!(drew, "concurrent hard draw must succeed after retry");
+                    kept[0]
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("draw thread"))
+            .collect()
+    });
+    assert_ne!(
+        primaries[0], primaries[1],
+        "overlapping draws must receive distinct primaries, got {primaries:?}"
+    );
+    assert_ne!(primaries[0], 0);
+    assert_ne!(primaries[1], 0);
+
+    let mut third_kept = Vec::new();
+    let drew_third = draw_turns_hard(
+        &turns,
+        retry_key,
+        &pool,
+        None,
+        &hard,
+        None,
+        &[],
+        &mut |_| true,
+        &mut third_kept,
+    );
+    assert!(drew_third);
+    assert!(
+        !primaries.contains(&third_kept[0]),
+        "cursor must advance twice across both concurrent draws: {primaries:?} then {}",
+        third_kept[0]
+    );
+}
+
+#[test]
+fn concurrent_contended_draws_starting_on_excluded_slot_receive_distinct_primaries_without_skip() {
+    use std::sync::{Arc, Barrier};
+
+    use crate::policies::round_robin::FORCE_COMMIT_LOSSES;
+
+    let turns = Arc::new(RoundRobin::new());
+    let pool = pool_of(8, |_| false);
+    let retry_key = 0x51a7_cafe_9988_7766u64;
+    // Align the initial cursor onto hard-excluded slot `excl`.
+    let start_slot = (turns.peek(retry_key) as usize) % pool.len();
+    let excl = [start_slot as u32];
+    let hard = HardExclusions {
+        places: &excl,
+        ..HardExclusions::default()
+    };
+    let barrier = Arc::new(Barrier::new(2));
+
+    let primaries: Vec<u32> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let turns = Arc::clone(&turns);
+                let pool = &pool;
+                let hard = &hard;
+                let barrier = Arc::clone(&barrier);
+                scope.spawn(move || {
+                    FORCE_COMMIT_LOSSES.with(|n| n.set(2));
+                    let mut kept = Vec::new();
+                    let mut calls = 0u32;
+                    let drew = draw_turns_hard(
+                        &turns,
+                        retry_key,
+                        pool,
+                        None,
+                        hard,
+                        None,
+                        &[],
+                        &mut |_| {
+                            calls += 1;
+                            if calls == 2 {
+                                barrier.wait();
+                            }
+                            true
+                        },
+                        &mut kept,
+                    );
+                    FORCE_COMMIT_LOSSES.with(|n| n.set(0));
+                    assert!(
+                        drew,
+                        "contended draw starting on excluded slot must succeed"
+                    );
+                    kept[0]
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("draw thread"))
+            .collect()
+    });
+    let s1 = ((start_slot + 1) % pool.len()) as u32;
+    let s2 = ((start_slot + 2) % pool.len()) as u32;
+    let s3 = ((start_slot + 3) % pool.len()) as u32;
+    assert_ne!(
+        primaries[0], primaries[1],
+        "contended draws starting on excluded slot must receive distinct primaries: {primaries:?}"
+    );
+    assert!(
+        (primaries[0] == s1 && primaries[1] == s2) || (primaries[0] == s2 && primaries[1] == s1),
+        "expected primaries {{{s1}, {s2}}}, got {primaries:?}"
+    );
+
+    let mut third_kept = Vec::new();
+    let drew_third = draw_turns_hard(
+        &turns,
+        retry_key,
+        &pool,
+        None,
+        &hard,
+        None,
+        &[],
+        &mut |_| true,
+        &mut third_kept,
+    );
+    assert!(drew_third);
+    assert_eq!(
+        third_kept[0], s3,
+        "cursor must stand at the next survivor {s3} without skipping"
+    );
 }

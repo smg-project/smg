@@ -168,6 +168,7 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 "places",
                 "target_worker",
                 "counted",
+                "hard_excluded",
             ],
             wire_only: &[],
             wire: &[
@@ -182,7 +183,14 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
         ProtoMirror {
             message: "PoolFacts",
             record: pool_record(),
-            host_only: &["reach", "reported", "engines", "word", "places"],
+            host_only: &[
+                "reach",
+                "reported",
+                "engines",
+                "word",
+                "places",
+                "order_key",
+            ],
             wire_only: &[],
             wire: &[
                 ("pool_size", Type::Uint32),

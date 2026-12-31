@@ -11,6 +11,7 @@ use crate::{
     engine::{
         decision::Target,
         decision_engine::{Plain, Request, RequestMaker, TextKey, TokenKey},
+        records::StalledMask,
         view::SessionCountedUnder,
     },
     policies::consistent_hashing::LentRing,
@@ -105,6 +106,10 @@ impl RequestMaker for Handed<'_> {
 
     fn sends_to_encoder(&self, position: u32) -> bool {
         self.0.sends_to_encoder(position)
+    }
+
+    fn stalled_mask(&self) -> Option<&StalledMask> {
+        self.0.stalled_mask()
     }
 }
 

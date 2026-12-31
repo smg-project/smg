@@ -12,7 +12,7 @@ use crate::{
         decision::{Decision, ShadowKind},
         explain::shadow::{budget_left, Shadow, Shadowed, SHADOW_FLOOR},
         framework::{release, Engine, ShadowDrawn, ShadowRows, DRAW_FROM},
-        view::{Candidate, Constraints, PoolFacts, RequestFacts},
+        view::{Candidate, Constraints, HardExclusions, PoolFacts, RequestFacts},
     },
     policies::consistent_hashing::LentRing,
 };
@@ -85,7 +85,7 @@ fn decide_as<const APART: bool, const FOUND: bool>(
         if !APART
             && !FOUND
             && pool.len() >= DRAW_FROM
-            && cx.places.is_none()
+            && !cx.is_restricted()
             && matches!(reads, ShadowRows::Same | ShadowRows::Unnamed)
             && budget_left(facts) >= SHADOW_FLOOR
         {
@@ -109,14 +109,42 @@ fn decide_as<const APART: bool, const FOUND: bool>(
             }
         }
         let (rows, pool_facts, scratch) = buffers.write_whole(pool, workers, live);
+        let mut refreshed_hard = HardExclusions::default();
+        let refreshed_cx;
+        let cx = if cx.has_hard_exclusions() {
+            let need_turn_key = engine
+                .hard_retry_needs_for(facts.model, facts.phase, || *facts, |req| req.held_tokens)
+                .turn_key;
+            match pool.enrich_hard(cx, need_turn_key, &mut refreshed_hard) {
+                Some(next) => {
+                    refreshed_cx = next;
+                    &refreshed_cx
+                }
+                None => cx,
+            }
+        } else {
+            cx
+        };
         if engine.turns_a_set() {
             pool.say_whole(rows, scratch);
         }
+        let mut written_hard;
         let written;
         let cx = if !APART || cx.stalled.is_empty() {
             cx
         } else {
-            written = super::vetoes::written(engine, facts.model, facts.phase, rows, cx);
+            let mut next = super::vetoes::written(engine, facts.model, facts.phase, rows, cx);
+            if next.stalled.is_empty() && cx.has_hard_exclusions() {
+                written_hard = HardExclusions::default();
+                next.hard_excluded = super::vetoes::preserve_hard(
+                    engine,
+                    facts,
+                    pool.fixed(),
+                    cx,
+                    &mut written_hard,
+                );
+            }
+            written = next;
             &written
         };
         let decided = if FOUND {

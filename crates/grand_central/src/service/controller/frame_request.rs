@@ -11,7 +11,9 @@ use crate::{
     engine::{
         decision_engine::{Request, RequestMaker, TokenKey},
         in_process::{LendsLists, WorkerLists},
-        view::{Constraints, Identity, RequestFacts, SessionCountedUnder, WireModes},
+        view::{
+            Constraints, HardExclusions, Identity, RequestFacts, SessionCountedUnder, WireModes,
+        },
     },
     policies::consistent_hashing::LentRing,
 };
@@ -26,6 +28,7 @@ pub(crate) struct FrameRequest<'a, const UNKEYED: bool = false, const NAMES_DECO
     places: Option<&'a [u32]>,
     stalled: &'a [u32],
     held: &'a [u32],
+    hard_excluded: Option<&'a HardExclusions<'a>>,
     ring: Option<&'a dyn LentRing>,
     canary_ring: Option<&'a dyn LentRing>,
     held_tokens: u32,
@@ -50,6 +53,7 @@ impl<'a> FrameRequest<'a> {
             places: None,
             stalled: &[],
             held: &[],
+            hard_excluded: None,
             ring: None,
             canary_ring: None,
             held_tokens: 0,
@@ -81,6 +85,15 @@ impl<'a> FrameRequest<'a> {
             places,
             stalled,
             held,
+            ..self
+        }
+    }
+
+    /// Exclude row positions and engine indices independently of optional filters.
+    #[must_use]
+    pub(crate) fn excluding(self, hard_excluded: Option<&'a HardExclusions<'a>>) -> Self {
+        Self {
+            hard_excluded,
             ..self
         }
     }
@@ -139,6 +152,7 @@ impl<'a> FrameRequest<'a> {
             places,
             stalled,
             held,
+            hard_excluded,
             ring,
             canary_ring,
             held_tokens,
@@ -152,6 +166,7 @@ impl<'a> FrameRequest<'a> {
             places,
             stalled,
             held,
+            hard_excluded,
             ring,
             canary_ring,
             held_tokens,
@@ -228,6 +243,7 @@ impl<const UNKEYED: bool, const NAMES_DECODE: bool> FrameRequest<'_, UNKEYED, NA
                 stalled: self.stalled,
                 held: self.held,
                 target_worker: frame.named_worker().filter(|_| NAMES_DECODE),
+                hard_excluded: self.hard_excluded,
                 ..frame.constraints(self.lists)
             },
         }

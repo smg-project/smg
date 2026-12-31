@@ -1,4 +1,4 @@
-use std::{ptr, sync::Weak};
+use std::{cell::Cell, ptr, sync::Weak};
 
 use smg_worker::{registry::Generation, test_support::ready_worker};
 
@@ -6,7 +6,7 @@ use super::{
     super::{Hold, Join, Joins, Listed, Most, Named, JOINS},
     *,
 };
-use crate::store::StoreSnapshot;
+use crate::{engine::Identity, service::controller::Controller, store::StoreSnapshot};
 
 fn fleet(count: usize) -> (MemoryStore, Vec<WorkerId>) {
     let store = MemoryStore::new();
@@ -50,6 +50,612 @@ impl List {
             ids: &self.ids,
         }
     }
+}
+
+fn fleet_with_ranks(count: usize, dp_size: u16) -> (MemoryStore, Vec<WorkerId>) {
+    let store = MemoryStore::new();
+    let stride = usize::from(dp_size.max(1));
+    let row = |n: usize| {
+        let key = format!("http://worker-{n}:8000");
+        let engine = format!("http://engine-{}:8000", n / stride);
+        let facts = WorkerFacts {
+            key,
+            engine,
+            incarnation: 1,
+            role: Role::Single,
+            models: vec![MODEL.to_owned()],
+            dp_rank: (n % stride) as u16,
+            dp_size: dp_size.max(1),
+            ..WorkerFacts::default()
+        };
+        store.upsert(facts).id()
+    };
+    let ids = (0..count).map(row).collect();
+    (store, ids)
+}
+
+#[test]
+fn stalled_digest_caches_multi_rank_index_skips_exact_only_and_expires() {
+    use rustc_hash::FxHashMap;
+
+    use super::super::{StalledDigest, StalledTrack};
+    use crate::{
+        engine::{
+            framework::HARD_CANDIDATE_READS,
+            view::{Candidate, HardExclusions, MaskDigest, Phase, RequestFacts},
+        },
+        stages::StageRegistry,
+    };
+
+    let (store, ids) = fleet_with_ranks(64, 4);
+    let list = List::of(&ids);
+    let base = Instant::now();
+    let short = base + Duration::from_secs(10);
+    let long = base + Duration::from_secs(60);
+    for (i, &id) in ids.iter().take(40).enumerate() {
+        let until = if i % 4 == 0 { short } else { long };
+        assert_eq!(
+            store.gateway_veto_noted(ASKER, id, Some(until), Some(until), false, base),
+            VetoWrite::Written
+        );
+    }
+    let world = store.snapshot();
+    let place_engines: Vec<u32> = (0..64_u32).map(|pos| pos / 4).collect();
+    let fixed: Vec<Candidate> = (0..64_u32)
+        .map(|pos| Candidate {
+            id: ids[pos as usize],
+            dp_rank: (pos % 4) as u16,
+            position: pos,
+            engine: place_engines[pos as usize],
+            ..Candidate::default()
+        })
+        .collect();
+    let mut buffers = GatewayPlaces::default();
+    let mut table = Joins::default();
+
+    let (Taken::Held(_), none) = buffers.taken_under_digest(
+        &mut table,
+        &list.reach,
+        plain(ASKER),
+        world.gateway_vetoes(ASKER),
+        list.listed(),
+        base,
+        None,
+    ) else {
+        panic!("expected Held");
+    };
+    assert_eq!(none, None);
+    assert_eq!(table.index_builds, 0);
+
+    // First exact-rank-only retry against an ordinary cached join reads the expiry-ordered total
+    // published with the veto run in O(log V) without building a `StalledIndex` or scanning vetoes.
+    HARD_CANDIDATE_READS.with(|r| r.set(0));
+    let (Taken::Held(held), Some(StalledDigest::Cached(total_key))) = buffers.taken_under_digest(
+        &mut table,
+        &list.reach,
+        plain(ASKER),
+        world.gateway_vetoes(ASKER),
+        list.listed(),
+        base,
+        Some(StalledTrack::TotalOnly { fixed: &fixed }),
+    ) else {
+        panic!("expected cached join ref for TotalOnly");
+    };
+    let total_only = table
+        .stalled_digest_excluding(
+            total_key,
+            &fixed,
+            &place_engines,
+            held.stalled,
+            &[0],
+            &[],
+            base,
+        )
+        .expect("total digest");
+    let first_retry_reads = HARD_CANDIDATE_READS.with(Cell::get);
+    assert!(
+        first_retry_reads <= 1,
+        "first exact-rank retry must read at most |excluded_places| rows, read {first_retry_reads}"
+    );
+    let expected_all = MaskDigest::from_admitted(&fixed, held.stalled, HardExclusions::default());
+    let expected = MaskDigest::from_admitted(
+        &fixed,
+        held.stalled,
+        HardExclusions {
+            places: &[0],
+            ..HardExclusions::default()
+        },
+    );
+    assert_eq!(total_only, expected);
+    assert_eq!(
+        table.index_builds, 0,
+        "TotalOnly retry must read published expiry totals without building StalledIndex"
+    );
+    assert!(!table.has_by_engine_index(total_key));
+    assert!(!table.has_places_index(total_key));
+
+    // Warm exact-rank-only retry after expiry also avoids building `StalledIndex` and distinguishes
+    // the exact expired worker identities.
+    HARD_CANDIDATE_READS.with(|r| r.set(0));
+    let (Taken::Held(held_after), Some(StalledDigest::Cached(total_key_after))) = buffers
+        .taken_under_digest(
+            &mut table,
+            &list.reach,
+            plain(ASKER),
+            world.gateway_vetoes(ASKER),
+            list.listed(),
+            short + Duration::from_secs(1),
+            Some(StalledTrack::TotalOnly { fixed: &fixed }),
+        )
+    else {
+        panic!("expected cached join ref after expiry");
+    };
+    let total_after = table
+        .stalled_digest_excluding(
+            total_key_after,
+            &fixed,
+            &place_engines,
+            held_after.stalled,
+            &[1],
+            &[],
+            short + Duration::from_secs(1),
+        )
+        .expect("expired total digest");
+    let expiry_retry_reads = HARD_CANDIDATE_READS.with(Cell::get);
+    assert!(expiry_retry_reads <= 1);
+    let expected_after = MaskDigest::from_admitted(
+        &fixed,
+        held_after.stalled,
+        HardExclusions {
+            places: &[1],
+            ..HardExclusions::default()
+        },
+    );
+    assert_eq!(total_after, expected_after);
+    assert_eq!(table.index_builds, 0);
+    assert!(!table.has_by_engine_index(total_key_after));
+    assert!(!table.has_places_index(total_key_after));
+
+    // A replacement veto update publishes new expiry-ordered totals outside the decision path, so
+    // the very first retry after the veto update stays bounded with zero `StalledIndex` builds.
+    assert_eq!(
+        store.gateway_veto_noted(ASKER, ids[41], Some(long), Some(long), false, base),
+        VetoWrite::Written
+    );
+    let world_updated = store.snapshot();
+    HARD_CANDIDATE_READS.with(|r| r.set(0));
+    let (Taken::Held(held_upd), Some(StalledDigest::Cached(upd_key))) = buffers.taken_under_digest(
+        &mut table,
+        &list.reach,
+        plain(ASKER),
+        world_updated.gateway_vetoes(ASKER),
+        list.listed(),
+        base,
+        Some(StalledTrack::TotalOnly { fixed: &fixed }),
+    ) else {
+        panic!("expected cached join ref after veto update");
+    };
+    let upd_digest = table
+        .stalled_digest_excluding(
+            upd_key,
+            &fixed,
+            &place_engines,
+            held_upd.stalled,
+            &[41],
+            &[],
+            base,
+        )
+        .expect("updated total digest");
+    assert!(HARD_CANDIDATE_READS.with(Cell::get) <= 1);
+    assert_eq!(table.index_builds, 0);
+    let expected_upd = MaskDigest::from_admitted(
+        &fixed,
+        held_upd.stalled,
+        HardExclusions {
+            places: &[41],
+            ..HardExclusions::default()
+        },
+    );
+    assert_eq!(upd_digest, expected_upd);
+
+    // Single-rank `TotalOnly` retry with non-empty `excluded_engines` containing a stalled place.
+    {
+        let (sr_store, sr_ids) = fleet(16);
+        let sr_list = List::of(&sr_ids);
+        let sr_fixed: Vec<Candidate> = (0..16_u32)
+            .map(|pos| Candidate {
+                id: sr_ids[pos as usize],
+                position: pos,
+                engine: pos,
+                ..Candidate::default()
+            })
+            .collect();
+        for &id in sr_ids.iter().take(6) {
+            assert_eq!(
+                sr_store.gateway_veto_noted(ASKER, id, Some(long), Some(long), false, base),
+                VetoWrite::Written
+            );
+        }
+        let sr_world = sr_store.snapshot();
+        let mut sr_table = Joins::default();
+        let mut sr_buf = GatewayPlaces::default();
+        let (Taken::Held(sr_held), Some(StalledDigest::Cached(sr_key))) = sr_buf
+            .taken_under_digest(
+                &mut sr_table,
+                &sr_list.reach,
+                plain(ASKER),
+                sr_world.gateway_vetoes(ASKER),
+                sr_list.listed(),
+                base,
+                Some(StalledTrack::TotalOnly { fixed: &sr_fixed }),
+            )
+        else {
+            panic!("expected single-rank cached join ref");
+        };
+        let sr_got = sr_table
+            .stalled_digest_excluding(sr_key, &sr_fixed, &[], sr_held.stalled, &[1], &[2, 9], base)
+            .expect("single-rank digest");
+        let sr_want = MaskDigest::from_admitted(
+            &sr_fixed,
+            sr_held.stalled,
+            HardExclusions {
+                places: &[1],
+                engines: &[2, 9],
+                ..HardExclusions::default()
+            },
+        );
+        assert_eq!(sr_got, sr_want);
+        assert_eq!(sr_table.index_builds, 0);
+    }
+
+    // Rewind clock cleanly before exercising multi-rank ByEngine queries from `base`.
+    let mut table = Joins::default();
+
+    let check_cached =
+        |table: &mut Joins, now: Instant, excl_places: &[u32], excl_engines: &[u32]| {
+            let mut buffers = GatewayPlaces::default();
+            let mut unused_map = FxHashMap::default();
+            let (Taken::Held(held), Some(StalledDigest::Cached(key))) = buffers.taken_under_digest(
+                table,
+                &list.reach,
+                plain(ASKER),
+                world.gateway_vetoes(ASKER),
+                list.listed(),
+                now,
+                Some(StalledTrack::ByEngine {
+                    fixed: &fixed,
+                    place_engines: &place_engines,
+                    by_engine: &mut unused_map,
+                    places_by_engine: None,
+                }),
+            ) else {
+                panic!("expected cached join ref");
+            };
+            assert!(
+                unused_map.is_empty(),
+                "cached join must not rebuild per-request map"
+            );
+            let got = table
+                .stalled_digest_excluding(
+                    key,
+                    &fixed,
+                    &place_engines,
+                    held.stalled,
+                    excl_places,
+                    excl_engines,
+                    now,
+                )
+                .expect("digest");
+            assert!(
+                !table.has_places_index(key),
+                "digest-only retries must not build per-engine position trees"
+            );
+            let want = MaskDigest::from_admitted(
+                &fixed,
+                held.stalled,
+                HardExclusions {
+                    places: excl_places,
+                    engines: excl_engines,
+                    ..HardExclusions::default()
+                },
+            );
+            assert_eq!(got, want);
+        };
+    check_cached(&mut table, base, &[], &[0]);
+    check_cached(&mut table, base, &[0, 1, 4, 5, 12, 45], &[0, 3]);
+    assert_eq!(table.index_builds, 1);
+    check_cached(
+        &mut table,
+        short + Duration::from_secs(1),
+        &[0, 1, 4, 5, 12],
+        &[0, 3],
+    );
+    assert_eq!(table.index_builds, 1, "expiration must not rebuild index");
+    check_cached(&mut table, base, &[0, 1, 4, 5, 12], &[0, 3]);
+    assert_eq!(table.index_builds, 2, "backward clock must rebuild index");
+
+    let mut uncached_by_engine = FxHashMap::default();
+    let standing = world.gateway_vetoes(ASKER).standing_among(&list.ids, base);
+    let (Taken::Held(_), Some(StalledDigest::Inline(uncached))) = buffers.taken_digest(
+        &list.reach,
+        plain(ASKER),
+        standing,
+        Some(StalledTrack::ByEngine {
+            fixed: &fixed,
+            place_engines: &place_engines,
+            by_engine: &mut uncached_by_engine,
+            places_by_engine: None,
+        }),
+    ) else {
+        panic!("expected inline uncached digest");
+    };
+    assert_eq!(uncached, expected_all);
+    assert!(uncached_by_engine.contains_key(&0));
+
+    // Ascending expiry of one DP engine's stalled slots keeps digest-only paths free of position
+    // trees and updates `PlaceSet` incrementally in O(log K) without index rebuilds.
+    {
+        const DP_RANKS: usize = 256;
+        let (dp_store, dp_ids) = fleet_with_ranks(DP_RANKS, DP_RANKS as u16);
+        let dp_list = List::of(&dp_ids);
+        let dp_fixed: Vec<Candidate> = dp_ids
+            .iter()
+            .enumerate()
+            .map(|(pos, &id)| Candidate {
+                id,
+                position: pos as u32,
+                engine: 0,
+                dp_rank: pos as u16,
+                ..Candidate::default()
+            })
+            .collect();
+        let dp_place_engines = vec![0u32; DP_RANKS];
+        let dp_base = Instant::now();
+        for (i, &id) in dp_ids.iter().enumerate() {
+            let until = dp_base + Duration::from_millis((i as u64 + 1) * 10);
+            assert_eq!(
+                dp_store.gateway_veto_noted(ASKER, id, Some(until), Some(until), false, dp_base),
+                VetoWrite::Written
+            );
+        }
+        let dp_world = dp_store.snapshot();
+        let mut dp_table = Joins::default();
+        let mut dp_buf = GatewayPlaces::default();
+        let mut scratch = FxHashMap::default();
+        let (Taken::Held(dp_held), Some(StalledDigest::Cached(dp_key))) = dp_buf
+            .taken_under_digest(
+                &mut dp_table,
+                &dp_list.reach,
+                plain(ASKER),
+                dp_world.gateway_vetoes(ASKER),
+                dp_list.listed(),
+                dp_base,
+                Some(StalledTrack::ByEngine {
+                    fixed: &dp_fixed,
+                    place_engines: &dp_place_engines,
+                    by_engine: &mut scratch,
+                    places_by_engine: None,
+                }),
+            )
+        else {
+            panic!("expected cached dp join ref");
+        };
+        for step in 0..64u64 {
+            let t = dp_base + Duration::from_millis((step + 1) * 10);
+            let d = dp_table
+                .stalled_digest_excluding(
+                    dp_key,
+                    &dp_fixed,
+                    &dp_place_engines,
+                    dp_held.stalled,
+                    &[],
+                    &[],
+                    t,
+                )
+                .expect("digest");
+            assert_eq!(d.count as usize, DP_RANKS - (step as usize + 1));
+            assert!(!dp_table.has_places_index(dp_key));
+        }
+        let t_init = dp_base + Duration::from_millis(640);
+        let init_map = dp_table
+            .stalled_engine_places(dp_key, &dp_fixed, &dp_place_engines, t_init)
+            .expect("places index");
+        assert_eq!(init_map.get(&0).expect("eng 0").len(), DP_RANKS - 64);
+        assert!(dp_table.has_places_index(dp_key));
+        for step in 64..(DP_RANKS as u64 - 1) {
+            let t = dp_base + Duration::from_millis((step + 1) * 10);
+            let map = dp_table
+                .stalled_engine_places(dp_key, &dp_fixed, &dp_place_engines, t)
+                .expect("places index");
+            let set = map.get(&0).expect("eng 0 still has active rank 255");
+            let remaining = DP_RANKS - (step as usize + 1);
+            assert_eq!(set.len(), remaining);
+            assert_eq!(set.count_le(step as u32), 0);
+            assert_eq!(set.count_le((DP_RANKS - 1) as u32), remaining);
+        }
+        assert_eq!(dp_table.index_builds, 1);
+    }
+
+    let validate = |name: &str| {
+        let mut doc = PolicySpec::preset(name).expect("preset");
+        doc.generation = 1;
+        AppliedSpec::validate(&doc).expect("valid")
+    };
+    assert!(!validate("power_of_two")
+        .engine()
+        .needs_hard_retry_digest_for(MODEL, Phase::Single, RequestFacts::default, |_| 0,));
+    assert!(validate("round_robin")
+        .engine()
+        .needs_hard_retry_digest_for(MODEL, Phase::Single, RequestFacts::default, |_| 0,));
+    let no_healthy: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{"p":{"filter":["not-tried"],"pick":"round-robin"}},
+        "bindings":[{"match":{"model":"*"},"profile":"p"}]}"#,
+    )
+    .expect("valid no-healthy spec");
+    assert!(!AppliedSpec::validate(&no_healthy)
+        .expect("valid")
+        .engine()
+        .needs_hard_retry_digest_for(MODEL, Phase::Single, RequestFacts::default, |_| 0));
+
+    // A power-of-two binding with `override: allowed` beside an unused round-robin profile does
+    // not need the digest on its base deciding engine (overrides swap to a named document first).
+    let mixed: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{
+            "p2c":{"filter":["healthy"],"score":["least-requests"],"pick":"power-of-two"},
+            "rr":{"filter":["healthy"],"pick":"round-robin"}
+        },
+        "bindings":[{"match":{"model":"*"},"profile":"p2c","override":"allowed"}]}"#,
+    )
+    .expect("valid mixed override spec");
+    let catalog = StageRegistry::builtin().naming_profiles();
+    assert!(!AppliedSpec::validate_in(&mixed, &catalog, &[])
+        .expect("valid")
+        .engine()
+        .needs_hard_retry_digest_for(MODEL, Phase::Single, RequestFacts::default, |_| 0));
+
+    // Conditional request-matched bindings evaluate only the matched binding, not every taker.
+    let conditional: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{
+            "p2c":{"filter":["healthy"],"score":["least-requests"],"pick":"power-of-two"},
+            "rr":{"filter":["healthy"],"pick":"round-robin"}
+        },
+        "bindings":[
+            {"match":{"model":"*","prompt_tokens":{"min":100}},"profile":"rr"},
+            {"match":{"model":"*"},"profile":"p2c"}
+        ]}"#,
+    )
+    .expect("valid conditional spec");
+    let cond_spec = AppliedSpec::validate(&conditional).expect("valid");
+    let cond_engine = cond_spec.engine();
+    assert_eq!(cond_engine.binding_position(MODEL, Phase::Single), None);
+    assert!(cond_engine.matches_requests());
+    let rr_facts = RequestFacts {
+        model: MODEL,
+        prompt_tokens: 100,
+        ..RequestFacts::default()
+    };
+    let p2c_facts = RequestFacts {
+        model: MODEL,
+        prompt_tokens: 10,
+        ..RequestFacts::default()
+    };
+    assert!(cond_engine.needs_hard_retry_digest_for(MODEL, Phase::Single, || rr_facts, |_| 0));
+    assert!(!cond_engine.needs_hard_retry_digest_for(MODEL, Phase::Single, || p2c_facts, |_| 0));
+
+    // Single conditional `uncached_tokens` binding (no fallback) still calls `estimate` when its
+    // profile needs a digest, and skips `estimate` when it does not.
+    let served = Controller::served_catalog(StageRegistry::builtin());
+    let single_rr: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"max_block_hashes":512},
+        "profiles":{"rr":{"filter":["healthy"],"pick":"round-robin"}},
+        "bindings":[{"match":{"model":"*","uncached_tokens":{"min":6144}},"profile":"rr"}]}"#,
+    )
+    .expect("valid single conditional rr spec");
+    let single_rr_engine = AppliedSpec::validate_in(&single_rr, &served, &[]).expect("valid");
+    let long = RequestFacts {
+        model: MODEL,
+        prompt_tokens: 8192,
+        ..RequestFacts::default()
+    };
+    let calls = Cell::new(0_usize);
+    assert!(!single_rr_engine.engine().needs_hard_retry_digest_for(
+        MODEL,
+        Phase::Single,
+        || long,
+        |_| {
+            calls.set(calls.get() + 1);
+            4096
+        },
+    ));
+    assert_eq!(calls.get(), 1);
+    assert!(single_rr_engine.engine().needs_hard_retry_digest_for(
+        MODEL,
+        Phase::Single,
+        || long,
+        |_| {
+            calls.set(calls.get() + 1);
+            1000
+        },
+    ));
+    assert_eq!(calls.get(), 2);
+
+    let single_p2c: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"max_block_hashes":512},
+        "profiles":{"p2c":{"filter":["healthy"],"score":["least-requests"],"pick":"power-of-two"}},
+        "bindings":[{"match":{"model":"*","uncached_tokens":{"min":6144}},"profile":"p2c"}]}"#,
+    )
+    .expect("valid single conditional p2c spec");
+    assert!(!AppliedSpec::validate_in(&single_p2c, &served, &[])
+        .expect("valid")
+        .engine()
+        .needs_hard_retry_digest_for(
+            MODEL,
+            Phase::Single,
+            || long,
+            |_| {
+                panic!("estimate must not run when no candidate binding needs a digest");
+            }
+        ));
+
+    // An untaken round-robin canary on a power-of-two binding does not request a digest.
+    let canary_spec: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "tenants":{"acme":{}},
+        "profiles":{
+            "p2c":{"filter":["healthy"],"score":["least-requests"],"pick":"power-of-two"},
+            "rr":{"filter":["healthy"],"pick":"round-robin"}
+        },
+        "bindings":[{"match":{"model":"*"},"profile":"p2c",
+            "canary":{"profile":"rr","tenants":["acme"]}}]}"#,
+    )
+    .expect("valid canary spec");
+    let canary_applied = AppliedSpec::validate_in(&canary_spec, &served, &[]).expect("valid");
+    let other = RequestFacts {
+        model: MODEL,
+        tenant: Identity::plain("other"),
+        ..RequestFacts::default()
+    };
+    let acme = RequestFacts {
+        model: MODEL,
+        tenant: Identity::plain("acme"),
+        ..RequestFacts::default()
+    };
+    assert!(!canary_applied.engine().needs_hard_retry_digest_for(
+        MODEL,
+        Phase::Single,
+        || other,
+        |_| 0
+    ));
+    assert!(canary_applied.engine().needs_hard_retry_digest_for(
+        MODEL,
+        Phase::Single,
+        || acme,
+        |_| 0
+    ));
+
+    // Lazy tracking does not invoke `make_track` when reach projection empties the pool.
+    let empty_ask = Asking {
+        gateway: ASKER,
+        wires: None,
+        subset: Some(0),
+    };
+    let (proj, digest) = buffers.taken_under_digest_with(
+        &mut table,
+        &list.reach,
+        empty_ask,
+        world.gateway_vetoes(ASKER),
+        list.listed(),
+        base,
+        None,
+        || panic!("make_track must not run when reach projection empties candidates"),
+    );
+    assert!(matches!(proj, Taken::Emptied(_)));
+    assert_eq!(digest, None);
 }
 
 fn asked(
@@ -687,5 +1293,122 @@ fn held_debug_assert_catches_mismatched_join_places() {
         Some(&[1, 3]),
         vetoes,
         list.listed(),
+    );
+}
+
+#[test]
+fn cold_partial_join_defers_subset_totals_until_first_retry() {
+    use super::super::{JoinRef, StalledDigest, StalledTrack};
+    use crate::engine::{
+        framework::HARD_CANDIDATE_READS,
+        view::{Candidate, HardExclusions, MaskDigest},
+    };
+
+    let (store, ids) = fleet(4_096);
+    let t0 = Instant::now();
+    let short = t0 + Duration::from_secs(10);
+    let long = t0 + Duration::from_secs(60);
+    for (i, &id) in ids.iter().enumerate() {
+        let until = if i.is_multiple_of(2) { short } else { long };
+        assert_eq!(
+            store.gateway_veto_noted(ASKER, id, Some(until), Some(until), false, t0),
+            VetoWrite::Written
+        );
+    }
+    let world = store.snapshot();
+    let vetoes = world.gateway_vetoes(ASKER);
+    let list = List::of(&ids[..65]);
+    let fixed: Vec<Candidate> = (0..65_u32)
+        .map(|pos| Candidate {
+            id: ids[pos as usize],
+            dp_rank: 0,
+            position: pos,
+            engine: pos,
+            ..Candidate::default()
+        })
+        .collect();
+    let mut table = Joins::default();
+    let mut buffers = GatewayPlaces::default();
+
+    // Ordinary request populates a cold partial join (65 of 4,096 vetoes) with no subset digest build.
+    let (Taken::Held(ord), none) = buffers.taken_under_digest(
+        &mut table,
+        &list.reach,
+        plain(ASKER),
+        vetoes,
+        list.listed(),
+        t0,
+        None,
+    ) else {
+        panic!("expected Held");
+    };
+    assert_eq!(none, None);
+    assert_eq!(ord.stalled.len(), 65);
+    assert_eq!(table.index_builds, 0);
+    let join_key = JoinRef {
+        named: (ASKER, list.ids.as_ptr().addr()),
+        run: vetoes.address(),
+        of: Arc::as_ptr(&list.of).addr(),
+    };
+    assert!(
+        !table.has_built_partial_totals(join_key),
+        "ordinary request must not build partial expiry totals on cold partial join"
+    );
+
+    // First exact-rank retry lazily builds subset totals over only the 65 matched entries.
+    HARD_CANDIDATE_READS.with(|r| r.set(0));
+    let (Taken::Held(held), Some(StalledDigest::Cached(key))) = buffers.taken_under_digest(
+        &mut table,
+        &list.reach,
+        plain(ASKER),
+        vetoes,
+        list.listed(),
+        t0,
+        Some(StalledTrack::TotalOnly { fixed: &fixed }),
+    ) else {
+        panic!("expected cached total");
+    };
+    let digest = table
+        .stalled_digest_excluding(key, &fixed, &[], held.stalled, &[0], &[], t0)
+        .expect("lazy partial totals");
+    assert_eq!(table.index_builds, 0);
+    assert!(table.has_built_partial_totals(key));
+    assert!(HARD_CANDIDATE_READS.with(Cell::get) <= 1);
+    let hard = HardExclusions {
+        places: &[0],
+        ..HardExclusions::default()
+    };
+    assert_eq!(
+        digest,
+        MaskDigest::from_admitted(&fixed, held.stalled, hard)
+    );
+
+    // After short vetoes expire, the lazy suffix table serves the reduced standing total in O(log K).
+    let t1 = t0 + Duration::from_secs(20);
+    HARD_CANDIDATE_READS.with(|r| r.set(0));
+    let (Taken::Held(held1), Some(StalledDigest::Cached(key1))) = buffers.taken_under_digest(
+        &mut table,
+        &list.reach,
+        plain(ASKER),
+        vetoes,
+        list.listed(),
+        t1,
+        Some(StalledTrack::TotalOnly { fixed: &fixed }),
+    ) else {
+        panic!("expected cached total after expiry");
+    };
+    assert_eq!(held1.stalled.len(), 32);
+    let digest1 = table
+        .stalled_digest_excluding(key1, &fixed, &[], held1.stalled, &[1], &[], t1)
+        .expect("expired partial totals");
+    assert_eq!(table.index_builds, 0);
+    assert!(HARD_CANDIDATE_READS.with(Cell::get) <= 1);
+    let hard1 = HardExclusions {
+        places: &[1],
+        ..HardExclusions::default()
+    };
+    assert_eq!(
+        digest1,
+        MaskDigest::from_admitted(&fixed, held1.stalled, hard1)
     );
 }

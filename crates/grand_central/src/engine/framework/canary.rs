@@ -513,16 +513,28 @@ impl Engine {
         cx: &Constraints<'_>,
         scratch: &mut Scratch,
     ) -> Decision {
-        self.decide_as::<false, TAKEN>(facts, pool, candidates, cx, scratch)
+        self.decide_as::<false, TAKEN, true>(facts, pool, candidates, cx, scratch)
     }
 
-    #[cfg(feature = "in-process")]
+    #[cfg(all(test, feature = "in-process"))]
     #[inline(always)]
     pub(crate) fn drawn_for_canary(
         &self,
         facts: &RequestFacts<'_>,
         pool: &PoolFacts<'_>,
         rows: usize,
+    ) -> Option<(Drawn, bool)> {
+        self.drawn_for_canary_with(facts, pool, rows, false)
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn drawn_for_canary_with(
+        &self,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        rows: usize,
+        hard: bool,
     ) -> Option<(Drawn, bool)> {
         if rows < DRAW_FROM || !facts.affinity.is_empty() {
             return None;
@@ -538,7 +550,7 @@ impl Engine {
         if matches!(
             (binding.plan, facts.phase),
             (Plan::Epd { .. }, Phase::Encode)
-        ) || !self.profile_draws(index, facts, pool, rows, unnamed)
+        ) || !self.profile_draws(index, facts, pool, rows, unnamed, hard)
         {
             return None;
         }
@@ -584,7 +596,7 @@ impl Engine {
         cx: &Constraints<'_>,
         scratch: &mut Scratch,
     ) -> Decision {
-        self.decide_as::<false, ASKED>(facts, pool, candidates, cx, scratch)
+        self.decide_as::<false, ASKED, true>(facts, pool, candidates, cx, scratch)
     }
 
     /// The found binding's place is kept only where its own profile decided; an earlier decision's
@@ -600,7 +612,7 @@ impl Engine {
     ) -> Decision {
         scratch.sessions_found.forget();
         scratch.found = None;
-        self.decide_as::<true, ASKED>(facts, pool, candidates, cx, scratch)
+        self.decide_as::<true, ASKED, true>(facts, pool, candidates, cx, scratch)
     }
 }
 

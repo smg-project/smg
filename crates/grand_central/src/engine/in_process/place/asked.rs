@@ -37,11 +37,13 @@ use crate::{
             tickets::{self, Again},
             InProcess, WorkerLists,
         },
-        view::{fingerprint, RequestFacts, WorkerId},
+        view::{fingerprint, Phase, RequestFacts, WorkerId},
         Role,
     },
     service::{
-        client::{reads_demands, reads_names, wire, DecisionUnavailable, Link},
+        client::{
+            reads_demands, reads_names, wire, DecisionUnavailable, Error as ClientError, Link,
+        },
         protocol::{
             frame_ranges::{MAX_NAMED_PROFILE, MAX_REQUEST_ID, MAX_RING_POSITIONS},
             TAKES_TICKETS,
@@ -451,6 +453,19 @@ fn frame<G: Generation>(
         None
     };
     let rows = tried_rows(objects, lists.into_iter().flatten(), request.tried);
+    let native_retry = request.demands.native_realtime
+        && (!request.tried.is_empty() || !request.tried_engines.is_empty());
+    let mut engine_rows = if !native_retry {
+        Vec::new()
+    } else if !link.stands() {
+        return Err(Some(DecisionUnavailable::Ended));
+    } else if link.welcome().supports_tried_engines {
+        tried_rows(objects, lists.into_iter().flatten(), request.tried_engines)
+    } else {
+        return Err(Some(DecisionUnavailable::Unsent(ClientError::OutOfRange(
+            "tried_engines",
+        ))));
+    };
     let made = Made {
         budget_micros,
         asking: Some(link),
@@ -527,6 +542,19 @@ fn frame<G: Generation>(
     }
     // Zero omits the field. Token limits can charge the stated size on any protocol.
     asked.body_tokens = request.body_tokens;
+    if native_retry
+        && rows.is_empty()
+        && engine_rows.is_empty()
+        && request.phase() == Phase::Single
+        && !asked.decode_later
+    {
+        // Preserve retry presence with reserved non-target id 0 when every tried rank/engine
+        // departed locally so the controller stays on `hard_retry_turns`.
+        engine_rows.push(WorkerId(0));
+    }
+    if !engine_rows.is_empty() {
+        asked.tried_engines = engine_rows.into_iter().map(|id| id.0).collect();
+    }
     // The host measures the lease's dispatch deadline from frame creation.
     Ok(((asked, left_out), Instant::now()))
 }

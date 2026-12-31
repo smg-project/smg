@@ -441,3 +441,209 @@ fn a_bindings_own_profile_decides_the_same_once_its_shadow_shows_its_rows() {
         }
     }
 }
+
+#[test]
+fn hard_retry_written_vetoes_isolate_stalled_and_share_held_for_canary_and_shadow() {
+    use crate::engine::view::HardExclusions;
+
+    let check_sequence = |label: &str, mut run: Box<dyn FnMut(&Constraints<'_>) -> u32>| {
+        let hard = HardExclusions {
+            places: &[0],
+            ..HardExclusions::default()
+        };
+        let stalled_a: Vec<u32> = (1..16).filter(|p| !matches!(p, 1 | 5)).collect();
+        let stalled_b: Vec<u32> = (1..16).filter(|p| !matches!(p, 7 | 11)).collect();
+        let mut stalled_c = vec![0];
+        stalled_c.extend_from_slice(&stalled_a);
+        let cx_a = Constraints {
+            stalled: &stalled_a,
+            hard_excluded: Some(&hard),
+            ..Constraints::default()
+        };
+        let cx_b = Constraints {
+            stalled: &stalled_b,
+            hard_excluded: Some(&hard),
+            ..Constraints::default()
+        };
+        let cx_c = Constraints {
+            stalled: &stalled_c,
+            hard_excluded: Some(&hard),
+            ..Constraints::default()
+        };
+        let cx_held = Constraints {
+            stalled: &stalled_a,
+            held: &[2],
+            hard_excluded: Some(&hard),
+            ..Constraints::default()
+        };
+        let (mut picks_a, mut picks_b) = (Vec::new(), Vec::new());
+        for _ in 0..4 {
+            picks_a.push(run(&cx_a));
+            picks_b.push(run(&cx_b));
+        }
+        assert!(
+            picks_a.iter().all(|&p| p == 1 || p == 5) && picks_a.windows(2).all(|w| w[0] != w[1]),
+            "{label} a: {picks_a:?}"
+        );
+        assert!(
+            picks_b.iter().all(|&p| p == 7 || p == 11) && picks_b.windows(2).all(|w| w[0] != w[1]),
+            "{label} b: {picks_b:?}"
+        );
+        let mut picks_shared = Vec::new();
+        for cx in [&cx_a, &cx_c, &cx_held, &cx_a, &cx_held, &cx_c] {
+            picks_shared.push(run(cx));
+        }
+        assert!(
+            picks_shared.iter().all(|&p| p == 1 || p == 5)
+                && picks_shared.windows(2).all(|w| w[0] != w[1]),
+            "{label} shared: {picks_shared:?}"
+        );
+    };
+
+    let workers = fleet(16);
+    let clock = DecisionClock::new();
+
+    let probe_cx = Constraints {
+        stalled: &[1],
+        ..Constraints::default()
+    };
+    let mut probe_rows = [Candidate::default(); 16];
+
+    // Shown primary alongside a plain `round_robin` canary exercises `by_canary_as`.
+    let (mut canary_doc, canary_cat) = (preset("random"), catalog());
+    canary_doc.generation = 1;
+    for profile in canary_doc.profiles.values_mut() {
+        profile.filter.push("shown".into());
+    }
+    let rr_canary = preset("round_robin")
+        .profiles
+        .into_values()
+        .next()
+        .expect("round_robin profile");
+    canary_doc.profiles.insert("zz-rr".into(), rr_canary);
+    canary_doc.bindings[0].canary =
+        serde_json::from_value(serde_json::json!({ "profile": "zz-rr", "percent": 100 })).ok();
+    let canary_spec =
+        AppliedSpec::validate_in(&canary_doc, &canary_cat.0, &[]).expect("valid canary spec");
+    assert!(written(
+        canary_spec.engine(),
+        MODEL,
+        Phase::Single,
+        &mut probe_rows,
+        &probe_cx
+    )
+    .stalled
+    .is_empty());
+    let canary_pool = PoolRecords::new(&workers, &canary_spec, &clock);
+    let canary_engine = canary_spec.engine();
+    check_sequence(
+        "canary",
+        Box::new(|cx| {
+            let live = Live::at(canary_engine, &clock, Instant::now(), None, None);
+            let mut facts = single(0);
+            let decision =
+                decide_by_canary(canary_engine, &canary_pool, &workers, &live, &mut facts, cx);
+            *places(&decision).first().expect("pick")
+        }),
+    );
+
+    // Plain `round_robin` primary with a shown shadow exercises `single::pass` and `with_shadow`.
+    let (shadow_spec, _) = with_a_shown_shadow(preset("round_robin"));
+    assert!(written(
+        shadow_spec.engine(),
+        MODEL,
+        Phase::Single,
+        &mut probe_rows,
+        &probe_cx
+    )
+    .stalled
+    .is_empty());
+    let shadow_pool = PoolRecords::new(&workers, &shadow_spec, &clock);
+    let shadow_engine = shadow_spec.engine();
+    check_sequence(
+        "single-with-shown-shadow",
+        Box::new(|cx| {
+            let decision = decided(&shadow_spec, &workers, 0, cx);
+            *places(&decision).first().expect("pick")
+        }),
+    );
+    check_sequence(
+        "shadow",
+        Box::new(|cx| {
+            let (at, rows) = shadow_engine
+                .shadow_for(MODEL, Phase::Single)
+                .expect("shadow binding");
+            let lends: with_shadow::Lends<'_> = &|_| None;
+            let live = Live::at(shadow_engine, &clock, Instant::now(), None, None);
+            let mut facts = single(0);
+            facts.budget_micros = u32::MAX;
+            let (decision, _) = with_shadow::decide(
+                shadow_engine,
+                &shadow_pool,
+                &workers,
+                &live,
+                &mut facts,
+                cx,
+                (at, rows, lends),
+            );
+            *places(&decision).first().expect("pick")
+        }),
+    );
+
+    // A `not-tried`-only primary alongside a shown shadow ignores `stalled` and must share one
+    // rotation across alternating `stalled` masks even though `vetoes::written` clears them.
+    let mut not_tried_doc = preset("round_robin");
+    for profile in not_tried_doc.profiles.values_mut() {
+        profile.filter.retain(|spec| spec.name() == "not-tried");
+        if profile.filter.is_empty() {
+            profile.filter.push("not-tried".into());
+        }
+    }
+    let (nt_spec, _) = with_a_shown_shadow(not_tried_doc);
+    let nt_pool = PoolRecords::new(&workers, &nt_spec, &clock);
+    let nt_engine = nt_spec.engine();
+    let hard = HardExclusions {
+        places: &[0],
+        ..HardExclusions::default()
+    };
+    let stalled_a: Vec<u32> = (1..16).filter(|p| !matches!(p, 1 | 5)).collect();
+    let stalled_b: Vec<u32> = (1..16).filter(|p| !matches!(p, 7 | 11)).collect();
+    let cx_a = Constraints {
+        stalled: &stalled_a,
+        hard_excluded: Some(&hard),
+        ..Constraints::default()
+    };
+    let cx_b = Constraints {
+        stalled: &stalled_b,
+        hard_excluded: Some(&hard),
+        ..Constraints::default()
+    };
+    let mut nt_picks = Vec::new();
+    for step in 0..8 {
+        let cx = if step % 2 == 0 { &cx_a } else { &cx_b };
+        let (at, rows) = nt_engine
+            .shadow_for(MODEL, Phase::Single)
+            .expect("shadow binding");
+        let lends: with_shadow::Lends<'_> = &|_| None;
+        let live = Live::at(nt_engine, &clock, Instant::now(), None, None);
+        let mut facts = single(0);
+        facts.budget_micros = u32::MAX;
+        let (decision, _) = with_shadow::decide(
+            nt_engine,
+            &nt_pool,
+            &workers,
+            &live,
+            &mut facts,
+            cx,
+            (at, rows, lends),
+        );
+        nt_picks.push(*places(&decision).first().expect("pick") as usize);
+    }
+    for w in nt_picks.windows(2) {
+        let expected = 1 + ((w[0] - 1 + 1) % 15);
+        assert_eq!(
+            w[1], expected,
+            "not-tried primary must share cursor: {nt_picks:?}"
+        );
+    }
+}

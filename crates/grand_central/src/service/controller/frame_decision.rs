@@ -13,12 +13,16 @@ use std::{
     time::Instant,
 };
 
+use rustc_hash::FxHashMap;
 use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot, UNKNOWN_MODEL_ID};
 
 use super::{
     decision_slots::{DecisionCall, Part},
     frame_request::{EntryRequest, FrameRequest},
-    gateway_places::{Asking, GatewayPlaces, Held, Joins, Listed, Taken},
+    gateway_places::{
+        Asking, GatewayPlaces, Held, Joins, Listed, StalledDigest, StalledEngineLookup,
+        StalledTrack, Taken,
+    },
     wire::{spent_keys, Checked, FrameLists, ItemsPlaced, Lists},
 };
 use crate::{
@@ -30,14 +34,17 @@ use crate::{
         },
         decision_engine::DecisionRefused,
         explain::shadow::Shadowed,
-        framework::{EncodeItems, EncodePlaced, NumberHolds},
+        framework::{EncodeItems, EncodePlaced, HardRetryNeeds, NumberHolds},
         in_process::{
             self,
             named_worker::{self, Reached, ReachedPair},
             Asker, Loaded, PoolMembers, WorkerLists,
         },
         records::PoolRecords,
-        view::{Identity, Phase, RequestFacts, Role, Session, WorkerId},
+        view::{
+            contains_sorted_u32, EngineIndex, HardExclusions, Identity, KeyedDigest, MaskDigest,
+            Phase, RequestFacts, Role, Session, WorkerId,
+        },
         EncodeLists, LentList, PairLists,
     },
     policies::consistent_hashing::LentRing,
@@ -94,6 +101,10 @@ struct PlacementBuffers {
     joins: Joins,
     placed: EncodePlaced,
     index_models: IndexModels,
+    excluded_places: Vec<u32>,
+    excluded_engines: Vec<u32>,
+    stalled_by_engine: FxHashMap<u32, MaskDigest>,
+    stalled_places_by_engine: FxHashMap<u32, Vec<u32>>,
 }
 
 type Deciding<'w> = (Loaded<'w, 'w>, &'w AppliedSpec, Option<u32>, bool);
@@ -331,7 +342,7 @@ fn decide_at(
         ..
     } = *taken;
     let under = buffers.deciding(world, objects, taken, (phase, false), None);
-    let Some((front, spec, already_estimated, _)) = under else {
+    let Some((front, spec, mut already_estimated, _)) = under else {
         let none = Booked {
             session: Session::NONE,
             tokens: 0,
@@ -356,11 +367,23 @@ fn decide_at(
         places,
         joins,
         index_models,
+        excluded_places,
+        excluded_engines,
+        stalled_by_engine,
+        stalled_places_by_engine,
         ..
     } = placement;
     let over_none = || FrameRequest::new(frame, &read, left, WorkerLists::None);
-    let (leaving, generation, list_rev) =
-        leaving_then_generation((store, world), objects, model, spec.engine().keeps_loads());
+    let has_native_exclusions =
+        frame.native_realtime() && (!frame.tried().is_empty() || !frame.tried_engines().is_empty());
+    let check_rank_totals = has_native_exclusions && !world.gateway_vetoes(gateway).is_none();
+    let (leaving, generation, list_rev, rank_mismatch) = leaving_then_generation(
+        (store, world),
+        objects,
+        model,
+        spec.engine().keeps_loads(),
+        check_rank_totals,
+    );
     #[cfg(test)]
     tests::after_pinned_generation();
     let (decision, said) = match generation.as_ref() {
@@ -373,11 +396,101 @@ fn decide_at(
             let vetoes = (world.gateway_vetoes(gateway), generation, now);
             let asking = Asking::of(gateway, frame);
             let list = (reach, records);
-            let decided = match taken_of(places, joins, leaving, list, asking, vetoes) {
+            let named_honored = frame
+                .named_worker()
+                .filter(|_| held_alone(spec, frame, &read, phase));
+            let mut cached_retry_needs = None;
+            let mut resolve_retry_needs = || {
+                *cached_retry_needs.get_or_insert_with(|| {
+                    if !has_native_exclusions || named_honored.is_some() {
+                        return HardRetryNeeds::default();
+                    }
+                    let initial_estimated = already_estimated;
+                    spec.engine().hard_retry_needs_for(
+                        model,
+                        phase,
+                        || {
+                            let mut facts = frame.facts(&read, 0, 0);
+                            if let Some(held) = initial_estimated {
+                                facts.held_tokens = held;
+                            }
+                            facts
+                        },
+                        |_| {
+                            let asker = taken.asker();
+                            *already_estimated.get_or_insert_with(|| {
+                                estimate_held(front, members, (frame, &read, depth), &asker, now)
+                            })
+                        },
+                    )
+                })
+            };
+            let (projected, stalled_digest) = taken_of_digest(
+                places,
+                joins,
+                leaving,
+                rank_mismatch,
+                list,
+                asking,
+                vetoes,
+                || {
+                    let place_engines = records.place_engines();
+                    let need_named_engines = named_honored.is_some()
+                        && has_native_exclusions
+                        && !frame.tried_engines().is_empty()
+                        && !place_engines.is_empty();
+                    let need_stalled_digest = resolve_retry_needs().stalled_digest;
+                    if !need_stalled_digest && !need_named_engines {
+                        return None;
+                    }
+                    let fixed = records.fixed();
+                    if !frame.tried_engines().is_empty() && !place_engines.is_empty() {
+                        Some(StalledTrack::ByEngine {
+                            fixed,
+                            place_engines,
+                            by_engine: stalled_by_engine,
+                            places_by_engine: need_named_engines
+                                .then_some(stalled_places_by_engine),
+                        })
+                    } else {
+                        Some(StalledTrack::TotalOnly { fixed })
+                    }
+                },
+            );
+            let decided = match projected {
                 Taken::Held(held) => {
                     let list = WorkerLists::Single(lent);
                     let maker = FrameRequest::new(frame, &read, left, list);
                     let maker = maker.held_to(held.places, held.stalled, held.held);
+                    let excluded = has_native_exclusions
+                        .then(|| {
+                            let retry_needs = resolve_retry_needs();
+                            resolve_native_exclusions(
+                                records,
+                                joins,
+                                held.places,
+                                held.places_digest,
+                                held.places_engines,
+                                retry_needs,
+                                now,
+                                held.stalled,
+                                retry_needs
+                                    .stalled_digest
+                                    .then_some(stalled_digest)
+                                    .flatten(),
+                                stalled_by_engine,
+                                frame.tried(),
+                                frame.tried_engines(),
+                                excluded_places,
+                                excluded_engines,
+                            )
+                        })
+                        .flatten();
+                    let maker = if excluded.is_some() {
+                        maker.excluding(excluded.as_ref())
+                    } else {
+                        maker
+                    };
                     let ring = lent_ring(
                         world,
                         (frame, &read),
@@ -400,8 +513,7 @@ fn decide_at(
                     let front = front
                         .for_ticket(asker.ticket, asker.gateway)
                         .for_list_revision(list_rev);
-                    let stated = frame.named_worker();
-                    match stated.filter(|_| held_alone(spec, frame, &read, phase)) {
+                    match named_honored {
                         None => {
                             let maker = maker.naming_entry(depth, spec.block_size());
                             if spec.engine().decides_apart() {
@@ -426,6 +538,10 @@ fn decide_at(
                                 workers: &lent.workers[..],
                                 records,
                                 held,
+                                hard_excluded: excluded.as_ref(),
+                                joins,
+                                stalled_digest,
+                                stalled_places_by_engine,
                                 read: &read,
                                 asker,
                             };
@@ -661,38 +777,67 @@ fn leaving_then_generation<'a>(
     objects: &Objects<Members>,
     model: &str,
     keeps_loads: bool,
-) -> (Option<Leaving<'a>>, Option<Arc<Members>>, Option<u64>) {
-    if !keeps_loads {
+    check_rank: bool,
+) -> (
+    Option<Leaving<'a>>,
+    Option<Arc<Members>>,
+    Option<u64>,
+    Option<WorkerId>,
+) {
+    let rank_mismatch_for = |r1: u64, r2: u64| -> Option<WorkerId> {
+        if r1 == r2 && r1 & 1 == 0 {
+            let epoch = r1 >> 1;
+            let world_epoch = world.rank_epoch();
+            if epoch == world_epoch {
+                return None;
+            }
+            if epoch == world_epoch.saturating_add(1) {
+                let wid = objects.last_resized_worker();
+                if wid != 0 && objects.rank_epoch() == r1 {
+                    return Some(WorkerId(wid));
+                }
+            }
+        }
+        Some(WorkerId(0))
+    };
+    if !keeps_loads && !check_rank {
         let mut leaving = objects.leaving().then_some((store, world));
         let Some(generation) = generation_of(objects, model) else {
-            return (leaving, None, None);
+            return (leaving, None, None, None);
         };
         let generation = objects.ready_generation(generation, || {
             leaving = objects.leaving().then_some((store, world));
             generation_of(objects, model)
         });
-        return (leaving, generation, None);
+        return (leaving, generation, None, None);
     }
     let load = || {
         let leaving = objects.leaving().then_some((store, world));
-        let rev1 = objects.list_revision();
+        let r1 = check_rank.then(|| objects.rank_epoch());
+        let rev1 = keeps_loads.then(|| objects.list_revision());
         let generation = generation_of(objects, model);
-        fence(Ordering::SeqCst);
-        let rev2 = objects.list_revision();
-        let list_rev = (rev1 == rev2 && rev1 & 1 == 0).then_some(rev1);
-        (leaving, generation, list_rev)
+        if keeps_loads {
+            fence(Ordering::SeqCst);
+        }
+        let rank_mismatch = r1.and_then(|r1| rank_mismatch_for(r1, objects.rank_epoch()));
+        let list_rev = rev1.and_then(|rev1| {
+            let rev2 = objects.list_revision();
+            (rev1 == rev2 && rev1 & 1 == 0).then_some(rev1)
+        });
+        (leaving, generation, list_rev, rank_mismatch)
     };
-    let (mut leaving, generation, mut list_rev) = load();
+    let (mut leaving, generation, mut list_rev, mut rank_mismatch) = load();
     let Some(generation) = generation else {
-        return (leaving, None, list_rev);
+        return (leaving, None, list_rev, rank_mismatch);
     };
     let generation = objects.ready_generation(generation, || {
-        let (next_leaving, next_gen, next_rev) = load();
+        let (next_leaving, next_gen, next_rev, next_rank) = load();
         leaving = next_leaving;
         list_rev = next_rev;
+        rank_mismatch = next_rank;
         next_gen
     });
-    (leaving, generation, list_rev)
+    (leaving, generation, list_rev, rank_mismatch)
 }
 
 #[inline(always)]
@@ -714,28 +859,223 @@ fn taken_of<'a>(
     asking: Asking,
     (vetoes, of, now): (GatewayVetoes<'_>, &Arc<Members>, Instant),
 ) -> Taken<'a> {
+    taken_of_digest(
+        places,
+        joins,
+        leaving,
+        None,
+        (reach, records),
+        asking,
+        (vetoes, of, now),
+        || None,
+    )
+    .0
+}
+
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "routes gateway veto projection with separate departure and rank-digest mismatch guards"
+)]
+fn taken_of_digest<'a, 'b>(
+    places: &'a mut GatewayPlaces,
+    joins: &mut Joins,
+    leaving: Option<Leaving<'_>>,
+    rank_mismatch: Option<WorkerId>,
+    (reach, records): (&'a ListReach, &PoolRecords),
+    asking: Asking,
+    (vetoes, of, now): (GatewayVetoes<'_>, &Arc<Members>, Instant),
+    track_stalled: impl FnOnce() -> Option<StalledTrack<'b>>,
+) -> (Taken<'a>, Option<StalledDigest>) {
     debug_assert_eq!(reach.worker_count(), records.len(), "one list");
     let ids = records.by_id();
     match leaving {
-        None => places.taken_under(joins, reach, asking, vetoes, Listed { of, ids }, now),
+        None => places.taken_under_digest_with(
+            joins,
+            reach,
+            asking,
+            vetoes,
+            Listed { of, ids },
+            now,
+            rank_mismatch,
+            track_stalled,
+        ),
         Some(leaving) => {
             let vetoes = vetoes.standing_among(ids, now);
-            taken_of_members(places, leaving, (reach, records), asking, vetoes)
+            taken_of_members(
+                places,
+                leaving,
+                (reach, records),
+                asking,
+                vetoes,
+                track_stalled,
+            )
         }
     }
+}
+
+#[cold]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "resolves compact tried place/engine ids and published projection/veto digests against the pool records"
+)]
+#[inline(never)]
+fn resolve_native_exclusions<'a>(
+    records: &'a PoolRecords,
+    joins: &mut Joins,
+    held_places: Option<&[u32]>,
+    held_places_digest: Option<MaskDigest>,
+    held_places_engines: Option<EngineIndex<'a>>,
+    retry_needs: HardRetryNeeds,
+    now: Instant,
+    stalled: &[u32],
+    stalled_digest: Option<StalledDigest>,
+    stalled_by_engine: &FxHashMap<u32, MaskDigest>,
+    tried: &[u64],
+    tried_engines: &[u64],
+    places: &'a mut Vec<u32>,
+    engines: &'a mut Vec<u32>,
+) -> Option<HardExclusions<'a>> {
+    records.resolve_hard_exclusions(
+        tried.iter().copied().map(WorkerId),
+        tried_engines.iter().copied().map(WorkerId),
+        places,
+        engines,
+    );
+    // Keep `HardExclusions` present (even when empty) when either tried list was non-empty so a
+    // stale retry at `attempt = 0` routes to `hard_retry_turns` without altering `attempt` (which
+    // gates admission charging) or consuming a first-attempt round-robin pool turn.
+    if places.is_empty() && engines.is_empty() && tried.is_empty() && tried_engines.is_empty() {
+        return None;
+    }
+    let list_digest = retry_needs.turn_key.then_some(()).and_then(|()| {
+        let digest = match held_places {
+            Some(slice) => held_places_digest.or_else(|| records.hard_places_digest(slice))?,
+            None => records.whole_digest(),
+        };
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(
+            digest,
+            match held_places {
+                Some(slice) => MaskDigest::snapshot_places(records.fixed(), slice),
+                None => MaskDigest::snapshot_all(records.fixed()),
+            },
+            "published projection digest must match fixed worker names"
+        );
+        Some(KeyedDigest::of(held_places, digest))
+    });
+    let excluded_digest = retry_needs
+        .turn_key
+        .then(|| records.excluded_digest(held_places, held_places_engines, places, engines));
+    let stalled_digest = stalled_digest.map(|tracked| {
+        if stalled.is_empty() {
+            return KeyedDigest::of(held_places, MaskDigest::EMPTY);
+        }
+        let fixed = records.fixed();
+        let place_engines = records.place_engines();
+        let digest = match tracked {
+            StalledDigest::Cached(key) => joins
+                .stalled_digest_excluding(key, fixed, place_engines, stalled, places, engines, now)
+                .unwrap_or_else(|| {
+                    let hard = HardExclusions {
+                        places,
+                        engines,
+                        ..HardExclusions::default()
+                    };
+                    match held_places {
+                        Some(slice) => {
+                            MaskDigest::from_admitted_places(fixed, slice, stalled, hard)
+                        }
+                        None => MaskDigest::from_admitted(fixed, stalled, hard),
+                    }
+                }),
+            StalledDigest::Inline(mut digest) => {
+                let single_rank = place_engines.is_empty();
+                for &engine in engines.iter() {
+                    if single_rank {
+                        if stalled.binary_search(&engine).is_ok() {
+                            if let Some(row) = fixed.get(engine as usize) {
+                                digest.sub_row(row);
+                            }
+                        }
+                    } else if let Some(&contrib) = stalled_by_engine.get(&engine) {
+                        digest.sub_digest(contrib);
+                    }
+                }
+                if !digest.is_empty() {
+                    for &place in places.iter() {
+                        let by_engine = if engines.is_empty() {
+                            false
+                        } else if single_rank {
+                            contains_sorted_u32(engines, place)
+                        } else {
+                            place_engines
+                                .get(place as usize)
+                                .is_some_and(|engine| contains_sorted_u32(engines, *engine))
+                        };
+                        if !by_engine && stalled.binary_search(&place).is_ok() {
+                            if let Some(row) = fixed.get(place as usize) {
+                                digest.sub_row(row);
+                            }
+                        }
+                    }
+                }
+                digest
+            }
+        };
+        #[cfg(debug_assertions)]
+        {
+            let hard = HardExclusions {
+                places,
+                engines,
+                ..HardExclusions::default()
+            };
+            let expected = match held_places {
+                Some(slice) => {
+                    MaskDigest::from_admitted_places_unchecked(fixed, slice, stalled, hard)
+                }
+                None => MaskDigest::from_admitted_unchecked(fixed, stalled, hard),
+            };
+            debug_assert_eq!(
+                digest, expected,
+                "adjusted stalled digest must match admitted stalled slice"
+            );
+        }
+        KeyedDigest::of(held_places, digest)
+    });
+    let engine_slots = (!engines.is_empty())
+        .then(|| records.engine_slots(held_places, held_places_engines))
+        .flatten();
+    Some(HardExclusions {
+        places,
+        engines,
+        list_digest,
+        engine_slots,
+        excluded_digest,
+        stalled_digest,
+        written_stalled: false,
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TAKEN_OF_MEMBERS_CALLS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// The order holds: the holder counts the write, the store publishes, the object ends, the count is
 /// let go; a decider loads its world, then reads in [`leaving_then_generation`]'s order.
 #[cold]
 #[inline(never)]
-fn taken_of_members<'a>(
+fn taken_of_members<'a, 'b>(
     places: &'a mut GatewayPlaces,
     (store, world): Leaving<'_>,
     (reach, records): (&'a ListReach, &PoolRecords),
     asking: Asking,
     vetoes: impl Iterator<Item = StandingVeto>,
-) -> Taken<'a> {
+    track_stalled: impl FnOnce() -> Option<StalledTrack<'b>>,
+) -> (Taken<'a>, Option<StalledDigest>) {
+    #[cfg(test)]
+    TAKEN_OF_MEMBERS_CALLS.with(|n| n.set(n.get() + 1));
     let member = |id| world.lists(id) || store.lists(id);
     let vetoes = vetoes.inspect(|veto| {
         let id = records.ids().get(veto.place as usize);
@@ -745,7 +1085,7 @@ fn taken_of_members<'a>(
     // The places of the workers that are no member. The ids go by place: the places rise.
     let left = (0_u32..).zip(records.ids()).filter(|&(_, &id)| !member(id));
     let hold = left.map(|(place, _)| StandingVeto { place, held: true });
-    places.taken(reach, asking, vetoes.chain(hold))
+    places.taken_digest_with(reach, asking, vetoes.chain(hold), track_stalled)
 }
 
 /// A request made with no keys (`keyed` false) books under no session, and its lease counts for
@@ -784,6 +1124,10 @@ struct Named<'a> {
     workers: &'a [Arc<dyn Worker>],
     records: &'a PoolRecords,
     held: Held<'a>,
+    hard_excluded: Option<&'a HardExclusions<'a>>,
+    joins: &'a mut Joins,
+    stalled_digest: Option<StalledDigest>,
+    stalled_places_by_engine: &'a FxHashMap<u32, Vec<u32>>,
     read: &'a FrameLists<'a>,
     asker: Asker,
 }
@@ -804,30 +1148,92 @@ fn decide_named(
         workers,
         records,
         held,
+        hard_excluded,
+        joins,
+        stalled_digest,
+        stalled_places_by_engine,
         read,
         asker,
     } = named;
     let mut meeting = Vec::new();
     let demands = frame.demands().held_by(phase.role());
-    let narrowed = !demands.is_none()
+    let mut cut_engines = None;
+    let cached_meeting = if !demands.is_none() && held.places.is_none() {
+        let (unmet, cut) = records.held_to_cached(demands);
+        unmet.map(|_| {
+            cut.map(|(places, _, engines)| {
+                cut_engines = engines;
+                places
+            })
+        })
+    } else {
+        None
+    };
+    let (narrowed, counted) = if let Some(cut) = &cached_meeting {
+        (true, Some(cut.as_deref().unwrap_or(&[])))
+    } else if !demands.is_none()
+        && held.places.is_some()
         && records
             .meeting(demands, held.places, &mut meeting)
-            .is_some();
-    let counted = if narrowed {
-        Some(&meeting[..])
+            .is_some()
+    {
+        (true, Some(&meeting[..]))
     } else {
-        held.places
+        (false, held.places)
     };
-    // Both run ascending, as the count walks the list: each is read in step with it.
-    let mut may = counted.map(|places| places.iter().copied().peekable());
-    let mut stalls = held.stalled.iter().copied().peekable();
-    let reached = named_worker::reached(workers, Some(number), |place, worker| {
-        let taken = may
-            .as_mut()
-            .is_none_or(|may| may.next_if_eq(&place).is_some());
-        let stalled = stalls.next_if_eq(&place).is_some();
-        taken && !stalled && worker.is_available()
-    });
+    let reached = if records.stands() {
+        let proj_engines = if narrowed {
+            cut_engines.or_else(|| counted.and_then(|c| records.hard_places_engines(c)))
+        } else {
+            held.places_engines
+        };
+        let need_stalled_engines = !narrowed
+            && !held.stalled.is_empty()
+            && hard_excluded.is_some_and(|h| !h.engines.is_empty())
+            && !records.place_engines().is_empty();
+        let stalled_engines = if need_stalled_engines {
+            match stalled_digest {
+                Some(StalledDigest::Cached(key)) => joins
+                    .stalled_engine_places(key, records.fixed(), records.place_engines(), now)
+                    .map(StalledEngineLookup::Tree),
+                Some(StalledDigest::Inline(_)) => {
+                    Some(StalledEngineLookup::Sorted(stalled_places_by_engine))
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        named_worker::reached_standing_with_hint(
+            records,
+            counted,
+            proj_engines,
+            Some(number),
+            held.stalled,
+            stalled_engines,
+            hard_excluded,
+            !narrowed,
+        )
+    } else {
+        let hard = hard_excluded.copied().unwrap_or_default();
+        let has_hard = hard_excluded.is_some();
+        let place_engines = records.place_engines();
+        let mut may = counted.map(|places| places.iter().copied().peekable());
+        let mut stalls = held.stalled.iter().copied().peekable();
+        named_worker::reached(workers, Some(number), |place, worker| {
+            let taken = may
+                .as_mut()
+                .is_none_or(|may| may.next_if_eq(&place).is_some());
+            let stalled = stalls.next_if_eq(&place).is_some();
+            taken
+                && !stalled
+                && worker.is_available()
+                && (!has_hard || {
+                    let eng = place_engines.get(place as usize).copied().unwrap_or(place);
+                    hard.admits(place, eng)
+                })
+        })
+    };
     match reached {
         Reached::Place(place) => {
             let one = [place];
@@ -940,10 +1346,16 @@ fn decide_sides(
         joins,
         placed,
         index_models,
+        ..
     } = placement;
     let over_none = || FrameRequest::new(frame, &read, left, WorkerLists::None);
-    let (leaving, generation, list_rev) =
-        leaving_then_generation((store, world), objects, model, spec.engine().keeps_loads());
+    let (leaving, generation, list_rev, _) = leaving_then_generation(
+        (store, world),
+        objects,
+        model,
+        spec.engine().keeps_loads(),
+        false,
+    );
     let mut said = [None; 2];
     let mut held_tokens = 0;
     let (decision, _) = match generation.as_ref() {
@@ -972,6 +1384,8 @@ fn decide_sides(
                 } else {
                     Taken::Held(Held {
                         places: None,
+                        places_digest: None,
+                        places_engines: None,
                         stalled: &[],
                         held: &[],
                     })
@@ -1464,8 +1878,13 @@ pub(crate) fn decide_decode(
         ..Target::default()
     };
     let over_none = || FrameRequest::new(frame, &read, left, WorkerLists::None).estimated(est);
-    let (leaving, generation, list_rev) =
-        leaving_then_generation((store, world), objects, model, spec.engine().keeps_loads());
+    let (leaving, generation, list_rev, _) = leaving_then_generation(
+        (store, world),
+        objects,
+        model,
+        spec.engine().keeps_loads(),
+        false,
+    );
     let listed = generation.as_ref().map(|generation| {
         let lent = objects.lent(generation, Role::Decode);
         index_models.note(frame, lent.workers.first(), None);

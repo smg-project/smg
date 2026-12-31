@@ -103,7 +103,7 @@ pub use in_process::{
 };
 pub use prompt_hashes::{HashSeeds, PromptHashes};
 #[cfg(feature = "in-process")]
-pub use records::{decide, worker_id, worker_rank, DecisionClock, Live, PoolRecords};
+pub use records::{decide, worker_id, worker_rank, DecisionClock, Live, PoolRecords, StalledMask};
 pub use refused_places::RefusedSet;
 pub use selection::{CacheAwareBranch, SelectionClass, SelectionOutcome};
 pub use sticky_sessions::{

@@ -350,6 +350,16 @@ impl Checked {
     }
 
     #[inline]
+    pub(crate) const fn native_realtime(&self) -> bool {
+        self.demands.native_realtime
+    }
+
+    #[inline]
+    pub(crate) fn tried(&self) -> &[u64] {
+        &self.facts.tried
+    }
+
+    #[inline]
     pub(crate) fn tried_engines(&self) -> &[u64] {
         &self.tried_engines
     }
@@ -447,6 +457,7 @@ impl Checked {
             places: None,
             target_worker: None,
             counted: false,
+            hard_excluded: None,
         }
     }
 }

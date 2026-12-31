@@ -1,4 +1,4 @@
-use std::{any::Any, sync::Arc};
+use std::{any::Any, hash::Hasher, sync::Arc};
 
 use crate::{
     document::spec::{Needs, LOAD_LIMIT_MAX, LOAD_LIMIT_MIN, MAX_ADMISSION_LOAD_LIMITS},
@@ -694,6 +694,62 @@ pub(crate) fn reads_running_window(filter: &dyn Filter) -> bool {
     let limits = (filter as &dyn Any).downcast_ref::<HasCapacityLimits>();
     let window = |r: &CapacityRule| matches!(r.target, CapacityTarget::RunningWindow { .. });
     limits.is_some_and(|limits| limits.0.iter().any(window))
+}
+
+/// Whether every filter in `filters` is a built-in stage whose request-dependent behavior is
+/// represented by `hard_retry_turn_key` (excluding plugin or custom filters whose per-request
+/// survivor masks cannot be captured before filtering).
+pub(crate) fn filters_represented_by_retry_key(filters: &[Box<dyn Filter>]) -> bool {
+    filters.iter().all(|filter| {
+        let any = filter.as_ref() as &dyn Any;
+        any.is::<Healthy>()
+            || any.is::<OwnBits>()
+            || any.is::<NotOverloaded>()
+            || any.is::<HasCapacity>()
+            || any.is::<HasRoom>()
+            || any.is::<HasRoomRule>()
+            || any.is::<HasRoomSignals>()
+            || any.is::<HasCapacityLimits>()
+            || any.is::<NotTried>()
+    })
+}
+
+/// Hashes request-dependent capacity/room asks for unfolded profiles so hard-excluded
+/// `RoundRobin` retries with different per-request survivor sets do not share one cursor.
+#[cold]
+#[inline(never)]
+pub(crate) fn hash_request_filter_asks<H: Hasher>(
+    filters: &[Box<dyn Filter>],
+    facts: &RequestFacts<'_>,
+    overload_lifted: bool,
+    hasher: &mut H,
+) {
+    let write_asked = |value: f64, h: &mut H| {
+        let normalized = if value == 0.0 { 0.0_f64 } else { value };
+        h.write_u64(normalized.to_bits());
+    };
+    for (idx, filter) in filters.iter().enumerate() {
+        let any = filter.as_ref() as &dyn Any;
+        if let Some(limits) = any.downcast_ref::<HasCapacityLimits>() {
+            if !overload_lifted {
+                for (rule_idx, rule) in limits.0.iter().enumerate() {
+                    if rule.output_tokens != 0.0 || rule.request_tokens != 0.0 {
+                        hasher.write_usize(idx);
+                        hasher.write_usize(rule_idx);
+                        write_asked(rule.asked(facts), hasher);
+                    }
+                }
+            }
+        } else if let Some(rule) = any
+            .downcast_ref::<HasRoomRule>()
+            .or_else(|| any.downcast_ref::<HasRoomSignals>().map(|s| &s.rule))
+        {
+            if rule.output_tokens != 0.0 || rule.request_tokens != 0.0 {
+                hasher.write_usize(idx);
+                write_asked(rule.asked(facts), hasher);
+            }
+        }
+    }
 }
 
 impl Filter for HasCapacityLimits {

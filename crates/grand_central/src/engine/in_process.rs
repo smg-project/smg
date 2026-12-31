@@ -109,7 +109,7 @@ use super::{
     },
     lease_events,
     prompt_hashes::{HashSeeds, PromptHashes},
-    records::{DecisionClock, PoolRecords},
+    records::{DecisionClock, PoolRecords, StalledMask},
     sticky_sessions::{shards_for_this_host, SessionTable, SessionVerdict},
     view::{session_of_key, Candidate, FixedFacts, ModelFingerprint, Phase, WireModes, WorkerId},
 };
@@ -1824,6 +1824,39 @@ impl InProcess {
                 Err(DecisionRefused::Faulted)
             }
         }
+    }
+
+    /// Precomputes a snapshot-bound [`StalledMask`] for `stalled` positions in `list`, letting
+    /// hard-excluded retries adjust the veto digest in O(k) without scanning stalled candidates.
+    pub fn stalled_mask(
+        &self,
+        list: LentList<'_>,
+        stalled: &[u32],
+    ) -> Result<StalledMask, DecisionRefused> {
+        let document = self.in_force();
+        let own = self.under(&document);
+        let spec = &own.document.spec;
+        self.caught(|| {
+            let records = own.members_of(list).records(spec, &own.clock);
+            Ok(records.stalled_mask(stalled))
+        })
+    }
+
+    /// Precomputes a snapshot-bound [`StalledMask`] for `stalled` positions projected onto the
+    /// cached demand cut for `demands` (or the whole pool when every worker meets `demands`).
+    pub fn stalled_mask_for_demands(
+        &self,
+        list: LentList<'_>,
+        demands: super::Demands,
+        stalled: &[u32],
+    ) -> Result<StalledMask, DecisionRefused> {
+        let document = self.in_force();
+        let own = self.under(&document);
+        let spec = &own.document.spec;
+        self.caught(|| {
+            let records = own.members_of(list).records(spec, &own.clock);
+            Ok(records.stalled_mask_for_demands(demands, stalled))
+        })
     }
 
     /// Like [`Decides::decide_under`] with a clock read once to date a decision.

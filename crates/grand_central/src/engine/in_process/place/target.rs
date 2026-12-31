@@ -2,16 +2,11 @@
 //! from 0, in the lent list's order, the workers that meet its hard demands, are available, and the
 //! route's rule takes.
 
-use std::{cell::Cell, convert::Infallible, iter, slice, sync::Arc};
+use std::{cell::Cell, convert::Infallible, iter, slice, sync::Arc, thread::LocalKey};
 
 use smg_worker::identity::basic::Worker;
 
 use super::{super::request::shown, admitted, hold_to_rule, Call, Made, PlaceRequest, Unplaced};
-#[cfg(feature = "controller")]
-use crate::engine::{
-    decision::{Decision, Shed},
-    in_process::pair::shed_over,
-};
 use crate::{
     document::spec::AppliedSpec,
     engine::{
@@ -19,10 +14,19 @@ use crate::{
         decision_engine::DecisionRefused,
         framework::{Canary, EncodeItems, NumberHolds, ShedOver},
         in_process::{call::ASKS, lists::LentList, request::WorkerRule, Loaded},
-        view::Phase,
+        records::PoolRecords,
+        view::{EngineIndex, HardExclusions, Phase},
         Demands, EncodeLists, PairLists, WorkerLists,
     },
     tracking::Placement,
+};
+#[cfg(feature = "controller")]
+use crate::{
+    engine::{
+        decision::{Decision, Shed},
+        in_process::pair::shed_over,
+    },
+    service::controller::gateway_places::StalledEngineLookup,
 };
 
 const fn missed(side: Option<PairSide>) -> Unplaced {
@@ -182,6 +186,512 @@ pub(crate) fn reached(
     reached.map_or(Reached::NoWorker, Reached::Place)
 }
 
+thread_local! {
+    static STANDING_SCRATCH_A: Cell<Vec<u32>> = const { Cell::new(Vec::new()) };
+    static STANDING_SCRATCH_B: Cell<Vec<u32>> = const { Cell::new(Vec::new()) };
+}
+
+struct ScratchBuf(&'static LocalKey<Cell<Vec<u32>>>, Vec<u32>);
+
+impl ScratchBuf {
+    fn take(slot: &'static LocalKey<Cell<Vec<u32>>>) -> Self {
+        let mut buf = slot.take();
+        buf.clear();
+        Self(slot, buf)
+    }
+}
+
+impl Drop for ScratchBuf {
+    fn drop(&mut self) {
+        self.1.clear();
+        self.0.set(std::mem::take(&mut self.1));
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static STANDING_ENGINE_READS: Cell<u32> = const { Cell::new(0) };
+    pub(crate) static STANDING_RANK_READS: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Resolves a named ordinal without reading per-worker metadata when every worker in `records` is
+/// available (`PoolRecords::stands()`), using published per-engine rank indexes instead of
+/// expanding DP groups or linearly scanning the pool on the request path.
+#[cfg(all(test, feature = "controller"))]
+pub(crate) fn reached_standing(
+    records: &PoolRecords,
+    counted: Option<&[u32]>,
+    number: Option<u32>,
+    stalled: &[u32],
+    hard: Option<&HardExclusions<'_>>,
+) -> Reached {
+    reached_standing_with_hint(records, counted, None, number, stalled, None, hard, false)
+}
+
+#[cfg(feature = "controller")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "resolves named ordinal over optional projection, composable engine index, and cached stalled-by-engine lookup"
+)]
+pub(crate) fn reached_standing_with_hint(
+    records: &PoolRecords,
+    counted: Option<&[u32]>,
+    proj_engines: Option<EngineIndex<'_>>,
+    number: Option<u32>,
+    stalled: &[u32],
+    stalled_engines: Option<StalledEngineLookup<'_>>,
+    hard: Option<&HardExclusions<'_>>,
+    stalled_in_counted: bool,
+) -> Reached {
+    let count_stalled = |engine: u32, max_place: u32| {
+        stalled_engines.map_or(0, |by_eng| by_eng.count_le(engine, max_place))
+    };
+    reached_standing_core(
+        records,
+        counted,
+        proj_engines,
+        number,
+        stalled,
+        stalled_engines.is_some().then_some(&count_stalled),
+        hard,
+        stalled_in_counted,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "resolves named ordinal over optional projection, composable engine index, and optional stalled-by-engine counter"
+)]
+fn reached_standing_core(
+    records: &PoolRecords,
+    counted: Option<&[u32]>,
+    proj_engines: Option<EngineIndex<'_>>,
+    number: Option<u32>,
+    stalled: &[u32],
+    stalled_engines: Option<&dyn Fn(u32, u32) -> usize>,
+    hard: Option<&HardExclusions<'_>>,
+    stalled_in_counted: bool,
+) -> Reached {
+    use crate::engine::view::contains_sorted_u32;
+
+    let len = records.len();
+    let valid = counted.map(|places| {
+        let end = places.partition_point(|&p| (p as usize) < len);
+        &places[..end]
+    });
+    let total = valid.map_or(len, <[u32]>::len);
+    if total == 0 {
+        return Reached::NoneToCount;
+    }
+    let hard = hard.copied().unwrap_or_default();
+
+    // Fast merge when no engine exclusions are present: O(1) when both slices are empty.
+    if hard.engines.is_empty() {
+        let (mut si, mut ei) = (0usize, 0usize);
+        let mut last: Option<u32> = None;
+        let mut skipped = 0usize;
+        let mut target = number.map(u64::from);
+        while let Some(pos) = match (stalled.get(si).copied(), hard.places.get(ei).copied()) {
+            (Some(s), Some(e)) if s < e => {
+                si += 1;
+                Some(s)
+            }
+            (Some(s), Some(e)) if e < s => {
+                ei += 1;
+                Some(e)
+            }
+            (Some(s), Some(_)) => {
+                si += 1;
+                ei += 1;
+                Some(s)
+            }
+            (Some(s), None) => {
+                si += 1;
+                Some(s)
+            }
+            (None, Some(e)) => {
+                ei += 1;
+                Some(e)
+            }
+            (None, None) => None,
+        } {
+            if (pos as usize) >= len {
+                break;
+            }
+            if last == Some(pos) {
+                continue;
+            }
+            last = Some(pos);
+            let slot = match valid {
+                Some(places) => match places.binary_search(&pos) {
+                    Ok(slot) => slot as u64,
+                    Err(_) => continue,
+                },
+                None => u64::from(pos),
+            };
+            skipped += 1;
+            if let Some(t) = &mut target {
+                if slot <= *t {
+                    *t += 1;
+                }
+            }
+        }
+        if skipped >= total {
+            return Reached::NoneToCount;
+        }
+        return match target {
+            Some(t) if t < total as u64 => {
+                let place = match valid {
+                    Some(places) => places[t as usize],
+                    None => t as u32,
+                };
+                Reached::Place(place)
+            }
+            _ => Reached::NoWorker,
+        };
+    }
+
+    let place_engines = records.place_engines();
+    let engine_of = |place: u32| {
+        #[cfg(test)]
+        STANDING_ENGINE_READS.with(|reads| reads.set(reads.get().saturating_add(1)));
+        place_engines.get(place as usize).copied().unwrap_or(place)
+    };
+    let stalled_valid = &stalled[..stalled.partition_point(|&s| (s as usize) < len)];
+    debug_assert!(
+        stalled_valid.windows(2).all(|w| w[0] < w[1]),
+        "stalled slice must be sorted ascending without duplicates"
+    );
+
+    // Whole-pool indexed resolution for any stalled-mask length without scanning the pool.
+    let Some(places) = valid else {
+        let mut stalled_in_engines_buf = ScratchBuf::take(&STANDING_SCRATCH_A);
+        let stalled_in_engines = &mut stalled_in_engines_buf.1;
+        let use_cached_stalled = stalled_valid.is_empty() || stalled_engines.is_some();
+        if !use_cached_stalled {
+            let mut prev_e = None;
+            for &engine in hard.engines {
+                if prev_e == Some(engine) {
+                    continue;
+                }
+                prev_e = Some(engine);
+                if records.has_ranks() {
+                    for &p in records.engine_places_of(engine) {
+                        #[cfg(test)]
+                        STANDING_RANK_READS.with(|r| r.set(r.get().saturating_add(1)));
+                        if stalled_valid.binary_search(&p).is_ok() {
+                            stalled_in_engines.push(p);
+                        }
+                    }
+                } else if stalled_valid.binary_search(&engine).is_ok() {
+                    stalled_in_engines.push(engine);
+                }
+            }
+            stalled_in_engines.sort_unstable();
+        }
+        let mut extra_places_buf = ScratchBuf::take(&STANDING_SCRATCH_B);
+        let extra_places = &mut extra_places_buf.1;
+        let mut prev_p = None;
+        for &place in hard.places {
+            if (place as usize) >= len {
+                break;
+            }
+            if prev_p == Some(place) {
+                continue;
+            }
+            prev_p = Some(place);
+            if !contains_sorted_u32(hard.engines, engine_of(place))
+                && stalled_valid.binary_search(&place).is_err()
+            {
+                extra_places.push(place);
+            }
+        }
+        let excluded_le = |mid: u32| -> usize {
+            let mut count = stalled_valid.partition_point(|&s| s <= mid);
+            let mut prev_e = None;
+            for &engine in hard.engines {
+                if prev_e == Some(engine) {
+                    continue;
+                }
+                prev_e = Some(engine);
+                count += records.count_engine_places_le(engine, mid);
+                if let Some(by_eng) = stalled_engines {
+                    count -= by_eng(engine, mid);
+                }
+            }
+            if !use_cached_stalled {
+                count -= stalled_in_engines.partition_point(|&p| p <= mid);
+            }
+            count += extra_places.partition_point(|&p| p <= mid);
+            count
+        };
+        let eligible_total = len - excluded_le((len - 1) as u32);
+        if eligible_total == 0 {
+            return Reached::NoneToCount;
+        }
+        let Some(target) = number
+            .and_then(|n| (n as usize).checked_add(1))
+            .filter(|&t| t <= eligible_total)
+        else {
+            return Reached::NoWorker;
+        };
+        let (mut lo, mut hi) = (0usize, len - 1);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if (mid + 1) - excluded_le(mid as u32) >= target {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        return Reached::Place(lo as u32);
+    };
+
+    // Projected indexed resolution: use composable `EngineIndex` + `stalled_engines` (or
+    // single-rank binary search) to resolve in O((|engines| k log D + |places| + log |stalled|) log P)
+    // with zero rank walks and zero candidate/place_engines scans.
+    let indexed = if records.has_ranks() {
+        proj_engines.or_else(|| records.hard_places_engines(places))
+    } else {
+        None
+    };
+    let can_index_projected = (!records.has_ranks() || indexed.is_some())
+        && (stalled_valid.is_empty()
+            || (stalled_in_counted && (!records.has_ranks() || stalled_engines.is_some())));
+    if can_index_projected {
+        let mut single_engine_slots_buf = ScratchBuf::take(&STANDING_SCRATCH_A);
+        let single_engine_slots = &mut single_engine_slots_buf.1;
+        if !records.has_ranks() {
+            let mut prev_e = None;
+            for &engine in hard.engines {
+                if prev_e == Some(engine) {
+                    continue;
+                }
+                prev_e = Some(engine);
+                if (stalled_valid.is_empty() || stalled_valid.binary_search(&engine).is_err())
+                    && (engine as usize) < len
+                {
+                    if let Ok(slot) = places.binary_search(&engine) {
+                        single_engine_slots.push(slot as u32);
+                    }
+                }
+            }
+        }
+        let mut extra_slots_buf = ScratchBuf::take(&STANDING_SCRATCH_B);
+        let extra_slots = &mut extra_slots_buf.1;
+        let mut prev_p = None;
+        for &place in hard.places {
+            if (place as usize) >= len {
+                break;
+            }
+            if prev_p == Some(place) {
+                continue;
+            }
+            prev_p = Some(place);
+            if let Ok(slot) = places.binary_search(&place) {
+                if !contains_sorted_u32(hard.engines, engine_of(place))
+                    && (stalled_valid.is_empty() || stalled_valid.binary_search(&place).is_err())
+                {
+                    extra_slots.push(slot as u32);
+                }
+            }
+        }
+        let excluded_le_slot = |mid_slot: usize| -> usize {
+            let max_place = places[mid_slot];
+            let mut count = if stalled_valid.is_empty() {
+                0
+            } else {
+                stalled_valid.partition_point(|&s| s <= max_place)
+            };
+            if let Some(proj) = indexed {
+                let mut prev_e = None;
+                for &engine in hard.engines {
+                    if prev_e == Some(engine) {
+                        continue;
+                    }
+                    prev_e = Some(engine);
+                    count += proj.count_places_le(engine, max_place);
+                    if !stalled_valid.is_empty() {
+                        if let Some(by_eng) = stalled_engines {
+                            count -= by_eng(engine, max_place);
+                        }
+                    }
+                }
+            } else {
+                count += single_engine_slots.partition_point(|&s| (s as usize) <= mid_slot);
+            }
+            count += extra_slots.partition_point(|&s| (s as usize) <= mid_slot);
+            count
+        };
+        let eligible_total = total - excluded_le_slot(total - 1);
+        if eligible_total == 0 {
+            return Reached::NoneToCount;
+        }
+        let Some(target) = number
+            .and_then(|n| (n as usize).checked_add(1))
+            .filter(|&t| t <= eligible_total)
+        else {
+            return Reached::NoWorker;
+        };
+        let (mut lo, mut hi) = (0usize, total - 1);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if (mid + 1) - excluded_le_slot(mid) >= target {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        return Reached::Place(places[lo]);
+    }
+
+    // Fallback projected resolution when no precomputed `ProjectedEngines` or per-engine stalled
+    // map is available for a multi-rank slice.
+    let mut excluded_slots_buf = ScratchBuf::take(&STANDING_SCRATCH_A);
+    let excluded_slots = &mut excluded_slots_buf.1;
+    let mut prev_e = None;
+    for &engine in hard.engines {
+        if prev_e == Some(engine) {
+            continue;
+        }
+        prev_e = Some(engine);
+        if records.has_ranks() {
+            for &p in records.engine_places_of(engine) {
+                #[cfg(test)]
+                STANDING_RANK_READS.with(|r| r.set(r.get().saturating_add(1)));
+                if let Ok(slot) = places.binary_search(&p) {
+                    excluded_slots.push(slot as u32);
+                }
+            }
+        } else if let Ok(slot) = places.binary_search(&engine) {
+            excluded_slots.push(slot as u32);
+        }
+    }
+    let mut prev_p = None;
+    for &place in hard.places {
+        if (place as usize) >= len {
+            break;
+        }
+        if prev_p == Some(place) {
+            continue;
+        }
+        prev_p = Some(place);
+        if let Ok(slot) = places.binary_search(&place) {
+            excluded_slots.push(slot as u32);
+        }
+    }
+    excluded_slots.sort_unstable();
+    excluded_slots.dedup();
+
+    if stalled_valid.is_empty() {
+        let eligible_total = total - excluded_slots.len();
+        if eligible_total == 0 {
+            return Reached::NoneToCount;
+        }
+        let Some(mut target) = number.map(|n| n as usize).filter(|&n| n < eligible_total) else {
+            return Reached::NoWorker;
+        };
+        for &slot in excluded_slots.iter() {
+            if (slot as usize) <= target {
+                target += 1;
+            } else {
+                break;
+            }
+        }
+        return Reached::Place(places[target]);
+    }
+
+    if stalled_in_counted {
+        let mut overlap_slots_buf = ScratchBuf::take(&STANDING_SCRATCH_B);
+        let overlap_slots = &mut overlap_slots_buf.1;
+        for &slot in excluded_slots.iter() {
+            if stalled_valid.binary_search(&places[slot as usize]).is_ok() {
+                overlap_slots.push(slot);
+            }
+        }
+        let excluded_le_slot = |mid_slot: usize| -> usize {
+            let max_place = places[mid_slot];
+            stalled_valid.partition_point(|&s| s <= max_place)
+                + excluded_slots.partition_point(|&s| (s as usize) <= mid_slot)
+                - overlap_slots.partition_point(|&s| (s as usize) <= mid_slot)
+        };
+        let eligible_total = total - excluded_le_slot(total - 1);
+        if eligible_total == 0 {
+            return Reached::NoneToCount;
+        }
+        let Some(target) = number
+            .and_then(|n| (n as usize).checked_add(1))
+            .filter(|&t| t <= eligible_total)
+        else {
+            return Reached::NoWorker;
+        };
+        let (mut lo, mut hi) = (0usize, total - 1);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if (mid + 1) - excluded_le_slot(mid) >= target {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        return Reached::Place(places[lo]);
+    }
+
+    // Fallback when `stalled` may contain entries outside `places`: merge sorted slots without
+    // scanning `places` or reading `place_engines`.
+    let (mut si, mut ei) = (0usize, 0usize);
+    let mut skipped = 0usize;
+    let mut target = number.map(u64::from);
+    while si < stalled_valid.len() || ei < excluded_slots.len() {
+        let next_stalled_slot = loop {
+            let Some(&s) = stalled_valid.get(si) else {
+                break None;
+            };
+            if let Ok(slot) = places.binary_search(&s) {
+                break Some(slot as u32);
+            }
+            si += 1;
+        };
+        let slot = match (next_stalled_slot, excluded_slots.get(ei).copied()) {
+            (Some(s), Some(e)) if s < e => {
+                si += 1;
+                s
+            }
+            (Some(s), Some(e)) if e < s => {
+                ei += 1;
+                e
+            }
+            (Some(s), Some(_)) => {
+                si += 1;
+                ei += 1;
+                s
+            }
+            (Some(s), None) => {
+                si += 1;
+                s
+            }
+            (None, Some(e)) => {
+                ei += 1;
+                e
+            }
+            (None, None) => break,
+        };
+        skipped += 1;
+        if let Some(t) = &mut target {
+            if u64::from(slot) <= *t {
+                *t += 1;
+            }
+        }
+    }
+    if skipped >= total {
+        return Reached::NoneToCount;
+    }
+    match target {
+        Some(t) if t < total as u64 => Reached::Place(places[t as usize]),
+        _ => Reached::NoWorker,
+    }
+}
+
 #[inline(never)]
 pub(super) fn single<'a>(
     engine: Loaded<'static, '_>,
@@ -199,20 +709,82 @@ pub(super) fn single<'a>(
         return super::single(engine, request, Some(list), &mut call);
     };
     // The read may fill the list's cell, so it runs under the engine's catch.
-    let mut meeting = Vec::new();
-    let narrowed = !request.demands.is_none()
-        && engine
-            .caught(|| {
-                let records = engine.members_of(list).records(spec, &engine.clock);
-                let unmet = records.meeting(request.demands, None, &mut meeting);
-                Ok(unmet.is_some())
-            })
-            .map_err(Unplaced::Refused)?;
-    let mut meets = meeting.iter().copied().peekable();
-    let place = match reached(&list.workers[..], named, |place, worker| {
-        let met = !narrowed || meets.next_if_eq(&place).is_some();
-        met && worker.is_available() && admitted(request, worker)
-    }) {
+    let has_native_hard = request.demands.native_realtime
+        && (!request.tried.is_empty() || !request.tried_engines.is_empty());
+    let mut excluded_places = Vec::new();
+    let mut excluded_engines = Vec::new();
+    // Set only while the host admission callback runs so its panics propagate to the caller.
+    let asking = Cell::new(false);
+    let place = engine
+        .caught_asking(&asking, || {
+            let records = engine.members_of(list).records(spec, &engine.clock);
+            if has_native_hard {
+                records.resolve_hard_exclusions(
+                    request.tried.iter().copied(),
+                    request.tried_engines.iter().copied(),
+                    &mut excluded_places,
+                    &mut excluded_engines,
+                );
+            }
+            let has_hard = !excluded_places.is_empty() || !excluded_engines.is_empty();
+            let hard = HardExclusions {
+                places: &excluded_places,
+                engines: &excluded_engines,
+                ..HardExclusions::default()
+            };
+            let mut cut_engines = None;
+            let cached_meeting = if !request.demands.is_none() && !records.all_meet(request.demands)
+            {
+                let (unmet, cut) = records.held_to_cached(request.demands);
+                unmet.map(|_| {
+                    cut.map(|(places, _, engines)| {
+                        cut_engines = engines;
+                        places
+                    })
+                })
+            } else {
+                None
+            };
+            let counted = cached_meeting
+                .as_ref()
+                .map(|cut| cut.as_deref().unwrap_or(&[]));
+            let outcome = if records.stands() && request.admits.is_none() {
+                let proj_engines =
+                    cut_engines.or_else(|| counted.and_then(|c| records.hard_places_engines(c)));
+                reached_standing_core(
+                    records,
+                    counted,
+                    proj_engines,
+                    named,
+                    &[],
+                    None,
+                    has_hard.then_some(&hard),
+                    true,
+                )
+            } else {
+                let place_engines = records.place_engines();
+                let mut meets = counted.map(|places| places.iter().copied().peekable());
+                reached(&list.workers[..], named, |place, worker| {
+                    let met = meets
+                        .as_mut()
+                        .is_none_or(|meets| meets.next_if_eq(&place).is_some());
+                    met && worker.is_available()
+                        && (!has_hard || {
+                            let eng = place_engines.get(place as usize).copied().unwrap_or(place);
+                            hard.admits(place, eng)
+                        })
+                        && {
+                            asking.set(true);
+                            let ok = admitted(request, worker);
+                            asking.set(false);
+                            ok
+                        }
+                })
+            };
+            Ok(outcome)
+        })
+        .map_err(Unplaced::Refused)?;
+    let place = match place {
         Reached::NoneToCount => {
             call.unkeyed = true;
             return super::single(engine, request, Some(list), &mut call);

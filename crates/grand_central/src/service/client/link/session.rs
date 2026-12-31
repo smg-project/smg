@@ -1047,8 +1047,12 @@ impl Shared {
         if !reads_mirror(protocol) && request.mirror {
             return Err(DecisionUnavailable::Unsent(Error::OutOfRange("mirror")));
         }
-        // Never drop whole-engine exclusions silently after a reconnect to an older controller.
-        if !state.welcome.supports_tried_engines && !request.tried_engines.is_empty() {
+        // Never drop native Realtime hard exclusions silently after a reconnect to an older controller.
+        let native_tried = request.demands.as_ref().is_some_and(|d| d.native_realtime)
+            && request.facts.as_ref().is_some_and(|f| !f.tried.is_empty());
+        if !state.welcome.supports_tried_engines
+            && (!request.tried_engines.is_empty() || native_tried)
+        {
             return Err(DecisionUnavailable::Unsent(Error::OutOfRange(
                 "tried_engines",
             )));

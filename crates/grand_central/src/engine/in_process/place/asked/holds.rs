@@ -207,6 +207,36 @@ pub(super) fn current_object_in<G: Generation>(
     Some((listed, at))
 }
 
+fn native_excluded(
+    request: &PlaceRequest<'_>,
+    list: LentList<'_>,
+    object: &Arc<dyn Worker>,
+) -> bool {
+    if !request.demands.native_realtime {
+        return false;
+    }
+    if request.tried.iter().any(|&id| {
+        list.cell
+            .worker_by_id(list.workers, id)
+            .is_some_and(|w| Arc::ptr_eq(w, object))
+    }) {
+        return true;
+    }
+    if !request.tried_engines.is_empty() {
+        let obj_spec = &object.metadata().spec;
+        let obj_engine = obj_spec.dp_base_url.as_deref().unwrap_or(&obj_spec.url);
+        if request.tried_engines.iter().any(|&id| {
+            list.cell.worker_by_id(list.workers, id).is_some_and(|w| {
+                let spec = &w.metadata().spec;
+                spec.dp_base_url.as_deref().unwrap_or(&spec.url) == obj_engine
+            })
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
 pub(super) fn holds<G: Generation>(
     objects: &Objects<G>,
     link: &Link,
@@ -224,7 +254,8 @@ pub(super) fn holds<G: Generation>(
             return None;
         }
         let (object, place) = object_in(objects, list, target.id, None)?;
-        let sent = sends(found, request, target.id, object.as_ref())
+        let sent = !native_excluded(request, list, &object)
+            && sends(found, request, target.id, object.as_ref())
             && on_held_runtime(request, Role::Single, place);
         sent.then_some((index, object, None))
     })

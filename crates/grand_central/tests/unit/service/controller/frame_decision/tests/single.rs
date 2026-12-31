@@ -688,6 +688,115 @@ fn a_served_send_to_a_holder_counts_the_prompt_left_to_prefill_under_the_credit(
 }
 
 #[test]
+fn a_native_hard_exclusion_keeps_prefix_credit_and_named_worker_enforcement() {
+    use smg_worker::realtime::{
+        NativeRealtimeCapabilities, RealtimeAudioEncoding, RealtimeAudioFormat, RealtimeOperation,
+        RealtimeSessionLimits, RealtimeTurnDetection, REALTIME_NATIVE_CAPABILITIES_LABEL,
+        REALTIME_PROTOCOL_VERSION,
+    };
+
+    let pcm16k = RealtimeAudioFormat {
+        encoding: RealtimeAudioEncoding::PcmS16le,
+        sample_rate_hz: 16_000,
+        channels: 1,
+    };
+    let encoded = NativeRealtimeCapabilities {
+        protocol_version: REALTIME_PROTOCOL_VERSION,
+        min_protocol_version: REALTIME_PROTOCOL_VERSION,
+        max_protocol_version: REALTIME_PROTOCOL_VERSION,
+        engine: "vllm".to_owned(),
+        model_id: BOOKED.to_owned(),
+        model_revision: String::new(),
+        operations: vec![RealtimeOperation::Transcription],
+        supported_input_formats: vec![pcm16k],
+        native_input_format: pcm16k,
+        supported_turn_detection: vec![RealtimeTurnDetection::Manual],
+        max_sessions: 4,
+        data_parallel_size: 1,
+        available_dp_ranks: vec![0],
+        limits: RealtimeSessionLimits::default(),
+        emits_provisional_partials: false,
+        supports_language_hint: false,
+        supports_prompt_hint: false,
+        emits_pre_commit_partials: false,
+        segment_duration_ms: None,
+    }
+    .encode_label()
+    .expect("valid native capabilities");
+
+    let store = Arc::new(MemoryStore::new());
+    let workers = WorkerObjects::new(Arc::clone(&store));
+    store.lend_cache_indexes(workers.cache_indexes());
+    let (objects, tables) = (workers.holder(), workers.kv_tables());
+    store
+        .apply(crediting(true))
+        .expect("above the unbound start");
+    let make_worker = |key: &str| {
+        let mut facts = WorkerFacts {
+            key: key.to_owned(),
+            engine: key.to_owned(),
+            incarnation: 1,
+            wire_modes: WireModes::GRPC,
+            models: vec![BOOKED.to_owned()],
+            dp_size: 1,
+            signals: Signals {
+                events: true,
+                ..Signals::default()
+            },
+            ..WorkerFacts::default()
+        };
+        facts.labels.insert(
+            REALTIME_NATIVE_CAPABILITIES_LABEL.to_owned(),
+            encoded.clone(),
+        );
+        written_ready(&store, &objects, facts)
+    };
+    let cached = make_worker("grpc://events-cached:50051");
+    let other = make_worker("grpc://events-other:50051");
+    let head: Vec<u64> = (1..=256).collect();
+    assert_eq!(
+        stored_chain(&tables, cached, 1, &head),
+        BatchOutcome::Applied
+    );
+    MemoryStore::set_term(&store, 1);
+    let now = Instant::now();
+    let _hand = open(&store, GATEWAY);
+    let mut frame = frame_for(BOOKED, 1, 1);
+    frame.demands = Some(proto::Demands {
+        native_realtime: true,
+        ..proto::Demands::default()
+    });
+    frame.tried_engines = vec![other.0];
+    frame.named_worker = Some(0);
+    let facts = frame.facts.as_mut().expect("the case's frame has facts");
+    facts.block_hashes = (1..=512).collect();
+    facts.hash_kind = proto::HashKind::Token.into();
+    facts.prompt_tokens = 512 * 16;
+    let request = Checked::new(frame).expect("named native frame with tried_engines passes");
+    let taken = taken_at(&request, GATEWAY, (now, now), None);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    let (stated, lease) = store.deciding(|world| {
+        let decided = decide(&store, world, &objects, &taken, &mut frames, &loads, &own);
+        let (decision, booked) = decided.expect("the engine decides");
+        let stated = decision.pick().expect("a pick over a ready list").overlap();
+        let filed = issue(&store, world, &objects, &taken, 1, &decision, booked);
+        (stated, filed.expect("files").expect("lease"))
+    });
+    assert_eq!(lease.booked, cached, "picks unexcluded cached holder");
+    assert_eq!(
+        (stated.blocks, stated.of, stated.source),
+        (256, 512, OverlapSource::Index),
+        "hard exclusion must preserve prefix affinity lookup"
+    );
+    assert_eq!(
+        sent_tokens(&store, cached),
+        4_096,
+        "uncached credit still deducts the 256 cached blocks"
+    );
+}
+
+#[test]
 fn a_served_dispatch_behind_its_picks_first_target_counts_whole_under_the_credit() {
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
@@ -1425,4 +1534,1086 @@ fn a_controller_accepts_a_canary_that_reads_a_ring_by_a_place_of_its_own_over_an
             );
         }
     }
+}
+
+#[test]
+fn stale_tried_engines_at_attempt_zero_takes_no_round_robin_turn() {
+    use smg_worker::realtime::{
+        NativeRealtimeCapabilities, RealtimeAudioEncoding, RealtimeAudioFormat, RealtimeOperation,
+        RealtimeSessionLimits, RealtimeTurnDetection, REALTIME_NATIVE_CAPABILITIES_LABEL,
+        REALTIME_PROTOCOL_VERSION,
+    };
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(preset("round_robin", 1))
+        .expect("above the unbound start");
+    let pcm16k = RealtimeAudioFormat {
+        encoding: RealtimeAudioEncoding::PcmS16le,
+        sample_rate_hz: 16_000,
+        channels: 1,
+    };
+    let encoded = NativeRealtimeCapabilities {
+        protocol_version: REALTIME_PROTOCOL_VERSION,
+        min_protocol_version: REALTIME_PROTOCOL_VERSION,
+        max_protocol_version: REALTIME_PROTOCOL_VERSION,
+        engine: "vllm".to_owned(),
+        model_id: BOOKED.to_owned(),
+        model_revision: String::new(),
+        operations: vec![RealtimeOperation::Transcription],
+        supported_input_formats: vec![pcm16k],
+        native_input_format: pcm16k,
+        supported_turn_detection: vec![RealtimeTurnDetection::Manual],
+        max_sessions: 4,
+        data_parallel_size: 1,
+        available_dp_ranks: vec![0],
+        limits: RealtimeSessionLimits::default(),
+        emits_provisional_partials: false,
+        supports_language_hint: false,
+        supports_prompt_hint: false,
+        emits_pre_commit_partials: false,
+        segment_duration_ms: None,
+    }
+    .encode_label()
+    .expect("encode caps");
+    let workers: Vec<WorkerId> = (0..40)
+        .map(|i| {
+            let key = format!("grpc://stale-rr-{i:02}:50051");
+            let mut facts = WorkerFacts {
+                key: key.clone(),
+                engine: key,
+                incarnation: 1,
+                wire_modes: WireModes::GRPC,
+                models: vec![BOOKED.to_owned()],
+                dp_size: 1,
+                ..WorkerFacts::default()
+            };
+            facts.labels.insert(
+                REALTIME_NATIVE_CAPABILITIES_LABEL.to_owned(),
+                encoded.clone(),
+            );
+            written_ready(&store, &objects, facts)
+        })
+        .collect();
+    MemoryStore::set_term(&store, 1);
+    let now = Instant::now();
+    let _hand = open(&store, GATEWAY);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    let mut seq = 1_u8;
+    let mut run_frame = |stale: bool| {
+        let mut frame = frame_for(BOOKED, seq, u64::from(seq));
+        seq += 1;
+        if stale {
+            frame.demands = Some(proto::Demands {
+                native_realtime: true,
+                ..proto::Demands::default()
+            });
+            frame.tried_engines = vec![0xDEAD_BEEF_CAFE_0001];
+        }
+        let request = Checked::new(frame).expect("valid frame");
+        let taken = taken_at(&request, GATEWAY, (now, now), None);
+        store.deciding(|world| {
+            let (decision, _) = decide(&store, world, &objects, &taken, &mut frames, &loads, &own)
+                .expect("decides");
+            decision
+                .pick()
+                .expect("pick")
+                .targets
+                .first()
+                .expect("t")
+                .id
+        })
+    };
+    let mut firsts = Vec::new();
+    for _ in 0..8 {
+        firsts.push(run_frame(false));
+        let _ = run_frame(true);
+    }
+    let start = workers
+        .iter()
+        .position(|&id| id == firsts[0])
+        .expect("in pool");
+    let expected: Vec<WorkerId> = (0..8)
+        .map(|i| workers[(start + i) % workers.len()])
+        .collect();
+    assert_eq!(firsts, expected);
+
+    // Exact native retries with identical surviving workers share one round-robin rotation even
+    // when one carries an extra departed or duplicate worker ID in `tried`.
+    let mut run_exact = |tried: Vec<u64>| {
+        let mut frame = frame_for(BOOKED, seq, u64::from(seq));
+        seq += 1;
+        let facts = frame.facts.as_mut().expect("facts");
+        facts.attempt = 1;
+        facts.tried = tried;
+        frame.demands = Some(proto::Demands {
+            native_realtime: true,
+            ..proto::Demands::default()
+        });
+        let request = Checked::new(frame).expect("valid frame");
+        let taken = taken_at(&request, GATEWAY, (now, now), None);
+        store.deciding(|world| {
+            let (decision, _) = decide(&store, world, &objects, &taken, &mut frames, &loads, &own)
+                .expect("decides");
+            decision
+                .pick()
+                .expect("pick")
+                .targets
+                .first()
+                .expect("t")
+                .id
+        })
+    };
+    let base_tried = vec![workers[9].0, workers[10].0, workers[11].0];
+    let mut with_departed = base_tried.clone();
+    with_departed.push(workers[9].0);
+    with_departed.push(0xDEAD_BEEF_CAFE_0002);
+    let pick_a = run_exact(base_tried);
+    let pick_b = run_exact(with_departed);
+    let mut next = (workers
+        .iter()
+        .position(|&id| id == pick_a)
+        .expect("pick_a in pool")
+        + 1)
+        % workers.len();
+    while (9..=11).contains(&next) {
+        next = (next + 1) % workers.len();
+    }
+    assert_eq!(
+        pick_b, workers[next],
+        "departed or duplicate exact IDs must not split round-robin retry rotation"
+    );
+}
+
+#[test]
+fn controller_narrowed_gateway_projection_reuses_cached_places_key_across_retries() {
+    use std::cell::Cell;
+
+    use smg_worker::realtime::{
+        NativeRealtimeCapabilities, RealtimeAudioEncoding, RealtimeAudioFormat, RealtimeOperation,
+        RealtimeSessionLimits, RealtimeTurnDetection, REALTIME_NATIVE_CAPABILITIES_LABEL,
+        REALTIME_PROTOCOL_VERSION,
+    };
+
+    use crate::{
+        engine::framework::{DRAWN_FALLBACK_SCANS, HARD_CANDIDATE_READS},
+        policies::round_robin::SET_KEY_READS,
+        store::Reachability,
+    };
+
+    let pcm16k = RealtimeAudioFormat {
+        encoding: RealtimeAudioEncoding::PcmS16le,
+        sample_rate_hz: 16_000,
+        channels: 1,
+    };
+    let encoded = NativeRealtimeCapabilities {
+        protocol_version: REALTIME_PROTOCOL_VERSION,
+        min_protocol_version: REALTIME_PROTOCOL_VERSION,
+        max_protocol_version: REALTIME_PROTOCOL_VERSION,
+        engine: "vllm".to_owned(),
+        model_id: BOOKED.to_owned(),
+        model_revision: String::new(),
+        operations: vec![RealtimeOperation::Transcription],
+        supported_input_formats: vec![pcm16k],
+        native_input_format: pcm16k,
+        supported_turn_detection: vec![RealtimeTurnDetection::Manual],
+        max_sessions: 4,
+        data_parallel_size: 1,
+        available_dp_ranks: vec![0],
+        limits: RealtimeSessionLimits::default(),
+        emits_provisional_partials: false,
+        supports_language_hint: false,
+        supports_prompt_hint: false,
+        emits_pre_commit_partials: false,
+        segment_duration_ms: None,
+    }
+    .encode_label()
+    .expect("encode caps");
+
+    let other_gateway = GatewayId(GATEWAY.0 + 1);
+    for size in [18usize, 66, 258] {
+        let store = Arc::new(MemoryStore::new());
+        let objects = holder(&store);
+        store
+            .apply(preset("round_robin", 1))
+            .expect("above the unbound start");
+        let mut reachable = Vec::new();
+        for i in 0..size {
+            let key = format!("grpc://proj-{size}-{i:03}:50051");
+            let mut facts = WorkerFacts {
+                key: key.clone(),
+                engine: key,
+                incarnation: 1,
+                wire_modes: WireModes::GRPC,
+                models: vec![BOOKED.to_owned()],
+                dp_size: 1,
+                reachable_from: if i % 3 == 2 {
+                    Reachability::Gateway(other_gateway)
+                } else {
+                    Reachability::Any
+                },
+                ..WorkerFacts::default()
+            };
+            facts.labels.insert(
+                REALTIME_NATIVE_CAPABILITIES_LABEL.to_owned(),
+                encoded.clone(),
+            );
+            let id = written_ready(&store, &objects, facts);
+            if i % 3 != 2 {
+                reachable.push(id);
+            }
+        }
+        MemoryStore::set_term(&store, 1);
+        let now = Instant::now();
+        let _hand = open(&store, GATEWAY);
+        let (mut frames, own) = (FrameBuffers::default(), Part::default());
+        let loads = Arc::new(LoadSnapshot::default());
+        let mut seq = 1u8;
+        let mut run_retry = || {
+            let mut frame = frame_for(BOOKED, seq, u64::from(seq));
+            seq = seq.wrapping_add(1);
+            let facts = frame.facts.as_mut().expect("facts");
+            facts.attempt = 1;
+            facts.tried = vec![reachable[0].0];
+            frame.demands = Some(proto::Demands {
+                native_realtime: true,
+                ..proto::Demands::default()
+            });
+            let request = Checked::new(frame).expect("valid frame");
+            let taken = taken_at(&request, GATEWAY, (now, now), None);
+            store.deciding(|world| {
+                let (decision, _) =
+                    decide(&store, world, &objects, &taken, &mut frames, &loads, &own)
+                        .expect("decides");
+                decision
+                    .pick()
+                    .expect("pick")
+                    .targets
+                    .first()
+                    .expect("target")
+                    .id
+            })
+        };
+        // Published snapshot projection keys avoid any `RoundRobin::set_key` scan even on cold retries.
+        SET_KEY_READS.with(|r| r.set(0));
+        HARD_CANDIDATE_READS.with(|r| r.set(0));
+        DRAWN_FALLBACK_SCANS.with(|s| s.set(0));
+        let first = run_retry();
+        assert_ne!(first, reachable[0]);
+        assert!(reachable.contains(&first));
+        assert_eq!(SET_KEY_READS.with(Cell::get), 0, "cold size={size}");
+        assert!(
+            HARD_CANDIDATE_READS.with(Cell::get) <= 10,
+            "cold size={size}"
+        );
+        assert_eq!(DRAWN_FALLBACK_SCANS.with(Cell::get), 0, "cold size={size}");
+
+        SET_KEY_READS.with(|r| r.set(0));
+        HARD_CANDIDATE_READS.with(|r| r.set(0));
+        DRAWN_FALLBACK_SCANS.with(|s| s.set(0));
+        let picked = run_retry();
+        assert_ne!(picked, reachable[0]);
+        assert!(reachable.contains(&picked));
+        assert_eq!(SET_KEY_READS.with(Cell::get), 0, "warm size={size}");
+        assert!(
+            HARD_CANDIDATE_READS.with(Cell::get) <= 10,
+            "warm size={size}"
+        );
+        assert_eq!(DRAWN_FALLBACK_SCANS.with(Cell::get), 0, "warm size={size}");
+    }
+
+    // Mixed-policy document without warming: a non-round-robin binding must never hash the
+    // projection even when an unrelated model binding uses round-robin.
+    for size in [18usize, 66, 258] {
+        let store = Arc::new(MemoryStore::new());
+        let objects = holder(&store);
+        let text = format!(
+            r#"{{
+          "apiVersion": "smg.policy/v1",
+          "profiles": {{
+            "rr": {{ "filter": ["healthy", "not-tried"], "pick": "round-robin" }},
+            "rnd": {{ "filter": ["healthy", "not-tried"], "pick": "random" }}
+          }},
+          "bindings": [
+            {{ "match": {{ "model": "rr-only-model" }}, "profile": "rr" }},
+            {{ "match": {{ "model": "{BOOKED}" }}, "profile": "rnd" }}
+          ]
+        }}"#
+        );
+        let mut document: PolicySpec = serde_json::from_str(&text).expect("mixed policy document");
+        document.generation = 1;
+        let spec = AppliedSpec::validate(&document).expect("mixed policy validates");
+        store.apply(spec).expect("apply mixed policy");
+        let mut reachable = Vec::new();
+        for i in 0..size {
+            let key = format!("grpc://mixed-{size}-{i:03}:50051");
+            let mut facts = WorkerFacts {
+                key: key.clone(),
+                engine: key,
+                incarnation: 1,
+                wire_modes: WireModes::GRPC,
+                models: vec![BOOKED.to_owned()],
+                dp_size: 1,
+                reachable_from: if i % 3 == 2 {
+                    Reachability::Gateway(other_gateway)
+                } else {
+                    Reachability::Any
+                },
+                ..WorkerFacts::default()
+            };
+            facts.labels.insert(
+                REALTIME_NATIVE_CAPABILITIES_LABEL.to_owned(),
+                encoded.clone(),
+            );
+            let id = written_ready(&store, &objects, facts);
+            if i % 3 != 2 {
+                reachable.push(id);
+            }
+        }
+        MemoryStore::set_term(&store, 1);
+        let now = Instant::now();
+        let _hand = open(&store, GATEWAY);
+        let (mut frames, own) = (FrameBuffers::default(), Part::default());
+        let loads = Arc::new(LoadSnapshot::default());
+        let mut frame = frame_for(BOOKED, 1, 1);
+        let facts = frame.facts.as_mut().expect("facts");
+        facts.attempt = 1;
+        facts.tried = vec![reachable[0].0];
+        frame.demands = Some(proto::Demands {
+            native_realtime: true,
+            ..proto::Demands::default()
+        });
+        let request = Checked::new(frame).expect("valid frame");
+        let taken = taken_at(&request, GATEWAY, (now, now), None);
+        SET_KEY_READS.with(|r| r.set(0));
+        HARD_CANDIDATE_READS.with(|r| r.set(0));
+        DRAWN_FALLBACK_SCANS.with(|s| s.set(0));
+        let picked = store.deciding(|world| {
+            let (decision, _) = decide(&store, world, &objects, &taken, &mut frames, &loads, &own)
+                .expect("decides");
+            decision
+                .pick()
+                .expect("pick")
+                .targets
+                .first()
+                .expect("target")
+                .id
+        });
+        assert_ne!(picked, reachable[0]);
+        assert!(reachable.contains(&picked));
+        assert_eq!(
+            SET_KEY_READS.with(Cell::get),
+            0,
+            "cold non-RR binding in mixed-policy doc must not hash projection (size={size})"
+        );
+        assert!(
+            HARD_CANDIDATE_READS.with(Cell::get) <= 10,
+            "mixed size={size}"
+        );
+        assert_eq!(DRAWN_FALLBACK_SCANS.with(Cell::get), 0, "mixed size={size}");
+    }
+
+    // Cold Any + Gateway(GATEWAY) merge on a non-RR binding and an ordinary request followed by a
+    // hard retry against the same cached merge do zero name/DP table rebuilds on the decision path.
+    use crate::engine::{records::EXCLUDED_RANK_READS, view::PROJECTED_ENGINES_BUILDS};
+    for size in [18usize, 66, 258] {
+        let store = Arc::new(MemoryStore::new());
+        let objects = holder(&store);
+        let text = format!(
+            r#"{{
+          "apiVersion": "smg.policy/v1",
+          "profiles": {{
+            "rr": {{ "filter": ["healthy", "not-tried"], "pick": "round-robin" }},
+            "rnd": {{ "filter": ["healthy", "not-tried"], "pick": "random" }}
+          }},
+          "bindings": [
+            {{ "match": {{ "model": "rr-only-model" }}, "profile": "rr" }},
+            {{ "match": {{ "model": "{BOOKED}" }}, "profile": "rnd" }}
+          ]
+        }}"#
+        );
+        let mut document: PolicySpec = serde_json::from_str(&text).expect("mixed policy");
+        document.generation = 1;
+        let spec = AppliedSpec::validate(&document).expect("mixed policy validates");
+        store.apply(spec).expect("apply mixed policy");
+        let mut reachable = Vec::new();
+        for i in 0..size {
+            let key = format!("grpc://local-mix-{size}-{i:03}:50051");
+            let reach = match i % 3 {
+                0 => Reachability::Any,
+                1 => Reachability::Gateway(GATEWAY),
+                _ => Reachability::Gateway(other_gateway),
+            };
+            let mut facts = WorkerFacts {
+                key: key.clone(),
+                engine: key,
+                incarnation: 1,
+                wire_modes: WireModes::GRPC,
+                models: vec![BOOKED.to_owned()],
+                dp_size: 1,
+                reachable_from: reach,
+                ..WorkerFacts::default()
+            };
+            facts.labels.insert(
+                REALTIME_NATIVE_CAPABILITIES_LABEL.to_owned(),
+                encoded.clone(),
+            );
+            let id = written_ready(&store, &objects, facts);
+            if i % 3 != 2 {
+                reachable.push(id);
+            }
+        }
+        MemoryStore::set_term(&store, 1);
+        let now = Instant::now();
+        let _hand = open(&store, GATEWAY);
+        let (mut frames, own) = (FrameBuffers::default(), Part::default());
+        let loads = Arc::new(LoadSnapshot::default());
+        let mut frame = frame_for(BOOKED, 1, 1);
+        let facts = frame.facts.as_mut().expect("facts");
+        facts.attempt = 1;
+        facts.tried = vec![reachable[0].0];
+        frame.demands = Some(proto::Demands {
+            native_realtime: true,
+            ..proto::Demands::default()
+        });
+        let request = Checked::new(frame).expect("valid frame");
+        let taken = taken_at(&request, GATEWAY, (now, now), None);
+        SET_KEY_READS.with(|r| r.set(0));
+        PROJECTED_ENGINES_BUILDS.with(|n| n.set(0));
+        let picked = store.deciding(|world| {
+            let (decision, _) = decide(&store, world, &objects, &taken, &mut frames, &loads, &own)
+                .expect("decides");
+            decision
+                .pick()
+                .expect("pick")
+                .targets
+                .first()
+                .expect("target")
+                .id
+        });
+        assert_ne!(picked, reachable[0]);
+        assert!(reachable.contains(&picked));
+        assert_eq!(
+            SET_KEY_READS.with(Cell::get),
+            0,
+            "cold Any+Gateway(gw) non-RR retry must not hash set_key (size={size})"
+        );
+        assert_eq!(
+            PROJECTED_ENGINES_BUILDS.with(Cell::get),
+            0,
+            "cold Any+Gateway(gw) non-RR retry must not build ProjectedEngines (size={size})"
+        );
+    }
+
+    // Controller projected multi-rank DP retries (including ordinary request followed by a hard
+    // retry against the same cached Any + Gateway(gw) merge) use composed EngineIndex with zero
+    // decision-path builds or rank walks for both round-robin and non-round-robin policies.
+    for policy in ["round_robin", "random"] {
+        for dp_size in [6usize, 32, 128] {
+            let dp_encoded = NativeRealtimeCapabilities {
+                protocol_version: REALTIME_PROTOCOL_VERSION,
+                min_protocol_version: REALTIME_PROTOCOL_VERSION,
+                max_protocol_version: REALTIME_PROTOCOL_VERSION,
+                engine: "vllm".to_owned(),
+                model_id: BOOKED.to_owned(),
+                model_revision: String::new(),
+                operations: vec![RealtimeOperation::Transcription],
+                supported_input_formats: vec![pcm16k],
+                native_input_format: pcm16k,
+                supported_turn_detection: vec![RealtimeTurnDetection::Manual],
+                max_sessions: 4,
+                data_parallel_size: dp_size as u32,
+                available_dp_ranks: (0..dp_size as u32).collect(),
+                limits: RealtimeSessionLimits::default(),
+                emits_provisional_partials: false,
+                supports_language_hint: false,
+                supports_prompt_hint: false,
+                emits_pre_commit_partials: false,
+                segment_duration_ms: None,
+            }
+            .encode_label()
+            .expect("encode dp caps");
+            let store = Arc::new(MemoryStore::new());
+            let objects = holder(&store);
+            store.apply(preset(policy, 1)).expect("apply policy");
+            let mut group0 = Vec::new();
+            let mut reachable_other = Vec::new();
+            for group in 0..3usize {
+                let engine = format!("grpc://ctrl-dp-{policy}-{dp_size}-g{group}:50051");
+                for rank in 0..dp_size {
+                    let key = format!("{engine}#{rank}");
+                    let reach = if rank.is_multiple_of(2) {
+                        Reachability::Any
+                    } else if rank == 1 {
+                        Reachability::Gateway(GATEWAY)
+                    } else {
+                        Reachability::Gateway(other_gateway)
+                    };
+                    let mut facts = WorkerFacts {
+                        key,
+                        engine: engine.clone(),
+                        incarnation: 1,
+                        wire_modes: WireModes::GRPC,
+                        models: vec![BOOKED.to_owned()],
+                        dp_rank: rank as u16,
+                        dp_size: dp_size as u16,
+                        reachable_from: reach,
+                        ..WorkerFacts::default()
+                    };
+                    facts.labels.insert(
+                        REALTIME_NATIVE_CAPABILITIES_LABEL.to_owned(),
+                        dp_encoded.clone(),
+                    );
+                    let id = written_ready(&store, &objects, facts);
+                    if group == 0 {
+                        group0.push(id);
+                    } else if rank.is_multiple_of(2) || rank == 1 {
+                        reachable_other.push(id);
+                    }
+                }
+            }
+            MemoryStore::set_term(&store, 1);
+            let now = Instant::now();
+            let _hand = open(&store, GATEWAY);
+            let (mut frames, own) = (FrameBuffers::default(), Part::default());
+            let loads = Arc::new(LoadSnapshot::default());
+            // First issue an ordinary request to cache the merged Any + Gateway(GATEWAY) positions.
+            let ordinary_req = Checked::new(frame_for(BOOKED, 1, 1)).expect("valid ordinary frame");
+            let ordinary_taken = taken_at(&ordinary_req, GATEWAY, (now, now), None);
+            PROJECTED_ENGINES_BUILDS.with(|n| n.set(0));
+            store.deciding(|world| {
+                let (decision, _) = decide(
+                    &store,
+                    world,
+                    &objects,
+                    &ordinary_taken,
+                    &mut frames,
+                    &loads,
+                    &own,
+                )
+                .expect("ordinary decides");
+                assert!(decision.pick().is_some());
+            });
+            assert_eq!(PROJECTED_ENGINES_BUILDS.with(Cell::get), 0);
+
+            // Exact-rank-only retry against the cached Any + Gateway(GATEWAY) merge also does zero
+            // decision-path builds or rank/key scans.
+            let mut exact_frame = frame_for(BOOKED, 1, 1);
+            let exact_facts = exact_frame.facts.as_mut().expect("facts");
+            exact_facts.attempt = 1;
+            exact_facts.tried = vec![group0[0].0];
+            exact_frame.demands = Some(proto::Demands {
+                native_realtime: true,
+                ..proto::Demands::default()
+            });
+            let exact_req = Checked::new(exact_frame).expect("valid exact frame");
+            let exact_taken = taken_at(&exact_req, GATEWAY, (now, now), None);
+            PROJECTED_ENGINES_BUILDS.with(|n| n.set(0));
+            EXCLUDED_RANK_READS.with(|r| r.set(0));
+            SET_KEY_READS.with(|r| r.set(0));
+            HARD_CANDIDATE_READS.with(|r| r.set(0));
+            DRAWN_FALLBACK_SCANS.with(|s| s.set(0));
+            let exact_pick = store.deciding(|world| {
+                let (decision, _) = decide(
+                    &store,
+                    world,
+                    &objects,
+                    &exact_taken,
+                    &mut frames,
+                    &loads,
+                    &own,
+                )
+                .expect("exact decides");
+                decision
+                    .pick()
+                    .expect("pick")
+                    .targets
+                    .first()
+                    .expect("target")
+                    .id
+            });
+            assert_ne!(exact_pick, group0[0]);
+            assert_eq!(PROJECTED_ENGINES_BUILDS.with(Cell::get), 0);
+            assert_eq!(EXCLUDED_RANK_READS.with(Cell::get), 0);
+            assert_eq!(SET_KEY_READS.with(Cell::get), 0);
+            assert!(HARD_CANDIDATE_READS.with(Cell::get) <= 10);
+            assert_eq!(DRAWN_FALLBACK_SCANS.with(Cell::get), 0);
+
+            let mut frame = frame_for(BOOKED, 1, 1);
+            let facts = frame.facts.as_mut().expect("facts");
+            facts.attempt = 1;
+            frame.tried_engines = vec![group0[0].0];
+            frame.demands = Some(proto::Demands {
+                native_realtime: true,
+                ..proto::Demands::default()
+            });
+            let request = Checked::new(frame).expect("valid frame");
+            let taken = taken_at(&request, GATEWAY, (now, now), None);
+            PROJECTED_ENGINES_BUILDS.with(|n| n.set(0));
+            EXCLUDED_RANK_READS.with(|r| r.set(0));
+            SET_KEY_READS.with(|r| r.set(0));
+            HARD_CANDIDATE_READS.with(|r| r.set(0));
+            DRAWN_FALLBACK_SCANS.with(|s| s.set(0));
+            let picked = store.deciding(|world| {
+                let (decision, _) =
+                    decide(&store, world, &objects, &taken, &mut frames, &loads, &own)
+                        .expect("decides");
+                decision
+                    .pick()
+                    .expect("pick")
+                    .targets
+                    .first()
+                    .expect("target")
+                    .id
+            });
+            assert!(reachable_other.contains(&picked));
+            assert_eq!(
+                PROJECTED_ENGINES_BUILDS.with(Cell::get),
+                0,
+                "hard retry against cached mixed merge must not build ProjectedEngines ({policy} dp_size={dp_size})"
+            );
+            assert_eq!(
+                EXCLUDED_RANK_READS.with(Cell::get),
+                0,
+                "controller projected DP retry must not walk engine ranks ({policy} dp_size={dp_size})"
+            );
+            assert_eq!(
+                SET_KEY_READS.with(Cell::get),
+                0,
+                "{policy} dp_size={dp_size}"
+            );
+            assert!(
+                HARD_CANDIDATE_READS.with(Cell::get) <= 10,
+                "{policy} dp_size={dp_size}"
+            );
+            assert_eq!(
+                DRAWN_FALLBACK_SCANS.with(Cell::get),
+                0,
+                "{policy} dp_size={dp_size}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_resized_vetoed_worker_rekeys_expiry_totals_and_handles_stale_worlds() {
+    use std::cell::Cell;
+
+    use smg_worker::realtime::{
+        NativeRealtimeCapabilities, RealtimeAudioEncoding, RealtimeAudioFormat, RealtimeOperation,
+        RealtimeSessionLimits, RealtimeTurnDetection, REALTIME_NATIVE_CAPABILITIES_LABEL,
+        REALTIME_PROTOCOL_VERSION,
+    };
+
+    use crate::{
+        service::controller::{
+            decision_slots::tests::written_ready, frame_decision::TAKEN_OF_MEMBERS_CALLS,
+            gateway_places::INLINE_VETO_DIGEST_CALLS,
+        },
+        store::{MembershipChange, Position, Registrant, WorkerFacts},
+    };
+
+    let pcm16k = RealtimeAudioFormat {
+        encoding: RealtimeAudioEncoding::PcmS16le,
+        sample_rate_hz: 16_000,
+        channels: 1,
+    };
+    let make_caps = |model: &str, dp_size: u32| {
+        NativeRealtimeCapabilities {
+            protocol_version: REALTIME_PROTOCOL_VERSION,
+            min_protocol_version: REALTIME_PROTOCOL_VERSION,
+            max_protocol_version: REALTIME_PROTOCOL_VERSION,
+            engine: "vllm".to_owned(),
+            model_id: model.to_owned(),
+            model_revision: String::new(),
+            operations: vec![RealtimeOperation::Transcription],
+            supported_input_formats: vec![pcm16k],
+            native_input_format: pcm16k,
+            supported_turn_detection: vec![RealtimeTurnDetection::Manual],
+            max_sessions: 4,
+            data_parallel_size: dp_size,
+            available_dp_ranks: (0..dp_size).collect(),
+            limits: RealtimeSessionLimits::default(),
+            emits_provisional_partials: false,
+            supports_language_hint: false,
+            supports_prompt_hint: false,
+            emits_pre_commit_partials: false,
+            segment_duration_ms: None,
+        }
+        .encode_label()
+        .expect("encode realtime caps")
+    };
+    let caps_dp2 = make_caps(BOOKED, 2);
+    let caps_dp1 = make_caps(BOOKED, 1);
+    let caps_other = make_caps("other-model", 1);
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(preset("round_robin", 1))
+        .expect("apply round_robin");
+    let make_native = |key: &str, model: &str, dp_size: u16, dp_rank: u16, caps: &str| {
+        let mut facts = WorkerFacts {
+            key: key.to_owned(),
+            engine: key.to_owned(),
+            incarnation: 1,
+            role: Role::Single,
+            wire_modes: WireModes::GRPC,
+            models: vec![model.to_owned()],
+            dp_size,
+            dp_rank,
+            ..WorkerFacts::default()
+        };
+        facts.labels.insert(
+            REALTIME_NATIVE_CAPABILITIES_LABEL.to_owned(),
+            caps.to_owned(),
+        );
+        facts
+    };
+    let facts0 = make_native("grpc://resize-veto-0:50051", BOOKED, 2, 1, &caps_dp2);
+    let worker0 = written_ready(&store, &objects, facts0.clone());
+    let worker1 = written_ready(
+        &store,
+        &objects,
+        make_native("grpc://resize-veto-1:50051", BOOKED, 1, 0, &caps_dp1),
+    );
+    let worker2 = written_ready(
+        &store,
+        &objects,
+        make_native("grpc://resize-veto-2:50051", BOOKED, 1, 0, &caps_dp1),
+    );
+    let worker3 = written_ready(
+        &store,
+        &objects,
+        make_native("grpc://resize-veto-3:50051", BOOKED, 1, 0, &caps_dp1),
+    );
+    // Unrelated model pool to prove single-worker resize does not invalidate other models' totals.
+    let other0 = written_ready(
+        &store,
+        &objects,
+        make_native("grpc://other-0:50051", "other-model", 1, 0, &caps_other),
+    );
+    let other1 = written_ready(
+        &store,
+        &objects,
+        make_native("grpc://other-1:50051", "other-model", 1, 0, &caps_other),
+    );
+    let other2 = written_ready(
+        &store,
+        &objects,
+        make_native("grpc://other-2:50051", "other-model", 1, 0, &caps_other),
+    );
+    MemoryStore::set_term(&store, 1);
+
+    let other_gateway = GatewayId(GATEWAY.0 + 1);
+    let now = Instant::now();
+    store.gateway_veto(GATEWAY, worker0, Some(now + Duration::from_secs(60)));
+    store.gateway_veto(other_gateway, other0, Some(now + Duration::from_secs(60)));
+    let _hand = open(&store, GATEWAY);
+    let _other_hand = open(&store, other_gateway);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+
+    let mut frame = frame_for(BOOKED, 1, 1);
+    let facts = frame.facts.as_mut().expect("facts");
+    facts.attempt = 1;
+    facts.tried = vec![worker1.0];
+    frame.demands = Some(proto::Demands {
+        native_realtime: true,
+        ..proto::Demands::default()
+    });
+    let request = Checked::new(frame).expect("valid native retry frame");
+    let taken = taken_at(&request, GATEWAY, (now, now), None);
+
+    let ord_req = Checked::new(frame_for(BOOKED, 2, 2)).expect("ordinary frame");
+    let ord_taken = taken_at(&ord_req, GATEWAY, (now, now), None);
+
+    let mut other_frame = frame_for("other-model", 3, 3);
+    let other_facts = other_frame.facts.as_mut().expect("facts");
+    other_facts.attempt = 1;
+    other_facts.tried = vec![other1.0];
+    other_frame.demands = Some(proto::Demands {
+        native_realtime: true,
+        ..proto::Demands::default()
+    });
+    let other_req = Checked::new(other_frame).expect("other native retry frame");
+    let other_taken = taken_at(&other_req, other_gateway, (now, now), None);
+
+    // Warm both whole-run join caches before resizing worker0.
+    let stale_world = store.snapshot();
+    let warm_pick = decide(
+        &store,
+        &stale_world,
+        &objects,
+        &taken,
+        &mut frames,
+        &loads,
+        &own,
+    )
+    .expect("warm decides")
+    .0
+    .pick()
+    .expect("warm pick")
+    .targets
+    .first()
+    .expect("target")
+    .id;
+    assert!(warm_pick == worker2 || warm_pick == worker3);
+    let warm_other = decide(
+        &store,
+        &stale_world,
+        &objects,
+        &other_taken,
+        &mut frames,
+        &loads,
+        &own,
+    )
+    .expect("warm other decides")
+    .0
+    .pick()
+    .expect("warm other pick")
+    .targets
+    .first()
+    .expect("target")
+    .id;
+    assert_eq!(warm_other, other2);
+
+    // Resize worker0 in place from rank 1 to rank 0.
+    let mut resized = WorkerFacts {
+        dp_size: 1,
+        dp_rank: 0,
+        ..facts0
+    };
+    resized
+        .labels
+        .insert(REALTIME_NATIVE_CAPABILITIES_LABEL.to_owned(), caps_dp1);
+    let change = objects.upsert(&store, resized, Registrant::Control);
+    assert_eq!(change, Some(MembershipChange::Resized { id: worker0 }));
+    assert_eq!(objects.last_resized_worker(), worker0.0);
+
+    // A same-rank standby relabel of a store-only worker (absent from `objects`) must not
+    // overwrite `last_resized_worker` when `store.rank_epoch()` does not advance.
+    let store_only_facts = make_native("grpc://store-only:50051", "store-only", 1, 0, &caps_other);
+    let store_only_id = match store.upsert(store_only_facts) {
+        MembershipChange::Registered { id } => id,
+        other => panic!("expected store-only registration, got {other:?}"),
+    };
+    let mut relabel_row = store.row(store_only_id).expect("store-only row");
+    relabel_row.revision += 1;
+    let rank_epoch_before = store.rank_epoch();
+    let next_epoch = store.epoch() + 1;
+    let followed = objects.follow_at(
+        &store,
+        Position {
+            term: 1,
+            seq: next_epoch,
+        },
+        next_epoch,
+        MembershipChange::Relabelled { id: store_only_id },
+        Some(relabel_row),
+    );
+    assert!(followed);
+    assert_eq!(store.rank_epoch(), rank_epoch_before);
+    assert_eq!(
+        objects.last_resized_worker(),
+        worker0.0,
+        "same-rank relabel must not overwrite last_resized_worker"
+    );
+
+    // Ordinary requests and retries holding the stale world must never trigger taken_of_members.
+    TAKEN_OF_MEMBERS_CALLS.with(|n| n.set(0));
+    INLINE_VETO_DIGEST_CALLS.with(|n| n.set(0));
+    let _ = decide(
+        &store,
+        &stale_world,
+        &objects,
+        &ord_taken,
+        &mut frames,
+        &loads,
+        &own,
+    )
+    .expect("ordinary stale world decides");
+    assert_eq!(
+        TAKEN_OF_MEMBERS_CALLS.with(Cell::get),
+        0,
+        "rank-only resize must not trigger membership scans for ordinary requests"
+    );
+    assert_eq!(INLINE_VETO_DIGEST_CALLS.with(Cell::get), 0);
+
+    // Unrelated model keeps using cached ExpiryTotals even while holding stale_world.
+    INLINE_VETO_DIGEST_CALLS.with(|n| n.set(0));
+    let other_pick = decide(
+        &store,
+        &stale_world,
+        &objects,
+        &other_taken,
+        &mut frames,
+        &loads,
+        &own,
+    )
+    .expect("other model stale world decides")
+    .0
+    .pick()
+    .expect("other pick")
+    .targets
+    .first()
+    .expect("target")
+    .id;
+    assert_eq!(other_pick, other2);
+    assert_eq!(TAKEN_OF_MEMBERS_CALLS.with(Cell::get), 0);
+    assert_eq!(
+        INLINE_VETO_DIGEST_CALLS.with(Cell::get),
+        0,
+        "unrelated model must keep using cached ExpiryTotals without inline recomputation"
+    );
+
+    // Affected model holding stale_world computes inline digest without taken_of_members.
+    INLINE_VETO_DIGEST_CALLS.with(|n| n.set(0));
+    let stale_pick = decide(
+        &store,
+        &stale_world,
+        &objects,
+        &taken,
+        &mut frames,
+        &loads,
+        &own,
+    )
+    .expect("stale world decides")
+    .0
+    .pick()
+    .expect("stale pick")
+    .targets
+    .first()
+    .expect("target")
+    .id;
+    assert!(stale_pick == worker2 || stale_pick == worker3);
+    assert_eq!(TAKEN_OF_MEMBERS_CALLS.with(Cell::get), 0);
+    assert_eq!(
+        INLINE_VETO_DIGEST_CALLS.with(Cell::get),
+        1,
+        "affected model holding stale_world must recompute inline digest"
+    );
+
+    // Fresh worlds while worker0 still holds rank 0 carry the rekeyed ExpiryTotals and match a
+    // renewed veto without splitting the survivor rotation.
+    let pick_fresh = |frames: &mut FrameBuffers| {
+        store.deciding(|world| {
+            decide(&store, world, &objects, &taken, frames, &loads, &own)
+                .expect("fresh decides")
+                .0
+                .pick()
+                .expect("fresh pick")
+                .targets
+                .first()
+                .expect("target")
+                .id
+        })
+    };
+    let first = pick_fresh(&mut frames);
+    assert!(first == worker2 || first == worker3);
+    store.gateway_veto(GATEWAY, worker0, Some(now + Duration::from_secs(120)));
+    let second = pick_fresh(&mut frames);
+    assert_ne!(
+        second, first,
+        "renewing the resized worker's veto must continue the same survivor rotation"
+    );
+    assert!(second == worker2 || second == worker3);
+
+    // An out-of-band store-only resize followed by a same-rank holder relabel of that worker
+    // publishes `oob_id` from the store, and a subsequent held resize of `worker0` publishes
+    // `worker0` so snapshots taken after the store-only resize keep unrelated models' cached totals.
+    let oob_facts = make_native(
+        "grpc://store-only-b:50051",
+        "store-only-b",
+        1,
+        0,
+        &caps_other,
+    );
+    let oob_id = match store.upsert(oob_facts.clone()) {
+        MembershipChange::Registered { id } => id,
+        other => panic!("expected store-only-b registration, got {other:?}"),
+    };
+    let mut oob_resized = oob_facts;
+    oob_resized.dp_size = 2;
+    oob_resized.dp_rank = 1;
+    oob_resized.labels.insert(
+        REALTIME_NATIVE_CAPABILITIES_LABEL.to_owned(),
+        make_caps("store-only-b", 2),
+    );
+    assert_eq!(
+        store.upsert(oob_resized),
+        MembershipChange::Resized { id: oob_id }
+    );
+    let after_oob_world = store.snapshot();
+    // Held resize of worker0 while objects was behind store.rank_epoch() still attributes
+    // the epoch delta from `after_oob_world` solely to `worker0`.
+    let mut resized_again = make_native("grpc://resize-veto-0:50051", BOOKED, 2, 1, &caps_dp2);
+    resized_again.incarnation = 1;
+    assert_eq!(
+        objects.upsert(&store, resized_again, Registrant::Control),
+        Some(MembershipChange::Resized { id: worker0 })
+    );
+    assert_eq!(
+        objects.last_resized_worker(),
+        worker0.0,
+        "held resize after a store-only resize must publish the newly resized worker id"
+    );
+    INLINE_VETO_DIGEST_CALLS.with(|n| n.set(0));
+    let after_oob_other = decide(
+        &store,
+        &after_oob_world,
+        &objects,
+        &other_taken,
+        &mut frames,
+        &loads,
+        &own,
+    )
+    .expect("other model after-oob stale world decides")
+    .0
+    .pick()
+    .expect("other pick")
+    .targets
+    .first()
+    .expect("target")
+    .id;
+    assert_eq!(after_oob_other, other2);
+    assert_eq!(
+        INLINE_VETO_DIGEST_CALLS.with(Cell::get),
+        0,
+        "snapshot taken after store-only resize must keep unrelated models' cached ExpiryTotals"
+    );
+
+    // A second store-only resize followed by a same-rank holder relabel syncs `oob_id`.
+    let mut oob_resized_back = make_native(
+        "grpc://store-only-b:50051",
+        "store-only-b",
+        1,
+        0,
+        &caps_other,
+    );
+    oob_resized_back.incarnation = 1;
+    assert_eq!(
+        store.upsert(oob_resized_back),
+        MembershipChange::Resized { id: oob_id }
+    );
+    let mut relabel_after_oob = store.row(oob_id).expect("resized store-only-b row");
+    relabel_after_oob.revision += 1;
+    let oob_epoch = store.epoch() + 1;
+    assert!(objects.follow_at(
+        &store,
+        Position {
+            term: 1,
+            seq: oob_epoch,
+        },
+        oob_epoch,
+        MembershipChange::Relabelled { id: oob_id },
+        Some(relabel_after_oob),
+    ));
+    assert_eq!(
+        objects.last_resized_worker(),
+        oob_id.0,
+        "same-rank relabel after an out-of-band store resize must sync store.last_resized_worker"
+    );
 }

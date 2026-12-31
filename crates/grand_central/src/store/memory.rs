@@ -1,3 +1,5 @@
+#[cfg(feature = "controller")]
+use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
 use std::{
     collections::{HashMap, VecDeque},
     mem,
@@ -97,6 +99,10 @@ pub struct MemoryStore {
     #[cfg(feature = "controller")]
     list_word: AtomicU64,
     #[cfg(feature = "controller")]
+    rank_epoch: AtomicU64,
+    #[cfg(feature = "controller")]
+    last_resized_worker: AtomicU64,
+    #[cfg(feature = "controller")]
     generations: Arc<watch::Sender<u64>>,
 }
 
@@ -166,6 +172,10 @@ impl MemoryStore {
             journal: None,
             #[cfg(feature = "controller")]
             list_word: AtomicU64::new(0),
+            #[cfg(feature = "controller")]
+            rank_epoch: AtomicU64::new(0),
+            #[cfg(feature = "controller")]
+            last_resized_worker: AtomicU64::new(0),
             #[cfg(feature = "controller")]
             generations: Arc::new(watch::Sender::new(0)),
         }
@@ -317,7 +327,11 @@ impl MemoryStore {
             if !keep_local {
                 health.vetoes.clear();
                 // An empty world, never published, drops the restore's old vetoes and member ids.
-                drop(loads.writer.lay(std::iter::empty()));
+                drop(loads.writer.lay(
+                    std::iter::empty(),
+                    #[cfg(feature = "controller")]
+                    self.rank_epoch.load(Relaxed),
+                ));
             }
             workers.by_key.clear();
             workers.epoch = cut.epoch;
@@ -387,11 +401,19 @@ impl MemoryStore {
             self.pins_follow(old, new);
         }
         #[cfg(feature = "controller")]
+        let rank_epoch = {
+            self.last_resized_worker.store(0, Release);
+            self.rank_epoch.fetch_add(1, AcqRel) + 1
+        };
+        #[cfg(feature = "controller")]
         let (before, journaled) = match spec {
             RestoredSpec::Apply(next) => {
                 let generation = next.generation();
                 let mut loads = self.loads.lock();
-                drop(loads.writer.lay(workers.rows.keys().copied()));
+                drop(loads.writer.lay(
+                    workers.rows.iter().map(|(&id, row)| (id, row.dp_rank())),
+                    rank_epoch,
+                ));
                 let (world, before) = loads.writer.apply(*next)?;
                 #[cfg(test)]
                 seam::turned();
@@ -399,7 +421,7 @@ impl MemoryStore {
                 (before, Some(generation))
             }
             RestoredSpec::None | RestoredSpec::Unchanged(_) => {
-                self.swap_world(&workers);
+                self.swap_world(&workers, rank_epoch);
                 (None, None)
             }
         };
@@ -640,6 +662,8 @@ impl MemoryStore {
             }
             _ => {}
         }
+        #[cfg(feature = "controller")]
+        let mut rekeyed_rank: Option<(WorkerId, u16)> = None;
         if let Some(row) = laid {
             match workers.rows.entry(row.id) {
                 Entry::Occupied(mut stood) => {
@@ -650,6 +674,10 @@ impl MemoryStore {
                         ),
                         "a row laid over the one that stands under its id is a change in place"
                     );
+                    #[cfg(feature = "controller")]
+                    if stood.get().dp_rank() != row.facts.dp_rank {
+                        rekeyed_rank = Some((row.id, row.facts.dp_rank));
+                    }
                     stood.get_mut().lay(row, door);
                 }
                 Entry::Vacant(free) => {
@@ -689,6 +717,13 @@ impl MemoryStore {
             MembershipChange::Relabelled { id } | MembershipChange::Resized { id } => {
                 #[cfg(feature = "controller")]
                 {
+                    if let Some((rekey_id, new_dp_rank)) = rekeyed_rank {
+                        self.last_resized_worker.store(rekey_id.0, Release);
+                        let epoch = self.rank_epoch.fetch_add(1, AcqRel) + 1;
+                        self.show_members(|writer| {
+                            Some(writer.rekey_veto(rekey_id, new_dp_rank, epoch))
+                        });
+                    }
                     let rev = workers.rows.get(&id).map_or(0, Row::revision);
                     self.tell_left_revised(id, &off, RevisionChange::Set(id, rev));
                     self.tell_membership_revised(change, RevisionChange::Set(id, rev));
@@ -917,11 +952,29 @@ impl MemoryStore {
         micros(self.origin, at)
     }
 
+    #[cfg(all(test, feature = "controller"))]
+    pub(crate) fn rank_epoch(&self) -> u64 {
+        self.rank_epoch.load(Acquire)
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn rank_state(&self) -> (u64, u64) {
+        let _workers = self.workers.lock();
+        (
+            self.rank_epoch.load(Acquire),
+            self.last_resized_worker.load(Acquire),
+        )
+    }
+
     /// The caller holds the workers lock.
-    fn swap_world(&self, workers: &Workers) {
+    fn swap_world(&self, workers: &Workers, #[cfg(feature = "controller")] rank_epoch: u64) {
         let mut loads = self.loads.lock();
         let writer = &mut loads.writer;
-        let world = writer.lay(workers.rows.keys().copied());
+        let world = writer.lay(
+            workers.rows.iter().map(|(&id, row)| (id, row.dp_rank())),
+            #[cfg(feature = "controller")]
+            rank_epoch,
+        );
         writer.replaced(self.world.swap(world));
     }
 
@@ -985,11 +1038,12 @@ impl MemoryStore {
         &self,
         gateway: GatewayId,
         id: WorkerId,
+        dp_rank: u16,
         until: Option<Instant>,
         hold: Option<Instant>,
     ) {
         let mut loads = self.loads.lock();
-        let world = loads.writer.veto(gateway, id, until, hold);
+        let world = loads.writer.veto(gateway, id, dp_rank, until, hold);
         self.show(&mut loads.writer, world);
     }
 
@@ -1086,6 +1140,7 @@ enum Row {
     Kept(Box<WorkerRow>),
     Handed {
         revision: u64,
+        dp_rank: u16,
         health: (WorkerStatus, bool),
         #[cfg(feature = "controller")]
         first_clear: bool,
@@ -1111,11 +1166,15 @@ impl Row {
             (Self::Kept(kept), Door::Bare) => **kept = row,
             (
                 Self::Handed {
-                    revision, health, ..
+                    revision,
+                    dp_rank,
+                    health,
+                    ..
                 },
                 Door::Handed,
             ) => {
                 *revision = row.revision;
+                *dp_rank = row.facts.dp_rank;
                 *health = (row.status, row.overloaded);
             }
             (entry, _) => *entry = Self::laid(row, door),
@@ -1125,9 +1184,17 @@ impl Row {
     fn handed(row: &WorkerRow) -> Self {
         Self::Handed {
             revision: row.revision,
+            dp_rank: row.facts.dp_rank,
             health: (row.status, row.overloaded),
             #[cfg(feature = "controller")]
             first_clear: false,
+        }
+    }
+
+    fn dp_rank(&self) -> u16 {
+        match self {
+            Self::Kept(row) => row.facts.dp_rank,
+            Self::Handed { dp_rank, .. } => *dp_rank,
         }
     }
 
@@ -1703,17 +1770,18 @@ impl MemoryStore {
                 // Under the workers lock, taken before the health lock by every writer: a veto
                 // landing after the worker's removal would re-create its entry for good.
                 let workers = self.workers.lock();
-                if !workers.rows.contains_key(&id) {
+                let Some(row) = workers.rows.get(&id) else {
                     return;
-                }
+                };
+                let dp_rank = row.dp_rank();
                 let mut health = self.health.lock();
                 health.vetoes.insert((gateway, id), until);
-                self.show_veto(gateway, id, Some(until), Some(until));
+                self.show_veto(gateway, id, dp_rank, Some(until), Some(until));
             }
             None => {
                 let mut health = self.health.lock();
                 health.vetoes.remove(&(gateway, id));
-                self.show_veto(gateway, id, None, None);
+                self.show_veto(gateway, id, 0, None, None);
             }
         }
     }
@@ -1743,15 +1811,16 @@ impl MemoryStore {
         }
         match until {
             Some(until) => {
-                if !workers.rows.contains_key(&id) {
+                let Some(row) = workers.rows.get(&id) else {
                     return VetoWrite::NoRow;
-                }
+                };
+                let dp_rank = row.dp_rank();
                 health.vetoes.insert((gateway, id), until);
-                self.show_veto(gateway, id, Some(until), hold);
+                self.show_veto(gateway, id, dp_rank, Some(until), hold);
             }
             None => {
                 health.vetoes.remove(&(gateway, id));
-                self.show_veto(gateway, id, None, None);
+                self.show_veto(gateway, id, 0, None, None);
             }
         }
         VetoWrite::Written

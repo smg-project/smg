@@ -19,11 +19,14 @@ use crate::{
         decision::{Decision, Shed, ShedReason, Trace, MAX_TARGETS, NO_STAGE, SUBSET_HINT, WIRES},
         decision_engine::{AlonePick, DecideOutcome, Leased, Plain, Request, RequestMaker},
         demands::UnmetDemand,
-        framework::{undecided, AloneAsks, Engine, PoolWord, RowTest},
+        framework::{undecided, AloneAsks, Engine, HardRetryNeeds, PoolWord, RowTest},
         lease_events,
-        records::{self, DecisionClock, PoolRecords},
+        records::{self, DecisionClock, HeldPlaces, PoolRecords},
         sticky_sessions::SessionVerdict,
-        view::{AffinityHolder, Constraints, Phase, RequestFacts, Role, Session, WorkerId},
+        view::{
+            AffinityHolder, Constraints, EngineIndex, HardExclusions, MaskDigest, Phase,
+            RequestFacts, Role, Session, WorkerId,
+        },
     },
     stages::Lifecycle,
     tracking::lease::{EventKind, Lease, LeaseId, LeaseKind, Side, DISPATCH_TTL},
@@ -33,6 +36,10 @@ thread_local! {
     static MEETING: Cell<Vec<u32>> = const { Cell::new(Vec::new()) };
 
     pub(super) static TRIED: Cell<Vec<WorkerId>> = const { Cell::new(Vec::new()) };
+
+    static HARD_PLACES: Cell<Vec<u32>> = const { Cell::new(Vec::new()) };
+
+    static HARD_ENGINES: Cell<Vec<u32>> = const { Cell::new(Vec::new()) };
 
     static IDS: Cell<(u64, u64, u64)> = const { Cell::new((0, 0, 0)) };
 }
@@ -432,6 +439,9 @@ pub(super) trait WholeDecision {
     /// [`records::decide_or_again`] in its place.
     const ASKS_AGAIN: bool = false;
 
+    /// Set only when sized admission reads the deepest eligible overlap from the affinity feed.
+    const TRACKS_DEEPEST: bool = false;
+
     #[inline(always)]
     fn rows(&self) -> u16 {
         1
@@ -613,6 +623,7 @@ where
     const KEYED: bool = false;
     const KEYED_BEHIND: bool = W::KEYED;
     const BY_REQUEST: bool = W::BY_REQUEST;
+    const TRACKS_DEEPEST: bool = true;
 
     #[inline(always)]
     fn rows(&self) -> u16 {
@@ -706,12 +717,26 @@ pub(super) fn decide_lent(
         return declined(own, request, WIRES);
     }
     let records = members.records(spec, &own.clock);
+    let tried_engines = late.map_or(&[][..], |made| made.request.tried_engines);
+    let needs_hard = cx.demands.native_realtime
+        && cx.hard_excluded.is_none()
+        && (!request.facts.tried.is_empty() || !tried_engines.is_empty());
     let mut meeting = None;
+    let mut held_cut = None;
+    let mut cut_meta = (None, None);
     let narrowed;
     let cx = if cx.demands.is_none() {
         &cx
     } else {
-        match held(records, cx, request.facts.phase, &mut meeting) {
+        match held(
+            records,
+            cx,
+            request.facts.phase,
+            needs_hard,
+            &mut meeting,
+            &mut held_cut,
+            &mut cut_meta,
+        ) {
             Ok(held) => {
                 narrowed = held;
                 &narrowed
@@ -719,6 +744,152 @@ pub(super) fn decide_lent(
             Err(unmet) => return left_nobody(own, request, meeting, unmet),
         }
     };
+    let decision = if needs_hard {
+        decide_lent_hard(
+            own, request, *cx, members, records, cut_meta, maker, late, loads, now, whole, lent,
+        )
+    } else {
+        decide_lent_body(
+            own, request, cx, members, records, maker, late, loads, now, whole, lent,
+        )
+    };
+    if let Some(meeting) = meeting {
+        MEETING.set(meeting);
+    }
+    decision
+}
+
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "resolves compact native realtime exclusions out of line against the final projected constraints"
+)]
+fn decide_lent_hard<'a>(
+    own: Loaded<'_, '_>,
+    request: &mut Request<'_>,
+    cx: Constraints<'a>,
+    members: &PoolMembers,
+    records: &'a PoolRecords,
+    cut_meta: (Option<MaskDigest>, Option<EngineIndex<'a>>),
+    maker: &(impl RequestMaker + ?Sized),
+    late: Option<&Made<'_, '_>>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+    whole: impl WholeDecision,
+    lent: Option<Lent<'_>>,
+) -> Decision {
+    use crate::engine::view::KeyedDigest;
+
+    let tried_engines = late.map_or(&[][..], |made| made.request.tried_engines);
+    let mut places = HARD_PLACES.take();
+    let mut engines = HARD_ENGINES.take();
+    records.resolve_hard_exclusions(
+        request.facts.tried.iter().copied(),
+        tried_engines.iter().copied(),
+        &mut places,
+        &mut engines,
+    );
+    let has_hard = !places.is_empty()
+        || !engines.is_empty()
+        || !request.facts.tried.is_empty()
+        || !tried_engines.is_empty();
+    let retry_needs = if has_hard {
+        let facts = request.facts;
+        own.document.spec.engine().hard_retry_needs_for(
+            facts.model,
+            facts.phase,
+            || facts,
+            |_| facts.held_tokens,
+        )
+    } else {
+        HardRetryNeeds::default()
+    };
+    let proj_engines = (!engines.is_empty())
+        .then(|| {
+            cx.places
+                .and_then(|p| cut_meta.1.or_else(|| records.hard_places_engines(p)))
+        })
+        .flatten();
+    let list_digest = retry_needs.turn_key.then_some(()).and_then(|()| {
+        let digest = match cx.places {
+            Some(p) => cut_meta.0.or_else(|| records.hard_places_digest(p))?,
+            None => records.whole_digest(),
+        };
+        Some(KeyedDigest::of(cx.places, digest))
+    });
+    let excluded_digest = retry_needs
+        .turn_key
+        .then(|| records.excluded_digest(cx.places, proj_engines, &places, &engines));
+    let engine_slots = (!engines.is_empty())
+        .then(|| records.engine_slots(cx.places, proj_engines))
+        .flatten();
+    // Bind precomputed `StalledMask` strictly to its matching projection (`None` or retained cut).
+    let stalled_digest = if !retry_needs.stalled_digest {
+        None
+    } else if cx.stalled.is_empty() {
+        Some(KeyedDigest::of(cx.places, MaskDigest::EMPTY))
+    } else {
+        maker
+            .stalled_mask()
+            .filter(|mask| mask.matches_projection(records.serial(), cx.places, cx.stalled))
+            .map(|mask| {
+                KeyedDigest::of(
+                    cx.places,
+                    mask.digest_excluding_for(
+                        records.fixed(),
+                        records.place_engines(),
+                        cx.places,
+                        &places,
+                        &engines,
+                    ),
+                )
+            })
+    };
+    let hard = has_hard.then_some(HardExclusions {
+        places: &places,
+        engines: &engines,
+        list_digest,
+        engine_slots,
+        excluded_digest,
+        stalled_digest,
+        written_stalled: false,
+    });
+    let next_cx = if hard.is_some() {
+        Constraints {
+            hard_excluded: hard.as_ref(),
+            ..cx
+        }
+    } else {
+        cx
+    };
+    let decision = decide_lent_body(
+        own, request, &next_cx, members, records, maker, late, loads, now, whole, lent,
+    );
+    HARD_PLACES.set(places);
+    HARD_ENGINES.set(engines);
+    decision
+}
+
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shares `decide_lent` body between unexcluded calls and out-of-line native exclusions"
+)]
+fn decide_lent_body(
+    own: Loaded<'_, '_>,
+    request: &mut Request<'_>,
+    cx: &Constraints<'_>,
+    members: &PoolMembers,
+    records: &PoolRecords,
+    maker: &(impl RequestMaker + ?Sized),
+    late: Option<&Made<'_, '_>>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+    whole: impl WholeDecision,
+    lent: Option<Lent<'_>>,
+) -> Decision {
+    let spec = &own.document.spec;
     let facts = &mut request.facts;
     let mut name = [0; Session::TEXT_LEN];
     let key = if spec.engine().needs().session_in_flight {
@@ -744,8 +915,9 @@ pub(super) fn decide_lent(
         let engine = spec.engine();
         engine.every_retry_turns() && records.turns_a_retry(engine, cx)
     };
-    let decision = if facts.tried.is_empty()
-        || !(records.has_ranks() || (turns_retries(&whole) && turned()))
+    if facts.tried.is_empty()
+        || !((records.has_ranks() && !cx.demands.native_realtime)
+            || (turns_retries(&whole) && !cx.has_hard_exclusions() && turned()))
     {
         by_facts::<false, _>(
             own, members, records, &live, facts, cx, maker, late, now, whole, lent,
@@ -754,11 +926,7 @@ pub(super) fn decide_lent(
         retried(
             own, members, records, &live, facts, cx, maker, late, now, whole,
         )
-    };
-    if let Some(meeting) = meeting {
-        MEETING.set(meeting);
     }
-    decision
 }
 
 #[inline(never)]
@@ -778,9 +946,13 @@ pub(super) fn decide_pin(
 ) -> Option<Decision> {
     let cx = &request.constraints;
     if cx.subset_hint.is_some()
-        || cx.places.is_some()
-        || (!cx.wire_modes.is_empty() && !cx.wire_modes.contains(members.wires()))
+        || cx.is_restricted()
         || request.facts.session_key.is_none()
+        || (!cx.wire_modes.is_empty() && !cx.wire_modes.contains(members.wires()))
+        || (cx.demands.native_realtime
+            && (!request.facts.tried.is_empty()
+                || request.facts.attempt != 0
+                || late.is_some_and(|m| !m.request.tried_engines.is_empty())))
     {
         return None;
     }
@@ -805,7 +977,7 @@ pub(super) fn decide_pin(
         .unread(unread);
     let epochs = own.affinity.epochs();
     let (engine, workers) = (spec.engine(), members.workers());
-    let keyed = if !facts.tried.is_empty() && records.has_ranks() {
+    let keyed = if !facts.tried.is_empty() && records.has_ranks() && !cx.demands.native_realtime {
         let tried = PoolRecords::tried_engines([records], facts.tried, || TRIED.take());
         let mut widened = RequestFacts {
             tried: tried.as_deref().unwrap_or(facts.tried),
@@ -917,7 +1089,7 @@ fn by_facts<const RETRY: bool, W: WholeDecision>(
         }
         None if W::KEYED_BEHIND && engine.may_key(facts) => {
             let mut ahead = *facts;
-            let named = (rows, W::BY_REQUEST);
+            let named = (rows, W::BY_REQUEST, W::TRACKS_DEEPEST);
             looked_up::<overlap::Never>(
                 own,
                 members,
@@ -943,7 +1115,7 @@ fn by_facts<const RETRY: bool, W: WholeDecision>(
             )
         }
         None => {
-            let named = (rows, W::BY_REQUEST);
+            let named = (rows, W::BY_REQUEST, W::TRACKS_DEEPEST);
             looked_up::<(W, Road<RETRY>)>(
                 own,
                 members,
@@ -991,7 +1163,7 @@ fn looked_up<A: overlap::Again>(
     maker: &(impl RequestMaker + ?Sized),
     late: Option<&Made<'_, '_>>,
     now: Instant,
-    (rows, by_request): (u16, bool),
+    (rows, by_request, tracks_deepest): (u16, bool, bool),
     decide: impl FnMut(&mut RequestFacts<'_>, bool) -> Decision,
     lent: Option<Lent<'_>>,
 ) -> Decision {
@@ -1003,34 +1175,70 @@ fn looked_up<A: overlap::Again>(
     };
     let hand = Lending::new(
         |facts, holders, head| {
+            if cx.has_hard_exclusions()
+                && holders.iter().all(|holder| {
+                    records
+                        .fixed()
+                        .get(holder.row as usize)
+                        .is_some_and(|row| !cx.admits_place(holder.row, row.engine))
+                })
+            {
+                return Some(None);
+            }
             let test = engine.keeps_for(by_request, facts.model, facts.phase, facts, cx)?;
             let read = |place: u32| records.read(workers, live, place);
-            let keeps = |at: u32| read(at).is_some_and(|row| test.keeps(&row));
+            let keeps = |at: u32| {
+                read(at).is_some_and(|row| cx.admits_place(at, row.engine) && test.keeps(&row))
+            };
             let first = holders.iter().position(|holder| keeps(holder.row));
             if first.is_some() || !head {
                 return Some(first);
             }
-            let stands = refused(&test, holders, cx.places, records, workers, live);
+            let stands = refused(&test, holders, cx, records, workers, live);
             stands.map(|kept| kept.then_some(0))
         },
         room,
     );
-    let decision = overlap::decide_hashed_lent::<A>(
-        &own.affinity,
-        members.affinity().of_rows(rows, spec),
-        spec,
-        workers,
-        records.ids(),
-        facts,
-        cx.places,
-        |page| maker.token_key(page),
-        || maker.text_key(),
-        |target, _| maker.sends_to(target),
-        || late?.hashed_whole(spec),
-        &hand,
-        || now,
-        decide,
-    );
+    let decision = if tracks_deepest {
+        let column_filter = overlap::ColumnFilter {
+            eligible: overlap::Eligible::from_places(cx.places, records),
+            excluded: cx.hard_excluded.map(|hard| (hard, records.fixed())),
+        };
+        overlap::decide_hashed_lent_filtered::<A>(
+            &own.affinity,
+            members.affinity().of_rows(rows, spec),
+            spec,
+            workers,
+            records.ids(),
+            facts,
+            cx.places,
+            &column_filter,
+            |page| maker.token_key(page),
+            || maker.text_key(),
+            |target, _| maker.sends_to(target),
+            || late?.hashed_whole(spec),
+            &hand,
+            || now,
+            decide,
+        )
+    } else {
+        overlap::decide_hashed_lent::<A>(
+            &own.affinity,
+            members.affinity().of_rows(rows, spec),
+            spec,
+            workers,
+            records.ids(),
+            facts,
+            cx.places,
+            |page| maker.token_key(page),
+            || maker.text_key(),
+            |target, _| maker.sends_to(target),
+            || late?.hashed_whole(spec),
+            &hand,
+            || now,
+            decide,
+        )
+    };
     if let Some(kept) = kept {
         *kept = hand.took();
     }
@@ -1041,19 +1249,23 @@ fn looked_up<A: overlap::Again>(
 fn refused(
     test: &RowTest<'_>,
     holders: &[AffinityHolder],
-    places: Option<&[u32]>,
+    cx: &Constraints<'_>,
     records: &PoolRecords,
     workers: &[Arc<dyn Worker>],
     live: &records::Live<'_>,
 ) -> Option<bool> {
     let read = |place: u32| records.read(workers, live, place);
-    let hard = |at: u32| read(at).is_some_and(|row| test.keeps_hard(&row));
+    let hard = |at: u32| {
+        read(at).is_some_and(|row| cx.admits_place(at, row.engine) && test.keeps_hard(&row))
+    };
     if !holders.iter().any(|holder| hard(holder.row)) {
         return Some(false);
     }
     let other = |place: u32| holders.iter().all(|holder| holder.row != place);
-    let passes = |at: u32| other(at) && read(at).is_some_and(|row| test.keeps(&row));
-    let elsewhere = match places {
+    let passes = |at: u32| {
+        other(at) && read(at).is_some_and(|row| cx.admits_place(at, row.engine) && test.keeps(&row))
+    };
+    let elsewhere = match cx.places {
         Some(places) => places.iter().any(|&place| passes(place)),
         None => (0..workers.len() as u32).any(passes),
     };
@@ -1112,7 +1324,9 @@ fn retried(
     now: Instant,
     whole: impl WholeDecision,
 ) -> Decision {
-    let tried = PoolRecords::tried_engines([records], facts.tried, || TRIED.take());
+    let tried = (!cx.demands.native_realtime)
+        .then(|| PoolRecords::tried_engines([records], facts.tried, || TRIED.take()))
+        .flatten();
     let mut widened = RequestFacts {
         tried: tried.as_deref().unwrap_or(facts.tried),
         ..*facts
@@ -1144,27 +1358,46 @@ fn retried(
 /// put it back.
 #[inline(never)]
 fn held<'a>(
-    records: &PoolRecords,
+    records: &'a PoolRecords,
     cx: Constraints<'a>,
     phase: Phase,
+    cache_cut: bool,
     meeting: &'a mut Option<Vec<u32>>,
+    held_cut: &'a mut Option<HeldPlaces<'a>>,
+    cut_meta: &mut (Option<MaskDigest>, Option<EngineIndex<'a>>),
 ) -> Result<Constraints<'a>, UnmetDemand> {
     let demands = cx.demands.held_by(phase.role());
     let cx = Constraints { demands, ..cx };
     if demands.is_none() {
         return Ok(cx);
     }
-    held_taking(records, cx, meeting)
+    held_taking(records, cx, cache_cut, meeting, held_cut, cut_meta)
 }
 
 #[inline(never)]
 fn held_taking<'a>(
-    records: &PoolRecords,
+    records: &'a PoolRecords,
     cx: Constraints<'a>,
+    cache_cut: bool,
     meeting: &'a mut Option<Vec<u32>>,
+    held_cut: &'a mut Option<HeldPlaces<'a>>,
+    cut_meta: &mut (Option<MaskDigest>, Option<EngineIndex<'a>>),
 ) -> Result<Constraints<'a>, UnmetDemand> {
     if records.all_meet(cx.demands) {
         return Ok(cx);
+    }
+    if (cx.has_hard_exclusions() || cache_cut) && cx.places.is_none() {
+        return match records.held_to_cached(cx.demands) {
+            (None, _) => Ok(cx),
+            (Some(_), Some((places, digest, engines))) => {
+                *cut_meta = (digest, engines);
+                Ok(Constraints {
+                    places: Some(held_cut.insert(places)),
+                    ..cx
+                })
+            }
+            (Some(unmet), None) => Err(unmet),
+        };
     }
     walked_in(records, cx, meeting.insert(MEETING.take()))
 }
@@ -1177,7 +1410,9 @@ fn left_nobody(
     meeting: Option<Vec<u32>>,
     unmet: UnmetDemand,
 ) -> Decision {
-    MEETING.set(meeting.unwrap_or_default());
+    if let Some(meeting) = meeting {
+        MEETING.set(meeting);
+    }
     shed(own, request, ShedReason::NoEndpoints, unmet.stage())
 }
 
