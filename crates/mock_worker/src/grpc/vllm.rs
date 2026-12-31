@@ -123,6 +123,14 @@ pub(super) fn asked(request: &vllm::GenerateRequest) -> Value {
                 Err(_) => fields.insert("chat_template_kwargs_json".to_string(), json!(kwargs)),
             };
         }
+        if parse_kv_transfer_params(
+            request.kv_transfer_params_json.as_deref(),
+            request.kv_transfer_params.as_ref(),
+        )
+        .is_err()
+        {
+            fields.insert("kv_transfer_params_refused".to_string(), json!(true));
+        }
     }
     asked
 }
@@ -1240,8 +1248,8 @@ mod tests {
         for (role, port) in [
             (Some(Role::Decode), 65_236),
             (Some(Role::Prefill), 65_237),
-            (Some(Role::Encode), 65_262),
-            (None, 65_263),
+            (Some(Role::Encode), 65_266),
+            (None, 65_267),
         ] {
             let (worker, _stop) = MockScheduler::for_tests(
                 Config {
@@ -1257,6 +1265,7 @@ mod tests {
                 ("empty-host-high-port", "", 3_000_000_000),
                 ("port-zero", "10.0.0.9", 0),
                 ("port-above-65535", "10.0.0.9", 65_536),
+                ("port-far-above-65535", "10.0.0.9", 3_000_000_000),
             ] {
                 let mut req = request(&format!("vw-legacy-{label}"), &[1, 2, 3], false);
                 req.kv_transfer_params = Some(vllm::KvTransferParams {
@@ -1528,7 +1537,7 @@ mod tests {
                 realistic: true,
                 ..Config::default()
             },
-            65_264,
+            65_268,
         );
         faulty.ranks[0]
             .engine
@@ -2916,6 +2925,52 @@ mod tests {
         ] {
             assert!(neither.get(name).is_none(), "{name}: {neither}");
         }
+    }
+
+    #[test]
+    fn asked_marks_refused_kv_transfer_params_without_moving_valid_keys() {
+        let plain = request("r", &[1, 2, 3], false);
+        let plain_asked = asked(&plain);
+        assert!(plain_asked.get("kv_transfer_params_refused").is_none());
+
+        let mut valid_legacy = plain.clone();
+        valid_legacy.kv_transfer_params = Some(vllm::KvTransferParams {
+            remote_host: "10.0.0.9".to_string(),
+            remote_port: 5600,
+        });
+        assert_eq!(asked(&valid_legacy), plain_asked);
+
+        let mut valid_json = plain.clone();
+        valid_json.kv_transfer_params_json = Some(r#"{"do_remote_prefill":true}"#.to_string());
+        assert_eq!(asked(&valid_json), plain_asked);
+
+        let mut valid_json_over_bad_legacy = valid_json;
+        valid_json_over_bad_legacy.kv_transfer_params = Some(vllm::KvTransferParams {
+            remote_host: "10.0.0.9".to_string(),
+            remote_port: 65_536,
+        });
+        assert_eq!(asked(&valid_json_over_bad_legacy), plain_asked);
+
+        let mut bad_legacy = plain.clone();
+        bad_legacy.kv_transfer_params = Some(vllm::KvTransferParams {
+            remote_host: "10.0.0.9".to_string(),
+            remote_port: 65_536,
+        });
+        let bad_legacy_asked = asked(&bad_legacy);
+        assert_eq!(bad_legacy_asked["kv_transfer_params_refused"], json!(true));
+        assert_ne!(
+            script::ask_fold(&bad_legacy_asked),
+            script::ask_fold(&plain_asked)
+        );
+
+        let mut bad_json = plain;
+        bad_json.kv_transfer_params_json = Some("[1]".to_string());
+        let bad_json_asked = asked(&bad_json);
+        assert_eq!(bad_json_asked["kv_transfer_params_refused"], json!(true));
+        assert_ne!(
+            script::ask_fold(&bad_json_asked),
+            script::ask_fold(&plain_asked)
+        );
     }
 
     #[tokio::test]

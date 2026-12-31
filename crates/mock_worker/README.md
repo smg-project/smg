@@ -1540,10 +1540,13 @@ what the engine says; the file replays later with no engine behind it.
   one, a further field that shapes the answer: `min_p`, the frequency,
   presence and repetition penalties, `min_new_tokens`, `ignore_eos`,
   `no_stop_trim`, `logit_bias` and the token ids it asks a score for, and on
-  the vLLM wire `grammar_from_first_token` (with a constraint) and
+  the vLLM wire `grammar_from_first_token` (with a constraint),
   `chat_template_kwargs_json` (as `chat_template_kwargs`, the value it
   parses to, so its spelling moves no key; text that does not parse keys as
-  itself, under its own name), on the SGLang wire `require_reasoning` (with
+  itself, under its own name), and `kv_transfer_params_refused` (set to `true`
+  when entry validation refuses `kv_transfer_params_json` or legacy
+  `kv_transfer_params`, so a recorded refusal does not share a replay key with
+  a valid call), on the SGLang wire `require_reasoning` (with
   a constraint). A request that states none of these keeps the key it has
   on every wire. The
   lines of one key are served in turn, in file order, and from the first
