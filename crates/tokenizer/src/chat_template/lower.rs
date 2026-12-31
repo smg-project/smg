@@ -472,7 +472,7 @@ pub(super) use tests::{take_ast_walks, with_flag_true, with_slice_lowering_disab
 
 #[cfg(test)]
 pub(super) fn materialize_indexed_slices(template: &str) -> Option<String> {
-    lower_template(template)
+    guard_break::test_hooks::with_guard_break_disabled(|| lower_template(template))
 }
 
 #[cfg(test)]
@@ -971,6 +971,26 @@ mod tests {
             PREFILTER_SCANNED.with(Cell::get),
             both_scanned_after_load,
             "repeated apply() on combined template must not re-run slice prefilter"
+        );
+    }
+
+    #[test]
+    fn materialize_indexed_slices_leaves_guard_loop_without_slice_untouched() {
+        let guard_only = "{%- set ns = namespace(found=false) -%}\
+            {%- for i in range(4) -%}\
+                {%- if not ns.found -%}\
+                    {%- if i == 1 -%}{%- set ns.found = true -%}{%- endif -%}\
+                {%- endif -%}\
+            {%- endfor -%}";
+        assert!(
+            lower_template(guard_only)
+                .as_deref()
+                .is_some_and(|s| s.contains("{% break %}")),
+            "lower_template must insert a break for a guard-loop-only template"
+        );
+        assert!(
+            materialize_indexed_slices(guard_only).is_none(),
+            "materialize_indexed_slices must leave a guard-loop-only template untouched"
         );
     }
 }
