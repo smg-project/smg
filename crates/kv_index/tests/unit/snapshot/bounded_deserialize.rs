@@ -80,12 +80,20 @@ fn from_bytes_rejects_inflated_node_tenant_and_string_lengths_with_size_limit() 
 
 #[test]
 fn from_bytes_rejects_truncated_headers_and_invalid_utf8() {
-    let empty_err = TreeSnapshot::from_bytes(&[]).expect_err("empty buffer must fail");
-    assert!(matches!(*empty_err, bincode::ErrorKind::Io(_)));
+    let assert_eof = |label: &str, bytes: &[u8]| {
+        let err = TreeSnapshot::from_bytes(bytes).expect_err(&format!("{label} must fail"));
+        assert!(
+            matches!(
+                *err,
+                bincode::ErrorKind::Io(ref source)
+                    if source.kind() == std::io::ErrorKind::UnexpectedEof
+            ),
+            "{label}: expected UnexpectedEof Io error, got {err:?}"
+        );
+    };
 
-    let short_header_err =
-        TreeSnapshot::from_bytes(&[1, 2, 3, 4, 5, 6, 7]).expect_err("short header must fail");
-    assert!(matches!(*short_header_err, bincode::ErrorKind::Io(_)));
+    assert_eof("empty buffer", &[]);
+    assert_eof("short header", &[1, 2, 3, 4, 5, 6, 7]);
 
     // 1 node with 4-byte edge and 0 tenants (20 bytes after node_count), missing 4-byte child_count.
     let mut missing_child_count = Vec::new();
@@ -93,12 +101,7 @@ fn from_bytes_rejects_truncated_headers_and_invalid_utf8() {
     push_u64(&mut missing_child_count, 4);
     missing_child_count.extend_from_slice(b"abcd");
     push_u64(&mut missing_child_count, 0);
-    let err =
-        TreeSnapshot::from_bytes(&missing_child_count).expect_err("missing child_count must fail");
-    assert!(
-        matches!(*err, bincode::ErrorKind::Io(_)),
-        "expected UnexpectedEof Io error, got {err:?}"
-    );
+    assert_eof("missing child_count", &missing_child_count);
 
     // 1 node with empty edge, 1 tenant with 8-byte name (16 bytes after tenant_count), missing 8-byte epoch.
     let mut missing_epoch = Vec::new();
@@ -107,11 +110,7 @@ fn from_bytes_rejects_truncated_headers_and_invalid_utf8() {
     push_u64(&mut missing_epoch, 1);
     push_u64(&mut missing_epoch, 8);
     missing_epoch.extend_from_slice(b"worker-1");
-    let err = TreeSnapshot::from_bytes(&missing_epoch).expect_err("missing epoch must fail");
-    assert!(
-        matches!(*err, bincode::ErrorKind::Io(_)),
-        "expected UnexpectedEof Io error, got {err:?}"
-    );
+    assert_eof("missing epoch", &missing_epoch);
 
     // Invalid UTF-8 in edge.
     let mut bad_edge = Vec::new();
@@ -180,8 +179,9 @@ fn from_bytes_round_trips_exact_minimum_boundaries_large_snapshots_and_trailing_
     );
 
     // Realistic large snapshot with unicode edges, multiple tenants, and extreme epochs.
+    let large_nodes: u32 = if cfg!(miri) { 16 } else { 2_000 };
     let large = TreeSnapshot {
-        nodes: (0..2_000u32)
+        nodes: (0..large_nodes)
             .map(|i| SnapshotNode {
                 edge: format!("prefix-{i}-αβγ"),
                 tenants: (0..4u64)
@@ -197,6 +197,8 @@ fn from_bytes_round_trips_exact_minimum_boundaries_large_snapshots_and_trailing_
             .collect(),
     };
     let large_bytes = large.to_bytes().unwrap();
-    assert!(large_bytes.len() > 200_000);
+    if !cfg!(miri) {
+        assert!(large_bytes.len() > 200_000);
+    }
     assert_eq!(TreeSnapshot::from_bytes(&large_bytes).unwrap(), large);
 }

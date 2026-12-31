@@ -7,23 +7,24 @@
 //! edge label and tenant list.  Children are implicitly ordered by
 //! `child_count` (parent before children in the list).
 
-use bincode::Options as _;
 use serde::{Deserialize, Serialize};
 
+// Fewest fixint bytes per element: node = edge len (8) + tenants len (8) + child_count (4),
+// tenant = name len (8) + epoch (8). `validate_wire_bounds` mirrors `SnapshotNode`'s field order
+// and types by hand: change one, change the other.
 const MIN_NODE_WIRE_BYTES: usize = 20;
 const MIN_TENANT_WIRE_BYTES: usize = 16;
 
+fn wire_eof() -> Box<bincode::ErrorKind> {
+    std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into()
+}
+
 fn read_wire_len(cursor: &mut &[u8]) -> Result<usize, Box<bincode::ErrorKind>> {
-    let Some((head, rest)) = cursor.split_at_checked(8) else {
-        return Err(Box::new(bincode::ErrorKind::Io(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            "unexpected end of snapshot buffer",
-        ))));
+    let Some((head, rest)) = cursor.split_first_chunk::<8>() else {
+        return Err(wire_eof());
     };
     *cursor = rest;
-    let raw = u64::from_le_bytes([
-        head[0], head[1], head[2], head[3], head[4], head[5], head[6], head[7],
-    ]);
+    let raw = u64::from_le_bytes(*head);
     usize::try_from(raw).map_err(|_| Box::new(bincode::ErrorKind::SizeLimit))
 }
 
@@ -48,18 +49,12 @@ fn validate_wire_bounds(mut cursor: &[u8]) -> Result<(), Box<bincode::ErrorKind>
                 return Err(Box::new(bincode::ErrorKind::SizeLimit));
             };
             let Some((_, rest)) = rest.split_at_checked(8) else {
-                return Err(Box::new(bincode::ErrorKind::Io(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "unexpected end of snapshot buffer",
-                ))));
+                return Err(wire_eof());
             };
             cursor = rest;
         }
         let Some((_, rest)) = cursor.split_at_checked(4) else {
-            return Err(Box::new(bincode::ErrorKind::Io(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "unexpected end of snapshot buffer",
-            ))));
+            return Err(wire_eof());
         };
         cursor = rest;
     }
@@ -97,11 +92,7 @@ impl TreeSnapshot {
     /// Deserialize from bincode bytes, bounding every declared length by `bytes.len()`.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Box<bincode::ErrorKind>> {
         validate_wire_bounds(bytes)?;
-        bincode::DefaultOptions::new()
-            .with_fixint_encoding()
-            .allow_trailing_bytes()
-            .with_limit(bytes.len() as u64)
-            .deserialize(bytes)
+        bincode::deserialize(bytes)
     }
 
     /// Number of nodes in the snapshot.
