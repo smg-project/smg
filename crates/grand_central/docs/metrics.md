@@ -777,7 +777,7 @@ An SMG gateway does (`InProcess::render_series`), and so does the standalone con
 - For a regular single pool, a gateway deciding itself takes the next list within about a second.
   That holds in single-router and multi-router modes for canonical models on one regular wire without provider workers or HTTP prefills.
 
-- For pairs, encoders, mixed regular/prefill models and controllers, rows go until the next request.
+- For pairs, encoders, mixed models (both regular wires, or regular beside HTTP prefill) and controllers, rows go until the next request.
 
 - A prefill or decode role whose last worker left has no such request.
   The gateway refuses each request for that pair ahead of the engine, so neither role has a row until a worker joins the empty one and a request follows.

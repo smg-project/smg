@@ -3108,6 +3108,12 @@ impl WorkerSelectionStage {
         hold: Option<&placement::RequestHold>,
         paid_admission: Option<&Arc<str>>,
     ) -> Result<Placed, placement::SingleMiss> {
+        let _pool_hold = placement::arm_pool_hold(
+            hold,
+            &self.policy_registry,
+            model_id,
+            RoutingPool::GrpcPipelineRegular,
+        );
         let snapshot = self.canonical_snapshot(model_id);
         // The demand as the request states it, not what the pool's windows leave, keeps the budget
         // Grand Central is told.

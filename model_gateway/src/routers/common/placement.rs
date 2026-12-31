@@ -71,7 +71,7 @@ use crate::{
     policies::{
         as_consistent_hashing, policy_filters_unavailable_workers,
         policy_misses_only_on_availability, policy_reads_hash_ring, LoadBalancingPolicy, NamedList,
-        PolicyRegistry, PrefillHold, SelectWorkerInfo, UnderController,
+        PolicyRegistry, SelectWorkerInfo, SinglePoolHold, UnderController,
     },
     routers::{
         common::{
@@ -919,6 +919,29 @@ fn issued_header(placed: &Placed, under: &str) -> Option<IssuedHeader> {
     Some(IssuedHeader(HeaderName::try_from(under).ok()?, value))
 }
 
+pub(crate) struct ArmedPoolHold<'a>(&'a RequestHold, Option<SinglePoolHold>);
+
+impl Drop for ArmedPoolHold<'_> {
+    fn drop(&mut self) {
+        if let Some(guard) = self.1.take() {
+            self.0.keep_pool_hold(guard);
+        }
+    }
+}
+
+/// Armed ahead of a routing snapshot read so an upkeep pass whose snapshot lost the originating
+/// pool still finds this ask in [`SinglePoolHolds`] and withholds conflicting `Phase::Single` pools.
+pub(crate) fn arm_pool_hold<'a>(
+    hold: Option<&'a RequestHold>,
+    policies: &PolicyRegistry,
+    model_id: &str,
+    pool: RoutingPool,
+) -> Option<ArmedPoolHold<'a>> {
+    let hold = hold.filter(|h| !h.has_pool_hold())?;
+    let guard = policies.single_pool_holds().hold(model_id, pool)?;
+    Some(ArmedPoolHold(hold, Some(guard)))
+}
+
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
@@ -934,20 +957,11 @@ fn single_by_engine<const COUNTED: bool>(
     inputs: PlacementInputs<'_>,
     stated: impl FnOnce() -> Stated,
 ) -> Result<Placed, SingleMiss> {
-    let hold = (pool == RoutingPool::HttpPrefill)
-        .then_some(inputs.hold)
-        .flatten();
-    let prefill = hold
-        .filter(|h| !h.has_prefill())
-        .map(|_| policies.prefill_holds().hold(model_id));
+    let _pool_hold = arm_pool_hold(inputs.hold, policies, model_id, pool);
     let snapshot = registry.get_routing_snapshot(model_id);
-    let result = single_over_by_engine::<COUNTED>(
+    single_over_by_engine::<COUNTED>(
         engine, policies, model_id, &snapshot, pool, wire, inputs, stated, Unasked,
-    );
-    if let (Err(_), Some(hold), Some(guard)) = (&result, hold, prefill) {
-        hold.keep_prefill(guard);
-    }
-    result
+    )
 }
 
 #[inline(never)]
@@ -2546,20 +2560,20 @@ struct Held {
     block: Option<RefusalBlock>,
     new_block: OnceLock<Option<RefusalBlock>>,
     place: Option<tokio::sync::OwnedSemaphorePermit>,
-    prefill: OnceLock<PrefillHold>,
+    pool_hold: OnceLock<SinglePoolHold>,
     /// `0` = unmarked, `WAIT_UNAVAILABLE` = waited across unavailability, otherwise the non-zero
     /// `Link::session` that queued this request while candidates stood.
     wait: AtomicU64,
 }
 
 impl RequestHold {
-    fn has_prefill(&self) -> bool {
-        self.held.get().is_some_and(|h| h.prefill.get().is_some())
+    fn has_pool_hold(&self) -> bool {
+        self.held.get().is_some_and(|h| h.pool_hold.get().is_some())
     }
 
-    fn keep_prefill(&self, guard: PrefillHold) {
+    fn keep_pool_hold(&self, guard: SinglePoolHold) {
         if let Some(held) = self.held.get().filter(|h| h.hold.waits()) {
-            let _ = held.prefill.set(guard);
+            let _ = held.pool_hold.set(guard);
         }
     }
 

@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     ops::Deref,
     sync::{
-        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
+        atomic::{fence, AtomicBool, AtomicU8, AtomicUsize, Ordering},
         Arc, LazyLock, OnceLock, Weak,
     },
     time::Duration,
@@ -50,7 +50,7 @@ use crate::{
             extract_routing_key_hint_named, parse_routing_tokens_hint, ROUTING_KEY_HINT_MAX_BYTES,
         },
         place_request::Callers,
-        snapshot::{ModelWorkerSnapshot, WorkerRegistry, WorkerRegistryExt},
+        snapshot::{ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt},
     },
 };
 
@@ -267,62 +267,88 @@ pub struct PolicyRegistry {
 }
 
 /// Per-model count of held `/v1/messages/count_tokens` waits on `HttpPrefill`.
+/// Tracks in-flight and held `Phase::Single` asks per model and pool when multiple single-phase
+/// router families are mounted, so upkeep withholds conflicting pools.
 #[derive(Debug, Default)]
-pub(crate) struct PrefillHolds {
+pub(crate) struct SinglePoolHolds {
+    enabled: AtomicBool,
     total: AtomicUsize,
-    counts: Mutex<HashMap<Arc<str>, usize>>,
+    counts: DashMap<Arc<str>, [usize; 3], FxBuildHasher>,
 }
 
 #[derive(Debug)]
-pub(crate) struct PrefillHold {
-    holds: Arc<PrefillHolds>,
+pub(crate) struct SinglePoolHold {
+    holds: Arc<SinglePoolHolds>,
     model: Arc<str>,
+    slot: usize,
 }
 
-impl PrefillHolds {
-    pub(crate) fn hold(self: &Arc<Self>, model: &str) -> PrefillHold {
-        let key: Arc<str> = Arc::from(model);
-        let mut counts = self.counts.lock();
-        *counts.entry(Arc::clone(&key)).or_default() += 1;
-        self.total.fetch_add(1, Ordering::Release);
-        drop(counts);
-        PrefillHold {
-            holds: Arc::clone(self),
-            model: key,
+impl SinglePoolHolds {
+    fn slot(pool: RoutingPool) -> Option<usize> {
+        match pool {
+            RoutingPool::HttpRegular => Some(0),
+            RoutingPool::GrpcPipelineRegular => Some(1),
+            RoutingPool::HttpPrefill => Some(2),
+            _ => None,
         }
     }
 
-    pub(crate) fn contains(&self, model: &str) -> bool {
-        self.total.load(Ordering::Acquire) != 0 && self.counts.lock().contains_key(model)
+    pub(crate) fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Release);
+    }
+
+    pub(crate) fn hold(self: &Arc<Self>, model: &str, pool: RoutingPool) -> Option<SinglePoolHold> {
+        if !self.enabled.load(Ordering::Acquire) {
+            return None;
+        }
+        let slot = Self::slot(pool)?;
+        let key = if let Some(mut entry) = self.counts.get_mut(model) {
+            entry[slot] += 1;
+            Arc::clone(entry.key())
+        } else {
+            let key: Arc<str> = Arc::from(model);
+            self.counts.entry(Arc::clone(&key)).or_insert([0; 3])[slot] += 1;
+            key
+        };
+        self.total.fetch_add(1, Ordering::Release);
+        // Pairs with the fence in `has_other` so this store cannot reorder past the caller's
+        // snapshot read while upkeep sees the post-removal snapshot and `total == 0`.
+        fence(Ordering::SeqCst);
+        Some(SinglePoolHold {
+            holds: Arc::clone(self),
+            model: key,
+            slot,
+        })
+    }
+
+    pub(crate) fn has_other(&self, model: &str, allowed: RoutingPool) -> bool {
+        let Some(slot) = Self::slot(allowed) else {
+            return false;
+        };
+        if !self.enabled.load(Ordering::Acquire) {
+            return false;
+        }
+        fence(Ordering::SeqCst);
+        self.total.load(Ordering::Acquire) != 0
+            && self
+                .counts
+                .get(model)
+                .is_some_and(|e| e.iter().enumerate().any(|(i, &c)| i != slot && c != 0))
     }
 
     #[cfg(test)]
-    pub(crate) fn total(&self) -> usize {
-        self.total.load(Ordering::Acquire)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn models_len(&self) -> usize {
-        self.counts.lock().len()
+    pub(crate) fn tracked(&self) -> (usize, usize) {
+        (self.total.load(Ordering::Acquire), self.counts.len())
     }
 }
 
-impl Drop for PrefillHold {
+impl Drop for SinglePoolHold {
     fn drop(&mut self) {
-        let mut counts = self.holds.counts.lock();
-        let removed = match counts.get_mut(&self.model) {
-            Some(count) if *count > 1 => {
-                *count -= 1;
-                self.holds.total.fetch_sub(1, Ordering::Release);
-                None
-            }
-            Some(_) => {
-                self.holds.total.fetch_sub(1, Ordering::Release);
-                counts.remove_entry(&self.model)
-            }
-            None => None,
-        };
-        drop(counts);
+        let removed = self.holds.counts.remove_if_mut(&self.model, |_, counts| {
+            counts[self.slot] -= 1;
+            self.holds.total.fetch_sub(1, Ordering::Release);
+            counts == &[0; 3]
+        });
         drop(removed);
     }
 }
@@ -368,7 +394,7 @@ pub struct EngineHost {
     /// nothing bounds them here: with that bound off, and with no
     /// controller, where the spec's own check holds its caps under it.
     hold_room: Option<Arc<Semaphore>>,
-    prefill_holds: Arc<PrefillHolds>,
+    single_pool_holds: Arc<SinglePoolHolds>,
 }
 
 /// A sticky key with this many of its own requests already in flight on its
@@ -583,7 +609,7 @@ impl EngineHost {
             labels: Arc::default(),
             callers: Arc::default(),
             hold_room: None,
-            prefill_holds: Arc::default(),
+            single_pool_holds: Arc::default(),
         }
     }
 
@@ -954,8 +980,8 @@ impl EngineHost {
     }
 
     #[inline]
-    pub(crate) fn prefill_holds(&self) -> &Arc<PrefillHolds> {
-        &self.prefill_holds
+    pub(crate) fn single_pool_holds(&self) -> &Arc<SinglePoolHolds> {
+        &self.single_pool_holds
     }
 
     /// `Ok(None)` where nothing bounds the held requests; `Err` where one more would reach the
