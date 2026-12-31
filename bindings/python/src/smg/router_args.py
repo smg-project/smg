@@ -2676,11 +2676,11 @@ class RouterArgs:
             type=int,
             default=RouterArgs.max_concurrent_requests,
             help=(
-                "Maximum standing concurrent requests; each admission permit"
-                " is held for the full response, including streaming bodies."
-                " -1 (default) bounds admission to 90% of healthy servers'"
-                " reported max_running_requests shared across gateways"
-                " (falling back to 1024 per core, at least 4096); 0 disables it."
+                "Standing concurrent requests; permits last through streaming"
+                " responses. -1 (default) bounds single-model standalone fleets"
+                " to 90%% of healthy servers' max_running_requests per gateway"
+                " (fallback 1024/core, min 4096, on missing windows,"
+                " multi-model, holding specs, or controller); 0 disables it."
             ),
         )
         rate_limit_group.add_argument(

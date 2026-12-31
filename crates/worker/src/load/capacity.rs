@@ -9,7 +9,7 @@ use futures::FutureExt as _;
 use tokio::sync::{broadcast, watch};
 
 use crate::{
-    identity::basic::Worker,
+    identity::{basic::Worker, running_window::WINDOW_LABELS},
     registry::{event::WorkerEvent, Generation, WorkerRegistry},
     worker::WorkerType,
 };
@@ -146,11 +146,8 @@ impl WorkerCapacity {
         registry: Arc<WorkerRegistry<G>>,
         on_windows: impl Fn(Option<u64>) + Send + Sync + 'static,
     ) -> Arc<Self> {
-        Self::spawn_with(
-            registry,
-            CapacityTrackerSettings::default(),
-            Some(Arc::new(on_windows)),
-        )
+        let observer = Some(Arc::new(on_windows) as WindowObserver);
+        Self::spawn_with(registry, CapacityTrackerSettings::default(), observer)
     }
 
     fn spawn_with<G: Generation>(
@@ -244,14 +241,46 @@ async fn window_moved(moves: &mut [watch::Receiver<u16>]) {
     let _ = futures::future::select_all(told).await;
 }
 
+fn worker_window(w: &dyn Worker) -> Option<u64> {
+    let window = u64::from(w.max_running_requests().filter(|&n| n > 0)?);
+    let meta = w.metadata();
+    let labels = &meta.spec.labels;
+    let parse = |k| labels.get(k).and_then(|v| v.parse::<usize>().ok());
+    let discovered = WINDOW_LABELS
+        .iter()
+        .find(|&&k| parse(k).is_some_and(|n| n > 0))
+        .is_some_and(|k| meta.discovered_labels.get(*k) == labels.get(*k));
+    let attn_all = labels
+        .get("enable_dp_attention")
+        .is_some_and(|v| v == "true");
+    if w.dp_rank().is_some() || !discovered || attn_all {
+        return Some(window);
+    }
+    let replicas = if parse("attn_dp_size").is_some_and(|n| n > 1) {
+        parse("dp_size")
+    } else {
+        w.dp_size().or_else(|| parse("dp_size"))
+    };
+    Some(window.saturating_mul(replicas.filter(|&n| n > 1).unwrap_or(1) as u64))
+}
+
 pub(super) fn reported_window_sum(workers: &[Arc<dyn Worker>]) -> Option<u64> {
-    let (mut sum, mut count) = (0u64, 0usize);
+    let (mut sum, mut count, mut model) = (0u64, 0usize, None::<String>);
     for w in workers {
-        if matches!(w.worker_type(), WorkerType::Regular | WorkerType::Decode) {
-            let window = w.max_running_requests().filter(|&n| n > 0)?;
-            sum = sum.saturating_add(u64::from(window));
-            count += 1;
+        if !matches!(w.worker_type(), WorkerType::Regular | WorkerType::Decode) {
+            continue;
         }
+        let mut has_card = false;
+        let mut same = |id: &str| model.get_or_insert_with(|| id.to_owned()) == id;
+        let differs = w.any_model(&mut |c| {
+            has_card = true;
+            !same(&c.id)
+        }) || (!has_card && !same(w.model_id()));
+        if differs {
+            return None;
+        }
+        sum = sum.saturating_add(worker_window(w.as_ref())?);
+        count += 1;
     }
     (count > 0).then_some(sum)
 }
@@ -697,6 +726,132 @@ mod tests {
             ]),
             Some(192)
         );
+
+        let with_models = |url: &str, models: &[&str], cap: u16| -> Arc<dyn Worker> {
+            let cards: Vec<crate::model_card::ModelCard> = models
+                .iter()
+                .map(|m| crate::model_card::ModelCard::new(*m))
+                .collect();
+            Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .worker_type(WorkerType::Regular)
+                    .models(cards)
+                    .label("max_running_requests", cap.to_string())
+                    .build(),
+            )
+        };
+        let ma1 = with_models("http://a1", &["model-a"], 100);
+        let ma2 = with_models("http://a2", &["model-a"], 50);
+        let mb = with_models("http://b1", &["model-b"], 100);
+        let multi_card = with_models("http://ab", &["model-a", "model-b"], 100);
+        let unknown = typed("http://u1", WorkerType::Regular, Some(100));
+
+        assert_eq!(
+            reported_window_sum(&[Arc::clone(&ma1), Arc::clone(&ma2)]),
+            Some(150)
+        );
+        assert_eq!(reported_window_sum(&[Arc::clone(&ma1), mb]), None);
+        assert_eq!(reported_window_sum(&[multi_card]), None);
+        assert_eq!(reported_window_sum(&[ma1, unknown]), None);
+    }
+
+    #[test]
+    fn reported_window_sum_scales_grouped_discovered_dp_windows() {
+        let grouped_vllm: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://v1")
+                .worker_type(WorkerType::Decode)
+                .label("dp_size", "2")
+                .label("max_num_seqs", "64")
+                .discovered_labels(HashMap::from([
+                    ("dp_size".to_string(), "2".to_string()),
+                    ("max_num_seqs".to_string(), "64".to_string()),
+                ]))
+                .build(),
+        );
+        assert_eq!(reported_window_sum(&[grouped_vllm]), Some(128));
+
+        let operator_override: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://v2")
+                .worker_type(WorkerType::Decode)
+                .label("dp_size", "2")
+                .label("max_num_seqs", "80")
+                .discovered_labels(HashMap::from([("dp_size".to_string(), "2".to_string())]))
+                .build(),
+        );
+        assert_eq!(reported_window_sum(&[operator_override]), Some(80));
+
+        let attn_dp: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://s1")
+                .worker_type(WorkerType::Regular)
+                .label("dp_size", "8")
+                .label("enable_dp_attention", "true")
+                .label("attn_dp_size", "8")
+                .label("max_running_requests", "16384")
+                .discovered_labels(HashMap::from([
+                    ("dp_size".to_string(), "8".to_string()),
+                    ("enable_dp_attention".to_string(), "true".to_string()),
+                    ("attn_dp_size".to_string(), "8".to_string()),
+                    ("max_running_requests".to_string(), "16384".to_string()),
+                ]))
+                .build(),
+        );
+        assert_eq!(reported_window_sum(&[attn_dp]), Some(16384));
+
+        let replicas_of_attn_groups: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://s2")
+                .worker_type(WorkerType::Regular)
+                .label("dp_size", "2")
+                .label("attn_dp_size", "4")
+                .label("max_running_requests", "4096")
+                .discovered_labels(HashMap::from([
+                    ("dp_size".to_string(), "2".to_string()),
+                    ("attn_dp_size".to_string(), "4".to_string()),
+                    ("max_running_requests".to_string(), "4096".to_string()),
+                ]))
+                .build(),
+        );
+        assert_eq!(reported_window_sum(&[replicas_of_attn_groups]), Some(8192));
+
+        let mut zmq_spec = crate::worker::WorkerSpec::new("http://z2");
+        zmq_spec.dp_size = Some(4);
+        let zmq_group: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::from_spec(zmq_spec)
+                .worker_type(WorkerType::Regular)
+                .label("attn_dp_size", "4")
+                .label("max_num_seqs", "160")
+                .discovered_labels(HashMap::from([
+                    ("attn_dp_size".to_string(), "4".to_string()),
+                    ("max_num_seqs".to_string(), "160".to_string()),
+                ]))
+                .build(),
+        );
+        assert_eq!(reported_window_sum(&[zmq_group]), Some(160));
+
+        let rank0: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://v3@0")
+                .worker_type(WorkerType::Decode)
+                .dp_config(0, 2)
+                .label("dp_size", "2")
+                .label("max_num_seqs", "64")
+                .discovered_labels(HashMap::from([
+                    ("dp_size".to_string(), "2".to_string()),
+                    ("max_num_seqs".to_string(), "64".to_string()),
+                ]))
+                .build(),
+        );
+        let rank1: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://v3@1")
+                .worker_type(WorkerType::Decode)
+                .dp_config(1, 2)
+                .label("dp_size", "2")
+                .label("max_num_seqs", "64")
+                .discovered_labels(HashMap::from([
+                    ("dp_size".to_string(), "2".to_string()),
+                    ("max_num_seqs".to_string(), "64".to_string()),
+                ]))
+                .build(),
+        );
+        assert_eq!(reported_window_sum(&[rank0, rank1]), Some(128));
     }
 
     #[test]

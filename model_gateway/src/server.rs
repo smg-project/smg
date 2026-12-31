@@ -1416,6 +1416,13 @@ pub fn build_apps(
         app_state.context.worker_registry.clone(),
         app_state.context.rate_limiter.clone(),
     );
+    let rc = &app_state.context.router_config;
+    if rc.priority_scheduler_enabled
+        && matches!(admission_mode, middleware::scheduler::AdmissionMode::Legacy)
+    {
+        let limit = effective_max_concurrent_requests(rc.max_concurrent_requests).unwrap_or(0);
+        metrics::Metrics::set_admission_inflight_limit(limit);
+    }
 
     // Invariant: a request parked at admission keeps its body unread; bodies are collected only at
     // handler extraction, after a permit is granted.

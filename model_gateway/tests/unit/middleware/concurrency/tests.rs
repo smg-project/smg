@@ -411,7 +411,7 @@ async fn auto_bound_follows_join_leave_and_load_record_moves() {
     let registry = Arc::new(WorkerRegistry::new());
     let bucket = Arc::new(TokenBucket::new(4096, 0));
     let bound = AutoAdmissionBound::new(Arc::clone(&bucket), 4096);
-    bound.watch_workers(Arc::clone(&registry), None);
+    bound.watch_workers(Arc::clone(&registry));
 
     let w1 = ready_window_worker("http://w1:8000", None);
     let id1 = registry.register(Arc::clone(&w1)).expect("register w1");
@@ -463,25 +463,66 @@ async fn auto_bound_shares_across_gateways() {
         .register(ready_window_worker("http://w1:8000", Some(200)))
         .expect("register");
     let bucket = Arc::new(TokenBucket::new(4096, 0));
-    let (ctrl_tx, ctrl_rx) = watch::channel(2u32);
     let bound = AutoAdmissionBound::new(Arc::clone(&bucket), 4096);
-    bound.watch_workers(Arc::clone(&registry), Some(ctrl_rx));
+    bound.watch_workers(Arc::clone(&registry));
+    assert_eq!(bucket.available_tokens(), 180.0);
+
+    bound.set_gateways(NonZeroU32::new(2).unwrap());
     assert_eq!(bucket.available_tokens(), 90.0);
 
-    ctrl_tx.send(3).expect("send 3");
-    wait_for_tokens(&bucket, 60.0).await;
-
-    ctrl_tx.send(0).expect("send 0 ignored");
-    tokio::task::yield_now().await;
+    bound.set_gateways(NonZeroU32::new(3).unwrap());
     assert_eq!(bucket.available_tokens(), 60.0);
 
     bound.set_gateways(NonZeroU32::MAX);
     assert_eq!(bucket.available_tokens(), 1.0);
 
-    bound.update(|s| s.0 = Some(u64::MAX));
+    bound.update(|s| s.window_sum = Some(u64::MAX));
     let expected =
         usize::try_from((u128::from(u64::MAX) * 9) / (10 * u128::from(u32::MAX))).unwrap();
     assert_eq!(bucket.available_tokens(), expected as f64);
+}
+
+#[tokio::test]
+async fn auto_bound_keeps_host_fallback_on_multiple_models() {
+    use openai_protocol::model_card::ModelCard;
+
+    use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+
+    let named = |url: &str, model: &str, window: u16| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .status(WorkerStatus::Ready)
+                .model(ModelCard::new(model))
+                .label("max_running_requests", window.to_string())
+                .build(),
+        )
+    };
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let bucket = Arc::new(TokenBucket::new(4096, 0));
+    let bound = AutoAdmissionBound::new(Arc::clone(&bucket), 4096);
+    bound.watch_workers(Arc::clone(&registry));
+
+    registry
+        .register(named("http://a1:8000", "model-a", 100))
+        .expect("register a1");
+    wait_for_tokens(&bucket, 90.0).await;
+
+    let id_b = registry
+        .register(named("http://b1:8000", "model-b", 100))
+        .expect("register b1");
+    wait_for_tokens(&bucket, 4096.0).await;
+
+    registry.remove(&id_b);
+    wait_for_tokens(&bucket, 90.0).await;
+
+    let id_u = registry
+        .register(ready_window_worker("http://u1:8000", Some(100)))
+        .expect("register unknown");
+    wait_for_tokens(&bucket, 4096.0).await;
+
+    registry.remove(&id_u);
+    wait_for_tokens(&bucket, 90.0).await;
 }
 
 #[tokio::test]
@@ -489,7 +530,7 @@ async fn auto_bound_keeps_host_fallback_when_any_worker_reports_no_window() {
     let registry = Arc::new(WorkerRegistry::new());
     let bucket = Arc::new(TokenBucket::new(4096, 0));
     let bound = AutoAdmissionBound::new(Arc::clone(&bucket), 4096);
-    bound.watch_workers(Arc::clone(&registry), None);
+    bound.watch_workers(Arc::clone(&registry));
 
     registry
         .register(ready_window_worker("http://w1:8000", Some(100)))
@@ -541,15 +582,94 @@ fn stated_max_concurrent_requests_stays_fixed_and_zero_disables() {
             assert!(ctx.rate_limiter.is_none() && ctx.auto_bound.is_none());
             assert_metric_line(&handle.render(), "smg_admission_inflight_limit", "0");
 
+            let remote = RouterConfig {
+                grand_central: true,
+                grand_central_address: Some("127.0.0.1:9".to_owned()),
+                ..RouterConfig::default()
+            };
+            let ctx = AppContext::from_config(remote, 30, None, None)
+                .await
+                .expect("remote controller context");
+            assert!(ctx.auto_bound.is_none());
+        });
+    });
+
+    let priority_recorder = PrometheusBuilder::new().build_recorder();
+    let priority_handle = priority_recorder.handle();
+    metrics::with_local_recorder(&priority_recorder, || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let state_of = |context: Arc<AppContext>| {
+                Arc::new(AppState {
+                    secret_sources: Default::default(),
+                    secrets: None,
+                    router: Arc::new(Gateway::new(context.worker_registry.clone())),
+                    probe_state: ProbeState::new(context.inflight_tracker.clone()),
+                    context,
+                    admission_queue: None,
+                    gateway: None,
+                    mesh_handler: None,
+                    mesh_adapters: None,
+                })
+            };
             let mut priority = RouterConfig {
                 priority_scheduler_enabled: true,
                 ..RouterConfig::default()
             };
             priority.health_check.disable_health_check = true;
-            let ctx = AppContext::from_config(priority, 30, None, None)
-                .await
-                .expect("priority scheduler context");
+            let ctx = Arc::new(
+                AppContext::from_config(priority, 30, None, None)
+                    .await
+                    .expect("priority scheduler context"),
+            );
             assert!(ctx.auto_bound.is_none());
+            let _ = crate::server::build_app(
+                state_of(ctx),
+                crate::middleware::AuthConfig::new(None),
+                crate::middleware::AuthConfig::new(None),
+                None,
+                1024,
+                vec![],
+                vec![],
+            )
+            .expect("priority app");
+            assert!(
+                !priority_handle
+                    .render()
+                    .contains("smg_admission_inflight_limit"),
+                "priority mode must leave smg_admission_inflight_limit untouched"
+            );
+
+            let mut fallback = RouterConfig {
+                priority_scheduler_enabled: true,
+                max_concurrent_requests: 37,
+                priority_scheduler_config: Some("/nonexistent/priority-scheduler.yaml".to_owned()),
+                ..RouterConfig::default()
+            };
+            fallback.health_check.disable_health_check = true;
+            let ctx = Arc::new(
+                AppContext::from_config(fallback, 30, None, None)
+                    .await
+                    .expect("fallback context"),
+            );
+            let _ = crate::server::build_app(
+                state_of(ctx),
+                crate::middleware::AuthConfig::new(None),
+                crate::middleware::AuthConfig::new(None),
+                None,
+                1024,
+                vec![],
+                vec![],
+            )
+            .expect("fallback app");
+            assert_metric_line(
+                &priority_handle.render(),
+                "smg_admission_inflight_limit",
+                "37",
+            );
         });
     });
 }
@@ -620,16 +740,16 @@ bindings:
     let bucket = ctx.rate_limiter.as_ref().expect("rate limiter");
     let bound = ctx.auto_bound.as_ref().expect("auto bound");
     let fallback = bucket.available_tokens();
-    assert!(bound.state.lock().2);
+    assert!(bound.state.lock().spec_holds);
 
     ctx.worker_registry
         .register(ready_window_worker("http://w1:8000", Some(20)))
         .expect("register");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while bound.state.lock().0 != Some(20) && tokio::time::Instant::now() < deadline {
+    while bound.state.lock().window_sum != Some(20) && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert_eq!(bound.state.lock().0, Some(20));
+    assert_eq!(bound.state.lock().window_sum, Some(20));
     assert_eq!(bucket.available_tokens(), fallback);
 
     let staged = dir.path().join("staged.yaml");
@@ -640,7 +760,7 @@ bindings:
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(bucket.available_tokens(), 18.0);
-    assert!(!bound.state.lock().2);
+    assert!(!bound.state.lock().spec_holds);
 
     std::fs::write(&staged, HOLDING).expect("write holding spec again");
     std::fs::rename(&staged, &path).expect("swap back");
@@ -649,7 +769,7 @@ bindings:
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(bucket.available_tokens(), fallback);
-    assert!(bound.state.lock().2);
+    assert!(bound.state.lock().spec_holds);
 }
 
 #[tokio::test]

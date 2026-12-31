@@ -983,20 +983,23 @@ impl AppContextBuilder {
     }
 
     fn maybe_rate_limiter(mut self, config: &RouterConfig) -> Self {
+        let auto = config.max_concurrent_requests < 0
+            && !config.priority_scheduler_enabled
+            && config.grand_central_address.is_none();
         let capacity = match effective_max_concurrent_requests(config.max_concurrent_requests) {
             None => {
                 info!(
                     "Admission bound disabled (max_concurrent_requests = 0): in-flight requests are unbounded"
                 );
-                Metrics::set_admission_inflight_limit(0);
+                if !config.priority_scheduler_enabled {
+                    Metrics::set_admission_inflight_limit(0);
+                }
                 self.rate_limiter = None;
                 return self;
             }
-            Some(bound)
-                if config.max_concurrent_requests < 0 && !config.priority_scheduler_enabled =>
-            {
+            Some(bound) if auto => {
                 info!(
-                    "Admission bound: automatic, starting at {bound} in-flight requests (90% of healthy servers' max_running_requests shared across gateways when all report; fallback: {DEFAULT_INFLIGHT_PER_CORE} per core, at least {DEFAULT_INFLIGHT_FLOOR}; --max-concurrent-requests overrides it, 0 disables it)"
+                    "Admission bound: automatic, starting at {bound} in-flight requests (90% of single-model healthy servers' max_running_requests shared across gateways when all report; fallback: {DEFAULT_INFLIGHT_PER_CORE} per core, at least {DEFAULT_INFLIGHT_FLOOR}; --max-concurrent-requests overrides it, 0 disables it)"
                 );
                 bound
             }
@@ -1013,14 +1016,16 @@ impl AppContextBuilder {
                 bound
             }
         };
-        Metrics::set_admission_inflight_limit(capacity);
+        if !config.priority_scheduler_enabled {
+            Metrics::set_admission_inflight_limit(capacity);
+        }
         // No refill unless configured: the cap bounds standing concurrency, not admission rate.
         let rate_limit_tokens = config
             .rate_limit_tokens_per_second
             .filter(|&t| t > 0)
             .unwrap_or(0);
         let bucket = Arc::new(TokenBucket::new(capacity, rate_limit_tokens as usize));
-        if config.max_concurrent_requests < 0 && !config.priority_scheduler_enabled {
+        if auto {
             self.auto_bound = Some(AutoAdmissionBound::new(Arc::clone(&bucket), capacity));
         }
         self.rate_limiter = Some(bucket);
@@ -1029,11 +1034,7 @@ impl AppContextBuilder {
 
     fn with_auto_bound(self) -> Self {
         if let (Some(bound), Some(reg)) = (&self.auto_bound, &self.worker_registry) {
-            let ctrl = self
-                .worker_follower
-                .as_ref()
-                .and_then(|f| f.keeper.lock().as_ref().map(|k| k.link().gateways()));
-            bound.watch_workers(Arc::clone(reg), ctrl);
+            bound.watch_workers(Arc::clone(reg));
         }
         self
     }
@@ -1355,14 +1356,8 @@ impl AppContextBuilder {
             keeper.link().say_breaker_vetoes();
             policies.set_controller(keeper.under_controller(objects));
             let (policies, workers) = (Arc::clone(policies), Arc::clone(registry));
-            let bound = self.auto_bound.as_ref().map(Arc::downgrade);
             keeper.read_pushes(engine, stages, denied.into(), move |document, spec| {
-                let holds = spec_holds_requests(&document);
-                policies.put_pushed(engine, &workers, document, spec)?;
-                if let Some(bound) = bound.as_ref().and_then(std::sync::Weak::upgrade) {
-                    bound.set_spec_holds(holds);
-                }
-                Ok(())
+                policies.put_pushed(engine, &workers, document, spec)
             });
             let follower = ListFollower {
                 keeper: parking_lot::Mutex::new(Some(keeper)),

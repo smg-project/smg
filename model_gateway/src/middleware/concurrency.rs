@@ -21,7 +21,7 @@ use parking_lot::Mutex;
 use pin_project_lite::pin_project;
 use smg_worker::load::capacity::WorkerCapacity;
 use tokio::{
-    sync::{watch, OwnedSemaphorePermit, Semaphore},
+    sync::{OwnedSemaphorePermit, Semaphore},
     time::error::Elapsed,
 };
 use tower::{Layer, Service};
@@ -41,7 +41,12 @@ use crate::{
     server::AppState,
 };
 
-type BoundInputs = (Option<u64>, NonZeroU32, bool, usize);
+struct BoundInputs {
+    window_sum: Option<u64>,
+    gateways: NonZeroU32,
+    spec_holds: bool,
+    applied: usize,
+}
 
 /// Keeps `TokenBucket` and `smg_admission_inflight_limit` aligned with server windows.
 pub(crate) struct AutoAdmissionBound {
@@ -56,69 +61,52 @@ impl AutoAdmissionBound {
         Arc::new(Self {
             bucket,
             fallback,
-            state: Mutex::new((None, NonZeroU32::MIN, false, fallback)),
+            state: Mutex::new(BoundInputs {
+                window_sum: None,
+                gateways: NonZeroU32::MIN,
+                spec_holds: false,
+                applied: fallback,
+            }),
             capacity: OnceLock::new(),
         })
     }
 
-    pub(crate) fn watch_workers(
-        self: &Arc<Self>,
-        registry: Arc<WorkerRegistry>,
-        ctrl_gateways: Option<watch::Receiver<u32>>,
-    ) {
-        if let Some(mut rx) = ctrl_gateways {
-            if let Some(n) = NonZeroU32::new(*rx.borrow_and_update()) {
-                self.set_gateways(n);
-            }
-            let weak = Arc::downgrade(self);
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "exits on receiver close or Weak drop"
-            )]
-            tokio::spawn(async move {
-                while rx.changed().await.is_ok() {
-                    let Some(this) = weak.upgrade() else { break };
-                    if let Some(n) = NonZeroU32::new(*rx.borrow_and_update()) {
-                        this.set_gateways(n);
-                    }
-                }
-            });
-        }
+    pub(crate) fn watch_workers(self: &Arc<Self>, registry: Arc<WorkerRegistry>) {
         let weak = Arc::downgrade(self);
         let cap = WorkerCapacity::spawn_windows(registry, move |sum| {
             if let Some(this) = weak.upgrade() {
-                this.update(|s| s.0 = sum);
+                this.update(|s| s.window_sum = sum);
             }
         });
         let _ = self.capacity.set(cap);
     }
 
     pub(crate) fn set_gateways(&self, gateways: NonZeroU32) {
-        self.update(|s| s.1 = gateways);
+        self.update(|s| s.gateways = gateways);
     }
 
     pub(crate) fn set_spec_holds(&self, spec_holds: bool) {
-        self.update(|s| s.2 = spec_holds);
+        self.update(|s| s.spec_holds = spec_holds);
     }
 
     fn update(&self, mutate: impl FnOnce(&mut BoundInputs)) {
         let (old, next, sum, gateways) = {
             let mut s = self.state.lock();
             mutate(&mut s);
-            let next = match s.0 {
-                Some(sum) if !s.2 && sum > 0 => {
-                    usize::try_from(((u128::from(sum) * 9) / (10 * u128::from(s.1.get()))).max(1))
-                        .unwrap_or(usize::MAX)
-                }
+            let next = match s.window_sum {
+                Some(sum) if !s.spec_holds && sum > 0 => usize::try_from(
+                    ((u128::from(sum) * 9) / (10 * u128::from(s.gateways.get()))).max(1),
+                )
+                .unwrap_or(usize::MAX),
                 _ => self.fallback,
             };
-            if next == s.3 {
+            if next == s.applied {
                 return;
             }
-            let old = std::mem::replace(&mut s.3, next);
+            let old = std::mem::replace(&mut s.applied, next);
             self.bucket.set_capacity(next);
             Metrics::set_admission_inflight_limit(next);
-            (old, next, s.0, s.1.get())
+            (old, next, s.window_sum, s.gateways.get())
         };
         info!(old, new = next, reported_window_sum = ?sum, gateways, "Admission bound updated");
     }
