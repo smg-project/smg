@@ -2848,6 +2848,7 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
 - A request whose model stays `unknown` before placement gets no copy, and counts as `unjudged`.
   That holds for `/generate` without `model` on a multi-model or untagged fleet, and for an alias to `unknown`.
   Under a `shadow` without `labels`, only a set of untagged workers counts it.
+  Nor is a request that names no model copied to a shadow worker that serves another model too.
 
 - Embeddings, rerank, classify, Responses, decisions, `/v1/systemone` and token counts get none, and neither does a request of an `InferencePool`.
   Each is counted.

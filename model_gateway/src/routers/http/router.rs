@@ -1404,6 +1404,7 @@ impl Router {
                     return copies.send(sets, binding, held, policies, slot, || {
                         harmless.then(|| RequestCopy {
                             model: served.to_owned(),
+                            names_model: request.get_model().is_some_and(|m| m != UNKNOWN_MODEL_ID),
                             route: attempt.route,
                             headers: inputs.headers.cloned().unwrap_or_default(),
                             body: body.clone(),

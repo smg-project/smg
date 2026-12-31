@@ -131,6 +131,8 @@ pub(crate) struct Copies {
 
 pub(crate) struct RequestCopy {
     pub(crate) model: String,
+    /// Whether the body names it. If not, a worker of several models would choose one.
+    pub(crate) names_model: bool,
     pub(crate) route: &'static str,
     pub(crate) headers: HeaderMap,
     pub(crate) body: Bytes,
@@ -239,8 +241,8 @@ impl Copies {
     pub(crate) fn clear_cache(&self, worker_urls: &[String]) {
         let sets: Vec<_> = self.sets.read().values().copied().collect();
         for (engine, trees) in sets.iter().filter_map(|set| set.engine.get()?.as_ref()) {
-            engine.forget_prefixes(worker_urls);
             if let Some(trees) = trees.get() {
+                engine.forget_prefixes(worker_urls);
                 trees.forget_workers(worker_urls);
             }
         }
@@ -378,6 +380,9 @@ impl RequestCopy {
         let worker = placed.worker();
         if worker.mutates_request() {
             return Err("worker_edit");
+        }
+        if !self.names_model && worker.any_model(&mut |card| card.id != self.model) {
+            return Err("unjudged");
         }
         if !basic::is_tls_policy_current(worker.as_ref()) {
             return Err("stale_tls");

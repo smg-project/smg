@@ -1282,6 +1282,7 @@ fn an_unsent_copy_cancelled_before_send_records_no_worker_request() {
 fn copy_for(model: &str) -> RequestCopy {
     RequestCopy {
         model: model.to_owned(),
+        names_model: true,
         route: "/v1/chat/completions",
         headers: HeaderMap::new(),
         body: Bytes::from_static(b"{}"),
@@ -1480,6 +1481,38 @@ fn a_model_less_generate_is_copied_when_one_model_is_served() {
             mirror_answer("shadow", "ok", 1)
         ]
     );
+}
+
+#[test]
+fn a_model_less_generate_is_copied_to_each_set_but_to_no_worker_of_several_models() {
+    let page = page_of(async {
+        let [live, new, wide] = [(); 3].map(|()| stub(Does::Answers));
+        let (live, new, wide) = (live.await, new.await, wide.await);
+        let router = named_sets(&live, &[("new", &new)]);
+        let both = built(&wide.url, "live").models(vec![ModelCard::new("n"), ModelCard::new("m")]);
+        let both = both.label(SHADOW_LABEL, "wide").build();
+        router.worker_registry.register(Arc::new(both));
+        let request: GenerateRequest =
+            serde_json::from_value(json!({ "text": "hello" })).expect("a generate request");
+        let answer = router
+            .route_typed_request(None, None, request, "/generate", UNKNOWN_MODEL_ID)
+            .await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        let _ = answer.into_body().collect().await.expect("live body");
+        let copies = copies_of(&router);
+        let ended = || ["new", "wide"].map(|name| free_of(copies, name).0) == [1024; 2];
+        until("both copies have ended", || new.seen() == 1 && ended()).await;
+        assert_eq!((live.seen(), wide.seen()), (1, 0));
+
+        let answer = answered(&router, &HeaderMap::new()).await;
+        assert_eq!(answer, (StatusCode::OK, whole()));
+        until("one that names m goes to both", || {
+            new.seen() + wide.seen() == 3
+        })
+        .await;
+    });
+    let row = r#"smg_mirror_dropped_total{binding="0",set="wide",reason="unjudged"} 1"#;
+    assert_eq!(dropped(&page), [row], "{page}");
 }
 
 #[test]
