@@ -1457,11 +1457,12 @@ impl MemoryStore {
     }
 
     #[cfg(feature = "controller")]
-    pub(crate) fn published_health<'a>(
+    pub(crate) fn published_health<'a, T>(
         &self,
         rows: impl IntoIterator<Item = &'a mut WorkerRow>,
         keep_status: impl Fn(&WorkerRow) -> bool,
-    ) -> Option<(u64, Position)> {
+        at_place: impl FnOnce(u64, Position) -> T,
+    ) -> Option<(u64, T)> {
         let workers = self.workers.lock();
         for row in rows {
             let (status, veto) = workers.rows.get(&row.id)?.health();
@@ -1470,7 +1471,7 @@ impl MemoryStore {
             }
             row.overloaded = veto;
         }
-        Some((workers.epoch, self.position()))
+        Some((workers.epoch, at_place(workers.epoch, self.position())))
     }
 
     pub(crate) fn told(&self) -> Told {

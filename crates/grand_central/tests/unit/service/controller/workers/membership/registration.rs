@@ -945,3 +945,130 @@ fn a_wait_ready_registration_after_a_same_term_restore_never_returns_an_unsigned
         "mid-call same-term restore must not adopt replacement head or take"
     );
 }
+
+#[test]
+fn a_wait_ready_restore_after_connect_never_rewinds_the_cursor_behind_ready() {
+    use crate::service::elector::Take;
+
+    let take_a = Take {
+        holder: "leader-a@10.0.0.1:30100".to_owned(),
+        stamp: 11,
+    };
+    let take_b = Take {
+        holder: "leader-b@10.0.0.2:30100".to_owned(),
+        stamp: 22,
+    };
+    let by = operator();
+    let wait_req = proto::RegisterWorkerRequest {
+        wait_ready: true,
+        ..ask(unchecked(URL), Mode::Add)
+    };
+
+    // Case 1: restore lands right after connect_row commits Ready at seq 3 (before published_health).
+    // Case 2: restore lands inside head() right after published_health reads Ready at seq 3.
+    for restore_in_head in [false, true] {
+        let (_, log, _) = journaled_from(&LeasePlace::Process, 0);
+        struct RestoresAfterConnect {
+            log: Arc<replication::Log>,
+            take_b: Take,
+            restore_in_head: bool,
+            connected: AtomicBool,
+            done: AtomicBool,
+        }
+        impl RestoresAfterConnect {
+            fn trigger(&self) {
+                if !self.done.swap(true, Ordering::Relaxed) {
+                    assert!(self.log.retire_lead(TERM, || true));
+                    self.log
+                        .restoring_as(Some(&(self.take_b.clone(), TERM)), || {
+                            self.log.restart(Position {
+                                seq: 40,
+                                term: TERM,
+                            })
+                        })
+                        .expect("same-term restore");
+                }
+            }
+        }
+        impl store::Journal for RestoresAfterConnect {
+            fn member(
+                &self,
+                at: Option<Position>,
+                term: Option<u64>,
+                epoch: u64,
+                change: store::MembershipChange,
+                row: Option<&WorkerRow>,
+                left: Option<&WorkerRow>,
+            ) -> bool {
+                self.log.member(at, term, epoch, change, row, left)
+            }
+            fn status(
+                &self,
+                at: Option<Position>,
+                term: Option<u64>,
+                epoch: u64,
+                id: WorkerId,
+                from: WorkerStatus,
+                to: WorkerStatus,
+                overloaded: bool,
+                models: Arc<[String]>,
+            ) -> bool {
+                let ok = self
+                    .log
+                    .status(at, term, epoch, id, from, to, overloaded, models);
+                self.connected.store(true, Ordering::Relaxed);
+                if !self.restore_in_head {
+                    self.trigger();
+                }
+                ok
+            }
+            fn generation(&self, at: Option<Position>, generation: u64) {
+                self.log.generation(at, generation);
+            }
+            fn term_rose(&self, term: u64) {
+                self.log.term_rose(term);
+            }
+            fn term_followed(&self, at: Position) {
+                self.log.term_followed(at);
+            }
+            fn head(&self) -> Position {
+                let head = self.log.head();
+                if self.restore_in_head && self.connected.load(Ordering::Relaxed) {
+                    self.trigger();
+                }
+                head
+            }
+            fn followed(&self) -> Option<u64> {
+                self.log.followed()
+            }
+            fn led(&self) -> Option<u64> {
+                self.log.led()
+            }
+            fn released(&self) {
+                self.log.released();
+            }
+            fn restart(&self, at: Position) -> bool {
+                self.log.restart(at).is_ok()
+            }
+        }
+        let journal = Arc::new(RestoresAfterConnect {
+            log: Arc::clone(&log),
+            take_b: take_b.clone(),
+            restore_in_head,
+            connected: AtomicBool::new(false),
+            done: AtomicBool::new(false),
+        });
+        let store = Arc::new(MemoryStore::journaled(journal).with_decision_slots(1));
+        MemoryStore::set_term(store.as_ref(), TERM);
+        log.note_take(TERM, None, false, take_a.clone());
+        let door_c = MembershipCalls::based(Arc::clone(&store), log, 0, holder(&store));
+        let refused = door_c
+            .register(&by, under(TERM), &wait_req)
+            .expect_err("restore after connect must not rewind cursor to seq 2 with Ready/epoch 2");
+        assert_eq!(
+            refused.code(),
+            Code::Unavailable,
+            "restore_in_head={restore_in_head}"
+        );
+    }
+}

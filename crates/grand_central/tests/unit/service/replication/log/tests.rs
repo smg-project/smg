@@ -1990,9 +1990,11 @@ fn writer_reports_lost_after_restart_or_term_eviction() {
     // A restart invalidates the pinned restart counter even for the same term, and a mismatched
     // reply position must return outer None rather than an unsigned Some(None).
     log.start_turn();
-    assert_eq!(log.note_reply(at(4, 2)), Some(at(4, 2)));
+    assert_eq!(log.note_reply(4, at(4, 2)), Some(at(4, 2)));
     log.restoring_as(Some(&(take_b, 2)), || log.restart(at(5, 2)))
         .expect("restarted");
+    assert_eq!(log.note_reply(5, at(5, 2)), None);
+    assert_eq!(log.note_reply(4, at(5, 2)), Some(at(4, 2)));
     assert_eq!(log.writer(restarts, 2, None), None);
     assert_eq!(log.writer(restarts, 2, Some(5)), None);
     assert_eq!(

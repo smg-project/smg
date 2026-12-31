@@ -296,6 +296,21 @@ impl Follower {
     /// An unsolicited copy invalidates the entire batch; otherwise the first event that fails
     /// leaves earlier events in place.
     pub(crate) fn apply(&self, batch: &proto::ReplicationBatch, now: Instant) -> Result<(), Halt> {
+        let stated = |by: &String, at| Take::stated(by.clone(), at, batch.term);
+        let take = if batch.acquired_term == batch.term {
+            stated(&batch.acquired_by, batch.acquired_at_micros)
+        } else {
+            batch.events.iter().find_map(|e| match &e.event {
+                Some(Sent::Membership(m)) => stated(&m.acquired_by, m.acquired_at_micros),
+                _ => None,
+            })
+        };
+        // Committed inside Log::follow under the log lock when a join or adoption lands.
+        self.log
+            .restoring_as(take.as_ref(), || self.apply_events(batch, now))
+    }
+
+    fn apply_events(&self, batch: &proto::ReplicationBatch, now: Instant) -> Result<(), Halt> {
         // No leader of this build sends a part with no word before it: the wire's guard alone.
         if batch.snapshot.is_some() {
             return Err(Halt::Unread(Refused {
@@ -312,15 +327,6 @@ impl Follower {
         {
             return Err(Halt::Unread(UNAPPLIED));
         }
-        let stated = |by: &String, at| Take::stated(by.clone(), at, batch.term);
-        let mut take = if batch.acquired_term == batch.term {
-            stated(&batch.acquired_by, batch.acquired_at_micros)
-        } else {
-            batch.events.iter().find_map(|e| match &e.event {
-                Some(Sent::Membership(m)) => stated(&m.acquired_by, m.acquired_at_micros),
-                _ => None,
-            })
-        };
         for (event, seq) in batch.events.iter().zip(batch.first_seq..) {
             let at = Position {
                 seq,
@@ -333,17 +339,13 @@ impl Follower {
                 // store's own.
                 Err(LogPositionLost) if matches!(event.event, Some(Sent::TermStart(_))) => {
                     self.log
-                        .restoring_as(take.take().as_ref(), || self.log.join(at))
+                        .join(at)
                         .map_err(|LogPositionLost| Halt::Lost(at))?;
                     self.store.follow_term(at);
                     continue;
                 }
                 Err(LogPositionLost) => return Err(Halt::Lost(at)),
             };
-            // Ahead of the event, so that no watch tells it without its take.
-            if let Some((t, _)) = take.take() {
-                self.log.note_take(at.term, None, true, t);
-            }
             match &event.event {
                 Some(Sent::Membership(told)) => {
                     let (epoch, change, row) =

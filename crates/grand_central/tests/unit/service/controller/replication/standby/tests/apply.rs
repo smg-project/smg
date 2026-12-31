@@ -608,6 +608,158 @@ fn applying_a_batch_notes_its_take_before_its_first_event_wakes_watchers_or_halt
 }
 
 #[test]
+fn a_failed_adoption_does_not_attribute_a_winning_local_term_to_the_remote_writer() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::{
+        service::elector::Take,
+        store::{Journal, MembershipChange},
+    };
+
+    let remote_take = Take {
+        holder: "remote-leader@10.0.0.1:30100".to_owned(),
+        stamp: 11,
+    };
+    let local_take = Take {
+        holder: "local-leader@10.0.0.2:30100".to_owned(),
+        stamp: 22,
+    };
+    let now = Instant::now();
+
+    // 1. A local election wins term 2 between adopt() and follow_term(): term_rose cancels
+    // adoption and notes local_take; the cancelled remote batch must never steal term 2's take.
+    let log = Arc::new(Log::new(64));
+    struct LocalTakeWins {
+        log: Arc<Log>,
+        local_take: Take,
+        won: AtomicBool,
+    }
+    impl Journal for LocalTakeWins {
+        fn member(
+            &self,
+            at: Option<Position>,
+            term: Option<u64>,
+            epoch: u64,
+            change: MembershipChange,
+            row: Option<&WorkerRow>,
+            left: Option<&WorkerRow>,
+        ) -> bool {
+            self.log.member(at, term, epoch, change, row, left)
+        }
+        fn status(
+            &self,
+            at: Option<Position>,
+            term: Option<u64>,
+            epoch: u64,
+            id: WorkerId,
+            from: WorkerStatus,
+            to: WorkerStatus,
+            overloaded: bool,
+            models: Arc<[String]>,
+        ) -> bool {
+            self.log
+                .status(at, term, epoch, id, from, to, overloaded, models)
+        }
+        fn generation(&self, at: Option<Position>, generation: u64) {
+            self.log.generation(at, generation);
+        }
+        fn term_rose(&self, term: u64) {
+            self.log.term_rose(term);
+        }
+        fn term_followed(&self, at: Position) {
+            if at.term == 2 && !self.won.swap(true, Ordering::Relaxed) {
+                self.log.term_rose(2);
+                self.log.note_take(2, None, false, self.local_take.clone());
+            }
+            self.log.term_followed(at);
+        }
+        fn head(&self) -> Position {
+            self.log.head()
+        }
+        fn followed(&self) -> Option<u64> {
+            self.log.followed()
+        }
+        fn led(&self) -> Option<u64> {
+            self.log.led()
+        }
+        fn released(&self) {
+            self.log.released();
+        }
+        fn restart(&self, at: Position) -> bool {
+            self.log.restart(at).is_ok()
+        }
+    }
+    let journal: Arc<dyn Journal> = Arc::new(LocalTakeWins {
+        log: Arc::clone(&log),
+        local_take: local_take.clone(),
+        won: AtomicBool::new(false),
+    });
+    let store = Arc::new(MemoryStore::journaled(journal));
+    let follower = applier(&(Arc::clone(&store), Arc::clone(&log)));
+    let term1 = proto::ReplicationBatch {
+        first_seq: 1,
+        term: 1,
+        events: vec![proto::ReplicationEvent {
+            event: Some(Sent::TermStart(proto::TermStart {})),
+        }],
+        head_seq: 1,
+        acquired_at_micros: remote_take.stamp,
+        acquired_by: remote_take.holder.clone(),
+        acquired_term: 1,
+        ..Default::default()
+    };
+    assert_eq!(follower.apply(&term1, now), Ok(()));
+
+    let competing_term2 = proto::ReplicationBatch {
+        first_seq: 2,
+        term: 2,
+        events: vec![proto::ReplicationEvent {
+            event: Some(Sent::TermStart(proto::TermStart {})),
+        }],
+        head_seq: 2,
+        acquired_at_micros: remote_take.stamp,
+        acquired_by: remote_take.holder.clone(),
+        acquired_term: 2,
+        ..Default::default()
+    };
+    assert_eq!(
+        follower.apply(&competing_term2, now),
+        Err(Halt::Lost(Position { seq: 2, term: 2 }))
+    );
+    let head = log.head();
+    assert_eq!(head, Position { seq: 2, term: 2 });
+    assert_eq!(
+        log.writer(0, 2, None),
+        Some(Some(local_take.clone())),
+        "winning local leader must keep its own take on term 2"
+    );
+    assert!(log.holds_of(head, Some(&local_take)));
+    assert!(
+        !log.holds_of(head, Some(&remote_take)),
+        "cancelled remote adoption must not allow remote_take cursors against local history"
+    );
+
+    // 2. An unread first event in a new term must discard the pending take without recording it.
+    let (_, follower2, (_, log2)) = pair();
+    assert_eq!(follower2.apply(&term1, now), Ok(()));
+    let unread_term2 = proto::ReplicationBatch {
+        first_seq: 2,
+        term: 2,
+        events: vec![proto::ReplicationEvent { event: None }],
+        head_seq: 2,
+        acquired_at_micros: remote_take.stamp,
+        acquired_by: remote_take.holder.clone(),
+        acquired_term: 2,
+        ..Default::default()
+    };
+    assert!(matches!(
+        follower2.apply(&unread_term2, now),
+        Err(Halt::Unread(_))
+    ));
+    assert_eq!(log2.writer(0, 2, None), Some(None));
+}
+
+#[test]
 #[ignore = "a measurement: run by name"]
 fn the_standbys_numbers() {
     use io::Write as _;

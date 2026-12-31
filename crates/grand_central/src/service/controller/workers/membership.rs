@@ -221,9 +221,8 @@ impl MembershipCalls {
     fn published(&self, mut row: WorkerRow) -> Result<(WorkerRow, u64, Position), Status> {
         let (epoch, at) = self
             .store
-            .published_health([&mut row], |_| false)
+            .published_health([&mut row], |_| false, |e, at| self.log.note_reply(e, at))
             .ok_or_else(moved)?;
-        let at = self.log.note_reply(at);
         let at = at.ok_or_else(|| Status::unavailable(LEADS_NO_TERM))?;
         Ok((row, epoch, at))
     }
@@ -871,11 +870,12 @@ impl MembershipCalls {
         }
         let (epoch, at) = self
             .store
-            .published_health(stood.iter_mut().flatten(), |row| {
-                !request.wait_ready && awaits_connect(row)
-            })
+            .published_health(
+                stood.iter_mut().flatten(),
+                |row| !request.wait_ready && awaits_connect(row),
+                |e, at| self.log.note_reply(e, at),
+            )
             .ok_or_else(moved)?;
-        let at = self.log.note_reply(at);
         let at = at.ok_or_else(|| Status::unavailable(LEADS_NO_TERM))?;
         let mut entries = laid.iter();
         let mut rows = Vec::with_capacity(wrote.len());
