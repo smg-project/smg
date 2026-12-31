@@ -34,7 +34,10 @@ use engine_zmq_client::{
             request::TokenSpeedRequestType, wire_carries_control_calls, TokenSpeedProtocol,
         },
         trtllm::TrtllmProtocol,
-        vllm::{request::EngineCoreRequest, sampling::EngineCoreSamplingParams, VllmProtocol},
+        vllm::{
+            request::EngineCoreRequest, sampling::EngineCoreSamplingParams, VllmLayout,
+            VllmProtocol,
+        },
         EngineLoad, EngineProtocol,
     },
     ConnectedEngine, EngineCount, HandshakeConfig, LoadSignal, StartupBudget,
@@ -731,6 +734,10 @@ impl ZmqEngineClient {
             .into());
         };
 
+        let handshake_config = handshake_config.into();
+        let launched = handshake_config.vllm_layout.clone();
+        let vllm_layout =
+            move |ready: &_| launched.as_ref().and_then(|launched| launched.of(ready));
         let transport = connect_handshake(
             handshake_address,
             handshake_config,
@@ -800,10 +807,13 @@ impl ZmqEngineClient {
         };
         let stop_id_caps = match dialect {
             ZmqDialect::Vllm => StopIdCaps::declared(transport.engines.iter().map(|engine| {
-                (
-                    engine.engine_id.engine_index(),
-                    engine.ready_response.vllm_version.as_str(),
-                )
+                let ready = &engine.ready_response;
+                let version = ready.vllm_version.as_str();
+                // A version that names another layout than the engine's tells no release.
+                let misnamed =
+                    vllm_layout(ready).is_some_and(|it| it != VllmLayout::of_release(version));
+                let version = if misnamed { "" } else { version };
+                (engine.engine_id.engine_index(), version)
             })),
             ZmqDialect::TokenSpeed | ZmqDialect::Sglang | ZmqDialect::Trtllm => {
                 StopIdCaps::default()
@@ -811,7 +821,10 @@ impl ZmqEngineClient {
         };
         let xgrammar_before_0_2_7 = xgrammar_before_0_2_7(dialect, &transport.engines);
         let backend = match dialect {
-            ZmqDialect::Vllm => ZmqBackend::Vllm(Arc::new(EngineCoreClient::new(transport))),
+            ZmqDialect::Vllm => ZmqBackend::Vllm(Arc::new(EngineCoreClient::with_layouts(
+                transport,
+                vllm_layout,
+            ))),
             ZmqDialect::TokenSpeed => ZmqBackend::TokenSpeed(Arc::new(
                 TokenSpeedClient::with_load_keys(transport, tokenspeed.ranks.load_keys()),
             )),

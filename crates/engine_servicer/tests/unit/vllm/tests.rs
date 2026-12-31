@@ -28,6 +28,7 @@ use engine_zmq_client::{
             request::{EngineCoreRequest, MmFeaturesPayload},
             stats::{PrefillStats, SchedulerStats},
             structured_outputs::{StructuredOutputBackend, StructuredOutputConstraint},
+            VllmLayout,
         },
     },
     EngineId,
@@ -286,12 +287,22 @@ async fn started(
     config: VllmServicerConfig,
     tokenizer: Option<Arc<dyn Tokenizer>>,
 ) -> Harness {
+    started_with(dir, handshake, config, tokenizer, ready_response()).await
+}
+
+async fn started_with(
+    dir: tempfile::TempDir,
+    handshake: String,
+    config: VllmServicerConfig,
+    tokenizer: Option<Arc<dyn Tokenizer>>,
+    ready: EngineCoreReadyResponse,
+) -> Harness {
     let server = match tokenizer {
         Some(tokenizer) => VllmServicerServer::start_with_tokenizer(config, tokenizer),
         None => VllmServicerServer::start(config),
     }
     .expect("servicer starts");
-    let engine = connect_to_frontend(&handshake, EngineId::from_engine_index(0), ready_response())
+    let engine = connect_to_frontend(&handshake, EngineId::from_engine_index(0), ready)
         .await
         .expect("mock engine handshake");
     wait_until(|| server.engine_ready()).await;
@@ -734,6 +745,86 @@ async fn health_gates_on_the_engine_link_and_the_drain_flag() {
 
     server.stop(Duration::from_secs(5)).expect("clean stop");
     assert!(!server.running());
+}
+
+async fn launched_harness(launched: Option<(&str, VllmLayout)>, reported: &str) -> Harness {
+    // These builds are held to the stop-id cap, whose value the servicer reads from the shell.
+    std::env::remove_var("VLLM_MAX_STOP_TOKEN_IDS");
+    let dir = tempfile::tempdir().unwrap();
+    let handshake = handshake_address(dir.path());
+    let model = VllmModelInfo {
+        engine_layout: launched.map(|(version, layout)| LaunchedLayout {
+            version: version.to_string(),
+            layout,
+        }),
+        ..model_info()
+    };
+    let config = config(dir.path(), &handshake, model);
+    let ready = EngineCoreReadyResponse {
+        vllm_version: reported.to_string(),
+        ..default_ready_response()
+    };
+    started_with(dir, handshake, config, None, ready).await
+}
+
+const UNTAGGED: &str = "0.9.0.dev12+g0123abcde";
+
+/// The prompt is the second field of the positional add-request: a list of ids, or the
+/// `(dtype, shape, data)` triple an engine that decodes an array takes.
+#[tokio::test]
+async fn the_launchers_layout_frames_the_prompt_of_its_own_build() {
+    for (launched, reported, array) in [
+        (Some(("dev", VllmLayout::TokenArray)), "dev", true),
+        (Some((UNTAGGED, VllmLayout::PackedLogprobs)), UNTAGGED, true),
+        // A rank another host started, of another release than the launcher's.
+        (Some(("0.33.2", VllmLayout::TokenList)), "0.34.0", true),
+        (
+            Some((UNTAGGED, VllmLayout::PackedLogprobs)),
+            "0.33.2",
+            false,
+        ),
+        (None, "0.34.0", true),
+        (None, "dev", false),
+    ] {
+        let mut h = launched_harness(launched, reported).await;
+        let _stream = h
+            .client
+            .generate(generate_request("layout", true, Vec::new()))
+            .await
+            .expect("generate");
+        let frames = h.engine_in.recv_frames().await.expect("add frames");
+        let rmpv::Value::Array(fields) =
+            rmpv::decode::read_value(&mut &frames[1][..]).expect("add payload")
+        else {
+            panic!("the add-request is positional");
+        };
+        let prompt = fields[1].as_array().expect("a prompt");
+        assert_eq!(prompt.len(), 3, "{launched:?} {reported}");
+        assert_eq!(prompt[0].is_str(), array, "{launched:?} {reported}");
+        h.server.stop(Duration::from_secs(5)).expect("clean stop");
+    }
+}
+
+#[tokio::test]
+async fn an_untagged_builds_packed_logprobs_are_read() {
+    // Token 7 at logprob -0.5 and rank 1, finished by length, as vLLM 0.36 lays out a batch.
+    const REPLY: &[u8] = b"\x9a\0\x91\x95\xa6packed\x91\x07\xc0\xc0\x01\xc0\xcb\0\0\0\0\0\0\0\0\
+        \xc0\x91\xa6packed\xc0\xc0\xc0\x94\x93\xa3<i4\x92\x01\x01\xd6\x03\x07\0\0\0\
+        \x93\xa3<f4\x92\x01\x01\xd6\x03\0\0\0\xbf\x93\xa3<i4\x91\x01\xd6\x03\x01\0\0\0\x91\0";
+
+    let launched = Some((UNTAGGED, VllmLayout::PackedLogprobs));
+    let mut h = launched_harness(launched, UNTAGGED).await;
+    let mut request = generate_request("packed", false, Vec::new());
+    request.sampling_params.as_mut().unwrap().logprobs = Some(1);
+    let mut stream = h.client.generate(request).await.unwrap().into_inner();
+    h.engine_in.recv_frames().await.expect("add frames");
+    let reply = vec![Bytes::from_static(REPLY)];
+    h.engine_out.send_frames(reply).await.unwrap();
+
+    let done = complete(stream.message().bounded().await.unwrap().unwrap());
+    assert_eq!(done.output_ids, [7]);
+    assert_eq!(done.finish_reason, "length");
+    assert_eq!(done.output_logprobs.unwrap().token_logprobs, [-0.5]);
 }
 
 #[tokio::test]

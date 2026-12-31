@@ -26,13 +26,13 @@ use engine_servicer::{
         EncoderPayload, EncoderServer, ShmGuard,
     },
     BoxFuture, EncodeDispatchErrorSink, EncodeDispatchOutcome, EncodeDispatchRequest, EncodeFuture,
-    EncodeMediaRefs, EncodeRelease, EncodeTransport, EncoderDispatchErrorReq, MediaError,
-    MediaFeatures, MediaProcessor, MediaRefItem, MediaRequest, OpaqueValue, ProcessedMedia,
-    ServicerConfig, ServicerError, SglangEncodeDispatcher, SglangMediaProcessor, SglangModelInfo,
-    SglangServicerConfig, SglangServicerServer, TokenSpeedModelInfo, TokenSpeedServicerConfig,
-    TokenSpeedServicerServer, TrtllmModelInfo, TrtllmServicerConfig, TrtllmServicerServer,
-    VllmModelInfo, VllmServicerConfig, VllmServicerServer, ALL_MODALITIES,
-    DEFAULT_ENGINE_PREFILL_TOKENS_PER_SEC, DEFAULT_ENGINE_SILENCE_TIMEOUT,
+    EncodeMediaRefs, EncodeRelease, EncodeTransport, EncoderDispatchErrorReq, LaunchedLayout,
+    MediaError, MediaFeatures, MediaProcessor, MediaRefItem, MediaRequest, OpaqueValue,
+    ProcessedMedia, ServicerConfig, ServicerError, SglangEncodeDispatcher, SglangMediaProcessor,
+    SglangModelInfo, SglangServicerConfig, SglangServicerServer, TokenSpeedModelInfo,
+    TokenSpeedServicerConfig, TokenSpeedServicerServer, TrtllmModelInfo, TrtllmServicerConfig,
+    TrtllmServicerServer, VllmLayout, VllmModelInfo, VllmServicerConfig, VllmServicerServer,
+    ALL_MODALITIES, DEFAULT_ENGINE_PREFILL_TOKENS_PER_SEC, DEFAULT_ENGINE_SILENCE_TIMEOUT,
     DEFAULT_ENGINE_STARTUP_CEILING, DEFAULT_ENGINE_STARTUP_TIMEOUT, PIXEL_MODALITIES,
 };
 use llm_multimodal::{
@@ -1090,6 +1090,7 @@ impl PyVllmGrpcServer {
         metrics_bind_address = None,
         warmup_nonce = None,
         otlp_traces_endpoint = None,
+        engine_layout = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn new(
@@ -1153,7 +1154,16 @@ impl PyVllmGrpcServer {
         metrics_bind_address: Option<String>,
         warmup_nonce: Option<String>,
         otlp_traces_endpoint: Option<String>,
+        engine_layout: Option<(String, String)>,
     ) -> PyResult<Self> {
+        let engine_layout = engine_layout
+            .map(|(version, name)| {
+                let layout = VllmLayout::from_name(&name).ok_or_else(|| {
+                    PyValueError::new_err(format!("engine_layout {name:?} is not a known layout"))
+                })?;
+                Ok::<_, PyErr>(LaunchedLayout { version, layout })
+            })
+            .transpose()?;
         if media_processor.is_some() && smg_media_processor.is_some() {
             return Err(PyValueError::new_err(
                 "media_processor (the Python processors) and smg_media_processor (smg's \
@@ -1214,6 +1224,7 @@ impl PyVllmGrpcServer {
             structural_tag_vocabulary,
             log_stats,
             otlp_traces_endpoint,
+            engine_layout,
         };
         let servicer = ServicerConfig {
             bind_address,

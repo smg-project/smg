@@ -735,6 +735,66 @@ def test_server_extras_count_the_leaders_ranks_only_to_a_binding_that_takes_it(
         assert extras.get("data_parallel_size_local") == told, binding
 
 
+def _engine_types(monkeypatch, prompt_token_ids: object, **outputs: object) -> None:
+    request = type(
+        "EngineCoreRequest", (), {"__annotations__": {"prompt_token_ids": prompt_token_ids}}
+    )
+    replies = type("EngineCoreOutputs", (), {"__annotations__": {"outputs": list, **outputs}})
+    _install(monkeypatch, "vllm.v1.engine", EngineCoreRequest=request, EngineCoreOutputs=replies)
+    _install(monkeypatch, "vllm.version", __version__="0.1.dev1+gabc")
+
+
+def test_engine_layout_is_read_off_the_engines_message_types(monkeypatch, caplog):
+    np = pytest.importorskip("numpy")
+    for prompt, outputs, layout in (
+        (list[int] | None, {}, "token_list"),
+        (list[int], {}, "token_list"),
+        (np.ndarray | None, {}, "token_array"),
+        (np.ndarray | None, {"packed_logprobs": object}, "packed_logprobs"),
+        # No layout packs logprobs beside a list of prompt ids.
+        (list[int] | None, {"packed_logprobs": object}, "token_list"),
+    ):
+        _engine_types(monkeypatch, prompt, **outputs)
+        assert rust.engine_layout() == ("0.1.dev1+gabc", layout), (prompt, outputs)
+    # Types in a module that postpones its annotations, with an inherited field.
+    engine = _install(monkeypatch, "vllm.v1.engine")
+    exec(  # noqa: S102
+        "from __future__ import annotations\n"
+        "import numpy as np\n"
+        "class Base:\n    prompt_token_ids: np.ndarray | None\n"
+        "class EngineCoreRequest(Base):\n    request_id: str\n"
+        "class EngineCoreOutputs:\n    packed_logprobs: tuple | None\n",
+        engine.__dict__,
+    )
+    assert rust.engine_layout() == ("0.1.dev1+gabc", "packed_logprobs")
+    assert not caplog.records
+
+    _engine_types(monkeypatch, bytes | None)
+    assert rust.engine_layout() is None
+    assert "going by its version" in caplog.text
+    caplog.clear()
+    monkeypatch.setitem(sys.modules, "vllm.v1.engine", None)
+    assert rust.engine_layout() is None
+    assert "Cannot read the engine's message types" in caplog.text
+
+
+def test_facts_name_the_engine_layout_only_to_a_binding_that_takes_it(monkeypatch):
+    _stub_engine_core_launch(monkeypatch, _parallel())
+    layout = ("0.34.0", "token_array")
+    monkeypatch.setattr(rust, "engine_layout", lambda: layout)
+
+    class OlderBinding:
+        def __init__(self, *, bind_address): ...
+
+    class Binding:
+        def __init__(self, *, bind_address, engine_layout=None): ...
+
+    args = argparse.Namespace(model="org/m", host=None, port=50051)
+    for binding, told in ((OlderBinding, None), (Binding, layout)):
+        _install_fake_servicer(monkeypatch, binding)
+        assert rust.VllmLauncher().facts(args).get("engine_layout") == told, binding
+
+
 def test_model_info_advertises_device_side_normalization():
     assert rust.model_info_from_config(_config())["mm_device_do_normalize"] is False
     config = _config(

@@ -1,15 +1,20 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use engine_zmq_client::{
-    mock_engine::{default_ready_response, sglang_ready_response, EngineInbound, MockEngine},
+    mock_engine::{
+        connect_to_frontend, default_ready_response, sglang_ready_response, EngineInbound,
+        MockEngine,
+    },
     protocol::{
         handshake::EngineCoreReadyResponse,
         vllm::{
             logprobs::{Logprobs, PositionLogprobs, TokenLogprob},
             output::{EngineCoreOutputs, RequestBatchOutputs},
             request::EngineCoreRequestType,
+            LaunchedLayout, VllmLayout,
         },
     },
+    EngineId, HandshakeConfig,
 };
 use llm_tokenizer::{mock::MockTokenizer, traits::Tokenizer};
 use openai_protocol::worker::RuntimeType;
@@ -22,6 +27,7 @@ use crate::{
         connected_pair, connected_pair_declaring, connected_pair_declaring_in,
         two_logprob_chunks_then_the_complete,
     },
+    ZmqEngineClient,
 };
 
 fn batch(
@@ -2460,6 +2466,37 @@ async fn only_a_vllm_connection_is_held_to_the_stop_id_cap() {
         let (client, _engine, _dir) = connected_pair_declaring(runtime, ready).await;
         assert_eq!(client.stop_token_ids_capped(), capped, "{version}");
     }
+}
+
+#[tokio::test]
+async fn a_build_whose_version_names_another_layout_is_held_to_the_stop_id_cap() {
+    let version = "0.9.0.dev12+g0123abcde";
+    let dir = tempfile::tempdir().unwrap();
+    let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+    let (handshake, input, output) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+    let mut config = HandshakeConfig::from(1);
+    config.vllm_layout = Some(LaunchedLayout {
+        version: version.to_string(),
+        layout: VllmLayout::PackedLogprobs,
+    });
+    let (client, _engine) = tokio::join!(
+        ZmqEngineClient::connect(
+            &handshake,
+            &input,
+            &output,
+            config,
+            "m".to_string(),
+            EosTokenIds::default(),
+            RuntimeType::Vllm,
+            Duration::from_secs(10),
+        ),
+        connect_to_frontend(
+            &handshake,
+            EngineId::from_engine_index(0),
+            ready_of(version)
+        ),
+    );
+    assert!(client.unwrap().stop_token_ids_capped());
 }
 
 fn ready_of(vllm_version: &str) -> EngineCoreReadyResponse {

@@ -42,9 +42,10 @@ use crate::{
     error::{Error, Result},
     load_signal::LoadSignal,
     protocol::{
-        cache_hits::CacheHits, kv_transfer::KvTransferStats, sglang::SglangProtocol,
-        tokenspeed::TokenSpeedProtocol, trtllm::TrtllmProtocol, vllm::VllmProtocol, EngineBatch,
-        EngineLoad, EngineOutput, EngineProtocol, UtilityReply, WaveEvent,
+        cache_hits::CacheHits, handshake::EngineCoreReadyResponse, kv_transfer::KvTransferStats,
+        sglang::SglangProtocol, tokenspeed::TokenSpeedProtocol, trtllm::TrtllmProtocol,
+        vllm::VllmProtocol, EngineBatch, EngineLoad, EngineOutput, EngineProtocol, UtilityReply,
+        WaveEvent,
     },
     transport::{
         run_output_loop_stamped, send_message, ConnectedEngine, ConnectedTransport, EngineId,
@@ -1854,10 +1855,22 @@ impl<P: EngineProtocol> Client<P> {
     /// Build a client over a connected transport, spawning the input writer, the output loop and
     /// the dispatcher.
     pub fn new(transport: ConnectedTransport) -> Self {
-        Self::build(transport, None)
+        Self::build(transport, None, |_| None)
     }
 
-    fn build(transport: ConnectedTransport, admitted_load_keys: Option<HashSet<u32>>) -> Self {
+    /// [`Client::new`], with the layout `known` names for an engine in place of the declared one.
+    pub fn with_layouts(
+        transport: ConnectedTransport,
+        known: impl Fn(&EngineCoreReadyResponse) -> Option<P::Layout>,
+    ) -> Self {
+        Self::build(transport, None, known)
+    }
+
+    fn build(
+        transport: ConnectedTransport,
+        admitted_load_keys: Option<HashSet<u32>>,
+        known: impl Fn(&EngineCoreReadyResponse) -> Option<P::Layout>,
+    ) -> Self {
         let ConnectedTransport {
             engines,
             input_send,
@@ -1875,12 +1888,12 @@ impl<P: EngineProtocol> Client<P> {
         let engine_layouts: Vec<P::Layout> = engines
             .iter()
             .map(|engine| {
-                let layout = P::read_layout(&engine.ready_response);
-                info!(
-                    engine_id = ?engine.engine_id,
-                    ?layout,
-                    "engine's wire layout declared at the handshake"
-                );
+                let declared = P::read_layout(&engine.ready_response);
+                let (layout, source) = match known(&engine.ready_response) {
+                    Some(known) => (known, "launcher"),
+                    None => (declared, "handshake"),
+                };
+                info!(engine_id = ?engine.engine_id, ?layout, source, "engine's wire layout");
                 layout
             })
             .collect();
@@ -2531,7 +2544,7 @@ impl Client<TokenSpeedProtocol> {
     /// As [`Self::new`], storing load, KV-transfer and cache-hit reports (and waking
     /// [`Self::load_updates`]) only for `keys`; request cleanup still follows the engine index.
     pub fn with_load_keys(transport: ConnectedTransport, keys: HashSet<u32>) -> Self {
-        Self::build(transport, Some(keys))
+        Self::build(transport, Some(keys), |_| None)
     }
 
     /// Submit a generation tagged with `session_id` as its cache owner.

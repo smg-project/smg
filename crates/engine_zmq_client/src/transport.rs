@@ -26,6 +26,7 @@ use crate::{
         handshake::{
             EngineCoreReadyResponse, HandshakeAddresses, HandshakeInitMessage, ReadyMessage,
         },
+        vllm::LaunchedLayout,
         EngineBatch, EngineProtocol,
     },
     startup::{StartupBudget, StartupClock},
@@ -196,12 +197,15 @@ impl From<usize> for EngineCount {
     }
 }
 
-/// Engine count and optional leader-owned values delivered to every engine in `INIT`.
+/// Engine count, optional leader-owned values delivered to every engine in `INIT`, and what the
+/// client keeps for itself.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HandshakeConfig {
     pub engine_count: EngineCount,
     /// Empty for same-host or independent-DP launches.
     pub parallel_config: BTreeMap<String, crate::codec::OpaqueValue>,
+    /// Used in place of the layout the version names. Not sent to the engine.
+    pub vllm_layout: Option<LaunchedLayout>,
 }
 
 impl<T: Into<EngineCount>> From<T> for HandshakeConfig {
@@ -209,6 +213,7 @@ impl<T: Into<EngineCount>> From<T> for HandshakeConfig {
         Self {
             engine_count: count.into(),
             parallel_config: BTreeMap::new(),
+            vllm_layout: None,
         }
     }
 }
@@ -1014,6 +1019,7 @@ mod tests {
         let config = HandshakeConfig {
             engine_count: EngineCount::Exactly(2),
             parallel_config: parallel_config.clone(),
+            vllm_layout: None,
         };
         let engines = async {
             let first = hello(&handshake, EngineId::from_engine_index(0)).await?;
