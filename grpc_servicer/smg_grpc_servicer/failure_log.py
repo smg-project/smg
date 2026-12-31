@@ -25,9 +25,11 @@ def log_failure(
     from ERROR up or with `stack` their stacks. The text is logged at DEBUG."""
     chain = list(raised_from(exc))
     classes = " from ".join(type(raised).__name__ for raised in chain)
-    statuses = (getattr(raised, "status", None) for raised in chain)
-    if status := next((status for status in statuses if isinstance(status, int)), None):
-        classes += f" (HTTP status {status})"
+    for raised in chain:
+        with contextlib.suppress(Exception):  # a `status` property can raise
+            if isinstance(raised.status, int) and 100 <= raised.status <= 599:
+                classes += f" (HTTP status {raised.status})"
+                break
     stacks = ""
     if stack or level >= logging.ERROR:
         stacks = "".join(

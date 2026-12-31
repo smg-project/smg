@@ -44,9 +44,10 @@ def test_an_error_line_keeps_the_stacks_of_the_exception_and_of_its_cause(caplog
     assert "in the_engine" in shown and shown.count("Traceback") == 2
 
 
-def test_an_exception_whose_text_cannot_be_read_still_gets_its_line(caplog):
+def test_an_exception_that_cannot_be_read_still_gets_its_line(caplog):
     class Unreadable(Exception):
         __str__ = None
+        status = property(len)
 
     log_failure(logging.getLogger(), logging.WARNING, "Request failed", exc=Unreadable())
     assert "Request failed: Unreadable, message of ? characters" in caplog.text
