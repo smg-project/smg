@@ -2524,78 +2524,56 @@ async fn http_generate_ignores_top_level_n_beside_sampling_params_n() -> anyhow:
     Ok(())
 }
 
-struct ChildGuard(std::process::Child);
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-static SUBPROCESS_BIND: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-fn free_ports<const N: usize>() -> anyhow::Result<[u16; N]> {
-    let mut listeners = Vec::with_capacity(N);
-    let mut ports = [0u16; N];
-    for slot in &mut ports {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").context("bind a free port")?;
-        *slot = listener.local_addr().context("listener address")?.port();
-        listeners.push(listener);
-    }
-    drop(listeners);
-    Ok(ports)
+async fn http_admin_ready(http: &reqwest::Client, http_port: u16, admin_port: u16) -> bool {
+    let h = http
+        .get(format!("http://127.0.0.1:{http_port}/health"))
+        .send()
+        .await;
+    let a = http
+        .get(format!(
+            "http://127.0.0.1:{admin_port}/admin/script/http:{http_port}"
+        ))
+        .send()
+        .await;
+    matches!((h, a), (Ok(hr), Ok(ar)) if hr.status().is_success() && ar.status().is_success())
 }
 
 #[tokio::test]
 async fn http_generate_batch_refusal_follows_live_script_sources() -> anyhow::Result<()> {
-    let bind_guard = SUBPROCESS_BIND.lock().await;
-    let [http_port, admin_port] = free_ports()?;
-    let _child = ChildGuard(
-        Command::new(env!("CARGO_BIN_EXE_mock-worker"))
-            .args([
+    let http = common::http_client();
+    let (_child, [http_port, admin_port], ()) = common::start_mock_on_ports_async(
+        env!("CARGO_BIN_EXE_mock-worker"),
+        common::MAX_BIND_ATTEMPTS,
+        Duration::from_secs(10),
+        common::free_ports,
+        |&[h, a]| {
+            [
                 "--http-base-port",
-                &http_port.to_string(),
+                &h.to_string(),
                 "--http-count",
                 "1",
                 "--grpc-count",
                 "0",
                 "--admin-port",
-                &admin_port.to_string(),
+                &a.to_string(),
                 "--model",
                 MODEL,
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("spawn mock-worker")?,
-    );
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+        },
+        |&[h, a]| {
+            let http = http.clone();
+            async move { http_admin_ready(&http, h, a).await.then_some(()) }
+        },
+    )
+    .await
+    .context("mock-worker did not become ready")?;
 
-    let http = common::http_client();
     let base = format!("http://127.0.0.1:{http_port}");
     let worker = format!("http:{http_port}");
     let admin = |scope: &str| format!("http://127.0.0.1:{admin_port}/admin/script/{scope}");
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let http_ok = matches!(
-            http.get(format!("{base}/health")).send().await,
-            Ok(r) if r.status().is_success()
-        );
-        let admin_ok = matches!(
-            http.get(admin(&worker)).send().await,
-            Ok(r) if r.status().is_success()
-        );
-        if http_ok && admin_ok {
-            break;
-        }
-        anyhow::ensure!(
-            Instant::now() < deadline,
-            "mock-worker did not become ready"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    drop(bind_guard);
 
     let batch = json!({"input_ids": [[1, 2], [3, 4]]});
     let status_of = |scope: String| {
@@ -2728,62 +2706,54 @@ async fn http_generate_batch_ignores_grpc_only_recording() -> anyhow::Result<()>
         })],
     )?;
 
-    let bind_guard = SUBPROCESS_BIND.lock().await;
-    let [http_port, grpc_port, admin_port] = free_ports()?;
-    let _child = ChildGuard(
-        Command::new(env!("CARGO_BIN_EXE_mock-worker"))
-            .args([
+    let http = common::http_client();
+    let record_arg = record.to_string_lossy().into_owned();
+    let (_child, [http_port, grpc_port, admin_port], client) = common::start_mock_on_ports_async(
+        env!("CARGO_BIN_EXE_mock-worker"),
+        common::MAX_BIND_ATTEMPTS,
+        Duration::from_secs(10),
+        common::free_ports,
+        |&[h, g, a]| {
+            [
                 "--http-base-port",
-                &http_port.to_string(),
+                &h.to_string(),
                 "--http-count",
                 "1",
                 "--grpc-base-port",
-                &grpc_port.to_string(),
+                &g.to_string(),
                 "--grpc-count",
                 "1",
                 "--admin-port",
-                &admin_port.to_string(),
+                &a.to_string(),
                 "--model",
                 MODEL,
-            ])
-            .arg("--script")
-            .arg(&record)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("spawn mock-worker")?,
-    );
+                "--script",
+                &record_arg,
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+        },
+        |&[h, g, a]| {
+            let http = http.clone();
+            async move {
+                if http_admin_ready(&http, h, a).await {
+                    TokenSpeedSchedulerClient::connect(&format!("http://127.0.0.1:{g}"))
+                        .await
+                        .ok()
+                } else {
+                    None
+                }
+            }
+        },
+    )
+    .await
+    .context("mock-worker did not become ready")?;
 
-    let http = common::http_client();
     let base = format!("http://127.0.0.1:{http_port}");
     let http_worker = format!("http:{http_port}");
     let grpc_worker = format!("grpc:{grpc_port}");
     let admin = |scope: &str| format!("http://127.0.0.1:{admin_port}/admin/script/{scope}");
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let client = loop {
-        let http_ok = matches!(
-            http.get(format!("{base}/health")).send().await,
-            Ok(r) if r.status().is_success()
-        );
-        let admin_ok = matches!(
-            http.get(admin(&http_worker)).send().await,
-            Ok(r) if r.status().is_success()
-        );
-        if http_ok && admin_ok {
-            if let Ok(client) =
-                TokenSpeedSchedulerClient::connect(&format!("http://127.0.0.1:{grpc_port}")).await
-            {
-                break client;
-            }
-        }
-        anyhow::ensure!(
-            Instant::now() < deadline,
-            "mock-worker did not become ready"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
-    drop(bind_guard);
 
     let resp = http
         .post(format!("{base}/generate"))

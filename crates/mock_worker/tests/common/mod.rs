@@ -4,7 +4,14 @@
     reason = "each test binary reads the helpers it needs; the others are unused there"
 )]
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    io::{Read, Write},
+    net::{SocketAddr, TcpStream},
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::{Arc, Mutex, PoisonError},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
 
 use anyhow::Context as _;
 use futures::StreamExt;
@@ -60,13 +67,258 @@ pub async fn poll_status(
     }
 }
 
+pub const MAX_BIND_ATTEMPTS: usize = 3;
+
 pub fn free_port() -> anyhow::Result<u16> {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .context("bind a free port")?
-        .local_addr()
-        .context("listener address")?
-        .port();
-    Ok(port)
+    Ok(free_ports::<1>()?[0])
+}
+
+pub fn free_ports<const N: usize>() -> anyhow::Result<[u16; N]> {
+    let mut listeners = Vec::with_capacity(N);
+    let mut ports = [0u16; N];
+    for slot in &mut ports {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").context("bind a free port")?;
+        *slot = l.local_addr().context("listener address")?.port();
+        listeners.push(l);
+    }
+    Ok(ports)
+}
+
+pub struct MockChild {
+    child: Child,
+    stdout: Arc<Mutex<String>>,
+    stderr: Arc<Mutex<String>>,
+    readers: Vec<JoinHandle<()>>,
+}
+
+impl Drop for MockChild {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn pipe_reader(mut pipe: impl Read + Send + 'static) -> (Arc<Mutex<String>>, JoinHandle<()>) {
+    let buf = Arc::new(Mutex::new(String::new()));
+    let sink = Arc::clone(&buf);
+    let h = thread::spawn(move || {
+        let mut chunk = [0u8; 4096];
+        while let Ok(n @ 1..) = pipe.read(&mut chunk) {
+            sink.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push_str(&String::from_utf8_lossy(&chunk[..n]));
+        }
+    });
+    (buf, h)
+}
+
+impl MockChild {
+    pub fn spawn(binary: &str, args: &[String]) -> anyhow::Result<Self> {
+        let mut child = Command::new(binary)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("spawn {binary}"))?;
+        let (stdout, out_h) = pipe_reader(child.stdout.take().context("piped stdout")?);
+        let (stderr, err_h) = pipe_reader(child.stderr.take().context("piped stderr")?);
+        Ok(Self {
+            child,
+            stdout,
+            stderr,
+            readers: vec![out_h, err_h],
+        })
+    }
+
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub fn stdout(&self) -> String {
+        self.stdout
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn stderr(&self) -> String {
+        self.stderr
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn join_readers(&mut self) {
+        for h in self.readers.drain(..) {
+            let _ = h.join();
+        }
+    }
+
+    fn kill_and_wait(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.join_readers();
+    }
+
+    pub fn wait_exit(mut self, limit: Duration) -> anyhow::Result<(ExitStatus, Instant, String)> {
+        let deadline = Instant::now() + limit;
+        loop {
+            if let Some(status) = self.child.try_wait().context("try_wait")? {
+                let exited = Instant::now();
+                self.join_readers();
+                return Ok((status, exited, self.stdout()));
+            }
+            if Instant::now() >= deadline {
+                self.kill_and_wait();
+                anyhow::bail!(
+                    "the mock worker did not exit within {limit:?}; log:\n{}\nstderr:\n{}",
+                    self.stdout(),
+                    self.stderr()
+                );
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+pub fn bind_failed_for_chosen(stdout: &str, ports: &[u16]) -> bool {
+    ports
+        .iter()
+        .any(|p| stdout.contains(&format!("bind 127.0.0.1:{p} failed:")))
+}
+
+fn check_attempt(
+    mock: &mut MockChild,
+    ports: &[u16],
+    attempt: usize,
+    max_attempts: usize,
+) -> anyhow::Result<bool> {
+    let exited = mock.child.try_wait().context("try_wait mock-worker")?;
+    if exited.is_some() {
+        mock.join_readers();
+    }
+    if bind_failed_for_chosen(&mock.stdout(), ports) {
+        if exited.is_none() {
+            mock.kill_and_wait();
+        }
+        anyhow::ensure!(
+            attempt < max_attempts,
+            "mock-worker bind failed on chosen port(s) {ports:?} after {attempt} attempt(s)\nstdout:\n{}\nstderr:\n{}",
+            mock.stdout(),
+            mock.stderr()
+        );
+        return Ok(true);
+    }
+    if let Some(status) = exited {
+        anyhow::bail!(
+            "mock-worker exited before becoming ready ({status})\nstdout:\n{}\nstderr:\n{}",
+            mock.stdout(),
+            mock.stderr()
+        );
+    }
+    Ok(false)
+}
+
+pub fn http_ok_sync(port: u16, path: &str) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(100)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
+    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 64];
+    stream
+        .read(&mut buf)
+        .ok()
+        .is_some_and(|n| String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200"))
+}
+
+/// Starts `mock-worker` on ports from `pick`, retrying up to `max_attempts` only when stdout logs
+/// a bind failure on one of those chosen ports. Never retries on non-bind exits or timeouts.
+pub fn start_mock_on_ports<const N: usize>(
+    binary: &str,
+    max_attempts: usize,
+    deadline: Duration,
+    mut pick: impl FnMut() -> anyhow::Result<[u16; N]>,
+    args: impl Fn(&[u16; N]) -> Vec<String>,
+    mut ready: impl FnMut(&[u16; N]) -> bool,
+) -> anyhow::Result<(MockChild, [u16; N])> {
+    for attempt in 1..=max_attempts {
+        let ports = pick()?;
+        let mut mock = MockChild::spawn(binary, &args(&ports))?;
+        let end = Instant::now() + deadline;
+        loop {
+            if check_attempt(&mut mock, &ports, attempt, max_attempts)? {
+                break;
+            }
+            if mock.stdout().contains("started ")
+                && ready(&ports)
+                && !bind_failed_for_chosen(&mock.stdout(), &ports)
+            {
+                return Ok((mock, ports));
+            }
+            if Instant::now() >= end {
+                mock.kill_and_wait();
+                anyhow::bail!(
+                    "mock-worker did not become ready on {ports:?} within {deadline:?}\nstdout:\n{}\nstderr:\n{}",
+                    mock.stdout(),
+                    mock.stderr()
+                );
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    anyhow::bail!("mock-worker did not start within {max_attempts} attempt(s)")
+}
+
+/// Async counterpart of [`start_mock_on_ports`], bounding each readiness probe so an alien TCP
+/// listener on a stolen port can never stall the loop past the deadline.
+pub async fn start_mock_on_ports_async<const N: usize, T, Fut>(
+    binary: &str,
+    max_attempts: usize,
+    deadline: Duration,
+    mut pick: impl FnMut() -> anyhow::Result<[u16; N]>,
+    args: impl Fn(&[u16; N]) -> Vec<String>,
+    mut ready: impl FnMut(&[u16; N]) -> Fut,
+) -> anyhow::Result<(MockChild, [u16; N], T)>
+where
+    Fut: std::future::Future<Output = Option<T>>,
+{
+    for attempt in 1..=max_attempts {
+        let ports = pick()?;
+        let mut mock = MockChild::spawn(binary, &args(&ports))?;
+        let end = Instant::now() + deadline;
+        loop {
+            if check_attempt(&mut mock, &ports, attempt, max_attempts)? {
+                break;
+            }
+            let remaining = end.saturating_duration_since(Instant::now());
+            if mock.stdout().contains("started ") && !remaining.is_zero() {
+                let probe = Duration::from_millis(100).min(remaining);
+                if let Ok(Some(v)) = tokio::time::timeout(probe, ready(&ports)).await {
+                    if !bind_failed_for_chosen(&mock.stdout(), &ports) {
+                        return Ok((mock, ports, v));
+                    }
+                    continue;
+                }
+            }
+            if Instant::now() >= end {
+                mock.kill_and_wait();
+                anyhow::bail!(
+                    "mock-worker did not become ready on {ports:?} within {deadline:?}\nstdout:\n{}\nstderr:\n{}",
+                    mock.stdout(),
+                    mock.stderr()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    anyhow::bail!("mock-worker did not start within {max_attempts} attempt(s)")
 }
 
 /// The registry keeps a name's cumulative counts, so a worker served on a named port would not
