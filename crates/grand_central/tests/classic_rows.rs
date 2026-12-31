@@ -1614,11 +1614,11 @@ fn every_recorded_classic_row_replays() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let dir = manifest.join("tests/classic/sheets");
     let mut sheets = sheets_under(&dir);
+    assert!(!sheets.is_empty(), "no sheets under {}", dir.display());
     let media_refs = manifest.join(MEDIA_REFS_SHEET);
     let text = fs::read_to_string(&media_refs).expect("the sheet is readable");
     sheets.push((media_refs.to_string_lossy().into_owned(), text));
     sheets.sort_by(|(left, _), (right, _)| left.cmp(right));
-    assert!(!sheets.is_empty(), "no sheets under {}", dir.display());
     let (lines, defects) = replay_report(&sheets);
     for line in &lines {
         println!("{line}");

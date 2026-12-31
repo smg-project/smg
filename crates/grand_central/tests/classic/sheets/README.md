@@ -523,6 +523,10 @@ CLASSIC_ROWS_OUT=$PWD/crates/grand_central/tests/classic/sheets CLASSIC_ROWS_COM
 The overload and minimum-tokens sheets' recorders are tests of the worker crate: their commands name
 `-p smg-worker --all-features` where the others name `-p smg`.
 
+After recording `worker_selection::classic_hard_demand_rows` into `crates/grand_central/tests/classic/sheets`,
+move `media_refs.json` to `crates/grand_central/tests/unit/worker_host/found/media_refs.json` so no duplicate
+copy stays in `crates/grand_central/tests/classic/sheets`.
+
 | sheet | test path |
 |---|---|
 | `power_of_two.json` | `policies::classic_rows` |
