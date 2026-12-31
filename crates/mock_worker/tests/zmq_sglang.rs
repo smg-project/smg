@@ -2685,3 +2685,210 @@ async fn sglang_two_rank_declared_handshake_reports_dp_metadata_and_both_serve()
         .expect("rank1 stop")
         .expect("rank1 join");
 }
+
+#[expect(
+    clippy::expect_used,
+    reason = "test helper - panicking on unexpected ZMQ or protocol failures is intentional"
+)]
+async fn assert_waiting_flush_completes_when_cleared(
+    idx: u32,
+    rid: &str,
+    prompt_ids: Vec<u32>,
+    expected_abort_prompt_tokens: u32,
+    expected_abort_status: Option<u16>,
+    clear_payload: impl FnOnce(&SglangLayout) -> (Bytes, Vec<Bytes>),
+) {
+    const FLUSH_DEADLINE: Duration = Duration::from_secs(15);
+    const RECV_TIMEOUT: Duration = Duration::from_secs(20);
+
+    let dir = TempDir::new().expect("tempdir");
+    let (hs, inp, out) = ipc_endpoints(&dir);
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let rank = spawn_rank(zmq::serve_until(
+        sg_config(idx, 5, Duration::from_secs(60)),
+        hs.clone(),
+        idx,
+        async move {
+            let _ = stop_rx.await;
+        },
+    ));
+
+    let mut t = timeout(TIMEOUT, connect_handshake(&hs, 1, &inp, &out, TIMEOUT))
+        .await
+        .expect("hs")
+        .expect("hs ok");
+    let eid = t.engines[0].engine_id.clone();
+    let layout = SglangProtocol::read_layout(&t.engines[0].ready_response);
+
+    for req in [
+        sg_request(rid, prompt_ids, Some(5)),
+        sg_request("sync-live", vec![1], Some(0)),
+    ] {
+        let (p, a) =
+            SglangProtocol::encode_add(&SglangRequest::Generate(req), &layout).expect("enc");
+        send_message(
+            &mut t.input_send,
+            &eid,
+            SglangProtocol::add_frame(),
+            Bytes::from(p),
+            a,
+        )
+        .await
+        .expect("send");
+    }
+    let sync_msg = timeout(TIMEOUT, t.output_socket.recv())
+        .await
+        .expect("sync recv")
+        .expect("sync ok")
+        .into_vec();
+    let sync_b = SglangProtocol::decode_batch(&sync_msg, &layout).expect("sync dec");
+    assert_eq!(sync_b.outputs[0].request_id.as_str(), "sync-live");
+
+    // Record the deadline before sending the waiting flush so any deadline-driven reply arrives
+    // at or after `flush_deadline`, then fence with a 0-timeout flush to prove it is parked.
+    let flush_deadline = tokio::time::Instant::now() + FLUSH_DEADLINE;
+    let (f1, p1) = SglangProtocol::encode_utility(
+        100,
+        "flush_cache",
+        &[OpaqueValue::F64(FLUSH_DEADLINE.as_secs_f64())],
+    )
+    .expect("enc f1")
+    .expect("ctrl f1");
+    let (f2, p2) = SglangProtocol::encode_utility(101, "flush_cache", &[OpaqueValue::F64(0.0)])
+        .expect("enc f2")
+        .expect("ctrl f2");
+    send_message(&mut t.input_send, &eid, f1, Bytes::from(p1), Vec::new())
+        .await
+        .expect("send f1");
+    send_message(&mut t.input_send, &eid, f2, Bytes::from(p2), Vec::new())
+        .await
+        .expect("send f2");
+    let busy_msg = timeout(TIMEOUT, t.output_socket.recv())
+        .await
+        .expect("f2 recv")
+        .expect("f2 ok")
+        .into_vec();
+    let (cid, ok, text) =
+        utility_outcome(SglangProtocol::decode_batch(&busy_msg, &layout).expect("dec f2"));
+    assert_eq!(
+        (cid, ok, text.as_deref()),
+        (
+            101,
+            false,
+            Some("Another flush_cache is already in progress.")
+        )
+    );
+
+    let (payload, aux) = clear_payload(&layout);
+    send_message(
+        &mut t.input_send,
+        &eid,
+        SglangProtocol::add_frame(),
+        payload,
+        aux,
+    )
+    .await
+    .expect("send clear event");
+
+    let mut saw_abort = false;
+    let mut flush_reply_at = None;
+    timeout(RECV_TIMEOUT, async {
+        while !(saw_abort && flush_reply_at.is_some()) {
+            let msg = t.output_socket.recv().await.expect("recv").into_vec();
+            let b = SglangProtocol::decode_batch(&msg, &layout).expect("dec");
+            if b.utility.is_some() {
+                let (cid, ok, text) = utility_outcome(b);
+                assert_eq!((cid, ok, text), (100, true, None));
+                flush_reply_at = Some(tokio::time::Instant::now());
+            } else {
+                let out = &b.outputs[0];
+                assert_eq!(out.request_id.as_str(), rid);
+                assert!(out.output_ids.is_empty());
+                assert_eq!(out.prompt_tokens, expected_abort_prompt_tokens);
+                assert_eq!(out.completion_tokens, 0);
+                assert_eq!(out.finish_reason.as_deref(), Some("abort"));
+                assert_eq!(out.finish_status, expected_abort_status);
+                saw_abort = true;
+            }
+        }
+    })
+    .await
+    .expect("waiting flush_cache and terminal abort must both arrive");
+
+    let reply_at = flush_reply_at.expect("flush reply recorded");
+    assert!(
+        reply_at < flush_deadline,
+        "waiting flush_cache must be answered when the rank empties, before its {}s deadline",
+        FLUSH_DEADLINE.as_secs()
+    );
+
+    let _ = stop_tx.send(());
+    timeout(TIMEOUT, rank)
+        .await
+        .expect("rank stop")
+        .expect("rank join");
+}
+
+#[tokio::test]
+async fn sglang_waiting_flush_cache_completes_on_encoder_dispatch_error() {
+    assert_waiting_flush_completes_when_cleared(
+        338,
+        "r-wait-dispatch-err",
+        vec![1, 2, 3, 4],
+        4,
+        Some(503),
+        |_| {
+            let body = encode_msgpack(&EncoderDispatchErrorReq {
+                rid: "r-wait-dispatch-err".into(),
+                error_msg: "encoder unavailable".into(),
+                error_code: 503,
+            })
+            .expect("encode dispatch error");
+            (Bytes::from(body), Vec::new())
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn sglang_waiting_flush_cache_completes_on_refused_add_for_live_id() {
+    assert_waiting_flush_completes_when_cleared(
+        339,
+        "r-wait-refused-add",
+        vec![1, 2, 3],
+        0,
+        Some(400),
+        |layout| {
+            let mut req = sg_request("r-wait-refused-add", vec![9, 10], Some(2));
+            req.sampling_params.n = 2;
+            let (body, aux) = SglangProtocol::encode_add(&SglangRequest::Generate(req), layout)
+                .expect("encode refused add");
+            (Bytes::from(body), aux)
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn sglang_waiting_flush_cache_completes_on_rejected_unparsed_add_for_live_id() {
+    assert_waiting_flush_completes_when_cleared(
+        340,
+        "r-wait-reject",
+        vec![1, 2, 3],
+        0,
+        Some(400),
+        |layout| {
+            let (body, aux) = SglangProtocol::encode_add(
+                &SglangRequest::Embed(TokenizedEmbeddingReqInput {
+                    rid: "r-wait-reject".into(),
+                    input_ids: vec![9, 10],
+                    ..TokenizedEmbeddingReqInput::default()
+                }),
+                layout,
+            )
+            .expect("encode embed reject");
+            (Bytes::from(body), aux)
+        },
+    )
+    .await;
+}
