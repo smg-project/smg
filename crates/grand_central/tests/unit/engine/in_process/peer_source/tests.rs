@@ -24,6 +24,8 @@ use crate::{
     tests::label_reads,
 };
 
+mod stack_bitsets;
+
 const MODEL: &str = "model-a";
 /// Each worker lists it behind `MODEL`, and the spec turns its peer reads off.
 const SECOND: &str = "model-b";
