@@ -1824,7 +1824,7 @@ A spec that names a number under `waiting_requests` or `token_usage` is refused 
 **Where a worker's thresholds come from.**
 
 - A gateway warns and drops a worker's own thresholds on local registration and update.
-  With protection on, it writes each configured threshold as a load limit for every role.
+  From flags it writes [load limits](run-in-the-gateway.md#turn-it-on-with-your-own-spec): both by default on pairs (and non-IGW HTTP PD token counts), and only stated thresholds on plain workers.
 
 - At a standalone controller, a worker's registration states its thresholds.
 
@@ -2780,9 +2780,28 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
   The `labels` of every binding and the `labels` of every `shadow` give one key two different values, as `lane=live` and `lane=trial` do.
   A binding that does not is refused at its `labels`, because one worker can serve several models.
 
-- `percent` copies a share of the requests, and must be written where `labels` is not.
+- `percent` copies a share of the requests.
   It is drawn by the routing key, so a session is copied whole or not at all.
   Each request without a key is drawn by chance.
+
+- **`live_workers: 1` copies every request of one live worker**, in place of a `percent`.
+  So a set of one worker gets the load of one live worker, however many there are.
+  `live_workers: 2` follows two, and a number over the model's live workers follows all.
+
+- For each model, a hash of its workers' addresses picks them, so each gateway picks the same ones.
+  A new worker can take the place of one, and one that leaves gives its place to the next.
+
+- Where live workers serve different models, a set that serves several models can follow another worker for each.
+
+- A followed worker that is unhealthy, starting or draining keeps its place.
+  It gets almost no requests, so the set gets almost no copies from it, until it recovers or is removed.
+  A request that reaches a followed worker only as a retry gets no copy.
+
+- A data-parallel engine counts as one worker.
+  Its requests get no copy, as under a `percent`, and count as `worker_edit`.
+
+- A `shadow` with no `labels` writes one of the two.
+  `live_workers` stands only where neither the binding nor its `shadow` has `labels`.
 
 - The copies are placed by the binding's own profile and sessions rule, with session pins of their own.
   A session id the gateway issues for the live request reaches the copy's placement too.
@@ -2802,13 +2821,13 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
   A retry of the live request sends no second copy.
   A live request that fails before it is sent, as under an old `BackendTLSPolicy`, starts none.
 
-- At most 1,024 copies to a set are in flight, and they hold at most 64 MiB of bodies, prompts, headers and request ids.
-  A copy past either bound is dropped at once, before its request is judged.
+- At most 1,024 copies to a set are in flight, sharing a 64 MiB bound for request data and each collected copy's 64 KiB reserve.
+  A copy past either bound is dropped before judging.
   Until the gateway has added a missing model, the body counts twice.
 
 - The copy runs to its end, also after the live answer ends.
-  When the live client leaves before its first send ends, it is cut, and on a stream both sides count `cut`.
-  At `--request-timeout-secs`, it ends as `send_failed`, and on a stream as `error` on `shadow`.
+  When the live client leaves before its first send ends, it is cut, and both sides count `cut`.
+  At `--request-timeout-secs`, it ends as `send_failed` and as `error` on `shadow`.
 
 - The copy counts for no rate limit, no tenant and no series of the live requests.
   Its worker's own load, breaker and request count hold it.
@@ -2820,8 +2839,32 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
 
 - The body of a copy always names the model, also where the client's request does not, because the copy's worker can serve several.
 
-- Both sides of every sent streamed copy are counted in [`smg_mirror_answers_total`](metrics.md#copies-of-a-shadow), and its two time histograms take the times of clean answers (#15050).
-  A dropped copy is counted by its reason in [`smg_mirror_dropped_total`](metrics.md#copies-of-a-shadow).
+- Both sides of a compared copy count in [`smg_mirror_answers_total`](metrics.md#copies-of-a-shadow), and clean answers record their times.
+  A collected pair with a 2xx body over 64 KiB skips comparison and counts `answer_too_large` once, unless the live client left (`cut`) or the copy has another drop reason.
+
+- To compare one request with its copies, set the log target `smg::generation` to `debug`, as with `RUST_LOG=info,smg::generation=debug`.
+  An answer that ended well then writes `generation finished`, and each sent copy writes `copy finished` as it ends.
+
+- Both lines have the `request_id` that the client got back under `x-request-id`, the [times](metrics.md#the-times-of-an-answer), and the input, cached and output tokens that the gateway reads.
+  The copy's line has its `worker`, `status` and `outcome` too, and its `set` where that has a name.
+
+- A cut copy writes no line, and neither does one whose worker left or was registered again.
+  A copy that ended before the cut has its line, though both sides count `cut`.
+
+- `outcome` is `ok` or `error`, as in `smg_mirror_answers_total`, and a copy that failed has no times.
+  Where no whole answer came, `status` is 502, or 504 at the time limit.
+  A copy is sent only once, so a connection that its worker closed can cause that.
+
+- When the live request is sent again, its line is of the send that answered, while its copies went out with the first.
+
+- Where a non-streamed answer of a copy is over 64 KiB, its line has no tokens and does not show an error in a 200.
+  The line is written also where the pair counts `answer_too_large`.
+  A `/generate` has no cached tokens on either side.
+
+- The copy's `model` is the served one, where the live line has `unknown` for a request that named none.
+
+- While the log is on, up to 128 KiB of a set's request ids stay outside the 64 MiB.
+  So does the event that each streamed copy reads, up to about 2 MiB a copy.
 
 **Which requests get a copy.**
 
@@ -2863,7 +2906,7 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
 
 **When something changes.**
 
-- A live edit of `percent` takes force at the next request.
+- A live edit of `percent` or `live_workers` takes force at the next request.
   So does an edit of what no copy is placed by: the live `labels`, an admission, a tenant, or another binding with its profile.
 
 - A gateway reads the rest at its start: restart it to take such an edit.

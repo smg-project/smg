@@ -69,6 +69,7 @@ const PLAIN: &[&str] = &[
     "worker_overload_protection",
     "worker_overload_waiting_requests",
     "worker_overload_token_usage",
+    "worker_overload_stated",
     "worker_overload_shed",
     "engine_metrics",
     "multimodal_tensor_transport",

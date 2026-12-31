@@ -655,8 +655,12 @@ pub(crate) fn under_sessions(kept: RulePlaced) -> PolicySpec {
 }
 
 pub(crate) fn handed_whole_of(mut document: PolicySpec) -> PolicySpec {
-    let profile = document.profiles.get_mut("cache_aware");
-    profile.expect("the preset's profile").score.push(
+    let profile = document
+        .profiles
+        .get_mut("cache_aware")
+        .expect("the preset's profile");
+    profile.score.insert(0, "warmup-slice".into());
+    profile.score.push(
         ScoreStage::WarmupSlice(WarmupSliceParams {
             weight: 1.0,
             secs: Some(7),
@@ -990,8 +994,12 @@ fn a_request_its_sessions_rule_places_alone_is_recorded_by_the_rules_word() {
                 document.bindings[0].compare = Some(ShadowSpec::Profile("twin".into()));
             }
             if whole {
-                let profile = document.profiles.get_mut("cache_aware");
-                profile.expect("the preset's profile").score.push(
+                let profile = document
+                    .profiles
+                    .get_mut("cache_aware")
+                    .expect("the preset's profile");
+                profile.score.insert(0, "warmup-slice".into());
+                profile.score.push(
                     ScoreStage::WarmupSlice(WarmupSliceParams {
                         weight: 1.0,
                         secs: Some(7),

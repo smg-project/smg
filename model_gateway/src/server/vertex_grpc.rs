@@ -16,10 +16,10 @@ use std::{
 
 use axum::{
     body::{to_bytes, Body, BodyDataStream, HttpBody as _},
-    extract::{MatchedPath, Path, Request, State},
-    http::{header, HeaderMap, HeaderValue, StatusCode, Uri},
+    extract::{MatchedPath, Request, State},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::any,
     Router,
 };
 use bytes::{Buf, Bytes, BytesMut};
@@ -51,7 +51,10 @@ use crate::{
     middleware::sse_keepalive::names_event_stream, routers::common::snapshot::WorkerRegistry,
 };
 
-const SERVICE: &str = "/google.cloud.aiplatform.v1beta1.PredictionService/{method}";
+/// `google.cloud.aiplatform.<version>.PredictionService/<method>`: the versions of the API carry
+/// the same messages. A path of two segments that names no such service is the app's.
+const ROUTE: &str = "/{service}/{method}";
+const PACKAGE: &str = "google.cloud.aiplatform.";
 const GRPC: &str = "application/grpc";
 
 /// Room for the fields around the JSON, whose own size the app judges.
@@ -104,14 +107,18 @@ pub(super) fn mount(app: Router, workers: Arc<WorkerRegistry>, max_payload_size:
         workers,
         max_payload_size,
     };
-    app.route(SERVICE, post(serve).with_state(vertex))
+    app.route(ROUTE, any(serve).with_state(vertex))
 }
 
-async fn serve(
-    State(vertex): State<Vertex>,
-    Path(method): Path<String>,
-    request: Request,
-) -> Response {
+async fn serve(State(vertex): State<Vertex>, mut request: Request) -> Response {
+    let path = request.uri().path().strip_prefix('/').unwrap_or_default();
+    let (service, method) = path.split_once('/').unwrap_or_default();
+    if request.method() != Method::POST || !is_prediction_service(service) {
+        // The app answers as if this route were not there, and its metrics name no route either.
+        request.extensions_mut().remove::<MatchedPath>();
+        let Ok(response) = vertex.app.oneshot(request).await;
+        return response;
+    }
     let content_type = request.headers().get(header::CONTENT_TYPE);
     let format = content_type.and_then(|value| value.as_bytes().strip_prefix(GRPC.as_bytes()));
     // gRPC-Web frames its trailers another way.
@@ -406,6 +413,17 @@ impl Events {
             while let Ok(Some(Ok(_))) = within(Some(end), body.next()).await {}
         }
     }
+}
+
+fn is_prediction_service(service: &str) -> bool {
+    let version = service.strip_prefix(PACKAGE);
+    let version = version.and_then(|rest| rest.strip_suffix(".PredictionService"));
+    // The parts of a package's name are identifiers, which start with a letter.
+    version.is_some_and(|version| {
+        let version_char = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+        let first = version.as_bytes().first();
+        first.is_some_and(u8::is_ascii_lowercase) && version.bytes().all(version_char)
+    })
 }
 
 /// What an answer holds under `error`, an OpenAI error or whatever a worker puts there, or the

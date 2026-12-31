@@ -333,7 +333,7 @@ async fn publisher_incarnation_rides_every_stamped_suppressed_and_load_only_path
             dp_rank: Some(rank),
             ..Default::default()
         };
-        let _ = tx.send(Live::Batch(Arc::new(LiveBatch::new(batch, 1))));
+        let _ = tx.send(Live::Batch(EncodedBatch::new(&batch)));
     };
 
     let pre0 = next_batch(&mut sub).await;
@@ -471,14 +471,11 @@ async fn publisher_incarnation_rides_every_stamped_suppressed_and_load_only_path
         yield_before_next: false,
         has_unstamped_buffered: false,
     };
-    let _ = tx_bare.send(Live::Batch(Arc::new(LiveBatch::new(
-        common::KvEventBatch {
-            sequence_number: 1,
-            dp_rank: Some(0),
-            ..Default::default()
-        },
-        1,
-    ))));
+    let _ = tx_bare.send(Live::Batch(EncodedBatch::new(&common::KvEventBatch {
+        sequence_number: 1,
+        dp_rank: Some(0),
+        ..Default::default()
+    })));
     let no_source = next_batch(&mut bare).await;
     assert_eq!(no_source.sequence_number, 1);
     assert!(no_source.load.is_none());
@@ -691,7 +688,7 @@ async fn a_request_that_ends_is_reported_between_another_ranks_buffered_batches(
             "snapshot" => sub.snapshot = snapshot(),
             "replay" => sub.replay = batches().map(|batch| EncodedBatch::new(&batch)).collect(),
             _ => batches().for_each(|batch| {
-                let _ = live.send(Live::Batch(Arc::new(LiveBatch::new(batch, 1))));
+                let _ = live.send(Live::Batch(EncodedBatch::new(&batch)));
             }),
         }
         let first = next_batch(&mut sub).await;
@@ -791,8 +788,7 @@ async fn counts_that_fall_at_each_poll_hold_back_no_batch_and_no_failure() {
         if as_replay {
             sub.replay.push_back(EncodedBatch::new(&event(0, 2)));
         } else {
-            let batch = Arc::new(LiveBatch::new(event(0, 2), 1));
-            let _ = live.send(Live::Batch(batch));
+            let _ = live.send(Live::Batch(EncodedBatch::new(&event(0, 2))));
         }
         let _ = live.send(Live::Failed("gone".to_string()));
 
@@ -801,7 +797,7 @@ async fn counts_that_fall_at_each_poll_hold_back_no_batch_and_no_failure() {
             tokio::time::advance(Duration::from_millis(25)).await;
             engine.runs(falling, running);
             match sub.next().await.expect("the stream is open") {
-                Ok(batch) => load_only.push(load_only_marker(&batch)),
+                Ok(wire) => load_only.push(load_only_marker(&wire_to_batch(wire))),
                 Err(_) => break,
             }
         }

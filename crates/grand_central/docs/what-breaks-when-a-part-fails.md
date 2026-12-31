@@ -309,7 +309,7 @@ The controller keeps a *circuit breaker* for each worker, a switch that repeated
 ## Every worker is filtered out
 
 A decision runs its *stages* in order: filters remove workers, scorers rate them, and one picker chooses.
-The overload check keeps out a worker that is over its load thresholds: by default, a queue of 8 requests or a KV-cache use of 0.8.
+The overload check keeps out a worker over its load thresholds: 8 queued requests or 0.8 KV-cache use on pairs, or stated thresholds on plain workers.
 A *veto* is what keeps a worker out of a decision: the overload check's is one, and a liveness doubt is another.
 When the filters of a binding leave no worker, the decision tries again:
 

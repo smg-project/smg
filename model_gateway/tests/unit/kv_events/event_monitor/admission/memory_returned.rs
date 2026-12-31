@@ -2629,6 +2629,8 @@ fn differential_random_streams_match_main_except_large_gap_and_exclusive_clear()
         extra_degraded: BTreeSet<i32>,
         /// Why each sibling still holds a nonzero incarnation that `main` already reset to 0.
         retained_inc: BTreeMap<i32, RetainedInc>,
+        /// Independently tracked one-shot catch-up incarnation expected for each rank.
+        expected_catch_up: BTreeMap<i32, u64>,
         /// The life each rank was in at its last batch that enters the row, since the row last
         /// started over.
         entered_in: BTreeMap<i32, u64>,
@@ -2695,12 +2697,9 @@ fn differential_random_streams_match_main_except_large_gap_and_exclusive_clear()
                 .ranks
                 .get(&rank)
                 .map_or(0, RankState::incarnation);
-            let before_patch_catch_up = self
-                .sim
-                .state
-                .ranks
-                .get(&rank)
-                .map_or(0, RankState::catch_up_incarnation);
+            let before_expected_catch_up = self.expected_catch_up.get(&rank).copied().unwrap_or(0);
+            let before_indexed =
+                (before_expected_catch_up != 0).then(|| self.sim.indexer.debug_blocks());
             let before_main_inc = self.main.ranks.get(&rank).map_or(0, |r| r.incarnation);
             let before_live_or_deg: BTreeSet<i32> = self
                 .sim
@@ -2758,12 +2757,13 @@ fn differential_random_streams_match_main_except_large_gap_and_exclusive_clear()
             let inc_mismatch_patch = inc != 0
                 && before_patch_inc != 0
                 && inc != before_patch_inc
-                && inc != before_patch_catch_up;
+                && inc != before_expected_catch_up;
             let inc_mismatch_main = inc != 0 && before_main_inc != 0 && inc != before_main_inc;
 
             if let Some(chunk) = &b.snapshot {
                 assert_eq!(patch_out, main_out);
                 if chunk.index == 0 {
+                    self.expected_catch_up.clear();
                     for (&r, cursor) in &self.sim.state.ranks {
                         assert_eq!(
                             cursor.catch_up_incarnation(),
@@ -2778,12 +2778,14 @@ fn differential_random_streams_match_main_except_large_gap_and_exclusive_clear()
                     self.retained_inc.clear();
                     self.forget_all();
                 }
+                self.expected_catch_up.remove(&rank);
                 if chunk.unknown_before > 0 {
                     self.oracle_inexact.insert(rank);
                 }
             } else {
                 assert_eq!(patch_out, main_out);
-                if before_patch_catch_up != 0 {
+                self.expected_catch_up.remove(&rank);
+                if before_expected_catch_up != 0 {
                     assert_eq!(
                         self.sim.state.ranks[&rank].catch_up_incarnation(),
                         0,
@@ -2791,7 +2793,7 @@ fn differential_random_streams_match_main_except_large_gap_and_exclusive_clear()
                         self.topo_idx,
                         self.seed
                     );
-                    if inc != 0 && (inc == before_patch_catch_up || inc == before_patch_inc) {
+                    if inc != 0 && (inc == before_expected_catch_up || inc == before_patch_inc) {
                         assert!(!inc_mismatch_patch);
                         assert_eq!(self.sim.state.ranks[&rank].incarnation(), inc);
                         let removes = b
@@ -2803,15 +2805,44 @@ fn differential_random_streams_match_main_except_large_gap_and_exclusive_clear()
                             && !removes
                             && patch_out == BatchOutcome::Applied
                         {
+                            let after_indexed = self.sim.indexer.debug_blocks();
+                            let before_indexed = before_indexed.as_ref().unwrap();
                             assert!(
-                                self.sim.indexer.worker_block_count(self.sim.worker)
-                                    >= before_blocks,
-                                "topo={} seed={} rank={rank}: catch-up/own incarnation dropped blocks",
+                                before_indexed.is_subset(&after_indexed),
+                                "topo={} seed={} rank={rank}: catch-up/own incarnation dropped pre-existing blocks",
+                                self.topo_idx,
+                                self.seed
+                            );
+                            let stored_ids: Vec<i64> = b
+                                .events
+                                .iter()
+                                .filter_map(|e| match &e.data {
+                                    Some(kv_cache_event::Data::Stored(s)) => {
+                                        Some(s.blocks.iter().map(|blk| blk.block_hash))
+                                    }
+                                    _ => None,
+                                })
+                                .flatten()
+                                .collect();
+                            for hash in content_hashes(&stored_ids) {
+                                assert!(
+                                    after_indexed
+                                        .iter()
+                                        .any(|&(w, _, c, _)| w == self.sim.worker && c == hash),
+                                    "topo={} seed={} rank={rank}: catch-up/own incarnation missed fresh store",
+                                    self.topo_idx,
+                                    self.seed
+                                );
+                            }
+                            assert_eq!(
+                                self.sim.indexer.worker_block_count(self.sim.worker),
+                                before_blocks + stored_ids.len(),
+                                "topo={} seed={} rank={rank}: catch-up/own incarnation block count mismatch",
                                 self.topo_idx,
                                 self.seed
                             );
                         }
-                        if inc == before_patch_catch_up {
+                        if inc == before_expected_catch_up {
                             self.stats.catch_up_after_gap += 1;
                         } else {
                             self.stats.independent_inc_after_gap += 1;
@@ -2923,6 +2954,11 @@ fn differential_random_streams_match_main_except_large_gap_and_exclusive_clear()
                                         self.topo_idx,
                                         self.seed
                                     );
+                                    if expected_catch_up != 0 {
+                                        self.expected_catch_up.insert(sib, expected_catch_up);
+                                    } else {
+                                        self.expected_catch_up.remove(&sib);
+                                    }
                                     if prev != 0 {
                                         self.retained_inc.insert(sib, RetainedInc::LargeGap);
                                     } else {
@@ -2934,6 +2970,7 @@ fn differential_random_streams_match_main_except_large_gap_and_exclusive_clear()
                     } else if !matches!(patch_out, BatchOutcome::Gap { .. }) {
                         if was_restart && indexed {
                             if self.sim.state.targets.is_none() {
+                                self.expected_catch_up.clear();
                                 self.forget_all();
                                 // Rank 0 counted for its old life, and only ranked batches of
                                 // the new one came: it counts no more.
@@ -3061,6 +3098,13 @@ fn differential_random_streams_match_main_except_large_gap_and_exclusive_clear()
                     self.seed,
                     patch.incarnation(),
                     main.incarnation
+                );
+                assert_eq!(
+                    patch.catch_up_incarnation(),
+                    self.expected_catch_up.get(&r).copied().unwrap_or(0),
+                    "topo={} seed={} rank={r}: catch-up incarnation diverged",
+                    self.topo_idx,
+                    self.seed
                 );
                 if !self.main.counts_rank(r) {
                     continue;
@@ -3223,6 +3267,7 @@ fn differential_random_streams_match_main_except_large_gap_and_exclusive_clear()
                     saw_late_restart: BTreeSet::new(),
                     extra_degraded: BTreeSet::new(),
                     retained_inc: BTreeMap::new(),
+                    expected_catch_up: BTreeMap::new(),
                     entered_in: BTreeMap::new(),
                     stats: &mut stats,
                 };
@@ -4001,5 +4046,260 @@ fn an_abandoned_malformed_snapshot_preserves_prior_unranked_life() {
         );
         assert!(after_chunk0.state.ranks[&0].is_degraded());
         assert_eq!(gauge(), Some(1.0));
+    });
+}
+
+#[test]
+fn an_abandoned_snapshot_keeps_a_siblings_incarnation_beside_catch_up() {
+    let store = |seq, rank, id, inc| batch_inc(seq, rank, vec![stored(None, &[id])], inc);
+    let has_block = |sim: &Sim, id: i64| {
+        !sim.indexer
+            .find_matches(&content_hashes(&[id]), false)
+            .scores
+            .is_empty()
+    };
+    let abandoned_pooled = || {
+        let mut sim = Sim::new();
+        assert_eq!(sim.feed(&store(1, Some(1), 1, 7)), BatchOutcome::Applied);
+        abandon_after_one_chunk(&mut sim, Some(0), &[10], 8);
+        assert_eq!(sim.indexer.worker_block_count(sim.worker), 1);
+        assert_eq!(sim.state.ranks[&0].incarnation(), 8);
+        assert_eq!(sim.state.ranks[&0].catch_up_incarnation(), 0);
+        assert_eq!(sim.state.ranks[&1].incarnation(), 7);
+        assert_eq!(sim.state.ranks[&1].catch_up_incarnation(), 8);
+        sim
+    };
+
+    with_degraded_gauge(|gauge| {
+        let gauge = || gauge("grpc://w1:9000");
+
+        let mut unchanged = abandoned_pooled();
+        assert_eq!(
+            unchanged.feed(&store(2, Some(1), 11, 7)),
+            BatchOutcome::Applied
+        );
+        assert_eq!(unchanged.indexer.worker_block_count(unchanged.worker), 2);
+        assert!(has_block(&unchanged, 10));
+        assert!(has_block(&unchanged, 11));
+        assert_eq!(unchanged.state.ranks[&1].incarnation(), 7);
+        assert_eq!(unchanged.state.ranks[&1].catch_up_incarnation(), 0);
+        assert!(unchanged.state.ranks[&0].is_degraded());
+        assert!(unchanged.state.ranks[&1].is_degraded());
+        assert_eq!(gauge(), Some(2.0));
+        assert_eq!(
+            unchanged.feed(&batch_inc(3, Some(1), vec![], 8)),
+            BatchOutcome::Applied
+        );
+        assert_eq!(unchanged.indexer.worker_block_count(unchanged.worker), 0);
+        assert!(unchanged.state.ranks[&0].is_degraded());
+        assert!(!unchanged.state.ranks[&1].is_degraded());
+        assert_eq!(gauge(), Some(1.0));
+
+        let mut catch_up = abandoned_pooled();
+        assert_eq!(
+            catch_up.feed(&store(1, Some(1), 12, 8)),
+            BatchOutcome::Applied
+        );
+        assert_eq!(catch_up.indexer.worker_block_count(catch_up.worker), 2);
+        assert!(has_block(&catch_up, 10));
+        assert!(has_block(&catch_up, 12));
+        assert_eq!(catch_up.state.ranks[&1].incarnation(), 8);
+        assert_eq!(catch_up.state.ranks[&1].catch_up_incarnation(), 0);
+        assert!(catch_up.state.ranks[&0].is_degraded());
+        assert!(catch_up.state.ranks[&1].is_degraded());
+        assert_eq!(gauge(), Some(2.0));
+        assert_eq!(
+            catch_up.feed(&batch_inc(2, Some(1), vec![], 7)),
+            BatchOutcome::Applied
+        );
+        assert_eq!(catch_up.indexer.worker_block_count(catch_up.worker), 0);
+        assert_eq!(gauge(), Some(0.0));
+
+        let mut restarted = abandoned_pooled();
+        assert_eq!(
+            restarted.feed(&store(1, Some(1), 13, 9)),
+            BatchOutcome::Applied
+        );
+        assert_eq!(restarted.indexer.worker_block_count(restarted.worker), 1);
+        assert!(!has_block(&restarted, 10));
+        assert!(has_block(&restarted, 13));
+        assert_eq!(restarted.state.ranks[&1].incarnation(), 9);
+        assert_eq!(restarted.state.ranks[&1].catch_up_incarnation(), 0);
+        assert!(!restarted.state.ranks[&0].is_degraded());
+        assert!(!restarted.state.ranks[&1].is_degraded());
+        assert_eq!(gauge(), Some(0.0));
+
+        let mut own_chunk = Sim::new();
+        assert_eq!(
+            own_chunk.feed(&store(1, Some(1), 1, 7)),
+            BatchOutcome::Applied
+        );
+        let mut chunks = snapshot_chunks(
+            10,
+            Some(0),
+            &[vec![stored(None, &[10])], vec![stored(None, &[14])], vec![]],
+            2,
+        );
+        chunks[0].publisher_incarnation = 8;
+        chunks[1].dp_rank = Some(1);
+        chunks[1].publisher_incarnation = 8;
+        assert_eq!(own_chunk.feed(&chunks[0]), BatchOutcome::Applied);
+        assert_eq!(own_chunk.feed(&chunks[1]), BatchOutcome::Applied);
+        assert!(own_chunk.state.abandon_snapshot());
+        assert_eq!(own_chunk.state.ranks[&1].incarnation(), 8);
+        assert_eq!(own_chunk.state.ranks[&1].catch_up_incarnation(), 0);
+        assert_eq!(
+            own_chunk.feed(&store(1, Some(1), 15, 7)),
+            BatchOutcome::Applied
+        );
+        assert_eq!(own_chunk.indexer.worker_block_count(own_chunk.worker), 1);
+        assert!(!has_block(&own_chunk, 10));
+        assert!(!has_block(&own_chunk, 14));
+        assert!(has_block(&own_chunk, 15));
+        assert_eq!(gauge(), Some(0.0));
+
+        let mut unstamped = Sim::new();
+        assert_eq!(
+            unstamped.feed(&store(1, Some(1), 1, 0)),
+            BatchOutcome::Applied
+        );
+        abandon_after_one_chunk(&mut unstamped, Some(0), &[10], 8);
+        assert_eq!(unstamped.state.ranks[&1].incarnation(), 0);
+        assert_eq!(unstamped.state.ranks[&1].catch_up_incarnation(), 0);
+        assert_eq!(
+            unstamped.feed(&store(1, Some(1), 16, 9)),
+            BatchOutcome::Applied
+        );
+        assert_eq!(unstamped.indexer.worker_block_count(unstamped.worker), 2);
+        assert!(has_block(&unstamped, 10));
+        assert!(has_block(&unstamped, 16));
+        assert_eq!(gauge(), Some(2.0));
+    });
+
+    with_degraded_gauge(|gauge| {
+        let gauges = || ["grpc://w1:9000@0", "grpc://w1:9000@1"].map(gauge);
+        let (_, feed, id, _, _) = open_shared_two_ranks();
+        assert_eq!(
+            admit(&feed, id, &store(1, Some(1), 1, 7)),
+            SinkOutcome::Applied
+        );
+        let mut chunks = snapshot_chunks(10, Some(0), &[vec![stored(None, &[10])], vec![]], 2);
+        chunks[0].publisher_incarnation = 8;
+        assert_eq!(admit(&feed, id, &chunks[0]), SinkOutcome::Applied);
+        feed.resync(id, None, ResyncReason::SnapshotAbandoned);
+        assert_eq!(
+            admit(&feed, id, &store(2, Some(1), 11, 7)),
+            SinkOutcome::Applied
+        );
+        assert!(feed.cursor(id, 1).expect("rank 1 cursor").degraded);
+        assert_eq!(gauges(), [Some(1.0), Some(1.0)]);
+    });
+}
+
+#[test]
+fn an_abandoned_malformed_snapshot_preserves_pending_sibling_catch_up() {
+    let store = |seq, rank, id, inc| batch_inc(seq, rank, vec![stored(None, &[id])], inc);
+    let has_block = |sim: &Sim, id: i64| {
+        !sim.indexer
+            .find_matches(&content_hashes(&[id]), false)
+            .scores
+            .is_empty()
+    };
+    let far = 2 + GAP_CLEAR_THRESHOLD + 1;
+    let after_gap_and_malformed = || {
+        let mut sim = Sim::new();
+        assert_eq!(sim.feed(&store(1, Some(1), 1, 7)), BatchOutcome::Applied);
+        assert_eq!(
+            sim.feed(&batch_inc(1, Some(0), vec![], 8)),
+            BatchOutcome::Applied
+        );
+        let gap = store(far, Some(0), 2, 8);
+        assert_eq!(feed_after_a_lost_gap(&mut sim, &gap), BatchOutcome::Applied);
+        assert!(!sim.state.abandon_snapshot());
+        assert!(sim.state.has_unsettled);
+        assert!(sim.state.ranks[&0].is_unsettled());
+        assert!(sim.state.ranks[&1].is_unsettled());
+        assert_eq!(sim.state.ranks[&1].incarnation(), 7);
+        assert_eq!(sim.state.ranks[&1].catch_up_incarnation(), 8);
+        sim
+    };
+
+    with_degraded_gauge(|gauge| {
+        let gauge = || gauge("grpc://w1:9000");
+
+        let mut catch_up = after_gap_and_malformed();
+        assert_eq!(
+            catch_up.feed(&store(1, Some(1), 3, 8)),
+            BatchOutcome::Applied
+        );
+        assert_eq!(catch_up.state.ranks[&1].incarnation(), 8);
+        assert_eq!(catch_up.state.ranks[&1].catch_up_incarnation(), 0);
+        assert_eq!(catch_up.indexer.worker_block_count(catch_up.worker), 2);
+        assert!(has_block(&catch_up, 2));
+        assert!(has_block(&catch_up, 3));
+        assert!(catch_up.state.ranks[&0].is_degraded());
+        assert!(catch_up.state.ranks[&1].is_degraded());
+        assert_eq!(gauge(), Some(2.0));
+        assert_eq!(
+            catch_up.feed(&batch_inc(1, Some(1), vec![], 9)),
+            BatchOutcome::Applied
+        );
+        assert_eq!(catch_up.indexer.worker_block_count(catch_up.worker), 0);
+        assert_eq!(gauge(), Some(0.0));
+
+        let mut unchanged = after_gap_and_malformed();
+        assert_eq!(
+            unchanged.feed(&store(4, Some(1), 4, 7)),
+            BatchOutcome::Applied
+        );
+        assert_eq!(unchanged.state.ranks[&1].incarnation(), 7);
+        assert_eq!(unchanged.state.ranks[&1].catch_up_incarnation(), 0);
+        assert_eq!(unchanged.indexer.worker_block_count(unchanged.worker), 2);
+        assert!(has_block(&unchanged, 2));
+        assert!(has_block(&unchanged, 4));
+        assert_eq!(gauge(), Some(2.0));
+
+        let mut rank0_first = after_gap_and_malformed();
+        assert_eq!(
+            rank0_first.feed(&store(far + 1, Some(0), 5, 8)),
+            BatchOutcome::Applied
+        );
+        assert_eq!(rank0_first.state.ranks[&1].catch_up_incarnation(), 8);
+        assert_eq!(
+            rank0_first.feed(&store(1, Some(1), 6, 8)),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            rank0_first.indexer.worker_block_count(rank0_first.worker),
+            3
+        );
+        assert!(has_block(&rank0_first, 2));
+        assert!(has_block(&rank0_first, 5));
+        assert!(has_block(&rank0_first, 6));
+        assert_eq!(gauge(), Some(2.0));
+
+        let mut pinned = Sim::new();
+        pinned.state = WorkerStreamState::of_rank(Some(1));
+        assert_eq!(
+            pinned.feed(&store(1, Some(0), 20, 7)),
+            BatchOutcome::Skipped
+        );
+        assert_eq!(
+            pinned.feed(&batch_inc(1, Some(1), vec![], 8)),
+            BatchOutcome::Applied
+        );
+        let gap3 = store(far, Some(1), 21, 8);
+        assert_eq!(
+            feed_after_a_lost_gap(&mut pinned, &gap3),
+            BatchOutcome::Applied
+        );
+        assert!(!pinned.state.abandon_snapshot());
+        assert!(!pinned.state.ranks[&0].is_unsettled());
+        assert_eq!(pinned.state.ranks[&0].incarnation(), 7);
+        assert_eq!(pinned.state.ranks[&0].catch_up_incarnation(), 8);
+        assert_eq!(pinned.feed(&store(1, None, 22, 8)), BatchOutcome::Applied);
+        assert_eq!(pinned.indexer.worker_block_count(pinned.worker), 2);
+        assert!(has_block(&pinned, 21));
+        assert!(has_block(&pinned, 22));
     });
 }

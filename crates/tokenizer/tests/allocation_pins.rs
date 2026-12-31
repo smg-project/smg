@@ -873,9 +873,7 @@ fn renders_of(tokenizer: &dyn Tokenizer) -> (usize, usize) {
 /// The render of an OpenAI-format template wraps every string content as a
 /// one-item part list first. On a borrowed slice that is a copy of every
 /// message; on a vector the caller hands over it happens in place, the
-/// prompt the same. Today: 169 calls against 94 for the seven messages of
-/// a two-turn tool conversation, after a warm-up render; a copy added to
-/// either path moves its count.
+/// prompt the same (a copy added to either path moves its pinned count).
 #[test]
 fn an_owned_render_of_an_openai_format_template_wraps_in_place_and_copies_no_message() {
     let (_dir, tokenizer) = parts_template_tokenizer();
@@ -887,7 +885,7 @@ fn an_owned_render_of_an_openai_format_template_wraps_in_place_and_copies_no_mes
     let (borrowed_calls, owned_calls) = renders_of(&tokenizer);
     assert_eq!(
         (borrowed_calls, owned_calls),
-        (169, 94),
+        (166, 91),
         "allocation calls of the borrowed and the owned render of seven messages"
     );
 }
@@ -896,9 +894,7 @@ fn an_owned_render_of_an_openai_format_template_wraps_in_place_and_copies_no_mes
 /// A borrowed slice is converted whole into maps of the template engine,
 /// every field of every message; a vector the caller hands over goes to the
 /// template as it stands, each message an object that owns its JSON and
-/// converts a field when the template reads it. Today: 63 calls against 47 for
-/// the seven messages of a two-turn tool conversation, after a warm-up
-/// render.
+/// converts a field when the template reads it.
 #[test]
 fn an_owned_render_of_a_string_format_template_converts_only_the_fields_read() {
     let (_dir, tokenizer) = tokenizer_of_template(STRING_TEMPLATE);
@@ -910,14 +906,13 @@ fn an_owned_render_of_a_string_format_template_converts_only_the_fields_read() {
     let (borrowed_calls, owned_calls) = renders_of(&tokenizer);
     assert_eq!(
         (borrowed_calls, owned_calls),
-        (63, 47),
+        (58, 47),
         "allocation calls of the borrowed and the owned render of seven messages"
     );
 }
 
 /// The gateway renders through the cached wrapper, whose owned entry must
 /// reach the renderer's for the in-place wrap to hold on the serving path.
-/// Today: 169 calls against 94 through the wrapper, as through the renderer.
 #[test]
 fn the_cached_wrappers_owned_render_wraps_in_place_as_the_renderers_does() {
     let (_dir, tokenizer) = parts_template_tokenizer();
@@ -933,7 +928,7 @@ fn the_cached_wrappers_owned_render_wraps_in_place_as_the_renderers_does() {
     let (borrowed_calls, owned_calls) = renders_of(&cached);
     assert_eq!(
         (borrowed_calls, owned_calls),
-        (169, 94),
+        (166, 91),
         "allocation calls of the borrowed and the owned render through the cached wrapper"
     );
 }
@@ -1130,8 +1125,7 @@ fn a_tool_schema_reference_allocates_the_same_for_a_definition_of_any_size() {
 }
 
 /// Owned Tiktoken rendering wraps parts in place and stores two-field slots inline without reading
-/// unused fields. Today: 472 borrowed against 351 owned/unmarked `_and_controls` on parts, and 92
-/// against 71 on string format.
+/// unused fields.
 #[test]
 fn tiktoken_owned_parts_render_skips_message_clone() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1202,7 +1196,7 @@ fn tiktoken_owned_parts_render_skips_message_clone() {
     assert_eq!(c_out.text, b_out.text);
     assert_eq!(
         (b_calls, o_calls, c_calls),
-        (472, 351, 351),
+        (452, 331, 331),
         "allocation calls of borrowed, owned, and unmarked _and_controls Tiktoken parts render"
     );
 
@@ -1223,7 +1217,7 @@ fn tiktoken_owned_parts_render_skips_message_clone() {
     assert_eq!(so_out.text, sb_out.text);
     assert_eq!(
         (sb_calls, so_calls),
-        (92, 71),
+        (72, 71),
         "allocation calls of borrowed and owned Tiktoken string render of 20 messages"
     );
 
@@ -2553,7 +2547,7 @@ fn deepseek_v41_tokenizer_entry_skips_message_clone() {
 }
 
 /// Marked parts-format Jinja `HuggingFaceTokenizer` forwards owned messages so part wrapping
-/// mutates in place. Today: 475 calls borrowed against 354 owned on 20 turns.
+/// mutates in place.
 #[test]
 fn marked_jinja_owned_entry_skips_message_clone() {
     use llm_tokenizer::traits::PromptEncoding;
@@ -2615,7 +2609,7 @@ fn marked_jinja_owned_entry_skips_message_clone() {
     assert_eq!(o_out.text, b_out.text);
     assert_eq!(
         (b_calls, o_calls),
-        (475, 354),
+        (455, 334),
         "allocation calls of borrowed and owned marked parts-format Jinja render of 20 messages"
     );
 }
@@ -3126,5 +3120,50 @@ fn kimi_k3_xtml_stale_name_non_string_call_id_indexes_once_pin() {
         7,
         "stale-name object call id added {} allocs ({obj_calls} vs {str_calls})",
         obj_calls - str_calls
+    );
+}
+
+#[test]
+fn emit_split_only_template_load_copies_no_extra_template_buffer() {
+    use llm_tokenizer::chat_template::{ChatTemplateProcessor, ChatTemplateState};
+
+    const PAD: usize = 256 * 1024;
+    let pad = "a".repeat(PAD);
+    // Use an emit whose split grows by <= 16 B (`{{ 'x' ~ m.content }}` -> `x{{(m.content)|__smg_cat}}`,
+    // +5 B) so `split_emit_concats_from_nodes`'s `source.len() + count * 16` reservation never
+    // reallocates and the byte bounds depend strictly on avoiding an extra template copy.
+    let plain_tpl = format!("{{%- for m in messages -%}}x{{{{ m.content }}}}{{%- endfor -%}}{pad}");
+    let emit_tpl =
+        format!("{{%- for m in messages -%}}{{{{ 'x' ~ m.content }}}}{{%- endfor -%}}{pad}");
+
+    // Warm one-time static initialization before measuring.
+    let _ = ChatTemplateState::new(Some(plain_tpl.clone())).expect("warm state");
+    let _ = ChatTemplateProcessor::new(plain_tpl.clone()).expect("warm proc");
+
+    // `ChatTemplateState::new` exercises `detect_all_with_ast`: when emit-split rewrites and
+    // slice lowering returns `None`, the owned rewritten buffer is moved without an extra copy.
+    let state_bytes = |tpl: &str| {
+        let owned = tpl.to_owned();
+        let before = bytes();
+        let _ = ChatTemplateState::new(Some(owned)).expect("state");
+        bytes() - before
+    };
+    let state_delta = state_bytes(&emit_tpl).saturating_sub(state_bytes(&plain_tpl));
+    assert!(
+        state_delta < 2 * PAD + PAD / 2,
+        "ChatTemplateState::new emit-split delta {state_delta} B; extra template copy?"
+    );
+
+    // `ChatTemplateProcessor::new` exercises `build_environment`: same zero-extra-copy contract.
+    let proc_bytes = |tpl: &str| {
+        let owned = tpl.to_owned();
+        let before = bytes();
+        let _ = ChatTemplateProcessor::new(owned).expect("processor");
+        bytes() - before
+    };
+    let proc_delta = proc_bytes(&emit_tpl).saturating_sub(proc_bytes(&plain_tpl));
+    assert!(
+        proc_delta < PAD + PAD / 2,
+        "ChatTemplateProcessor::new emit-split delta {proc_delta} B; extra template copy?"
     );
 }

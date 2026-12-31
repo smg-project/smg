@@ -426,7 +426,7 @@ fn an_unfinished_snapshot_leaves_a_counted_active_rank_unsettled_until_it_is_set
     assert!(!rank.is_unsettled());
     assert_eq!(rank.incarnation(), 0);
 
-    // Live, then degraded: unsettled, and not yet degraded.
+    // Live, then degraded: unsettled, and not yet degraded; keeps incarnation beside catch-up.
     assert_eq!(rank.admit(5, false, 7), Admission::Apply);
     assert_eq!(rank.admit(9, false, 7), Admission::Replay { expected: 6 });
     rank.start_over_unsettled(true, 8);
@@ -434,25 +434,45 @@ fn an_unfinished_snapshot_leaves_a_counted_active_rank_unsettled_until_it_is_set
     assert!(!rank.is_degraded());
     assert_eq!(rank.cursor(), Cursor::Initial);
     assert_eq!(rank.replay_pending(), None);
-    assert_eq!(rank.incarnation(), 8);
+    assert_eq!(rank.incarnation(), 7);
+    assert_eq!(rank.catch_up_incarnation(), 8);
     rank.settle();
     assert!(rank.is_degraded());
     assert!(!rank.is_unsettled());
+    assert_eq!(rank.catch_up_incarnation(), 8);
+    rank.start_over_unsettled(true, 0);
+    assert!(rank.is_unsettled());
+    assert_eq!(rank.incarnation(), 7);
+    assert_eq!(rank.catch_up_incarnation(), 0);
     rank.start_over_unsettled(true, 8);
     assert!(rank.is_unsettled());
     assert!(!rank.is_degraded());
+    assert_eq!(rank.incarnation(), 7);
+    assert_eq!(rank.catch_up_incarnation(), 8);
 
     // It stays unsettled where the row stopped counting it, and settling twice changes nothing.
     rank.start_over_unsettled(false, 8);
     assert!(rank.is_unsettled());
+    assert_eq!(rank.incarnation(), 7);
+    assert_eq!(rank.catch_up_incarnation(), 8);
     rank.settle();
     rank.settle();
     assert!(rank.is_degraded());
+
+    // An unstamped active rank keeps incarnation 0 and no catch-up stamp.
+    rank.reset();
+    assert_eq!(rank.admit(5, false, 0), Admission::Apply);
+    rank.start_over_unsettled(true, 8);
+    assert!(rank.is_unsettled());
+    assert_eq!(rank.incarnation(), 0);
+    assert_eq!(rank.catch_up_incarnation(), 0);
 
     // A chunk alone does not settle it: the row may not index that chunk.
     rank.start_over_unsettled(true, 8);
     rank.resync_to(3, 8);
     assert!(rank.is_unsettled());
+    assert_eq!(rank.incarnation(), 8);
+    assert_eq!(rank.catch_up_incarnation(), 0);
 
     // What replaces the rank's blocks, or drops the rank, settles it as clean.
     let ends: [fn(&mut RankState); 4] = [
@@ -653,4 +673,55 @@ fn an_unstamped_batch_after_sibling_gap_clears_catch_up_incarnation() {
     assert_eq!(same_life.incarnation(), 10);
     assert_eq!(same_life.catch_up_incarnation(), 0);
     assert!(same_life.is_degraded());
+}
+
+#[test]
+fn abandoning_a_snapshot_preserves_incarnation_and_pending_catch_up() {
+    let mut rank = RankState::default();
+    rank.abandon_snapshot(true);
+    assert!(!rank.is_unsettled());
+    assert_eq!(rank.incarnation(), 0);
+    assert_eq!(rank.catch_up_incarnation(), 0);
+
+    assert_eq!(rank.admit(5, false, 7), Admission::Apply);
+    rank.abandon_snapshot(false);
+    assert!(!rank.is_unsettled());
+    assert_eq!(rank.cursor(), Cursor::Initial);
+    assert_eq!(rank.incarnation(), 7);
+    assert_eq!(rank.catch_up_incarnation(), 0);
+
+    assert_eq!(rank.admit(5, false, 7), Admission::Apply);
+    rank.reset_after_sibling_gap(true, 8);
+    rank.abandon_snapshot(true);
+    assert!(rank.is_unsettled());
+    assert!(!rank.is_degraded());
+    assert_eq!(rank.cursor(), Cursor::Initial);
+    assert_eq!(rank.incarnation(), 7);
+    assert_eq!(rank.catch_up_incarnation(), 8);
+
+    rank.abandon_snapshot(false);
+    assert!(rank.is_unsettled());
+    assert_eq!(rank.incarnation(), 7);
+    assert_eq!(rank.catch_up_incarnation(), 8);
+
+    rank.settle();
+    assert!(rank.is_degraded());
+    assert!(!rank.is_unsettled());
+    assert_eq!(rank.admit(1, false, 8), Admission::Apply);
+    assert_eq!(rank.incarnation(), 8);
+    assert_eq!(rank.catch_up_incarnation(), 0);
+    assert!(rank.is_degraded());
+
+    rank.reset();
+    assert_eq!(rank.admit(5, false, 7), Admission::Apply);
+    rank.start_over_unsettled(true, 8);
+    rank.abandon_snapshot(true);
+    assert!(rank.is_unsettled());
+    assert_eq!(rank.incarnation(), 7);
+    assert_eq!(rank.catch_up_incarnation(), 8);
+    rank.settle();
+    assert_eq!(rank.admit(6, false, 7), Admission::Apply);
+    assert_eq!(rank.incarnation(), 7);
+    assert_eq!(rank.catch_up_incarnation(), 0);
+    assert!(rank.is_degraded());
 }

@@ -96,17 +96,29 @@ impl RankState {
         self.degraded = counted && was_active;
     }
 
-    /// Starts the rank over at a snapshot's first chunk and at its abandonment. A `counted` active
-    /// rank is unsettled, in `incarnation`, until a snapshot completes; any other keeps only an
-    /// incarnation it was heard in, so that its next batch is no false restart.
+    /// Starts the rank over at a snapshot's first chunk. A `counted` active rank is unsettled until
+    /// a snapshot completes and keeps its incarnation beside a differing snapshot `incarnation` as
+    /// a one-shot catch-up; any other keeps only an incarnation it was heard in.
     pub(crate) fn start_over_unsettled(&mut self, counted: bool, incarnation: u64) {
         let unsettled = self.unsettled || (counted && self.is_active());
         self.reset_sequence();
         if unsettled {
-            self.incarnation = incarnation;
+            if self.incarnation != 0 && incarnation != self.incarnation {
+                self.catch_up_incarnation = incarnation;
+            }
         } else if self.incarnation != incarnation {
             self.incarnation = 0;
         }
+        self.unsettled = unsettled;
+    }
+
+    /// Starts the rank over when a snapshot is abandoned, keeping its incarnation and any pending
+    /// catch-up stamp, and marks a `counted` active rank unsettled.
+    pub(crate) fn abandon_snapshot(&mut self, counted: bool) {
+        let unsettled = self.unsettled || (counted && self.is_active());
+        let catch_up = self.catch_up_incarnation;
+        self.reset_sequence();
+        self.catch_up_incarnation = catch_up;
         self.unsettled = unsettled;
     }
 

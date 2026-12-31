@@ -142,7 +142,7 @@ impl WorkerStreamState {
     pub(super) fn abandon_snapshot(&mut self) -> bool {
         let mut has_unsettled = false;
         self.for_each_rank(|_, cursor, counted| {
-            cursor.start_over_unsettled(counted, cursor.incarnation());
+            cursor.abandon_snapshot(counted);
             has_unsettled |= cursor.is_unsettled();
         });
         self.has_unsettled = has_unsettled;

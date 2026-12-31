@@ -526,11 +526,13 @@ at the keepalive timeout (pings every `30 s`, answered within `10 s`—faster pi
 
 ### Warm-up, overload protection, and selection layer
 
-- **Warm-up slice:** a worker that just became routable, or whose index is thin against the fleet's
+- **Warm-up slice (classic default; opt-in under `--grand-central on`):** a worker that just became routable, or whose index is thin against the fleet's
   (`--worker-warmup-thin-ratio`), receives a share of cache-miss traffic (plus one cache hit in
   `--worker-warmup-divert-every` while thin) until its index grows, keeping an empty index from
   starving while other workers hold prompts.
-- **Protection by default:** worker overload protection is on as steering. A worker at or above
+- **Protection by default:** classic routing and prefill/decode pairs have overload steering by
+  default (8 waiting requests, 0.8 KV usage); plain workers under `--grand-central on` omit both
+  unless `--worker-overload-protection` or a threshold flag is given. A worker at or above
   `--worker-overload-waiting-requests` or `--worker-overload-token-usage` is skipped while another
   worker is under them; a fleet uniformly over them routes to its least-loaded worker. Shedding
   stays opt-in (`--worker-overload-shed`).
@@ -555,15 +557,15 @@ at the keepalive timeout (pings every `30 s`, answered within `10 s`—faster pi
 | `--worker-stall-secs` | `2` | Seconds without any contact (load poll, probe, KV event, response) after which a connection failure on the KV stream or load poll sets an `unreachable` veto |
 | `--worker-wedge-secs` | `3` | Duration holding requests with a growing queue and no tokens produced before a `wedged` veto |
 | `--worker-stale-secs` | `15` | Seconds without any contact from a worker whose KV stream pushes load records before an `unreachable` veto (`0` disables) |
-| `--worker-warmup-secs` | `60` | Warm-up window after a worker becomes routable |
+| `--worker-warmup-secs` | `60` (off under GC unless set to a positive off-default value) | Warm-up window after a worker becomes routable |
 | `--worker-warmup-share` | `0.25` | Share of cache-miss traffic directed to warming or thin workers |
 | `--worker-warmup-blocks` | `1024` | Block growth threshold to exit warm-up |
 | `--worker-warmup-thin-ratio` | `0.5` | Index size ratio vs. fleet below which a worker receives the warm-up slice |
 | `--worker-warmup-divert-every` | `8` | One cache hit in this many is diverted to a thin worker (`0` disables) |
-| `--worker-overload-protection` | `on` | Enable overload steering by default |
+| `--worker-overload-protection` | `on` (unset on GC plain) | Enable overload steering on both thresholds |
 | `--disable-worker-overload-protection` | `off` | Disable worker overload protection |
-| `--worker-overload-waiting-requests` | `8` | Waiting-request threshold for overload steering |
-| `--worker-overload-token-usage` | `0.8` | Token-usage threshold for overload steering |
+| `--worker-overload-waiting-requests` | `8` (unset on GC plain) | Waiting-request threshold for overload steering |
+| `--worker-overload-token-usage` | `0.8` (unset on GC plain) | Token-usage threshold for overload steering |
 | `--worker-overload-shed` | `off` | Opt-in shedding on overload (also subjects a cache-aware PD prefill pool and keyed `consistent_hashing` requests to overload thresholds) |
 | `--selection-policy` | `cache-aware-default` | Cost-function selection policy (`model_gateway/src/policies/cost/`) |
 | `--selection-accounting-ttl-ms` | `0` | Dispatch-booking TTL; `> 0` enables completion reporting and per-poll in-flight reconciliation |

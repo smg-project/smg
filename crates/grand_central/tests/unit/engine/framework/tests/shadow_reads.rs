@@ -29,7 +29,9 @@ fn a_shadow_reads_its_live_rows_only_where_it_would_be_handed_them() {
             secs: Some(120),
             ..WarmupSliceParams::default()
         };
-        profile.score[0] = ScoreStage::WarmupSlice(slice).into();
+        profile
+            .score
+            .insert(0, ScoreStage::WarmupSlice(slice).into());
     };
     let record = |profile: &mut ProfileSpec| {
         let prefix = PrefixAffinityParams {
@@ -37,7 +39,7 @@ fn a_shadow_reads_its_live_rows_only_where_it_would_be_handed_them() {
             source: Some(AffinitySource::Predictor),
             ..PrefixAffinityParams::default()
         };
-        profile.score[1] = ScoreStage::PrefixAffinity(prefix).into();
+        profile.score[0] = ScoreStage::PrefixAffinity(prefix).into();
     };
     let index = |profile: &mut ProfileSpec| {
         let prefix = PrefixAffinityParams {
@@ -45,7 +47,7 @@ fn a_shadow_reads_its_live_rows_only_where_it_would_be_handed_them() {
             source: Some(AffinitySource::Index),
             ..PrefixAffinityParams::default()
         };
-        profile.score[1] = ScoreStage::PrefixAffinity(prefix).into();
+        profile.score[0] = ScoreStage::PrefixAffinity(prefix).into();
     };
     let (aware, least) = ("cache_aware", "least_load");
     let cases: [(&str, &str, Turn<'_>, ShadowRows, u32); 10] = [
@@ -85,6 +87,7 @@ fn a_shadow_that_reads_the_record_in_a_column_is_asked_under_its_live_profiles_s
             secs: Some(120),
             ..WarmupSliceParams::default()
         };
+        profile.score.insert(0, "warmup-slice".into());
         profile.score.push(ScoreStage::WarmupSlice(slice).into());
         let prefix = PrefixAffinityParams {
             weight: 4.0,
@@ -243,7 +246,7 @@ fn a_shadow_of_another_reading_of_its_holders_is_named_rows_of_its_own() {
             source: Some(AffinitySource::Predictor),
             ..PrefixAffinityParams::default()
         };
-        live.score[1] = ScoreStage::PrefixAffinity(prefix).into();
+        live.score[0] = ScoreStage::PrefixAffinity(prefix).into();
         live.pick = "best".into();
         both(live);
         let mut second = live.clone();
@@ -267,7 +270,13 @@ fn a_shadow_of_another_reading_of_its_holders_is_named_rows_of_its_own() {
 
 #[test]
 fn a_pool_is_ruled_for_its_shadow_where_the_live_profile_rules_by_none() {
-    let aware = PolicySpec::preset("cache_aware").expect("a preset");
+    let mut aware = PolicySpec::preset("cache_aware").expect("a preset");
+    aware
+        .profiles
+        .get_mut("cache_aware")
+        .expect("profile")
+        .score
+        .insert(0, "warmup-slice".into());
     let second = aware.profiles.values().next();
     let second = second.expect("the preset's profile").clone();
     let aware = aware.validate().expect("the preset validates");
@@ -311,7 +320,7 @@ fn a_pool_keeps_the_record_for_its_shadow_where_the_live_profile_is_named_no_row
         source: Some(AffinitySource::Predictor),
         ..PrefixAffinityParams::default()
     };
-    by_record.score[1] = ScoreStage::PrefixAffinity(prefix).into();
+    by_record.score[0] = ScoreStage::PrefixAffinity(prefix).into();
     document.profiles.insert("second".into(), by_record);
     let engine = document.validate().expect("a binding with a shadow");
     assert_eq!(engine.pool_record_for("m", Phase::Single), Some(true));
@@ -324,6 +333,7 @@ fn a_pool_keeps_the_record_for_its_shadow_where_the_live_profile_is_named_no_row
         secs: Some(7),
         ..WarmupSliceParams::default()
     };
+    live.score.insert(0, "warmup-slice".into());
     live.score.push(ScoreStage::WarmupSlice(slice).into());
     document.profiles.insert("live".into(), live.clone());
     let unread = document.bindings[0].profile.replace("live".into());
