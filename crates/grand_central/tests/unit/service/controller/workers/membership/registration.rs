@@ -1062,13 +1062,370 @@ fn a_wait_ready_restore_after_connect_never_rewinds_the_cursor_behind_ready() {
         MemoryStore::set_term(store.as_ref(), TERM);
         log.note_take(TERM, None, false, take_a.clone());
         let door_c = MembershipCalls::based(Arc::clone(&store), log, 0, holder(&store));
-        let refused = door_c
+        let told = door_c
             .register(&by, under(TERM), &wait_req)
-            .expect_err("restore after connect must not rewind cursor to seq 2 with Ready/epoch 2");
+            .expect("committed registration answers from its own write entry");
         assert_eq!(
-            refused.code(),
-            Code::Unavailable,
-            "restore_in_head={restore_in_head}"
+            (
+                told.seq,
+                told.term,
+                told.membership_epoch,
+                row_of(&told).status,
+                told.acquired_at_micros,
+                told.acquired_by.as_str(),
+            ),
+            (
+                2,
+                TERM,
+                1,
+                proto::WorkerStatus::Pending as i32,
+                take_a.stamp,
+                take_a.holder.as_str(),
+            ),
+            "restore_in_head={restore_in_head}: must never pair seq 2 with Ready or epoch 2"
         );
+    }
+}
+
+#[test]
+fn a_wait_ready_relabel_across_an_equal_epoch_checkpoint_restore_never_returns_restored_health() {
+    use crate::service::elector::Take;
+
+    let take_a = Take {
+        holder: "leader-a@10.0.0.1:30100".to_owned(),
+        stamp: 11,
+    };
+    let take_b = Take {
+        holder: "leader-b@10.0.0.2:30100".to_owned(),
+        stamp: 22,
+    };
+    let by = operator();
+    let initial = proto::RegisterWorkerRequest {
+        wait_ready: true,
+        ..ask(unchecked(URL), Mode::Add)
+    };
+
+    // Leader B starts from the same unchecked Ready worker (epoch 2, seq 3) and drains it at
+    // epoch 3, seq 4.
+    let (store_b, door_b) = door();
+    door_b.log.note_take(TERM, None, false, take_b.clone());
+    let ready_b = door_b
+        .register(&by, under(TERM), &initial)
+        .expect("B registers ready");
+    let id_b = row_of(&ready_b).id;
+    let rev_b = row_of(&ready_b).revision;
+    let drained_b = door_b
+        .deregister(
+            &by,
+            under(TERM),
+            &proto::DeregisterWorkerRequest {
+                worker_id: id_b,
+                revision: rev_b,
+                drain: true,
+            },
+        )
+        .expect("B drains worker");
+    assert_eq!((drained_b.seq, drained_b.membership_epoch), (4, 3));
+    let cut_b = door_b.objects.checkpoint(&store_b);
+    assert_eq!((cut_b.at.seq, cut_b.epoch), (4, 3));
+    assert_eq!(cut_b.rows[0].status, WorkerStatus::Draining);
+
+    // Leader A restores B's equal-epoch Draining checkpoint right after A's relabel commits at
+    // epoch 3, seq 4 (before published() runs).
+    let (_, log_a, _) = journaled_from(&LeasePlace::Process, 0);
+    struct RestoresCheckpoint {
+        log: Arc<replication::Log>,
+        store: Mutex<Option<Arc<MemoryStore>>>,
+        cut: Mutex<Option<store::StoreCheckpoint>>,
+        take_b: Take,
+        armed: AtomicBool,
+    }
+    impl store::Journal for RestoresCheckpoint {
+        fn member(
+            &self,
+            at: Option<Position>,
+            term: Option<u64>,
+            epoch: u64,
+            change: store::MembershipChange,
+            row: Option<&WorkerRow>,
+            left: Option<&WorkerRow>,
+        ) -> bool {
+            self.log.member(at, term, epoch, change, row, left)
+        }
+        fn status(
+            &self,
+            at: Option<Position>,
+            term: Option<u64>,
+            epoch: u64,
+            id: WorkerId,
+            from: WorkerStatus,
+            to: WorkerStatus,
+            overloaded: bool,
+            models: Arc<[String]>,
+        ) -> bool {
+            self.log
+                .status(at, term, epoch, id, from, to, overloaded, models)
+        }
+        fn generation(&self, at: Option<Position>, generation: u64) {
+            self.log.generation(at, generation);
+        }
+        fn term_rose(&self, term: u64) {
+            self.log.term_rose(term);
+        }
+        fn term_followed(&self, at: Position) {
+            self.log.term_followed(at);
+        }
+        fn head(&self) -> Position {
+            self.log.head()
+        }
+        fn followed(&self) -> Option<u64> {
+            self.log.followed()
+        }
+        fn led(&self) -> Option<u64> {
+            self.log.led()
+        }
+        fn released(&self) {
+            self.log.released();
+            if self.armed.swap(false, Ordering::Relaxed) {
+                let cut = self.cut.lock().expect("cut").take().expect("armed cut");
+                let store = self
+                    .store
+                    .lock()
+                    .expect("store")
+                    .clone()
+                    .expect("store set");
+                assert!(self.log.retire_lead(TERM, || true));
+                self.log
+                    .restoring_as(Some(&(self.take_b.clone(), TERM)), || {
+                        assert!(store.restore_from(cut), "equal-epoch checkpoint restored");
+                    });
+            }
+        }
+        fn restart(&self, at: Position) -> bool {
+            self.log.restart(at).is_ok()
+        }
+    }
+    let journal = Arc::new(RestoresCheckpoint {
+        log: Arc::clone(&log_a),
+        store: Mutex::new(None),
+        cut: Mutex::new(Some(cut_b)),
+        take_b: take_b.clone(),
+        armed: AtomicBool::new(false),
+    });
+    let store_a = Arc::new(MemoryStore::journaled(journal.clone()).with_decision_slots(1));
+    *journal.store.lock().expect("store") = Some(Arc::clone(&store_a));
+    MemoryStore::set_term(store_a.as_ref(), TERM);
+    log_a.note_take(TERM, None, false, take_a.clone());
+    let door_a = MembershipCalls::based(Arc::clone(&store_a), log_a, 0, holder(&store_a));
+    let ready_a = door_a
+        .register(&by, under(TERM), &initial)
+        .expect("A registers ready");
+    assert_eq!(row_of(&ready_a).id, id_b);
+    assert_eq!((ready_a.seq, ready_a.membership_epoch), (3, 2));
+
+    journal.armed.store(true, Ordering::Relaxed);
+    let relabel = proto::RegisterWorkerRequest {
+        wait_ready: true,
+        ..ask(
+            proto::WorkerSpec {
+                labels: [("tier".to_owned(), "gold".to_owned())].into(),
+                ..unchecked(URL)
+            },
+            Mode::Upsert,
+        )
+    };
+    let told = door_a
+        .register(&by, under(TERM), &relabel)
+        .expect("committed relabel answers from its own write");
+    assert_eq!((told.seq, told.term, told.membership_epoch), (4, TERM, 3));
+    assert_eq!(
+        (told.acquired_at_micros, told.acquired_by.as_str()),
+        (take_a.stamp, take_a.holder.as_str())
+    );
+    let answered = row_of(&told);
+    assert_eq!(
+        answered.status,
+        proto::WorkerStatus::Ready as i32,
+        "reply must keep leader A's Ready status, never leader B's restored Draining health"
+    );
+    assert_eq!(
+        answered.labels.get("tier").map(String::as_str),
+        Some("gold")
+    );
+
+    // Multi-rank equal-epoch checkpoint restore: B drains both ranks while A relabels both.
+    let ranks_initial = proto::RegisterWorkerRequest {
+        wait_ready: true,
+        ..ask(
+            proto::WorkerSpec {
+                dp_size: 2,
+                ..unchecked(URL)
+            },
+            Mode::Add,
+        )
+    };
+    let (store_rb, door_rb) = door();
+    door_rb.log.note_take(TERM, None, false, take_b.clone());
+    let rb = door_rb
+        .register(&by, under(TERM), &ranks_initial)
+        .expect("B registers ranks ready");
+    let Some(Event::Ranks(ranks_b)) = rb.event else {
+        panic!("expected Ranks: {rb:?}");
+    };
+    for rank in &ranks_b.rows {
+        let Some(proto::rank_row::Made::Registered(r)) = &rank.made else {
+            panic!("expected Registered rank: {rank:?}");
+        };
+        door_rb
+            .deregister(
+                &by,
+                under(TERM),
+                &proto::DeregisterWorkerRequest {
+                    worker_id: r.id,
+                    revision: r.revision,
+                    drain: true,
+                },
+            )
+            .expect("B drains rank");
+    }
+    let cut_rb = door_rb.objects.checkpoint(&store_rb);
+    assert_eq!(cut_rb.epoch, 6);
+    assert!(cut_rb
+        .rows
+        .iter()
+        .all(|r| r.status == WorkerStatus::Draining));
+
+    let (_, log_ra, _) = journaled_from(&LeasePlace::Process, 0);
+    struct RestoresAfterNthRelease {
+        log: Arc<replication::Log>,
+        store: Mutex<Option<Arc<MemoryStore>>>,
+        cut: Mutex<Option<store::StoreCheckpoint>>,
+        take_b: Take,
+        remaining: AtomicUsize,
+        fire: AtomicBool,
+    }
+    impl store::Journal for RestoresAfterNthRelease {
+        fn member(
+            &self,
+            at: Option<Position>,
+            term: Option<u64>,
+            epoch: u64,
+            change: store::MembershipChange,
+            row: Option<&WorkerRow>,
+            left: Option<&WorkerRow>,
+        ) -> bool {
+            let ok = self.log.member(at, term, epoch, change, row, left);
+            if ok && self.remaining.fetch_sub(1, Ordering::Relaxed) == 1 {
+                self.fire.store(true, Ordering::Relaxed);
+            }
+            ok
+        }
+        fn status(
+            &self,
+            at: Option<Position>,
+            term: Option<u64>,
+            epoch: u64,
+            id: WorkerId,
+            from: WorkerStatus,
+            to: WorkerStatus,
+            overloaded: bool,
+            models: Arc<[String]>,
+        ) -> bool {
+            self.log
+                .status(at, term, epoch, id, from, to, overloaded, models)
+        }
+        fn generation(&self, at: Option<Position>, generation: u64) {
+            self.log.generation(at, generation);
+        }
+        fn term_rose(&self, term: u64) {
+            self.log.term_rose(term);
+        }
+        fn term_followed(&self, at: Position) {
+            self.log.term_followed(at);
+        }
+        fn head(&self) -> Position {
+            self.log.head()
+        }
+        fn followed(&self) -> Option<u64> {
+            self.log.followed()
+        }
+        fn led(&self) -> Option<u64> {
+            self.log.led()
+        }
+        fn released(&self) {
+            self.log.released();
+            if self.fire.swap(false, Ordering::Relaxed) {
+                let cut = self.cut.lock().expect("cut").take().expect("cut");
+                let store = self
+                    .store
+                    .lock()
+                    .expect("store")
+                    .clone()
+                    .expect("store set");
+                assert!(self.log.retire_lead(TERM, || true));
+                self.log
+                    .restoring_as(Some(&(self.take_b.clone(), TERM)), || {
+                        assert!(store.restore_from(cut), "ranks checkpoint restored");
+                    });
+            }
+        }
+        fn restart(&self, at: Position) -> bool {
+            self.log.restart(at).is_ok()
+        }
+    }
+    let journal_r = Arc::new(RestoresAfterNthRelease {
+        log: Arc::clone(&log_ra),
+        store: Mutex::new(None),
+        cut: Mutex::new(Some(cut_rb)),
+        take_b,
+        remaining: AtomicUsize::new(usize::MAX),
+        fire: AtomicBool::new(false),
+    });
+    let store_ra = Arc::new(MemoryStore::journaled(journal_r.clone()).with_decision_slots(1));
+    *journal_r.store.lock().expect("store") = Some(Arc::clone(&store_ra));
+    MemoryStore::set_term(store_ra.as_ref(), TERM);
+    log_ra.note_take(TERM, None, false, take_a.clone());
+    let door_ra = MembershipCalls::based(Arc::clone(&store_ra), log_ra, 0, holder(&store_ra));
+    door_ra
+        .register(&by, under(TERM), &ranks_initial)
+        .expect("A registers ranks ready");
+    let ranks_relabel = proto::RegisterWorkerRequest {
+        wait_ready: true,
+        ..ask(
+            proto::WorkerSpec {
+                dp_size: 2,
+                labels: [("tier".to_owned(), "gold".to_owned())].into(),
+                ..unchecked(URL)
+            },
+            Mode::Upsert,
+        )
+    };
+    // Relabeling 2 ranks produces 2 member releases; fire on the 2nd before published_health.
+    journal_r.remaining.store(2, Ordering::Relaxed);
+    let told_r = door_ra
+        .register(&by, under(TERM), &ranks_relabel)
+        .expect("committed ranks relabel answers from its own writes");
+    assert_eq!(
+        (told_r.seq, told_r.term, told_r.membership_epoch),
+        (7, TERM, 6)
+    );
+    assert_eq!(
+        (told_r.acquired_at_micros, told_r.acquired_by.as_str()),
+        (take_a.stamp, take_a.holder.as_str())
+    );
+    let Some(Event::Ranks(ranks_a)) = told_r.event else {
+        panic!("expected Ranks: {told_r:?}");
+    };
+    assert_eq!(ranks_a.rows.len(), 2);
+    for rank in &ranks_a.rows {
+        let Some(proto::rank_row::Made::Relabelled(r)) = &rank.made else {
+            panic!("expected Relabelled rank: {rank:?}");
+        };
+        assert_eq!(
+            r.status,
+            proto::WorkerStatus::Ready as i32,
+            "ranks reply must keep leader A's Ready status, never leader B's Draining health"
+        );
+        assert_eq!(r.labels.get("tier").map(String::as_str), Some("gold"));
     }
 }

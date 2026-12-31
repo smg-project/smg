@@ -221,7 +221,7 @@ impl MembershipCalls {
     fn published(&self, mut row: WorkerRow) -> Result<(WorkerRow, u64, Position), Status> {
         let (epoch, at) = self
             .store
-            .published_health([&mut row], |_| false, |e, at| self.log.note_reply(e, at))
+            .published_health([&mut row], |_| false, |at| self.log.note_reply(at))
             .ok_or_else(moved)?;
         let at = at.ok_or_else(|| Status::unavailable(LEADS_NO_TERM))?;
         Ok((row, epoch, at))
@@ -460,9 +460,10 @@ impl MembershipCalls {
             self.connect_row(row.id, row.revision, admitted);
         }
         if request.wait_ready {
-            let (now, epoch, at) = self.published(row.clone())?;
-            let (_, event) = worker_wire::member_at(&entry, Some(&now)).ok_or_else(moved)?;
-            return Ok(told(REGISTER, by, event, true, epoch, at));
+            if let Ok((now, epoch, at)) = self.published(row.clone()) {
+                let (_, event) = worker_wire::member_at(&entry, Some(&now)).ok_or_else(moved)?;
+                return Ok(told(REGISTER, by, event, true, epoch, at));
+            }
         }
         let (epoch, event) = worker_wire::member_at(&entry, None).ok_or_else(moved)?;
         Ok(told(REGISTER, by, event, true, epoch, entry.at))
@@ -868,15 +869,22 @@ impl MembershipCalls {
                 };
             }
         }
-        let (epoch, at) = self
+        let keep = |row: &WorkerRow| !request.wait_ready && awaits_connect(row);
+        let note = |at| self.log.note_reply(at);
+        let published = self
             .store
-            .published_health(
-                stood.iter_mut().flatten(),
-                |row| !request.wait_ready && awaits_connect(row),
-                |e, at| self.log.note_reply(e, at),
-            )
+            .published_health(stood.iter_mut().flatten(), keep, note)
             .ok_or_else(moved)?;
-        let at = at.ok_or_else(|| Status::unavailable(LEADS_NO_TERM))?;
+        let (epoch, at) = match published {
+            (epoch, Some(at)) => (epoch, at),
+            (_, None) if laid.len() == wrote.len() => {
+                stood.fill(None);
+                let last = laid.last().ok_or_else(moved)?;
+                let (epoch, _) = worker_wire::member_at(last, None).ok_or_else(moved)?;
+                (epoch, last.at)
+            }
+            (_, None) => return Err(Status::unavailable(LEADS_NO_TERM)),
+        };
         let mut entries = laid.iter();
         let mut rows = Vec::with_capacity(wrote.len());
         for (rank, wrote) in wrote.into_iter().enumerate() {

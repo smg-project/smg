@@ -255,7 +255,7 @@ struct Ring {
     #[cfg(feature = "controller")]
     writer: Option<(ThreadId, bool)>,
     #[cfg(feature = "controller")]
-    wrote: (u64, Option<TurnReply>),
+    wrote: (u64, Option<(Position, Option<Take>)>),
     leads: bool,
     alone: bool,
     /// The highest number taken under no term; later ones are past it ([`Ring::fresh`]) even after
@@ -309,8 +309,6 @@ impl Ring {
 
 #[cfg(feature = "controller")]
 type LimitReader = Box<dyn Fn(u64) -> bool + Send + Sync>;
-#[cfg(feature = "controller")]
-type TurnReply = (Position, u64, Option<Take>);
 
 /// The last replicated writes of one store ([`Event`]s), each at its position and under its term.
 #[repr(C)]
@@ -666,9 +664,7 @@ impl Log {
                     at,
                     event: event.clone(),
                 });
-                if let Event::Member { epoch, .. } | Event::Status { epoch, .. } = &event {
-                    ring.wrote.1 = Some((at, *epoch, ring.watched.take_for(at.term).cloned()));
-                }
+                ring.wrote.1 = Some((at, ring.watched.take_for(at.term).cloned()));
             }
         }
         self.append(&mut ring, at, event);
@@ -903,18 +899,17 @@ impl Log {
         if at == ring.restarts && (term == 0 || term >= ring.watched.floor.term) {
             return Some(ring.watched.take_for(term).cloned());
         }
-        let (w, _, t) = ring.wrote.1.as_ref()?;
+        let (w, t) = ring.wrote.1.as_ref()?;
         (*w == Position { seq: seq?, term }).then(|| t.clone())
     }
 
-    pub(crate) fn note_reply(&self, epoch: u64, at: Position) -> Option<Position> {
+    pub(crate) fn note_reply(&self, at: Position) -> Option<Position> {
         let mut ring = self.ring.lock();
-        if ring.restarts == ring.wrote.0 && (at.term == 0 || at.term >= ring.watched.floor.term) {
-            ring.wrote.1 = Some((at, epoch, ring.watched.take_for(at.term).cloned()));
-            return Some(at);
+        if ring.restarts != ring.wrote.0 || (at.term != 0 && at.term < ring.watched.floor.term) {
+            return None;
         }
-        let (w, wrote_epoch, _) = ring.wrote.1.as_ref()?;
-        (*wrote_epoch == epoch).then_some(*w)
+        ring.wrote.1 = Some((at, ring.watched.take_for(at.term).cloned()));
+        Some(at)
     }
 
     pub(crate) fn retire_lead(&self, term: u64, closed: impl FnOnce() -> bool) -> bool {
