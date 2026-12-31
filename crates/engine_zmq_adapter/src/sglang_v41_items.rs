@@ -244,7 +244,10 @@ fn deepseek_v41_items(
 }
 
 /// The Router writes grids as `int64` or `uint32`.
-fn ints(tensors: &BTreeMap<String, SglangWireTensor>, name: &str) -> Result<Vec<u64>, String> {
+pub(crate) fn ints(
+    tensors: &BTreeMap<String, SglangWireTensor>,
+    name: &str,
+) -> Result<Vec<u64>, String> {
     let tensor = tensors
         .get(name)
         .ok_or_else(|| format!("{PREFIX} no {name}"))?;
@@ -840,22 +843,16 @@ mod tests {
     }
 
     #[test]
-    fn other_families_keep_one_item_per_batch() {
-        let qwen = [(
+    fn other_families_are_cut_without_the_v41_rules() {
+        let mut batch = v41_batch(&GRIDS, &PATCHES, &SPANS);
+        batch.model_specific_tensors = [(
             "image_grid_thw".to_string(),
             int64(&[1, 2, 2, 1, 2, 2], vec![2, 3]),
-        )];
-        let mut glm53_flash = qwen.to_vec();
-        glm53_flash.push(("patches_per_image".to_string(), int64(&[4, 4], vec![2])));
-        for tensors in [qwen.to_vec(), glm53_flash] {
-            let mut batch = v41_batch(&GRIDS, &PATCHES, &SPANS);
-            batch.model_specific_tensors = tensors.iter().cloned().collect();
-            let output = translate(batch).unwrap();
-            assert_eq!(output.mm_items.len(), 1);
-            assert_eq!(output.mm_items[0].offsets, Some(vec![(1, 5), (7, 10)]));
-            assert!(tensors
-                .iter()
-                .all(|(key, _)| output.mm_items[0].model_specific_data.contains_key(key)));
-        }
+        )]
+        .into_iter()
+        .collect();
+        let output = translate(batch).unwrap();
+        let offsets: Vec<_> = output.mm_items.iter().map(|item| &item.offsets).collect();
+        assert_eq!(offsets, [&Some(vec![(1, 5)]), &Some(vec![(7, 10)])]);
     }
 }

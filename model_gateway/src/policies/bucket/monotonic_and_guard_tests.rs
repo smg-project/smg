@@ -1,11 +1,15 @@
 use std::{
-    sync::{mpsc, Arc},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
     thread,
-    time::{Duration, SystemTime},
+    time::Duration,
 };
 
+use dashmap::try_result::TryResult;
 use openai_protocol::model_card::ModelCard;
-use smg_worker::identity::basic::WorkerType;
+use smg_worker::{identity::basic::WorkerType, test_support::no_health_check};
 
 use super::*;
 use crate::routers::grpc::backend_client::BasicWorkerBuilder;
@@ -15,6 +19,7 @@ fn prefill_worker_for_model(url: &str, model: &str) -> Arc<dyn Worker> {
         BasicWorkerBuilder::new(url)
             .worker_type(WorkerType::Prefill)
             .model(ModelCard::new(model))
+            .health_config(no_health_check())
             .build(),
     )
 }
@@ -44,16 +49,14 @@ fn removed_worker_post_process_does_not_drift_load_total() {
     assert_eq!(bucket.request_list.len(), 1);
 
     let t0 = bucket.request_list[0].recorded_at;
-    let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-    // A removed-URL call after the window expires still drains stale requests without adding load.
-    bucket.post_process_request_at(100, w2, t0 + Duration::from_millis(1_001), wall);
+    bucket.post_process_request_at(100, w2, t0 + Duration::from_millis(1_001));
     assert_eq!(bucket.get_total_load(), 0);
     assert_eq!(bucket.chars_per_url.lock().get(&w1), Some(&0));
     assert!(bucket.request_list.is_empty());
 }
 
 #[test]
-fn monotonic_window_expiry_ignores_future_wall_clock_timestamp() {
+fn monotonic_window_expiry_uses_exact_boundary_and_drains_in_order() {
     let mut bucket = Bucket::new(1_000);
     let w1 = "http://w1:8000".to_string();
     let w2 = "http://w2:8000".to_string();
@@ -61,51 +64,27 @@ fn monotonic_window_expiry_ignores_future_wall_clock_timestamp() {
 
     bucket.post_process_request(120, w1.clone());
     let t0 = bucket.request_list[0].recorded_at;
-    let future_wall = SystemTime::UNIX_EPOCH + Duration::from_secs(4_000_000_000);
-    bucket.request_list[0].request.timestamp = future_wall;
-    bucket.post_process_request_at(80, w2.clone(), t0 + Duration::from_millis(100), future_wall);
+    bucket.post_process_request_at(80, w2.clone(), t0 + Duration::from_millis(100));
 
-    // Wall clock jumps backward relative to recorded SequencerRequest::timestamp,
-    // while monotonic elapsed time is still within the 1,000 ms window (exact boundary inclusive).
-    let backward_wall = future_wall - Duration::from_secs(3_600);
-    bucket.post_process_request_at(
-        50,
-        w1.clone(),
-        t0 + Duration::from_millis(1_000),
-        backward_wall,
-    );
-    assert_eq!(
-        bucket.get_total_load(),
-        250,
-        "backward wall-clock step must not wipe live entries in the monotonic window"
-    );
+    // Exact 1,000 ms boundary stays inside the window (strictly `>` expires).
+    bucket.post_process_request_at(50, w1.clone(), t0 + Duration::from_millis(1_000));
+    assert_eq!(bucket.get_total_load(), 250);
     assert_eq!(bucket.request_list.len(), 3);
     assert_eq!(bucket.chars_per_url.lock().get(&w1), Some(&170));
     assert_eq!(bucket.chars_per_url.lock().get(&w2), Some(&80));
-    let first_req: &SequencerRequest = &bucket.request_list[0].request;
-    assert_eq!(first_req.char_cnt, 120);
-    assert_eq!(first_req.timestamp, future_wall);
-    assert_eq!(first_req.prefill_worker_url, w1);
+    assert_eq!(bucket.request_list[0].char_cnt, 120);
+    assert_eq!(bucket.request_list[0].recorded_at, t0);
+    assert_eq!(bucket.request_list[0].prefill_worker_url, w1);
 
-    // Advancing strictly past the 1,000 ms window expires the first entry (t0) while keeping later ones.
-    bucket.post_process_request_at(
-        30,
-        w2.clone(),
-        t0 + Duration::from_millis(1_001),
-        backward_wall,
-    );
+    // Strictly past 1,000 ms expires the first entry while keeping later entries.
+    bucket.post_process_request_at(30, w2.clone(), t0 + Duration::from_millis(1_001));
     assert_eq!(bucket.request_list.len(), 3);
     assert_eq!(bucket.get_total_load(), 160);
     assert_eq!(bucket.chars_per_url.lock().get(&w1), Some(&50));
     assert_eq!(bucket.chars_per_url.lock().get(&w2), Some(&110));
 
-    // Advancing past all prior entries drains them together in a single lock acquisition.
-    bucket.post_process_request_at(
-        40,
-        w1.clone(),
-        t0 + Duration::from_millis(3_000),
-        backward_wall,
-    );
+    // Advancing past all prior entries drains them together under one lock.
+    bucket.post_process_request_at(40, w1.clone(), t0 + Duration::from_millis(3_000));
     assert_eq!(bucket.request_list.len(), 1);
     assert_eq!(bucket.get_total_load(), 40);
     assert_eq!(bucket.chars_per_url.lock().get(&w1), Some(&40));
@@ -113,7 +92,70 @@ fn monotonic_window_expiry_ignores_future_wall_clock_timestamp() {
 }
 
 #[test]
-fn concurrent_boundary_adjustment_and_init_on_same_shard_complete_without_deadlock() {
+fn re_registered_worker_live_load_survives_stale_capacity_eviction_and_expiry() {
+    let mut bucket = Bucket::new(60_000);
+    let a = "http://worker-a:8000".to_string();
+    let b = "http://worker-b:8000".to_string();
+    bucket.init_prefill_worker_urls(vec![a.clone(), b.clone()]);
+
+    bucket.post_process_request(100, a.clone());
+    let t0 = bucket.request_list[0].recorded_at;
+    assert!(bucket.remove_prefill_worker_url(&a));
+    assert!(!bucket.member_gens.contains_key(&a));
+
+    bucket.init_prefill_worker_urls(vec![a.clone(), b.clone()]);
+    bucket.post_process_request_at(40, a.clone(), t0 + Duration::from_millis(10));
+    for _ in 0..(MAX_REQUEST_LIST_LEN - 1) {
+        bucket.post_process_request_at(10, b.clone(), t0 + Duration::from_millis(20));
+    }
+
+    assert_eq!(bucket.request_list.len(), MAX_REQUEST_LIST_LEN);
+    assert_eq!(bucket.request_list.front().unwrap().char_cnt, 40);
+    assert_eq!(
+        bucket.chars_per_url.lock().get(&a),
+        Some(&40),
+        "evicting stale pre-removal booking must not subtract from re-registered worker's live load"
+    );
+    let expected_b = (MAX_REQUEST_LIST_LEN - 1) * 10;
+    assert_eq!(bucket.chars_per_url.lock().get(&b), Some(&expected_b));
+    assert_eq!(bucket.get_total_load(), 40 + expected_b);
+
+    let mut expiry_bucket = Bucket::new(1_000);
+    let c = "http://worker-c:8000".to_string();
+    expiry_bucket.init_prefill_worker_urls(vec![a.clone(), b.clone()]);
+    expiry_bucket.post_process_request_at(100, a.clone(), t0);
+    expiry_bucket.init_prefill_worker_urls(vec![b.clone()]);
+    assert!(!expiry_bucket.member_gens.contains_key(&a));
+    expiry_bucket.init_prefill_worker_urls(vec![a.clone(), b.clone()]);
+    expiry_bucket.post_process_request_at(40, a.clone(), t0 + Duration::from_millis(500));
+
+    expiry_bucket.post_process_request_at(25, b.clone(), t0 + Duration::from_millis(1_001));
+    assert_eq!(expiry_bucket.request_list.len(), 2);
+    assert_eq!(expiry_bucket.chars_per_url.lock().get(&a), Some(&40));
+    assert_eq!(expiry_bucket.chars_per_url.lock().get(&b), Some(&25));
+    assert_eq!(expiry_bucket.get_total_load(), 65);
+
+    expiry_bucket.init_prefill_worker_urls(vec![a.clone(), b.clone(), c.clone()]);
+    expiry_bucket.post_process_request_at(15, c.clone(), t0 + Duration::from_millis(2_500));
+    assert_eq!(expiry_bucket.chars_per_url.lock().get(&a), Some(&0));
+    assert_eq!(expiry_bucket.chars_per_url.lock().get(&b), Some(&0));
+    assert_eq!(expiry_bucket.chars_per_url.lock().get(&c), Some(&15));
+    assert_eq!(expiry_bucket.get_total_load(), 15);
+
+    let mut uwc_bucket = Bucket::new(1_000);
+    uwc_bucket.init_prefill_worker_urls(vec![a.clone(), b.clone()]);
+    uwc_bucket.post_process_request_at(100, a.clone(), t0);
+    assert!(uwc_bucket.remove_prefill_worker_url(&a));
+    uwc_bucket.prefill_worker_urls.lock().push(a.clone());
+    uwc_bucket.update_workers_cnt();
+    uwc_bucket.post_process_request_at(40, a.clone(), t0 + Duration::from_millis(500));
+    uwc_bucket.post_process_request_at(10, b.clone(), t0 + Duration::from_millis(1_001));
+    assert_eq!(uwc_bucket.chars_per_url.lock().get(&a), Some(&40));
+    assert_eq!(uwc_bucket.get_total_load(), 50);
+}
+
+#[test]
+fn adjust_all_boundaries_drops_dashmap_shard_guard_before_bucket_write() {
     let policy = Arc::new(BucketPolicy::with_config(BucketConfig {
         bucket_adjust_interval_secs: 3600,
         ..Default::default()
@@ -124,70 +166,61 @@ fn concurrent_boundary_adjustment_and_init_on_same_shard_complete_without_deadlo
         prefill_worker_for_model("http://a1:8000", &model_a),
         prefill_worker_for_model("http://a2:8000", &model_a),
     ];
-    // Inserting more distinct model keys than DashMap shards guarantees writes to `model_a`'s shard.
-    let other_count = thread::available_parallelism()
-        .map_or(32, |n| n.get())
-        .next_power_of_two()
-        * 8;
-    let other_workers: Vec<Arc<dyn Worker>> = (0..other_count)
-        .map(|i| prefill_worker_for_model(&format!("http://b{i}:8000"), &format!("model-b-{i}")))
-        .collect();
     policy.init_prefill_worker_urls(&workers_a);
 
-    // Direct lock-drop proof: while `bucket_a.write()` is held and `adjust_all_boundaries` blocks
-    // waiting on `bucket_a.write()`, inserting keys across every DashMap shard must not block.
+    // Wait until parking_lot's writer-preferring RwLock makes `try_read()` fail, proving
+    // `adjust_all_boundaries` is parked on `bucket_a.write()`; `try_get_mut(&model_a)` then proves
+    // `model_a`'s DashMap shard guard was already released.
     let bucket_a = {
         let entry = policy.buckets.get(&model_a).expect("model_a bucket");
         Arc::clone(entry.value())
     };
-    let held_write = bucket_a.write();
+    let held_read = bucket_a.read();
 
-    let (adjust_started_tx, adjust_started_rx) = mpsc::channel();
     let (adjust_done_tx, adjust_done_rx) = mpsc::channel();
     let buckets_for_adjust = Arc::clone(&policy.buckets);
     let adjust_thread = thread::spawn(move || {
-        let _ = adjust_started_tx.send(());
         adjust_all_boundaries(&buckets_for_adjust);
         let _ = adjust_done_tx.send(());
     });
-    adjust_started_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("adjust thread started");
-    for _ in 0..64 {
-        thread::yield_now();
-    }
 
-    let (init_done_tx, init_done_rx) = mpsc::channel();
-    let policy_for_init = Arc::clone(&policy);
-    let other_clone = other_workers.clone();
-    let init_thread = thread::spawn(move || {
-        policy_for_init.init_prefill_worker_urls(&other_clone);
-        let _ = init_done_tx.send(());
+    let stop_probe = Arc::new(AtomicBool::new(false));
+    let (parked_tx, parked_rx) = mpsc::channel();
+    let bucket_for_probe = Arc::clone(&bucket_a);
+    let stop_for_probe = Arc::clone(&stop_probe);
+    let probe_thread = thread::spawn(move || {
+        while !stop_for_probe.load(Ordering::Relaxed) && bucket_for_probe.try_read().is_some() {
+            thread::yield_now();
+        }
+        let _ = parked_tx.send(());
     });
-
-    let init_result = init_done_rx.recv_timeout(Duration::from_secs(5));
-    drop(held_write);
+    let parked = parked_rx.recv_timeout(Duration::from_secs(5));
+    stop_probe.store(true, Ordering::Relaxed);
+    let shard_ok = matches!(policy.buckets.try_get_mut(&model_a), TryResult::Present(_));
+    drop(held_read);
+    probe_thread.join().expect("probe thread joined");
     adjust_done_rx
         .recv_timeout(Duration::from_secs(5))
-        .expect("adjust_all_boundaries finished once write guard dropped");
+        .expect("adjust_all_boundaries finished once read guard dropped");
     adjust_thread.join().expect("adjust thread joined");
-    init_result
-        .expect("init_prefill_worker_urls on same DashMap shard must not block on bucket.write()");
-    init_thread.join().expect("init thread joined");
-    assert_eq!(policy.buckets.len(), other_count + 1);
+    parked.expect("adjust_all_boundaries did not reach bucket_a.write() within 5s");
+    assert!(
+        shard_ok,
+        "model_a's DashMap shard must not be locked while adjust_all_boundaries waits on bucket.write()"
+    );
 
-    // Multi-thread concurrent stress across same-shard models behind a 10 s deadline.
+    let model_b = "model-b-0".to_string();
+    let workers_b = vec![
+        prefill_worker_for_model("http://b0:8000", &model_b),
+        prefill_worker_for_model("http://b0-alt:8000", &model_b),
+    ];
+    let workers_a_alt = vec![
+        prefill_worker_for_model("http://a1:8000", &model_a),
+        prefill_worker_for_model("http://a3:8000", &model_a),
+    ];
     let (stress_tx, stress_rx) = mpsc::channel();
     let policy_stress = Arc::clone(&policy);
-    let workers_b = vec![
-        Arc::clone(&other_workers[0]),
-        prefill_worker_for_model("http://b0-alt:8000", "model-b-0"),
-    ];
     let stress_driver = thread::spawn(move || {
-        let workers_a_alt = vec![
-            prefill_worker_for_model("http://a1:8000", &model_a),
-            prefill_worker_for_model("http://a3:8000", &model_a),
-        ];
         let text = "a".repeat(64);
         thread::scope(|scope| {
             for _ in 0..2 {
@@ -207,12 +240,16 @@ fn concurrent_boundary_adjustment_and_init_on_same_shard_complete_without_deadlo
                 for i in 0..100 {
                     p1.init_prefill_worker_urls(if i % 2 == 0 { wa } else { wa_alt });
                     p1.init_prefill_worker_urls(wb);
-                    let _ = p1.select_worker(
+                    let picked = p1.select_worker(
                         wb,
                         &SelectWorkerInfo {
                             request_text: Some(txt),
                             ..Default::default()
                         },
+                    );
+                    assert!(
+                        picked.is_some(),
+                        "ready prefill workers must be selected during stress"
                     );
                 }
             });
@@ -222,32 +259,47 @@ fn concurrent_boundary_adjustment_and_init_on_same_shard_complete_without_deadlo
 
     stress_rx
         .recv_timeout(Duration::from_secs(10))
-        .expect("concurrent same-shard adjustment + init stress finished within 10s");
+        .expect("concurrent adjust/init/select stress finished within 10s");
     stress_driver.join().expect("stress driver joined");
+
+    let bucket_b = policy.buckets.get(&model_b).expect("model_b bucket");
+    let guard_b = bucket_b.value().read();
+    assert_eq!(guard_b.get_total_load(), 100 * 64);
+    assert_eq!(guard_b.request_list.len(), 100);
 }
 
 #[test]
-fn request_list_enforces_cap_without_drifting_load_totals() {
+fn request_list_enforces_fifo_cap_without_drifting_load_totals() {
     let mut bucket = Bucket::new(60_000);
     let w1 = "http://w1:8000".to_string();
     let w2 = "http://w2:8000".to_string();
     bucket.init_prefill_worker_urls(vec![w1.clone(), w2.clone()]);
 
-    bucket.post_process_request(10, w1.clone());
+    // Distinct sizes at head (100, 200) and tail (300, 400) pin oldest-first FIFO eviction.
+    bucket.post_process_request(100, w1.clone());
     let now_mono = bucket.request_list[0].recorded_at;
-    let now_wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-    for i in 1..(MAX_REQUEST_LIST_LEN + 2) {
+    bucket.post_process_request_at(200, w2.clone(), now_mono);
+    let mid_count = MAX_REQUEST_LIST_LEN - 2;
+    for i in 0..mid_count {
         let url = if i % 2 == 0 { w1.clone() } else { w2.clone() };
-        bucket.post_process_request_at(10, url, now_mono, now_wall);
+        bucket.post_process_request_at(10, url, now_mono);
     }
-    assert_eq!(bucket.request_list.len(), MAX_REQUEST_LIST_LEN);
-    let expected_total = MAX_REQUEST_LIST_LEN * 10;
-    assert_eq!(bucket.get_total_load(), expected_total);
-    let per_url_sum: usize = bucket.chars_per_url.lock().values().sum();
-    assert_eq!(per_url_sum, expected_total);
+    bucket.post_process_request_at(300, w1.clone(), now_mono);
+    bucket.post_process_request_at(400, w2.clone(), now_mono);
 
-    // Unknown URL at cap must neither evict live entries nor change load_total.
-    bucket.post_process_request_at(999, "http://gone:8000".to_string(), now_mono, now_wall);
+    assert_eq!(bucket.request_list.len(), MAX_REQUEST_LIST_LEN);
+    assert_eq!(bucket.request_list.front().unwrap().char_cnt, 10);
+    assert_eq!(bucket.request_list.back().unwrap().char_cnt, 400);
+
+    let half_mid = mid_count / 2;
+    let expected_w1 = half_mid * 10 + 300;
+    let expected_w2 = half_mid * 10 + 400;
+    let expected_total = expected_w1 + expected_w2;
+    assert_eq!(bucket.chars_per_url.lock().get(&w1), Some(&expected_w1));
+    assert_eq!(bucket.chars_per_url.lock().get(&w2), Some(&expected_w2));
+    assert_eq!(bucket.get_total_load(), expected_total);
+
+    bucket.post_process_request_at(999, "http://gone:8000".to_string(), now_mono);
     assert_eq!(bucket.request_list.len(), MAX_REQUEST_LIST_LEN);
     assert_eq!(bucket.get_total_load(), expected_total);
 }
@@ -259,7 +311,6 @@ fn adjust_boundary_splits_by_accumulated_class_load() {
     let w2 = "http://w2:8000".to_string();
     bucket.init_prefill_worker_urls(vec![w1.clone(), w2.clone()]);
 
-    // Total load = 10*10 + 20 + 30 + 40 = 190 -> share = 95, so w1 must cut right at size 10.
     for _ in 0..10 {
         bucket.post_process_request(10, w1.clone());
     }

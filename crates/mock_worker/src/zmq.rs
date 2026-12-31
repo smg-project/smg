@@ -5276,6 +5276,79 @@ mod tests {
         cfg
     }
 
+    /// `start` keeps the input's send half and gives the output socket to a task; the rest of the
+    /// transport is dropped as it returns. zeromq's own close warns where its unlink finds no file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_raw_ranks_socket_paths_last_as_long_as_its_sockets_and_go_without_a_warning() {
+        use std::{io::Write, os::unix::net::UnixStream, sync::Mutex};
+
+        use tracing_subscriber::util::SubscriberInitExt;
+        use zeromq::{prelude::Socket, PullSocket};
+
+        #[derive(Clone, Default)]
+        struct Logged(Arc<Mutex<Vec<u8>>>);
+        impl Write for Logged {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let logged = Logged::default();
+        let writer = logged.clone();
+        let _default = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .set_default();
+        let unlink_warnings = || {
+            let bytes = logged.0.lock().unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            text.matches("Could not delete unix socket").count()
+        };
+
+        let mut rank = RawRank::start(linear_cfg(true, 5.0), 4_349).await;
+        let dir = rank._dir.path().to_path_buf();
+        let visible_and_sides = || {
+            let mut visible = Vec::new();
+            let mut sides = 0_usize;
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let name = entry.unwrap().file_name().into_string().unwrap();
+                if name.starts_with(".smg-") {
+                    sides += 1;
+                } else {
+                    visible.push(name);
+                }
+            }
+            visible.sort();
+            (visible, sides)
+        };
+        let become_state = |want: &'static [&'static str], want_sides: usize| async move {
+            let want: Vec<String> = want.iter().map(|name| (*name).to_string()).collect();
+            while visible_and_sides() != (want.clone(), want_sides) {
+                tokio::task::yield_now().await;
+            }
+        };
+        within(become_state(&["in.sock", "out.sock"], 2), "both paths").await;
+        for name in ["in.sock", "out.sock"] {
+            UnixStream::connect(rank._dir.path().join(name)).expect("a path of a live rank");
+        }
+        rank.finish_request("after-start", &[1, 2, 3], 1).await;
+
+        rank.output_task.abort();
+        within(become_state(&["in.sock"], 1), "the input's path alone").await;
+        assert_eq!(unlink_warnings(), 0);
+
+        let plain = rank._dir.path().join("plain.sock");
+        let mut socket = PullSocket::new();
+        let address = format!("ipc://{}", plain.display());
+        socket.bind(&address).await.expect("a plain bind");
+        std::fs::remove_file(&plain).unwrap();
+        socket.close().await;
+        assert_eq!(unlink_warnings(), 1, "the log holds zeromq's warnings");
+    }
+
     #[tokio::test]
     async fn frontend_abort_of_paused_waiting_request_drains_engine_silently() {
         let index = 4_350;

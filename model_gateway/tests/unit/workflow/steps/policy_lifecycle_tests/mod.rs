@@ -1,4 +1,4 @@
-mod engine_on;
+mod classic;
 
 use std::{cell::Cell, sync::Arc};
 
@@ -8,6 +8,7 @@ use openai_protocol::{
         ConnectionMode, HealthCheckConfig, RuntimeType, WorkerSpec, WorkerType, WorkerUpdateRequest,
     },
 };
+use smg_grand_central::document::{RoutingSettings, PRESETS};
 use smg_worker::{
     identity::basic::Worker,
     jobs::WorkerJobAsker,
@@ -22,7 +23,10 @@ use super::{
     UpdatePoliciesForWorkerStep, UpdatePoliciesStep,
 };
 use crate::{
-    app_context::{testing::app_context_for_tests, AppContext},
+    app_context::{
+        testing::{app_context_for_tests, classic_app_context, started_app_context},
+        AppContext,
+    },
     config::RouterConfig,
     kv_events::event_monitor::KvEventMonitor,
     policies::CacheAwarePolicy,
@@ -31,17 +35,17 @@ use crate::{
 };
 
 thread_local! {
-    static ENGINE_ON: Cell<bool> = const { Cell::new(false) };
+    static CLASSIC: Cell<bool> = const { Cell::new(false) };
 }
 
 fn app_context() -> Arc<AppContext> {
     let config = RouterConfig::builder()
         .round_robin_policy()
         .build_unchecked();
-    if ENGINE_ON.get() {
-        return engine_on::app_context(config);
+    if CLASSIC.get() {
+        return classic::app_context(config);
     }
-    app_context_for_tests(config, Arc::new(WorkerRegistry::new()))
+    Arc::new(started_app_context(config))
 }
 
 fn worker(url: &str, model: &str) -> Arc<dyn Worker> {
@@ -58,13 +62,14 @@ fn endpoint(url: &str, models: &[&str]) -> Arc<dyn Worker> {
 }
 
 fn policy_of(app_context: &AppContext, model: &str) -> Option<&'static str> {
-    if ENGINE_ON.get() {
-        return engine_on::policy_of(app_context, model);
+    if CLASSIC.get() {
+        return classic::policy_of(app_context, model);
     }
-    app_context
-        .policy_registry
-        .get_policy(model)
-        .map(|policy| policy.name())
+    let policies = &app_context.policy_registry;
+    assert_eq!(policies.classic_made_or_asked(), 0, "no policy object");
+    let placing = policies.placing_profile(model)?;
+    let own = |name: &str| RoutingSettings::label_profile(name, model);
+    PRESETS.into_iter().find(|name| placing == own(name))
 }
 
 async fn register_as(
@@ -358,8 +363,8 @@ async fn a_removal_asks_after_every_model_its_worker_was_registered_with() {
 }
 
 #[tokio::test]
-async fn a_removal_purges_its_worker_from_the_trees_of_the_models_it_was_registered_with() {
-    let app_context = app_context();
+async fn classic_a_removal_purges_its_worker_from_the_trees_of_the_models_it_was_registered_with() {
+    let app_context = classic_app_context(RouterConfig::default());
     register(
         &app_context,
         worker("http://w1:8000", "llama"),
@@ -378,7 +383,10 @@ async fn a_removal_purges_its_worker_from_the_trees_of_the_models_it_was_registe
 
     both.set_models(vec![ModelCard::new("qwen")]);
     remove(&app_context, both).await;
-    assert_eq!(policy_of(&app_context, "llama"), Some("cache_aware"));
+    assert_eq!(
+        classic::policy_of(&app_context, "llama"),
+        Some("cache_aware")
+    );
     assert!(!tree.get_tenant_char_count().contains_key("http://w2:8000"));
 }
 
@@ -441,8 +449,8 @@ async fn a_removal_takes_the_policy_of_the_worker_a_replacement_put_in_its_place
 }
 
 #[tokio::test]
-async fn a_removal_purges_the_cache_tenant_of_the_worker_a_replacement_put_in_its_place() {
-    let app_context = app_context();
+async fn classic_a_removal_purges_the_cache_tenant_of_the_worker_a_replacement_put_in_its_place() {
+    let app_context = classic_app_context(RouterConfig::default());
     let llama = worker("http://w1:8000", "llama");
     register(&app_context, Arc::clone(&llama), "random").await;
     register(
@@ -466,7 +474,10 @@ async fn a_removal_purges_the_cache_tenant_of_the_worker_a_replacement_put_in_it
     tree.insert_text("a prompt the replacement served", "http://w1:8000");
 
     remove(&app_context, llama).await;
-    assert_eq!(policy_of(&app_context, "qwen"), Some("cache_aware"));
+    assert_eq!(
+        classic::policy_of(&app_context, "qwen"),
+        Some("cache_aware")
+    );
     assert!(!tree.get_tenant_char_count().contains_key("http://w1:8000"));
 }
 

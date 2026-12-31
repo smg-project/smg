@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fmt,
     sync::Arc,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
 use dashmap::DashMap;
@@ -220,6 +220,8 @@ impl LoadBalancingPolicy for BucketPolicy {
 }
 
 const L_MAX: usize = 4096;
+/// Bounds `request_list` memory; above this many bookings in one window, accounting becomes
+/// count-bounded to the newest entries.
 const MAX_REQUEST_LIST_LEN: usize = 65_536;
 
 /// Snapshot bucket handles before taking `RwLock::write`, so no DashMap shard read guard is held
@@ -234,10 +236,13 @@ fn adjust_all_boundaries(buckets: &DashMap<String, Arc<RwLock<Bucket>>>) {
     }
 }
 
-#[derive(Debug, Clone)]
-struct RecordedRequest {
-    request: SequencerRequest,
-    recorded_at: Instant,
+fn register_member_gen(
+    next_member_gen: &mut u64,
+    member_gens: &mut HashMap<String, u64>,
+    url: String,
+) {
+    *next_member_gen += 1;
+    member_gens.insert(url, *next_member_gen);
 }
 
 #[derive(Debug, Clone)]
@@ -248,22 +253,18 @@ pub struct Bucket {
     pub period: usize,
     bucket_load: usize,
     boundary: Vec<Boundary>,
-    request_list: VecDeque<RecordedRequest>,
+    request_list: VecDeque<SequencerRequest>,
     pub chars_per_url: Arc<Mutex<HashMap<String, usize>>>,
+    next_member_gen: u64,
+    member_gens: HashMap<String, u64>,
 }
 
 #[derive(Debug, Clone)]
 pub struct SequencerRequest {
     pub char_cnt: usize,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wall-clock timestamp retained on SequencerRequest while expiry uses monotonic Instant"
-        )
-    )]
-    pub timestamp: SystemTime,
+    pub recorded_at: Instant,
     pub prefill_worker_url: String,
+    member_gen: u64,
 }
 
 #[derive(Clone)]
@@ -318,6 +319,8 @@ impl Bucket {
             boundary,
             request_list,
             chars_per_url: Arc::new(Mutex::new(initial_map)),
+            next_member_gen: 0,
+            member_gens: HashMap::new(),
         }
     }
 
@@ -336,8 +339,17 @@ impl Bucket {
         {
             let mut chars = self.chars_per_url.lock();
             chars.retain(|url, _| prefill_worker_urls.contains(url));
+            self.member_gens
+                .retain(|url, _| prefill_worker_urls.contains(url));
             for url in &prefill_worker_urls {
-                chars.entry(url.clone()).or_insert(0);
+                chars.entry(url.clone()).or_insert_with(|| {
+                    register_member_gen(
+                        &mut self.next_member_gen,
+                        &mut self.member_gens,
+                        url.clone(),
+                    );
+                    0
+                });
             }
         }
         let worker_cnt = prefill_worker_urls.len();
@@ -366,16 +378,10 @@ impl Bucket {
     }
 
     pub fn post_process_request(&mut self, char_cnt: usize, prefill_url: String) {
-        self.post_process_request_at(char_cnt, prefill_url, Instant::now(), SystemTime::now());
+        self.post_process_request_at(char_cnt, prefill_url, Instant::now());
     }
 
-    fn post_process_request_at(
-        &mut self,
-        char_cnt: usize,
-        prefill_url: String,
-        now_mono: Instant,
-        now_wall: SystemTime,
-    ) {
+    fn post_process_request_at(&mut self, char_cnt: usize, prefill_url: String, now_mono: Instant) {
         let time_window_duration = Duration::from_millis(self.period as u64);
         let mut map = self.chars_per_url.lock();
         let mut removed_load = 0usize;
@@ -392,9 +398,11 @@ impl Bucket {
                 break;
             }
             if let Some(removed) = self.request_list.pop_front() {
-                removed_load = removed_load.saturating_add(removed.request.char_cnt);
-                if let Some(count) = map.get_mut(&removed.request.prefill_worker_url) {
-                    *count = count.saturating_sub(removed.request.char_cnt);
+                removed_load = removed_load.saturating_add(removed.char_cnt);
+                if self.member_gens.get(&removed.prefill_worker_url) == Some(&removed.member_gen) {
+                    if let Some(count) = map.get_mut(&removed.prefill_worker_url) {
+                        *count = count.saturating_sub(removed.char_cnt);
+                    }
                 }
             }
         }
@@ -406,14 +414,13 @@ impl Bucket {
         let Some(count) = map.get_mut(&prefill_url) else {
             return;
         };
+        let member_gen = self.member_gens.get(&prefill_url).copied().unwrap_or(0);
         *count = count.saturating_add(char_cnt);
-        self.request_list.push_back(RecordedRequest {
-            request: SequencerRequest {
-                char_cnt,
-                timestamp: now_wall,
-                prefill_worker_url: prefill_url,
-            },
+        self.request_list.push_back(SequencerRequest {
+            char_cnt,
             recorded_at: now_mono,
+            prefill_worker_url: prefill_url,
+            member_gen,
         });
         self.load_total = self.load_total.saturating_add(char_cnt);
     }
@@ -432,6 +439,7 @@ impl Bucket {
             self.bucket_load = 0;
         }
         let counted = self.chars_per_url.lock().remove(url).is_some();
+        self.member_gens.remove(url);
         let Some(i) = self.boundary.iter().position(|b| b.url == url) else {
             return listed || counted;
         };
@@ -516,11 +524,17 @@ impl Bucket {
 
         for url in new_urls.difference(&current_urls) {
             char_map.insert(url.clone(), 0);
+            register_member_gen(
+                &mut self.next_member_gen,
+                &mut self.member_gens,
+                url.clone(),
+            );
         }
 
         for url in current_urls.difference(&new_urls) {
             if char_map.get(url) == Some(&0) {
                 char_map.remove(url);
+                self.member_gens.remove(url);
             }
         }
     }
@@ -550,8 +564,8 @@ impl Bucket {
         info!("Before adjusting boundary | {:?}", self.boundary);
         self.bucket_load = new_single_bucket_load;
         let mut histogram: BTreeMap<usize, usize> = BTreeMap::new();
-        for entry in &self.request_list {
-            *histogram.entry(entry.request.char_cnt).or_default() += entry.request.char_cnt;
+        for req in &self.request_list {
+            *histogram.entry(req.char_cnt).or_default() += req.char_cnt;
         }
         let worker_urls = self.prefill_worker_urls.lock().clone();
         let mut classes = histogram.iter();

@@ -205,20 +205,20 @@ impl Bed {
         }
     }
 
-    /// `ms` of the row's clock pass. The window dates bookings by the system clock, so every
-    /// queued booking is that much older.
+    /// `ms` of the row's clock pass. The window dates bookings by the monotonic clock, so every
+    /// queued booking is moved that much earlier.
     fn elapse(&self, ms: u64) {
         if ms == 0 {
             return;
         }
+        let delta = Duration::from_millis(ms);
         for entry in self.policy.buckets.iter() {
             let mut bucket = entry.value().write();
-            let delta = Duration::from_millis(ms);
-            for recorded in &mut bucket.request_list {
-                recorded.request.timestamp -= delta;
-                if let Some(earlier) = recorded.recorded_at.checked_sub(delta) {
-                    recorded.recorded_at = earlier;
-                }
+            for request in &mut bucket.request_list {
+                request.recorded_at = request
+                    .recorded_at
+                    .checked_sub(delta)
+                    .expect("the monotonic clock reaches back over a row's span");
             }
         }
     }
