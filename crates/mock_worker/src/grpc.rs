@@ -735,11 +735,6 @@ pub(crate) enum Rendezvous {
         port: i32,
         room: i64,
     },
-    Emptied {
-        field: &'static str,
-        host: String,
-        port: u32,
-    },
     Opaque,
 }
 
@@ -1121,14 +1116,6 @@ impl MockScheduler {
                     _ => Ok(()),
                 }
             }
-            Rendezvous::Emptied { .. }
-                if role == Role::Prefill && !wire.prefill_takes_rendezvous() =>
-            {
-                Ok(())
-            }
-            Rendezvous::Emptied { field, host, port } => Err(Status::invalid_argument(format!(
-                "mock-worker: {field} names no rendezvous (host {host:?}, port {port})"
-            ))),
             Rendezvous::Opaque => Ok(()),
         }
     }

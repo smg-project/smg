@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use smg_worker::test_support::no_health_check;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
+use tracing_subscriber::filter::LevelFilter;
 
 use super::{
     tests::{streamed_request, streaming_router},
@@ -13,7 +14,11 @@ use super::{
 };
 use crate::{
     config::types::PolicyConfig,
-    observability::metrics::test_support::render_with_recorder,
+    middleware::RequestId,
+    observability::{
+        logging::test_support::{generation_lines, test_subscriber},
+        metrics::test_support::render_with_recorder,
+    },
     routers::{
         common::place_request::callers::limiting_tokens_on,
         grpc::backend_client::BasicWorkerBuilder,
@@ -83,7 +88,8 @@ async fn chat(router: &Router, more: Value) -> Response {
     let members = written.as_object_mut().expect("an object");
     members.extend(more.as_object().expect("members").clone());
     let request: ChatCompletionRequest = serde_json::from_value(written).expect("a chat request");
-    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"))
+        .with_extension(RequestId("request".to_owned()));
     let routed = router.route_chat(None, &tenant, Arc::new(request), "m1");
     let response = routed.await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -260,4 +266,120 @@ fn a_body_passed_on_unread_has_no_times() {
         !rendered.contains("smg_router_generation_duration_seconds"),
         "{rendered}"
     );
+}
+
+#[test]
+fn a_streams_usage_is_not_read_for_a_log_that_is_off() {
+    let _subscriber = test_subscriber(LevelFilter::INFO);
+    let says = format!("{TEXT}{USAGE}").leak();
+    let rendered = rendered_by_answer(STREAM, says, &json!({"stream": true}));
+    let count = |series| stated(&rendered, series, "count");
+    assert_eq!(count("smg_router_ttft_seconds"), Some(1.0), "{rendered}");
+    assert_eq!(count("smg_router_tpot_seconds"), None, "{rendered}");
+}
+
+#[test]
+fn each_whole_answer_writes_one_generation_line_with_the_usage_its_worker_stated() {
+    const COLLECTED: &str = r#"{"choices":[{"message":{"content":"a"}}],"usage":{"prompt_tokens":7,
+        "completion_tokens":9,"prompt_tokens_details":{"cached_tokens":4}}}"#;
+    const GENERATED: &str = r#"{"text":"a","meta_info":{"finish_reason":{"type":"stop"},
+        "prompt_tokens":7,"completion_tokens":9}}"#;
+    const SAMPLE: &str = "data: {\"index\":0,\"text\":\"a\",\"meta_info\":{\"finish_reason\":\
+        {\"type\":\"stop\"},\"prompt_tokens\":7,\"completion_tokens\":9}}\n\n";
+    const MESSAGE: &str = "data: {\"type\":\"message_start\",\"message\":{\"usage\":\
+        {\"input_tokens\":3,\"cache_read_input_tokens\":4,\"output_tokens\":0}}}\n\n\
+        data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9}}\n\n";
+    const NO_PROMPT: &str =
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":9}}\n\n";
+    const FAILED: &str = "data: {\"error\":{\"message\":\"out of memory\"}}\n\n";
+    let with_usage: &'static str = format!("{TEXT}{USAGE}").leak();
+    let (counted, cached) = ([Some(7), None, Some(9)], [Some(7), Some(4), Some(9)]);
+    let cases = [
+        ("chat", STREAM, with_usage, Some((true, counted))),
+        ("chat", STREAM, TEXT, Some((true, [None; 3]))),
+        (
+            "chat",
+            STREAM,
+            NO_PROMPT,
+            Some((false, [Some(0), None, Some(9)])),
+        ),
+        ("chat", STREAM, FAILED, None),
+        ("chat", JSON, COLLECTED, Some((false, cached))),
+        (
+            "chat",
+            JSON,
+            r#"{"error":{"message":"out of memory"}}"#,
+            None,
+        ),
+        ("messages", STREAM, MESSAGE, Some((false, cached))),
+        ("generate", JSON, GENERATED, Some((false, counted))),
+        // One of several samples: its frames do not tell the prompts apart, so none is counted.
+        (
+            "generate",
+            STREAM,
+            SAMPLE,
+            Some((true, [None, None, Some(9)])),
+        ),
+    ];
+
+    let written = generation_lines();
+    rendered_by(async {
+        for (nth, (endpoint, content_type, says, _)) in cases.iter().enumerate() {
+            let (router, say) = router_and_its_workers_answer(content_type).await;
+            say.send(says).await.expect("the worker");
+            drop(say);
+            let caller = TenantRequestMeta::new(TenantKey::new("test-tenant"))
+                .with_extension(RequestId(format!("request-{nth}")));
+            let asked = json!({
+                "model": "m1", "stream": *content_type == STREAM, "max_tokens": 9, "text": "hello",
+                "messages": [{"role": "user", "content": "hello"}],
+            });
+            let answer = match *endpoint {
+                "chat" => {
+                    let request = serde_json::from_value(asked).expect("a chat request");
+                    let request: Arc<ChatCompletionRequest> = Arc::new(request);
+                    router.route_chat(None, &caller, request, "m1").await
+                }
+                "messages" => {
+                    let request =
+                        Arc::new(serde_json::from_value(asked).expect("a message request"));
+                    router.route_messages(None, &caller, request, "m1").await
+                }
+                _ => {
+                    let request = serde_json::from_value(asked).expect("a generate request");
+                    router.route_generate(None, &caller, request, "m1").await
+                }
+            };
+            let body = answer.into_body().collect().await.expect("the body");
+            assert_eq!(
+                body.to_bytes(),
+                *says,
+                "the client reads the worker's answer"
+            );
+        }
+    });
+
+    let mut lines = written.read().into_iter();
+    for (nth, (endpoint, _, _, logged)) in cases.iter().enumerate() {
+        let Some((timed, [input, cached, output])) = logged else {
+            continue;
+        };
+        let line = lines.next().expect("a line for each whole answer");
+        assert_eq!(line["message"], "generation finished");
+        assert_eq!(line["request_id"], format!("request-{nth}"), "{line}");
+        assert_eq!(
+            (&line["model"], &line["endpoint"]),
+            (&json!("m1"), &json!(endpoint))
+        );
+        assert_eq!(line["ttft_us"].is_u64(), *timed, "{line}");
+        assert!(line["duration_us"].is_u64(), "{line}");
+        for (field, count) in [
+            ("input_tokens", input),
+            ("cached_tokens", cached),
+            ("output_tokens", output),
+        ] {
+            assert_eq!(line[field].as_u64(), *count, "{field} of {line}");
+        }
+    }
+    assert_eq!(lines.next(), None, "a failed answer writes no line");
 }

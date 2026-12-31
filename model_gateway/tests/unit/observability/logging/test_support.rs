@@ -4,7 +4,11 @@ use std::sync::{
 };
 
 use tracing::{subscriber::DefaultGuard, Dispatch, Level};
-use tracing_subscriber::{layer::SubscriberExt, registry::LookupSpan, Layer, Registry};
+use tracing_subscriber::{
+    filter::Targets, layer::SubscriberExt, registry::LookupSpan, Layer, Registry,
+};
+
+use crate::observability::log_format::{JsonLine, SpanFields};
 
 /// With one live dispatcher, `tracing` caches interest in a new callsite using only the registering
 /// thread's default, so a thread with no subscriber can disable the callsite everywhere; a second
@@ -160,6 +164,34 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
 
     fn make_writer(&'a self) -> Capture {
         self.clone()
+    }
+}
+
+/// The lines of `smg::generation`, one JSON object each, that this thread writes until the drop.
+#[must_use = "dropping the value uninstalls the subscriber"]
+pub(crate) struct GenerationLines {
+    capture: Capture,
+    _subscriber: TestSubscriber,
+}
+
+pub(crate) fn generation_lines() -> GenerationLines {
+    let capture = Capture::default();
+    let layer = tracing_subscriber::fmt::layer()
+        .with_writer(capture.clone())
+        .fmt_fields(SpanFields)
+        .event_format(JsonLine::new())
+        .with_filter(Targets::new().with_target("smg::generation", Level::DEBUG));
+    GenerationLines {
+        capture,
+        _subscriber: test_subscriber(layer),
+    }
+}
+
+impl GenerationLines {
+    pub(crate) fn read(&self) -> Vec<serde_json::Value> {
+        let text = self.capture.text();
+        let lines = text.lines().map(serde_json::from_str);
+        lines.map(|line| line.expect("a JSON line")).collect()
     }
 }
 

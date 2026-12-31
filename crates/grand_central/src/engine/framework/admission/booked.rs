@@ -403,7 +403,7 @@ impl LoadLimits {
     ) -> bool {
         let counted = self.counted(pool, part);
         let mut rules = self.readings(load);
-        rules.all(|(rule, stated)| {
+        let takes = rules.all(|(rule, stated)| {
             if rule.pool != pool {
                 return true;
             }
@@ -429,7 +429,14 @@ impl LoadLimits {
             } else {
                 self.is_back(marks, held, added, 0.0)
             }
-        })
+        });
+        if load.live_worker.is_some()
+            && load.load_panicked.load(SeqCst)
+            && self.close_panicked_in_flight(load, pool)
+        {
+            return false;
+        }
+        takes
     }
 
     #[cold]
@@ -553,12 +560,13 @@ impl LoadLimits {
     #[inline(never)]
     pub(crate) fn fits(&self, part: impl Booked, pools: u8) -> bool {
         let on = pools & self.enforced_queue_pools();
-        // Read before any member is: a pick adds its part to one, then ends its turn.
+        // Read before (a pick adds its part then ends its turn) and after (a scan panic may close one).
         let usable = |pool| self.usable_beyond_turns(pool, part.level());
+        let asked = (part.level(), part.whole());
         self.candidate(part)
             && (0..self.pools.len())
                 .filter(|pool| on & (1 << pool) != 0)
-                .all(|pool| usable(pool) && self.taken_on(pool, (part.level(), part.whole()), true))
+                .all(|pool| usable(pool) && self.taken_on(pool, asked, true) && usable(pool))
     }
 
     /// A turn out may take any usable worker, and none that a request limit refuses.
