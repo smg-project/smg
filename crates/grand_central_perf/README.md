@@ -116,6 +116,7 @@ A cell is one line of one of Grand Central's own bench programs.
 | `prefix-hash` | A request with no routing key under the `prefix_hash` preset, keyed by its prompt's first 256 tokens. |
 | `manual` | A returning routing key under the `manual` preset, placed by its pin. |
 | `cache-aware`, `cache-aware-held` | A conversation's turn under the `cache_aware` preset, whose holder the host's token tree names, or its cache-event index. |
+| `cache-aware-text`, `cache-aware-text-shared` | That turn by its text over the host's string tree, alone and in a mesh, where the tree also keeps each prompt's end for the other gateways. |
 | `cache-aware-no-holder` | That preset over a prompt no worker holds, beside an index that holds another prompt's block. |
 
 Every shipped preset has a cell that runs it as its own document through `place`: `plain` is `power_of_two`'s.
@@ -243,7 +244,7 @@ Ids are `<cell>/<workers>/<metric>`.
 | Metric | What it is | Judged |
 |---|---|---|
 | `user_instructions_per_decision` | User instructions of the whole process, by `perf stat`. | Gate, 1 % |
-| `valgrind_instructions_per_decision` | Instructions of the whole process, counted under valgrind (`--counters valgrind`). | Gate, 1 % |
+| `valgrind_instructions_per_decision` | Instructions of the whole process, counted under valgrind (`--counters valgrind`). | Gate, 1 %; 3 % for `cache-aware-text` and `cache-aware-text-shared` at 8 workers |
 | `allocation_calls_per_decision` | Allocation calls of the callers' threads, as the bench prints them, to four decimals. | Gate, 1 % |
 | `rss_anon_peak_mb` | The largest anonymous resident set read while the long run ran. | Gate, 35 % |
 | `hwm_mb`, `rss_file_mb` | The kernel's high-water mark, and the file-backed part. | Report only |
@@ -262,7 +263,7 @@ For those lengths they cost 14 to 18 instructions, by the length and the bytes a
 A compare of 32 bytes or more goes on to the library's.
 Two builds of one engine then differ as one build counted twice does: by 0.002 % in the middle of 255 gated ids.
 Before, two builds read `round-robin` 0.8 % apart ([`gates.toml`](gates.toml) has the figures).
-A conversation's caller prepares its prompts by the run's length: `cache-aware` and `cache-aware-held` prepare the longer run's in both runs (`--prepared`), and state their own lengths.
+A conversation's caller prepares its prompts by the run's length: `cache-aware`, `cache-aware-held` and the two `cache-aware-text` cells prepare the longer run's in both runs (`--prepared`), and state their own lengths.
 The time is the long run's mean, and the memory is the whole process's: the difference takes nothing out of them.
 Memory is read from `/proc/<pid>/status` from outside the process, with half a millisecond between two reads.
 Only Linux has that file, so elsewhere `run` stops at once with an error that names it.

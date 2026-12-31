@@ -599,9 +599,14 @@ impl ConsistentHash {
         self.ring.read()
     }
 
-    /// Fills `slots` for every survivor in `ring` and returns whether any missing survivor is not
-    /// fenced as retired and needs a write-lock `learn`.
-    fn fill(ring: &Ring, candidates: &[Candidate], kept: &[u32], slots: &mut Vec<u32>) -> bool {
+    /// Fills `slots` for every survivor in `ring`. When `CHECK_LEARN` is `true`, returns whether
+    /// any missing survivor is not fenced as retired and needs a write-lock `learn`.
+    fn fill<const CHECK_LEARN: bool>(
+        ring: &Ring,
+        candidates: &[Candidate],
+        kept: &[u32],
+        slots: &mut Vec<u32>,
+    ) -> bool {
         slots.clear();
         if ring.members_are(kept.iter().map(|&row| candidates[row as usize].id)) {
             slots.extend((0..kept.len()).map(|slot| slot as u32));
@@ -614,7 +619,7 @@ impl ConsistentHash {
             let id = candidates[k as usize].id;
             match ring.member_index(id) {
                 Some(member) => slots[member as usize] = i as u32,
-                None if !learnable => {
+                None if CHECK_LEARN && !learnable => {
                     let now = *now.get_or_insert_with(Instant::now);
                     learnable = !ring.is_retired(id, now);
                 }
@@ -712,7 +717,6 @@ impl ConsistentHash {
             None => (None, &[][..]),
         };
         let most = MAX_TARGETS.min(kept.len());
-        let sorted = kept_is_sorted(candidates, kept);
         for position in iter::once(first).chain(behind.iter().copied()) {
             let mut ranked = [usize::MAX; MAX_TARGETS];
             let mut found = 0usize;
@@ -720,7 +724,7 @@ impl ConsistentHash {
                 if found == most {
                     return true;
                 }
-                match survivor_at(id, candidates, kept, sorted) {
+                match survivor_at(id, candidates, kept) {
                     Some(slot) if !ranked[..found].contains(&slot) => {
                         ranked[found] = slot;
                         found += 1;
@@ -772,25 +776,9 @@ impl ConsistentHash {
 
 type Lent<'a> = (&'a dyn LentRing, u64, &'a [u64]);
 
-fn kept_is_sorted(candidates: &[Candidate], kept: &[u32]) -> bool {
-    kept.windows(2)
-        .all(|pair| candidates[pair[0] as usize].id <= candidates[pair[1] as usize].id)
-}
-
-fn survivor_at(
-    id: WorkerId,
-    candidates: &[Candidate],
-    kept: &[u32],
-    sorted: bool,
-) -> Option<usize> {
-    if sorted {
-        let hi = kept.partition_point(|&row| candidates[row as usize].id <= id);
-        hi.checked_sub(1)
-            .filter(|&slot| candidates[kept[slot] as usize].id == id)
-    } else {
-        kept.iter()
-            .rposition(|&row| candidates[row as usize].id == id)
-    }
+fn survivor_at(id: WorkerId, candidates: &[Candidate], kept: &[u32]) -> Option<usize> {
+    kept.iter()
+        .rposition(|&row| candidates[row as usize].id == id)
 }
 
 const ALONE: u8 = 0;
@@ -1028,7 +1016,7 @@ impl Scorer for ConsistentHash {
         SLOTS.with(|slots| {
             let mut slots = slots.borrow_mut();
             let mut ring = self.ring.read();
-            if Self::fill(&ring, candidates, kept, &mut slots) {
+            if Self::fill::<true>(&ring, candidates, kept, &mut slots) {
                 drop(ring);
                 {
                     let mut ring = self.ring.write();
@@ -1041,7 +1029,7 @@ impl Scorer for ConsistentHash {
                     );
                 }
                 ring = self.ring.read();
-                Self::fill(&ring, candidates, kept, &mut slots);
+                Self::fill::<false>(&ring, candidates, kept, &mut slots);
             }
             self.rank_by(
                 facts, &ring, candidates, kept, &mut slots, first, &mut keys, out,
@@ -1066,5 +1054,5 @@ impl Scorer for ConsistentHash {
 pub(crate) mod tests;
 
 #[cfg(test)]
-#[path = "../../tests/unit/policies/consistent_hashing/fenced_and_lent.rs"]
-mod fenced_and_lent;
+#[path = "../../tests/unit/policies/consistent_hashing/fenced_reads.rs"]
+mod fenced_reads;

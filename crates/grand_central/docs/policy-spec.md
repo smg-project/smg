@@ -2821,13 +2821,13 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
   A retry of the live request sends no second copy.
   A live request that fails before it is sent, as under an old `BackendTLSPolicy`, starts none.
 
-- At most 1,024 copies to a set are in flight, and they hold at most 64 MiB of bodies, prompts, headers and request ids.
-  A copy past either bound is dropped at once, before its request is judged.
+- At most 1,024 copies to a set are in flight, sharing a 64 MiB bound for request data and each collected copy's 64 KiB reserve.
+  A copy past either bound is dropped before judging.
   Until the gateway has added a missing model, the body counts twice.
 
 - The copy runs to its end, also after the live answer ends.
-  When the live client leaves before its first send ends, it is cut, and on a stream both sides count `cut`.
-  At `--request-timeout-secs`, it ends as `send_failed`, and on a stream as `error` on `shadow`.
+  When the live client leaves before its first send ends, it is cut, and both sides count `cut`.
+  At `--request-timeout-secs`, it ends as `send_failed` and as `error` on `shadow`.
 
 - The copy counts for no rate limit, no tenant and no series of the live requests.
   Its worker's own load, breaker and request count hold it.
@@ -2839,8 +2839,8 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
 
 - The body of a copy always names the model, also where the client's request does not, because the copy's worker can serve several.
 
-- Both sides of every sent streamed copy are counted in [`smg_mirror_answers_total`](metrics.md#copies-of-a-shadow), and its two time histograms take the times of clean answers (#15050).
-  A dropped copy is counted by its reason in [`smg_mirror_dropped_total`](metrics.md#copies-of-a-shadow).
+- Both sides of a compared copy count in [`smg_mirror_answers_total`](metrics.md#copies-of-a-shadow), and clean answers record their times.
+  A collected pair with a 2xx body over 64 KiB skips comparison and counts `answer_too_large` once, unless the live client left (`cut`) or the copy has another drop reason.
 
 **Which requests get a copy.**
 

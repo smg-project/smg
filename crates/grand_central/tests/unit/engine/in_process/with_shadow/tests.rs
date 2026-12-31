@@ -917,7 +917,7 @@ fn a_shadow_with_other_affinity_rows_than_the_live_profile_is_skipped() {
             secs: Some(120),
             ..WarmupSliceParams::default()
         };
-        twin.score[0] = ScoreStage::WarmupSlice(slice).into();
+        twin.score.insert(0, ScoreStage::WarmupSlice(slice).into());
     };
     let record = |twin: &mut ProfileSpec| {
         let prefix = PrefixAffinityParams {
@@ -925,7 +925,7 @@ fn a_shadow_with_other_affinity_rows_than_the_live_profile_is_skipped() {
             source: Some(AffinitySource::Predictor),
             ..PrefixAffinityParams::default()
         };
-        twin.score[1] = ScoreStage::PrefixAffinity(prefix).into();
+        twin.score[0] = ScoreStage::PrefixAffinity(prefix).into();
     };
     let apart = (Some(ShadowRows::Apart), [0, 0, 0, 1]);
     assert_eq!(shadowed("cache_aware", &ruling), apart);
