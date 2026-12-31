@@ -34,7 +34,7 @@ use crate::{
             placement::{PipelinePin, Stated, WireConstraint},
             request_lease::RoutingDerivatives,
         },
-        grpc::proto_wrapper::ProtoGenerateRequest,
+        grpc::{common::stages::ContextRequirements, proto_wrapper::ProtoGenerateRequest},
     },
 };
 
@@ -254,6 +254,7 @@ fn start_copy(
                     req.clone(),
                     wire_of(RuntimeType::TokenSpeed),
                     false,
+                    ContextRequirements::default(),
                     timeout,
                 ))),
                 routing: Arc::new(RoutingDerivatives::default()),
@@ -1423,6 +1424,7 @@ fn grpc_copy_transport_handles_overlapping_mid_stream_failures_stalled_dial_toke
                     grpc_req("req-stalled-dial", true),
                     wire_of(RuntimeType::TokenSpeed),
                     false,
+                    ContextRequirements::default(),
                     Some(Duration::from_secs(10)),
                 ),
                 None,
@@ -1561,6 +1563,7 @@ fn grpc_copy_transport_handles_overlapping_mid_stream_failures_stalled_dial_toke
                     grpc_req("req-fb-buffered", true),
                     wire_of(RuntimeType::TokenSpeed),
                     false,
+                    ContextRequirements::default(),
                     None,
                 ),
                 None,
@@ -1708,6 +1711,7 @@ fn grpc_copy_transport_counts_error_complete_and_cut_tokens_guards_media_and_par
                         grpc_req("req-media-refs", true),
                         wire,
                         false,
+                        ContextRequirements::default(),
                         Some(Duration::from_secs(10)),
                     ))),
                     routing: Arc::new(RoutingDerivatives::default()),
@@ -1762,6 +1766,7 @@ fn grpc_copy_transport_counts_error_complete_and_cut_tokens_guards_media_and_par
                         salted.clone(),
                         wire_of(RuntimeType::Vllm),
                         false,
+                        ContextRequirements::default(),
                         Some(Duration::from_secs(10)),
                     ))),
                     routing: Arc::new(RoutingDerivatives::default()),
@@ -1801,6 +1806,7 @@ fn grpc_copy_transport_counts_error_complete_and_cut_tokens_guards_media_and_par
                         salted.clone(),
                         wire_of(RuntimeType::Vllm),
                         false,
+                        ContextRequirements::default(),
                         Some(Duration::from_secs(10)),
                     ))),
                     routing: Arc::new(RoutingDerivatives::default()),
@@ -1909,6 +1915,7 @@ fn grpc_copy_transport_counts_error_complete_and_cut_tokens_guards_media_and_par
                             grpc_req(req_id, true),
                             wire_of(RuntimeType::TokenSpeed),
                             true,
+                            ContextRequirements::default(),
                             Some(Duration::from_secs(10)),
                         ))),
                         routing: Arc::new(RoutingDerivatives::default()),
@@ -1941,6 +1948,85 @@ fn grpc_copy_transport_counts_error_complete_and_cut_tokens_guards_media_and_par
         h.registry.register_or_replace(Arc::new(capable));
         send_vision("req-vision-accepted");
         until("vision copy accepted by vision-capable worker", || {
+            trial.started.load(Ordering::SeqCst) == 1 && free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+    });
+    assert_eq!(dropped(&page), [dropped_as("no_worker", 1)]);
+
+    // 7. Context-window check: a 12K-token gRPC copy is rejected by an 8K context_length trial
+    //    worker as no_worker and admitted once a 32K trial worker is registered.
+    let page = page_of(async {
+        let trial = GatedScheduler::default();
+        let h = setup_transport(trial.clone(), None).await;
+        let small = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{}", h.trial_port))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new(MODEL).with_context_length(8_192))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .label("lane", "trial")
+            .build();
+        h.registry.register_or_replace(Arc::new(small));
+        let send_ctx = |req_id: &str| {
+            let sets = h.copies.sets((0, true), MODEL);
+            let mut slot = None;
+            h.copies
+                .send(sets, 0, (64, None), &h.policies, &mut slot, || {
+                    Some(RequestCopy {
+                        model: MODEL.to_owned(),
+                        edit: 0,
+                        route: "",
+                        headers: http::HeaderMap::new(),
+                        body: Bytes::new(),
+                        grpc: Some(Box::new(GrpcCopy(
+                            grpc_req(req_id, true),
+                            wire_of(RuntimeType::TokenSpeed),
+                            false,
+                            ContextRequirements::of_counts(12_000, 64),
+                            Some(Duration::from_secs(10)),
+                        ))),
+                        routing: Arc::new(RoutingDerivatives::default()),
+                        rid: None,
+                        stated: Stated::nothing(),
+                        is_stream: true,
+                        hides_first_token: false,
+                        samples: 1,
+                        logged_id: None,
+                    })
+                });
+            if let Some(m) = slot {
+                m.finish(("ok", None));
+            }
+        };
+        send_ctx("req-ctx-too-small");
+        until("oversized copy shed on 8K worker", || {
+            free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+        assert_eq!(
+            trial.started.load(Ordering::SeqCst),
+            0,
+            "8K context_length worker must not receive 12K-token gRPC copy"
+        );
+
+        let big = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{}", h.trial_port))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new(MODEL).with_context_length(32_768))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .label("lane", "trial")
+            .build();
+        h.registry.register_or_replace(Arc::new(big));
+        send_ctx("req-ctx-fits");
+        until("12K copy accepted by 32K worker", || {
             trial.started.load(Ordering::SeqCst) == 1 && free(h.copies) == (1024, 64 << 20)
         })
         .await;

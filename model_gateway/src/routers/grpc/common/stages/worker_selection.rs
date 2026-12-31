@@ -2470,13 +2470,16 @@ impl MediaDemands {
     }
 }
 
-/// Returns a candidate filter enforcing cache-partition, vision, and wire media/pipeline checks
-/// for a gRPC copy, or `None` when the copy carries none of those demands.
-pub(crate) fn copy_filter(
+/// Returns a candidate filter enforcing cache-partition, vision, wire media/pipeline, and
+/// context-window checks for a gRPC copy, or `None` when none bind any candidate in `list`.
+pub(crate) fn copy_filter<'a>(
     req: &ProtoGenerateRequest,
     wire: WireConstraint,
     vision: bool,
-) -> Option<impl Fn(&dyn Worker) -> bool> {
+    context: ContextRequirements,
+    list: &ModelWorkerSnapshot,
+    model_id: &'a str,
+) -> Option<impl Fn(&dyn Worker) -> bool + 'a> {
     let (s, k) = match req {
         ProtoGenerateRequest::Vllm(r) => (r.cache_salt.as_deref(), None),
         ProtoGenerateRequest::Sglang(r) => r.cache_partition.as_deref().map_or((None, None), |p| {
@@ -2494,8 +2497,10 @@ pub(crate) fn copy_filter(
         ..MediaDemands::NONE
     }
     .with_wire(Some(wire));
-    (part.any() || media != MediaDemands::NONE)
-        .then_some(move |w: &dyn Worker| part.met_by(w) && media.accepts(w))
+    let left = context.left_by(list, &[RoutingPool::GrpcPipelineRegular], model_id);
+    (part.any() || media != MediaDemands::NONE || !left.binds_nobody()).then_some(
+        move |w: &dyn Worker| part.met_by(w) && media.accepts(w) && left.admits(w, model_id),
+    )
 }
 
 const fn role_entry(role: WorkerType) -> (&'static str, RoutingPool) {

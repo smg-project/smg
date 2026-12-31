@@ -61,11 +61,12 @@ const RT: &str = UnmetDemand::Runtime.stage();
 /// Sets by name in the life of the process, because each keeps its engine.
 pub(crate) const MAX_SETS: usize = 64;
 
-/// `(request, wire, needs_vision, timeout)` for a gRPC shadow copy.
+/// `(request, wire, needs_vision, context, timeout)` for a gRPC shadow copy.
 pub(crate) struct GrpcCopy(
     pub(crate) grpc::proto_wrapper::ProtoGenerateRequest,
     pub(crate) WireConstraint,
     pub(crate) bool,
+    pub(crate) grpc::common::stages::ContextRequirements,
     pub(crate) Option<Duration>,
 );
 
@@ -362,7 +363,7 @@ impl Copies {
     async fn send_grpc(
         &self,
         placed: &Placed,
-        GrpcCopy(mut req, _, _, timeout): GrpcCopy,
+        GrpcCopy(mut req, _, _, _, timeout): GrpcCopy,
         sticky: Option<String>,
         bytes: SemaphorePermit<'static>,
         mut cut_rx: watch::Receiver<bool>,
@@ -502,22 +503,19 @@ impl RequestCopy {
         let start = || async { start().await.ok().flatten() };
         let started = pair.set.engine.get_or_init(start).await.as_ref();
         let &(engine, _) = started.ok_or("refused")?;
-        use grpc::common::stages::{helpers::suffixed_id, worker_selection::copy_filter};
-        let (wire, of_a_name) = (self.grpc.as_ref().map(|g| g.1), !pair.set.name.is_empty());
-        let filter = self.grpc.as_ref().and_then(|g| copy_filter(&g.0, g.1, g.2));
         let headers = Some(&self.headers);
-        let inputs = PlacementInputs {
+        let mut inputs = PlacementInputs {
             text: self.routing.text.as_deref(),
             tokens: self.routing.tokens.as_deref(),
             headers,
             rid_key: self.routing.rid_key.as_deref(),
             rid: self.rid.as_deref(),
             cache_namespace: self.routing.cache_namespace,
-            candidate_filter: filter.as_ref().map(|f| f as _),
             ..PlacementInputs::default()
         };
         // Reads the worker list as it is now: a worker that turned live since the live send gets
         // no copy.
+        let (wire, of_a_name) = (self.grpc.as_ref().map(|g| g.1), !pair.set.name.is_empty());
         let list = match (wire.is_some(), of_a_name) {
             (true, false) => copies.workers.get_canonical_routing_snapshot(&self.model),
             _ => copies.list(pair.set, &self.model).ok_or("no_worker")?,
@@ -532,6 +530,12 @@ impl RequestCopy {
         if of_a_name && engine.needs_ring(&[Phase::Single]) {
             list.fill_hash_ring(None);
         }
+        use grpc::common::stages::{helpers::suffixed_id, worker_selection::copy_filter};
+        let filter = self
+            .grpc
+            .as_ref()
+            .and_then(|g| copy_filter(&g.0, g.1, g.2, g.3, &list, &self.model));
+        inputs.candidate_filter = filter.as_ref().map(|f| f as _);
         let placed = placement::with_copy_request(
             engine,
             &list,
@@ -568,6 +572,7 @@ impl RequestCopy {
         let key = policies
             .sticky_key(headers, inputs.rid_key)
             .map(str::to_owned);
+        drop(filter);
         if let Some(mut g) = self.grpc {
             g.0.set_request_id(suffixed_id(g.0.request_id(), uuid::Uuid::now_v7()));
             drop((self.model, self.body, self.headers, self.logged_id));
