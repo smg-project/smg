@@ -1,8 +1,9 @@
 #![cfg(unix)]
 
 use std::{
+    collections::VecDeque,
     fs, future,
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     net::TcpListener,
     process::{self, Child, Command, ExitStatus, Stdio},
     sync::{
@@ -1123,7 +1124,7 @@ fn accept_within(listener: &TcpListener, limit: Duration) -> anyhow::Result<std:
                     .context("restore blocking mode on fixture stream")?;
                 return Ok(stream);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 let rem = end.saturating_duration_since(Instant::now());
                 if rem.is_zero() {
                     anyhow::bail!("fixture listener timed out waiting {limit:?} for connect");
@@ -1134,6 +1135,69 @@ fn accept_within(listener: &TcpListener, limit: Duration) -> anyhow::Result<std:
         }
     }
 }
+
+enum ReadStep {
+    Bytes(&'static [u8]),
+    Err(ErrorKind),
+    WaitUntilThenBytes(Instant, &'static [u8]),
+}
+
+struct FakeStream {
+    write_err: Option<ErrorKind>,
+    reads: VecDeque<ReadStep>,
+    writes: usize,
+    reads_called: usize,
+}
+
+impl FakeStream {
+    fn new(write_err: Option<ErrorKind>, reads: impl Into<VecDeque<ReadStep>>) -> Self {
+        Self {
+            write_err,
+            reads: reads.into(),
+            writes: 0,
+            reads_called: 0,
+        }
+    }
+}
+
+impl Write for FakeStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.writes += 1;
+        if let Some(kind) = self.write_err.take() {
+            return Err(std::io::Error::new(kind, "injected write error"));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Read for FakeStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.reads_called += 1;
+        match self.reads.pop_front() {
+            None => Ok(0),
+            Some(ReadStep::Err(kind)) => Err(std::io::Error::new(kind, "injected read error")),
+            Some(ReadStep::Bytes(data)) => {
+                let n = data.len().min(buf.len());
+                buf[..n].copy_from_slice(&data[..n]);
+                Ok(n)
+            }
+            Some(ReadStep::WaitUntilThenBytes(until, data)) => {
+                while Instant::now() < until {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                let n = data.len().min(buf.len());
+                buf[..n].copy_from_slice(&data[..n]);
+                Ok(n)
+            }
+        }
+    }
+}
+
+impl common::ProbeStream for FakeStream {}
 
 #[test]
 fn child_port_helper_whole_http_reader_and_owner_decision() -> anyhow::Result<()> {
@@ -1189,7 +1253,9 @@ fn child_port_helper_whole_http_reader_and_owner_decision() -> anyhow::Result<()
     let (done_tx, done_rx) = mpsc::channel();
     let silent_server = thread::spawn(move || -> anyhow::Result<()> {
         let _accepted = accept_within(&silent_listener, FIXTURE_ACCEPT_LIMIT)?;
-        let _ = done_rx.recv_timeout(Duration::from_secs(4));
+        done_rx
+            .recv_timeout(Duration::from_secs(8))
+            .context("silent server timed out waiting for test done signal")?;
         Ok(())
     });
     let (probe_tx, probe_rx) = mpsc::channel();
@@ -1207,10 +1273,23 @@ fn child_port_helper_whole_http_reader_and_owner_decision() -> anyhow::Result<()
     let _ = done_tx.send(());
     let _ = prober.join();
     let silent_server_res = silent_server.join().expect("silent server thread panicked");
-    assert!(
-        matches!(silent_res, common::HttpProbe::Incomplete { .. }),
-        "silent listener must yield Incomplete, got {silent_res:?} (server: {silent_server_res:?})"
-    );
+    match &silent_res {
+        common::HttpProbe::Incomplete { body, reason } => {
+            assert!(
+                body.is_empty(),
+                "silent listener must yield empty body: {body:?}"
+            );
+            assert!(
+                reason.contains("WouldBlock")
+                    || reason.contains("TimedOut")
+                    || reason.contains("timed out"),
+                "silent listener must end on read timeout, not reset: {reason}"
+            );
+        }
+        other => panic!(
+            "silent listener must yield Incomplete, got {other:?} (server: {silent_server_res:?})"
+        ),
+    }
     silent_server_res.context("silent server")?;
     let mut tries = 0usize;
     let unknown_err = common::ensure_port_not_ours(silent_port, "any-model", 3, || {
@@ -1253,8 +1332,9 @@ fn child_port_helper_whole_http_reader_and_owner_decision() -> anyhow::Result<()
         "refused connection must count as not ours"
     );
 
-    // (iv) Oversized response naming our model without EOF stops at max_bytes well before the
-    // time limit and preserves the bytes read so far so the owner check fails as Ours on try 1.
+    // (iv) Oversized response without EOF stops at max_bytes well before the time limit, keeping
+    // the in-limit prefix of the read that straddles the cap (512 * 7 = 3584 < 3600 < 4000 < 4096).
+    const CAP: usize = 4000;
     let cap_listener = TcpListener::bind("127.0.0.1:0").context("bind cap listener")?;
     let cap_port = cap_listener.local_addr()?.port();
     let (cap_done_tx, cap_done_rx) = mpsc::channel();
@@ -1263,27 +1343,35 @@ fn child_port_helper_whole_http_reader_and_owner_decision() -> anyhow::Result<()
         let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
         let mut req = [0u8; 256];
         let _ = stream.read(&mut req);
-        let mut payload = b"HTTP/1.1 200 OK\r\n\r\n{\"data\":[{\"id\":\"cap-model\"}]}".to_vec();
-        payload.extend(std::iter::repeat_n(b'x', 8192));
+        let mut payload = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
+        payload.resize(3600, b' ');
+        payload.extend_from_slice(br#"{"data":[{"id":"cap-model"}]}"#);
+        payload.extend(std::iter::repeat_n(b'x', 4096));
         let _ = stream.write_all(&payload);
         let _ = stream.flush();
         let _ = cap_done_rx.recv_timeout(Duration::from_secs(6));
         Ok(())
     });
     let cap_started = Instant::now();
-    let cap_res = common::http_get_whole_sync(cap_port, "/v1/models", Duration::from_secs(5), 4096);
+    let cap_res = common::http_get_whole_sync(cap_port, "/v1/models", Duration::from_secs(5), CAP);
     let cap_elapsed = cap_started.elapsed();
     let _ = cap_done_tx.send(());
     let cap_server_res = cap_server.join().expect("cap server thread panicked");
     match &cap_res {
         common::HttpProbe::Incomplete { body, reason } => {
             assert!(
-                reason.contains("exceeded 4096 bytes"),
+                reason.contains("exceeded 4000 bytes"),
                 "oversized stream must report byte cap, got: {reason}"
+            );
+            assert_eq!(
+                body.len(),
+                CAP,
+                "crossing read must keep exactly max_bytes bytes"
             );
             assert!(
                 body.contains("cap-model"),
-                "oversized stream must preserve bytes read up to the cap: {body:?}"
+                "crossing read must preserve in-limit model id: len={}",
+                body.len()
             );
         }
         other => {
@@ -1320,30 +1408,20 @@ fn child_port_helper_whole_http_reader_and_owner_decision() -> anyhow::Result<()
         "{cap_other_err:#}"
     );
 
-    // (v) Post-connect TCP RST after sending our model id preserves the match as Ours.
-    // Closing while the client's GET stays unread in the receive buffer emits a real RST.
-    let reset_ours_listener =
-        TcpListener::bind("127.0.0.1:0").context("bind reset-ours listener")?;
-    let reset_ours_port = reset_ours_listener.local_addr()?.port();
-    let reset_ours_server = thread::spawn(move || -> anyhow::Result<()> {
-        let mut stream = accept_within(&reset_ours_listener, FIXTURE_ACCEPT_LIMIT)?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
-        let mut peek = [0u8; 64];
-        let n = stream.peek(&mut peek).context("peek reset-ours request")?;
-        anyhow::ensure!(n > 0, "expected unread request bytes before reset");
-        stream
-            .write_all(b"HTTP/1.1 200 OK\r\n\r\n{\"data\":[{\"id\":\"reset-model\"}]}")
-            .context("write reset-ours partial body")?;
-        stream.flush().context("flush reset-ours partial body")?;
-        thread::sleep(Duration::from_millis(30));
-        drop(stream);
-        Ok(())
-    });
-    let reset_ours_res =
-        common::http_get_whole_sync(reset_ours_port, "/v1/models", Duration::from_secs(4), 4096);
-    let reset_ours_server_res = reset_ours_server
-        .join()
-        .expect("reset-ours server thread panicked");
+    // (v) Post-connect read reset after reading our model id preserves the match as Ours.
+    let mut reset_ours_stream = FakeStream::new(
+        None,
+        [
+            ReadStep::Bytes(b"HTTP/1.1 200 OK\r\n\r\n{\"data\":[{\"id\":\"reset-model\"}]}"),
+            ReadStep::Err(ErrorKind::ConnectionReset),
+        ],
+    );
+    let reset_ours_res = common::http_get_whole_on(
+        &mut reset_ours_stream,
+        "/v1/models",
+        Instant::now() + Duration::from_secs(4),
+        4096,
+    );
     match &reset_ours_res {
         common::HttpProbe::Incomplete { body, reason } => {
             assert!(
@@ -1352,16 +1430,15 @@ fn child_port_helper_whole_http_reader_and_owner_decision() -> anyhow::Result<()
             );
             assert!(
                 reason.contains("ConnectionReset") || reason.contains("ConnectionAborted"),
-                "fixture must deliver a real reset, not EOF or timeout: {reason}"
+                "must report reset reason: {reason}"
             );
         }
-        other => panic!(
-            "partial response + RST must yield Incomplete carrying body, got {other:?} (server: {reset_ours_server_res:?})"
-        ),
+        other => {
+            panic!("partial response + RST must yield Incomplete carrying body, got {other:?}")
+        }
     }
-    reset_ours_server_res.context("reset-ours server")?;
     let mut ours_tries = 0usize;
-    let ours_err = common::ensure_port_not_ours(reset_ours_port, "reset-model", 3, || {
+    let ours_err = common::ensure_port_not_ours(0, "reset-model", 3, || {
         ours_tries += 1;
         reset_ours_res.clone()
     })
@@ -1374,49 +1451,146 @@ fn child_port_helper_whole_http_reader_and_owner_decision() -> anyhow::Result<()
         "{ours_msg}"
     );
 
-    // (vi) Post-connect TCP RST with nothing sent yields Incomplete -> Unknown, never NotOurs.
-    let reset_empty_listener =
-        TcpListener::bind("127.0.0.1:0").context("bind reset-empty listener")?;
-    let reset_empty_port = reset_empty_listener.local_addr()?.port();
-    let reset_empty_server = thread::spawn(move || -> anyhow::Result<()> {
-        let stream = accept_within(&reset_empty_listener, FIXTURE_ACCEPT_LIMIT)?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
-        let mut peek = [0u8; 64];
-        let n = stream.peek(&mut peek).context("peek reset-empty request")?;
-        anyhow::ensure!(n > 0, "expected unread request bytes before reset");
-        drop(stream);
-        Ok(())
-    });
-    let reset_empty_res =
-        common::http_get_whole_sync(reset_empty_port, "/v1/models", Duration::from_secs(4), 4096);
-    let reset_empty_server_res = reset_empty_server
-        .join()
-        .expect("reset-empty server thread panicked");
+    // (vi) Post-connect read reset, write reset, and already-expired deadline yield Incomplete.
+    let mut reset_empty_stream = FakeStream::new(None, [ReadStep::Err(ErrorKind::ConnectionReset)]);
+    let reset_empty_res = common::http_get_whole_on(
+        &mut reset_empty_stream,
+        "/v1/models",
+        Instant::now() + Duration::from_secs(4),
+        4096,
+    );
     match &reset_empty_res {
         common::HttpProbe::Incomplete { body, reason } => {
             assert!(body.is_empty(), "empty RST must have empty body: {body:?}");
             assert!(
                 reason.contains("ConnectionReset") || reason.contains("ConnectionAborted"),
-                "fixture must deliver a real reset, not EOF or timeout: {reason}"
+                "must report reset reason: {reason}"
             );
         }
-        other => panic!(
-            "accept + empty RST must yield Incomplete, got {other:?} (server: {reset_empty_server_res:?})"
-        ),
+        other => panic!("empty read RST must yield Incomplete, got {other:?}"),
     }
-    reset_empty_server_res.context("reset-empty server")?;
     let mut empty_tries = 0usize;
-    let empty_err = common::ensure_port_not_ours(reset_empty_port, "any-model", 3, || {
+    let empty_err = common::ensure_port_not_ours(0, "any-model", 3, || {
         empty_tries += 1;
         reset_empty_res.clone()
     })
-    .expect_err("post-connect RST with no match must fail as Unknown, never NotOurs");
+    .expect_err("post-connect read RST with no match must fail as Unknown, never NotOurs");
     assert_eq!(empty_tries, 3);
     let empty_msg = format!("{empty_err:#}");
     assert!(
         empty_msg.contains("could not identify listener")
             && (empty_msg.contains("ConnectionReset") || empty_msg.contains("ConnectionAborted")),
         "{empty_msg}"
+    );
+
+    let mut write_reset_stream = FakeStream::new(Some(ErrorKind::ConnectionReset), []);
+    let write_reset_res = common::http_get_whole_on(
+        &mut write_reset_stream,
+        "/v1/models",
+        Instant::now() + Duration::from_secs(4),
+        4096,
+    );
+    match &write_reset_res {
+        common::HttpProbe::Incomplete { body, reason } => {
+            assert!(body.is_empty(), "write RST must have empty body: {body:?}");
+            assert!(
+                reason.contains("write") && reason.contains("ConnectionReset"),
+                "write RST must report write ConnectionReset, got: {reason}"
+            );
+        }
+        other => panic!("write RST must yield Incomplete, never Refused, got {other:?}"),
+    }
+    let mut write_tries = 0usize;
+    let write_err = common::ensure_port_not_ours(0, "any-model", 3, || {
+        write_tries += 1;
+        write_reset_res.clone()
+    })
+    .expect_err("post-connect write RST must fail as Unknown, never NotOurs");
+    assert_eq!(write_tries, 3);
+    assert!(
+        format!("{write_err:#}").contains("could not identify listener"),
+        "{write_err:#}"
+    );
+
+    let mut expired_stream = FakeStream::new(None, [ReadStep::Bytes(b"HTTP/1.1 200 OK\r\n\r\n")]);
+    let expired_end = Instant::now()
+        .checked_sub(Duration::from_millis(1))
+        .unwrap_or_else(Instant::now);
+    let expired_res =
+        common::http_get_whole_on(&mut expired_stream, "/v1/models", expired_end, 4096);
+    assert_eq!(
+        expired_res,
+        common::HttpProbe::Incomplete {
+            body: String::new(),
+            reason: "timed out after connect".into(),
+        },
+        "already-expired deadline must return timed out after connect"
+    );
+    assert_eq!(
+        expired_stream.writes, 0,
+        "already-expired deadline must not write"
+    );
+    assert_eq!(
+        expired_stream.reads_called, 0,
+        "already-expired deadline must not read"
+    );
+
+    // Overall deadline checked between two reads: read 1 waits past `end` and returns our model
+    // id; the top-of-loop deadline check must stop before read 2 (which would return EOF).
+    let mut drip_outcome = None;
+    let mut drip_stalls = Vec::new();
+    for _ in 0..5 {
+        let end = Instant::now() + Duration::from_millis(80);
+        let mut drip_stream = FakeStream::new(
+            None,
+            [
+                ReadStep::WaitUntilThenBytes(
+                    end,
+                    b"HTTP/1.1 200 OK\r\n\r\n{\"data\":[{\"id\":\"drip-model\"}]}",
+                ),
+                ReadStep::Bytes(b"after-deadline"),
+            ],
+        );
+        let res = common::http_get_whole_on(&mut drip_stream, "/v1/models", end, 4096);
+        match &res {
+            common::HttpProbe::Incomplete { body, reason }
+                if body.is_empty()
+                    && (reason == "timed out after connect"
+                        || reason.contains("after 0 byte(s)")) =>
+            {
+                drip_stalls.push(reason.clone());
+                continue;
+            }
+            common::HttpProbe::Incomplete { body, reason } => {
+                assert!(
+                    body.contains("drip-model"),
+                    "between-reads timeout must preserve model id: {body:?} (reason: {reason})"
+                );
+                assert!(
+                    reason.contains("timed out before EOF"),
+                    "must stop at between-reads deadline: {reason}"
+                );
+                drip_outcome = Some(res);
+                break;
+            }
+            other => panic!("between-reads deadline must yield Incomplete, got {other:?}"),
+        }
+    }
+    let drip_res = drip_outcome.unwrap_or_else(|| {
+        panic!(
+            "between-reads deadline fixture stalled before read 1 on all 5 tries: {drip_stalls:?}"
+        )
+    });
+    let mut drip_tries = 0usize;
+    let drip_err = common::ensure_port_not_ours(0, "drip-model", 3, || {
+        drip_tries += 1;
+        drip_res.clone()
+    })
+    .expect_err("between-reads timeout naming our model must fail as Ours");
+    assert_eq!(drip_tries, 1);
+    assert!(
+        format!("{drip_err:#}").contains("partial-bind child must be killed before retry"),
+        "{drip_err:#}"
     );
 
     // (vii) Partial response naming our model that then goes silent until the read timeout
@@ -1437,7 +1611,7 @@ fn child_port_helper_whole_http_reader_and_owner_decision() -> anyhow::Result<()
             let _ =
                 stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n{\"data\":[{\"id\":\"slow-model\"}]}");
             let _ = stream.flush();
-            let _ = slow_done_rx.recv_timeout(Duration::from_secs(4));
+            let _ = slow_done_rx.recv_timeout(Duration::from_secs(8));
             Ok(())
         });
         let (slow_probe_tx, slow_probe_rx) = mpsc::channel();
@@ -1458,9 +1632,9 @@ fn child_port_helper_whole_http_reader_and_owner_decision() -> anyhow::Result<()
         match &slow_res {
             common::HttpProbe::Incomplete { body, reason }
                 if body.is_empty()
-                    && (reason.contains("timed out")
-                        || reason.contains("WouldBlock")
-                        || reason.contains("TimedOut")) =>
+                    && (reason.contains("after 0 byte(s)")
+                        || reason == "timed out after connect"
+                        || reason.starts_with("connect (TimedOut)")) =>
             {
                 slow_stall_reasons.push(reason.clone());
                 continue;

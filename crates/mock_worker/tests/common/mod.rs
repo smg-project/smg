@@ -276,22 +276,30 @@ pub enum PortOwner {
     Unknown(String),
 }
 
-/// Reads an HTTP response to EOF (up to `max_bytes`) within one overall `limit`.
-/// Only a refused connect returns `HttpProbe::Refused`; any post-connect reset or I/O error
-/// returns `HttpProbe::Incomplete` carrying whatever bytes were already read.
-pub fn http_get_whole_sync(port: u16, path: &str, limit: Duration, max_bytes: usize) -> HttpProbe {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let end = Instant::now() + limit;
-    let mut stream = match TcpStream::connect_timeout(&addr, limit) {
-        Ok(s) => s,
-        Err(e) if e.kind() == ErrorKind::ConnectionRefused => return HttpProbe::Refused,
-        Err(e) => {
-            return HttpProbe::Incomplete {
-                body: String::new(),
-                reason: format!("connect ({:?}): {e}", e.kind()),
-            };
-        }
-    };
+pub trait ProbeStream: Read + Write {
+    fn set_write_limit(&mut self, _limit: Duration) {}
+    fn set_read_limit(&mut self, _limit: Duration) {}
+}
+
+impl ProbeStream for TcpStream {
+    fn set_write_limit(&mut self, limit: Duration) {
+        let _ = self.set_write_timeout(Some(limit));
+    }
+
+    fn set_read_limit(&mut self, limit: Duration) {
+        let _ = self.set_read_timeout(Some(limit));
+    }
+}
+
+/// Writes `GET {path}` on a connected stream and reads to EOF (up to `max_bytes`) until `end`.
+/// Any write/read error, reset, timeout, or byte-cap exit returns `HttpProbe::Incomplete`
+/// carrying all in-limit bytes read so far.
+pub fn http_get_whole_on<S: ProbeStream>(
+    stream: &mut S,
+    path: &str,
+    end: Instant,
+    max_bytes: usize,
+) -> HttpProbe {
     let rem = end.saturating_duration_since(Instant::now());
     if rem.is_zero() {
         return HttpProbe::Incomplete {
@@ -299,7 +307,7 @@ pub fn http_get_whole_sync(port: u16, path: &str, limit: Duration, max_bytes: us
             reason: "timed out after connect".into(),
         };
     }
-    let _ = stream.set_write_timeout(Some(rem));
+    stream.set_write_limit(rem);
     let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
     if let Err(e) = stream.write_all(req.as_bytes()) {
         return HttpProbe::Incomplete {
@@ -314,11 +322,13 @@ pub fn http_get_whole_sync(port: u16, path: &str, limit: Duration, max_bytes: us
         if rem.is_zero() {
             break format!("timed out before EOF after {} byte(s)", body.len());
         }
-        let _ = stream.set_read_timeout(Some(rem.max(Duration::from_micros(1))));
+        stream.set_read_limit(rem.max(Duration::from_micros(1)));
         match stream.read(&mut chunk) {
             Ok(0) => return HttpProbe::Whole(String::from_utf8_lossy(&body).into_owned()),
             Ok(n) => {
                 if body.len() + n > max_bytes {
+                    let keep = max_bytes.saturating_sub(body.len());
+                    body.extend_from_slice(&chunk[..keep.min(n)]);
                     break format!("response exceeded {max_bytes} bytes without EOF");
                 }
                 body.extend_from_slice(&chunk[..n]);
@@ -341,6 +351,25 @@ pub fn http_get_whole_sync(port: u16, path: &str, limit: Duration, max_bytes: us
         body: String::from_utf8_lossy(&body).into_owned(),
         reason,
     }
+}
+
+/// Reads an HTTP response to EOF (up to `max_bytes`) within one overall `limit`.
+/// Only a refused connect returns `HttpProbe::Refused`; any post-connect reset or I/O error
+/// returns `HttpProbe::Incomplete` carrying whatever bytes were already read.
+pub fn http_get_whole_sync(port: u16, path: &str, limit: Duration, max_bytes: usize) -> HttpProbe {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let end = Instant::now() + limit;
+    let mut stream = match TcpStream::connect_timeout(&addr, limit) {
+        Ok(s) => s,
+        Err(e) if e.kind() == ErrorKind::ConnectionRefused => return HttpProbe::Refused,
+        Err(e) => {
+            return HttpProbe::Incomplete {
+                body: String::new(),
+                reason: format!("connect ({:?}): {e}", e.kind()),
+            };
+        }
+    };
+    http_get_whole_on(&mut stream, path, end, max_bytes)
 }
 
 pub fn classify_port_owner(
