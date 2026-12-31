@@ -11,6 +11,7 @@ use std::{
     time::Instant,
 };
 
+use rustc_hash::FxHashSet;
 use smg_worker::load::state::LoadSnapshot;
 
 #[cfg(feature = "follower")]
@@ -1115,15 +1116,17 @@ impl InProcess {
         &self,
         document: &InForce,
         now: Instant,
-    ) -> (impl Sized, admission::DeferredDrops) {
+    ) -> (impl Sized, admission::DeferredDrops, Option<FxHashSet<u64>>) {
         let (mut held, mut drops) = (Vec::new(), admission::DeferredDrops::default());
         let engine = document.spec.engine();
         let Some((lists, admitted)) = self.lists.get().zip(engine.admitted()) else {
-            return (held, drops);
+            return (held, drops, None);
         };
         let (own, newest) = (self.under(document), self.loads.newest());
         let loads = newest.as_deref().map(|kept| &kept.1);
-        for model in admitted.models() {
+        let hands_before = self.held(|| lists.hands_pools());
+        let (models, staffed) = admitted.models(hands_before == Some(true));
+        for model in models {
             let mut join = |phase, lent: &[LentList<'_>]| {
                 // A `single` plan answers for a pair's phases too, and places no pair.
                 if !engine.plan_places(&model, phase) {
@@ -1139,15 +1142,16 @@ impl InProcess {
             };
             let _asked = self.held(|| lists.pools_of(&model, &mut join));
         }
-        (held, drops)
+        let hands = hands_before.is_some() && self.held(|| lists.hands_pools()).unwrap_or(false);
+        (held, drops, hands.then_some(staffed))
     }
 
     pub(super) fn admitted_swept(&self, now: Instant) -> admission::DeferredDrops {
         let document = self.in_force();
         self.follow_hosts(&document, now);
         if let Some(admitted) = document.spec.engine().admitted() {
-            let (_lists, mut joined) = self.join_lists(&document, now);
-            let (mut deferred, faults) = admitted.swept(&self.clock, now);
+            let (_lists, mut joined, asked) = self.join_lists(&document, now);
+            let (mut deferred, faults) = admitted.swept_as(false, asked.as_ref(), &self.clock, now);
             deferred.workers.append(&mut joined.workers);
             self.note_upkeep(faults);
             admitted.limits_swept(&self.clock, now);

@@ -264,9 +264,10 @@ impl InProcess {
             let now = time::Instant::now().into_std();
             let _checked = self.held(|| {
                 let document = self.in_force();
-                let _lists = self.join_lists(&document, now);
+                let (_lists, _joined, asked) = self.join_lists(&document, now);
                 let admitted = document.spec.engine().admitted();
-                let swept = admitted.map(|admitted| admitted.swept_as(true, &self.clock, now));
+                let swept = admitted
+                    .map(|admitted| admitted.swept_as(true, asked.as_ref(), &self.clock, now));
                 self.note_upkeep(swept.as_ref().map_or(0, |(_, faults)| *faults));
                 self.tickets.sweep(&*document, now);
             });
