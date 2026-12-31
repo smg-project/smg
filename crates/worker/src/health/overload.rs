@@ -260,6 +260,30 @@ mod tests {
             assert!(!at_i64_max.is_overloaded(&response(i32::MAX, 0.0)));
         }
 
+        // Multi-rank totals can exceed `i32::MAX`, so thresholds above `i32::MAX` must still fire.
+        if let Ok(above_i32_max) = usize::try_from(i64::from(i32::MAX) + 1) {
+            let multi_rank_threshold = OverloadThresholds {
+                waiting_requests: Some(above_i32_max),
+                token_usage: None,
+            };
+            let one_full_rank = response(i32::MAX, 0.0);
+            let two_full_ranks = WorkerLoadResponse {
+                loads: vec![
+                    SchedulerLoadSnapshot {
+                        num_waiting_reqs: i32::MAX,
+                        ..Default::default()
+                    },
+                    SchedulerLoadSnapshot {
+                        num_waiting_reqs: i32::MAX,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            };
+            assert!(!multi_rank_threshold.is_overloaded(&one_full_rank));
+            assert!(multi_rank_threshold.is_overloaded(&two_full_ranks));
+        }
+
         // Token-usage signal remains active when waiting_requests exceeds i64::MAX.
         let paired = OverloadThresholds {
             waiting_requests: Some(usize::MAX),
