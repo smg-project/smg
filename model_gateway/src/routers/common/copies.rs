@@ -131,8 +131,8 @@ pub(crate) struct Copies {
 
 pub(crate) struct RequestCopy {
     pub(crate) model: String,
-    /// Whether the client named it. If not, a worker of several models would choose one.
-    pub(crate) names_model: bool,
+    /// The bytes held for a second body, which names the model for a client that did not, or 0.
+    pub(crate) edit: usize,
     pub(crate) route: &'static str,
     pub(crate) headers: HeaderMap,
     pub(crate) body: Bytes,
@@ -248,7 +248,7 @@ impl Copies {
         }
     }
 
-    /// `held` is what one copy keeps, in bytes. Behind a set's bounds `copy` judges the request.
+    /// `held` is the most bytes one copy holds. Behind a set's bounds `copy` judges the request.
     pub(crate) fn send(
         &'static self,
         sets: Vec<&'static CopySet>,
@@ -354,17 +354,12 @@ impl RequestCopy {
         // no copy.
         let list = copies.list(pair.set, &self.model).ok_or("no_worker")?;
         let of_a_name = !pair.set.name.is_empty();
-        if !self.names_model {
-            let room = |bytes: usize| {
-                let bytes = u32::try_from(bytes).unwrap_or(u32::MAX);
-                let room = pair.set.bytes.try_acquire_many(bytes);
-                room.map_err(|_| "too_many_bytes")
-            };
-            // Both bodies are in memory until the edited one replaces the other.
-            let _both = room(self.body.len())?;
+        // A worker of several models would choose one for a request that names none.
+        if self.edit > 0 {
             let named = with_model(&self.body, &self.model).ok_or("unjudged")?;
-            bytes.merge(room(named.len().saturating_sub(self.body.len()))?);
+            let added = named.len().saturating_sub(self.body.len());
             self.body = named.into();
+            drop(bytes.split(self.edit.saturating_sub(added)));
         }
         if of_a_name && engine.needs_ring(&[Phase::Single]) {
             list.fill_hash_ring(None);

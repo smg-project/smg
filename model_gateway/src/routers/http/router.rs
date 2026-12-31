@@ -127,7 +127,7 @@ use crate::{
             answer_times::{states_failure, AnswerTimes},
             request_body::{
                 ask_usage_frame, serialize_request_body, serialize_request_body_preserving_fields,
-                RequestBodyError,
+                with_model_len, RequestBodyError,
             },
             request_stream::{CappedBodyStream, StreamProgress},
             stream_failure::{self, cause, head_success_recorded, RelaySource},
@@ -1392,6 +1392,12 @@ impl Router {
                     let text = inputs.text.map_or(0, str::len) + inputs.rid.map_or(0, str::len);
                     let held = body.len() + head.sum::<usize>() + text;
                     let held = held + inputs.tokens.map_or(0, size_of_val);
+                    let named = request.get_model().is_some_and(|m| m != UNKNOWN_MODEL_ID);
+                    let edit = if named {
+                        0
+                    } else {
+                        with_model_len(body, served)
+                    };
                     let harmless = LazyCell::new(|| request.second_send() == SecondSend::Harmless);
                     let routing = LazyCell::new(|| {
                         Arc::new(RoutingDerivatives {
@@ -1401,10 +1407,10 @@ impl Router {
                             cache_namespace: inputs.cache_namespace,
                         })
                     });
-                    return copies.send(sets, binding, held, policies, slot, || {
+                    return copies.send(sets, binding, held + edit, policies, slot, || {
                         harmless.then(|| RequestCopy {
                             model: served.to_owned(),
-                            names_model: request.get_model().is_some_and(|m| m != UNKNOWN_MODEL_ID),
+                            edit,
                             route: attempt.route,
                             headers: inputs.headers.cloned().unwrap_or_default(),
                             body: body.clone(),

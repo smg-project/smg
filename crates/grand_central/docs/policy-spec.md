@@ -2804,7 +2804,7 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
 
 - At most 1,024 copies to a set are in flight, and they hold at most 64 MiB of bodies, prompts, headers and request ids.
   A copy past either bound is dropped at once, before its request is judged.
-  While the gateway adds a model, the body counts twice.
+  Until the gateway has added a missing model, the body counts twice.
 
 - The copy runs to its end, also after the live answer ends.
   When the live client leaves before its first send ends, it is cut, and on a stream both sides count `cut`.

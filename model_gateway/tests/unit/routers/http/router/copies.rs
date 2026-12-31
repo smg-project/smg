@@ -1288,7 +1288,7 @@ fn an_unsent_copy_cancelled_before_send_records_no_worker_request() {
 fn copy_for(model: &str) -> RequestCopy {
     RequestCopy {
         model: model.to_owned(),
-        names_model: true,
+        edit: 0,
         route: "/v1/chat/completions",
         headers: HeaderMap::new(),
         body: Bytes::from_static(b"{}"),
@@ -1554,43 +1554,50 @@ fn a_copy_to_a_set_by_name_names_the_model_that_its_request_leaves_out() {
 }
 
 #[test]
-fn a_model_that_a_copy_adds_counts_in_the_bytes_of_its_set() {
-    let added = r#","model":"m""#.len();
-    for (spare, copied) in [(added, 1), (added - 1, 0)] {
-        let page = page_of(async {
-            let (live, new) = (stub(Does::Answers).await, stub(Does::Answers).await);
-            let router = named_sets(&live, &[("new", &new)]);
-            let request: GenerateRequest =
-                serde_json::from_value(json!({ "text": "hello" })).expect("a generate request");
+fn a_copy_takes_the_room_to_add_a_model_at_once_and_then_gives_it_back() {
+    let page = page_of(async {
+        let (live, new) = (stub(Does::Answers).await, stub(Does::NeverAnswers).await);
+        let router = named_sets(&live, &[("new", &new)]);
+        let copies = copies_of(&router);
+        let send = || async {
+            let request = serde_json::from_value(json!({ "text": "hello" }));
+            let request: GenerateRequest = request.expect("a generate request");
             let sent =
                 router.route_typed_request(None, None, request, "/generate", UNKNOWN_MODEL_ID);
-            let mut sent = std::pin::pin!(sent);
-            assert!(futures::poll!(&mut sent).is_pending());
-            let copies = copies_of(&router);
-            let (places, bytes) = free_of(copies, "new");
-            assert_eq!(
-                places, 1023,
-                "the copy is taken on, and its task has not run"
-            );
-            // The copy holds its body alone, which counts twice while the edit runs.
-            let body = (64 << 20) - bytes;
-            let others = u32::try_from(bytes - body - spare).expect("bytes");
-            let others = hold_in(copies, "new", 0, others);
             let answer = sent.await;
             assert_eq!(answer.status(), StatusCode::OK);
             let _ = answer.into_body().collect().await.expect("live body");
-            until("the copy has ended", || free_of(copies, "new").0 == 1024).await;
-            drop(others);
-            until("its bytes are free", || {
-                free_of(copies, "new").1 == 64 << 20
-            })
-            .await;
-            assert_eq!((live.seen(), new.seen()), (1, copied));
-        });
-        let row = r#"smg_mirror_dropped_total{binding="0",set="new",reason="too_many_bytes"} 1"#;
-        let rows = if copied == 0 { vec![row] } else { vec![] };
-        assert_eq!(dropped(&page), rows, "{page}");
-    }
+        };
+        let leave = |bytes: usize| {
+            let others = u32::try_from(free_of(copies, "new").1 - bytes).expect("bytes");
+            hold_in(copies, "new", 0, others)
+        };
+        send().await;
+        until("the copy is sent", || new.seen() == 1).await;
+        let body = live.bodies.lock()[0].len();
+        let named = new.bodies.lock()[0].len();
+        assert_eq!(
+            free_of(copies, "new").1,
+            (64 << 20) - named,
+            "a sent copy holds the body that it sent, and no other"
+        );
+        let others = leave(body + named);
+        send().await;
+        until("a copy with just enough room is sent", || new.seen() == 2).await;
+        drop(others);
+        let _others = leave(body + named - 1);
+        let mut last = std::pin::pin!(send());
+        assert!(futures::poll!(&mut last).is_pending());
+        assert_eq!(
+            free_of(copies, "new"),
+            (1022, body + named - 1),
+            "a copy with a byte too little is dropped before its task starts"
+        );
+        last.await;
+        assert_eq!((live.seen(), new.seen()), (3, 2));
+    });
+    let row = r#"smg_mirror_dropped_total{binding="0",set="new",reason="too_many_bytes"} 1"#;
+    assert_eq!(dropped(&page), [row], "{page}");
 }
 
 #[test]
