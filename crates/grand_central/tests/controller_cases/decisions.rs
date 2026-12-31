@@ -28,6 +28,8 @@ use crate::{config, net::http_get, ready, stating};
 
 #[path = "decisions/demands.rs"]
 mod demands;
+#[path = "decisions/mirror.rs"]
+mod mirror;
 
 #[tokio::test]
 async fn a_present_gateway_is_answered_which_worker_on_its_decide_stream() {
@@ -91,8 +93,8 @@ async fn a_present_gateway_is_answered_which_worker_on_its_decide_stream() {
             .into_inner();
         let mut hello = Hello::default();
         hello.gateway_id = GATEWAY.to_owned();
-        hello.protocol_min = 2;
-        hello.protocol_max = 2;
+        hello.protocol_min = 3;
+        hello.protocol_max = 3;
         frames
             .send({
                 let mut built = GatewayFrame::default();
@@ -277,8 +279,8 @@ async fn a_worker_added_over_the_wire_is_decided_for_a_present_gateway() {
             .into_inner();
         let mut hello = Hello::default();
         hello.gateway_id = GATEWAY.to_owned();
-        hello.protocol_min = 2;
-        hello.protocol_max = 2;
+        hello.protocol_min = 3;
+        hello.protocol_max = 3;
         frames
             .send({
                 let mut built = GatewayFrame::default();
@@ -544,8 +546,8 @@ async fn a_served_dispatch_and_an_issue_feed_a_registered_scorer_without_lifecyc
                         built.frame = Some(gateway_frame::Frame::Hello({
                             let mut hello = Hello::default();
                             hello.gateway_id = GATEWAY.to_owned();
-                            hello.protocol_min = 2;
-                            hello.protocol_max = 2;
+                            hello.protocol_min = 3;
+                            hello.protocol_max = 3;
                             hello
                         }));
                         built
@@ -766,8 +768,8 @@ bindings:
                         built.frame = Some(gateway_frame::Frame::Hello({
                             let mut hello = Hello::default();
                             hello.gateway_id = GATEWAY.to_owned();
-                            hello.protocol_min = 2;
-                            hello.protocol_max = 2;
+                            hello.protocol_min = 3;
+                            hello.protocol_max = 3;
                             hello
                         }));
                         built
@@ -918,8 +920,8 @@ async fn a_bucket_document_places_a_prefill_by_size_and_hears_its_issue() {
                 .into_inner();
             let mut hello = Hello::default();
             hello.gateway_id = GATEWAY.to_owned();
-            hello.protocol_min = 2;
-            hello.protocol_max = 2;
+            hello.protocol_min = 3;
+            hello.protocol_max = 3;
             frames
                 .send({
                     let mut built = GatewayFrame::default();
@@ -1035,8 +1037,8 @@ async fn a_served_decisions_lease_is_told_in_a_snapshot() {
             .into_inner();
         let mut hello = Hello::default();
         hello.gateway_id = GATEWAY.to_owned();
-        hello.protocol_min = 2;
-        hello.protocol_max = 2;
+        hello.protocol_min = 3;
+        hello.protocol_max = 3;
         hello.locality = Some({
             let mut locality = Locality::default();
             locality.zone = "zone-s".to_owned();
@@ -1158,7 +1160,7 @@ async fn a_served_decisions_lease_is_told_in_a_snapshot() {
         };
         assert_eq!(
             (row.gateway_id.as_str(), row.zone.as_str(), row.protocol),
-            (GATEWAY, "zone-s", 2),
+            (GATEWAY, "zone-s", 3),
             "{row:?}"
         );
         assert_eq!(

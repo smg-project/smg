@@ -2,8 +2,9 @@ use std::{
     io,
     net::SocketAddr,
     pin::Pin,
-    sync::Arc,
+    sync::{mpsc as sync_mpsc, Arc},
     task::{Context, Poll, Waker},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -14,6 +15,7 @@ use prost::Message as _;
 use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
 use tokio::{
     net::TcpListener,
+    runtime::Builder,
     sync::{mpsc, watch},
     task::JoinSet,
     time::timeout,
@@ -368,6 +370,7 @@ async fn a_hello_is_welcomed_under_the_fences_term_and_the_gateway_is_present() 
                 leases_restored: 0,
                 pins_restored: 0,
                 vetoes_restored: 0,
+                supports_tried_engines: false,
             })),
             gateways: Some(0),
         }
@@ -391,15 +394,15 @@ async fn a_welcome_tells_the_grace_period_of_its_sessions_table() {
 
 #[tokio::test]
 async fn a_hello_is_welcomed_on_the_newest_version_its_range_shares_with_this_build() {
-    assert_eq!((PROTOCOL_FLOOR, PROTOCOL_VERSION), (2, 3));
+    assert_eq!((PROTOCOL_FLOOR, PROTOCOL_VERSION), (3, 4));
     let ranges = [
-        (2, 2, 2),
-        (2, 3, 3),
         (3, 3, 3),
-        (3, 9, 3),
-        (0, 2, 2),
-        (1, 2, 2),
-        (0, 9, 3),
+        (3, 4, 4),
+        (4, 4, 4),
+        (4, 9, 4),
+        (0, 3, 3),
+        (2, 3, 3),
+        (0, 9, 4),
     ];
     for (min, max, chosen) in ranges {
         assert_eq!(spoken(min, max), Some(chosen), "{min} to {max}");
@@ -407,10 +410,11 @@ async fn a_hello_is_welcomed_on_the_newest_version_its_range_shares_with_this_bu
     let none = [
         (0, 0),
         (1, 1),
-        (0, 1),
-        (4, 5),
-        (4, 2),
-        (3, 2),
+        (2, 2),
+        (0, 2),
+        (5, 6),
+        (5, 3),
+        (4, 3),
         (u32::MAX, u32::MAX),
     ];
     for (min, max) in none {
@@ -420,7 +424,7 @@ async fn a_hello_is_welcomed_on_the_newest_version_its_range_shares_with_this_bu
     let mut bed = bed(PATIENT).await;
     bed.leads(1);
     let mut welcomes = Vec::new();
-    for (min, max) in [(3, 3), (2, 2), (2, 3)] {
+    for (min, max) in [(4, 4), (3, 3), (3, 4)] {
         let mut session = open(bed.addr).await;
         let mut offered = hello(GATEWAY);
         if let Some(Frame::Hello(hello)) = offered.frame.as_mut() {
@@ -436,7 +440,7 @@ async fn a_hello_is_welcomed_on_the_newest_version_its_range_shares_with_this_bu
     let [own, older, both] = &welcomes[..] else {
         panic!("three welcomes");
     };
-    assert_eq!((own.protocol, older.protocol, both.protocol), (3, 2, 3));
+    assert_eq!((own.protocol, older.protocol, both.protocol), (4, 3, 4));
     let numbered = proto::Welcome {
         protocol: own.protocol,
         ..older.clone()
@@ -490,7 +494,7 @@ async fn a_stream_begins_with_a_hello_of_its_own_gateway_in_a_version_this_build
         session.status().await,
         (
             Code::FailedPrecondition,
-            "no protocol version in common: the gateway speaks 4 to 5, this controller 2 to 3"
+            "no protocol version in common: the gateway speaks 5 to 6, this controller 3 to 4"
                 .to_owned()
         )
     );
@@ -498,14 +502,14 @@ async fn a_stream_begins_with_a_hello_of_its_own_gateway_in_a_version_this_build
     let mut session = open(bed.addr).await;
     let mut behind = hello(GATEWAY);
     if let Some(Frame::Hello(hello)) = behind.frame.as_mut() {
-        (hello.protocol_min, hello.protocol_max) = (1, 1);
+        (hello.protocol_min, hello.protocol_max) = (2, 2);
     }
     session.send(behind).await;
     assert_eq!(
         session.status().await,
         (
             Code::FailedPrecondition,
-            "no protocol version in common: the gateway speaks 1 to 1, this controller 2 to 3"
+            "no protocol version in common: the gateway speaks 2 to 2, this controller 3 to 4"
                 .to_owned()
         )
     );
@@ -796,6 +800,51 @@ impl Driven {
             other => panic!("run {run}: the deadline's word was not said: {other:?}"),
         }
     }
+}
+
+#[tokio::test]
+async fn a_connected_session_waits_in_told_without_spinning() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    let shared = Arc::clone(&bed.shared);
+    let (tx, rx) = sync_mpsc::channel();
+    // Drive the stream on its own thread so a non-yielding `told` arm fails at the timeout
+    // instead of starving the single-threaded test runtime.
+    let driver = thread::spawn(move || {
+        let rt = Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("a driver runtime");
+        let _entered = rt.enter();
+        let mut stream = Driven::over(&shared);
+        stream.hand(&hello(GATEWAY));
+        let welcomed = matches!(
+            stream.poll(),
+            Poll::Ready(Some(Ok(proto::ControllerFrame {
+                frame: Some(controller_frame::Frame::Welcome(_)),
+                ..
+            })))
+        );
+        let idle = stream.poll().is_pending();
+        shared.turned_of(told(GATEWAY).gateway()).tell(7);
+        let woke = matches!(
+            stream.poll(),
+            Poll::Ready(Some(Ok(proto::ControllerFrame {
+                frame: Some(controller_frame::Frame::Turns(turns)),
+                ..
+            }))) if turns.tickets == [7]
+        );
+        let parked_again = stream.poll().is_pending();
+        let _ = tx.send((welcomed, idle, woke, parked_again));
+    });
+    let (welcomed, idle, woke, parked_again) = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("a welcomed session waits in told instead of spinning");
+    driver.join().expect("the driver thread ended");
+    assert!(welcomed, "the first poll delivers Welcome");
+    assert!(idle, "with no wake given, the session loop stays pending");
+    assert!(woke, "one wake delivers the queued turn");
+    assert!(parked_again, "behind the turn, the session parks again");
 }
 
 #[tokio::test]

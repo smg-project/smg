@@ -7,6 +7,8 @@
 //! so `HTTP://` passes from a manifest and is refused from the worker API.
 
 use std::net::IpAddr;
+#[cfg(unix)]
+use std::os::unix::net::SocketAddr;
 
 use super::endpoint::{Endpoint, EndpointError, Host as EndpointHost, Scheme};
 
@@ -111,24 +113,15 @@ pub fn worker_url_refusal_under(url: &str, settings: DoorSettings) -> Option<Url
             ));
         }
         let derived = format!("{path}-out.sock");
-        let socket = std::path::Path::new(&derived);
-        let reason = if socket
-            .file_name()
-            .is_none_or(|n| n.as_encoded_bytes().starts_with(b".smg-"))
-        {
-            Some("ipc:// socket file name must not start with '.smg-' (reserved)")
-        } else {
-            #[cfg(unix)]
-            let too_long = {
-                use std::os::unix::net::SocketAddr;
-                SocketAddr::from_pathname(socket).is_err()
-            };
-            #[cfg(not(unix))]
-            let too_long = false;
-            too_long.then_some("ipc:// socket path leaves no room in sun_path")
-        };
-        if let Some(reason) = reason {
-            return Some(UrlRefusal::new(named_in_a_refusal(url), reason));
+        let s = std::path::Path::new(&derived);
+        let refuse = |r| Some(UrlRefusal::new(named_in_a_refusal(url), r));
+        let n = s.file_name();
+        if n.is_none_or(|n| n.as_encoded_bytes().starts_with(b".smg-")) {
+            return refuse("ipc:// socket file name must not start with '.smg-' (reserved)");
+        }
+        #[cfg(unix)]
+        if SocketAddr::from_pathname(s).is_err() {
+            return refuse("ipc:// socket path leaves no room in sun_path");
         }
         return None;
     }

@@ -3,23 +3,20 @@
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::PermissionsExt;
 use std::{
-    ffi::OsString,
     fs::{self, File, TryLockError},
     future::Future,
     hash::{BuildHasher, RandomState},
     io::{Error, ErrorKind, Read, Result, Write},
-    os::{
-        fd::OwnedFd,
-        unix::{
-            fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
-            net::{SocketAddr, UnixDatagram, UnixListener},
-        },
+    os::unix::{
+        fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
+        io::OwnedFd,
+        net::{SocketAddr, UnixDatagram, UnixListener},
     },
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use futures::StreamExt;
-use tracing::warn;
 use zeromq::{Socket, ZmqResult};
 
 /// No engine is given a name that starts so.
@@ -27,15 +24,17 @@ const OWN_NAME: &str = ".smg-";
 const LOCK_MAGIC: &[u8] = b"smg-ipc-lock\n";
 const MAX_SIDE_ATTEMPTS: usize = 16;
 const MAX_WAITS: usize = 100;
-const PAUSE: std::time::Duration = std::time::Duration::from_millis(1);
+const PAUSE: Duration = Duration::from_millis(1);
+
+type Sweeps = parking_lot::Mutex<std::collections::HashMap<PathBuf, Option<Instant>>>;
+static SWEEPS: std::sync::LazyLock<Sweeps> = std::sync::LazyLock::new(Default::default);
 
 // O_NOFOLLOW | O_NONBLOCK per Unix ABI; unlisted targets fail to compile rather than silently
 // falling back to 0 and re-enabling symlink traversal.
 macro_rules! lock_open_flags {
     ($($m:meta => $v:expr,)+) => {
         $(#[cfg($m)] const LOCK_OPEN_FLAGS: i32 = $v;)+
-        #[cfg(not(any($($m),+)))]
-        compile_error!("unsupported Unix target: define O_NOFOLLOW | O_NONBLOCK");
+        #[cfg(not(any($($m),+)))] compile_error!("unsupported Unix target: define O_NOFOLLOW | O_NONBLOCK");
     };
 }
 lock_open_flags! {
@@ -47,6 +46,7 @@ lock_open_flags! {
 }
 
 type FileId = (u64, u64);
+type Bound = (UnixListener, IpcPath);
 
 /// Bind `socket` at `path`, which leads to it until zeromq drops it, whichever task that is in.
 ///
@@ -54,9 +54,8 @@ type FileId = (u64, u64);
 /// unlink could remove `path` under a later socket. The listener therefore binds a reserved side
 /// name kept on disk until zeromq closes it, and `path` is a second link removed under a lock.
 pub(crate) async fn bind<S: Socket + 'static>(socket: &mut S, path: &Path) -> ZmqResult<()> {
-    let closing = attach(socket, path).await?;
     #[expect(clippy::disallowed_methods, reason = "ends with socket or runtime")]
-    tokio::spawn(closing);
+    tokio::spawn(attach(socket, path).await?);
     Ok(())
 }
 
@@ -67,11 +66,11 @@ async fn attach<S: Socket + 'static>(
 ) -> ZmqResult<impl Future<Output = ()> + Send + 'static> {
     let (mut listening, mut watch) = (S::new(), S::new());
     // A socket without a name: no peer can reach it, and zeromq has nothing to unlink.
-    let unreachable = OwnedFd::from(UnixDatagram::unbound()?);
-    watch.bind_listener(UnixListener::from(unreachable)).await?;
+    let raw = OwnedFd::from(UnixDatagram::unbound()?);
+    watch.bind_listener(UnixListener::from(raw)).await?;
     let mut dropped = watch.monitor();
 
-    let (listener, mut held) = listen_beside(|| side_name(path), path).await?;
+    let (listener, mut held) = listen_beside(side_names(path), path).await?;
     if let Err(error) = socket.bind_listener(listener).await {
         held.unlink_path().await;
         return Err(error);
@@ -88,65 +87,52 @@ async fn attach<S: Socket + 'static>(
 async fn close<S: Socket>(mut held: IpcPath, listening: S) {
     held.unlink_path().await;
     listening.close().await;
-    drop(held);
 }
 
 /// A path, reserved side name, `(dev, ino)` file id, and live fd pin; drop removes both if ours.
-struct IpcPath(
-    Option<PathBuf>,
-    PathBuf,
-    FileId,
-    #[expect(dead_code, reason = "pins socket inode until drop")] UnixListener,
-);
+#[expect(dead_code, reason = "field 3 pins socket inode until drop")]
+struct IpcPath(Option<PathBuf>, PathBuf, FileId, UnixListener);
 
-async fn listen_beside(
-    mut side_name: impl FnMut() -> Result<PathBuf>,
-    path: &Path,
-) -> Result<(UnixListener, IpcPath)> {
+async fn listen_beside(mut side_fn: impl FnMut() -> Result<PathBuf>, path: &Path) -> Result<Bound> {
+    use ErrorKind::{AddrInUse, AlreadyExists, NotFound};
     // A path too long to dial can still be linked, so it is refused as a bind of it would be.
     SocketAddr::from_pathname(path)?;
-    let invalid = |msg: &str| Err(Error::new(ErrorKind::InvalidInput, msg));
-    let Some(name) = path.file_name() else {
-        return invalid("socket path must name a file");
-    };
-    if name.as_encoded_bytes().starts_with(OWN_NAME.as_bytes()) {
-        return invalid("a socket's file name must not start with `.smg-`");
+    let n = path.file_name();
+    if n.is_none_or(|n| n.as_encoded_bytes().starts_with(OWN_NAME.as_bytes())) {
+        return Err(Error::new(ErrorKind::InvalidInput, "bad `.smg-` path"));
     }
-    let _lock = lock(path, || tokio::time::sleep(PAUSE)).await?;
-    let dir = path
-        .parent()
-        .filter(|d| !d.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            reclaim_side(&entry.path());
-        }
-    }
-    let mut last = Error::from(ErrorKind::AddrInUse);
-    let try_bind = |s: PathBuf| listen_by(s, path, |p| fs::remove_file(p));
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
+    let dir = dir.unwrap_or_else(|| Path::new("."));
+    let mut guard = lock(path, || tokio::time::sleep(PAUSE)).await?;
+    let (mut last, mut swept) = (Error::from(AddrInUse), false);
     for _ in 0..MAX_SIDE_ATTEMPTS {
-        let side = side_name()?;
-        let res = match try_bind(side.clone()) {
-            Err(e) if e.kind() == ErrorKind::AddrInUse && reclaim_side(&side) => try_bind(side),
-            other => other,
-        };
+        let side = side_fn()?;
+        let mut res = listen_by(side.clone(), path, |p| fs::remove_file(p));
+        if !swept && matches!(&res, Err(e) if e.kind() == AddrInUse) {
+            drop(guard);
+            let (d, s) = (dir.to_path_buf(), side.clone());
+            let h = tokio::task::spawn_blocking(move || sweep_dir(&d, Some(&s)));
+            swept = h.await.unwrap_or(false);
+            guard = lock(path, || tokio::time::sleep(PAUSE)).await?;
+            res = listen_by(side, path, |p| fs::remove_file(p));
+        }
         match res {
-            Ok(bound) => return Ok(bound),
-            Err(error) => match error.kind() {
-                ErrorKind::AddrInUse | ErrorKind::NotFound => last = error,
-                ErrorKind::AlreadyExists => return Err(ErrorKind::AddrInUse.into()),
-                _ => return Err(error),
-            },
+            Ok(bound) => {
+                drop(guard);
+                if !swept {
+                    spawn_bg_sweep(dir.to_path_buf());
+                }
+                return Ok(bound);
+            }
+            Err(e) if matches!(e.kind(), AddrInUse | NotFound) => last = e,
+            Err(e) if e.kind() == AlreadyExists => return Err(AddrInUse.into()),
+            Err(e) => return Err(e),
         }
     }
     Err(last)
 }
 
-fn listen_by(
-    side: PathBuf,
-    path: &Path,
-    unlink: impl Fn(&Path) -> Result<()>,
-) -> Result<(UnixListener, IpcPath)> {
+fn listen_by(side: PathBuf, path: &Path, unlink: impl Fn(&Path) -> Result<()>) -> Result<Bound> {
     let listener = UnixListener::bind(&side)?;
     let linked = fs::symlink_metadata(&side).and_then(|meta| {
         // Set sticky bit so systemd-tmpfiles keeps the public link (absent from /proc/net/unix).
@@ -154,67 +140,121 @@ fn listen_by(
         fs::set_permissions(&side, fs::Permissions::from_mode(sticky_mode(meta.mode())))?;
         let pin = listener.try_clone()?;
         fs::hard_link(&side, path)?;
-        Ok((id_of(&meta), pin))
+        Ok(IpcPath(Some(path.into()), side.clone(), id_of(&meta), pin))
     });
-    match linked {
-        Ok((file, pin)) => Ok((listener, IpcPath(Some(path.to_path_buf()), side, file, pin))),
-        Err(error) => {
-            warn_stays(&side, unlink(&side));
-            Err(error)
+    let held = linked.inspect_err(|_| warn_stays(&side, unlink(&side)))?;
+    Ok((listener, held))
+}
+
+/// Candidate side names beside `path`, probed without replacement from a random offset.
+fn side_names(path: &Path) -> impl FnMut() -> Result<PathBuf> {
+    let seed = RandomState::new().hash_one(std::process::id());
+    let (path, mut step) = (path.to_path_buf(), 0_u64);
+    move || {
+        let hex = format!("{:016x}", seed ^ step);
+        step += 1;
+        (0..16)
+            .map(|i| path.with_file_name(format!("{OWN_NAME}{}", &hex[i..])))
+            .find(|side| SocketAddr::from_pathname(side).is_ok())
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "no room for `.smg-?` beside path"))
+    }
+}
+
+struct SweepSlot(Option<PathBuf>);
+
+impl SweepSlot {
+    fn finish(mut self, until: Instant) {
+        if let Some(dir) = self.0.take() {
+            SWEEPS.lock().insert(dir, Some(until));
         }
     }
 }
 
-/// A random name beside `path`, as long as a socket's path has room for.
-fn side_name(path: &Path) -> Result<PathBuf> {
-    let r = RandomState::new().hash_one(std::process::id());
-    let name = format!("{OWN_NAME}{r:016x}");
-    (OWN_NAME.len() + 1..=name.len())
-        .rev()
-        .map(|len| path.with_file_name(&name[..len]))
-        .find(|side| SocketAddr::from_pathname(side).is_ok())
-        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "no room for `.smg-?` beside path"))
+impl Drop for SweepSlot {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            SWEEPS.lock().remove(&dir);
+        }
+    }
 }
 
-/// Identify an unlinked-from-public, listener-less `.smg-<hex>` socket left by an unclean exit.
-/// A datagram `connect` returns `EPROTOTYPE` on any live stream socket without waking `accept()`.
-fn dead_side_id(path: &Path) -> Option<FileId> {
-    let hex = path
-        .file_name()?
-        .as_encoded_bytes()
-        .strip_prefix(OWN_NAME.as_bytes())?;
-    let ok = (1..=16).contains(&hex.len()) && hex.iter().all(|b| b.is_ascii_hexdigit());
-    let meta = ok.then(|| fs::symlink_metadata(path).ok())??;
-    let dead = meta.file_type().is_socket()
-        && meta.nlink() == 1
-        && UnixDatagram::unbound()
-            .and_then(|probe| probe.connect(path))
-            .is_err_and(|e| e.kind() == ErrorKind::ConnectionRefused);
-    dead.then(|| id_of(&meta))
+fn spawn_bg_sweep(dir: PathBuf) {
+    let (now, mut map) = (Instant::now(), SWEEPS.lock());
+    map.retain(|_, u| u.is_none_or(|t| !t.saturating_duration_since(now).is_zero()));
+    if !map.contains_key(&dir) {
+        map.insert(dir.clone(), None);
+        drop(map);
+        let slot = SweepSlot(Some(dir.clone()));
+        tokio::task::spawn_blocking(move || {
+            sweep_dir(&dir, None);
+            slot.finish(Instant::now() + Duration::from_secs(5));
+        });
+    }
 }
 
-fn reclaim_side(side: &Path) -> bool {
-    dead_side_id(side).is_some()
-        && matches!(try_lock_once(&lock_name(side)), Ok(Some(_lock))
-            if dead_side_id(side).is_some_and(|id| unlink_own(side, id).is_ok()))
+fn is_side_name(name: &std::ffi::OsStr) -> bool {
+    let b = name.as_encoded_bytes().strip_prefix(OWN_NAME.as_bytes());
+    b.is_some_and(|h| (1..=16).contains(&h.len()) && h.iter().all(u8::is_ascii_hexdigit))
+}
+
+/// Identifies a listener-less Unix socket. Datagram `connect` returns `EPROTOTYPE` on any live
+/// stream socket without waking `accept()`, and `ECONNREFUSED` only when no listener exists.
+fn dead_id(path: &Path) -> Option<(FileId, u64)> {
+    let m = fs::symlink_metadata(path).ok()?;
+    m.file_type().is_socket().then_some(())?;
+    let e = UnixDatagram::unbound().ok()?.connect(path).err()?;
+    (e.kind() == ErrorKind::ConnectionRefused).then(|| (id_of(&m), m.nlink()))
+}
+
+fn sweep_dir(dir: &Path, collided: Option<&Path>) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        let _ = collided.and_then(|s| reclaim_dead_side(s, &[]));
+        return false;
+    };
+    let (mut sides, mut pubs) = (Vec::new(), std::collections::HashMap::<_, Vec<_>>::new());
+    for (p, n) in entries.flatten().map(|e| (e.path(), e.file_name())) {
+        if let Ok(m) = fs::symlink_metadata(&p) {
+            if !m.file_type().is_socket() {
+                continue;
+            }
+            if is_side_name(&n) {
+                sides.push((p, id_of(&m)));
+            } else if m.nlink() >= 2 && !n.as_encoded_bytes().starts_with(OWN_NAME.as_bytes()) {
+                pubs.entry(id_of(&m)).or_default().push(p);
+            }
+        }
+    }
+    for (side, id) in sides {
+        reclaim_dead_side(&side, pubs.get(&id).map_or(&[], Vec::as_slice));
+    }
+    true
+}
+
+fn reclaim_dead_side(side: &Path, siblings: &[PathBuf]) -> Option<()> {
+    is_side_name(side.file_name()?).then(|| dead_id(side))??;
+    let _side = try_lock_once(&lock_name(side)).ok()??;
+    let (id, _) = dead_id(side)?;
+    for p in siblings {
+        let _pub = try_lock_once(&lock_name(p)).ok()??;
+        let _ = dead_id(p).filter(|d| d.0 == id).map(|_| unlink_own(p, id));
+    }
+    dead_id(side).filter(|&pair| pair == (id, 1))?;
+    unlink_own(side, id).ok()
 }
 
 impl IpcPath {
     async fn unlink_path(&mut self) {
-        if let Some(path) = self.0.take() {
-            let removed = remove_at(&path, self.2, || tokio::time::sleep(PAUSE)).await;
-            warn_stays(&path, removed);
+        if let Some(path) = &self.0 {
+            let removed = remove_at(path, self.2, || tokio::time::sleep(PAUSE)).await;
+            warn_stays(path, removed);
+            self.0 = None;
         }
     }
 }
 
-async fn remove_at<F: Future<Output = ()>>(
-    path: &Path,
-    file: FileId,
-    pause: impl FnMut() -> F,
-) -> Result<()> {
-    let _lock = lock(path, pause).await?;
-    unlink_own(path, file)
+async fn remove_at<F: Future>(p: &Path, id: FileId, pause: impl FnMut() -> F) -> Result<()> {
+    let _lock = lock(p, pause).await?;
+    unlink_own(p, id)
 }
 
 impl Drop for IpcPath {
@@ -222,15 +262,14 @@ impl Drop for IpcPath {
         if let Some(path) = self.0.take() {
             let name = lock_name(&path);
             let got = try_lock_once(&name).and_then(|h| h.ok_or_else(|| lock_busy(&name)));
-            let removed = got.and_then(|_l| unlink_own(&path, self.2));
-            warn_stays(&path, removed);
+            warn_stays(&path, got.and_then(|_l| unlink_own(&path, self.2)));
         }
         warn_stays(&self.1, unlink_own(&self.1, self.2));
     }
 }
 
 fn lock_name(path: &Path) -> PathBuf {
-    let mut name = OsString::from(".smg-lock-");
+    let mut name = std::ffi::OsString::from(".smg-lock-");
     name.push(path.file_name().unwrap_or_default());
     path.with_file_name(name)
 }
@@ -242,10 +281,7 @@ fn lock_busy(name: &Path) -> Error {
 
 /// Held by every bind and removal of `path`, in any process: a removal without it could take the
 /// file of a socket bound after the removal looked. Whoever does not get it does nothing.
-async fn lock<F: Future<Output = ()>>(
-    path: &Path,
-    mut pause: impl FnMut() -> F,
-) -> Result<OwnFile> {
+async fn lock<F: Future>(path: &Path, mut pause: impl FnMut() -> F) -> Result<OwnFile> {
     let name = lock_name(path);
     for _ in 0..MAX_WAITS {
         if let Some(own) = try_lock_once(&name)? {
@@ -272,25 +308,20 @@ fn lock_options() -> fs::OpenOptions {
 
 fn adopt_lock(name: &Path, file: File) -> Result<Option<OwnFile>> {
     match file.try_lock() {
-        Ok(()) => {}
         Err(TryLockError::WouldBlock) => return Ok(None),
-        Err(TryLockError::Error(error)) => return Err(error),
+        res => res?,
     }
     let meta = file.metadata()?;
     let bad = |k, m: &str| Err(Error::new(k, format!("{}: {m}", name.display())));
     match file_at(name) {
         Ok(id) if id == id_of(&meta) => {}
-        Ok(_) => return Ok(None),
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return bad(e.kind(), &e.to_string()),
+        Err(e) if e.kind() != ErrorKind::NotFound => return bad(e.kind(), &e.to_string()),
+        _ => return Ok(None),
     }
-    if !meta.is_file() {
-        return bad(ErrorKind::AlreadyExists, "not a regular lock file");
+    let mut tag = Vec::new();
+    if meta.is_file() {
+        Read::take(&file, LOCK_MAGIC.len() as u64 + 1).read_to_end(&mut tag)?;
     }
-    let mut tag = Vec::with_capacity(LOCK_MAGIC.len() + 1);
-    (&file)
-        .take(LOCK_MAGIC.len() as u64 + 1)
-        .read_to_end(&mut tag)?;
     if tag != LOCK_MAGIC {
         return bad(ErrorKind::AlreadyExists, "not a lock file of this gateway");
     }
@@ -301,10 +332,9 @@ fn create_lock(name: &Path) -> Result<Option<OwnFile>> {
     let r = RandomState::new().hash_one(std::process::id());
     let tmp = name.with_file_name(format!("{OWN_NAME}tmp-{r:016x}"));
     let mut file = lock_options().create_new(true).mode(0o600).open(&tmp)?;
-    let linked = file
-        .write_all(LOCK_MAGIC)
-        .and_then(|()| file.try_lock().map_err(Error::from))
-        .and_then(|()| fs::hard_link(&tmp, name));
+    let mut linked = file.write_all(LOCK_MAGIC);
+    linked = linked.and_then(|()| file.try_lock().map_err(Error::from));
+    linked = linked.and_then(|()| fs::hard_link(&tmp, name));
     warn_stays(&tmp, fs::remove_file(&tmp));
     match linked {
         Ok(()) => Ok(Some(OwnFile(name.to_path_buf(), file))),
@@ -331,10 +361,8 @@ fn unlink_own(path: &Path, own: FileId) -> Result<()> {
 }
 
 fn warn_stays(path: &Path, removed: Result<()>) {
-    if let Err(error) = removed {
-        if error.kind() != ErrorKind::NotFound {
-            warn!(path = %path.display(), %error, "a file beside an ipc socket stays");
-        }
+    if let Some(error) = removed.err().filter(|e| e.kind() != ErrorKind::NotFound) {
+        tracing::warn!(path = %path.display(), %error, "a file beside an ipc socket stays");
     }
 }
 

@@ -50,6 +50,40 @@ fn partition_seed_follows_every_field() {
     assert_eq!(extra_only, seed(None, Some("k"), None));
 }
 
+/// Gateways of two releases may share a controller, which compares these.
+#[test]
+fn partition_seeds_and_their_text_hashes_are_the_recorded_values() {
+    let recorded = [
+        (
+            partition(Some("salty"), None, None),
+            (0xf751_7235_951d_7a8a, 0x5ce4_0b24_3ac7_0bf4),
+        ),
+        (
+            partition(None, Some("key"), None),
+            (0xe095_b310_efb8_adad, 0x556f_01d0_52b9_0a2d),
+        ),
+        (
+            partition(None, None, Some("adapter")),
+            (0x1dd5_23cf_0a17_98a7, 0x042b_13cf_298a_04e2),
+        ),
+        (
+            partition(Some("salty"), Some("key"), Some("adapter")),
+            (0x71de_e181_25f8_b33b, 0xc598_6563_65cb_7918),
+        ),
+    ];
+    for (partition, recorded) in recorded {
+        let seed = CacheNamespace::derive(&partition)
+            .expect("a partition")
+            .partition_seed();
+        let text = kv_index::salt::request_text_hashes_with_seed(b"abcd", 4, seed)[0].0;
+        let found = (seed, text);
+        assert!(
+            found == recorded,
+            "{partition:?}: {found:x?}, recorded {recorded:x?}"
+        );
+    }
+}
+
 #[test]
 fn empty_fields_count_as_absent() {
     // Engines treat an empty salt or adapter as unset; so does routing.

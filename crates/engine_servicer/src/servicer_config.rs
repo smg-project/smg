@@ -4,6 +4,8 @@
 //! configurations embed it next to the model facts they advertise, and the
 //! per-engine servers validate it the same way before they bind.
 
+#[cfg(unix)]
+use std::os::unix::net::SocketAddr;
 use std::time::Duration;
 
 use engine_zmq_adapter::{zmq_handshake_address, ZmqEngineClient};
@@ -95,9 +97,7 @@ impl ServicerConfig {
                 "handshake_address must be tcp://host:port or ipc://<path>",
             ));
         } else if is_invalid_ipc(&self.handshake_address) {
-            return Err(invalid(
-                "handshake_address has an empty, reserved '.smg-', or overlong ipc:// socket path",
-            ));
+            return Err(invalid("handshake_address has an invalid ipc:// path"));
         } else {
             zmq_handshake_address(&self.ipc_base_url, None)
                 .map_err(ServicerError::InvalidConfig)?;
@@ -154,23 +154,18 @@ impl SilenceBounds {
     }
 }
 
-fn is_invalid_ipc(address: &str) -> bool {
-    let Some(raw) = address.strip_prefix("ipc://") else {
+fn is_invalid_ipc(addr: &str) -> bool {
+    let Some(p) = addr.strip_prefix("ipc://").map(std::path::Path::new) else {
         return false;
     };
-    let path = std::path::Path::new(raw);
-    let bad_name = path
-        .file_name()
-        .is_none_or(|n| n.as_encoded_bytes().starts_with(b".smg-"));
+    let n = p.file_name();
+    let bad = n.is_none_or(|n| n.as_encoded_bytes().starts_with(b".smg-"));
     #[cfg(unix)]
-    let no_room = {
-        use std::os::unix::net::SocketAddr;
-        SocketAddr::from_pathname(path).is_err()
-            || SocketAddr::from_pathname(path.with_file_name(".smg-0")).is_err()
-    };
+    return bad
+        || SocketAddr::from_pathname(p).is_err()
+        || SocketAddr::from_pathname(p.with_file_name(".smg-0")).is_err();
     #[cfg(not(unix))]
-    let no_room = false;
-    raw.is_empty() || bad_name || no_room
+    bad
 }
 
 #[cfg(test)]

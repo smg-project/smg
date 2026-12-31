@@ -37,14 +37,18 @@ async fn a_session_tells_the_turns_listed_for_its_gateway() {
 #[tokio::test]
 async fn a_replaced_session_leaves_its_gateways_turns_to_the_one_in_its_place() {
     let turns = Turned::default();
+    let wake = turns.current_wake();
     turns.tell(7);
     turns.told().await;
-    assert!(handed_on(Some(&turns), true));
+    assert!(handed_on(Some((&turns, &wake)), true));
     let said = timeout(Duration::from_secs(5), turns.told()).await;
     said.expect("the word is said again for the newer session");
     assert_eq!(turns.take(), [7], "the list stands");
 
-    assert!(!handed_on(Some(&turns), false), "a session that stands");
+    assert!(
+        !handed_on(Some((&turns, &wake)), false),
+        "a session that stands"
+    );
     let silent = timeout(Duration::from_millis(50), turns.told()).await;
     assert!(silent.is_err(), "no word where the session tells the list");
 }
@@ -58,21 +62,32 @@ async fn a_session_replaced_behind_its_wake_takes_no_turn_off_the_list() {
     let welcome = || bed.shared.gateways.welcome(gateway, GATEWAY, 1, now);
     let seat = welcome().expect("a seat");
     let turns = bed.shared.turned_of(gateway);
+    let wake = turns.current_wake();
     turns.tell(7);
     turns.told().await;
-    assert!(!handed_on(Some(&turns), seat.replaced()), "its seat stands");
+    assert!(
+        !handed_on(Some((&turns, &wake)), seat.replaced()),
+        "its seat stands"
+    );
 
     let newer = welcome().expect("a seat");
     let theirs = bed.shared.turned_of(gateway);
+    let their_wake = theirs.current_wake();
     let (sender, mut written) = mpsc::channel(OUT_QUEUE);
     let mut answers = Answers::over(sender, &bed.shared.gateways);
-    let stands = tell_turns(Some(&turns), || seat.replaced(), 1, &mut answers).await;
+    let stands = tell_turns(Some((&turns, &wake)), || seat.replaced(), 1, &mut answers).await;
     assert!(!stands, "the seat is asked again where the list is taken");
     assert!(written.try_recv().is_err(), "no frame on its stream");
 
     let said = timeout(Duration::from_secs(5), theirs.told()).await;
     said.expect("the word is said again for the newer session");
-    let stands = tell_turns(Some(&theirs), || newer.replaced(), 1, &mut answers).await;
+    let stands = tell_turns(
+        Some((&theirs, &their_wake)),
+        || newer.replaced(),
+        1,
+        &mut answers,
+    )
+    .await;
     assert!(stands, "the newer session's seat");
     let frame = written.try_recv().expect("a frame").expect("no status");
     assert_eq!(turns_of(frame), (1, vec![7]), "the turn, told once");
@@ -90,11 +105,7 @@ async fn a_session_of_an_older_version_is_told_no_turn() {
         (hello.protocol_min, hello.protocol_max) = (2, 2);
     }
     session.send(offered).await;
-    let welcome = session.frame().await;
-    let welcomed = matches!(welcome.frame, Some(controller_frame::Frame::Welcome(_)));
-    assert!(welcomed, "{welcome:?}");
-    let silent = timeout(Duration::from_millis(100), session.answers.message()).await;
-    assert!(silent.is_err(), "no frame behind the Welcome: {silent:?}");
+    assert_eq!(session.status().await.0, Code::FailedPrecondition);
     assert_eq!(turns.take(), [7], "it stays listed");
 }
 

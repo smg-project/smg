@@ -1,3 +1,5 @@
+#[cfg(unix)]
+use std::os::unix::net::SocketAddr;
 use std::path::Path;
 
 pub(crate) const ZMQ_LOOPBACK_HOST: &str = "127.0.0.1";
@@ -80,34 +82,28 @@ pub(crate) fn zmq_socket_addresses(
     }
     let input = format!("ipc://{path}-in.sock");
     let output = format!("ipc://{path}-out.sock");
-    validate_ipc_socket_address(&handshake)?;
-    validate_ipc_socket_address(&input)?;
-    validate_ipc_socket_address(&output)?;
+    [handshake.as_str(), &input, &output]
+        .into_iter()
+        .try_for_each(validate_ipc)?;
     Ok((handshake, input, output))
 }
 
-fn validate_ipc_socket_address(address: &str) -> Result<(), String> {
-    let Some(raw) = address.strip_prefix("ipc://") else {
+fn validate_ipc(address: &str) -> Result<(), String> {
+    let Some(path) = address.strip_prefix("ipc://").map(Path::new) else {
         return Ok(());
     };
-    let path = Path::new(raw);
-    let Some(name) = path.file_name().filter(|_| !raw.is_empty()) else {
+    let shown = masked(address);
+    let Some(name) = path.file_name() else {
         return Err("ipc:// socket address must include a socket path".to_string());
     };
-    let shown = masked(address);
     if name.as_encoded_bytes().starts_with(b".smg-") {
-        return Err(format!(
-            "ipc:// name must not start with '.smg-': '{shown}'"
-        ));
+        return Err(format!("reserved '.smg-' ipc:// name: '{shown}'"));
     }
     #[cfg(unix)]
+    if SocketAddr::from_pathname(path).is_err()
+        || SocketAddr::from_pathname(path.with_file_name(".smg-0")).is_err()
     {
-        use std::os::unix::net::SocketAddr;
-        if SocketAddr::from_pathname(path).is_err()
-            || SocketAddr::from_pathname(path.with_file_name(".smg-0")).is_err()
-        {
-            return Err(format!("ipc:// path has no room for '.smg-?': '{shown}'"));
-        }
+        return Err(format!("ipc:// path has no room for '.smg-?': '{shown}'"));
     }
     Ok(())
 }

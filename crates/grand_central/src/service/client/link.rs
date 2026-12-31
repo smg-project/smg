@@ -53,12 +53,22 @@ use crate::{
 mod records;
 mod session;
 
-const FRAME_QUEUE: usize = 65_536;
+pub(crate) const FRAME_QUEUE: usize = 65_536;
 
 /// Most reports kept with no session open: half a queue, so the next takes all and has room left.
 const LINE: usize = FRAME_QUEUE / 2;
 
 type Queued = (gateway_frame::Frame, Option<Instant>);
+
+/// Why a session-pinned `Dispatched` report was refused without enqueueing or buffering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SessionGone {
+    /// No controller session is currently open, or its report queue rejected the frame.
+    Closed,
+    /// A newer controller session has replaced the session that issued the lease.
+    Changed,
+}
 
 const UNANSWERED: usize = 4_096;
 
@@ -385,6 +395,30 @@ impl Link {
         self.shared.report(frame, false);
     }
 
+    #[cfg(test)]
+    pub(crate) fn queue_dispatched_on_session(
+        &self,
+        expected: u64,
+        frame: gateway_frame::Frame,
+    ) -> Result<(), SessionGone> {
+        self.shared
+            .report_dispatched_on_session(expected, frame)
+            .map_err(|(gone, teardown)| {
+                if let Some(teardown) = teardown {
+                    teardown.finish();
+                }
+                gone
+            })
+    }
+
+    pub(crate) fn queue_dispatched_on_session_deferred(
+        &self,
+        expected: u64,
+        frame: gateway_frame::Frame,
+    ) -> Result<(), (SessionGone, Option<DeferredClose>)> {
+        self.shared.report_dispatched_on_session(expected, frame)
+    }
+
     pub(crate) fn tell(&self, frame: gateway_frame::Frame) {
         self.shared.tell(frame);
     }
@@ -495,13 +529,20 @@ fn in_range(request: &DecideRequest) -> Result<(), Error> {
             Some(facts) => frame_ranges::ranges(facts)?.0,
             None => Phase::Single,
         };
-        frame_ranges::asked_ticket(request.ticket, decode_of)?;
+        let phase = if decode_of == 0 { phase } else { Phase::Decode };
+        let later = request.decode_later && decode_of == 0;
+        let ticket = frame_ranges::asked_ticket(request.ticket, decode_of)?;
         frame_ranges::stated_items(request.encode.as_ref(), phase, decode_of)?;
         if let Some(stated) = &request.demands {
             frame_ranges::stated_demands(stated)?;
         }
         frame_ranges::named_profile(&request.named_profile)?;
-        frame_ranges::canary_ring_positions(&request.canary_ring_positions)
+        frame_ranges::canary_ring_positions(&request.canary_ring_positions)?;
+        if request.mirror {
+            frame_ranges::asked_mirror(phase, decode_of, ticket, later, &request.named_profile)?;
+        }
+        let native_realtime = request.demands.as_ref().is_some_and(|d| d.native_realtime);
+        frame_ranges::tried_engines(&request.tried_engines, phase, native_realtime, later)
     });
     match checked {
         Ok(()) => Ok(()),
@@ -849,7 +890,7 @@ impl State {
         self.refused(&why);
         self.ended = Some(Arc::new(why));
         for (id, waiting) in &open.pending {
-            if !waiting.answered {
+            if !waiting.answered && !waiting.mirror {
                 self.unanswered.keep(id);
             }
         }
@@ -1190,6 +1231,30 @@ impl Open {
     }
 }
 
+/// Session teardown returned to callers that must drop their own lock before waking `Link::closed`.
+#[must_use = "finish after dropping any caller lock"]
+pub(crate) struct DeferredClose(Option<Box<Open>>);
+
+impl DeferredClose {
+    fn new(open: Open) -> Self {
+        Self(Some(Box::new(open)))
+    }
+
+    pub(crate) fn finish(mut self) {
+        if let Some(open) = self.0.take() {
+            open.drop_contained();
+        }
+    }
+}
+
+impl Drop for DeferredClose {
+    fn drop(&mut self) {
+        if let Some(open) = self.0.take() {
+            open.drop_contained();
+        }
+    }
+}
+
 /// Keeps the first panic of `f` in `first`; contains the rest, and every panic while unwinding.
 fn catching(first: &mut Option<Box<dyn Any + Send>>, f: impl FnOnce()) {
     if panicking() || first.is_some() {
@@ -1204,6 +1269,7 @@ struct Waiting {
     deadline: Option<Instant>,
     answer: Option<oneshot::Sender<Delivered>>,
     answered: bool,
+    mirror: bool,
 }
 
 impl Waiting {

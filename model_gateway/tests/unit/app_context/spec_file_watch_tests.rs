@@ -113,8 +113,8 @@ fn spec_counted(app: &AppContext) -> (u64, u64, u64) {
     )
 }
 
-/// The count alone orders no read behind it, so the wait also reads the generation of the spec in
-/// force, on the same page.
+/// An apply is counted last and the count is read with `Acquire`, so a read behind the wait finds
+/// the spec's document, number and flags.
 async fn until_applied(app: &AppContext, what: &str, applied: u64) {
     until(what, || {
         let (generation, counted, _) = spec_counted(app);

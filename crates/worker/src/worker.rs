@@ -1257,6 +1257,41 @@ impl std::fmt::Display for GrpcPolicyRefusal {
 
 impl std::error::Error for GrpcPolicyRefusal {}
 
+/// Why a gRPC connect failed: refused by this process, or failed dialing or awaiting the engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineConnectError {
+    /// Refused by this process (before a dial, or by its send policy after one); never charged.
+    NotDialed(String),
+    /// Failed dialing or awaiting the engine (refused socket, timeout, TLS, transport); charged.
+    Failed(String),
+}
+
+impl EngineConnectError {
+    pub fn not_dialed(reason: impl std::fmt::Display) -> Self {
+        Self::NotDialed(reason.to_string())
+    }
+
+    pub fn failed(reason: impl std::fmt::Display) -> Self {
+        Self::Failed(reason.to_string())
+    }
+
+    /// Unwraps a boxed [`EngineConnectError`], or classifies any other error as [`Self::Failed`].
+    pub fn from_boxed(error: Box<dyn std::error::Error + Send + Sync>) -> Self {
+        error
+            .downcast::<Self>()
+            .map_or_else(|other| Self::Failed(other.to_string()), |typed| *typed)
+    }
+}
+
+impl std::fmt::Display for EngineConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::NotDialed(reason) | Self::Failed(reason)) = self;
+        f.write_str(reason)
+    }
+}
+
+impl std::error::Error for EngineConnectError {}
+
 /// Primary HTTP/2 transport transitions reported on an [`EngineDial`] channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportState {
@@ -2027,6 +2062,14 @@ pub struct SchedulerLoadSnapshot {
     #[serde(skip)]
     #[schemars(skip)]
     pub verdict_excluded: bool,
+    /// Prompt tokens without a first output across all clients (`prefill_pending_tokens`), copied
+    /// from a pushed `EngineLoad`. `WorkerMonitor` keeps it only when `alone` holds (`Some(0)` is
+    /// zero backlog; `None` is polled, omitted, multi-rank, or unattributable); excluded rows keep
+    /// their value on file while `LoadSnapshot::has_prefill_pending` skips them, and a newer poll
+    /// replaces the row with `None`. Never serialized.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub prefill_pending_tokens: Option<u32>,
 }
 
 impl SchedulerLoadSnapshot {
@@ -3211,7 +3254,7 @@ mod load_snapshot_tests {
     #[test]
     fn a_load_entry_takes_the_pinned_bytes() {
         assert_eq!(size_of::<Option<std::time::Instant>>(), 16);
-        assert_eq!(size_of::<SchedulerLoadSnapshot>(), 384);
+        assert_eq!(size_of::<SchedulerLoadSnapshot>(), 392);
     }
 
     /// A count the entry keeps from an older record is offered where the
