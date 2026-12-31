@@ -792,7 +792,6 @@ async fn serve_connected(
             for _ in 0..SHUTDOWN_INPUT_DRAIN_LIMIT {
                 let received = tokio::select! {
                     biased;
-                    () = wait_dead(&mut die_rx) => { dead = true; break; }
                     r = input.recv_frames() => r,
                     () = tokio::task::yield_now() => break,
                 };
@@ -903,27 +902,41 @@ mod tests {
     use engine_zmq_client::{
         connect_handshake,
         protocol::{
-            sglang::{request::SglangRequest, sampling::SamplingParams, SglangProtocol},
+            sglang::{
+                request::SglangRequest, sampling::SamplingParams, SglangLayout, SglangProtocol,
+            },
             EngineProtocol,
         },
-        transport::send_message,
+        transport::{send_message, ConnectedTransport},
     };
     use tempfile::TempDir;
     use tokio::time::timeout;
     use zeromq::SocketRecv;
 
     use super::*;
-    use crate::{config::ZmqWire, engine::EngineParams};
+    use crate::{
+        config::ZmqWire,
+        engine::EngineParams,
+        zmq::{rank_output_counts, send_engine_dead},
+    };
 
-    #[tokio::test]
-    async fn serve_connected_drains_buffered_late_adds_on_idle_shutdown() {
-        const LATE_ADDS: usize = 16;
-        const TIMEOUT: Duration = Duration::from_secs(5);
+    const TEST_LATE_ADDS: usize = 16;
+    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
+    struct BufferedRankSetup {
+        _dir: TempDir,
+        cfg: Arc<Config>,
+        name: String,
+        t: ConnectedTransport,
+        mock: MockEngine,
+        die_rx: watch::Receiver<bool>,
+        layout: SglangLayout,
+    }
+
+    async fn setup_buffered_late_adds(idx: u32) -> BufferedRankSetup {
         let dir = TempDir::new().expect("tempdir");
         let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
         let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
-        let idx = 342u32;
         let name = format!("zmq:{idx}");
         let cfg = Arc::new(Config {
             zmq_wire: ZmqWire::Sglang,
@@ -945,8 +958,8 @@ mod tests {
 
         let hs_rank = hs.clone();
         let ready = ready_response(&cfg, idx, &name);
-        let (mut t, mock) = timeout(TIMEOUT, async {
-            let client = connect_handshake(&hs, 1, &inp, &out, TIMEOUT);
+        let (mut t, mock) = timeout(TEST_TIMEOUT, async {
+            let client = connect_handshake(&hs, 1, &inp, &out, TEST_TIMEOUT);
             let server = async {
                 let id = EngineId::from_engine_index(idx);
                 hello_in_group(&hs_rank, id, Some(1))
@@ -965,9 +978,9 @@ mod tests {
         let eid = t.engines[0].engine_id.clone();
         let layout = SglangProtocol::read_layout(&t.engines[0].ready_response);
 
-        // Buffer LATE_ADDS Add frames in the rank's DEALER receive queue before `serve_connected`
-        // starts with an already-ready shutdown future.
-        for i in 0..LATE_ADDS {
+        // Buffer TEST_LATE_ADDS Add frames in the rank's DEALER receive queue before
+        // `serve_connected` starts.
+        for i in 0..TEST_LATE_ADDS {
             let req = TokenizedGenerateReqInput {
                 rid: format!("late-{i:02}"),
                 input_ids: vec![7, 8],
@@ -997,14 +1010,30 @@ mod tests {
             tokio::task::yield_now().await;
         }
 
+        BufferedRankSetup {
+            _dir: dir,
+            cfg,
+            name,
+            t,
+            mock,
+            die_rx,
+            layout,
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_connected_drains_buffered_late_adds_on_idle_shutdown() {
+        let idx = 342u32;
+        let mut s = setup_buffered_late_adds(idx).await;
+
         let shutdown = pin!(std::future::ready(()));
-        serve_connected(cfg, idx, &name, mock, die_rx, shutdown).await;
+        serve_connected(s.cfg, idx, &s.name, s.mock, s.die_rx, shutdown).await;
 
         let mut aborted = HashSet::new();
-        timeout(TIMEOUT, async {
-            while aborted.len() < LATE_ADDS {
-                let m = t.output_socket.recv().await.expect("recv").into_vec();
-                let b = SglangProtocol::decode_batch(&m, &layout).expect("dec");
+        timeout(TEST_TIMEOUT, async {
+            while aborted.len() < TEST_LATE_ADDS {
+                let m = s.t.output_socket.recv().await.expect("recv").into_vec();
+                let b = SglangProtocol::decode_batch(&m, &s.layout).expect("dec");
                 let o = &b.outputs[0];
                 assert!(o.output_ids.is_empty());
                 assert_eq!(o.prompt_tokens, 0);
@@ -1017,6 +1046,41 @@ mod tests {
         })
         .await
         .expect("all buffered late Adds must receive shutdown aborts before rank exits");
-        assert_eq!(aborted.len(), LATE_ADDS);
+        assert_eq!(aborted.len(), TEST_LATE_ADDS);
+    }
+
+    #[tokio::test]
+    async fn serve_connected_already_dead_on_idle_shutdown_sends_only_sentinel() {
+        let idx = 343u32;
+        let mut s = setup_buffered_late_adds(idx).await;
+
+        // Fire engine-dead right as shutdown resolves so iteration 2 enters with `stopped == true`,
+        // `forwarders` empty, 16 buffered Adds queued, and `*die_rx.borrow() == true`.
+        let name_for_stop = s.name.clone();
+        let shutdown = pin!(std::future::poll_fn(move |_| {
+            assert!(send_engine_dead(&name_for_stop));
+            std::task::Poll::Ready(())
+        }));
+        serve_connected(s.cfg, idx, &s.name, s.mock, s.die_rx, shutdown).await;
+
+        let first = timeout(TEST_TIMEOUT, s.t.output_socket.recv())
+            .await
+            .expect("sentinel recv")
+            .expect("sentinel ok")
+            .into_vec();
+        assert_eq!(
+            first,
+            vec![Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)],
+            "dead rank on idle shutdown must emit only ENGINE_CORE_DEAD, not abort buffered Adds"
+        );
+        let counts = rank_output_counts(&s.name).expect("output counts");
+        assert_eq!(
+            (
+                counts.batch_messages.load(Ordering::Relaxed),
+                counts.outputs.load(Ordering::Relaxed),
+            ),
+            (0, 0),
+            "no abort batch may be pushed when dead"
+        );
     }
 }
