@@ -30,9 +30,9 @@ use tokio::{
     sync::Notify,
 };
 
-use super::{tests::streaming_router, *};
+use super::{tests::streaming_router_with_registry, *};
 use crate::{
-    config::{types::PolicyConfig, RouterConfig},
+    config::RouterConfig,
     middleware::request_id::OWN_REQUEST_ID,
     observability::metrics::test_support::render_with_recorder,
     routers::{
@@ -42,6 +42,7 @@ use crate::{
                 tests::{copy_tree_chars, free, free_of, hold, hold_in, is_oversized},
                 MAX_SETS,
             },
+            placement::tests::engine_registry,
         },
         grpc::backend_client::BasicWorkerBuilder,
     },
@@ -269,7 +270,7 @@ fn router_under_with_stages(
     workers: Vec<BasicWorker>,
     add_stages: impl FnOnce(&mut StageRegistry, &mut StageRegistry),
 ) -> Router {
-    let router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers);
+    let router = streaming_router_with_registry(Arc::new(engine_registry()), 1024 * 1024, workers);
     wired(router, document, add_stages)
 }
 
@@ -511,36 +512,41 @@ fn each_set_of_shadow_workers_gets_a_copy_and_none_serves_a_client() {
     }
 }
 
+fn request_ids(stub: &Stub) -> HashSet<HeaderValue> {
+    let seen = stub.seen.lock();
+    let ids = seen.iter().map(|sent| sent["x-request-id"].clone());
+    ids.collect()
+}
+
+/// Sends 60 requests at once, with ids of their own that start with `name`.
+async fn ask_sixty(router: &Router, name: &str) {
+    let asks = (0..60).map(|request| async move {
+        let id = HeaderValue::from_str(&format!("{name}-{request}"));
+        let headers = HeaderMap::from_iter([(
+            HeaderName::from_static("x-request-id"),
+            id.expect("a header value"),
+        )]);
+        let answer = answered(router, &headers).await;
+        assert_eq!(answer, (StatusCode::OK, whole()));
+    });
+    futures::future::join_all(asks).await;
+}
+
 #[test]
 fn one_draw_gives_every_set_the_same_requests() {
     let page = page_of(async {
         let [live, new, flags] = [(); 3].map(|()| stub(Does::Answers));
         let (live, new, flags) = (live.await, new.await, flags.await);
         let router = sets_with_a_share(&live, &[("new", &new), ("flags", &flags)], 50);
-        let router = &router;
-        let asks = (0..60).map(|request| async move {
-            let id = HeaderValue::from_str(&format!("request-{request}"));
-            let headers = HeaderMap::from_iter([(
-                HeaderName::from_static("x-request-id"),
-                id.expect("a header value"),
-            )]);
-            let answer = answered(router, &headers).await;
-            assert_eq!(answer, (StatusCode::OK, whole()));
-        });
-        futures::future::join_all(asks).await;
-        let ids = |stub: &Stub| -> HashSet<_> {
-            let seen = stub.seen.lock();
-            let ids = seen.iter().filter_map(|sent| sent.get("x-request-id"));
-            ids.cloned().collect()
-        };
-        let copies = copies_of(router);
+        ask_sixty(&router, "request").await;
+        let copies = copies_of(&router);
         until("the copies have ended", || {
             let free = |set| free_of(copies, set).0 == 1024;
             free("new") && free("flags")
         })
         .await;
-        assert_eq!(ids(&new), ids(&flags));
-        assert!((1..60).contains(&ids(&new).len()), "{} of 60", new.seen());
+        assert_eq!(request_ids(&new), request_ids(&flags));
+        assert!((1..60).contains(&new.seen()), "{} of 60", new.seen());
     });
     assert!(dropped(&page).is_empty(), "{page}");
 }
@@ -564,6 +570,46 @@ fn a_gateway_copies_to_so_many_sets_and_drops_the_copies_to_one_more() {
     });
     let row = r#"smg_mirror_dropped_total{binding="0",set="one-more",reason="too_many_sets"} 1"#;
     assert_eq!(dropped(&page), [row]);
+}
+
+#[test]
+fn a_set_gets_every_request_of_as_many_live_workers_as_the_shadow_says() {
+    for (count, followed) in [(1, 1), (2, 2), (9, 3)] {
+        let page = page_of(async {
+            let live = [(); 3].map(|()| stub(Does::Answers));
+            let [one, two, three] = live;
+            let live = [one.await, two.await, three.await];
+            let trial = stub(Does::Answers).await;
+            let mut document = document();
+            let binding = &mut document.bindings[0];
+            binding.labels.clear();
+            let shadow = binding.shadow.as_mut().expect("a shadow");
+            shadow.labels.clear();
+            shadow.live_workers = Some(count);
+            let workers = live.iter().map(|stub| worker(&stub.url, "live"));
+            let workers = workers.chain([in_set(&trial.url, "new")]);
+            let router = router_under(&document, workers.collect());
+            let mut ranked: Vec<_> = live.iter().collect();
+            ranked.sort_by_key(|stub| smg_worker::registry::url_fingerprint(&stub.url));
+
+            ask_sixty(&router, "first").await;
+            let copied = ranked.iter().take(followed);
+            let mut copied: HashSet<_> = copied.flat_map(|stub| request_ids(stub)).collect();
+            assert!(!copied.is_empty(), "the live workers share the requests");
+            until("the set has its copies", || trial.seen() == copied.len()).await;
+            assert_eq!(request_ids(&trial), copied, "{count} live workers");
+
+            // Where a followed worker leaves, the next one takes its place.
+            router.worker_registry.remove_by_url(&ranked[0].url);
+            ask_sixty(&router, "then").await;
+            let left = ranked.iter().skip(1).take(followed);
+            let then = left.flat_map(|stub| request_ids(stub));
+            copied.extend(then.filter(|id| id.as_bytes().starts_with(b"then")));
+            until("the set has these too", || trial.seen() == copied.len()).await;
+            assert_eq!(request_ids(&trial), copied, "{count} live workers");
+        });
+        assert!(dropped(&page).is_empty(), "{page}");
+    }
 }
 
 #[test]
@@ -1822,8 +1868,8 @@ fn oversized_collected_threshold_survives_live_too_large_and_shadow_reset() {
     // Live 200 hitting max_payload_size == 64 KiB still skips comparison as answer_too_large.
     let page = page_of(async {
         let (live, trial) = (json_stub(over).await, stub(Does::AnswersJson).await);
-        let router = streaming_router(
-            PolicyConfig::RoundRobin,
+        let router = streaming_router_with_registry(
+            Arc::new(engine_registry()),
             64 << 10,
             vec![worker(&live.url, "live"), worker(&trial.url, "trial")],
         );
@@ -1956,8 +2002,8 @@ fn chunked_live_response_over_64_kib_skips_comparison_on_ok_and_too_large() {
     live_cap.release();
     let page = page_of(async {
         let trial = stub(Does::AnswersJson).await;
-        let mut router = streaming_router(
-            PolicyConfig::RoundRobin,
+        let mut router = streaming_router_with_registry(
+            Arc::new(engine_registry()),
             64 << 10,
             vec![worker(&live_cap.url, "live"), worker(&trial.url, "trial")],
         );
