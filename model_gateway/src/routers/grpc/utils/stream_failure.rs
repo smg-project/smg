@@ -7,7 +7,7 @@ use axum::http::StatusCode;
 use smg_external_router::retry::REQUEST_TIMEOUT_CODE;
 use smg_grpc_client::{is_constraint_failure, is_constraint_refusal, is_request_timeout};
 use smg_worker::identity::{
-    basic::{ConnectionModeExt, Worker, WorkerType, WorkerTypeExt},
+    basic::{ConnectionModeExt, Worker, WorkerTypeExt},
     endpoint::Endpoint,
 };
 use tracing::{debug, error, warn};
@@ -27,7 +27,10 @@ use crate::{
     routers::{
         common::snapshot::WorkerRegistry,
         error::error_type_for_status,
-        grpc::context::{DispatchMetadata, WorkerSelection},
+        grpc::{
+            context::{DispatchMetadata, WorkerSelection},
+            proto_wrapper::ProtoStream,
+        },
     },
 };
 
@@ -125,8 +128,8 @@ impl UpstreamClass {
     }
 }
 
-/// Takes a regular worker out of routing when its connection failed under a call. Call it before
-/// the call's load guard drops.
+/// Takes a worker out of routing when its connection failed under a call. Call it before the
+/// call's load guard drops.
 pub(crate) fn cool_down_if_disconnected(
     worker: Option<&Arc<dyn Worker>>,
     registry: Option<&WorkerRegistry>,
@@ -134,8 +137,7 @@ pub(crate) fn cool_down_if_disconnected(
 ) {
     use smg_worker::{health::liveness, registry::RoutingPool};
 
-    let regular = worker.filter(|worker| *worker.worker_type() == WorkerType::Regular);
-    if let (Some(w), Some(cause)) = (regular, status.connection_failure()) {
+    if let (Some(w), Some(cause)) = (worker, status.connection_failure()) {
         match w
             .dp_rank()
             .filter(|_| cause != "keep-alive timeout")
@@ -152,6 +154,27 @@ pub(crate) fn cool_down_if_disconnected(
             None => liveness::on_request_transport_failure(w, cause),
         }
     }
+}
+
+/// Applies one-shot cooldown to a stream dispatch: cools on `Err`, or wraps `Ok` at the wire layer.
+pub(crate) fn cool_down_stream(
+    result: Result<ProtoStream, tonic::Status>,
+    worker: Option<&Arc<dyn Worker>>,
+) -> Result<ProtoStream, tonic::Status> {
+    cool_down_stream_with_registry(result, worker, None)
+}
+
+pub(crate) fn cool_down_stream_with_registry(
+    result: Result<ProtoStream, tonic::Status>,
+    worker: Option<&Arc<dyn Worker>>,
+    registry: Option<&Arc<WorkerRegistry>>,
+) -> Result<ProtoStream, tonic::Status> {
+    result
+        .map(|s| match worker {
+            Some(w) => s.cool_on_disconnect_with_registry(Arc::clone(w), registry),
+            None => s,
+        })
+        .inspect_err(|status| cool_down_if_disconnected(worker, registry.map(Arc::as_ref), status))
 }
 
 #[derive(Debug)]

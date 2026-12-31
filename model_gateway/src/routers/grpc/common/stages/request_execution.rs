@@ -69,7 +69,10 @@ use crate::{
             utils::{
                 account_pd_side_failure,
                 isolation::unfinished,
-                stream_failure::{cool_down_if_disconnected, UpstreamClass},
+                stream_failure::{
+                    cool_down_if_disconnected, cool_down_stream, cool_down_stream_with_registry,
+                    UpstreamClass,
+                },
                 tonic_ext::{is_receive_bound_refusal, LogStatus, TonicResultExt, TonicStatusExt},
             },
             zmq_client::CacheSessionHeaders,
@@ -1289,6 +1292,7 @@ pub(super) fn launch_encode_dispatch(
             Err(EncodeDispatchFailure::Quoting {
                 message: join_err.to_string(),
                 logged: logged.to_string(),
+                lost: None,
             })
         }
     });
@@ -1636,7 +1640,6 @@ pub(super) async fn execute_single(
 
     let stream = result.map_err(|e| {
         if let Some(worker) = workers.single() {
-            cool_down_if_disconnected(Some(worker), worker_registry.map(Arc::as_ref), &e);
             UpstreamClass::account_dispatch_failure(
                 worker.worker_type().as_metric_label(),
                 worker.connection_mode().as_metric_label(),
@@ -1674,10 +1677,8 @@ async fn dispatch_single_booked(
         return call.await;
     };
     let booking = DispatchBooking::book_at(worker, prompt_tokens, streaming, dispatched_at);
-    let stream = call.await?;
-    Ok(stream
-        .tracked_single_booked(Arc::clone(worker), booking)
-        .with_sibling_registry(worker_registry))
+    let stream = cool_down_stream_with_registry(call.await, Some(worker), worker_registry)?;
+    Ok(stream.tracked_single_booked(Arc::clone(worker), booking))
 }
 
 pub(crate) fn start_failure_response(
@@ -2051,6 +2052,8 @@ async fn execute_parallel_pd(
     });
     let mut counts = count.legs(2);
     let (prefill_count, decode_count) = (counts.next(), counts.next());
+    let prefill_cooled = prefill_worker.cloned();
+    let decode_cooled = workers.decode_worker().cloned();
     let mut prefill_dispatch: SideDispatch = Box::pin(dispatch_prefill_within(
         PrefillWait {
             bound: bound.clone(),
@@ -2059,7 +2062,7 @@ async fn execute_parallel_pd(
         Box::pin(async move {
             let count = prefill_count.unwrap_or_default();
             let sent = prefill_client.generate_with_cache_session(prefill_request, None, count);
-            let mut stream = sent.await?;
+            let mut stream = cool_down_stream(sent.await, prefill_cooled.as_ref())?;
             if let Some(tx) = prepared_prefill {
                 relay_prefill_layout(stream.next(), tx).await?;
             }
@@ -2145,7 +2148,7 @@ async fn execute_parallel_pd(
         }
         let count = decode_count.unwrap_or_default();
         let sent = decode_client.generate_with_cache_session(decode_request, None, count);
-        sent.await
+        cool_down_stream(sent.await, decode_cooled.as_ref())
     });
 
     let handoff_to = bound.as_ref().and(prefill_worker);

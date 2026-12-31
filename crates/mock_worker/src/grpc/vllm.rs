@@ -149,6 +149,7 @@ impl VllmEngine for MockScheduler {
     ) -> Result<Response<Self::GenerateStream>, Status> {
         let traceparent = super::trace_context(request.metadata());
         let mut req = request.into_inner();
+        let kv_json = parse_kv_transfer_params_json(req.kv_transfer_params_json.as_deref())?;
         let asked = script::recorded().then(|| asked(&req));
         if self.cfg.role == Some(Role::Encode) {
             let in_flight = InFlight::enter_on(&self.in_flight);
@@ -223,11 +224,7 @@ impl VllmEngine for MockScheduler {
             });
         }
         let params = req.sampling_params.unwrap_or_default();
-        let rendezvous = if req
-            .kv_transfer_params_json
-            .as_deref()
-            .is_some_and(|json| !json.is_empty())
-        {
+        let rendezvous = if kv_json.is_some() {
             Rendezvous::Opaque
         } else {
             match req.kv_transfer_params {
@@ -242,11 +239,7 @@ impl VllmEngine for MockScheduler {
                 None => Rendezvous::None,
             }
         };
-        let handoff = PrefillTransfer::from_request(
-            self,
-            &req.request_id,
-            req.kv_transfer_params_json.as_deref(),
-        );
+        let handoff = PrefillTransfer::from_request(self, &req.request_id, kv_json);
         let frames = self
             .generate_frames(GenerateInput {
                 request_id: req.request_id,
@@ -489,6 +482,22 @@ impl VllmEngine for MockScheduler {
     }
 }
 
+fn parse_kv_transfer_params_json(
+    json: Option<&str>,
+) -> Result<Option<serde_json::Map<String, Value>>, Status> {
+    let Some(raw) = json else {
+        return Ok(None);
+    };
+    let value: Value = serde_json::from_str(raw)
+        .map_err(|e| Status::invalid_argument(format!("Invalid kv_transfer_params_json: {e}")))?;
+    match value {
+        Value::Object(map) => Ok(Some(map)),
+        _ => Err(Status::invalid_argument(
+            "kv_transfer_params_json must be a JSON object",
+        )),
+    }
+}
+
 struct PrefillTransfer {
     cfg: Arc<Config>,
     overrides: Arc<WorkerOverrides>,
@@ -501,14 +510,12 @@ impl PrefillTransfer {
     fn from_request(
         scheduler: &MockScheduler,
         request_id: &str,
-        json: Option<&str>,
+        req_params: Option<serde_json::Map<String, Value>>,
     ) -> Option<Self> {
         if scheduler.cfg.role != Some(Role::Prefill) {
             return None;
         }
-        let Value::Object(req_params) = serde_json::from_str::<Value>(json?).ok()? else {
-            return None;
-        };
+        let req_params = req_params?;
         if req_params.get("do_remote_decode") != Some(&Value::Bool(true)) {
             return None;
         }
@@ -1290,6 +1297,214 @@ mod tests {
             !read_frames(&prefill, emptied).await.is_empty(),
             "the prefill side takes an emptied pair, as it takes none"
         );
+    }
+
+    #[tokio::test]
+    async fn kv_transfer_params_json_must_be_a_json_object_across_all_roles() {
+        for (role, port) in [
+            (Some(Role::Prefill), 65_251),
+            (Some(Role::Decode), 65_252),
+            (Some(Role::Encode), 65_253),
+            (None, 65_254),
+        ] {
+            let (worker, _stop) = MockScheduler::for_tests(
+                Config {
+                    role,
+                    grpc_wire: SchedulerWire::Vllm,
+                    ..Config::default()
+                },
+                port,
+            );
+            for (label, payload, with_legacy) in [
+                ("malformed-word", "not-json", false),
+                ("malformed-brace", "{", false),
+                ("empty-alone", "", false),
+                ("empty-with-legacy", "", true),
+            ] {
+                let mut req = request(&format!("vw-bad-{label}"), &[1, 2, 3], false);
+                req.kv_transfer_params_json = Some(payload.to_string());
+                if with_legacy {
+                    req.kv_transfer_params = Some(vllm::KvTransferParams {
+                        remote_host: "10.0.0.9".to_string(),
+                        remote_port: 5600,
+                    });
+                }
+                let refused = worker
+                    .generate(Request::new(req))
+                    .await
+                    .err()
+                    .unwrap_or_else(|| panic!("{role:?} {label}: expected InvalidArgument"));
+                assert_eq!(
+                    refused.code(),
+                    Code::InvalidArgument,
+                    "{role:?} {label}: {refused:?}"
+                );
+                assert!(
+                    refused
+                        .message()
+                        .starts_with("Invalid kv_transfer_params_json: "),
+                    "{role:?} {label}: {refused:?}"
+                );
+            }
+            for (label, payload) in [
+                ("array", "[1, 2]"),
+                ("number", "42"),
+                ("null", "null"),
+                ("string", r#""str""#),
+                ("bool", "true"),
+            ] {
+                let mut req = request(&format!("vw-nonobj-{label}"), &[1, 2, 3], false);
+                req.kv_transfer_params_json = Some(payload.to_string());
+                let refused = worker
+                    .generate(Request::new(req))
+                    .await
+                    .err()
+                    .unwrap_or_else(|| panic!("{role:?} {label}: expected InvalidArgument"));
+                assert_eq!(
+                    refused.code(),
+                    Code::InvalidArgument,
+                    "{role:?} {label}: {refused:?}"
+                );
+                assert_eq!(
+                    refused.message(),
+                    "kv_transfer_params_json must be a JSON object",
+                    "{role:?} {label}: {refused:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn kv_transfer_params_json_accepts_objects_with_arbitrary_field_types() {
+        for (role, port) in [
+            (Some(Role::Prefill), 65_255),
+            (Some(Role::Decode), 65_256),
+            (None, 65_257),
+        ] {
+            let (worker, _stop) = MockScheduler::for_tests(
+                Config {
+                    role,
+                    grpc_wire: SchedulerWire::Vllm,
+                    kv_connector: crate::config::KvConnector::Nixl,
+                    ..Config::default()
+                },
+                port,
+            );
+            for (id, payload) in [
+                (
+                    "vw-obj-types",
+                    r#"{"do_remote_decode":"yes","remote_port":"bad","remote_host":123}"#,
+                ),
+                ("vw-obj-empty", "{}"),
+            ] {
+                let mut req = request(id, &[1, 2, 3], false);
+                req.kv_transfer_params_json = Some(payload.to_string());
+                let frames = read_frames(&worker, req).await;
+                assert!(!frames.is_empty(), "{role:?} {id}: expected completion");
+                if role == Some(Role::Prefill) {
+                    let done = complete_frame(frames);
+                    assert_eq!(done.kv_transfer_params_json, None, "{id}");
+                    assert_eq!(done.kv_transfer_params, None, "{id}");
+                }
+            }
+            if role == Some(Role::Decode) {
+                let mut req = request("vw-obj-over-emptied-legacy", &[1, 2, 3], false);
+                req.kv_transfer_params_json = Some("{}".to_string());
+                req.kv_transfer_params = Some(vllm::KvTransferParams::default());
+                let frames = read_frames(&worker, req).await;
+                assert!(
+                    !frames.is_empty(),
+                    "valid JSON takes precedence over an emptied legacy pair"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_kv_transfer_params_json_spends_no_armed_fault_or_script_capture() {
+        let (faulty, _stop) = MockScheduler::for_tests(
+            Config {
+                role: Some(Role::Prefill),
+                grpc_wire: SchedulerWire::Vllm,
+                realistic: true,
+                ..Config::default()
+            },
+            65_258,
+        );
+        faulty.ranks[0]
+            .engine
+            .fault_fail(Some(engine::RequestFault {
+                status: 503,
+                stall: std::time::Duration::ZERO,
+                after_tokens: None,
+                finish_error: false,
+                scope: engine::FaultScope::Requests(1),
+            }));
+        let mut bad = request("vw-bad-before-fault", &[1, 2, 3], false);
+        bad.kv_transfer_params_json = Some("[1]".to_string());
+        let refused = faulty
+            .generate(Request::new(bad))
+            .await
+            .err()
+            .expect("invalid JSON refused before fault hook");
+        assert_eq!(refused.code(), Code::InvalidArgument, "{refused:?}");
+        assert_eq!(
+            refused.message(),
+            "kv_transfer_params_json must be a JSON object"
+        );
+        let armed = faulty
+            .generate(Request::new(disaggregated(request(
+                "vw-hits-armed-fault",
+                &[1, 2, 3],
+                false,
+            ))))
+            .await
+            .err()
+            .expect("armed 503 fault still triggers on the next valid request");
+        assert_eq!(armed.code(), Code::Unavailable, "{armed:?}");
+
+        let (scripted, _stop) = MockScheduler::for_tests(
+            Config {
+                role: Some(Role::Decode),
+                grpc_wire: SchedulerWire::Vllm,
+                ..Config::default()
+            },
+            65_259,
+        );
+        script::enqueue(
+            &scripted.name,
+            vec![Answer::parse(&json!({"output_ids": [11]})).expect("an answer")],
+        )
+        .expect("a registered worker");
+        let mut bad_script = request("vw-bad-script", &[7, 8], false);
+        bad_script.kv_transfer_params_json = Some("{".to_string());
+        let refused = scripted
+            .generate(Request::new(bad_script))
+            .await
+            .err()
+            .expect("malformed JSON refused before script capture");
+        assert_eq!(refused.code(), Code::InvalidArgument, "{refused:?}");
+        assert!(
+            refused
+                .message()
+                .starts_with("Invalid kv_transfer_params_json: "),
+            "{refused:?}"
+        );
+        let status = script::status(&scripted.name).expect("a registered worker");
+        assert_eq!(status["hits"], 0, "{status}");
+        assert_eq!(script::asked(&scripted.name), Some(vec![]));
+
+        let frames = read_frames(
+            &scripted,
+            disaggregated(request("vw-good-script", &[7, 8], false)),
+        )
+        .await;
+        assert!(!frames.is_empty(), "queued scripted answer still served");
+        let status = script::status(&scripted.name).expect("a registered worker");
+        assert_eq!(status["hits"], 1, "{status}");
+        let asked = script::asked(&scripted.name).expect("a registered worker");
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!(asked[0]["request_id"], "vw-good-script");
     }
 
     #[tokio::test]

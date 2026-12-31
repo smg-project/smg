@@ -2464,9 +2464,9 @@ impl Worker for BasicWorker {
                             if !self.http_client.is_policy_current() {
                                 return Err(stale_err());
                             }
-                            let failure = |e: &str| WorkerError::ConnectionFailed {
+                            let failure = |e: &str| WorkerError::NetworkError {
                                 url: self.metadata.spec.url.clone(),
-                                reason: format!("{GRPC_CONNECT_FAILED}{e}"),
+                                error: format!("{GRPC_CONNECT_FAILED}{e}"),
                             };
                             if let Some(e) = self.engine_connection.failed.since(failed_before) {
                                 return Err(failure(&e));
