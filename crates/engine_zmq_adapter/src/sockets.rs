@@ -86,11 +86,17 @@ pub(crate) fn zmq_socket_addresses(
     for (address, p) in [&*handshake, &input, &output].into_iter().filter_map(ipc) {
         let (shown, n) = (masked(address), p.file_name());
         if n.is_none_or(|n| n.as_encoded_bytes().starts_with(b".smg-")) {
-            return Err(format!("bad/reserved '.smg-' ipc:// '{shown}'"));
+            return Err(format!(
+                "ipc:// socket path '{shown}' must have a file name not starting with '.smg-' (reserved)"
+            ));
         }
         #[cfg(unix)]
         for q in [p, &p.with_file_name(".smg-0")] {
-            SocketAddr::from_pathname(q).map_err(|_| format!("no '.smg-?' room: '{shown}'"))?;
+            SocketAddr::from_pathname(q).map_err(|_| {
+                format!(
+                    "ipc:// socket path '{shown}' is too long: it and a '.smg-?' name beside it must fit a Unix socket path"
+                )
+            })?;
         }
     }
     Ok((handshake, input, output))
@@ -654,9 +660,15 @@ mod tests {
             "ipc://.smg-engine",
         ] {
             let err = zmq_socket_addresses(base, Handshake::Derived).unwrap_err();
-            assert!(err.contains(".smg-"), "{base}: {err}");
+            assert!(
+                err.contains(".smg-") && err.contains("reserved"),
+                "{base}: {err}"
+            );
             let hs_err = zmq_handshake_address(base, None).unwrap_err();
-            assert!(hs_err.contains(".smg-"), "{base}: {hs_err}");
+            assert!(
+                hs_err.contains(".smg-") && hs_err.contains("reserved"),
+                "{base}: {hs_err}"
+            );
         }
         let hs_err = zmq_socket_addresses(
             "ipc:///tmp/engine",
@@ -756,7 +768,7 @@ mod tests {
         let hsock_url = format!("ipc://{}", max_len.display());
         let err =
             zmq_socket_addresses("ipc:///tmp/engine", Handshake::TcpOrIpc(&hsock_url)).unwrap_err();
-        assert!(err.contains(".smg-?"), "{err}");
+        assert!(err.contains(".smg-?") && err.contains("too long"), "{err}");
 
         let conn_err = crate::connect_with_eos(
             &format!("ipc://{}", dir.path().join("engine").display()),
