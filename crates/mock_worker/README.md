@@ -22,7 +22,11 @@ Two modes:
   checks each side of a pair with it)
 - `GET /v1/models` → one model, `owned_by: sglang` (backend/model detection)
 - `POST /v1/chat/completions` · `/v1/completions` · `/generate` — non-stream JSON
-  or SSE (`data: {chunk}\n\n … data: [DONE]\n\n`); realistic and scripted
+  or SSE (`data: {chunk}\n\n … data: [DONE]\n\n`; streamed `/v1/chat/completions`
+  leads with one role chunk per choice carrying `delta: {"role": "assistant",
+  "content": ""}`, `logprobs: null`, and `finish_reason: null`, emitted when the
+  first engine output arrives and omitted when a failure or cut ends the stream
+  before any output); realistic and scripted
   `/generate` take a flat `input_ids` list of 32-bit IDs as their prompt ahead
   of `text` (falling back to `text` for any other non-batch `input_ids`; a
   batch of ID lists is never answered from a script: a realistic worker refuses
@@ -1368,8 +1372,10 @@ frame, the prompt's prefill stats on the first (none on an answer of no tokens
 that finishes with `abort` or `error`), the finish reason and `stop_reason` on
 the last; an HTTP worker
 answers `/v1/chat/completions`, `/v1/completions`, `/generate` and `/v1/messages` with the
-`output_text` pieces (on chat and text completions: one SSE frame per
-`chunk_tokens` pieces, the finish frame with `matched_stop`, under
+`output_text` pieces (on chat and text completions: on chat, one leading role
+chunk per choice `0..n` carrying `delta: {"role": "assistant", "content": ""}`,
+`logprobs: null`, and `finish_reason: null`, then one SSE frame per
+`chunk_tokens` pieces without `role`, the finish frame with `matched_stop`, under
 `stream_options.include_usage` a usage chunk of its own, then `[DONE]`, or one
 JSON body; on `/generate`: the native shape — `text`, `output_ids`,
 `meta_info`, one object or a JSON array for several choices, streamed as one
