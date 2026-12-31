@@ -25,8 +25,13 @@ Two modes:
   or SSE (`data: {chunk}\n\n … data: [DONE]\n\n`; streamed `/v1/chat/completions`
   leads with one role chunk per choice carrying `delta: {"role": "assistant",
   "content": ""}`, `logprobs: null`, and `finish_reason: null`, emitted when the
-  first engine output arrives and omitted when a failure or cut ends the stream
-  before any output); realistic and scripted
+  first engine output arrives — ahead of every engine output including an
+  in-band `finish=error` or error-finished answer — and omitted only when a
+  failure produces no output at all, namely a transport cut before any token or
+  a closed engine channel, matching vLLM `v0.35.0`
+  `chat_completion_stream_generator_raw` in
+  `vllm/entrypoints/openai/chat_completion/serving.py`, lines 601–694 before
+  703, and 977–981); realistic and scripted
   `/generate` take a flat `input_ids` list of 32-bit IDs as their prompt ahead
   of `text` (falling back to `text` for any other non-batch `input_ids`; a
   batch of ID lists is never answered from a script: a realistic worker refuses

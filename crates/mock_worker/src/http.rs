@@ -470,7 +470,7 @@ fn prompt_side_response(
     let endpoint = route.endpoint();
     if stream {
         let mut frames: Vec<Result<Event, Infallible>> = Vec::with_capacity(3);
-        if matches!(endpoint, Endpoint::Chat) && finish_reason != "error" {
+        if matches!(endpoint, Endpoint::Chat) {
             let role = role_chunk(endpoint.mock_id(), created, model, 0);
             frames.push(Ok(Event::default().data(role.to_string())));
         }
@@ -585,11 +585,11 @@ fn vllm_prefill_response(
     let model = state.cfg.model_id.as_str();
     if stream {
         let mut events: Vec<Result<Event, Infallible>> = Vec::with_capacity(4);
+        if matches!(endpoint, Endpoint::Chat) {
+            let role = role_chunk(&id, created, model, 0);
+            events.push(Ok(Event::default().data(role.to_string())));
+        }
         if !errored {
-            if matches!(endpoint, Endpoint::Chat) {
-                let role = role_chunk(&id, created, model, 0);
-                events.push(Ok(Event::default().data(role.to_string())));
-            }
             let tok = token_chunk(endpoint, &id, created, model);
             events.push(Ok(Event::default().data(tok.to_string())));
         }
@@ -2172,6 +2172,21 @@ fn realistic_frames(
                                 }
                                 CutEnd::EngineError(fired) => {
                                     fired.store(true, Ordering::Release);
+                                    if role_pending {
+                                        let role = role_chunk(&request_id, created, &model, 0);
+                                        return Some((
+                                            Ok(Event::default().data(role.to_string())),
+                                            (
+                                                St::Finish {
+                                                    frame: stream_error_frame(),
+                                                    usage: None,
+                                                },
+                                                request_id,
+                                                model,
+                                                token_frame,
+                                            ),
+                                        ));
+                                    }
                                     return Some((
                                         Ok(Event::default().data(stream_error_frame().to_string())),
                                         (St::Closing, request_id, model, token_frame),
@@ -3006,7 +3021,7 @@ mod tests {
                 );
                 let body = text_of(response).await;
                 let chunks = sse_chunks(&body);
-                let role_offset = usize::from(matches!(route, Route::Chat) && k > 0);
+                let role_offset = usize::from(matches!(route, Route::Chat));
                 assert_eq!(
                     chunks.len(),
                     role_offset + k + 1,
@@ -3136,9 +3151,17 @@ mod tests {
         .expect("timed out draining [DONE]");
         let text = String::from_utf8(raw).expect("utf-8");
         let chunks = sse_chunks(&text);
-        assert_eq!(chunks.len(), 1, "error frame before [DONE]: {text}");
-        assert_eq!(chunks[0]["error"]["type"], "InternalServerError");
-        assert_eq!(chunks[0]["error"]["code"], 500);
+        assert_eq!(
+            chunks.len(),
+            2,
+            "role and error frame before [DONE]: {text}"
+        );
+        assert_eq!(
+            chunks[0]["choices"][0],
+            json!({"index": 0, "delta": {"role": "assistant", "content": ""}, "logprobs": null, "finish_reason": null})
+        );
+        assert_eq!(chunks[1]["error"]["type"], "InternalServerError");
+        assert_eq!(chunks[1]["error"]["code"], 500);
         assert_eq!(state.ops.status()["aborts"]["count"], 0);
     }
 
@@ -6546,7 +6569,6 @@ mod tests {
                 .to_string(),
         );
 
-        // 1. after_tokens=0, finish=error: error frame is first, no role chunk.
         engine.fault_fail(Some(engine::RequestFault {
             status: 0,
             stall: Duration::ZERO,
@@ -6558,12 +6580,15 @@ mod tests {
             sse_chunks(&text_of(handle(Route::Chat, Arc::clone(&state), req.clone()).await).await);
         assert_eq!(
             chunks.len(),
-            1,
-            "no role chunk before zero-token error: {chunks:?}"
+            2,
+            "role chunk before zero-token engine error: {chunks:?}"
         );
-        assert_eq!(chunks[0]["error"]["code"], 500);
+        assert_eq!(
+            chunks[0]["choices"][0],
+            json!({"index": 0, "delta": {"role": "assistant", "content": ""}, "logprobs": null, "finish_reason": null})
+        );
+        assert_eq!(chunks[1]["error"]["code"], 500);
 
-        // 2. after_tokens=0, status=502: transport cut before any frame, no role chunk.
         engine.fault_fail(Some(engine::RequestFault {
             status: 502,
             stall: Duration::ZERO,
@@ -6583,7 +6608,6 @@ mod tests {
             "expected immediate cut with no role frame, got {first:?}"
         );
 
-        // 3. Engine channel closes before its first event: UnexpectedEof, no role chunk.
         let (tx, rx) = mpsc::unbounded_channel();
         drop(tx);
         let closed: Vec<Result<Event, io::Error>> =
@@ -6597,7 +6621,6 @@ mod tests {
         );
         assert!(matches!(&closed[0], Err(e) if e.kind() == io::ErrorKind::UnexpectedEof));
 
-        // 4. after_tokens=2, finish=error: role + 2 tokens + error frame.
         engine.fault_fail(Some(engine::RequestFault {
             status: 0,
             stall: Duration::ZERO,
@@ -6615,7 +6638,6 @@ mod tests {
 
     #[tokio::test]
     async fn chat_stream_prefill_roles_and_multi_choice_role_order() {
-        // Multi-choice scripted chat (n=3): all 3 role chunks upfront (0, 1, 2) before any content.
         let name = "http:role-chunk-multi";
         let state = state_of(None, None, name);
         let queued = ["first", "second", "third", "c0", "c1"]
@@ -6660,7 +6682,37 @@ mod tests {
         assert_eq!(cmpl.len(), 4, "no role chunks on completions: {cmpl:?}");
         assert_eq!(cmpl[0]["choices"][0]["text"], "c0");
 
-        // Prefill prompt-side and vLLM handoff streams: role chunk on non-error chat, none on error or completions.
+        let zero_err = (0..3)
+            .map(|_| {
+                Answer::parse(&json!({"output_text": "", "finish_reason": "error"}))
+                    .expect("answer")
+            })
+            .collect();
+        script::enqueue(name, zero_err).expect("known worker");
+        let err_chunks = post_sse(
+            &state,
+            Route::Chat,
+            &json!({"model": "mock-model", "messages": [{"role": "user", "content": "err"}], "n": 3, "stream": true}),
+        )
+        .await;
+        assert_eq!(
+            err_chunks.len(),
+            6,
+            "3 roles ahead of 3 zero-token error finishes: {err_chunks:?}"
+        );
+        for idx in 0..3 {
+            assert_eq!(
+                err_chunks[idx]["choices"][0],
+                json!({"index": idx, "delta": {"role": "assistant", "content": ""}, "logprobs": null, "finish_reason": null}),
+                "zero-token error role {idx}: {err_chunks:?}"
+            );
+            assert_eq!(
+                err_chunks[3 + idx]["choices"][0],
+                json!({"index": idx, "delta": {}, "finish_reason": "error"}),
+                "zero-token error finish {idx}: {err_chunks:?}"
+            );
+        }
+
         for (prefill_name, connector, extra, ok_chat_len, ok_cmpl_len) in [
             (
                 "http:role-chunk-prefill-prompt",
@@ -6712,15 +6764,29 @@ mod tests {
                 stall: Duration::ZERO,
                 after_tokens: Some(0),
                 finish_error: true,
-                scope: engine::FaultScope::Requests(1),
+                scope: engine::FaultScope::Requests(2),
             }));
             let err_chat = post_sse(&st, Route::Chat, &chat_body).await;
             assert_eq!(
                 err_chat.len(),
-                1,
-                "no role chunk on error prefill: {err_chat:?}"
+                2,
+                "role chunk ahead of error prefill: {err_chat:?}"
             );
-            assert_eq!(err_chat[0]["choices"][0]["finish_reason"], "error");
+            assert_eq!(
+                err_chat[0]["choices"][0],
+                json!({"index": 0, "delta": {"role": "assistant", "content": ""}, "logprobs": null, "finish_reason": null})
+            );
+            assert!(err_chat[0].get("kv_transfer_params").is_none());
+            assert_eq!(err_chat[1]["choices"][0]["finish_reason"], "error");
+
+            let err_cmpl = post_sse(&st, Route::Completions, &cmpl_body).await;
+            assert_eq!(
+                err_cmpl.len(),
+                1,
+                "no role chunk on error completions prefill: {err_cmpl:?}"
+            );
+            assert_eq!(err_cmpl[0]["choices"][0]["finish_reason"], "error");
+            assert!(err_cmpl[0]["choices"][0].get("delta").is_none());
         }
     }
 
