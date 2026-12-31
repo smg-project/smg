@@ -15,7 +15,7 @@ fn list<'a>(of: &'a Value, key: &str) -> &'a [Value] {
 fn kept_sheet() -> Value {
     let text = fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../crates/grand_central/tests/classic/sheets/media_refs.json"
+        "/../crates/grand_central/tests/unit/worker_host/found/media_refs.json"
     ))
     .expect("the checked-in sheet");
     serde_json::from_str(&text).expect("a sheet")

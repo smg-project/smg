@@ -731,8 +731,9 @@ fn churned_fleet() -> (ShardedChainIndex, Vec<Vec<ContentHash>>) {
     (index, requests)
 }
 
-/// Both lookups on the gateway's shape (1 shard, 1,024 slots): 20-holder chain and 128-worker
-/// churned fleet (built lazily so runs filtering out the fleet rows skip the fill).
+/// Both lookups on the gateway's shape (1 shard, 1,024 slots): 20-holder chain, one whole holder
+/// with 8 prefix holders (a partial-table read on every lookup), and 128-worker churned fleet
+/// (built lazily so runs filtering out the fleet rows skip the fill).
 fn bench_find_matches(c: &mut Criterion) {
     let mut group = c.benchmark_group("find_matches");
     group.throughput(Throughput::Elements(1));

@@ -118,36 +118,40 @@ impl ChainIndex {
     ) -> usize {
         // Only the words that can carry a holder, not the whole ceiling: reading and sweeping the
         // rest for every run visited would cost most of a lookup in a small fleet.
-        let words = self.coverage_words();
-        match words {
-            0..=2 => self.walk_from_sized::<2, T, H>(
+        let mut words = self.coverage_words();
+        if let 0..=2 = words {
+            if let Some(walked) = self.walk_from_sized::<2, _, _>(
                 entry,
                 words,
                 content_hashes,
-                hash_of,
+                &hash_of,
                 early_exit,
                 holders,
-            ),
-            _ => self.walk_from_sized::<MAX_WORDS, T, H>(
-                entry,
-                words,
-                content_hashes,
-                hash_of,
-                early_exit,
-                holders,
-            ),
+            ) {
+                return walked;
+            }
+            words = self.coverage_words();
         }
+        self.walk_from_sized::<MAX_WORDS, _, _>(
+            entry,
+            words,
+            content_hashes,
+            &hash_of,
+            early_exit,
+            holders,
+        )
+        .unwrap_or(0)
     }
 
     fn walk_from_sized<const W: usize, T, H: Holders>(
         &self,
         entry: (u32, u32),
-        words: usize,
+        mut words: usize,
         content_hashes: &[T],
         hash_of: impl Fn(&T) -> u64,
         early_exit: bool,
         holders: &mut H,
-    ) -> usize {
+    ) -> Option<usize> {
         let (mut run_id, mut expected) = entry;
         let mut alive = [0u64; W];
         let mut held = [0u64; W];
@@ -182,7 +186,7 @@ impl ChainIndex {
                         .iter()
                         .zip(&held[..words])
                         .any(|(word, whole)| word & !whole != 0));
-            if table_needed {
+            let confirmed = if table_needed {
                 let hop = HopState {
                     run,
                     coverage,
@@ -190,30 +194,32 @@ impl ChainIndex {
                     table: window.partials,
                     position,
                     matched,
+                    words,
                     early_exit,
                 };
-                let Some(early_done) =
-                    self.finish_table_partial_hop(hop, words, &mut held, &mut alive, holders)
-                else {
-                    continue;
-                };
-                walked += 1;
-                if early_done {
-                    return walked;
-                }
-                if matched == 0 {
-                    break;
-                }
+                self.finish_table_partial_hop(hop, &mut held, &mut alive, holders)
             } else {
                 // Inline words change only inside a version step, after any bit they hand to
                 // coverage is set: the snapshot settles them, so coverage is not read again.
-                if !run.confirm(version) {
-                    continue;
+                run.confirm(version).then_some(false)
+            };
+            let Some(early_done) = confirmed else {
+                if position == 0 {
+                    words = self.coverage_words();
+                    if words > W {
+                        return None;
+                    }
                 }
-                walked += 1;
-                if matched == 0 {
-                    break;
-                }
+                continue;
+            };
+            walked += 1;
+            if early_done {
+                return Some(walked);
+            }
+            if matched == 0 {
+                break;
+            }
+            if !table_needed {
                 let inline = is_inline_partial(window.partials);
                 if position == 0 {
                     holders.reserve(&held[..words], usize::from(inline));
@@ -225,7 +231,7 @@ impl ChainIndex {
                             );
                         }
                         emit(&held[..words], 1, holders);
-                        return walked;
+                        return Some(walked);
                     }
                 }
                 if inline {
@@ -261,7 +267,7 @@ impl ChainIndex {
                 }
             }
             if any == 0 {
-                return walked;
+                return Some(walked);
             }
             position += matched;
             match next {
@@ -273,7 +279,7 @@ impl ChainIndex {
             }
         }
         emit(&alive[..words], position as u32, holders);
-        walked
+        Some(walked)
     }
 
     /// Kept out of the walk: inlined there, the loop takes six or eight instructions a block, by
@@ -335,7 +341,6 @@ impl ChainIndex {
     fn apply_table_slice<const W: usize, H: Holders>(
         entries: &[u64],
         hop: &HopState<'_>,
-        words: usize,
         held: &mut [u64; W],
         alive: &mut [u64; W],
         holders: &mut H,
@@ -343,35 +348,20 @@ impl ChainIndex {
         if hop.matched == 0 {
             return false;
         }
-        let words = words.min(W);
+        let w = hop.words.min(W);
         if hop.position == 0 {
-            holders.reserve(&held[..words], entries.len());
+            holders.reserve(&held[..w], entries.len());
             if hop.early_exit {
                 for &entry in entries {
-                    Self::or_partial_worker(entry as u32, &mut held[..words]);
+                    Self::or_partial_worker(entry as u32, &mut held[..w]);
                 }
-                emit(&held[..words], 1, holders);
+                emit(&held[..w], 1, holders);
                 return true;
             }
-            Self::settle_entries::<true, W, H>(
-                entries,
-                0,
-                hop.matched,
-                words,
-                held,
-                alive,
-                holders,
-            );
+            Self::settle_entries::<true, W, H>(entries, 0, hop.matched, w, held, alive, holders);
         } else {
-            Self::settle_entries::<false, W, H>(
-                entries,
-                hop.position,
-                hop.matched,
-                words,
-                held,
-                alive,
-                holders,
-            );
+            let p = hop.position;
+            Self::settle_entries::<false, W, H>(entries, p, hop.matched, w, held, alive, holders);
         }
         false
     }
@@ -380,7 +370,6 @@ impl ChainIndex {
     fn finish_table_partial_hop<const W: usize, H: Holders>(
         &self,
         hop: HopState<'_>,
-        words: usize,
         held: &mut [u64; W],
         alive: &mut [u64; W],
         holders: &mut H,
@@ -389,18 +378,17 @@ impl ChainIndex {
         // them without TLS or heap allocation and stays re-entrant across every callback.
         let mut buf = [0u64; PARTIAL_CAP];
         let Some(partials) = self.arena.read_partial_table_into(hop.table, &mut buf) else {
-            return self.finish_table_partial_hop_overflow(hop, words, held, alive, holders);
+            return self.finish_table_partial_hop_overflow(hop, held, alive, holders);
         };
         // A worker moving from a prefix to the whole run gains its bit before it loses its entry,
         // so coverage is read again after a partial table and a bit seen either time counts.
-        hop.coverage.or_into(&mut held[..words.min(W)]);
+        hop.coverage.or_into(&mut held[..hop.words.min(W)]);
         if !hop.run.confirm(hop.version) {
             return None;
         }
         Some(Self::apply_table_slice(
             &buf[..partials],
             &hop,
-            words,
             held,
             alive,
             holders,
@@ -412,22 +400,21 @@ impl ChainIndex {
     fn finish_table_partial_hop_overflow<const W: usize, H: Holders>(
         &self,
         hop: HopState<'_>,
-        words: usize,
         held: &mut [u64; W],
         alive: &mut [u64; W],
         holders: &mut H,
     ) -> Option<bool> {
-        // Rare path (`> PARTIAL_CAP` entries when a split was refused at arena cap).
+        // More than `PARTIAL_CAP` live entries: a split refused at arena/slab capacity, or a
+        // lock-free read landing between putting the 17th entry and the split it triggers.
         let mut buf = [0u64; MAX_PARTIAL];
         let partials = self.arena.read_partial_table(hop.table, &mut buf);
-        hop.coverage.or_into(&mut held[..words.min(W)]);
+        hop.coverage.or_into(&mut held[..hop.words.min(W)]);
         if !hop.run.confirm(hop.version) {
             return None;
         }
         Some(Self::apply_table_slice(
             &buf[..partials],
             &hop,
-            words,
             held,
             alive,
             holders,
@@ -442,6 +429,7 @@ struct HopState<'a> {
     table: u32,
     position: usize,
     matched: usize,
+    words: usize,
     early_exit: bool,
 }
 

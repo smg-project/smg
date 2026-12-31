@@ -6,12 +6,12 @@ use std::collections::HashMap;
 use crate::worker::{LoadReportSource, SchedulerLoadSnapshot, WorkerLoadResponse};
 
 pub(super) struct PromScrape<'a> {
-    samples: HashMap<&'a str, Vec<f64>>,
+    samples: HashMap<&'a str, (f64, usize)>,
 }
 
 impl<'a> PromScrape<'a> {
     pub(super) fn parse(text: &'a str) -> Self {
-        let mut samples: HashMap<&'a str, Vec<f64>> = HashMap::new();
+        let mut samples: HashMap<&'a str, (f64, usize)> = HashMap::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -38,30 +38,32 @@ impl<'a> PromScrape<'a> {
                 continue;
             }
             let name = head.split('{').next().unwrap_or(head).trim();
-            samples.entry(name).or_default().push(value);
+            samples
+                .entry(name)
+                .and_modify(|entry| {
+                    entry.0 += value;
+                    entry.1 += 1;
+                })
+                .or_insert((value, 1));
         }
         Self { samples }
     }
 
     /// Sum across label-set samples (0.0 if absent), for additive counts across DP ranks.
     pub(super) fn sum(&self, name: &str) -> f64 {
-        self.samples
-            .get(name)
-            .map(|v| v.iter().sum())
-            .unwrap_or(0.0)
+        self.samples.get(name).map_or(0.0, |&(sum, _)| sum)
     }
 
     /// Mean across all label-set samples for `name` (0.0 if absent). Right for
     /// ratios like KV-cache usage that must not be double-counted.
     pub(super) fn mean(&self, name: &str) -> f64 {
-        match self.samples.get(name) {
-            Some(v) if !v.is_empty() => v.iter().sum::<f64>() / v.len() as f64,
-            _ => 0.0,
-        }
+        self.samples
+            .get(name)
+            .map_or(0.0, |&(sum, count)| sum / count as f64)
     }
 
     pub(super) fn has(&self, name: &str) -> bool {
-        self.samples.get(name).is_some_and(|v| !v.is_empty())
+        self.samples.contains_key(name)
     }
 }
 
@@ -245,3 +247,6 @@ sglang:utilization{model="llama"} 0.9
         assert_eq!(resp.verified_dp_rank_count(), None);
     }
 }
+
+#[cfg(test)]
+mod fold_tests;
