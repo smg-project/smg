@@ -1149,21 +1149,20 @@ async fn mixed_transport_held_request_retries_when_its_transport_leaves_while_ot
 
 #[test]
 fn a_model_stays_held_until_its_last_pool_hold_drops() {
-    use crate::policies::SinglePoolHolds;
+    use crate::policies::{SinglePoolHold, SinglePoolHolds};
 
     let holds = Arc::new(SinglePoolHolds::default());
-    assert!(holds.hold("m", RoutingPool::HttpPrefill).is_none());
+    let hold = |m, p| {
+        holds
+            .arm(m, p)
+            .map(|(k, s)| SinglePoolHold(Arc::clone(&holds), k, s))
+    };
+    assert!(hold("m", RoutingPool::HttpPrefill).is_none());
     holds.set_enabled(true);
 
-    let first = holds
-        .hold("m", RoutingPool::HttpPrefill)
-        .expect("first hold");
-    let second = holds
-        .hold("m", RoutingPool::HttpPrefill)
-        .expect("second hold");
-    let http = holds
-        .hold("m", RoutingPool::HttpRegular)
-        .expect("http hold");
+    let first = hold("m", RoutingPool::HttpPrefill).expect("first hold");
+    let second = hold("m", RoutingPool::HttpPrefill).expect("second hold");
+    let http = hold("m", RoutingPool::HttpRegular).expect("http hold");
     assert_eq!(holds.tracked(), (3, 1));
     assert!(holds.has_other("m", RoutingPool::HttpRegular));
     assert!(holds.has_other("m", RoutingPool::GrpcPipelineRegular));
@@ -1200,14 +1199,14 @@ fn single_router_gateways_skip_pool_hold_tracking() {
         assert!(
             policies
                 .single_pool_holds()
-                .hold(MODEL, RoutingPool::HttpPrefill)
+                .arm(MODEL, RoutingPool::HttpPrefill)
                 .is_none(),
             "{single_family:?} alone must not allocate or lock SinglePoolHolds"
         );
         assert!(
             policies
                 .single_pool_holds()
-                .hold(MODEL, RoutingPool::HttpRegular)
+                .arm(MODEL, RoutingPool::HttpRegular)
                 .is_none(),
             "{single_family:?} alone must skip HttpRegular hold tracking"
         );
@@ -1224,14 +1223,16 @@ fn single_router_gateways_skip_pool_hold_tracking() {
         let gateway = Gateway::new(Arc::clone(&registry)).with_policies(Arc::clone(&policies));
         gateway.register_router(first.clone(), Arc::new(StubRouter));
         gateway.register_router(second.clone(), Arc::new(StubRouter));
-        let guard = policies
+        let armed = policies
             .single_pool_holds()
-            .hold(MODEL, RoutingPool::HttpRegular);
+            .arm(MODEL, RoutingPool::HttpRegular);
         assert!(
-            guard.is_some(),
+            armed.is_some(),
             "{first:?} + {second:?} must enable SinglePoolHolds tracking"
         );
-        drop(guard);
+        if let Some((model, slot)) = armed {
+            policies.single_pool_holds().release(&model, slot);
+        }
         assert_eq!(policies.single_pool_holds().tracked(), (0, 0));
     }
 }

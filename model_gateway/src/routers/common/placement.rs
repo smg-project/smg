@@ -71,7 +71,7 @@ use crate::{
     policies::{
         as_consistent_hashing, policy_filters_unavailable_workers,
         policy_misses_only_on_availability, policy_reads_hash_ring, LoadBalancingPolicy, NamedList,
-        PolicyRegistry, SelectWorkerInfo, SinglePoolHold, UnderController,
+        PolicyRegistry, SelectWorkerInfo, SinglePoolHold, SinglePoolHolds, UnderController,
     },
     routers::{
         common::{
@@ -919,12 +919,21 @@ fn issued_header(placed: &Placed, under: &str) -> Option<IssuedHeader> {
     Some(IssuedHeader(HeaderName::try_from(under).ok()?, value))
 }
 
-pub(crate) struct ArmedPoolHold<'a>(&'a RequestHold, Option<SinglePoolHold>);
+pub(crate) struct ArmedPoolHold<'a>(
+    &'a RequestHold,
+    &'a Arc<SinglePoolHolds>,
+    Option<(Arc<str>, usize)>,
+);
 
 impl Drop for ArmedPoolHold<'_> {
     fn drop(&mut self) {
-        if let Some(guard) = self.1.take() {
-            self.0.keep_pool_hold(guard);
+        if let Some((model, slot)) = self.2.take() {
+            if self.0.waits() {
+                self.0
+                    .keep_pool_hold(SinglePoolHold(Arc::clone(self.1), model, slot));
+            } else {
+                self.1.release(&model, slot);
+            }
         }
     }
 }
@@ -933,13 +942,13 @@ impl Drop for ArmedPoolHold<'_> {
 /// pool still finds this ask in [`SinglePoolHolds`] and withholds conflicting `Phase::Single` pools.
 pub(crate) fn arm_pool_hold<'a>(
     hold: Option<&'a RequestHold>,
-    policies: &PolicyRegistry,
+    policies: &'a PolicyRegistry,
     model_id: &str,
     pool: RoutingPool,
 ) -> Option<ArmedPoolHold<'a>> {
     let hold = hold.filter(|h| !h.has_pool_hold())?;
-    let guard = policies.single_pool_holds().hold(model_id, pool)?;
-    Some(ArmedPoolHold(hold, Some(guard)))
+    let holds = policies.single_pool_holds();
+    Some(ArmedPoolHold(hold, holds, Some(holds.arm(model_id, pool)?)))
 }
 
 #[inline(never)]

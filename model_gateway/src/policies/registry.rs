@@ -266,22 +266,20 @@ pub struct PolicyRegistry {
     made_or_asked: Arc<AtomicUsize>,
 }
 
-/// Per-model count of held `/v1/messages/count_tokens` waits on `HttpPrefill`.
 /// Tracks in-flight and held `Phase::Single` asks per model and pool when multiple single-phase
 /// router families are mounted, so upkeep withholds conflicting pools.
 #[derive(Debug, Default)]
 pub(crate) struct SinglePoolHolds {
     enabled: AtomicBool,
-    total: AtomicUsize,
     counts: DashMap<Arc<str>, [usize; 3], FxBuildHasher>,
 }
 
 #[derive(Debug)]
-pub(crate) struct SinglePoolHold {
-    holds: Arc<SinglePoolHolds>,
-    model: Arc<str>,
-    slot: usize,
-}
+pub(crate) struct SinglePoolHold(
+    pub(crate) Arc<SinglePoolHolds>,
+    pub(crate) Arc<str>,
+    pub(crate) usize,
+);
 
 impl SinglePoolHolds {
     fn slot(pool: RoutingPool) -> Option<usize> {
@@ -297,7 +295,7 @@ impl SinglePoolHolds {
         self.enabled.store(enabled, Ordering::Release);
     }
 
-    pub(crate) fn hold(self: &Arc<Self>, model: &str, pool: RoutingPool) -> Option<SinglePoolHold> {
+    pub(crate) fn arm(&self, model: &str, pool: RoutingPool) -> Option<(Arc<str>, usize)> {
         if !self.enabled.load(Ordering::Acquire) {
             return None;
         }
@@ -310,15 +308,18 @@ impl SinglePoolHolds {
             self.counts.entry(Arc::clone(&key)).or_insert([0; 3])[slot] += 1;
             key
         };
-        self.total.fetch_add(1, Ordering::Release);
-        // Pairs with the fence in `has_other` so this store cannot reorder past the caller's
-        // snapshot read while upkeep sees the post-removal snapshot and `total == 0`.
+        // Pairs with `has_other`'s fence so this shard write cannot reorder past the caller's
+        // snapshot read while upkeep sees the post-removal snapshot and an absent map entry.
         fence(Ordering::SeqCst);
-        Some(SinglePoolHold {
-            holds: Arc::clone(self),
-            model: key,
-            slot,
-        })
+        Some((key, slot))
+    }
+
+    pub(crate) fn release(&self, model: &str, slot: usize) {
+        let removed = self.counts.remove_if_mut(model, |_, counts| {
+            counts[slot] -= 1;
+            counts == &[0; 3]
+        });
+        drop(removed);
     }
 
     pub(crate) fn has_other(&self, model: &str, allowed: RoutingPool) -> bool {
@@ -329,27 +330,21 @@ impl SinglePoolHolds {
             return false;
         }
         fence(Ordering::SeqCst);
-        self.total.load(Ordering::Acquire) != 0
-            && self
-                .counts
-                .get(model)
-                .is_some_and(|e| e.iter().enumerate().any(|(i, &c)| i != slot && c != 0))
+        self.counts
+            .get(model)
+            .is_some_and(|e| e.iter().enumerate().any(|(i, &c)| i != slot && c != 0))
     }
 
     #[cfg(test)]
     pub(crate) fn tracked(&self) -> (usize, usize) {
-        (self.total.load(Ordering::Acquire), self.counts.len())
+        let sum = self.counts.iter().map(|e| e.iter().sum::<usize>()).sum();
+        (sum, self.counts.len())
     }
 }
 
 impl Drop for SinglePoolHold {
     fn drop(&mut self) {
-        let removed = self.holds.counts.remove_if_mut(&self.model, |_, counts| {
-            counts[self.slot] -= 1;
-            self.holds.total.fetch_sub(1, Ordering::Release);
-            counts == &[0; 3]
-        });
-        drop(removed);
+        self.0.release(&self.1, self.2);
     }
 }
 
