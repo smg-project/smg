@@ -11,7 +11,7 @@ use std::{
 
 use prost::Message as _;
 use smg_worker::load::state::LoadReceiver;
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{watch, Notify, Semaphore};
 use tonic::{
     codegen::http,
     metadata::AsciiMetadataValue,
@@ -488,9 +488,19 @@ impl Shared {
         self.lead.identity()
     }
 
+    #[cfg(test)]
     pub(crate) fn turned_of(&self, gateway: GatewayId) -> Arc<Turned> {
         self.store
             .with_snapshot(|world| world.front().turned_of(gateway))
+    }
+
+    pub(crate) fn turned_for_session(
+        &self,
+        gateway: GatewayId,
+        session: u64,
+    ) -> (Arc<Turned>, Option<Arc<Notify>>) {
+        self.store
+            .with_snapshot(|world| world.front().turned_for_session(gateway, session))
     }
 
     pub(crate) fn named_sent(&self, frames: usize) {
