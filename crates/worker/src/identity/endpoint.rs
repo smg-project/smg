@@ -2,7 +2,7 @@
 //! and a missing port is not filled in from the scheme's default.
 
 use std::{
-    fmt,
+    fmt::{self, Write as _},
     net::{IpAddr, Ipv6Addr},
 };
 
@@ -216,17 +216,7 @@ impl Endpoint {
 
     /// The canonical identity: no scheme, no rank, IPv6 in its shortest form.
     pub fn key(&self) -> EndpointKey {
-        let path = self.path.as_deref().unwrap_or("");
-        let user = self
-            .userinfo
-            .as_deref()
-            .map(|u| format!("{u}@"))
-            .unwrap_or_default();
-        EndpointKey(match (&self.host, self.port) {
-            (Host::IpcPath(socket), _) => socket.clone(),
-            (host, Some(port)) => format!("{user}{}:{port}{path}", render_host(host)),
-            (host, None) => format!("{user}{}{path}", render_host(host)),
-        })
+        EndpointKey(self.render_to_string(false, false, None))
     }
 
     /// An IPC endpoint keeps its `ipc://` prefix, because its key is a bare socket path, which is
@@ -240,44 +230,72 @@ impl Endpoint {
 
     /// Render the endpoint as an address with its scheme and any userinfo, IPv6 in brackets.
     pub fn render(&self) -> String {
-        let prefix = self.scheme.map(Scheme::as_prefix).unwrap_or("");
-        let path = self.path.as_deref().unwrap_or("");
-        let user = self
-            .userinfo
-            .as_deref()
-            .map(|u| format!("{u}@"))
-            .unwrap_or_default();
-        match (&self.host, self.port) {
-            (Host::IpcPath(socket), _) => format!("ipc://{socket}"),
-            (host, Some(port)) => format!("{prefix}{user}{}:{port}{path}", render_host(host)),
-            (host, None) => format!("{prefix}{user}{}{path}", render_host(host)),
-        }
+        self.render_to_string(true, false, None)
     }
 
     /// Userinfo is masked whole, the username too, since a token is often the username; the address
     /// ends at its path because a query or fragment may carry a token.
     pub fn redacted(&self) -> String {
-        Endpoint {
-            userinfo: self.userinfo.as_ref().map(|_| "***".to_string()),
-            path: self
-                .path
-                .as_deref()
-                .map(|path| path.split(['?', '#']).next().unwrap_or_default())
-                .filter(|path| !path.is_empty() && *path != "/")
-                .map(str::to_string),
-            ..self.clone()
-        }
-        .render()
+        self.render_to_string(true, true, None)
     }
 
     /// `redacted` for an address string, keeping any `@rank` suffix; an address the parser refuses
     /// is written as a marker, never raw.
     pub fn redacted_str(input: &str) -> String {
         match Self::parse_with_rank(input) {
-            Ok((endpoint, Some(rank))) => format!("{}@{rank}", endpoint.redacted()),
-            Ok((endpoint, None)) => endpoint.redacted(),
+            Ok((endpoint, rank)) => endpoint.render_to_string(true, true, rank),
             Err(_) => "<unparsable address>".to_string(),
         }
+    }
+
+    fn rendered_path(&self, redact: bool) -> &str {
+        let p = self.path.as_deref().unwrap_or("");
+        if !redact {
+            return p;
+        }
+        let head = p.split(['?', '#']).next().unwrap_or("");
+        if head == "/" {
+            ""
+        } else {
+            head
+        }
+    }
+
+    fn fmt_rendered(&self, f: &mut impl fmt::Write, scheme: bool, redact: bool) -> fmt::Result {
+        if let Some(s) = self.scheme.filter(|_| scheme) {
+            f.write_str(s.as_prefix())?;
+        }
+        if let Some(u) = &self.userinfo {
+            write!(f, "{}@", if redact { "***" } else { u })?;
+        }
+        match &self.host {
+            Host::Ip(IpAddr::V6(addr)) => write!(f, "[{addr}]")?,
+            Host::Ip(IpAddr::V4(addr)) => write!(f, "{addr}")?,
+            Host::Name(name) | Host::IpcPath(name) => f.write_str(name)?,
+        }
+        if let Some(port) = self.port {
+            write!(f, ":{port}")?;
+        }
+        f.write_str(self.rendered_path(redact))
+    }
+
+    fn render_to_string(&self, scheme: bool, redact: bool, rank: Option<usize>) -> String {
+        let s = self.scheme.filter(|_| scheme);
+        let p = s.map_or(0, |s| s.as_prefix().len());
+        let u = self.userinfo.as_deref();
+        let u = u.map_or(0, |u| if redact { 4 } else { u.len() + 1 });
+        let h = match &self.host {
+            Host::Ip(IpAddr::V6(_)) => 41,
+            Host::Ip(IpAddr::V4(_)) => 15,
+            Host::Name(n) | Host::IpcPath(n) => n.len(),
+        };
+        let extra = if self.port.is_some() { 6 } else { 0 } + if rank.is_some() { 21 } else { 0 };
+        let mut out = String::with_capacity(p + u + h + self.rendered_path(redact).len() + extra);
+        let _ = self.fmt_rendered(&mut out, scheme, redact);
+        if let Some(r) = rank {
+            let _ = write!(&mut out, "@{r}");
+        }
+        out
     }
 
     pub(crate) fn redacted_str_unranked(input: &str) -> String {
@@ -355,22 +373,13 @@ impl fmt::Debug for Endpoint {
 
 impl fmt::Display for Endpoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.redacted())
+        self.fmt_rendered(f, true, true)
     }
 }
 
 /// The canonical key of an address, any `@rank` suffix dropped.
 pub fn endpoint_key(input: &str) -> Result<EndpointKey, EndpointError> {
     Endpoint::parse_with_rank(input).map(|(endpoint, _)| endpoint.key())
-}
-
-fn render_host(host: &Host) -> String {
-    match host {
-        Host::Ip(IpAddr::V6(addr)) => format!("[{addr}]"),
-        Host::Ip(IpAddr::V4(addr)) => addr.to_string(),
-        Host::Name(name) => name.clone(),
-        Host::IpcPath(path) => path.clone(),
-    }
 }
 
 fn split_rank(input: &str) -> (&str, Option<usize>) {
@@ -1042,3 +1051,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/endpoint_render.rs"]
+mod render_tests;
