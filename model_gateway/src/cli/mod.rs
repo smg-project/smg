@@ -2295,7 +2295,7 @@ fn warning_rows(out: BoxMakeWriter) -> impl tracing::Subscriber + Send + Sync {
 }
 
 /// `spec` skips gateway setup. `--print-policy-spec` reads no secrets and
-/// writes only the document to stdout or its refusal to stderr.
+/// writes only the document to stdout, and any warning or its refusal to stderr.
 ///
 /// `--check-policy-spec` builds the startup configuration, including secrets and the file,
 /// before capturing warnings. It returns startup errors before the banner.
