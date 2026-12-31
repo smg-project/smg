@@ -786,11 +786,27 @@ impl LoadLimits {
         false
     }
 
+    /// Bit 0 flags unwind recovery (rejudge observable members); bits 63..1 hold the generation.
+    const STALE_OBSERVABLE: u64 = 1;
+
     pub(crate) fn mark_unobservable_stale(&self) {
+        self.bump_unobservable_stale(true);
+    }
+
+    pub(crate) fn defer_unbook(&self, pools: u8, unbook: bool) {
+        let held = self.begin_unbook_hold();
+        unbook.then(|| self.unbook_quiet(pools));
+        if held {
+            self.bump_unobservable_stale(false);
+            let _ = self.end_unbook_hold_quiet();
+        }
+    }
+
+    fn bump_unobservable_stale(&self, observable: bool) {
         let mut cur = self.unobservable_stale.load(SeqCst);
         loop {
-            let next = cur.wrapping_add(1);
-            let next = if next == 0 { 1 } else { next };
+            let gen = (cur & !Self::STALE_OBSERVABLE).wrapping_add(2);
+            let next = gen.max(2) | (cur & Self::STALE_OBSERVABLE) | u64::from(observable);
             match self
                 .unobservable_stale
                 .compare_exchange_weak(cur, next, SeqCst, SeqCst)
@@ -819,8 +835,11 @@ impl LoadLimits {
             .is_ok()
         {
             self.latched();
-            self.owe();
-            return true;
+            let every = self.hold.entries.every_level();
+            if self.latch.load(SeqCst) & every != every {
+                self.owe();
+                return true;
+            }
         }
         false
     }
@@ -3849,7 +3868,7 @@ impl Admitted {
                 reopened |= since.recheck_unobservable();
             }
         }
-        if stale_gen != 0 {
+        if stale_gen & LoadLimits::STALE_OBSERVABLE != 0 {
             let stale = |m: &&Member| !m.unobservable && std::ptr::eq(&*m.load_limits, load_limits);
             for held in kept.workers.values() {
                 for m in held.of.iter().filter(stale) {
@@ -3863,17 +3882,15 @@ impl Admitted {
         reopened
     }
 
-    pub(crate) fn recheck_stale_unobservable(&self) {
-        let stale: Vec<_> = {
-            let kept = self.kept.lock();
-            kept.known
-                .iter()
-                .filter(|k| k.load_limits.unobservable_stale_gen() != 0)
-                .map(|k| Arc::clone(&k.load_limits))
-                .collect()
+    pub(crate) fn recheck_stale_unobservable(&self, refreshed: &mut FxHashSet<u64>) {
+        let keep = |k: &Known| {
+            (k.load_limits.unobservable_stale_gen() != 0).then(|| Arc::clone(&k.load_limits))
         };
+        let stale: Vec<_> = self.kept.lock().known.iter().filter_map(keep).collect();
         for limits in stale {
-            let _ = self.recheck_unobservable_in_flight(&limits);
+            refreshed
+                .insert(limits.number())
+                .then(|| self.recheck_unobservable_in_flight(&limits));
         }
     }
 

@@ -101,8 +101,8 @@ pub(crate) trait Room {
         false
     }
     fn end_unbook_hold(&self) {}
-    fn end_unbook_hold_quiet(&self) {
-        self.end_unbook_hold();
+    fn defer_unbook(&self, part: Part, pools: u8, unbook: bool) {
+        unbook.then(|| self.unbook_quiet(part, pools));
     }
     fn mark_unobservable_stale(&self) {}
     fn unbooking_closed(&self) -> bool {
@@ -174,8 +174,8 @@ impl<P: Deref<Target: Room>> Room for P {
         (**self).end_unbook_hold();
     }
 
-    fn end_unbook_hold_quiet(&self) {
-        (**self).end_unbook_hold_quiet();
+    fn defer_unbook(&self, part: Part, pools: u8, unbook: bool) {
+        (**self).defer_unbook(part, pools, unbook);
     }
 
     fn mark_unobservable_stale(&self) {
@@ -351,7 +351,7 @@ pub(crate) trait Rooms {
     }
     fn refresh_unobservable(&self, _room: &Self::Room<'_>) {}
     fn refresh_unobservable_limits(&self, _room: &LoadLimits) {}
-    fn refresh_stale_unobservable(&self) {}
+    fn refresh_stale_unobservable(&self, _refreshed: &mut FxHashSet<u64>) {}
     fn reads_in_flight(&self) -> bool {
         false
     }
@@ -867,6 +867,7 @@ impl Drop for Wakes {
 /// Bounds retained `Arc` keys across `File::unfile` between wakes; >64 falls back to a full scan.
 const OWED_ORDERS_CAP: usize = 64;
 type OwedOrders = FxHashSet<(Arc<str>, Arc<str>)>;
+/// Bounds retained stale-room keys between wakes; >64 falls back to `refresh_stale_unobservable`.
 type StaleRooms = FxHashSet<(Arc<str>, Arc<str>, u8)>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -968,7 +969,8 @@ impl FileMutex {
 }
 
 /// Releases `File` before dropping `Wakes` so wakers never execute under `Tickets::file`.
-/// Its drop says in the flag whether a ticket waits; `unlocked` leaves the flag to that drop.
+/// Its drop says in the flag whether a ticket waits or a deferred stale-room refresh is pending;
+/// `unlocked` leaves the flag to that drop.
 #[derive(Debug)]
 struct FileLock<'a>(MutexGuard<'a, File>, Wakes, &'a AtomicBool);
 
@@ -2321,7 +2323,7 @@ impl File {
         let under = rooms.number();
         let unbook = ticket.booked_room() == Some(room.number());
         if defer && rooms.needs_unobservable_refresh(&room) {
-            (unbook || emptied).then(|| defer_unbook(&room, ticket.part, ticket.pools, unbook));
+            (unbook || emptied).then(|| room.defer_unbook(ticket.part, ticket.pools, unbook));
             file.turned
                 .defer_refresh(&ticket.admission, &ticket.model, ticket.pools);
             (emptied && under == file.under).then(|| room.waits(false));
@@ -2415,8 +2417,6 @@ impl File {
         file.spare_held.clear();
         file.turned.drain().for_each(|(_, turned)| turned.clear());
         let _ = file.turned.take_deferred();
-        let stale = file.turned.has_stale();
-        stale.then(|| File::wake_all(file, rooms, now, WakeOrders::All));
         let taken = std::mem::take(&mut file.tickets).into_values();
         let gone = taken.map(|t| ((TicketEnd::Client, now), t));
         drain_left((tickets, file), gone, (rooms, now));
@@ -2548,26 +2548,43 @@ impl File {
         if emptied {
             locked.prune_empty_held();
         }
-        let stale_only: Vec<_> = stale
-            .into_iter()
-            .flatten()
-            .filter_map(|(a, m, p)| rooms.room(&a, &m, p))
-            .filter(|r| rooms.needs_unobservable_refresh(r))
-            .collect();
-        if !to_refresh.is_empty() || !stale_only.is_empty() || stale_all {
+        for (adm, model, pools) in stale.into_iter().flatten() {
+            if let Some(room) = rooms.room(&adm, &model, pools) {
+                if rooms.needs_unobservable_refresh(&room)
+                    && !to_refresh
+                        .iter()
+                        .any(|(_, _, r)| r.number() == room.number())
+                {
+                    to_refresh.push((adm, model, room));
+                }
+            }
+        }
+        if !to_refresh.is_empty() || stale_all {
+            let mut seen = FxHashSet::default();
             locked.unlocked(|| {
-                let mut seen = FxHashSet::default();
-                for r in to_refresh.iter().map(|(_, _, r)| r).chain(&stale_only) {
+                for (_, _, r) in &to_refresh {
                     if seen.insert(r.number()) {
                         rooms.refresh_unobservable(r);
                     }
                 }
                 if stale_all {
-                    rooms.refresh_stale_unobservable();
+                    rooms.refresh_stale_unobservable(&mut seen);
                 }
             });
             if rooms.number() != locked.under {
                 return Vec::new();
+            }
+            if stale_all {
+                locked.each_order((rooms, None), |tickets, _, (order, _), room| {
+                    let keep = |r: &R::Room<'a>| {
+                        seen.contains(&r.number())
+                            && !to_refresh.iter().any(|(_, _, x)| x.number() == r.number())
+                    };
+                    let head = order.first().and_then(|(_, id)| tickets.get(id));
+                    if let Some((room, t)) = room.filter(keep).zip(head) {
+                        to_refresh.push((Arc::clone(&t.admission), Arc::clone(&t.model), room));
+                    }
+                });
             }
             for (adm, model, room) in to_refresh {
                 let owed = |h: &Handed<'_>, a| {
@@ -2651,7 +2668,7 @@ impl File {
         room.waits(true);
         let under = rooms.number();
         if room.needs_unobservable_refresh() {
-            defer_unbook(room, part, pools, true);
+            room.defer_unbook(part, pools, true);
             locked.turned.defer_refresh(&admission, &model, pools);
             return None;
         }
@@ -4297,9 +4314,7 @@ impl Tickets {
         let deferred = {
             let mut file = self.file.lock();
             file.charged_here.expire(rooms, now);
-            if file.tickets.is_empty() {
-                let stale = file.turned.has_stale();
-                stale.then(|| File::wake_all(&mut file, rooms, now, WakeOrders::All));
+            if file.tickets.is_empty() && !file.turned.has_stale() {
                 file.shrink_empty_held();
                 file.spare_held.clear();
                 return;
@@ -4390,15 +4405,6 @@ fn drain_left<'a, R: Rooms>(
         file.spare_waiters.keep(ticket.waiter);
     }
     panic.map_or(deferred, |err| resume_unwind(err))
-}
-
-fn defer_unbook(room: &(impl Room + ?Sized), part: Part, pools: u8, unbook: bool) {
-    let held = room.begin_unbook_hold();
-    unbook.then(|| room.unbook_quiet(part, pools));
-    if held {
-        room.mark_unobservable_stale();
-        room.end_unbook_hold_quiet();
-    }
 }
 
 fn release_left<'a, 'b, R: Rooms>(
@@ -4499,9 +4505,9 @@ impl Rooms for InForce {
         }
     }
 
-    fn refresh_stale_unobservable(&self) {
+    fn refresh_stale_unobservable(&self, refreshed: &mut FxHashSet<u64>) {
         if let Some(admitted) = self.spec.engine().admitted() {
-            admitted.recheck_stale_unobservable();
+            admitted.recheck_stale_unobservable(refreshed);
         }
     }
 
