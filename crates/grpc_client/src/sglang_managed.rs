@@ -1,6 +1,6 @@
 //! Strict, versioned managed EPD control contract; independent of MediaIdentity v1.
 
-use std::time::Duration;
+use std::{ops::Range, time::Duration};
 
 use prost::Message;
 use smg_worker::pd::prepared_input::{self, PreparedInputCapability};
@@ -525,12 +525,43 @@ pub fn copy_unpadded_ids_into(manifest: &proto::PreparedDecodeInput, dst: &mut V
 }
 
 #[inline]
-fn unpadded_id_at(manifest: &proto::PreparedDecodeInput, idx: usize) -> u32 {
+fn slices_match<T: Copy>(padded: &[i64], unpadded: &[T], to_u32: impl Fn(T) -> u32) -> bool {
+    let (p_chunks, p_tail) = padded.as_chunks::<8>();
+    let (u_chunks, u_tail) = unpadded.as_chunks::<8>();
+    for (p, u) in p_chunks.iter().zip(u_chunks) {
+        let mut diff = 0_i64;
+        for i in 0..8 {
+            diff |= p[i] ^ i64::from(to_u32(u[i]));
+        }
+        if diff != 0 {
+            return false;
+        }
+    }
+    p_tail
+        .iter()
+        .zip(u_tail)
+        .all(|(&pad, &raw)| pad == i64::from(to_u32(raw)))
+}
+
+#[inline]
+fn padded_matches_unpadded(manifest: &proto::PreparedDecodeInput, range: Range<usize>) -> bool {
+    let Some(padded) = manifest.padded_ids.get(range.clone()) else {
+        return false;
+    };
     if manifest.unpadded_ids_le.is_empty() {
-        manifest.unpadded_ids[idx]
+        let Some(unpadded) = manifest.unpadded_ids.get(range) else {
+            return false;
+        };
+        slices_match(padded, unpadded, |id| id)
     } else {
-        let (chunks, _) = manifest.unpadded_ids_le.as_chunks::<4>();
-        u32::from_le_bytes(chunks[idx])
+        let (chunks, remainder) = manifest.unpadded_ids_le.as_chunks::<4>();
+        if !remainder.is_empty() {
+            return false;
+        }
+        let Some(unpadded) = chunks.get(range) else {
+            return false;
+        };
+        slices_match(padded, unpadded, u32::from_le_bytes)
     }
 }
 
@@ -682,10 +713,7 @@ pub fn validate_manifest(
             if start > end || end >= count || last_end.is_some_and(|prev| start <= prev) {
                 return Err(Status::invalid_argument("invalid managed media offset"));
             }
-            if !manifest.derive_padded_ids
-                && (cursor..start)
-                    .any(|idx| manifest.padded_ids[idx] != i64::from(unpadded_id_at(manifest, idx)))
-            {
+            if !manifest.derive_padded_ids && !padded_matches_unpadded(manifest, cursor..start) {
                 return Err(Status::invalid_argument(
                     "managed padded_ids diverged from unpadded_ids outside media spans",
                 ));
@@ -694,10 +722,7 @@ pub fn validate_manifest(
             last_end = Some(end);
         }
     }
-    if !manifest.derive_padded_ids
-        && (cursor..count)
-            .any(|idx| manifest.padded_ids[idx] != i64::from(unpadded_id_at(manifest, idx)))
-    {
+    if !manifest.derive_padded_ids && !padded_matches_unpadded(manifest, cursor..count) {
         return Err(Status::invalid_argument(
             "managed padded_ids diverged from unpadded_ids outside media spans",
         ));
@@ -767,6 +792,9 @@ fn validate_integer_array(array: &proto::IntegerArray, max_elements: usize) -> R
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod validate_span_tests;
 
 #[cfg(test)]
 mod tests {

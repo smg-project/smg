@@ -210,7 +210,7 @@ fn a_found_worker_takes_images_unless_its_label_says_false() {
 
 const MEDIA_SHEET: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/tests/classic/sheets/media_refs.json"
+    "/tests/unit/worker_host/found/media_refs.json"
 ));
 
 #[derive(Debug, Deserialize)]
