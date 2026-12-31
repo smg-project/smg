@@ -3,6 +3,7 @@
 
 #![expect(
     clippy::expect_used,
+    clippy::panic,
     clippy::unwrap_used,
     reason = "a test: a failed step panics with its message"
 )]
@@ -16,6 +17,7 @@ use openai_protocol::{
 };
 use serde_json::{json, Value};
 use smg::{middleware::TenantRequestMeta, routers::RouterTrait, tenant::TenantKey};
+use smg_grpc_client::{SglangSchedulerClient, VllmEngineClient};
 use smg_worker::identity::basic::{RuntimeType, WorkerType};
 use validator::Validate;
 
@@ -102,14 +104,37 @@ impl Gateway {
         let context = grpc_test_context_with_tokenizer(config, MODEL, tokenizer).await;
         let workers = grpc_workers(&[(port, WorkerType::Regular)], runtime, MODEL);
         let router = grpc_router(&context, workers).await;
-        let worker = format!("grpc:{port}");
-        // The worker takes a script under its name once its server task has started.
-        for _ in 0..400 {
-            if mock_worker::script::registered().contains(&worker) {
-                break;
+        let endpoint = format!("http://127.0.0.1:{port}");
+        // Server startup clears any script left under a reused port, so wait for
+        // this worker to answer an RPC before enqueueing answers.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            match wire {
+                SchedulerWire::Vllm => {
+                    VllmEngineClient::connect(&endpoint)
+                        .await
+                        .expect("connect to the mock vLLM worker")
+                        .get_model_info()
+                        .await
+                        .expect("the mock vLLM worker answers");
+                }
+                SchedulerWire::Sglang => {
+                    SglangSchedulerClient::connect(&endpoint)
+                        .await
+                        .expect("connect to the mock SGLang worker")
+                        .get_model_info()
+                        .await
+                        .expect("the mock SGLang worker answers");
+                }
+                other => panic!("unexpected wire: {other:?}"),
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "timed out waiting for mock {wire:?} worker at {endpoint} to answer get_model_info"
+            )
+        });
+        let worker = format!("grpc:{port}");
         Self {
             router,
             worker,

@@ -594,6 +594,24 @@ fn an_unescaped_name_is_owned_and_a_plain_one_stays_borrowed() {
 }
 
 #[test]
+fn a_body_whose_model_is_added_stays_inside_its_bound() {
+    let bodies = [
+        "{}",
+        r#"{"text":"a"}"#,
+        r#"{ "te\u0078t" : "a" }"#,
+        r#"{"model":"unknown"}"#,
+    ];
+    for model in ["m", r#"a"b\c"#] {
+        for body in bodies {
+            let named = with_model(body.as_bytes(), model).expect("a JSON object");
+            assert!(named.len() <= with_model_len(body.as_bytes(), model));
+            let named: Value = serde_json::from_slice(&named).expect("JSON");
+            assert_eq!(named["model"], model, "{body}");
+        }
+    }
+}
+
+#[test]
 fn insert_of_an_unchanged_value_does_not_mark_the_body() {
     let mut raw = RawBody::parse(br#"{"stream":false}"#).unwrap();
     raw.insert("stream", to_raw_value(&false).unwrap());

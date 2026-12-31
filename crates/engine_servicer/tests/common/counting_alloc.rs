@@ -5,10 +5,15 @@
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
 pub static CALLS_TOTAL: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    pub static THREAD_CALLS: Cell<usize> = const { Cell::new(0) };
+}
 
 pub fn total_calls() -> usize {
     CALLS_TOTAL.load(Ordering::Relaxed)
@@ -16,6 +21,7 @@ pub fn total_calls() -> usize {
 
 fn count_call() {
     CALLS_TOTAL.fetch_add(1, Ordering::Relaxed);
+    let _ = THREAD_CALLS.try_with(|calls| calls.set(calls.get() + 1));
 }
 
 pub struct Counting;
