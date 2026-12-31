@@ -44,12 +44,14 @@ pub(crate) struct RankFigures {
 
 impl RankFigures {
     pub(crate) fn of(load: &SchedulerLoadSnapshot, kv_capacity_tokens: i32) -> Self {
-        let usage = if load.token_usage.is_finite() {
+        let usage = if load.token_usage == f64::INFINITY {
+            1.0
+        } else if load.token_usage.is_finite() {
             load.token_usage
         } else {
             0.0
         };
-        let used_tokens = (usage * f64::from(kv_capacity_tokens)).round();
+        let used_tokens = (load.token_usage * f64::from(kv_capacity_tokens)).round();
         Self {
             dp_rank: load.dp_rank,
             running: load.num_running_reqs,
@@ -105,19 +107,6 @@ pub(crate) fn rank_windows(
 
 pub(crate) fn rank_ids(count: usize) -> impl Iterator<Item = i32> {
     (0..count).map(|rank| i32::try_from(rank).unwrap_or(i32::MAX))
-}
-
-/// A report zero-fills these, as the Python servicer reports an idle scheduler, so a records-only
-/// stream reads an idle rank as idle, never as gone.
-#[cfg(test)]
-pub(crate) fn unreported_ranks<'a>(
-    ranks: &'a [i32],
-    reported: &'a [i32],
-) -> impl Iterator<Item = i32> + 'a {
-    ranks
-        .iter()
-        .copied()
-        .filter(move |rank| !reported.contains(rank))
 }
 
 #[cfg(test)]
@@ -207,6 +196,8 @@ fn sorted_ranks(ranks: &[i32]) -> Cow<'_, [i32]> {
     }
 }
 
+/// Zero-fills unreported managed ranks, as the Python servicer reports an idle scheduler, so a
+/// records-only stream reads an idle rank as idle, never as gone.
 pub(crate) fn rank_entries<L>(
     mut snapshot: Vec<SchedulerLoadSnapshot>,
     mut kv_capacity_tokens: impl FnMut(i32) -> i32,
@@ -217,7 +208,9 @@ pub(crate) fn rank_entries<L>(
 ) -> (Vec<L>, Aggregate) {
     let asked = |rank: i32| dp_rank.is_none_or(|wanted| wanted == rank);
     snapshot.retain(|load| asked(load.dp_rank));
-    snapshot.sort_by_key(|load| load.dp_rank);
+    if !snapshot.is_sorted_by_key(|load| load.dp_rank) {
+        snapshot.sort_by_key(|load| load.dp_rank);
+    }
 
     let ranks = sorted_ranks(ranks);
     let capacity = if dp_rank.is_some() { 1 } else { ranks.len() }.max(snapshot.len());
@@ -243,7 +236,7 @@ pub(crate) fn rank_entries<L>(
             let rank = first.dp_rank;
             let mut push_reported = |load: SchedulerLoadSnapshot| {
                 let figures = RankFigures::of(&load, kv_capacity_tokens(rank));
-                agg.push(figures.running, figures.waiting, load.token_usage);
+                agg.push(figures.running, figures.waiting, figures.usage);
                 out.push(reported(&load, &figures));
             };
             push_reported(first);

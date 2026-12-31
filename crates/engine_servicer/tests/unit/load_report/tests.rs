@@ -44,19 +44,6 @@ fn rank_ids_count_from_zero() {
 }
 
 #[test]
-fn the_unreported_ranks_are_the_connected_ones_without_an_entry() {
-    assert_eq!(
-        unreported_ranks(&[0, 1, 2], &[]).collect::<Vec<_>>(),
-        vec![0, 1, 2]
-    );
-    assert_eq!(
-        unreported_ranks(&[0, 1, 2], &[1]).collect::<Vec<_>>(),
-        vec![0, 2]
-    );
-    assert_eq!(unreported_ranks(&[0], &[0, 7]).count(), 0);
-}
-
-#[test]
 fn the_entries_list_the_asked_ranks_zero_fill_the_rest_in_order_and_aggregate_all() {
     let snapshot = vec![load(2, 3, 1, 0.5), load(0, 1, 0, 0.25)];
     let (entries, aggregate) = rank_entries(
@@ -215,6 +202,31 @@ fn a_rank_read_alone_is_its_entry_of_the_full_answer() {
                 .first()
                 .map(|(_, _, figures)| figures.is_some().then_some(reported_meta)),
             "sample meta for rank {dp_rank:?}"
+        );
+    }
+
+    for (raw, expected_usage, expected_used) in [
+        (f64::NAN, 0.0, 0),
+        (f64::NEG_INFINITY, 0.0, 0),
+        (f64::INFINITY, 1.0, i32::MAX),
+    ] {
+        let entry = rank_entry_with_status(
+            |_| {
+                Some(RankSample {
+                    snapshot: load(0, 1, 2, raw),
+                    waiting_uncached_tokens: None,
+                    reported: reported_meta,
+                })
+            },
+            |_| 1_000,
+            &[0],
+            Some(0),
+            |_, f| (f.usage, f.used_tokens),
+            |_, _| (0.0, 0),
+        );
+        assert_eq!(
+            entry,
+            Some(((expected_usage, expected_used), Some(reported_meta)))
         );
     }
 }

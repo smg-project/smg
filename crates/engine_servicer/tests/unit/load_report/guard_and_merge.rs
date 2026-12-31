@@ -49,13 +49,23 @@ fn rank_windows_with_zero_width_does_not_divide_by_zero() {
 }
 
 #[test]
-fn rank_figures_and_mean_and_aggregate_filter_non_finite_values() {
-    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+fn rank_figures_and_mean_and_aggregate_handle_non_finite_values() {
+    for bad in [f64::NAN, -f64::NAN, f64::NEG_INFINITY] {
         let figures = RankFigures::of(&snapshot_row(0, 2, 3, bad), 1_000);
         assert_eq!(figures.usage, 0.0);
         assert_eq!(figures.used_tokens, 0);
         assert_eq!((figures.running, figures.waiting, figures.total), (2, 3, 5));
     }
+
+    // Positive infinity represents saturation and must keep tripping overload thresholds and
+    // saturating `used_tokens` when capacity is positive, while staying 0 at zero capacity.
+    let pos_inf = RankFigures::of(&snapshot_row(0, 2, 3, f64::INFINITY), 1_000);
+    assert_eq!(pos_inf.usage, 1.0);
+    assert_eq!(pos_inf.used_tokens, i32::MAX);
+    assert_eq!((pos_inf.running, pos_inf.waiting, pos_inf.total), (2, 3, 5));
+    let pos_inf_zero_cap = RankFigures::of(&snapshot_row(0, 2, 3, f64::INFINITY), 0);
+    assert_eq!(pos_inf_zero_cap.usage, 1.0);
+    assert_eq!(pos_inf_zero_cap.used_tokens, 0);
 
     assert_eq!(mean([1.0, f64::NAN, 3.0].into_iter()), 2.0);
     assert_eq!(
@@ -117,22 +127,33 @@ fn rank_figures_and_mean_and_aggregate_filter_non_finite_values() {
     ]);
     assert_eq!(overflow_sum.avg_usage, 0.0);
 
-    // In `rank_entries`, a non-finite reported usage is sanitized on the row and excluded from the
-    // aggregate denominator, while an unreported rank contributes 0.0 as an idle rank.
+    // `rank_entries` feeds sanitized `figures.usage` into the aggregate so `Aggregate.avg_usage`
+    // always equals `mean` over the emitted rows' `usage` (`avg_utilization`).
     let (rows, agg) = rank_entries(
-        vec![snapshot_row(0, 2, 1, f64::NAN), snapshot_row(2, 4, 0, 0.6)],
+        vec![
+            snapshot_row(0, 2, 1, f64::NAN),
+            snapshot_row(2, 4, 0, 0.6),
+            snapshot_row(3, 1, 1, f64::INFINITY),
+        ],
         |_| 1_000,
-        &[0, 1, 2],
+        &[0, 1, 2, 3],
         None,
         |_, f| (f.dp_rank, f.usage, f.used_tokens, false),
         |r, _| (r, 0.0, 0, true),
     );
     assert_eq!(
         rows,
-        vec![(0, 0.0, 0, false), (1, 0.0, 0, true), (2, 0.6, 600, false),]
+        vec![
+            (0, 0.0, 0, false),
+            (1, 0.0, 0, true),
+            (2, 0.6, 600, false),
+            (3, 1.0, i32::MAX, false),
+        ]
     );
-    assert_eq!((agg.running, agg.waiting, agg.total), (6, 1, 7));
-    assert!((agg.avg_usage - 0.3).abs() < 1e-12, "got {}", agg.avg_usage);
+    assert_eq!((agg.running, agg.waiting, agg.total), (7, 2, 9));
+    let row_mean = mean(rows.iter().map(|&(_, u, _, _)| u));
+    assert!((agg.avg_usage - 0.4).abs() < 1e-12, "got {}", agg.avg_usage);
+    assert!((agg.avg_usage - row_mean).abs() < 1e-12);
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -160,8 +181,8 @@ fn reference_rank_entries(
         let f = RankFigures::of(load, cap(load.dp_rank));
         running = running.saturating_add(f.running);
         waiting = waiting.saturating_add(f.waiting);
-        if load.token_usage.is_finite() {
-            usage_sum += load.token_usage;
+        if f.usage.is_finite() {
+            usage_sum += f.usage;
             usage_count += 1;
         }
         seen.push(f.dp_rank);
@@ -279,40 +300,43 @@ fn rank_entries_matches_reference_across_edge_cases_and_large_rank_counts() {
         );
     }
 
-    // Large 512-rank multi-rank poll with partial missing ranks & reversed snapshot order.
+    // Large 512-rank multi-rank polls: both already-sorted (sort-skip fast path) and reversed.
     let large_ranks: Vec<i32> = (0..512).collect();
-    let large_snap: Vec<SchedulerLoadSnapshot> = (0..512)
-        .rev()
+    let large_sorted: Vec<SchedulerLoadSnapshot> = (0..512)
         .filter(|r| r % 5 != 0)
         .map(|r| snapshot_row(r, r % 7, r % 3, f64::from(r % 10) / 10.0))
         .collect();
-    let (exp_rows, exp_agg) = reference_rank_entries(&large_snap, &large_ranks, None);
-    let (got_rows, got_agg) = rank_entries(
-        large_snap,
-        |r| (r + 1) * 100,
-        &large_ranks,
-        None,
-        |_, f| Row {
-            rank: f.dp_rank,
-            running: f.running,
-            waiting: f.waiting,
-            cap: f.max_total_num_tokens,
-            usage: f.usage,
-            placeholder: false,
-        },
-        |r, cap| Row {
-            rank: r,
-            running: 0,
-            waiting: 0,
-            cap,
-            usage: 0.0,
-            placeholder: true,
-        },
-    );
-    assert_eq!(got_rows, exp_rows);
-    assert_eq!(
-        (got_agg.running, got_agg.waiting, got_agg.total),
-        (exp_agg.0, exp_agg.1, exp_agg.2)
-    );
-    assert!((got_agg.avg_usage - exp_agg.3).abs() < 1e-12);
+    let mut large_reversed = large_sorted.clone();
+    large_reversed.reverse();
+    for large_snap in [large_sorted, large_reversed] {
+        let (exp_rows, exp_agg) = reference_rank_entries(&large_snap, &large_ranks, None);
+        let (got_rows, got_agg) = rank_entries(
+            large_snap,
+            |r| (r + 1) * 100,
+            &large_ranks,
+            None,
+            |_, f| Row {
+                rank: f.dp_rank,
+                running: f.running,
+                waiting: f.waiting,
+                cap: f.max_total_num_tokens,
+                usage: f.usage,
+                placeholder: false,
+            },
+            |r, cap| Row {
+                rank: r,
+                running: 0,
+                waiting: 0,
+                cap,
+                usage: 0.0,
+                placeholder: true,
+            },
+        );
+        assert_eq!(got_rows, exp_rows);
+        assert_eq!(
+            (got_agg.running, got_agg.waiting, got_agg.total),
+            (exp_agg.0, exp_agg.1, exp_agg.2)
+        );
+        assert!((got_agg.avg_usage - exp_agg.3).abs() < 1e-12);
+    }
 }
