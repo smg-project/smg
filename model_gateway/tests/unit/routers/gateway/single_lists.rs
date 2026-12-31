@@ -300,6 +300,7 @@ async fn only_registered_regular_routers_hand_their_lists_and_aliases_hand_none(
         "gRPC Regular",
         Err("init failed".to_owned()),
     );
+    assert!(gateway.single_lists().hands_pools());
     gateway.hand_lists();
     for _ in 0..8 {
         tokio::task::yield_now().await;
@@ -327,6 +328,7 @@ async fn only_registered_regular_routers_hand_their_lists_and_aliases_hand_none(
     // pools and withhold ambiguous models served by both transports.
     let grpc_only = Gateway::new(Arc::clone(&registry));
     grpc_only.register_router(router_ids::GRPC_REGULAR, Arc::new(StubRouter));
+    assert!(grpc_only.single_lists().hands_pools());
     let snap = registry.get_canonical_routing_snapshot(MODEL);
     let mut handed = Vec::new();
     grpc_only
@@ -345,6 +347,7 @@ async fn only_registered_regular_routers_hand_their_lists_and_aliases_hand_none(
     let both = Gateway::new(Arc::clone(&registry));
     both.register_router(router_ids::HTTP_REGULAR, Arc::new(StubRouter));
     both.register_router(router_ids::GRPC_REGULAR, Arc::new(StubRouter));
+    assert!(both.single_lists().hands_pools());
     both.single_lists().pools_of(MODEL, &mut |phase, _| {
         panic!("mixed model handed {phase:?}")
     });
@@ -386,8 +389,25 @@ async fn only_registered_regular_routers_hand_their_lists_and_aliases_hand_none(
     ] {
         let only = Gateway::new(Arc::clone(&registry));
         only.register_router(router.clone(), Arc::new(StubRouter));
+        assert!(
+            !only.single_lists().hands_pools(),
+            "{router:?} hands no pools"
+        );
         only.single_lists()
             .pools_of(MODEL, &mut |phase, _| panic!("{router:?} handed {phase:?}"));
+    }
+
+    for regular in [router_ids::HTTP_REGULAR, router_ids::GRPC_REGULAR] {
+        let with_pd = Gateway::new(Arc::clone(&registry));
+        with_pd.register_router(regular.clone(), Arc::new(StubRouter));
+        with_pd.register_router(router_ids::HTTP_PD, Arc::new(StubRouter));
+        assert!(
+            !with_pd.single_lists().hands_pools(),
+            "{regular:?} alongside HTTP_PD hands no pools"
+        );
+        with_pd.single_lists().pools_of(MODEL, &mut |phase, _| {
+            panic!("{regular:?}+HTTP_PD handed {phase:?}")
+        });
     }
 
     // Alias takeover: `m` loses its canonical workers and another model claims `m` as an alias.
