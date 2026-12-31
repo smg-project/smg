@@ -40,18 +40,37 @@ fn load_state(template: &str, lower: bool) -> ChatTemplateState {
     .unwrap_or_else(|e| panic!("template failed to load (lower={lower}): {e}\n{template}"))
 }
 
-/// Loads `template` with slice lowering enabled and disabled, verifies that the compiled source
-/// equals the proposed rewrite (when `expect_rewritten`) or matches the unlowered source (when
-/// `!expect_rewritten`), and returns those exact states so renders cannot silently hit a fallback.
+/// Loads `template` with slice lowering enabled and disabled, verifies independently of the
+/// rewriter that the compiled source wraps exactly `expected_slices` with `(<slice> | list)` (or
+/// adds no `| list)` wraps when `expected_slices` is empty) AND equals the proposed rewrite, and
+/// returns those exact states so renders cannot silently hit a fallback.
 fn load_verified_state(
     name: &str,
     template: &str,
-    expect_rewritten: bool,
+    expected_slices: &[&str],
 ) -> (ChatTemplateState, ChatTemplateState) {
     let state_on = load_state(template, true);
     let state_off = load_state(template, false);
     let compiled_on = compiled_source(&state_on);
     let compiled_off = compiled_source(&state_off);
+    let expect_rewritten = !expected_slices.is_empty();
+
+    assert_eq!(
+        compiled_on.matches("| list)").count(),
+        compiled_off.matches("| list)").count() + expected_slices.len(),
+        "{name}: compiled template must add exactly {} `| list)` materialization wrap(s)\ncompiled: {compiled_on}",
+        expected_slices.len()
+    );
+    for &slice in expected_slices {
+        let expected_added = expected_slices.iter().filter(|&&s| s == slice).count();
+        let wrapped = format!("({slice} | list)");
+        assert_eq!(
+            compiled_on.matches(&wrapped).count(),
+            compiled_off.matches(&wrapped).count() + expected_added,
+            "{name}: compiled template must materialize `{slice}` as `{wrapped}`\ncompiled: {compiled_on}"
+        );
+    }
+
     let proposal = materialize_indexed_slices(&compiled_off);
     assert_eq!(
         proposal.is_some(),
@@ -76,6 +95,60 @@ fn load_verified_state(
     (state_on, state_off)
 }
 
+/// Renders `state_on` and `state_off` with `render_captured` and asserts that the bound variable
+/// `var_name` is a materialized sequence (`ValueKind::Seq`) when lowered versus a lazy slice
+/// (`ValueKind::Iterable`) when unlowered.
+fn assert_bound_var_materialized(
+    name: &str,
+    state_on: &ChatTemplateState,
+    state_off: &ChatTemplateState,
+    var_name: &str,
+    messages: &[serde_json::Value],
+) {
+    let ctx_msgs: Vec<Value> = messages.iter().map(json_to_value).collect();
+    let cap_on = state_on
+        .env
+        .as_ref()
+        .unwrap()
+        .get_template("chat")
+        .unwrap()
+        .render_captured(minijinja::context!(messages => ctx_msgs.clone()))
+        .unwrap_or_else(|e| panic!("{name}: lowered render_captured failed: {e}"));
+    let cap_off = state_off
+        .env
+        .as_ref()
+        .unwrap()
+        .get_template("chat")
+        .unwrap()
+        .render_captured(minijinja::context!(messages => ctx_msgs))
+        .unwrap_or_else(|e| panic!("{name}: unlowered render_captured failed: {e}"));
+    assert_eq!(
+        cap_on.output(),
+        cap_off.output(),
+        "{name}: render_captured parity"
+    );
+    let val_on = cap_on
+        .state()
+        .lookup(var_name)
+        .unwrap_or_else(|| panic!("{name}: lowered state missing binding `{var_name}`"));
+    let val_off = cap_off
+        .state()
+        .lookup(var_name)
+        .unwrap_or_else(|| panic!("{name}: unlowered state missing binding `{var_name}`"));
+    assert_eq!(
+        val_off.kind(),
+        ValueKind::Iterable,
+        "{name}: unlowered `{var_name}` should be a lazy Iterable, got {:?}",
+        val_off.kind()
+    );
+    assert_eq!(
+        val_on.kind(),
+        ValueKind::Seq,
+        "{name}: lowered `{var_name}` must be a materialized Seq, got {:?}",
+        val_on.kind()
+    );
+}
+
 #[test]
 fn slice_look_alikes_match_unlowered_bytes_and_errors() {
     let msgs = vec![
@@ -86,85 +159,85 @@ fn slice_look_alikes_match_unlowered_bytes_and_errors() {
         json!({"role": "user", "content": "u2"}),
     ];
 
-    // (name, template, expected_rewritten)
-    let cases: &[(&str, &str, bool)] = &[
-        ("01_string_sliced", "{%- set spare = messages[:1] -%}{%- set s = 'abcdef' -%}{%- set v = s[1:] -%}{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}", false),
-        ("02_mapping_items_sliced", "{%- set spare = messages[:1] -%}{%- set m = {'a': 1, 'b': 2, 'c': 3} -%}{%- set v = (m.items() | list)[1:] -%}{%- for i in range(v | length) -%}{{ v[i][0] }}{%- endfor -%}", false),
-        ("03_mapping_items_direct_slice", "{%- set spare = messages[:1] -%}{%- set m = {'a': 1, 'b': 2} -%}{%- set v = m.items()[1:] -%}{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}", false),
-        ("04_undefined_sliced", "{%- set spare = messages[:1] -%}{%- set v = missing_var[1:] -%}{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}", false),
-        ("05_messages_rebound_str", "{%- set messages = 'abcdef' -%}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}", false),
-        ("06_messages_rebound_list", "{%- set messages = [1, 2, 3] -%}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}", false),
-        ("07_messages_for_shadow", "{%- for messages in ['abc'] -%}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}{%- endfor -%}", false),
-        ("08_messages_macro_param", "{%- macro f(messages) -%}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}{%- endmacro -%}{{ f('xyz') }}", false),
-        ("09_messages_rebound_in_macro", "{%- macro f() -%}{%- set messages = 'xyz' -%}{{ messages[1:] }}{%- endmacro -%}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ f() }}", false),
-        ("10_messages_with_shadow", "{%- with messages = 'abcd' -%}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}{%- endwith -%}", false),
-        ("11_messages_setblock_shadow", "{%- set messages -%}abcd{%- endset -%}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}", false),
-        ("12_target_is_sequence", "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ v is sequence }}", false),
-        ("13_target_is_iterable", "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ v is iterable }}", false),
-        ("14_target_is_string", "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ v is string }}", false),
-        ("15_target_printed", "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ v }}", false),
-        ("16_target_compared_list_lit", "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ v == [] }}", false),
-        ("17_target_compared_messages", "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ v == messages }}", false),
-        ("18_target_concat", "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ (v + []) | length }}", false),
-        ("19_target_filter_tojson", "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ v | tojson }}", false),
-        ("20_target_filter_first", "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ v | first }}", false),
-        ("21_target_passed_to_macro", "{%- macro m(x) -%}{{ x is sequence }}{%- endmacro -%}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ m(v) }}", false),
-        ("22_target_stored_in_ns", "{%- set ns = namespace(x=none) -%}{%- set v = messages[1:] -%}{%- set ns.x = v -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ ns.x is sequence }}", false),
-        ("23_slice_of_slice", "{%- set v = messages[1:] -%}{%- set w = v[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ w | length }}", false),
-        ("24_step_slice", "{%- set v = messages[1::2] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
-        ("25_zero_step_error", "{%- set v = messages[::0] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
-        ("26_negative_start_bound", "{%- set v = messages[-2:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
-        ("27_negative_stop_bound", "{%- set v = messages[:-1] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
-        ("28_undefined_bound", "{%- set v = messages[undef_b:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
-        ("29_single_pass_only", "{%- set v = messages[1:] -%}{%- for m in v -%}{{ m['role'] }}{%- endfor -%}", false),
-        ("30_reassigned_in_macro", "{%- macro f() -%}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- endmacro -%}{{ f() }}", false),
-        ("31_debug_direct_call", "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ debug() }}", false),
-        ("32_debug_aliased_call", "{%- set v = messages[1:] -%}{%- set f = debug -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ f() }}", false),
-        ("33_debug_as_macro_arg", "{%- macro m(fn) -%}{{ fn() }}{%- endmacro -%}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ m(debug) }}", false),
-        ("34_debug_in_for_iter", "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- for x in debug -%}{{ x }}{%- endfor -%}", false),
-        ("35_debug_rebound", "{%- set debug = 1 -%}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
+    // (name, template, expected_materialized_slices)
+    let cases: &[(&str, &str, &[&str])] = &[
+        ("01_string_sliced", "{%- set spare = messages[:1] -%}{%- set s = 'abcdef' -%}{%- set v = s[1:] -%}{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}", &[]),
+        ("02_mapping_items_sliced", "{%- set spare = messages[:1] -%}{%- set m = {'a': 1, 'b': 2, 'c': 3} -%}{%- set v = (m.items() | list)[1:] -%}{%- for i in range(v | length) -%}{{ v[i][0] }}{%- endfor -%}", &[]),
+        ("03_mapping_items_direct_slice", "{%- set spare = messages[:1] -%}{%- set m = {'a': 1, 'b': 2} -%}{%- set v = m.items()[1:] -%}{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}", &[]),
+        ("04_undefined_sliced", "{%- set spare = messages[:1] -%}{%- set v = missing_var[1:] -%}{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}", &[]),
+        ("05_messages_rebound_str", "{%- set messages = 'abcdef' -%}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}", &[]),
+        ("06_messages_rebound_list", "{%- set messages = [1, 2, 3] -%}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}", &[]),
+        ("07_messages_for_shadow", "{%- for messages in ['abc'] -%}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}{%- endfor -%}", &[]),
+        ("08_messages_macro_param", "{%- macro f(messages) -%}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}{%- endmacro -%}{{ f('xyz') }}", &[]),
+        ("09_messages_rebound_in_macro", "{%- macro f() -%}{%- set messages = 'xyz' -%}{{ messages[1:] }}{%- endmacro -%}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ f() }}", &[]),
+        ("10_messages_with_shadow", "{%- with messages = 'abcd' -%}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}{%- endwith -%}", &[]),
+        ("11_messages_setblock_shadow", "{%- set messages -%}abcd{%- endset -%}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}", &[]),
+        ("12_target_is_sequence", "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ v is sequence }}", &[]),
+        ("13_target_is_iterable", "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ v is iterable }}", &[]),
+        ("14_target_is_string", "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ v is string }}", &[]),
+        ("15_target_printed", "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ v }}", &[]),
+        ("16_target_compared_list_lit", "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ v == [] }}", &[]),
+        ("17_target_compared_messages", "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ v == messages }}", &[]),
+        ("18_target_concat", "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ (v + []) | length }}", &[]),
+        ("19_target_filter_tojson", "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ v | tojson }}", &[]),
+        ("20_target_filter_first", "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ v | first }}", &[]),
+        ("21_target_passed_to_macro", "{%- macro m(x) -%}{{ x is sequence }}{%- endmacro -%}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ m(v) }}", &[]),
+        ("22_target_stored_in_ns", "{%- set ns = namespace(x=none) -%}{%- set v = messages[1:] -%}{%- set ns.x = v -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ ns.x is sequence }}", &[]),
+        ("23_slice_of_slice", "{%- set v = messages[1:] -%}{%- set w = v[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ w | length }}", &[]),
+        ("24_step_slice", "{%- set v = messages[1::2] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", &[]),
+        ("25_zero_step_error", "{%- set v = messages[::0] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", &[]),
+        ("26_negative_start_bound", "{%- set v = messages[-2:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", &[]),
+        ("27_negative_stop_bound", "{%- set v = messages[:-1] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", &[]),
+        ("28_undefined_bound", "{%- set v = messages[undef_b:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", &[]),
+        ("29_single_pass_only", "{%- set v = messages[1:] -%}{%- for m in v -%}{{ m['role'] }}{%- endfor -%}", &[]),
+        ("30_reassigned_in_macro", "{%- macro f() -%}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- endmacro -%}{{ f() }}", &[]),
+        ("31_debug_direct_call", "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ debug() }}", &[]),
+        ("32_debug_aliased_call", "{%- set v = messages[1:] -%}{%- set f = debug -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ f() }}", &[]),
+        ("33_debug_as_macro_arg", "{%- macro m(fn) -%}{{ fn() }}{%- endmacro -%}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ m(debug) }}", &[]),
+        ("34_debug_in_for_iter", "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- for x in debug -%}{{ x }}{%- endfor -%}", &[]),
+        ("35_debug_rebound", "{%- set debug = 1 -%}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", &[]),
         // --- Valid rewrites ---
-        ("36_valid_tail_slice_len_before_after", "{%- set v = messages[1:] -%}{{ v | length }}|{%- for i in range(v | length) -%}{{ v[i]['role'] }},{%- endfor -%}|{{ v | length }}", true),
-        ("37_valid_bounded_slice", "{%- set v = messages[1:4] -%}{%- for i in range(v | length) -%}{{ v[i]['content'] }}{%- endfor -%}", true),
-        ("38_valid_spaced_slice", "{%- set v = messages [ 1 : ] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", true),
-        ("39_valid_conditional_alias", "{%- set v = messages -%}{%- if messages[0]['role'] == 'system' -%}{%- set v = messages[1:] -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ v[-1]['content'] }}|{%- for m in v -%}{{ m['role'] }}{%- endfor -%}", true),
-        ("40_unindexed_slice_overwritten_before_loop", "{%- set v = messages[1:] -%}{%- for m in v -%}{{ m['role'] }}{%- endfor -%}{%- set v = messages -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
-        ("41_same_name_sibling_arms_both_slices_refused", "{%- if messages[0]['role'] == 'system' -%}{%- set v = messages[1:] -%}{%- else -%}{%- set v = messages[0:2] -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
-        ("42_indexed_slice_then_reassigned_to_messages", "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- set v = messages -%}|{{ v | length }}", false),
-        ("43_read_in_true_arm_reassign_in_false_arm", "{%- set v = messages[1:] -%}{%- if true -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- else -%}{%- set v = messages -%}{%- endif -%}", false),
-        ("44_reassign_in_true_arm_read_in_false_arm", "{%- set v = messages[1:] -%}{%- if false -%}{%- set v = messages -%}{%- else -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- endif -%}", false),
-        ("45_slice_in_true_arm_read_only_in_false_arm", "{%- set v = messages -%}{%- if add_generation_prompt -%}{%- set v = messages[1:] -%}{%- else -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- endif -%}", true),
-        ("46_slice_created_and_killed_in_true_arm_before_loop", "{%- set v = messages -%}{%- if true -%}{%- set v = messages[1:] -%}{%- set v = messages -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
-        ("47_slice_created_and_killed_in_false_arm_before_loop", "{%- set v = messages -%}{%- if false -%}{%- else -%}{%- set v = messages[1:] -%}{%- set v = messages -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
-        ("48_reassign_in_both_arms_before_loop", "{%- set v = messages[1:] -%}{%- if true -%}{%- set v = messages -%}{%- else -%}{%- set v = messages -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
-        ("49_for_body_set_does_not_rebind_outer_and_refuses", "{%- set v = messages[1:] -%}{%- for _ in [0] -%}{%- set v = messages -%}{%- endfor -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
-        ("50_macro_body_set_does_not_rebind_outer_and_refuses", "{%- set v = messages[1:] -%}{%- macro m() -%}{%- set v = messages -%}{%- endmacro -%}{{ m() }}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
-        ("51_const_subscript_inside_loop_not_rewritten", "{%- set v = messages[1:] -%}{%- for m in v -%}{{ v[0]['role'] }}{%- endfor -%}", false),
-        ("52_for_body_set_inside_reading_loop_refused", "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- set v = messages -%}{%- endfor -%}", false),
-        ("53_macro_body_set_after_reading_loop_refused", "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- macro m() -%}{%- set v = messages -%}{%- endmacro -%}{{ m() }}", false),
-        ("54_valid_if_true_slice_else_messages", "{%- if messages[0]['role'] == 'system' -%}{%- set v = messages[1:] -%}{%- else -%}{%- set v = messages -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", true),
-        ("55_valid_if_elif_else_chain", "{%- if messages[0]['role'] == 'system' -%}{%- set v = messages[1:] -%}{%- elif messages[0]['role'] == 'tool' -%}{%- set w = messages[2:] -%}{%- else -%}{%- set v = messages -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", true),
-        ("56_nested_if_after_intermediate_slice_refuses_middle", "{%- if false -%}{%- set a = messages[1:] -%}{%- else -%}{%- set b = messages[2:] -%}{%- if true -%}{%- set c = messages[1:] -%}{%- else -%}{%- set b = messages -%}{%- endif -%}{%- endif -%}{%- for i in range(b | length) -%}{{ b[i]['role'] }}{%- endfor -%}", false),
-        ("57_macro_defined_before_set_indexes_slice", "{%- macro t() -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- endmacro -%}{%- set v = messages[1:] -%}{{ t() }}", true),
-        ("58_overwrite_under_if_true_refused", "{%- set v = messages[1:] -%}{%- if true -%}{%- set v = messages -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
-        ("59_default_slice_reset_in_else_refused", "{%- set v = messages[1:] -%}{%- if messages[0]['role'] == 'system' -%}{%- else -%}{%- set v = messages -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
-        ("60_default_slice_reset_in_if_mirror_refused", "{%- set v = messages[1:] -%}{%- if messages[0]['role'] != 'system' -%}{%- set v = messages -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
-        ("61_for_body_set_before_slice_refused", "{%- for _ in [0] -%}{%- set v = messages -%}{%- endfor -%}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
-        ("62_macro_body_set_before_slice_refused", "{%- macro m() -%}{%- set v = messages -%}{%- endmacro -%}{{ m() }}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
-        ("63_post_if_set_messages_after_true_arm_slice_refused", "{%- if messages[0]['role'] == 'system' -%}{%- set v = messages[1:] -%}{%- endif -%}{%- set v = messages -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
-        ("64_post_if_else_empty_set_messages_after_slice_refused", "{%- if messages[0]['role'] == 'system' -%}{%- set v = messages[1:] -%}{%- else -%}{%- endif -%}{%- set v = messages -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
-        ("65_valid_parenthesized_messages_receiver", "{%- set v = (messages)[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", true),
-        ("66_parenthesized_non_slice_index_refused", "{%- set v = (messages) [0] -%}{{ {'k': 1} }}", false),
-        ("67_indexed_read_before_slice_binding_refused", "{%- set v = messages -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- set v = messages[1:] -%}{%- for m in v -%}{{ m['role'] }}{%- endfor -%}", false),
-        ("68_valid_slice_binding_before_indexed_read_mirror", "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- for m in v -%}{{ m['role'] }}{%- endfor -%}", true),
-        ("69_nested_if_after_intervening_slice_loses_outer_false_arm_refused", "{%- if messages[0]['role'] == 'system' -%}{%- set v = messages[1:] -%}{%- else -%}{%- set w = messages[:1] -%}{%- if true -%}{%- set x = messages[2:] -%}{%- else -%}{%- set v = messages -%}{%- endif -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
-        ("70_paren_slice_in_true_arm_read_only_in_false_arm", "{%- set v = messages -%}{%- if add_generation_prompt -%}{%- set v = (messages)[1:] -%}{%- else -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- endif -%}", true),
+        ("36_valid_tail_slice_len_before_after", "{%- set v = messages[1:] -%}{{ v | length }}|{%- for i in range(v | length) -%}{{ v[i]['role'] }},{%- endfor -%}|{{ v | length }}", &["messages[1:]"]),
+        ("37_valid_bounded_slice", "{%- set v = messages[1:4] -%}{%- for i in range(v | length) -%}{{ v[i]['content'] }}{%- endfor -%}", &["messages[1:4]"]),
+        ("38_valid_spaced_slice", "{%- set v = messages [ 1 : ] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", &["messages [ 1 : ]"]),
+        ("39_valid_conditional_alias", "{%- set v = messages -%}{%- if messages[0]['role'] == 'system' -%}{%- set v = messages[1:] -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ v[-1]['content'] }}|{%- for m in v -%}{{ m['role'] }}{%- endfor -%}", &["messages[1:]"]),
+        ("40_unindexed_slice_overwritten_before_loop", "{%- set v = messages[1:] -%}{%- for m in v -%}{{ m['role'] }}{%- endfor -%}{%- set v = messages -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", &[]),
+        ("41_same_name_sibling_arms_both_slices_refused", "{%- if messages[0]['role'] == 'system' -%}{%- set v = messages[1:] -%}{%- else -%}{%- set v = messages[0:2] -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", &[]),
+        ("42_indexed_slice_then_reassigned_to_messages", "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- set v = messages -%}|{{ v | length }}", &[]),
+        ("43_read_in_true_arm_reassign_in_false_arm", "{%- set v = messages[1:] -%}{%- if true -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- else -%}{%- set v = messages -%}{%- endif -%}", &[]),
+        ("44_reassign_in_true_arm_read_in_false_arm", "{%- set v = messages[1:] -%}{%- if false -%}{%- set v = messages -%}{%- else -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- endif -%}", &[]),
+        ("45_slice_in_true_arm_read_only_in_false_arm", "{%- set v = messages -%}{%- if add_generation_prompt -%}{%- set v = messages[1:] -%}{%- else -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- endif -%}", &["messages[1:]"]),
+        ("46_slice_created_and_killed_in_true_arm_before_loop", "{%- set v = messages -%}{%- if true -%}{%- set v = messages[1:] -%}{%- set v = messages -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", &[]),
+        ("47_slice_created_and_killed_in_false_arm_before_loop", "{%- set v = messages -%}{%- if false -%}{%- else -%}{%- set v = messages[1:] -%}{%- set v = messages -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", &[]),
+        ("48_reassign_in_both_arms_before_loop", "{%- set v = messages[1:] -%}{%- if true -%}{%- set v = messages -%}{%- else -%}{%- set v = messages -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", &[]),
+        ("49_for_body_set_does_not_rebind_outer_and_refuses", "{%- set v = messages[1:] -%}{%- for _ in [0] -%}{%- set v = messages -%}{%- endfor -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", &[]),
+        ("50_macro_body_set_does_not_rebind_outer_and_refuses", "{%- set v = messages[1:] -%}{%- macro m() -%}{%- set v = messages -%}{%- endmacro -%}{{ m() }}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", &[]),
+        ("51_const_subscript_inside_loop_not_rewritten", "{%- set v = messages[1:] -%}{%- for m in v -%}{{ v[0]['role'] }}{%- endfor -%}", &[]),
+        ("52_for_body_set_inside_reading_loop_refused", "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- set v = messages -%}{%- endfor -%}", &[]),
+        ("53_macro_body_set_after_reading_loop_refused", "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- macro m() -%}{%- set v = messages -%}{%- endmacro -%}{{ m() }}", &[]),
+        ("54_valid_if_true_slice_else_messages", "{%- if messages[0]['role'] == 'system' -%}{%- set v = messages[1:] -%}{%- else -%}{%- set v = messages -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", &["messages[1:]"]),
+        ("55_valid_if_elif_else_chain", "{%- if messages[0]['role'] == 'system' -%}{%- set v = messages[1:] -%}{%- elif messages[0]['role'] == 'tool' -%}{%- set w = messages[2:] -%}{%- else -%}{%- set v = messages -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", &["messages[1:]"]),
+        ("56_nested_if_after_intermediate_slice_refuses_middle", "{%- if false -%}{%- set a = messages[1:] -%}{%- else -%}{%- set b = messages[2:] -%}{%- if true -%}{%- set c = messages[1:] -%}{%- else -%}{%- set b = messages -%}{%- endif -%}{%- endif -%}{%- for i in range(b | length) -%}{{ b[i]['role'] }}{%- endfor -%}", &[]),
+        ("57_macro_defined_before_set_indexes_slice", "{%- macro t() -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- endmacro -%}{%- set v = messages[1:] -%}{{ t() }}", &["messages[1:]"]),
+        ("58_overwrite_under_if_true_refused", "{%- set v = messages[1:] -%}{%- if true -%}{%- set v = messages -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", &[]),
+        ("59_default_slice_reset_in_else_refused", "{%- set v = messages[1:] -%}{%- if messages[0]['role'] == 'system' -%}{%- else -%}{%- set v = messages -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", &[]),
+        ("60_default_slice_reset_in_if_mirror_refused", "{%- set v = messages[1:] -%}{%- if messages[0]['role'] != 'system' -%}{%- set v = messages -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", &[]),
+        ("61_for_body_set_before_slice_refused", "{%- for _ in [0] -%}{%- set v = messages -%}{%- endfor -%}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", &[]),
+        ("62_macro_body_set_before_slice_refused", "{%- macro m() -%}{%- set v = messages -%}{%- endmacro -%}{{ m() }}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", &[]),
+        ("63_post_if_set_messages_after_true_arm_slice_refused", "{%- if messages[0]['role'] == 'system' -%}{%- set v = messages[1:] -%}{%- endif -%}{%- set v = messages -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", &[]),
+        ("64_post_if_else_empty_set_messages_after_slice_refused", "{%- if messages[0]['role'] == 'system' -%}{%- set v = messages[1:] -%}{%- else -%}{%- endif -%}{%- set v = messages -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", &[]),
+        ("65_valid_parenthesized_messages_receiver", "{%- set v = (messages)[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", &["(messages)[1:]"]),
+        ("66_parenthesized_non_slice_index_refused", "{%- set v = (messages) [0] -%}{{ {'k': 1} }}", &[]),
+        ("67_indexed_read_before_slice_binding_refused", "{%- set v = messages -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- set v = messages[1:] -%}{%- for m in v -%}{{ m['role'] }}{%- endfor -%}", &[]),
+        ("68_valid_slice_binding_before_indexed_read_mirror", "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- for m in v -%}{{ m['role'] }}{%- endfor -%}", &["messages[1:]"]),
+        ("69_nested_if_after_intervening_slice_loses_outer_false_arm_refused", "{%- if messages[0]['role'] == 'system' -%}{%- set v = messages[1:] -%}{%- else -%}{%- set w = messages[:1] -%}{%- if true -%}{%- set x = messages[2:] -%}{%- else -%}{%- set v = messages -%}{%- endif -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", &[]),
+        ("70_paren_slice_in_true_arm_read_only_in_false_arm", "{%- set v = messages -%}{%- if add_generation_prompt -%}{%- set v = (messages)[1:] -%}{%- else -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- endif -%}", &["(messages)[1:]"]),
     ];
 
     let (mut rewritten_ok, mut untouched_ok) = (0usize, 0usize);
-    for &(name, tmpl, expect_rewritten) in cases {
+    for &(name, tmpl, expected_slices) in cases {
         assert_parses(name, tmpl);
-        let (state_on, state_off) = load_verified_state(name, tmpl, expect_rewritten);
+        let (state_on, state_off) = load_verified_state(name, tmpl, expected_slices);
         let got = state_on
             .apply(&msgs, ChatTemplateParams::default())
             .map_err(|e| e.to_string());
@@ -172,14 +245,20 @@ fn slice_look_alikes_match_unlowered_bytes_and_errors() {
             .apply(&msgs, ChatTemplateParams::default())
             .map_err(|e| e.to_string());
         assert_eq!(got, want, "parity mismatch on {name}");
-        if expect_rewritten {
+        if expected_slices.is_empty() {
+            untouched_ok += 1;
+        } else {
             assert!(
                 got.is_ok(),
                 "{name}: rewritten case must render Ok: {got:?}"
             );
+            if matches!(
+                name,
+                "36_valid_tail_slice_len_before_after" | "37_valid_bounded_slice"
+            ) {
+                assert_bound_var_materialized(name, &state_on, &state_off, "v", &msgs);
+            }
             rewritten_ok += 1;
-        } else {
-            untouched_ok += 1;
         }
     }
     assert_eq!((rewritten_ok, untouched_ok), (11, 59));
@@ -360,7 +439,7 @@ fn slice_look_alikes_match_unlowered_bytes_and_errors() {
     // Normalized `{% generation %}` blocks become `{% if true %}` before lowering and must stay
     // unrewritten when they overwrite an earlier slice so no dead list is built.
     let gen_overwrite = "{%- set v = messages[1:] -%}{%- generation -%}{%- set v = messages -%}{%- endgeneration -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}";
-    let (gen_state, gen_off) = load_verified_state("gen_overwrite", gen_overwrite, false);
+    let (gen_state, gen_off) = load_verified_state("gen_overwrite", gen_overwrite, &[]);
     assert!(
         gen_state.original_source.is_none(),
         "generation-block overwrite must leave template unrewritten"
@@ -373,13 +452,8 @@ fn slice_look_alikes_match_unlowered_bytes_and_errors() {
     assert_eq!(gen_got, "systemusertoolassistantuser");
 
     // Confirm `macro` defined before `set` compiles with `(messages[1:] | list)` and renders roles.
-    let (pre_macro_name, pre_macro, _) = cases[56];
-    let (pre_macro_state, _) = load_verified_state(pre_macro_name, pre_macro, true);
-    assert!(
-        compiled_source(&pre_macro_state).contains("(messages[1:] | list)"),
-        "pre-set macro must compile with rewrite: {}",
-        compiled_source(&pre_macro_state)
-    );
+    let (pre_macro_name, pre_macro, pre_macro_slices) = cases[56];
+    let (pre_macro_state, _) = load_verified_state(pre_macro_name, pre_macro, pre_macro_slices);
     assert_eq!(
         pre_macro_state
             .apply(&msgs, ChatTemplateParams::default())
@@ -472,7 +546,14 @@ fn all_2016_slice_template_combinations_match_unlowered() {
                     let label = format!("slice_grid#{total}");
                     assert_parses(&label, &buf);
                     let expect_rewritten = expected_grid_rewrite(prefix, bound, loop_body, tail);
-                    let (state_on, state_off) = load_verified_state(&label, &buf, expect_rewritten);
+                    let slice_expr = format!("messages[{bound}]");
+                    let slice_ref = slice_expr.as_str();
+                    let expected_slices: &[&str] = if expect_rewritten {
+                        std::slice::from_ref(&slice_ref)
+                    } else {
+                        &[]
+                    };
+                    let (state_on, state_off) = load_verified_state(&label, &buf, expected_slices);
                     if expect_rewritten {
                         rewritten += 1;
                     }
@@ -570,7 +651,7 @@ fn parse_errors_and_think_block_probes_match_unlowered() {
         ("plain", &plain, false, "ua", "ua"),
     ] {
         assert_parses(name, tmpl);
-        let (state_on, state_off) = load_verified_state(name, tmpl, true);
+        let (state_on, state_off) = load_verified_state(name, tmpl, &["messages[1:]"]);
         assert_eq!(
             state_on.prefill_opens_think_block, expect_think,
             "{name}: prefill_opens_think_block expectation"
@@ -594,7 +675,7 @@ fn parse_errors_and_think_block_probes_match_unlowered() {
     let both = "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ '<ctl>' ~ '[' ~ v[i]['role'] ~ ']' }}{%- endfor -%}";
     assert_parses("emit_split_and_slice_lower", both);
     let (mut state, mut unlowered_state) =
-        load_verified_state("emit_split_and_slice_lower", both, true);
+        load_verified_state("emit_split_and_slice_lower", both, &["messages[1:]"]);
     let both_expected_src = compiled_source(&state);
     assert!(
         both_expected_src.contains("__smg_cat")
@@ -691,7 +772,8 @@ fn parse_errors_and_think_block_probes_match_unlowered() {
     // emit_split changes byte offsets (-8 B) before messages[1:]; slice lowering must re-parse emit_src.
     let emit_before_slice = "{{ '<<' ~ 'a' ~ 'b' ~ messages[0]['role'] ~ '>>' }}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}";
     assert_parses("emit_before_slice", emit_before_slice);
-    let (ebs_state, ebs_off) = load_verified_state("emit_before_slice", emit_before_slice, true);
+    let (ebs_state, ebs_off) =
+        load_verified_state("emit_before_slice", emit_before_slice, &["messages[1:]"]);
     assert!(
         compiled_source(&ebs_state).contains("__smg_cat")
             && compiled_source(&ebs_state).contains("(messages[1:] | list)"),
@@ -734,7 +816,7 @@ fn slice_lowering_only_never_registers_emit_split_filter() {
 
     for (label, tmpl, expect_ok) in cases {
         assert_parses(label, &tmpl);
-        let (state_new, state_off) = load_verified_state(label, &tmpl, true);
+        let (state_new, state_off) = load_verified_state(label, &tmpl, &["messages[1:]"]);
         let expected_src = compiled_source(&state_new);
         let unlowered = state_off
             .apply(&msgs, ChatTemplateParams::default())
@@ -820,7 +902,8 @@ fn vendored_minimax_m2_and_three_loop_template_rewrite_and_match_unlowered() {
     let minimax_tmpl = include_str!("../../../tests/fixtures/minimax_m2/chat_template.jinja");
     assert_parses("minimax_m2_fixture", minimax_tmpl);
 
-    let (state, unlowered) = load_verified_state("minimax_m2_fixture", minimax_tmpl, true);
+    let (state, unlowered) =
+        load_verified_state("minimax_m2_fixture", minimax_tmpl, &["messages[1:]"]);
     let compiled = compiled_source(&state);
     assert!(
         compiled.contains("__smg_cat") && compiled.contains("(messages[1:] | list)"),
@@ -875,7 +958,15 @@ fn vendored_minimax_m2_and_three_loop_template_rewrite_and_match_unlowered() {
             [{{ j }}:{{ loop_messages[j]['role'] }}:{{ j == ns.last_user }}]\
         {%- endfor -%}";
     assert_parses("three_loop_gemma_shape", three_loop);
-    let (st3, st3_off) = load_verified_state("three_loop_gemma_shape", three_loop, true);
+    let (st3, st3_off) =
+        load_verified_state("three_loop_gemma_shape", three_loop, &["messages[1:]"]);
+    assert_bound_var_materialized(
+        "three_loop_gemma_shape",
+        &st3,
+        &st3_off,
+        "loop_messages",
+        &tool_conv,
+    );
     assert!(
         compiled_source(&st3).contains("(messages[1:] | list)"),
         "three-loop template must materialize messages[1:]: {}",
@@ -953,7 +1044,12 @@ fn ast_kinds_and_binding_targets_fail_closed() {
     let (mut rewritten, mut untouched) = (0usize, 0usize);
     for (name, tmpl, expect_rewritten) in cases {
         assert_parses(name, tmpl);
-        let (state_on, state_off) = load_verified_state(name, tmpl, *expect_rewritten);
+        let expected_slices: &[&str] = if *expect_rewritten {
+            &["messages[1:]"]
+        } else {
+            &[]
+        };
+        let (state_on, state_off) = load_verified_state(name, tmpl, expected_slices);
         let got = state_on
             .apply(&msgs, ChatTemplateParams::default())
             .map_err(|e| e.to_string());
