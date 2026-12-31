@@ -163,8 +163,16 @@ pub(crate) fn refresh_slot(limits: &LoadLimits, pool: usize, slot: u32) {
         .and_then(Option::as_ref)
         .map(|(load, _)| Arc::clone(load));
     if let Some(load) = load {
-        sizing.refresh_slot(slot, &load);
+        sizing.refresh_slot_in(slot, &load, (limits, pool));
     }
+}
+
+pub(crate) fn summary_evals(limits: &LoadLimits, pool: usize) -> u64 {
+    limits.sizing(pool).expect("sized pool").evals.load(SeqCst)
+}
+
+pub(crate) fn summary_levels(limits: &LoadLimits, pool: usize) -> usize {
+    limits.sizing(pool).expect("sized pool").levels
 }
 
 #[test]
@@ -393,7 +401,7 @@ fn sparse_overflow_drain_visits_only_dirty_pages_after_growth() {
     loads[target].restating.store(1, SeqCst);
     sizing.mark_dirty(target_u32);
     {
-        let _members = sizing.members();
+        let _members = sizing.members(None);
     }
     assert!(loads[target].rejudge.load(SeqCst));
     for (i, page) in pages.iter().enumerate() {
@@ -414,7 +422,7 @@ fn sparse_overflow_drain_visits_only_dirty_pages_after_growth() {
 
     loads[target].restating.store(2, SeqCst);
     {
-        let _members = sizing.members();
+        let _members = sizing.members(None);
     }
     assert!(snapshot_dirty(&sizing).is_empty());
 }

@@ -8,10 +8,12 @@ use std::sync::{
 use arc_swap::ArcSwapOption;
 use parking_lot::{Mutex, MutexGuard};
 
-use super::WorkerLoad;
+use super::{BandEntries, LoadLimits, WorkerLoad};
 
 pub(super) const NO_SLOT: u32 = u32::MAX;
 const PAGE_SLOTS: usize = 4096;
+const LEVELS: usize = BandEntries::LEVELS;
+pub(super) type SlotLoads = [f64; LEVELS];
 
 #[derive(Debug)]
 struct DirtyPage {
@@ -153,6 +155,10 @@ impl Dirty {
             }
         }
     }
+    #[inline(always)]
+    fn has_dirty(&self) -> bool {
+        self.inline.summary.load(SeqCst) != 0 || self.overflowed.load(SeqCst)
+    }
     fn drain(&self, mut visit: impl FnMut(usize)) {
         self.inline.drain(0, &mut visit);
         if self.overflowed.load(SeqCst) && self.overflowed.swap(false, SeqCst) {
@@ -173,9 +179,45 @@ impl Dirty {
 }
 
 #[derive(Debug, Default)]
+struct MinTree(Vec<f64>);
+
+impl MinTree {
+    fn ensure(&mut self, slot: usize) {
+        let old = self.0.len() >> 1;
+        if slot >= old {
+            let cap = (slot + 1).next_power_of_two();
+            let mut nodes = vec![f64::INFINITY; cap * 2];
+            nodes[cap..cap + old].copy_from_slice(&self.0[old..old * 2]);
+            for i in (1..cap).rev() {
+                nodes[i] = nodes[i << 1].min(nodes[(i << 1) | 1]);
+            }
+            self.0 = nodes;
+        }
+    }
+    fn set(&mut self, slot: usize, val: f64) -> Option<f64> {
+        let mut i = (self.0.len() >> 1) + slot;
+        if i >= self.0.len() || self.0[i].to_bits() == val.to_bits() {
+            return None;
+        }
+        let prev = self.0[1];
+        self.0[i] = val;
+        while i > 1 {
+            i >>= 1;
+            let next = self.0[i << 1].min(self.0[(i << 1) | 1]);
+            if self.0[i].to_bits() == next.to_bits() {
+                break;
+            }
+            self.0[i] = next;
+        }
+        (self.0[1].to_bits() != prev.to_bits()).then_some(self.0[1])
+    }
+}
+
+#[derive(Debug, Default)]
 struct Inner {
     members: Vec<Option<(Arc<WorkerLoad>, bool)>>,
     free: Vec<u32>,
+    trees: [MinTree; LEVELS],
 }
 
 pub(super) struct Members<'a> {
@@ -188,17 +230,39 @@ impl Members<'_> {
     }
 }
 
+struct SyncGuard<'a>(&'a AtomicBool);
+impl Drop for SyncGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, SeqCst);
+    }
+}
+
 /// Dense recycled-slot member list with a lock-free paged dirty bitmask.
+/// Exact sized pools also maintain per-level `MinTree` and lock-free `min_load` summaries.
 #[derive(Debug)]
 pub(super) struct Sizing {
     dirty: Dirty,
+    levels: usize,
+    syncing: AtomicBool,
+    min_load: [AtomicU64; LEVELS],
+    #[cfg(test)]
+    evals: AtomicU64,
     inner: Mutex<Inner>,
 }
 
 impl Sizing {
+    #[cfg(test)]
     pub(super) fn new() -> Box<Self> {
+        Self::with_summary(0)
+    }
+    pub(super) fn with_summary(levels: usize) -> Box<Self> {
         Box::new(Self {
             dirty: Dirty::new(),
+            levels: levels.min(LEVELS),
+            syncing: AtomicBool::new(false),
+            min_load: std::array::from_fn(|_| AtomicU64::new(f64::INFINITY.to_bits())),
+            #[cfg(test)]
+            evals: AtomicU64::new(0),
             inner: Mutex::new(Inner::default()),
         })
     }
@@ -212,6 +276,9 @@ impl Sizing {
         let slot = u32::try_from(g.members.len()).unwrap_or(NO_SLOT);
         if slot != NO_SLOT {
             self.dirty.ensure_slot(slot);
+            for t in &mut g.trees[..self.levels] {
+                t.ensure(slot as usize);
+            }
             g.members.push(entry);
         }
         slot
@@ -220,8 +287,10 @@ impl Sizing {
         let (mut g, idx) = (self.inner.lock(), slot as usize);
         let eq = |(cur, _): &(Arc<WorkerLoad>, bool)| Arc::ptr_eq(cur, load);
         if g.members.get(idx).and_then(Option::as_ref).is_some_and(eq) {
+            let _sync = self.begin_sync();
             g.members[idx] = None;
             self.dirty.clear(slot);
+            self.write_slot(&mut g.trees, slot, Some([f64::INFINITY; LEVELS]));
             g.free.push(slot);
         }
     }
@@ -230,10 +299,25 @@ impl Sizing {
     pub(super) fn mark_dirty(&self, slot: u32) {
         self.dirty.mark(slot);
     }
+    fn begin_sync(&self) -> SyncGuard<'_> {
+        self.syncing.store(true, SeqCst);
+        SyncGuard(&self.syncing)
+    }
     pub(super) fn refresh_slot(&self, slot: u32, load: &WorkerLoad) {
         if slot != NO_SLOT {
             self.dirty.clear(slot);
             self.refresh_load(slot, load);
+        }
+    }
+    pub(super) fn refresh_slot_in(&self, slot: u32, load: &WorkerLoad, at: (&LoadLimits, usize)) {
+        if slot == NO_SLOT || self.levels == 0 {
+            return self.refresh_slot(slot, load);
+        }
+        let (mut g, _sync) = (self.inner.lock(), self.begin_sync());
+        self.dirty.clear(slot);
+        let cur = g.members.get(slot as usize).and_then(Option::as_ref);
+        if cur.is_some_and(|(c, _)| std::ptr::eq(Arc::as_ptr(c), load)) {
+            self.write_slot(&mut g.trees, slot, at.0.eval_exact_slot(at.1, load));
         }
     }
     fn refresh_load(&self, slot: u32, load: &WorkerLoad) {
@@ -242,16 +326,43 @@ impl Sizing {
             self.dirty.mark(slot);
         }
     }
-    fn drain_dirty(&self, g: &Inner) {
+    fn write_slot(&self, trees: &mut [MinTree; LEVELS], slot: u32, loads: Option<SlotLoads>) {
+        let loads = loads.unwrap_or_else(|| {
+            self.dirty.mark(slot);
+            [f64::INFINITY; LEVELS]
+        });
+        for (lvl, (&val, tree)) in loads.iter().zip(trees).take(self.levels).enumerate() {
+            if let Some(min) = tree.set(slot as usize, val) {
+                self.min_load[lvl].store(min.to_bits(), SeqCst);
+            }
+        }
+    }
+    fn drain_dirty(&self, g: &mut Inner, at: Option<(&LoadLimits, usize)>) {
+        let _sync = self.begin_sync();
+        let Inner { members, trees, .. } = g;
         self.dirty.drain(|slot| {
-            if let Some((load, _)) = g.members.get(slot).and_then(Option::as_ref) {
-                self.refresh_load(u32::try_from(slot).unwrap_or(NO_SLOT), load);
+            if let Some((load, _)) = members.get(slot).and_then(Option::as_ref) {
+                let s = u32::try_from(slot).unwrap_or(NO_SLOT);
+                if let Some((limits, pool)) = at.filter(|_| self.levels > 0) {
+                    #[cfg(test)]
+                    self.evals.fetch_add(1, SeqCst);
+                    self.write_slot(trees, s, limits.eval_exact_slot(pool, load));
+                } else {
+                    self.refresh_load(s, load);
+                }
             }
         });
     }
-    pub(super) fn members(&self) -> Members<'_> {
-        let guard = self.inner.lock();
-        self.drain_dirty(&guard);
+    pub(super) fn min_load(&self, level: usize, limits: &LoadLimits, pool: usize) -> f64 {
+        // Dekker order with `drain_dirty`: check `dirty` before `syncing` before `min_load`.
+        if self.dirty.has_dirty() || self.syncing.load(SeqCst) {
+            self.drain_dirty(&mut self.inner.lock(), Some((limits, pool)));
+        }
+        f64::from_bits(self.min_load[level].load(SeqCst))
+    }
+    pub(super) fn members(&self, at: Option<(&LoadLimits, usize)>) -> Members<'_> {
+        let mut guard = self.inner.lock();
+        self.drain_dirty(&mut guard, at);
         Members { guard }
     }
 }
