@@ -154,8 +154,6 @@ const MAX_WORDS: usize = 16;
 pub(crate) const DEFAULT_MAX_WORKERS: usize = 256;
 const MAX_PARTIAL: usize = MAX_WORDS * 64;
 const PARTIAL_CAP: usize = 16;
-/// Passes over the cuts of a batch that wait for room. Random batches near the caps take at most 4.
-const MAX_PASSES: usize = 8;
 
 thread_local! {
     /// Never cleared, so a lookup does not zero 8 KB of stack first.
@@ -429,13 +427,11 @@ fn engine_conflicts(stored: &[StoredBlock], engines: &[AtomicU64]) -> usize {
 /// Blocks to remove from one run, in order. An offset less `base` is the block's place in the run.
 #[derive(Clone, Copy)]
 struct Removal<'a> {
-    run: (u32, u32),
+    run: u32,
+    generation: u32,
     base: u32,
     blocks: &'a [u64],
 }
-
-/// A block to remove whose cut a cap had no room for: `((run, generation), place)`.
-type Waiting = ((u32, u32), u32);
 
 /// A place as one word: words sort by run, then by offset, and cheaper than pairs do.
 #[inline]
@@ -904,12 +900,19 @@ impl ChainIndex {
                     .then(|| self.arena.table_compacted(table))
                     .flatten();
                 if let Some(compacted) = compacted {
+                    let result = match self.arena.table_claim(compacted, key, child, generation) {
+                        Claim::Inserted => Ok(None),
+                        Claim::Exists(other, other_generation) => {
+                            Ok(Some((other, other_generation)))
+                        }
+                        Claim::Full | Claim::Changed => Err(AtCap),
+                    };
                     run.children.store(compacted, Ordering::Relaxed);
                     run.end_update();
                     self.arena.free_table(table);
-                } else {
-                    run.end_update();
+                    return result;
                 }
+                run.end_update();
                 return Err(AtCap);
             };
             run.children.store(grown, Ordering::Relaxed);
@@ -1119,8 +1122,8 @@ impl ChainIndex {
     }
 
     /// Readers treat the coverage bit as the truth when both forms are visible, so a worker gains
-    /// its bit before its partial entry goes and gains an entry before its bit goes. `false`, with
-    /// nothing changed, where no partial entry fits.
+    /// its bit before its partial entry goes and gains an entry before its bit goes. `false` where
+    /// no partial entry fits: the bit goes anyway, so the worker then holds nothing of the run.
     /// Callers read `state` and `current` under the run's lock after any split or partials change.
     fn set_holding_known(
         &self,
@@ -1175,9 +1178,7 @@ impl ChainIndex {
                     // worker that holds a prefix: keep the two writes inside one version step.
                     state.run.begin_update();
                     let placed = self.add_partial(state.run, state.partials, worker, cutoff as u32);
-                    if placed {
-                        clear(state.coverage, worker);
-                    }
+                    clear(state.coverage, worker);
                     state.run.end_update();
                     placed
                 }
@@ -2148,8 +2149,8 @@ impl ChainIndex {
         }
     }
 
-    /// `true` where a cap has no room for all of it: the worker still holds blocks that the engine
-    /// dropped, and the caller then forgets every block of the worker.
+    /// `true` where the index forgot blocks the worker still holds; the caller then forgets every
+    /// block of the worker.
     fn apply_removals(&self, worker: u32, mut refs: Vec<u64>) -> bool {
         if refs.is_empty() {
             return false;
@@ -2169,87 +2170,41 @@ impl ChainIndex {
             let blocks = &rest[..=same];
             rest = &tail[same..];
             if run != GONE {
-                // Read before any removal: this batch can free the run and reuse its id.
-                let run = (run, self.slab.run(run).generation());
                 todo.push(Removal {
                     run,
+                    // Read before any removal: this batch can free the run and reuse its id.
+                    generation: self.slab.run(run).generation(),
                     base: 0,
                     blocks,
                 });
             }
         }
-        let (mut freed, mut passes) = (FreedRuns::Empty, 0);
-        loop {
-            let (mut later, mut gave, mut moved) = (Vec::new(), false, false);
-            while let Some(removal) = todo.pop() {
-                let done = self.remove_from_run(worker, removal, &mut todo, &mut freed, &mut later);
-                (gave, moved) = (gave || done.0, moved || done.1);
-                self.recycle(&mut freed);
-            }
-            passes += 1;
-            if later.is_empty() {
-                return false;
-            }
-            if !moved && (!gave || passes >= MAX_PASSES) {
-                // Each run was cut at once, so a refused cut left the worker a block of it that
-                // the batch does not name, and that name leads the caller to the run.
-                return true;
-            }
-            // One cut can free what another waits for.
-            later.sort_unstable();
-            refs = later.iter().map(|at| u64::from(at.1)).collect();
-            todo = by_run(&later, &refs);
+        let mut freed = FreedRuns::Empty;
+        let mut forgot = false;
+        while let Some(removal) = todo.pop() {
+            forgot |= self.remove_from_run(worker, removal, &mut todo, &mut freed);
+            self.recycle(&mut freed);
         }
+        forgot
     }
 
-    /// What a cap has no room to cut goes into `later`; the worker still holds it. Whether this can
-    /// have made room, and whether blocks moved on: a run can then get two removals in one pass.
     fn remove_from_run<'a>(
         &self,
         worker: u32,
         mut removal: Removal<'a>,
         todo: &mut InlineTwo<Removal<'a>>,
         freed: &mut FreedRuns,
-        later: &mut Vec<Waiting>,
-    ) -> (bool, bool) {
-        let (run_id, generation) = removal.run;
+    ) -> bool {
+        let (run_id, base) = (removal.run, removal.base);
         let (run, writer, coverage) = self.slab.run_writer_and_coverage(run_id);
         let mut meta = writer.meta.lock();
-        if meta.dead || generation != run.generation() {
-            return (false, false);
+        if meta.dead || removal.generation != run.generation() {
+            return false;
         }
-        let mut moved_on = InlineTwo::Empty;
-        self.forward_slices(run, writer, &mut removal, &mut moved_on);
-        let (gave, has_holders) = if removal.blocks.is_empty() {
-            (false, true)
-        } else {
-            let state = RunState::read(run, coverage);
-            let current = self.holding_of(state, worker);
-            self.remove_ranges(worker, removal, state, current, &mut meta, later)
-        };
-        if !has_holders && run.children.load(Ordering::Relaxed) == NONE {
-            self.unlink_locked(worker, run_id, meta, freed);
-        } else {
-            drop(meta);
-        }
-        let moved = !moved_on.as_slice().is_empty();
-        if let InlineTwo::One(next) = moved_on {
-            todo.push(next);
-        } else if moved {
-            self.queue_forwarded(worker, moved_on, todo);
-        }
-        (gave, moved)
-    }
-
-    fn forward_slices<'a>(
-        &self,
-        run: &Run,
-        writer: &RunWriter,
-        removal: &mut Removal<'a>,
-        out: &mut InlineTwo<Removal<'a>>,
-    ) {
-        let (base, end) = (removal.base, removal.base + run.len() as u32);
+        let state = RunState::read(run, coverage);
+        let end = base + state.len as u32;
         let forwards = writer.forwards.load(Ordering::Relaxed);
+        let mut moved_on: InlineTwo<Removal<'a>> = InlineTwo::Empty;
         while let Some((&last, before)) = removal.blocks.split_last() {
             let last = unpacked(last).offset;
             if last < end {
@@ -2260,55 +2215,37 @@ impl ChainIndex {
             };
             let base = last - next.offset;
             let split = before.partition_point(|&at| unpacked(at).offset < base);
-            let (here, blocks) = removal.blocks.split_at(split);
+            let (here, moved) = removal.blocks.split_at(split);
             if next.run != GONE {
-                let run = (next.run, generation);
-                out.push(Removal { run, base, blocks });
+                moved_on.push(Removal {
+                    run: next.run,
+                    generation,
+                    base,
+                    blocks: moved,
+                });
             }
             removal.blocks = here;
         }
-    }
-
-    /// Resolves multi-target forwards after dropping the parent lock and ranks each once, so
-    /// `todo.pop()` takes, nearest first on ties: nothing left (4), split with entry table (3),
-    /// trim with entry table (2), split without one (1), then trim without one (0).
-    #[cold]
-    #[inline(never)]
-    fn queue_forwarded<'a>(
-        &self,
-        worker: u32,
-        mut pending: InlineTwo<Removal<'a>>,
-        todo: &mut InlineTwo<Removal<'a>>,
-    ) {
-        let mut resolved = Vec::new();
-        while let Some(mut cur) = pending.pop() {
-            let (run, writer, coverage) = self.slab.run_writer_and_coverage(cur.run.0);
-            let meta = writer.meta.lock();
-            if meta.dead || cur.run.1 != run.generation() {
-                continue;
-            }
-            self.forward_slices(run, writer, &mut cur, &mut pending);
-            if !cur.blocks.is_empty() {
-                let state = RunState::read(run, coverage);
-                let held = self.holding_of(state, worker).held(state.len);
-                let kept = cur.blocks.partition_point(|&at| place(at, cur.base) < held);
-                let p = state.partials;
-                let tbl = 2 * u8::from(p != NONE && !is_inline_partial(p));
-                let rank = match last_range(&cur.blocks[..kept], cur.base) {
-                    Some((_, high, rest)) if high + 1 < held || !rest.is_empty() => 1 + tbl,
-                    None | Some((0, _, _)) => 4,
-                    _ => tbl,
-                };
-                resolved.push((rank, cur));
-            }
+        // Furthest goes first, as the highest range inside a run does: empty leaves unlink first.
+        while let Some(next) = moved_on.pop() {
+            todo.push(next);
         }
-        resolved.reverse();
-        resolved.sort_by_key(|&(rank, _)| rank);
-        resolved.into_iter().for_each(|(_, next)| todo.push(next));
+        if removal.blocks.is_empty() {
+            return false;
+        }
+        let current = self.holding_of(state, worker);
+        if current.held(state.len) == 0 {
+            return false;
+        }
+        let (forgot, has_holders) = self.remove_ranges(worker, removal, state, current, &mut meta);
+        if !has_holders && run.children.load(Ordering::Relaxed) == NONE {
+            self.unlink_locked(worker, run_id, meta, freed);
+        }
+        forgot
     }
 
     /// Contiguous ranges, highest first, so earlier ranges keep their offsets after the splits a
-    /// later range causes. Whether a cut can have made room, and whether the run has a holder left.
+    /// later range causes.
     fn remove_ranges(
         &self,
         worker: u32,
@@ -2316,29 +2253,30 @@ impl ChainIndex {
         state: RunState<'_>,
         current: Holding,
         meta: &mut RunMeta,
-        later: &mut Vec<Waiting>,
     ) -> (bool, bool) {
-        let (run_id, base) = (removal.run.0, removal.base);
+        let (run_id, base) = (removal.run, removal.base);
         let mut held = current.held(state.len);
         let mut left = removal.blocks;
         if left.last().is_some_and(|&at| place(at, base) >= held) {
-            // Names of blocks that the worker let go before.
             left = &left[..left.partition_point(|&at| place(at, base) < held)];
+            if left.is_empty() {
+                return (false, true);
+            }
         }
+        let mut forgot = false;
         let mut has_holders = true;
         let mut live_partials = state.partials;
         let mut known = Some((state, current));
-        let (mut gave, mut refused) = (false, false);
         while let Some((low, high, rest)) = last_range(left, base) {
-            let end = high + 1;
+            let mut end = high + 1;
             if end < held {
-                if self.split_locked(run_id, meta, end).is_err() {
-                    refused = true;
-                    break;
+                if self.split_locked(run_id, meta, end).is_ok() {
+                    self.count_split(SplitCause::Hole);
+                    known = None;
+                } else {
+                    end = held;
+                    forgot = true;
                 }
-                self.count_split(SplitCause::Hole);
-                known = None;
-                gave = true;
             }
             let (cur_state, cur_holding) = match known.take() {
                 Some(cached) => cached,
@@ -2348,27 +2286,25 @@ impl ChainIndex {
                 }
             };
             let before = self.held_len_of(cur_state.len, cur_state.coverage, cur_state.partials);
-            if !self.set_holding_known(cur_state, cur_holding, worker, low) {
-                refused = true;
-                break;
-            }
-            // Moving from inline to the first table only takes room.
-            let p = cur_state.partials;
-            gave |= low == 0 || (p != NONE && !is_inline_partial(p));
-            self.debit(worker, end - low);
+            let kept = if self.set_holding_known(cur_state, cur_holding, worker, low) {
+                low
+            } else {
+                forgot = true;
+                0
+            };
+            self.debit(worker, end - kept);
             live_partials = cur_state.run.partials.load(Ordering::Relaxed);
             let after = self.held_len_of(cur_state.len, cur_state.coverage, live_partials);
             self.distinct_sub(worker, before - after);
             has_holders = after != 0;
-            held = low;
+            held = kept;
+            if held == 0 {
+                break;
+            }
             left = rest;
         }
-        if refused {
-            later.extend(left.iter().map(|&at| (removal.run, at as u32 - base)));
-            return (gave, true);
-        }
         self.cap_prefix_holders(run_id, state.run, meta, live_partials);
-        (gave, has_holders)
+        (forgot, has_holders)
     }
 
     /// Forget every block of `worker` (the engine cleared its cache); the map is emptied.
@@ -2388,14 +2324,14 @@ impl ChainIndex {
         // shadow the live run that reused the id, and a direct visit must not outlive its run.
         let mut seen: FxHashSet<(u32, u32)> = FxHashSet::default();
         let mut work: Vec<(u32, u32)> = Vec::new();
-        map.places().for_each(|at| {
+        for at in map.places() {
             if at.run != GONE {
                 let generation = self.slab.run(at.run).generation();
                 if seen.insert((at.run, generation)) {
                     work.push((at.run, generation));
                 }
             }
-        });
+        }
         drop(map);
         let mut freed = FreedRuns::Empty;
         while let Some((run_id, generation)) = work.pop() {
@@ -2603,23 +2539,6 @@ impl ChainIndex {
         }
         stats
     }
-}
-
-/// One removal per run, pushed lowest last so `todo.pop()` cuts the lowest run first.
-#[cold]
-#[inline(never)]
-fn by_run<'a>(waiting: &[Waiting], mut places: &'a [u64]) -> InlineTwo<Removal<'a>> {
-    let mut removals = InlineTwo::Empty;
-    for same in waiting.chunk_by(|a, b| a.0 == b.0).rev() {
-        let (others, blocks) = places.split_at(places.len() - same.len());
-        places = others;
-        removals.push(Removal {
-            run: same[0].0,
-            base: 0,
-            blocks,
-        });
-    }
-    removals
 }
 
 /// The place in a run of a block of a [`Removal`] with this `base`.

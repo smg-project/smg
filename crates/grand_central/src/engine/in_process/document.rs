@@ -19,7 +19,10 @@ use crate::{
             shadow::{ShadowCount, ShadowCounts, ShadowSide, Shadowed, ShadowsRead, SHADOW_ROWS},
             DecisionRecord, Samples,
         },
-        framework::{ShadowRows, Stood, CANARIES, SHADOWS},
+        framework::{
+            admission::{DeferredPayloads, LoadDefer},
+            ShadowRows, Stood, CANARIES, SHADOWS,
+        },
         sticky_sessions::SessionVerdict,
         view::fingerprint,
     },
@@ -737,6 +740,8 @@ impl InProcess {
     /// A host must publish each worker list again with a fresh `ListCell` after `apply`; otherwise
     /// each apply adds a value to the list's cell chain that stays allocated until republished.
     pub fn apply(&self, mut spec: AppliedSpec) -> Result<(), StaleGeneration> {
+        let mut payloads = DeferredPayloads::default();
+        let _load_defer = LoadDefer::enter(&mut payloads);
         let held = self.telling.lock();
         let standing = self.document.load_full();
         let (stood, offered) = (standing.spec.generation(), spec.generation());

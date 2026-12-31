@@ -749,13 +749,21 @@ impl WordArena {
     }
 
     pub(super) fn forwards_grown(&self, table: u32) -> Option<u32> {
-        let records = self.forward_records(table);
+        let count = if table == NONE {
+            0
+        } else {
+            self.forwards_shape(table).1
+        };
+        let max_slots = self.largest_table_slots();
+        if count >= max_slots {
+            return None;
+        }
         let mut slots = MIN_TABLE_SLOTS;
-        while slots < 2 * (records.len() + 1) {
+        while slots < 2 * (count + 1) && slots < max_slots {
             slots *= 2;
         }
         let grown = self.alloc_forwards(slots)?;
-        for (at, suffix, generation) in records {
+        for (at, suffix, generation) in self.forward_records(table) {
             self.forwards_push(grown, at, suffix, generation);
         }
         Some(grown)
@@ -793,3 +801,7 @@ impl WordArena {
         Some(grown)
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/chain_index/arena/tests.rs"]
+mod tests;

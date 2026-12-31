@@ -2454,7 +2454,7 @@ mod tests {
             &self,
             _base_url: &str,
             _runtime: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
+        ) -> Result<Arc<dyn EngineConnection>, crate::worker::EngineConnectError> {
             std::future::pending().await
         }
 
@@ -3666,7 +3666,7 @@ mod tests {
                 &self,
                 _: &str,
                 _: RuntimeType,
-            ) -> Result<Arc<dyn EngineConnection>, String> {
+            ) -> Result<Arc<dyn EngineConnection>, crate::worker::EngineConnectError> {
                 let rest = self.0.lock().unwrap().drain(..).collect();
                 Ok(Arc::new(Self(Mutex::new(rest))))
             }
@@ -5581,7 +5581,7 @@ mod tests {
             &self,
             _base_url: &str,
             _runtime: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
+        ) -> Result<Arc<dyn EngineConnection>, crate::worker::EngineConnectError> {
             Ok(Arc::new(self.clone()))
         }
         async fn connect_zmq(&self, _link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {

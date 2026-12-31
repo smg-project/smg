@@ -4649,14 +4649,14 @@ fn remove_from_run_skips_dead_wrong_generation_and_non_holder() {
     });
     let not_removed = |worker: u32, generation: u32| {
         let removal = Removal {
-            run: (run_id, generation),
+            run: run_id,
+            generation,
             base: 0,
             blocks: &named,
         };
-        let (mut todo, mut freed, mut later) = (InlineTwo::Empty, FreedRuns::Empty, Vec::new());
-        let done = index.remove_from_run(worker, removal, &mut todo, &mut freed, &mut later);
-        assert_eq!(done, (false, false));
-        assert!(todo.as_slice().is_empty() && freed.as_slice().is_empty() && later.is_empty());
+        let (mut todo, mut freed) = (InlineTwo::Empty, FreedRuns::Empty);
+        assert!(!index.remove_from_run(worker, removal, &mut todo, &mut freed));
+        assert!(todo.as_slice().is_empty() && freed.as_slice().is_empty());
     };
     not_removed(holder, live_gen.wrapping_add(1));
     not_removed(bystander, live_gen);
@@ -7223,3 +7223,5 @@ fn plan_child_does_not_touch_slab_before_confirm_on_recycled_table() {
         Plan::Lock
     ));
 }
+
+mod link_child_compaction_tests;

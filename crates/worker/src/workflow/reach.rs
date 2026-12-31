@@ -217,6 +217,7 @@ pub async fn connect_grpc_for_probe(
         connector.connect_grpc_with(&grpc_base_url(url), runtime, dial),
     )
     .await?
+    .map_err(|e| e.to_string())
 }
 
 pub(super) async fn grpc_health_answer_guarded(
