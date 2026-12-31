@@ -224,18 +224,23 @@ fn cache_aware_default_omits_warmup_slice_while_explicit_tuning_keeps_it() {
 }
 
 #[test]
-fn invalid_warmup_fractions_are_refused_even_when_warmup_is_omitted() {
-    for bad in [-0.1_f32, f32::NAN, 1.5, f32::INFINITY, f32::NEG_INFINITY] {
-        for (setting, set) in [
-            (
-                "worker_warmup_share",
-                (|s: &mut RoutingSettings, v| s.worker_warmup_share = v)
-                    as fn(&mut RoutingSettings, f32),
-            ),
-            ("worker_warmup_thin_ratio", |s, v| {
-                s.worker_warmup_thin_ratio = v;
-            }),
-        ] {
+fn invalid_warmup_fractions_fail_spec_validation() {
+    let set_threshold = |s: &mut RoutingSettings, v| {
+        if let PolicySettings::CacheAware {
+            cache_threshold, ..
+        } = &mut s.policy
+        {
+            *cache_threshold = v;
+        }
+    };
+    type Set = fn(&mut RoutingSettings, f32);
+    let setters: [(&str, Set); 3] = [
+        ("share", |s, v| s.worker_warmup_share = v),
+        ("thin_ratio", |s, v| s.worker_warmup_thin_ratio = v),
+        ("miss_share", set_threshold),
+    ];
+    for bad in [-0.1_f32, 1.5] {
+        for (field, set) in setters {
             for hash in [false, true] {
                 let mut policy = at_flag_defaults("cache_aware");
                 if hash {
@@ -254,12 +259,79 @@ fn invalid_warmup_fractions_are_refused_even_when_warmup_is_omitted() {
                 let document = settings
                     .policy_document()
                     .expect("emits invalid slice for spec validation");
-                let err = validated(&document)
+                let json = serde_json::to_string(&document).expect("serializes");
+                let roundtripped: PolicySpec = serde_json::from_str(&json).expect("deserializes");
+                let err = validated(&roundtripped)
                     .expect_err("spec validation must reject out-of-range warmup fraction");
-                let field = setting.strip_prefix("worker_warmup_").expect("field");
+                assert_eq!(
+                    err.field_path(),
+                    format!("profiles.cache_aware.score[0].warmup-slice.{field}"),
+                    "{field} = {bad} (hash={hash}): {err}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn non_finite_warmup_and_cache_fractions_are_refused_before_planning() {
+    let set_threshold = |s: &mut RoutingSettings, v| {
+        if let PolicySettings::CacheAware {
+            cache_threshold, ..
+        } = &mut s.policy
+        {
+            *cache_threshold = v;
+        }
+    };
+    type Set = fn(&mut RoutingSettings, f32);
+    let setters: [(&str, Set); 3] = [
+        ("worker_warmup_share", |s, v| s.worker_warmup_share = v),
+        ("worker_warmup_thin_ratio", |s, v| {
+            s.worker_warmup_thin_ratio = v;
+        }),
+        ("cache_threshold", set_threshold),
+    ];
+    let hash_cache = || {
+        let mut policy = at_flag_defaults("cache_aware");
+        if let PolicySettings::CacheAware {
+            cache_index,
+            cache_boundaries,
+            ..
+        } = &mut policy
+        {
+            *cache_index = IndexKind::Hash;
+            *cache_boundaries = vec![512];
+        }
+        policy
+    };
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for (setting, set) in setters {
+            let bases = [
+                ("tree", config(at_flag_defaults("cache_aware"))),
+                ("hash", config(hash_cache())),
+                (
+                    "http_pd",
+                    RoutingSettings {
+                        mode: pair_mode(
+                            Some(at_flag_defaults("round_robin")),
+                            Some(at_flag_defaults("round_robin")),
+                        ),
+                        connection_mode: ConnectionModeSetting::Http,
+                        policy: at_flag_defaults("cache_aware"),
+                        ..defaults()
+                    },
+                ),
+            ];
+            for (kind, mut settings) in bases {
+                set(&mut settings, bad);
+                let result = settings.policy_document();
                 assert!(
-                    err.to_string().contains(field),
-                    "{setting} = {bad} (hash={hash}): {err}"
+                    matches!(
+                        &result,
+                        Err(RoutingSettingsError::UnsupportedSetting { setting: named, .. })
+                            if *named == setting
+                    ),
+                    "{kind} {setting} = {bad}: got {result:?}"
                 );
             }
         }
@@ -286,9 +358,11 @@ fn invalid_warmup_fraction_in_http_pd_fails_validation_instead_of_dropping_singl
         2,
         "single-request binding must not be dropped"
     );
-    assert!(
-        validated(&document).is_err(),
-        "spec validation must reject worker_warmup_share = 1.5"
+    let err =
+        validated(&document).expect_err("spec validation must reject worker_warmup_share = 1.5");
+    assert_eq!(
+        err.field_path(),
+        "profiles.cache_aware.score[0].warmup-slice.share"
     );
 }
 

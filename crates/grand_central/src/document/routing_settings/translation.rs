@@ -678,6 +678,7 @@ fn write_policy<'a>(
                 })?;
             }
             let warmup = WarmupSliceParams {
+                weight: 8.0,
                 secs: unless(config.worker_warmup_secs, DEFAULT_WARMUP_SECS),
                 share: unless(config.worker_warmup_share, DEFAULT_WARMUP_SHARE),
                 blocks: unless(
@@ -692,29 +693,22 @@ fn write_policy<'a>(
                 miss_share: unless(*cache_threshold, DEFAULT_THRESHOLD),
                 ..WarmupSliceParams::default()
             };
-            // Classic hashing reserves no warm-up share. A flag at its default reads as absent,
-            // so the slice is written only for a positive off-default value, or an out-of-range
-            // fraction so spec validation rejects it as before.
-            let invalid_fraction = !(0.0..=1.0).contains(&config.worker_warmup_share)
-                || !(0.0..=1.0).contains(&config.worker_warmup_thin_ratio);
-            let warmup_asked = *cache_index == IndexKind::Tree
-                && (warmup.secs.is_some_and(|v| v > 0)
-                    || warmup.share.is_some_and(|v| v > 0.0)
-                    || warmup.blocks.is_some_and(|v| v > 0)
-                    || warmup.thin_ratio.is_some_and(|v| v > 0.0)
-                    || warmup.divert_every.is_some_and(|v| v > 0));
-            let warmup_active = (config.worker_warmup_secs > 0
-                || config.worker_warmup_thin_ratio > 0.0)
-                && (config.worker_warmup_share > 0.0 || config.worker_warmup_divert_every > 0);
-            if invalid_fraction || (warmup_asked && warmup_active) {
-                profile.score.insert(
-                    0,
-                    ScoreStage::WarmupSlice(WarmupSliceParams {
-                        weight: 8.0,
-                        ..warmup
-                    })
-                    .into(),
-                );
+            // Classic hashing reserves no warm-up share; defaults read as absent, so write the
+            // slice only for a positive off-default value or an out-of-range fraction to validate.
+            let (s, tr) = (config.worker_warmup_share, config.worker_warmup_thin_ratio);
+            let unit = |v| (0.0..=1.0).contains(&v);
+            let bad = !(unit(s) && unit(tr) && unit(*cache_threshold));
+            let asked = *cache_index == IndexKind::Tree
+                && (warmup.secs > Some(0)
+                    || warmup.share > Some(0.0)
+                    || warmup.blocks > Some(0)
+                    || warmup.thin_ratio > Some(0.0)
+                    || warmup.divert_every > Some(0));
+            let active = (config.worker_warmup_secs > 0 || tr > 0.0)
+                && (s > 0.0 || config.worker_warmup_divert_every > 0);
+            if bad || (asked && active) {
+                let stage = ScoreStage::WarmupSlice(warmup).into();
+                profile.score.insert(0, stage);
             }
             share(&mut shared.block_size, *block_size, "block_size")?;
             shared.bound.block_size = Some(*block_size);
@@ -766,6 +760,23 @@ fn restage(
     };
     *entry = written(weight).into();
     Ok(())
+}
+
+pub(super) fn refuse_non_finite(c: &RoutingSettings) -> Result<(), RoutingSettingsError> {
+    let (m, p) = (&c.mode, &c.policy);
+    let (pf, dc, en) = (m.prefill_policy(p), m.decode_policy(p), m.encode_policy(p));
+    let fin = |s, v: f32| v.is_finite().then_some(()).ok_or((s, v));
+    fin("worker_warmup_share", c.worker_warmup_share)
+        .and_then(|()| fin("worker_warmup_thin_ratio", c.worker_warmup_thin_ratio))
+        .and_then(|()| {
+            [p, pf, dc, en].into_iter().try_for_each(|q| match q {
+                PolicySettings::CacheAware {
+                    cache_threshold, ..
+                } => fin("cache_threshold", *cache_threshold),
+                _ => Ok(()),
+            })
+        })
+        .map_err(|(s, v)| unsupported(s, v, "a finite number"))
 }
 
 /// `silent` is the value implied by omitting the field.
