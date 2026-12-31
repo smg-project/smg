@@ -109,6 +109,7 @@ pub(crate) struct Pages {
     counted: (u32, u32),
     listed: (u32, u32),
     sides: Vec<Asserted>,
+    mirrors: Vec<u64>,
     pins: Vec<Pinned>,
     last: bool,
 }
@@ -129,6 +130,7 @@ impl Pages {
             counted,
             listed: (0, 0),
             sides: Vec::new(),
+            mirrors: Vec::new(),
             pins: Vec::new(),
             last: false,
         }))
@@ -169,7 +171,15 @@ impl Pages {
         }
         let mut sides = Vec::with_capacity(page.leases.len());
         for (at, said) in page.leases.iter().enumerate() {
-            sides.extend(asserted(at, said)?);
+            if let Some(side) = asserted(at, said)? {
+                sides.push(side);
+            } else if let Some(l) = said.lease.as_ref().filter(|l| {
+                said.chosen
+                    && l.side == proto::Side::Single as i32
+                    && !lifecycle::own(LeaseId(l.id))
+            }) {
+                self.mirrors.push(l.id);
+            }
         }
         self.sides.append(&mut sides);
         self.pins.extend(page.pins.iter().filter_map(Pinned::of));
@@ -180,6 +190,8 @@ impl Pages {
             self.sides.sort_unstable_by_key(stands);
             self.sides.dedup_by_key(|side| stands(side));
             joined(&self.sides)?;
+            self.mirrors.sort_unstable();
+            self.mirrors.dedup();
             self.pins.sort_unstable_by_key(|pin| (pin.key, pin.idle_ms));
             self.pins.dedup_by_key(|pin| pin.key);
         }
@@ -199,6 +211,9 @@ impl Pages {
     }
 
     fn lists(&self, id: LeaseId, side: Option<Side>) -> bool {
+        if side.is_none() && self.mirrors.binary_search(&id.0).is_ok() {
+            return true;
+        }
         let from = self
             .sides
             .partition_point(|listed| listed.lease.id.0 < id.0);
@@ -467,7 +482,7 @@ pub(crate) fn release_unlisted(
     replaced: impl Fn() -> bool,
 ) {
     let pairs = states_all || pages.lists_pairs();
-    for (lease, side) in store.dispatched_sides(hand.gateway(), pairs, false) {
+    for (lease, side) in store.dispatched_sides(hand.gateway(), pairs) {
         if pages.lists(lease, side) {
             continue;
         }
@@ -486,7 +501,7 @@ pub(crate) const fn holds_nothing(hello: &proto::Hello, protocol: u32) -> bool {
 /// process's tickets on file that room would stand booked for nobody.
 pub(crate) fn release_held(store: &MemoryStore, hand: &Hand, replaced: impl Fn() -> bool) {
     store.with_snapshot(|world| world.front().let_go_unless(hand.gateway(), &replaced));
-    for (lease, side) in store.dispatched_sides(hand.gateway(), true, true) {
+    for (lease, side) in store.dispatched_sides(hand.gateway(), true) {
         if replaced() {
             return;
         }

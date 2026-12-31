@@ -250,8 +250,8 @@ bindings:
     assert!(!*ended.borrow(), "the decider thread stands");
 }
 
-#[tokio::test]
-async fn a_mirror_lifecycle_callback_panic_leaves_live_lifecycle_faults_zero() {
+#[test]
+fn a_mirror_lifecycle_callback_panic_leaves_live_lifecycle_faults_zero() {
     use crate::{
         engine::decision::Target,
         service::controller::lifecycle,
@@ -313,7 +313,7 @@ bindings:
     .expect("shadow spec");
     doc.generation = 1;
     let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid shadow spec");
-    let mut m_bed = bed(Some(spec), true, (1, 8), []);
+    let m_bed = bed(Some(spec), true, (1, 8), []);
     let mut trial = WorkerFacts {
         key: "http://trial-lc-fault:8000".to_owned(),
         engine: "http://trial-lc-fault:8000".to_owned(),
@@ -326,13 +326,7 @@ bindings:
     trial.labels.insert("lane".to_owned(), "trial".to_owned());
     let _ = written_ready(&m_bed.store, &m_bed.reads.objects, trial);
 
-    let mut req = frame(1, 1);
-    req.mirror = true;
-    let answer = m_bed.ask(req).await;
-    let lease_id = match &answer.answer {
-        Some(Answer::Decision(d)) => d.leases[0].id,
-        other => panic!("expected mirror decision, got {other:?}"),
-    };
+    let mut decider = deciding(&m_bed);
     let hand = Hand::new(GATEWAY);
     let lines = Logged::default();
     let writer = lines.clone();
@@ -346,18 +340,17 @@ bindings:
     };
     let _kept = subscribe(subscriber);
 
-    // Two consecutive mirror dispatch panics log one streak diagnostic without bumping live faults.
+    // Issue both mirror decisions synchronously on the test thread via `deciding` so
+    // `lifecycle::dispatched` runs `lease_words::told` under the thread-local subscriber.
     for req_id in [1u8, 2u8] {
-        let lease_id = if req_id == 1 {
-            lease_id
-        } else {
-            let mut req2 = frame(req_id, u64::from(req_id));
-            req2.mirror = true;
-            let ans2 = m_bed.ask(req2).await;
-            match &ans2.answer {
-                Some(Answer::Decision(d)) => d.leases[0].id,
-                other => panic!("expected mirror decision, got {other:?}"),
-            }
+        let mut req = frame(req_id, u64::from(req_id));
+        req.mirror = true;
+        let answer = decider
+            .answer(checked(req), GATEWAY, m_bed.script.taken)
+            .frame();
+        let lease_id = match &answer.answer {
+            Some(Answer::Decision(d)) => d.leases[0].id,
+            other => panic!("expected mirror decision, got {other:?}"),
         };
         lifecycle::dispatched(
             &m_bed.store,
@@ -371,11 +364,11 @@ bindings:
             m_bed.script.taken + Duration::from_millis(2),
         )
         .expect("dispatch mirror");
-        settled(|| {
+        assert!(
             MemoryStore::get(&m_bed.store, GATEWAY, LeaseId(lease_id))
-                .is_some_and(|r| !r.state.is_issued())
-        })
-        .await;
+                .is_some_and(|r| !r.state.is_issued()),
+            "mirror lease {lease_id} must apply dispatch synchronously"
+        );
     }
     assert_eq!(
         written(),

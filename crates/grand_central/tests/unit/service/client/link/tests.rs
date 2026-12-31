@@ -1180,25 +1180,29 @@ async fn a_mirror_lease_is_not_restored_in_hello_and_leaves_live_pins_intact() {
         Some(gateway_frame::Frame::Dispatched(ref d)) if d.lease_id == 11
     ));
 
-    // 3. Reconnect Hello pages must list ONLY live lease 10 (not mirror lease 11), and keep pin
-    // 77 pointing to live worker 501 (not shadow worker 602).
+    // 3. Reconnect Hello pages list live lease 10 normally (chosen = false) and mirror lease 11 as
+    // chosen with session_key = 0 (so a same-leader reconnect reconciles it while a new leader
+    // reads and never restores it as live), and keep pin 77 pointing to live worker 501.
     let hello_frames = link.shared.hello(GATEWAY, LEADER_TERM, PROTOCOL_VERSION);
-    let leases: Vec<u64> = hello_frames
+    let mut lease_rows: Vec<(u64, bool, u64)> = hello_frames
         .iter()
         .filter_map(|f| match &f.frame {
-            Some(gateway_frame::Frame::HelloPage(page)) => Some(
-                page.leases
-                    .iter()
-                    .filter_map(|l| l.lease.as_ref().map(|lease| lease.id)),
-            ),
+            Some(gateway_frame::Frame::HelloPage(page)) => {
+                Some(page.leases.iter().filter_map(|l| {
+                    l.lease
+                        .as_ref()
+                        .map(|lease| (lease.id, l.chosen, lease.session_key))
+                }))
+            }
             _ => None,
         })
         .flatten()
         .collect();
+    lease_rows.sort_unstable();
     assert_eq!(
-        leases,
-        vec![10],
-        "Hello must restore only live leases, never mirror leases"
+        lease_rows,
+        vec![(10, false, 77), (11, true, 0)],
+        "HelloPage must list live lease 10 normally and mirror lease 11 as chosen with session_key 0"
     );
     let pin_workers: Vec<u64> = hello_frames
         .iter()
@@ -1290,6 +1294,75 @@ async fn a_mirror_completion_queued_before_reconnect_is_replayed_and_hello_still
                 if matches!(r.what, Some(released::What::LeaseId(21)))
         ),
         "expected replayed Released(21), got {replayed:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_link_holding_only_a_running_mirror_lists_it_chosen_on_reconnect_hello() {
+    use crate::service::proto::{Dispatched, Pick};
+
+    let mut peer = Peer::speaking(4, 4);
+    peer.read_hello().await;
+    let link = peer.link.clone();
+    let session = link.session().expect("open session");
+
+    let mirror_req = DecideRequest {
+        mirror: true,
+        ..request(41)
+    };
+    let mut ask = Box::pin(link.ask(mirror_req.clone(), WAIT));
+    assert!(poll(ask.as_mut()).is_pending());
+    assert_eq!(within(peer.requests.next()).await, Some(mirror_req));
+    let decision = Decision {
+        leases: vec![Lease {
+            id: 22,
+            side: Side::Single.into(),
+            session_key: 88,
+            ..Lease::default()
+        }],
+        outcome: Some(decision::Outcome::Pick(Pick {
+            targets: vec![Target {
+                id: 602,
+                dp_rank: 0,
+                ..Target::default()
+            }],
+        })),
+        ..Decision::default()
+    };
+    peer.answer(41, WELCOME_TERM, decide_answer::Answer::Decision(decision));
+    let _ = within(ask).await.expect("mirror decision");
+    let disp = gateway_frame::Frame::Dispatched(Dispatched {
+        lease_id: 22,
+        target_index: 0,
+        side: Side::Single.into(),
+        since_decision_micros: 10,
+    });
+    assert_eq!(link.queue_dispatched_on_session(session, disp), Ok(()));
+    let _ = within(peer.reports.next()).await.expect("dispatch sent");
+
+    // Reconnect while ONLY the running mirror lease is held (no live leases, pins, or tickets).
+    let old = peer.redial_speaking(4, 4);
+    drop(old);
+    let hello_frame = within(peer.reports.next()).await.expect("reconnect Hello");
+    assert!(
+        matches!(
+            hello_frame.frame,
+            Some(gateway_frame::Frame::Hello(ref h)) if h.resume && h.lease_count == 1 && h.pin_count == 0
+        ),
+        "mirror-only reconnect Hello must list the running mirror instead of claiming empty inventory, got {hello_frame:?}"
+    );
+    let page_frame = within(peer.reports.next()).await.expect("HelloPage");
+    assert!(
+        matches!(
+            page_frame.frame,
+            Some(gateway_frame::Frame::HelloPage(ref p))
+                if p.last
+                    && p.leases.len() == 1
+                    && p.leases[0].chosen
+                    && p.leases[0].dispatched
+                    && p.leases[0].lease.is_some_and(|l| l.id == 22 && l.session_key == 0)
+        ),
+        "HelloPage must list mirror lease 22 as chosen with session_key 0, got {page_frame:?}"
     );
 }
 

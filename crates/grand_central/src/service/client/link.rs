@@ -1145,8 +1145,7 @@ impl State {
             own.contains_key(&lease) || !(no_ticket && decode.side.still_chosen())
         };
         let decodes = self.decodes.iter().filter(|entry| listed(*entry)).count();
-        let live = || self.leases.values().filter(|held| !held.mirror);
-        let sides = u32::try_from(live().count() + decodes).unwrap_or(u32::MAX);
+        let sides = u32::try_from(self.leases.len() + decodes).unwrap_or(u32::MAX);
         let read = offered >= PAGED_FROM && !self.unpaged;
         if read && sides > HELLO_LEASES {
             warn!(sides, "a hello lists no lease: the link holds too many");
@@ -1159,7 +1158,7 @@ impl State {
                 .iter()
                 .filter(|entry| listed(*entry))
                 .map(|(_, decode)| decode.listed());
-            leases = live().cloned().chain(decodes).collect();
+            leases = self.leases.values().cloned().chain(decodes).collect();
             pins = self.pins.listed(now);
         }
         self.paged = !(leases.is_empty() && pins.is_empty());

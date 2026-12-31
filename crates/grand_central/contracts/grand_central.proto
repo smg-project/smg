@@ -330,7 +330,9 @@ message Locality {
 // sides than a Hello counts leases, and none on the Hello behind one whose
 // pages a controller refused by name, ahead of its Welcome or behind it:
 // UNIMPLEMENTED or INVALID_ARGUMENT in words that begin `HelloPage`. It
-// lists no encode's lease and no copy's (`DecideRequest.mirror`) lease.
+// lists no encode's lease; a copy's (`DecideRequest.mirror`) lease is listed
+// as a `chosen` single with `session_key` 0 so the same leader reconciles it
+// while a new leader does not restore it as live.
 //
 // It lists its sessions' pins on pages of their own behind the leases,
 // 1,024 a page at most: for each session key, the worker and rank its last
@@ -338,10 +340,9 @@ message Locality {
 // since. It keeps at least the 32,768 keys it sent last, and 65,536 at the
 // most, and lists a key however long the session idled. It lists no pin
 // where it lists no lease for holding too many, and no copy's dispatch moves
-// a pin it lists: the controller cannot tell a copy's lease or pin from a
-// live one and would restore either as live. Pages that list a pin and
-// no lease have the controller release every dispatched single of the
-// gateway it has on file: the gateway holds none.
+// a listed pin. Pages that list a pin and no lease have the controller
+// release every dispatched single of the gateway it has on file: the gateway
+// holds none.
 message HelloPage {
   repeated LeaseAssertion leases = 1;
   repeated Pin pins = 2;

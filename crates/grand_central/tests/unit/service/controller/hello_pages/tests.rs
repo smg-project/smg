@@ -809,3 +809,47 @@ fn a_pair_with_a_dispatched_decode_and_waiting_prefill_is_stated_with_decode_sen
         "a prefill listed with no decode is still not restored"
     );
 }
+
+#[test]
+fn chosen_single_mirror_reconciles_on_same_leader_and_never_restores_on_new_leader() {
+    use crate::store::Hand;
+
+    let mut live = single(10);
+    live.dispatched = true;
+    let mut mirror = single(11);
+    mirror.dispatched = true;
+    mirror.chosen = true;
+    let mut pages = counted(2, 0);
+    pages
+        .page(&proto::HelloPage {
+            leases: vec![live, mirror],
+            pins: Vec::new(),
+            vetoes: Vec::new(),
+            last: true,
+        })
+        .expect("page reads");
+
+    // Both live 10 and chosen mirror 11 are recognized as listed for same-leader reconciliation,
+    // while unlisted 12 is not.
+    assert!(pages.lists(LeaseId(10), None));
+    assert!(pages.lists(LeaseId(11), None));
+    assert!(!pages.lists(LeaseId(12), None));
+
+    // On a new leader, restore files ONLY live 10 and never restores mirror 11 as live.
+    let fresh = MemoryStore::new();
+    let hand = Hand::new(GatewayId(1));
+    let now = Instant::now();
+    let mut restored_leases = 0;
+    for step in pages.steps() {
+        restored_leases += super::restore(&fresh, &hand, |_, _| true, step, now);
+    }
+    assert_eq!(restored_leases, 1, "only live lease 10 must restore");
+    assert!(
+        MemoryStore::get(&fresh, GatewayId(1), LeaseId(10)).is_some(),
+        "new leader must restore live lease 10"
+    );
+    assert!(
+        MemoryStore::get(&fresh, GatewayId(1), LeaseId(11)).is_none(),
+        "new leader must never restore chosen mirror lease 11 as live"
+    );
+}

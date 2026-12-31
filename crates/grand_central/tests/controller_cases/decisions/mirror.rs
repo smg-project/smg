@@ -1904,10 +1904,12 @@ bindings:
             .expect("m1")
             .expect("ok")
             .expect("frame");
-        let mirror_lease = match m1.answer {
-            Some(decide_answer::Answer::Decision(d)) => d.leases[0].id,
+        let mut mirror_lease_proto = match m1.answer {
+            Some(decide_answer::Answer::Decision(d)) => d.leases[0],
             other => panic!("expected mirror Decision, got {other:?}"),
         };
+        let mirror_lease = mirror_lease_proto.id;
+        mirror_lease_proto.session_key = 0;
 
         for lease_id in [live_lease, mirror_lease] {
             let mut d = Dispatched::default();
@@ -1920,17 +1922,227 @@ bindings:
         }
         let gw = GatewayId(fingerprint(GATEWAY.as_bytes()));
         for lease_id in [live_lease, mirror_lease] {
-            while MemoryStore::get(&store, gw, LeaseId(lease_id))
-                .is_none_or(|r| r.state.is_issued())
-            {
-                tokio::time::sleep(Duration::from_millis(3)).await;
-            }
+            timeout(Duration::from_secs(10), async {
+                while MemoryStore::get(&store, gw, LeaseId(lease_id))
+                    .is_none_or(|r| r.state.is_issued())
+                {
+                    tokio::time::sleep(Duration::from_millis(3)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for lease {lease_id} dispatch"));
         }
         drop(tx1);
         drop(sess1);
 
-        // Reconnect the same gateway to the same leader listing ONLY the live lease in HelloPage
-        // (omitting the mirror lease, as Link does).
+        // Reconnect the same gateway to the same leader listing both the live lease and the
+        // running mirror lease (marked chosen=true, as Link sends).
+        let (tx2, rx2) = mpsc::channel(16);
+        let mut sess2 = client
+            .session(stating(Some(GATEWAY), ReceiverStream::new(rx2)))
+            .await
+            .expect("session 2")
+            .into_inner();
+        let mut hello2 = Hello::default();
+        GATEWAY.clone_into(&mut hello2.gateway_id);
+        (hello2.protocol_min, hello2.protocol_max) = (3, 4);
+        hello2.resume = true;
+        hello2.lease_count = 2;
+        let mut hf = GatewayFrame::default();
+        hf.frame = Some(gateway_frame::Frame::Hello(hello2));
+        tx2.send(hf).await.expect("hello 2");
+
+        let mut page = HelloPage::default();
+        page.last = true;
+        let mut assertion = LeaseAssertion::default();
+        assertion.lease = Some(live_lease_proto);
+        assertion.dispatched = true;
+        assertion.worker_id = live.0;
+        assertion.request_id = b"l1".to_vec();
+        page.leases.push(assertion);
+        let mut mirror_assertion = LeaseAssertion::default();
+        mirror_assertion.lease = Some(mirror_lease_proto);
+        mirror_assertion.dispatched = true;
+        mirror_assertion.chosen = true;
+        mirror_assertion.worker_id = trial.0;
+        mirror_assertion.request_id = b"m1".to_vec();
+        page.leases.push(mirror_assertion);
+        let mut pf = GatewayFrame::default();
+        pf.frame = Some(gateway_frame::Frame::HelloPage(page));
+        tx2.send(pf).await.expect("hello page");
+
+        let _ = timeout(Duration::from_secs(10), sess2.message())
+            .await
+            .expect("welcome 2")
+            .expect("ok")
+            .expect("frame");
+
+        // The running mirror lease must STILL be on file (not expired by release_unlisted).
+        assert!(
+            MemoryStore::get(&store, gw, LeaseId(mirror_lease)).is_some(),
+            "same-leader reconnect listing mirror lease {mirror_lease} as chosen must keep it alive"
+        );
+
+        // And the mirror lease still completes cleanly on session 2.
+        let mut c = Completed::default();
+        c.lease_id = mirror_lease;
+        c.side = Side::Single.into();
+        c.served = trial.0;
+        c.status = 200;
+        c.class = Class::Ok.into();
+        c.duration_micros = 1_000;
+        let mut cf = GatewayFrame::default();
+        cf.frame = Some(gateway_frame::Frame::Completed(c));
+        tx2.send(cf).await.expect("complete mirror");
+        timeout(Duration::from_secs(10), async {
+            while MemoryStore::get(&store, gw, LeaseId(mirror_lease)).is_some() {
+                tokio::time::sleep(Duration::from_millis(3)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for mirror lease {mirror_lease} completion"));
+
+        stop.send(()).expect("stop");
+    };
+    let (served, ()) = tokio::join!(serve, probe);
+    served.expect("clean stop");
+}
+
+#[tokio::test]
+async fn same_leader_reconnect_with_only_a_running_mirror_keeps_it_alive() {
+    use smg_grand_central::{
+        engine::fingerprint,
+        service::proto::{
+            completed::Class, Completed, Dispatched, HelloPage, LeaseAssertion, Side,
+        },
+        store::{GatewayId, MemoryStore},
+        tracking::LeaseId,
+    };
+
+    const GATEWAY: &str = "gateway-mirror-only-reconnect";
+    const MODEL: &str = "model-a";
+
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let mut controller = Controller::bind(config()).await.expect("bind");
+    controller
+        .identity_as_told("gateway")
+        .expect("a listener of the configuration");
+    let spec_path = dir.path().join("shadow.yaml");
+    std::fs::write(
+        &spec_path,
+        "\
+apiVersion: smg.policy/v1
+view:
+  labels: [lane=live, lane=trial]
+profiles:
+  current: { filter: [healthy], pick: round-robin }
+bindings:
+  - match: { model: \"*\" }
+    labels: [lane=live]
+    profile: current
+    shadow: { labels: [lane=trial], percent: 100 }
+",
+    )
+    .expect("write spec");
+    controller
+        .spec_file(&spec_path)
+        .await
+        .expect("controller accepts shadow spec");
+    let (store, holder) = (controller.store(), controller.workers());
+    let add = |key: &str, lane: &str| {
+        let mut facts = WorkerFacts {
+            key: key.to_owned(),
+            engine: key.to_owned(),
+            incarnation: 1,
+            role: Role::Single,
+            models: vec![MODEL.to_owned()],
+            dp_size: 1,
+            ..WorkerFacts::default()
+        };
+        facts.labels.insert("lane".to_owned(), lane.to_owned());
+        ready(&holder, &store, facts).expect("ready worker")
+    };
+    let _live = add("http://live-only-reconn:8000", "live");
+    let trial = add("http://trial-only-reconn:8000", "trial");
+
+    let addresses = controller.addresses();
+    let mut readiness = controller.readiness();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(crate::shutdown::requested(stopped));
+    let probe = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let addr = addresses.of(Scope::Gateway).expect("gateway scope");
+        let mut client = GrandCentralClient::connect(format!("http://{addr}"))
+            .await
+            .expect("connect");
+
+        let (tx1, rx1) = mpsc::channel(16);
+        let mut sess1 = client
+            .session(stating(Some(GATEWAY), ReceiverStream::new(rx1)))
+            .await
+            .expect("session 1")
+            .into_inner();
+        let mut hello1 = Hello::default();
+        GATEWAY.clone_into(&mut hello1.gateway_id);
+        (hello1.protocol_min, hello1.protocol_max) = (3, 4);
+        let mut hf = GatewayFrame::default();
+        hf.frame = Some(gateway_frame::Frame::Hello(hello1));
+        tx1.send(hf).await.expect("hello 1");
+        let _ = timeout(Duration::from_secs(10), sess1.message())
+            .await
+            .expect("welcome 1")
+            .expect("ok")
+            .expect("frame");
+
+        let (ask_tx, ask_rx) = mpsc::channel(8);
+        let mut answers = client
+            .decide(stating(Some(GATEWAY), ReceiverStream::new(ask_rx)))
+            .await
+            .expect("decide")
+            .into_inner();
+        let mut facts = RequestFacts::default();
+        MODEL.clone_into(&mut facts.model);
+        facts.phase = proto::Phase::Single.into();
+        facts.budget_micros = 5_000_000;
+        let mut req = DecideRequest::default();
+        req.request_id = b"m-only".to_vec();
+        req.facts = Some(facts);
+        req.mirror = true;
+        ask_tx.send(req).await.expect("send m-only");
+        let m1 = timeout(Duration::from_secs(10), answers.message())
+            .await
+            .expect("m1")
+            .expect("ok")
+            .expect("frame");
+        let mut mirror_proto = match m1.answer {
+            Some(decide_answer::Answer::Decision(d)) => d.leases[0],
+            other => panic!("expected mirror Decision, got {other:?}"),
+        };
+        let mirror_lease = mirror_proto.id;
+        mirror_proto.session_key = 0;
+
+        let mut d = Dispatched::default();
+        d.lease_id = mirror_lease;
+        d.side = Side::Single.into();
+        d.since_decision_micros = 50;
+        let mut gf = GatewayFrame::default();
+        gf.frame = Some(gateway_frame::Frame::Dispatched(d));
+        tx1.send(gf).await.expect("dispatch mirror");
+
+        let gw = GatewayId(fingerprint(GATEWAY.as_bytes()));
+        timeout(Duration::from_secs(10), async {
+            while MemoryStore::get(&store, gw, LeaseId(mirror_lease))
+                .is_none_or(|r| r.state.is_issued())
+            {
+                tokio::time::sleep(Duration::from_millis(3)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for mirror lease {mirror_lease} dispatch"));
+        drop(tx1);
+        drop(sess1);
+
+        // Reconnect holding ONLY the running mirror lease (listed as chosen=true on HelloPage).
         let (tx2, rx2) = mpsc::channel(16);
         let mut sess2 = client
             .session(stating(Some(GATEWAY), ReceiverStream::new(rx2)))
@@ -1949,7 +2161,221 @@ bindings:
         let mut page = HelloPage::default();
         page.last = true;
         let mut assertion = LeaseAssertion::default();
-        assertion.lease = Some(live_lease_proto);
+        assertion.lease = Some(mirror_proto);
+        assertion.dispatched = true;
+        assertion.chosen = true;
+        assertion.worker_id = trial.0;
+        assertion.request_id = b"m-only".to_vec();
+        page.leases.push(assertion);
+        let mut pf = GatewayFrame::default();
+        pf.frame = Some(gateway_frame::Frame::HelloPage(page));
+        tx2.send(pf).await.expect("hello page");
+
+        let _ = timeout(Duration::from_secs(10), sess2.message())
+            .await
+            .expect("welcome 2")
+            .expect("ok")
+            .expect("frame");
+
+        assert!(
+            MemoryStore::get(&store, gw, LeaseId(mirror_lease)).is_some(),
+            "mirror-only reconnect listing mirror lease {mirror_lease} as chosen must keep it alive"
+        );
+
+        let mut c = Completed::default();
+        c.lease_id = mirror_lease;
+        c.side = Side::Single.into();
+        c.served = trial.0;
+        c.status = 200;
+        c.class = Class::Ok.into();
+        c.duration_micros = 1_000;
+        let mut cf = GatewayFrame::default();
+        cf.frame = Some(gateway_frame::Frame::Completed(c));
+        tx2.send(cf).await.expect("complete mirror");
+        timeout(Duration::from_secs(10), async {
+            while MemoryStore::get(&store, gw, LeaseId(mirror_lease)).is_some() {
+                tokio::time::sleep(Duration::from_millis(3)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for mirror lease {mirror_lease} completion"));
+
+        stop.send(()).expect("stop");
+    };
+    let (served, ()) = tokio::join!(serve, probe);
+    served.expect("clean stop");
+}
+
+#[tokio::test]
+async fn same_leader_paged_reconnect_releases_orphaned_mirror_whose_completion_was_lost() {
+    use smg_grand_central::{
+        engine::fingerprint,
+        service::proto::{Dispatched, HelloPage, LeaseAssertion, Side},
+        store::{GatewayId, MemoryStore},
+        tracking::LeaseId,
+    };
+
+    const GATEWAY: &str = "gateway-mirror-orphan-release";
+    const MODEL: &str = "model-a";
+
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let mut controller = Controller::bind(config()).await.expect("bind");
+    controller
+        .identity_as_told("gateway")
+        .expect("a listener of the configuration");
+    let spec_path = dir.path().join("shadow.yaml");
+    std::fs::write(
+        &spec_path,
+        "\
+apiVersion: smg.policy/v1
+view:
+  labels: [lane=live, lane=trial]
+profiles:
+  current: { filter: [healthy], pick: round-robin }
+bindings:
+  - match: { model: \"*\" }
+    labels: [lane=live]
+    profile: current
+    shadow: { labels: [lane=trial], percent: 100 }
+",
+    )
+    .expect("write spec");
+    controller
+        .spec_file(&spec_path)
+        .await
+        .expect("controller accepts shadow spec");
+    let (store, holder) = (controller.store(), controller.workers());
+    let add = |key: &str, lane: &str| {
+        let mut facts = WorkerFacts {
+            key: key.to_owned(),
+            engine: key.to_owned(),
+            incarnation: 1,
+            role: Role::Single,
+            models: vec![MODEL.to_owned()],
+            dp_size: 1,
+            ..WorkerFacts::default()
+        };
+        facts.labels.insert("lane".to_owned(), lane.to_owned());
+        ready(&holder, &store, facts).expect("ready worker")
+    };
+    let live = add("http://live-orphan:8000", "live");
+    let _trial = add("http://trial-orphan:8000", "trial");
+
+    let addresses = controller.addresses();
+    let mut readiness = controller.readiness();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(crate::shutdown::requested(stopped));
+    let probe = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let addr = addresses.of(Scope::Gateway).expect("gateway scope");
+        let mut client = GrandCentralClient::connect(format!("http://{addr}"))
+            .await
+            .expect("connect");
+
+        let (tx1, rx1) = mpsc::channel(16);
+        let mut sess1 = client
+            .session(stating(Some(GATEWAY), ReceiverStream::new(rx1)))
+            .await
+            .expect("session 1")
+            .into_inner();
+        let mut hello1 = Hello::default();
+        GATEWAY.clone_into(&mut hello1.gateway_id);
+        (hello1.protocol_min, hello1.protocol_max) = (3, 4);
+        let mut hf = GatewayFrame::default();
+        hf.frame = Some(gateway_frame::Frame::Hello(hello1));
+        tx1.send(hf).await.expect("hello 1");
+        let _ = timeout(Duration::from_secs(10), sess1.message())
+            .await
+            .expect("welcome 1")
+            .expect("ok")
+            .expect("frame");
+
+        let (ask_tx, ask_rx) = mpsc::channel(8);
+        let mut answers = client
+            .decide(stating(Some(GATEWAY), ReceiverStream::new(ask_rx)))
+            .await
+            .expect("decide")
+            .into_inner();
+        let ask = |id: &[u8], mirror: bool| {
+            let mut facts = RequestFacts::default();
+            MODEL.clone_into(&mut facts.model);
+            facts.phase = proto::Phase::Single.into();
+            facts.budget_micros = 5_000_000;
+            let mut req = DecideRequest::default();
+            req.request_id = id.to_vec();
+            req.facts = Some(facts);
+            req.mirror = mirror;
+            req
+        };
+
+        ask_tx.send(ask(b"l1", false)).await.expect("send l1");
+        let l1 = timeout(Duration::from_secs(10), answers.message())
+            .await
+            .expect("l1")
+            .expect("ok")
+            .expect("frame");
+        let live_proto = match l1.answer {
+            Some(decide_answer::Answer::Decision(d)) => d.leases[0],
+            other => panic!("expected live Decision, got {other:?}"),
+        };
+        let live_lease = live_proto.id;
+
+        ask_tx.send(ask(b"m1", true)).await.expect("send m1");
+        let m1 = timeout(Duration::from_secs(10), answers.message())
+            .await
+            .expect("m1")
+            .expect("ok")
+            .expect("frame");
+        let mirror_lease = match m1.answer {
+            Some(decide_answer::Answer::Decision(d)) => d.leases[0].id,
+            other => panic!("expected mirror Decision, got {other:?}"),
+        };
+
+        for lease_id in [live_lease, mirror_lease] {
+            let mut d = Dispatched::default();
+            d.lease_id = lease_id;
+            d.side = Side::Single.into();
+            d.since_decision_micros = 50;
+            let mut gf = GatewayFrame::default();
+            gf.frame = Some(gateway_frame::Frame::Dispatched(d));
+            tx1.send(gf).await.expect("dispatch");
+        }
+        let gw = GatewayId(fingerprint(GATEWAY.as_bytes()));
+        for lease_id in [live_lease, mirror_lease] {
+            timeout(Duration::from_secs(10), async {
+                while MemoryStore::get(&store, gw, LeaseId(lease_id))
+                    .is_none_or(|r| r.state.is_issued())
+                {
+                    tokio::time::sleep(Duration::from_millis(3)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for lease {lease_id} dispatch"));
+        }
+        drop(tx1);
+        drop(sess1);
+
+        // Reconnect listing ONLY live_lease (simulating a mirror whose Completed was dequeued by
+        // transport and lost, so Link no longer holds mirror_lease).
+        let (tx2, rx2) = mpsc::channel(16);
+        let mut sess2 = client
+            .session(stating(Some(GATEWAY), ReceiverStream::new(rx2)))
+            .await
+            .expect("session 2")
+            .into_inner();
+        let mut hello2 = Hello::default();
+        GATEWAY.clone_into(&mut hello2.gateway_id);
+        (hello2.protocol_min, hello2.protocol_max) = (3, 4);
+        hello2.resume = true;
+        hello2.lease_count = 1;
+        let mut hf = GatewayFrame::default();
+        hf.frame = Some(gateway_frame::Frame::Hello(hello2));
+        tx2.send(hf).await.expect("hello 2");
+
+        let mut page = HelloPage::default();
+        page.last = true;
+        let mut assertion = LeaseAssertion::default();
+        assertion.lease = Some(live_proto);
         assertion.dispatched = true;
         assertion.worker_id = live.0;
         assertion.request_id = b"l1".to_vec();
@@ -1964,26 +2390,14 @@ bindings:
             .expect("ok")
             .expect("frame");
 
-        // The running mirror lease must STILL be on file (not expired by release_unlisted).
         assert!(
-            MemoryStore::get(&store, gw, LeaseId(mirror_lease)).is_some(),
-            "same-leader reconnect with live HelloPage must not expire running mirror lease"
+            MemoryStore::get(&store, gw, LeaseId(live_lease)).is_some(),
+            "listed live lease {live_lease} must stay alive"
         );
-
-        // And the mirror lease still completes cleanly on session 2.
-        let mut c = Completed::default();
-        c.lease_id = mirror_lease;
-        c.side = Side::Single.into();
-        c.served = trial.0;
-        c.status = 200;
-        c.class = Class::Ok.into();
-        c.duration_micros = 1_000;
-        let mut cf = GatewayFrame::default();
-        cf.frame = Some(gateway_frame::Frame::Completed(c));
-        tx2.send(cf).await.expect("complete mirror");
-        while MemoryStore::get(&store, gw, LeaseId(mirror_lease)).is_some() {
-            tokio::time::sleep(Duration::from_millis(3)).await;
-        }
+        assert!(
+            MemoryStore::get(&store, gw, LeaseId(mirror_lease)).is_none(),
+            "unlisted orphaned mirror lease {mirror_lease} must be released on paged reconnect"
+        );
 
         stop.send(()).expect("stop");
     };

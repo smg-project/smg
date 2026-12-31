@@ -3600,7 +3600,6 @@ impl MemoryStore {
         &self,
         gateway: GatewayId,
         pairs: bool,
-        include_mirrors: bool,
     ) -> Vec<(LeaseId, Option<Side>)> {
         let sent = |state: LeaseState| matches!(state, LeaseState::Dispatched { .. });
         let mut sides = Vec::new();
@@ -3615,8 +3614,7 @@ impl MemoryStore {
                 for (key, held) in part.filter(|(key, _)| key.0 == gateway) {
                     let found = leases.sides(key, held);
                     let Some(decode) = found.decode else {
-                        let keep = include_mirrors || !found.record.picked.is_mirror();
-                        sides.extend((keep && sent(found.record.state)).then_some((key.1, None)));
+                        sides.extend(sent(found.record.state).then_some((key.1, None)));
                         continue;
                     };
                     let live = [
