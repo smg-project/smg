@@ -119,6 +119,13 @@ impl<V> PersistentMap<V> {
     }
 
     #[inline]
+    pub(super) fn contains_key(&self, key: &str) -> bool {
+        self.root
+            .as_deref()
+            .is_some_and(|r| get_in(r, hash_key(key), key).is_some())
+    }
+
+    #[inline]
     pub(super) fn key(&self, key: &str) -> Option<Arc<str>> {
         Some(Arc::clone(
             get_in(self.root.as_deref()?, hash_key(key), key)?.0,

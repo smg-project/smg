@@ -1,5 +1,5 @@
-//! A `StringTree` lookup's length is the longest match of some moment of the call, and at some
-//! moment of the call all the tenants it lists and the one it names held that much.
+//! A `StringTree` lookup answers from one state of the tree: its length is the longest match of
+//! that state, and every tenant it lists plus the one it names held that much in that same state.
 
 use std::{collections::BTreeMap, rc::Rc};
 
@@ -80,13 +80,14 @@ pub(super) fn with_forced_sample<R>(f: impl FnOnce() -> R) -> R {
 
 /// The changes that make the tree, the prompt, and the changes inside the lookup. `+` inserts for a
 /// tenant, `-` removes one, `<` evicts what was used least down to one entry less.
-pub(super) const CASES: [(&str, &str, &str); 6] = [
+pub(super) const CASES: [(&str, &str, &str); 7] = [
     ("+t0:abcd +t0:abcdefgh", "abcdefgh", "+t1:abcdefxy -t0"),
     ("+t0:abcdefgh", "abc", "+t0:abcxy <"),
     ("+t0:abcdefgh +t1:abcd", "abcdefgh", "-t0"),
     ("+t0:abcd +t1:abcdefgh", "abcdefgh", "-t1"),
     ("+t0:abcdefgh", "abcdefgh", "+t1:abcdefgh -t0"),
     ("+t0:abcdefgh", "abcdefghij", "-t0"),
+    ("+t0:a", "ab", "+t0:ab +t1:ab -t0"),
 ];
 
 pub(super) fn apply(tree: &Tree, change: &str) {
@@ -148,12 +149,15 @@ pub(super) fn is_answer(hit: &PrefixMatchResult, states: &[CharsHeld]) -> bool {
         let mut named = hit.matched_tenants.iter().chain([&hit.tenant]);
         named.all(|id| state.get(id.as_ref()) >= Some(&len))
     };
-    let holders_ok = if len == 0 {
-        hit.matched_tenants.is_empty()
-    } else {
-        !hit.matched_tenants.is_empty() && states.iter().any(holds)
+    let valid_in = |state: &CharsHeld| {
+        is_longest(state)
+            && if len == 0 {
+                hit.matched_tenants.is_empty()
+            } else {
+                !hit.matched_tenants.is_empty() && holds(state)
+            }
     };
-    states.iter().any(is_longest) && holders_ok
+    states.iter().any(valid_in)
 }
 
 fn count_fallback_steps(steps: Rc<Cell<usize>>) {
@@ -209,7 +213,7 @@ fn a_lookup_answers_from_states_the_tree_was_in_while_it_ran() {
         }
     }
     assert_eq!(wrong, [], "(changes, gap, length, named, listed)");
-    assert_eq!(met, 12, "gaps the changes ran in");
+    assert_eq!(met, 14, "gaps the changes ran in");
 }
 
 #[test]
@@ -228,7 +232,7 @@ fn a_hit_goes_no_further_than_somebody_holds() {
         (tenant("t0"), vec![tenant("t0")])
     );
 
-    // Fused match_and_insert now obeys the same held-prefix guarantee.
+    // Fused match_and_insert obeys the same held-prefix guarantee.
     let fused = tree.match_and_insert_with("abcdefghijkl", |_| None);
     assert_eq!((fused.matched_char_count, fused.input_char_count), (4, 12));
     assert_eq!(
@@ -258,7 +262,7 @@ fn a_quiet_fast_path_checks_held_without_child_without_write_lock() {
             flag.set(probe_node.children.try_entry('z').is_some());
         }));
     });
-    assert!(Tree::held_without_child(&node, 'z'));
+    assert!(Tree::held_without_child(&node, 'z').is_some());
     assert!(
         saw_unlocked.get(),
         "held_without_child must not hold a shard write lock on read-only lookups"
@@ -274,10 +278,10 @@ fn a_quiet_fast_path_checks_held_without_child_without_write_lock() {
             bump_node.children_epoch.fetch_add(1, Ordering::SeqCst);
         }));
     });
-    assert!(!Tree::held_without_child(&node, 'z'));
+    assert!(Tree::held_without_child(&node, 'z').is_none());
 
     tree.insert_text("abcdefghz", "t1");
-    assert!(!Tree::held_without_child(&node, 'z'));
+    assert!(Tree::held_without_child(&node, 'z').is_none());
 
     for query in ["abc", "abcdefghx"] {
         FALLBACK_STEPS.with(|cell| *cell.borrow_mut() = (0, Some(Box::new(|| {}))));
@@ -291,7 +295,7 @@ fn a_quiet_fast_path_checks_held_without_child_without_write_lock() {
 
     tree.evict_by_tenant(&tenant("t0"), 0);
     tree.evict_by_tenant(&tenant("t1"), 0);
-    assert!(!Tree::held_without_child(&node, 'q'));
+    assert!(Tree::held_without_child(&node, 'q').is_none());
 
     // Quiescent fallback resolves in one lock_chunk pass and stops at a partial edge even when
     // that node has a child matching the tail char.

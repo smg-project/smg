@@ -26,7 +26,6 @@ profiles:
   cache_aware:
     filter: [healthy, not-overloaded, not-tried]
     score:
-      - warmup-slice: { weight: 8, miss_share: 0.4 }
       - prefix-affinity:
           weight: 4
           threshold: 0.4

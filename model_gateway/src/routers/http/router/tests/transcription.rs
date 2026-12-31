@@ -4,17 +4,15 @@ use std::{collections::BTreeSet, sync::Mutex};
 
 use axum::http::{header::RETRY_AFTER, Uri};
 use openai_protocol::{model_card::ModelCard, worker::WorkerStatus};
-use smg_grand_central::document::AppliedSpec;
 use smg_worker::test_support::no_health_check;
 
 use super::super::*;
 use crate::{
-    app_context::testing::app_context_for_tests,
-    config::{types::PolicyConfig, RouterConfig},
-    routers::{
-        common::placement::tests::{engine_on, engine_registry, Refusing},
-        grpc::backend_client::BasicWorkerBuilder,
+    app_context::testing::{
+        app_context_for_tests, app_context_placed_by, app_context_without_engine,
     },
+    config::{types::PolicyConfig, RouterConfig},
+    routers::{common::placement::tests::Refusing, grpc::backend_client::BasicWorkerBuilder},
     tenant::TenantKey,
 };
 
@@ -105,12 +103,6 @@ impl Bed {
             worker_overload_shed: shed,
             ..RouterConfig::default()
         };
-        // The pool states overload by each worker's flag and reports no load: the engine reads
-        // the flags under no load limit.
-        let document = config
-            .unreported()
-            .policy_document()
-            .expect("the settings mean a document");
         let worker_registry = Arc::new(WorkerRegistry::new());
         worker_registry.set_overload_shed(config.worker_overload_shed);
         let mut workers = Vec::new();
@@ -136,22 +128,17 @@ impl Bed {
             worker_registry.set_worker_overloaded(&worker, member.state == State::Over);
             workers.push(worker);
         }
-        let context = app_context_for_tests(config, worker_registry);
-        let mut router = Router::new(&context)
-            .await
-            .expect("the router builds over a test context");
-        match placer {
+        let context = match placer {
             Placer::Classic => {
                 let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
-                router.policy_registry = Arc::new(policies);
+                app_context_placed_by(policies, config, worker_registry)
             }
-            Placer::Engine => {
-                router.policy_registry = Arc::new(engine_registry());
-                let spec = AppliedSpec::validate(&document).expect("a valid document");
-                engine_on(&router.policy_registry, spec);
-            }
-            Placer::Own => router.policy_registry = Arc::new(engine_registry()),
-        }
+            Placer::Engine => app_context_for_tests(config, worker_registry),
+            Placer::Own => app_context_without_engine(config, worker_registry),
+        };
+        let router = Router::new(&context)
+            .await
+            .expect("the router builds over a test context");
         Self { router, workers }
     }
 

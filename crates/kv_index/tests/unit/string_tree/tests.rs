@@ -7020,6 +7020,10 @@ fn a_fused_insert_finds_and_stamps_its_worker_in_one_step() {
             tree.match_and_insert_with("prompt", |_| {
                 AFTER_TOUCH_DRAW_HOOK.with(|cell| {
                     *cell.borrow_mut() = Some(Box::new(move || {
+                        assert!(
+                            beside.root.children.try_entry('p').is_some(),
+                            "fused replay must not hold parent children write lock"
+                        );
                         beside.evict_idle(cutoff);
                         assert_eq!(stamp_at(&beside, "prompt", "w2"), None);
                     }));
@@ -7144,6 +7148,10 @@ fn a_fused_insert_stamps_the_node_that_another_attaches_on_the_way_past_it() {
     let (start, beside) = (Tree::next_stamp(), Arc::clone(&tree));
     BEFORE_END_ATTACH_HOOK.with(|cell| {
         *cell.borrow_mut() = Some(Box::new(move || {
+            assert!(
+                beside.root.children.try_get(&'p').is_present(),
+                "fused attach_end must not hold parent children write lock"
+            );
             beside.match_and_insert("prompt, longer", "w2");
             assert_eq!(stamp_at(&beside, "prompt", "w2"), Some(0));
         }));
@@ -7349,6 +7357,10 @@ fn a_purge_between_the_two_looks_of_an_end_stamp_is_not_undone() {
                 BEFORE_SECOND_LOOK.with(|cell| {
                     *cell.borrow_mut() = Some(Box::new(move || {
                         if fused {
+                            assert!(
+                                beside.root.children.try_entry('p').is_some(),
+                                "fused replay must not hold parent children write lock"
+                            );
                             beside.remove_tenant_all(&purged);
                         } else {
                             // The insert is under an entry that the walk of a purge would need.
@@ -7380,6 +7392,116 @@ fn a_purge_between_the_two_looks_of_an_end_stamp_is_not_undone() {
         }
     }
     assert_eq!(undone, [], "(nodes, fused, left and counted, on the root)");
+}
+
+#[cfg(not(miri))]
+#[test]
+fn a_split_and_purge_during_fused_end_stamp_does_not_resurrect_purged_worker() {
+    struct PeerGuard {
+        go: Arc<AtomicBool>,
+        cancel: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+    impl PeerGuard {
+        fn finish(mut self) {
+            self.go.store(true, Ordering::Release);
+            if let Some(handle) = self.handle.take() {
+                handle.join().expect("split+purge peer panicked");
+            }
+        }
+    }
+    impl Drop for PeerGuard {
+        fn drop(&mut self) {
+            self.cancel.store(true, Ordering::Release);
+            self.go.store(true, Ordering::Release);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    let w2 = tenant("w2");
+    for _ in 0..8 {
+        let tree = Arc::new(Tree::new());
+        tree.insert_text("ab", "w1");
+        tree.insert_text("ab", "w2");
+        let end = Arc::clone(tree.root.children.get(&'a').unwrap().value());
+
+        let go = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let (t_tree, t_go, t_cancel, t_started, t_done, t_w2) = (
+            Arc::clone(&tree),
+            Arc::clone(&go),
+            Arc::clone(&cancel),
+            Arc::clone(&started),
+            Arc::clone(&done),
+            w2.clone(),
+        );
+        let peer = PeerGuard {
+            go: Arc::clone(&go),
+            cancel: Arc::clone(&cancel),
+            handle: Some(thread::spawn(move || {
+                while !t_go.load(Ordering::Acquire) {
+                    thread::yield_now();
+                }
+                if t_cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                t_started.store(true, Ordering::Release);
+                t_tree.insert_text("a", "w1");
+                t_tree.remove_tenant_all(&t_w2);
+                t_done.store(true, Ordering::Release);
+            })),
+        };
+
+        let (h_go, h_started, h_done) = (Arc::clone(&go), Arc::clone(&started), Arc::clone(&done));
+        let arm = move || {
+            AFTER_TOUCH_DRAW_HOOK.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move || {
+                    let key = intern_tenant("w2");
+                    end.tenant_last_access_time.restamp(&key, get_epoch);
+                }));
+            });
+            BEFORE_SECOND_LOOK.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move || {
+                    h_go.store(true, Ordering::Release);
+                    while !h_started.load(Ordering::Acquire) {
+                        thread::yield_now();
+                    }
+                    for _ in 0..4_096 {
+                        if h_done.load(Ordering::Acquire) {
+                            break;
+                        }
+                        thread::yield_now();
+                    }
+                }));
+            });
+        };
+
+        hit_state_tests::forbid_fallback(|| {
+            tree.match_and_insert_with("ab", |_| {
+                arm();
+                Some("w2")
+            });
+        });
+        assert!(
+            BEFORE_SECOND_LOOK.with(|cell| cell.borrow().is_none()),
+            "end stamp hook must fire"
+        );
+        peer.finish();
+        assert!(
+            !tree.root.tenant_last_access_time.contains_key("w2"),
+            "purged worker must stay absent from root"
+        );
+        assert_eq!(
+            (reachable_chars(&tree, "w2"), tree.tenant_char_size(&w2)),
+            (0, 0),
+            "split+purge during end stamp must not resurrect purged worker"
+        );
+        assert_tenant_counts_match(&tree);
+    }
 }
 
 #[test]

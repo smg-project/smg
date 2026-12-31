@@ -1012,7 +1012,9 @@ fn a_canary_that_shows_its_rows_is_taken_where_it_reads_what_the_binding_is_hand
             secs: Some(120),
             ..WarmupSliceParams::default()
         };
-        profile.score[0] = ScoreStage::WarmupSlice(slice).into();
+        profile
+            .score
+            .insert(0, ScoreStage::WarmupSlice(slice).into());
     };
     assert_eq!(
         answer("cache_aware", &shows, "cache_aware", &ruled_apart),
@@ -1025,7 +1027,7 @@ fn a_canary_that_shows_its_rows_is_taken_where_it_reads_what_the_binding_is_hand
             source: Some(AffinitySource::Predictor),
             ..PrefixAffinityParams::default()
         };
-        profile.score[1] = ScoreStage::PrefixAffinity(prefix).into();
+        profile.score[0] = ScoreStage::PrefixAffinity(prefix).into();
     };
     assert_eq!(
         answer("cache_aware", &shows, "cache_aware", &alone),
@@ -1184,7 +1186,7 @@ fn a_canary_that_shows_its_rows_rules_its_warming_rows_by_its_own_numbers() {
         share: Some(1.0),
         ..WarmupSliceParams::default()
     };
-    next.score[0] = ScoreStage::WarmupSlice(slice).into();
+    next.score.insert(0, ScoreStage::WarmupSlice(slice).into());
     let mut with_canary = shown.clone();
     with_canary.profiles.insert("next".into(), next.clone());
     let canary = serde_json::json!({ "profile": "next", "percent": 100 });

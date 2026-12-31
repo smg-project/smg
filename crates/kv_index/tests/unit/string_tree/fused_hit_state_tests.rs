@@ -52,7 +52,7 @@ fn a_fused_hit_answers_from_states_the_tree_was_in_while_it_ran() {
         }
     }
     assert_eq!(wrong, [], "(changes, gap, length, named, listed)");
-    assert_eq!(met, 12, "gaps the changes ran in");
+    assert_eq!(met, 14, "gaps the changes ran in");
 }
 
 #[test]
@@ -95,9 +95,10 @@ fn a_fused_fast_path_restarts_from_root_when_merge_splits_an_ancestor() {
         assert_tenant_counts_match(&tree);
     }
 
-    // Fused fast path refreshes stale `last_tenant` when `tenants_of_hit` switches to a live holder.
+    // Fused fast path refreshes stale `last_tenant` when `tenants_of_hit` switches to a live holder,
+    // and replays an already-held end stamp without taking the parent's `children` write lock.
     {
-        let tree = Tree::new();
+        let tree = Arc::new(Tree::new());
         for id in ["t0", "t1", "t2"] {
             tree.insert_text("abcd", id);
         }
@@ -108,19 +109,35 @@ fn a_fused_fast_path_restarts_from_root_when_merge_splits_an_ancestor() {
         let node = Arc::clone(tree.root.children.get(&'a').unwrap().value());
         assert_eq!(
             node.last_tenant.read().clone().map(TenantId::from),
-            Some(named)
+            Some(named.clone())
+        );
+
+        let saw_unlocked = Rc::new(Cell::new(false));
+        let (probe, flag) = (Arc::clone(&tree), Rc::clone(&saw_unlocked));
+        let holder = named.to_string();
+        tree.match_and_insert_with("abcd", |_| {
+            AFTER_TOUCH_DRAW_HOOK.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move || {
+                    flag.set(probe.root.children.try_entry('a').is_some());
+                }));
+            });
+            Some(holder.as_str())
+        });
+        assert!(
+            saw_unlocked.get(),
+            "quiescent fused replay must stamp without falling back to insert_from"
         );
     }
 }
 
 #[test]
 fn a_fused_fallback_restarts_insertion_from_root_and_calls_select_once() {
-    // KlYyW: after fallback from either `need_held` or `tenants_of_hit`/reparent, a merged split
-    // leaves `t1` on `b` under unowned `a`. `match_and_insert_held` calls `select` once and inserts
-    // from root so `a`, `b`, `c`, `d` are all attached.
+    // When fallback fires from either an unowned stop or an empty/reparented hit while a merged
+    // split leaves `t1` on `b` under unowned `a`, `match_and_insert_held` calls `select` once and
+    // inserts from root so `a`, `b`, `c`, `d` are all attached.
     let peer = unowned_a_peer();
 
-    // Path 1: `need_held` fallback (unowned missing-child stop on `c`).
+    // Unowned missing-child stop on `c`: falls back, calls `select` once, inserts from root.
     {
         let tree = Arc::new(Tree::new());
         tree.insert_text("ab", "t0");
@@ -187,7 +204,7 @@ fn a_fused_fallback_restarts_insertion_from_root_and_calls_select_once() {
 fn a_fused_partial_hit_and_missing_child_guard_handle_splits_merges_and_churn() {
     let peer = unowned_a_peer();
 
-    // KlYyN on fused path: partial "ax" against "ab" reparented by merge_tree + t0 evicted.
+    // Partial "ax" against "ab" reparented by merge_tree while t0 is evicted falls back cleanly.
     {
         let tree = Arc::new(Tree::new());
         tree.insert_text("ab", "t0");
@@ -211,8 +228,8 @@ fn a_fused_partial_hit_and_missing_child_guard_handle_splits_merges_and_churn() 
         assert!(hit.matched_tenants.is_empty());
     }
 
-    // Low 1: `need_held` skips `resolve_lookup` on unowned partial/missing-child stops (0 HIT_GAPS
-    // consumed before entering fallback when a held prefix is found).
+    // Unowned partial/missing-child stops skip `resolve_lookup` (0 HIT_GAPS consumed before
+    // entering `match_and_insert_held` when a shorter held prefix exists).
     {
         let tree = Tree::new();
         tree.insert_text("ab", "t0");
@@ -222,7 +239,7 @@ fn a_fused_partial_hit_and_missing_child_guard_handle_splits_merges_and_churn() 
         let hit = tree.match_and_insert_with("abcdy", |_| None);
         assert!(
             HIT_GAPS.with(|cell| cell.take().1).is_some(),
-            "need_held must not call resolve_lookup before match_and_insert_held"
+            "unowned partial stop must skip resolve_lookup before match_and_insert_held"
         );
         assert_eq!((hit.matched_char_count, hit.tenant), (2, tenant("t0")));
     }
@@ -248,7 +265,8 @@ fn a_fused_partial_hit_and_missing_child_guard_handle_splits_merges_and_churn() 
         }
     }
 
-    // Kfvvk on fused path: paused insert + children_epoch rejects stale missing-child check.
+    // Paused insert + children_epoch bump rejects a stale missing-child check on the fused path.
+    #[cfg(not(miri))]
     {
         let tree = Arc::new(Tree::new());
         tree.insert_text("a", "t0");
@@ -283,7 +301,8 @@ fn a_fused_partial_hit_and_missing_child_guard_handle_splits_merges_and_churn() 
         assert_eq!(hit.matched_char_count, 2);
     }
 
-    // KfvXN on fused path: fallback fused hit returns while whole-tree eviction is held open.
+    // Fused fallback returns promptly while whole-tree eviction is held open.
+    #[cfg(not(miri))]
     {
         let tree = Arc::new(Tree::new());
         tree.insert_text("cold/1", "victim");
@@ -325,7 +344,8 @@ fn a_fused_partial_hit_and_missing_child_guard_handle_splits_merges_and_churn() 
         assert_eq!((hit.matched_char_count, hit.tenant), (10, tenant("keep")));
     }
 
-    // Real 2-thread handoff + leaf churn on fused path (KZP8F + KlYyS).
+    // Real 2-thread handoff and leaf churn on the fused path never drop to a miss.
+    #[cfg(not(miri))]
     {
         let tree = Arc::new(Tree::new());
         tree.insert_text("a", "t1");
