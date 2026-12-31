@@ -10183,9 +10183,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct CapturedRankErrors(Arc<Mutex<Vec<u8>>>);
 
-    struct ErrorBufWriter(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for ErrorBufWriter {
+    impl std::io::Write for CapturedRankErrors {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
             self.0
                 .lock()
@@ -10196,14 +10194,6 @@ mod tests {
 
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedRankErrors {
-        type Writer = ErrorBufWriter;
-
-        fn make_writer(&'a self) -> Self::Writer {
-            ErrorBufWriter(Arc::clone(&self.0))
         }
     }
 
@@ -10220,14 +10210,30 @@ mod tests {
     ) -> (impl Future<Output = F::Output>, CapturedRankErrors) {
         use tracing::instrument::WithSubscriber as _;
 
+        // Keep one ERROR-level dispatcher alive for the process so tracing-core does not cache
+        // Interest::never() when an unsubscribed parallel test hits a callsite first.
+        static KEEP_CALLSITES_ENABLED: OnceLock<tracing::Dispatch> = OnceLock::new();
+        KEEP_CALLSITES_ENABLED.get_or_init(|| {
+            tracing::Dispatch::new(
+                tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::ERROR)
+                    .with_writer(std::io::sink)
+                    .finish(),
+            )
+        });
+
         let captured = CapturedRankErrors::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::ERROR)
-            .with_ansi(false)
-            .without_time()
-            .with_writer(captured.clone())
-            .finish();
-        (fut.with_subscriber(subscriber), captured)
+        let writer = captured.clone();
+        let dispatch = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::ERROR)
+                .with_ansi(false)
+                .without_time()
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+        tracing::callsite::rebuild_interest_cache();
+        (fut.with_subscriber(dispatch), captured)
     }
 
     async fn handshake_watching_rank<T: std::fmt::Debug, U, E: std::fmt::Debug>(
