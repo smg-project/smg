@@ -1851,19 +1851,19 @@ fn a_same_term_restart_excludes_reused_term_positions_from_behind() {
     apply(&log, at(1, 3), 1);
     apply(&log, at(2, 3), 2);
     apply(&log, at(3, 3), 3);
-    assert!(log.behind(at(4, 3)));
+    assert!(log.behind(at(4, 3), None));
 
     log.restart(at(2, 3)).expect("same-term rollback");
     assert!(
-        !log.behind(at(3, 3)),
+        !log.behind(at(3, 3), None),
         "rolled-back position under reused term must not count as behind"
     );
     assert!(
-        !log.behind(at(4, 3)),
+        !log.behind(at(4, 3), None),
         "higher position under reused term must not count as behind"
     );
     assert!(
-        log.behind(at(3, 4)),
+        log.behind(at(3, 4), None),
         "higher non-reused term ahead of head still counts as behind"
     );
 }
@@ -1891,7 +1891,7 @@ fn a_same_writer_forward_restart_preserves_holds_and_behind_while_rollback_and_o
         .expect("same-writer forward restart");
     assert!(log.holds(at(4, 3)), "same-writer floor stays held");
     assert!(
-        log.behind(at(5, 3)),
+        log.behind(at(5, 3), None),
         "same-writer behind cursor still waits"
     );
     assert_eq!(log.place_with_take(), (at(4, 3), Some(take_a.clone())));
@@ -1900,7 +1900,7 @@ fn a_same_writer_forward_restart_preserves_holds_and_behind_while_rollback_and_o
     log.restoring_as(Some(&(take_a.clone(), 3)), || log.restart(at(4, 3)))
         .expect("same-writer same-position restart");
     assert!(log.holds(at(4, 3)));
-    assert!(log.behind(at(5, 3)));
+    assert!(log.behind(at(5, 3), None));
     apply(&log, at(5, 3), 5);
     assert!(log.holds(at(5, 3)));
     Journal::term_rose(&log, 4);
@@ -1920,7 +1920,7 @@ fn a_same_writer_forward_restart_preserves_holds_and_behind_while_rollback_and_o
         .expect("same-writer rollback");
     assert!(!rollback.holds(at(2, 3)), "rollback must mark term reused");
     assert!(
-        !rollback.behind(at(3, 3)),
+        !rollback.behind(at(3, 3), None),
         "rollback must exclude term from behind"
     );
 
@@ -1933,7 +1933,7 @@ fn a_same_writer_forward_restart_preserves_holds_and_behind_while_rollback_and_o
         .restoring_as(Some(&(take_b.clone(), 3)), || diverged.restart(at(3, 3)))
         .expect("other-take forward restart");
     assert!(!diverged.holds(at(3, 3)));
-    assert!(!diverged.behind(at(4, 3)));
+    assert!(!diverged.behind(at(4, 3), None));
     assert_eq!(diverged.place_with_take(), (at(3, 3), Some(take_b.clone())));
     diverged
         .restoring_as(Some(&(take_b.clone(), 3)), || diverged.restart(at(5, 3)))
@@ -1942,7 +1942,7 @@ fn a_same_writer_forward_restart_preserves_holds_and_behind_while_rollback_and_o
         !diverged.holds(at(5, 3)),
         "subsequent same-writer restart must not clear earlier reused mark"
     );
-    assert!(!diverged.behind(at(6, 3)));
+    assert!(!diverged.behind(at(6, 3), None));
 
     // Unverified (no take) or retired-lead restarts still mark term 3 reused.
     let retired = Log::new(16);
@@ -1956,5 +1956,77 @@ fn a_same_writer_forward_restart_preserves_holds_and_behind_while_rollback_and_o
         !retired.holds(at(3, 3)),
         "retired lead must mark term reused"
     );
-    assert!(!retired.behind(at(4, 3)));
+    assert!(!retired.behind(at(4, 3), None));
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn writer_reports_lost_after_restart_or_term_eviction() {
+    use std::sync::{Mutex, Weak};
+
+    let take_a = Take {
+        holder: "leader-a@10.0.0.1:30100".to_owned(),
+        stamp: 11,
+    };
+    let take_b = Take {
+        holder: "leader-b@10.0.0.2:30100".to_owned(),
+        stamp: 22,
+    };
+    let log = Log::new(2);
+    apply(&log, at(1, 1), 1);
+    log.note_take(1, None, true, take_a.clone());
+    let restarts = log.head_and_restarts().1;
+    assert_eq!(log.writer(restarts, 1), Some(Some(take_a.clone())));
+    assert!(log.holds_of(at(1, 1), Some(&take_a)));
+    assert!(log.holds_of(at(1, 1), None));
+    assert!(!log.holds_of(at(1, 1), Some(&take_b)));
+    assert!(log.behind(at(2, 1), Some(&take_a)));
+    assert!(log.behind(at(2, 1), None));
+    assert!(!log.behind(at(2, 1), Some(&take_b)));
+
+    // Evicting term 1 removes its take and must report None.
+    apply(&log, at(2, 2), 2);
+    log.note_take(2, None, true, take_b.clone());
+    apply(&log, at(3, 2), 3);
+    apply(&log, at(4, 2), 4);
+    assert_eq!(log.floor().term, 2);
+    assert_eq!(log.writer(restarts, 1), None);
+    assert_eq!(log.writer(restarts, 2), Some(Some(take_b.clone())));
+
+    // A restart invalidates the pinned restart counter even for the same term.
+    log.restoring_as(Some(&(take_b.clone(), 2)), || log.restart(at(5, 2)))
+        .expect("restarted");
+    assert_eq!(log.writer(restarts, 2), None);
+    assert_eq!(
+        log.writer(log.head_and_restarts().1, 2),
+        Some(Some(take_b.clone()))
+    );
+
+    // Scoped term_rose notes its take atomically before on_watched wakes watchers.
+    let seen = Arc::new(Mutex::new(Vec::<(Position, Option<Take>)>::new()));
+    let slot: Arc<Mutex<Option<Weak<Log>>>> = Arc::new(Mutex::new(None));
+    let (seen_cb, slot_cb) = (Arc::clone(&seen), Arc::clone(&slot));
+    let promoted = Arc::new(Log::new(8).on_watched(move || {
+        let log = slot_cb
+            .lock()
+            .expect("slot")
+            .as_ref()
+            .and_then(Weak::upgrade);
+        if let Some(log) = log {
+            let head = log.head();
+            seen_cb
+                .lock()
+                .expect("seen")
+                .push((head, log.writer(0, head.term).flatten()));
+        }
+    }));
+    *slot.lock().expect("slot") = Some(Arc::downgrade(&promoted));
+    promoted.restoring_as(Some(&(take_a.clone(), 1)), || {
+        Journal::term_rose(&*promoted, 1);
+        Journal::released(&*promoted);
+    });
+    assert_eq!(
+        seen.lock().expect("seen").as_slice(),
+        &[(Position { seq: 1, term: 1 }, Some(take_a))]
+    );
 }

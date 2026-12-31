@@ -1253,6 +1253,13 @@ The controller also records it on the served worker's circuit breaker, under a l
 - Resume from a term and sequence.
   A position outside the retained history can require a new snapshot.
 
+- Each event on the stream also states the take that wrote it, where the replica knows it, and a watcher hands it back on a resume.
+  After a lost lease record two leaders can take one term and write different rows at the same positions.
+
+- A replica that knows another take for the term answers as for a position under another term.
+  Where the replica knows none, or the watcher states none, the term and the sequence alone decide.
+  An older build on either side is such a case.
+
 - On a held resume with no pending event to send, the response carries `x-smg-watch-caught-up`.
   A watcher may then treat its held rows as current.
   Older controllers never send it, so quiet reconnects keep copied vetoes lowered until an event or snapshot lands.
@@ -1309,11 +1316,12 @@ The controller also records it on the served worker's circuit breaker, under a l
 - A standby that is not synced answers `UNAVAILABLE` and names the leader it knows.
 
 - A watch that resumes from a position its standby has not applied yet is held until the standby applies it.
-  Under a term reused by a restore from another take, an unverified restore or a rollback, it gets `SnapshotRequired` instead.
-  A position that standby's log cannot reach also gets `SnapshotRequired`.
 
 - A watch held so ends with `SnapshotRequired` when its standby takes the lead: a leader holds no position past its own head.
   A standby that takes the lead over no row holds the watch on, as the leader of an unproven list.
+
+- A watch gets `SnapshotRequired` at once where its standby knows another take for the term, or its log cannot reach the position.
+  It is the same under a term reused by a restore from another take, an unverified restore or a rollback.
 
 - A watch that finds its standby out of sync ends with `UNAVAILABLE` and the known leader.
   The watcher can resume from its position at any synced replica.

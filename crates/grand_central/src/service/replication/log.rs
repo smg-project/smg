@@ -163,6 +163,11 @@ impl Kept {
     }
 
     #[cfg(feature = "controller")]
+    fn of_another(&self, term: u64, by: Option<&Take>) -> bool {
+        by.is_some_and(|by| self.take_for(term).is_some_and(|take| take != by))
+    }
+
+    #[cfg(feature = "controller")]
     fn note_take(&mut self, term: u64, take: Take) {
         let ok = term != 0 && term >= self.floor.term && !take.holder.is_empty() && take.stamp != 0;
         if ok && self.take_for(term).is_none() {
@@ -499,11 +504,21 @@ impl Log {
         (at == Position::default() || (at.term != 0 && r.reused != at.term)) && r.continues(at)
     }
 
+    /// [`Log::holds`], unless `at` is known to be of another take than the one the reader states.
     #[cfg(feature = "controller")]
-    pub(crate) fn behind(&self, at: Position) -> bool {
+    pub(crate) fn holds_of(&self, at: Position, by: Option<&Take>) -> bool {
+        let r = self.ring.lock();
+        (at == Position::default() || (at.term != 0 && r.reused != at.term))
+            && r.continues(at)
+            && !r.watched.of_another(at.term, by)
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn behind(&self, at: Position, by: Option<&Take>) -> bool {
         let ring = self.ring.lock();
         let head = ring.head;
         at.term != 0
+            && !ring.watched.of_another(at.term, by)
             && at.term != ring.reused
             && at.term >= head.term
             && at
@@ -670,6 +685,8 @@ impl Log {
     fn follow(&self, ring: &mut Ring, at: Position) {
         ring.leads = false;
         self.term.fetch_max(at.term, Ordering::Relaxed);
+        #[cfg(feature = "controller")]
+        self.note_scoped(ring, at.term);
     }
 
     fn append(&self, ring: &mut Ring, at: Position, event: Event) {
@@ -838,8 +855,19 @@ impl Log {
         ReadStamp(None, Some(restarts))
     }
 
-    /// `f` must restart this log on the calling thread: only there does the restart see `by` (the
-    /// take and the term it acquired), and a restart without it counts as unverified.
+    fn note_scoped(&self, ring: &mut Ring, term: u64) {
+        if ring.watched.take_for(term).is_none() {
+            RESTORE_TAKE.with(|s| match s.borrow().as_ref() {
+                Some((l, t, n)) if std::ptr::eq(*l, self) && *n == term => {
+                    ring.watched.note_take(term, t.clone());
+                }
+                _ => {}
+            });
+        }
+    }
+
+    /// Scopes `by` (take and acquired term) to restarts, joins, adoptions, and term starts `f`
+    /// makes on the calling thread; a same-term restart without it counts as unverified.
     pub(crate) fn restoring_as<R>(&self, by: Option<&(Take, u64)>, f: impl FnOnce() -> R) -> R {
         struct Reset(Option<(*const Log, Take, u64)>);
         impl Drop for Reset {
@@ -852,12 +880,20 @@ impl Log {
         f()
     }
 
+    #[cfg(test)]
     pub(crate) fn note_take(&self, term: u64, floor: Option<Position>, followed: bool, take: Take) {
         let mut ring = self.ring.lock();
         let ok = !followed || self.leads_in(&ring, term).is_err();
         if ok && floor.is_none_or(|at| ring.watched.floor == at) {
             ring.watched.note_take(term, take);
         }
+    }
+
+    /// The take that wrote `term`, or `None` if restarted since `at` or evicted.
+    pub(crate) fn writer(&self, at: u64, term: u64) -> Option<Option<Take>> {
+        let ring = self.ring.lock();
+        (at == ring.restarts && (term == 0 || term >= ring.watched.floor.term))
+            .then(|| ring.watched.take_for(term).cloned())
     }
 
     pub(crate) fn retire_lead(&self, term: u64, closed: impl FnOnce() -> bool) -> bool {
@@ -1045,6 +1081,8 @@ impl Journal for Log {
         self.led.store(term, Ordering::Relaxed);
         ring.adopting = None;
         ring.leads = true;
+        #[cfg(feature = "controller")]
+        self.note_scoped(&mut ring, term);
         let at = Position {
             seq: ring.head.seq + 1,
             term,
