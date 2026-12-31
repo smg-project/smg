@@ -162,7 +162,7 @@ mod tests {
         whole(|batch| batch.offsets = Some(vec![(1, 5), (11, 15)]));
         whole(|batch| batch.feature = Some(tensor("uint8", &[13, 4], vec![0; 52])));
         whole(|batch| {
-            let extra = int64(&[5], &[0; 5]);
+            let extra = int64(&[14], &[0; 14]);
             batch.model_specific_data.insert("extra".into(), extra);
         });
         whole(|batch| {
