@@ -238,6 +238,52 @@ fn upsert_puts_no_live_worker_at_a_shadow_workers_address() {
 }
 
 #[test]
+fn a_batch_waits_for_the_last_write_of_another_at_the_same_address() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    use crate::{app_context::testing::app_context_for_tests, config::RouterConfig};
+    let base = "http://race:8000";
+    let ranks = |shadow: bool| -> [Arc<dyn Worker>; 2] {
+        [0, 1].map(|rank| {
+            let mut built = BasicWorkerBuilder::new(base).dp_config(rank, 2);
+            if shadow {
+                built = built.label(SHADOW_LABEL, "new");
+            }
+            Arc::new(built.build()) as Arc<dyn Worker>
+        })
+    };
+    let upsert = |context: &AppContext, batch: &[Arc<dyn Worker>]| {
+        let mode = WorkerRegistrationMode::Upsert;
+        write_batch(context, batch, &mode, None, None, None).is_ok()
+    };
+    for shadow_first in [false, true] {
+        let registry = Arc::new(WorkerRegistry::new());
+        let context = app_context_for_tests(RouterConfig::default(), Arc::clone(&registry));
+        let (sender, receiver) = mpsc::channel();
+        let (second, other) = (ranks(!shadow_first), Arc::clone(&context));
+        registration_hold::on_after_register(&format!("{base}@0"), move || {
+            let (done, end) = mpsc::channel();
+            let thread = thread::spawn(move || {
+                let written = upsert(&other, &second);
+                let _ = done.send(());
+                written
+            });
+            let waits = end.recv_timeout(Duration::from_millis(300)).is_err();
+            sender.send((thread, waits)).expect("the test listens");
+        });
+        assert!(upsert(&context, &ranks(shadow_first)));
+        let (thread, waits) = receiver.recv().expect("the hook ran");
+        let written = thread.join().expect("the second batch ends");
+        assert!(waits, "a batch wrote between two writes of another");
+        assert_eq!(written, !shadow_first, "no live worker replaces a shadow");
+        for worker in ranks(true) {
+            let left = registry.get_by_url(worker.url()).expect("a rank");
+            assert!(left.metadata().spec.labels.contains_key(SHADOW_LABEL));
+        }
+    }
+}
+
+#[test]
 fn create_only_rejects_the_batch_before_registering_any_worker() {
     let registry = WorkerRegistry::new();
     registry

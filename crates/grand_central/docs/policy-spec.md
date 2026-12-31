@@ -2839,7 +2839,7 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
 
 **Which requests get a copy.**
 
-- **Text:** chat, `/v1/messages`, completions and `/generate` (naming a model) over HTTP, with text or token ids, sampling, and a response format.
+- **Text:** chat, `/v1/messages`, completions and `/generate` over HTTP, with text or token ids, sampling, and a response format.
 
 - **Images that the body holds, in chat and `/v1/messages`:** as base64 of a PNG, JPEG, GIF or WebP, or as a `data:image` URL.
 
@@ -2862,8 +2862,9 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
 - A field that is not on the gateway's list keeps the request on the live side too, at any depth.
   Examples are a session, an adapter, a cache that another worker holds, `logit_bias`, and a grammar or another field that only one engine knows.
 
-- A request whose body names no model or resolves to `unknown`, as a `/generate` without `model`, gets none, and counts as `unjudged`.
-  Copying a model-less request where one model is served is tracked in #14988.
+- A request whose model stays `unknown` before placement gets no copy, and counts as `unjudged`.
+  That holds for `/generate` without `model` on a multi-model or untagged fleet, and for an alias to `unknown`.
+  Under a `shadow` without `labels`, only a set of untagged workers counts it.
 
 - Embeddings, rerank, classify, Responses, decisions, `/v1/systemone` and token counts get none, and neither does a request of an `InferencePool`.
   Each is counted.

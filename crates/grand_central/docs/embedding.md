@@ -1137,7 +1137,8 @@ These calls belong to a host's own code, not to a spec.
   The answer is `None`, or `Copied`: the binding whose `shadow` gets a copy, whether that `shadow` has `labels`, and its `live_workers`.
   A request over a pair's lists and a retry get none.
 
-- With `live_workers`, the host picks so many live workers, and sends a copy only where one of them serves the request.
+- With `live_workers`, the host sends a copy only where one of so many live workers serves the request.
+  `RoutingSnapshot::is_among_the_first` says whether it is one, and picks the same ones in each host.
 
 - Where the `shadow` has no `labels`, the host sends one copy to each set of `WorkerRegistry::shadow_sets`.
   An engine of that set's own places it, over the set's own list, which alone keeps live workers out.

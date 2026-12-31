@@ -255,6 +255,22 @@ fn document() -> PolicySpec {
     serde_json::from_value(written).expect("a policy document")
 }
 
+/// `document()` split by model: `m` keeps the `shadow`, and `*` keeps it only where `any_shadowed`.
+fn split_by_model(any_shadowed: bool) -> PolicySpec {
+    let mut written = serde_json::to_value(document()).expect("it writes");
+    let (mut exact, mut any) = (
+        written["bindings"][0].clone(),
+        written["bindings"][0].clone(),
+    );
+    exact["match"] = json!({ "model": "m" });
+    any["match"] = json!({ "model": "*" });
+    if !any_shadowed {
+        any.as_object_mut().expect("object").remove("shadow");
+    }
+    written["bindings"] = json!([exact, any]);
+    serde_json::from_value(written).expect("a policy document")
+}
+
 /// A router under `document`, with the engine of its copies as the start makes it.
 fn router_under(document: &PolicySpec, workers: Vec<BasicWorker>) -> Router {
     router_under_with_stages(document, workers, |_, _| {})
@@ -576,7 +592,7 @@ fn a_set_gets_every_request_of_as_many_live_workers_as_the_shadow_says() {
             let workers = workers.chain([in_set(&trial.url, "new")]);
             let router = router_under(&document, workers.collect());
             let mut ranked: Vec<_> = live.iter().collect();
-            ranked.sort_by_key(|stub| xxhash_rust::xxh3::xxh3_64(stub.url.as_bytes()));
+            ranked.sort_by_key(|stub| smg_worker::registry::url_fingerprint(&stub.url));
 
             ask_sixty(&router, "first").await;
             let copied = ranked.iter().take(followed);
@@ -1450,15 +1466,7 @@ fn a_request_that_is_not_known_to_be_harmless_is_not_copied() {
 
 #[test]
 fn a_request_that_names_no_model_gets_no_copy() {
-    let mut written = serde_json::to_value(document()).expect("it writes");
-    let (mut exact, mut any) = (
-        written["bindings"][0].clone(),
-        written["bindings"][0].clone(),
-    );
-    exact["match"] = json!({ "model": "m" });
-    any["match"] = json!({ "model": "*" });
-    written["bindings"] = json!([exact, any]);
-    let document = serde_json::from_value(written).expect("a policy document");
+    let document = split_by_model(true);
     let page = page_of(async {
         let (live, trial) = (stub(Does::Answers).await, stub(Does::Answers).await);
         // With a second model served, the request is placed as `unknown`, by the second binding.
@@ -1485,13 +1493,74 @@ fn a_request_that_names_no_model_gets_no_copy() {
 }
 
 #[test]
-fn an_igw_request_that_names_no_model_gets_no_copy() {
+fn a_model_less_generate_is_copied_when_one_model_is_served() {
+    let page = page_of(async {
+        let (live, trial) = (stub(Does::Answers).await, stub(Does::Answers).await);
+        let router = router_under(
+            &split_by_model(false),
+            vec![worker(&live.url, "live"), worker(&trial.url, "trial")],
+        );
+        let request: GenerateRequest = serde_json::from_value(json!({
+            "text": "hello",
+            "stream": true
+        }))
+        .expect("a generate request");
+        let answer = router
+            .route_typed_request(None, None, request, "/generate", UNKNOWN_MODEL_ID)
+            .await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        let _ = answer.into_body().collect().await.expect("live body");
+        until("copy finished", || {
+            trial.finished.load(Ordering::SeqCst) == 1
+                && free(copies_of(&router)) == (1024, 64 << 20)
+        })
+        .await;
+        assert_eq!((live.seen(), trial.seen()), (1, 1));
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_answers_total{"),
+        [
+            mirror_answer("live", "ok", 1),
+            mirror_answer("shadow", "ok", 1)
+        ]
+    );
+}
+
+#[test]
+fn a_model_less_generate_stays_unjudged_on_an_untagged_fleet() {
+    let page = page_of(async {
+        let (live, trial) = (stub(Does::Answers).await, stub(Does::Answers).await);
+        let live_w = built(&live.url, "live")
+            .models(vec![ModelCard::new(UNKNOWN_MODEL_ID)])
+            .build();
+        let trial_w = built(&trial.url, "trial")
+            .models(vec![ModelCard::new(UNKNOWN_MODEL_ID)])
+            .build();
+        let router = router_under(&document(), vec![live_w, trial_w]);
+        let request: GenerateRequest =
+            serde_json::from_value(json!({ "text": "hello" })).expect("a generate request");
+        let answer = router
+            .route_typed_request(None, None, request, "/generate", UNKNOWN_MODEL_ID)
+            .await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        until("no copy is in flight", || {
+            free(copies_of(&router)).0 == 1024
+        })
+        .await;
+        assert_eq!((live.seen(), trial.seen()), (1, 0));
+    });
+    assert_eq!(dropped(&page), [dropped_as("unjudged", 1)]);
+}
+
+#[test]
+fn an_igw_request_that_names_no_model_is_copied_when_one_model_is_served() {
     let page = page_of(async {
         let (live, trial) = (stub(Does::Answers).await, stub(Does::Answers).await);
         let config = RouterConfig {
             grand_central: true,
             enable_igw: true,
-            policy_spec: Some(document()),
+            policy_spec: Some(split_by_model(false)),
             ..RouterConfig::default()
         };
         let ctx = Arc::new(
@@ -1506,21 +1575,35 @@ fn an_igw_request_that_names_no_model_gets_no_copy() {
         let gateway = Box::pin(Gateway::from_config(&ServerConfig::minimal(config), &ctx))
             .await
             .expect("igw gateway");
-        let request: GenerateRequest =
-            serde_json::from_value(json!({ "text": "hello" })).expect("a generate request");
+        let request: GenerateRequest = serde_json::from_value(json!({
+            "text": "hello",
+            "stream": true
+        }))
+        .expect("a generate request");
         let answer = gateway
             .route_generate(None, &tenant(), request, UNKNOWN_MODEL_ID)
             .await;
         assert_eq!(answer.status(), StatusCode::OK);
+        let _ = answer.into_body().collect().await.expect("live body");
         let copies = ctx
             .policy_registry
             .copies
             .get()
             .expect("the copies' engine");
-        until("no copy is in flight", || free(copies).0 == 1024).await;
-        assert_eq!((live.seen(), trial.seen()), (1, 0));
+        until("copy finished", || {
+            trial.finished.load(Ordering::SeqCst) == 1 && free(copies) == (1024, 64 << 20)
+        })
+        .await;
+        assert_eq!((live.seen(), trial.seen()), (1, 1));
     });
-    assert_eq!(dropped(&page), [dropped_as("unjudged", 1)]);
+    assert!(dropped(&page).is_empty(), "{page}");
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_answers_total{"),
+        [
+            mirror_answer("live", "ok", 1),
+            mirror_answer("shadow", "ok", 1)
+        ]
+    );
 }
 
 #[test]
@@ -1545,6 +1628,40 @@ fn an_alias_that_resolves_to_unknown_gets_no_copy() {
         assert_eq!(answer.status(), StatusCode::OK);
         until("no copy is in flight", || {
             free(copies_of(&router)).0 == 1024
+        })
+        .await;
+        assert_eq!((live.seen(), trial.seen()), (1, 0));
+    });
+    assert_eq!(dropped(&page), [dropped_as("unjudged", 1)]);
+}
+
+#[test]
+fn an_alias_to_unknown_gets_no_copy_when_its_worker_leaves_before_placement() {
+    let page = page_of(async {
+        let (live, trial) = (stub(Does::Answers).await, stub(Does::Answers).await);
+        let aliased_url = "http://127.0.0.1:1";
+        let aliased = built(aliased_url, "live")
+            .models(vec![ModelCard::new(UNKNOWN_MODEL_ID).with_alias("a")])
+            .build();
+        let router = router_under(
+            &split_by_model(false),
+            vec![
+                worker(&live.url, "live"),
+                worker(&trial.url, "trial"),
+                aliased,
+            ],
+        );
+        let request: GenerateRequest = serde_json::from_value(json!({
+            "model": "a",
+            "text": "hello"
+        }))
+        .expect("a generate request");
+        // Constructing the future resolves alias `a` to `unknown` before placement runs.
+        let answer = router.route_typed_request(None, None, request, "/generate", "a");
+        assert!(router.worker_registry.remove_by_url(aliased_url).is_some());
+        assert_eq!(answer.await.status(), StatusCode::OK);
+        until("no copy is in flight", || {
+            free(copies_of(&router)) == (1024, 64 << 20)
         })
         .await;
         assert_eq!((live.seen(), trial.seen()), (1, 0));
@@ -1998,7 +2115,7 @@ fn a_gateway_that_sends_copies_reads_a_body_it_could_pass_on() {
 async fn started_with(
     profile: Value,
     shadow: Value,
-    workers: [BasicWorker; 2],
+    workers: Vec<BasicWorker>,
 ) -> (Arc<AppContext>, Router) {
     let written = json!({
         "apiVersion": "smg.policy/v1",
@@ -2032,7 +2149,7 @@ fn a_named_set_under_consistent_hash_is_picked_from_by_a_ring_of_its_own() {
         let (live, new) = (stub(Does::Answers).await, stub(Does::Answers).await);
         let profile =
             json!({ "filter": ["healthy"], "score": ["consistent-hash"], "pick": "best" });
-        let workers = [worker(&live.url, "live"), in_set(&new.url, "new")];
+        let workers = vec![worker(&live.url, "live"), in_set(&new.url, "new")];
         let (context, router) = started_with(profile, json!({ "percent": 100 }), workers).await;
         let mut headers = HeaderMap::new();
         headers.insert(SESSION, HeaderValue::from_static("talk"));
@@ -2045,31 +2162,39 @@ fn a_named_set_under_consistent_hash_is_picked_from_by_a_ring_of_its_own() {
 
 #[test]
 fn a_cache_flush_clears_the_copies_sent_prefixes() {
-    flush_clears("", json!({ "labels": ["lane=trial"], "percent": 100 }));
-    flush_clears("new", json!({ "percent": 100 }));
+    flush_clears(&[""], json!({ "labels": ["lane=trial"], "percent": 100 }));
+    flush_clears(&["new", "flags"], json!({ "percent": 100 }));
 }
 
-fn flush_clears(set: &str, shadow: Value) {
+fn flush_clears(sets: &[&str], shadow: Value) {
     drop(page_of(async {
-        let (live, trial) = (stub(Does::Answers).await, stub(Does::Answers).await);
+        let live = stub(Does::Answers).await;
+        let (mut stubs, mut workers) = (Vec::new(), vec![worker(&live.url, "live")]);
+        for set in sets {
+            let copied = stub(Does::Answers).await;
+            workers.push(match *set {
+                "" => worker(&copied.url, "trial"),
+                name => in_set(&copied.url, name),
+            });
+            stubs.push(copied);
+        }
         let profile =
             json!({ "filter": ["healthy"], "score": ["prefix-affinity"], "pick": "best" });
-        let copied = match set {
-            "" => worker(&trial.url, "trial"),
-            name => in_set(&trial.url, name),
-        };
-        let workers = [worker(&live.url, "live"), copied];
         let (_context, router) = started_with(profile, shadow, workers).await;
         let copies = copies_of(&router);
+        free_of(copies, "not started");
         assert_eq!(answered(&router, &HeaderMap::new()).await.0, StatusCode::OK);
-        until("copy recorded sent prefix", || {
-            copy_tree_chars(copies, set, "m") > 0
-        })
-        .await;
-        router
-            .policy_registry
-            .clear_cache_for_workers(std::slice::from_ref(&trial.url));
-        assert_eq!(copy_tree_chars(copies, set, "m"), 0);
+        let kept = || -> Vec<bool> {
+            let chars = sets.iter().map(|set| copy_tree_chars(copies, set, "m"));
+            chars.map(|chars| chars > 0).collect()
+        };
+        until("each set keeps the prompt", || !kept().contains(&false)).await;
+        for (flushed, copied) in stubs.iter().enumerate() {
+            let flush = std::slice::from_ref(&copied.url);
+            router.policy_registry.clear_cache_for_workers(flush);
+            let left: Vec<bool> = (0..sets.len()).map(|at| at > flushed).collect();
+            assert_eq!(kept(), left, "the flushed set alone loses its prompts");
+        }
     }));
 }
 

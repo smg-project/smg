@@ -1,9 +1,12 @@
 use std::sync::Arc;
 
 use axum::response::Response;
-use smg_worker::identity::{
-    basic::{ConnectionMode, ConnectionModeExt, Worker, WorkerTypeExt},
-    error::WorkerError,
+use smg_worker::{
+    health::liveness,
+    identity::{
+        basic::{ConnectionMode, ConnectionModeExt, Worker, WorkerType, WorkerTypeExt},
+        error::WorkerError,
+    },
 };
 use tracing::error;
 
@@ -81,9 +84,17 @@ async fn get_backend_client_from_worker(
             );
             let code = "get_backend_client_failed";
             if *worker.connection_mode() != ConnectionMode::Grpc
-                || !matches!(e, WorkerError::ConnectionFailed { .. })
+                || !matches!(
+                    e,
+                    WorkerError::ConnectionFailed { .. } | WorkerError::NetworkError { .. }
+                )
             {
                 return error::internal_error(code, format!("Failed to get backend client: {e}"));
+            }
+            if matches!(e, WorkerError::NetworkError { .. })
+                && *worker.worker_type() == WorkerType::Regular
+            {
+                liveness::on_request_transport_failure(worker, "connect failed");
             }
             Metrics::record_worker_error(
                 worker.worker_type().as_metric_label(),

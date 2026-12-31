@@ -2512,7 +2512,7 @@ impl WorkerManager {
         members.sort_by_key(|w| (w.engine_connection_if_initialized().is_none(), w.dp_rank()));
         let pairs = Self::worker_url_pairs(&members);
         let mut per_rank = Vec::with_capacity(members.len());
-        let mut tried_dials: Vec<(_, _, Option<Option<String>>, String)> = Vec::new();
+        let mut tried_dials: Vec<(_, _, Option<Option<String>>, bool, String)> = Vec::new();
         let mut tried_auth_clients: Vec<(Arc<dyn EngineConnection>, tonic::Status)> = Vec::new();
         let mut tried_auth_dials: Vec<(Arc<dyn EngineConnector>, Option<String>, tonic::Status)> =
             Vec::new();
@@ -2523,16 +2523,23 @@ impl WorkerManager {
             let api_key = worker.api_key().cloned();
             if was_uninitialized {
                 if let Some(ref conn) = connector {
-                    if let Some((_, _, _, prior_reason)) =
-                        tried_dials.iter().find(|(c, rt, k, _)| {
+                    if let Some((_, _, _, is_network, prior_reason)) =
+                        tried_dials.iter().find(|(c, rt, k, _, _)| {
                             Arc::ptr_eq(c, conn)
                                 && *rt == runtime
                                 && k.as_ref().is_none_or(|prior| *prior == api_key)
                         })
                     {
-                        let err = WorkerError::ConnectionFailed {
-                            url: raw.clone(),
-                            reason: prior_reason.clone(),
+                        let err = if *is_network {
+                            WorkerError::NetworkError {
+                                url: raw.clone(),
+                                error: prior_reason.clone(),
+                            }
+                        } else {
+                            WorkerError::ConnectionFailed {
+                                url: raw.clone(),
+                                reason: prior_reason.clone(),
+                            }
                         };
                         per_rank.push((redacted.clone(), err.display_redacted(raw, redacted)));
                         continue;
@@ -2554,9 +2561,14 @@ impl WorkerManager {
             {
                 Ok(c) => c,
                 Err(e) => {
-                    if let WorkerError::ConnectionFailed { ref reason, .. }
-                    | WorkerError::ConnectRefused { ref reason, .. } = e
-                    {
+                    if let Some((net, reason)) = match &e {
+                        WorkerError::NetworkError { error, .. } => Some((true, error.as_str())),
+                        WorkerError::ConnectionFailed { reason, .. }
+                        | WorkerError::ConnectRefused { reason, .. } => {
+                            Some((false, reason.as_str()))
+                        }
+                        _ => None,
+                    } {
                         if was_uninitialized
                             && reason.starts_with(GRPC_CONNECT_FAILED)
                             && !reason.contains(NO_ENGINE_CONNECTOR)
@@ -2566,7 +2578,7 @@ impl WorkerManager {
                             {
                                 let key = (!conn.is_key_independent_connect_failure(detail))
                                     .then_some(api_key);
-                                tried_dials.push((conn, runtime, key, reason.clone()));
+                                tried_dials.push((conn, runtime, key, net, reason.to_string()));
                             }
                         }
                     }

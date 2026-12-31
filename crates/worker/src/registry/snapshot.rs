@@ -616,6 +616,7 @@ impl Generation for RoutingSnapshot {
         let http_urls = ranks[RoutingPool::HttpRegular.index()].keys();
         let mut http_hashes: Vec<_> = http_urls.map(|url| url_fingerprint(url)).collect();
         http_hashes.sort_unstable();
+        http_hashes.dedup();
         let ranks = ranks.map(|engines| {
             engines
                 .into_iter()
@@ -1023,9 +1024,20 @@ mod tests {
                 panic!("four workers");
             };
             assert_eq!(one, second, "both ranks or none");
-            let addresses = u32::from(one) + u32::from(b) + u32::from(c);
-            assert_eq!(addresses, count.min(3));
+            let order = "gateways of two versions follow the same workers";
+            assert_eq!([b, one, c], [count > 0, count > 1, count > 2], "{order}");
         }
+
+        let one_hash = ["blb-0328q2f5c3p1a1aa", "u-o98606nzij-19ulq2i"];
+        let two = one_hash.map(|host| -> Arc<dyn Worker> {
+            Arc::new(worker(&format!("http://{host}.test:8000")).build())
+        });
+        let list = RoutingSnapshot::of(two.to_vec().into());
+        let followed = two.map(|worker| list.is_among_the_first(worker.as_ref(), 1));
+        assert_eq!(
+            followed, [true; 2],
+            "two addresses of one hash are one place"
+        );
     }
 
     #[test]
