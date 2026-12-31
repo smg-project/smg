@@ -63,12 +63,12 @@ pub(crate) fn with_limits(
     };
     let mut document = serde_json::to_value(&spec).expect("a document serializes");
     let bindings = document["bindings"].as_array_mut().expect("bindings");
-    let all_limited = bindings
+    let any_limited = bindings
         .iter()
-        .all(|b| !limits_for(b["plan"].as_str().unwrap_or("single") == "single").is_empty());
+        .any(|b| !limits_for(b["plan"].as_str().unwrap_or("single") == "single").is_empty());
     let mut admissions = serde_json::Map::new();
     for binding in bindings {
-        if !all_limited {
+        if !any_limited {
             let block = binding
                 .as_object_mut()
                 .expect("binding object")

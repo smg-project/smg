@@ -14,7 +14,7 @@ use crate::policies::power_of_two::PowerOfTwoMetric;
 use crate::{
     document::spec::{
         Assignment, IndexKind, Pairing, PlanName, PolicySpec, SpecError, MANUAL_SESSION_HEADER,
-        OVERLOAD_WAITING_REQUESTS, STOCK,
+        OVERLOAD_TOKEN_USAGE, OVERLOAD_WAITING_REQUESTS, STOCK,
     },
     policies::cache_aware::{
         DEFAULT_WARMUP_BLOCKS, DEFAULT_WARMUP_DIVERT_EVERY, DEFAULT_WARMUP_SECS,
@@ -45,13 +45,14 @@ pub struct RoutingSettings {
     pub worker_warmup_thin_ratio: f32,
     pub worker_warmup_divert_every: u64,
     pub routing_key_override: RoutingKeyOverrideSettings,
-    /// Writes each threshold as a load limit. With protection off or both
-    /// thresholds unset, every binding disables the controller's defaults.
+    /// Writes each threshold as a load limit (on `single`, only one stated or off its default).
+    /// Where no binding gets a limit, every binding disables the controller's defaults.
     pub worker_overload_protection: bool,
     /// None writes no limit of waiting requests.
     pub worker_overload_waiting_requests: Option<usize>,
     /// None writes no limit of token usage.
     pub worker_overload_token_usage: Option<f64>,
+    /// Whether `(waiting_requests, token_usage)` were stated; unstated defaults write no `single` limit.
     pub worker_overload_stated: (bool, bool),
     pub worker_overload_shed: bool,
 }
@@ -82,7 +83,7 @@ impl Default for RoutingSettings {
             worker_overload_waiting_requests: Some(OVERLOAD_WAITING_REQUESTS as usize),
             // This is the worker crate's `DEFAULT_TOKEN_USAGE_CEILING`, written out because this
             // module builds without that crate; keep the two equal.
-            worker_overload_token_usage: Some(0.8),
+            worker_overload_token_usage: Some(OVERLOAD_TOKEN_USAGE),
             worker_overload_stated: (false, false),
             worker_overload_shed: false,
         }
@@ -669,9 +670,10 @@ impl RoutingSettings {
             return (w, u);
         }
         let (ws, us) = self.worker_overload_stated;
+        let def_u = OVERLOAD_TOKEN_USAGE.to_bits();
         (
             w.filter(|&v| SINGLE_WAITING_ON || ws || v != OVERLOAD_WAITING_REQUESTS as usize),
-            u.filter(|&v| SINGLE_TOKEN_USAGE_ON || us || v.to_bits() != 0.8_f64.to_bits()),
+            u.filter(|&v| SINGLE_TOKEN_USAGE_ON || us || v.to_bits() != def_u),
         )
     }
 

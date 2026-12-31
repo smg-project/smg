@@ -1229,7 +1229,7 @@ fn limit_entries((waiting, usage): (Option<usize>, Option<f64>)) -> Vec<Admissio
 fn write_overload_limits(document: &mut PolicySpec, config: &RoutingSettings, shed: bool) {
     let of = |b: &BindingSpec| config.overload_thresholds_for(b.plan.unwrap_or_default());
     let overload = OverloadSpec {
-        enabled: document.bindings.iter().all(|b| of(b) != (None, None)),
+        enabled: document.bindings.iter().any(|b| of(b) != (None, None)),
         shed_when_all_vetoed: shed,
         ..OverloadSpec::default()
     };

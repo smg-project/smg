@@ -33,8 +33,16 @@ use crate::{
 
 #[test]
 fn printed_default_single_and_mixed_specs_are_accepted_by_controller() {
-    use crate::document::{OverloadSwitch, PolicySpec, RoutingSettings};
+    use smg_worker::health::overload::DEFAULT_TOKEN_USAGE_CEILING;
 
+    use crate::document::{
+        spec::OVERLOAD_TOKEN_USAGE, OverloadSwitch, PolicySpec, RoutingSettings,
+    };
+
+    assert_eq!(
+        OVERLOAD_TOKEN_USAGE.to_bits(),
+        DEFAULT_TOKEN_USAGE_CEILING.to_bits()
+    );
     let plain = RoutingSettings::default()
         .policy_document()
         .expect("default single spec");
@@ -44,7 +52,10 @@ fn printed_default_single_and_mixed_specs_are_accepted_by_controller() {
     }
     .policy_document()
     .expect("default mixed spec");
-    for (label, doc, expected_admissions) in [("single", plain, 0), ("mixed", mixed, 1)] {
+    for (label, doc, expected_admissions, expected_switch) in [
+        ("single", plain, 0, OverloadSwitch::Off),
+        ("mixed", mixed, 1, OverloadSwitch::On),
+    ] {
         let printed = serde_yaml::to_string(&doc).expect("prints as YAML");
         let parsed: PolicySpec = serde_yaml::from_str(&printed).expect("reads back");
         assert_eq!(parsed, doc, "{label}");
@@ -55,7 +66,7 @@ fn printed_default_single_and_mixed_specs_are_accepted_by_controller() {
         yaml(&door, printed).unwrap_or_else(|e| panic!("controller refused {label}: {e}"));
         assert_eq!(
             store.with_snapshot(|w| w.spec().overload_switch()),
-            OverloadSwitch::Off,
+            expected_switch,
             "{label}"
         );
     }

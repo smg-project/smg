@@ -424,22 +424,34 @@ impl RouterConfigBuilder {
     }
 
     pub fn worker_overload_protection(mut self, enabled: bool) -> Self {
-        self.config.worker_overload_protection = enabled;
+        let c = &mut self.config;
+        c.worker_overload_protection = enabled;
+        c.worker_overload_stated = (
+            enabled && c.worker_overload_waiting_requests.is_some(),
+            enabled && c.worker_overload_token_usage.is_some(),
+        );
         self
     }
 
     pub fn worker_overload_waiting_requests(mut self, threshold: Option<usize>) -> Self {
         self.config.worker_overload_waiting_requests = threshold;
+        self.config.worker_overload_stated.0 = threshold.is_some();
         self
     }
 
-    pub fn overload_flags(mut self, on: Option<bool>, w: Option<usize>, u: Option<f64>) -> Self {
-        let (c, all) = (&mut self.config, on == Some(true));
-        c.worker_overload_protection = on.unwrap_or(c.worker_overload_protection);
-        c.worker_overload_waiting_requests = w.or(c.worker_overload_waiting_requests);
-        c.worker_overload_token_usage = u.or(c.worker_overload_token_usage);
-        c.worker_overload_stated = (all || w.is_some(), all || u.is_some());
-        self
+    /// Apply omit-aware overload settings (`None` = unstated; `Some(None)` disables a signal).
+    pub fn overload_flags(
+        self,
+        protection: Option<bool>,
+        waiting_requests: Option<Option<usize>>,
+        token_usage: Option<Option<f64>>,
+    ) -> Self {
+        fn set<B, T>(b: B, v: Option<T>, f: fn(B, T) -> B) -> B {
+            v.into_iter().fold(b, f)
+        }
+        let b = set(self, protection, Self::worker_overload_protection);
+        let b = set(b, waiting_requests, Self::worker_overload_waiting_requests);
+        set(b, token_usage, Self::worker_overload_token_usage)
     }
 
     pub fn worker_overload_shed(mut self, shed: bool) -> Self {
@@ -449,6 +461,7 @@ impl RouterConfigBuilder {
 
     pub fn worker_overload_token_usage(mut self, threshold: Option<f64>) -> Self {
         self.config.worker_overload_token_usage = threshold;
+        self.config.worker_overload_stated.1 = threshold.is_some();
         self
     }
 

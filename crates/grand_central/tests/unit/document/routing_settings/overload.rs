@@ -58,7 +58,7 @@ fn a_plain_worker_drops_both_limits_while_keeping_pairs() {
     for binding in &mixed.bindings {
         let is_single = binding.plan.unwrap_or_default() == PlanName::Single;
         assert_eq!(binding.admission.is_none(), is_single);
-        assert_eq!(binding.overload.as_ref().map(|o| o.enabled), Some(false));
+        assert_eq!(binding.overload, None);
     }
     assert_eq!(validated(&mixed).err(), None);
 }
@@ -108,6 +108,24 @@ fn each_overload_flag_turns_on_only_what_it_states() {
             ..OverloadSpec::default()
         })
     );
+    let mixed_shed = RoutingSettings {
+        mode: pair_mode(None, None),
+        worker_overload_shed: true,
+        ..RoutingSettings::default()
+    }
+    .policy_document()
+    .expect("mixed HTTP PD shed");
+    assert_eq!(mixed_shed.bindings.len(), 2);
+    for binding in &mixed_shed.bindings {
+        assert_eq!(
+            binding.overload,
+            Some(OverloadSpec {
+                enabled: true,
+                shed_when_all_vetoed: true,
+                ..OverloadSpec::default()
+            })
+        );
+    }
 }
 
 #[cfg(feature = "in-process")]
@@ -319,17 +337,20 @@ fn an_overload_threshold_off_its_default_beside_a_given_document_is_refused() {
         ..own.clone()
     };
     assert_eq!(taken_back.policy_document_in_force(&own), Ok(printed));
-    let stated_default = beside(RoutingSettings {
-        worker_overload_stated: (false, true),
-        ..own.clone()
-    });
-    assert!(matches!(
-        stated_default.policy_document_in_force(&own),
-        Err(RoutingSettingsError::UnsupportedSetting {
-            setting: "worker_overload_token_usage",
-            ..
-        })
-    ));
+    for (stated, expected_setting) in [
+        ((true, false), "worker_overload_waiting_requests"),
+        ((false, true), "worker_overload_token_usage"),
+    ] {
+        let stated_default = beside(RoutingSettings {
+            worker_overload_stated: stated,
+            ..own.clone()
+        });
+        assert!(matches!(
+            stated_default.policy_document_in_force(&own),
+            Err(RoutingSettingsError::UnsupportedSetting { setting, .. })
+                if setting == expected_setting
+        ));
+    }
     for (waiting, usage) in [(Some(32), Some(0.8)), (Some(8), Some(0.9)), (None, None)] {
         let raised = beside(RoutingSettings {
             worker_overload_waiting_requests: waiting,

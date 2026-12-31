@@ -1076,8 +1076,8 @@ impl CliArgs {
                     .disable_worker_overload_protection
                     .then_some(false)
                     .or_else(|| self.routing.worker_overload_protection.then_some(true)),
-                self.routing.worker_overload_waiting_requests,
-                self.routing.worker_overload_token_usage,
+                self.routing.worker_overload_waiting_requests.map(Some),
+                self.routing.worker_overload_token_usage.map(Some),
             )
             .worker_overload_shed(self.routing.worker_overload_shed)
             .tenant_header_name(&self.serving.tenant_header_name)

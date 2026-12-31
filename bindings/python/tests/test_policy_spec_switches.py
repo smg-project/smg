@@ -134,19 +134,19 @@ def test_printed_load_limits_use_default_reopen_at_any_poll_interval(capfd, inte
 
 def test_printed_spec_tells_stated_thresholds_from_omitted(capfd):
     for kwargs, expected in [
-        ({}, 0),
-        ({"worker_overload_waiting_requests": 8}, 1),
-        ({"worker_overload_token_usage": 0.8}, 1),
-        ({"worker_overload_protection": True}, 2),
+        ({}, []),
+        ({"worker_overload_waiting_requests": 8}, ["load.queued"]),
+        ({"worker_overload_token_usage": 0.8}, ["load.active_kv_permille"]),
+        ({"worker_overload_protection": True}, ["load.queued", "load.active_kv_permille"]),
     ]:
         _Router(worker_urls=[], print_policy_spec=True, **kwargs).start()
         document = yaml.safe_load(capfd.readouterr().out)
-        if expected == 0:
+        if not expected:
             assert not document.get("admissions"), kwargs
             assert document["bindings"][0]["overload"]["enabled"] is False
         else:
             limits = document["admissions"]["worker_load_single"]["load_limits"]["single"]
-            assert len(limits) == expected, kwargs
+            assert [entry["metrics"][0]["name"] for entry in limits] == expected, kwargs
 
 
 def test_printing_without_thresholds_switches_off_controller_defaults(capfd):
@@ -162,6 +162,44 @@ def test_printing_without_thresholds_switches_off_controller_defaults(capfd):
     for binding in document["bindings"]:
         assert binding["overload"]["enabled"] is False
         assert "admission" not in binding
+
+
+def test_explicit_none_disables_individual_signal_on_pd(capfd):
+    from smg.router import Router
+    from smg.router_args import RouterArgs
+
+    pd = {
+        "worker_urls": [],
+        "pd_disaggregation": True,
+        "prefill_urls": [("http://p:8000", None)],
+        "decode_urls": ["http://d:8000"],
+        "print_policy_spec": True,
+    }
+    for kwargs, expected_metrics in [
+        ({}, ["load.queued", "load.active_kv_permille"]),
+        ({"worker_overload_waiting_requests": None}, ["load.active_kv_permille"]),
+        ({"worker_overload_token_usage": None}, ["load.queued"]),
+        (
+            {
+                "worker_overload_waiting_requests": None,
+                "worker_overload_token_usage": None,
+            },
+            [],
+        ),
+    ]:
+        _Router(**pd, **kwargs).start()
+        document = yaml.safe_load(capfd.readouterr().out)
+        if not expected_metrics:
+            assert not document.get("admissions"), kwargs
+            assert all(b["overload"]["enabled"] is False for b in document["bindings"]), kwargs
+        else:
+            limits = document["admissions"]["worker_load_pd_pair"]["load_limits"]["prefill"]
+            assert [entry["metrics"][0]["name"] for entry in limits] == expected_metrics, kwargs
+
+    Router.from_args(RouterArgs(**pd, worker_overload_waiting_requests=None)).start()
+    document = yaml.safe_load(capfd.readouterr().out)
+    limits = document["admissions"]["worker_load_pd_pair"]["load_limits"]["prefill"]
+    assert [entry["metrics"][0]["name"] for entry in limits] == ["load.active_kv_permille"]
 
 
 def test_the_print_holds_the_schedulers_default_cap():

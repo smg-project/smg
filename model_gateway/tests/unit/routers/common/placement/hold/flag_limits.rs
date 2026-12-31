@@ -187,25 +187,39 @@ async fn a_worker_the_engine_holds_no_record_of_is_served_under_the_shed_flag() 
 
 #[tokio::test(start_paused = true)]
 async fn unstated_default_single_leaves_busy_worker_in_pick() {
-    let spec = RouterConfig {
+    use smg_worker::load::state::LoadSnapshot;
+    use tokio::sync::watch;
+
+    let config = RouterConfig {
         grand_central: true,
         policy: PolicyConfig::RoundRobin,
         ..RouterConfig::default()
-    }
-    .policy_document_in_force()
-    .expect("default spec");
-    assert!(spec.admissions.is_empty());
-    let (registry, policies, feed) = gateway(&["http://w:1", "http://w:2"], &spec);
-    let mut loads = reports(&[("http://w:2", 0)]);
-    loads.insert("http://w:1".into(), one_rank_load_reqs_only(12, 0.9, 100.0));
-    feed.publish(&loads);
-    until("w:1 stays in pick above both old defaults", || {
-        let mut picks = placed(&registry, &policies, 4);
-        picks.sort();
-        picks.dedup();
-        picks == ["http://w:1", "http://w:2"]
-    })
-    .await;
+    };
+    let document = config.policy_document_in_force().expect("default spec");
+    assert!(document.admissions.is_empty());
+    let registry = Arc::new(pd_registry(&[
+        ("http://w:1", WorkerType::Regular, None),
+        ("http://w:2", WorkerType::Regular, None),
+    ]));
+    let loads = vec![
+        ("http://w:1".into(), one_rank_load_reqs_only(12, 0.9, 100.0)),
+        ("http://w:2".into(), one_rank_load_reqs_only(0, 0.1, 100.0)),
+    ];
+    let (_feed, rx) = watch::channel(LoadSnapshot::from_loads_for_test(loads));
+    let spec = config
+        .hosted_policy(&document, &config.stage_table(None))
+        .expect("valid default spec");
+    let members = Arc::clone(&registry);
+    let data = WorkerData::of(members, Some(rx), None);
+    let (engine, task) = InProcess::start(spec, data);
+    let mut task = Box::pin(task);
+    assert!(futures::poll!(&mut task).is_pending());
+    let policies = engine_registry();
+    policies.set_engine(engine);
+    let mut picks = placed(&registry, &policies, 4);
+    picks.sort();
+    picks.dedup();
+    assert_eq!(picks, ["http://w:1", "http://w:2"]);
 }
 
 #[tokio::test(start_paused = true)]

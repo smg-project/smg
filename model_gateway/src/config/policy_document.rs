@@ -303,6 +303,14 @@ impl RouterConfig {
         spec: &AppliedSpec,
     ) -> Vec<String> {
         if self.policy_spec.is_none() {
+            if !self.worker_overload_shed || self.grand_central_address.is_some() {
+                return Vec::new();
+            }
+            if let Some((_, role)) = spec.overload_without_load_limits(document).first() {
+                return vec![format!(
+                    "--worker-overload-shed has no overload limit for {role} workers; pass --worker-overload-protection, --worker-overload-waiting-requests, or --worker-overload-token-usage"
+                )];
+            }
             return Vec::new();
         }
         let mut warnings = Vec::new();

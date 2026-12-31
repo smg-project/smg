@@ -514,6 +514,19 @@ fn read_answer_wait_ms(value: &Bound<'_, PyAny>) -> PyResult<i64> {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct OverloadArg<T>(Option<Option<T>>);
+
+impl<'a, 'py, T: FromPyObject<'a, 'py>> FromPyObject<'a, 'py> for OverloadArg<T> {
+    type Error = PyErr;
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        if obj.is(pyo3::types::PyEllipsis::get(obj.py())) {
+            return Ok(Self(None));
+        }
+        Ok(Self(Some(obj.extract().map_err(Into::into)?)))
+    }
+}
+
 #[pyclass(from_py_object)]
 #[derive(Debug, Clone, PartialEq)]
 struct Router {
@@ -762,8 +775,8 @@ struct Router {
     webrtc_stun_server: Option<String>,
     worker_overload_protection: Option<bool>,
     worker_overload_shed: bool,
-    worker_overload_token_usage: Option<f64>,
-    worker_overload_waiting_requests: Option<usize>,
+    worker_overload_token_usage: OverloadArg<f64>,
+    worker_overload_waiting_requests: OverloadArg<usize>,
     worker_ports_annotation: String,
     worker_stale_secs: u64,
     worker_stall_secs: u64,
@@ -1335,8 +1348,8 @@ impl Router {
             )
             .overload_flags(
                 self.worker_overload_protection,
-                self.worker_overload_waiting_requests,
-                self.worker_overload_token_usage,
+                self.worker_overload_waiting_requests.0,
+                self.worker_overload_token_usage.0,
             )
             .worker_overload_shed(self.worker_overload_shed)
             .tenant_header_name(&self.tenant_header_name)
@@ -1921,8 +1934,8 @@ impl Router {
         webrtc_stun_server = None,
         worker_overload_protection = None,
         worker_overload_shed = false,
-        worker_overload_token_usage = None,
-        worker_overload_waiting_requests = None,
+        worker_overload_token_usage = OverloadArg(None),
+        worker_overload_waiting_requests = OverloadArg(None),
         worker_ports_annotation = String::from("smg.ai/worker-ports"),
         worker_stale_secs = 15,
         worker_stall_secs = 2,
@@ -2177,8 +2190,8 @@ impl Router {
         webrtc_stun_server: Option<String>,
         worker_overload_protection: Option<bool>,
         worker_overload_shed: bool,
-        worker_overload_token_usage: Option<f64>,
-        worker_overload_waiting_requests: Option<usize>,
+        worker_overload_token_usage: OverloadArg<f64>,
+        worker_overload_waiting_requests: OverloadArg<usize>,
         worker_ports_annotation: String,
         worker_stale_secs: u64,
         worker_stall_secs: u64,

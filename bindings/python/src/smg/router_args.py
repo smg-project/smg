@@ -826,18 +826,16 @@ class RouterArgs:
     webrtc_bind_addr: str | None = None
     # WebRTC: the STUN server (host:port; "none" disables it)
     webrtc_stun_server: str | None = None
-    # Worker overload protection is on by default; False switches both
-    # thresholds off (--disable-worker-overload-protection)
+    # None = not stated (on for classic/pairs, off for GC plain); True = both on; False = both off
     worker_overload_protection: bool | None = None
     # Refuse with a 503 when every worker a request could use is overloaded,
     # instead of routing it to the least-loaded one (or, for a cache-aware
     # prefill pool of a prefill/decode pair or a regular request that
     # consistent_hashing places by its routing key, by its policy)
     worker_overload_shed: bool = False
-    # Absolute per-worker overload thresholds (token usage, waiting requests), as
-    # the Rust CLI defaults them; None = not stated (both off on GC plain workers)
-    worker_overload_token_usage: float | None = None
-    worker_overload_waiting_requests: int | None = None
+    # Per-worker overload thresholds (... = not stated; None disables that signal)
+    worker_overload_token_usage: float | None | object = ...
+    worker_overload_waiting_requests: int | None | object = ...
     worker_ports_annotation: str = "smg.ai/worker-ports"
     # Liveness: seconds without any contact from a worker whose KV-event
     # stream pushes load records before it is vetoed as unreachable (0 = off)

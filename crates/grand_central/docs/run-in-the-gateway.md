@@ -137,7 +137,7 @@ Write `reopen_at_percent: 100` in a supplied spec to reopen immediately below th
 On local registration or update, the gateway drops worker threshold overrides and logs the worker's address.
 Set the limits in the policy instead.
 
-Whenever any binding of the generated spec has no load limit, the spec writes `overload.enabled: false` on each binding.
+When no binding of the generated spec has a load limit, the spec writes `overload.enabled: false` on each binding.
 This keeps a standalone controller's default thresholds off.
 A standalone gateway ignores that switch in supplied overload blocks, even where it defaults to true, and names all such switches in one startup warning.
 Under a controller, the gateway honors that switch for default-judged followed workers.

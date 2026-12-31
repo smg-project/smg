@@ -1205,6 +1205,7 @@ impl Match {
 
 /// The default queued-request threshold, summed over an engine's ranks.
 pub const OVERLOAD_WAITING_REQUESTS: u32 = 8;
+pub(crate) const OVERLOAD_TOKEN_USAGE: f64 = 0.8;
 
 /// How the binding handles an overloaded pool. The gateway uses the admission's
 /// role load limits. When loading a supplied spec, it requires bindings to agree

@@ -298,3 +298,40 @@ fn printing_with_protection_off_and_loading_the_print_warns_only_about_the_switc
         );
     }
 }
+
+#[test]
+fn generated_shed_without_limits_warns_at_startup() {
+    let shed_only = RouterConfig {
+        policy: PolicyConfig::RoundRobin,
+        grand_central: true,
+        worker_overload_shed: true,
+        ..RouterConfig::default()
+    };
+    let lines = warned(&shed_only, "--worker-overload-shed");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    for expected in [
+        "--worker-overload-protection",
+        "--worker-overload-waiting-requests",
+        "--worker-overload-token-usage",
+    ] {
+        assert!(lines[0].contains(expected), "{expected}: {lines:?}");
+    }
+
+    let stated = RouterConfig {
+        worker_overload_stated: (true, false),
+        ..shed_only.clone()
+    };
+    assert!(warned(&stated, "Grand Central:").is_empty());
+
+    let pure_pair = RouterConfig {
+        connection_mode: smg_worker::worker::ConnectionMode::Grpc,
+        mode: crate::config::RoutingMode::PrefillDecode {
+            prefill_urls: Vec::new(),
+            decode_urls: Vec::new(),
+            prefill_policy: None,
+            decode_policy: None,
+        },
+        ..shed_only
+    };
+    assert!(warned(&pure_pair, "Grand Central:").is_empty());
+}
