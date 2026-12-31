@@ -333,7 +333,8 @@ fn all_2016_slice_template_combinations_match_unlowered() {
         "|{{ ['x'] | map('__smg_cat') | join }}",
     ];
 
-    let (mut total, mut rewritten) = (0usize, 0usize);
+    let (mut total, mut rewritten, mut rewritten_ok, mut expected_errs) =
+        (0usize, 0usize, 0usize, 0usize);
     let mut buf = String::with_capacity(512);
     for prefix in prefixes {
         for bound in bounds {
@@ -347,22 +348,51 @@ fn all_2016_slice_template_combinations_match_unlowered() {
                     buf.push_str(loop_body);
                     buf.push_str(tail);
                     assert_parses(&format!("slice_grid#{total}"), &buf);
-                    if materialize_indexed_slices(&buf).is_some() {
+                    let did_rewrite = materialize_indexed_slices(&buf).is_some();
+                    if did_rewrite {
                         rewritten += 1;
                     }
-                    assert_eq!(
-                        render_with(&buf, &msgs, true),
-                        render_with(&buf, &msgs, false),
-                        "slice_grid#{total}: {buf}"
-                    );
+                    let got = render_with(&buf, &msgs, true);
+                    let want = render_with(&buf, &msgs, false);
+                    assert_eq!(got, want, "slice_grid#{total}: {buf}");
+                    if bound == "undef_x:" {
+                        let err = got.expect_err("undef_x slice bound must fail");
+                        assert!(
+                            err.starts_with("Failed to render template: ")
+                                && err.contains("invalid operation"),
+                            "slice_grid#{total}: expected invalid operation for undef_x, got: {err}"
+                        );
+                        expected_errs += 1;
+                    } else if tail == "|{{ 'hi' | __smg_cat }}"
+                        || tail == "|{{ ['x'] | map('__smg_cat') | join }}"
+                    {
+                        let err = got.expect_err("unregistered __smg_cat filter must fail");
+                        assert!(
+                            err.starts_with("Failed to render template: ")
+                                && err.contains("unknown filter"),
+                            "slice_grid#{total}: expected unknown filter for __smg_cat, got: {err}"
+                        );
+                        expected_errs += 1;
+                    } else {
+                        assert!(
+                            got.is_ok(),
+                            "slice_grid#{total} must render Ok: {got:?}\n{buf}"
+                        );
+                        if did_rewrite {
+                            rewritten_ok += 1;
+                        }
+                    }
                     total += 1;
                 }
             }
         }
     }
     assert_eq!(total, 2_016);
-    // 2 valid prefixes * 4 valid bounds * 2 indexed loops * 6 allowed tails = 96.
+    // 2 valid prefixes * 4 valid bounds * 2 indexed loops * 6 allowed tails = 96
+    // (64 render Ok; 32 fail with unknown filter on unregistered __smg_cat).
     assert_eq!(rewritten, 96);
+    assert_eq!(rewritten_ok, 64);
+    assert_eq!(expected_errs, 504);
 }
 
 #[test]
@@ -717,13 +747,14 @@ fn vendored_minimax_m2_and_three_loop_template_rewrite_and_match_unlowered() {
     let st3_off = with_slice_lowering_disabled(|| {
         ChatTemplateState::new(Some(three_loop.to_owned())).unwrap()
     });
-    assert_eq!(
-        st3.apply(&tool_conv, ChatTemplateParams::default())
-            .unwrap(),
-        st3_off
-            .apply(&tool_conv, ChatTemplateParams::default())
-            .unwrap()
-    );
+    let expected_three_loop =
+        "T2:assistant;T3:tool;[0:user:False][1:assistant:False][2:tool:False][3:tool:False][4:assistant:False][5:user:True]";
+    for (label, input) in [("sys", tool_conv.as_slice()), ("no_sys", &tool_conv[1..])] {
+        let got = st3.apply(input, ChatTemplateParams::default()).unwrap();
+        let want = st3_off.apply(input, ChatTemplateParams::default()).unwrap();
+        assert_eq!(got, want, "three_loop {label} parity");
+        assert_eq!(got, expected_three_loop, "three_loop {label} output");
+    }
 }
 
 #[test]
