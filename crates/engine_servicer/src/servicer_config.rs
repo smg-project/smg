@@ -154,17 +154,16 @@ impl SilenceBounds {
 }
 
 fn is_invalid_ipc(addr: &str) -> bool {
-    let Some(p) = addr.strip_prefix("ipc://").map(std::path::Path::new) else {
-        return false;
-    };
-    let n = p.file_name();
-    let bad = n.is_none_or(|n| n.as_encoded_bytes().starts_with(b".smg-"));
-    #[cfg(unix)]
-    return bad
-        || SocketAddr::from_pathname(p).is_err()
-        || SocketAddr::from_pathname(p.with_file_name(".smg-0")).is_err();
-    #[cfg(not(unix))]
-    bad
+    addr.strip_prefix("ipc://").is_some_and(|s| {
+        let p = std::path::Path::new(s);
+        let n = p.file_name();
+        let bad = n.is_none_or(|n| n.as_encoded_bytes().starts_with(b".smg-"));
+        #[cfg(unix)]
+        let fit = |q: &std::path::Path| SocketAddr::from_pathname(q).is_err();
+        #[cfg(unix)]
+        let bad = bad || fit(p) || fit(&p.with_file_name(".smg-0"));
+        bad
+    })
 }
 
 #[cfg(test)]

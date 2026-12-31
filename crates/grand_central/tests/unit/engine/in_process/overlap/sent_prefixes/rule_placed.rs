@@ -13,6 +13,7 @@ fn a_pick_the_sessions_rule_placed_is_recorded_by_the_rules_word_at_both_writes(
                 .profiles
                 .get_mut("cache_aware")
                 .expect("the preset's profile");
+            profile.score.insert(0, "warmup-slice".into());
             profile.score.push(
                 ScoreStage::WarmupSlice(WarmupSliceParams {
                     weight: 1.0,

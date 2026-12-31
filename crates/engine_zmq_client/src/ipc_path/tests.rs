@@ -35,6 +35,61 @@ use crate::{
 /// `execve()` closes `O_CLOEXEC` descriptors while a test immediately expects `ECONNREFUSED`.
 static FORK_GATE: RwLock<()> = RwLock::new(());
 
+struct RestoreMode(PathBuf);
+
+impl Drop for RestoreMode {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+    }
+}
+
+fn chmod(path: &Path, mode: u32) -> RestoreMode {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    RestoreMode(path.to_path_buf())
+}
+
+fn uid_of(path: &Path) -> u32 {
+    fs::symlink_metadata(path).unwrap().uid()
+}
+
+fn live_sides(near: &Path, range: std::ops::Range<usize>) -> Vec<UnixListener> {
+    range
+        .map(|d| UnixListener::bind(near.join(format!("{OWN_NAME}{d:x}"))).unwrap())
+        .collect()
+}
+
+async fn poll_once<F: Future>(mut fut: std::pin::Pin<&mut F>) -> std::task::Poll<F::Output> {
+    std::future::poll_fn(|cx| std::task::Poll::Ready(fut.as_mut().poll(cx))).await
+}
+
+async fn lock_refused_immediately(path: &Path) -> Error {
+    let mut pauses = 0;
+    let err = lock(path, || {
+        pauses += 1;
+        async {}
+    })
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(pauses, 0);
+    err
+}
+
+fn rt() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+fn rand_seed() -> u64 {
+    RandomState::new().hash_one(std::process::id())
+}
+
+fn deny_read(_: &Path) -> Result<Box<dyn Iterator<Item = Result<PathBuf>>>> {
+    Err(ErrorKind::PermissionDenied.into())
+}
+
 fn dead_socket(path: &Path) {
     let _guard = FORK_GATE.read().unwrap();
     drop(UnixListener::bind(path).unwrap());
@@ -47,8 +102,17 @@ fn dead_pair(side: &Path, public: &Path) {
     drop(listener);
 }
 
+fn dead_pairs_16(near: &Path) {
+    for digit in 0..16_usize {
+        dead_pair(
+            &near.join(format!("{OWN_NAME}{digit:x}")),
+            &near.join(format!("{digit:x}.sock")),
+        );
+    }
+}
+
 fn side_name(path: &Path) -> Result<PathBuf> {
-    side_names(path)()
+    side_names(path, rand_seed())()
 }
 
 async fn wait_until(mut cond: impl FnMut() -> bool) {
@@ -73,7 +137,7 @@ impl IpcPath {
 }
 
 async fn listen(path: &Path) -> Result<Bound> {
-    listen_beside(side_names(path), path).await
+    listen_beside(side_names(path, rand_seed()), path).await
 }
 
 fn names(dir: &Path) -> Vec<String> {
@@ -122,27 +186,20 @@ impl Subscriber for Log {
     fn register_callsite(&self, _: &'static Metadata<'static>) -> tracing::subscriber::Interest {
         tracing::subscriber::Interest::sometimes()
     }
-
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
         metadata.target() == "engine_zmq_client::ipc_path"
     }
-
     fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
         span::Id::from_u64(1)
     }
-
     fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
-
     fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
-
     fn event(&self, event: &Event<'_>) {
         let mut fields = Fields(event.metadata().level().to_string());
         event.record(&mut fields);
         self.0.lock().unwrap().push(fields.0);
     }
-
     fn enter(&self, _: &span::Id) {}
-
     fn exit(&self, _: &span::Id) {}
 }
 
@@ -154,15 +211,19 @@ impl Visit for Fields {
     }
 }
 
-fn logged(run: impl FnOnce()) -> Vec<String> {
+fn logged_val<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
     // Keep one persistent Dispatch registered so tracing-core never takes its single-dispatcher
     // fast path (`has_just_one`) and caches `Interest::never()` from an unsubscribed worker thread.
     static PIN: std::sync::OnceLock<[tracing::Dispatch; 2]> = std::sync::OnceLock::new();
     PIN.get_or_init(|| std::array::from_fn(|_| tracing::Dispatch::new(Log(Arc::default()))));
     let lines = Arc::new(Mutex::new(Vec::new()));
-    tracing::subscriber::with_default(Log(Arc::clone(&lines)), run);
-    let mut lines = lines.lock().unwrap();
-    mem::take(&mut *lines)
+    let val = tracing::subscriber::with_default(Log(Arc::clone(&lines)), run);
+    let out = mem::take(&mut *lines.lock().unwrap());
+    (val, out)
+}
+
+fn logged(run: impl FnOnce()) -> Vec<String> {
+    logged_val(run).1
 }
 
 #[track_caller]
@@ -200,9 +261,7 @@ async fn a_path_lasts_until_the_last_part_of_its_socket_is_dropped() {
     let mut closing = pin!(attach(&mut socket, &path).await.unwrap());
     let (send, recv) = socket.split();
     drop(recv);
-    for _ in 0..100 {
-        yield_now().await;
-    }
+    settle().await;
     assert!(closing.as_mut().now_or_never().is_none());
     assert!(answers(&path));
     drop(send);
@@ -216,10 +275,7 @@ fn a_runtime_that_stops_takes_its_paths_along() {
     let path = dir.path().join("in.sock");
     {
         let _gate = FORK_GATE.read().unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = rt();
         let mut socket = PullSocket::new();
         runtime.block_on(bind(&mut socket, &path)).unwrap();
         assert!(answers(&path));
@@ -236,12 +292,8 @@ fn a_runtime_that_stops_takes_its_paths_along() {
         }
     }
 
-    let runtime2 = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
     SWEEPS.lock().remove(dir.path());
-    runtime2.block_on(async {
+    rt().block_on(async {
         let mut next = PullSocket::new();
         let closing = attach(&mut next, &path).await.unwrap();
         assert!(answers(&path));
@@ -262,54 +314,52 @@ struct Connected {
 
 async fn connected() -> Connected {
     let ns = IpcNamespace::new().unwrap();
-    let [handshake, input, output] = [
+    let [hs, inp, out] = [
         ns.handshake_endpoint(),
         ns.input_endpoint(),
         ns.output_endpoint(),
     ];
     let (transport, engine) = tokio::join!(
-        connect_handshake(&handshake, 1, &input, &output, Duration::from_secs(10)),
+        connect_handshake(&hs, 1, &inp, &out, Duration::from_secs(10)),
         connect_to_frontend(
-            &handshake,
+            &hs,
             EngineId::from_engine_index(0),
             default_ready_response()
         ),
     );
-    let path = |address: &str| PathBuf::from(address.strip_prefix("ipc://").unwrap());
-    let connected = Connected {
+    let path = |a: &str| PathBuf::from(a.strip_prefix("ipc://").unwrap());
+    let c = Connected {
         transport: transport.unwrap(),
-        input: path(&input),
-        output: path(&output),
+        input: path(&inp),
+        output: path(&out),
         _engine: engine.unwrap(),
         _ns: ns,
     };
     settle().await;
-    assert!(!path(&handshake).exists());
-    connected
+    assert!(!path(&hs).exists());
+    c
 }
 
-async fn settle() {
-    for _ in 0..100 {
+async fn yield_n(n: usize) {
+    for _ in 0..n {
         yield_now().await;
     }
 }
 
+async fn settle() {
+    yield_n(100).await;
+}
+
 #[tokio::test]
 async fn a_transports_path_stays_with_the_field_that_is_moved_out_of_it() {
-    let Connected {
-        transport,
-        input,
-        output,
-        _engine,
-        _ns,
-    } = connected().await;
+    let c = connected().await;
     let ConnectedTransport {
         input_send,
         input_recv,
         output_socket,
         ..
-    } = transport;
-    let there = || [&input, &output].map(|path| answers(path));
+    } = c.transport;
+    let there = || [&c.input, &c.output].map(|p| answers(p));
     drop(input_send);
     settle().await;
     assert_eq!(there(), [true, true]);
@@ -319,7 +369,7 @@ async fn a_transports_path_stays_with_the_field_that_is_moved_out_of_it() {
     drop(output_socket);
     settle().await;
     assert_eq!(there(), [false, false]);
-    assert!(!input.exists() && !output.exists());
+    assert!(!c.input.exists() && !c.output.exists());
 }
 
 #[tokio::test]
@@ -448,11 +498,7 @@ async fn a_live_collision_beyond_the_wait_bound_leaves_the_other_socket_and_neve
     );
     assert!(leads_to(&other, &second));
     assert!(leads_to(&side_b, &unrelated));
-
-    for _ in 0..MAX_WAITS * 2 {
-        yield_now().await;
-    }
-
+    yield_n(MAX_WAITS * 2).await;
     let mut listening_two = PullSocket::new();
     listening_two.bind_listener(second).await.unwrap();
     held_two.1 = None;
@@ -559,7 +605,6 @@ async fn a_bind_that_no_other_side_name_would_help_is_not_tried_again() {
         assert_eq!(names(dir.path()), ["file", "in.sock"], "{case}");
     }
     assert!(leads_to(&path, &live));
-
     let missing = dir.path().join("missing").join("in.sock");
     assert_eq!(
         listen(&missing).await.err().unwrap().kind(),
@@ -693,14 +738,8 @@ async fn contended_bind_and_close_yield_to_other_tasks_on_a_single_worker() {
     //    blocking the single worker thread with thread::sleep across MAX_WAITS.
     let holder = try_lock_once(&lock_name(&path)).unwrap().unwrap();
     let mut binding = pin!(listen(&path));
-    let first = std::future::poll_fn(|cx| std::task::Poll::Ready(binding.as_mut().poll(cx))).await;
-    assert!(first.is_pending(), "contended listen must yield");
-    let mut ticks = 0_usize;
-    for _ in 0..3 {
-        yield_now().await;
-        ticks += 1;
-    }
-    assert_eq!(ticks, 3);
+    assert!(poll_once(binding.as_mut()).await.is_pending());
+    yield_n(3).await;
     drop(holder);
     let (listener, mut held) = binding.await.expect("bind completes once lock frees");
     assert!(leads_to(&path, &listener));
@@ -709,12 +748,8 @@ async fn contended_bind_and_close_yield_to_other_tasks_on_a_single_worker() {
     let holder = try_lock_once(&lock_name(&path)).unwrap().unwrap();
     {
         let mut unlinking = pin!(held.unlink_path());
-        let first =
-            std::future::poll_fn(|cx| std::task::Poll::Ready(unlinking.as_mut().poll(cx))).await;
-        assert!(first.is_pending(), "contended unlink_path must yield");
-        for _ in 0..3 {
-            yield_now().await;
-        }
+        assert!(poll_once(unlinking.as_mut()).await.is_pending());
+        yield_n(3).await;
         drop(holder);
         unlinking.await;
     }
@@ -725,9 +760,7 @@ async fn contended_bind_and_close_yield_to_other_tasks_on_a_single_worker() {
     let holder = try_lock_once(&lock_name(&path)).unwrap().unwrap();
     let mut socket = PullSocket::new();
     let (attached, ()) = tokio::join!(attach(&mut socket, &path), async {
-        for _ in 0..3 {
-            yield_now().await;
-        }
+        yield_n(3).await;
         drop(holder);
     });
     let closing = attached.expect("attach completes after lock release");
@@ -735,9 +768,7 @@ async fn contended_bind_and_close_yield_to_other_tasks_on_a_single_worker() {
     let holder = try_lock_once(&lock_name(&path)).unwrap().unwrap();
     drop(socket);
     tokio::join!(closing, async {
-        for _ in 0..3 {
-            yield_now().await;
-        }
+        yield_n(3).await;
         drop(holder);
     });
     assert!(names(dir.path()).is_empty());
@@ -746,24 +777,15 @@ async fn contended_bind_and_close_yield_to_other_tasks_on_a_single_worker() {
 #[tokio::test]
 async fn a_dangling_symlink_at_the_lock_name_is_refused_without_creating_its_target() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("in.sock");
-    let lock_path = dir.path().join(".smg-lock-in.sock");
-    let target = dir.path().join("missing-target");
+    let [path, lock_path, target] =
+        ["in.sock", ".smg-lock-in.sock", "missing-target"].map(|n| dir.path().join(n));
     symlink(&target, &lock_path).unwrap();
 
-    let mut pauses = 0;
-    let err = lock(&path, || {
-        pauses += 1;
-        async {}
-    })
-    .await
-    .err()
-    .unwrap();
-    assert_eq!(pauses, 0);
+    let err = lock_refused_immediately(&path).await;
     #[cfg(target_os = "linux")]
     assert_eq!(err.raw_os_error(), Some(40), "{err}");
     assert_ne!(err.kind(), ErrorKind::WouldBlock, "{err}");
-    assert!(!target.exists(), "dangling symlink target was created");
+    assert!(!target.exists());
     assert!(fs::symlink_metadata(&lock_path)
         .unwrap()
         .file_type()
@@ -776,20 +798,11 @@ async fn a_dangling_symlink_at_the_lock_name_is_refused_without_creating_its_tar
 #[tokio::test]
 async fn a_live_symlink_at_the_lock_name_is_refused_without_following() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("in.sock");
-    let target = dir.path().join("target");
+    let [path, target] = ["in.sock", "target"].map(|n| dir.path().join(n));
     fs::write(&target, LOCK_MAGIC).unwrap();
     symlink(&target, dir.path().join(".smg-lock-in.sock")).unwrap();
 
-    let mut pauses = 0;
-    let err = lock(&path, || {
-        pauses += 1;
-        async {}
-    })
-    .await
-    .err()
-    .unwrap();
-    assert_eq!(pauses, 0);
+    let err = lock_refused_immediately(&path).await;
     #[cfg(target_os = "linux")]
     assert_eq!(err.raw_os_error(), Some(40), "{err}");
     assert_ne!(err.kind(), ErrorKind::WouldBlock, "{err}");
@@ -805,26 +818,20 @@ async fn a_preexisting_sentinel_file_at_the_lock_name_is_refused_and_kept() {
         b"smg-ipc-lock\nextra".as_slice(),
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("in.sock");
-        let lock_path = dir.path().join(".smg-lock-in.sock");
+        let [path, lock_path] = ["in.sock", ".smg-lock-in.sock"].map(|n| dir.path().join(n));
         fs::write(&lock_path, body).unwrap();
         let before = file_at(&lock_path).unwrap();
 
-        let mut pauses = 0;
-        let err = lock(&path, || {
-            pauses += 1;
-            async {}
-        })
-        .await
-        .err()
-        .unwrap();
-        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
-        assert_eq!(pauses, 0);
+        assert_eq!(
+            lock_refused_immediately(&path).await.kind(),
+            ErrorKind::AlreadyExists
+        );
         assert_eq!(fs::read(&lock_path).unwrap(), body);
         assert_eq!(file_at(&lock_path).unwrap(), before);
-
-        let bind_err = listen(&path).await.err().unwrap();
-        assert_eq!(bind_err.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(
+            listen(&path).await.err().unwrap().kind(),
+            ErrorKind::AlreadyExists
+        );
         assert_eq!(fs::read(&lock_path).unwrap(), body);
         assert_eq!(file_at(&lock_path).unwrap(), before);
         assert_eq!(names(dir.path()), [".smg-lock-in.sock"]);
@@ -834,8 +841,7 @@ async fn a_preexisting_sentinel_file_at_the_lock_name_is_refused_and_kept() {
 #[tokio::test]
 async fn a_stale_lock_file_with_our_magic_is_adopted_and_removed() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("in.sock");
-    let lock_path = dir.path().join(".smg-lock-in.sock");
+    let [path, lock_path] = ["in.sock", ".smg-lock-in.sock"].map(|n| dir.path().join(n));
 
     let created = lock(&path, || async {}).await.unwrap();
     assert_eq!(fs::read(&lock_path).unwrap(), LOCK_MAGIC);
@@ -860,24 +866,16 @@ async fn a_stale_lock_file_with_our_magic_is_adopted_and_removed() {
 #[tokio::test]
 async fn a_non_regular_file_at_the_lock_name_is_refused_without_blocking() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("in.sock");
-    let lock_path = dir.path().join(".smg-lock-in.sock");
+    let [path, lock_path] = ["in.sock", ".smg-lock-in.sock"].map(|n| dir.path().join(n));
     let status = {
         let _guard = FORK_GATE.write().unwrap();
         Command::new("mkfifo").arg(&lock_path).status().unwrap()
     };
     assert!(status.success(), "mkfifo failed: {status}");
-
-    let mut pauses = 0;
-    let err = lock(&path, || {
-        pauses += 1;
-        async {}
-    })
-    .await
-    .err()
-    .unwrap();
-    assert_eq!(err.kind(), ErrorKind::AlreadyExists);
-    assert_eq!(pauses, 0);
+    assert_eq!(
+        lock_refused_immediately(&path).await.kind(),
+        ErrorKind::AlreadyExists
+    );
     assert_eq!(names(dir.path()), [".smg-lock-in.sock"]);
 }
 
@@ -903,17 +901,15 @@ fn adopt_lock_retries_unlinked_or_replaced_and_propagates_metadata_errors() {
     let sub_lock = sub.join(".smg-lock-in.sock");
     fs::write(&sub_lock, LOCK_MAGIC).unwrap();
     let fd = lock_options().open(&sub_lock).unwrap();
-    fs::set_permissions(&sub, fs::Permissions::from_mode(0o000)).unwrap();
-    let probe = fs::symlink_metadata(&sub_lock);
-    if probe.is_err() {
+    let _restore = chmod(&sub, 0o000);
+    if fs::symlink_metadata(&sub_lock).is_err() {
         let err = adopt_lock(&sub_lock, fd).err().expect("metadata error");
         assert_eq!(err.kind(), ErrorKind::PermissionDenied, "{err}");
         assert!(
             err.to_string().contains(sub_lock.to_str().unwrap()),
-            "error must name lock path: {err}"
+            "{err}"
         );
     }
-    fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 #[test]
@@ -938,10 +934,7 @@ fn threads_hold_a_paths_lock_one_at_a_time() {
     thread::scope(|scope| {
         for _ in 0..4 {
             scope.spawn(|| {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .build()
-                    .unwrap();
-                rt.block_on(async {
+                rt().block_on(async {
                     for _ in 0..500 {
                         if let Ok(_lock) = lock(&path, || async { thread::yield_now() }).await {
                             assert!(!held.swap(true, Ordering::Relaxed), "two hold it");
@@ -966,14 +959,16 @@ async fn a_removal_that_fails_says_so() {
         let path = near.join("in.sock");
         let (listener, held) = listen(&path).await.unwrap();
         let side = held.side().to_path_buf();
-        if case == "Is a directory" {
+        let _restore = if case == "Is a directory" {
             fs::create_dir(near.join(".smg-lock-in.sock")).unwrap();
+            None
         } else {
-            fs::set_permissions(&near, fs::Permissions::from_mode(0o555)).unwrap();
+            let guard = chmod(&near, 0o555);
             if fs::write(near.join("file"), b"").is_ok() {
                 continue;
             }
-        }
+            Some(guard)
+        };
         let lines = logged(|| drop(held));
         if case == "Is a directory" {
             assert_one_warning(&lines, &[path.to_str().unwrap(), case]);
@@ -983,14 +978,11 @@ async fn a_removal_that_fails_says_so() {
             assert!(lines[1].contains(side.to_str().unwrap()) && lines[1].contains(case));
         }
         assert!(leads_to(&path, &listener), "{case}");
-        fs::set_permissions(&near, fs::Permissions::from_mode(0o755)).unwrap();
     }
-
     let named = dir.path().join("directory");
     fs::create_dir(&named).unwrap();
     let own = OwnFile(named.clone(), File::open(&named).unwrap());
-    let lines = logged(|| drop(own));
-    assert_one_warning(&lines, &[named.to_str().unwrap()]);
+    assert_one_warning(&logged(|| drop(own)), &[named.to_str().unwrap()]);
 }
 
 #[tokio::test]
@@ -1028,11 +1020,11 @@ async fn a_directory_that_is_locked_or_cannot_be_read_takes_a_bind_and_a_removal
     let path = dir.path().join("in.sock");
     let other = File::open(dir.path()).unwrap();
     other.lock().unwrap();
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o333)).unwrap();
+    let restore = chmod(dir.path(), 0o333);
     let (listener, held) = listen(&path).await.unwrap();
     assert!(leads_to(&path, &listener));
     assert!(logged(|| drop(held)).is_empty());
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    drop(restore);
     assert!(names(dir.path()).is_empty());
 }
 
@@ -1056,9 +1048,8 @@ async fn abandoned_side_sockets_after_16_crashes_in_a_1_hex_dir_are_reclaimed() 
 #[tokio::test]
 async fn abandoned_side_socket_in_normal_and_unreadable_dirs_is_reclaimed() {
     let dir = tempfile::tempdir().unwrap();
-    let stale = dir.path().join(".smg-0123456789abcdef");
+    let [stale, path] = [".smg-0123456789abcdef", "in.sock"].map(|n| dir.path().join(n));
     dead_socket(&stale);
-    let path = dir.path().join("in.sock");
     let (listener, held) = listen(&path).await.unwrap();
     assert!(leads_to(&path, &listener));
     wait_until(|| !stale.exists() && visible_and_sides(dir.path()) == (vec!["in.sock".into()], 1))
@@ -1066,88 +1057,65 @@ async fn abandoned_side_socket_in_normal_and_unreadable_dirs_is_reclaimed() {
     drop(held);
 
     let opaque = tempfile::tempdir().unwrap();
-    let side = opaque.path().join(".smg-a");
-    let target = opaque.path().join("in.sock");
+    let [side, target] = [".smg-a", "in.sock"].map(|n| opaque.path().join(n));
     dead_socket(&side);
-    fs::set_permissions(opaque.path(), fs::Permissions::from_mode(0o333)).unwrap();
+    let restore = chmod(opaque.path(), 0o333);
     let (bound, taken) = listen_with(std::slice::from_ref(&side), &target).await;
     let (listener, held) = bound.expect("collided dead side reclaimed in 0333 dir");
     assert_eq!(taken, 1);
     assert!(leads_to(&target, &listener));
-    drop(held);
-    fs::set_permissions(opaque.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    drop((held, restore));
     assert!(names(opaque.path()).is_empty());
 }
 
 #[tokio::test]
 async fn reclaim_side_enforces_exclusion_and_skips_live_linked_or_non_side_entries() {
     let dir = tempfile::tempdir().unwrap();
-    let live_nlink1 = dir.path().join(".smg-a");
+    let j = |n| dir.path().join(n);
+    let live_nlink1 = j(".smg-a");
     let live_listener = UnixListener::bind(&live_nlink1).unwrap();
     live_listener.set_nonblocking(true).unwrap();
 
-    let pub_live = dir.path().join("live.sock");
-    let (_l2, held_live) =
-        listen_by(dir.path().join(".smg-b"), &pub_live, |p| fs::remove_file(p)).unwrap();
-
-    let dead_nlink2 = dir.path().join(".smg-c");
-    let pub_dead = dir.path().join("dead.sock");
+    let pub_live = j("live.sock");
+    let (_l2, held_live) = listen_by(j(".smg-b"), &pub_live, |p| fs::remove_file(p)).unwrap();
+    let (dead_nlink2, pub_dead) = (j(".smg-c"), j("dead.sock"));
     dead_pair(&dead_nlink2, &pub_dead);
-
-    let dead_smg_linked = dir.path().join(".smg-7");
-    let smg_other = dir.path().join(".smg-other");
+    let (dead_smg_linked, smg_other) = (j(".smg-7"), j(".smg-other"));
     dead_pair(&dead_smg_linked, &smg_other);
 
-    let reg = dir.path().join(".smg-d");
+    let (reg, dead_target, link) = (j(".smg-d"), j("target.sock"), j(".smg-e"));
     fs::write(&reg, b"keep").unwrap();
-    let dead_target = dir.path().join("target.sock");
     dead_socket(&dead_target);
-    let link = dir.path().join(".smg-e");
     symlink(&dead_target, &link).unwrap();
 
-    let empty_hex = dir.path().join(".smg-");
-    let non_hex = dir.path().join(".smg-lock-x");
-    let too_long_hex = dir.path().join(".smg-0123456789abcdef0");
-    for special in [&empty_hex, &non_hex, &too_long_hex] {
-        dead_socket(special);
+    let specials = [".smg-", ".smg-lock-x", ".smg-0123456789abcdef0"].map(j);
+    for s in &specials {
+        dead_socket(s);
     }
 
-    let uid = fs::symlink_metadata(dir.path()).unwrap().uid();
-    for protected in [
+    let uid = uid_of(dir.path());
+    let live_b = held_live.side().to_path_buf();
+    for p in [
         &live_nlink1,
-        &held_live.side().to_path_buf(),
+        &live_b,
         &dead_nlink2,
         &dead_smg_linked,
         &reg,
         &link,
-        &empty_hex,
-        &non_hex,
-        &too_long_hex,
-    ] {
-        assert!(
-            !reclaim_dead_side(protected, &[], uid).unwrap(),
-            "must skip {}",
-            protected.display()
-        );
-        assert!(
-            fs::symlink_metadata(protected).is_ok(),
-            "removed {}",
-            protected.display()
-        );
+    ]
+    .into_iter()
+    .chain(specials.iter())
+    {
+        assert!(!reclaim_dead_side(p, &[], uid).unwrap(), "{}", p.display());
+        assert!(fs::symlink_metadata(p).is_ok(), "{}", p.display());
     }
 
-    // Regular files (including nlink == 2) and subdirectories must never be collected or removed.
-    let reg_a = dir.path().join("regular-a");
-    let reg_b = dir.path().join("regular-b");
+    let (reg_a, reg_b, subdir) = (j("regular-a"), j("regular-b"), j("subdir"));
     fs::write(&reg_a, b"data").unwrap();
     fs::hard_link(&reg_a, &reg_b).unwrap();
-    let subdir = dir.path().join("subdir");
     fs::create_dir(&subdir).unwrap();
 
-    // Dead side socket with two public hard links (nlink == 3) is also fully reclaimed.
-    let dead_nlink3 = dir.path().join(".smg-8");
-    let pub_dead_3a = dir.path().join("dead3a.sock");
-    let pub_dead_3b = dir.path().join("dead3b.sock");
+    let [dead_nlink3, pub_dead_3a, pub_dead_3b] = [".smg-8", "dead3a.sock", "dead3b.sock"].map(j);
     {
         let _gate = FORK_GATE.read().unwrap();
         let l = UnixListener::bind(&dead_nlink3).unwrap();
@@ -1157,7 +1125,6 @@ async fn reclaim_side_enforces_exclusion_and_skips_live_linked_or_non_side_entri
     }
     assert_eq!(fs::symlink_metadata(&dead_nlink3).unwrap().nlink(), 3);
 
-    // sweep_dir respects the public-path lock before reclaiming a dead nlink == 2 pair.
     let pub_lock = try_lock_once(&lock_name(&pub_dead)).unwrap().unwrap();
     assert!(sweep_dir(dir.path(), None).0);
     assert!(dead_nlink2.exists() && pub_dead.exists());
@@ -1165,9 +1132,9 @@ async fn reclaim_side_enforces_exclusion_and_skips_live_linked_or_non_side_entri
     drop(pub_lock);
     assert!(sweep_dir(dir.path(), None).0);
     assert!(!dead_nlink2.exists() && !pub_dead.exists());
-    for kept in [
+    for p in [
         &live_nlink1,
-        &held_live.side().to_path_buf(),
+        &live_b,
         &pub_live,
         &dead_smg_linked,
         &smg_other,
@@ -1177,35 +1144,23 @@ async fn reclaim_side_enforces_exclusion_and_skips_live_linked_or_non_side_entri
         &subdir,
         &link,
         &dead_target,
-        &empty_hex,
-        &non_hex,
-        &too_long_hex,
-    ] {
-        assert!(
-            fs::symlink_metadata(kept).is_ok(),
-            "sweep_dir removed {}",
-            kept.display()
-        );
+    ]
+    .into_iter()
+    .chain(specials.iter())
+    {
+        assert!(fs::symlink_metadata(p).is_ok(), "{}", p.display());
     }
     assert_eq!(
         live_listener.accept().unwrap_err().kind(),
         ErrorKind::WouldBlock
     );
 
-    let dead_f = dir.path().join(".smg-f");
+    let dead_f = j(".smg-f");
     dead_socket(&dead_f);
     let held_lock = try_lock_once(&lock_name(&dead_f)).unwrap().unwrap();
-    assert!(
-        !reclaim_dead_side(&dead_f, &[], uid).unwrap(),
-        "must respect per-side lock"
-    );
-    assert!(dead_f.exists());
+    assert!(!reclaim_dead_side(&dead_f, &[], uid).unwrap() && dead_f.exists());
     drop(held_lock);
-    assert!(
-        reclaim_dead_side(&dead_f, &[], uid).unwrap(),
-        "reclaims once lock is free"
-    );
-    assert!(!dead_f.exists());
+    assert!(reclaim_dead_side(&dead_f, &[], uid).unwrap() && !dead_f.exists());
 }
 
 const UNCLEAN_EXIT_ENV: &str = "SMG_IPC_UNCLEAN_EXIT_HELPER_PATH";
@@ -1231,16 +1186,9 @@ fn unclean_exit_child_helper() {
     let Ok(raw) = std::env::var(UNCLEAN_EXIT_ENV) else {
         return;
     };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let bound = rt.block_on(listen(Path::new(&raw))).unwrap();
+    let bound = rt().block_on(listen(Path::new(&raw))).unwrap();
     mem::forget(bound);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "simulates unclean exit without Drop"
-    )]
+    #[expect(clippy::disallowed_methods, reason = "simulates unclean exit")]
     std::process::exit(0);
 }
 
@@ -1314,14 +1262,11 @@ async fn cancelling_a_contended_close_still_removes_public_and_side_paths() {
     let holder = try_lock_once(&lock_name(&path)).unwrap().unwrap();
     {
         let mut unlinking = pin!(held.unlink_path());
-        let first =
-            std::future::poll_fn(|cx| std::task::Poll::Ready(unlinking.as_mut().poll(cx))).await;
-        assert!(first.is_pending(), "contended unlink_path must suspend");
+        assert!(poll_once(unlinking.as_mut()).await.is_pending());
         drop(holder);
     }
     drop(held);
-    assert!(!path.exists(), "public path stranded after unlink cancel");
-    assert!(!side2.exists(), "side path stranded after unlink cancel");
+    assert!(!path.exists() && !side2.exists());
     assert!(names(dir.path()).is_empty());
 }
 
@@ -1364,12 +1309,7 @@ async fn different_pid_restart_reclaims_dead_socket_pairs_and_leaves_live_pairs_
     let max_dir = tempfile::tempdir().unwrap();
     let fresh = longest_path(max_dir.path(), "n.sock");
     let near = fresh.parent().unwrap();
-    for digit in 0..16 {
-        dead_pair(
-            &near.join(format!("{OWN_NAME}{digit:x}")),
-            &near.join(format!("{digit:x}.sock")),
-        );
-    }
+    dead_pairs_16(near);
     assert_eq!(visible_and_sides(near).0.len(), 16);
     assert_eq!(visible_and_sides(near).1, 16);
     let (listener, held) = listen(&fresh)
@@ -1390,13 +1330,10 @@ async fn bind_offloads_and_coalesces_directory_sweeps_outside_public_lock() {
 
     // 1. Fast-path bind must NOT scan dir synchronously before or under .smg-lock-<path>.
     let w1 = dir.path().join("w1.sock");
-    let mut gen = side_names(&w1);
+    let mut gen = side_names(&w1, rand_seed());
     let (_l1, _h1) = listen_beside(
         || {
-            assert!(
-                dead_a.exists() && dead_a_side.exists(),
-                "sweep must not run synchronously under the public-path lock"
-            );
+            assert!(dead_a.exists() && dead_a_side.exists());
             gen()
         },
         &w1,
@@ -1419,10 +1356,7 @@ async fn bind_offloads_and_coalesces_directory_sweeps_outside_public_lock() {
         );
     }
     settle().await;
-    assert!(
-        dead_b.exists() && dead_b_side.exists(),
-        "coalesced binds must not repeat quadratic directory scans"
-    );
+    assert!(dead_b.exists() && dead_b_side.exists());
     // AlreadyExists on an existing public path must NOT trigger a collision sweep.
     assert_eq!(
         listen(&w1).await.err().unwrap().kind(),
@@ -1434,7 +1368,7 @@ async fn bind_offloads_and_coalesces_directory_sweeps_outside_public_lock() {
     let stale_entry = dir.path().join("expired-dir");
     {
         let mut map = SWEEPS.lock();
-        let past = Instant::now() - Duration::from_secs(1);
+        let past = map.get(dir.path()).copied().flatten().unwrap() - Duration::from_secs(10);
         map.insert(dir.path().to_path_buf(), Some(past));
         map.insert(stale_entry.clone(), Some(past));
     }
@@ -1448,19 +1382,13 @@ async fn bind_offloads_and_coalesces_directory_sweeps_outside_public_lock() {
     let max_dir = tempfile::tempdir().unwrap();
     let fresh = longest_path(max_dir.path(), "n.sock");
     let near = fresh.parent().unwrap();
-    for digit in 0..16 {
-        dead_pair(
-            &near.join(format!("{OWN_NAME}{digit:x}")),
-            &near.join(format!("{digit:x}.sock")),
-        );
-    }
-    let ticks = Arc::new(AtomicUsize::new(0));
-    let done = Arc::new(AtomicBool::new(false));
+    dead_pairs_16(near);
+    let (ticks, done) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    );
     let (t, d) = (Arc::clone(&ticks), Arc::clone(&done));
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "test concurrent task on single worker"
-    )]
+    #[expect(clippy::disallowed_methods, reason = "test concurrent task")]
     let ticker = tokio::spawn(async move {
         while !d.load(Ordering::Relaxed) {
             t.fetch_add(1, Ordering::Relaxed);
@@ -1468,23 +1396,11 @@ async fn bind_offloads_and_coalesces_directory_sweeps_outside_public_lock() {
         }
     });
     let mut binding = pin!(listen(&fresh));
-    let first = std::future::poll_fn(|cx| std::task::Poll::Ready(binding.as_mut().poll(cx))).await;
-    assert!(
-        first.is_pending(),
-        "collision sweep must suspend on spawn_blocking instead of blocking the worker"
-    );
-    assert!(
-        try_lock_once(&lock_name(&fresh)).unwrap().is_some(),
-        "public lock must be dropped during offloaded collision sweep"
-    );
+    assert!(poll_once(binding.as_mut()).await.is_pending());
+    assert!(try_lock_once(&lock_name(&fresh)).unwrap().is_some());
     yield_now().await;
-    assert!(
-        ticks.load(Ordering::Relaxed) > 0,
-        "concurrent task must tick before listen(&fresh) finishes"
-    );
-    let (listener, held) = binding
-        .await
-        .expect("collision sweep succeeds on single worker");
+    assert!(ticks.load(Ordering::Relaxed) > 0);
+    let (listener, held) = binding.await.expect("collision sweep succeeds");
     done.store(true, Ordering::Relaxed);
     ticker.await.unwrap();
     assert!(leads_to(&fresh, &listener));
@@ -1503,14 +1419,8 @@ fn listen_by_keeps_listener_alive_until_error_path_unlink_completes() {
     let uid = fs::symlink_metadata(dir.path()).unwrap().uid();
     let err = listen_by(side.clone(), &path, |p| {
         assert_eq!(p, side);
-        assert!(
-            fs::symlink_metadata(p).is_ok(),
-            "side must exist when unlink runs"
-        );
-        assert!(
-            dead_id(p, uid).is_none(),
-            "listener must stay alive while unlinking side on hard_link failure"
-        );
+        assert!(fs::symlink_metadata(p).is_ok());
+        assert!(dead_id(p, uid).unwrap().is_none());
         checked.store(true, Ordering::Relaxed);
         fs::remove_file(p)
     })
@@ -1538,11 +1448,8 @@ fn sweep_slot_releases_directory_entry_on_panic_or_abnormal_drop() {
         "SweepSlot drop must remove dir from SWEEPS when spawn_blocking fails"
     );
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    rt.block_on(async {
+    let runtime = rt();
+    runtime.block_on(async {
         let (_l, _h) = listen(&dir1.path().join("new.sock")).await.unwrap();
         wait_until(|| !dead1_pub.exists() && !dead1_side.exists()).await;
         wait_until(|| matches!(SWEEPS.lock().get(dir1.path()), Some(Some(_)))).await;
@@ -1560,11 +1467,8 @@ fn sweep_slot_releases_directory_entry_on_panic_or_abnormal_drop() {
         }))
         .is_err()
     );
-    assert!(
-        !SWEEPS.lock().contains_key(dir2.path()),
-        "SweepSlot drop must remove dir from SWEEPS on panic"
-    );
-    rt.block_on(async {
+    assert!(!SWEEPS.lock().contains_key(dir2.path()));
+    runtime.block_on(async {
         spawn_bg_sweep(dir2.path().to_path_buf());
         wait_until(|| !dead2.exists()).await;
         wait_until(|| matches!(SWEEPS.lock().get(dir2.path()), Some(Some(_)))).await;
@@ -1573,13 +1477,6 @@ fn sweep_slot_releases_directory_entry_on_panic_or_abnormal_drop() {
 
 #[tokio::test]
 async fn unreadable_1_hex_dir_with_1_live_and_15_dead_sides_still_rebinds() {
-    struct RestoreMode(PathBuf);
-    impl Drop for RestoreMode {
-        fn drop(&mut self) {
-            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
-        }
-    }
-
     let dir = tempfile::tempdir().unwrap();
     let path = longest_path(dir.path(), "h.sock");
     let near = path.parent().unwrap();
@@ -1589,40 +1486,30 @@ async fn unreadable_1_hex_dir_with_1_live_and_15_dead_sides_still_rebinds() {
     for digit in 1..16_usize {
         dead_socket(&near.join(format!("{OWN_NAME}{digit:x}")));
     }
-
-    let dead_one = near.join(format!("{OWN_NAME}1"));
-    let uid = fs::symlink_metadata(near).unwrap().uid();
-    let deny_read: DirRead = |_| Err(ErrorKind::PermissionDenied.into());
+    let (dead_one, uid) = (near.join(format!("{OWN_NAME}1")), uid_of(near));
+    let (done, none_err) = sweep_dir_with(near, None, uid, deny_read);
+    assert!(!done && none_err.unwrap().kind() == ErrorKind::PermissionDenied);
     assert!(matches!(
-        sweep_dir_with(near, None, uid, deny_read),
+        sweep_dir_with(near, Some(&live_side), uid, deny_read),
         (false, None)
     ));
     assert!(matches!(
         sweep_dir_with(near, Some(&dead_one), uid, deny_read),
         (false, None)
     ));
-    assert!(
-        !dead_one.exists(),
-        "injected PermissionDenied fallback must reclaim collided side"
-    );
-    assert!(live_side.exists());
+    assert!(!dead_one.exists() && live_side.exists());
     dead_socket(&dead_one);
 
-    fs::set_permissions(near, fs::Permissions::from_mode(0o333)).unwrap();
-    let _restore = RestoreMode(near.to_path_buf());
+    let _restore = chmod(near, 0o333);
     if fs::read_dir(near).is_ok() {
         return;
     }
-    assert!(
-        !sweep_dir(near, None).0,
-        "single-side fallback must return false so swept stays false"
-    );
+    let (real_done, real_err) = sweep_dir(near, None);
+    assert!(!real_done && real_err.unwrap().kind() == ErrorKind::PermissionDenied);
 
     let (bound, taken) = listen_with(&[live_side.clone(), dead_one.clone()], &path).await;
     let (listener, held) = bound.expect("attempt 1 must reclaim dead side in 0o333 dir");
-    assert_eq!(taken, 2);
-    assert_eq!(held.side(), dead_one);
-    assert!(leads_to(&path, &listener));
+    assert!(taken == 2 && held.side() == dead_one && leads_to(&path, &listener));
     drop(held);
     dead_socket(&dead_one);
 
@@ -1631,16 +1518,14 @@ async fn unreadable_1_hex_dir_with_1_live_and_15_dead_sides_still_rebinds() {
             .await
             .unwrap_or_else(|e| panic!("0o333 1-hex rebind failed on trial {trial}: {e}"));
         let used = held.side().to_path_buf();
-        assert_ne!(used, live_side);
-        assert!(leads_to(&path, &listener));
+        assert!(used != live_side && leads_to(&path, &listener));
         drop(held);
         dead_socket(&used);
     }
     assert_eq!(live.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
     assert!(leads_to(&live_side, &live));
     wait_until(|| matches!(SWEEPS.lock().get(near), Some(Some(_)))).await;
-    drop(live);
-    drop(_restore);
+    drop((live, _restore));
     for digit in 0..16_usize {
         fs::remove_file(near.join(format!("{OWN_NAME}{digit:x}"))).unwrap();
     }
@@ -1654,14 +1539,14 @@ async fn small_1_hex_namespace_probes_without_replacement_across_15_live_collisi
     let near = path.parent().unwrap();
 
     for free in 0..16_usize {
-        let mut live = Vec::new();
-        for digit in 0..16_usize {
-            if digit != free {
-                let l = UnixListener::bind(near.join(format!("{OWN_NAME}{digit:x}"))).unwrap();
+        let live: Vec<_> = (0..16_usize)
+            .filter(|&d| d != free)
+            .map(|d| {
+                let l = UnixListener::bind(near.join(format!("{OWN_NAME}{d:x}"))).unwrap();
                 l.set_nonblocking(true).unwrap();
-                live.push(l);
-            }
-        }
+                l
+            })
+            .collect();
         let expected_side = near.join(format!("{OWN_NAME}{free:x}"));
         for trial in 0..2 {
             let (listener, held) = listen(&path)
@@ -1669,17 +1554,13 @@ async fn small_1_hex_namespace_probes_without_replacement_across_15_live_collisi
                 .unwrap_or_else(|e| panic!("free={free:x} trial={trial}: {e}"));
             assert_eq!(held.side(), expected_side);
             assert!(leads_to(&path, &listener));
-            drop(held);
         }
         for l in &live {
             assert_eq!(l.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
         }
-        for digit in 0..16_usize {
-            if digit != free {
-                fs::remove_file(near.join(format!("{OWN_NAME}{digit:x}"))).unwrap();
-            }
+        for d in (0..16_usize).filter(|&d| d != free) {
+            fs::remove_file(near.join(format!("{OWN_NAME}{d:x}"))).unwrap();
         }
-        drop(live);
     }
     assert!(names(near).is_empty());
 }
@@ -1697,12 +1578,9 @@ fn sibling_paths_bound_at_once_lead_each_to_its_own_listener() {
                 .map(|rank| {
                     let (path, start) = (near.join(format!("{rank}.sock")), &start);
                     scope.spawn(move || {
-                        let rt = tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()
-                            .unwrap();
+                        let runtime = rt();
                         start.wait();
-                        rt.block_on(listen(&path)).map(|bound| (path, bound))
+                        runtime.block_on(listen(&path)).map(|bound| (path, bound))
                     })
                 })
                 .collect();
@@ -1724,11 +1602,7 @@ fn a_path_that_threads_bind_and_drop_in_turn_leads_to_the_one_that_has_it() {
     thread::scope(|scope| {
         for _ in 0..4 {
             scope.spawn(|| {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap();
-                rt.block_on(async {
+                rt().block_on(async {
                     for _ in 0..200 {
                         match listen(&path).await {
                             Ok((listener, mut held)) => {
@@ -1736,12 +1610,9 @@ fn a_path_that_threads_bind_and_drop_in_turn_leads_to_the_one_that_has_it() {
                                 bound.fetch_add(1, Ordering::Relaxed);
                                 held.unlink_path().await;
                             }
-                            Err(error) => assert!(
-                                matches!(
-                                    error.kind(),
-                                    ErrorKind::AddrInUse | ErrorKind::WouldBlock
-                                ),
-                                "{error}"
+                            Err(e) => assert!(
+                                matches!(e.kind(), ErrorKind::AddrInUse | ErrorKind::WouldBlock),
+                                "{e}"
                             ),
                         }
                     }
@@ -1753,7 +1624,7 @@ fn a_path_that_threads_bind_and_drop_in_turn_leads_to_the_one_that_has_it() {
     assert_eq!(
         visible_and_sides(dir.path()).1,
         0,
-        "no .smg-* files may stay: {:?}",
+        "{:?}",
         names(dir.path())
     );
 }
@@ -1823,25 +1694,22 @@ fn a_side_name_is_random_and_whole_beside_the_shortest_name() {
 #[tokio::test]
 async fn sweep_skips_symlinked_or_foreign_owned_directories_and_sockets() {
     let root = tempfile::tempdir().unwrap();
-    let real = root.path().join("real");
-    let link = root.path().join("link");
+    let [real, link] = ["real", "link"].map(|n| root.path().join(n));
     fs::create_dir(&real).unwrap();
     symlink(&real, &link).unwrap();
 
-    let dead_pub = real.join("dead.sock");
-    let dead_side = real.join(".smg-a1");
-    let dead_solo = real.join(".smg-b2");
+    let [dead_pub, dead_side, dead_solo] =
+        ["dead.sock", ".smg-a1", ".smg-b2"].map(|n| real.join(n));
     dead_pair(&dead_side, &dead_pub);
     dead_socket(&dead_solo);
 
-    let uid = fs::symlink_metadata(&real).unwrap().uid();
-    let peer_uid = tokio::net::UnixStream::pair()
+    let uid = uid_of(&real);
+    let peer = tokio::net::UnixStream::pair()
         .unwrap()
         .0
         .peer_cred()
-        .unwrap()
-        .uid();
-    assert_eq!(uid, peer_uid);
+        .unwrap();
+    assert_eq!(uid, peer.uid());
     let other = uid.wrapping_add(1);
     let no_read: DirRead = |_| panic!("must not read unverified directory");
 
@@ -1860,10 +1728,9 @@ async fn sweep_skips_symlinked_or_foreign_owned_directories_and_sockets() {
         sweep_dir_with(&real, Some(&dead_solo), other, no_read),
         (false, None)
     ));
-    assert!(own_socket(&dead_solo, other).is_none());
-    assert!(own_socket(&dead_solo, uid).is_some());
-    assert!(dead_id(&dead_solo, other).is_none());
-    assert!(dead_id(&dead_solo, uid).is_some());
+    assert!(own_socket(&dead_solo, other).is_none() && own_socket(&dead_solo, uid).is_some());
+    assert!(dead_id(&dead_solo, other).unwrap().is_none());
+    assert!(dead_id(&dead_solo, uid).unwrap().is_some());
     assert!(!reclaim_dead_side(&dead_side, std::slice::from_ref(&dead_pub), other).unwrap());
     assert!(!reclaim_dead_side(&dead_solo, &[], other).unwrap());
     assert!(dead_pub.exists() && dead_side.exists() && dead_solo.exists());
@@ -1877,16 +1744,13 @@ async fn sweep_logs_and_preserves_recovery_lock_and_unlink_failures() {
     let dir = tempfile::tempdir().unwrap();
     let path = longest_path(dir.path(), "h.sock");
     let near = path.parent().unwrap();
-    let mut live: Vec<_> = (0..15_usize)
-        .map(|d| UnixListener::bind(near.join(format!("{OWN_NAME}{d:x}"))).unwrap())
-        .collect();
+    let mut live = live_sides(near, 0..15);
     let dead_f = near.join(format!("{OWN_NAME}f"));
     dead_socket(&dead_f);
     let bad_lock = lock_name(&dead_f);
     fs::write(&bad_lock, b"not-a-lock").unwrap();
 
-    let mut out = (false, None);
-    let lines = logged(|| out = sweep_dir(near, None));
+    let (out, lines) = logged_val(|| sweep_dir(near, None));
     assert!(out.0);
     let err = out.1.expect("non-lock file error preserved by sweep_dir");
     assert_eq!(err.kind(), ErrorKind::AlreadyExists, "{err}");
@@ -1901,58 +1765,42 @@ async fn sweep_logs_and_preserves_recovery_lock_and_unlink_failures() {
     );
     assert!(dead_f.exists() && fs::read(&bad_lock).unwrap() == b"not-a-lock");
 
-    let uid = fs::symlink_metadata(near).unwrap().uid();
-    let deny_read: DirRead = |_| Err(ErrorKind::PermissionDenied.into());
+    let uid = uid_of(near);
     let (done, fallback_err) = sweep_dir_with(near, Some(&dead_f), uid, deny_read);
-    assert!(!done);
-    assert_eq!(fallback_err.unwrap().kind(), ErrorKind::AlreadyExists);
+    assert!(!done && fallback_err.unwrap().kind() == ErrorKind::AlreadyExists);
 
-    // Freeing one slot allows binding even while .smg-f still has a broken lock file.
     drop(live.pop());
     fs::remove_file(near.join(format!("{OWN_NAME}e"))).unwrap();
     let (listener, held) = listen(&path).await.expect("free slot still binds");
     assert_eq!(held.side(), near.join(format!("{OWN_NAME}e")));
     assert!(leads_to(&path, &listener));
-    drop(held);
-    drop(live);
+    drop((held, live));
 
-    // Dead sibling public lock failure is also logged and preserved.
     let dir2 = tempfile::tempdir().unwrap();
-    let dead_pub = dir2.path().join("dead.sock");
-    let dead_side = dir2.path().join(".smg-a1");
+    let [dead_pub, dead_side] = ["dead.sock", ".smg-a1"].map(|n| dir2.path().join(n));
     dead_pair(&dead_side, &dead_pub);
     let bad_pub_lock = lock_name(&dead_pub);
     fs::write(&bad_pub_lock, b"sentinel").unwrap();
-    let mut out2 = (false, None);
-    let lines2 = logged(|| out2 = sweep_dir(dir2.path(), None));
-    assert!(out2.0);
-    assert_eq!(out2.1.unwrap().kind(), ErrorKind::AlreadyExists);
+    let (out2, lines2) = logged_val(|| sweep_dir(dir2.path(), None));
+    assert!(out2.0 && out2.1.unwrap().kind() == ErrorKind::AlreadyExists);
     assert_one_warning(
         &lines2,
         &[bad_pub_lock.to_str().unwrap(), "not a lock file"],
     );
     assert!(dead_side.exists() && dead_pub.exists());
 
-    // Unlink EACCES/EPERM is logged and returned when permission enforcement is active.
     let ro = tempfile::tempdir().unwrap();
     let dead_ro = ro.path().join(".smg-a1");
     dead_socket(&dead_ro);
-    let pre_lock = lock_name(&dead_ro);
-    fs::write(&pre_lock, LOCK_MAGIC).unwrap();
-    fs::set_permissions(ro.path(), fs::Permissions::from_mode(0o555)).unwrap();
+    fs::write(lock_name(&dead_ro), LOCK_MAGIC).unwrap();
+    let _restore = chmod(ro.path(), 0o555);
     if fs::write(ro.path().join("probe"), b"").is_err() {
-        let mut res = Ok(false);
-        let lines3 = logged(|| res = reclaim_dead_side(&dead_ro, &[], uid));
-        let err = res.unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::PermissionDenied, "{err}");
-        assert!(
-            lines3
-                .iter()
-                .any(|l| l.contains(dead_ro.to_str().unwrap()) && l.contains("Permission denied")),
-            "{lines3:?}"
-        );
+        let (res, lines3) = logged_val(|| reclaim_dead_side(&dead_ro, &[], uid));
+        assert_eq!(res.unwrap_err().kind(), ErrorKind::PermissionDenied);
+        assert!(lines3
+            .iter()
+            .any(|l| l.contains(dead_ro.to_str().unwrap()) && l.contains("Permission denied")));
     }
-    fs::set_permissions(ro.path(), fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 #[tokio::test]
@@ -1964,15 +1812,15 @@ async fn connect_handshake_enforces_startup_ceiling_across_all_ipc_binds() {
         ("handshake", "handshake bind"),
     ] {
         let ns = IpcNamespace::new().unwrap();
-        let (handshake, input, output) = (
+        let [hs, inp, out] = [
             ns.handshake_endpoint(),
             ns.input_endpoint(),
             ns.output_endpoint(),
-        );
+        ];
         let target = match which {
-            "input" => &input,
-            "output" => &output,
-            _ => &handshake,
+            "input" => &inp,
+            "output" => &out,
+            _ => &hs,
         };
         let locked_path = Path::new(target.strip_prefix("ipc://").unwrap());
         let holder = try_lock_once(&lock_name(locked_path)).unwrap().unwrap();
@@ -1981,10 +1829,10 @@ async fn connect_handshake_enforces_startup_ceiling_across_all_ipc_binds() {
             ceiling: Some(ceiling),
             liveness: None,
         };
-        let err = connect_handshake(&handshake, 1, &input, &output, budget)
+        let err = connect_handshake(&hs, 1, &inp, &out, budget)
             .await
             .err()
-            .expect("held lock must hit startup ceiling");
+            .unwrap();
         assert!(
             matches!(err, crate::Error::StartupCeiling { stage, ceiling: c } if stage == want_stage && c == ceiling),
             "{which}: expected StartupCeiling({want_stage}), got {err:?}"
@@ -1992,5 +1840,153 @@ async fn connect_handshake_enforces_startup_ceiling_across_all_ipc_binds() {
         drop(holder);
         let dir = locked_path.parent().unwrap();
         wait_until(|| names(dir).is_empty() && !matches!(SWEEPS.lock().get(dir), Some(None))).await;
+    }
+}
+
+#[tokio::test]
+async fn dead_socket_probe_errors_warn_and_preserve_cause_without_deleting() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = dir.path().join(".smg-f");
+    for kind in [ErrorKind::InvalidInput, ErrorKind::PermissionDenied] {
+        let (res, lines) = logged_val(|| probe_dead(&fake, Err(kind.into())));
+        assert_eq!(res.unwrap_err().kind(), kind);
+        assert_one_warning(&lines, &[fake.to_str().unwrap()]);
+    }
+    for live_res in [
+        Ok(()),
+        Err(ErrorKind::InvalidInput.into()),
+        Err(ErrorKind::WouldBlock.into()),
+        Err(ErrorKind::NotFound.into()),
+        Err(Error::from_raw_os_error(UNIX_ABI.1[0].unwrap())),
+        Err(Error::from_raw_os_error(UNIX_ABI.1[1].unwrap())),
+    ] {
+        let (res, lines) = logged_val(|| probe_dead(&fake, Ok(live_res)));
+        assert!(!res.unwrap() && lines.is_empty(), "{lines:?}");
+    }
+    assert!(probe_dead(&fake, Ok(Err(ErrorKind::ConnectionRefused.into()))).unwrap());
+    let (denied, lines) =
+        logged_val(|| probe_dead(&fake, Ok(Err(ErrorKind::PermissionDenied.into()))));
+    assert_eq!(denied.unwrap_err().kind(), ErrorKind::PermissionDenied);
+    assert_one_warning(&lines, &[fake.to_str().unwrap()]);
+
+    let uid = uid_of(dir.path());
+    let [live_dg, live_st] = [".smg-1", ".smg-2"].map(|n| dir.path().join(n));
+    let (_dg, _st) = (
+        UnixDatagram::bind(&live_dg).unwrap(),
+        UnixListener::bind(&live_st).unwrap(),
+    );
+    fs::write(lock_name(&live_st), b"sentinel").unwrap();
+    assert!(logged(|| {
+        assert!(dead_id(&live_dg, uid).unwrap().is_none());
+        assert!(dead_id(&live_st, uid).unwrap().is_none());
+        assert!(!reclaim_dead_side(&live_st, &[], uid).unwrap());
+    })
+    .is_empty());
+
+    let path = longest_path(dir.path(), "h.sock");
+    let near = path.parent().unwrap();
+    let live = live_sides(near, 0..15);
+    let dead_f = near.join(format!("{OWN_NAME}f"));
+    dead_socket(&dead_f);
+    let before = file_at(&dead_f).unwrap();
+    let restore = chmod(&dead_f, 0o000);
+    let probe = UnixDatagram::unbound().unwrap().connect(&dead_f).err();
+    if probe.is_some_and(|e| e.kind() == ErrorKind::PermissionDenied) {
+        let (out, lines) = logged_val(|| sweep_dir(near, None));
+        assert!(out.0 && out.1.unwrap().kind() == ErrorKind::PermissionDenied);
+        assert_one_warning(&lines, &[dead_f.to_str().unwrap()]);
+        let bind_err = listen(&path).await.err().unwrap();
+        assert_eq!(bind_err.kind(), ErrorKind::PermissionDenied, "{bind_err}");
+        assert_eq!(file_at(&dead_f).unwrap(), before);
+    }
+    drop(restore);
+    let (listener, held) = listen(&path).await.expect("reclaims after chmod 0700");
+    assert!(leads_to(&path, &listener));
+    drop((held, live));
+}
+
+#[tokio::test]
+async fn unreadable_dir_and_entry_errors_preserve_cause_when_recovery_blocked() {
+    let dir = tempfile::tempdir().unwrap();
+    let uid = uid_of(dir.path());
+    let [live_side, dead_side, dead_pub, dead_solo] =
+        [".smg-a0", ".smg-a1", "old.sock", ".smg-b2"].map(|n| dir.path().join(n));
+    let _live = UnixListener::bind(&live_side).unwrap();
+    dead_pair(&dead_side, &dead_pub);
+    dead_socket(&dead_solo);
+
+    let (out, lines) = logged_val(|| sweep_dir_with(dir.path(), Some(&dead_side), uid, deny_read));
+    assert!(!out.0 && out.1.unwrap().kind() == ErrorKind::PermissionDenied);
+    assert_one_warning(&lines, &[dir.path().to_str().unwrap()]);
+    assert!(dead_side.exists() && dead_pub.exists());
+    let (lo, ll) = logged_val(|| sweep_dir_with(dir.path(), Some(&live_side), uid, deny_read));
+    assert!(matches!(lo, (false, None)) && ll.is_empty());
+
+    let mixed: DirRead = |d| {
+        let it = [
+            Err(ErrorKind::InvalidData.into()),
+            Ok(d.join(".smg-b2")),
+            Err(ErrorKind::PermissionDenied.into()),
+        ];
+        Ok(Box::new(it.into_iter()))
+    };
+    let (eo, el) = logged_val(|| sweep_dir_with(dir.path(), None, uid, mixed));
+    assert!(eo.0 && eo.1.unwrap().kind() == ErrorKind::InvalidData && el.len() == 2);
+    assert!(!dead_solo.exists());
+
+    let max_dir = tempfile::tempdir().unwrap();
+    let path = longest_path(max_dir.path(), "h.sock");
+    let near = path.parent().unwrap();
+    dead_pairs_16(near);
+    let restore = chmod(near, 0o333);
+    if fs::read_dir(near).is_err() {
+        let err = listen(&path).await.err().unwrap();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied, "{err}");
+    }
+    drop(restore);
+    assert_eq!(visible_and_sides(near).1, 16);
+    let (listener, held) = listen(&path).await.expect("reclaims after 0o700");
+    assert!(leads_to(&path, &listener));
+    drop(held);
+
+    let live_dir = tempfile::tempdir().unwrap();
+    let lpath = longest_path(live_dir.path(), "h.sock");
+    let lnear = lpath.parent().unwrap();
+    let _all_live = live_sides(lnear, 0..16);
+    let _restore_live = chmod(lnear, 0o333);
+    if fs::read_dir(lnear).is_err() {
+        let err = listen(&lpath).await.err().unwrap();
+        assert_eq!(err.kind(), ErrorKind::AddrInUse, "{err}");
+    }
+}
+
+#[tokio::test]
+async fn two_hex_digit_namespace_spreads_probes_past_an_occupied_16_name_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = longest_path(dir.path(), "in.sock");
+    let near = path.parent().unwrap();
+    assert_eq!(side_names(&path, 0)().unwrap(), near.join(".smg-00"));
+
+    let live: Vec<_> = (0x30..=0x3f_usize)
+        .map(|b| {
+            let l = UnixListener::bind(near.join(format!("{OWN_NAME}{b:02x}"))).unwrap();
+            l.set_nonblocking(true).unwrap();
+            l
+        })
+        .collect();
+    for seed in 0..=0xff_u64 {
+        let (listener, held) = listen_beside(side_names(&path, seed), &path)
+            .await
+            .unwrap_or_else(|e| panic!("seed 0x{seed:02x} trapped in .smg-3*: {e}"));
+        let name = held.side().file_name().unwrap().to_str().unwrap();
+        assert!(!name.starts_with(".smg-3"), "seed 0x{seed:02x} used {name}");
+        assert!(leads_to(&path, &listener));
+    }
+    for _ in 0..32 {
+        let (listener, _held) = listen(&path).await.expect("random seed binds");
+        assert!(leads_to(&path, &listener));
+    }
+    for l in &live {
+        assert_eq!(l.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
     }
 }

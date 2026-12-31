@@ -16,9 +16,10 @@ use crate::{
     app_context::AppContext,
     config::RouterConfig,
     middleware::body_timeout::{REQUEST_BODY_STALLED, REQUEST_BODY_TOO_LARGE},
-    policies::PolicyRegistry,
     routers::{
-        common::snapshot::WorkerRegistry, factory::router_ids, gateway::Gateway,
+        common::{placement::hold::placing_by, snapshot::WorkerRegistry},
+        factory::router_ids,
+        gateway::Gateway,
         http::router::Router as HttpRouter,
     },
     server::health::ProbeState,
@@ -44,7 +45,7 @@ fn context_of(router_config: RouterConfig) -> Arc<AppContext> {
             .client(http_client())
             .tokenizer_registry(Arc::new(TokenizerRegistry::new()))
             .worker_registry(Arc::new(WorkerRegistry::new()))
-            .policy_registry(Arc::new(PolicyRegistry::new(router_config.policy.clone())))
+            .policy_registry(Arc::new(placing_by(&router_config, &WorkerRegistry::new())))
             .router_config(router_config)
             .response_storage(Arc::new(MemoryResponseStorage::new()))
             .conversation_storage(Arc::new(MemoryConversationStorage::new()))

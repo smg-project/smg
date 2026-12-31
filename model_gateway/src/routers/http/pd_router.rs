@@ -3934,8 +3934,8 @@ mod tests {
                     asking, callers_engine_on, limiting_tokens_on, OWN_TENANT,
                 },
                 placement::tests::{
-                    engine_on, hearing_engine_on, hearing_pair_sides_on, hearing_pairs_on, Heard,
-                    Refusing,
+                    engine_on, engine_registry, hearing_engine_on, hearing_pair_sides_on,
+                    hearing_pairs_on, placing, stock_engine_on, Heard, Refusing,
                 },
                 prefill_load::PrefillLoadGuard,
                 sse::SSE_CHANNEL_BUFFER,
@@ -4202,12 +4202,31 @@ mod tests {
     const ROUND_TRIP_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
 
     pub(super) fn create_test_pd_router() -> PDRouter {
-        let worker_registry = Arc::new(WorkerRegistry::new());
-        let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
-
         PDRouter {
-            worker_registry,
-            policy_registry,
+            policy_registry: Arc::new(placing("round_robin")),
+            ..pd_router_without_engine()
+        }
+    }
+
+    pub(super) fn classic_pd_router() -> PDRouter {
+        PDRouter {
+            policy_registry: Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+            ..pd_router_without_engine()
+        }
+    }
+
+    /// `router` with no engine yet, for a test that sets its own: a registry keeps its first one.
+    pub(super) fn without_engine(router: PDRouter) -> PDRouter {
+        PDRouter {
+            policy_registry: Arc::new(engine_registry()),
+            ..router
+        }
+    }
+
+    pub(super) fn pd_router_without_engine() -> PDRouter {
+        PDRouter {
+            worker_registry: Arc::new(WorkerRegistry::new()),
+            policy_registry: Arc::new(engine_registry()),
             retry_config: RetryConfig::default(),
             api_key: Some("test_api_key".to_string()),
             max_payload_size: 536_870_912,
@@ -6034,7 +6053,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_grouped_prefill_pins_only_a_rank_its_bootstrap_room_can_reach() {
+    async fn classic_a_grouped_prefill_pins_only_a_rank_its_bootstrap_room_can_reach() {
         use std::time::Duration;
 
         use openai_protocol::worker::{ConnectionMode, WorkerGroupKey, WorkerSpec, WorkerStatus};
@@ -6050,7 +6069,7 @@ mod tests {
         for (width, expected) in [(Some(4), Some(3)), (None, None)] {
             let (url, prefill_seen) = spawn_recording_stub(LOADS).await;
             let (decode_url, decode_seen) = spawn_recording_stub("{}").await;
-            let router = create_test_pd_router();
+            let router = classic_pd_router();
             let mut spec = WorkerSpec::new(url);
             spec.worker_type = WorkerType::Prefill;
             spec.runtime_type = RuntimeType::Sglang;
@@ -6348,7 +6367,7 @@ mod tests {
     #[tokio::test]
     async fn a_token_count_is_answered_by_the_engines_word() {
         let answered = |refusing: Refusing, prefills: usize| async move {
-            let router = create_test_pd_router();
+            let router = pd_router_without_engine();
             for at in 0..prefills {
                 let url = format!("http://127.0.0.1:{}", 9700 + at);
                 let worker = create_test_worker(url, WorkerType::Prefill, true);
@@ -6391,7 +6410,7 @@ mod tests {
     #[tokio::test]
     async fn a_token_count_is_decided_by_the_binding_its_caller_names() {
         let (prefill_url, _seen) = spawn_recording_stub(r#"{"input_tokens":42}"#).await;
-        let router = create_test_pd_router();
+        let router = pd_router_without_engine();
         let prefill = create_test_worker(prefill_url, WorkerType::Prefill, true);
         router
             .worker_registry
@@ -6447,7 +6466,7 @@ mod tests {
         let functions = Arc::new(std::sync::Mutex::new(Vec::new()));
         let _subscriber = test_subscriber(RefusalFunctions(Arc::clone(&functions)));
         let answered = |refusing: Refusing| async move {
-            let router = create_test_pd_router();
+            let router = pd_router_without_engine();
             let worker = BasicWorkerBuilder::new("http://127.0.0.1:9710")
                 .worker_type(WorkerType::Prefill)
                 .model(ModelCard::new(COUNTED))
@@ -7890,7 +7909,7 @@ mod tests {
         use smg_worker::test_support::no_health_check;
 
         use crate::{
-            app_context::testing::app_context_for_tests,
+            app_context::testing::app_context_without_engine,
             config::{RouterConfig, RoutingMode},
             routers::{common::placement::hold::engine_under, http::router::take_handback},
         };
@@ -7943,7 +7962,7 @@ mod tests {
         external.set_status(openai_protocol::worker::WorkerStatus::Ready);
         registry.register_or_replace(Arc::new(external));
 
-        let ctx = app_context_for_tests(router_config, Arc::clone(&registry));
+        let ctx = app_context_without_engine(router_config, Arc::clone(&registry));
         let http_router = Router::new(&ctx).await.expect("http router");
         ctx.policy_registry
             .set_engine(engine_under(&registry, &spec));
@@ -8283,11 +8302,10 @@ mod tests {
         // the decode-side check this would take the bootstrap path.
         let (prefill_url, prefill_seen) = spawn_moriio_prefill_stub(StubHandoff::Minted).await;
         let (decode_url, decode_seen) = spawn_recording_stub("{}").await;
+        let policies = engine_registry().with_pd_pairing_mode(PdPairingMode::Off);
+        stock_engine_on(&policies, "round_robin");
         let router = PDRouter {
-            policy_registry: Arc::new(
-                PolicyRegistry::new(PolicyConfig::RoundRobin)
-                    .with_pd_pairing_mode(PdPairingMode::Off),
-            ),
+            policy_registry: Arc::new(policies),
             ..create_test_pd_router()
         };
         let prefill = BasicWorkerBuilder::new(prefill_url)
@@ -10304,7 +10322,7 @@ mod tests {
     }
 
     async fn heard_pair_router(shape: Sends) -> (PDRouter, Heard) {
-        let router = single_attempt_router();
+        let router = without_engine(single_attempt_router());
         let heard = hearing_pairs_on(&router.policy_registry, false);
         match shape {
             Sends::BothAtOnce => register_pd_pair(
@@ -10374,22 +10392,26 @@ mod tests {
     async fn the_pair_route_sizes_a_body_under_a_limit_of_tokens_alone() {
         let caller = TenantRequestMeta::new(TenantKey::new("test-tenant"));
         let charged = Some(&caller);
-        let classic = single_attempt_router();
-        register_pd_pair(
-            &classic,
-            healthy_stub(Shape::Parallel, PdSide::Prefill).await,
-            healthy_stub(Shape::Parallel, PdSide::Decode).await,
-        );
-        limiting_tokens_on(&classic.policy_registry);
-        let walked = walks_of_one_pair(&classic, charged, &caller).await;
-        assert_eq!(walked, (0, StatusCode::OK), "classic");
-
         let (router, _heard) = heard_pair_router(Sends::BothAtOnce).await;
         let walked = walks_of_one_pair(&router, charged, &caller).await;
         assert_eq!(walked, (0, StatusCode::OK), "no limit of tokens");
         limiting_tokens_on(&router.policy_registry);
         let walked = walks_of_one_pair(&router, charged, &caller).await;
         assert_eq!(walked, (1, StatusCode::OK), "a limit of tokens");
+    }
+
+    #[tokio::test]
+    async fn classic_the_pair_route_walks_no_body_under_a_limit_of_tokens() {
+        let caller = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let router = classic_pd_router();
+        register_pd_pair(
+            &router,
+            healthy_stub(Shape::Parallel, PdSide::Prefill).await,
+            healthy_stub(Shape::Parallel, PdSide::Decode).await,
+        );
+        limiting_tokens_on(&router.policy_registry);
+        let walked = walks_of_one_pair(&router, Some(&caller), &caller).await;
+        assert_eq!(walked, (0, StatusCode::OK));
     }
 
     #[tokio::test]
@@ -10406,7 +10428,7 @@ mod tests {
         let refusing = StatusCode::SERVICE_UNAVAILABLE;
         let prefill_url = healthy_stub(Shape::Parallel, PdSide::Prefill).await;
         let (decode_url, arrivals) = refusing_stub(refusing).await;
-        let router = quick_retry_router();
+        let router = without_engine(quick_retry_router());
         let _heard = hearing_pairs_on(&router.policy_registry, false);
         register_pd_pair(&router, prefill_url, decode_url);
         limiting_tokens_on(&router.policy_registry);
@@ -10537,7 +10559,7 @@ mod tests {
                 cut,
             )
             .await;
-            let router = single_attempt_router();
+            let router = without_engine(single_attempt_router());
             let heard = hearing_pair_sides_on(&router.policy_registry);
             register_fragile_pair(&router, decode_url).await;
 
@@ -10563,7 +10585,7 @@ mod tests {
             "data: [DONE]\n\n",
         ];
         for (streamed, limited) in [(false, false), (true, false), (false, true), (true, true)] {
-            let router = single_attempt_router();
+            let router = without_engine(single_attempt_router());
             let heard = hearing_pair_sides_on(&router.policy_registry);
             if limited {
                 limiting_tokens_on(&router.policy_registry);
@@ -10606,7 +10628,7 @@ mod tests {
     #[tokio::test]
     async fn the_engine_hears_a_pairs_generate_tokens_on_its_decodes_end() {
         const SAMPLES: &str = r#"[{"meta_info":{"prompt_tokens":7,"completion_tokens":9}},{"meta_info":{"prompt_tokens":7,"completion_tokens":4}}]"#;
-        let router = single_attempt_router();
+        let router = without_engine(single_attempt_router());
         let heard = hearing_pair_sides_on(&router.policy_registry);
         limiting_tokens_on(&router.policy_registry);
         register_pd_pair(
@@ -10702,7 +10724,7 @@ mod tests {
                 Prefill => (failing, healthy),
                 Decode => (healthy, failing),
             };
-            let router = single_attempt_router();
+            let router = without_engine(single_attempt_router());
             let heard = hearing_pair_sides_on(&router.policy_registry);
             register_fleet(&router, shape, &prefill_url, &[decode_url.as_str()]);
 
@@ -10747,7 +10769,7 @@ mod tests {
             } else {
                 healthy_stub(shape, PdSide::Decode).await
             };
-            let router = single_attempt_router();
+            let router = without_engine(single_attempt_router());
             let heard = hearing_pair_sides_on(&router.policy_registry);
             register_fleet(&router, shape, &prefill_url, &[decode_url.as_str()]);
 
@@ -10771,7 +10793,7 @@ mod tests {
             |_| json!({"error": {"message": REFUSAL}}),
         )
         .await;
-        let router = single_attempt_router();
+        let router = without_engine(single_attempt_router());
         let heard = hearing_pair_sides_on(&router.policy_registry);
         let (prefill, decode) = register_fragile_pair(&router, decode_stub.url.clone()).await;
 
@@ -10846,7 +10868,7 @@ mod tests {
         ];
         for (shape, prefill, decode, decode_end, prefill_end) in rows {
             let case = format!("{shape:?}: {decode_end}, {prefill_end}");
-            let router = single_attempt_router();
+            let router = without_engine(single_attempt_router());
             let heard = hearing_pair_sides_on(&router.policy_registry);
             for ((delay, timeout), side) in [(prefill, PdSide::Prefill), (decode, PdSide::Decode)] {
                 let reply =
@@ -10910,7 +10932,7 @@ mod tests {
             let case = format!("{shape:?} logprobs={logprobs}: {decode_end}, {prefill_end}");
             let router = PDRouter {
                 max_payload_size: 64,
-                ..single_attempt_router()
+                ..without_engine(single_attempt_router())
             };
             let heard = hearing_pair_sides_on(&router.policy_registry);
             for (reply, side) in [(prefill, PdSide::Prefill), (decode, PdSide::Decode)] {
@@ -10941,7 +10963,7 @@ mod tests {
     async fn the_engine_hears_a_prefill_body_cut_while_read_whole_as_a_failed_connection() {
         let (prefill_url, _refusing) = faulty_stub(Fault::CutAfterHead).await;
         let decode_url = healthy_stub(Shape::Parallel, PdSide::Decode).await;
-        let router = single_attempt_router();
+        let router = without_engine(single_attempt_router());
         let heard = hearing_pair_sides_on(&router.policy_registry);
         for (url, side) in [(prefill_url, PdSide::Prefill), (decode_url, PdSide::Decode)] {
             let worker = pair_worker(Shape::Parallel, side, url, None);
@@ -10979,7 +11001,7 @@ mod tests {
             false,
         )
         .await;
-        let router = single_attempt_router();
+        let router = without_engine(single_attempt_router());
         let heard = hearing_pair_sides_on(&router.policy_registry);
         register_fleet(
             &router,
@@ -11007,7 +11029,7 @@ mod tests {
         let (prefill_url, prefill_seen) =
             spawn_recording_stub(healthy_answer(Shape::Sequential, PdSide::Prefill)).await;
         let decode_url = healthy_stub(Shape::Sequential, PdSide::Decode).await;
-        let router = single_attempt_router();
+        let router = without_engine(single_attempt_router());
         let heard = hearing_pair_sides_on(&router.policy_registry);
         register_fleet(
             &router,
@@ -11077,7 +11099,7 @@ mod tests {
                 PdSide::Prefill => (failing, held.url.clone()),
                 PdSide::Decode => (held.url.clone(), failing),
             };
-            let router = single_attempt_router();
+            let router = without_engine(single_attempt_router());
             let heard = hearing_pair_sides_on(&router.policy_registry);
             register_moriio_pair_with(
                 &router,
@@ -11098,7 +11120,7 @@ mod tests {
         let (prefill, _) = spawn_moriio_prefill_stub(StubHandoff::Minted).await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let decode = format!("http://{}", listener.local_addr().unwrap());
-        let router = single_attempt_router();
+        let router = without_engine(single_attempt_router());
         let heard = hearing_pair_sides_on(&router.policy_registry);
         register_moriio_pair_with(
             &router,
@@ -11133,7 +11155,7 @@ mod tests {
         limit: Option<usize>,
         timeout: Option<std::time::Duration>,
     ) -> Option<String> {
-        let mut router = single_attempt_router();
+        let mut router = without_engine(single_attempt_router());
         if let Some(limit) = limit {
             router.max_payload_size = limit;
         }
@@ -11206,7 +11228,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_engine_hears_a_decode_that_is_never_sent_as_released() {
-        let router = single_attempt_router();
+        let router = without_engine(single_attempt_router());
         let heard = hearing_pairs_on(&router.policy_registry, false);
         let (prefill, _) = faulty_stub(Fault::Refuses(StatusCode::SERVICE_UNAVAILABLE)).await;
         let decode = healthy_stub(Shape::Sequential, PdSide::Decode).await;
@@ -11238,7 +11260,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_decode_asked_again_behind_its_prefill_stands_where_it_is_named_again() {
-        let router = single_attempt_router();
+        let router = without_engine(single_attempt_router());
         let heard = hearing_pairs_on(&router.policy_registry, true);
         let prefill = healthy_stub(Shape::Sequential, PdSide::Prefill).await;
         let decode = healthy_stub(Shape::Sequential, PdSide::Decode).await;
@@ -11265,8 +11287,8 @@ mod tests {
     }
 
     #[test]
-    fn a_classic_pair_reads_no_pair_index_behind_its_prefill() {
-        let router = create_test_pd_router();
+    fn classic_a_pair_reads_no_pair_index_behind_its_prefill() {
+        let router = classic_pd_router();
         let [_, decode] = sequential_pair("http://p:1".to_owned(), "http://d:1".to_owned());
         let first = Placed::from(Arc::clone(&decode));
         let ahead = first.ahead(None);
@@ -11359,7 +11381,7 @@ mod tests {
         let first_stub = spawn_held_stub(r#"{"choices":[]}"#).await;
         let second_stub = spawn_held_stub(r#"{"choices":[]}"#).await;
 
-        let router = single_attempt_router();
+        let router = without_engine(single_attempt_router());
         let heard = hearing_pairs_on(&router.policy_registry, true);
         let [prefill, first] = sequential_pair(prefill_stub.url.clone(), first_stub.url.clone());
         let second: Arc<dyn Worker> = Arc::new(
@@ -11439,7 +11461,7 @@ mod tests {
             let first_stub = spawn_held_stub(r#"{"choices":[]}"#).await;
             let second_stub = spawn_held_stub(r#"{"choices":[]}"#).await;
 
-            let router = single_attempt_router();
+            let router = without_engine(single_attempt_router());
             let heard = hearing_pairs_on(&router.policy_registry, true);
             for decode in [&first_stub, &second_stub] {
                 register_moriio_pair_with(
@@ -11523,7 +11545,7 @@ mod tests {
     async fn a_moved_decodes_own_500_is_settled_on_the_decode_that_answered() {
         let prefill_stub =
             spawn_held_stub(healthy_answer(Shape::Sequential, PdSide::Prefill)).await;
-        let router = quick_retry_router();
+        let router = without_engine(quick_retry_router());
         let _heard = hearing_pairs_on(&router.policy_registry, true);
         let (first, first_arrivals) = refusing_decode(&router, &prefill_stub.url).await;
         let (second, second_arrivals) = refusing_decode(&router, &prefill_stub.url).await;
@@ -11567,7 +11589,7 @@ mod tests {
     async fn a_retrys_decode_is_asked_again_under_the_retrys_rule() {
         let prefill_stub =
             spawn_held_stub(healthy_answer(Shape::Sequential, PdSide::Prefill)).await;
-        let router = quick_retry_router();
+        let router = without_engine(quick_retry_router());
         let _heard = hearing_pairs_on(&router.policy_registry, true);
         let (first, first_arrivals) = refusing_decode(&router, &prefill_stub.url).await;
         let (second, second_arrivals) = refusing_decode(&router, &prefill_stub.url).await;
@@ -11614,30 +11636,6 @@ mod tests {
         );
     }
 
-    #[derive(Debug)]
-    struct Favours(String);
-
-    impl crate::policies::LoadBalancingPolicy for Favours {
-        fn select_worker(
-            &self,
-            workers: &[Arc<dyn Worker>],
-            _info: &crate::policies::SelectWorkerInfo,
-        ) -> Option<usize> {
-            workers
-                .iter()
-                .position(|worker| worker.url() == self.0)
-                .or_else(|| (!workers.is_empty()).then_some(0))
-        }
-
-        fn name(&self) -> &'static str {
-            "favours"
-        }
-
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
-    }
-
     fn quick_retry_router() -> PDRouter {
         PDRouter {
             retry_config: RetryConfig {
@@ -11646,6 +11644,21 @@ mod tests {
                 ..Default::default()
             },
             ..create_test_pd_router()
+        }
+    }
+
+    /// A router that retries at once and asks a side's least busy worker first.
+    fn least_busy_retry_router() -> PDRouter {
+        PDRouter {
+            policy_registry: Arc::new(placing("power_of_two")),
+            ..quick_retry_router()
+        }
+    }
+
+    fn keep_busy(router: &PDRouter, url: &str) {
+        let worker = router.worker_registry.get_by_url(url).expect("registered");
+        for _ in 0..3 {
+            worker.increment_load();
         }
     }
 
@@ -11928,16 +11941,14 @@ mod tests {
             let prefill_url = healthy_stub(shape, PdSide::Prefill).await;
             let (refusing_url, refused) = refusing_stub(StatusCode::INTERNAL_SERVER_ERROR).await;
             let (free_url, served) = spawn_recording_stub(r#"{"choices":[]}"#).await;
-            let router = quick_retry_router();
+            let router = least_busy_retry_router();
             register_fleet(
                 &router,
                 shape,
                 &prefill_url,
                 &[refusing_url.as_str(), free_url.as_str()],
             );
-            router
-                .policy_registry
-                .set_decode_policy(Arc::new(Favours(refusing_url)));
+            keep_busy(&router, &free_url);
 
             let response = chat_through(&router, false).await;
 
@@ -11960,16 +11971,14 @@ mod tests {
             let prefill_url = healthy_stub(shape, PdSide::Prefill).await;
             let (refusing_url, refused) = refusing_stub(StatusCode::SERVICE_UNAVAILABLE).await;
             let (free_url, served) = spawn_recording_stub(r#"{"choices":[]}"#).await;
-            let router = quick_retry_router();
+            let router = least_busy_retry_router();
             register_fleet(
                 &router,
                 shape,
                 &prefill_url,
                 &[refusing_url.as_str(), free_url.as_str()],
             );
-            router
-                .policy_registry
-                .set_decode_policy(Arc::new(Favours(refusing_url)));
+            keep_busy(&router, &free_url);
 
             let response = chat_through(&router, false).await;
 
@@ -12031,13 +12040,11 @@ mod tests {
             let (free_url, served) =
                 spawn_recording_stub(healthy_answer(shape, PdSide::Prefill)).await;
             let decode_url = healthy_stub(shape, PdSide::Decode).await;
-            let router = quick_retry_router();
+            let router = least_busy_retry_router();
             for prefill_url in [&refusing_url, &free_url] {
                 register_fleet(&router, shape, prefill_url, &[decode_url.as_str()]);
             }
-            router
-                .policy_registry
-                .set_prefill_policy(Arc::new(Favours(refusing_url)));
+            keep_busy(&router, &free_url);
 
             let response = chat_through(&router, false).await;
 
@@ -12060,16 +12067,14 @@ mod tests {
             let (prefill_url, refused) = refusing_stub(StatusCode::INTERNAL_SERVER_ERROR).await;
             let first_url = healthy_stub(shape, PdSide::Decode).await;
             let second_url = healthy_stub(shape, PdSide::Decode).await;
-            let router = quick_retry_router();
+            let router = least_busy_retry_router();
             register_fleet(
                 &router,
                 shape,
                 &prefill_url,
                 &[first_url.as_str(), second_url.as_str()],
             );
-            router
-                .policy_registry
-                .set_decode_policy(Arc::new(Favours(first_url)));
+            keep_busy(&router, &second_url);
 
             let response = chat_through(&router, false).await;
 
@@ -12088,13 +12093,11 @@ mod tests {
             let (first_url, first) = spawn_recording_stub(answer).await;
             let (second_url, second) = spawn_recording_stub(answer).await;
             let (decode_url, refused) = refusing_stub(StatusCode::INTERNAL_SERVER_ERROR).await;
-            let router = quick_retry_router();
+            let router = least_busy_retry_router();
             for prefill_url in [&first_url, &second_url] {
                 register_fleet(&router, shape, prefill_url, &[decode_url.as_str()]);
             }
-            router
-                .policy_registry
-                .set_prefill_policy(Arc::new(Favours(first_url)));
+            keep_busy(&router, &second_url);
 
             let response = chat_through(&router, false).await;
 
@@ -12716,7 +12719,23 @@ mod tests {
 
     #[tokio::test]
     async fn the_deep_probe_marks_an_overload_shed_as_reported() {
-        let router = create_test_pd_router();
+        use crate::{
+            config::types::{RouterConfig, RoutingMode},
+            routers::common::placement::hold::placing_by,
+        };
+
+        let shedding = RouterConfig {
+            mode: RoutingMode::PrefillDecode {
+                prefill_urls: Vec::new(),
+                decode_urls: Vec::new(),
+                prefill_policy: None,
+                decode_policy: None,
+            },
+            worker_overload_shed: true,
+            ..RouterConfig::default()
+        };
+        let mut router = pd_router_without_engine();
+        router.policy_registry = Arc::new(placing_by(&shedding, &router.worker_registry));
         router.worker_registry.set_overload_shed(true);
         let prefill: Arc<dyn Worker> = Arc::from(create_test_worker(
             "http://127.0.0.1:18190".to_string(),

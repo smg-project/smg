@@ -5339,7 +5339,7 @@ async fn a_stop_during_the_handshake_wait_releases_the_handshake_endpoint() {
 }
 
 #[tokio::test]
-async fn a_stop_leaves_no_socket_file_and_the_next_start_keeps_its_own() {
+async fn a_stop_leaves_no_public_or_live_socket_and_the_next_start_keeps_its_own() {
     use std::os::unix::net::UnixStream;
 
     let dir = tempfile::tempdir().unwrap();
