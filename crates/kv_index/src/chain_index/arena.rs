@@ -51,6 +51,8 @@ pub(super) struct WordArena {
     pub(super) take_probes: AtomicUsize,
     #[cfg(test)]
     pub(super) take_scans: AtomicUsize,
+    #[cfg(test)]
+    pub(super) record_reads: AtomicUsize,
 }
 
 impl WordArena {
@@ -72,6 +74,8 @@ impl WordArena {
             take_probes: AtomicUsize::new(0),
             #[cfg(test)]
             take_scans: AtomicUsize::new(0),
+            #[cfg(test)]
+            record_reads: AtomicUsize::new(0),
         }
     }
 
@@ -738,21 +742,22 @@ impl WordArena {
             return None;
         }
         let (_, count) = self.forwards_shape(table);
-        let words = self.words(table + 2, 2 * count);
-        (0..count).find_map(|index| {
-            let first = words.get(2 * index)?.load(Ordering::Relaxed);
-            let at = first as u32;
-            if at > offset {
-                return None;
-            }
-            Some((
-                BlockRef {
-                    run: (first >> 32) as u32,
-                    offset: offset - at,
-                },
-                words.get(2 * index + 1)?.load(Ordering::Relaxed) as u32,
-            ))
-        })
+        let (records, _) = self.words(table + 2, 2 * count).as_chunks::<2>();
+        let oldest = records.partition_point(|[first, _]| {
+            #[cfg(test)]
+            self.record_reads.fetch_add(1, Ordering::Relaxed);
+            first.load(Ordering::Relaxed) as u32 > offset
+        });
+        let [first, generation] = records.get(oldest)?;
+        let first = first.load(Ordering::Relaxed);
+        Some((
+            BlockRef {
+                run: (first >> 32) as u32,
+                // Read again since the search: without the lock the table may be in reuse by now.
+                offset: offset.checked_sub(first as u32)?,
+            },
+            generation.load(Ordering::Relaxed) as u32,
+        ))
     }
 
     pub(super) fn forwards_push(&self, table: u32, at: u32, suffix: u32, generation: u32) -> bool {
