@@ -85,12 +85,15 @@ def _decode_fast_path_places(res: Any, environ: Mapping[str, str]) -> int | None
         return None
     if mode == "decode" and getattr(res, "disaggregation_decode_enable_radix_cache", False):
         forced = environ.get("SGLANG_DECODE_STATE_FREE_RADIX")
-        state_free = (
-            forced.strip().lower() in ("1", "true", "yes", "on")
-            if forced is not None and forced.strip()
-            else bool(getattr(res, "decode_state_free_radix_default", False))
-        )
-        if state_free:
+        norm = (forced or "").strip().lower()
+        if norm in ("1", "true", "yes", "y", "on"):
+            return None
+        if norm not in ("", "0", "false", "no", "n", "off"):
+            raise ServicerConfigError(
+                f"SGLANG_DECODE_STATE_FREE_RADIX={forced!r}: expected 1/true/yes/y/on "
+                "or 0/false/no/n/off"
+            )
+        if not norm and getattr(res, "decode_state_free_radix_default", False):
             return None
     decode = getattr(getattr(res, "cuda_graph_config", None), "decode", None)
     if decode is None:

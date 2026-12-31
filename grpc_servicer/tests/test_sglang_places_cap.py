@@ -8,6 +8,7 @@ import sys
 from types import ModuleType, SimpleNamespace
 
 import pytest
+from smg_grpc_servicer.rust_lifecycle import ServicerConfigError
 from smg_grpc_servicer.sglang import rust, start_defaults
 
 
@@ -80,6 +81,7 @@ def _setup(monkeypatch, *, resolved_overrides=None, **raw_overrides):
         ),
         get_default_sampling_params=lambda: {},
     )
+    monkeypatch.delenv("SGLANG_DECODE_STATE_FREE_RADIX", raising=False)
     monkeypatch.setattr(rust, "_model_config", lambda _a: cfg)
     monkeypatch.setattr(rust, "resolve_auto_parsers", lambda _a: None)
 
@@ -128,7 +130,12 @@ def _setup(monkeypatch, *, resolved_overrides=None, **raw_overrides):
         "enable_dp_attention": raw["enable_dp_attention"],
         "pp_size": raw["pp_size"],
         "device": raw["device"],
-        "disable_radix_cache": raw["disable_radix_cache"],
+        "disable_radix_cache": (
+            True
+            if raw["disaggregation_mode"] == "decode"
+            and not raw["disaggregation_decode_enable_radix_cache"]
+            else raw["disable_radix_cache"]
+        ),
         "disable_overlap_schedule": raw["disable_overlap_schedule"],
         "disaggregation_mode": raw["disaggregation_mode"],
         "disaggregation_decode_enable_radix_cache": raw["disaggregation_decode_enable_radix_cache"],
@@ -144,8 +151,14 @@ def _setup(monkeypatch, *, resolved_overrides=None, **raw_overrides):
     [
         # Aggregated launch (1 GPU or --tp 2): caps at decode.max_bs=256.
         ({}, {}, 256, 2, "extra_buffer_lazy"),
-        # Disaggregated decode: caps at decode.max_bs=256; leaves aggregated defaults off.
-        ({"disaggregation_mode": "decode"}, {}, 256, 0, "extra_buffer"),
+        # Disaggregated decode with decode radix cache on: caps at decode.max_bs=256.
+        (
+            {"disaggregation_mode": "decode", "disaggregation_decode_enable_radix_cache": True},
+            {},
+            256,
+            0,
+            "extra_buffer",
+        ),
         # Operator stated --cuda-graph-max-bs-decode 384: follows resolved 384.
         ({}, {"cuda_graph_config": _graph("full", 384)}, 384, 2, "extra_buffer_lazy"),
         # Attention DP (SGLang 1.0+ attn_dp_size=4): global cap = 256 * 4.
@@ -206,6 +219,8 @@ def test_decode_fast_path_caps_unstated_max_running_requests(
         ({"is_embedding": True}, {}, {}, None),
         ({"pp_size": 2}, {}, {}, None),
         ({"disable_radix_cache": True}, {}, {}, None),
+        # Default PD decode resolves disable_radix_cache=True, so no cap applies.
+        ({"disaggregation_mode": "decode"}, {}, {}, None),
         (
             {"disaggregation_mode": "decode", "disaggregation_decode_enable_radix_cache": True},
             {"decode_state_free_radix_default": True},
@@ -218,6 +233,12 @@ def test_decode_fast_path_caps_unstated_max_running_requests(
             {"SGLANG_DECODE_STATE_FREE_RADIX": "1"},
             None,
         ),
+        (
+            {"disaggregation_mode": "decode", "disaggregation_decode_enable_radix_cache": True},
+            {},
+            {"SGLANG_DECODE_STATE_FREE_RADIX": "y"},
+            None,
+        ),
         ({"device": "cpu"}, {}, {}, None),
         ({"device": "mps"}, {}, {}, None),
         ({}, {"max_running_requests": 48}, {}, 48),
@@ -227,12 +248,41 @@ def test_stated_or_ineligible_launches_leave_max_running_requests_alone(
     monkeypatch, caplog, raw, res, env, want
 ):
     args = _setup(monkeypatch, resolved_overrides=res, **raw)
+    monkeypatch.delenv("SGLANG_DECODE_STATE_FREE_RADIX", raising=False)
     for k, v in env.items():
         monkeypatch.setenv(k, v)
     with caplog.at_level("INFO"):
         rust.SglangLauncher().facts(args)
     assert _view(args).max_running_requests == want
     assert not any("--max-running-requests" in r.message for r in caplog.records)
+
+
+@pytest.mark.parametrize("off", ["0", "false", "n", "off"])
+def test_state_free_radix_false_override_allows_places_cap(monkeypatch, off):
+    args = _setup(
+        monkeypatch,
+        disaggregation_mode="decode",
+        disaggregation_decode_enable_radix_cache=True,
+        resolved_overrides={"decode_state_free_radix_default": True},
+    )
+    monkeypatch.setenv("SGLANG_DECODE_STATE_FREE_RADIX", off)
+    rust.SglangLauncher().facts(args)
+    assert _view(args).max_running_requests == 256
+
+
+@pytest.mark.parametrize("default_state_free", [True, False])
+def test_invalid_state_free_radix_env_raises_config_error(monkeypatch, default_state_free):
+    args = _setup(
+        monkeypatch,
+        disaggregation_mode="decode",
+        disaggregation_decode_enable_radix_cache=True,
+        resolved_overrides={"decode_state_free_radix_default": default_state_free},
+    )
+    monkeypatch.setenv("SGLANG_DECODE_STATE_FREE_RADIX", "maybe")
+    with pytest.raises(ServicerConfigError, match="SGLANG_DECODE_STATE_FREE_RADIX"):
+        rust.SglangLauncher().facts(args)
+    assert _view(args).max_running_requests is None
+    assert not getattr(args, "_smg_start_defaults_decided", False)
 
 
 def test_server_args_without_max_running_requests_field_is_untouched(monkeypatch):
@@ -257,7 +307,11 @@ def test_already_published_refusal_warns_and_persists_across_headless_pickle(mon
     pytest.importorskip("zmq")
     from smg_grpc_servicer.sglang import headless
 
-    args = _setup(monkeypatch, disaggregation_mode="decode")
+    args = _setup(
+        monkeypatch,
+        disaggregation_mode="decode",
+        disaggregation_decode_enable_radix_cache=True,
+    )
     args.resolve_once()
 
     def refuse_parent(target, source, **fields):
