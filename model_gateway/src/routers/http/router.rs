@@ -1,5 +1,6 @@
 use std::{
     borrow::{Borrow, Cow},
+    cell::LazyCell,
     convert::Infallible,
     error::Error as _,
     future::Future,
@@ -70,6 +71,7 @@ use crate::{
     },
     observability::{
         events::{self, Event},
+        logging::logs_generations,
         metrics::{bool_to_static_str, error_reason_from_status, metrics_labels, Metrics},
         otel_trace::{inject_trace_context_http, with_trace_context_http},
     },
@@ -116,6 +118,7 @@ use crate::{
         external::GatewayWorker,
         gateway::Gateway,
         grpc::{
+            common::stages::helpers::middleware_request_id,
             utils::{
                 error_reason_for_response, error_type_for_response, error_type_from_status,
                 route_to_endpoint,
@@ -126,7 +129,7 @@ use crate::{
             answer_times::{states_failure, AnswerTimes},
             request_body::{
                 ask_usage_frame, serialize_request_body, serialize_request_body_preserving_fields,
-                RequestBodyError,
+                with_model_len, RequestBodyError,
             },
             request_stream::{CappedBodyStream, StreamProgress},
             stream_failure::{self, cause, head_success_recorded, RelaySource},
@@ -1330,6 +1333,9 @@ impl Router {
             Ok(body) => {
                 let outbound = self.outbound_for(worker.as_ref(), upstream_route, attempt.scope);
                 let mut source = RelaySource::new(attempt.model_id, route, Arc::clone(worker));
+                if logs_generations() {
+                    source.logged_id = middleware_request_id(attempt.caller).map(str::to_owned);
+                }
                 if let (Some(copies), Ok(_)) = (self.policy_registry.copies.get(), &outbound) {
                     let (worker, slot) = (worker.as_ref(), &mut source.mirror);
                     self.copy_attempt(copies, attempt, served, worker, &body, slot);
@@ -1368,14 +1374,22 @@ impl Router {
         Self::with_attempt_inputs(attempt, Reask::Fresh, |inputs, request| {
             let stated = placement::Stated::of_limit(request.max_output_tokens());
             let live = policies.engine().filter(|_| inputs.tried.is_empty());
-            let binding = live.and_then(|live| {
+            let under = live.and_then(|live| {
                 let ask = |request: &PlaceRequest<'_>| live.copied_under(request);
-                let workers = &self.worker_registry;
-                placement::with_copy_request(live, workers, policies, served, &inputs, stated, ask)
+                let list = self.worker_registry.get_routing_snapshot(served);
+                let copied = placement::with_copy_request(
+                    live, &list, policies, served, &inputs, stated, ask,
+                )?;
+                let followed = |count| list.routing().is_among_the_first(worker, count);
+                copied.live_workers.is_none_or(followed).then_some(copied)
             });
-            let Some(binding) = binding else {
+            let Some(copied) = under else {
                 return;
             };
+            let (binding, sets) = (
+                copied.binding,
+                copies.sets((copied.binding, copied.by_labels), served),
+            );
             let reason = match attempt.scope {
                 Some(_) => "inference_pool",
                 None if worker.mutates_request() => "worker_edit",
@@ -1390,18 +1404,29 @@ impl Router {
                     let text = inputs.text.map_or(0, str::len) + inputs.rid.map_or(0, str::len);
                     let held = body.len() + head.sum::<usize>() + text;
                     let held = held + inputs.tokens.map_or(0, size_of_val);
-                    return copies.send(binding, held, policies, slot, || {
-                        (request.second_send() == SecondSend::Harmless).then(|| RequestCopy {
+                    let named = request.get_model().is_some_and(|m| m != UNKNOWN_MODEL_ID);
+                    let edit = if named {
+                        0
+                    } else {
+                        with_model_len(body, served)
+                    };
+                    let harmless = LazyCell::new(|| request.second_send() == SecondSend::Harmless);
+                    let routing = LazyCell::new(|| {
+                        Arc::new(RoutingDerivatives {
+                            tokens: inputs.tokens.map(<[u32]>::to_vec),
+                            text: inputs.text.map(str::to_owned),
+                            rid_key: inputs.rid_key.map(str::to_owned),
+                            cache_namespace: inputs.cache_namespace,
+                        })
+                    });
+                    return copies.send(sets, binding, held + edit, policies, slot, || {
+                        harmless.then(|| RequestCopy {
                             model: served.to_owned(),
+                            edit,
                             route: attempt.route,
                             headers: inputs.headers.cloned().unwrap_or_default(),
                             body: body.clone(),
-                            routing: RoutingDerivatives {
-                                tokens: inputs.tokens.map(<[u32]>::to_vec),
-                                text: inputs.text.map(str::to_owned),
-                                rid_key: inputs.rid_key.map(str::to_owned),
-                                cache_namespace: inputs.cache_namespace,
-                            },
+                            routing: Arc::clone(&routing),
                             rid: inputs.rid.map(str::to_owned),
                             stated,
                             is_stream: attempt.is_stream,
@@ -1410,7 +1435,7 @@ impl Router {
                     });
                 }
             };
-            Metrics::record_copy_dropped(binding, reason);
+            sets.iter().for_each(|set| set.dropped(binding, reason));
         });
     }
 
@@ -2326,6 +2351,7 @@ impl Router {
             ..
         } = mode;
         let status = res.status();
+        let logs_usage = source.times.is_some() && source.logged_id.is_some();
 
         debug_assert!(!is_stream || load_guard.is_some(), "streaming needs guard");
         if is_stream {
@@ -2368,7 +2394,8 @@ impl Router {
                         keeps_frame,
                     )
                 })
-                .flatten();
+                .flatten()
+                .or_else(|| logs_usage.then(|| StreamUsageObserver::reading(None, route, None)));
             let mut response = relay_streaming_body(
                 res.bytes_stream(),
                 Relay {
@@ -2404,7 +2431,10 @@ impl Router {
                 Ok(body) => {
                     if status.is_success() {
                         source.times.take_if(|_| states_failure(&body));
-                        source.record_times(None);
+                        let route = source.route();
+                        source.record_times(|| {
+                            logs_usage.then(|| usage::usage_of_whole(route, &body, samples))?
+                        });
                         // One reading for the tenant's metrics and for the
                         // request's end. Under a spec that limits tokens
                         // the end takes the answer's tokens, ahead of the

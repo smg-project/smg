@@ -1,9 +1,15 @@
 //! The times of a worker's HTTP answer from its send, on the clock of the gRPC routers' answers.
 
-use std::time::{Duration, Instant};
+use std::{
+    fmt,
+    time::{Duration, Instant},
+};
 
 use memchr::memmem;
-use serde::Deserialize;
+use serde::{
+    de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor},
+    Deserialize,
+};
 use serde_json::Value;
 
 use crate::routers::common::sse::SseDecoder;
@@ -92,33 +98,217 @@ pub(crate) fn states_failure(answer: &[u8]) -> bool {
     if !marks.into_iter().any(marked) {
         return false;
     }
-    let batch = serde_json::from_slice::<Vec<Said>>(answer);
-    let said = batch.or_else(|_| serde_json::from_slice(answer).map(|one| vec![one]));
-    said.map_or(true, |said| said.iter().any(Said::fails))
+    let mut de = serde_json::Deserializer::from_slice(answer);
+    Shape::Top
+        .deserialize(&mut de)
+        .and_then(|failed| de.end().map(|()| failed))
+        .unwrap_or(true)
 }
 
-/// What an answer, an event, a choice or a `meta_info` says of its end.
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct Said {
-    error: Value,
-    object: Value,
-    r#type: Value,
-    finish_reason: Value,
-    meta_info: Option<Box<Said>>,
-    choices: Option<Vec<Said>>,
+/// Streamed JSON structure shapes for `states_failure`; `bool` means "states a failure".
+#[derive(Clone, Copy)]
+enum Shape {
+    Top,
+    Object,
+    Seq,
 }
 
-impl Said {
-    fn fails(&self) -> bool {
-        let reason = &self.finish_reason;
-        let reason = reason.as_str().or_else(|| reason["type"].as_str());
-        matches!(reason, Some("error" | "abort" | "failed"))
-            || self.object == "error"
-            || self.r#type == "error"
-            || holds(&self.error)
-            || self.meta_info.iter().any(|info| info.fails())
-            || self.choices.iter().flatten().any(Self::fails)
+impl<'de> DeserializeSeed<'de> for Shape {
+    type Value = bool;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<bool, D::Error> {
+        match self {
+            Self::Top => d.deserialize_any(self),
+            Self::Object => d.deserialize_map(self),
+            Self::Seq => d.deserialize_seq(self),
+        }
+    }
+}
+
+impl<'de> Visitor<'de> for Shape {
+    type Value = bool;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON object or array of objects")
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+        let mut failed = false;
+        while let Some(item) = seq.next_element_seed(Self::Object)? {
+            failed |= item;
+        }
+        Ok(failed)
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+        let mut failed = false;
+        let mut seen: u8 = 0;
+        let mut mark = |bit: u8, name: &'static str| -> Result<(), A::Error> {
+            if seen & (1 << bit) != 0 {
+                return Err(de::Error::duplicate_field(name));
+            }
+            seen |= 1 << bit;
+            Ok(())
+        };
+        while let Some(key) = map.next_key::<Key>()? {
+            match key {
+                Key::Error => {
+                    mark(0, "error")?;
+                    failed |= map.next_value_seed(Check::Holds)?;
+                }
+                Key::Object => {
+                    mark(1, "object")?;
+                    failed |= map.next_value_seed(Check::IsError)?;
+                }
+                Key::Type => {
+                    mark(2, "type")?;
+                    failed |= map.next_value_seed(Check::IsError)?;
+                }
+                Key::FinishReason => {
+                    mark(3, "finish_reason")?;
+                    failed |= map.next_value_seed(Check::FailReason)?;
+                }
+                Key::MetaInfo => {
+                    mark(4, "meta_info")?;
+                    failed |= map.next_value_seed(Opt(Self::Object))?;
+                }
+                Key::Choices => {
+                    mark(5, "choices")?;
+                    failed |= map.next_value_seed(Opt(Self::Seq))?;
+                }
+                Key::Other | Key::RawSentinel => {
+                    // Matches the reference derive, which skips unknown fields with `IgnoredAny`.
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(failed)
+    }
+}
+
+/// Optional wrapper around `Shape` that accepts JSON `null` as `false`.
+#[derive(Clone, Copy)]
+struct Opt(Shape);
+
+impl<'de> DeserializeSeed<'de> for Opt {
+    type Value = bool;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<bool, D::Error> {
+        d.deserialize_option(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Opt {
+    type Value = bool;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("null or a JSON object or array")
+    }
+    fn visit_none<E>(self) -> Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<bool, D::Error> {
+        self.0.deserialize(d)
+    }
+}
+
+/// Classifies JSON object keys inspected by `states_failure` without allocating a `String`.
+enum Key {
+    Error,
+    Object,
+    Type,
+    FinishReason,
+    MetaInfo,
+    Choices,
+    RawSentinel,
+    Other,
+}
+
+impl<'de> Deserialize<'de> for Key {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl Visitor<'_> for V {
+            type Value = Key;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object key")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(match v {
+                    "error" => Key::Error,
+                    "object" => Key::Object,
+                    "type" => Key::Type,
+                    "finish_reason" => Key::FinishReason,
+                    "meta_info" => Key::MetaInfo,
+                    "choices" => Key::Choices,
+                    "$serde_json::private::RawValue" => Key::RawSentinel,
+                    _ => Key::Other,
+                })
+            }
+        }
+        d.deserialize_identifier(V)
+    }
+}
+
+/// Checks applied to a streamed JSON value without materializing it; `bool` means "states a failure".
+#[derive(Clone, Copy)]
+enum Check {
+    Holds,
+    IsError,
+    FailReason,
+    ReasonType,
+    /// Parses discarded children as `Value` does, so any value `Value` refuses fails the body.
+    Skip,
+}
+
+impl<'de> DeserializeSeed<'de> for Check {
+    type Value = bool;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<bool, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Check {
+    type Value = bool;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+    fn visit_unit<E>(self) -> Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<bool, E> {
+        Ok(matches!(self, Self::Holds))
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<bool, E> {
+        Ok(matches!(self, Self::Holds))
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<bool, E> {
+        Ok(matches!(self, Self::Holds))
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<bool, E> {
+        Ok(matches!(self, Self::Holds))
+    }
+    fn visit_str<E>(self, v: &str) -> Result<bool, E> {
+        Ok(match self {
+            Self::Holds => !v.is_empty(),
+            Self::IsError => v == "error",
+            Self::FailReason | Self::ReasonType => matches!(v, "error" | "abort" | "failed"),
+            Self::Skip => false,
+        })
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+        let first = seq.next_element_seed(Self::Skip)?.is_some();
+        while seq.next_element_seed(Self::Skip)?.is_some() {}
+        Ok(matches!(self, Self::Holds) && first)
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+        let mut failed = matches!(self, Self::Holds);
+        let mut first = true;
+        while let Some(key) = map.next_key::<Key>()? {
+            if first && matches!(key, Key::RawSentinel) {
+                return Err(de::Error::custom("raw value sentinel"));
+            }
+            first = false;
+            if matches!((self, key), (Self::FailReason, Key::Type)) {
+                failed = map.next_value_seed(Self::ReasonType)?;
+            } else {
+                map.next_value_seed(Self::Skip)?;
+            }
+        }
+        Ok(failed)
     }
 }
 

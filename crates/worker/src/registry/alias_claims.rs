@@ -3,7 +3,10 @@ use std::sync::Arc;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::WorkerId;
-use crate::identity::basic::{RuntimeType, Worker};
+use crate::{
+    identity::basic::{RuntimeType, Worker},
+    labels::shadow_set,
+};
 
 /// One active model alias passed to `Generation::of_fleet` when a fleet generation publishes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,9 +172,13 @@ pub(super) fn is_self_hosted(worker: &dyn Worker) -> bool {
     worker.metadata().spec.runtime_type != RuntimeType::External
 }
 
+/// None for a shadow worker, so no list of a model's workers holds it.
 pub(super) fn registration_models(
     worker: &Arc<dyn Worker>,
 ) -> (Vec<String>, Vec<(String, String)>) {
+    if shadow_set(worker.as_ref()).is_some() {
+        return Default::default();
+    }
     let cards = worker.models();
     let mut seen_models = FxHashSet::default();
     let mut model_ids = Vec::with_capacity(cards.len().max(1));

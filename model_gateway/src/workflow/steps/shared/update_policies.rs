@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use smg_worker::{
     identity::basic::{ConnectionMode, RuntimeType, Worker},
     kv_events::SubscriptionKind,
+    labels::{shadow_set, SHADOW_LABEL},
     registry::WorkerOrigin,
 };
 use tracing::{debug, warn};
@@ -116,6 +117,20 @@ impl Drop for RetireUnstartedStalls<'_> {
 pub struct UpdatePoliciesStep;
 
 impl UpdatePoliciesStep {
+    pub(crate) fn warn_on_shadow_without_copies(
+        app_context: &AppContext,
+        worker: &Arc<dyn Worker>,
+    ) {
+        let copies = app_context.policy_registry.copies.get();
+        if copies.is_none_or(|copies| !copies.to_named_sets) {
+            warn!(
+                "Worker {} has the label {SHADOW_LABEL}, so it gets copies alone, and the \
+                 policy spec has no `shadow` without `labels` to send any",
+                worker.redacted_url()
+            );
+        }
+    }
+
     fn warn_on_zmq_without_kv_events(
         model_id: &str,
         worker: &Arc<dyn Worker>,
@@ -239,9 +254,12 @@ impl UpdatePoliciesStep {
         for worker in workers {
             let model_id = worker.model_id().to_string();
 
-            app_context
-                .policy_registry
-                .on_worker_added(&model_id, policy_hint);
+            let shadow = shadow_set(worker.as_ref()).is_some();
+            if !shadow {
+                app_context
+                    .policy_registry
+                    .on_worker_added(&model_id, policy_hint);
+            }
             worker.set_completion_sink(app_context.policy_registry.worker_completion_sink());
 
             let all_workers = app_context.worker_registry.get_by_model(&model_id);
@@ -258,6 +276,9 @@ impl UpdatePoliciesStep {
             unstarted.1 = unstarted.1.split_first().map_or(&[], |(_, r)| r);
 
             Self::warn_on_zmq_without_kv_events(&model_id, worker, needs_kv_events);
+            if shadow {
+                Self::warn_on_shadow_without_copies(app_context, worker);
+            }
 
             if !updated_models.contains(&model_id) {
                 updated_models.push(model_id);
@@ -713,6 +734,18 @@ mod tests {
         .await;
 
         assert!(monitor.get_indexer(MODEL).is_some());
+        monitor.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_shadow_worker_settles_no_policy_of_its_model() {
+        let (app_context, monitor) = context_over(PolicyConfig::RoundRobin);
+        let shadow = BasicWorkerBuilder::new("http://shadow:8000").model(ModelCard::new(MODEL));
+        let shadow = Arc::new(shadow.label(SHADOW_LABEL, "new").build());
+
+        register(&app_context, shadow, &[("policy", "cache_aware")]).await;
+
+        assert!(app_context.policy_registry.get_policy(MODEL).is_none());
         monitor.stop().await;
     }
 

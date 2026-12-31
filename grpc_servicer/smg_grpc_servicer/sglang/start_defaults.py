@@ -8,8 +8,10 @@ import os
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from smg_grpc_servicer.config_view import positive_int
 from smg_grpc_servicer.rust_lifecycle import ServicerConfigError
 from smg_grpc_servicer.sglang.compat import declare_server_args, resolved_server_args
+from smg_grpc_servicer.sglang.config_view import EngineConfigView
 
 logger = logging.getLogger(__name__)
 START_DEFAULTS_ENV = "SMG_SGLANG_SERVICER_DEFAULTS"
@@ -70,12 +72,51 @@ def _choose(args: Any, field: str, value: Any, kept: Any, why: str, log: logging
     return True
 
 
+def _decode_fast_path_places(res: Any, environ: Mapping[str, str]) -> int | None:
+    mode = getattr(res, "disaggregation_mode", None) or "null"
+    if (
+        mode not in ("null", "decode")
+        or getattr(res, "encoder_only", False)
+        or getattr(res, "is_embedding", False)
+        or getattr(res, "disable_radix_cache", False)
+        or (getattr(res, "pp_size", 1) or 1) != 1
+        or str(getattr(res, "device", "") or "").split(":", 1)[0].lower() in ("cpu", "mps")
+    ):
+        return None
+    if mode == "decode" and getattr(res, "disaggregation_decode_enable_radix_cache", False):
+        forced = environ.get("SGLANG_DECODE_STATE_FREE_RADIX")
+        norm = (forced or "").strip().lower()
+        if norm in ("1", "true", "yes", "y", "on"):
+            return None
+        if norm not in ("", "0", "false", "no", "n", "off"):
+            raise ServicerConfigError(
+                f"SGLANG_DECODE_STATE_FREE_RADIX={forced!r}: expected 1/true/yes/y/on "
+                "or 0/false/no/n/off"
+            )
+        if not norm and getattr(res, "decode_state_free_radix_default", False):
+            return None
+    decode = getattr(getattr(res, "cuda_graph_config", None), "decode", None)
+    if decode is None:
+        return None
+    backend = getattr(decode, "backend", None)
+    if backend is None or str(getattr(backend, "value", backend)).strip().lower() in (
+        "",
+        "disabled",
+    ):
+        return None
+    max_bs = positive_int(getattr(decode, "max_bs", None))
+    if max_bs is None:
+        return None
+    return max_bs * EngineConfigView(res).server_args.attention_dp_width
+
+
 def apply_start_defaults(
     args: Any, *, environ: Mapping[str, str] | None = None, log: logging.Logger = logger
 ) -> dict[str, Any]:
     if getattr(args, "_smg_start_defaults_decided", False):
         return {}
-    enabled = start_defaults_enabled(environ)
+    source = os.environ if environ is None else environ
+    enabled = start_defaults_enabled(source)
     applied: dict[str, Any] = {}
     if enabled:
         res = resolved_server_args(args)
@@ -118,6 +159,18 @@ def apply_start_defaults(
                     log,
                 ):
                     applied["mamba_radix_cache_strategy"] = "extra_buffer_lazy"
+        if (
+            getattr(args, "max_running_requests", _MISSING) is None
+            and getattr(res, "max_running_requests", None) is None
+        ):
+            cap = _decode_fast_path_places(res, source)
+            if cap is not None:
+                why = (
+                    "decode CUDA-graph fast-path ceiling; SGLang may clamp lower for "
+                    "KV or state cache"
+                )
+                if _choose(args, "max_running_requests", cap, None, why, log):
+                    applied["max_running_requests"] = cap
     with contextlib.suppress(AttributeError, TypeError):
         args._smg_start_defaults_decided = True
     return applied

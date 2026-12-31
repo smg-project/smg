@@ -10,6 +10,7 @@ use tokio::sync::{broadcast, watch};
 
 use crate::{
     identity::basic::Worker,
+    labels::shadow_set,
     registry::{event::WorkerEvent, Generation, WorkerRegistry},
 };
 
@@ -220,7 +221,7 @@ fn healthy_workers<G: Generation>(registry: &WorkerRegistry<G>) -> Vec<Arc<dyn W
     registry
         .get_all()
         .into_iter()
-        .filter(|w| w.is_healthy())
+        .filter(|w| w.is_healthy() && shadow_set(w.as_ref()).is_none())
         .collect()
 }
 
