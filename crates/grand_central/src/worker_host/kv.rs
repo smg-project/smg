@@ -18,12 +18,12 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 #[cfg(test)]
 use smg_worker::kv_events::apply::apply_counted;
 use smg_worker::{
-    common_proto::{kv_cache_event::Data, KvEventBatch},
+    common_proto::{kv_cache_event::Data, KvBlocksStored, KvEventBatch},
     identity::basic::Worker,
     kv_events::{
         apply::{
-            apply_batch_measured, Admission as ApplyAdmission, BlockIndex, GroupsShown, HeldBlocks,
-            WorkerIndexState,
+            apply_batch_measured, store_width, stored_tier, tokenful, Admission as ApplyAdmission,
+            BlockIndex, GroupsShown, HeldBlocks, WorkerIndexState,
         },
         port::{BatchFacts, BatchOutcome, KvCursor, KvEventSink, ResyncReason},
         KvBatchDisposition, KvEventFeed, KvEventHost, KvGapOutcome,
@@ -310,6 +310,21 @@ struct Feed {
     /// until then. Steady-state stores skip the `sizes`, `feeds` and `tables` locks on it.
     learned_size: AtomicU64,
     has_other_ranks: AtomicBool,
+}
+
+/// Whether a store is indexed as main (no non-main kind named, local, own, tracked tier, with
+/// tokens), so wider non-main groups never set the model's block size.
+fn is_main_block_store(stored: &KvBlocksStored) -> bool {
+    if !tokenful(stored) || stored_tier(stored).is_none() {
+        return false;
+    }
+    GroupsShown::default().admit(
+        stored.kv_cache_spec_kind.as_deref(),
+        stored.group_idx,
+        false,
+        stored.locality,
+        stored.ownership.as_deref(),
+    ) == ApplyAdmission::Main
 }
 
 impl KvAdapter {
@@ -722,18 +737,25 @@ impl KvAdapter {
     ) -> BatchOutcome {
         let url = &*feed.url;
         let snapshot = facts.snapshot.is_some();
-        let (mut stores, mut clears_cache) = (false, facts.clears);
+        let (mut main_width, mut clears_cache) = (None, facts.clears);
         for event in &batch.events {
             match &event.data {
-                Some(Data::Stored(_)) => stores = true,
-                Some(Data::Cleared(cleared)) => {
-                    clears_cache |= GroupsShown::default().admit(
+                Some(Data::Stored(stored)) => {
+                    if is_main_block_store(stored) {
+                        main_width = main_width.max(store_width(stored));
+                    }
+                }
+                Some(Data::Cleared(cleared))
+                    if GroupsShown::default().admit(
                         None,
                         None,
                         false,
                         None,
                         cleared.ownership.as_deref(),
-                    ) == ApplyAdmission::Main;
+                    ) == ApplyAdmission::Main =>
+                {
+                    clears_cache = true;
+                    main_width = None;
                 }
                 _ => {}
             }
@@ -742,7 +764,6 @@ impl KvAdapter {
             batch: facts,
             clears_cache,
         };
-        let mut record = None;
         let mut stats = None;
         let mut row_blocks = 0usize;
         // Held from this read through the admission: a release behind the
@@ -773,7 +794,6 @@ impl KvAdapter {
                         row_blocks = count;
                     }
                     *emptied = Some(lane.emptied());
-                    record = state.block_of_record();
                 });
         if outcome == BatchOutcome::Applied {
             applied.blocks.store(row_blocks, Ordering::Release);
@@ -805,7 +825,7 @@ impl KvAdapter {
                         runtime.record_kv_event_gap(gap, missed);
                     }
                 }
-                if let Some(width) = record.filter(|_| stores) {
+                if let Some(width) = main_width {
                     let epoch = self.tables.block_sizes_epoch() & 0x7fff_ffff;
                     let learned = feed.learned_size.load(Ordering::Acquire);
                     let cached_epoch = ((learned >> 32) as u32) & 0x7fff_ffff;
