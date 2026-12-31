@@ -311,8 +311,14 @@ impl Generation for ModelWorkerSnapshot {
         Self::new(members)
     }
 
-    fn of_model(_model_id: &str, members: &Arc<[Arc<dyn Worker>]>) -> Option<Self> {
-        Some(Self::new(Arc::clone(members)).with_family(family_for_members(members)))
+    fn of_model(model_id: &str, members: &Arc<[Arc<dyn Worker>]>) -> Option<Self> {
+        Some(
+            Self::from_routing(Arc::new(RoutingSnapshot::of_model(
+                model_id,
+                Arc::clone(members),
+            )))
+            .with_family(family_for_members(members)),
+        )
     }
 
     fn of_fleet(
@@ -346,8 +352,14 @@ impl Generation for ModelWorkerSnapshot {
         Some(self.again().with_family(self.transcription_family))
     }
 
-    fn refreshed_model(&self, _model_id: &str) -> Option<Self> {
-        Some(Self::new(Arc::clone(self.members())).with_family(self.transcription_family))
+    fn refreshed_model(&self, model_id: &str) -> Option<Self> {
+        Some(
+            Self::from_routing(Arc::new(RoutingSnapshot::of_model(
+                model_id,
+                Arc::clone(self.members()),
+            )))
+            .with_family(self.transcription_family),
+        )
     }
 }
 

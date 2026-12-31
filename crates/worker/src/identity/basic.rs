@@ -453,6 +453,35 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         }
     }
 
+    /// Whether this worker's native gRPC Realtime capability serves `model_id`.
+    ///
+    /// Follows `card_by_name` precedence (first exact `card.id`, then first matching alias) so a
+    /// canonical card or earlier alias shadows a later alias.
+    fn supports_native_realtime_model(&self, model_id: &str) -> bool {
+        let Some(caps) = self.native_realtime_capabilities() else {
+            return false;
+        };
+        let mut has_cards = false;
+        let mut exact: Option<bool> = None;
+        let mut first_alias: Option<bool> = None;
+        self.any_model(&mut |card| {
+            has_cards = true;
+            if card.id == model_id {
+                exact = Some(card.id == caps.model_id);
+                return true;
+            }
+            if first_alias.is_none() && card.aliases.iter().any(|a| a == model_id) {
+                first_alias = Some(card.id == caps.model_id);
+            }
+            false
+        });
+        if has_cards {
+            exact.or(first_alias).unwrap_or(false)
+        } else {
+            model_id == crate::UNKNOWN_MODEL_ID || caps.model_id == model_id
+        }
+    }
+
     /// Whether this worker serves Realtime as an HTTP relay or natively over gRPC.
     fn realtime_transport_kind(&self) -> Option<crate::realtime::RealtimeTransportKind> {
         match self.connection_mode() {
@@ -2341,6 +2370,24 @@ impl Worker for BasicWorker {
             return card_by_name(&active.models, &active.index, model_id).is_some();
         }
         self.metadata.supports_model(model_id)
+    }
+
+    fn supports_native_realtime_model(&self, model_id: &str) -> bool {
+        let Some(caps) = self.native_realtime_capabilities() else {
+            return false;
+        };
+        let active = self.card_index.active.load();
+        if !active.models.is_wildcard() {
+            return card_by_name(&active.models, &active.index, model_id)
+                .is_some_and(|card| card.id == caps.model_id);
+        }
+        if self.metadata.spec.models.is_wildcard() {
+            model_id == crate::UNKNOWN_MODEL_ID || caps.model_id == model_id
+        } else {
+            self.metadata
+                .find_model(model_id)
+                .is_some_and(|card| card.id == caps.model_id)
+        }
     }
 
     fn canonical_model_id(&self, model_id: &str) -> Option<String> {
