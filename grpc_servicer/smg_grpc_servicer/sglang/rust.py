@@ -105,7 +105,12 @@ from smg_grpc_servicer.rust_lifecycle import (  # noqa: F401
     shutdown_signal_handler,
     terminate_engine,
 )
-from smg_grpc_servicer.sglang import GRAMMAR_ATTRIBUTION_ENV, METRICS_HOST_ENV, METRICS_PORT_ENV
+from smg_grpc_servicer.sglang import (
+    GRAMMAR_ATTRIBUTION_ENV,
+    METRICS_HOST_ENV,
+    METRICS_PORT_ENV,
+    start_defaults,
+)
 from smg_grpc_servicer.sglang.compat import (
     declare_server_args,
     kv_events_supports_bind,
@@ -814,6 +819,7 @@ def server_facts(server_args: Any, model_config: Any | None = None) -> dict[str,
         and resolved_args.kv_events_config is not None
     ):
         args_dict["kv_events_config"] = _json_safe(resolved_args.kv_events_config)
+    start_defaults.copy_resolved(args_dict, server_args)
     kv_events_endpoint, kv_events_replay_endpoint, kv_events_topic = kv_events_publisher(
         server_args
     )
@@ -1006,6 +1012,7 @@ def launch_scheduler_ranks(
         os.environ[ENGINE_INDEX_ENV] = "0"
     configure_logger(server_args)
     server_args.resolve_once()
+    start_defaults.apply_start_defaults(server_args)
     # The gRPC entrypoint may already own the metrics directory. Native setup
     # replaces that owner; keep its root alive while the scheduler uses it.
     metrics_dir_owner = getattr(common, "prometheus_multiproc_dir", None)
@@ -1218,6 +1225,8 @@ async def serve_follower(
     scheduler_metrics: SchedulerMetricsEndpoint | None = None
     exit_code = 0
     try:
+        resolve_server_args(server_args)
+        start_defaults.apply_start_defaults(server_args)
         if (
             threading.current_thread() is not threading.main_thread()
             and getattr(server_args, "enable_metrics", False)
@@ -1315,6 +1324,7 @@ class SglangLauncher(RustLauncher):
         # whatever the role: a bad value is a named configuration error, not
         # a start that ignores it.
         self._prefill_step = read_prefill_step_setting()
+        start_defaults.start_defaults_enabled()
         resolve_multinode_plan(args, handshake_port=env_port(self.handshake_port_env))
         prepare_model_metadata(args)
 
@@ -1379,6 +1389,7 @@ class SglangLauncher(RustLauncher):
         # advertised facts and warmup_inputs see SGLang's resolved values,
         # an ``auto`` parser's detected name among them.
         resolve_server_args(args)
+        start_defaults.apply_start_defaults(args)
         resolve_auto_parsers(args)
         model_config = _model_config(args)
         return {**model_facts(args, model_config), **server_facts(args, model_config)}
