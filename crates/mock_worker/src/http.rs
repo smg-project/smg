@@ -1028,29 +1028,33 @@ async fn completion_response(
         return refused;
     }
 
-    let input_logprobs = if matches!(route, Route::Generate) && wants_generate_logprob(&parsed) {
-        match extract_input_ids(&parsed) {
-            Ok(Some(ids)) => {
-                match generate_input_token_logprobs(state.cfg.role, &parsed, &ids, "", 0) {
-                    Ok(lp) => lp,
-                    Err(refused) => return refused,
+    let (input_logprobs, logprob_prompt_tokens) =
+        if matches!(route, Route::Generate) && wants_generate_logprob(&parsed) {
+            match extract_input_ids(&parsed) {
+                Ok(Some(ids)) => {
+                    match generate_input_token_logprobs(state.cfg.role, &parsed, &ids, "", 0) {
+                        Ok(lp) => (lp, Some(u32::try_from(ids.len()).unwrap_or(u32::MAX))),
+                        Err(refused) => return refused,
+                    }
                 }
+                Ok(None) => match generate_input_token_logprobs(
+                    state.cfg.role,
+                    &parsed,
+                    &prompt_ids,
+                    &prompt_text,
+                    state.cfg.media_tokens_per_item,
+                ) {
+                    Ok(lp) => (
+                        lp,
+                        Some(u32::try_from(prompt_ids.len()).unwrap_or(u32::MAX)),
+                    ),
+                    Err(refused) => return refused,
+                },
+                Err(_) => (None, None),
             }
-            Ok(None) => match generate_input_token_logprobs(
-                state.cfg.role,
-                &parsed,
-                &prompt_ids,
-                &prompt_text,
-                state.cfg.media_tokens_per_item,
-            ) {
-                Ok(lp) => lp,
-                Err(refused) => return refused,
-            },
-            Err(_) => None,
-        }
-    } else {
-        None
-    };
+        } else {
+            (None, None)
+        };
 
     if state.cfg.role == Some(Role::Prefill) {
         let finish_reason = match request.admit_prefill().await {
@@ -1200,23 +1204,11 @@ async fn completion_response(
     }
 
     request.admit_canned().await;
+    let canned_logprobs = input_logprobs.as_ref().zip(logprob_prompt_tokens);
     if stream_requested {
-        canned_stream(
-            route,
-            &state.cfg,
-            created,
-            include_usage,
-            input_logprobs.as_ref(),
-        )
-        .into_response()
+        canned_stream(route, &state.cfg, created, include_usage, canned_logprobs).into_response()
     } else {
-        Json(canned_answer(
-            route,
-            &state.cfg,
-            created,
-            input_logprobs.as_ref(),
-        ))
-        .into_response()
+        Json(canned_answer(route, &state.cfg, created, canned_logprobs)).into_response()
     }
 }
 
@@ -1619,7 +1611,7 @@ fn canned_answer(
     route: Route,
     cfg: &Config,
     created: u64,
-    input_logprobs: Option<&Value>,
+    input_logprobs: Option<(&Value, u32)>,
 ) -> Value {
     let usage = canned_usage(cfg);
     match route {
@@ -1648,20 +1640,26 @@ fn canned_answer(
             }],
             "usage": usage,
         }),
-        Route::Generate => json!({
-            "text": "mock",
-            "meta_info": {
-                "prompt_tokens": 1,
-                "completion_tokens": cfg.output_tokens,
-                "completion_tokens_wo_jump_forward": cfg.output_tokens,
-                "input_token_logprobs": input_logprobs.cloned().unwrap_or(Value::Null),
-                "output_token_logprobs": null,
-                "first_token_latency": cfg.gen_delay.as_secs_f64(),
-                "time_to_first_token": cfg.gen_delay.as_secs_f64(),
-                "time_per_output_token": 0.0,
-                "finish_reason": {"type": "stop", "reason": "stop"},
-            },
-        }),
+        Route::Generate => {
+            let (prompt_tokens, logprobs) = match input_logprobs {
+                Some((lp, prompt_tokens)) => (prompt_tokens, lp.clone()),
+                None => (1, Value::Null),
+            };
+            json!({
+                "text": "mock",
+                "meta_info": {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": cfg.output_tokens,
+                    "completion_tokens_wo_jump_forward": cfg.output_tokens,
+                    "input_token_logprobs": logprobs,
+                    "output_token_logprobs": null,
+                    "first_token_latency": cfg.gen_delay.as_secs_f64(),
+                    "time_to_first_token": cfg.gen_delay.as_secs_f64(),
+                    "time_per_output_token": 0.0,
+                    "finish_reason": {"type": "stop", "reason": "stop"},
+                },
+            })
+        }
     }
 }
 
@@ -1670,7 +1668,7 @@ fn canned_stream(
     cfg: &Config,
     created: u64,
     include_usage: bool,
-    input_logprobs: Option<&Value>,
+    input_logprobs: Option<(&Value, u32)>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let mut events: Vec<Result<Event, Infallible>> = Vec::new();
     match route {
@@ -2136,6 +2134,7 @@ fn scripted_generate_frames(
             started: false,
         })
         .collect();
+    let input_logprobs = input_logprobs.map(|v| v.to_string());
     stream::unfold(
         (choices, false, input_logprobs),
         move |(mut choices, ended, input_logprobs)| async move {
@@ -2159,10 +2158,10 @@ fn scripted_generate_frames(
                     c.index,
                     finish,
                     counts,
-                    input_logprobs.as_ref(),
+                    input_logprobs.is_some().then_some(&Value::Null),
                 );
                 return Some((
-                    Ok(Event::default().data(f.to_string())),
+                    Ok(Event::default().data(encode_generate_frame(&f, input_logprobs.as_deref()))),
                     (choices, false, input_logprobs),
                 ));
             }
@@ -2194,10 +2193,10 @@ fn scripted_generate_frames(
                 c.index,
                 None,
                 counts,
-                input_logprobs.as_ref(),
+                input_logprobs.is_some().then_some(&Value::Null),
             );
             Some((
-                Ok(Event::default().data(f.to_string())),
+                Ok(Event::default().data(encode_generate_frame(&f, input_logprobs.as_deref()))),
                 (choices, false, input_logprobs),
             ))
         },
@@ -2507,6 +2506,27 @@ fn generate_frame(
     json!({"text": text, "output_ids": ids, "meta_info": meta})
 }
 
+fn encode_generate_frame(frame: &Value, input_logprobs_json: Option<&str>) -> String {
+    let encoded = frame.to_string();
+    let Some(raw) = input_logprobs_json else {
+        return encoded;
+    };
+    // Quotes inside JSON string values are backslash-escaped, so this unescaped key/value pair
+    // can match only the placeholder written into `meta_info` by `generate_frame`.
+    const PLACEHOLDER: &str = r#""input_token_logprobs":null"#;
+    let Some((head, tail)) = encoded.split_once(PLACEHOLDER) else {
+        return encoded;
+    };
+    let mut out = String::with_capacity(
+        head.len() + r#""input_token_logprobs":"#.len() + raw.len() + tail.len(),
+    );
+    out.push_str(head);
+    out.push_str(r#""input_token_logprobs":"#);
+    out.push_str(raw);
+    out.push_str(tail);
+    out
+}
+
 fn cut_after(cut: &Cut, seen: u32) -> Option<CutEnd> {
     let (after, end, cut_total) = cut.as_ref()?;
     (seen >= *after).then(|| {
@@ -2569,6 +2589,7 @@ fn realistic_generate_frames(
         Closing,
         Ended,
     }
+    let input_logprobs = input_logprobs.map(|v| v.to_string());
     let init = (Stage::Active(rx, 0, String::new()), id, cut, input_logprobs);
     stream::unfold(init, move |(st, id, cut, input_logprobs)| async move {
         let (item, next) = match st {
@@ -2590,9 +2611,10 @@ fn realistic_generate_frames(
                         &id,
                         None,
                         (p, served + 1, h),
-                        input_logprobs.as_ref(),
+                        input_logprobs.is_some().then_some(&Value::Null),
                     );
-                    let ev = Event::default().data(f.to_string());
+                    let ev =
+                        Event::default().data(encode_generate_frame(&f, input_logprobs.as_deref()));
                     (ev, Stage::Active(rx, served + 1, text))
                 }
                 Some(Done {
@@ -2608,9 +2630,12 @@ fn realistic_generate_frames(
                         &id,
                         Some((r, started)),
                         (p, c, h),
-                        input_logprobs.as_ref(),
+                        input_logprobs.is_some().then_some(&Value::Null),
                     );
-                    (Event::default().data(f.to_string()), Stage::Closing)
+                    (
+                        Event::default().data(encode_generate_frame(&f, input_logprobs.as_deref())),
+                        Stage::Closing,
+                    )
                 }
                 None => {
                     return Some((
@@ -7132,6 +7157,8 @@ mod tests {
                         [10u32, 20, 30],
                     ),
                 ] {
+                    let mut whole_k0: Option<Value> = None;
+                    let mut whole_k1: Option<Value> = None;
                     for stream in [false, true] {
                         let expect_frames = |frames: &[Value], want: &Value, case: &str| {
                             assert!(
@@ -7146,6 +7173,10 @@ mod tests {
                                 );
                             }
                             for (idx, frame) in frames.iter().enumerate() {
+                                assert_eq!(
+                                    frame["meta_info"]["prompt_tokens"], 3,
+                                    "{role_tag}/{mode_tag}/{prompt_kind}/stream={stream}/{case} frame {idx}: {frame}"
+                                );
                                 assert_eq!(
                                     &frame["meta_info"]["input_token_logprobs"], want,
                                     "{role_tag}/{mode_tag}/{prompt_kind}/stream={stream}/{case} frame {idx}: {frame}"
@@ -7198,6 +7229,13 @@ mod tests {
                             ])
                         };
                         expect_frames(&frames, &want_k0, "k=0");
+                        if !stream {
+                            whole_k0 = Some(frames[0]["meta_info"]["input_token_logprobs"].clone());
+                        } else if let Some(whole) = &whole_k0 {
+                            for frame in &frames {
+                                assert_eq!(&frame["meta_info"]["input_token_logprobs"], whole);
+                            }
+                        }
 
                         // k = 1: slice from index 1; first entry of returned slice has null logprob.
                         let mut k1 = with_room(base_prompt.clone());
@@ -7217,6 +7255,13 @@ mod tests {
                             json!([[null, ids[1], null], [-0.1, ids[2], null]])
                         };
                         expect_frames(&frames, &want_k1, "k=1");
+                        if !stream {
+                            whole_k1 = Some(frames[0]["meta_info"]["input_token_logprobs"].clone());
+                        } else if let Some(whole) = &whole_k1 {
+                            for frame in &frames {
+                                assert_eq!(&frame["meta_info"]["input_token_logprobs"], whole);
+                            }
+                        }
 
                         // return_text_in_logprobs: true populates the third tuple element.
                         let mut with_text = with_room(base_prompt.clone());
@@ -7349,6 +7394,10 @@ mod tests {
                         } else {
                             serde_json::from_str(&raw_omitted).expect("json")
                         };
+                        assert_eq!(
+                            frame["meta_info"]["prompt_tokens"], 1,
+                            "{role_tag}/{mode_tag}/stream={stream}: canned count without return_logprob stays 1"
+                        );
                         assert_eq!(frame["meta_info"]["input_token_logprobs"], Value::Null);
                     } else {
                         let norm = |raw: &str| -> Vec<Value> {
@@ -7456,16 +7505,18 @@ mod tests {
 
     #[tokio::test]
     async fn generate_input_token_logprobs_apply_to_scripted_media_and_non_integer_start_len() {
-        // 1. Scripted /generate answers carry input_token_logprobs on every frame when requested.
+        // 1. Scripted /generate answers carry input_token_logprobs on every frame when requested,
+        //    matching the whole answer's array even when output_text contains the placeholder text.
         for (role, tag, want) in [
             (None, "none", json!([[null, 20, null], [-0.1, 30, null]])),
             (Some(Role::Decode), "decode", json!([])),
         ] {
             let name = format!("http:logprob-scripted-{tag}");
             let state = state_of(role, None, &name);
+            let mut whole_logprobs: Option<Value> = None;
             for stream in [false, true] {
                 let answer = Answer::parse(&json!({
-                    "output_text": ["hi", " there"],
+                    "output_text": ["hi", r#" "input_token_logprobs":null"#],
                     "output_ids": [101, 102],
                 }))
                 .expect("scripted answer");
@@ -7499,11 +7550,25 @@ mod tests {
                 } else {
                     vec![json_of(resp).await]
                 };
+                if !stream {
+                    whole_logprobs = Some(frames[0]["meta_info"]["input_token_logprobs"].clone());
+                }
+                assert_eq!(
+                    frames.last().expect("final frame")["text"],
+                    r#"hi "input_token_logprobs":null"#,
+                    "{tag}/stream={stream}: literal text inside JSON string must stay untouched"
+                );
                 for (i, frame) in frames.iter().enumerate() {
                     assert_eq!(
                         frame["meta_info"]["input_token_logprobs"], want,
                         "{tag}/stream={stream} frame {i}: {frame}"
                     );
+                    if let Some(whole) = &whole_logprobs {
+                        assert_eq!(
+                            &frame["meta_info"]["input_token_logprobs"], whole,
+                            "{tag}/stream={stream} frame {i} must match whole answer"
+                        );
+                    }
                 }
 
                 // Without return_logprob, scripted answers omit input_token_logprobs.
@@ -7591,12 +7656,10 @@ mod tests {
                     .as_array()
                     .expect("input_token_logprobs array");
                 assert_eq!(entries.len(), 4, "{role_tag}/{mode_tag}: {frame}");
-                if realistic || role == Some(Role::Prefill) {
-                    assert_eq!(
-                        frame["meta_info"]["prompt_tokens"], 4,
-                        "{role_tag}/{mode_tag}: list length must equal prompt_tokens"
-                    );
-                }
+                assert_eq!(
+                    frame["meta_info"]["prompt_tokens"], 4,
+                    "{role_tag}/{mode_tag}: list length must equal prompt_tokens"
+                );
                 assert_eq!(entries[0], json!([null, 28_667, "alpha"]));
                 assert_eq!(entries[1][0], json!(-0.1));
                 assert_eq!(entries[1][2], json!("x"));
@@ -7615,9 +7678,7 @@ mod tests {
                     .as_array()
                     .expect("system input_token_logprobs array");
                 assert_eq!(entries.len(), 5, "{role_tag}/{mode_tag} system: {frame}");
-                if realistic || role == Some(Role::Prefill) {
-                    assert_eq!(frame["meta_info"]["prompt_tokens"], 5);
-                }
+                assert_eq!(frame["meta_info"]["prompt_tokens"], 5);
                 assert_eq!(entries[0], json!([null, 15_014, "sys"]));
                 assert_eq!(entries[1], json!([-0.1, 28_667, "alpha"]));
                 assert_eq!(entries[2][0], json!(-0.1));
@@ -7863,18 +7924,8 @@ mod tests {
 
     #[tokio::test]
     async fn generate_batch_input_ids_with_return_logprob_keeps_main_behavior() {
-        let strip_ephemeral = |mut frame: Value| -> Value {
-            if let Some(meta) = frame.get_mut("meta_info").and_then(Value::as_object_mut) {
-                if meta.contains_key("id") {
-                    meta.insert("id".to_string(), json!("normalized"));
-                }
-                if meta.contains_key("e2e_latency") {
-                    meta.insert("e2e_latency".to_string(), json!(0.0));
-                }
-            }
-            frame
-        };
-
+        // Canned no-role and prefill batch cases live in tests/http_input_logprobs.rs so they
+        // never race with process-wide keyed scripts installed by other lib tests.
         // 1. Realistic worker: batch with return_logprob (valid and too-high start) gets 412, not 400.
         let rname = "http:logprob-batch-realistic";
         let rcfg = Arc::new(Config {
@@ -7914,78 +7965,7 @@ mod tests {
             );
         }
 
-        // 2. Canned no-role and prefill workers: batch with return_logprob matches plain batch
-        //    byte for byte (after normalizing id/e2e_latency on prefill), whole and streamed.
-        for (role, tag) in [(None, "none"), (Some(Role::Prefill), "prefill")] {
-            let state = state_of(
-                role,
-                (role == Some(Role::Prefill)).then_some(8998),
-                &format!("http:logprob-batch-canned-{tag}"),
-            );
-            for stream in [false, true] {
-                let mut plain = json!({
-                    "input_ids": [[1, 2], [3, 4]],
-                    "stream": stream,
-                });
-                if role.is_some() {
-                    plain["bootstrap_room"] = json!(81);
-                    plain["bootstrap_port"] = json!(8998);
-                }
-                let r_plain = handle(
-                    Route::Generate,
-                    Arc::clone(&state),
-                    Bytes::from(plain.to_string()),
-                )
-                .await;
-                assert_eq!(r_plain.status(), StatusCode::OK, "{tag}/stream={stream}");
-                let raw_plain = text_of(r_plain).await;
-
-                for start in [0, 9] {
-                    let mut with_lp = plain.clone();
-                    with_lp["return_logprob"] = json!(true);
-                    with_lp["logprob_start_len"] = json!(start);
-                    let r_lp = handle(
-                        Route::Generate,
-                        Arc::clone(&state),
-                        Bytes::from(with_lp.to_string()),
-                    )
-                    .await;
-                    assert_eq!(
-                        r_lp.status(),
-                        StatusCode::OK,
-                        "{tag}/stream={stream}/start={start}"
-                    );
-                    let raw_lp = text_of(r_lp).await;
-                    if role.is_none() {
-                        assert_eq!(
-                            raw_lp, raw_plain,
-                            "canned none batch must be byte-identical (stream={stream}, start={start})"
-                        );
-                    } else {
-                        let norm = |raw: &str| -> Vec<Value> {
-                            if stream {
-                                sse_chunks(raw).into_iter().map(strip_ephemeral).collect()
-                            } else {
-                                vec![strip_ephemeral(serde_json::from_str(raw).expect("json"))]
-                            }
-                        };
-                        assert_eq!(
-                            norm(&raw_lp),
-                            norm(&raw_plain),
-                            "canned prefill batch must match plain batch (stream={stream}, start={start})"
-                        );
-                        for frame in norm(&raw_lp) {
-                            assert!(
-                                frame["meta_info"].get("input_token_logprobs").is_none(),
-                                "{frame}"
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3. Scripted worker with a queued answer: batch with return_logprob gets 412 and leaves
+        // 2. Scripted worker with a queued answer: batch with return_logprob gets 412 and leaves
         //    the queued answer unconsumed.
         let sname = "http:logprob-batch-scripted";
         let scripted = state_of(None, None, sname);
@@ -8080,6 +8060,55 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn encode_generate_frame_replaces_only_placeholder_and_falls_back_unchanged() {
+        let raw_array = r#"[[null,10,null],[-0.1,20,"beta"]]"#;
+        let tricky_text = r#"prefix "input_token_logprobs":null suffix"#;
+
+        // 1. No encoded array: byte-for-byte identical to `frame.to_string()`.
+        let with_placeholder = json!({
+            "text": tricky_text,
+            "output_ids": [101],
+            "meta_info": {
+                "id": "req-1",
+                "prompt_tokens": 2,
+                "input_token_logprobs": null,
+            },
+        });
+        assert_eq!(
+            encode_generate_frame(&with_placeholder, None),
+            with_placeholder.to_string()
+        );
+
+        // 2. Placeholder present + encoded array: parses with the spliced array while leaving
+        //    escaped text containing `"input_token_logprobs":null` untouched.
+        let spliced = encode_generate_frame(&with_placeholder, Some(raw_array));
+        let parsed: Value = serde_json::from_str(&spliced).expect("valid JSON");
+        assert_eq!(parsed["text"], tricky_text);
+        assert_eq!(
+            parsed["meta_info"]["input_token_logprobs"],
+            json!([[null, 10, null], [-0.1, 20, "beta"]])
+        );
+        let mut expected = with_placeholder;
+        expected["meta_info"]["input_token_logprobs"] =
+            json!([[null, 10, null], [-0.1, 20, "beta"]]);
+        assert_eq!(parsed, expected);
+
+        // 3. No placeholder in meta_info + encoded array: falls back byte-for-byte to `frame.to_string()`.
+        let without_placeholder = json!({
+            "text": tricky_text,
+            "output_ids": [101],
+            "meta_info": {
+                "id": "req-2",
+                "prompt_tokens": 2,
+            },
+        });
+        assert_eq!(
+            encode_generate_frame(&without_placeholder, Some(raw_array)),
+            without_placeholder.to_string()
+        );
     }
 
     #[tokio::test]

@@ -1244,20 +1244,30 @@ rendezvous, so there is none to read. The encode role stays the gRPC wire's.
   `return_logprob: true` (canned, realistic, or scripted, streamed or not, text,
   media `messages`, or flat `input_ids`), a prefill or regular (no-role) worker
   populates `meta_info.input_token_logprobs` on every frame in SGLang v0.5.21's
-  `[logprob_or_null, token_id, text_or_null]` shape covering the same tokens as
-  `prompt_tokens` (the first entry of the returned slice carries `null`
-  log-probability, subsequent entries use the mock's fixed `-0.1`, text is
-  `null` unless `return_text_in_logprobs: true`, where words align to their own
-  tokens and tokens without a word such as flat `input_ids` or media tokens
-  carry the placeholder `"x"`, and `logprob_start_len` follows SGLang: omitted,
-  `null`, `-1`, or equal to `prompt_tokens` yields `[]`, `0 <= k < prompt_tokens`
-  yields `prompt_tokens - k` entries from token `k`, and a non-integer or
-  `k > prompt_tokens` returns HTTP 400 before any frame, fault hook, or script
+  `[logprob_or_null, token_id, text_or_null]` shape over the request's prompt
+  tokens (`prompt_len`, the token count the mock derived from the request):
+  the first entry of the returned slice carries `null` log-probability,
+  subsequent entries use the mock's fixed `-0.1`, text is `null` unless
+  `return_text_in_logprobs: true` (where words align to their own tokens and
+  tokens without a word such as flat `input_ids` or media tokens carry the
+  placeholder `"x"`), and `logprob_start_len` bounds and entry counts follow
+  `prompt_len` rather than the reported `prompt_tokens` (omitted, `null`, `-1`,
+  or equal to `prompt_len` yields `[]`, `0 <= k < prompt_len` yields
+  `prompt_len - k` entries from token `k`, and a non-integer or
+  `k > prompt_len` returns HTTP 400 before any frame, fault hook, or script
   entry while still counting in `requests` and `/admin/received` like the other
-  HTTP 400s), while a decode worker emits `[]` on every frame so the gateway's
-  PD logprob merge receives two arrays; when `return_logprob` is absent or
+  HTTP 400s). A canned `/generate` answer with `return_logprob: true` also
+  reports `prompt_len` as `meta_info.prompt_tokens` (without `return_logprob`,
+  canned answers keep `prompt_tokens: 1` and `input_token_logprobs: null`); a
+  scripted answer that overrides `prompt_tokens` changes only the reported count
+  and not `prompt_len`. A decode worker emits `[]` on every frame so non-streamed
+  PD logprob merges receive two arrays; when `return_logprob` is absent or
   `false`, answers are unchanged. Known limits on HTTP `/generate`: no first
-  sampled token or `length` finish on prefill, no KV transfer parameters,
+  sampled token or `length` finish on prefill, no KV transfer parameters, on a
+  streamed request through the gateway's HTTP PD router the prefill worker
+  answers in SSE (as SGLang does) while the gateway's merge parses the prefill
+  response only as a single JSON body (`pd_router.rs:1326-1327, 2532-2543`), so
+  the merged stream carries only the decode worker's `[]`,
   `logprob_start_len` HTTP 400 responses use the mock's error object and answer
   HTTP 400 on streams rather than SGLang's error body or SSE abort frame +
   `[DONE]` (SGLang `http_server.py:613-668, 2143-2147`,

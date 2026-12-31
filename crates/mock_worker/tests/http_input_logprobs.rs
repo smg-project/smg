@@ -1,13 +1,49 @@
-//! Isolated binary so no test in this process ever activates `script::active()`:
-//! pins that a canned HTTP worker without a role, script, or realistic engine still
-//! extracts prompt token IDs and labels when `/generate` sets `return_logprob: true`.
+//! Isolated binary so no test in this process ever activates `script::active()` or inserts
+//! process-wide keyed answers:
+//! - pins that a canned HTTP worker without a role, script, or realistic engine extracts prompt
+//!   token IDs, labels, and prompt_tokens when `/generate` sets `return_logprob: true`, while
+//!   keeping `prompt_tokens: 1` without `return_logprob`.
+//! - pins that canned no-role and prefill workers keep plain batch `input_ids` answers when
+//!   `return_logprob: true` is set.
 
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use mock_worker::{config::Config, http, script, tls};
+use mock_worker::{
+    config::{Config, Role},
+    http, script, tls,
+};
 use serde_json::{json, Value};
 use tokio::{net::TcpListener, sync::oneshot};
+
+fn sse_chunks(raw: &str) -> anyhow::Result<Vec<Value>> {
+    let mut out = Vec::new();
+    for block in raw.split("\n\n") {
+        let data = block
+            .lines()
+            .filter_map(|l| l.strip_prefix("data:"))
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join("\n");
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        out.push(serde_json::from_str(&data).context("valid SSE JSON chunk")?);
+    }
+    Ok(out)
+}
+
+fn strip_ephemeral(mut frame: Value) -> Value {
+    if let Some(meta) = frame.get_mut("meta_info").and_then(Value::as_object_mut) {
+        if meta.contains_key("id") {
+            meta.insert("id".to_string(), json!("normalized"));
+        }
+        if meta.contains_key("e2e_latency") {
+            meta.insert("e2e_latency".to_string(), json!(0.0));
+        }
+    }
+    frame
+}
 
 #[tokio::test]
 async fn canned_worker_without_script_or_role_reads_prompt_for_input_logprobs() -> anyhow::Result<()>
@@ -42,6 +78,27 @@ async fn canned_worker_without_script_or_role_reads_prompt_for_input_logprobs() 
         .context("build client")?;
     let url = format!("http://127.0.0.1:{port}/generate");
 
+    let plain: Value = client
+        .post(&url)
+        .json(&json!({
+            "text": "alpha beta gamma",
+            "stream": false,
+        }))
+        .send()
+        .await
+        .context("post plain")?
+        .error_for_status()
+        .context("200 for plain")?
+        .json()
+        .await
+        .context("json plain")?;
+    assert_eq!(plain["meta_info"]["prompt_tokens"], 1, "{plain}");
+    assert_eq!(
+        plain["meta_info"]["input_token_logprobs"],
+        Value::Null,
+        "{plain}"
+    );
+
     let full: Value = client
         .post(&url)
         .json(&json!({
@@ -59,6 +116,7 @@ async fn canned_worker_without_script_or_role_reads_prompt_for_input_logprobs() 
         .json()
         .await
         .context("json k=0")?;
+    assert_eq!(full["meta_info"]["prompt_tokens"], 3, "{full}");
     assert_eq!(
         full["meta_info"]["input_token_logprobs"],
         json!([
@@ -86,6 +144,7 @@ async fn canned_worker_without_script_or_role_reads_prompt_for_input_logprobs() 
         .json()
         .await
         .context("json k=1")?;
+    assert_eq!(sliced["meta_info"]["prompt_tokens"], 3, "{sliced}");
     assert_eq!(
         sliced["meta_info"]["input_token_logprobs"],
         json!([[null, 25_511, "beta"], [-0.1, 23_034, "gamma"],]),
@@ -107,5 +166,107 @@ async fn canned_worker_without_script_or_role_reads_prompt_for_input_logprobs() 
 
     let _ = stop_tx.send(());
     server.await.context("join server")?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn canned_batch_input_ids_with_return_logprob_matches_plain_batch() -> anyhow::Result<()> {
+    assert!(
+        !script::active(),
+        "this binary must run with script::active() == false"
+    );
+
+    tls::install_crypto_provider();
+    #[expect(clippy::disallowed_methods, reason = "crypto provider installed above")]
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .context("build client")?;
+
+    for (role, tag) in [(None, "none"), (Some(Role::Prefill), "prefill")] {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .context("bind free port")?;
+        let port = listener.local_addr().context("local addr")?.port();
+        let mut cfg = Config::default();
+        if let Some(role) = role {
+            cfg.role = Some(role);
+        }
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "stopped and joined before returning"
+        )]
+        let server = tokio::spawn(http::serve_with_listener_until(
+            Arc::new(cfg),
+            listener,
+            async move {
+                let _ = stop_rx.await;
+            },
+        ));
+        let url = format!("http://127.0.0.1:{port}/generate");
+
+        for stream in [false, true] {
+            let mut plain = json!({
+                "input_ids": [[1, 2], [3, 4]],
+                "stream": stream,
+            });
+            if role.is_some() {
+                plain["bootstrap_room"] = json!(81);
+            }
+            let r_plain = client
+                .post(&url)
+                .json(&plain)
+                .send()
+                .await
+                .context("post plain batch")?;
+            assert_eq!(r_plain.status(), 200, "{tag}/stream={stream}");
+            let raw_plain = r_plain.text().await.context("read plain batch")?;
+
+            for start in [0, 9] {
+                let mut with_lp = plain.clone();
+                with_lp["return_logprob"] = json!(true);
+                with_lp["logprob_start_len"] = json!(start);
+                let r_lp = client
+                    .post(&url)
+                    .json(&with_lp)
+                    .send()
+                    .await
+                    .context("post logprob batch")?;
+                assert_eq!(r_lp.status(), 200, "{tag}/stream={stream}/start={start}");
+                let raw_lp = r_lp.text().await.context("read logprob batch")?;
+                if role.is_none() {
+                    assert_eq!(
+                        raw_lp, raw_plain,
+                        "canned none batch must be byte-identical (stream={stream}, start={start})"
+                    );
+                } else {
+                    let norm = |raw: &str| -> anyhow::Result<Vec<Value>> {
+                        let frames = if stream {
+                            sse_chunks(raw)?
+                        } else {
+                            vec![serde_json::from_str(raw).context("prefill batch json")?]
+                        };
+                        Ok(frames.into_iter().map(strip_ephemeral).collect())
+                    };
+                    let got = norm(&raw_lp)?;
+                    let want = norm(&raw_plain)?;
+                    assert_eq!(
+                        got, want,
+                        "canned prefill batch must match plain batch (stream={stream}, start={start})"
+                    );
+                    for frame in &got {
+                        assert!(
+                            frame["meta_info"].get("input_token_logprobs").is_none(),
+                            "{frame}"
+                        );
+                    }
+                }
+            }
+        }
+
+        let _ = stop_tx.send(());
+        server.await.context("join server")?;
+    }
     Ok(())
 }
