@@ -767,7 +767,7 @@ fn refuse_unsupported(config: &RoutingSettings) -> Result<(), RoutingSettingsErr
             "the document has no rank policy: under the controller a rank is a candidate of the profile",
         ));
     }
-    Ok(())
+    translation::refuse_non_finite(config)
 }
 
 type Labelled<'a> = (&'a str, PolicySettings);

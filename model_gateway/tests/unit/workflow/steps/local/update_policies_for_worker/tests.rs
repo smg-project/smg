@@ -16,7 +16,10 @@ use wfaas::WorkflowInstanceId;
 
 use super::*;
 use crate::{
-    app_context::{testing::app_context_for_tests, AppContext},
+    app_context::{
+        testing::{app_context_for_tests, classic_app_context, started_app_context},
+        AppContext,
+    },
     config::{PolicyConfig, RouterConfig},
     kv_events::event_monitor::KvEventMonitor,
     observability::logging::test_support::traced_lines_assert,
@@ -30,7 +33,7 @@ fn context_with_cache_aware_model() -> Arc<AppContext> {
     let config = RouterConfig::builder()
         .policy(PolicyConfig::RoundRobin)
         .build_unchecked();
-    let app_context = app_context_for_tests(config, Arc::new(WorkerRegistry::new()));
+    let app_context = classic_app_context(config);
     app_context
         .policy_registry
         .on_worker_added(MODEL, Some("cache_aware"));
@@ -48,7 +51,7 @@ fn tree(app_context: &AppContext) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn the_step_routes_the_updated_workers_through_the_cache_aware_tree() {
+async fn classic_the_step_routes_the_updated_workers_through_the_cache_aware_tree() {
     let app_context = context_with_cache_aware_model();
     let workers = vec![
         ready_worker("http://w1:8000", MODEL),
@@ -90,12 +93,20 @@ async fn the_step_routes_the_updated_workers_through_the_cache_aware_tree() {
 
 #[tokio::test]
 async fn a_model_whose_last_live_worker_became_a_shadow_worker_lets_go_of_its_policy() {
-    let app_context = context_with_cache_aware_model();
+    let config = RouterConfig::builder()
+        .policy(PolicyConfig::RoundRobin)
+        .build_unchecked();
+    let app_context = Arc::new(started_app_context(config));
+    app_context
+        .policy_registry
+        .on_worker_added(MODEL, Some("cache_aware"));
     let worker = BasicWorkerBuilder::new("http://w1:8000").model(ModelCard::new(MODEL));
     let worker: Arc<dyn Worker> = Arc::new(worker.label(SHADOW_LABEL, "new").build());
     let registry = &app_context.worker_registry;
     let live = registry.register(ready_worker("http://w2:8000", MODEL));
     registry.register(Arc::clone(&worker)).unwrap();
+    let labelled =
+        smg_grand_central::document::RoutingSettings::label_profile("cache_aware", MODEL);
     let update = async || {
         let mut data = create_worker_update_workflow_data(
             "http://w1:8000".to_string(),
@@ -113,11 +124,28 @@ async fn a_model_whose_last_live_worker_became_a_shadow_worker_lets_go_of_its_po
         let mut context = WorkflowContext::new(WorkflowInstanceId::new(), data);
         let step = UpdatePoliciesForWorkerStep.execute(&mut context);
         step.await.unwrap();
-        app_context.policy_registry.get_policy(MODEL).is_some()
+        app_context
+            .policy_registry
+            .placing_profile(MODEL)
+            .as_deref()
+            == Some(labelled.as_str())
     };
     assert!(update().await, "another worker still serves the model");
     registry.remove(&live.unwrap()).unwrap();
     assert!(!update().await);
+
+    let replacement = ready_worker("http://w3:8000", MODEL);
+    registry.register(Arc::clone(&replacement)).unwrap();
+    UpdatePoliciesStep::register(&app_context, &[replacement], Some("least_load"), false).await;
+    let next_labelled =
+        smg_grand_central::document::RoutingSettings::label_profile("least_load", MODEL);
+    assert_eq!(
+        app_context
+            .policy_registry
+            .placing_profile(MODEL)
+            .as_deref(),
+        Some(next_labelled.as_str())
+    );
 }
 
 fn grpc_worker() -> Arc<dyn Worker> {
@@ -146,9 +174,6 @@ fn context_under(policy: PolicyConfig) -> (Arc<AppContext>, Arc<KvEventMonitor>)
         Arc::new(WorkerRegistry::new()),
     ));
     let monitor = Arc::new(KvEventMonitor::new());
-    context
-        .policy_registry
-        .set_kv_event_monitor(Some(Arc::clone(&monitor)));
     context.kv_event_monitor = Some(Arc::clone(&monitor));
     monitor.set_worker_registry(&context.worker_registry);
     (Arc::new(context), monitor)

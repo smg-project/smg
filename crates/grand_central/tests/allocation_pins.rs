@@ -7,6 +7,9 @@ mod common;
 
 #[path = "allocation_pins/byte_bounds.rs"]
 mod byte_bounds;
+#[cfg(feature = "in-process")]
+#[path = "allocation_pins/peer_source.rs"]
+mod peer_source;
 #[path = "allocation_pins/warmup_slice_over_cap.rs"]
 mod warmup_slice_over_cap;
 
@@ -48,6 +51,11 @@ thread_local! {
 /// Net bytes requested by this thread, excluding allocator size-class rounding.
 fn bytes_held() -> usize {
     ASKED.with(Cell::get).wrapping_sub(GIVEN.with(Cell::get))
+}
+
+#[cfg(feature = "in-process")]
+fn bytes_asked() -> usize {
+    ASKED.with(Cell::get)
 }
 
 fn stepped(count: &'static std::thread::LocalKey<Cell<usize>>, bytes: usize) {

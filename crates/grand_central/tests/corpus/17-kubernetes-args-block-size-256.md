@@ -49,7 +49,6 @@ profiles:
   prefill:
     filter: [healthy, not-overloaded, has-capacity, not-tried]
     score:
-      - warmup-slice: { weight: 8 }
       - prefix-affinity: { weight: 4 }
       - kv-pressure
       - least-load
@@ -58,7 +57,6 @@ profiles:
   decode:
     filter: [healthy, not-overloaded, has-room, not-tried]
     score:
-      - warmup-slice: { weight: 8 }
       - prefix-affinity: { weight: 4 }
       - kv-pressure
       - least-load
@@ -67,7 +65,6 @@ profiles:
   cache_aware:
     filter: [healthy, not-overloaded, not-tried]
     score:
-      - warmup-slice: { weight: 8 }
       - prefix-affinity: { weight: 4 }
       - kv-pressure
       - least-load

@@ -1367,6 +1367,18 @@ fn check_backlog_load_contract(row: &Row) {
     };
     let stock = PolicySpec::preset(POLICY).expect("the stock preset");
     assert_eq!(pick(&stock, true), [1], "stock reads its reported backlog");
+    let mut with_warmup = stock.clone();
+    with_warmup
+        .profiles
+        .get_mut(POLICY)
+        .expect("stock profile")
+        .score
+        .insert(0, "warmup-slice".into());
+    assert_eq!(
+        pick(&with_warmup, true),
+        [1],
+        "explicit warmup-slice profile keeps backend-queue spillover"
+    );
     let mut renamed = stock.clone();
     let profile = renamed.profiles.remove(POLICY).expect("the stock profile");
     renamed.profiles.insert("renamed".into(), profile);
