@@ -453,55 +453,59 @@ impl LoadLimits {
         }
     }
 
+    #[inline]
+    fn mark_load(&self, load: &WorkerLoad, pool: usize, marks: u64) -> u64 {
+        let was = load.over.fetch_or(marks, SeqCst);
+        self.moved_over(pool, was, was | marks);
+        was
+    }
+
     /// Marks for every finite `candidate.in_flight` rule on `pool` when `load_panicked` is latched
     /// on a live worker. Match `read_in_flight` on expired `Weak` without dropping the worker `Arc`.
-    pub(super) fn panicked_in_flight_marks(&self, load: &WorkerLoad, pool: usize) -> u64 {
-        if !load.load_panicked.load(SeqCst)
-            || !observe_liveness(
-                load.live_worker
-                    .as_ref()
-                    .is_some_and(|worker| worker.strong_count() != 0),
-            )
-        {
+    fn panicked_marks(&self, load: &WorkerLoad, pool: usize, skip: u64, clear: bool) -> u64 {
+        let live = load
+            .live_worker
+            .as_ref()
+            .is_some_and(|w| w.strong_count() != 0);
+        if !load.load_panicked.load(SeqCst) || !observe_liveness(live) {
             return 0;
         }
         let entries = &self.hold.entries;
         let mut marks = 0;
         for (at, (rule, stated)) in self.readings(load).enumerate() {
-            if rule.pool == pool && rule.terms.in_flight != 0.0 && stated.read().1.is_finite() {
+            if skip & uncounted_bit(at) == 0
+                && rule.pool == pool
+                && rule.terms.in_flight != 0.0
+                && stated.read().1.is_finite()
+            {
                 marks |= entries.every_level() * over_bit(at, 0);
+                if clear {
+                    if let Some(room) = stated.room.as_deref() {
+                        room.iter()
+                            .for_each(|s| s.store(f64::NEG_INFINITY.to_bits(), Release));
+                    }
+                }
             }
         }
         marks
     }
 
-    /// Publishes closed marks for every finite `candidate.in_flight` rule on `pool` after a live
-    /// load read panicked, returning whether any finite rule was closed.
+    /// Closes counted finite `candidate.in_flight` rules on `pool` after a panic; returns true to
+    /// refuse the worker.
     #[cold]
     #[inline(never)]
     pub(super) fn close_panicked_in_flight(&self, load: &WorkerLoad, pool: usize) -> bool {
         let _judging = load.judging.lock();
-        let marks = self.panicked_in_flight_marks(load, pool);
+        let over = load.over.load(SeqCst);
+        if over & RETIRED != 0 {
+            return true;
+        }
+        let marks = self.panicked_marks(load, pool, over, self.reads_request());
         if marks == 0 {
             return false;
         }
-        if load.over.load(SeqCst) & (UNCOUNTED | RETIRED) != 0 {
-            return true;
-        }
-        if self.reads_request() {
-            for (rule, stated) in self.readings(load) {
-                if rule.pool == pool && rule.terms.in_flight != 0.0 && stated.read().1.is_finite() {
-                    if let Some(room) = stated.room.as_deref() {
-                        for slot in room {
-                            slot.store(f64::NEG_INFINITY.to_bits(), Release);
-                        }
-                    }
-                }
-            }
-        }
-        if load.over.load(SeqCst) & marks != marks {
-            let was = load.over.fetch_or(marks, SeqCst);
-            self.moved_over(pool, was, was | marks);
+        if over & marks != marks {
+            let was = self.mark_load(load, pool, marks);
             if marks & !was != 0 {
                 self.moved(pool, was, was | marks);
             }
@@ -903,13 +907,11 @@ impl Since {
             || self.load.stated.iter().any(|s| s.sends.load(SeqCst) != 0)
     }
 
-    /// Every write of a member's marks after its join is here or in [`Self::remark`], so that the
-    /// counts of [`LoadLimits::moved_over`] move with it. Answers the marks before.
+    /// Every write of a member's marks after its join goes through [`LoadLimits::mark_load`] or
+    /// [`Self::remark`], so that [`LoadLimits::moved_over`] moves with it. Answers the marks before.
     #[inline]
     pub(super) fn mark(&self, marks: u64) -> u64 {
-        let was = self.load.over.fetch_or(marks, SeqCst);
-        self.load_limits.moved_over(self.pool, was, was | marks);
-        was
+        self.load_limits.mark_load(&self.load, self.pool, marks)
     }
 
     /// Fails with the marks that stand where another write came first.
@@ -956,7 +958,7 @@ impl Since {
             }
         }
         // Rules read before load_panicked latched saw live load, not full: mark every finite limit.
-        marks |= load_limits.panicked_in_flight_marks(&self.load, self.pool);
+        marks |= load_limits.panicked_marks(&self.load, self.pool, 0, false);
         if self.load.over.load(SeqCst) & marks == marks {
             return 0;
         }
@@ -1258,9 +1260,10 @@ impl Since {
         }
         // A pick that finds these bits set moves no count, so it must find the count moved too.
         let _judging = self.load.judging.lock();
-        let was = self.mark(UNCOUNTED | RETIRED);
-        // Advance the even restate generation so snapshot readers reject a member retired mid-read.
-        self.load.restating.fetch_add(2, SeqCst);
+        let was = {
+            let _turn = Turn::begin(&self.load.restating);
+            self.mark(UNCOUNTED | RETIRED)
+        };
         self.load_limits.moved(self.pool, was, was | UNCOUNTED);
     }
 }

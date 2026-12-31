@@ -4293,6 +4293,9 @@ fn takes_refuses_and_closes_finite_in_flight_rule_when_later_unbounded_rule_pani
         assert_eq!(member.load.over.load(SeqCst), 0);
         assert!(!member.load.load_panicked.load(SeqCst));
         assert!(room.load_limits.open());
+        if mixed_request {
+            assert!(member.load.stated[0].room(0).is_finite());
+        }
     }
 }
 
@@ -4328,9 +4331,9 @@ fn takes_rejects_worker_retired_between_over_and_load_reads() {
             drop(g1.take());
         }
     });
-    let accepted = room
-        .load_limits
-        .takes(&member.load, 0, (0, Part::default()), true, None);
+    let accepted =
+        room.load_limits
+            .takes_for_test(&member.load, 0, (0, Part::default()), true, None);
     assert!(!armed.load(SeqCst), "takes must have read worker.load()");
     assert!(
         !accepted,
@@ -4410,4 +4413,273 @@ fn reopens_rejects_worker_retired_between_over_and_load_reads() {
     );
     assert_ne!(member.load.over.load(SeqCst) & (UNCOUNTED | RETIRED), 0);
     drop((listed, g1, g2));
+}
+
+#[test]
+fn takes_closes_finite_in_flight_rule_when_report_only_rule_is_uncounted() {
+    use super::super::{uncounted_bit, DeferredPayloads, LoadDefer};
+    use crate::stages::cost_terms::LoadField;
+
+    let banded = Hold {
+        entries: BandEntries::of([BandTerms {
+            bands: (-100, -11),
+            limit_percent: 80,
+            queue_order: QueueOrder::FirstFit,
+            ..BandTerms::default()
+        }]),
+        ..COUNT_ONLY
+    };
+    let cases = [
+        (false, measure::sizing(COUNT_ONLY), 1, over_bit(0, 0)),
+        (true, measure::sizing(COUNT_ONLY), 1, over_bit(0, 0)),
+        (false, banded, 2, over_bit(0, 0) | over_bit(0, 1)),
+    ];
+    for (mixed_request, hold, levels, rule0_bits) in cases {
+        let mut rule0 = live(0, if mixed_request { 1000.0 } else { 2.0 });
+        if mixed_request {
+            rule0.terms.in_flight = 100.0;
+            rule0.request_terms = super::super::RequestTerms {
+                prompt: 1.0,
+                output: 0.0,
+            };
+        }
+        let mut report_only = load_limit(&[(CostTerm::Load(LoadField::Running), 1.0)], 10.0, None);
+        report_only.index = 2;
+        let room = room_holding(
+            hold,
+            |_| vec![rule0, unbound_running_window(1), report_only],
+            1,
+        );
+        let start = Instant::now();
+        // Staff with an empty LoadSnapshot so report-only rule 2 stays uncounted (`UNREPORTED`).
+        room.staffed(&Arc::new(LoadSnapshot::default()), start);
+        let member = room
+            .admitted
+            .member_of(&room.load_limits, 0, (room.ids[0], 0))
+            .expect("worker registered on room");
+        let guard = Placed::from(Arc::clone(&room.workers[0])).guard(None);
+        assert_ne!(
+            member.load.over.load(SeqCst) & uncounted_bit(2),
+            0,
+            "report-only rule 2 must start uncounted before first load report"
+        );
+        assert!((0..levels).all(|level| room.load_limits.open_at(level)));
+
+        let armed = Arc::new(AtomicBool::new(true));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let armed_cb = Arc::clone(&armed);
+        let calls_cb = Arc::clone(&calls);
+        let _hook = on_worker_load(move |_| {
+            if calls_cb.fetch_add(1, SeqCst) == 1 && armed_cb.load(SeqCst) {
+                panic_any("later unbound rule panics while report-only rule is uncounted");
+            }
+        });
+        let fits = {
+            let mut payloads = DeferredPayloads::default();
+            let _defer = LoadDefer::enter(&mut payloads);
+            room.load_limits.fits(Part::default(), FIRST)
+        };
+        assert_eq!(calls.load(SeqCst), 2);
+        assert!(
+            !fits,
+            "mixed={mixed_request}: fits must refuse panicked worker with uncounted report-only rule"
+        );
+        let word = member.load.over.load(SeqCst);
+        assert_eq!(
+            word & rule0_bits,
+            rule0_bits,
+            "mixed={mixed_request}: finite rule 0 must close even when report-only rule 2 is uncounted"
+        );
+        assert_eq!(word & over_bit(1, 0), 0);
+        if mixed_request {
+            assert_eq!(member.load.stated[0].room(0), f64::NEG_INFINITY);
+        }
+        assert!(room.overloaded(0));
+        assert!((0..levels).all(|level| !room.load_limits.open_at(level)));
+        assert!(!room.load_limits.book(Part::default(), FIRST));
+
+        armed.store(false, SeqCst);
+        drop(guard);
+    }
+}
+
+#[test]
+fn fits_rechecks_usable_capacity_after_mid_scan_load_panic_closes_a_worker() {
+    use super::super::{DeferredPayloads, LoadDefer};
+
+    let mut request_only = load_limit(&[], 10.0, None);
+    request_only.index = 2;
+    request_only.request_terms = super::super::RequestTerms {
+        prompt: 1.0,
+        output: 0.0,
+    };
+    let room = room_holding(
+        measure::sizing(COUNT_ONLY),
+        |_| vec![live(0, 2.0), unbound_running_window(1), request_only],
+        3,
+    );
+    let start = Instant::now();
+    // All three workers start free; rule 2 (`request.prompt_tokens`) refuses worker 2 only
+    // after we mark its request rule over, leaving free == 3 and usable == 2.
+    room.staffed(&room.loads(&[(0, 0), (1, 0), (2, 0)], start), start);
+    let m0 = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("w0");
+    let m2 = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[2], 0))
+        .expect("w2");
+    m2.mark(over_bit(2, 0));
+    assert!(room.load_limits.book(Part::default(), FIRST));
+
+    // One turn is out (free == 3, usable == 2). Panicking on w0's rule 1 closes w0 (free -> 2,
+    // usable -> 1), while w1 still satisfies `taken_on`. `fits` must recheck `usable` and refuse.
+    let w0_url = room.workers[0].url().to_owned();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = Arc::clone(&calls);
+    let _hook = on_worker_load(move |w| {
+        if w.url() == w0_url && calls_cb.fetch_add(1, SeqCst) == 1 {
+            panic_any("w0 rule 1 panics mid-scan");
+        }
+    });
+    let fits = {
+        let mut payloads = DeferredPayloads::default();
+        let _defer = LoadDefer::enter(&mut payloads);
+        room.load_limits.fits(Part::default(), FIRST)
+    };
+    assert_eq!(calls.load(SeqCst), 2);
+    assert!(m0.load.load_panicked.load(SeqCst));
+    assert_ne!(m0.load.over.load(SeqCst) & over_bit(0, 0), 0);
+    assert!(
+        !fits,
+        "fits must revalidate usable capacity after a mid-scan panic closes a worker"
+    );
+    room.load_limits.unbook(FIRST);
+}
+
+#[test]
+fn pd_preemption_aborts_decode_eviction_when_prefill_load_panic_exhausts_prefill_room() {
+    use super::super::{
+        booked::DECODES,
+        put_out::{Carried, PutOut},
+        DeferredPayloads, LoadDefer,
+    };
+    use crate::{document::spec::QueuePreemptible, engine::decision::Pair};
+
+    let entries = BandEntries::of([
+        BandTerms {
+            bands: (-10, -1),
+            queue_order: QueueOrder::FirstFit,
+            ..BandTerms::default()
+        },
+        BandTerms {
+            bands: (-100, -11),
+            queue_order: QueueOrder::FirstFit,
+            ..BandTerms::default()
+        },
+    ])
+    .putting_out([
+        (true, QueuePreemptible::Never),
+        (false, QueuePreemptible::BeforeFirstByte),
+    ]);
+    let hold = Hold {
+        entries,
+        ..COUNT_ONLY
+    };
+    let mut prefill_fin = live(0, 2.0);
+    prefill_fin.role = "prefill";
+    let mut prefill_unb = unbound_running_window(1);
+    prefill_unb.role = "prefill";
+    let decode_rule = LoadLimitRule {
+        index: 2,
+        role: "decode",
+        pool: 1,
+        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, None)
+    };
+    let mut admitted = Admitted::new(1);
+    admitted.admit(
+        "batch",
+        (-100, -1),
+        vec![prefill_fin, prefill_unb, decode_rule],
+        hold,
+        [0],
+    );
+    let limits = admitted.load_limits(0, MODEL).expect("admission on");
+    let clock = DecisionClock::new();
+    let start = Instant::now();
+    let p0 = ready_worker("http://prefill-0:8000", MODEL);
+    let p1 = ready_worker("http://prefill-1:8000", MODEL);
+    let d0 = ready_worker("http://decode-0:8000", MODEL);
+    let p_workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&p0), Arc::clone(&p1)]);
+    let p_ids = vec![worker_id(&*p0), worker_id(&*p1)];
+    let d_workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&d0)]);
+    let d_ids = vec![worker_id(&*d0)];
+    let loads = Arc::new(LoadSnapshot::default());
+    admitted.staffed(
+        &limits,
+        0,
+        (&p_workers, &p_ids, None),
+        Some(&loads),
+        &clock,
+        start,
+    );
+    admitted.staffed(
+        &limits,
+        1,
+        (&d_workers, &d_ids, None),
+        Some(&loads),
+        &clock,
+        start,
+    );
+
+    // Prefill has 2 free workers with 1 turn out (open); decode has 1 worker filled by a victim.
+    assert!(limits.book(Part::default(), FIRST));
+    let decode_target = Target {
+        pair: Some(Pair {
+            decode_id: d_ids[0],
+            ..Pair::default()
+        }),
+        ..Target::default()
+    };
+    assert!(admitted.record(
+        Key::Seed(1),
+        &limits,
+        Part::default(),
+        DECODES,
+        &decode_target,
+    ));
+    let listed = admitted
+        .list_placed(
+            &limits,
+            (Part::default(), DECODES, -100),
+            &decode_target,
+            Carried::default(),
+        )
+        .expect("decode victim listed");
+
+    // `first = untaken()` reads p0 healthy (calls 0 and 1); `holds`'s `untaken()` panics on p0's
+    // rule 1 (call 3), reducing prefill free 2 -> 1 == turns_out while p1 still satisfies taken_on.
+    let p0_url = p0.url().to_owned();
+    let p0_calls = Arc::new(AtomicUsize::new(0));
+    let p0_cb = Arc::clone(&p0_calls);
+    let _hook = on_worker_load(move |w| {
+        if w.url() == p0_url && p0_cb.fetch_add(1, SeqCst) == 3 {
+            panic_any("p0 rule 1 panics inside holds untaken()");
+        }
+    });
+    let outcome = {
+        let mut payloads = DeferredPayloads::default();
+        let _defer = LoadDefer::enter(&mut payloads);
+        limits.put_out_checked((-10, false), Some((Part::default(), FIRST | DECODES)), true)
+    };
+
+    assert_eq!(p0_calls.load(SeqCst), 4);
+    assert!(
+        matches!(outcome, PutOut::None),
+        "PD preemption must abort decode eviction after prefill panic exhausts prefill room: {outcome:?}"
+    );
+    drop(listed);
+    admitted.unbook(Key::Seed(1), DECODES);
+    limits.unbook(FIRST);
 }

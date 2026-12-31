@@ -364,7 +364,7 @@ impl LoadLimits {
     /// Checks `part` against `load` on a steady restate turn; where `rejudge`, asks an in-flight
     /// restate to recheck on exit and retries if it already finished.
     #[inline(always)]
-    pub(super) fn takes(
+    fn takes(
         &self,
         load: &WorkerLoad,
         pool: usize,
@@ -562,10 +562,11 @@ impl LoadLimits {
         let on = pools & self.enforced_queue_pools();
         // Read before any member is: a pick adds its part to one, then ends its turn.
         let usable = |pool| self.usable_beyond_turns(pool, part.level());
+        let asked = (part.level(), part.whole());
         self.candidate(part)
             && (0..self.pools.len())
                 .filter(|pool| on & (1 << pool) != 0)
-                .all(|pool| usable(pool) && self.taken_on(pool, (part.level(), part.whole()), true))
+                .all(|pool| usable(pool) && self.taken_on(pool, asked, true) && usable(pool))
     }
 
     /// A turn out may take any usable worker, and none that a request limit refuses.
