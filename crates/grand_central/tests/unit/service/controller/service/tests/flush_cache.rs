@@ -1649,8 +1649,8 @@ async fn election_loss_without_retake_clears_copies_affinity() {
     assert_eq!(copies_held(), vec![id_a]);
 
     // A rival claims the lease for 60s so this replica loses term 1 via election::lead_left
-    // without retaking leadership. Wait on `standing` (`election.rs:726`), published strictly
-    // after `lead_left` (`election.rs:639`), rather than the fence (which closes inside the tick).
+    // without retaking leadership. Wait on `standing`, which `run_loop` publishes after
+    // `lead_left`, not on the fence, which `Elector::lose` closes inside the tick.
     lease.lose();
     assert!(matches!(
         rival.tick(Instant::now() + Duration::from_secs(120)),
