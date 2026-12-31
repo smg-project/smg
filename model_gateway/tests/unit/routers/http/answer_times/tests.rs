@@ -716,29 +716,36 @@ fn states_failure_checks_large_batches_and_error_values_within_fixed_allocation(
         "deep_error_100k: allocated {deep_allocated} B (limit 8192 B)"
     );
 
-    // Escaped strings inside Value-checked fields and escaped object keys use serde_json's single
-    // reusable decode buffer: cumulative allocated bytes stay <= 4x body under Vec doubling (peak
-    // live <= ~2.5x longest escaped string/key), with no Value tree duplication.
-    for (name, body, expected) in [
-        ("128k_escaped_error", big_escaped_error.as_bytes(), true),
+    // Escaped strings in checked fields and keys use serde_json's single reusable decode buffer:
+    // <= 2x body for leading escapes (below the reference's > 2x) and <= 4x for these trailing or
+    // repeated-escape fixtures (~5x general ceiling with allocator rounding), with no Value copy.
+    for (name, body, expected, factor) in [
+        ("128k_escaped_error", big_escaped_error.as_bytes(), true, 2),
         (
             "128k_end_escaped_error",
             big_end_escaped_error.as_bytes(),
             true,
+            4,
         ),
         (
             "128k_multi_escaped_error",
             big_multi_escaped_error.as_bytes(),
             true,
+            4,
         ),
-        ("128k_escaped_detail", big_escaped_detail.as_bytes(), false),
-        ("128k_escaped_key", big_escaped_key.as_bytes(), false),
+        (
+            "128k_escaped_detail",
+            big_escaped_detail.as_bytes(),
+            false,
+            2,
+        ),
+        ("128k_escaped_key", big_escaped_key.as_bytes(), false, 2),
     ] {
         assert_eq!(states_failure(body), expected, "{name}");
         let allocated = bytes_allocated_during(|| {
             assert_eq!(states_failure(body), expected, "{name}");
         });
-        let bound = (body.len() as u64) * 4;
+        let bound = (body.len() as u64) * factor;
         assert!(
             allocated <= bound,
             "{name}: allocated {allocated} B (decode-buffer bound {bound} B)"
