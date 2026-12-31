@@ -937,7 +937,11 @@ engines do not expose:
   and, on an HTTP or gRPC worker, `requests`: the generation requests that
   reached it since the process started, one it refused for its rendezvous or
   failed by a fault hook included, one its server could not read (a message
-  the wire refuses, a body over the size limit) left out (a realistic
+  the wire refuses, a body over the size limit) or a vLLM gRPC entry refusal
+  of the transfer fields (`kv_transfer_params_json` that is empty, not JSON,
+  or JSON other than an object, or a legacy `kv_transfer_params` pair with
+  an empty `remote_host` or a `remote_port` outside 1–65535, in every role)
+  left out (a realistic
   process lists its engines alone, since a listener
   registers before its engine spawns; a listener joins the fleet once its
   bootstrap port, when it has one, is bound, so a worker that stopped at
@@ -959,7 +963,10 @@ engines do not expose:
   record) and the streams it cut;
 - `GET /admin/received/{worker}?since=<seq>&limit=<n>` — one receipt for each
   generation request that reached the worker (`all`: every worker), filed
-  as the request arrives, by the counting rule of `requests` below. The two
+  as the request arrives, by the counting rule of `requests` above (so vLLM
+  gRPC entry refusals of `kv_transfer_params_json` or legacy
+  `kv_transfer_params` leave no receipt in any role, while a decode worker's
+  missing-rendezvous refusal files one). The two
   agree but for one case: on the TokenSpeed wire a prefill request waits for
   its encode side ahead of its count, so a request that the wait ends has a
   receipt and no count. `records` holds the receipts with `seq` greater than
@@ -1166,9 +1173,9 @@ rendezvous, so there is none to read. The encode role stays the gRPC wire's.
   neither field still answers 400, where real vLLM would compute the prompt
   locally, and an HTTP decode worker does not validate peer keys), on the gRPC
   wires `InvalidArgument` for a missing `kv_bootstrap_info` (TokenSpeed),
-  `disaggregated_params` (SGLang) or `kv_transfer_params_json` (vLLM, the typed
-  `kv_transfer_params` also taken, and refused under its own name when it names
-  no host or port), or for a named rendezvous without a host or a port (a room
+  `disaggregated_params` (SGLang) or `kv_transfer_params_json` (vLLM; a valid
+  legacy `kv_transfer_params` pair is also taken), or for a named rendezvous
+  without a host or a port (a room
   of 0 is one the gateway can mint, and is taken). On the
   vLLM wire the decode side alone refuses: the gateway names the pair to it,
   and the prefill request carries the connector's parameters only when a
@@ -1222,10 +1229,13 @@ rendezvous, so there is none to read. The encode role stays the gRPC wire's.
   and does not yet emit `kv_transfer_params` on ZMQ prefill ranks. As SMG's
   vLLM servicers do, a vLLM gRPC worker of any role (prefill, decode, encode,
   or regular) answers `InvalidArgument` to a set `kv_transfer_params_json`
-  that is empty, not JSON, or JSON other than an object, before the encode
-  branch, rendezvous checks, fault hooks, or engine see the request, and
-  does not fall back to the legacy `kv_transfer_params` field; it does not
-  check the types of the fields inside an object.
+  that is empty, not JSON, or JSON other than an object, or (when
+  `kv_transfer_params_json` is unset) to a legacy `kv_transfer_params` pair
+  with an empty `remote_host` or a `remote_port` outside 1–65535, before the
+  encode branch, rendezvous checks, fault hooks, or engine see the request;
+  a set `kv_transfer_params_json` takes precedence over the legacy field
+  without falling back, and field types inside a valid JSON object are not
+  checked.
 
 No KV moves between the two: the decode side has the prompt. One process
 gives the role to its HTTP workers alone or to its gRPC workers and ZMQ ranks
@@ -1549,10 +1559,13 @@ what the engine says; the file replays later with no engine behind it.
   one, a further field that shapes the answer: `min_p`, the frequency,
   presence and repetition penalties, `min_new_tokens`, `ignore_eos`,
   `no_stop_trim`, `logit_bias` and the token ids it asks a score for, and on
-  the vLLM wire `grammar_from_first_token` (with a constraint) and
+  the vLLM wire `grammar_from_first_token` (with a constraint),
   `chat_template_kwargs_json` (as `chat_template_kwargs`, the value it
   parses to, so its spelling moves no key; text that does not parse keys as
-  itself, under its own name), on the SGLang wire `require_reasoning` (with
+  itself, under its own name), and `kv_transfer_params_refused` (set to `true`
+  when entry validation refuses `kv_transfer_params_json` or legacy
+  `kv_transfer_params`, so a recorded refusal does not share a replay key with
+  a valid call), on the SGLang wire `require_reasoning` (with
   a constraint). A request that states none of these keeps the key it has
   on every wire. The
   lines of one key are served in turn, in file order, and from the first
