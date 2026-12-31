@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, time::Duration};
+use std::{borrow::Cow, collections::BTreeMap, time::Duration};
 
 use engine_zmq_adapter::ZmqEngineClient;
 use engine_zmq_client::ConnectedEngine;
@@ -44,7 +44,12 @@ pub(crate) struct RankFigures {
 
 impl RankFigures {
     pub(crate) fn of(load: &SchedulerLoadSnapshot, kv_capacity_tokens: i32) -> Self {
-        let used_tokens = (load.token_usage * f64::from(kv_capacity_tokens)).round();
+        let usage = if load.token_usage.is_finite() {
+            load.token_usage
+        } else {
+            0.0
+        };
+        let used_tokens = (usage * f64::from(kv_capacity_tokens)).round();
         Self {
             dp_rank: load.dp_rank,
             running: load.num_running_reqs,
@@ -52,7 +57,7 @@ impl RankFigures {
             total: load.num_running_reqs.saturating_add(load.num_waiting_reqs),
             used_tokens: used_tokens.clamp(0.0, f64::from(i32::MAX)) as i32,
             max_total_num_tokens: kv_capacity_tokens,
-            usage: load.token_usage,
+            usage,
         }
     }
 }
@@ -67,6 +72,7 @@ pub(crate) fn rank_windows(
     launcher: i32,
     width: u64,
 ) -> BTreeMap<i32, i32> {
+    let width = width.max(1);
     let share = |total: u64| match total {
         0 => 0,
         _ => i32::try_from((total / width).max(1)).unwrap_or(i32::MAX),
@@ -103,6 +109,7 @@ pub(crate) fn rank_ids(count: usize) -> impl Iterator<Item = i32> {
 
 /// A report zero-fills these, as the Python servicer reports an idle scheduler, so a records-only
 /// stream reads an idle rank as idle, never as gone.
+#[cfg(test)]
 pub(crate) fn unreported_ranks<'a>(
     ranks: &'a [i32],
     reported: &'a [i32],
@@ -113,6 +120,7 @@ pub(crate) fn unreported_ranks<'a>(
         .filter(move |rank| !reported.contains(rank))
 }
 
+#[cfg(test)]
 pub(crate) struct RankLoad {
     pub(crate) running: i32,
     pub(crate) waiting: i32,
@@ -123,43 +131,84 @@ pub(crate) struct Aggregate {
     pub(crate) running: i32,
     pub(crate) waiting: i32,
     pub(crate) total: i32,
-    /// The mean usage ratio; 0 with no rank.
+    /// The mean usage ratio across finite samples; 0 with none.
     pub(crate) avg_usage: f64,
 }
 
-impl Aggregate {
-    pub(crate) fn of(ranks: impl IntoIterator<Item = RankLoad>) -> Self {
-        let (mut running, mut waiting, mut usage_sum, mut count) = (0_i32, 0_i32, 0.0_f64, 0_usize);
-        for rank in ranks {
-            running = running.saturating_add(rank.running);
-            waiting = waiting.saturating_add(rank.waiting);
-            usage_sum += rank.usage;
-            count += 1;
+#[derive(Default)]
+struct AggregateAcc {
+    running: i32,
+    waiting: i32,
+    usage_sum: f64,
+    usage_count: usize,
+}
+
+impl AggregateAcc {
+    fn push(&mut self, running: i32, waiting: i32, usage: f64) {
+        self.running = self.running.saturating_add(running);
+        self.waiting = self.waiting.saturating_add(waiting);
+        if usage.is_finite() {
+            self.usage_sum += usage;
+            self.usage_count += 1;
         }
-        let avg_usage = if count == 0 {
+    }
+
+    fn push_idle(&mut self) {
+        self.usage_count += 1;
+    }
+
+    fn finish(self) -> Aggregate {
+        let avg_usage = if self.usage_count == 0 || !self.usage_sum.is_finite() {
             0.0
         } else {
-            usage_sum / count as f64
+            self.usage_sum / self.usage_count as f64
         };
-        Self {
-            running,
-            waiting,
-            total: running.saturating_add(waiting),
+        Aggregate {
+            running: self.running,
+            waiting: self.waiting,
+            total: self.running.saturating_add(self.waiting),
             avg_usage,
         }
     }
 }
 
+#[cfg(test)]
+impl Aggregate {
+    pub(crate) fn of(ranks: impl IntoIterator<Item = RankLoad>) -> Self {
+        let mut acc = AggregateAcc::default();
+        for rank in ranks {
+            acc.push(rank.running, rank.waiting, rank.usage);
+        }
+        acc.finish()
+    }
+}
+
 pub(crate) fn mean(values: impl ExactSizeIterator<Item = f64>) -> f64 {
-    let count = values.len();
-    if count == 0 {
+    let (mut sum, mut count) = (0.0_f64, 0_usize);
+    for value in values {
+        if value.is_finite() {
+            sum += value;
+            count += 1;
+        }
+    }
+    if count == 0 || !sum.is_finite() {
         return 0.0;
     }
-    values.sum::<f64>() / count as f64
+    sum / count as f64
+}
+
+fn sorted_ranks(ranks: &[i32]) -> Cow<'_, [i32]> {
+    if ranks.is_sorted() {
+        Cow::Borrowed(ranks)
+    } else {
+        let mut owned = ranks.to_vec();
+        owned.sort_unstable();
+        Cow::Owned(owned)
+    }
 }
 
 pub(crate) fn rank_entries<L>(
-    snapshot: Vec<SchedulerLoadSnapshot>,
+    mut snapshot: Vec<SchedulerLoadSnapshot>,
     mut kv_capacity_tokens: impl FnMut(i32) -> i32,
     ranks: &[i32],
     dp_rank: Option<i32>,
@@ -167,31 +216,44 @@ pub(crate) fn rank_entries<L>(
     mut unreported: impl FnMut(i32, i32) -> L,
 ) -> (Vec<L>, Aggregate) {
     let asked = |rank: i32| dp_rank.is_none_or(|wanted| wanted == rank);
-    let mut entries: Vec<(i32, L)> = Vec::with_capacity(ranks.len());
-    let mut shares = Vec::with_capacity(ranks.len());
-    for load in snapshot.into_iter().filter(|load| asked(load.dp_rank)) {
-        let figures = RankFigures::of(&load, kv_capacity_tokens(load.dp_rank));
-        shares.push(RankLoad {
-            running: figures.running,
-            waiting: figures.waiting,
-            usage: figures.usage,
-        });
-        entries.push((figures.dp_rank, reported(&load, &figures)));
+    snapshot.retain(|load| asked(load.dp_rank));
+    snapshot.sort_by_key(|load| load.dp_rank);
+
+    let ranks = sorted_ranks(ranks);
+    let capacity = if dp_rank.is_some() { 1 } else { ranks.len() }.max(snapshot.len());
+    let mut out = Vec::with_capacity(capacity);
+    let mut agg = AggregateAcc::default();
+
+    let mut snaps = snapshot.into_iter().peekable();
+    let mut wanted = ranks.iter().copied().filter(|&rank| asked(rank)).peekable();
+    loop {
+        let next_snap = snaps.peek().map(|load| load.dp_rank);
+        let next_rank = wanted.peek().copied();
+        let emit_unreported = match (next_snap, next_rank) {
+            (None, None) => break,
+            (None, Some(rank)) => Some(rank),
+            (Some(sr), Some(rank)) if rank < sr => Some(rank),
+            (Some(_), _) => None,
+        };
+        if let Some(rank) = emit_unreported {
+            wanted.next();
+            agg.push_idle();
+            out.push(unreported(rank, kv_capacity_tokens(rank)));
+        } else if let Some(first) = snaps.next() {
+            let rank = first.dp_rank;
+            let mut push_reported = |load: SchedulerLoadSnapshot| {
+                let figures = RankFigures::of(&load, kv_capacity_tokens(rank));
+                agg.push(figures.running, figures.waiting, load.token_usage);
+                out.push(reported(&load, &figures));
+            };
+            push_reported(first);
+            while let Some(load) = snaps.next_if(|load| load.dp_rank == rank) {
+                push_reported(load);
+            }
+            while wanted.next_if_eq(&rank).is_some() {}
+        }
     }
-    let seen: Vec<i32> = entries.iter().map(|(rank, _)| *rank).collect();
-    for rank in unreported_ranks(ranks, &seen).filter(|&rank| asked(rank)) {
-        shares.push(RankLoad {
-            running: 0,
-            waiting: 0,
-            usage: 0.0,
-        });
-        entries.push((rank, unreported(rank, kv_capacity_tokens(rank))));
-    }
-    entries.sort_by_key(|(rank, _)| *rank);
-    (
-        entries.into_iter().map(|(_, entry)| entry).collect(),
-        Aggregate::of(shares),
-    )
+    (out, agg.finish())
 }
 
 /// `verified` is `true` only when no row is a zero-filled placeholder and, for an unpinned query,
@@ -254,3 +316,7 @@ pub(crate) fn rank_entry_with_status<L>(
 #[cfg(test)]
 #[path = "../tests/unit/load_report/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/load_report/guard_and_merge.rs"]
+mod guard_and_merge;
