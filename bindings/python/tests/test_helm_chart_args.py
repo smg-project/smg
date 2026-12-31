@@ -1175,7 +1175,7 @@ def test_a_termination_grace_that_is_not_whole_seconds_is_refused_by_the_schema(
 def test_the_concurrency_bound_value_reaches_the_launcher_as_given(value):
     """``router.maxConcurrentRequests`` is passed through as the launcher's
     ``--max-concurrent-requests``, sentinels included: the gateway reads -1 as
-    the host-derived bound and 0 as no bound."""
+    the automatic bound and 0 as no bound."""
     _, documents = render(f"router.maxConcurrentRequests={value}")
     assert launcher_args(router_container(documents)["args"]).max_concurrent_requests == value
 
@@ -1187,7 +1187,7 @@ def test_the_schema_says_what_the_concurrency_sentinels_do():
     schema = json.loads(SCHEMA.read_text())
     router = schema["properties"]["router"]["properties"]
     description = router["maxConcurrentRequests"]["description"]
-    assert "-1 derives the bound from the host" in description, description
+    assert "-1 automatically bounds" in description, description
     assert "0 lifts the bound" in description, description
 
 

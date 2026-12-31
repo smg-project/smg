@@ -303,6 +303,19 @@ impl RouterConfig {
         spec: &AppliedSpec,
     ) -> Vec<String> {
         if self.policy_spec.is_none() {
+            if !self.worker_overload_shed || self.grand_central_address.is_some() {
+                return Vec::new();
+            }
+            if let Some((_, role)) = spec.overload_without_load_limits(document).first() {
+                let remedy = if self.worker_overload_protection {
+                    "pass --worker-overload-protection, --worker-overload-waiting-requests, or --worker-overload-token-usage"
+                } else {
+                    "remove --disable-worker-overload-protection before enabling --worker-overload-protection, --worker-overload-waiting-requests, or --worker-overload-token-usage"
+                };
+                return vec![format!(
+                    "--worker-overload-shed has no overload limit for {role} workers; {remedy}"
+                )];
+            }
             return Vec::new();
         }
         let mut warnings = Vec::new();
@@ -534,6 +547,7 @@ impl RouterConfig {
             worker_overload_protection: self.worker_overload_protection,
             worker_overload_waiting_requests: self.worker_overload_waiting_requests,
             worker_overload_token_usage: self.worker_overload_token_usage,
+            worker_overload_stated: self.worker_overload_stated,
             worker_overload_shed: self.worker_overload_shed,
         }
     }

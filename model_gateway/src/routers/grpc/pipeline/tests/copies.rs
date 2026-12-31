@@ -261,6 +261,8 @@ fn start_copy(
                 stated: Stated::nothing(),
                 is_stream,
                 hides_first_token: false,
+                samples: 1,
+                logged_id: None,
             })
         });
     slot
@@ -1713,6 +1715,8 @@ fn grpc_copy_transport_counts_error_complete_and_cut_tokens_guards_media_and_par
                     stated: Stated::nothing(),
                     is_stream: true,
                     hides_first_token: false,
+                    samples: 1,
+                    logged_id: None,
                 })
             });
         if let Some(m) = slot {
@@ -1765,6 +1769,8 @@ fn grpc_copy_transport_counts_error_complete_and_cut_tokens_guards_media_and_par
                     stated: Stated::nothing(),
                     is_stream: false,
                     hides_first_token: false,
+                    samples: 1,
+                    logged_id: None,
                 })
             });
         if let Some(m) = slot {
@@ -1802,6 +1808,8 @@ fn grpc_copy_transport_counts_error_complete_and_cut_tokens_guards_media_and_par
                     stated: Stated::nothing(),
                     is_stream: false,
                     hides_first_token: false,
+                    samples: 1,
+                    logged_id: None,
                 })
             });
         if let Some(m) = slot {
@@ -1908,6 +1916,8 @@ fn grpc_copy_transport_counts_error_complete_and_cut_tokens_guards_media_and_par
                         stated: Stated::nothing(),
                         is_stream: true,
                         hides_first_token: false,
+                        samples: 1,
+                        logged_id: None,
                     })
                 });
             if let Some(m) = slot {

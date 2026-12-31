@@ -599,21 +599,34 @@ impl ConsistentHash {
         self.ring.read()
     }
 
-    fn fill(ring: &Ring, candidates: &[Candidate], kept: &[u32], slots: &mut Vec<u32>) -> bool {
+    /// Fills `slots` for every survivor in `ring`. When `CHECK_LEARN` is `true`, returns whether
+    /// any missing survivor is not fenced as retired and needs a write-lock `learn`.
+    fn fill<const CHECK_LEARN: bool>(
+        ring: &Ring,
+        candidates: &[Candidate],
+        kept: &[u32],
+        slots: &mut Vec<u32>,
+    ) -> bool {
         slots.clear();
         if ring.members_are(kept.iter().map(|&row| candidates[row as usize].id)) {
             slots.extend((0..kept.len()).map(|slot| slot as u32));
-            return true;
+            return false;
         }
         slots.resize(ring.len(), FREE);
-        let mut every = true;
+        let mut now = None;
+        let mut learnable = false;
         for (i, &k) in kept.iter().enumerate() {
-            match ring.member_index(candidates[k as usize].id) {
+            let id = candidates[k as usize].id;
+            match ring.member_index(id) {
                 Some(member) => slots[member as usize] = i as u32,
-                None => every = false,
+                None if CHECK_LEARN && !learnable => {
+                    let now = *now.get_or_insert_with(Instant::now);
+                    learnable = !ring.is_retired(id, now);
+                }
+                None => {}
             }
         }
-        every
+        learnable
     }
 
     fn rank(ring: &Ring, key: u64, survivors: usize, slots: &mut [u32], out: &mut [f32]) {
@@ -1003,7 +1016,7 @@ impl Scorer for ConsistentHash {
         SLOTS.with(|slots| {
             let mut slots = slots.borrow_mut();
             let mut ring = self.ring.read();
-            if !Self::fill(&ring, candidates, kept, &mut slots) {
+            if Self::fill::<true>(&ring, candidates, kept, &mut slots) {
                 drop(ring);
                 {
                     let mut ring = self.ring.write();
@@ -1016,7 +1029,7 @@ impl Scorer for ConsistentHash {
                     );
                 }
                 ring = self.ring.read();
-                Self::fill(&ring, candidates, kept, &mut slots);
+                Self::fill::<false>(&ring, candidates, kept, &mut slots);
             }
             self.rank_by(
                 facts, &ring, candidates, kept, &mut slots, first, &mut keys, out,
@@ -1039,3 +1052,7 @@ impl Scorer for ConsistentHash {
 #[cfg(test)]
 #[path = "../../tests/unit/policies/consistent_hashing/tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/policies/consistent_hashing/fenced_reads.rs"]
+mod fenced_reads;

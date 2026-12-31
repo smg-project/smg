@@ -300,6 +300,7 @@ async fn only_registered_regular_routers_hand_their_lists_and_aliases_hand_none(
         "gRPC Regular",
         Err("init failed".to_owned()),
     );
+    assert!(gateway.single_lists().hands_pools());
     gateway.hand_lists();
     for _ in 0..8 {
         tokio::task::yield_now().await;
@@ -327,6 +328,7 @@ async fn only_registered_regular_routers_hand_their_lists_and_aliases_hand_none(
     // pools and withhold ambiguous models served by both transports.
     let grpc_only = Gateway::new(Arc::clone(&registry));
     grpc_only.register_router(router_ids::GRPC_REGULAR, Arc::new(StubRouter));
+    assert!(grpc_only.single_lists().hands_pools());
     let snap = registry.get_canonical_routing_snapshot(MODEL);
     let mut handed = Vec::new();
     grpc_only
@@ -345,6 +347,7 @@ async fn only_registered_regular_routers_hand_their_lists_and_aliases_hand_none(
     let both = Gateway::new(Arc::clone(&registry));
     both.register_router(router_ids::HTTP_REGULAR, Arc::new(StubRouter));
     both.register_router(router_ids::GRPC_REGULAR, Arc::new(StubRouter));
+    assert!(both.single_lists().hands_pools());
     both.single_lists().pools_of(MODEL, &mut |phase, _| {
         panic!("mixed model handed {phase:?}")
     });
@@ -386,8 +389,25 @@ async fn only_registered_regular_routers_hand_their_lists_and_aliases_hand_none(
     ] {
         let only = Gateway::new(Arc::clone(&registry));
         only.register_router(router.clone(), Arc::new(StubRouter));
+        assert!(
+            !only.single_lists().hands_pools(),
+            "{router:?} hands no pools"
+        );
         only.single_lists()
             .pools_of(MODEL, &mut |phase, _| panic!("{router:?} handed {phase:?}"));
+    }
+
+    for regular in [router_ids::HTTP_REGULAR, router_ids::GRPC_REGULAR] {
+        let with_pd = Gateway::new(Arc::clone(&registry));
+        with_pd.register_router(regular.clone(), Arc::new(StubRouter));
+        with_pd.register_router(router_ids::HTTP_PD, Arc::new(StubRouter));
+        assert!(
+            !with_pd.single_lists().hands_pools(),
+            "{regular:?} alongside HTTP_PD hands no pools"
+        );
+        with_pd.single_lists().pools_of(MODEL, &mut |phase, _| {
+            panic!("{regular:?}+HTTP_PD handed {phase:?}")
+        });
     }
 
     // Alias takeover: `m` loses its canonical workers and another model claims `m` as an alias.
@@ -662,6 +682,10 @@ async fn from_config_in_multi_router_mode_hands_no_list_because_http_pd_is_mount
     );
     tokio::task::yield_now().await;
 
+    assert!(
+        !gateway.single_lists().hands_pools(),
+        "igw mounts HTTP_PD and hands no pools"
+    );
     for name in [MODEL, "grpc-only"] {
         gateway.single_lists().pools_of(name, &mut |phase, _| {
             panic!("igw handed {phase:?} for {name}")
@@ -683,4 +707,76 @@ async fn from_config_in_multi_router_mode_hands_no_list_because_http_pd_is_mount
         .expect("a turn");
     assert!(!turned.waits());
     drop(guard);
+}
+
+#[tokio::test]
+async fn quiet_model_keeps_its_load_limit_gauges_across_another_models_join() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let (policies, engine, _feed) = hosted(&registry, &holding_spec(60_000, false), &[]);
+    let gateway = Gateway::new(Arc::clone(&registry)).with_policies(Arc::clone(&policies));
+    assert!(
+        !gateway.single_lists().hands_pools(),
+        "unmounted gateway hands no pools"
+    );
+    gateway.register_router(router_ids::HTTP_REGULAR, Arc::new(StubRouter));
+    gateway.hand_lists();
+
+    let (http, regular) = (ConnectionMode::Http, WorkerType::Regular);
+    let drop_a = reg(
+        &registry,
+        "http://127.0.0.1:9601",
+        http,
+        regular,
+        ModelCard::new(MODEL),
+    );
+    let _keep_a = reg(
+        &registry,
+        "http://127.0.0.1:9602",
+        http,
+        regular,
+        ModelCard::new(MODEL),
+    );
+    let _other = reg(
+        &registry,
+        "http://127.0.0.1:9603",
+        http,
+        regular,
+        ModelCard::new("other"),
+    );
+
+    // Staff MODEL, then let it go quiet while its generation changes (one of two workers leaves).
+    drop(
+        ask(&registry, &policies, RoutingPool::HttpRegular, None)
+            .expect("room on model A")
+            .into_guard(None),
+    );
+    assert_eq!(counted(engine), vec![(MODEL.to_owned(), 2)]);
+    registry.remove(&drop_a);
+
+    // Another model joins before upkeep; MODEL's room must survive until the sweep relists it.
+    let other_placed = placement::select_single(
+        &registry,
+        &policies,
+        "other",
+        RoutingPool::HttpRegular,
+        None,
+        PlacementInputs::default(),
+        Stated::nothing,
+    )
+    .expect("room on model B")
+    .into_guard(None);
+    drop(other_placed);
+
+    engine.sweep(Instant::now());
+    let mut rows = counted(engine);
+    rows.sort();
+    assert_eq!(
+        rows,
+        vec![(MODEL.to_owned(), 1), ("other".to_owned(), 1)],
+        "quiet model A must keep its load-limit gauge across model B's join until upkeep"
+    );
+    assert!(
+        gateway.single_lists().hands_pools(),
+        "single-router regular gateway hands pools"
+    );
 }

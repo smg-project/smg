@@ -243,8 +243,9 @@ pub async fn connect_handshake(
 
     // 1. Bind shared input/output sockets first so every engine receives the
     //    same data-plane addresses during handshake.
+    let local = bind_local_sockets(local_input_address, local_output_address);
     let (input_address, mut input_socket, output_address, output_socket) =
-        bind_local_sockets(local_input_address, local_output_address).await?;
+        clock.wait("bind", local).await??;
     let input_events = input_socket.monitor();
     info!(%input_address, %output_address, "bound local transport sockets");
 
@@ -263,10 +264,8 @@ pub async fn connect_handshake(
     let payload = Bytes::from(encode_msgpack(&init_message)?);
 
     let mut handshake_socket = RouterSocket::new();
-    let handshake_bound = handshake_socket.bind(handshake_address).await?;
-    #[cfg(any(test, feature = "test-util"))]
-    notify_bound(&handshake_bound.to_string());
-    drop(handshake_bound);
+    let hs = bind_socket(&mut handshake_socket, handshake_address);
+    clock.wait("handshake bind", hs).await??;
 
     let mut engines: BTreeMap<EngineId, EngineStartupState> = BTreeMap::new();
     let mut ready_owed = 0_usize;
@@ -386,16 +385,22 @@ async fn bind_local_sockets(
     local_output_address: &str,
 ) -> Result<(String, RouterSocket, String, PullSocket)> {
     let mut input_socket = RouterSocket::new();
-    let input_address = input_socket.bind(local_input_address).await?.to_string();
-    #[cfg(any(test, feature = "test-util"))]
-    notify_bound(&input_address);
-
+    let input_address = bind_socket(&mut input_socket, local_input_address).await?;
     let mut output_socket = PullSocket::new();
-    let output_address = output_socket.bind(local_output_address).await?.to_string();
-    #[cfg(any(test, feature = "test-util"))]
-    notify_bound(&output_address);
-
+    let output_address = bind_socket(&mut output_socket, local_output_address).await?;
     Ok((input_address, input_socket, output_address, output_socket))
+}
+
+/// Bind `socket` at `address`, and give the address engines dial.
+async fn bind_socket<S: Socket + 'static>(socket: &mut S, address: &str) -> Result<String> {
+    let bound = match address.strip_prefix("ipc://") {
+        #[cfg(unix)]
+        Some(p) => crate::ipc_path::bind(socket, p.as_ref()).await?,
+        _ => socket.bind(address).await?.to_string(),
+    };
+    #[cfg(any(test, feature = "test-util"))]
+    notify_bound(&bound);
+    Ok(bound)
 }
 
 fn decode_handshake_message(message: ZmqMessage) -> Result<(EngineId, ReadyMessage)> {

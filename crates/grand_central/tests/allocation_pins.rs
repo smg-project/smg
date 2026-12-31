@@ -1312,13 +1312,13 @@ fn a_digest_allocates_nothing() {
 }
 
 #[test]
-fn a_fused_walk_of_one_page_allocates_one_list_for_its_path() {
+fn a_fused_walk_of_one_page_allocates_nothing() {
     let tree = kv_index::TokenTree::new();
     let page = vec![7u32; tree.page_size()];
     let walk = || allocations_during(|| tree.match_and_insert_with(&page, |_| None)).1;
     // The first call interns the tenant an empty tree answers with: unmeasured.
     let _ = walk();
-    assert_eq!(walk(), 1);
+    assert_eq!(walk(), 0);
 }
 
 #[cfg(feature = "in-process")]
@@ -2253,6 +2253,7 @@ mod in_process {
 
         let settings = RoutingSettings {
             policy: PolicySettings::of_label("power_of_two").expect("a policy"),
+            worker_overload_stated: (true, true),
             ..RoutingSettings::default()
         };
         let mut document = settings.policy_document().expect("the settings' document");
