@@ -822,13 +822,13 @@ enum Streak {
 /// this term or higher.
 pub(crate) fn taken(store: &MemoryStore, term: u64, synced: bool) -> bool {
     store.lead_taken(term, synced);
-    store.with_snapshot(|world| world.front().lead_taken(term << LeaseId::MINTED_UNDER));
+    store.with_snapshot(|w| w.each_front(|f| f.lead_taken(term << LeaseId::MINTED_UNDER)));
     store.set_term(term);
     store.followed().is_none()
 }
 
 fn lead_left(store: &MemoryStore, term: u64) {
-    store.with_snapshot(|world| world.front().lead_left(term));
+    store.with_snapshot(|w| w.each_front(|f| f.lead_left(term)));
 }
 
 fn report(

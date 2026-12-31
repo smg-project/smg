@@ -120,13 +120,23 @@ impl SentTrees {
         spec: &AppliedSpec,
         copies: Option<&AppliedSpec>,
         now: Instant,
+        still_in_force: impl FnOnce() -> bool,
     ) -> Option<Pass> {
         let live = self.due(spec, now);
         let copy = self.copies.get().and_then(|trees| match copies {
             Some(spec) => trees.due(spec, now),
             None => {
-                if !trees.standing.lock().models.is_empty() {
-                    trees.reset();
+                {
+                    let mut s = trees.standing.lock();
+                    if !still_in_force() {
+                        return None;
+                    }
+                    if !s.models.is_empty() {
+                        s.left.clear();
+                        let old = mem::take(&mut s.models);
+                        s.retired.extend(old.into_values().map(|kept| kept.tree));
+                        trees.generation.fetch_add(1, Ordering::Release);
+                    }
                 }
                 trees.due(spec, now)
             }

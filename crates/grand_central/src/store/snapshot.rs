@@ -464,6 +464,14 @@ impl StoreSnapshot {
         self.copies.as_deref()
     }
 
+    #[cfg(feature = "controller")]
+    pub(crate) fn each_front(&self, mut f: impl FnMut(Loaded<'_, '_>)) {
+        f(self.front());
+        if let Some(copies) = self.copies_world() {
+            f(copies.front());
+        }
+    }
+
     /// `at` in the store's clock: microseconds since the store's origin.
     pub fn micros(&self, at: Instant) -> u64 {
         micros(self.origin, at)

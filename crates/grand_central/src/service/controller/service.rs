@@ -1190,10 +1190,7 @@ impl GrandCentral for Service {
             let (target_urls, ids) = shared.objects.flush_targets(&urls, m);
             if !ids.is_empty() {
                 shared.store.with_snapshot(|w| {
-                    w.front().affinity().forget_prefixes_for_model(m, &ids);
-                    if let Some(copies) = w.copies_world() {
-                        copies.front().affinity().forget_prefixes_for_model(m, &ids);
-                    }
+                    w.each_front(|f| f.affinity().forget_prefixes_for_model(m, &ids));
                 });
             }
             if let Some(trees) = shared.objects.sent_trees() {

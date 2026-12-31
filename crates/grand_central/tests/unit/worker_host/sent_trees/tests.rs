@@ -190,7 +190,7 @@ fn copies_trees_stay_isolated_propagate_lifecycle_and_drain_when_shadow_leaves()
 
     // Departures before any copy tree exists are drained by due_all even when shadow is off.
     trees.left(A);
-    assert!(trees.due_all(&spec, None, now).is_none());
+    assert!(trees.due_all(&spec, None, now, || true).is_none());
     assert!(copies.standing.lock().left.is_empty());
 
     let live_m = trees.token_tree("m");
@@ -206,7 +206,7 @@ fn copies_trees_stay_isolated_propagate_lifecycle_and_drain_when_shadow_leaves()
     trees.left(A);
     trees.left(B);
     trees
-        .due_all(&spec, Some(&spec), now)
+        .due_all(&spec, Some(&spec), now, || true)
         .expect("both trees due")
         .run();
     assert_eq!(
@@ -230,12 +230,12 @@ fn copies_trees_stay_isolated_propagate_lifecycle_and_drain_when_shadow_leaves()
     let weak = Arc::downgrade(&copy_m);
     drop(copy_m);
     trees
-        .due_all(&spec, None, now)
+        .due_all(&spec, None, now, || true)
         .expect("retiring copy trees schedules a pass")
         .run();
     assert_eq!(copies.models(), 0);
     assert_eq!(weak.strong_count(), 0);
-    assert!(trees.due_all(&spec, None, now).is_none());
+    assert!(trees.due_all(&spec, None, now, || true).is_none());
 }
 
 #[test]
@@ -335,9 +335,37 @@ fn live_departure_before_first_tree_after_reset_is_removed_on_next_pass() {
     tree.insert_tokens(&[5, 6, 7, 8], B);
 
     trees
-        .due_all(&spec, None, now)
+        .due_all(&spec, None, now, || true)
         .expect("queued departure schedules a pass")
         .run();
     assert_eq!(held(&tree, A), 0, "departed address must be removed");
     assert_eq!(held(&tree, B), 4, "surviving address must remain");
+}
+
+#[test]
+fn stale_no_shadow_tick_does_not_reset_copy_trees() {
+    let trees = SentTrees::default();
+    let copies = trees.for_copies();
+    let spec = sized(1 << 20, u32::MAX);
+    let now = Instant::now();
+
+    let copy_m = copies.token_tree("m");
+    filled(&copy_m);
+    trees.left(A);
+
+    // A stale tick holding a replaced no-shadow snapshot must neither wipe newly populated copy
+    // trees nor drain queued departures under the stale spec.
+    assert!(trees.due_all(&spec, None, now, || false).is_none());
+    assert_eq!(copies.models(), 1);
+    assert_eq!(copy_m.total_token_size(), 8);
+    assert_eq!(copies.standing.lock().left.len(), 1);
+
+    // Once the no-shadow snapshot is genuinely still in force, due_all retires and drains them.
+    trees
+        .due_all(&spec, None, now, || true)
+        .expect("in-force no-shadow snapshot drains copy trees")
+        .run();
+    assert_eq!(copies.models(), 0);
+    assert_eq!(copy_m.total_token_size(), 0);
+    assert!(copies.standing.lock().left.is_empty());
 }

@@ -686,7 +686,7 @@ impl Gateways {
                         world.applied().sweep(now);
                         let trees = self.trees.as_ref()?;
                         let copies = world.copies_world().map(crate::store::StoreSnapshot::spec);
-                        trees.due_all(world.spec(), copies, now)
+                        trees.due_all(world.spec(), copies, now, || world.front().still_in_force())
                     });
                     if let Some(pass) = due {
                         drop(tokio::task::spawn_blocking(move || pass.run()));
@@ -929,7 +929,7 @@ impl Gateways {
         if term.is_none() && closed && last > table.left {
             table.left = last;
             self.store
-                .with_snapshot(|world| world.front().lead_left(last));
+                .with_snapshot(|w| w.each_front(|f| f.lead_left(last)));
         }
         term
     }

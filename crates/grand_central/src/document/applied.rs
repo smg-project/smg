@@ -15,8 +15,6 @@ use crate::document::spec::{
 };
 #[cfg(feature = "in-process")]
 use crate::engine::{sticky_sessions::SessionTable, Refusals};
-#[cfg(feature = "controller")]
-use crate::stages::Lifecycle;
 use crate::{
     document::spec::{
         routing_key::{KeptName, KeySources},
@@ -151,24 +149,14 @@ impl AppliedSpec {
         #[cfg(feature = "controller")]
         let spec = if catalog.states_places_by_frames() {
             match document.for_copies() {
-                Some(copies) => {
-                    let built = Self::validate_in(&copies, catalog, denied_headers)?;
-                    if built.engine().keeps_loads() {
-                        let at = document
-                            .bindings
-                            .iter()
-                            .position(|binding| binding.shadow.is_some())
-                            .unwrap_or(0);
-                        return Err(SpecError::NotInBuild {
-                            path: format!("bindings[{at}].shadow"),
-                            what: "a `shadow` beside a stage that keeps worker load reports",
-                        });
-                    }
-                    Self {
-                        copies: Some(Box::new(built)),
-                        ..spec
-                    }
-                }
+                Some(copies) => Self {
+                    copies: Some(Box::new(Self::validate_in(
+                        &copies,
+                        catalog,
+                        denied_headers,
+                    )?)),
+                    ..spec
+                },
                 None => spec,
             }
         } else {
