@@ -244,13 +244,17 @@ impl GenerateStreamUsage {
         }
     }
 
+    fn is_whole(&self, expected_choices: u32) -> bool {
+        self.completed.len() as u32 >= expected_choices
+    }
+
     async fn settle(
         &self,
         reservation: Option<Arc<SharedReservationHandle>>,
         expected_choices: u32,
     ) {
         let Some(handle) = reservation else { return };
-        if self.completed.len() as u32 >= expected_choices {
+        if self.is_whole(expected_choices) {
             handle.settle_success(self.counts().settlement()).await;
         } else {
             handle.close_reserved_only().await;
@@ -1154,14 +1158,13 @@ impl StreamingProcessor {
         // Mark stream as completed successfully to prevent abort on drop
         stream.mark_completed();
 
-        let counts = usage.counts();
         usage.settle(reservation, ctx.expected_choices).await;
         // A read ended by the client's leaving records no terminal router metric, as the HTTP
         // router has none for a disconnect.
         if stream.client_left() {
             return Ok(());
         }
-        Self::record_generate_metrics(dispatch_start, first_token_time, counts, &ctx);
+        Self::record_generate_metrics(dispatch_start, first_token_time, &usage, &ctx);
 
         Ok(())
     }
@@ -1455,12 +1458,11 @@ impl StreamingProcessor {
 
         stream.mark_completed();
 
-        let counts = usage.counts();
         usage.settle(reservation, ctx.expected_choices).await;
         if stream.client_left() {
             return Ok(());
         }
-        Self::record_generate_metrics(stream_base, first_token_time, counts, &ctx);
+        Self::record_generate_metrics(stream_base, first_token_time, &usage, &ctx);
 
         Ok(())
     }
@@ -1468,10 +1470,13 @@ impl StreamingProcessor {
     fn record_generate_metrics(
         stream_base: Instant,
         first_token_time: Option<Instant>,
-        counts: TokenCounts,
+        usage: &GenerateStreamUsage,
         ctx: &GenerateStreamContext,
     ) {
+        let counts = usage.counts();
+        let whole = usage.is_whole(ctx.expected_choices);
         Metrics::record_streaming_metrics(StreamingMetricsParams {
+            request_id: whole.then_some(&ctx.request_id),
             router_type: metrics_labels::ROUTER_GRPC,
             backend_type: ctx.backend_type,
             model_id: &ctx.model,
@@ -2439,6 +2444,7 @@ impl StreamingProcessor {
                         return ReadingEnd::Complete;
                     }
                     Metrics::record_streaming_metrics(StreamingMetricsParams {
+                        request_id: all_saw_complete.then_some(&dispatch.request_id),
                         router_type: metrics_labels::ROUTER_GRPC,
                         backend_type: processor.backend_type,
                         model_id: &dispatch.model,
@@ -3521,6 +3527,9 @@ impl<'a> ChatStream<'a> {
         }
         let stream_base = self.start_time;
         Metrics::record_streaming_metrics(StreamingMetricsParams {
+            request_id: self
+                .closed_every_choice()
+                .then_some(&self.dispatch.request_id),
             router_type: metrics_labels::ROUTER_GRPC,
             backend_type: self.processor.backend_type,
             model_id: model,
@@ -4084,8 +4093,9 @@ impl<'a> MessagesStream<'a> {
         reservation: Option<Arc<SharedReservationHandle>>,
         client_left: bool,
     ) {
+        let whole = self.saw_complete || self.closed_by_stop;
         if let Some(handle) = reservation {
-            if self.saw_complete || self.closed_by_stop {
+            if whole {
                 let counts = TokenCounts {
                     prompt: self.prompt_tokens,
                     completion: self.completion_tokens.total(),
@@ -4104,6 +4114,7 @@ impl<'a> MessagesStream<'a> {
         }
         let stream_base = self.start_time;
         Metrics::record_streaming_metrics(StreamingMetricsParams {
+            request_id: whole.then_some(&self.dispatch.request_id),
             router_type: metrics_labels::ROUTER_GRPC,
             backend_type: self.processor.backend_type,
             model_id: &self.dispatch.model,

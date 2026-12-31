@@ -1,0 +1,13 @@
+apiVersion: smg.policy/v1
+view:
+  labels: [max_model_len=65536, max_model_len=32768]
+profiles:
+  current: { filter: [healthy], pick: round-robin }
+bindings:
+  - match: { model: mock-model }
+    labels: [max_model_len=65536]
+    profile: current
+    shadow: { labels: [max_model_len=32768], percent: 100 }
+  - match: { model: "*" }
+    labels: [max_model_len=65536]
+    profile: current

@@ -134,7 +134,7 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 
 - A watch page's first row passes at any size.
 
-- A file remembers a lease that its dispatch deadline, or a repeat marked `again`, took off the file.
+- A file remembers a lease that its dispatch deadline, or (for a single) a repeat marked `again`, took off the file.
   The two bounds hold together: 120 seconds, while the file has a place for the lease.
   [When a gateway loses its stream](#when-a-gateway-loses-its-stream) says what a late dispatch reads.
 
@@ -191,8 +191,8 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 
 ### A gateway's session
 
-- The session expects `Hello` as its first frame, with a matching principal and protocol 2 or 3 in range.
-  A gateway that speaks protocol 1 alone is refused: upgrade it before its controller.
+- The session expects `Hello` as its first frame, with a matching principal and protocol 3 or 4 in range.
+  A gateway that speaks protocol 2 or earlier alone is refused: upgrade it before its controller.
 
 - For the count of gateways that a controller's frames state, either order of an upgrade is safe.
   A gateway older than the field reads past it.
@@ -483,18 +483,17 @@ A pick carries a **lease** that books its worker.
   The crate's client says so for an encode request that its controller placed.
 
 - A lease whose last side is given up so leaves its file, and is remembered for 120 seconds: a single's, or a pair's with no side in flight.
-  So is a lease whose last side a repeat marked `again` ended.
+  So is a single lease that a repeat marked `again` ended.
   A dispatch said in that time files it again.
 
-- A lease that a repeat ended never takes a place from one that its deadline ended.
-  Where the 4,096 places are full, a repeat's lease leaves first: the oldest of the gateway with the most of them.
-  A `Hello`'s page ends that difference, unless a side stayed on file.
+- A repeat's lease never takes a place from a deadline's.
+  At the bound, dead places leave first, then the oldest live repeat of the gateway with the most.
+  An off-file `Hello` page forgets a repeat's copy and restores from the page.
 
 - A pair is filed again by its prefill's dispatch, or by its decode's while that side waited or stood chosen: a parallel dispatch reports the decode first.
   One whose prefill had ended is filed again by its decode's: a decode sent later than its own deadline behind that prefill's end.
 
 - Each side that waited then books its worker again, a chosen decode books its worker at its dispatch, and the request is counted until its end.
-  Where a repeat ended it, no later repeat ends a side that waits so, unless a `Hello`'s page listed it since.
 
 - A pair with a side in flight stays on file and is remembered too: a decode a call issued, or a prefill whose decode was sent first.
   A dispatch of the side given up, said in that time, takes that side up again on file.
@@ -517,8 +516,8 @@ Two rules keep one lease standing for one request.
   No gateway could use them.
 
 - **A request asked again.**
-  A gateway whose stream ended sends each unanswered request again and marks it `again` (`DecideRequest.again` in [`contracts`](../contracts)).
-  The controller ends the lease of the earlier ask at once, where it still waits for a dispatch, and decides the request anew.
+  After a stream ends, a gateway resends each unanswered request other than a `DecideRequest.mirror` copy with `DecideRequest.again` ([`contracts`](../contracts)).
+  The controller ends any waiting lease and decides anew; a copy keeps no retry marker and ends no lease.
 
 What a gateway must hold to:
 

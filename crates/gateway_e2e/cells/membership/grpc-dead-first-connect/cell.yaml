@@ -1,0 +1,35 @@
+shows: A gRPC worker that has never been connected (imported from a controller, then routed by the gateway's own fallback engine) leaves rotation on its first failed connect so the survivor serves the remaining requests.
+
+controller: { replicas: [lead] }
+
+gateway:
+  # One attempt per request and a high breaker threshold isolate transport cooldown; the fallback
+  # engine routes locally once the controller is killed, keeping both workers unconnected ahead of
+  # the first request.
+  args:
+    - --retry-max-retries
+    - "1"
+    - --cb-failure-threshold
+    - "10"
+    - --grand-central-answer-wait-ms
+    - "50"
+
+workers:
+  - name: a
+    wire: grpc
+  - name: b
+    wire: grpc
+
+script:
+  - kill: b
+  - kill: lead
+  - send: { as: burst, count: 6 }
+  - restart: lead
+
+expect:
+  - answers: { of: burst, status: { 200: 5, 503: 1 }, worker: { a: 5 } }
+  - received: { a: 5, b: 0 }
+  - metric:
+      name: smg_policy_placed_without_controller_total
+      labels: { reason: no-session }
+      is: 5

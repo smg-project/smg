@@ -35,7 +35,7 @@ use super::{
 };
 use crate::{
     engine::{
-        decision::{Decision, Overlap, OverlapSource, NO_STAGE},
+        decision::{shed, Decision, Overlap, OverlapSource, ShedReason, BINDING, NO_STAGE},
         decision_engine::{DecisionRefused, DecodeRefused},
         decision_slot::DecisionSlot,
         explain::{DecisionRecord, SampleCount, Samples},
@@ -521,6 +521,10 @@ impl Reads {
         self.counts.record_busy(reason);
         wire::busy(id, self.lead.known_term(), reason)
     }
+
+    fn busy_uncounted(&self, id: Vec<u8>, reason: Reason) -> proto::DecideAnswer {
+        wire::busy(id, self.lead.known_term(), reason)
+    }
 }
 
 pub(crate) struct Job {
@@ -613,7 +617,8 @@ impl Shard {
     }
 
     fn submit(&self, job: Job, clock: &Clock) -> Option<(Refused, Job)> {
-        let admitted = self.backlog.try_admit(job.request.again(), || {
+        let retry = job.request.again() && !job.request.is_mirror();
+        let admitted = self.backlog.try_admit(retry, || {
             job.request
                 .budget()
                 .saturating_sub(clock().saturating_duration_since(job.received))
@@ -947,6 +952,7 @@ impl Deciding {
         let refusal = in_process::take_asked_refusal();
         let caught = mem::take(&mut self.caught);
         let faulted = decided.is_err() || caught;
+        let mirror = request.is_mirror();
         let mut overlap = Overlap::NONE;
         let mut selection = None;
         let answer = match decided {
@@ -980,7 +986,12 @@ impl Deciding {
                 if caught {
                     self.fault_said();
                 }
-                wire::Decided::Frame(self.reads.busy(request.into_id(), reason))
+                let frame = if mirror {
+                    self.reads.busy_uncounted(request.into_id(), reason)
+                } else {
+                    self.reads.busy(request.into_id(), reason)
+                };
+                wire::Decided::Frame(frame)
             }
             Err(payload) => {
                 // A payload's own drop can panic and would unwind this thread with the request
@@ -994,6 +1005,9 @@ impl Deciding {
             }
         };
         self.faulted = faulted;
+        if mirror {
+            return answer;
+        }
         let outcome = match &answer {
             wire::Decided::Decision { .. } => 0,
             wire::Decided::Frame(_) => 1,
@@ -1037,10 +1051,12 @@ impl Deciding {
         let term = lead.leading(now).ok_or(Reason::NotLeader)?;
         if request.says_more() {
             if request.has_text() {
-                counts.texts.fetch_add(1, Ordering::Relaxed);
+                if !request.is_mirror() {
+                    counts.texts.fetch_add(1, Ordering::Relaxed);
+                }
                 return Err(Reason::Unspecified);
             }
-            if request.again() {
+            if request.again() && !request.is_mirror() {
                 // Beside a lease's decode side the word reaches that side alone: a search by the
                 // id's fingerprint could end another request's lease.
                 match request.decode_of() {
@@ -1097,6 +1113,23 @@ impl Deciding {
             at_work.apply();
         }
         let (term, taken) = judged?;
+        if request.is_mirror() {
+            return store.deciding(|world| {
+                if world.spec().digest().is_none() {
+                    return Err(Reason::Unspecified);
+                }
+                let handed = clock();
+                if lead.leading(handed) != Some(term) {
+                    return Err(Reason::NotLeader);
+                }
+                if taken.outlasted(taken.since(handed)) {
+                    return Err(Reason::BudgetGoneOnArrival);
+                }
+                let (seed, generation) = (taken.request.seed(), world.spec().generation());
+                let declined = shed(ShedReason::PolicyDeclined, BINDING, seed, generation);
+                Ok((term, declined, None))
+            });
+        }
         let entry = match request.phase() {
             Phase::Single => Entry::Single,
             Phase::Prefill => Entry::Prefill,

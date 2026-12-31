@@ -108,7 +108,7 @@ impl EngineConnector for Hands {
         &self,
         _base_url: &str,
         _runtime: RuntimeType,
-    ) -> Result<Arc<dyn EngineConnection>, String> {
+    ) -> Result<Arc<dyn EngineConnection>, crate::worker::EngineConnectError> {
         Ok(Arc::clone(&self.0) as Arc<dyn EngineConnection>)
     }
 

@@ -3383,7 +3383,7 @@ mod under_controller {
         *,
     };
     use crate::{
-        app_context::worker_follower_tests::{shadows_in, MODEL},
+        app_context::worker_follower_tests::{shadows_in, spec_applied, MODEL},
         routers::common::placement::hold::holding_spec,
         server::http_client_builder,
     };
@@ -3461,7 +3461,7 @@ mod under_controller {
             let row = tell(&served, &url, false);
             let (app, router) = gateway(served.address, 1).await;
             let engine = app.policy_registry.engine().expect("the engine runs");
-            let in_force = || engine.spec().digest() == Some(pushed);
+            let in_force = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
             until("the controller's spec in force", in_force).await;
             let (page, at_worker) = (Page::of(served.admin), || taken.load(Ordering::SeqCst));
             let (answered, filled) = (Cell::new(false), Cell::new(false));
@@ -3535,7 +3535,7 @@ mod under_controller {
             router.retry_config.max_retries = 1;
             let engine = app.policy_registry.engine().expect("the engine runs");
             let in_force = || {
-                engine.spec().digest() == Some(pushed)
+                spec_applied(engine, |spec| spec.digest() == Some(pushed))
                     && app.policy_registry.any_policy_needs_request_body(None)
             };
             until("the controller's spec and body policy in force", in_force).await;
@@ -3629,7 +3629,7 @@ mod under_controller {
         let (app, router) = gateway(served.address, 1).await;
         let pushed = spec.digest().expect("the spec's digest");
         let engine = app.policy_registry.engine().expect("the engine runs");
-        let in_force = || engine.spec().digest() == Some(pushed);
+        let in_force = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
         until("the controller's spec in force", in_force).await;
         (app, router)
     }
@@ -3789,7 +3789,7 @@ mod under_controller {
             router.retry_config.max_retries = 1;
             let engine = app.policy_registry.engine().expect("engine runs");
             until("controller spec in force", || {
-                engine.spec().digest() == Some(pushed)
+                spec_applied(engine, |spec| spec.digest() == Some(pushed))
             })
             .await;
             let page = Page::of(served.admin);
