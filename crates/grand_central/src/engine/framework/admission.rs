@@ -3863,6 +3863,20 @@ impl Admitted {
         reopened
     }
 
+    pub(crate) fn recheck_stale_unobservable(&self) {
+        let stale: Vec<_> = {
+            let kept = self.kept.lock();
+            kept.known
+                .iter()
+                .filter(|k| k.load_limits.unobservable_stale_gen() != 0)
+                .map(|k| Arc::clone(&k.load_limits))
+                .collect()
+        };
+        for limits in stale {
+            let _ = self.recheck_unobservable_in_flight(&limits);
+        }
+    }
+
     pub(crate) fn reported(
         &self,
         loads: &Arc<LoadSnapshot>,
