@@ -4,6 +4,8 @@ use zip::ZipArchive;
 
 use super::*;
 
+mod bounds_and_symlinks;
+
 fn touch(dir: &Path, name: &str) {
     fs::write(dir.join(name), name).unwrap();
 }
