@@ -42,7 +42,7 @@ use crate::{
     },
     engine_host::{hash_ring::HashRing, kept_rings::KeptRings, labels},
     kv_events::event_monitor::KvEventMonitor,
-    mesh::adapters::TreeSyncAdapter,
+    mesh::adapters::{TreeSyncAdapter, WorkerCacheGen},
     observability::{cache_trace, metrics::Metrics},
     routers::common::{
         copies::Copies,
@@ -256,6 +256,8 @@ pub struct PolicyRegistry {
 
     mesh_tree_sync: Arc<RwLock<Option<Arc<TreeSyncAdapter>>>>,
 
+    mesh_cache_gen: Arc<RwLock<Option<Arc<WorkerCacheGen>>>>,
+
     dp_rank_policy: Arc<OnceLock<Arc<dyn DPRankLoadPolicy>>>,
 
     /// `None` in a registry made for Grand Central, whatever the settings say.
@@ -437,6 +439,7 @@ impl PolicyRegistry {
             kv_event_monitor: Arc::new(RwLock::new(None)),
             load_rx: Arc::new(RwLock::new(None)),
             mesh_tree_sync: Arc::new(RwLock::new(None)),
+            mesh_cache_gen: Arc::new(RwLock::new(None)),
             dp_rank_policy: Arc::new(OnceLock::new()),
             routing_key_sticky,
             classic,
@@ -1106,6 +1109,10 @@ impl PolicyRegistry {
         }
     }
 
+    pub fn set_mesh_cache_gen(&self, cache_gen: Option<Arc<WorkerCacheGen>>) {
+        self.mesh_cache_gen.write().clone_from(&cache_gen);
+    }
+
     fn maybe_inject_mesh_tree_sync(
         policy: &Arc<dyn LoadBalancingPolicy>,
         adapter: Option<&Arc<TreeSyncAdapter>>,
@@ -1716,6 +1723,15 @@ impl PolicyRegistry {
         if worker_urls.is_empty() {
             return;
         }
+        let cache_gen = self.mesh_cache_gen.read().clone();
+        if let Some(cg) = cache_gen {
+            cg.flush(worker_urls);
+        } else {
+            self.clear_local_cache_for_workers(worker_urls);
+        }
+    }
+
+    pub(crate) fn clear_local_cache_for_workers(&self, worker_urls: &[String]) {
         if !self.classic {
             self.host.clear_cache_for_workers(worker_urls);
             return;

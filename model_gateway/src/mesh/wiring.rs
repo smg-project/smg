@@ -15,11 +15,12 @@ use smg_mesh::{
 use tracing::debug;
 
 use super::adapters::{
+    cache_gen::CACHE_GEN_PREFIX,
     tree_sync::{
         AgedRepairEntry, PeerList, TreeRepairPage, TreeSyncAdapter, REPAIR_PAGE_PREFIX,
         REPAIR_REQUEST_PREFIX, TENANT_DELTA_PREFIX,
     },
-    WorkerSyncAdapter,
+    WorkerCacheGen, WorkerSyncAdapter,
 };
 use crate::{
     policies::{as_cache_aware, CacheAwarePolicy, PolicyRegistry, TreeHandle, TreeKind},
@@ -41,6 +42,7 @@ const REPAIR_PAGE_BUFFER_BYTES: usize = 32 * 1024 * 1024;
 pub struct MeshAdapters {
     worker: Arc<WorkerSyncAdapter>,
     tree: Arc<TreeSyncAdapter>,
+    cache_gen: Arc<WorkerCacheGen>,
 }
 
 impl MeshAdapters {
@@ -54,6 +56,8 @@ impl MeshAdapters {
         policy_registry: Arc<PolicyRegistry>,
     ) -> Arc<Self> {
         let worker_ns = mesh_kv.configure_crdt_prefix("worker:", MergeStrategy::LastWriterWins);
+        let cache_gen_ns =
+            mesh_kv.configure_crdt_prefix(CACHE_GEN_PREFIX, MergeStrategy::LastWriterWins);
         let td_ns = mesh_kv.configure_stream_prefix(
             TENANT_DELTA_PREFIX,
             StreamConfig {
@@ -75,6 +79,14 @@ impl MeshAdapters {
                 routing: StreamRouting::Targeted,
             },
         );
+        let policies = Arc::downgrade(&policy_registry);
+        let on_purge = Arc::new(move |u: &[String]| {
+            if let Some(p) = policies.upgrade() {
+                p.clear_local_cache_for_workers(u);
+            }
+        });
+        let cache_gen =
+            WorkerCacheGen::new(cache_gen_ns, &node_name, worker_registry.clone(), on_purge);
         let worker = WorkerSyncAdapter::new(
             worker_ns,
             worker_registry,
@@ -93,12 +105,18 @@ impl MeshAdapters {
             peers,
             node_name,
         );
+        cache_gen.start();
         worker.start();
         tree.start();
         // Only after the adapter subscribes to `td:` may policies write to it; otherwise the first
         // delta races the subscription setup and is dropped.
         policy_registry.set_mesh_tree_sync(Some(tree.clone()));
-        Arc::new(Self { worker, tree })
+        policy_registry.set_mesh_cache_gen(Some(Arc::clone(&cache_gen)));
+        Arc::new(Self {
+            worker,
+            tree,
+            cache_gen,
+        })
     }
 
     pub fn worker(&self) -> &Arc<WorkerSyncAdapter> {
@@ -108,6 +126,11 @@ impl MeshAdapters {
     /// Returns the adapter that shares cache-aware tenant tree deltas with peers and repairs them.
     pub fn tree(&self) -> &Arc<TreeSyncAdapter> {
         &self.tree
+    }
+
+    /// Returns the adapter that propagates per-worker cache invalidation generations over CRDT.
+    pub fn cache_gen(&self) -> &Arc<WorkerCacheGen> {
+        &self.cache_gen
     }
 }
 

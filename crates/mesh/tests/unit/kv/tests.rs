@@ -390,3 +390,40 @@ fn test_register_prunes_closed_subscribers_and_empty_buckets_before_notify() {
 
     drop((live_a, live_b));
 }
+
+#[test]
+fn compat_cache_gen_crdt_ops_replicate_through_released_node_without_prefix_registration() {
+    assert_eq!(subscriber_capacity_for_prefix("cache_gen:"), 1000);
+
+    let key = "cache_gen:http://w1:8000";
+    let payload = ((7u128 << 64) | 0xCAFE_BABEu128).to_be_bytes().to_vec();
+
+    // New nodes configure `cache_gen:`; released v1.18 configures only `worker:`.
+    let new_a = MeshKV::new("node-a".to_string());
+    let ns_a = new_a.configure_crdt_prefix("cache_gen:", MergeStrategy::LastWriterWins);
+    let released_v118 = MeshKV::new("node-v118".to_string());
+    let _worker_v118 =
+        released_v118.configure_crdt_prefix("worker:", MergeStrategy::LastWriterWins);
+    let new_b = MeshKV::new("node-b".to_string());
+    let ns_b = new_b.configure_crdt_prefix("cache_gen:", MergeStrategy::LastWriterWins);
+    let mut sub_b = ns_b.subscribe("");
+
+    ns_a.put(key, payload.clone());
+    let ops_a = new_a.collect_round_batch().crdt_ops.operations().to_vec();
+    released_v118.merge_crdt_ops(ops_a);
+    assert_eq!(released_v118.store.get(key), Some(payload.clone()));
+
+    let ops_v118 = released_v118
+        .collect_round_batch()
+        .crdt_ops
+        .operations()
+        .to_vec();
+    new_b.merge_crdt_ops(ops_v118);
+    assert_eq!(ns_b.get(key), Some(payload.clone()));
+    let (got_key, got_val) = sub_b.receiver.try_recv().expect("subscriber notified");
+    assert_eq!(got_key, key);
+    assert_eq!(
+        got_val.and_then(|v| v.first().map(|b| b.to_vec())),
+        Some(payload)
+    );
+}
