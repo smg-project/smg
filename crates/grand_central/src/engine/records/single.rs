@@ -2,12 +2,19 @@ use std::{ops::ControlFlow, sync::Arc};
 
 use smg_worker::identity::basic::Worker;
 
-use super::{keep_left, vetoes, with_buffers, Buffers, Live, PoolRecords, Singly};
+use super::{keep_left, vetoes, with_buffers, with_unread, Buffers, Live, PoolRecords, Singly};
 use crate::engine::{
     decision::{Decision, Target},
     framework::{AloneProfile, Drawn, Engine, RetryDraw, Scratch, DRAW_FROM},
     view::{Candidate, Constraints, PoolFacts, RequestFacts},
 };
+
+type Ctx<'a> = (
+    &'a Engine,
+    &'a PoolRecords,
+    &'a [Arc<dyn Worker>],
+    &'a Live<'a>,
+);
 
 /// Ask it only of a list of two rows or more with no engine's ranks, every worker of which
 /// stands: there no row is refused, so the draw's pick is [`decide`]'s.
@@ -19,18 +26,15 @@ pub(crate) fn pick_drawn(
     live: &Live<'_>,
     facts: &mut RequestFacts<'_>,
 ) -> Option<Target> {
-    live.with_unread(pool, workers, facts, |f| {
-        pick_drawn_in(engine, pool, profile, workers, live, f)
+    with_unread!(live, (engine, pool, workers), facts, true, |f| {
+        pick_drawn_in((engine, pool, workers, live), profile, f)
     })
 }
 
 #[inline(always)]
 fn pick_drawn_in(
-    engine: &Engine,
-    pool: &PoolRecords,
+    (engine, pool, workers, live): Ctx<'_>,
     profile: AloneProfile,
-    workers: &[Arc<dyn Worker>],
-    live: &Live<'_>,
     facts: &mut RequestFacts<'_>,
 ) -> Option<Target> {
     with_buffers(move |buffers: &mut Buffers| {
@@ -77,18 +81,15 @@ pub(crate) fn pick_drawn_ruled(
     facts: &mut RequestFacts<'_>,
     takes: &impl Fn(&dyn Worker) -> bool,
 ) -> Option<Target> {
-    live.with_unread(pool, workers, facts, |f| {
-        pick_drawn_ruled_in(engine, pool, profile, workers, live, f, takes)
+    with_unread!(live, (engine, pool, workers), facts, true, |f| {
+        pick_drawn_ruled_in((engine, pool, workers, live), profile, f, takes)
     })
 }
 
 #[inline(always)]
 fn pick_drawn_ruled_in(
-    engine: &Engine,
-    pool: &PoolRecords,
+    (engine, pool, workers, live): Ctx<'_>,
     profile: AloneProfile,
-    workers: &[Arc<dyn Worker>],
-    live: &Live<'_>,
     facts: &RequestFacts<'_>,
     takes: &impl Fn(&dyn Worker) -> bool,
 ) -> Option<Target> {
@@ -461,17 +462,14 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
     cx: &Constraints<'_>,
 ) -> Decision {
     live.date(facts);
-    live.with_unread(pool, workers, facts, |f| {
-        decide_in::<ASKED, RETRY, AGAIN>(engine, pool, workers, live, f, cx)
+    with_unread!(live, (engine, pool, workers), facts, false, |f| {
+        decide_in::<ASKED, RETRY, AGAIN>((engine, pool, workers, live), f, cx)
     })
 }
 
 #[inline(always)]
 fn decide_in<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
-    engine: &Engine,
-    pool: &PoolRecords,
-    workers: &[Arc<dyn Worker>],
-    live: &Live<'_>,
+    (engine, pool, workers, live): Ctx<'_>,
     facts: &RequestFacts<'_>,
     cx: &Constraints<'_>,
 ) -> Decision {
@@ -542,11 +540,11 @@ pub(crate) fn decide_by_canary(
     cx: &Constraints<'_>,
 ) -> Decision {
     live.date(facts);
-    live.with_unread(pool, workers, facts, |facts| {
+    with_unread!(live, (engine, pool, workers), facts, false, |f| {
         if cx.stalled.is_empty() {
-            by_canary_as::<false>(engine, pool, workers, live, facts, cx)
+            by_canary_as::<false>(engine, pool, workers, live, f, cx)
         } else {
-            by_canary_under_a_veto(engine, pool, workers, live, facts, cx)
+            by_canary_under_a_veto(engine, pool, workers, live, f, cx)
         }
     })
 }

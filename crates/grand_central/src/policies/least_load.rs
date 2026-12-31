@@ -18,7 +18,7 @@ use crate::{
     tracking::{
         dispatch_credit::{DispatchCredit, ReportedSends, SentSettings},
         lease::{EventKind, EventSet, Lease, Membership, Side},
-        rank_credit::{RankCredit, SentCredit},
+        rank_credit::{RankCredit, SentCredit, UnreadSends},
     },
 };
 
@@ -263,27 +263,41 @@ impl LeastLoad {
         owed / drain + self.kv_term(r)
     }
 
-    #[inline(always)]
+    #[cold]
+    #[inline(never)]
     fn unread_owed(
         &self,
-        r: &LoadRow,
+        (c, r): (&Candidate, &LoadRow),
         in_flight: u32,
-        s: SentCredit,
+        entry: Option<(&RankCredit, u64)>,
+        (stated, lead_ms): (u32, u8),
         mean: f32,
-        stated: u32,
     ) -> f32 {
-        let (m, q) = (
-            u64::from(self.mean_prefill_tokens),
-            u64::from(r.waiting_uncached_tokens),
-        );
+        let s = match entry {
+            None => UnreadSends::default(),
+            Some((since, at)) => {
+                let (sampled, delay) = (c.load_sampled_at_micros, self.sent.report_delay_micros);
+                let hi = if sampled == 0 {
+                    0
+                } else {
+                    sampled
+                        .saturating_add(u64::from(lead_ms) * 1_000)
+                        .saturating_sub(delay)
+                        .max(at)
+                };
+                since.partition_unread(at, hi, delay > 0)
+            }
+        };
+        let m = u64::from(self.mean_prefill_tokens);
+        let q = u64::from(r.waiting_uncached_tokens);
         let q = q.max(u64::from(q == 0) * u64::from(r.queued) * m);
-        let sends = s
-            .tokens
-            .saturating_add(u64::from(s.unsized_requests).saturating_mul(m));
-        let work = u64::from(stated).max(q).max(sends);
-        let extra = u64::from(in_flight)
-            .saturating_sub(u64::from(r.running) + u64::from(r.queued) + u64::from(s.requests))
-            + u64::from(r.running);
+        let tok = |t: u64, u: u32| t.saturating_add(u64::from(u).saturating_mul(m));
+        let prev = u64::from(stated)
+            .max(q)
+            .max(tok(s.prev_tokens, s.prev_unsized));
+        let work = prev.saturating_add(tok(s.curr_tokens, s.curr_unsized));
+        let seen = u64::from(r.running) + u64::from(r.queued) + u64::from(s.requests);
+        let extra = u64::from(in_flight).saturating_sub(seen) + u64::from(r.running);
         work as f32 + extra as f32 * mean
     }
 
@@ -392,14 +406,21 @@ impl LeastLoad {
         entry: Option<(&RankCredit, u64)>,
         mean: f32,
         active: Option<(u32, u32)>,
-        mut unread: Option<(u32, &mut f32)>,
+        unread: Option<(u32, u8)>,
     ) -> Result<f32, f32> {
+        if let Some(u) = unread.filter(|_| ESTIMATES) {
+            if let Some((since, at)) = entry.filter(|(s, at)| s.reaches(*at)) {
+                if let Some(owed) = self.reached(facts, (c, r), since, at, Some(u)) {
+                    return Err(owed);
+                }
+            }
+            return Ok(self.unread_owed((c, r), facts.in_flight(c), entry, u, mean));
+        }
         let sent = if active.is_some() {
             entry.map_or_else(SentCredit::default, |(since, at)| since.sent_through(at))
         } else if let Some((since, at)) = entry {
             if since.reaches(at) {
-                let reborrow = unread.as_mut().map(|(u, s)| (*u, &mut **s));
-                if let Some(owed) = self.reached::<ESTIMATES>(facts, (c, r), since, at, reborrow) {
+                if let Some(owed) = self.reached(facts, (c, r), since, at, None) {
                     return Err(owed);
                 }
             }
@@ -411,27 +432,18 @@ impl LeastLoad {
         } else {
             SentCredit::default()
         };
-        let in_flight = facts.in_flight(c);
-        if ESTIMATES {
-            if let Some((stated, slot)) = unread {
-                let full_sent = entry
-                    .filter(|_| r.lone_estimate_lead_ms != 0)
-                    .map_or(sent, |(since, _)| since.sent_now());
-                *slot = self.unread_owed(r, in_flight, full_sent, mean, stated);
-            }
-        }
-        Ok(self.owed_row(r, in_flight, sent, mean, active))
+        Ok(self.owed_row(r, facts.in_flight(c), sent, mean, active))
     }
 
     #[cold]
     #[inline(never)]
-    fn reached<const ESTIMATES: bool>(
+    fn reached(
         &self,
         facts: &RequestFacts<'_>,
         (c, r): (&Candidate, &LoadRow),
         since: &RankCredit,
         at: u64,
-        unread: Option<(u32, &mut f32)>,
+        unread: Option<(u32, u8)>,
     ) -> Option<f32> {
         let ended = since.release_counting(at, c.load_publication, self.sent.report_delay_micros);
         if ended == 0 || !Self::uses_default_rate(c.role) {
@@ -454,10 +466,8 @@ impl LeastLoad {
             ..*r
         };
         let mean = self.mean_prefill_tokens as f32 * Self::running_work_share(c.role);
-        if ESTIMATES {
-            if let Some((stated, slot)) = unread {
-                *slot = self.unread_owed(&less, in_flight, since.sent_now(), mean, stated);
-            }
+        if let Some(u) = unread {
+            return Some(self.unread_owed((c, &less), in_flight, Some((since, at)), u, mean));
         }
         Some(self.owed_row(&less, in_flight, sent, mean, None))
     }
@@ -513,26 +523,17 @@ impl LeastLoad {
         let mut accum = DecodeActiveKvMean::default();
         // A reporting pair took the shortcut. A smaller whole comparison
         // here has at most one report, so it needs no alternative price.
-        let mixed =
-            (!SUMS || rows.len() > 2) && kv.is_some_and(|v| !v.covered && !v.pages.is_empty());
+        let mixed = (!SUMS || rows.len() > 2) && kv.is_some_and(|v| !v.covered);
         let mut deferred = None;
-        let unread_mode = KV && facts.decode_kv.is_some_and(|v| v.pages.is_empty());
-        let mut all_stating = unread_mode;
-        let note_stated =
-            |deferred: &mut Option<Vec<DeferredWait>>, at: usize, report: &LoadRow, s: f32| {
-                if unread_mode && s.is_finite() {
-                    let wait = self.wait_of(report, s, self.default_throughput);
-                    deferred
-                        .get_or_insert_with(|| DECODE_WAITS.take())
-                        .push(DeferredWait::Count(at as u32, wait));
-                }
-            };
+        let unread_on = KV
+            && facts
+                .decode_kv
+                .is_some_and(|v| v.pages.is_empty() && v.covered);
         for (at, (slot, &i)) in out.iter_mut().zip(rows).enumerate() {
             let c = &candidates[i as usize];
             *slot = match c.load.as_ref() {
                 Some(report) => 'row: {
-                    let unread = all_stating.then(|| facts.unread_at(c)).flatten();
-                    all_stating &= unread.is_some();
+                    let unread = unread_on.then(|| facts.unread_at(c)).flatten();
                     let running_mean = if c.role == Role::Single {
                         single_mean
                     } else {
@@ -540,8 +541,8 @@ impl LeastLoad {
                     };
                     let entry = sends.entry(c);
                     let row = (c, report);
-                    let price = |active, u: Option<(u32, &mut f32)>| {
-                        self.owed_for::<ESTIMATES>(facts, row, entry, running_mean, active, u)
+                    let price = |active| {
+                        self.owed_for::<ESTIMATES>(facts, row, entry, running_mean, active, unread)
                     };
                     let active = kv.filter(|_| c.role == Role::Decode).and_then(|view| {
                         let slot = c.decode_slot?;
@@ -553,7 +554,6 @@ impl LeastLoad {
                         }
                         Some((view.slot_tokens(slot)?, view.mean_active_tokens))
                     });
-                    let mut stated_owed = f32::NAN;
                     let owed = match active {
                         #[cfg(feature = "in-process")]
                         Some((tokens, _)) if scoped_mean => {
@@ -570,17 +570,16 @@ impl LeastLoad {
                                 });
                                 // If a later report rules out KV, the count price already stands.
                                 if mixed {
-                                    let base = price(None, None).unwrap_or_else(|owed| owed);
+                                    let base = price(None).unwrap_or_else(|owed| owed);
                                     break 'row self.wait_of(report, base, self.default_throughput);
                                 }
                                 break 'row 0.0;
                             }
                             work.floor as f32
                         }
-                        _ => match price(active, unread.map(|u| (u, &mut stated_owed))) {
+                        _ => match price(active) {
                             Ok(owed) => owed,
                             Err(owed) => {
-                                note_stated(&mut deferred, at, report, stated_owed);
                                 if mixed && c.role == Role::Decode && c.decode_slot.is_none() {
                                     kv = None;
                                 }
@@ -588,13 +587,12 @@ impl LeastLoad {
                             }
                         },
                     };
-                    note_stated(&mut deferred, at, report, stated_owed);
                     if mixed && kv.is_some() && c.role == Role::Decode {
                         let waits = deferred.get_or_insert_with(|| DECODE_WAITS.take());
                         if c.decode_slot.is_none() {
                             kv = None;
                         } else {
-                            let base = price(None, None).unwrap_or_else(|owed| owed);
+                            let base = price(None).unwrap_or_else(|owed| owed);
                             if base != owed {
                                 let wait = self.wait_of(report, base, self.default_throughput);
                                 waits.push(DeferredWait::Count(at as u32, wait));
@@ -630,14 +628,9 @@ impl LeastLoad {
             let extra = accum
                 .mean_active_tokens()
                 .saturating_sub(self.mean_prefill_tokens);
-            let apply_counts = if unread_mode {
-                all_stating
-            } else {
-                kv.is_none()
-            };
             for wait in waits.drain(..) {
                 match wait {
-                    DeferredWait::Count(at, wait) if apply_counts => out[at as usize] = wait,
+                    DeferredWait::Count(at, wait) if kv.is_none() => out[at as usize] = wait,
                     #[cfg(feature = "in-process")]
                     DeferredWait::Scoped { at, work, pressure } if kv.is_some() => {
                         out[at as usize] = work.owed(extra) / self.default_throughput + pressure;
@@ -686,7 +679,7 @@ impl LeastLoad {
             return self.reported_pair_rare(facts, (c0, c1), (r0, r1), sends, (o0, o1));
         }
         let kv = (None, None, 0);
-        self.reported_pair_with::<false>(facts, (c0, c1), (r0, r1), (None, sends), kv, (o0, o1))
+        self.reported_pair_with::<false>(facts, (c0, c1), (r0, r1), sends, kv, (o0, o1))
     }
 
     /// [`Self::reported_pair`] beside a decode KV measure, an estimate, or unread prompts.
@@ -699,8 +692,6 @@ impl LeastLoad {
         sends: &impl ReportedSends,
         (o0, o1): (&mut f32, &mut f32),
     ) -> TieBand {
-        let u0 = facts.unread_at(c0);
-        let unread = u0.zip(u0.and_then(|_| facts.unread_at(c1)));
         let decode_slot = |c: &Candidate| c.decode_slot.filter(|_| c.role == Role::Decode);
         let comparable = c0.decode_comparable() && c1.decode_comparable();
         let kv = match facts.decode_kv().filter(|_| comparable) {
@@ -728,7 +719,7 @@ impl LeastLoad {
             ),
             None => (None, None, 0),
         };
-        self.reported_pair_with::<true>(facts, (c0, c1), (r0, r1), (unread, sends), kv, (o0, o1))
+        self.reported_pair_with::<true>(facts, (c0, c1), (r0, r1), sends, kv, (o0, o1))
     }
 
     #[inline(always)]
@@ -737,7 +728,7 @@ impl LeastLoad {
         facts: &RequestFacts<'_>,
         (c0, c1): (&Candidate, &Candidate),
         (r0, r1): (&LoadRow, &LoadRow),
-        (unread, sends): (Option<(u32, u32)>, &impl ReportedSends),
+        sends: &impl ReportedSends,
         (a0, a1, pool_mean): (Option<u32>, Option<u32>, u32),
         (o0, o1): (&mut f32, &mut f32),
     ) -> TieBand {
@@ -753,26 +744,22 @@ impl LeastLoad {
                 self.default_throughput
             }
         };
-        let owed = |c: &Candidate, r, active: Option<u32>, u: Option<u32>| {
-            let mean = self.mean_prefill_tokens as f32 * Self::running_work_share(c.role);
-            let (mut stated, active) = (f32::NAN, active.map(|tokens| (tokens, pool_mean)));
-            let own = self
-                .owed_for::<ESTIMATES>(
-                    facts,
-                    (c, r),
-                    sends.entry(c),
-                    mean,
-                    active,
-                    u.map(|u| (u, &mut stated)),
-                )
-                .unwrap_or_else(|owed| owed);
-            if stated.is_finite() {
-                stated
-            } else {
-                own
-            }
+        let (u0, u1) = ESTIMATES
+            .then(|| facts.unread_at(c0).zip(facts.unread_at(c1)))
+            .flatten()
+            .unzip();
+        let owed = |c: &Candidate, r, active_tokens: Option<u32>, u: Option<(u32, u8)>| {
+            let running_mean = self.mean_prefill_tokens as f32 * Self::running_work_share(c.role);
+            self.owed_for::<ESTIMATES>(
+                facts,
+                (c, r),
+                sends.entry(c),
+                running_mean,
+                active_tokens.map(|tokens| (tokens, pool_mean)),
+                u,
+            )
+            .unwrap_or_else(|owed| owed)
         };
-        let (u0, u1) = unread.unzip();
         Self::normalize_pair(
             self.wait_of(r0, owed(c0, r0, a0, u0), drain(c0, s0, s1)),
             self.wait_of(r1, owed(c1, r1, a1, u1), drain(c1, s1, s0)),
@@ -968,19 +955,7 @@ impl Scorer for LeastLoad {
         out: &mut [f32],
     ) -> (TieBand, ScoreFront) {
         // The front must preserve the whole ordering. A mixed snapshot
-        // cannot certify the reports behind a measured decoder or unread prompt in front.
-        if asked.len() < kept.len()
-            && facts.decode_kv.is_some_and(|v| v.pages.is_empty())
-            && asked
-                .iter()
-                .all(|&i| facts.unread_at(&candidates[i as usize]).is_some())
-            && kept.iter().any(|&i| {
-                let c = &candidates[i as usize];
-                c.load.is_some() && facts.unread_at(c).is_none()
-            })
-        {
-            return (TieBand::NORMALIZED, ScoreFront::Whole);
-        }
+        // cannot certify the reports behind a measured decoder in front.
         let mixed = asked.len() < kept.len() && facts.decode_kv().is_some_and(|v| !v.covered);
         #[cfg(feature = "in-process")]
         let scoped = facts

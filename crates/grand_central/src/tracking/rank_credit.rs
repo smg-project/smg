@@ -300,6 +300,15 @@ pub(crate) struct SentCredit {
     pub(crate) unsized_requests: u32,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct UnreadSends {
+    pub(crate) requests: u32,
+    pub(crate) prev_tokens: u64,
+    pub(crate) prev_unsized: u32,
+    pub(crate) curr_tokens: u64,
+    pub(crate) curr_unsized: u32,
+}
+
 /// The pair is closed: a further number goes to
 /// [`CreditedDispatches`](crate::tracking::CreditedDispatches).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -672,6 +681,57 @@ impl RankCredit {
         }
         let shared = eligible.min(cap).min(counts.tokens);
         (counts, shared, unsized_sends)
+    }
+
+    /// Partition held dispatches (after `rel`) around `hi` into `prev` (`<= hi`) and `curr` (`> hi`).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn partition_unread(&self, rel: u64, hi: u64, counts_early: bool) -> UnreadSends {
+        let sent = self.sent_through(rel);
+        if sent.requests == 0 || self.release_from.load(Ordering::Acquire) > hi {
+            return UnreadSends {
+                requests: sent.requests,
+                curr_tokens: sent.tokens,
+                curr_unsized: sent.unsized_requests,
+                ..UnreadSends::default()
+            };
+        }
+        let mut held_lanes = self.lock_lanes();
+        if self.release_from.load(Ordering::Acquire) <= rel {
+            self.released_through().fetch_max(rel, Ordering::SeqCst);
+            self.release_held(&mut held_lanes, rel);
+        }
+        let mut out = UnreadSends {
+            requests: self.sent_behind(&self.held_word()).requests,
+            ..UnreadSends::default()
+        };
+        let holds = |at: u64, early: bool| at <= hi && (counts_early || !early);
+        let mut take = |tokens: u64, unsized_reqs: u32, prev: bool| {
+            let (t, u) = if prev {
+                (&mut out.prev_tokens, &mut out.prev_unsized)
+            } else {
+                (&mut out.curr_tokens, &mut out.curr_unsized)
+            };
+            (*t, *u) = (t.saturating_add(tokens), u.saturating_add(unsized_reqs));
+        };
+        if !self.folds_idle() {
+            let folds = self.folds.lock();
+            for f in [folds.first, folds.second].into_iter().filter(Fold::stands) {
+                take(
+                    f.tokens,
+                    u32::from(f.unsized_sends),
+                    holds(f.newest_micros, f.early),
+                );
+            }
+        }
+        for &(at, sz) in held_lanes.iter().flat_map(|lane| &lane.0) {
+            take(
+                u64::from(sz.tokens()),
+                u32::from(sz.is_unsized()),
+                holds(at, sz.is_early()),
+            );
+        }
+        out
     }
 
     #[inline(always)]

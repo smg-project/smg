@@ -20,9 +20,9 @@ script:
   - state_load: { worker: reads, load: { num_running_reqs: 3, num_waiting_reqs: 0, token_usage: 0 } }
   - state_load: { worker: free, load: { num_running_reqs: 3, num_waiting_reqs: 0, token_usage: 0 } }
   - until:
-      metric: { of: each, name: smg_engine_running_requests, labels: { worker: "${reads}" }, is: 3 }
+      report_read: { of: g2, worker: reads, running: 3 }
   - until:
-      metric: { of: each, name: smg_engine_running_requests, labels: { worker: "${free}" }, is: 3 }
+      report_read: { of: g2, worker: free, running: 3 }
   - send: { as: burst, via: g2, count: 8, at_once: true, body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] } }
 
 expect:

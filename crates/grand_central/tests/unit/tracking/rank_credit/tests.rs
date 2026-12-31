@@ -1541,3 +1541,102 @@ fn sends_behind_an_estimate_alone_are_read_without_the_lanes_locks() {
     row.record(100, SendSize::stated(1_000));
     assert_eq!(read(), (4_000, 1_000, 1), "one as the estimate came");
 }
+
+#[cfg(feature = "in-process")]
+#[test]
+fn partition_unread_splits_prev_and_curr_lock_free_after_hi_and_across_folds_and_early() {
+    let empty = RankCredit::default();
+    assert_eq!(
+        empty.partition_unread(80, 100, false),
+        UnreadSends::default()
+    );
+
+    let row = RankCredit::default();
+    let locked = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&locked);
+    on_next_lock_lanes_pause(move || {
+        seen.fetch_add(1, Ordering::Relaxed);
+    });
+    row.record(101, SendSize::stated(3_000));
+    row.record(102, SendSize::estimated(500));
+    assert_eq!(
+        row.partition_unread(80, 100, false),
+        UnreadSends {
+            requests: 2,
+            prev_tokens: 0,
+            prev_unsized: 0,
+            curr_tokens: 3_000,
+            curr_unsized: 1,
+        }
+    );
+    assert_eq!(locked.load(Ordering::Relaxed), 0);
+
+    row.record(80, SendSize::stated(999));
+    row.record(95, SendSize::stated(2_000));
+    row.record(100, SendSize::estimated(400));
+    row.record(98, SendSize::stated(700).early());
+    assert_eq!(
+        row.partition_unread(80, 100, false),
+        UnreadSends {
+            requests: 5,
+            prev_tokens: 2_000,
+            prev_unsized: 1,
+            curr_tokens: 3_700,
+            curr_unsized: 1,
+        }
+    );
+    assert_eq!(
+        row.partition_unread(80, 100, true),
+        UnreadSends {
+            requests: 5,
+            prev_tokens: 2_700,
+            prev_unsized: 1,
+            curr_tokens: 3_000,
+            curr_unsized: 1,
+        }
+    );
+    assert_eq!(
+        row.partition_unread(0, 0, false),
+        UnreadSends {
+            requests: 5,
+            prev_tokens: 0,
+            prev_unsized: 0,
+            curr_tokens: 5_700,
+            curr_unsized: 2,
+        }
+    );
+
+    let folded = RankCredit::default();
+    for _ in 0..9_000 {
+        folded.record(95, SendSize::stated(10_000));
+    }
+    folded.record(105, SendSize::stated(500));
+    folded.record(106, SendSize::estimated(100));
+    assert_eq!(
+        folded.partition_unread(80, 100, false),
+        UnreadSends {
+            requests: 9_002,
+            prev_tokens: 90_000_000,
+            prev_unsized: 0,
+            curr_tokens: 500,
+            curr_unsized: 1,
+        }
+    );
+
+    let raced = Arc::new(RankCredit::default());
+    raced.record(95, SendSize::stated(4_000));
+    let raced_hook = Arc::clone(&raced);
+    on_next_lock_lanes_pause(move || {
+        raced_hook.record(70, SendSize::stated(1_000));
+    });
+    assert_eq!(
+        raced.partition_unread(80, 100, false),
+        UnreadSends {
+            requests: 1,
+            prev_tokens: 4_000,
+            prev_unsized: 0,
+            curr_tokens: 0,
+            curr_unsized: 0,
+        }
+    );
+}
