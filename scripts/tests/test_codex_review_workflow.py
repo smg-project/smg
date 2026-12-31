@@ -210,3 +210,6 @@ def test_the_diffs_leave_out_the_text_of_deleted_files(workflow):
     diffs = [line for line in run.splitlines() if "git diff " in line]
     assert len(diffs) == 2
     assert all(" --irreversible-delete " in line for line in diffs)
+    prompt = (ROOT / ".github/codex/review-prompt.md").read_text()
+    note = prompt.split("Both diffs name a deleted file", 1)[1].split("\n- ", 1)[0]
+    assert "skill" in note and "agent" in note and "--irreversible-delete" in note

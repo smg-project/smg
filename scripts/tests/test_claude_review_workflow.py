@@ -146,7 +146,23 @@ def test_the_job_runs_the_runner_images_python3_and_downloads_none(workflow, job
         assert not re.search(r"(^|\s)python\s", str(s.get("run", ""))), s.get("name")
 
 
-def test_the_diffs_leave_out_the_text_of_deleted_files():
+def test_the_diffs_leave_out_the_text_of_deleted_files(workflow):
     diffs = [line for line in WORKFLOW.read_text().splitlines() if "`git diff " in line]
     assert len(diffs) == 3
     assert all("`git diff --irreversible-delete " in line for line in diffs)
+    review = workflow["jobs"]["review"]
+    action = next(
+        s
+        for s in review["steps"]
+        if str(s.get("uses", "")).startswith("anthropics/claude-code-action@")
+    )
+    prompt = action["with"]["prompt"]
+    note = prompt.split("The flag names a deleted file", 1)[1].split(
+        "IMPORTANT — Output early:", 1
+    )[0]
+    assert (
+        "skill" in note
+        and "agent" in note
+        and "`gh pr diff`" in note
+        and "--irreversible-delete" in note
+    )

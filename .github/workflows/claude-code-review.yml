@@ -128,6 +128,8 @@ jobs:
             `git diff --irreversible-delete origin/main...HEAD`.
             The flag names a deleted file without its text. Judge whether anything still needs
             the file. Its text is `git show <id>`, with the first id of the deletion's `index` line.
+            Use this same command in every skill and pass it to every agent you start; let none of
+            them run `gh pr diff` or a diff without `--irreversible-delete`, which carry deleted text.
 
             IMPORTANT — Output early:
             Always post inline comments BEFORE doing further exploration.
