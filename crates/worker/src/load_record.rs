@@ -45,17 +45,13 @@ impl From<&common::EngineLoad> for SchedulerLoadSnapshot {
         let signed = |value: u32| i32::try_from(value).unwrap_or(i32::MAX);
         let f0 = |v: f64| if v.is_finite() { v } else { 0.0 };
         let opt = |v: Option<f64>| v.filter(|x| x.is_finite());
-        // `+Inf` saturates to `1.0` so overload vetoes still trip; `NaN`/`-Inf` drop to `None`.
-        let usage = |v: f64| {
-            (v == f64::INFINITY)
-                .then_some(1.0)
-                .or_else(|| v.is_finite().then_some(v))
-        };
+        // Non-finite usage reads as full so unknown pressure never looks idle.
+        let usage = |v: f64| if v.is_finite() { v } else { 1.0 };
         let disagg = record.disaggregation.as_ref();
-        let token_usage = usage(record.token_usage).unwrap_or(0.0);
+        let token_usage = usage(record.token_usage);
         Self {
             is_placeholder: record.dp_rank_count == Some(0) || !usage_is_finite(record),
-            active_token_usage: record.active_token_usage.and_then(usage),
+            active_token_usage: record.active_token_usage.map(usage),
             num_resident_tokens: record
                 .num_resident_tokens
                 .map(|tokens| i64::try_from(tokens).unwrap_or(i64::MAX)),
@@ -483,8 +479,8 @@ mod tests {
         let record = common::EngineLoad::decode(wire.as_slice()).unwrap();
         let snapshot = record.snapshot();
 
-        assert_eq!(snapshot.token_usage, 0.0);
-        assert_eq!(snapshot.utilization, 0.0);
+        assert_eq!(snapshot.token_usage, 1.0);
+        assert_eq!(snapshot.utilization, 1.0);
         assert_eq!(snapshot.active_token_usage, Some(1.0));
         assert_eq!(snapshot.gen_throughput, 0.0);
         assert_eq!(snapshot.prefill_throughput, None);
@@ -512,15 +508,17 @@ mod tests {
         let json = serde_json::to_string(&snapshot).expect("serialize snapshot");
         let round_trip: SchedulerLoadSnapshot =
             serde_json::from_str(&json).expect("finite snapshot must round-trip through JSON");
-        assert_eq!(round_trip.token_usage, 0.0);
+        assert_eq!(round_trip.token_usage, 1.0);
         assert_eq!(round_trip.active_token_usage, Some(1.0));
     }
 
     #[test]
     fn nonfinite_usage_preserves_overload_veto_without_poisoning_peers_or_certifying_active_kv() {
-        use crate::{health::overload::OverloadThresholds, worker::WorkerLoadResponse};
+        use crate::{
+            health::overload::{OverloadThresholds, DEFAULT_TOKEN_USAGE_CEILING},
+            worker::WorkerLoadResponse,
+        };
 
-        // One NaN rank must not poison effective_kv_pressure() and bypass overload shedding.
         let healthy = common::EngineLoad {
             token_usage: 0.9,
             dp_rank_count: Some(2),
@@ -537,60 +535,55 @@ mod tests {
             ..Default::default()
         };
         let pressure = multi.effective_kv_pressure();
-        assert!(pressure.is_finite() && (pressure - 0.45).abs() < 1e-12);
-        let veto = OverloadThresholds {
+        assert!(pressure.is_finite() && (pressure - 0.95).abs() < 1e-12);
+        let default_veto = OverloadThresholds {
             waiting_requests: None,
-            token_usage: Some(0.4),
+            token_usage: Some(DEFAULT_TOKEN_USAGE_CEILING),
         };
-        assert!(veto.is_overloaded(&multi));
+        assert!(default_veto.is_overloaded(&multi));
 
-        // +Inf token_usage saturates to 1.0 (overload veto still trips) while staying unverified.
-        let inf_rank = common::EngineLoad {
-            running_requests: 2,
-            max_total_num_tokens: Some(1_000),
-            token_usage: f64::INFINITY,
-            dp_rank_count: Some(1),
-            ..Default::default()
-        };
-        let inf_snap = inf_rank.snapshot();
-        assert_eq!((inf_snap.token_usage, inf_snap.utilization), (1.0, 1.0));
-        assert!(inf_snap.is_placeholder);
-        assert_eq!(LoadRecord::dp_rank_count(&inf_rank), Some(0));
-        let inf_resp = WorkerLoadResponse {
-            dp_rank_count: 1,
-            loads: vec![inf_snap],
-            ..Default::default()
-        };
-        assert!(OverloadThresholds {
-            waiting_requests: None,
-            token_usage: Some(0.95),
+        for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            let bad_rank = common::EngineLoad {
+                running_requests: 2,
+                max_total_num_tokens: Some(1_000),
+                token_usage: bad,
+                dp_rank_count: Some(1),
+                ..Default::default()
+            };
+            let snap = bad_rank.snapshot();
+            assert_eq!((snap.token_usage, snap.utilization), (1.0, 1.0));
+            assert!(snap.is_placeholder);
+            assert_eq!(LoadRecord::dp_rank_count(&bad_rank), Some(0));
+            let resp = WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![snap],
+                ..Default::default()
+            };
+            assert!(default_veto.is_overloaded(&resp));
+            assert_eq!(resp.total_active_kv_tokens(), None);
         }
-        .is_overloaded(&inf_resp));
-        assert_eq!(inf_resp.total_active_kv_tokens(), None);
 
-        // NaN/-Inf active_token_usage drops to None (falling back to finite token_usage) and marks
-        // unverified; -Inf token_usage becomes 0.0 and marks unverified.
-        for bad in [f64::NAN, f64::NEG_INFINITY] {
+        for bad in [f64::NAN, f64::NEG_INFINITY, f64::INFINITY] {
             let rec = common::EngineLoad {
-                token_usage: 0.9,
+                token_usage: 0.5,
                 active_token_usage: Some(bad),
                 dp_rank_count: Some(1),
                 ..Default::default()
             };
             let snap = rec.snapshot();
-            assert_eq!(snap.active_token_usage, None);
-            assert_eq!(snap.token_usage, 0.9);
+            assert_eq!(snap.active_token_usage, Some(1.0));
+            assert_eq!(snap.token_usage, 0.5);
             assert!(snap.is_placeholder);
             assert_eq!(LoadRecord::dp_rank_count(&rec), Some(0));
         }
-        let neg_inf = common::EngineLoad {
+        let legacy = common::EngineLoad {
             token_usage: f64::NEG_INFINITY,
             dp_rank_count: None,
             ..Default::default()
         };
-        assert_eq!(neg_inf.snapshot().token_usage, 0.0);
-        assert!(neg_inf.snapshot().is_placeholder);
-        assert_eq!(LoadRecord::dp_rank_count(&neg_inf), None);
+        assert_eq!(legacy.snapshot().token_usage, 1.0);
+        assert!(legacy.snapshot().is_placeholder);
+        assert_eq!(LoadRecord::dp_rank_count(&legacy), None);
 
         // Genuine finite values pass through unchanged with intact telemetry and rank count.
         let good = common::EngineLoad {

@@ -313,3 +313,69 @@ fn summary_matches_specification_independent_of_rank_order() {
         }
     }
 }
+
+#[cfg(feature = "proto")]
+#[test]
+fn pushed_nonfinite_usage_records_fail_closed_in_scored_summary_and_overload() {
+    use crate::{
+        common_proto as common,
+        health::overload::{OverloadThresholds, DEFAULT_TOKEN_USAGE_CEILING},
+        worker::LoadRecord,
+    };
+
+    let push = |dp_rank: i32, token_usage: f64, active_token_usage: Option<f64>| {
+        let mut snap = common::EngineLoad {
+            running_requests: 1,
+            max_total_num_tokens: Some(1_000),
+            token_usage,
+            active_token_usage,
+            dp_rank_count: Some(1),
+            ..Default::default()
+        }
+        .snapshot();
+        snap.dp_rank = dp_rank;
+        snap
+    };
+
+    for bad in [f64::NAN, f64::NEG_INFINITY, f64::INFINITY] {
+        let summary = summarize(vec![push(0, bad, None)]);
+        assert_eq!(
+            (summary.kv_usage_permille, summary.active_kv_permille),
+            (1_000, 1_000),
+            "bad={bad}"
+        );
+    }
+
+    let pair_inf = summarize(vec![
+        push(0, f64::INFINITY, None),
+        push(1, f64::NEG_INFINITY, None),
+    ]);
+    assert_eq!(
+        (pair_inf.kv_usage_permille, pair_inf.active_kv_permille),
+        (1_000, 1_000)
+    );
+
+    for bad in [f64::NAN, f64::NEG_INFINITY, f64::INFINITY] {
+        let summary = summarize(vec![push(0, 0.5, Some(bad))]);
+        assert_eq!(
+            (summary.kv_usage_permille, summary.active_kv_permille),
+            (500, 1_000),
+            "active bad={bad}"
+        );
+    }
+
+    let mixed = report(vec![push(0, 0.9, None), push(1, f64::NAN, None)]);
+    let mixed_summary = ScoredSummary::from_report(&mixed, *LOAD_CLOCK_ANCHOR).0;
+    assert_eq!(
+        (
+            mixed_summary.kv_usage_permille,
+            mixed_summary.active_kv_permille
+        ),
+        (950, 950)
+    );
+    assert!(OverloadThresholds {
+        waiting_requests: None,
+        token_usage: Some(DEFAULT_TOKEN_USAGE_CEILING),
+    }
+    .is_overloaded(&mixed));
+}

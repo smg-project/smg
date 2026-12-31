@@ -29,6 +29,10 @@ fn publish_poll_at(
     ));
 }
 
+fn test_origin() -> Instant {
+    Instant::now() + Duration::from_secs(10)
+}
+
 #[tokio::test]
 async fn placeholder_push_does_not_overwrite_reported_rank_sampled_at() {
     let (registry, monitor) = build_monitor();
@@ -39,7 +43,7 @@ async fn placeholder_push_does_not_overwrite_reported_rank_sampled_at() {
     );
     registry.register(Arc::clone(&worker)).expect("register");
 
-    let t0 = Instant::now() + Duration::from_secs(10);
+    let t0 = test_origin();
     let reported = common::EngineLoad {
         waiting_requests: 1,
         waiting_uncached_tokens: Some(4_000),
@@ -2802,4 +2806,52 @@ async fn unread_index_scopes_shadow_workers_label_only_workers_and_duplicate_tes
     );
     assert!(!deduped.has_unread());
     assert!(!deduped.has_unread_for_model("m-label"));
+}
+
+#[tokio::test]
+async fn unpinned_single_rank_nonfinite_usage_push_republishes_as_unverified_one_of_two() {
+    let (registry, monitor) = build_monitor();
+    let worker = worker_with_mode(
+        "grpc://nonfinite-unpinned.invalid:50051",
+        "llama-3",
+        ConnectionMode::Grpc,
+    );
+    registry.register(Arc::clone(&worker)).expect("register");
+
+    let t0 = test_origin();
+    let bad = common::EngineLoad {
+        running_requests: 2,
+        max_total_num_tokens: Some(1_000),
+        token_usage: f64::NAN,
+        dp_rank_count: Some(1),
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&worker, 0, &bad, t0);
+    monitor.flush_pushed();
+
+    let snap = monitor.load_snapshot();
+    let (report, _) = snap.report(worker.url()).expect("report published");
+    assert_eq!(report.loads.len(), 1);
+    assert_eq!(report.dp_rank_count, 2);
+    assert!(report.dp_rank_count_unverified);
+    assert!(report.loads[0].is_placeholder);
+    assert_eq!(report.loads[0].token_usage, 1.0);
+    assert_eq!(report.total_active_kv_tokens(), None);
+
+    let good = common::EngineLoad {
+        running_requests: 2,
+        max_total_num_tokens: Some(1_000),
+        token_usage: 0.4,
+        dp_rank_count: Some(1),
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&worker, 0, &good, t0 + Duration::from_millis(50));
+    monitor.flush_pushed();
+
+    let snap = monitor.load_snapshot();
+    let (report, _) = snap.report(worker.url()).expect("recovered report");
+    assert_eq!(report.dp_rank_count, 1);
+    assert!(!report.dp_rank_count_unverified);
+    assert!(!report.loads[0].is_placeholder);
+    assert_eq!(report.total_active_kv_tokens(), Some(400));
 }
