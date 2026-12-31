@@ -5484,4 +5484,76 @@ mod tests {
         );
         drop((base, older_live, g24, g25, g27, g28, s24));
     }
+
+    #[test]
+    fn inexact_watch_word_still_updates_per_watcher_threshold_list() {
+        let registry = Arc::new(WorkerRegistry::<RoutingSnapshot>::new());
+        let p0 = make_worker("grpc://ov-inexact-p0:40250", WorkerType::Prefill);
+        let workers = vec![Arc::clone(&p0)];
+        registry.register(Arc::clone(&p0)).unwrap();
+
+        let state = LoadState::new(Arc::clone(&registry));
+        let index = PoolOverflowIndex::new(
+            &workers,
+            OverflowSideRule::Prefill {
+                load_threshold: 100,
+                target_ceiling_permille: 650,
+            },
+            &[],
+        )
+        .unwrap();
+
+        // Pin thresholds 100 (queued=0) and 60 (queued=40), then publish threshold 20 (queued=80)
+        // so the watch word encodes anchor=100, outlier=60, and the fallback bit.
+        let g100 = publish_worker_load(&state, &p0, load_resp(100, 0, 0));
+        let s100 = index.snapshot_for(&workers, Some(&g100)).unwrap();
+        let g60 = publish_worker_load(&state, &p0, load_resp(100, 0, 40));
+        let s60 = index.snapshot_for(&workers, Some(&g60)).unwrap();
+        let g20 = publish_worker_load(&state, &p0, load_resp(100, 0, 80));
+        let s20 = index.snapshot_for(&workers, Some(&g20)).unwrap();
+        let watch_with_20 = index.inner.attached_load_thresholds[0].load(Ordering::Relaxed);
+        assert!(
+            !overflow_load_watch_is_exact(watch_with_20),
+            "thresholds {{100, 60, 20}} must use the fallback bit"
+        );
+
+        // Replace the queued-80 view (threshold 20) with queued-70 (threshold 30): the compressed
+        // watch word is identical, so `sync_load_watcher` must still push the updated exact list.
+        let g30 = publish_worker_load(&state, &p0, load_resp(100, 0, 70));
+        drop((g20, s20));
+        let s30 = index.snapshot_for(&workers, Some(&g30)).unwrap();
+        assert_eq!(
+            index.inner.attached_load_thresholds[0].load(Ordering::Relaxed),
+            watch_with_20,
+            "thresholds {{100, 60, 30}} must collide with {{100, 60, 20}}'s inexact watch word"
+        );
+
+        for _ in 0..29 {
+            p0.increment_load();
+        }
+        assert_eq!(
+            s30.is_pressured(OverflowScope::All, &[], &[], PrefillVerdicts::None),
+            Some(false)
+        );
+        p0.increment_load();
+        assert_eq!(
+            s30.is_pressured(OverflowScope::All, &[], &[], PrefillVerdicts::None),
+            Some(true),
+            "crossing threshold 30 must notify even when the inexact watch word did not change"
+        );
+        assert_eq!(
+            s60.is_pressured(OverflowScope::All, &[], &[], PrefillVerdicts::None),
+            Some(false)
+        );
+        assert_eq!(
+            s100.is_pressured(OverflowScope::All, &[], &[], PrefillVerdicts::None),
+            Some(false)
+        );
+        p0.decrement_load();
+        assert_eq!(
+            s30.is_pressured(OverflowScope::All, &[], &[], PrefillVerdicts::None),
+            Some(false)
+        );
+        drop((g100, s100, g60, s60, g30, s30));
+    }
 }
