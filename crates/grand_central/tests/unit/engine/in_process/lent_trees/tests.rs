@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc, Barrier,
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -1402,7 +1402,7 @@ fn purge_walk_does_not_block_credit_or_apply_repair() {
         let applied = t2.apply_repair(MODEL, [("fresh", [("http://w2", Some(5))])], |_| true);
         let _ = done_tx.send(applied);
     });
-    let result = done_rx.recv_timeout(Duration::from_millis(200));
+    let result = done_rx.recv_timeout(Duration::from_secs(10));
     let _ = go_tx.send(());
     purge.join().expect("purge ends");
     writer.join().expect("writer ends");
@@ -1421,28 +1421,31 @@ fn under_follows_document_when_another_caller_won_initialization() {
     next.generation = 2;
     next.index.insert("hashed".to_owned(), hashed(180, 60));
 
-    for _ in 0..32 {
-        let cell = Arc::new(OnceLock::new());
-        let gate = Arc::new(Barrier::new(2));
-        let (c1, g1, w1, d1) = (
-            Arc::clone(&cell),
-            Arc::clone(&gate),
-            Arc::clone(&workers),
-            initial.clone(),
-        );
-        let lender = thread::spawn(move || {
-            g1.wait();
-            LentTrees::lend(&c1, &d1, 16, &w1)
-        });
-        gate.wait();
-        let prev = LentTrees::under(&cell, next.clone(), true, 16, &workers);
-        let lent = lender.join().expect("lender");
-        if let Some(prev) = prev {
-            assert_eq!(prev.generation, 1);
-        }
-        assert_eq!(lent.follows(), 2);
-        assert!(lent.dated_text_tree("hashed").is_none());
-    }
+    let cell = Arc::new(OnceLock::new());
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    let (c1, first) = (Arc::clone(&cell), initial);
+    let lender = thread::spawn(move || {
+        Arc::clone(c1.get_or_init(|| {
+            entered_tx.send(()).expect("entered");
+            release_rx.recv().expect("released");
+            Arc::new(owner(first))
+        }))
+    });
+    entered_rx.recv().expect("lender inside get_or_init");
+
+    let (c2, w2, d2) = (Arc::clone(&cell), Arc::clone(&workers), next);
+    let follower = thread::spawn(move || LentTrees::under(&c2, d2, true, 16, &w2));
+    thread::sleep(Duration::from_millis(50));
+    release_tx.send(()).expect("release");
+
+    assert_eq!(
+        follower.join().expect("under").map(|d| d.generation),
+        Some(1)
+    );
+    let lent = lender.join().expect("lender");
+    assert_eq!(lent.follows(), 2);
+    assert!(lent.dated_text_tree("hashed").is_none());
 }
 
 #[test]

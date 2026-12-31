@@ -100,7 +100,8 @@ pub struct LentTrees<H> {
     stores: Mutex<Vec<SizedTrees>>,
     placements: Mutex<Vec<TimedPlacements>>,
     keeps_sent: AtomicBool,
-    /// Serializes peer writes (`credit`, `apply_repair`) against worker purges.
+    /// Peer writes (`credit`, `apply_repair`) hold this across `takes` and insert; a purge passes
+    /// through it before its walk (the registry drops a worker before announcing `Removed`).
     purge: Mutex<()>,
     host: Arc<H>,
 }
@@ -234,6 +235,18 @@ impl<H: TreeHost> LentTrees<H> {
         }
     }
 
+    fn made<G: Generation>(doc: &PolicySpec, page: u32, workers: &WorkerRegistry<G>) -> Arc<Self>
+    where
+        H: Default,
+    {
+        let trees = Arc::new(Self::of_document(H::default(), doc.clone(), page));
+        match Handle::try_current() {
+            Ok(runtime) => trees.follow_removals(workers, &runtime),
+            Err(_) => trees.host.says(TreeWord::NoRuntime),
+        }
+        trees
+    }
+
     /// The owner in `cell`, made with a `Default` host by the first call under `document`, whose
     /// block size is `page` tokens, the size its applied form answers
     /// ([`AppliedSpec::block_size`](crate::document::AppliedSpec::block_size)); [`Self::follow`]
@@ -291,15 +304,7 @@ impl<H: TreeHost> LentTrees<H> {
     where
         H: Default,
     {
-        let made = || {
-            let trees = Arc::new(Self::of_document(H::default(), document.clone(), page));
-            match Handle::try_current() {
-                Ok(runtime) => trees.follow_removals(workers, &runtime),
-                Err(_) => trees.host.says(TreeWord::NoRuntime),
-            }
-            trees
-        };
-        Arc::clone(cell.get_or_init(made))
+        Arc::clone(cell.get_or_init(|| Self::made(document, page, workers)))
     }
 
     /// Puts the trees of `cell` under `document`, a spec about to be put in force: `None` where no
@@ -320,12 +325,7 @@ impl<H: TreeHost> LentTrees<H> {
                 let mut made = false;
                 let trees = cell.get_or_init(|| {
                     made = true;
-                    let t = Arc::new(Self::of_document(H::default(), document.clone(), page));
-                    Handle::try_current().map_or_else(
-                        |_| t.host.says(TreeWord::NoRuntime),
-                        |rt| t.follow_removals(workers, &rt),
-                    );
-                    t
+                    Self::made(&document, page, workers)
                 });
                 (!made).then(|| trees.follow(document))
             }
@@ -515,7 +515,7 @@ impl<H: TreeHost> LentTrees<H> {
         entries: impl IntoIterator<Item = (&'t str, impl IntoIterator<Item = (&'t str, Option<u32>)>)>,
         mut takes: impl FnMut(&str) -> bool,
     ) -> usize {
-        let mut applied = 0;
+        let (mut applied, mut cached) = (0, None::<(Arc<ModelTrees>, StampClock)>);
         for (text, holders) in entries.into_iter().filter(|(t, _)| !t.is_empty()) {
             let (hash, _guard, now) = (hash_node_path(text), self.purge.lock(), Instant::now());
             let (mut slot, mut hit) = (None, false);
@@ -524,7 +524,10 @@ impl<H: TreeHost> LentTrees<H> {
                     break;
                 };
                 let stamp = age.and_then(|s| {
-                    let c = m.stamp_clock();
+                    let c = match &mut cached {
+                        Some((same, c)) if Arc::ptr_eq(same, m) => c,
+                        c => &c.insert((Arc::clone(m), m.stamp_clock())).1,
+                    };
                     (!(*u && c.started_before(s, now))).then(|| c.stamp(StampKind::String, s, now))
                 });
                 t.insert_text_with_hash_unless_named(text, w, hash, stamp);

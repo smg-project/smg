@@ -1,9 +1,6 @@
 //! Shares over the mesh the string trees of sent prompts that Grand Central is lent.
 
-use std::{
-    sync::{Arc, Once, OnceLock},
-    time::Instant,
-};
+use std::sync::{Arc, Once, OnceLock};
 
 use smg_grand_central::engine::{InProcess, Phase};
 use smg_worker::{
@@ -46,16 +43,13 @@ fn outlived(pass: impl FnOnce()) {
 }
 
 /// `None` where the classic policies place requests: they keep trees of their own.
-pub(super) fn handle(
-    policies: &PolicyRegistry,
-    workers: &Arc<WorkerRegistry>,
-) -> Option<Arc<LentTreeHandle>> {
-    let engine = policies.engine()?;
-    policies.keep_lent_sent();
+pub(super) fn handle(p: &PolicyRegistry, w: &Arc<WorkerRegistry>) -> Option<Arc<LentTreeHandle>> {
+    let (engine, trees, workers) = (p.engine()?, p.lent_cell(), Arc::clone(w));
+    p.keep_lent_sent();
     Some(Arc::new(LentTreeHandle {
         engine,
-        trees: policies.lent_cell(),
-        workers: Arc::clone(workers),
+        trees,
+        workers,
     }))
 }
 
@@ -111,17 +105,15 @@ impl LentTreeHandle {
     fn takes(&self, m: &str, w: &str) -> bool {
         self.workers
             .get_by_url(w)
-            .is_some_and(|w| self.reads(w.as_ref(), m))
+            .is_some_and(|w| self.reads(&*w, m))
     }
 }
 
 impl TreeHandle for LentTreeHandle {
     /// `true` also where this gateway has no use for the prompt: a repair would bring nothing.
     fn apply_known_remote_insert(&self, m: &str, kind: TreeKind, hash: u64, w: &str) -> bool {
-        let takes = || kind == TreeKind::String && self.takes(m, w);
-        self.trees
-            .get()
-            .is_none_or(|t| t.credit((m, hash), w, takes))
+        let ok = || kind == TreeKind::String && self.takes(m, w);
+        self.trees.get().is_none_or(|t| t.credit((m, hash), w, ok))
     }
 
     fn open_repair_stream(
@@ -130,14 +122,13 @@ impl TreeHandle for LentTreeHandle {
         kind: TreeKind,
     ) -> Option<Box<dyn Iterator<Item = AgedRepairEntry> + Send>> {
         let served = self.workers.generation(normalize_model_key(m));
-        let ok =
-            kind == TreeKind::String && served.members().iter().any(|w| self.reads(w.as_ref(), m));
+        let ok = kind == TreeKind::String && served.members().iter().any(|w| self.reads(&**w, m));
         let (clock, tree) = ok.then(|| self.trees.get()?.dated_text_tree(m)).flatten()?;
         let (h, m) = (self.clone(), m.to_owned());
         let entries = tree.iter_entries().filter_map(move |(path, mut tenants)| {
             tenants.retain(|(w, _)| h.takes(&m, w));
             (!tenants.is_empty() || path.is_empty()).then(|| {
-                let now = Instant::now();
+                let now = std::time::Instant::now();
                 let age = |(_, s): &(_, _)| clock.idle_secs(kv_index::StampKind::String, *s, now);
                 let idle = tenants.iter().map(age).collect();
                 (RepairEntry::String { path, tenants }, idle)
@@ -146,26 +137,22 @@ impl TreeHandle for LentTreeHandle {
         Some(Box::new(entries))
     }
 
-    fn apply_repair_page(&self, page: &TreeRepairPage) -> usize {
-        let is_str = page.tree_kind == TreeKind::String;
-        let Some(trees) = is_str.then(|| self.trees.get()).flatten() else {
+    fn apply_repair_page(&self, p: &TreeRepairPage) -> usize {
+        let Some(t) = self.trees.get().filter(|_| p.tree_kind == TreeKind::String) else {
             return 0;
         };
-        let entries =
-            page.entries
+        let entries = p.entries.iter().enumerate().filter_map(|(i, e)| {
+            let RepairEntry::String { path, tenants } = e else {
+                return None;
+            };
+            let ages = p.idle_secs.get(i);
+            let h = tenants
                 .iter()
                 .enumerate()
-                .filter_map(|(i, e)| match e {
-                    RepairEntry::String { path, tenants } => {
-                        let ages = page.idle_secs.get(i);
-                        let h = tenants.iter().enumerate().map(move |(j, (w, _))| {
-                            (w.as_ref(), ages.and_then(|v| v.get(j)).copied())
-                        });
-                        Some((path.as_str(), h))
-                    }
-                    RepairEntry::Token { .. } => None,
-                });
-        trees.apply_repair(&page.model_id, entries, |w| self.takes(&page.model_id, w))
+                .map(move |(j, (w, _))| (w.as_ref(), ages.and_then(|v| v.get(j)).copied()));
+            Some((path.as_str(), h))
+        });
+        t.apply_repair(&p.model_id, entries, |w| self.takes(&p.model_id, w))
     }
 }
 
