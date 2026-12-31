@@ -2789,8 +2789,9 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
   `live_workers: 2` follows two, and a number over the model's live workers follows all.
 
 - For each model, a hash of its workers' addresses picks them, so each gateway picks the same ones.
-  Where live workers serve different models, a set that serves several models can follow another worker for each.
   A new worker can take the place of one, and one that leaves gives its place to the next.
+
+- Where live workers serve different models, a set that serves several models can follow another worker for each.
 
 - A followed worker that is unhealthy, starting or draining keeps its place.
   It gets almost no requests, so the set gets almost no copies from it, until it recovers or is removed.
