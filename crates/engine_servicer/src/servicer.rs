@@ -2,7 +2,7 @@
 //! and the running server.
 
 use std::{
-    future::Future,
+    future::{poll_fn, ready, Future, Ready},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, OnceLock, PoisonError, RwLock,
@@ -10,24 +10,36 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+use axum::{body::Body as AxumBody, extract::Request as HttpRequest, response::IntoResponse};
+use bytes::{Buf, BufMut};
 use engine_zmq_adapter::{is_leftover_handshake_socket, ZmqEngineClient};
 use engine_zmq_client::protocol::handshake::EngineCoreReadyResponse;
 use futures::FutureExt;
+use prost::{encoding, Message};
+use smg_grpc_client::{codec::FrameDecoder, common_proto as common};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_stream::{wrappers::TcpListenerStream, Stream, StreamExt};
-use tonic::{service::Routes, transport, Status};
+use tonic::{
+    body::Body,
+    codec::{Codec, EncodeBuf, Encoder},
+    codegen::Service,
+    server::{Grpc, ServerStreamingService},
+    service::Routes,
+    transport, Request, Status,
+};
 use tonic_health::pb::health_server::HealthServer;
 use tracing::{info, warn};
 
 use crate::{
     engine_link::{ConnectInputs, EngineLink},
     health::HealthReporter,
-    kv_events::{KvEventRelay, LoadFromState, LoadSource, RankLoads},
+    kv_events::{KvEventRelay, LoadFromState, LoadSource, RankLoads, WireKvEventBatch},
+    kv_history::tail_len,
     load_tracker::LoadTracker,
     metrics::{MetricsListener, ServicerMetrics, ServicerState, Snapshot},
     realtime::{RealtimeAccounting, RealtimeAccountingSnapshot},
     requests::RequestRegistry,
-    ServerThread, ServicerConfig, ServicerError, Shutdown, STOP_MARGIN,
+    BoxStream, ServerThread, ServicerConfig, ServicerError, Shutdown, STOP_MARGIN,
 };
 
 #[cfg(test)]
@@ -96,6 +108,11 @@ pub(crate) fn proto_token_ids(ids: &[u32]) -> Vec<i32> {
 
 pub(crate) trait WireState: Send + Sync + 'static {
     fn shared(&self) -> &Shared;
+
+    /// Optional `(service_name, disabled_message)` override for `SubscribeKvEvents`.
+    fn kv_events_override(&self) -> (Option<&'static str>, Option<&str>) {
+        (None, None)
+    }
 }
 
 /// The servicer's own health probe goes into neither the request metrics nor the load tracker.
@@ -531,6 +548,7 @@ impl Server {
             &["", service_name],
             Arc::new(move || health_state.shared().is_serving()),
         );
+        let routes = mount_subscribe_kv_events(routes, service_name, Arc::clone(state), engine);
         let kv_relay = shared.kv_relay();
         let silence = config.silence_bounds();
         let ServicerConfig {
@@ -633,6 +651,169 @@ impl Server {
         }
         stopped
     }
+}
+
+struct KvEventCodec;
+
+impl Codec for KvEventCodec {
+    type Encode = WireKvEventBatch;
+    type Decode = common::SubscribeKvEventsRequest;
+    type Encoder = KvEventEncoder;
+    type Decoder = FrameDecoder<common::SubscribeKvEventsRequest>;
+
+    fn encoder(&mut self) -> Self::Encoder {
+        KvEventEncoder
+    }
+
+    fn decoder(&mut self) -> Self::Decoder {
+        Default::default()
+    }
+}
+
+/// Encode `item` into `buf` after a single exact `reserve`.
+pub(crate) fn write_wire_batch<B: BufMut>(
+    item: WireKvEventBatch,
+    buf: &mut B,
+    reserve: impl FnOnce(&mut B, usize),
+) {
+    match item {
+        WireKvEventBatch::PreEncoded {
+            prefix,
+            load,
+            publisher_incarnation: inc,
+            replayed,
+        } => {
+            let (load_len, tail) = tail_len(load.as_ref(), inc, replayed);
+            reserve(buf, prefix.len() + tail);
+            buf.put_slice(&prefix);
+            if let (Some(record), Some(len)) = (load, load_len) {
+                encoding::encode_key(8, encoding::WireType::LengthDelimited, buf);
+                encoding::encode_varint(len as u64, buf);
+                record.encode_raw(buf);
+            }
+            if inc != 0 {
+                encoding::encode_key(9, encoding::WireType::Varint, buf);
+                encoding::encode_varint(inc, buf);
+            }
+            if replayed {
+                encoding::encode_key(10, encoding::WireType::Varint, buf);
+                encoding::encode_varint(1, buf);
+            }
+        }
+        WireKvEventBatch::Batch(batch) => {
+            reserve(buf, batch.encoded_len());
+            batch.encode_raw(buf);
+        }
+    }
+}
+
+pub(crate) struct KvEventEncoder;
+
+impl Encoder for KvEventEncoder {
+    type Item = WireKvEventBatch;
+    type Error = Status;
+
+    fn encode(&mut self, item: Self::Item, buf: &mut EncodeBuf<'_>) -> Result<(), Status> {
+        write_wire_batch(item, buf, EncodeBuf::reserve);
+        Ok(())
+    }
+}
+
+struct SubscribeKvEventsMethod<S>(Arc<S>, &'static str);
+
+impl<S: WireState + RankLoads> ServerStreamingService<common::SubscribeKvEventsRequest>
+    for SubscribeKvEventsMethod<S>
+{
+    type Response = WireKvEventBatch;
+    type ResponseStream = BoxStream<WireKvEventBatch>;
+    type Future = Ready<Result<tonic::Response<Self::ResponseStream>, Status>>;
+
+    fn call(&mut self, req: Request<common::SubscribeKvEventsRequest>) -> Self::Future {
+        let sh = self.0.shared();
+        ready(sh.serving_engine().and_then(|_| match sh.kv_relay_state() {
+            KvRelayState::Ready(r) => r.subscribe_wire(req.into_inner()).map(tonic::Response::new),
+            KvRelayState::Pending => Err(Status::unavailable(
+                "engine is still connecting; KV-event publishers are not yet known",
+            )),
+            KvRelayState::Disabled => Err(Status::unimplemented(
+                self.0.kv_events_override().1.unwrap_or(match self.1 {
+                    "vLLM" => crate::kv_events::VLLM_DISABLED_MESSAGE,
+                    "SGLang" => crate::kv_events::SGLANG_DISABLED_MESSAGE,
+                    "TensorRT-LLM" => crate::kv_events::TRTLLM_DISABLED_MESSAGE,
+                    _ => crate::kv_events::TOKENSPEED_DISABLED_MESSAGE,
+                }),
+            )),
+        }))
+    }
+}
+
+async fn handle_subscribe_kv_events<S: WireState + RankLoads>(
+    state: Arc<S>,
+    mut fallback: axum::Router,
+    engine: &'static str,
+    req: HttpRequest,
+) -> axum::response::Response {
+    let (parts, body) = req.into_parts();
+    let (mut buf, mut stream) = (bytes::BytesMut::new(), body.into_data_stream());
+    let (mut decoded, mut small) = (None, None);
+    let err = loop {
+        if parts.headers.contains_key("grpc-encoding") || buf.first().is_some_and(|&c| c != 0) {
+            break None;
+        }
+        if let Some((b, _)) = buf.get(1..).and_then(|r| r.split_first_chunk::<4>()) {
+            let Some(n) = 5usize.checked_add(u32::from_be_bytes(*b) as usize) else {
+                break None;
+            };
+            if buf.len() >= n {
+                if let Ok(req) = common::SubscribeKvEventsRequest::decode(&buf[5..n]) {
+                    buf.advance(n);
+                    let mut s = bytes::BytesMut::from(&[0u8; 5][..]);
+                    req.encode_raw(&mut s);
+                    s[1..5].copy_from_slice(&(req.encoded_len() as u32).to_be_bytes());
+                    (decoded, small) = (Some(req), Some(Ok(s.freeze())));
+                }
+                break None;
+            } else {
+                buf.reserve(n.min(buf.len().saturating_mul(8)).saturating_sub(buf.len()));
+            }
+        }
+        match stream.next().await {
+            Some(Ok(c)) => buf.extend_from_slice(&c),
+            other => break other.and_then(Result::err),
+        }
+    };
+    let tail = (!buf.is_empty()).then(|| Ok(buf.freeze()));
+    let replay =
+        futures::stream::iter([small, tail, err.map(Err)].into_iter().flatten()).chain(stream);
+    let req = HttpRequest::from_parts(parts, AxumBody::from_stream(replay));
+    if decoded.is_some_and(|r| !r.loads_only) {
+        return Grpc::new(KvEventCodec)
+            .max_decoding_message_size(usize::MAX)
+            .max_encoding_message_size(usize::MAX)
+            .server_streaming(SubscribeKvEventsMethod(state, engine), req.map(Body::new))
+            .await
+            .into_response();
+    }
+    let Ok(()) = poll_fn(|cx| Service::<HttpRequest>::poll_ready(&mut fallback, cx)).await;
+    fallback.call(req).await.unwrap_or_else(|e| match e {})
+}
+
+/// Mount `/{service_name}/SubscribeKvEvents` with [`KvEventCodec`] to share pre-encoded batches,
+/// forwarding `loads_only`, compressed, and malformed requests straight to `routes`.
+pub(crate) fn mount_subscribe_kv_events<S: WireState + RankLoads>(
+    routes: Routes,
+    service_name: &str,
+    state: Arc<S>,
+    engine: &'static str,
+) -> Routes {
+    let fallback = routes.clone().into_axum_router();
+    let svc = state.kv_events_override().0.unwrap_or(service_name);
+    Routes::from(routes.into_axum_router().route(
+        &format!("/{svc}/SubscribeKvEvents"),
+        axum::routing::any(move |req| {
+            handle_subscribe_kv_events(Arc::clone(&state), fallback.clone(), engine, req)
+        }),
+    ))
 }
 
 #[cfg(test)]

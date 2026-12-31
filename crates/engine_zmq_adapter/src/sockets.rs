@@ -315,6 +315,8 @@ async fn remove_stale_file(path: &str, expected: (u64, u64)) -> std::io::Result<
     }
     impl Drop for Unread {
         fn drop(&mut self) {
+            // Before `try_recv`: a later send then fails and the job logs it. Without this, a send
+            // landing between `try_recv` and the receiver's drop succeeds and is dropped unread.
             self.0.close();
             if let Ok(Err(error)) = self.0.try_recv() {
                 tracing::warn!(path = %self.1, %error, "failed to remove stale ipc socket");
