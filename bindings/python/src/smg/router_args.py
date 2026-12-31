@@ -1548,7 +1548,8 @@ class RouterArgs:
                 " a worker becomes routable, until its index has grown by"
                 " --worker-warmup-blocks blocks, one cache miss in"
                 " 1/--worker-warmup-share is routed to it so it builds a cache"
-                " instead of idling. 0 disables. Defaults to 60."
+                " instead of idling. 0 disables. Defaults to 60"
+                " (off by default under --grand-central on unless tuned)."
             ),
         )
         routing_group.add_argument(

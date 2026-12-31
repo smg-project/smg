@@ -18,7 +18,7 @@ fn profiles_that_read_rows_of_their_own_are_told_their_sets() {
     let mut apart = aware();
     apart.filter.truncate(1);
     let mut unruled = aware();
-    unruled.score.remove(0);
+    unruled.score.insert(0, "warmup-slice".into());
     for (name, profile) in [
         ("held", aware()),
         ("apart", apart.clone()),
@@ -53,7 +53,7 @@ fn a_matched_models_profiles_that_read_the_holders_are_named_alike() {
         assert!(apart.filter.len() > 1);
         apart.filter.truncate(1);
         let mut unruled = aware();
-        unruled.score.remove(0);
+        unruled.score.insert(0, "warmup-slice".into());
         for (name, profile) in [
             ("held", aware()),
             ("alike", alike),

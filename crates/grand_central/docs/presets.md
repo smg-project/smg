@@ -31,7 +31,7 @@ A name the crate does not hold is refused.
 | [`consistent_hashing`](#consistent_hashing) | `consistent-hash` | `best` |
 | [`prefix_hash`](#prefix_hash) | `consistent-hash`, `least-requests` | `best` |
 | [`manual`](#manual) | None | `manual` |
-| [`cache_aware`](#cache_aware) | `warmup-slice`, `prefix-affinity`, `kv-pressure`, `least-load` | `best` |
+| [`cache_aware`](#cache_aware) | `prefix-affinity`, `kv-pressure`, `least-load` | `best` |
 | [`bucket`](#bucket) | `bucket` | `best` |
 
 The [preset constructors](../src/document/spec/presets.rs) build them.
@@ -324,7 +324,7 @@ The picker is `best` with a sample of 16.
 - The prefix stage names no `source`, so it reads `merged`.
   [`prefix-affinity`](stages.md#prefix-affinity) has the three values.
 
-- [`warmup-slice`](stages.md#warmup-slice) says which workers a request warms, and when it warms none.
+- Add [`warmup-slice`](stages.md#warmup-slice) (for example `- warmup-slice: { weight: 8 }`) before `prefix-affinity` to warm young or thin workers.
 
 - [`best` with a sample](stages.md#best-with-a-sample) says when the picker draws its sample.
 
@@ -339,7 +339,6 @@ profiles:
   cache_aware:
     filter: [healthy, not-overloaded, not-tried]
     score:
-      - warmup-slice: { weight: 8 }
       - prefix-affinity: { weight: 4 }
       - kv-pressure
       - least-load

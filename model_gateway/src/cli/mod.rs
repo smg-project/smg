@@ -710,7 +710,7 @@ struct RoutingArgs {
     /// Warm-up slice for cache-aware routing: for this many seconds after a
     /// worker becomes routable, until its index has grown by
     /// --worker-warmup-blocks blocks, one cache miss in 1/--worker-warmup-share
-    /// is routed to it so it builds a cache instead of idling. 0 disables.
+    /// is routed to it. 0 disables. Under --grand-central on, off by default unless tuned.
     #[arg(long, default_value_t = 60, help_heading = "Routing Policy")]
     worker_warmup_secs: u64,
 

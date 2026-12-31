@@ -115,12 +115,7 @@ fn a_cache_aware_setting_lands_in_the_stage_that_reads_it() {
             "*": { "kind": "hash", "ttl_s": 300, "max_size": 16_777_216, "sweep_s": 60 }
         });
         let profile = &mut document["profiles"]["cache_aware"];
-        profile["score"][0] = json!({
-            "warmup-slice": {
-                "weight": 8.0, "secs": 0, "blocks": 2048, "thin_ratio": 0.0, "miss_share": 0.5
-            }
-        });
-        profile["score"][1] = json!({ "prefix-affinity": {
+        profile["score"][0] = json!({ "prefix-affinity": {
             "weight": 4.0,
             "threshold": 0.0,
             "temperature": 0.05,
@@ -129,9 +124,63 @@ fn a_cache_aware_setting_lands_in_the_stage_that_reads_it() {
                 "abs": 32, "rel": 1.1, "prefix_margin_tokens": 1024, "uncached_credit": true
             },
         }});
-        profile["score"][2] = json!({ "kv-pressure": { "spread": 0.3, "ceiling": 0.9 } });
+        profile["score"][1] = json!({ "kv-pressure": { "spread": 0.3, "ceiling": 0.9 } });
     });
     assert_eq!(tuned.policy_document(), Ok(expected));
+}
+
+#[test]
+fn cache_aware_default_omits_warmup_slice_while_explicit_tuning_keeps_it() {
+    fn names(spec: &PolicySpec) -> Vec<&str> {
+        use crate::document::spec::ScoreSpec;
+        spec.profiles["cache_aware"]
+            .score
+            .iter()
+            .map(ScoreSpec::name)
+            .collect()
+    }
+    let stock = preset("cache_aware");
+    assert_eq!(
+        names(&stock),
+        ["prefix-affinity", "kv-pressure", "least-load"]
+    );
+
+    let plain = config(at_flag_defaults("cache_aware"))
+        .policy_document()
+        .expect("default cache_aware");
+    assert_eq!(
+        names(&plain),
+        ["prefix-affinity", "kv-pressure", "least-load"]
+    );
+
+    let disabled = RoutingSettings {
+        worker_warmup_secs: 0,
+        ..config(at_flag_defaults("cache_aware"))
+    }
+    .policy_document()
+    .expect("zero warmup secs");
+    assert_eq!(
+        names(&disabled),
+        ["prefix-affinity", "kv-pressure", "least-load"]
+    );
+
+    let tuned = RoutingSettings {
+        worker_warmup_secs: 45,
+        ..config(at_flag_defaults("cache_aware"))
+    }
+    .policy_document()
+    .expect("tuned warmup secs");
+    assert_eq!(
+        names(&tuned),
+        [
+            "warmup-slice",
+            "prefix-affinity",
+            "kv-pressure",
+            "least-load"
+        ]
+    );
+    assert_eq!(validated(&plain).err(), None);
+    assert_eq!(validated(&tuned).err(), None);
 }
 
 #[test]
@@ -269,7 +318,7 @@ fn a_balance_threshold_past_the_documents_width_lands_as_its_largest_number() {
         ),
         (
             cache_aware,
-            "/profiles/cache_aware/score/1/prefix-affinity/spill/abs",
+            "/profiles/cache_aware/score/0/prefix-affinity/spill/abs",
         ),
     ] {
         let document = config.policy_document().expect("a document");

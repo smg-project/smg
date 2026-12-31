@@ -191,6 +191,10 @@ fn a_document_rules_the_warming_rows_by_its_own_stage() {
         (named.warming, named.thin)
     };
     assert_eq!(warming(warming_by(60)), (vec![3, 4], true));
+    let mut stock = PolicySpec::preset("cache_aware").expect("the preset");
+    stock.generation = 1;
+    let stock = AppliedSpec::validate(&stock).expect("valid preset");
+    assert_eq!(warming(stock), (vec![], false));
     let unruled = ruled_by(warm_up(60), |profile| {
         profile.score.remove(0);
     });

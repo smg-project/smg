@@ -677,33 +677,39 @@ fn write_policy<'a>(
                     ScoreStage::KvPressure(KvPressureParams { weight, ..pressure })
                 })?;
             }
-            // Classic hashing reserves no warm-up share for newcomers alongside older
-            // workers. Disable both age and thinness tests to keep turns with their holder.
-            let (warmup_secs, warmup_thin_ratio) = match cache_index {
-                IndexKind::Hash => (0, 0.0),
-                IndexKind::Tree => (config.worker_warmup_secs, config.worker_warmup_thin_ratio),
-            };
             let warmup = WarmupSliceParams {
-                secs: unless(warmup_secs, DEFAULT_WARMUP_SECS),
+                secs: unless(config.worker_warmup_secs, DEFAULT_WARMUP_SECS),
                 share: unless(config.worker_warmup_share, DEFAULT_WARMUP_SHARE),
                 blocks: unless(
                     narrow("worker_warmup_blocks", config.worker_warmup_blocks)?,
                     DEFAULT_WARMUP_BLOCKS,
                 ),
-                thin_ratio: unless(warmup_thin_ratio, DEFAULT_WARMUP_THIN_RATIO),
+                thin_ratio: unless(config.worker_warmup_thin_ratio, DEFAULT_WARMUP_THIN_RATIO),
                 divert_every: unless(
                     config.worker_warmup_divert_every,
                     DEFAULT_WARMUP_DIVERT_EVERY,
                 ),
-                // For either index, warm-up judges misses from cache events, which have
-                // no boundary keys. Use the configured threshold even for hash.
                 miss_share: unless(*cache_threshold, DEFAULT_THRESHOLD),
                 ..WarmupSliceParams::default()
             };
-            if warmup != WarmupSliceParams::default() {
-                restage(profile, name, "warmup-slice", warmup.weight, |weight| {
-                    ScoreStage::WarmupSlice(WarmupSliceParams { weight, ..warmup })
-                })?;
+            let warmup_asked = *cache_index == IndexKind::Tree
+                && (warmup.secs.is_some_and(|v| v > 0)
+                    || warmup.share.is_some_and(|v| v > 0.0)
+                    || warmup.blocks.is_some_and(|v| v > 0)
+                    || warmup.thin_ratio.is_some_and(|v| v > 0.0)
+                    || warmup.divert_every.is_some_and(|v| v > 0));
+            let warmup_active = (config.worker_warmup_secs > 0
+                || config.worker_warmup_thin_ratio > 0.0)
+                && (config.worker_warmup_share > 0.0 || config.worker_warmup_divert_every > 0);
+            if warmup_asked && warmup_active {
+                profile.score.insert(
+                    0,
+                    ScoreStage::WarmupSlice(WarmupSliceParams {
+                        weight: 8.0,
+                        ..warmup
+                    })
+                    .into(),
+                );
             }
             share(&mut shared.block_size, *block_size, "block_size")?;
             shared.bound.block_size = Some(*block_size);
