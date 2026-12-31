@@ -681,8 +681,8 @@ impl RequestNamespace {
     }
 }
 
-/// Pre-retirement load snapshot captured once per pass after admissions/preemptions
-/// and before finished requests release their active blocks.
+/// A rank's load as TokenSpeed states it on each batch. `kv_total_pages == 0` (`Default`)
+/// means no load (`load: None`); otherwise `kv_active_pages <= kv_total_pages`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PassLoad {
     pub num_running: u64,
@@ -691,12 +691,68 @@ pub(crate) struct PassLoad {
     pub kv_total_pages: u64,
 }
 
+/// All events emitted in one scheduler pass for a pass-batched consumer, in scheduler order,
+/// paired with that pass's pre-retirement load.
+pub(crate) struct PassBatch {
+    pub events: Vec<(u64, GenEvent)>,
+    pub pass_load: PassLoad,
+}
+
+/// Drop guard keeping a pass-batched request alive on the engine; dropping it marks the
+/// request closed so `reap_closed` and `step_pass` release its slot and blocks at once.
+pub(crate) struct PassLease(Arc<AtomicBool>);
+
+#[cfg(test)]
+impl PassLease {
+    pub(crate) fn dummy_for_test() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+}
+
+impl Drop for PassLease {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// Rank-wide receiver of per-pass batches; dropping it marks every pass-batched request on
+/// this engine closed at once.
+pub(crate) struct PassReceiver {
+    rx: mpsc::UnboundedReceiver<PassBatch>,
+    closed: Arc<AtomicBool>,
+}
+
+impl PassReceiver {
+    pub(crate) async fn recv(&mut self) -> Option<PassBatch> {
+        self.rx.recv().await
+    }
+}
+
+impl Drop for PassReceiver {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Clone)]
+struct PassSink {
+    seq: u64,
+    req_closed: Arc<AtomicBool>,
+    rx_closed: Arc<AtomicBool>,
+}
+
 #[derive(Clone)]
 enum EventSink {
     Plain(mpsc::UnboundedSender<GenEvent>),
-    WithLoad(mpsc::UnboundedSender<(GenEvent, PassLoad)>),
+    Pass(PassSink),
 }
 
+enum DeliverItem {
+    Plain(mpsc::UnboundedSender<GenEvent>, GenEvent),
+    Pass(mpsc::UnboundedSender<PassBatch>, PassBatch),
+}
+
+#[cfg(test)]
 #[derive(Debug)]
 struct SendClosed;
 
@@ -704,20 +760,18 @@ impl EventSink {
     fn is_closed(&self) -> bool {
         match self {
             Self::Plain(tx) => tx.is_closed(),
-            Self::WithLoad(tx) => tx.is_closed(),
-        }
-    }
-
-    fn send_with_load(&self, ev: GenEvent, pass_load: PassLoad) -> Result<(), SendClosed> {
-        match self {
-            Self::Plain(tx) => tx.send(ev).map_err(|_| SendClosed),
-            Self::WithLoad(tx) => tx.send((ev, pass_load)).map_err(|_| SendClosed),
+            Self::Pass(sink) => {
+                sink.req_closed.load(Ordering::Acquire) || sink.rx_closed.load(Ordering::Acquire)
+            }
         }
     }
 
     #[cfg(test)]
     fn send(&self, ev: GenEvent) -> Result<(), SendClosed> {
-        self.send_with_load(ev, PassLoad::default())
+        match self {
+            Self::Plain(tx) => tx.send(ev).map_err(|_| SendClosed),
+            Self::Pass(_) => Ok(()),
+        }
     }
 }
 
@@ -731,12 +785,19 @@ struct QueuedRequest {
 
 impl From<NewRequest> for QueuedRequest {
     fn from(req: NewRequest) -> Self {
+        let NewRequest {
+            request_id,
+            prompt_token_ids,
+            max_new,
+            choice,
+            events,
+        } = req;
         Self {
-            request_id: req.request_id,
-            prompt_token_ids: req.prompt_token_ids,
-            max_new: req.max_new,
-            choice: req.choice,
-            events: EventSink::Plain(req.events),
+            request_id,
+            prompt_token_ids,
+            max_new,
+            choice,
+            events: EventSink::Plain(events),
         }
     }
 }
@@ -856,7 +917,7 @@ struct EngineShared {
     snapshot: RwLock<PublishedLoad>,
     kv_tx: broadcast::Sender<Published>,
     publish_tx: mpsc::UnboundedSender<(Published, Instant)>,
-    deliver_tx: mpsc::UnboundedSender<(Instant, EventSink, GenEvent, PassLoad)>,
+    deliver_tx: mpsc::UnboundedSender<(Instant, DeliverItem)>,
     kv_replay: Mutex<VecDeque<Arc<common::KvEventBatch>>>,
     kv_incarnation: AtomicU64,
     dp_rank: i32,
@@ -888,7 +949,7 @@ impl EngineShared {
         name: String,
         kv_tx: broadcast::Sender<Published>,
         publish_tx: mpsc::UnboundedSender<(Published, Instant)>,
-        deliver_tx: mpsc::UnboundedSender<(Instant, EventSink, GenEvent, PassLoad)>,
+        deliver_tx: mpsc::UnboundedSender<(Instant, DeliverItem)>,
     ) -> Self {
         Self {
             snapshot: RwLock::new(PublishedLoad::idle(params)),
@@ -1484,11 +1545,20 @@ impl Engine {
         Self::spawn_named(params, String::new(), false)
     }
 
+    pub fn spawn_named(params: EngineParams, name: String, register: bool) -> Engine {
+        Self::spawn_inner(params, name, register, None)
+    }
+
     #[expect(
         clippy::disallowed_methods,
         reason = "engine actor self-terminates when its request channel closes"
     )]
-    pub fn spawn_named(params: EngineParams, name: String, register: bool) -> Engine {
+    fn spawn_inner(
+        params: EngineParams,
+        name: String,
+        register: bool,
+        pass_tx: Option<mpsc::UnboundedSender<PassBatch>>,
+    ) -> Engine {
         let (tx, rx) = mpsc::unbounded_channel();
         let (kv_tx, _) = broadcast::channel(params.kv_broadcast_capacity.max(1));
         let (publish_tx, publish_rx) = mpsc::unbounded_channel();
@@ -1502,7 +1572,7 @@ impl Engine {
         ));
         tokio::spawn(publish(publish_rx, kv_tx, Arc::downgrade(&shared)));
         tokio::spawn(deliver(deliver_rx));
-        tokio::spawn(run(params, rx, shared.clone()));
+        tokio::spawn(run(params, rx, shared.clone(), pass_tx));
         let engine = Engine { tx, shared };
         if register {
             let mut list = fleet().lock().unwrap_or_else(|p| p.into_inner());
@@ -1522,11 +1592,36 @@ impl Engine {
         }
     }
 
+    pub(crate) fn spawn_named_for_pass(
+        params: EngineParams,
+        name: String,
+        register: bool,
+    ) -> (Engine, PassReceiver) {
+        let (pass_tx, pass_rx) = mpsc::unbounded_channel();
+        let engine = Self::spawn_inner(params, name, register, Some(pass_tx));
+        let receiver = PassReceiver {
+            rx: pass_rx,
+            closed: Arc::new(AtomicBool::new(false)),
+        };
+        (engine, receiver)
+    }
+
+    #[cfg(test)]
     pub(crate) fn spawn_oracle_only(params: EngineParams, name: String) -> Engine {
         let engine = Self::spawn_named(params, name, false);
         let mut list = oracle_only().lock().unwrap_or_else(|p| p.into_inner());
         Arc::make_mut(&mut list).push(engine.clone());
         engine
+    }
+
+    pub(crate) fn spawn_oracle_only_for_pass(
+        params: EngineParams,
+        name: String,
+    ) -> (Engine, PassReceiver) {
+        let (engine, receiver) = Self::spawn_named_for_pass(params, name, false);
+        let mut list = oracle_only().lock().unwrap_or_else(|p| p.into_inner());
+        Arc::make_mut(&mut list).push(engine.clone());
+        (engine, receiver)
     }
 
     pub fn submit(&self, req: NewRequest) {
@@ -1567,25 +1662,33 @@ impl Engine {
         ));
     }
 
-    pub(crate) fn submit_with_pass_load(
+    pub(crate) fn submit_for_pass(
         &self,
         request_id: String,
         prompt_token_ids: Vec<u32>,
         max_new: u32,
-        events: mpsc::UnboundedSender<(GenEvent, PassLoad)>,
-    ) {
+        seq: u64,
+        pass_rx: &PassReceiver,
+    ) -> PassLease {
+        let req_closed = Arc::new(AtomicBool::new(false));
+        let lease = PassLease(Arc::clone(&req_closed));
         let _ = self.tx.send(EngineMsg::Request(
             QueuedRequest {
                 request_id,
                 prompt_token_ids,
                 max_new,
                 choice: 0,
-                events: EventSink::WithLoad(events),
+                events: EventSink::Pass(PassSink {
+                    seq,
+                    req_closed,
+                    rx_closed: Arc::clone(&pass_rx.closed),
+                }),
             },
             None,
             None,
             None,
         ));
+        lease
     }
 
     pub(crate) fn reap_closed(&self) {
@@ -2257,6 +2360,7 @@ async fn run(
     params: EngineParams,
     mut rx: mpsc::UnboundedReceiver<EngineMsg>,
     shared: Arc<EngineShared>,
+    pass_tx: Option<mpsc::UnboundedSender<PassBatch>>,
 ) {
     let mut state = SchedulerState::new();
     let mut schedule = PassSchedule::default();
@@ -2365,17 +2469,39 @@ async fn run(
             release_kv_batch(&shared, batch, step.spans);
         }
         let pass_load = step.pass_load;
-        if params.request_overhead_ms > 0.0 {
-            let overhead = ms_to_duration(params.request_overhead_ms);
-            let at = Instant::now() + overhead;
-            state.deliver_sends(step.sends, |tx, mut ev| {
-                ev.shift_scheduling(overhead);
-                let _ = shared.deliver_tx.send((at, tx, ev, pass_load));
-            });
-        } else {
-            state.deliver_sends(step.sends, |tx, ev| {
-                let _ = tx.send_with_load(ev, pass_load);
-            });
+        let overhead =
+            (params.request_overhead_ms > 0.0).then(|| ms_to_duration(params.request_overhead_ms));
+        let at = overhead.map(|d| Instant::now() + d);
+        let mut pass_events: Vec<(u64, GenEvent)> = Vec::new();
+        state.deliver_sends(step.sends, |sink, mut ev| {
+            if let Some(d) = overhead {
+                ev.shift_scheduling(d);
+            }
+            match sink {
+                EventSink::Plain(tx) => {
+                    if let Some(at) = at {
+                        let _ = shared.deliver_tx.send((at, DeliverItem::Plain(tx, ev)));
+                    } else {
+                        let _ = tx.send(ev);
+                    }
+                }
+                EventSink::Pass(pass) => pass_events.push((pass.seq, ev)),
+            }
+        });
+        if !pass_events.is_empty() {
+            if let Some(tx) = &pass_tx {
+                let batch = PassBatch {
+                    events: pass_events,
+                    pass_load,
+                };
+                if let Some(at) = at {
+                    let _ = shared
+                        .deliver_tx
+                        .send((at, DeliverItem::Pass(tx.clone(), batch)));
+                } else {
+                    let _ = tx.send(batch);
+                }
+            }
         }
     }
 }
@@ -2490,10 +2616,17 @@ async fn publish(
     }
 }
 
-async fn deliver(mut rx: mpsc::UnboundedReceiver<(Instant, EventSink, GenEvent, PassLoad)>) {
-    while let Some((at, tx, ev, pass_load)) = rx.recv().await {
+async fn deliver(mut rx: mpsc::UnboundedReceiver<(Instant, DeliverItem)>) {
+    while let Some((at, item)) = rx.recv().await {
         tokio::time::sleep_until(at).await;
-        let _ = tx.send_with_load(ev, pass_load);
+        match item {
+            DeliverItem::Plain(tx, ev) => {
+                let _ = tx.send(ev);
+            }
+            DeliverItem::Pass(tx, batch) => {
+                let _ = tx.send(batch);
+            }
+        }
     }
 }
 
@@ -2654,15 +2787,16 @@ fn handle_msg(
             if let Some(batch) = replay_batch {
                 release_kv_batch(shared, batch, Vec::new());
             }
-            let pass_load = PassLoad::default();
-            for (tx, event) in aborted.sends {
-                if params.request_overhead_ms > 0.0 {
-                    // Keep the terminal event behind tokens awaiting delivery.
-                    let _ = shared
-                        .deliver_tx
-                        .send((Instant::now(), tx, event, pass_load));
-                } else {
-                    let _ = tx.send_with_load(event, pass_load);
+            for (sink, event) in aborted.sends {
+                if let EventSink::Plain(tx) = sink {
+                    if params.request_overhead_ms > 0.0 {
+                        // Keep the terminal event behind tokens awaiting delivery.
+                        let _ = shared
+                            .deliver_tx
+                            .send((Instant::now(), DeliverItem::Plain(tx, event)));
+                    } else {
+                        let _ = tx.send(event);
+                    }
                 }
             }
         }
@@ -19086,44 +19220,67 @@ mod tests {
 
     #[test]
     fn pass_load_captures_preemption_force_reserve_clamp_and_zero_kv() {
-        let p_preempt = EngineParams {
-            block_size: 16,
-            kv_capacity_tokens: 16 * 2,
-            max_running: 2,
-            max_batched_tokens: 256,
-            prefix_cache: false,
-            ..EngineParams::default()
-        };
-        let mut st = SchedulerState::new();
-        let (ra, _rxa) = req("a", (1..=14).collect(), 3);
-        let (rb, _rxb) = req("b", (101..=114).collect(), 3);
-        st.enqueue(ra, &p_preempt);
-        st.enqueue(rb, &p_preempt);
+        for prefill_first in [false, true] {
+            let p_preempt = EngineParams {
+                block_size: 16,
+                kv_capacity_tokens: 16 * 2,
+                max_running: 2,
+                max_batched_tokens: 256,
+                prefix_cache: false,
+                prefill_first,
+                ..EngineParams::default()
+            };
+            let mut st = SchedulerState::new();
+            let (ra, _rxa) = req("a", (1..=14).collect(), 3);
+            let (rb, _rxb) = req("b", (101..=114).collect(), 3);
+            st.enqueue(ra, &p_preempt);
+            st.enqueue(rb, &p_preempt);
 
-        let s1 = st.step(&p_preempt);
-        let s2 = st.step(&p_preempt);
-        assert_eq!(
-            s1.pass_load,
-            PassLoad {
-                num_running: 2,
-                num_waiting: 0,
-                kv_active_pages: 2,
-                kv_total_pages: 2,
-            }
-        );
-        assert_eq!(s2.pass_load, s1.pass_load);
+            let s1 = st.step(&p_preempt);
+            let s2 = st.step(&p_preempt);
+            assert_eq!(
+                s1.pass_load,
+                PassLoad {
+                    num_running: 2,
+                    num_waiting: 0,
+                    kv_active_pages: 2,
+                    kv_total_pages: 2,
+                },
+                "prefill_first={prefill_first}"
+            );
+            assert_eq!(s2.pass_load, s1.pass_load, "prefill_first={prefill_first}");
 
-        // Pass 3 grows `a` past 16 tokens and preempts `b` back to waiting.
-        let s3 = st.step(&p_preempt);
-        assert_eq!(
-            s3.pass_load,
-            PassLoad {
-                num_running: 1,
-                num_waiting: 1,
-                kv_active_pages: 2,
-                kv_total_pages: 2,
-            }
-        );
+            // Pass 3 grows `a` past 16 tokens and preempts `b` back to waiting.
+            let s3 = st.step(&p_preempt);
+            assert_eq!(
+                s3.pass_load,
+                PassLoad {
+                    num_running: 1,
+                    num_waiting: 1,
+                    kv_active_pages: 2,
+                    kv_total_pages: 2,
+                },
+                "prefill_first={prefill_first}"
+            );
+
+            // Single-request boundary page allocation under both decode loops.
+            let p_single = EngineParams {
+                block_size: 16,
+                kv_capacity_tokens: 16 * 8,
+                max_running: 2,
+                max_batched_tokens: 256,
+                prefix_cache: false,
+                prefill_first,
+                ..EngineParams::default()
+            };
+            let mut st_single = SchedulerState::new();
+            let (rs, _rxs) = req("s", (1..=14).collect(), 4);
+            st_single.enqueue(rs, &p_single);
+            let pages: Vec<u64> = (0..4)
+                .map(|_| st_single.step(&p_single).pass_load.kv_active_pages)
+                .collect();
+            assert_eq!(pages, vec![1, 1, 2, 2], "prefill_first={prefill_first}");
+        }
 
         // Single-request force_reserve allocates 2 blocks against a 1-block pool; clamped to 1.
         let p_clamp = EngineParams {
@@ -19164,7 +19321,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn submit_with_pass_load_keeps_originating_pass_under_request_overhead() {
+    async fn submit_for_pass_keeps_originating_pass_under_request_overhead() {
         let p = EngineParams {
             block_size: 16,
             kv_capacity_tokens: 16 * 64,
@@ -19178,23 +19335,78 @@ mod tests {
             request_overhead_ms: 250.0,
             ..EngineParams::default()
         };
-        let engine = Engine::spawn_named(p, "test-pass-load".into(), false);
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        engine.submit_with_pass_load("r1".into(), (1..=14).collect(), 4, tx);
+        let (engine, mut pass_rx) = Engine::spawn_named_for_pass(p, "test-pass-load".into(), false);
+        engine.pause();
+        let _l1 = engine.submit_for_pass("r1".into(), (1..=14).collect(), 4, 1, &pass_rx);
+        let _l2 = engine.submit_for_pass("r2".into(), (101..=114).collect(), 2, 2, &pass_rx);
+        fence(&engine).await;
+        engine.resume();
 
-        let mut pages = Vec::new();
-        let mut running = Vec::new();
-        while let Some((ev, load)) = rx.recv().await {
-            pages.push(load.kv_active_pages);
-            running.push(load.num_running);
-            assert_eq!(load.num_waiting, 0);
-            assert_eq!(load.kv_total_pages, 64);
-            if matches!(ev, GenEvent::Done { .. }) {
+        let mut batches = Vec::new();
+        let mut done_seqs = 0usize;
+        while let Some(batch) = pass_rx.recv().await {
+            let seqs: Vec<(u64, bool)> = batch
+                .events
+                .iter()
+                .map(|(seq, ev)| (*seq, matches!(ev, GenEvent::Done { .. })))
+                .collect();
+            done_seqs += seqs.iter().filter(|(_, d)| *d).count();
+            batches.push((seqs, batch.pass_load));
+            if done_seqs == 2 {
                 break;
             }
         }
-        assert_eq!(pages, vec![1, 1, 2, 2, 2]);
-        assert_eq!(running, vec![1, 1, 1, 1, 1]);
+        // Passes 1-2: r1 + r2 share (2, 0, 2, 64) with r2 finishing on pass 2; passes 3-4:
+        // r1 grows to 2 pages alone (1, 0, 2, 64) and finishes on pass 4.
+        assert_eq!(batches.len(), 4);
+        assert_eq!(
+            batches[0],
+            (
+                vec![(1, false), (2, false)],
+                PassLoad {
+                    num_running: 2,
+                    num_waiting: 0,
+                    kv_active_pages: 2,
+                    kv_total_pages: 64,
+                },
+            )
+        );
+        assert_eq!(
+            batches[1],
+            (
+                vec![(1, false), (2, false), (2, true)],
+                PassLoad {
+                    num_running: 2,
+                    num_waiting: 0,
+                    kv_active_pages: 2,
+                    kv_total_pages: 64,
+                },
+            )
+        );
+        assert_eq!(
+            batches[2],
+            (
+                vec![(1, false)],
+                PassLoad {
+                    num_running: 1,
+                    num_waiting: 0,
+                    kv_active_pages: 2,
+                    kv_total_pages: 64,
+                },
+            )
+        );
+        assert_eq!(
+            batches[3],
+            (
+                vec![(1, false), (1, true)],
+                PassLoad {
+                    num_running: 1,
+                    num_waiting: 0,
+                    kv_active_pages: 2,
+                    kv_total_pages: 64,
+                },
+            )
+        );
     }
 
     #[test]
@@ -19210,7 +19422,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn submit_with_pass_load_reap_closed_frees_paused_running_waiting_and_arriving() {
+    async fn submit_for_pass_reap_closed_frees_paused_running_waiting_arriving_and_receiver_drop() {
         let p = EngineParams {
             block_size: 16,
             kv_capacity_tokens: 16 * 8,
@@ -19223,20 +19435,23 @@ mod tests {
             },
             ..EngineParams::default()
         };
-        let engine = Engine::spawn_named(p, "test-pass-load-reap-paused".into(), false);
+        let (engine, mut pass_rx) =
+            Engine::spawn_named_for_pass(p, "test-pass-load-reap-paused".into(), false);
 
-        let (tx_run, mut rx_run) = mpsc::unbounded_channel();
-        engine.submit_with_pass_load("run-p".into(), vec![1; 8], 4096, tx_run);
+        let lease_run = engine.submit_for_pass("run-p".into(), vec![1; 8], 4096, 1, &pass_rx);
+        let first = pass_rx.recv().await.expect("first pass");
         assert!(matches!(
-            rx_run.recv().await,
-            Some((GenEvent::Token { .. }, _))
+            first.events.as_slice(),
+            [(1, GenEvent::Token { .. })]
         ));
 
-        let (tx_wait, rx_wait) = mpsc::unbounded_channel();
-        engine.submit_with_pass_load("wait-p".into(), vec![2; 8], 4096, tx_wait);
-        while let Some((ev, load)) = rx_run.recv().await {
-            assert!(matches!(ev, GenEvent::Token { .. }));
-            if load.num_waiting == 1 {
+        let lease_wait = engine.submit_for_pass("wait-p".into(), vec![2; 8], 4096, 2, &pass_rx);
+        while let Some(batch) = pass_rx.recv().await {
+            assert!(matches!(
+                batch.events.as_slice(),
+                [(1, GenEvent::Token { .. })]
+            ));
+            if batch.pass_load.num_waiting == 1 {
                 break;
             }
         }
@@ -19254,8 +19469,8 @@ mod tests {
         );
         assert!(before.num_used_tokens >= 16);
 
-        drop(rx_run);
-        drop(rx_wait);
+        drop(lease_run);
+        drop(lease_wait);
         engine.reap_closed();
         fence(&engine).await;
         let after = engine.load();
@@ -19269,9 +19484,9 @@ mod tests {
             (0, 0, 0, 0)
         );
 
-        let (tx_closed, rx_closed) = mpsc::unbounded_channel();
-        engine.submit_with_pass_load("arrived-closed".into(), vec![3; 8], 4, tx_closed);
-        drop(rx_closed);
+        let lease_closed =
+            engine.submit_for_pass("arrived-closed".into(), vec![3; 8], 4, 3, &pass_rx);
+        drop(lease_closed);
         engine.reap_closed();
         fence(&engine).await;
         let after_arrival = engine.load();
@@ -19283,10 +19498,29 @@ mod tests {
             ),
             (0, 0, 0)
         );
+
+        // Dropping the rank-wide receiver closes every live lease on that engine at once.
+        let _keep1 = engine.submit_for_pass("rx-drop-1".into(), vec![4; 8], 4096, 4, &pass_rx);
+        let _keep2 = engine.submit_for_pass("rx-drop-2".into(), vec![5; 8], 4096, 5, &pass_rx);
+        fence(&engine).await;
+        assert_eq!(engine.in_flight(), 2);
+        drop(pass_rx);
+        engine.reap_closed();
+        fence(&engine).await;
+        let after_rx_drop = engine.load();
+        assert_eq!(
+            (
+                engine.in_flight(),
+                after_rx_drop.num_running_reqs,
+                after_rx_drop.num_waiting_reqs,
+                after_rx_drop.num_used_tokens,
+            ),
+            (0, 0, 0, 0)
+        );
     }
 
     #[tokio::test(start_paused = true)]
-    async fn submit_with_pass_load_step_pass_retires_dropped_running_and_waiting() {
+    async fn submit_for_pass_step_pass_retires_dropped_running_and_waiting() {
         let p = EngineParams {
             block_size: 16,
             kv_capacity_tokens: 16 * 8,
@@ -19299,47 +19533,53 @@ mod tests {
             },
             ..EngineParams::default()
         };
-        let engine = Engine::spawn_named(p, "test-pass-load-reap-step".into(), false);
+        let (engine, mut pass_rx) =
+            Engine::spawn_named_for_pass(p, "test-pass-load-reap-step".into(), false);
 
-        let (tx_run, mut rx_run) = mpsc::unbounded_channel();
-        engine.submit_with_pass_load("run-s".into(), vec![1; 8], 4096, tx_run);
+        let lease_run = engine.submit_for_pass("run-s".into(), vec![1; 8], 4096, 1, &pass_rx);
+        let first = pass_rx.recv().await.expect("first pass");
         assert!(matches!(
-            rx_run.recv().await,
-            Some((GenEvent::Token { .. }, _))
+            first.events.as_slice(),
+            [(1, GenEvent::Token { .. })]
         ));
 
-        let (tx_wait, rx_wait) = mpsc::unbounded_channel();
-        engine.submit_with_pass_load("wait-s".into(), vec![2; 8], 4096, tx_wait);
-        while let Some((ev, load)) = rx_run.recv().await {
-            assert!(matches!(ev, GenEvent::Token { .. }));
-            if load.num_waiting == 1 {
+        let lease_wait = engine.submit_for_pass("wait-s".into(), vec![2; 8], 4096, 2, &pass_rx);
+        while let Some(batch) = pass_rx.recv().await {
+            assert!(matches!(
+                batch.events.as_slice(),
+                [(1, GenEvent::Token { .. })]
+            ));
+            if batch.pass_load.num_waiting == 1 {
                 break;
             }
         }
 
-        // Pause so both receivers drop while `run-s` is in `running` and `wait-s` is in `waiting`,
+        // Pause so both leases drop while `run-s` is in `running` and `wait-s` is in `waiting`,
         // then resume without `reap_closed` so `step_pass` must retire both itself.
         engine.pause();
         fence(&engine).await;
-        drop(rx_run);
-        drop(rx_wait);
+        drop(lease_run);
+        drop(lease_wait);
 
-        let (tx_keep, mut rx_keep) = mpsc::unbounded_channel();
-        engine.submit_with_pass_load("survivor".into(), vec![3; 8], 1, tx_keep);
+        let _lease_keep = engine.submit_for_pass("survivor".into(), vec![3; 8], 1, 3, &pass_rx);
         let t0 = tokio::time::Instant::now();
         engine.resume();
 
         let mut done_load = None;
-        while let Some((ev, load)) = rx_keep.recv().await {
-            if matches!(ev, GenEvent::Done { .. }) {
-                done_load = Some(load);
+        while let Some(batch) = pass_rx.recv().await {
+            if batch
+                .events
+                .iter()
+                .any(|(seq, ev)| *seq == 3 && matches!(ev, GenEvent::Done { .. }))
+            {
+                done_load = Some(batch.pass_load);
                 break;
             }
         }
         let elapsed = t0.elapsed();
         assert!(
             elapsed < Duration::from_secs(1),
-            "dropped WithLoad requests held the slot for {elapsed:?} instead of retiring in step_pass"
+            "dropped PassLease requests held the slot for {elapsed:?} instead of retiring in step_pass"
         );
         assert_eq!(
             done_load,

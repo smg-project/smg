@@ -28,7 +28,7 @@ use tokio::{
 use crate::{
     config::Config,
     drain::InFlight,
-    engine::{GenEvent, PassLoad},
+    engine::{GenEvent, PassBatch, PassLease, PassLoad, PassReceiver},
     kv_zmq,
     zmq::{
         close_kv, register_live_rank, register_output_counts, retire_live_rank, wait_dead,
@@ -103,17 +103,21 @@ struct RealisticRank {
 }
 
 impl RealisticRank {
-    fn new(cfg: &Config, name: &str) -> Self {
+    fn new(cfg: &Config, name: &str) -> (Self, PassReceiver) {
         let params = cfg.engine_for(name);
         let block_size = u64::from(params.block_size.max(1));
         let kv_total_pages = params.reported_kv_pages();
         // Oracle-only: joins arrival oracle and /admin/reset, not fault/fleet hooks.
-        let engine = crate::engine::Engine::spawn_oracle_only(params, name.to_string());
-        Self {
-            engine,
-            block_size,
-            kv_total_pages,
-        }
+        let (engine, pass_rx) =
+            crate::engine::Engine::spawn_oracle_only_for_pass(params, name.to_string());
+        (
+            Self {
+                engine,
+                block_size,
+                kv_total_pages,
+            },
+            pass_rx,
+        )
     }
 
     fn current_load(&self) -> PassLoad {
@@ -132,10 +136,11 @@ impl RealisticRank {
         request_id: String,
         prompt_token_ids: Vec<u32>,
         max_new: u32,
-        events: mpsc::UnboundedSender<(GenEvent, PassLoad)>,
-    ) {
+        seq: u64,
+        pass_rx: &PassReceiver,
+    ) -> PassLease {
         self.engine
-            .submit_with_pass_load(request_id, prompt_token_ids, max_new, events);
+            .submit_for_pass(request_id, prompt_token_ids, max_new, seq, pass_rx)
     }
 
     fn abort(&self, rid: &str) {
@@ -145,6 +150,13 @@ impl RealisticRank {
     fn retire(&self) {
         self.engine.retire_from_oracle();
     }
+}
+
+struct LiveRealistic {
+    rid: String,
+    emitted: u32,
+    _lease: PassLease,
+    _guard: InFlight,
 }
 
 struct OracleGuard(RealisticRank);
@@ -163,17 +175,32 @@ struct Job {
     max_new: u32,
 }
 
-fn slim_batch(idx: u32, row: Row<'_>, load: PassLoad) -> BatchTokenIDOutSlim {
+fn slim_batch_rows(idx: u32, rows: &[Row<'_>], load: PassLoad) -> BatchTokenIDOutSlim {
     // `kv_total_pages == 0` makes TokenSpeedProtocol::decode_batch report `load: None`.
+    let n = rows.len();
+    let mut rids = Vec::with_capacity(n);
+    let mut output_ids = Vec::with_capacity(n);
+    let mut finished_reasons = Vec::with_capacity(n);
+    let mut prompt_tokens = Vec::with_capacity(n);
+    let mut completion_tokens = Vec::with_capacity(n);
+    let mut cached_tokens = Vec::with_capacity(n);
+    for row in rows {
+        rids.push(FrameStr::from(row.rid.to_string()));
+        output_ids.push(row.tok.into_iter().collect());
+        finished_reasons.push(row.reason.into());
+        prompt_tokens.push(row.prompt);
+        completion_tokens.push(row.comp);
+        cached_tokens.push(row.cached);
+    }
     BatchTokenIDOutSlim {
-        rids: vec![FrameStr::from(row.rid.to_string())],
-        output_ids: vec![row.tok.into_iter().collect()],
-        finished_reasons: vec![row.reason.into()],
-        prompt_tokens: vec![row.prompt],
-        completion_tokens: vec![row.comp],
-        cached_tokens: vec![row.cached],
-        output_token_logprobs_val: vec![Vec::new()],
-        output_token_logprobs_idx: vec![Vec::new()],
+        rids,
+        output_ids,
+        finished_reasons,
+        prompt_tokens,
+        completion_tokens,
+        cached_tokens,
+        output_token_logprobs_val: vec![Vec::new(); n],
+        output_token_logprobs_idx: vec![Vec::new(); n],
         engine_index: idx,
         num_running: load.num_running,
         num_waiting: load.num_waiting,
@@ -183,12 +210,16 @@ fn slim_batch(idx: u32, row: Row<'_>, load: PassLoad) -> BatchTokenIDOutSlim {
     }
 }
 
+fn slim_batch(idx: u32, row: Row<'_>, load: PassLoad) -> BatchTokenIDOutSlim {
+    slim_batch_rows(idx, &[row], load)
+}
+
 async fn forward_canned(
     job: Job,
     cfg: Arc<Config>,
     tx: mpsc::Sender<(u64, BatchTokenIDOutSlim)>,
     _guard: InFlight,
-) -> Option<(String, u64)> {
+) {
     let load = PassLoad::default();
     for i in 0..job.max_new {
         if !cfg.gen_delay.is_zero() {
@@ -213,7 +244,7 @@ async fn forward_canned(
             .await
             .is_err()
         {
-            return None;
+            return;
         }
     }
     let done = Row {
@@ -225,17 +256,29 @@ async fn forward_canned(
         cached: 0,
     };
     let _ = tx.send((job.seq, slim_batch(job.idx, done, load))).await;
-    None
 }
 
-async fn forward_realistic(
-    job: Job,
-    mut gen_rx: mpsc::UnboundedReceiver<(GenEvent, PassLoad)>,
-    tx: mpsc::Sender<(u64, BatchTokenIDOutSlim)>,
-    _guard: InFlight,
-) -> Option<(String, u64)> {
-    let mut emitted = 0u32;
-    while let Some((ev, load)) = gen_rx.recv().await {
+struct OwnedRow {
+    seq: u64,
+    rid: String,
+    tok: Option<u32>,
+    reason: &'static str,
+    prompt: u32,
+    comp: u32,
+    cached: u32,
+}
+
+fn build_pass_batch(
+    idx: u32,
+    batch: PassBatch,
+    live: &mut HashMap<String, u64>,
+    realistic_live: &mut HashMap<u64, LiveRealistic>,
+) -> Option<BatchTokenIDOutSlim> {
+    let mut rows: Vec<OwnedRow> = Vec::with_capacity(batch.events.len());
+    for (seq, ev) in batch.events {
+        let Some(entry) = realistic_live.get_mut(&seq) else {
+            continue;
+        };
         match ev {
             GenEvent::Token {
                 token_id,
@@ -243,22 +286,16 @@ async fn forward_realistic(
                 cached_tokens,
                 ..
             } => {
-                emitted = emitted.saturating_add(1);
-                let row = Row {
-                    rid: &job.rid,
+                entry.emitted = entry.emitted.saturating_add(1);
+                rows.push(OwnedRow {
+                    seq,
+                    rid: entry.rid.clone(),
                     tok: Some(token_id),
                     reason: "",
                     prompt: prompt_tokens,
-                    comp: emitted,
+                    comp: entry.emitted,
                     cached: cached_tokens,
-                };
-                if tx
-                    .send((job.seq, slim_batch(job.idx, row, load)))
-                    .await
-                    .is_err()
-                {
-                    return None;
-                }
+                });
             }
             GenEvent::Done {
                 finish_reason,
@@ -267,33 +304,50 @@ async fn forward_realistic(
                 cached_tokens,
                 ..
             } => {
-                if finish_reason == "abort" {
-                    return None;
+                if let Some(entry) = realistic_live.remove(&seq) {
+                    if live.get(&entry.rid) == Some(&seq) {
+                        live.remove(&entry.rid);
+                    }
+                    if finish_reason == "abort" {
+                        continue;
+                    }
+                    // Join a finishing request's final token and finish_reason into one row,
+                    // matching TokenSpeed v0.1.1 generation_output_processor.py:1252-1277.
+                    if let Some(existing) = rows.iter_mut().find(|r| r.seq == seq) {
+                        existing.reason = finish_reason;
+                        existing.prompt = prompt_tokens;
+                        existing.comp = completion_tokens;
+                        existing.cached = cached_tokens;
+                    } else {
+                        rows.push(OwnedRow {
+                            seq,
+                            rid: entry.rid,
+                            tok: None,
+                            reason: finish_reason,
+                            prompt: prompt_tokens,
+                            comp: completion_tokens,
+                            cached: cached_tokens,
+                        });
+                    }
                 }
-                let row = Row {
-                    rid: &job.rid,
-                    tok: None,
-                    reason: finish_reason,
-                    prompt: prompt_tokens,
-                    comp: completion_tokens,
-                    cached: cached_tokens,
-                };
-                let _ = tx.send((job.seq, slim_batch(job.idx, row, load))).await;
-                return None;
             }
         }
     }
-    Some((job.rid, job.seq))
-}
-
-fn live_engine_eof(
-    joined: Result<Option<(String, u64)>, tokio::task::JoinError>,
-    live: &HashMap<String, u64>,
-) -> Option<String> {
-    let Ok(Some((rid, seq))) = joined else {
+    if rows.is_empty() {
         return None;
-    };
-    (live.get(&rid) == Some(&seq)).then_some(rid)
+    }
+    let borrowed: Vec<Row<'_>> = rows
+        .iter()
+        .map(|r| Row {
+            rid: &r.rid,
+            tok: r.tok,
+            reason: r.reason,
+            prompt: r.prompt,
+            comp: r.comp,
+            cached: r.cached,
+        })
+        .collect();
+    Some(slim_batch_rows(idx, &borrowed, batch.pass_load))
 }
 
 fn decode_inbound(idx: u32, frames: &[Bytes]) -> Option<Inbound> {
@@ -343,9 +397,12 @@ fn cancel_live(
     rid: &str,
     live: &mut HashMap<String, u64>,
     inflight: &mut HashMap<String, AbortHandle>,
+    realistic_live: &mut HashMap<u64, LiveRealistic>,
     realistic: Option<&RealisticRank>,
 ) {
-    live.remove(rid);
+    if let Some(seq) = live.remove(rid) {
+        realistic_live.remove(&seq);
+    }
     if let Some(handle) = inflight.remove(rid) {
         handle.abort();
     }
@@ -453,12 +510,21 @@ async fn serve_connected(
     let (mut stopped, mut next_seq, mut dead, mut closed) = (false, 0u64, false, false);
     let (mut forwarders, mut inflight) = (JoinSet::new(), HashMap::<String, AbortHandle>::new());
     let mut live: HashMap<String, u64> = HashMap::new();
-    let realistic = cfg.realistic.then(|| RealisticRank::new(&cfg, name));
+    let mut realistic_live: HashMap<u64, LiveRealistic> = HashMap::new();
+    let (realistic, mut pass_rx) = if cfg.realistic {
+        let (rank, rx) = RealisticRank::new(&cfg, name);
+        (Some(rank), Some(rx))
+    } else {
+        (None, None)
+    };
     let _oracle_guard = realistic.as_ref().map(|r| OracleGuard(r.clone()));
 
     loop {
         if *die_rx.borrow() {
             dead = true;
+            break;
+        }
+        if stopped && realistic.is_some() && realistic_live.is_empty() {
             break;
         }
         tokio::select! {
@@ -476,7 +542,13 @@ async fn serve_connected(
                     Some(Inbound::Add(req)) => {
                         let prompt = u32::try_from(req.input_ids.len()).unwrap_or(u32::MAX);
                         if stopped || req.sampling_params.n != 1 {
-                            cancel_live(&req.rid, &mut live, &mut inflight, realistic.as_ref());
+                            cancel_live(
+                                &req.rid,
+                                &mut live,
+                                &mut inflight,
+                                &mut realistic_live,
+                                realistic.as_ref(),
+                            );
                             let load = realistic
                                 .as_ref()
                                 .map_or_else(PassLoad::default, RealisticRank::current_load);
@@ -500,38 +572,82 @@ async fn serve_connected(
                         next_seq = next_seq.wrapping_add(1);
                         let max_new = req.sampling_params.max_new_tokens.unwrap_or(cfg.output_tokens);
                         if live.contains_key(&rid) || inflight.contains_key(&rid) {
-                            cancel_live(&rid, &mut live, &mut inflight, realistic.as_ref());
+                            cancel_live(
+                                &rid,
+                                &mut live,
+                                &mut inflight,
+                                &mut realistic_live,
+                                realistic.as_ref(),
+                            );
                         }
                         live.insert(rid.clone(), seq);
-                        let job = Job {
-                            idx,
-                            seq,
-                            rid: rid.clone(),
-                            prompt,
-                            max_new,
-                        };
                         let guard = InFlight::enter();
-                        let h = if let Some(rank) = &realistic {
-                            let (gen_tx, gen_rx) = mpsc::unbounded_channel();
-                            rank.submit(rid.clone(), req.input_ids, max_new, gen_tx);
-                            forwarders.spawn(forward_realistic(job, gen_rx, out_tx.clone(), guard))
+                        if let (Some(rank), Some(rx)) = (&realistic, &pass_rx) {
+                            let lease = rank.submit(rid.clone(), req.input_ids, max_new, seq, rx);
+                            realistic_live.insert(
+                                seq,
+                                LiveRealistic {
+                                    rid,
+                                    emitted: 0,
+                                    _lease: lease,
+                                    _guard: guard,
+                                },
+                            );
                         } else {
-                            forwarders.spawn(forward_canned(
+                            let job = Job {
+                                idx,
+                                seq,
+                                rid: rid.clone(),
+                                prompt,
+                                max_new,
+                            };
+                            let h = forwarders.spawn(forward_canned(
                                 job,
                                 Arc::clone(&cfg),
                                 out_tx.clone(),
                                 guard,
-                            ))
-                        };
-                        inflight.insert(rid, h);
+                            ));
+                            inflight.insert(rid, h);
+                        }
                     }
                     Some(Inbound::Abort(rids)) => {
                         for rid in rids {
-                            cancel_live(&rid, &mut live, &mut inflight, realistic.as_ref());
+                            cancel_live(
+                                &rid,
+                                &mut live,
+                                &mut inflight,
+                                &mut realistic_live,
+                                realistic.as_ref(),
+                            );
                         }
                     }
                     None => {}
                 },
+            },
+            pass = async {
+                match pass_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            }, if pass_rx.is_some() => match pass {
+                Some(batch) => {
+                    if let Some(slim) = build_pass_batch(idx, batch, &mut live, &mut realistic_live) {
+                        if !push_batch(idx, &mut output, &counts, &slim).await {
+                            closed = true;
+                            break;
+                        }
+                    }
+                }
+                None => {
+                    if !realistic_live.is_empty() {
+                        tracing::error!(
+                            "zmq tokenspeed {idx}: realistic engine exited with {} live request(s)",
+                            realistic_live.len()
+                        );
+                        dead = true;
+                    }
+                    break;
+                }
             },
             Some((seq, batch)) = out_rx.recv() => {
                 let rid = batch.rids.first().map_or("", FrameStr::as_str);
@@ -545,16 +661,9 @@ async fn serve_connected(
                     }
                 }
             }
-            joined = forwarders.join_next(), if stopped || !forwarders.is_empty() => match joined {
-                None => break,
-                Some(res) => {
-                    if let Some(rid) = live_engine_eof(res, &live) {
-                        tracing::error!(
-                            "zmq tokenspeed {idx}: realistic engine exited with live request {rid}"
-                        );
-                        dead = true;
-                        break;
-                    }
+            joined = forwarders.join_next(), if realistic.is_none() && (stopped || !forwarders.is_empty()) => {
+                if joined.is_none() {
+                    break;
                 }
             }
         }
@@ -566,8 +675,10 @@ async fn serve_connected(
     if dead {
         forwarders.abort_all();
         while forwarders.join_next().await.is_some() {}
+        realistic_live.clear();
+        drop(pass_rx);
         if let Some(rank) = &realistic {
-            for rid in inflight.drain().map(|(id, _)| id) {
+            for rid in live.drain().map(|(id, _)| id) {
                 rank.abort(&rid);
             }
             rank.retire();
@@ -596,14 +707,17 @@ async fn serve_connected(
                 }
             }
         }
+        drop(pass_rx);
         if let Some(rank) = &realistic {
             rank.retire();
         }
         tokio::time::sleep(OUTPUT_LINGER).await;
     } else {
         forwarders.abort_all();
+        realistic_live.clear();
+        drop(pass_rx);
         if let Some(rank) = &realistic {
-            for rid in inflight.drain().map(|(id, _)| id) {
+            for rid in live.drain().map(|(id, _)| id) {
                 rank.abort(&rid);
             }
             rank.retire();
@@ -652,117 +766,220 @@ mod tests {
             realistic: true,
             ..Config::default()
         };
-        let rank = RealisticRank::new(&cfg, "zmq:unit-abort");
+        let (rank, _pass_rx) = RealisticRank::new(&cfg, "zmq:unit-abort");
         rank.engine.pause();
 
-        let (gen_tx, mut gen_rx) = mpsc::unbounded_channel();
-        rank.submit("queued".into(), vec![1, 2, 3], 4, gen_tx);
-        let mut forwarders = JoinSet::new();
-        let handle = forwarders.spawn(async move { while gen_rx.recv().await.is_some() {} });
+        let lease = rank.submit("queued".into(), vec![1, 2, 3], 4, 1, &_pass_rx);
         let mut live = HashMap::from([("queued".to_string(), 1u64)]);
-        let mut inflight = HashMap::from([("queued".to_string(), handle)]);
+        let mut inflight = HashMap::new();
+        let mut realistic_live = HashMap::from([(
+            1u64,
+            LiveRealistic {
+                rid: "queued".into(),
+                emitted: 0,
+                _lease: lease,
+                _guard: InFlight::enter(),
+            },
+        )]);
 
         let _ = rank.engine.reset_prefix_cache(false).await;
         assert_eq!(rank.engine.in_flight(), 1);
 
-        cancel_live("queued", &mut live, &mut inflight, Some(&rank));
-        while forwarders.join_next().await.is_some() {}
+        cancel_live(
+            "queued",
+            &mut live,
+            &mut inflight,
+            &mut realistic_live,
+            Some(&rank),
+        );
         let _ = rank.engine.reset_prefix_cache(false).await;
 
+        assert!(live.is_empty() && realistic_live.is_empty());
         assert_eq!(rank.engine.in_flight(), 0);
         assert_eq!(rank.engine.load().num_waiting_reqs, 0);
         rank.retire();
     }
 
-    #[tokio::test]
-    async fn forward_realistic_signals_premature_eof_for_live_request_only() {
-        let cfg = Config {
-            realistic: true,
-            ..Config::default()
-        };
-        let rank = RealisticRank::new(&cfg, "zmq:unit-eof");
-        let (out_tx, mut out_rx) = mpsc::channel(4);
-
-        let (gen_tx, gen_rx) = mpsc::unbounded_channel();
-        drop(gen_tx);
-        let eof_job = Job {
-            idx: 1,
-            seq: 7,
-            rid: "stranded".into(),
-            prompt: 4,
-            max_new: 2,
-        };
-        let res = forward_realistic(eof_job, gen_rx, out_tx.clone(), InFlight::enter()).await;
-        assert_eq!(res, Some(("stranded".into(), 7)));
-        let live = HashMap::from([("stranded".to_string(), 7u64)]);
-        assert_eq!(
-            live_engine_eof(Ok(res.clone()), &live),
-            Some("stranded".into())
-        );
-        let superseded = HashMap::from([("stranded".to_string(), 8u64)]);
-        assert_eq!(live_engine_eof(Ok(res), &superseded), None);
-
-        let (done_tx, done_rx) = mpsc::unbounded_channel();
-        let expected_load = PassLoad {
-            num_running: 2,
+    #[test]
+    fn build_pass_batch_joins_finishing_rows_skips_dropped_and_drops_abort_done() {
+        let mut live = HashMap::from([
+            ("fin".to_string(), 1u64),
+            ("cont".to_string(), 2u64),
+            ("zero".to_string(), 3u64),
+            ("aborted".to_string(), 4u64),
+        ]);
+        let dummy_lease = PassLease::dummy_for_test;
+        let mut realistic_live = HashMap::from([
+            (
+                1u64,
+                LiveRealistic {
+                    rid: "fin".into(),
+                    emitted: 0,
+                    _lease: dummy_lease(),
+                    _guard: InFlight::enter(),
+                },
+            ),
+            (
+                2u64,
+                LiveRealistic {
+                    rid: "cont".into(),
+                    emitted: 1,
+                    _lease: dummy_lease(),
+                    _guard: InFlight::enter(),
+                },
+            ),
+            (
+                3u64,
+                LiveRealistic {
+                    rid: "zero".into(),
+                    emitted: 0,
+                    _lease: dummy_lease(),
+                    _guard: InFlight::enter(),
+                },
+            ),
+            (
+                4u64,
+                LiveRealistic {
+                    rid: "aborted".into(),
+                    emitted: 0,
+                    _lease: dummy_lease(),
+                    _guard: InFlight::enter(),
+                },
+            ),
+        ]);
+        let load = PassLoad {
+            num_running: 3,
             num_waiting: 1,
             kv_active_pages: 5,
             kv_total_pages: 64,
         };
-        let _ = done_tx.send((
-            GenEvent::Done {
-                finish_reason: "length",
-                prompt_tokens: 4,
-                completion_tokens: 0,
-                cached_tokens: 0,
-                scheduling: Vec::new(),
-            },
-            expected_load,
-        ));
-        drop(done_tx);
-        let ok_job = Job {
-            idx: 1,
-            seq: 9,
-            rid: "finished".into(),
-            prompt: 4,
-            max_new: 0,
+        let batch = PassBatch {
+            events: vec![
+                // Dropped/stale seq 99 is skipped silently.
+                (
+                    99,
+                    GenEvent::Token {
+                        token_id: 999,
+                        prompt_tokens: 4,
+                        cached_tokens: 0,
+                        scheduling: Vec::new(),
+                    },
+                ),
+                (
+                    1,
+                    GenEvent::Token {
+                        token_id: 101,
+                        prompt_tokens: 4,
+                        cached_tokens: 0,
+                        scheduling: Vec::new(),
+                    },
+                ),
+                (
+                    2,
+                    GenEvent::Token {
+                        token_id: 202,
+                        prompt_tokens: 6,
+                        cached_tokens: 2,
+                        scheduling: Vec::new(),
+                    },
+                ),
+                (
+                    1,
+                    GenEvent::Done {
+                        finish_reason: "length",
+                        prompt_tokens: 4,
+                        completion_tokens: 1,
+                        cached_tokens: 0,
+                        scheduling: Vec::new(),
+                    },
+                ),
+                (
+                    3,
+                    GenEvent::Done {
+                        finish_reason: "length",
+                        prompt_tokens: 5,
+                        completion_tokens: 0,
+                        cached_tokens: 0,
+                        scheduling: Vec::new(),
+                    },
+                ),
+                (
+                    4,
+                    GenEvent::Done {
+                        finish_reason: "abort",
+                        prompt_tokens: 4,
+                        completion_tokens: 1,
+                        cached_tokens: 0,
+                        scheduling: Vec::new(),
+                    },
+                ),
+            ],
+            pass_load: load,
         };
-        let done_res = forward_realistic(ok_job, done_rx, out_tx.clone(), InFlight::enter()).await;
-        assert_eq!(done_res, None);
-        let (_, batch) = out_rx.recv().await.expect("done batch");
+
+        let slim = build_pass_batch(7, batch, &mut live, &mut realistic_live)
+            .expect("live pass must emit one batch");
+        assert_eq!(slim.engine_index, 7);
         assert_eq!(
             (
-                batch.num_running,
-                batch.num_waiting,
-                batch.kv_active_pages,
-                batch.kv_total_pages,
+                slim.num_running,
+                slim.num_waiting,
+                slim.kv_active_pages,
+                slim.kv_total_pages,
             ),
-            (2, 1, 5, 64)
+            (3, 1, 5, 64)
         );
+        let rids: Vec<&str> = slim.rids.iter().map(FrameStr::as_str).collect();
+        assert_eq!(rids, vec!["fin", "cont", "zero"]);
+        assert_eq!(slim.output_ids, vec![vec![101], vec![202], vec![]]);
+        assert_eq!(slim.finished_reasons, vec!["length", "", "length"]);
+        assert_eq!(slim.prompt_tokens, vec![4, 6, 5]);
+        assert_eq!(slim.completion_tokens, vec![1, 2, 0]);
+        assert_eq!(slim.cached_tokens, vec![0, 2, 0]);
+        assert!(live.contains_key("cont") && live.len() == 1);
+        assert!(realistic_live.contains_key(&2) && realistic_live.len() == 1);
 
-        let (abort_tx, abort_rx) = mpsc::unbounded_channel();
-        let _ = abort_tx.send((
-            GenEvent::Done {
-                finish_reason: "abort",
-                prompt_tokens: 4,
-                completion_tokens: 1,
-                cached_tokens: 0,
-                scheduling: Vec::new(),
-            },
-            expected_load,
-        ));
-        drop(abort_tx);
-        let abort_job = Job {
-            idx: 1,
-            seq: 10,
-            rid: "aborted".into(),
-            prompt: 4,
-            max_new: 4,
+        // Pass whose events all belong to dropped requests sends nothing.
+        let dropped_only = PassBatch {
+            events: vec![(
+                99,
+                GenEvent::Token {
+                    token_id: 1,
+                    prompt_tokens: 4,
+                    cached_tokens: 0,
+                    scheduling: Vec::new(),
+                },
+            )],
+            pass_load: load,
         };
-        let abort_res = forward_realistic(abort_job, abort_rx, out_tx, InFlight::enter()).await;
-        assert_eq!(abort_res, None);
-        assert!(out_rx.try_recv().is_err());
-        rank.retire();
+        assert!(build_pass_batch(7, dropped_only, &mut live, &mut realistic_live).is_none());
+
+        // Pass containing only an abort Done sends nothing.
+        live.insert("ab2".into(), 5);
+        realistic_live.insert(
+            5,
+            LiveRealistic {
+                rid: "ab2".into(),
+                emitted: 0,
+                _lease: dummy_lease(),
+                _guard: InFlight::enter(),
+            },
+        );
+        let abort_only = PassBatch {
+            events: vec![(
+                5,
+                GenEvent::Done {
+                    finish_reason: "abort",
+                    prompt_tokens: 4,
+                    completion_tokens: 0,
+                    cached_tokens: 0,
+                    scheduling: Vec::new(),
+                },
+            )],
+            pass_load: load,
+        };
+        assert!(build_pass_batch(7, abort_only, &mut live, &mut realistic_live).is_none());
+        assert!(!live.contains_key("ab2") && !realistic_live.contains_key(&5));
     }
 
     #[tokio::test]
@@ -1054,44 +1271,93 @@ mod tests {
             .expect("rank1 join");
     }
 
-    #[tokio::test]
-    async fn paused_engine_same_pass_shared_prefix_waiter_preemption_and_clamp_wire_loads() {
-        use std::time::Duration;
+    use engine_zmq_client::protocol::tokenspeed::output::SlimOutputLayout;
+    use tokio::sync::oneshot;
 
-        use engine_zmq_client::{
-            connect_handshake,
-            protocol::{
-                tokenspeed::{
-                    output::SlimOutputLayout, request::TokenizedGenerateReqInput,
-                    sampling::SamplingParams as TokenSpeedSamplingParams, TokenSpeedProtocol,
-                },
-                EngineProtocol,
-            },
-            transport::send_message,
+    const WIRE_BOUND: std::time::Duration = std::time::Duration::from_secs(15);
+
+    struct WireTestRank {
+        _dir: tempfile::TempDir,
+        t: engine_zmq_client::transport::ConnectedTransport,
+        eid: EngineId,
+        layout: SlimOutputLayout,
+        engine: crate::engine::Engine,
+        stop_tx: oneshot::Sender<()>,
+        rank: tokio::task::JoinHandle<()>,
+    }
+
+    fn ts_test_req(rid: &str, ids: Vec<u32>, max_new: u32) -> TokenizedGenerateReqInput {
+        use engine_zmq_client::protocol::tokenspeed::sampling::SamplingParams;
+        let mut sp = SamplingParams {
+            max_new_tokens: Some(max_new),
+            ..SamplingParams::default()
         };
-        use tempfile::TempDir;
-        use tokio::{sync::oneshot, time::timeout};
-        use zeromq::SocketRecv;
-
-        const BOUND: Duration = Duration::from_secs(15);
-
-        fn ts_req(rid: &str, ids: Vec<u32>, max_new: u32) -> TokenizedGenerateReqInput {
-            let mut sp = TokenSpeedSamplingParams {
-                max_new_tokens: Some(max_new),
-                ..TokenSpeedSamplingParams::default()
-            };
-            sp.normalize();
-            TokenizedGenerateReqInput {
-                rid: rid.into(),
-                input_ids: ids,
-                sampling_params: sp,
-                stream: true,
-                ..TokenizedGenerateReqInput::default()
-            }
+        sp.normalize();
+        TokenizedGenerateReqInput {
+            rid: rid.into(),
+            input_ids: ids,
+            sampling_params: sp,
+            stream: true,
+            ..TokenizedGenerateReqInput::default()
         }
+    }
 
-        async fn wait_oracle_engine(name: &str) -> crate::engine::Engine {
-            timeout(BOUND, async {
+    fn wire_test_cfg(
+        idx: u32,
+        max_running: usize,
+        kv_pages: u64,
+        prefix_cache: bool,
+    ) -> Arc<Config> {
+        Arc::new(Config {
+            realistic: true,
+            zmq_wire: crate::config::ZmqWire::TokenSpeed,
+            zmq_count: 1,
+            zmq_start_index: idx,
+            context_length: 4096,
+            output_tokens: 4,
+            model_id: "mock-ts-pass-load".into(),
+            engine: crate::engine::EngineParams {
+                block_size: 16,
+                kv_capacity_tokens: 16 * kv_pages,
+                max_running,
+                max_batched_tokens: 256,
+                prefix_cache,
+                pass_time_scale: 0.05,
+                global_l3_blocks: 0,
+                ..crate::engine::EngineParams::default()
+            },
+            ..Config::default()
+        })
+    }
+
+    impl WireTestRank {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test helper spawns one rank and awaits it in stop()"
+        )]
+        async fn start(idx: u32, cfg: Arc<Config>) -> Self {
+            use engine_zmq_client::{
+                connect_handshake, protocol::tokenspeed::output::SlimOutputLayout,
+            };
+            use tokio::{sync::oneshot, time::timeout};
+
+            let dir = tempfile::TempDir::new().expect("tempdir");
+            let ep = |n: &str| format!("ipc://{}", dir.path().join(n).display());
+            let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+            let (stop_tx, stop_rx) = oneshot::channel::<()>();
+            let rank = tokio::spawn(run_rank_until(cfg, hs.clone(), idx, None, async move {
+                let _ = stop_rx.await;
+            }));
+            let t = timeout(
+                WIRE_BOUND,
+                connect_handshake(&hs, 1, &inp, &out, WIRE_BOUND),
+            )
+            .await
+            .expect("hs timeout")
+            .expect("hs ok");
+            let eid = t.engines[0].engine_id.clone();
+            let name = format!("zmq:{idx}");
+            let engine = timeout(WIRE_BOUND, async {
                 loop {
                     if let Some(e) = crate::engine::oracle_only_engines()
                         .into_iter()
@@ -1103,14 +1369,60 @@ mod tests {
                 }
             })
             .await
-            .expect("oracle-only engine registered")
+            .expect("oracle-only engine registered");
+            Self {
+                _dir: dir,
+                t,
+                eid,
+                layout: SlimOutputLayout::default(),
+                engine,
+                stop_tx,
+                rank,
+            }
         }
 
-        async fn wait_in_flight(engine: &crate::engine::Engine, want: usize) {
-            timeout(BOUND, async {
+        async fn add(&mut self, rid: &str, ids: Vec<u32>, max_new: u32) {
+            use engine_zmq_client::{
+                protocol::{tokenspeed::TokenSpeedProtocol, EngineProtocol},
+                transport::send_message,
+            };
+            let (p, a) =
+                TokenSpeedProtocol::encode_add(&ts_test_req(rid, ids, max_new), &self.layout)
+                    .expect("encode add");
+            send_message(
+                &mut self.t.input_send,
+                &self.eid,
+                TokenSpeedProtocol::add_frame(),
+                Bytes::from(p),
+                a,
+            )
+            .await
+            .expect("send add");
+        }
+
+        async fn abort(&mut self, rid: &str) {
+            use engine_zmq_client::{
+                protocol::{tokenspeed::TokenSpeedProtocol, EngineProtocol},
+                transport::send_message,
+            };
+            let p = TokenSpeedProtocol::encode_abort(rid).expect("encode abort");
+            send_message(
+                &mut self.t.input_send,
+                &self.eid,
+                TokenSpeedProtocol::abort_frame(),
+                Bytes::from(p),
+                Vec::new(),
+            )
+            .await
+            .expect("send abort");
+        }
+
+        async fn wait_in_flight(&self, want: usize) {
+            use tokio::time::timeout;
+            timeout(WIRE_BOUND, async {
                 loop {
-                    let _ = engine.reset_prefix_cache(false).await;
-                    if engine.in_flight() == want {
+                    let _ = self.engine.reset_prefix_cache(false).await;
+                    if self.engine.in_flight() == want {
                         return;
                     }
                     tokio::task::yield_now().await;
@@ -1120,465 +1432,521 @@ mod tests {
             .expect("engine in_flight fence");
         }
 
-        fn raw_tail(msg: &[Bytes]) -> (String, u32, String, (u64, u64, u64, u64)) {
+        async fn recv_raw_batch(
+            &mut self,
+        ) -> (Vec<(String, usize, u32, String)>, (u64, u64, u64, u64)) {
+            use tokio::time::timeout;
+            use zeromq::SocketRecv;
+            let msg = timeout(WIRE_BOUND, self.t.output_socket.recv())
+                .await
+                .expect("recv timeout")
+                .expect("recv ok")
+                .into_vec();
             let raw: rmpv::Value = rmp_serde::from_slice(&msg[0]).expect("raw msgpack");
             let arr = raw.as_array().expect("positional array");
-            let rid = arr[1].as_array().expect("rids")[0]
-                .as_str()
-                .expect("rid")
-                .to_string();
-            let reason = arr[3].as_array().expect("reasons")[0]
-                .as_str()
-                .expect("reason")
-                .to_string();
-            let comp = arr[5].as_array().expect("comps")[0].as_u64().expect("comp") as u32;
+            let rids = arr[1].as_array().expect("rids");
+            let out_ids = arr[2].as_array().expect("output_ids");
+            let reasons = arr[3].as_array().expect("reasons");
+            let comps = arr[5].as_array().expect("comps");
+            let rows = (0..rids.len())
+                .map(|i| {
+                    (
+                        rids[i].as_str().expect("rid").to_string(),
+                        out_ids[i].as_array().expect("toks").len(),
+                        comps[i].as_u64().expect("comp") as u32,
+                        reasons[i].as_str().expect("reason").to_string(),
+                    )
+                })
+                .collect();
             let tail = (
                 arr[10].as_u64().expect("num_running"),
                 arr[11].as_u64().expect("num_waiting"),
                 arr[12].as_u64().expect("kv_active_pages"),
                 arr[13].as_u64().expect("kv_total_pages"),
             );
-            (rid, comp, reason, tail)
+            (rows, tail)
         }
 
-        let make_cfg = |idx: u32, max_running: usize, kv_pages: u64, prefix_cache: bool| {
-            Arc::new(Config {
+        async fn stop(self) {
+            use tokio::time::timeout;
+            let _ = self.stop_tx.send(());
+            timeout(WIRE_BOUND, self.rank)
+                .await
+                .expect("rank stop")
+                .expect("rank join");
+        }
+    }
+
+    #[tokio::test]
+    async fn paused_wire_shared_prefix_multi_finish_packs_one_message_per_pass() {
+        let mut r = WireTestRank::start(300, wire_test_cfg(300, 2, 64, true)).await;
+        r.engine.pause();
+        let mut pa: Vec<u32> = (1..=16).collect();
+        pa.extend(101..=114);
+        let mut pb: Vec<u32> = (1..=16).collect();
+        pb.extend(201..=214);
+        r.add("sp-a", pa, 2).await;
+        r.add("sp-b", pb, 2).await;
+        r.wait_in_flight(2).await;
+        r.engine.resume();
+
+        let (rows1, tail1) = r.recv_raw_batch().await;
+        assert_eq!(tail1, (2, 0, 3, 64));
+        assert_eq!(
+            rows1,
+            vec![
+                ("sp-a".into(), 1, 1, String::new()),
+                ("sp-b".into(), 1, 1, String::new()),
+            ]
+        );
+        let (rows2, tail2) = r.recv_raw_batch().await;
+        assert_eq!(tail2, (2, 0, 3, 64));
+        assert_eq!(
+            rows2,
+            vec![
+                ("sp-a".into(), 1, 2, "length".into()),
+                ("sp-b".into(), 1, 2, "length".into()),
+            ]
+        );
+        r.stop().await;
+    }
+
+    #[tokio::test]
+    async fn paused_wire_finish_with_queued_waiter_reports_waiting_then_zero() {
+        let mut r = WireTestRank::start(301, wire_test_cfg(301, 1, 64, false)).await;
+        r.engine.pause();
+        r.add("w-a", (1..=14).collect(), 1).await;
+        r.wait_in_flight(1).await;
+        r.add("w-b", (101..=114).collect(), 1).await;
+        r.wait_in_flight(2).await;
+        r.engine.resume();
+
+        let (rows1, tail1) = r.recv_raw_batch().await;
+        assert_eq!(rows1, vec![("w-a".into(), 1, 1, "length".into())]);
+        assert_eq!(tail1, (1, 1, 1, 64));
+        let (rows2, tail2) = r.recv_raw_batch().await;
+        assert_eq!(rows2, vec![("w-b".into(), 1, 1, "length".into())]);
+        assert_eq!(tail2, (1, 0, 1, 64));
+        r.stop().await;
+    }
+
+    #[tokio::test]
+    async fn paused_wire_preemption_reports_evicted_waiter_per_pass() {
+        let mut r = WireTestRank::start(302, wire_test_cfg(302, 2, 2, false)).await;
+        r.engine.pause();
+        r.add("p-a", (1..=14).collect(), 3).await;
+        r.wait_in_flight(1).await;
+        r.add("p-b", (101..=114).collect(), 3).await;
+        r.wait_in_flight(2).await;
+        r.engine.resume();
+
+        // Passes 1 & 2: both run in one 2-row message -> (2, 0, 2, 2).
+        let (rows1, tail1) = r.recv_raw_batch().await;
+        assert_eq!(tail1, (2, 0, 2, 2));
+        assert_eq!(
+            rows1,
+            vec![
+                ("p-a".into(), 1, 1, String::new()),
+                ("p-b".into(), 1, 1, String::new()),
+            ]
+        );
+        let (rows2, tail2) = r.recv_raw_batch().await;
+        assert_eq!(tail2, (2, 0, 2, 2));
+        assert_eq!(
+            rows2,
+            vec![
+                ("p-a".into(), 1, 2, String::new()),
+                ("p-b".into(), 1, 2, String::new()),
+            ]
+        );
+        // Pass 3: p-a grows to 17 tokens, preempts p-b, and finishes -> (1, 1, 2, 2).
+        let (rows3, tail3) = r.recv_raw_batch().await;
+        assert_eq!(rows3, vec![("p-a".into(), 1, 3, "length".into())]);
+        assert_eq!(tail3, (1, 1, 2, 2));
+        // Pass 4: p-b resumes and finishes alone -> (1, 0, 2, 2).
+        let (rows4, tail4) = r.recv_raw_batch().await;
+        assert_eq!(rows4, vec![("p-b".into(), 1, 3, "length".into())]);
+        assert_eq!(tail4, (1, 0, 2, 2));
+        r.stop().await;
+    }
+
+    #[tokio::test]
+    async fn paused_wire_force_reserve_clamps_active_pages_to_total() {
+        let mut r = WireTestRank::start(303, wire_test_cfg(303, 1, 1, false)).await;
+        r.add("clamp", (1..=14).collect(), 3).await;
+        let mut passes = Vec::new();
+        for _ in 0..3 {
+            passes.push(r.recv_raw_batch().await);
+        }
+        assert_eq!(
+            passes,
+            vec![
+                (vec![("clamp".into(), 1, 1, String::new())], (1, 0, 1, 1)),
+                (vec![("clamp".into(), 1, 2, String::new())], (1, 0, 1, 1)),
+                (vec![("clamp".into(), 1, 3, "length".into())], (1, 0, 1, 1)),
+            ]
+        );
+        r.stop().await;
+    }
+
+    #[tokio::test]
+    async fn paused_wire_running_abort_is_silent_and_frees_peer_load() {
+        let mut r = WireTestRank::start(304, wire_test_cfg(304, 2, 64, false)).await;
+        r.engine.pause();
+        r.add("ab-a", (1..=14).collect(), 50_000).await;
+        r.add("ab-b", (101..=114).collect(), 2).await;
+        r.wait_in_flight(2).await;
+        r.engine.resume();
+
+        let mut rows_b = Vec::new();
+        while rows_b.len() < 2 {
+            let (rows, tail) = r.recv_raw_batch().await;
+            if let Some((_, toks, comp, reason)) = rows.into_iter().find(|(id, ..)| id == "ab-b") {
+                rows_b.push((toks, comp, reason, tail));
+            }
+        }
+        assert_eq!(
+            rows_b,
+            vec![
+                (1, 1, String::new(), (2, 0, 2, 64)),
+                (1, 2, "length".into(), (2, 0, 2, 64)),
+            ]
+        );
+
+        r.engine.pause();
+        r.add("ab-c", (201..=214).collect(), 2).await;
+        r.wait_in_flight(2).await;
+        r.abort("ab-a").await;
+        r.wait_in_flight(1).await;
+        r.engine.resume();
+
+        let mut rows_c = Vec::new();
+        while rows_c.len() < 2 {
+            let (rows, tail) = r.recv_raw_batch().await;
+            for (rid, toks, comp, reason) in rows {
+                assert_ne!(
+                    reason, "abort",
+                    "client Abort on TokenSpeed must emit no abort row (got rid={rid})"
+                );
+                if rid == "ab-c" {
+                    rows_c.push((toks, comp, reason, tail));
+                }
+            }
+        }
+        assert_eq!(
+            rows_c,
+            vec![
+                (1, 1, String::new(), (1, 0, 1, 64)),
+                (1, 2, "length".into(), (1, 0, 1, 64)),
+            ]
+        );
+        r.stop().await;
+    }
+
+    #[tokio::test]
+    async fn tokenspeed_client_reconciles_simultaneous_finishes_and_silent_aborts() {
+        use std::time::Duration;
+
+        use engine_zmq_client::{connect_handshake, connector::IdleAging, TokenSpeedClient};
+        use futures::StreamExt;
+        use tokio::{sync::oneshot, time::timeout};
+
+        async fn start_client_rank(
+            idx: u32,
+            decode_base_ms: f64,
+        ) -> (
+            tempfile::TempDir,
+            TokenSpeedClient,
+            EngineId,
+            crate::engine::Engine,
+            oneshot::Sender<()>,
+            tokio::task::JoinHandle<()>,
+        ) {
+            let dir = tempfile::TempDir::new().expect("tempdir");
+            let ep = |n: &str| format!("ipc://{}", dir.path().join(n).display());
+            let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+            let cfg = Arc::new(Config {
                 realistic: true,
                 zmq_wire: crate::config::ZmqWire::TokenSpeed,
                 zmq_count: 1,
                 zmq_start_index: idx,
                 context_length: 4096,
                 output_tokens: 4,
-                model_id: "mock-ts-pass-load".into(),
+                model_id: "mock-ts-reconcile".into(),
                 engine: crate::engine::EngineParams {
                     block_size: 16,
-                    kv_capacity_tokens: 16 * kv_pages,
-                    max_running,
+                    kv_capacity_tokens: 16 * 64,
+                    max_running: 4,
                     max_batched_tokens: 256,
-                    prefix_cache,
-                    pass_time_scale: 0.05,
-                    global_l3_blocks: 0,
+                    timing: crate::engine::TimingModel::Linear {
+                        prefill_tps: 1e9,
+                        decode_base_ms,
+                        decode_per_req_ms: 0.0,
+                    },
                     ..crate::engine::EngineParams::default()
                 },
                 ..Config::default()
-            })
-        };
-
-        // 1. Same-pass shared-prefix multi-finish: two requests sharing a 16-token block
-        //    finish together and both report (running=2, waiting=0, active=3, total=64).
-        {
-            let dir = TempDir::new().expect("tempdir 1");
-            let ep = |n: &str| format!("ipc://{}", dir.path().join(n).display());
-            let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
-            let idx = 300u32;
+            });
             let (stop_tx, stop_rx) = oneshot::channel::<()>();
             #[expect(
                 clippy::disallowed_methods,
-                reason = "test spawns one rank and awaits it before returning"
+                reason = "test spawns one rank per case and awaits it before returning"
             )]
-            let rank = tokio::spawn(run_rank_until(
-                make_cfg(idx, 2, 64, true),
-                hs.clone(),
-                idx,
-                None,
-                async move {
-                    let _ = stop_rx.await;
-                },
-            ));
-            let mut t = timeout(BOUND, connect_handshake(&hs, 1, &inp, &out, BOUND))
-                .await
-                .expect("hs1")
-                .expect("hs1 ok");
-            let eid = t.engines[0].engine_id.clone();
-            let layout = SlimOutputLayout::default();
-            let engine = wait_oracle_engine(&format!("zmq:{idx}")).await;
-            engine.pause();
+            let rank = tokio::spawn(run_rank_until(cfg, hs.clone(), idx, None, async move {
+                let _ = stop_rx.await;
+            }));
+            let transport = timeout(
+                WIRE_BOUND,
+                connect_handshake(&hs, 1, &inp, &out, WIRE_BOUND),
+            )
+            .await
+            .expect("hs timeout")
+            .expect("hs ok");
+            let eid = transport.engines[0].engine_id.clone();
+            let client = TokenSpeedClient::new(transport);
+            let name = format!("zmq:{idx}");
+            let engine = timeout(WIRE_BOUND, async {
+                loop {
+                    if let Some(e) = crate::engine::oracle_only_engines()
+                        .into_iter()
+                        .find(|e| e.name() == name)
+                    {
+                        return e;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("oracle engine");
+            (dir, client, eid, engine, stop_tx, rank)
+        }
 
-            let mut pa: Vec<u32> = (1..=16).collect();
-            pa.extend(101..=114);
-            let mut pb: Vec<u32> = (1..=16).collect();
-            pb.extend(201..=214);
-            for (rid, prompt) in [("sp-a", pa), ("sp-b", pb)] {
-                let (p, a) =
-                    TokenSpeedProtocol::encode_add(&ts_req(rid, prompt, 2), &layout).expect("enc");
-                send_message(
-                    &mut t.input_send,
-                    &eid,
-                    TokenSpeedProtocol::add_frame(),
-                    Bytes::from(p),
-                    a,
-                )
+        async fn fence_in_flight(engine: &crate::engine::Engine, want: usize) {
+            timeout(WIRE_BOUND, async {
+                loop {
+                    let _ = engine.reset_prefix_cache(false).await;
+                    if engine.in_flight() == want {
+                        return;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("in_flight fence");
+        }
+
+        // Case 1 (a): two requests finish in the same pass (no prior abort).
+        {
+            let idx = 305u32;
+            let (_dir, client, _eid, engine, stop_tx, rank) = start_client_rank(idx, 5.0).await;
+            engine.pause();
+            let mut s1 = client
+                .submit(ts_test_req("a1", vec![1, 2, 3, 4], 1))
                 .await
-                .expect("send");
+                .expect("a1");
+            let mut s2 = client
+                .submit(ts_test_req("a2", vec![5, 6, 7, 8], 1))
+                .await
+                .expect("a2");
+            fence_in_flight(&engine, 2).await;
+            engine.resume();
+            while let Some(item) = timeout(WIRE_BOUND, s1.next()).await.expect("a1 next") {
+                item.expect("a1 ok");
             }
-            wait_in_flight(&engine, 2).await;
-            engine.resume();
-
-            let mut finished = 0usize;
-            timeout(BOUND, async {
-                while finished < 2 {
-                    let msg = t.output_socket.recv().await.expect("recv").into_vec();
-                    let (_rid, _comp, reason, tail) = raw_tail(&msg);
-                    assert_eq!(tail, (2, 0, 3, 64));
-                    if reason == "length" {
-                        finished += 1;
-                    }
-                }
-            })
-            .await
-            .expect("shared-prefix drain");
-            let _ = stop_tx.send(());
-            timeout(BOUND, rank).await.expect("stop").expect("join");
-        }
-
-        // 2. Same-pass finish with queued waiter (max_running = 1): A reports (1, 1, 1, 64) on
-        //    both its token and terminal rows; B admitted next pass reports (1, 0, 1, 64).
-        {
-            let dir = TempDir::new().expect("tempdir 2");
-            let ep = |n: &str| format!("ipc://{}", dir.path().join(n).display());
-            let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
-            let idx = 301u32;
-            let (stop_tx, stop_rx) = oneshot::channel::<()>();
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "test spawns one rank and awaits it before returning"
-            )]
-            let rank = tokio::spawn(run_rank_until(
-                make_cfg(idx, 1, 64, false),
-                hs.clone(),
-                idx,
-                None,
-                async move {
-                    let _ = stop_rx.await;
-                },
-            ));
-            let mut t = timeout(BOUND, connect_handshake(&hs, 1, &inp, &out, BOUND))
-                .await
-                .expect("hs2")
-                .expect("hs2 ok");
-            let eid = t.engines[0].engine_id.clone();
-            let layout = SlimOutputLayout::default();
-            let engine = wait_oracle_engine(&format!("zmq:{idx}")).await;
-            engine.pause();
-
-            let (pa, aa) =
-                TokenSpeedProtocol::encode_add(&ts_req("w-a", (1..=14).collect(), 1), &layout)
-                    .expect("enc a");
-            send_message(
-                &mut t.input_send,
-                &eid,
-                TokenSpeedProtocol::add_frame(),
-                Bytes::from(pa),
-                aa,
-            )
-            .await
-            .expect("send a");
-            wait_in_flight(&engine, 1).await;
-
-            let (pb, ab) =
-                TokenSpeedProtocol::encode_add(&ts_req("w-b", (101..=114).collect(), 1), &layout)
-                    .expect("enc b");
-            send_message(
-                &mut t.input_send,
-                &eid,
-                TokenSpeedProtocol::add_frame(),
-                Bytes::from(pb),
-                ab,
-            )
-            .await
-            .expect("send b");
-            wait_in_flight(&engine, 2).await;
-            engine.resume();
-
-            let (mut rows_a, mut rows_b) = (Vec::new(), Vec::new());
-            timeout(BOUND, async {
-                while rows_a.len() < 2 || rows_b.len() < 2 {
-                    let msg = t.output_socket.recv().await.expect("recv").into_vec();
-                    let (rid, _comp, _reason, tail) = raw_tail(&msg);
-                    if rid == "w-a" {
-                        rows_a.push(tail);
-                    } else {
-                        assert_eq!(rid, "w-b");
-                        rows_b.push(tail);
-                    }
-                }
-            })
-            .await
-            .expect("waiter drain");
-            assert_eq!(rows_a, vec![(1, 1, 1, 64), (1, 1, 1, 64)]);
-            assert_eq!(rows_b, vec![(1, 0, 1, 64), (1, 0, 1, 64)]);
-            let _ = stop_tx.send(());
-            timeout(BOUND, rank).await.expect("stop").expect("join");
-        }
-
-        // 3. Preemption (max_running = 2, kv_pages = 2) + single-request force_reserve clamp
-        //    (max_running = 1, kv_pages = 1) over ZMQ.
-        {
-            let dir = TempDir::new().expect("tempdir 3");
-            let ep = |n: &str| format!("ipc://{}", dir.path().join(n).display());
-            let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
-            let idx = 302u32;
-            let (stop_tx, stop_rx) = oneshot::channel::<()>();
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "test spawns one rank and awaits it before returning"
-            )]
-            let rank = tokio::spawn(run_rank_until(
-                make_cfg(idx, 2, 2, false),
-                hs.clone(),
-                idx,
-                None,
-                async move {
-                    let _ = stop_rx.await;
-                },
-            ));
-            let mut t = timeout(BOUND, connect_handshake(&hs, 1, &inp, &out, BOUND))
-                .await
-                .expect("hs3")
-                .expect("hs3 ok");
-            let eid = t.engines[0].engine_id.clone();
-            let layout = SlimOutputLayout::default();
-            let engine = wait_oracle_engine(&format!("zmq:{idx}")).await;
-            engine.pause();
-
-            let (pa, aa) =
-                TokenSpeedProtocol::encode_add(&ts_req("p-a", (1..=14).collect(), 3), &layout)
-                    .expect("enc a");
-            send_message(
-                &mut t.input_send,
-                &eid,
-                TokenSpeedProtocol::add_frame(),
-                Bytes::from(pa),
-                aa,
-            )
-            .await
-            .expect("send a");
-            wait_in_flight(&engine, 1).await;
-
-            let (pb, ab) =
-                TokenSpeedProtocol::encode_add(&ts_req("p-b", (101..=114).collect(), 3), &layout)
-                    .expect("enc b");
-            send_message(
-                &mut t.input_send,
-                &eid,
-                TokenSpeedProtocol::add_frame(),
-                Bytes::from(pb),
-                ab,
-            )
-            .await
-            .expect("send b");
-            wait_in_flight(&engine, 2).await;
-            engine.resume();
-
-            let (mut rows_a, mut rows_b) = (Vec::new(), Vec::new());
-            timeout(BOUND, async {
-                while rows_a.len() < 4 || rows_b.len() < 4 {
-                    let msg = t.output_socket.recv().await.expect("recv").into_vec();
-                    let (rid, _comp, _reason, tail) = raw_tail(&msg);
-                    if rid == "p-a" {
-                        rows_a.push(tail);
-                    } else {
-                        assert_eq!(rid, "p-b");
-                        rows_b.push(tail);
-                    }
-                }
-            })
-            .await
-            .expect("preempt drain");
-            // Passes 1 & 2: both run (2,0,2,2). Pass 3: p-a grows to 17 tokens and preempts p-b
-            // -> (1,1,2,2) on p-a's 3rd token and Done. Pass 4: p-b finishes alone -> (1,0,2,2).
-            assert_eq!(
-                rows_a,
-                vec![(2, 0, 2, 2), (2, 0, 2, 2), (1, 1, 2, 2), (1, 1, 2, 2)]
-            );
-            assert_eq!(
-                rows_b,
-                vec![(2, 0, 2, 2), (2, 0, 2, 2), (1, 0, 2, 2), (1, 0, 2, 2)]
-            );
-            let _ = stop_tx.send(());
-            timeout(BOUND, rank).await.expect("stop").expect("join");
-        }
-
-        {
-            let dir = TempDir::new().expect("tempdir 4");
-            let ep = |n: &str| format!("ipc://{}", dir.path().join(n).display());
-            let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
-            let idx = 303u32;
-            let (stop_tx, stop_rx) = oneshot::channel::<()>();
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "test spawns one rank and awaits it before returning"
-            )]
-            let rank = tokio::spawn(run_rank_until(
-                make_cfg(idx, 1, 1, false),
-                hs.clone(),
-                idx,
-                None,
-                async move {
-                    let _ = stop_rx.await;
-                },
-            ));
-            let mut t = timeout(BOUND, connect_handshake(&hs, 1, &inp, &out, BOUND))
-                .await
-                .expect("hs4")
-                .expect("hs4 ok");
-            let eid = t.engines[0].engine_id.clone();
-            let layout = SlimOutputLayout::default();
-            let (pc, ac) =
-                TokenSpeedProtocol::encode_add(&ts_req("clamp", (1..=14).collect(), 3), &layout)
-                    .expect("enc clamp");
-            send_message(
-                &mut t.input_send,
-                &eid,
-                TokenSpeedProtocol::add_frame(),
-                Bytes::from(pc),
-                ac,
-            )
-            .await
-            .expect("send clamp");
-            let mut rows = Vec::new();
-            timeout(BOUND, async {
-                while rows.len() < 4 {
-                    let msg = t.output_socket.recv().await.expect("recv").into_vec();
-                    let (_rid, _comp, _reason, tail) = raw_tail(&msg);
-                    rows.push(tail);
-                }
-            })
-            .await
-            .expect("clamp drain");
-            assert_eq!(rows, vec![(1, 0, 1, 1); 4]);
-            let _ = stop_tx.send(());
-            timeout(BOUND, rank).await.expect("stop").expect("join");
-        }
-
-        // 5. Aborting a running request while a second runs emits no abort row and frees its
-        //    running slot + KV page so the surviving peer reports (1, 0, 1, 64) instead of (2, 0, 2, 64).
-        {
-            let dir = TempDir::new().expect("tempdir 5");
-            let ep = |n: &str| format!("ipc://{}", dir.path().join(n).display());
-            let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
-            let idx = 304u32;
-            let (stop_tx, stop_rx) = oneshot::channel::<()>();
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "test spawns one rank and awaits it before returning"
-            )]
-            let rank = tokio::spawn(run_rank_until(
-                make_cfg(idx, 2, 64, false),
-                hs.clone(),
-                idx,
-                None,
-                async move {
-                    let _ = stop_rx.await;
-                },
-            ));
-            let mut t = timeout(BOUND, connect_handshake(&hs, 1, &inp, &out, BOUND))
-                .await
-                .expect("hs5")
-                .expect("hs5 ok");
-            let eid = t.engines[0].engine_id.clone();
-            let layout = SlimOutputLayout::default();
-            let engine = wait_oracle_engine(&format!("zmq:{idx}")).await;
-            engine.pause();
-
-            // Phase A: ab-a (long) and ab-b (2 tokens) run concurrently; ab-b sees (2, 0, 2, 64).
-            for (rid, prompt, max_new) in [
-                ("ab-a", (1..=14).collect(), 50_000),
-                ("ab-b", (101..=114).collect(), 2),
-            ] {
-                let (p, a) = TokenSpeedProtocol::encode_add(&ts_req(rid, prompt, max_new), &layout)
-                    .expect("enc");
-                send_message(
-                    &mut t.input_send,
-                    &eid,
-                    TokenSpeedProtocol::add_frame(),
-                    Bytes::from(p),
-                    a,
-                )
-                .await
-                .expect("send");
+            while let Some(item) = timeout(WIRE_BOUND, s2.next()).await.expect("a2 next") {
+                item.expect("a2 ok");
             }
-            wait_in_flight(&engine, 2).await;
-            engine.resume();
-
-            let mut rows_b = Vec::new();
-            timeout(BOUND, async {
-                while rows_b.len() < 3 {
-                    let msg = t.output_socket.recv().await.expect("recv").into_vec();
-                    let (rid, _comp, reason, tail) = raw_tail(&msg);
-                    if rid == "ab-b" {
-                        rows_b.push((reason, tail));
-                    }
-                }
-            })
-            .await
-            .expect("ab-b drain");
-            assert_eq!(
-                rows_b,
-                vec![
-                    (String::new(), (2, 0, 2, 64)),
-                    (String::new(), (2, 0, 2, 64)),
-                    ("length".to_string(), (2, 0, 2, 64)),
-                ]
-            );
-
-            // Phase B: pause engine with running ab-a, queue ab-c, send 0x01 Abort(ab-a), wait
-            // until ab-a is gone from the engine, then resume: no abort row for ab-a, and ab-c
-            // reports (1, 0, 1, 64) on every row.
-            engine.pause();
-            let (pc, ac) =
-                TokenSpeedProtocol::encode_add(&ts_req("ab-c", (201..=214).collect(), 2), &layout)
-                    .expect("enc c");
-            send_message(
-                &mut t.input_send,
-                &eid,
-                TokenSpeedProtocol::add_frame(),
-                Bytes::from(pc),
-                ac,
-            )
-            .await
-            .expect("send c");
-            wait_in_flight(&engine, 2).await;
-
-            let abort_payload = TokenSpeedProtocol::encode_abort("ab-a").expect("enc abort");
-            send_message(
-                &mut t.input_send,
-                &eid,
-                TokenSpeedProtocol::abort_frame(),
-                Bytes::from(abort_payload),
-                Vec::new(),
-            )
-            .await
-            .expect("send abort");
-            wait_in_flight(&engine, 1).await;
-            engine.resume();
-
-            let mut rows_c = Vec::new();
-            timeout(BOUND, async {
-                while rows_c.len() < 3 {
-                    let msg = t.output_socket.recv().await.expect("recv").into_vec();
-                    let (rid, _comp, reason, tail) = raw_tail(&msg);
-                    assert_ne!(
-                        reason, "abort",
-                        "client Abort on TokenSpeed must emit no abort row (got rid={rid})"
-                    );
-                    if rid == "ab-c" {
-                        rows_c.push((reason, tail));
-                    }
-                }
-            })
-            .await
-            .expect("ab-c drain");
-            assert_eq!(
-                rows_c,
-                vec![
-                    (String::new(), (1, 0, 1, 64)),
-                    (String::new(), (1, 0, 1, 64)),
-                    ("length".to_string(), (1, 0, 1, 64)),
-                ]
-            );
+            let sample = client
+                .engine_load_sample(idx, IdleAging::ZeroWhileIdle)
+                .expect("sample a");
+            assert_eq!(sample.load.num_running, 0);
+            assert_eq!(sample.load.num_waiting, 0);
+            assert!((sample.load.kv_cache_usage - 2.0 / 64.0).abs() < 1e-9);
+            assert_eq!(sample.load.active_kv_usage, Some(0.0));
+            assert_eq!(sample.age, Duration::ZERO);
             let _ = stop_tx.send(());
-            timeout(BOUND, rank).await.expect("stop").expect("join");
+            timeout(WIRE_BOUND, rank)
+                .await
+                .expect("stop")
+                .expect("join");
+        }
+
+        // Case 2 (b): one request finishes in pass 1 while another continues.
+        {
+            let idx = 306u32;
+            let (_dir, client, eid, engine, stop_tx, rank) = start_client_rank(idx, 5000.0).await;
+            engine.pause();
+            let mut s_short = client
+                .submit(ts_test_req("b-short", vec![1, 2, 3, 4], 1))
+                .await
+                .expect("short");
+            let mut s_long = client
+                .submit(ts_test_req("b-long", vec![5, 6, 7, 8], 2))
+                .await
+                .expect("long");
+            fence_in_flight(&engine, 2).await;
+            engine.resume();
+            while let Some(item) = timeout(WIRE_BOUND, s_short.next())
+                .await
+                .expect("short next")
+            {
+                item.expect("short ok");
+            }
+            let tok1 = timeout(WIRE_BOUND, s_long.next())
+                .await
+                .expect("long tok1 timeout")
+                .expect("long tok1 item")
+                .expect("long tok1 ok");
+            assert_eq!(tok1.output_ids.len(), 1);
+            let sample = client
+                .engine_load_sample(idx, IdleAging::ZeroWhileIdle)
+                .expect("sample b");
+            assert_eq!(sample.load.num_running, 2);
+            assert_eq!(sample.load.num_waiting, 0);
+            assert!((sample.load.kv_cache_usage - 2.0 / 64.0).abs() < 1e-9);
+            assert_eq!(sample.load.active_kv_usage, None);
+            client.abort(&eid, "b-long").await.expect("abort long");
+            drop(s_long);
+            fence_in_flight(&engine, 0).await;
+            let _ = stop_tx.send(());
+            timeout(WIRE_BOUND, rank)
+                .await
+                .expect("stop")
+                .expect("join");
+        }
+
+        // Case 3 (c1): silent abort A, then one request B finishes.
+        {
+            let idx = 307u32;
+            let (_dir, client, eid, engine, stop_tx, rank) = start_client_rank(idx, 5000.0).await;
+            let mut sa = client
+                .submit(ts_test_req("c1-abort", vec![1, 2, 3, 4], 20))
+                .await
+                .expect("sa");
+            let _ = timeout(WIRE_BOUND, sa.next())
+                .await
+                .expect("sa tok")
+                .expect("sa item")
+                .expect("sa ok");
+            client.abort(&eid, "c1-abort").await.expect("abort a");
+            drop(sa);
+            fence_in_flight(&engine, 0).await;
+
+            let mut sb = client
+                .submit(ts_test_req("c1-finish", vec![5, 6, 7, 8], 1))
+                .await
+                .expect("sb");
+            while let Some(item) = timeout(WIRE_BOUND, sb.next()).await.expect("sb next") {
+                item.expect("sb ok");
+            }
+            let sample = client
+                .engine_load_sample(idx, IdleAging::ZeroWhileIdle)
+                .expect("sample c1");
+            assert_eq!(sample.load.num_running, 0);
+            assert_eq!(sample.load.num_waiting, 0);
+            assert!((sample.load.kv_cache_usage - 1.0 / 64.0).abs() < 1e-9);
+            assert_eq!(sample.load.active_kv_usage, Some(0.0));
+            assert_eq!(sample.age, Duration::ZERO);
+            let _ = stop_tx.send(());
+            timeout(WIRE_BOUND, rank)
+                .await
+                .expect("stop")
+                .expect("join");
+        }
+
+        // Case 4 (c2): silent abort A, then two requests B and C finish in the same pass.
+        // One multi-row message lets connector.rs reconcile A (allowed_raw = 2 >= num_running = 2)
+        // and confirm Idle (active_kv_usage = Some(0.0), age = ZERO).
+        {
+            let idx = 308u32;
+            let (_dir, client, eid, engine, stop_tx, rank) = start_client_rank(idx, 5000.0).await;
+            let mut sa = client
+                .submit(ts_test_req("c2-abort", vec![1, 2, 3, 4], 20))
+                .await
+                .expect("sa");
+            let _ = timeout(WIRE_BOUND, sa.next())
+                .await
+                .expect("sa tok")
+                .expect("sa item")
+                .expect("sa ok");
+            client.abort(&eid, "c2-abort").await.expect("abort a");
+            drop(sa);
+            fence_in_flight(&engine, 0).await;
+
+            engine.pause();
+            let mut sb = client
+                .submit(ts_test_req("c2-b", vec![5, 6, 7, 8], 1))
+                .await
+                .expect("sb");
+            let mut sc = client
+                .submit(ts_test_req("c2-c", vec![9, 10, 11, 12], 1))
+                .await
+                .expect("sc");
+            fence_in_flight(&engine, 2).await;
+            engine.resume();
+            while let Some(item) = timeout(WIRE_BOUND, sb.next()).await.expect("sb next") {
+                item.expect("sb ok");
+            }
+            while let Some(item) = timeout(WIRE_BOUND, sc.next()).await.expect("sc next") {
+                item.expect("sc ok");
+            }
+            let sample = client
+                .engine_load_sample(idx, IdleAging::ZeroWhileIdle)
+                .expect("sample c2");
+            assert_eq!(sample.load.num_running, 0);
+            assert_eq!(sample.load.num_waiting, 0);
+            assert!((sample.load.kv_cache_usage - 2.0 / 64.0).abs() < 1e-9);
+            assert_eq!(
+                sample.load.active_kv_usage,
+                Some(0.0),
+                "two simultaneous finishes after a silent abort must travel in one message so \
+                 connector reconciles the pending abort and confirms idle"
+            );
+            assert_eq!(sample.age, Duration::ZERO);
+            let _ = stop_tx.send(());
+            timeout(WIRE_BOUND, rank)
+                .await
+                .expect("stop")
+                .expect("join");
+        }
+
+        // Case 5 (c3): abort A beside an already-running request B that finishes later.
+        {
+            let idx = 309u32;
+            let (_dir, client, eid, engine, stop_tx, rank) = start_client_rank(idx, 50.0).await;
+            engine.pause();
+            let mut sa = client
+                .submit(ts_test_req("c3-abort", vec![1, 2, 3, 4], 20))
+                .await
+                .expect("sa");
+            let mut sb = client
+                .submit(ts_test_req("c3-finish", vec![5, 6, 7, 8], 3))
+                .await
+                .expect("sb");
+            fence_in_flight(&engine, 2).await;
+            engine.resume();
+            let _ = timeout(WIRE_BOUND, sa.next())
+                .await
+                .expect("sa tok")
+                .expect("sa item")
+                .expect("sa ok");
+            client.abort(&eid, "c3-abort").await.expect("abort a");
+            drop(sa);
+            while let Some(item) = timeout(WIRE_BOUND, sb.next()).await.expect("sb next") {
+                item.expect("sb ok");
+            }
+            let sample = client
+                .engine_load_sample(idx, IdleAging::ZeroWhileIdle)
+                .expect("sample c3");
+            assert_eq!(sample.load.num_running, 0);
+            assert_eq!(sample.load.num_waiting, 0);
+            assert!((sample.load.kv_cache_usage - 1.0 / 64.0).abs() < 1e-9);
+            assert_eq!(sample.load.active_kv_usage, None);
+            let _ = stop_tx.send(());
+            timeout(WIRE_BOUND, rank)
+                .await
+                .expect("stop")
+                .expect("join");
         }
     }
 }
