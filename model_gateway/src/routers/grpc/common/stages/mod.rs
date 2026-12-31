@@ -55,7 +55,7 @@ mod rate_limit;
 pub(crate) mod request_execution;
 mod worker_selection;
 
-pub(crate) use client_acquisition::{acquire_clients, dial_failure_charges_worker};
+pub(crate) use client_acquisition::{acquire_clients, record_dial_failure};
 pub(crate) use context_length::{
     context_length_exceeded, enforce_context_length, enforce_decisions_context_length,
     enforce_output_budget, selection_context_length, smallest_context_length, ContextRequirements,

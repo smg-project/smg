@@ -11,10 +11,17 @@ use smg_grand_central::{
     tracking::{EventSet, Lease, Outcome, ReleaseReason, Side, TransportClass},
 };
 use smg_worker::{
-    connection::backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
-    health::{circuit_breaker::CircuitBreakerConfig, resilience::ResolvedResilience},
+    connection::{
+        backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+        engine::{EngineConnection, EngineConnector, ZmqLink},
+    },
+    health::{
+        circuit_breaker::{CircuitBreakerConfig, CircuitState},
+        resilience::ResolvedResilience,
+    },
     inference_pool::InferencePoolKey,
-    runtime::WorkerLoadObserver,
+    runtime::{StallReason, WorkerLoadObserver},
+    worker::EngineConnectError,
 };
 
 use super::*;
@@ -224,6 +231,7 @@ fn start_copy(
     held: usize,
     timeout: Option<Duration>,
 ) -> Option<LiveMirror> {
+    let is_stream = req.stream();
     let mut slot = None;
     h.copies.send(0, held, &h.policies, &mut slot, || {
         Some(RequestCopy {
@@ -239,7 +247,7 @@ fn start_copy(
             routing: RoutingDerivatives::default(),
             rid: rid.map(str::to_owned),
             stated: Stated::nothing(),
-            is_stream: false,
+            is_stream,
             hides_first_token: false,
         })
     });
@@ -568,8 +576,9 @@ fn grpc_copy_transport_suffixes_reused_client_rid_and_retains_request_id_bytes()
 
 #[test]
 fn grpc_copy_transport_handles_eof_timeout_relabel_and_engine_error_breaker() {
-    // Clean EOF without Complete matches the live path: marks stream completed (zero Abort RPCs),
-    // reports Ok/200 via ReportedStream, leaves breaker available, and records no drop.
+    // Clean empty EOF without frames matches the live path: marks stream completed (zero Abort
+    // RPCs), reports Ok/200 to the placement lease, records no drop, and skips breaker 200 so a
+    // prior failure streak is NOT cleared (matching TrackedStream::book).
     let page = page_of(async {
         let aborted = Arc::new(Mutex::new(Vec::new()));
         let trial = GatedScheduler {
@@ -579,11 +588,18 @@ fn grpc_copy_transport_handles_eof_timeout_relabel_and_engine_error_breaker() {
         };
         let leases = Arc::new(LeaseEvents::default());
         let h = setup_transport(trial.clone(), Some(Arc::clone(&leases))).await;
+        let two_failures = CircuitBreakerConfig {
+            failure_threshold: 2,
+            ..one_failure_opens()
+        };
         let brk = worker_builder(h.trial_port, RuntimeType::TokenSpeed, "trial")
-            .circuit_breaker_config(one_failure_opens())
+            .circuit_breaker_config(two_failures)
             .build();
         let trial_url = brk.url().to_owned();
         h.registry.register_or_replace(Arc::new(brk));
+        let w = h.registry.get_by_url(&trial_url).expect("trial");
+        w.record_outcome(503);
+        assert!(w.is_available(), "one failure below threshold 2");
         send_copy(
             &h,
             grpc_req("req-eof", false),
@@ -597,14 +613,52 @@ fn grpc_copy_transport_handles_eof_timeout_relabel_and_engine_error_breaker() {
             aborted.lock().unwrap().is_empty(),
             "clean EOF must not send Abort RPC"
         );
-        let w = h.registry.get_by_url(&trial_url).expect("trial");
-        assert!(
-            w.is_available(),
-            "clean EOF without Complete must match live path and leave breaker available"
-        );
+        assert!(w.is_available(), "empty EOF must not open breaker");
         assert_eq!(leases.outcomes(), vec![(TransportClass::Ok, 200)]);
+        w.record_outcome(503);
+        assert!(
+            !w.is_available(),
+            "empty clean EOF must not record breaker success or reset failure streak"
+        );
     });
     assert!(dropped(&page).is_empty(), "{page}");
+
+    // Mid-stream failure after a valid first frame records 200 before the failure sample (matching
+    // TrackedStream::book), resetting a prior failure streak before charging the stream error.
+    let page = page_of(async {
+        let trial = GatedScheduler {
+            fail_mid_stream: true,
+            ..Default::default()
+        };
+        let h = setup_transport(trial.clone(), None).await;
+        let two_failures = CircuitBreakerConfig {
+            failure_threshold: 2,
+            ..one_failure_opens()
+        };
+        let brk = worker_builder(h.trial_port, RuntimeType::TokenSpeed, "trial")
+            .circuit_breaker_config(two_failures)
+            .build();
+        let trial_url = brk.url().to_owned();
+        h.registry.register_or_replace(Arc::new(brk));
+        let w = h.registry.get_by_url(&trial_url).expect("trial");
+        w.record_outcome(503);
+        send_copy(
+            &h,
+            grpc_req("req-mid-after-first", true),
+            None,
+            64,
+            Some(Duration::from_secs(10)),
+        );
+        until("mid-stream copy dropped", || {
+            free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+        assert!(
+            w.is_available(),
+            "first non-error frame must sample 200 before mid-stream error so streak resets to 1"
+        );
+    });
+    assert_eq!(dropped(&page), [dropped_as("send_failed", 1)]);
 
     // Timeout aborts stream, charges 504 on breaker, and drops as send_failed.
     let page = page_of(async {
@@ -646,18 +700,18 @@ fn grpc_copy_transport_handles_eof_timeout_relabel_and_engine_error_breaker() {
     });
     assert_eq!(dropped(&page), [dropped_as("send_failed", 1)]);
 
-    // Mid-stream relabel shares the same one-failure breaker across original and replacement
-    // workers, aborts stream within ~1s, drops as worker_changed, and leaves the shared breaker
-    // closed.
+    // Mid-stream relabel within the 1s poll window: when the stream errors before replaced() wakes,
+    // with_current_worker rejects the stale outcome so neither the shared breaker nor the
+    // placement lease receives an outcome (lease ends Cancelled, copy drops as worker_changed).
     let page = page_of(async {
-        let aborted = Arc::new(Mutex::new(Vec::new()));
+        let gate = Arc::new(AtomicBool::new(false));
         let trial = GatedScheduler {
-            hold_after_first: true,
-            abort_closes_stream: true,
-            aborted_request_ids: Arc::clone(&aborted),
+            fail_mid_stream: true,
+            gate_after_first: Some(Arc::clone(&gate)),
             ..Default::default()
         };
-        let h = setup_transport(trial.clone(), None).await;
+        let leases = Arc::new(LeaseEvents::default());
+        let h = setup_transport(trial.clone(), Some(Arc::clone(&leases))).await;
         let initial_trial = worker_builder(h.trial_port, RuntimeType::TokenSpeed, "trial")
             .circuit_breaker_config(one_failure_opens())
             .build();
@@ -678,16 +732,66 @@ fn grpc_copy_transport_handles_eof_timeout_relabel_and_engine_error_breaker() {
             .build();
         let url = live_now.url().to_owned();
         h.registry.register_or_replace(Arc::new(live_now));
-        until("relabelled copy aborted", || {
+        gate.store(true, Ordering::SeqCst);
+        until("relabelled copy settled", || {
             free(h.copies) == (1024, 64 << 20)
         })
         .await;
-        until("abort rpc sent", || !aborted.lock().unwrap().is_empty()).await;
         let w = h.registry.get_by_url(&url).expect("relabeled");
         assert!(
             w.is_available(),
             "shared breaker on relabelled worker must stay closed"
         );
+        assert_eq!(
+            leases.outcomes(),
+            vec![(TransportClass::Cancelled, 0)],
+            "stale worker_changed copy must leave placement lease Cancelled"
+        );
+    });
+    assert_eq!(dropped(&page), [dropped_as("worker_changed", 1)]);
+
+    // Stuck mid-stream copy on a relabelled worker is cancelled by replaced() within ~1s and
+    // sends an Abort RPC without moving the shared breaker.
+    let page = page_of(async {
+        let aborted = Arc::new(Mutex::new(Vec::new()));
+        let trial = GatedScheduler {
+            hold_after_first: true,
+            abort_closes_stream: true,
+            aborted_request_ids: Arc::clone(&aborted),
+            ..Default::default()
+        };
+        let h = setup_transport(trial.clone(), None).await;
+        let initial_trial = worker_builder(h.trial_port, RuntimeType::TokenSpeed, "trial")
+            .circuit_breaker_config(one_failure_opens())
+            .build();
+        h.registry.register_or_replace(Arc::new(initial_trial));
+        send_copy(
+            &h,
+            grpc_req("req-mid-stuck", true),
+            None,
+            64,
+            Some(Duration::from_secs(10)),
+        );
+        until("stuck copy in flight", || {
+            trial.first_sent.load(Ordering::SeqCst)
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let live_now = worker_builder(h.trial_port, RuntimeType::TokenSpeed, "live")
+            .circuit_breaker_config(one_failure_opens())
+            .build();
+        let url = live_now.url().to_owned();
+        h.registry.register_or_replace(Arc::new(live_now));
+        until("relabelled copy aborted", || {
+            free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+        until("abort rpc sent", || !aborted.lock().unwrap().is_empty()).await;
+        assert!(h
+            .registry
+            .get_by_url(&url)
+            .expect("relabeled")
+            .is_available());
     });
     assert_eq!(dropped(&page), [dropped_as("worker_changed", 1)]);
 
@@ -766,11 +870,17 @@ fn grpc_copy_transport_handles_dial_errors_client_cut_and_stream_deadline() {
             w.is_available(),
             "local ConnectRefused must never charge trial worker breaker"
         );
+        assert_eq!(
+            w.runtime_state().unwrap().stall_reason(),
+            None,
+            "local ConnectRefused must never start transport cooldown"
+        );
     });
     assert_eq!(dropped(&page), [dropped_as("send_failed", 1)]);
 
-    // Genuine gRPC dial failure (closed port, ConnectionFailed/NetworkError) charges the breaker
-    // unconditionally even when 502 is not in the worker's retryable status codes.
+    // Genuine gRPC dial failure (closed port, NetworkError) starts regular-worker transport
+    // cooldown even below the breaker threshold (matching client_acquisition.rs), and charges the
+    // breaker unconditionally even when 502 is not in the worker's retryable status codes.
     let page = page_of(async {
         let h = setup_transport(GatedScheduler::default(), None).await;
         h.registry
@@ -784,11 +894,47 @@ fn grpc_copy_transport_handles_dial_errors_client_cut_and_stream_deadline() {
             retryable_status_codes: HashSet::new(),
             ..ResolvedResilience::default()
         };
+        let high_threshold = CircuitBreakerConfig {
+            failure_threshold: 5,
+            ..one_failure_opens()
+        };
         let dead = worker_builder(closed_port, RuntimeType::TokenSpeed, "trial")
+            .resilience(res.clone())
+            .circuit_breaker_config(high_threshold)
+            .build();
+        h.registry.register_or_replace(Arc::new(dead));
+        send_copy(
+            &h,
+            grpc_req("req-dead-cooldown", false),
+            None,
+            64,
+            Some(Duration::from_secs(10)),
+        );
+        until("failed dial cooldown dropped", || {
+            free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+        let w = h.registry.get_by_url(&closed_url).expect("trial");
+        assert_eq!(
+            w.circuit_breaker_state(),
+            CircuitState::Closed,
+            "single dial error must stay below failure_threshold 5"
+        );
+        assert_eq!(
+            w.runtime_state().unwrap().stall_reason(),
+            Some(StallReason::Unreachable),
+            "regular-worker NetworkError dial failure must start transport cooldown"
+        );
+        assert!(
+            !w.is_available(),
+            "worker in transport cooldown must be unavailable"
+        );
+
+        let dead_one = worker_builder(closed_port, RuntimeType::TokenSpeed, "trial")
             .resilience(res)
             .circuit_breaker_config(one_failure_opens())
             .build();
-        h.registry.register_or_replace(Arc::new(dead));
+        h.registry.register_or_replace(Arc::new(dead_one));
         send_copy(
             &h,
             grpc_req("req-dead", false),
@@ -798,16 +944,156 @@ fn grpc_copy_transport_handles_dial_errors_client_cut_and_stream_deadline() {
         );
         until("failed dial dropped", || free(h.copies) == (1024, 64 << 20)).await;
         let w = h.registry.get_by_url(&closed_url).expect("trial");
-        assert!(
-            !w.is_available(),
+        assert_eq!(
+            w.circuit_breaker_state(),
+            CircuitState::Open,
             "genuine gRPC dial failure must charge breaker unconditionally"
+        );
+    });
+    assert_eq!(dropped(&page), [dropped_as("send_failed", 2)]);
+
+    // Request timeout starts after dial (matching live client_acquisition): a short timeout does
+    // not cut a slow dial into record_outcome(504), which with empty retryable_status_codes would
+    // record a breaker success instead of an unconditional dial failure.
+    let page = page_of(async {
+        #[derive(Debug)]
+        struct SlowFailConnector;
+
+        #[async_trait::async_trait]
+        impl EngineConnector for SlowFailConnector {
+            async fn connect_grpc(
+                &self,
+                _base_url: &str,
+                _runtime: RuntimeType,
+            ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                Err(EngineConnectError::failed("connect timed out"))
+            }
+
+            async fn connect_zmq(
+                &self,
+                _link: ZmqLink,
+            ) -> Result<Arc<dyn EngineConnection>, String> {
+                Err("unused".to_owned())
+            }
+
+            async fn dial_grpc(&self, _base_url: &str, _timeout: Duration) -> Result<(), String> {
+                Err("unused".to_owned())
+            }
+        }
+
+        let h = setup_transport(GatedScheduler::default(), None).await;
+        h.registry
+            .remove_by_url(&format!("grpc://127.0.0.1:{}", h.trial_port));
+        let slow_url = "grpc://127.0.0.1:1".to_owned();
+        let res = ResolvedResilience {
+            retryable_status_codes: HashSet::new(),
+            ..ResolvedResilience::default()
+        };
+        let two_failures = CircuitBreakerConfig {
+            failure_threshold: 2,
+            ..one_failure_opens()
+        };
+        let slow = BasicWorkerBuilder::new(slow_url.clone())
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new(MODEL))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .label("lane", "trial")
+            .engine_connector(Arc::new(SlowFailConnector))
+            .resilience(res)
+            .circuit_breaker_config(two_failures)
+            .build();
+        h.registry.register_or_replace(Arc::new(slow));
+        let w = h.registry.get_by_url(&slow_url).expect("trial");
+        w.record_circuit_breaker_outcome(false);
+        assert_eq!(w.circuit_breaker_state(), CircuitState::Closed);
+        send_copy(
+            &h,
+            grpc_req("req-slow-dial", false),
+            None,
+            64,
+            Some(Duration::from_millis(5)),
+        );
+        until("slow dial settled", || free(h.copies) == (1024, 64 << 20)).await;
+        assert_eq!(
+            w.circuit_breaker_state(),
+            CircuitState::Open,
+            "dial must not be bounded by request_timeout into record_outcome(504)"
         );
     });
     assert_eq!(dropped(&page), [dropped_as("send_failed", 1)]);
 
-    // Client disconnect (dropping LiveMirror without finish) cancels pre-dial and mid-stream copies
-    // without charging the breaker or counting a mirror drop.
+    // Worker-issued DEADLINE_EXCEEDED with timeout: None still charges 504 on the breaker
+    // (RequestDeadline is only armed when timeout is Some).
     let page = page_of(async {
+        let trial = GatedScheduler {
+            fail_deadline: true,
+            ..Default::default()
+        };
+        let h = setup_transport(trial.clone(), None).await;
+        let res = ResolvedResilience {
+            retryable_status_codes: HashSet::from([504]),
+            ..ResolvedResilience::default()
+        };
+        let brk = worker_builder(h.trial_port, RuntimeType::TokenSpeed, "trial")
+            .resilience(res)
+            .circuit_breaker_config(one_failure_opens())
+            .build();
+        let trial_url = brk.url().to_owned();
+        h.registry.register_or_replace(Arc::new(brk));
+        send_copy(&h, grpc_req("req-worker-deadline", true), None, 64, None);
+        until("worker deadline copy dropped", || {
+            free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+        let w = h.registry.get_by_url(&trial_url).expect("trial");
+        assert!(
+            !w.is_available(),
+            "worker-issued DEADLINE_EXCEEDED must charge 504 even with timeout: None"
+        );
+    });
+    assert_eq!(dropped(&page), [dropped_as("send_failed", 1)]);
+
+    // Client disconnect (dropping LiveMirror without finish) cancels pre-dial (without dialing)
+    // and mid-stream copies without charging the breaker or counting a mirror drop.
+    let page = page_of(async {
+        let h = setup_transport(GatedScheduler::default(), None).await;
+        h.registry
+            .remove_by_url(&format!("grpc://127.0.0.1:{}", h.trial_port));
+        let closed_port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            listener.local_addr().expect("addr").port()
+        };
+        let closed_url = format!("grpc://127.0.0.1:{closed_port}");
+        let dead = worker_builder(closed_port, RuntimeType::TokenSpeed, "trial")
+            .circuit_breaker_config(one_failure_opens())
+            .build();
+        h.registry.register_or_replace(Arc::new(dead));
+
+        // Pre-dial cut against closed port: dial must not even start.
+        let mirror = start_copy(
+            &h,
+            grpc_req("req-cut-pre", true),
+            None,
+            64,
+            Some(Duration::from_secs(10)),
+        );
+        drop(mirror);
+        until("pre-dial cut settled", || {
+            free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+        let w = h.registry.get_by_url(&closed_url).expect("trial");
+        assert!(
+            w.is_available(),
+            "pre-dial cut must skip dialing and leave closed-port worker untouched"
+        );
+
         let aborted = Arc::new(Mutex::new(Vec::new()));
         let trial = GatedScheduler {
             hold_after_first: true,
@@ -822,21 +1108,6 @@ fn grpc_copy_transport_handles_dial_errors_client_cut_and_stream_deadline() {
         let trial_url = brk.url().to_owned();
         h.registry.register_or_replace(Arc::new(brk));
 
-        // Pre-dial cut: drop mirror immediately before spawning task runs.
-        let mirror = start_copy(
-            &h,
-            grpc_req("req-cut-pre", true),
-            None,
-            64,
-            Some(Duration::from_secs(10)),
-        );
-        drop(mirror);
-        until("pre-dial cut settled", || {
-            free(h.copies) == (1024, 64 << 20)
-        })
-        .await;
-        assert_eq!(trial.started.load(Ordering::SeqCst), 0);
-
         // Mid-stream cut: wait for copy to start on trial, then drop mirror.
         let mirror = start_copy(
             &h,
@@ -846,9 +1117,10 @@ fn grpc_copy_transport_handles_dial_errors_client_cut_and_stream_deadline() {
             Some(Duration::from_secs(10)),
         );
         until("copy running on trial", || {
-            trial.started.load(Ordering::SeqCst) == 1
+            trial.first_sent.load(Ordering::SeqCst)
         })
         .await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
         drop(mirror);
         until("mid-stream cut settled", || {
             free(h.copies) == (1024, 64 << 20)
@@ -866,39 +1138,110 @@ fn grpc_copy_transport_handles_dial_errors_client_cut_and_stream_deadline() {
     });
     assert!(dropped(&page).is_empty(), "{page}");
 
-    // Deadline applied to AbortOnDropStream beats a buffered completion past expiry (504 + send_failed).
+    // Deadline applied to AbortOnDropStream beats a buffered Complete + EOF already sitting in the
+    // stream when polled past expiry (504 + send_failed + Abort RPC).
     let page = page_of(async {
+        let aborted = Arc::new(Mutex::new(Vec::new()));
+        let gate = Arc::new(AtomicBool::new(false));
         let trial = GatedScheduler {
-            frame_gap: Some(Duration::from_millis(80)),
+            gate_after_first: Some(Arc::clone(&gate)),
+            aborted_request_ids: Arc::clone(&aborted),
             ..Default::default()
         };
-        let h = setup_transport(trial.clone(), None).await;
+        // Host the gRPC server on its own OS thread so it sends Complete + EOF into the socket
+        // while the single-threaded client runtime is held past the deadline.
+        use std::sync::mpsc as std_mpsc;
+
+        use tokio::sync::oneshot;
+        let (port_tx, port_rx) = std_mpsc::channel();
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let server_trial = trial.clone();
+        let server_thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("server rt");
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind");
+                let port = listener.local_addr().expect("addr").port();
+                let _ = port_tx.send(port);
+                tokio::select! {
+                    _ = stop_rx => {}
+                    _ = Server::builder()
+                        .add_service(TokenSpeedSchedulerServer::new(server_trial))
+                        .serve_with_incoming(
+                            tokio_stream::wrappers::TcpListenerStream::new(listener),
+                        ) => {}
+                }
+            });
+        });
+        let port = port_rx.recv().expect("server port");
+        let h = setup_transport(GatedScheduler::default(), None).await;
+        h.registry
+            .remove_by_url(&format!("grpc://127.0.0.1:{}", h.trial_port));
         let res = ResolvedResilience {
             retryable_status_codes: HashSet::from([504]),
             ..ResolvedResilience::default()
         };
-        let brk = worker_builder(h.trial_port, RuntimeType::TokenSpeed, "trial")
+        let brk = worker_builder(port, RuntimeType::TokenSpeed, "trial")
             .resilience(res)
             .circuit_breaker_config(one_failure_opens())
             .build();
         let trial_url = brk.url().to_owned();
         h.registry.register_or_replace(Arc::new(brk));
+
+        // Pre-warm the client connection so the timed copy opens the stream immediately.
+        gate.store(true, Ordering::SeqCst);
+        send_copy(
+            &h,
+            grpc_req("req-warm", true),
+            None,
+            64,
+            Some(Duration::from_secs(10)),
+        );
+        until("warm copy done", || {
+            trial.started.load(Ordering::SeqCst) == 1 && free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+        gate.store(false, Ordering::SeqCst);
+        trial.first_sent.store(false, Ordering::SeqCst);
+
+        // Start copy with 50ms deadline; frame 0 arrives immediately so stream opens and calls
+        // apply_deadline, then we release Complete + EOF on the server thread and hold this
+        // single-threaded runtime past 50ms so Complete + EOF are buffered when polled past expiry.
         send_copy(
             &h,
             grpc_req("req-deadline", true),
             None,
             64,
-            Some(Duration::from_millis(20)),
+            Some(Duration::from_millis(50)),
         );
+        until("deadline copy opened stream", || {
+            trial.first_sent.load(Ordering::SeqCst)
+        })
+        .await;
+        // Let call.await return Ok(stream), apply_deadline run, and frame 0 be read.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        gate.store(true, Ordering::SeqCst);
+        // Server thread writes Complete + EOF while client runtime is blocked past 50ms deadline.
+        std::thread::sleep(Duration::from_millis(80));
         until("deadline copy dropped", || {
             free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+        until("abort rpc sent on buffered-completion expiry", || {
+            !aborted.lock().unwrap().is_empty()
         })
         .await;
         let w = h.registry.get_by_url(&trial_url).expect("trial");
         assert!(
             !w.is_available(),
-            "expired explicit deadline must charge 504"
+            "expired explicit deadline must beat buffered Complete + EOF and charge 504"
         );
+        let _ = stop_tx.send(());
+        let _ = server_thread.join();
     });
     assert_eq!(dropped(&page), [dropped_as("send_failed", 1)]);
 }

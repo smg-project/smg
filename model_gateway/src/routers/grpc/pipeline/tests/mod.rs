@@ -116,6 +116,7 @@ struct GatedScheduler {
     fail_first: bool,
     fail_always: bool,
     fail_internal: bool,
+    fail_deadline: bool,
     fail_mid_stream: bool,
     /// The call of this place, counted from zero, ends its stream with the
     /// engine's own error a pace behind its first frame: the calls beside
@@ -128,6 +129,7 @@ struct GatedScheduler {
     call_gate: Option<Arc<AtomicBool>>,
     call_barrier: Option<(Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>)>,
     started: Arc<AtomicUsize>,
+    first_sent: Arc<AtomicBool>,
     fail_constraint: bool,
     fail_engine_report: bool,
     /// Every call is refused as a gRPC server refuses a request above its receive limit
@@ -313,6 +315,11 @@ impl TokenSpeedScheduler for GatedScheduler {
         if self.fail_internal {
             return Err(Status::internal("release-test induced engine failure"));
         }
+        if self.fail_deadline {
+            return Err(Status::deadline_exceeded(
+                "engine scheduling deadline exceeded",
+            ));
+        }
         if self.fail_receive_limit {
             return Err(Status::resource_exhausted(
                 "SERVER: Received message larger than max (268435516 vs. 268435456)",
@@ -351,6 +358,7 @@ impl TokenSpeedScheduler for GatedScheduler {
         let abort_closes_stream = self.abort_closes_stream;
         let abort_notify = Arc::clone(&self.abort_notify);
         let gate_after_first = self.gate_after_first.clone();
+        let first_sent = Arc::clone(&self.first_sent);
         let cached = self.cached;
         tokio::spawn(async move {
             if let Some(probe) = probe {
@@ -373,6 +381,9 @@ impl TokenSpeedScheduler for GatedScheduler {
                 };
                 if tx.send(frame).await.is_err() {
                     return;
+                }
+                if index == 0 {
+                    first_sent.store(true, Ordering::SeqCst);
                 }
                 if hold_after_first && index == 0 {
                     // Longer than any wait of a test: the stream's end brings no abort in time.

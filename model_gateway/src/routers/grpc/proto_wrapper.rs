@@ -2118,6 +2118,7 @@ impl ProtoStream {
     }
 
     /// Keeps `held` alive until the stream ends and any abort-on-drop cleanup task finishes.
+    /// `Zmq`, `Fanout`, and an already-closed `Watched` stream drop `held` immediately.
     pub(crate) fn hold(&mut self, held: Box<dyn std::any::Any + Send + Sync>) {
         match self {
             Self::Sglang(s) => s.hold(held),
@@ -2125,7 +2126,16 @@ impl ProtoStream {
             Self::Trtllm(s) => s.hold(held),
             Self::Mlx(s) => s.hold(held),
             Self::TokenSpeed(s) => s.hold(held),
-            _ => {}
+            Self::Tracked(s) => s.inner.hold(held),
+            Self::DecodeSide(s) => s.inner.hold(held),
+            Self::Ahead(s) => s.inner.hold(held),
+            Self::Reported(s) => s.inner.hold(held),
+            Self::Watched(w) => {
+                if let Some(inner) = w.inner.as_mut() {
+                    inner.hold(held);
+                }
+            }
+            Self::Zmq(_) | Self::Fanout(_) => {}
         }
     }
 

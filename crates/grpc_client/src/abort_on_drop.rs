@@ -332,4 +332,98 @@ mod tests {
         )
         .await;
     }
+
+    #[tokio::test]
+    async fn hold_drops_on_completed_drop_and_survives_until_abort_cleanup_finishes() {
+        use std::sync::Arc;
+
+        use tokio::sync::Notify;
+
+        #[derive(Clone)]
+        struct GatedClient {
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+
+        impl AbortOnDropClient for GatedClient {
+            fn abort_for_drop(
+                self,
+                _request_id: String,
+            ) -> Pin<Box<dyn Future<Output = Result<(), tonic::Status>> + Send>> {
+                Box::pin(async move {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                    Ok(())
+                })
+            }
+        }
+
+        struct DropSignal(Arc<AtomicBool>, Arc<Notify>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+                self.1.notify_one();
+            }
+        }
+
+        let make = |client: GatedClient| AbortOnDropStream::<(), GatedClient> {
+            state: Box::new(StreamState {
+                inner: None,
+                request_id: "req-hold".to_string(),
+                client,
+                aborted: AtomicBool::new(false),
+                defer_abort_until_first_item: false,
+                deferred_abort_bound: DEFERRED_ABORT_MAX_WAIT,
+                saw_item: false,
+                ranked_output_logprobs: false,
+                release_drain_bound: RELEASE_DRAIN_MAX_WAIT,
+                deadline: None,
+                held: None,
+                _marker: PhantomData,
+            }),
+        };
+
+        // Completed drop releases held immediately.
+        let (dropped, notify) = (Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+        let mut s = make(GatedClient {
+            entered: Arc::new(Notify::new()),
+            release: Arc::new(Notify::new()),
+        });
+        s.hold(Box::new(DropSignal(
+            Arc::clone(&dropped),
+            Arc::clone(&notify),
+        )));
+        s.mark_completed();
+        assert!(!dropped.load(Ordering::SeqCst));
+        drop(s);
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "completed stream must release held value on drop"
+        );
+
+        // Early drop keeps held alive until detached abort cleanup completes.
+        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let (dropped, notify) = (Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+        let mut s = make(GatedClient {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+        s.hold(Box::new(DropSignal(
+            Arc::clone(&dropped),
+            Arc::clone(&notify),
+        )));
+        drop(s);
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("abort task started");
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "held value must survive while detached abort cleanup is running"
+        );
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), notify.notified())
+            .await
+            .expect("held value dropped after abort finished");
+        assert!(dropped.load(Ordering::SeqCst));
+    }
 }

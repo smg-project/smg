@@ -34,9 +34,12 @@ use crate::{
     routers::{
         grpc::{
             backend_client,
-            common::stages::{dial_failure_charges_worker, helpers::suffixed_id},
+            common::stages::{helpers::suffixed_id, record_dial_failure},
             proto_wrapper as proto,
-            utils::tonic_ext::{is_the_engines_own_report as own_err, TonicStatusExt},
+            utils::{
+                stream_failure::cool_down_if_disconnected,
+                tonic_ext::{is_the_engines_own_report as own_err, TonicStatusExt},
+            },
         },
         http::router::untraced,
         inference_pool::Outbound,
@@ -215,11 +218,10 @@ impl Copies {
         bytes: SemaphorePermit<'static>,
         mut cut_rx: watch::Receiver<bool>,
     ) -> Result<(), &'static str> {
-        let (worker, streamed, has_timeout) = (placed.worker(), req.stream(), timeout.is_some());
+        let (worker, streamed) = (placed.worker(), req.stream());
         if let Some(r) = worker.dp_rank() {
             req.set_data_parallel_rank(r as i32);
         }
-        let deadline = RequestDeadline::after(timeout.unwrap_or(COPY_FALLBACK_TIMEOUT));
         let replaced = || async {
             let now = || self.workers.get_by_url(worker.url());
             while now().is_some_and(|n| Arc::ptr_eq(&n, worker)) {
@@ -236,63 +238,81 @@ impl Copies {
             biased;
             () = wait_cut(&mut cut_rx) => return Ok(()),
             () = replaced() => return Err("worker_changed"),
-            r = tokio::time::timeout_at(deadline.at(), dial) => r,
+            r = dial => r,
         };
         let cur = |f: &dyn Fn()| self.workers.with_current_worker(worker, f);
         let mut client = match client {
-            Ok(Ok(Some(c))) => (*c).clone(),
-            Err(_) if has_timeout => {
-                cur(&|| worker.record_outcome(504)).ok_or("worker_changed")?;
+            Ok(Some(c)) => (*c).clone(),
+            Err(e) => {
+                cur(&|| {
+                    if record_dial_failure(worker, &e) {
+                        worker.record_circuit_breaker_outcome(false);
+                    }
+                })
+                .ok_or("worker_changed")?;
                 return Err("send_failed");
             }
-            Ok(Err(e)) if dial_failure_charges_worker(worker.as_ref(), &e) => {
-                cur(&|| worker.record_circuit_breaker_outcome(false)).ok_or("worker_changed")?;
-                return Err("send_failed");
-            }
-            _ => return Err("send_failed"),
+            Ok(None) => return Err("send_failed"),
         };
-        let (ahead, mut load) = (placed.ahead(sticky.as_deref()), None);
+        let deadline = timeout.map(RequestDeadline::after);
+        let (ahead, mut load, mut saw) = (placed.ahead(sticky.as_deref()), None, false);
         drop(sticky);
-        let answered = tokio::time::timeout_at(deadline.at(), async {
+        let run = async {
             cur(&|| ()).ok_or(None::<tonic::Status>)?;
-            let guard = placed.sent(ahead);
-            let end = RequestEnd::of(&guard);
-            load = Some(guard);
+            load = Some(placed.sent(ahead));
             writers::Metrics::record_worker_request(worker.as_ref());
             let call = client.generate_with_cache_session(req, None, placed.take_count());
-            let mut stream = untraced(call).await.map_err(|s| {
-                end.report_with(|| s.end_status());
-                Some(s)
-            })?;
-            stream.apply_deadline(deadline);
+            let mut stream = untraced(call).await.map_err(Some)?;
+            if let Some(d) = deadline {
+                stream.apply_deadline(d);
+            }
             stream.hold(Box::new(bytes));
-            stream.put_report_layer(end, None);
             while let Some(item) = stream.next().await {
-                let _ = item.map_err(Some)?;
+                saw |= !item.map_err(Some)?.engine_error();
             }
             stream.mark_completed();
             Ok::<_, Option<tonic::Status>>(())
-        });
+        };
+        let cap = deadline.map_or_else(
+            || RequestDeadline::after(COPY_FALLBACK_TIMEOUT).at(),
+            RequestDeadline::at,
+        );
         let outcome = tokio::select! {
             biased;
             () = wait_cut(&mut cut_rx) => return Ok(()),
             () = replaced() => return Err("worker_changed"),
-            answered = answered => answered,
+            r = tokio::time::timeout_at(cap, run) => r,
         };
-        if let (Err(_), Some(g)) = (&outcome, &load) {
-            RequestEnd::of(g).report(504, || false);
+        if matches!(outcome, Ok(Err(None))) {
+            return Err("worker_changed");
         }
-        let charge = match &outcome {
-            Ok(Ok(())) => Some(200),
-            Ok(Err(None)) => return Err("worker_changed"),
-            Ok(Err(Some(s))) => s.breaker_status().filter(|_| {
-                (has_timeout || s.code() != tonic::Code::DeadlineExceeded)
-                    && (streamed || !own_err(s))
-            }),
-            Err(_) => has_timeout.then_some(504),
-        };
-        cur(&|| charge.into_iter().for_each(|c| worker.record_outcome(c)))
-            .ok_or("worker_changed")?;
+        if outcome.is_err() && deadline.is_none() {
+            return Err("send_failed");
+        }
+        cur(&|| {
+            if saw {
+                worker.record_outcome(200);
+            }
+            match &outcome {
+                Ok(Err(Some(s))) => {
+                    cool_down_if_disconnected(Some(worker), s);
+                    if let Some(c) = s.breaker_status().filter(|_| streamed || !own_err(s)) {
+                        worker.record_outcome(c);
+                    }
+                }
+                Err(_) => worker.record_outcome(504),
+                _ => {}
+            }
+        })
+        .ok_or("worker_changed")?;
+        if let Some(g) = &load {
+            match &outcome {
+                Ok(Ok(())) => RequestEnd::of(g).report(200, || true),
+                Ok(Err(Some(s))) => RequestEnd::of(g).report_with(|| s.end_status()),
+                Err(_) => RequestEnd::of(g).report(504, || false),
+                Ok(Err(None)) => {}
+            }
+        }
         outcome.ok().and_then(Result::ok).ok_or("send_failed")
     }
 }
