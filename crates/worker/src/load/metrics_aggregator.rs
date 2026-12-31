@@ -10,6 +10,17 @@ pub struct MetricPack {
 type PrometheusExposition = MetricsExposition<PrometheusType, PrometheusValue>;
 type PrometheusFamily = MetricFamily<PrometheusType, PrometheusValue>;
 
+const MAX_PARSE_ERROR_BYTES: usize = 512;
+
+fn format_parse_error(err: &openmetrics_parser::ParseError, colon_escape: &str) -> String {
+    let raw = format!("{err:?}").replace(colon_escape, ":");
+    if raw.len() <= MAX_PARSE_ERROR_BYTES {
+        return raw;
+    }
+    let end = raw.floor_char_boundary(MAX_PARSE_ERROR_BYTES);
+    format!("{}...(truncated, {} bytes total)", &raw[..end], raw.len())
+}
+
 /// `openmetrics_parser` rejects colons in metric names, which engines use as a prefix, so colons
 /// are escaped before parsing and restored in the output.
 pub fn aggregate_metrics(metric_packs: Vec<MetricPack>) -> anyhow::Result<String> {
@@ -21,10 +32,11 @@ pub fn aggregate_metrics(metric_packs: Vec<MetricPack>) -> anyhow::Result<String
         let exposition = match openmetrics_parser::prometheus::parse_prometheus(&metrics_text) {
             Ok(x) => x,
             Err(err) => {
+                let error = format_parse_error(&err, &colon_escape);
                 warn!(
                     labels = ?metric_pack.labels,
                     bytes = metric_pack.metrics_text.len(),
-                    err = ?err,
+                    error = %error,
                     "aggregate_metrics error when parsing text"
                 );
                 continue;

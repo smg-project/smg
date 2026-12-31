@@ -1,6 +1,7 @@
+use openmetrics_parser::ParseError;
 use tracing_test::traced_test;
 
-use super::{aggregate_metrics, MetricPack};
+use super::{aggregate_metrics, format_parse_error, MetricPack, MAX_PARSE_ERROR_BYTES};
 
 #[test]
 #[traced_test]
@@ -51,7 +52,66 @@ fn parse_failure_warns_with_labels_and_byte_count_without_body() {
     );
     assert!(logs_contain("http://bad-worker:8080"));
     assert!(logs_contain(&format!("bytes={expected_bytes}")));
-    assert!(logs_contain("err=ParseError"));
+    assert!(logs_contain("error=ParseError"));
+    assert!(!logs_contain("truncated"));
+}
+
+#[test]
+#[traced_test]
+fn single_line_malformed_body_truncates_error_and_restores_colons() {
+    let tail_sentinel = "single_line_tail_secret_999888777";
+    let padding = "x".repeat(2_048);
+    let single_line = format!("sglang:bad_metric {{{padding}}} {tail_sentinel}");
+    let expected_bytes = single_line.len();
+    let bad_pack = MetricPack {
+        labels: vec![(
+            "worker_addr".to_string(),
+            "http://single-line:8080".to_string(),
+        )],
+        metrics_text: single_line,
+    };
+
+    let output = aggregate_metrics(vec![bad_pack]).expect("malformed single-line pack skipped");
+    assert!(output.is_empty(), "output={output}");
+
+    assert!(logs_contain("aggregate_metrics error when parsing text"));
+    assert!(logs_contain("http://single-line:8080"));
+    assert!(logs_contain(&format!("bytes={expected_bytes}")));
+    assert!(logs_contain("error=ParseError"));
+    assert!(logs_contain("sglang:bad_metric"));
+    assert!(!logs_contain("xsmgcolon"));
+    assert!(logs_contain("truncated"));
+    assert!(
+        !logs_contain(tail_sentinel),
+        "truncated single-line error must not leak tail bytes"
+    );
+}
+
+#[test]
+fn format_parse_error_respects_exact_cap_and_utf8_boundaries() {
+    let wrapper_len = format!("{:?}", ParseError::InvalidMetric(String::new())).len();
+    let at_cap = ParseError::InvalidMetric("a".repeat(MAX_PARSE_ERROR_BYTES - wrapper_len));
+    let formatted_at_cap = format_parse_error(&at_cap, "xsmgcolon0z");
+    assert_eq!(formatted_at_cap.len(), MAX_PARSE_ERROR_BYTES);
+    assert!(!formatted_at_cap.contains("truncated"));
+
+    let over_cap = ParseError::InvalidMetric("a".repeat(MAX_PARSE_ERROR_BYTES - wrapper_len + 1));
+    let formatted_over = format_parse_error(&over_cap, "xsmgcolon0z");
+    assert!(formatted_over.contains("truncated"));
+    assert!(formatted_over.contains(&format!("{} bytes total", MAX_PARSE_ERROR_BYTES + 1)));
+
+    // Multi-byte UTF-8 character straddling MAX_PARSE_ERROR_BYTES must truncate on a char boundary.
+    let open_len = format!("{:?}", ParseError::InvalidMetric(String::new()))
+        .find('"')
+        .expect("opening quote")
+        + 1;
+    let utf8_edge = ParseError::InvalidMetric(format!(
+        "{}€tail",
+        "a".repeat(MAX_PARSE_ERROR_BYTES - open_len - 1)
+    ));
+    let formatted_utf8 = format_parse_error(&utf8_edge, "xsmgcolon0z");
+    assert!(formatted_utf8.contains("truncated"));
+    assert!(!formatted_utf8.contains('€'));
 }
 
 #[test]
