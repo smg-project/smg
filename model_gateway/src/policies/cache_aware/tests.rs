@@ -1937,6 +1937,7 @@ fn test_apply_known_remote_insert_round_trip() {
         next_cursor: None,
         is_last: true,
         idle_secs: Vec::new(),
+        sample_offset_secs: 0,
     };
     assert_eq!(policy.apply_repair_page(&string_page), 1);
 
@@ -1952,6 +1953,7 @@ fn test_apply_known_remote_insert_round_trip() {
         next_cursor: None,
         is_last: true,
         idle_secs: Vec::new(),
+        sample_offset_secs: 0,
     };
     assert_eq!(policy.apply_repair_page(&token_page), 1);
 
@@ -1999,6 +2001,7 @@ fn a_repaired_path_resolves_until_the_tree_evicts_it() {
         next_cursor: None,
         is_last: true,
         idle_secs: Vec::new(),
+        sample_offset_secs: 0,
     };
     assert_eq!(policy.apply_repair_page(&string_page), 1);
     assert!(policy.apply_known_remote_insert(
@@ -2020,6 +2023,7 @@ fn a_repaired_path_resolves_until_the_tree_evicts_it() {
         next_cursor: None,
         is_last: true,
         idle_secs: Vec::new(),
+        sample_offset_secs: 0,
     };
     assert_eq!(policy.apply_repair_page(&token_page), 1);
     assert!(policy.apply_known_remote_insert(
@@ -2264,6 +2268,7 @@ fn a_routed_tailed_prompt_and_a_repair_page_name_the_node_by_its_aligned_hash() 
         next_cursor: None,
         is_last: true,
         idle_secs: Vec::new(),
+        sample_offset_secs: 0,
     };
     assert_eq!(policy.apply_repair_page(&page), 2);
 
@@ -2308,6 +2313,7 @@ fn a_repaired_prompt_counts_as_last_used_when_the_peer_last_used_it() {
         next_cursor: None,
         is_last: true,
         idle_secs: vec![vec![3_600, 60]],
+        sample_offset_secs: 0,
     };
     let text = |path: &str| RepairEntry::String {
         path: path.to_string(),
@@ -2380,6 +2386,7 @@ fn without_a_ttl_a_repaired_prompt_is_evicted_by_its_last_use_and_relayed_no_you
             next_cursor: None,
             is_last: true,
             idle_secs: vec![vec![idle]],
+            sample_offset_secs: 0,
         })
     };
     let tenants = || vec![(Arc::from("http://w1"), 1)];
@@ -2471,9 +2478,12 @@ fn peers_resolve_every_tail_of_a_shared_prefix() {
         next_cursor: None,
         is_last: true,
         idle_secs,
+        sample_offset_secs: 0,
     };
     assert_eq!(page.entries.len(), 2);
-    assert_eq!(b.apply_repair_page(&page), 2);
+    // The root entry carries stamp 0 (idle = u32::MAX >= ttl_s) and inserts nothing; only the
+    // shared prefix entry applies.
+    assert_eq!(b.apply_repair_page(&page), 1);
     let resolved_after = prompts
         .iter()
         .filter(|prompt| {
@@ -2482,6 +2492,123 @@ fn peers_resolve_every_tail_of_a_shared_prefix() {
         .count();
     assert_eq!(resolved_after, prompts.len());
     assert_eq!(b.trees.token_tree(model).unwrap().hashed_paths(), 1);
+}
+
+#[test]
+fn repair_skips_expired_holders_without_allocating_tree_and_keeps_live_holders() {
+    let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+        eviction_interval_secs: 0,
+        cache_ttl_secs: Some(60),
+        block_size: 16,
+        ..Default::default()
+    });
+    let page = |model: &str, tree_kind, entries, idle_secs| TreeRepairPage {
+        session_id: uuid::Uuid::now_v7(),
+        model_id: model.to_string(),
+        tree_kind,
+        page_index: 0,
+        entries,
+        next_cursor: None,
+        is_last: true,
+        idle_secs,
+        sample_offset_secs: 0,
+    };
+
+    // Empty page allocates no tree store.
+    assert_eq!(
+        policy.apply_repair_page(&page("empty-m", TreeKind::String, vec![], vec![])),
+        0
+    );
+    assert!(policy.trees.string_tree("empty-m").is_none());
+
+    // All-expired pages at and past TTL allocate no string or token tree store.
+    let expired_str = page(
+        "expired-str",
+        TreeKind::String,
+        vec![RepairEntry::String {
+            path: "stale prompt".into(),
+            tenants: vec![(Arc::from("http://w1"), 1), (Arc::from("http://w2"), 1)],
+        }],
+        vec![vec![60, 75]],
+    );
+    assert_eq!(policy.apply_repair_page(&expired_str), 0);
+    assert!(policy.trees.string_tree("expired-str").is_none());
+
+    let expired_tok = page(
+        "expired-tok",
+        TreeKind::Token,
+        vec![RepairEntry::Token {
+            tokens: (0..16).collect(),
+            tenants: vec![(Arc::from("http://w1"), 1)],
+        }],
+        vec![vec![60]],
+    );
+    assert_eq!(policy.apply_repair_page(&expired_tok), 0);
+    assert!(policy.trees.token_tree("expired-tok").is_none());
+
+    // Mixed page keeps live holder (< TTL) and drops expired holder (>= TTL) for both kinds.
+    let mixed_str = page(
+        "mixed-m",
+        TreeKind::String,
+        vec![RepairEntry::String {
+            path: "shared prefix".into(),
+            tenants: vec![
+                (Arc::from("http://stale"), 1),
+                (Arc::from("http://live"), 1),
+            ],
+        }],
+        vec![vec![60, 59]],
+    );
+    assert_eq!(policy.apply_repair_page(&mixed_str), 1);
+    let kept_str: Vec<String> = policy
+        .trees
+        .string_tree("mixed-m")
+        .unwrap()
+        .iter_entries()
+        .filter(|(p, _)| !p.is_empty())
+        .flat_map(|(_, ts)| ts.into_iter().map(|(w, _)| w.to_string()))
+        .collect();
+    assert_eq!(kept_str, vec!["http://live"]);
+
+    let mixed_tok = page(
+        "mixed-m",
+        TreeKind::Token,
+        vec![RepairEntry::Token {
+            tokens: (0..16).collect(),
+            tenants: vec![
+                (Arc::from("http://stale"), 1),
+                (Arc::from("http://live"), 1),
+            ],
+        }],
+        vec![vec![60, 59]],
+    );
+    assert_eq!(policy.apply_repair_page(&mixed_tok), 1);
+    let kept_tok: Vec<String> = policy
+        .trees
+        .token_tree("mixed-m")
+        .unwrap()
+        .iter_entries()
+        .filter(|(t, _)| !t.is_empty())
+        .flat_map(|(_, ts)| ts.into_iter().map(|(w, _)| w.to_string()))
+        .collect();
+    assert_eq!(kept_tok, vec!["http://live"]);
+
+    // Undated policy keeps aged holders regardless of idle_secs.
+    let undated = CacheAwarePolicy::with_config(CacheAwareConfig {
+        eviction_interval_secs: 0,
+        cache_ttl_secs: Some(u64::from(u32::MAX)),
+        ..Default::default()
+    });
+    let aged = page(
+        "undated-m",
+        TreeKind::String,
+        vec![RepairEntry::String {
+            path: "old prompt".into(),
+            tenants: vec![(Arc::from("http://w1"), 1)],
+        }],
+        vec![vec![999_999]],
+    );
+    assert_eq!(undated.apply_repair_page(&aged), 1);
 }
 
 #[test]

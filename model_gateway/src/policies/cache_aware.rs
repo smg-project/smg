@@ -919,16 +919,23 @@ impl TreeHandle for CacheAwarePolicy {
         let kind = page.tree_kind.stamp_kind();
         // Without a TTL no pass dates a use. This gateway then reports its uptime as the age, so a
         // copy idle for no longer may count as used now and still never gets younger.
-        let undated = self.config.cache_ttl() >= ModelTrees::NO_TTL;
-        let stamp = |entry: usize, tenant: usize| {
-            let idle = *page.idle_secs.get(entry)?.get(tenant)?;
+        let ttl = self.config.cache_ttl();
+        let undated = ttl >= ModelTrees::NO_TTL;
+        let ttl_s = u32::try_from(ttl.as_secs()).unwrap_or(u32::MAX);
+        let stamp = |entry: usize, tenant: usize| -> Option<Option<u64>> {
+            let Some(&idle) = page.idle_secs.get(entry).and_then(|v| v.get(tenant)) else {
+                return Some(None);
+            };
+            if !undated && idle >= ttl_s {
+                return None;
+            }
             let as_now = undated && clock.started_before(idle, now);
-            (!as_now).then(|| clock.stamp(kind, idle, now))
+            Some((!as_now).then(|| clock.stamp(kind, idle, now)))
         };
         let mut applied: usize = 0;
         match page.tree_kind {
             TreeKind::String => {
-                let tree = self.trees.string_tree_or_new(model_id);
+                let mut tree = None;
                 for (i, entry) in page.entries.iter().enumerate() {
                     match entry {
                         RepairEntry::String { path, tenants } => {
@@ -937,13 +944,18 @@ impl TreeHandle for CacheAwarePolicy {
                             // gateway named from its own request keeps that hash
                             // (a repair fills, it never displaces).
                             let path_hash = kv_index::hash_node_path(path);
+                            let mut inserted = false;
                             for (j, (tenant, _epoch)) in tenants.iter().enumerate() {
-                                let stamp = stamp(i, j);
-                                tree.insert_text_with_hash_unless_named(
-                                    path, tenant, path_hash, stamp,
-                                );
+                                let Some(stamp) = stamp(i, j) else {
+                                    continue;
+                                };
+                                tree.get_or_insert_with(|| self.trees.string_tree_or_new(model_id))
+                                    .insert_text_with_hash_unless_named(
+                                        path, tenant, path_hash, stamp,
+                                    );
+                                inserted = true;
                             }
-                            applied += 1;
+                            applied += usize::from(inserted);
                         }
                         RepairEntry::Token { .. } => {
                             warn!(
@@ -957,7 +969,7 @@ impl TreeHandle for CacheAwarePolicy {
                 }
             }
             TreeKind::Token => {
-                let tree = self.trees.token_tree_or_new(model_id);
+                let mut tree = None;
                 for (i, entry) in page.entries.iter().enumerate() {
                     match entry {
                         RepairEntry::Token { tokens, tenants } => {
@@ -966,13 +978,18 @@ impl TreeHandle for CacheAwarePolicy {
                             // keeps the hash this gateway recorded itself and the
                             // repair fills the rest.
                             let path_hash = kv_index::hash_token_path(tokens);
+                            let mut inserted = false;
                             for (j, (tenant, _epoch)) in tenants.iter().enumerate() {
-                                let stamp = stamp(i, j);
-                                tree.insert_tokens_with_hash_unless_named(
-                                    tokens, tenant, path_hash, stamp,
-                                );
+                                let Some(stamp) = stamp(i, j) else {
+                                    continue;
+                                };
+                                tree.get_or_insert_with(|| self.trees.token_tree_or_new(model_id))
+                                    .insert_tokens_with_hash_unless_named(
+                                        tokens, tenant, path_hash, stamp,
+                                    );
+                                inserted = true;
                             }
-                            applied += 1;
+                            applied += usize::from(inserted);
                         }
                         RepairEntry::String { .. } => {
                             warn!(

@@ -288,6 +288,7 @@ async fn bridge_returns_fallbacks_when_no_cache_aware_policy() {
         next_cursor: None,
         is_last: true,
         idle_secs: Vec::new(),
+        sample_offset_secs: 0,
     };
     assert_eq!(
         handle.apply_repair_page(&page),
@@ -322,6 +323,7 @@ async fn bridge_dispatches_through_default_policy() {
         next_cursor: None,
         is_last: true,
         idle_secs: Vec::new(),
+        sample_offset_secs: 0,
     };
     assert_eq!(cache_aware.apply_repair_page(&seed), 1);
 
@@ -345,6 +347,7 @@ async fn bridge_dispatches_through_default_policy() {
         next_cursor: None,
         is_last: true,
         idle_secs: Vec::new(),
+        sample_offset_secs: 0,
     };
     assert_eq!(handle.apply_repair_page(&page), 0);
 }

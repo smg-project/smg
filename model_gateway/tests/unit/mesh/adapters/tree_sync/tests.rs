@@ -677,6 +677,7 @@ async fn repair_entry_and_page_round_trip_through_bincode() {
         next_cursor: Some(vec![1, 2, 3]),
         is_last: false,
         idle_secs: Vec::new(),
+        sample_offset_secs: 0,
     };
     let bytes = bincode::serialize(&page).unwrap();
     let decoded: TreeRepairPage = bincode::deserialize(&bytes).unwrap();
@@ -692,6 +693,7 @@ async fn repair_entry_and_page_round_trip_through_bincode() {
         next_cursor: None,
         is_last: true,
         idle_secs: Vec::new(),
+        sample_offset_secs: 0,
     };
     let bytes = bincode::serialize(&tk_page).unwrap();
     let decoded: TreeRepairPage = bincode::deserialize(&bytes).unwrap();
@@ -701,7 +703,7 @@ async fn repair_entry_and_page_round_trip_through_bincode() {
 #[test]
 fn a_page_reads_across_gateways_of_which_one_predates_the_idle_seconds() {
     #[derive(Debug, PartialEq, Serialize, Deserialize)]
-    struct OlderPage {
+    struct V118Page {
         session_id: Uuid,
         model_id: String,
         tree_kind: TreeKind,
@@ -709,6 +711,17 @@ fn a_page_reads_across_gateways_of_which_one_predates_the_idle_seconds() {
         entries: Vec<RepairEntry>,
         next_cursor: Option<Vec<u8>>,
         is_last: bool,
+    }
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct IdleOnlyPage {
+        session_id: Uuid,
+        model_id: String,
+        tree_kind: TreeKind,
+        page_index: u32,
+        entries: Vec<RepairEntry>,
+        next_cursor: Option<Vec<u8>>,
+        is_last: bool,
+        idle_secs: Vec<Vec<u32>>,
     }
     let entries = || vec![string_entry("hello", &[("w1", 7), ("w2", 8)])];
     let mut page = make_page(
@@ -721,7 +734,8 @@ fn a_page_reads_across_gateways_of_which_one_predates_the_idle_seconds() {
         true,
     );
     page.idle_secs = vec![vec![5, 86_000]];
-    let older = OlderPage {
+    page.sample_offset_secs = 17;
+    let v118 = V118Page {
         session_id: page.session_id,
         model_id: "m".into(),
         tree_kind: TreeKind::String,
@@ -730,14 +744,39 @@ fn a_page_reads_across_gateways_of_which_one_predates_the_idle_seconds() {
         next_cursor: None,
         is_last: true,
     };
+    let idle_only = IdleOnlyPage {
+        session_id: page.session_id,
+        model_id: "m".into(),
+        tree_kind: TreeKind::String,
+        page_index: 0,
+        entries: entries(),
+        next_cursor: None,
+        is_last: true,
+        idle_secs: page.idle_secs.clone(),
+    };
 
     let sent = page_bytes(&page);
     assert_eq!(bincode::deserialize::<TreeRepairPage>(&sent).unwrap(), page);
-    assert_eq!(bincode::deserialize::<OlderPage>(&sent).unwrap(), older);
+    assert_eq!(bincode::deserialize::<V118Page>(&sent).unwrap(), v118);
+    assert_eq!(
+        bincode::deserialize::<IdleOnlyPage>(&sent).unwrap(),
+        idle_only
+    );
 
-    let sent = bincode::serialize(&older).unwrap();
-    page.idle_secs.clear();
-    assert_eq!(bincode::deserialize::<TreeRepairPage>(&sent).unwrap(), page);
+    let sent_idle = bincode::serialize(&idle_only).unwrap();
+    let mut expect_idle = page.clone();
+    expect_idle.sample_offset_secs = 0;
+    assert_eq!(
+        bincode::deserialize::<TreeRepairPage>(&sent_idle).unwrap(),
+        expect_idle
+    );
+
+    let sent_v118 = bincode::serialize(&v118).unwrap();
+    expect_idle.idle_secs.clear();
+    assert_eq!(
+        bincode::deserialize::<TreeRepairPage>(&sent_v118).unwrap(),
+        expect_idle
+    );
 }
 
 #[tokio::test]
@@ -761,6 +800,7 @@ async fn paging_drops_entries_above_wire_ceiling() {
         TreeKind::String,
         TREE_REPAIR_PAGE_BYTE_CAP,
         0,
+        Instant::now(),
         &|| true,
     );
     let pages: Vec<_> = pager.collect();
@@ -801,6 +841,7 @@ async fn paging_pages_never_exceed_wire_ceiling() {
         TreeKind::String,
         TREE_REPAIR_PAGE_BYTE_CAP,
         0,
+        Instant::now(),
         &|| true,
     );
     let pages: Vec<_> = pager.collect();
@@ -831,6 +872,7 @@ async fn paging_empty_stream_emits_one_is_last_page() {
         TreeKind::String,
         TREE_REPAIR_PAGE_BYTE_CAP,
         0,
+        Instant::now(),
         &|| true,
     );
     let pages: Vec<_> = pager.collect();
@@ -859,6 +901,7 @@ async fn paging_chunks_by_byte_cap_and_marks_last() {
         TreeKind::String,
         4 * 1024,
         0,
+        Instant::now(),
         &|| true,
     );
     let pages: Vec<_> = pager.collect();
@@ -898,6 +941,7 @@ async fn paging_oversized_single_entry_still_emits_one_per_page() {
         TreeKind::String,
         1024, // cap < entry size
         0,
+        Instant::now(),
         &|| true,
     );
     let pages: Vec<_> = pager.collect();
@@ -923,6 +967,7 @@ async fn paging_cursor_resume_yields_same_total() {
         TreeKind::String,
         4 * 1024,
         0,
+        Instant::now(),
         &|| true,
     )
     .flat_map(|p| p.entries)
@@ -937,6 +982,7 @@ async fn paging_cursor_resume_yields_same_total() {
         TreeKind::String,
         4 * 1024,
         5,
+        Instant::now(),
         &|| true,
     )
     .flat_map(|p| p.entries)
@@ -961,6 +1007,7 @@ async fn paging_cursor_encodes_cumulative_count() {
         TreeKind::String,
         4 * 1024,
         0,
+        Instant::now(),
         &|| true,
     );
     let pages: Vec<_> = pager.collect();
@@ -998,7 +1045,7 @@ async fn responder_publishes_pages_targeted_at_requester() {
         TreeKind::String,
         None,
     );
-    adapter.respond_to_repair_request(request, || true);
+    adapter.respond_to_repair_request(request, Instant::now(), || true);
 
     let publishes = drain_page_publishes(&mesh);
     assert!(
@@ -1035,7 +1082,7 @@ async fn responder_emits_empty_ack_for_unknown_model() {
         TreeKind::String,
         None,
     );
-    adapter.respond_to_repair_request(request, || true);
+    adapter.respond_to_repair_request(request, Instant::now(), || true);
 
     let publishes = drain_page_publishes(&mesh);
     assert_eq!(publishes.len(), 1, "exactly one ACK page");
@@ -1103,6 +1150,7 @@ async fn responder_handles_two_distinct_sessions_independently() {
             TreeKind::String,
             None,
         ),
+        Instant::now(),
         || true,
     );
     adapter.respond_to_repair_request(
@@ -1114,6 +1162,7 @@ async fn responder_handles_two_distinct_sessions_independently() {
             TreeKind::Token,
             None,
         ),
+        Instant::now(),
         || true,
     );
 
@@ -1156,6 +1205,7 @@ async fn responder_resumes_from_request_cursor() {
             TreeKind::String,
             Some(cursor),
         ),
+        Instant::now(),
         || true,
     );
 
@@ -1207,6 +1257,7 @@ fn make_page(
         next_cursor: next_cursor.map(|n| bincode::serialize(&n).unwrap()),
         is_last,
         idle_secs: Vec::new(),
+        sample_offset_secs: 0,
     }
 }
 
@@ -1835,7 +1886,7 @@ async fn a_replaced_repair_walk_stops_ahead_of_and_inside_its_skip() {
         )
     };
 
-    adapter.respond_to_repair_request(resume(), || false);
+    adapter.respond_to_repair_request(resume(), Instant::now(), || false);
     assert_eq!(
         pulled.load(Ordering::SeqCst),
         0,
@@ -1844,10 +1895,275 @@ async fn a_replaced_repair_walk_stops_ahead_of_and_inside_its_skip() {
 
     let reads = AtomicUsize::new(0);
     let first_read_only = || reads.fetch_add(1, Ordering::SeqCst) == 0;
-    adapter.respond_to_repair_request(resume(), first_read_only);
+    adapter.respond_to_repair_request(resume(), Instant::now(), first_read_only);
     assert!(
         pulled.load(Ordering::SeqCst) <= 2,
         "a walk replaced inside its skip pulls at most a page budget of entries"
     );
     assert!(drain_page_publishes(&mesh).is_empty());
+}
+
+#[test]
+fn receiver_adds_post_sample_delay_without_double_counting_peer_walk_offset() {
+    let mesh = MeshKV::new("node-a".into());
+    let tree = Arc::new(MockTreeHandle::default());
+    let adapter = adapter_over(&mesh, tree.clone(), empty_peers());
+    let seed_at = |model: &str, session: Uuid, ago_secs: u64| {
+        let started_at = Instant::now()
+            .checked_sub(Duration::from_secs(ago_secs))
+            .expect("monotonic clock has at least 40s uptime");
+        adapter.outstanding_repairs.insert(
+            (model.to_string(), TreeKind::String),
+            RepairProgress::new(session, "node-b".into(), started_at),
+        );
+    };
+
+    // Walk took 25s out of 40s total elapsed time: only 15s post-sample transit delay is added.
+    let s1 = Uuid::now_v7();
+    seed_at("m-offset", s1, 40);
+    let mut p1 = make_page(
+        s1,
+        "m-offset",
+        TreeKind::String,
+        0,
+        vec![string_entry("p1", &[("w1", 1)])],
+        None,
+        true,
+    );
+    p1.idle_secs = vec![vec![15]];
+    p1.sample_offset_secs = 25;
+    adapter.handle_incoming_repair_page(&[page_bytes(&p1)]);
+
+    // Legacy page without sample_offset_secs (0) conservatively adds the full 40s elapsed time.
+    let s2 = Uuid::now_v7();
+    seed_at("m-legacy", s2, 40);
+    let mut p2 = make_page(
+        s2,
+        "m-legacy",
+        TreeKind::String,
+        0,
+        vec![string_entry("p2", &[("w1", 1)])],
+        None,
+        true,
+    );
+    p2.idle_secs = vec![vec![15]];
+    p2.sample_offset_secs = 0;
+    adapter.handle_incoming_repair_page(&[page_bytes(&p2)]);
+
+    // Offset larger than elapsed saturates post-sample delay to 0 without underflow.
+    let s3 = Uuid::now_v7();
+    seed_at("m-underflow", s3, 10);
+    let mut p3 = make_page(
+        s3,
+        "m-underflow",
+        TreeKind::String,
+        0,
+        vec![string_entry("p3", &[("w1", 1)])],
+        None,
+        true,
+    );
+    p3.idle_secs = vec![vec![15]];
+    p3.sample_offset_secs = 25;
+    adapter.handle_incoming_repair_page(&[page_bytes(&p3)]);
+
+    // Age plus delay saturates at u32::MAX rather than wrapping to a fresh age.
+    let s4 = Uuid::now_v7();
+    seed_at("m-saturate", s4, 40);
+    let mut p4 = make_page(
+        s4,
+        "m-saturate",
+        TreeKind::String,
+        0,
+        vec![string_entry("p4", &[("w1", 1)])],
+        None,
+        true,
+    );
+    p4.idle_secs = vec![vec![u32::MAX - 5]];
+    p4.sample_offset_secs = 0;
+    adapter.handle_incoming_repair_page(&[page_bytes(&p4)]);
+
+    let calls = applied_pages(&tree);
+    assert_eq!(calls.len(), 4);
+    assert!(
+        (30..=32).contains(&calls[0].idle_secs[0][0]),
+        "walk offset subtracted: got {:?}",
+        calls[0].idle_secs
+    );
+    assert!(
+        (55..=57).contains(&calls[1].idle_secs[0][0]),
+        "zero offset adds full elapsed: got {:?}",
+        calls[1].idle_secs
+    );
+    assert_eq!(calls[2].idle_secs, vec![vec![15]]);
+    assert_eq!(calls[3].idle_secs, vec![vec![u32::MAX]]);
+}
+
+#[test]
+fn pager_records_sample_offset_and_preserves_deferred_entry_offset() {
+    let huge = RepairEntry::String {
+        path: "h".repeat(REPAIR_ENTRY_HARD_CEILING + 1024),
+        tenants: vec![(Arc::from("w1"), 0)],
+    };
+    let e0 = RepairEntry::String {
+        path: "a".repeat(2048),
+        tenants: vec![(Arc::from("w1"), 1)],
+    };
+    let e1 = RepairEntry::String {
+        path: "b".repeat(2048),
+        tenants: vec![(Arc::from("w1"), 2)],
+    };
+    let req_received = Instant::now()
+        .checked_sub(Duration::from_secs(20))
+        .expect("monotonic clock has at least 20s uptime");
+    let mut pager = PagingIter::new(
+        Box::new(vec![huge, e0, e1].into_iter().map(unaged)),
+        Uuid::now_v7(),
+        "m".into(),
+        TreeKind::String,
+        3 * 1024,
+        0,
+        req_received,
+        &|| true,
+    );
+
+    let page0 = pager.next().expect("first page");
+    assert!(!page0.is_last);
+    assert_eq!(page0.entries.len(), 1);
+    assert!(
+        page0.sample_offset_secs >= 20,
+        "got {}",
+        page0.sample_offset_secs
+    );
+    let deferred = pager.deferred.as_mut().expect("second entry deferred");
+    assert!(deferred.1 >= 20);
+    // Replace deferred offset and move req_received back so recomputing offset_now() would differ.
+    deferred.1 = 7;
+    pager.req_received = Instant::now()
+        .checked_sub(Duration::from_secs(50))
+        .expect("monotonic clock has at least 50s uptime");
+
+    let page1 = pager.next().expect("second page");
+    assert!(page1.is_last);
+    assert_eq!(page1.entries.len(), 1);
+    assert_eq!(
+        page1.sample_offset_secs, 7,
+        "deferred entry must keep the offset captured when it was sampled"
+    );
+
+    let empty_req = Instant::now()
+        .checked_sub(Duration::from_secs(12))
+        .expect("monotonic clock has at least 12s uptime");
+    let mut empty = PagingIter::new(
+        Box::new(std::iter::empty()),
+        Uuid::now_v7(),
+        "m".into(),
+        TreeKind::String,
+        TREE_REPAIR_PAGE_BYTE_CAP,
+        0,
+        empty_req,
+        &|| true,
+    );
+    let ack = empty.next().expect("empty ack");
+    assert!(ack.is_last);
+    assert!(ack.sample_offset_secs >= 12);
+}
+
+#[test]
+fn delayed_repair_page_expires_stale_holder_while_slow_peer_walk_keeps_valid_holder() {
+    use crate::policies::{CacheAwareConfig, CacheAwarePolicy};
+
+    #[derive(Serialize)]
+    struct ReleasedIdleOnlyPage {
+        session_id: Uuid,
+        model_id: String,
+        tree_kind: TreeKind,
+        page_index: u32,
+        entries: Vec<RepairEntry>,
+        next_cursor: Option<Vec<u8>>,
+        is_last: bool,
+        idle_secs: Vec<Vec<u32>>,
+    }
+
+    let policy = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
+        eviction_interval_secs: 0,
+        cache_ttl_secs: Some(60),
+        block_size: 16,
+        ..Default::default()
+    }));
+    let mesh = MeshKV::new("node-a".into());
+    let adapter = adapter_over(&mesh, policy.clone(), empty_peers());
+    let seed = |model: &str, session: Uuid, ago_secs: u64| {
+        let started_at = Instant::now()
+            .checked_sub(Duration::from_secs(ago_secs))
+            .expect("monotonic clock has at least 40s uptime");
+        adapter.outstanding_repairs.insert(
+            (model.to_string(), TreeKind::String),
+            RepairProgress::new(session, "node-b".into(), started_at),
+        );
+    };
+
+    // Slow peer walk (20s) + short transit (5s): age 45 + 5 = 50s < 60s -> accepted.
+    let s_walk = Uuid::now_v7();
+    seed("m-walk", s_walk, 25);
+    let mut p_walk = make_page(
+        s_walk,
+        "m-walk",
+        TreeKind::String,
+        0,
+        vec![string_entry("live prefix", &[("http://live", 1)])],
+        None,
+        true,
+    );
+    p_walk.idle_secs = vec![vec![45]];
+    p_walk.sample_offset_secs = 20;
+    adapter.handle_incoming_repair_page(&[page_bytes(&p_walk)]);
+    let kept: Vec<String> = policy
+        .open_repair_stream("m-walk", TreeKind::String)
+        .expect("valid holder creates tree")
+        .filter_map(|(e, _)| match e {
+            RepairEntry::String { path, tenants } if !path.is_empty() => Some(tenants),
+            _ => None,
+        })
+        .flatten()
+        .map(|(w, _)| w.to_string())
+        .collect();
+    assert_eq!(kept, vec!["http://live"]);
+
+    // Slow peer walk (20s) + delayed transit (20s): age 45 + 20 = 65s >= 60s -> skipped, no tree.
+    let s_delayed = Uuid::now_v7();
+    seed("m-delayed", s_delayed, 40);
+    let mut p_delayed = make_page(
+        s_delayed,
+        "m-delayed",
+        TreeKind::String,
+        0,
+        vec![string_entry("stale prefix", &[("http://stale", 1)])],
+        None,
+        true,
+    );
+    p_delayed.idle_secs = vec![vec![45]];
+    p_delayed.sample_offset_secs = 20;
+    adapter.handle_incoming_repair_page(&[page_bytes(&p_delayed)]);
+    assert!(policy
+        .open_repair_stream("m-delayed", TreeKind::String)
+        .is_none());
+
+    // Released 8-field page without sample_offset_secs decodes offset=0: age 45 + 20 = 65s -> skipped.
+    let s_legacy = Uuid::now_v7();
+    seed("m-legacy", s_legacy, 20);
+    let legacy = ReleasedIdleOnlyPage {
+        session_id: s_legacy,
+        model_id: "m-legacy".into(),
+        tree_kind: TreeKind::String,
+        page_index: 0,
+        entries: vec![string_entry("legacy stale", &[("http://legacy", 1)])],
+        next_cursor: None,
+        is_last: true,
+        idle_secs: vec![vec![45]],
+    };
+    let raw = Bytes::from(bincode::serialize(&legacy).unwrap());
+    adapter.handle_incoming_repair_page(&[raw]);
+    assert!(policy
+        .open_repair_stream("m-legacy", TreeKind::String)
+        .is_none());
 }

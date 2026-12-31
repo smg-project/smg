@@ -110,15 +110,21 @@ pub struct TreeRepairPage {
     /// gateways' clocks need not agree. Empty from a gateway that predates the field.
     #[serde(deserialize_with = "trailing")]
     pub idle_secs: Vec<Vec<u32>>,
+    /// Whole seconds elapsed on the responder between receiving the repair request and sampling
+    /// this page's first packed entry. Zero from a gateway that predates the field.
+    #[serde(deserialize_with = "trailing")]
+    pub sample_offset_secs: u32,
 }
 
-/// A page without the last field ends early, and bincode reads that as an error.
+/// A page without a trailing field ends early, and bincode reads that as an error.
 #[expect(
     clippy::unnecessary_wraps,
     reason = "serde's `deserialize_with` signature"
 )]
-fn trailing<'de, D: Deserializer<'de>>(page: D) -> Result<Vec<Vec<u32>>, D::Error> {
-    Ok(Vec::deserialize(page).unwrap_or_default())
+fn trailing<'de, T: Default + Deserialize<'de>, D: Deserializer<'de>>(
+    page: D,
+) -> Result<T, D::Error> {
+    Ok(T::deserialize(page).unwrap_or_default())
 }
 
 /// An entry with the idle seconds of its tenants, in their order.
@@ -126,11 +132,12 @@ pub type AgedRepairEntry = (RepairEntry, Vec<u32>);
 
 struct PagingIter {
     stream: Box<dyn Iterator<Item = AgedRepairEntry> + Send>,
-    deferred: Option<AgedRepairEntry>,
+    deferred: Option<(AgedRepairEntry, u32)>,
     session_id: Uuid,
     model_id: String,
     tree_kind: TreeKind,
     entry_budget: usize,
+    req_received: Instant,
     /// The next cursor counts the initial skip and dropped entries as well as packed ones.
     cumulative_consumed: u64,
     page_index: u32,
@@ -138,6 +145,7 @@ struct PagingIter {
 }
 
 impl PagingIter {
+    #[expect(clippy::too_many_arguments, reason = "internal pager constructor")]
     fn new(
         mut stream: Box<dyn Iterator<Item = AgedRepairEntry> + Send>,
         session_id: Uuid,
@@ -145,6 +153,7 @@ impl PagingIter {
         tree_kind: TreeKind,
         byte_cap: usize,
         start_skip: u64,
+        req_received: Instant,
         holds_key: &impl Fn() -> bool,
     ) -> Self {
         let entry_budget = byte_cap.saturating_sub(TREE_REPAIR_PAGE_HEADER_OVERHEAD);
@@ -170,6 +179,7 @@ impl PagingIter {
             model_id,
             tree_kind,
             entry_budget,
+            req_received,
             cumulative_consumed: start_skip,
             page_index: 0,
             finished: replaced,
@@ -239,20 +249,27 @@ impl Iterator for PagingIter {
         let mut entries: Vec<AgedRepairEntry> = Vec::new();
         let mut size: usize = 0;
         let mut hit_budget = false;
+        let mut sample_offset_secs: Option<u32> = None;
+        let req_received = self.req_received;
+        let offset_now = || u32::try_from(req_received.elapsed().as_secs()).unwrap_or(u32::MAX);
 
         // Release the stream borrow before `try_pack_entry` borrows all of `self`.
         loop {
-            let entry = if let Some(entry) = self.deferred.take() {
-                entry
+            let (entry, pulled_offset) = if let Some(pair) = self.deferred.take() {
+                pair
             } else if let Some(entry) = self.stream.next() {
-                entry
+                (entry, offset_now())
             } else {
                 break;
             };
+            let prev_len = entries.len();
             if let Some(deferred) = self.try_pack_entry(&mut entries, &mut size, entry) {
-                self.deferred = Some(deferred);
+                self.deferred = Some((deferred, pulled_offset));
                 hit_budget = true;
                 break;
+            }
+            if entries.len() > prev_len {
+                sample_offset_secs.get_or_insert(pulled_offset);
             }
         }
 
@@ -273,6 +290,7 @@ impl Iterator for PagingIter {
             next_cursor,
             is_last,
             idle_secs,
+            sample_offset_secs: sample_offset_secs.unwrap_or_else(offset_now),
         };
 
         self.page_index += 1;
@@ -649,15 +667,21 @@ impl TreeSyncAdapter {
         }
 
         // Keep the tree walk and multi-MB serialization off Tokio workers.
+        let req_received = Instant::now();
         let serving = ServingRepair::admit(self, &request);
         tokio::task::spawn_blocking(move || {
             serving
                 .adapter
-                .respond_to_repair_request(request, || serving.holds_key());
+                .respond_to_repair_request(request, req_received, || serving.holds_key());
         });
     }
 
-    fn respond_to_repair_request(&self, request: TreeRepairRequest, holds_key: impl Fn() -> bool) {
+    fn respond_to_repair_request(
+        &self,
+        request: TreeRepairRequest,
+        req_received: Instant,
+        holds_key: impl Fn() -> bool,
+    ) {
         if !holds_key() {
             debug!(
                 session_id = %request.session_id,
@@ -681,6 +705,7 @@ impl TreeSyncAdapter {
             request.tree_kind,
             TREE_REPAIR_PAGE_BYTE_CAP,
             start_skip,
+            req_received,
             &holds_key,
         );
 
@@ -792,7 +817,7 @@ impl TreeSyncAdapter {
     /// The subscription supplies no authenticated sender. Check the live session ID for
     /// this model and tree kind to reject delayed pages from an earlier attempt.
     fn handle_incoming_repair_page(&self, fragments: &[Bytes]) {
-        let Some(page) = decode::<TreeRepairPage>(fragments, |err| {
+        let Some(mut page) = decode::<TreeRepairPage>(fragments, |err| {
             warn!(%err, "failed to decode TreeRepairPage");
         }) else {
             return;
@@ -833,6 +858,18 @@ impl TreeSyncAdapter {
             return;
         }
 
+        let post_sample = entry
+            .started_at
+            .elapsed()
+            .saturating_sub(Duration::from_secs(u64::from(page.sample_offset_secs)));
+        let delay = u32::try_from(post_sample.as_secs()).unwrap_or(u32::MAX);
+        if delay > 0 {
+            for ages in &mut page.idle_secs {
+                for idle in ages {
+                    *idle = idle.saturating_add(delay);
+                }
+            }
+        }
         let applied = self.tree.apply_repair_page(&page);
         entry
             .applied
