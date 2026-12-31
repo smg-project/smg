@@ -3793,8 +3793,15 @@ mod tests {
             (addr, stop, task)
         };
 
-        let listener_a = TcpListener::bind("127.0.0.1:0").await.expect("bind a");
-        let (addr_a, stop_a, task_a) = start_on(listener_a);
+        let socket_a = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a")
+            .into_std()
+            .expect("std listener a");
+        let first_listener_a =
+            TcpListener::from_std(socket_a.try_clone().expect("clone listener a"))
+                .expect("first listener a");
+        let (addr_a, stop_a, task_a) = start_on(first_listener_a);
         let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind b");
         let (addr_b, stop_b, task_b) = start_on(listener_b);
 
@@ -3816,16 +3823,24 @@ mod tests {
                     .as_deref(),
                 Some(first.as_str())
             );
-            for_port(addr_a.port()).set_serving(false);
-            assert_eq!(
-                probe_a
-                    .probe_instance_id()
-                    .await
-                    .expect("probe a while not serving")
-                    .as_deref(),
-                Some(first.as_str())
-            );
-            for_port(addr_a.port()).set_serving(true);
+            {
+                struct Restore(Arc<WorkerOverrides>);
+                impl Drop for Restore {
+                    fn drop(&mut self) {
+                        self.0.set_serving(true);
+                    }
+                }
+                let restore = Restore(for_port(addr_a.port()));
+                restore.0.set_serving(false);
+                assert_eq!(
+                    probe_a
+                        .probe_instance_id()
+                        .await
+                        .expect("probe a while not serving")
+                        .as_deref(),
+                    Some(first.as_str())
+                );
+            }
 
             let channel = Channel::from_shared(format!("http://{addr_a}"))
                 .expect("endpoint a")
@@ -3924,7 +3939,7 @@ mod tests {
             .expect("port a stops before restart")
             .expect("port a task ok");
 
-        let restarted_listener = TcpListener::bind(addr_a).await.expect("rebind port a");
+        let restarted_listener = TcpListener::from_std(socket_a).expect("restarted listener a");
         let (restarted_addr, stop_a2, task_a2) = start_on(restarted_listener);
         assert_eq!(restarted_addr, addr_a);
         let id_a2 = {
