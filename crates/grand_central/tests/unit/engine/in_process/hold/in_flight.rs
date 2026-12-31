@@ -12542,11 +12542,11 @@ async fn unobservable_deferred_return_next_arrival_does_not_scan_observable_work
     let members = PublishedList::new(Arc::from([Arc::clone(&w_unobs), Arc::clone(&w_obs)]));
     let other_members = PublishedList::new(Arc::from([Arc::clone(&w_other_obs)]));
     let other_unobs_members = PublishedList::new(Arc::from([Arc::clone(&w_other_unobs)]));
-    let spec = random_spec(
+    let spec = putting_out(random_spec(
         1,
         json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
         4,
-    );
+    ));
     let engine = counting_hosted(&spec);
     let place = |ticket: Option<Ticket>| {
         engine.place(&request(
@@ -12935,4 +12935,91 @@ async fn unobservable_stale_clear_in_full_preempting_room_wakes_deferred_evictio
     );
     engine.give_up(t_low2, ReleaseReason::ClientGone);
     engine.give_up(t_put_back, ReleaseReason::ClientGone);
+
+    // Subcase B: ordinary deferred return (STALE_OBSERVABLE == 0) in a full preempting room keeps
+    // intervening arrivals quiet (no inline reported()) and evicts the listed victim via wake_tickets.
+    let raw2 = pool(1);
+    let w0_b = without_runtime_state(Arc::clone(&raw2[0]));
+    let members2 = PublishedList::new(Arc::from([Arc::clone(&w0_b)]));
+    let spec2 = putting_out(random_spec(
+        1,
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }] }),
+        4,
+    ));
+    let engine2 = counting_hosted(&spec2);
+    let place2 = |priority: i32, ticket: Option<Ticket>| {
+        engine2.place(&request(
+            priority,
+            0,
+            ticket,
+            WorkerLists::Single(members2.lent()),
+        ))
+    };
+
+    let (vic2_res, vic2_preempted) = engine2.preemptible(|| place2(-100, None));
+    let vic2_p = vic2_res.expect("second victim places at 0/2 -> 1/2");
+    let vic2_guard = placed_guard(vic2_p);
+    let vic2_preempted = vic2_preempted.expect("second victim is listed");
+    let mut vic2_wait = pin!(vic2_preempted.preempted());
+    assert!(vic2_wait.as_mut().poll(&mut noop_cx).is_pending());
+
+    let g_hold = Placed::from(Arc::clone(&w0_b)).guard(None);
+    let Err(Unplaced::Held(t_ret)) = place2(-100, None) else {
+        panic!("t_ret must queue at 2/2");
+    };
+    drop(g_hold);
+    engine2.sweep(Instant::now());
+    let mut turn_ret = pin!(engine2.turn(t_ret));
+    assert_eq!(turn_ret.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
+
+    let g_late = Placed::from(Arc::clone(&w0_b)).guard(None);
+    let Err(Unplaced::Held(t_ret_again)) = place2(-100, Some(t_ret)) else {
+        panic!("t_ret must requeue via deferred waits_again");
+    };
+    let doc2 = engine2.in_force();
+    let room2 = Rooms::room(&*doc2, "batch", MODEL, FIRST).expect("room2 exists");
+    assert!(!room2.open() && room2.unbooking_closed());
+
+    let ask_high2 = Asked {
+        seed: 43,
+        ..ask_high
+    };
+    let TicketAdmitted::Held { id: high2_id, .. } =
+        engine2
+            .tickets
+            .admit(&ask_high2, &*room2, &*doc2, Instant::now())
+    else {
+        panic!("second high-priority arrival must queue behind deferred-unbook hold");
+    };
+    engine2
+        .tickets
+        .sought(high2_id, &*room2, -5, Instant::now());
+    assert!(vic2_wait.as_mut().poll(&mut noop_cx).is_pending());
+
+    // Intervening low-priority arrival clears the ordinary deferred hold quietly (no reported()),
+    // then wake_tickets drains the queued order and evicts the victim off-path.
+    let Err(Unplaced::Held(t_low3)) = place2(-100, None) else {
+        panic!("t_low3 must queue behind full worker");
+    };
+    assert!(!room2.unbooking_closed());
+    assert!(
+        vic2_wait.as_mut().poll(&mut noop_cx).is_pending(),
+        "ordinary deferred-unbook clear in a full room must not run inline reported() wake"
+    );
+    engine2.wake_tickets(Instant::now());
+    let Poll::Ready(Unplaced::Held(t_put_back2)) = vic2_wait.as_mut().poll(&mut noop_cx) else {
+        panic!("wake_tickets must run deferred eviction for Seek::Deferred head");
+    };
+
+    drop((vic2_guard, g_late));
+    engine2.give_up(t_ret_again, ReleaseReason::ClientGone);
+    engine2.give_up(
+        Ticket {
+            id: high2_id,
+            max_wait_micros: 60_000_000,
+        },
+        ReleaseReason::ClientGone,
+    );
+    engine2.give_up(t_low3, ReleaseReason::ClientGone);
+    engine2.give_up(t_put_back2, ReleaseReason::ClientGone);
 }
