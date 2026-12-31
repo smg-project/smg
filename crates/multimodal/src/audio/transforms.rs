@@ -3986,18 +3986,33 @@ mod tests {
         let (e_441l, s_441l, _) = run(44_100, 16_000, len_441_long);
         assert_eq!((e_441l, s_441l), (want_wide, exp_441_long * want_wide));
 
-        // Verify dispatched 44.1->16 kHz output matches convolve_blocks bit-for-bit.
+        // Verify dispatched 44.1->16 kHz output matches convolve_blocks bit-for-bit without
+        // touching the process-wide SINGLE_KERNELS cache.
         let sig_min: Vec<f32> = (0..len_441_min)
             .map(|i| (((i * 17 + 3) % 61) as f32) / 61.0 - 0.5)
             .collect();
-        let base_freq = 160.0_f32 * 0.99;
-        let width = (6.0 * 441.0_f32 / base_freq).ceil() as usize;
+        let (orig_f, new_f) = (441.0_f32, 160.0_f32);
+        let base_freq = new_f * 0.99;
+        let width = (6.0 * orig_f / base_freq).ceil() as usize;
         let (klen, _) = resample_kernel_size(44_100, 16_000, 441, 160, width).unwrap();
-        let kernel = super::SINGLE_KERNELS
-            .get_or_build((441, 160), || {
-                build_polyphase_kernel((441, 160), width, klen, 0.0_f32, |_, _| 0.0)
-            })
-            .unwrap();
+        let scale = base_freq / orig_f;
+        let kernel = build_polyphase_kernel((441, 160), width, klen, 0.0_f32, |phase, k| {
+            let idx = (k as f32 - width as f32) / orig_f;
+            let t = (idx - phase as f32 / new_f) * base_freq;
+            if t.abs() < 6.0 {
+                let window = (t * super::PI_F32 / 6.0 / 2.0).cos().powi(2);
+                let radians = t * super::PI_F32;
+                let sinc = if radians == 0.0 {
+                    1.0
+                } else {
+                    radians.sin() / radians
+                };
+                sinc * window * scale
+            } else {
+                0.0
+            }
+        })
+        .unwrap();
         let mut ref_out = Vec::new();
         super::convolve_blocks(&mut ref_out, &sig_min, &kernel, 441, width, out_441.len()).unwrap();
         assert!(out_441
