@@ -873,7 +873,7 @@ fn renders_of(tokenizer: &dyn Tokenizer) -> (usize, usize) {
 /// The render of an OpenAI-format template wraps every string content as a
 /// one-item part list first. On a borrowed slice that is a copy of every
 /// message; on a vector the caller hands over it happens in place, the
-/// prompt the same. Today: 169 calls against 94 for the seven messages of
+/// prompt the same. Today: 166 calls against 91 for the seven messages of
 /// a two-turn tool conversation, after a warm-up render; a copy added to
 /// either path moves its count.
 #[test]
@@ -887,7 +887,7 @@ fn an_owned_render_of_an_openai_format_template_wraps_in_place_and_copies_no_mes
     let (borrowed_calls, owned_calls) = renders_of(&tokenizer);
     assert_eq!(
         (borrowed_calls, owned_calls),
-        (169, 94),
+        (166, 91),
         "allocation calls of the borrowed and the owned render of seven messages"
     );
 }
@@ -896,7 +896,7 @@ fn an_owned_render_of_an_openai_format_template_wraps_in_place_and_copies_no_mes
 /// A borrowed slice is converted whole into maps of the template engine,
 /// every field of every message; a vector the caller hands over goes to the
 /// template as it stands, each message an object that owns its JSON and
-/// converts a field when the template reads it. Today: 63 calls against 47 for
+/// converts a field when the template reads it. Today: 58 calls against 47 for
 /// the seven messages of a two-turn tool conversation, after a warm-up
 /// render.
 #[test]
@@ -910,14 +910,14 @@ fn an_owned_render_of_a_string_format_template_converts_only_the_fields_read() {
     let (borrowed_calls, owned_calls) = renders_of(&tokenizer);
     assert_eq!(
         (borrowed_calls, owned_calls),
-        (63, 47),
+        (58, 47),
         "allocation calls of the borrowed and the owned render of seven messages"
     );
 }
 
 /// The gateway renders through the cached wrapper, whose owned entry must
 /// reach the renderer's for the in-place wrap to hold on the serving path.
-/// Today: 169 calls against 94 through the wrapper, as through the renderer.
+/// Today: 166 calls against 91 through the wrapper, as through the renderer.
 #[test]
 fn the_cached_wrappers_owned_render_wraps_in_place_as_the_renderers_does() {
     let (_dir, tokenizer) = parts_template_tokenizer();
@@ -933,7 +933,7 @@ fn the_cached_wrappers_owned_render_wraps_in_place_as_the_renderers_does() {
     let (borrowed_calls, owned_calls) = renders_of(&cached);
     assert_eq!(
         (borrowed_calls, owned_calls),
-        (169, 94),
+        (166, 91),
         "allocation calls of the borrowed and the owned render through the cached wrapper"
     );
 }
@@ -1202,7 +1202,7 @@ fn tiktoken_owned_parts_render_skips_message_clone() {
     assert_eq!(c_out.text, b_out.text);
     assert_eq!(
         (b_calls, o_calls, c_calls),
-        (472, 351, 351),
+        (452, 331, 331),
         "allocation calls of borrowed, owned, and unmarked _and_controls Tiktoken parts render"
     );
 
@@ -1223,7 +1223,7 @@ fn tiktoken_owned_parts_render_skips_message_clone() {
     assert_eq!(so_out.text, sb_out.text);
     assert_eq!(
         (sb_calls, so_calls),
-        (92, 71),
+        (72, 71),
         "allocation calls of borrowed and owned Tiktoken string render of 20 messages"
     );
 
@@ -2615,7 +2615,7 @@ fn marked_jinja_owned_entry_skips_message_clone() {
     assert_eq!(o_out.text, b_out.text);
     assert_eq!(
         (b_calls, o_calls),
-        (475, 354),
+        (455, 334),
         "allocation calls of borrowed and owned marked parts-format Jinja render of 20 messages"
     );
 }
