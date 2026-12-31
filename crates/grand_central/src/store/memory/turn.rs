@@ -417,6 +417,7 @@ const FULL_RING_YIELDS: u32 = 64;
 const FULL_RING_SLEEP: Duration = Duration::from_micros(50);
 
 const STREAK: u64 = 1 << (u64::BITS - 1);
+const MIRROR_STREAK: u64 = 1 << (u64::BITS - 2);
 
 pub(super) struct Files {
     files: Box<[File]>,
@@ -522,10 +523,27 @@ impl MemoryStore {
         }
     }
 
+    #[cfg(feature = "controller")]
+    pub(crate) fn call_side(&self, mirror: bool, panicked: bool) -> bool {
+        let f = &self.files.faults;
+        let bit = if mirror { MIRROR_STREAK } else { STREAK };
+        if panicked {
+            let first = f.fetch_or(bit, Relaxed) & bit == 0;
+            if !mirror {
+                f.fetch_add(1, Relaxed);
+            }
+            return first;
+        }
+        if f.load(Relaxed) & bit != 0 {
+            f.fetch_and(!bit, Relaxed);
+        }
+        false
+    }
+
     /// How many lifecycle calls of a lease panicked and were caught, so that no request lost its
     /// decision and no thread ended.
     pub fn lifecycle_faults(&self) -> u64 {
-        self.files.faults.load(Relaxed) & !STREAK
+        self.files.faults.load(Relaxed) & !(STREAK | MIRROR_STREAK)
     }
 
     pub(super) fn tell(&self, at: usize, world: &StoreSnapshot, found: &Sides, said: Said) {

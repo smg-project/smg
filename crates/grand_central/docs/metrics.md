@@ -265,6 +265,7 @@ This is the family an embedded gateway publishes.
 
 - At every other word it counts in `smg_grand_central_lifecycle_faults_total`, a decode call's issue among them.
   So does one at the release of a lease a decision gives up.
+  A panic at a mirror lease's word is logged without moving `smg_grand_central_lifecycle_faults_total`.
 
 - `upkeep` is a run of the engine's upkeep, a load report read, or a worker read isolated during an admission restate that panicked.
 
