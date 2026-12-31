@@ -311,7 +311,7 @@ async fn await_ipc_release(
     );
     for (path, removal) in removals {
         match timeout(rem(), removal).await {
-            // A cancelled unlink job logs any non-NotFound failure on its own.
+            // The unlink job or its receiver logs a failure that a cancelled caller never read.
             Ok(Ok(())) => {}
             Ok(Err(_)) => {
                 tracing::warn!(

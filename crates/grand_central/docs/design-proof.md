@@ -15,7 +15,7 @@ Its proof is a case of its own (rule 7).
 
 A *sheet* is a file of recorded lines: for one set of workers and one request, the answer the classic code gave.
 A *recorder* is an ignored test beside classic's own code that runs it and writes the sheet.
-The sheets are in `crates/grand_central/tests/classic/sheets/`.
+The sheets are in `crates/grand_central/tests/classic/sheets/`, with `media_refs.json` in `crates/grand_central/tests/unit/worker_host/found/`.
 A crate test replays each line through the crate and compares.
 
 On main: 25 sheets, 656 lines.

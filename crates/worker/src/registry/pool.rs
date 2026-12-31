@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use crate::{
     identity::basic::{ConnectionMode, ConnectionModeExt, Worker, WorkerType, WorkerTypeExt},
+    labels::shadow_set,
     metrics::writers::Metrics,
 };
 
@@ -9,13 +10,13 @@ type PoolGroup = (WorkerType, ConnectionMode, String);
 
 /// The gauge's key for one worker. It reads the worker's spec, which stands for the handle's
 /// life: a refresh of the model cards moves no group, so a worker leaves the group it entered.
-fn pool_group(worker: &dyn Worker) -> PoolGroup {
-    let meta = worker.metadata();
-    (
-        meta.spec.worker_type,
-        meta.spec.connection_mode,
-        worker.model_id().to_string(),
-    )
+fn pool_group(worker: &dyn Worker) -> Option<PoolGroup> {
+    let spec = &worker.metadata().spec;
+    let group = || {
+        let model = worker.model_id().to_string();
+        (spec.worker_type, spec.connection_mode, model)
+    };
+    shadow_set(worker).is_none().then(group)
 }
 
 /// A count and its gauge move in one hold; written after the release, two workers' gauge writes
@@ -27,15 +28,15 @@ pub(super) struct PoolSizes {
 
 impl PoolSizes {
     pub(super) fn entered(&self, worker: &dyn Worker) {
-        self.moved(None, Some(pool_group(worker)));
+        self.moved(None, pool_group(worker));
     }
 
     pub(super) fn replaced(&self, old: &dyn Worker, new: &dyn Worker) {
-        self.moved(Some(pool_group(old)), Some(pool_group(new)));
+        self.moved(pool_group(old), pool_group(new));
     }
 
     pub(super) fn left(&self, worker: &dyn Worker) {
-        self.moved(Some(pool_group(worker)), None);
+        self.moved(pool_group(worker), None);
     }
 
     fn moved(&self, left: Option<PoolGroup>, entered: Option<PoolGroup>) {
@@ -98,6 +99,7 @@ mod tests {
 
     use crate::{
         identity::basic::{ConnectionMode, Worker},
+        labels::SHADOW_LABEL,
         model_card::ModelCard,
         test_support::{BasicWorkerBuilder, WorkerRegistry},
     };
@@ -167,6 +169,11 @@ mod tests {
 
             assert!(registry.replace(&id, worker(A, "n")));
             assert_eq!(of("n").as_deref(), Some("2"));
+
+            let shadow = BasicWorkerBuilder::new(A).model(ModelCard::new("n"));
+            let shadow = Arc::new(shadow.label(SHADOW_LABEL, "new").build());
+            assert!(registry.replace(&id, shadow));
+            assert_eq!(of("n").as_deref(), Some("1"));
         });
     }
 

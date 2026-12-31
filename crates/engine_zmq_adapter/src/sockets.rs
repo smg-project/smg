@@ -305,9 +305,23 @@ async fn remove_stale_file(path: &str, expected: (u64, u64)) -> std::io::Result<
             let _ = done_tx.send(());
         }
     });
-    result_rx
-        .await
-        .unwrap_or_else(|error| Err(std::io::Error::other(error)))
+    struct Unread(oneshot::Receiver<std::io::Result<()>>, String);
+    impl Unread {
+        async fn recv(mut self) -> std::io::Result<()> {
+            (&mut self.0)
+                .await
+                .unwrap_or_else(|error| Err(std::io::Error::other(error)))
+        }
+    }
+    impl Drop for Unread {
+        fn drop(&mut self) {
+            self.0.close();
+            if let Ok(Err(error)) = self.0.try_recv() {
+                tracing::warn!(path = %self.1, %error, "failed to remove stale ipc socket");
+            }
+        }
+    }
+    Unread(result_rx, path.to_owned()).recv().await
 }
 
 /// For IPC, verify directory ownership and staleness before calling; a socket vanishing between
@@ -785,8 +799,15 @@ mod tests {
             }
         }
 
+        #[derive(Clone, Copy)]
+        enum Mode {
+            AbortBeforeSend,
+            AbortAfterSend,
+            Complete,
+        }
+
         let warnings = captured_socket_warnings();
-        for abort_caller in [true, false] {
+        for mode in [Mode::AbortBeforeSend, Mode::AbortAfterSend, Mode::Complete] {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .max_blocking_threads(1)
@@ -826,7 +847,7 @@ mod tests {
                     .expect("blocking gate entered")
                     .expect("gate sender");
 
-                let pending_task = if abort_caller {
+                let mut pending_task = if matches!(mode, Mode::AbortBeforeSend) {
                     task.abort();
                     assert!(task.await.expect_err("aborted unlink").is_cancelled());
                     None
@@ -860,12 +881,28 @@ mod tests {
                 assert_eq!(observed_path, sock_text);
 
                 drop(release_tx);
-                tokio::time::timeout(Duration::from_secs(5), done)
-                    .await
-                    .expect("pending unlink completed")
-                    .expect("unlink sender");
+                if matches!(mode, Mode::AbortAfterSend) {
+                    let (done_tx, done_rx) = std_mpsc::channel();
+                    let waiter = std::thread::spawn(move || {
+                        let _ = done_tx.send(done.blocking_recv());
+                    });
+                    done_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("pending unlink completed")
+                        .expect("unlink sender");
+                    waiter.join().expect("done waiter thread");
+                    let pre_abort = warning_lines_for(&warnings, sock_text);
+                    assert!(pre_abort.is_empty(), "{pre_abort:?}");
+                    let task = pending_task.take().expect("pending task");
+                    task.abort();
+                    assert!(task.await.expect_err("aborted unlink").is_cancelled());
+                } else {
+                    tokio::time::timeout(Duration::from_secs(5), done)
+                        .await
+                        .expect("pending unlink completed")
+                        .expect("unlink sender");
+                }
 
-                let lines = warning_lines_for(&warnings, sock_text);
                 if let Some(task) = pending_task {
                     let message = tokio::time::timeout(Duration::from_secs(5), task)
                         .await
@@ -877,8 +914,10 @@ mod tests {
                         assert!(message.contains(expected), "{message}");
                         assert!(sock_path.exists());
                     }
+                    let lines = warning_lines_for(&warnings, sock_text);
                     assert!(lines.is_empty(), "{lines:?}");
                 } else {
+                    let lines = warning_lines_for(&warnings, sock_text);
                     assert_eq!(lines.len(), 1, "{lines:?}");
                     assert!(
                         lines[0].contains("failed to remove stale ipc socket"),
