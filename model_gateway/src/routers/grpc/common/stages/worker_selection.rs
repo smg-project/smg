@@ -180,7 +180,7 @@ struct EncodeKeys<'a> {
 
 pub(crate) struct WorkerSelectionStage {
     worker_registry: Arc<WorkerRegistry>,
-    policy_registry: Arc<PolicyRegistry>,
+    pub(crate) policy_registry: Arc<PolicyRegistry>,
     mode: WorkerSelectionMode,
     prefill_admission: Option<Arc<PrefillAdmission>>,
     queue_timeout: Option<Duration>,
@@ -1231,7 +1231,18 @@ impl WorkerSelectionStage {
         // The failed attempt's pick is never the retry's: a reselection that notes no pick of its
         // own leaves its attempt untagged.
         selection_tag::clear();
-        self.reselect_workers(ctx, plan).await.map_err(|refusal| {
+        let selected = loop {
+            let res = self.reselect_workers(ctx, plan).await;
+            if let Some(h) = ctx.requeue_hold.take() {
+                if let Some(turn) = placement::turn(h, &self.policy_registry) {
+                    drop(res);
+                    ctx.requeue_hold = Some(turn.await?);
+                    continue;
+                }
+            }
+            break res;
+        };
+        selected.map_err(|refusal| {
             self.report_refusal(
                 "WorkerSelectionStage::reselect",
                 ctx.request_id.as_deref(),
@@ -1317,7 +1328,7 @@ impl WorkerSelectionStage {
                             prefill_image_prefix: None,
                             candidate_filter: None,
                             tried: &ctx.tried,
-                            hold: None,
+                            hold: ctx.requeue_hold.as_ref(),
                             asked_again: false,
                             missed: None,
                             ..Default::default()
@@ -1353,7 +1364,7 @@ impl WorkerSelectionStage {
                     restated,
                     own,
                     answer,
-                    None,
+                    ctx.requeue_hold.as_ref(),
                     None,
                 ) {
                     Ok(w) => {
@@ -10621,6 +10632,7 @@ mod tests {
             load_guards: None,
             multimodal_inflight: None,
             pd_prefill_guard: None,
+            requeue_hold: None,
             response: Default::default(),
         }
     }

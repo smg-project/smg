@@ -48,7 +48,7 @@ use smg_worker::{
     },
     labels::SUPPORTS_VISION_LABEL,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{transport::Server, Request as TonicRequest, Response as TonicResponse, Status};
 use tracing_subscriber::prelude::*;
@@ -134,6 +134,8 @@ struct GatedScheduler {
     fail_receive_limit: bool,
     hold_after_first: bool,
     gate_after_first: Option<Arc<AtomicBool>>,
+    call_gates: Vec<(usize, Arc<Notify>, Arc<Notify>, bool)>,
+    chunk_token_id: Option<u32>,
     answer_after: Option<Duration>,
     frame_gap: Option<Duration>,
     /// Each call's frames state that this many of its prompt's tokens came
@@ -336,15 +338,36 @@ impl TokenSpeedScheduler for GatedScheduler {
         let fail_mid_stream = self.fail_mid_stream || fail_late;
         let hold_after_first = self.hold_after_first;
         let gate_after_first = self.gate_after_first.clone();
+        let call_gate = self
+            .call_gates
+            .iter()
+            .find(|(target, ..)| *target == place)
+            .map(|(_, arrived, release, after_first)| {
+                (Arc::clone(arrived), Arc::clone(release), *after_first)
+            });
         let cached = self.cached;
+        let chunk_token_id = self.chunk_token_id;
         tokio::spawn(async move {
+            if let Some((arrived, release, false)) = &call_gate {
+                arrived.notify_one();
+                release.notified().await;
+            }
             if let Some(probe) = probe {
                 Self::await_probe(&probe, &released).await;
             }
-            for (index, frame) in generate_frames(&request_id, prompt_tokens, cached)
-                .into_iter()
-                .enumerate()
+            use ts::generate_response::Response as GenResp;
+            let mut frames = generate_frames(&request_id, prompt_tokens, cached);
+            if let (
+                Some(tok),
+                Some(Ok(ts::GenerateResponse {
+                    response: Some(GenResp::Chunk(chunk)),
+                    ..
+                })),
+            ) = (chunk_token_id, frames.first_mut())
             {
+                chunk.token_ids = vec![tok];
+            }
+            for (index, frame) in frames.into_iter().enumerate() {
                 if let Some(gap) = frame_gap {
                     tokio::time::sleep(gap).await;
                 }
@@ -358,6 +381,12 @@ impl TokenSpeedScheduler for GatedScheduler {
                 };
                 if tx.send(frame).await.is_err() {
                     return;
+                }
+                if index == 0 {
+                    if let Some((arrived, release, true)) = &call_gate {
+                        arrived.notify_one();
+                        release.notified().await;
+                    }
                 }
                 if hold_after_first && index == 0 {
                     // Longer than any wait of a test: the stream's end brings no abort in time.
@@ -5076,4 +5105,794 @@ async fn an_embedding_request_of_another_runtime_is_refused_by_the_dispatch_by_n
         0,
         "nothing reaches the worker"
     );
+}
+
+fn grpc_preempt_spec(timeout_ms: u32) -> smg_grand_central::document::PolicySpec {
+    serde_json::from_value(serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "tenants": { "*": { "max_priority": 100 } },
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "admissions": {
+            "gate": {
+                "load_limits": {
+                    "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
+                },
+                "scheduler": {
+                    "retry_after_s": { "min": 1, "max": 1 },
+                    "queues": [
+                        {
+                            "priority": 0,
+                            "size": 4,
+                            "timeout_ms": timeout_ms,
+                            "preemptible": "before_first_byte"
+                        },
+                        { "size": 4, "timeout_ms": timeout_ms, "can_preempt": true }
+                    ]
+                }
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "gate" }]
+    }))
+    .expect("preemption spec")
+}
+
+fn interactive_headers() -> http::HeaderMap {
+    use http::header::HeaderName;
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        HeaderName::from_static("x-smg-priority"),
+        http::HeaderValue::from_static("interactive"),
+    );
+    headers
+}
+
+fn engine_metric_total(policies: &PolicyRegistry, prefix: &str) -> u64 {
+    let Some(engine) = policies.engine() else {
+        return 0;
+    };
+    let mut text = String::new();
+    engine.render_series(&mut text);
+    text.lines()
+        .filter(|line| line.starts_with(prefix))
+        .filter_map(|line| {
+            line.split_whitespace()
+                .last()?
+                .split('.')
+                .next()?
+                .parse::<u64>()
+                .ok()
+        })
+        .sum()
+}
+
+#[derive(Default)]
+struct CountingRateLimitBackend {
+    settle_calls: AtomicUsize,
+    close_calls: AtomicUsize,
+    abandon_calls: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl crate::rate_limit::RateLimitBackend for CountingRateLimitBackend {
+    async fn reserve(
+        &self,
+        _request: crate::rate_limit::ReserveRequest<'_>,
+    ) -> crate::rate_limit::ReserveOutcome {
+        crate::rate_limit::ReserveOutcome::Admitted
+    }
+
+    async fn settle_success(&self, _request_charge_id: uuid::Uuid, _usage: UsageSettlement) {
+        self.settle_calls.fetch_add(1, Ordering::SeqCst);
+    }
+
+    async fn close_reserved_only(&self, _request_charge_id: uuid::Uuid) {
+        self.close_calls.fetch_add(1, Ordering::SeqCst);
+    }
+
+    async fn abandon(&self, _request_charge_id: uuid::Uuid) {
+        self.abandon_calls.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn before_first_byte_preempted_grpc_victim_requeues_and_completes_200_without_charging_breaker(
+) {
+    use crate::{
+        middleware::TenantRequestMeta,
+        rate_limit::{RateLimitBackend, RateLimitManager},
+        routers::common::{
+            placement::{
+                self,
+                hold::{engine_under, until},
+                tests::engine_registry,
+            },
+            rate_limit_cell::RateLimitCell,
+        },
+        tenant::TenantKey,
+    };
+
+    let spec = grpc_preempt_spec(30_000);
+    for streaming in [false, true] {
+        let arrived = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let aborted = Arc::new(Mutex::new(Vec::new()));
+        let port = spawn_stub(GatedScheduler {
+            call_gates: vec![(0, Arc::clone(&arrived), Arc::clone(&release), true)],
+            seen_request_ids: Arc::clone(&seen),
+            aborted_request_ids: Arc::clone(&aborted),
+            ..Default::default()
+        })
+        .await;
+        let registry = Arc::new(WorkerRegistry::new());
+        let worker = register_worker_with_breaker(&registry, port, 1);
+        let policies = Arc::new(engine_registry());
+        let engine = engine_under(&registry, &spec);
+        policies.set_engine(engine);
+        tokio::task::yield_now().await;
+
+        let rl_backend = Arc::new(CountingRateLimitBackend::default());
+        let rate_limit_manager = Arc::new(RateLimitManager::new(
+            Arc::clone(&rl_backend) as Arc<dyn RateLimitBackend>
+        ));
+
+        let deps = PipelineDeps::new(
+            Arc::clone(&registry),
+            Arc::clone(&policies),
+            None,
+            Some(rate_limit_manager),
+            Duration::from_secs(60),
+        );
+        let pipeline = Arc::new(
+            RequestPipeline::build(Endpoint::Completion, Mode::Regular, &deps)
+                .expect("completion pipeline"),
+        );
+        let comps = components(Arc::clone(&registry)).await;
+
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let low_pipeline = Arc::clone(&pipeline);
+        let low_policies = Arc::clone(&policies);
+        let low_comps = Arc::clone(&comps);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "concurrent victim request driven by this test"
+        )]
+        let low = tokio::spawn(async move {
+            let tenant = TenantRequestMeta::new(TenantKey::new("low"));
+            let low_cell = Arc::new(RateLimitCell::new());
+            let retry = fast_retry_config(1);
+            let work = placement::watched(
+                &low_policies,
+                low_pipeline.execute_completion(
+                    completion_request(streaming),
+                    None,
+                    MODEL.to_string(),
+                    low_comps,
+                    Some(tenant),
+                    Some(low_cell),
+                    Some(&retry),
+                ),
+            );
+            let mut work = std::pin::pin!(work);
+            std::future::poll_fn(|cx| {
+                metrics::with_local_recorder(&recorder, || work.as_mut().poll(cx))
+            })
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), arrived.notified())
+            .await
+            .expect("victim reaches gRPC worker");
+        first_response_read(&worker).await;
+
+        let high_tenant = TenantRequestMeta::new(TenantKey::new("high"));
+        let high_answer = tokio::time::timeout(
+            Duration::from_secs(5),
+            placement::watched(
+                &policies,
+                pipeline.execute_completion(
+                    completion_request(false),
+                    Some(interactive_headers()),
+                    MODEL.to_string(),
+                    Arc::clone(&comps),
+                    Some(high_tenant),
+                    None,
+                    Some(&fast_retry_config(1)),
+                ),
+            ),
+        )
+        .await
+        .expect("high completes after preempting gRPC victim");
+        assert_eq!(
+            high_answer.status(),
+            http::StatusCode::OK,
+            "streaming={streaming}"
+        );
+
+        let low_answer = tokio::time::timeout(Duration::from_secs(5), low)
+            .await
+            .expect("requeued gRPC victim completes")
+            .expect("low task");
+        assert_eq!(
+            low_answer.status(),
+            http::StatusCode::OK,
+            "gRPC victim must requeue and complete 200 (streaming={streaming})"
+        );
+        let body = axum::body::to_bytes(low_answer.into_body(), usize::MAX)
+            .await
+            .expect("drain gRPC victim body");
+        let text = String::from_utf8_lossy(&body);
+        if streaming {
+            assert!(text.contains("data: [DONE]"), "{text}");
+        } else {
+            assert!(text.contains("\"choices\""), "{text}");
+        }
+
+        tokio::task::yield_now().await;
+        assert_eq!(
+            rl_backend.settle_calls.load(Ordering::SeqCst),
+            1,
+            "requeued victim must settle its reservation once (streaming={streaming})"
+        );
+        assert_eq!(
+            rl_backend.close_calls.load(Ordering::SeqCst),
+            0,
+            "evicted attempt must not close the reclaimed reservation (streaming={streaming})"
+        );
+        assert_eq!(
+            rl_backend.abandon_calls.load(Ordering::SeqCst),
+            0,
+            "evicted attempt must not abandon the reclaimed reservation (streaming={streaming})"
+        );
+
+        let first_id = seen.lock().unwrap_or_else(PoisonError::into_inner)[0].clone();
+        until("evicted gRPC call aborted on worker", || {
+            aborted
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&first_id)
+        })
+        .await;
+        assert_eq!(
+            seen.lock().unwrap_or_else(PoisonError::into_inner).len(),
+            3,
+            "victim1 + high + victim2 (streaming={streaming})"
+        );
+        assert_eq!(
+            engine_metric_total(&policies, "smg_policy_admission_preempted_total{"),
+            1
+        );
+        assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
+        let rendered = handle.render();
+        assert!(
+            !rendered
+                .lines()
+                .any(|line| line.starts_with("smg_worker_errors_total{")),
+            "preemption must not charge gRPC worker errors:\n{rendered}"
+        );
+        release.notify_waiters();
+    }
+}
+
+#[tokio::test]
+async fn post_first_byte_grpc_stream_is_never_preempted_or_requeued() {
+    use crate::{
+        middleware::TenantRequestMeta,
+        routers::common::placement::{
+            self,
+            hold::{engine_under, until},
+            tests::engine_registry,
+        },
+        tenant::TenantKey,
+    };
+
+    let sent_first = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let port = spawn_stub(GatedScheduler {
+        call_gates: vec![(0, Arc::clone(&sent_first), Arc::clone(&release), true)],
+        chunk_token_id: Some(1),
+        seen_request_ids: Arc::clone(&seen),
+        ..Default::default()
+    })
+    .await;
+    let registry = Arc::new(WorkerRegistry::new());
+    register_worker_with_breaker(&registry, port, 5);
+    let policies = Arc::new(engine_registry());
+    policies.set_engine(engine_under(&registry, &grpc_preempt_spec(30_000)));
+    tokio::task::yield_now().await;
+
+    let deps = PipelineDeps::new(
+        Arc::clone(&registry),
+        Arc::clone(&policies),
+        None,
+        None,
+        Duration::from_secs(60),
+    );
+    let pipeline = Arc::new(
+        RequestPipeline::build(Endpoint::Completion, Mode::Regular, &deps)
+            .expect("completion pipeline"),
+    );
+    let comps = components(Arc::clone(&registry)).await;
+
+    let low_answer = tokio::time::timeout(
+        Duration::from_secs(5),
+        placement::watched(
+            &policies,
+            pipeline.execute_completion(
+                completion_request(true),
+                None,
+                MODEL.to_string(),
+                Arc::clone(&comps),
+                Some(TenantRequestMeta::new(TenantKey::new("low"))),
+                None,
+                Some(&fast_retry_config(1)),
+            ),
+        ),
+    )
+    .await
+    .expect("first SSE frame commits response");
+    assert_eq!(low_answer.status(), http::StatusCode::OK);
+    tokio::time::timeout(Duration::from_secs(5), sent_first.notified())
+        .await
+        .expect("worker emitted frame 0");
+
+    let high_pipeline = Arc::clone(&pipeline);
+    let high_policies = Arc::clone(&policies);
+    let high_comps = Arc::clone(&comps);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "concurrent arrival driven by this test"
+    )]
+    let high = tokio::spawn(async move {
+        let retry = fast_retry_config(1);
+        placement::watched(
+            &high_policies,
+            high_pipeline.execute_completion(
+                completion_request(false),
+                Some(interactive_headers()),
+                MODEL.to_string(),
+                high_comps,
+                Some(TenantRequestMeta::new(TenantKey::new("high"))),
+                None,
+                Some(&retry),
+            ),
+        )
+        .await
+    });
+    until("high waits in queue behind committed stream", || {
+        engine_metric_total(&policies, "smg_policy_admission_held{") == 1
+    })
+    .await;
+    assert_eq!(
+        engine_metric_total(&policies, "smg_policy_admission_preempted_total{"),
+        0
+    );
+
+    release.notify_one();
+    let body = axum::body::to_bytes(low_answer.into_body(), usize::MAX)
+        .await
+        .expect("low stream completes");
+    assert!(String::from_utf8_lossy(&body).contains("data: [DONE]"));
+
+    let high_answer = tokio::time::timeout(Duration::from_secs(5), high)
+        .await
+        .expect("high finishes after low stream")
+        .expect("high task");
+    assert_eq!(high_answer.status(), http::StatusCode::OK);
+    assert_eq!(seen.lock().unwrap_or_else(PoisonError::into_inner).len(), 2);
+}
+
+#[tokio::test]
+async fn requeued_grpc_victim_client_disconnect_releases_ticket() {
+    use crate::{
+        middleware::TenantRequestMeta,
+        rate_limit::{RateLimitBackend, RateLimitManager},
+        routers::common::{
+            placement::{
+                self,
+                hold::{engine_under, until},
+                tests::engine_registry,
+            },
+            rate_limit_cell::RateLimitCell,
+        },
+        tenant::TenantKey,
+    };
+
+    for streaming in [false, true] {
+        let (a0, r0) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let (a1, r1) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let port = spawn_stub(GatedScheduler {
+            call_gates: vec![
+                (0, Arc::clone(&a0), Arc::clone(&r0), true),
+                (1, Arc::clone(&a1), Arc::clone(&r1), false),
+            ],
+            seen_request_ids: Arc::clone(&seen),
+            ..Default::default()
+        })
+        .await;
+        let registry = Arc::new(WorkerRegistry::new());
+        let worker = register_worker_with_breaker(&registry, port, 5);
+        let policies = Arc::new(engine_registry());
+        policies.set_engine(engine_under(&registry, &grpc_preempt_spec(30_000)));
+        tokio::task::yield_now().await;
+
+        let rl_backend = Arc::new(CountingRateLimitBackend::default());
+        let rate_limit_manager = Arc::new(RateLimitManager::new(
+            Arc::clone(&rl_backend) as Arc<dyn RateLimitBackend>
+        ));
+        let deps = PipelineDeps::new(
+            Arc::clone(&registry),
+            Arc::clone(&policies),
+            None,
+            Some(rate_limit_manager),
+            Duration::from_secs(60),
+        );
+        let pipeline = Arc::new(
+            RequestPipeline::build(Endpoint::Completion, Mode::Regular, &deps)
+                .expect("completion pipeline"),
+        );
+        let comps = components(Arc::clone(&registry)).await;
+
+        let (lp, lpol, lc) = (
+            Arc::clone(&pipeline),
+            Arc::clone(&policies),
+            Arc::clone(&comps),
+        );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "concurrent victim aborted to simulate client disconnect"
+        )]
+        let low = tokio::spawn(async move {
+            let retry = fast_retry_config(1);
+            let low_cell = Arc::new(RateLimitCell::new());
+            placement::watched(
+                &lpol,
+                lp.execute_completion(
+                    completion_request(streaming),
+                    None,
+                    MODEL.to_string(),
+                    lc,
+                    Some(TenantRequestMeta::new(TenantKey::new("low"))),
+                    Some(low_cell),
+                    Some(&retry),
+                ),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), a0.notified())
+            .await
+            .expect("victim reaches worker");
+        first_response_read(&worker).await;
+
+        let (hp, hpol, hc) = (
+            Arc::clone(&pipeline),
+            Arc::clone(&policies),
+            Arc::clone(&comps),
+        );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "concurrent preemptor held while victim waits in requeue"
+        )]
+        let high = tokio::spawn(async move {
+            let retry = fast_retry_config(1);
+            placement::watched(
+                &hpol,
+                hp.execute_completion(
+                    completion_request(false),
+                    Some(interactive_headers()),
+                    MODEL.to_string(),
+                    hc,
+                    Some(TenantRequestMeta::new(TenantKey::new("high"))),
+                    None,
+                    Some(&retry),
+                ),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), a1.notified())
+            .await
+            .expect("high takes worker slot");
+        until("requeued victim is held in queue", || {
+            engine_metric_total(&policies, "smg_policy_admission_held{") == 1
+        })
+        .await;
+
+        low.abort();
+        let _ = low.await;
+        until("disconnected victim gives up its put-back ticket", || {
+            engine_metric_total(&policies, "smg_policy_admission_held{") == 0
+        })
+        .await;
+        until(
+            "disconnected victim abandons its rate-limit reservation",
+            || rl_backend.abandon_calls.load(Ordering::SeqCst) == 1,
+        )
+        .await;
+        assert_eq!(
+            rl_backend.settle_calls.load(Ordering::SeqCst),
+            0,
+            "streaming={streaming}"
+        );
+        assert_eq!(
+            rl_backend.close_calls.load(Ordering::SeqCst),
+            0,
+            "streaming={streaming}"
+        );
+
+        r1.notify_one();
+        let high_answer = tokio::time::timeout(Duration::from_secs(5), high)
+            .await
+            .expect("high finishes")
+            .expect("high task");
+        assert_eq!(high_answer.status(), http::StatusCode::OK);
+        assert_eq!(seen.lock().unwrap_or_else(PoisonError::into_inner).len(), 2);
+        r0.notify_waiters();
+    }
+}
+
+#[tokio::test]
+async fn requeued_grpc_victim_expires_with_429_when_queue_timeout_elapses() {
+    use crate::{
+        middleware::TenantRequestMeta,
+        routers::{
+            common::placement::{self, hold::engine_under, tests::engine_registry},
+            error::extract_error_code_from_response,
+        },
+        tenant::TenantKey,
+    };
+
+    let (a0, r0) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (a1, r1) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let port = spawn_stub(GatedScheduler {
+        call_gates: vec![
+            (0, Arc::clone(&a0), Arc::clone(&r0), false),
+            (1, Arc::clone(&a1), Arc::clone(&r1), false),
+        ],
+        ..Default::default()
+    })
+    .await;
+    let registry = Arc::new(WorkerRegistry::new());
+    register_worker_with_breaker(&registry, port, 5);
+    let policies = Arc::new(engine_registry());
+    policies.set_engine(engine_under(&registry, &grpc_preempt_spec(150)));
+    tokio::task::yield_now().await;
+
+    let deps = PipelineDeps::new(
+        Arc::clone(&registry),
+        Arc::clone(&policies),
+        None,
+        None,
+        Duration::from_secs(60),
+    );
+    let pipeline = Arc::new(
+        RequestPipeline::build(Endpoint::Completion, Mode::Regular, &deps)
+            .expect("completion pipeline"),
+    );
+    let comps = components(Arc::clone(&registry)).await;
+
+    let (lp, lpol, lc) = (
+        Arc::clone(&pipeline),
+        Arc::clone(&policies),
+        Arc::clone(&comps),
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "concurrent victim driven by this test"
+    )]
+    let low = tokio::spawn(async move {
+        let retry = fast_retry_config(1);
+        placement::watched(
+            &lpol,
+            lp.execute_completion(
+                completion_request(false),
+                None,
+                MODEL.to_string(),
+                lc,
+                Some(TenantRequestMeta::new(TenantKey::new("low"))),
+                None,
+                Some(&retry),
+            ),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), a0.notified())
+        .await
+        .expect("victim reaches worker");
+
+    let (hp, hpol, hc) = (
+        Arc::clone(&pipeline),
+        Arc::clone(&policies),
+        Arc::clone(&comps),
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "concurrent preemptor holds slot past victim queue timeout"
+    )]
+    let high = tokio::spawn(async move {
+        let retry = fast_retry_config(1);
+        placement::watched(
+            &hpol,
+            hp.execute_completion(
+                completion_request(false),
+                Some(interactive_headers()),
+                MODEL.to_string(),
+                hc,
+                Some(TenantRequestMeta::new(TenantKey::new("high"))),
+                None,
+                Some(&retry),
+            ),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), a1.notified())
+        .await
+        .expect("high takes worker slot");
+
+    let low_answer = tokio::time::timeout(Duration::from_secs(5), low)
+        .await
+        .expect("requeued victim expires at timeout_ms")
+        .expect("low task");
+    assert_eq!(low_answer.status(), http::StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        extract_error_code_from_response(&low_answer),
+        placement::HOLD_TIMEOUT_CODE
+    );
+    assert_eq!(
+        low_answer
+            .headers()
+            .get(http::header::RETRY_AFTER)
+            .map(http::HeaderValue::as_bytes),
+        Some(b"1".as_slice())
+    );
+
+    r1.notify_one();
+    let high_answer = tokio::time::timeout(Duration::from_secs(5), high)
+        .await
+        .expect("high finishes")
+        .expect("high task");
+    assert_eq!(high_answer.status(), http::StatusCode::OK);
+    r0.notify_waiters();
+}
+
+#[tokio::test]
+async fn requeued_grpc_victim_is_not_evicted_a_second_time() {
+    use crate::{
+        middleware::TenantRequestMeta,
+        routers::common::placement::{
+            self,
+            hold::{engine_under, until},
+            tests::engine_registry,
+        },
+        tenant::TenantKey,
+    };
+
+    let (a0, r0) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (a2, r2) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let port = spawn_stub(GatedScheduler {
+        call_gates: vec![
+            (0, Arc::clone(&a0), Arc::clone(&r0), false),
+            (2, Arc::clone(&a2), Arc::clone(&r2), false),
+        ],
+        ..Default::default()
+    })
+    .await;
+    let registry = Arc::new(WorkerRegistry::new());
+    register_worker_with_breaker(&registry, port, 5);
+    let policies = Arc::new(engine_registry());
+    policies.set_engine(engine_under(&registry, &grpc_preempt_spec(30_000)));
+    tokio::task::yield_now().await;
+
+    let deps = PipelineDeps::new(
+        Arc::clone(&registry),
+        Arc::clone(&policies),
+        None,
+        None,
+        Duration::from_secs(60),
+    );
+    let pipeline = Arc::new(
+        RequestPipeline::build(Endpoint::Completion, Mode::Regular, &deps)
+            .expect("completion pipeline"),
+    );
+    let comps = components(Arc::clone(&registry)).await;
+
+    let (lp, lpol, lc) = (
+        Arc::clone(&pipeline),
+        Arc::clone(&policies),
+        Arc::clone(&comps),
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "concurrent victim driven by this test"
+    )]
+    let low = tokio::spawn(async move {
+        let retry = fast_retry_config(1);
+        placement::watched(
+            &lpol,
+            lp.execute_completion(
+                completion_request(false),
+                None,
+                MODEL.to_string(),
+                lc,
+                Some(TenantRequestMeta::new(TenantKey::new("low"))),
+                None,
+                Some(&retry),
+            ),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), a0.notified())
+        .await
+        .expect("victim attempt 1 reaches worker");
+
+    let high1 = placement::watched(
+        &policies,
+        pipeline.execute_completion(
+            completion_request(false),
+            Some(interactive_headers()),
+            MODEL.to_string(),
+            Arc::clone(&comps),
+            Some(TenantRequestMeta::new(TenantKey::new("high1"))),
+            None,
+            Some(&fast_retry_config(1)),
+        ),
+    )
+    .await;
+    assert_eq!(high1.status(), http::StatusCode::OK);
+
+    tokio::time::timeout(Duration::from_secs(5), a2.notified())
+        .await
+        .expect("requeued victim attempt 2 reaches worker");
+
+    let (hp, hpol, hc) = (
+        Arc::clone(&pipeline),
+        Arc::clone(&policies),
+        Arc::clone(&comps),
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "concurrent second interactive arrival driven by this test"
+    )]
+    let high2 = tokio::spawn(async move {
+        let retry = fast_retry_config(1);
+        placement::watched(
+            &hpol,
+            hp.execute_completion(
+                completion_request(false),
+                Some(interactive_headers()),
+                MODEL.to_string(),
+                hc,
+                Some(TenantRequestMeta::new(TenantKey::new("high2"))),
+                None,
+                Some(&retry),
+            ),
+        )
+        .await
+    });
+    until(
+        "second arrival waits behind protected requeued victim",
+        || engine_metric_total(&policies, "smg_policy_admission_held{") == 1,
+    )
+    .await;
+    assert_eq!(
+        engine_metric_total(&policies, "smg_policy_admission_preempted_total{"),
+        1,
+        "requeued victim must never be evicted a second time"
+    );
+
+    r2.notify_one();
+    let low_answer = tokio::time::timeout(Duration::from_secs(5), low)
+        .await
+        .expect("victim finishes 200")
+        .expect("low task");
+    assert_eq!(low_answer.status(), http::StatusCode::OK);
+    let high2_answer = tokio::time::timeout(Duration::from_secs(5), high2)
+        .await
+        .expect("high2 finishes 200")
+        .expect("high2 task");
+    assert_eq!(high2_answer.status(), http::StatusCode::OK);
+    r0.notify_waiters();
 }

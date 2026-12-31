@@ -43,6 +43,10 @@ use tracing_subscriber::Layer;
 mod overload_fallback;
 
 use super::*;
+
+pub(crate) fn requeued_relay_slot() -> RelaySlot {
+    RelaySlot(Arc::new(parking_lot::Mutex::new(RelayOutcome::Requeued)))
+}
 use crate::{
     config::{
         types::{ManualAssignmentMode, PdPairingMode, PolicyConfig, RoutingKeyOverrideConfig},

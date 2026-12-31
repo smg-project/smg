@@ -566,7 +566,7 @@ impl RequestPipeline {
             error!(function = "run_attempt", "Execution plan already consumed");
             error::internal_error("execution_plan_consumed", "Execution plan already consumed")
         };
-        if attempt > 0 {
+        if attempt > 0 || dctx.requeue_hold.is_some() {
             // The reselection's pick is the one the attempt's stream is filed under, never the
             // failed attempt's.
             self.stages
@@ -721,22 +721,50 @@ impl RequestPipeline {
                     && !plan.replays_replica_bound_handoff(encode_handoff)
             });
             let max_attempts = retry_config.map_or(1, |config| config.max_retries.max(1));
+            let one = !prepared
+                || request_execution::plan_sub_requests(&plan, dctx.workers.as_ref()) == 1;
+            let mut wait = (self.mode == Mode::Regular && one)
+                .then(placement::take_preemptible)
+                .flatten();
             let mut plan = Some(plan);
             let mut spec = Some(spec);
             let mut attempt: u32 = 0;
             loop {
                 let last_attempt = attempt + 1 >= max_attempts;
-                let mut failure = match self
-                    .run_attempt(
+                let keep = wait.is_some();
+                let saved = keep.then(|| dctx.response.prompt_text.clone()).flatten();
+                let ran = match placement::watch_attempt(
+                    &self.stages.worker_selection.policy_registry,
+                    wait.take(),
+                    self.run_attempt(
                         &mut dctx,
                         &mut plan,
                         &mut spec,
                         &stamp,
                         attempt,
-                        last_attempt,
-                    )
-                    .await
+                        last_attempt && !keep,
+                    ),
+                )
+                .await
                 {
+                    Ok(res) => res,
+                    Err(turning) => {
+                        dctx.response.execution_result = None;
+                        (dctx.load_guards, dctx.clients, dctx.workers) = (None, None, None);
+                        if let Some(cell) = &dctx.rate_limit_cell {
+                            cell.reclaim_for_requeue();
+                        }
+                        match turning.await {
+                            Ok(hold) => {
+                                dctx.response.prompt_text = saved;
+                                dctx.requeue_hold = Some(hold);
+                                continue;
+                            }
+                            Err(refusal) => Err(refusal),
+                        }
+                    }
+                };
+                let mut failure = match ran {
                     Ok(Some(response)) => {
                         if let Some(endpoint) = metrics_endpoint {
                             self.record_duration(endpoint, &dctx.model_id, start);
