@@ -247,7 +247,7 @@ fn a_bucket_among_hosts_holds_no_whole_request_over_its_part() {
         amounts[0] = Some(requests);
         let built = Budget::of(amounts, 1.0);
         for seconds in 1..=60_u32 {
-            let bucket = built.among(hosts, seconds).0[0].bucket.get();
+            let bucket = built.among(f64::from(hosts), seconds).0[0].bucket.get();
             let (sixtieths, over) = if seconds < 60 {
                 (
                     u64::from(requests) * u64::from(seconds),

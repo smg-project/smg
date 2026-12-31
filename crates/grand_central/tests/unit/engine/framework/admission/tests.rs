@@ -5584,7 +5584,7 @@ fn first_pass_reservation_prevents_room_retirement_until_finished() {
         );
 
         // First host count clears BEFORE_COUNT before the turn releases or completes.
-        admitted.turn(|| 2, &clock, now + Duration::from_secs(2));
+        admitted.turn(|| 2.0, &clock, now + Duration::from_secs(2));
         let lim = admitted.published_room(0, MODEL).expect("room still kept");
         assert!(!lim.before_count());
         drop(lim);

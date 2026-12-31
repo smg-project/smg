@@ -153,7 +153,7 @@ admissions:                        # at most 16
                                    # The controller supplies the count for the specs it pushes.
                                    # For a local spec, the gateway counts Ready, non-terminating pods under --router-selector.
                                    # Without a selector, it counts live mesh members once per address.
-                                   # The count is at least one. With neither source, the gateway takes the whole.
+                                   # The count is at least one. With neither source, the gateway finds its own share once workers average 16 in flight.
 
     # ----- rate limits: each a tenant's own budget for a minute, or one budget for all tenants -----
     rate_limits:                   # at most 4, default []
@@ -481,7 +481,7 @@ No release has shipped that format, so nothing reads the old layout: a spec is r
 | The filter `not-overloaded` | Removed | `has-capacity` asks the question, and its two numbers stay built in: `load.queued` at 8, and KV usage at 800 thousandths. |
 | The filter `has-room`, with `used`, `capacity_per_worker` and `headroom` | Removed | `has-capacity` writes `limits` of its own. |
 | The filter `has-capacity`, with `refuse_when_all_overloaded` and `refusal` | `has-capacity`, with `limits`, `refuse_when_all_overloaded` and `refusal` | It reads load limits, for each worker by itself. |
-| `admissions.<name>.share` defaults to `auto`. Pushed specs use the controller's count. Local specs count Ready, non-terminating pods under `--router-selector`, otherwise live mesh members by address. With neither, each takes the whole. | `share`, `auto` by default | Under `auto` a gateway takes one part in as many as there are gateways. A number still states the part. |
+| `admissions.<name>.share` defaults to `auto`. Pushed specs use the controller's count. Local specs count Ready, non-terminating pods under `--router-selector`, otherwise live mesh members by address. With neither, each finds its own. | `share`, `auto` by default | Under `auto` a gateway takes one part in as many as there are gateways. A number still states the part. |
 | `rate_limits[].shared` or the deprecated `rate_limits[].by` | `rate_limits[].shared` | For one release, a limit can still use `by: tenant` for `shared: false` or `by: admission` for `shared: true`. |
 | `rate_limits[].tenants`, overriding only amounts the limit states | `rate_limits[].tenants` | Named tenants may override any of the six amounts. |
 | `candidate.in_flight` in `single` and `prefill` alone (`request.prompt_tokens` and `request.max_output_tokens` are read) | `candidate.in_flight` in `decode` too, `request.prompt_tokens` and `request.max_output_tokens` | New names of a metric. |

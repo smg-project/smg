@@ -1867,7 +1867,8 @@ impl PolicySpec {
         #[cfg(feature = "in-process")]
         let admitted = {
             let sent = |settings| build.count_sent(settings);
-            let share = load_limits::HostShare::of(catalog.reads_share(), catalog.states_hosts());
+            let (reads, states) = (catalog.reads_share(), catalog.states_hosts());
+            let share = load_limits::HostShare::of(reads, states, catalog.finds_share());
             load_limits::admitted_of(self, &signal_columns, sent, share, &mut deferred)?
         };
         let mut bindings = Vec::with_capacity(self.bindings.len());
@@ -2042,6 +2043,10 @@ impl PolicySpec {
         }
         #[cfg(feature = "in-process")]
         {
+            engine.finds_share = !self.for_copies
+                && catalog.reads_share()
+                && !catalog.states_hosts()
+                && catalog.finds_share();
             if decodes_apart[0] {
                 engine.decode_by_request();
             }

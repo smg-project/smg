@@ -656,8 +656,8 @@ pub(crate) struct LoadLimits {
     members: [AtomicU32; POOLS],
     floor: u32,
     hold: Hold,
-    /// Float bits of a fixed share or, for [`Hold::FOLLOWS`], the last host count (zero until
-    /// the first count). See [`Self::sides`].
+    /// Float bits of a fixed share or, for [`Hold::FOLLOWS`], the last host count or found share
+    /// (zero until the first turn). See [`Self::sides`].
     share: AtomicU64,
     /// The admission's name in its document: a ticket stays with it.
     name: Box<str>,
@@ -3147,10 +3147,11 @@ pub(crate) struct Admitted {
     keeps: bool,
     hears_no_report: AtomicBool,
     alone: bool,
+    pub(crate) finds: bool,
     follows: bool,
     /// Zero until the first positive count. Publish last so [`Self::awaits_hosts`] sees the
     /// turn's other writes when it observes the count.
-    hosts: AtomicU32,
+    hosts: AtomicU64,
     first: OnceLock<FirstPass>,
     waits: (AtomicU64, AtomicU64),
     turning: Mutex<()>,
@@ -3192,8 +3193,9 @@ impl Admitted {
             keeps: false,
             hears_no_report: AtomicBool::new(false),
             alone: false,
+            finds: false,
             follows: false,
-            hosts: AtomicU32::new(0),
+            hosts: AtomicU64::new(0),
             first: OnceLock::new(),
             waits: (AtomicU64::new(u64::MAX), AtomicU64::new(0)),
             turning: Mutex::default(),
@@ -3958,8 +3960,8 @@ impl Admitted {
     }
 
     /// Settle rate limits before locking workers. Invalidate thresholds before publishing shares.
-    pub(crate) fn turn(&self, stated: impl Fn() -> u32, clock: &DecisionClock, now: Instant) {
-        let stands = |hosts: u32| hosts == 0 || self.hosts.load(Relaxed) == hosts;
+    pub(crate) fn turn(&self, stated: impl Fn() -> f64, clock: &DecisionClock, now: Instant) {
+        let stands = |hosts: f64| hosts == 0.0 || self.hosts.load(Relaxed) == hosts.to_bits();
         if !self.follows {
             return;
         }
@@ -3984,7 +3986,7 @@ impl Admitted {
                 limit.turn(hosts, now_micros);
             }
         }
-        let among = f64::from(hosts).to_bits();
+        let among = hosts.to_bits();
         {
             let mut kept = self.kept.lock();
             kept.share_changed = true;
@@ -4007,7 +4009,7 @@ impl Admitted {
                 }
             }
         }
-        self.hosts.store(hosts, Release);
+        self.hosts.store(among, Release);
     }
 
     pub(crate) fn waited_micros(&self) -> u64 {
@@ -4016,7 +4018,7 @@ impl Admitted {
 
     #[cfg(test)]
     pub(crate) fn hosts(&self) -> u32 {
-        self.hosts.load(Relaxed)
+        f64::from_bits(self.hosts.load(Relaxed)) as u32
     }
 
     /// Settle the outgoing spec just before the swap so only time after `now` accrues at the

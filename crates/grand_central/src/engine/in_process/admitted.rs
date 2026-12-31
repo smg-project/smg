@@ -8,10 +8,11 @@ use std::{
         atomic::Ordering::{Acquire, Relaxed, Release},
         Arc,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use smg_worker::load::state::LoadSnapshot;
+use tracing::warn;
 
 #[cfg(feature = "follower")]
 use super::overlap::ToldBlockSizes;
@@ -47,6 +48,74 @@ use crate::{
 pub(super) type LoadLimitsWord = Option<(Arc<LoadLimits>, bool)>;
 
 pub(super) type Pools<'m, 'a> = (&'a [&'m PoolMembers], Option<LentList<'m>>);
+
+const FOUND_WINDOW: Duration = Duration::from_secs(5);
+const FOUND_LEAST_REPORTED: u64 = 16;
+const FOUND_IDLE_FOR: Duration = Duration::from_secs(30);
+const FOUND_IDLE_CAP: f64 = 0.5;
+const SHARED_UNDER: f64 = 0.6;
+const SHARED_FOR: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Default)]
+pub(super) struct FoundShare {
+    window: Option<(Instant, u64, u64, u64)>,
+    last: Option<f64>,
+    idle: Option<(Instant, Instant)>,
+    low: Option<(Instant, Instant)>,
+    said: bool,
+}
+
+impl FoundShare {
+    pub(super) fn read(&mut self, own: u64, reported: u64, now: Instant) -> Option<f64> {
+        let (from, reads, own, reported) = match self.window.take() {
+            Some((from, r, o, n)) if now.saturating_duration_since(from) <= FOUND_WINDOW * 2 => {
+                (from, r + 1, o + own, n + reported)
+            }
+            _ => (now, 1, own, reported),
+        };
+        if now.saturating_duration_since(from) < FOUND_WINDOW {
+            self.window = Some((from, reads, own, reported));
+            return None;
+        }
+        if reported < FOUND_LEAST_REPORTED.saturating_mul(reads) {
+            (self.idle, self.low) = (None, None);
+            return None;
+        }
+        if own == 0 {
+            self.low = None;
+            let since = match self.idle {
+                Some((s, e)) if from.saturating_duration_since(e) <= FOUND_WINDOW * 2 => s,
+                _ => from,
+            };
+            self.idle = Some((since, now));
+            if now.saturating_duration_since(since) >= FOUND_IDLE_FOR
+                && self.last.unwrap_or(1.0) > FOUND_IDLE_CAP
+            {
+                self.last = Some(FOUND_IDLE_CAP);
+                return Some(FOUND_IDLE_CAP);
+            }
+            return None;
+        }
+        self.idle = None;
+        let share = (own as f64 / reported as f64).clamp(1.0 / 64.0, 1.0);
+        self.last = Some(share);
+        if share >= SHARED_UNDER {
+            (self.low, self.said) = (None, false);
+        } else {
+            let since = match self.low {
+                Some((s, e)) if from.saturating_duration_since(e) <= FOUND_WINDOW * 2 => s,
+                _ => from,
+            };
+            self.low = Some((since, now));
+            if !self.said && now.saturating_duration_since(since) >= SHARED_FOR {
+                self.said = true;
+                let gateways = (1.0 / share).round() as u32;
+                warn!(share, gateways, "this gateway's own requests in flight have stayed under 60% of the running and waiting requests its workers report for 30 s: about {gateways} gateways send to the same workers, and each places without seeing the others' requests. A Grand Central controller (smg-grand-central, named on each gateway by --grand-central-address) places for all of them");
+            }
+        }
+        Some(share)
+    }
+}
 
 struct StaffWake<'a, 'd>(Loaded<'a, 'd>, Instant, admission::DeferredDrops);
 
@@ -1143,6 +1212,7 @@ impl InProcess {
 
     pub(super) fn admitted_swept(&self, now: Instant) -> admission::DeferredDrops {
         let document = self.in_force();
+        let _found = self.held(|| self.find_hosts(&document, now));
         self.follow_hosts(&document, now);
         if let Some(admitted) = document.spec.engine().admitted() {
             let (_lists, mut joined) = self.join_lists(&document, now);
@@ -1198,10 +1268,44 @@ impl InProcess {
         admitted.is_some_and(|admitted| admitted.awaits_hosts())
     }
 
+    fn find_hosts(&self, document: &InForce, now: Instant) {
+        let seen = self.loads.seen_published();
+        let finds = document.spec.engine().finds_share;
+        if !finds || seen == super::task::UNSEEN {
+            return;
+        }
+        let kept = self.loads.newest();
+        let (Some(registry), Some(kept)) = (self.members.get(), kept.as_deref()) else {
+            return;
+        };
+        if self.found_seen.swap(seen, Relaxed) == seen {
+            return;
+        }
+        let (mut own, mut reported) = (0_u64, 0_u64);
+        for (id, worker) in registry.standing() {
+            let src = registry.load_source(&id, &worker);
+            let src = src.as_ref().map_or(Some(&worker), Option::as_ref);
+            if let Some((report, ..)) = src.and_then(|s| kept.1.report_for_worker(s)) {
+                own = own.saturating_add(worker.load() as u64);
+                let in_flight: u64 = report
+                    .current_ranks()
+                    .map(|r| r.num_running_reqs.max(0) as u64 + r.num_waiting_reqs.max(0) as u64)
+                    .sum();
+                reported = reported.saturating_add(in_flight);
+            }
+        }
+        if let Some(share) = self.found.lock().read(own, reported, now) {
+            self.found_share.store(share.to_bits(), Release);
+        }
+    }
+
     pub(super) fn follow_hosts(&self, document: &InForce, now: Instant) {
         if let Some(admitted) = document.spec.engine().admitted() {
             admitted.share_first(&self.first);
-            admitted.turn(|| self.hosts.load(Acquire), &self.clock, now);
+            let share = || f64::from_bits(self.found_share.load(Acquire));
+            let hosts = || f64::from(self.hosts.load(Acquire));
+            let stated = || if admitted.finds { share() } else { hosts() };
+            admitted.turn(stated, &self.clock, now);
         }
     }
 

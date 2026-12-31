@@ -239,6 +239,11 @@ pub struct InProcess {
     #[cfg(feature = "follower")]
     digest: Arc<DigestInForce>,
     sheds: Box<sheds::Sheds>,
+    /// Standalone `share: auto` estimate (`f64` bits in `[1/64, 1.0]`, starts 1.0): updated by
+    /// upkeep from 5 s of new load snapshots averaging >= 16 running + waiting; idle 30 s caps 0.5.
+    found_share: AtomicU64,
+    found_seen: AtomicU64,
+    found: Mutex<admitted::FoundShare>,
 }
 
 /// `repr(u8)` keeps the tag out of the niche of [`EncodeLists::prepared_input`], which every match
@@ -724,8 +729,15 @@ impl InProcess {
             #[cfg(feature = "follower")]
             digest,
             sheds: sheds::Sheds::new(),
+            found_share: AtomicU64::new(1.0_f64.to_bits()),
+            found_seen: AtomicU64::new(task::UNSEEN),
+            found: Mutex::default(),
         };
         engine.keep_bookings(&engine.document.load());
+        let first = engine.document.load_full();
+        if first.spec.engine().admitted().is_some_and(|on| on.finds) {
+            engine.follow_hosts(&first, Instant::now());
+        }
         engine
     }
 

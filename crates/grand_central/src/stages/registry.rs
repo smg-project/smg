@@ -296,6 +296,7 @@ pub struct StageRegistry {
     loaded: Vec<(&'static str, Arc<dyn std::any::Any + Send + Sync>)>,
     states_tenants: bool,
     states_hosts: bool,
+    finds_share: bool,
     lends_rings: bool,
     keys_by_binding: bool,
     names_profiles: bool,
@@ -370,6 +371,7 @@ impl StageRegistry {
             loaded: Vec::new(),
             states_tenants: false,
             states_hosts: false,
+            finds_share: false,
             lends_rings: false,
             keys_by_binding: false,
             names_profiles: false,
@@ -416,6 +418,18 @@ impl StageRegistry {
     #[cfg(feature = "in-process")]
     pub(crate) fn states_hosts(&self) -> bool {
         self.states_hosts
+    }
+
+    /// Standalone host finds its `share: auto` from own in-flight over reported running + waiting.
+    #[must_use]
+    pub fn finding_share(mut self) -> Self {
+        self.finds_share = true;
+        self
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn finds_share(&self) -> bool {
+        self.finds_share
     }
 
     /// Each request a ring places carries the host's ring and its place on it
@@ -953,6 +967,7 @@ impl fmt::Debug for StageRegistry {
             .field("plugins", &self.plugins().collect::<Vec<_>>())
             .field("states_tenants", &self.states_tenants)
             .field("states_hosts", &self.states_hosts)
+            .field("finds_share", &self.finds_share)
             .field("lends_rings", &self.lends_rings)
             .field("keys_by_binding", &self.keys_by_binding)
             .field("names_profiles", &self.names_profiles)

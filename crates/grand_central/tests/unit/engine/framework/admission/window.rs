@@ -441,7 +441,7 @@ fn a_share_bounds_nothing_on_a_worker_with_no_window() {
     assert!(passes(&open, 0));
     assert!(!passes(&open, 1), "the gateway still awaits the count");
     assert_eq!(word(&open, 0) & OVER, 0);
-    open.admitted.turn(|| 4, &open.clock, start);
+    open.admitted.turn(|| 4.0, &open.clock, start);
     open.admitted.swept(&open.clock, start);
     assert!((1..100).all(|seed| passes(&open, seed)));
     assert_eq!(word(&open, 0) & OVER, 0);
@@ -450,7 +450,7 @@ fn a_share_bounds_nothing_on_a_worker_with_no_window() {
     assert_eq!(bound.first(), (0.0, 4.0, 1));
     assert!(passes(&bound, 0), "one request before a first count");
     assert!(!passes(&bound, 1), "and no second: {:#b}", word(&bound, 0));
-    bound.admitted.turn(|| 1, &bound.clock, start);
+    bound.admitted.turn(|| 1.0, &bound.clock, start);
     bound.admitted.swept(&bound.clock, start);
     let more = (1..5).filter(|seed| passes(&bound, *seed)).count();
     assert_eq!(more, 3, "the window");
