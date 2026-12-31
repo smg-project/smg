@@ -83,9 +83,10 @@ fn assert_concurrent_intern_unique(
 ) {
     let index = ShardedChainIndex::new(shards, max_workers);
     let gate = RoundGate::new(threads);
-    let mut ids_by_round = vec![Vec::with_capacity(threads); rounds];
+    let mut ids_by_round: Vec<_> = (0..rounds).map(|_| Vec::with_capacity(threads)).collect();
 
     let per_thread: Vec<Vec<u32>> = thread::scope(|scope| {
+        let _scope_abort = AbortOnPanic(&gate);
         let handles: Vec<_> = (0..threads)
             .map(|tid| {
                 let (index, gate, intern) = (&index, &gate, &intern);
@@ -175,6 +176,7 @@ fn concurrent_duplicate_intern_does_not_leak_slot_or_skip_round_robin() {
         let index = ShardedChainIndex::new(2, 1);
         let gate = RoundGate::new(4);
         let ids: Vec<u32> = thread::scope(|scope| {
+            let _scope_abort = AbortOnPanic(&gate);
             let handles: Vec<_> = (0..4usize)
                 .map(|_| {
                     let (index, gate) = (&index, &gate);
@@ -208,6 +210,7 @@ fn concurrent_intern_and_remove_of_distinct_and_same_workers_never_duplicates_or
     let gate = Arc::new(RoundGate::new(4));
 
     thread::scope(|scope| {
+        let _scope_abort = AbortOnPanic(&gate);
         let handles: Vec<_> = (0..4usize)
             .map(|tid| {
                 let (index, gate) = (Arc::clone(&index), Arc::clone(&gate));
