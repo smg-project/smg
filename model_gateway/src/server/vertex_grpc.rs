@@ -418,9 +418,11 @@ impl Events {
 fn is_prediction_service(service: &str) -> bool {
     let version = service.strip_prefix(PACKAGE);
     let version = version.and_then(|rest| rest.strip_suffix(".PredictionService"));
+    // The parts of a package's name are identifiers, which start with a letter.
     version.is_some_and(|version| {
         let version_char = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
-        !version.is_empty() && version.bytes().all(version_char)
+        let first = version.as_bytes().first();
+        first.is_some_and(u8::is_ascii_lowercase) && version.bytes().all(version_char)
     })
 }
 

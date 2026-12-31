@@ -792,6 +792,10 @@ async fn a_path_that_names_no_service_of_the_api_is_answered_by_the_app() {
             "/google.cloud.aiplatform.V1.PredictionService/ChatCompletions",
         ),
         (
+            Method::POST,
+            "/google.cloud.aiplatform.123.PredictionService/ChatCompletions",
+        ),
+        (
             Method::GET,
             "/google.cloud.aiplatform.v1.PredictionService/ChatCompletions",
         ),
