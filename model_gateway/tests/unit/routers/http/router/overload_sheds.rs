@@ -31,7 +31,8 @@ use super::{
         rows_of, streamed, streamed_chat, with_rows, worker_of,
     },
     tests::{
-        router_holding_model_a_to_gold, streamed_request, streaming_router, two_counting_workers,
+        router_holding_model_a_to_gold, streamed_request, streaming_router_with_registry,
+        two_counting_workers,
     },
     *,
 };
@@ -58,7 +59,8 @@ use crate::{
 };
 
 fn unplaced(workers: Vec<BasicWorker>, shedding: bool) -> Router {
-    let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers);
+    let mut router =
+        streaming_router_with_registry(Arc::new(engine_registry()), 1024 * 1024, workers);
     router.retry_config.max_retries = 1;
     router.worker_registry.set_overload_shed(shedding);
     router
@@ -358,7 +360,11 @@ async fn saturation_is_judged_by_the_binding_even_when_the_pool_has_unflagged_wo
         let silver = pool_member(&second, "ml/silver")
             .label("tier", "silver")
             .build();
-        let mut router = streaming_router(policy.clone(), 1024 * 1024, vec![gold, silver]);
+        let mut router = streaming_router_with_registry(
+            Arc::new(engine_registry()),
+            1024 * 1024,
+            vec![gold, silver],
+        );
         router.retry_config.max_retries = 1;
         let router = Arc::new(router);
         let registry = &router.worker_registry;

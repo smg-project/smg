@@ -12,7 +12,6 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use futures::future::join_all;
 use serde_json::{json, Value};
 use tokio::{net::TcpListener, time::Instant};
 
@@ -208,7 +207,7 @@ fn is_engine_of(worker: &str, engine: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with(":r"))
 }
 
-fn worker_of(name: &str) -> &str {
+fn owner(name: &str) -> &str {
     let ok = |(_, r): &(&str, &str)| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit());
     name.rsplit_once(":r").filter(ok).map_or(name, |(w, _)| w)
 }
@@ -217,13 +216,12 @@ fn select(worker: &str) -> Result<Vec<Engine>, Response> {
     select_from(engine::fleet_engines(), worker, false)
 }
 
-fn select_from(engines: Vec<Engine>, worker: &str, drain: bool) -> Result<Vec<Engine>, Response> {
-    let g = |e: &Engine| locked(&e.controls()).group;
-    let r: Vec<_> = engines.iter().map(|e| (e, e.is_live(), g(e))).collect();
-    let same = |a: &Engine, b: &Engine| worker_of(a.name()) == worker_of(b.name());
-    let t = |e, g| !r.iter().any(|&(o, _, og)| og > g && same(o, e));
-    let live = |n| r.iter().any(|&(o, l, g)| l && o.name() == n && t(o, g));
-    let ok = |&&(e, l, g): &&_| (drain && l) || (t(e, g) && (l || !live(e.name())));
+fn select_from(v: Vec<Engine>, worker: &str, drain: bool) -> Result<Vec<Engine>, Response> {
+    let g = |e: &Engine| locked(e.controls()).group;
+    let r: Vec<_> = v.iter().map(|e| (e, e.name(), e.is_live(), g(e))).collect();
+    let t = |w, g| !r.iter().any(|&(_, o, _, h)| h > g && owner(o) == w);
+    let up = |n, g| r.iter().any(|&(_, o, l, h)| l && h == g && o == n);
+    let ok = |&&(_, n, l, g): &&_| (drain && l) || (t(owner(n), g) && (l || !up(n, g)));
     let mut engines: Vec<_> = r.iter().filter(ok).map(|&(e, ..)| e.clone()).collect();
     if worker != "all" {
         engines.retain(|e| is_engine_of(worker, e.name()));
@@ -676,23 +674,16 @@ async fn fault_admit_rate(
 }
 
 async fn fault_restart_publisher(Path(worker): Path<String>) -> Response {
-    restart_selected(select(&worker)).await
-}
-
-async fn restart_selected(selected: Result<Vec<Engine>, Response>) -> Response {
-    match selected {
+    match select(&worker) {
         Ok(engines) => {
-            let (mut timeout, mut failed) = (false, Vec::new());
             // Asked together, so no rank's 2 s starts only after another rank's wait.
-            let answers = join_all(engines.iter().map(Engine::restart_publisher)).await;
-            for (e, answer) in engines.iter().zip(answers) {
-                let Err(err) = answer else { continue };
+            let r = futures::future::join_all(engines.iter().map(Engine::restart_publisher)).await;
+            let (mut timeout, mut why) = (false, String::new());
+            for (e, err) in std::iter::zip(&engines, r).filter_map(|(e, a)| Some((e, a.err()?))) {
                 timeout |= err.kind() == std::io::ErrorKind::TimedOut;
-                failed.push(format!("{}: restart not confirmed: {err}", e.name()));
+                why.push_str(&format!("{}: restart not confirmed: {err}\n", e.name()));
             }
-            if !failed.is_empty() {
-                let why = failed.join("\n");
-                tracing::warn!("KV publisher {why}");
+            if !why.is_empty() {
                 let s = timeout.then_some(StatusCode::GATEWAY_TIMEOUT);
                 return (s.unwrap_or(StatusCode::SERVICE_UNAVAILABLE), why).into_response();
             }
@@ -1014,7 +1005,8 @@ mod tests {
     #[tokio::test]
     async fn a_workers_name_addresses_each_of_its_ranks() {
         let ranks = ["grpc:hooked-dp:r0", "grpc:hooked-dp:r1"]
-            .map(|name| Engine::spawn_named(engine::EngineParams::default(), name.into(), true));
+            .map(|name| Engine::spawn_named(engine::EngineParams::default(), name.into(), false));
+        Engine::register_group(&ranks);
         let paused = || ranks.each_ref().map(|rank| rank.fault_status().paused);
         let answer = fault_pause(Path("grpc:hooked-dp".to_string())).await;
         assert_eq!(
@@ -1050,21 +1042,26 @@ mod tests {
         answers
     }
 
-    fn spawn_stopped(name: String) -> Engine {
+    fn spawn_stopped_in(name: String, register: bool) -> Engine {
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .build()
                 .expect("a runtime");
-            rt.block_on(async { Engine::spawn_named(Default::default(), name, true) })
+            rt.block_on(async { Engine::spawn_named(Default::default(), name, register) })
         })
         .join()
         .expect("the runtime ends with its thread")
     }
 
+    fn spawn_stopped(name: String) -> Engine {
+        spawn_stopped_in(name, true)
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_restart_a_rank_has_not_applied_is_a_gateway_timeout() {
         let ranks = ["grpc:restart-held:r0", "grpc:restart-held:r1"]
-            .map(|name| Engine::spawn_named(Default::default(), name.into(), true));
+            .map(|name| Engine::spawn_named(Default::default(), name.into(), false));
+        Engine::register_group(&ranks);
         let generations = || ranks.each_ref().map(|rank| rank.fault_status().generation);
         let _answers = hold_for(&ranks[0], 4_000);
         tokio::time::sleep(Duration::from_millis(1)).await;
@@ -1121,15 +1118,10 @@ mod tests {
         assert_eq!(rev.len(), 1);
         assert!(rev[0].is_live());
 
-        let (status, body) = response_parts(
-            restart_selected(select_from(vec![old.clone(), live.clone()], "all", false)).await,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let parsed: Value = serde_json::from_str(&body).expect("json");
-        assert_eq!(parsed["workers"].as_array().expect("workers").len(), 1);
-        assert_eq!(live.fault_status().generation, 2);
-        assert_eq!(old.fault_status().generation, 0);
+        let all_live =
+            select_from(vec![old.clone(), live.clone()], "all", false).expect("all live");
+        assert_eq!(all_live.len(), 1);
+        assert!(all_live[0].is_live() && all_live[0].name() == name);
 
         let unreplaced_name = "grpc:stopped-unreplaced";
         let unreplaced = spawn_stopped(unreplaced_name.into());
@@ -1138,19 +1130,16 @@ mod tests {
         assert!(why.starts_with("grpc:stopped-unreplaced: "), "{why}");
         assert_eq!(unreplaced.fault_status().generation, 0);
 
-        let (status, why) = response_parts(
-            restart_selected(select_from(
-                vec![old.clone(), live.clone(), unreplaced.clone()],
-                "all",
-                false,
-            ))
-            .await,
+        let all_mixed = select_from(
+            vec![old.clone(), live.clone(), unreplaced.clone()],
+            "all",
+            false,
         )
-        .await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{why}");
-        assert!(why.contains("grpc:stopped-unreplaced: "), "{why}");
-        assert!(!why.contains("grpc:stopped-replaced: "), "{why}");
-        assert_eq!(live.fault_status().generation, 3);
+        .expect("all mixed");
+        assert_eq!(all_mixed.len(), 2);
+        assert!(all_mixed[0].is_live() && all_mixed[0].name() == name);
+        assert!(!all_mixed[1].is_live() && all_mixed[1].name() == unreplaced_name);
+        assert_eq!(live.fault_status().generation, 1);
         assert_eq!(unreplaced.fault_status().generation, 0);
         assert_eq!(old.fault_status().generation, 0);
         assert!(find("zmq:missing-4691").is_none());
@@ -1241,7 +1230,7 @@ mod tests {
         assert_eq!(final_selected.len(), expected);
 
         let singles: Vec<Engine> = (0..64)
-            .map(|i| Engine::spawn_named(Default::default(), format!("zmq:race-one-{i}"), false))
+            .map(|i| Engine::spawn_named(Default::default(), format!("zmq:race-one-{i}"), true))
             .collect();
         let pair_start = Arc::new(Barrier::new(2));
         let t_singles = singles.clone();
@@ -1253,13 +1242,9 @@ mod tests {
             }
         });
         let mut unexpected = Vec::new();
-        for (i, rank) in singles.iter().enumerate() {
-            let target = if i % 2 == 0 { rank.name() } else { "all" };
+        for rank in &singles {
             pair_start.wait();
-            let (status, body) = response_parts(
-                restart_selected(select_from(vec![rank.clone()], target, false)).await,
-            )
-            .await;
+            let (status, body) = restart(rank.name()).await;
             match status {
                 StatusCode::OK => {
                     let parsed: Value = serde_json::from_str(&body).expect("json");
@@ -1287,34 +1272,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn select_from_and_worker_of_scope_grpc_rebinds() {
-        assert_eq!(worker_of("grpc:8000:r0"), "grpc:8000");
-        assert_eq!(worker_of("grpc:8000:r12"), "grpc:8000");
-        assert_eq!(worker_of("grpc:8000:r"), "grpc:8000:r");
-        assert_eq!(worker_of("grpc:restart-stopped"), "grpc:restart-stopped");
-        assert_eq!(worker_of("grpc:8000"), "grpc:8000");
+    async fn select_from_and_owner_scope_grpc_rebinds() {
+        assert_eq!(owner("grpc:8000:r0"), "grpc:8000");
+        assert_eq!(owner("grpc:8000:r12"), "grpc:8000");
+        assert_eq!(owner("grpc:8000:r"), "grpc:8000:r");
+        assert_eq!(owner("grpc:restart-stopped"), "grpc:restart-stopped");
+        assert_eq!(owner("grpc:8000"), "grpc:8000");
 
         let w = "grpc:scope-rebind";
-        let old = [0, 1].map(|r| {
-            let e = Engine::spawn_named(Default::default(), format!("{w}:r{r}"), false)
-                .register_in_group(1);
+        let old =
+            [0, 1].map(|r| Engine::spawn_named(Default::default(), format!("{w}:r{r}"), false));
+        Engine::register_group(&old);
+        for e in &old {
             e.retire_from_oracle();
-            e
-        });
-        let single = Engine::spawn_named(Default::default(), w.into(), false).register_in_group(2);
+        }
+        let single = Engine::spawn_named(Default::default(), w.into(), true);
         let all = vec![old[0].clone(), old[1].clone(), single.clone()];
-        let (s1, b1) =
-            response_parts(restart_selected(select_from(all.clone(), w, false)).await).await;
-        let (s2, b2) =
-            response_parts(restart_selected(select_from(all.clone(), "all", false)).await).await;
-        assert_eq!((s1, s2), (StatusCode::OK, StatusCode::OK), "{b1}\n{b2}");
-        assert_eq!(single.fault_status().generation, 2);
+        let (s1, b1) = restart(w).await;
+        assert_eq!(s1, StatusCode::OK, "{b1}");
+        assert_eq!(single.fault_status().generation, 1);
+        let all_sel = select_from(all.clone(), "all", false).expect("all picks single");
+        assert_eq!(all_sel.len(), 1);
+        assert_eq!(all_sel[0].name(), w);
         assert!(select_from(all, &format!("{w}:r0"), false).is_err());
 
         single.retire_from_oracle();
-        let live2 = [0, 1].map(|r| {
-            Engine::spawn_named(Default::default(), format!("{w}:r{r}"), false).register_in_group(3)
-        });
+        let live2 =
+            [0, 1].map(|r| Engine::spawn_named(Default::default(), format!("{w}:r{r}"), false));
+        Engine::register_group(&live2);
         let mut both = vec![
             old[0].clone(),
             old[1].clone(),
@@ -1322,59 +1307,59 @@ mod tests {
             live2[0].clone(),
             live2[1].clone(),
         ];
+        let (s2, b2) = restart(w).await;
+        assert_eq!(s2, StatusCode::OK, "{b2}");
         assert_eq!(
-            response_parts(restart_selected(select_from(both.clone(), "all", false)).await)
-                .await
-                .0,
-            StatusCode::OK
+            (
+                live2[0].fault_status().generation,
+                live2[1].fault_status().generation
+            ),
+            (1, 1)
         );
+        let all_both = select_from(both.clone(), "all", false).expect("all picks 2-rank group");
+        assert_eq!(all_both.len(), 2);
         live2[0].retire_from_oracle();
-        let (s3, w3) =
-            response_parts(restart_selected(select_from(both.clone(), w, false)).await).await;
+        let (s3, w3) = restart(w).await;
         assert_eq!(s3, StatusCode::SERVICE_UNAVAILABLE, "{w3}");
         assert!(w3.contains(&format!("{w}:r0: ")) && !w3.contains(&format!("{w}:r1: ")));
         let other = Engine::spawn_named(Default::default(), "grpc:other-dead-kqi07".into(), false);
         other.retire_from_oracle();
         both.push(other);
-        let (s4, w4) =
-            response_parts(restart_selected(select_from(both, "all", false)).await).await;
-        assert_eq!(s4, StatusCode::SERVICE_UNAVAILABLE, "{w4}");
-        assert!(w4.contains("grpc:other-dead-kqi07: ") && w4.contains(&format!("{w}:r0: ")));
+        let all_dead = select_from(both, "all", false).expect("all keeps newest + other dead");
+        let names: Vec<&str> = all_dead.iter().map(Engine::name).collect();
+        assert_eq!(
+            names,
+            [
+                format!("{w}:r0").as_str(),
+                format!("{w}:r1").as_str(),
+                "grpc:other-dead-kqi07"
+            ]
+        );
     }
 
     #[tokio::test]
     async fn select_from_keeps_newest_stopped_group_over_draining_older_group_and_resume_unpauses_draining(
     ) {
         let w = "grpc:drain-rebind-unit";
-        let draining =
-            Engine::spawn_named(Default::default(), w.into(), false).register_in_group(10);
+        let draining = Engine::spawn_named(Default::default(), w.into(), true);
         draining.pause();
         assert!(draining.is_live() && draining.fault_status().paused);
 
-        let stopped_rep =
-            Engine::spawn_named(Default::default(), w.into(), false).register_in_group(20);
+        let stopped_rep = Engine::spawn_named(Default::default(), w.into(), true);
         stopped_rep.retire_from_oracle();
         assert!(!stopped_rep.is_live());
 
         let pair = vec![draining.clone(), stopped_rep.clone()];
-        let selected = select_from(pair.clone(), w, false).expect("newest stopped group selected");
-        assert_eq!(selected.len(), 1);
-        assert!(!selected[0].is_live());
-
-        let (s_one, b_one) =
-            response_parts(restart_selected(select_from(pair.clone(), w, false)).await).await;
-        assert_eq!(s_one, StatusCode::SERVICE_UNAVAILABLE, "{b_one}");
-        assert!(b_one.contains(&format!("{w}: ")), "{b_one}");
-        assert_eq!(draining.fault_status().generation, 0);
-
-        let (s_all, b_all) =
-            response_parts(restart_selected(select_from(pair.clone(), "all", false)).await).await;
-        assert_eq!(s_all, StatusCode::SERVICE_UNAVAILABLE, "{b_all}");
-        assert!(b_all.contains(&format!("{w}: ")), "{b_all}");
-        assert_eq!(draining.fault_status().generation, 0);
+        for target in [w, "all"] {
+            let selected =
+                select_from(pair.clone(), target, false).expect("newest stopped group selected");
+            assert_eq!(selected.len(), 1, "target={target}");
+            assert!(!selected[0].is_live(), "target={target}");
+        }
 
         let (s_fleet, b_fleet) = restart(w).await;
         assert_eq!(s_fleet, StatusCode::SERVICE_UNAVAILABLE, "{b_fleet}");
+        assert!(b_fleet.contains(&format!("{w}: ")), "{b_fleet}");
         assert_eq!(draining.fault_status().generation, 0);
 
         let (s_res, b_res) = response_parts(fault_resume(Path(w.to_string())).await).await;
@@ -1383,15 +1368,13 @@ mod tests {
 
         // Live older + live newer: default selector targets only the newer group.
         let w_live = "grpc:drain-both-live";
-        let old_live =
-            Engine::spawn_named(Default::default(), w_live.into(), false).register_in_group(30);
-        let new_live =
-            Engine::spawn_named(Default::default(), w_live.into(), false).register_in_group(40);
+        let old_live = Engine::spawn_named(Default::default(), w_live.into(), true);
+        let new_live = Engine::spawn_named(Default::default(), w_live.into(), true);
         let only_new = select_from(vec![old_live.clone(), new_live.clone()], w_live, false)
             .expect("only newest live");
         assert_eq!(only_new.len(), 1);
-        let (s_ok, _) = response_parts(restart_selected(Ok(only_new)).await).await;
-        assert_eq!(s_ok, StatusCode::OK);
+        let (s_ok, b_ok) = restart(w_live).await;
+        assert_eq!(s_ok, StatusCode::OK, "{b_ok}");
         assert_eq!(
             (
                 old_live.fault_status().generation,
@@ -1409,11 +1392,10 @@ mod tests {
 
         // Multi-rank draining group + 1-rank stopped replacement: resume can still target :r0.
         let w_dp = "grpc:drain-dp-unit";
-        let dp0 = Engine::spawn_named(Default::default(), format!("{w_dp}:r0"), false)
-            .register_in_group(50);
+        let dp0 = Engine::spawn_named(Default::default(), format!("{w_dp}:r0"), false);
+        Engine::register_group(std::slice::from_ref(&dp0));
         dp0.pause();
-        let single_dead =
-            Engine::spawn_named(Default::default(), w_dp.into(), false).register_in_group(60);
+        let single_dead = Engine::spawn_named(Default::default(), w_dp.into(), true);
         single_dead.retire_from_oracle();
         assert!(select_from(
             vec![dp0.clone(), single_dead.clone()],
@@ -1456,8 +1438,8 @@ mod tests {
         engine.fault_replay_page_cap(Some(5));
         engine.fault_replay_drop(6);
         let controls = engine.controls();
-        assert!(engine::take_replay_action(&controls).is_none());
-        assert!(engine::take_replay_action(&controls).is_none());
+        assert!(engine::take_armed(&mut locked(controls).replay));
+        assert!(engine::take_armed(&mut locked(controls).replay));
 
         let (status, body) = response_parts(fault_status(Path(name.to_string())).await).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -1480,11 +1462,12 @@ mod tests {
             let ranks = [0, 1].map(|rank| {
                 let name = format!("{worker}:r{rank}");
                 if rank == held {
-                    Engine::spawn_named(Default::default(), name, true)
+                    Engine::spawn_named(Default::default(), name, false)
                 } else {
-                    spawn_stopped(name)
+                    spawn_stopped_in(name, false)
                 }
             });
+            Engine::register_group(&ranks);
             let _answers = hold_for(&ranks[held], 4_000);
             tokio::time::sleep(Duration::from_millis(1)).await;
 
@@ -1502,8 +1485,9 @@ mod tests {
             ("grpc:restart-together-b", [3_000, 1_500]),
         ] {
             let ranks = [0, 1].map(|rank| {
-                Engine::spawn_named(Default::default(), format!("{worker}:r{rank}"), true)
+                Engine::spawn_named(Default::default(), format!("{worker}:r{rank}"), false)
             });
+            Engine::register_group(&ranks);
             let _answers = [0, 1].map(|rank| hold_for(&ranks[rank], holds[rank]));
             tokio::time::sleep(Duration::from_millis(1)).await;
 

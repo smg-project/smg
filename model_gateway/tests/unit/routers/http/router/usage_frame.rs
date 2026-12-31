@@ -8,16 +8,15 @@ use serde_json::{json, Value};
 use smg_grand_central::document::{AppliedSpec, PolicySpec};
 
 use super::{
-    tests::{plain_worker, streaming_router},
+    tests::{plain_worker, streaming_router_with_registry},
     *,
 };
 use crate::{
-    config::types::PolicyConfig,
     routers::common::{
         place_request::callers::limiting_tokens_on,
         placement::{
             hold::limited_spec,
-            tests::{engine_on, hearing_engine_on, Heard},
+            tests::{engine_on, engine_registry, hearing_engine_on, stock_engine_on, Heard},
         },
     },
     tenant::TenantKey,
@@ -79,7 +78,7 @@ async fn router_over_a_worker_that(writes: Writes) -> (Router, Sent) {
         axum::serve(listener, app).await.unwrap();
     });
     let workers = vec![plain_worker(&url)];
-    let router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers);
+    let router = streaming_router_with_registry(Arc::new(engine_registry()), 1024 * 1024, workers);
     (router, sent)
 }
 
@@ -225,6 +224,7 @@ async fn a_completions_streams_worker_is_asked_and_no_other_requests() {
 #[tokio::test]
 async fn an_asked_stream_is_kept_where_nobody_reads_its_usage() {
     let (router, sent) = router_over_a_worker_that(Writes::NoMember).await;
+    stock_engine_on(&router.policy_registry, "round_robin");
     limiting_tokens_on(&router.policy_registry);
 
     let read = chat_stream(&router, None).await;

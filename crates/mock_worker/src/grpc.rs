@@ -354,7 +354,7 @@ async fn serve_on(
         .zip(kv_bounds)
         .map(|(r, kv)| (r.engine.clone(), kv));
     let kv_guard = kv_zmq::KvPublisherGuard::spawn(kv_pairs);
-    let retire = Vec::from_iter(ranks.iter().map(|r| engine::Retire(r.engine.clone(), true)));
+    let _retire = Vec::from_iter(ranks.iter().map(|r| engine::Retire(r.engine.clone(), true)));
     let max_message_bytes = cfg.grpc_max_message_bytes;
     // The stop must reach the streams with no end of their own (a KV-event subscription) before
     // graceful shutdown begins, which waits for every open stream.
@@ -488,7 +488,6 @@ async fn serve_on(
         () = &mut server => {}
         () = sides => server.await,
     }
-    drop(retire);
     kv_guard.stop().await;
 }
 
@@ -542,11 +541,9 @@ impl Rank {
         if !cfg.realistic {
             return Vec::new();
         }
-        static NEXT_GROUP: AtomicU64 = AtomicU64::new(1);
-        let group = NEXT_GROUP.fetch_add(1, Ordering::Relaxed);
         let size = Self::reported(cfg);
         let engine = cfg.engine_for(worker);
-        (0..size)
+        let ranks: Vec<Rank> = (0..size)
             .map(|rank| {
                 let mut params = engine.clone();
                 params.dp_rank = i32::try_from(rank).unwrap_or(i32::MAX);
@@ -556,12 +553,14 @@ impl Rank {
                     worker.to_string()
                 };
                 Rank {
-                    engine: Engine::spawn_named(params, name, false).register_in_group(group),
+                    engine: Engine::spawn_named(params, name, false),
                     prefill_pending: Arc::new(AtomicU64::new(0)),
                     in_flight: Arc::new(AtomicUsize::new(0)),
                 }
             })
-            .collect()
+            .collect();
+        Engine::register_group(&ranks.iter().map(|r| r.engine.clone()).collect::<Vec<_>>());
+        ranks
     }
 }
 
@@ -3692,11 +3691,38 @@ mod tests {
             .await
             .expect("start streaming generate")
             .into_inner();
+        fn record_frame(
+            frame: ts::GenerateResponse,
+            chunk_tokens: &mut usize,
+            completes: &mut Vec<(String, u32, usize)>,
+        ) {
+            match frame.response {
+                Some(ts::generate_response::Response::Chunk(chunk)) => {
+                    assert!(completes.is_empty(), "chunk after complete: {chunk:?}");
+                    *chunk_tokens += chunk.token_ids.len();
+                }
+                Some(ts::generate_response::Response::Complete(complete)) => {
+                    completes.push((
+                        complete.finish_reason,
+                        complete.completion_tokens,
+                        complete.output_ids.len(),
+                    ));
+                }
+                other => panic!("unexpected generate frame: {other:?}"),
+            }
+        }
+        let mut chunk_tokens = 0usize;
+        let mut completes = Vec::new();
         let first = tokio::time::timeout(Duration::from_secs(5), stream.message())
             .await
             .expect("first chunk")
-            .expect("stream ok");
-        assert!(first.is_some());
+            .expect("stream ok")
+            .expect("first frame before pause");
+        record_frame(first, &mut chunk_tokens, &mut completes);
+        assert!(
+            chunk_tokens > 0 && completes.is_empty(),
+            "paused mid-stream"
+        );
         assert_eq!(post(&format!("fault/{worker_name}/pause")).await.0, 200);
         assert!(g1.fault_status().paused);
 
@@ -3766,10 +3792,18 @@ mod tests {
         let (s_res, res_body) = post(&format!("fault/{worker_name}/resume")).await;
         assert_eq!(s_res, 200, "{res_body}");
         tokio::time::timeout(Duration::from_secs(5), async {
-            while stream.message().await.expect("draining chunk").is_some() {}
+            while let Some(frame) = stream.message().await.expect("draining chunk") {
+                record_frame(frame, &mut chunk_tokens, &mut completes);
+            }
         })
         .await
         .expect("draining stream finishes after resume");
+        assert_eq!(chunk_tokens, 40, "all 40 streamed tokens must arrive");
+        assert_eq!(
+            completes,
+            vec![("length".to_string(), 40, 40)],
+            "exactly one terminal Complete with finish_reason=length and 40 tokens before EOF"
+        );
         tokio::time::timeout(Duration::from_secs(5), task1)
             .await
             .expect("g1 finishes drain")
@@ -3781,6 +3815,103 @@ mod tests {
             .await
             .expect("admin stops")
             .expect("admin join ok");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dp_group_registers_all_ranks_atomically_under_one_group() {
+        use std::sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Barrier,
+        };
+
+        let cfg = Config {
+            realistic: true,
+            grpc_dp_size: 2,
+            ..Config::default()
+        };
+        let w = "grpc:dp-atomic-group";
+        let g1 = Rank::spawn_all(&cfg, w);
+        assert_eq!(g1.len(), 2);
+        let group_of = |r: &Rank| engine::locked(r.engine.controls()).group;
+        let id1 = group_of(&g1[0]);
+        assert!(id1 > 0 && group_of(&g1[1]) == id1);
+        let g2 = Rank::spawn_all(&cfg, w);
+        assert_eq!(g2.len(), 2);
+        let id2 = group_of(&g2[0]);
+        assert!(id2 > id1 && group_of(&g2[1]) == id2);
+        for r in g1.iter().chain(g2.iter()) {
+            r.engine.retire_from_oracle();
+        }
+
+        let race = "grpc:dp-atomic-race";
+        let r0 = format!("{race}:r0");
+        let r1 = format!("{race}:r1");
+        let initial = Rank::spawn_all(&cfg, race);
+        assert_eq!(initial.len(), 2);
+
+        let start = Arc::new(Barrier::new(2));
+        let done = Arc::new(AtomicBool::new(false));
+        let scans = Arc::new(AtomicUsize::new(0));
+        let (t_start, t_done, t_scans, t_r0, t_r1) = (
+            Arc::clone(&start),
+            Arc::clone(&done),
+            Arc::clone(&scans),
+            r0.clone(),
+            r1.clone(),
+        );
+        let reader = std::thread::spawn(move || {
+            t_start.wait();
+            let mut partial = None;
+            while !t_done.load(Ordering::Acquire) {
+                let mine: Vec<(String, u64)> = engine::fleet_engines()
+                    .into_iter()
+                    .filter(|e| e.name() == t_r0 || e.name() == t_r1)
+                    .map(|e| {
+                        let g = engine::locked(e.controls()).group;
+                        (e.name().to_string(), g)
+                    })
+                    .collect();
+                let newest = mine.iter().map(|&(_, g)| g).max().expect("group present");
+                let in_newest: Vec<&str> = mine
+                    .iter()
+                    .filter(|&&(_, g)| g == newest)
+                    .map(|(n, _)| n.as_str())
+                    .collect();
+                if in_newest.len() != 2 && partial.is_none() {
+                    partial = Some((
+                        newest,
+                        in_newest
+                            .into_iter()
+                            .map(str::to_string)
+                            .collect::<Vec<_>>(),
+                    ));
+                }
+                t_scans.fetch_add(1, Ordering::Release);
+            }
+            partial
+        });
+
+        start.wait();
+        while scans.load(Ordering::Acquire) == 0 {
+            std::hint::spin_loop();
+        }
+        let mut prev = initial;
+        for _ in 0..64 {
+            let next = Rank::spawn_all(&cfg, race);
+            assert_eq!(group_of(&next[0]), group_of(&next[1]));
+            assert!(group_of(&next[0]) > group_of(&prev[0]));
+            for r in &prev {
+                r.engine.retire_from_oracle();
+            }
+            prev = next;
+        }
+        done.store(true, Ordering::Release);
+        let partial = reader.join().expect("reader thread");
+        assert_eq!(partial, None, "partial DP group observed in fleet snapshot");
+        assert!(scans.load(Ordering::Acquire) > 0);
+        for r in &prev {
+            r.engine.retire_from_oracle();
+        }
     }
 
     #[tokio::test]

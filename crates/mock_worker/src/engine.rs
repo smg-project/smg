@@ -890,7 +890,7 @@ pub(crate) struct Armed {
 pub(crate) struct ControlState {
     /// The generation and the sequence it starts at.
     pub generation: (u64, u64),
-    pub replay_page_cap: Option<usize>,
+    pub cap: Option<usize>,
     pub unreplayable: Armed,
     pub replayable: Armed,
     pub replay: Armed,
@@ -903,14 +903,12 @@ pub(crate) fn locked(controls: &Mutex<ControlState>) -> MutexGuard<'_, ControlSt
 }
 
 /// Uses up one armed drop, if one is left.
-fn take_armed(a: &mut Armed) -> bool {
-    a.pending > 0 && (a.pending -= 1, a.taken += 1, true).2
-}
-
-/// The controls of one moment for one replay request, `None` for a request that is dropped.
-pub(crate) fn take_replay_action(controls: &Mutex<ControlState>) -> Option<((u64, u64), usize)> {
-    let mut c = locked(controls);
-    (!take_armed(&mut c.replay)).then(|| (c.generation, c.replay_page_cap.unwrap_or(usize::MAX)))
+pub(crate) fn take_armed(a: &mut Armed) -> bool {
+    if a.pending == 0 {
+        return false;
+    }
+    (a.pending, a.taken) = (a.pending - 1, a.taken + 1);
+    true
 }
 
 #[derive(Default)]
@@ -954,11 +952,12 @@ pub struct RequestFault {
 /// The fault as an engine arms it, `None` for one that would do nothing.
 pub(crate) fn check_fault(mut f: RequestFault) -> Result<Option<RequestFault>, String> {
     check_status(f.status)?;
+    f.after_tokens = f.after_tokens.or_else(|| f.finish_error.then_some(0));
     match (f.finish_error, f.status, f.after_tokens, f.scope) {
         (false, 0, Some(_), _) => Err("after_tokens needs a status to cut the stream with".into()),
         (false, 0, None, _) if f.stall.is_zero() => Ok(None),
         (.., FaultScope::Requests(0)) => Err("count must be at least 1".into()),
-        (e, ..) => Ok(Some((e.then(|| _ = f.after_tokens.get_or_insert(0)), f).1)),
+        _ => Ok(Some(f)),
     }
 }
 
@@ -1325,8 +1324,12 @@ pub(crate) struct Retire(pub(crate) Engine, pub(crate) bool);
 impl Drop for Retire {
     fn drop(&mut self) {
         self.0.retire_from_oracle();
-        let unlock = |mut c: MutexGuard<'_, ControlState>| (c.no_pause = true, self.0.resume());
-        let _ = self.1.then(|| unlock(locked(&self.0.controls())));
+        if self.1 {
+            // Held across the resume, so a `pause` cannot land between the flag and the wake.
+            let mut c = locked(self.0.controls());
+            c.no_pause = true;
+            self.0.resume();
+        }
     }
 }
 
@@ -1358,16 +1361,17 @@ impl Engine {
         tokio::spawn(run(params, rx, shared.clone()));
         let engine = Engine { tx, shared };
         if register {
-            let mut list = fleet().lock().unwrap_or_else(|p| p.into_inner());
-            Arc::make_mut(&mut list).push(engine.clone());
+            Self::register_group(std::slice::from_ref(&engine));
         }
         engine
     }
 
-    pub(crate) fn register_in_group(self, group: u64) -> Self {
-        locked(&self.shared.faults.controls).group = group;
-        Arc::make_mut(&mut fleet().lock().unwrap_or_else(|p| p.into_inner())).push(self.clone());
-        self
+    pub(crate) fn register_group(engines: &[Engine]) {
+        static NEXT_GROUP: AtomicU64 = AtomicU64::new(1);
+        let mut list = fleet().lock().unwrap_or_else(|p| p.into_inner());
+        let g = NEXT_GROUP.fetch_add(1, Ordering::Relaxed);
+        engines.iter().for_each(|e| locked(e.controls()).group = g);
+        Arc::make_mut(&mut list).extend(engines.iter().cloned());
     }
 
     pub(crate) fn spawn_oracle_only(params: EngineParams, name: String) -> Engine {
@@ -1618,12 +1622,12 @@ impl Engine {
     /// `Ok` means the engine applied the restart; one that timed out may still apply later. A
     /// stopped engine or ended rank is `BrokenPipe`.
     pub async fn restart_publisher_at(&self, start_seq: u64) -> io::Result<()> {
-        let end = || invalid("start_seq u64::MAX is the end-of-replay marker");
-        (start_seq != u64::MAX).then_some(()).ok_or_else(end)?;
+        start_seq.checked_add(1).ok_or_else(|| invalid("END_SEQ"))?;
         let (ack, applied) = oneshot::channel();
         // An ended rank keeps its engine, not its publisher. Not sent, `ack` drops and ends the wait.
-        let msg = EngineMsg::RestartPublisher(start_seq, ack);
-        let _ = self.is_live().then(|| self.tx.send(msg));
+        if let Some(ack) = self.is_live().then_some(ack) {
+            let _ = self.tx.send(EngineMsg::RestartPublisher(start_seq, ack));
+        }
         let answer = tokio::time::timeout(Duration::from_secs(2), applied).await?;
         answer.map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the engine has stopped"))
     }
@@ -1633,9 +1637,23 @@ impl Engine {
         self.restart_publisher_at(0).await
     }
 
+    pub fn pause(&self) {
+        let c = locked(&self.shared.faults.controls);
+        if c.no_pause {
+            return;
+        }
+        self.shared.faults.paused.store(true, Ordering::Relaxed);
+    }
+
+    pub fn resume(&self) {
+        self.shared.faults.paused.store(false, Ordering::Relaxed);
+        self.shared.resume.notify_one();
+        self.shared.resumed.notify_waiters();
+    }
+
     /// Cap ZMQ replay responses to `max_batches` per page (`None` or `Some(0)` disables).
     pub fn fault_replay_page_cap(&self, max_batches: Option<usize>) {
-        locked(&self.shared.faults.controls).replay_page_cap = max_batches.filter(|cap| *cap > 0);
+        locked(&self.shared.faults.controls).cap = max_batches.filter(|cap| *cap > 0);
     }
 
     /// Silently drop the next `count` ZMQ replay requests without replying.
@@ -1643,19 +1661,8 @@ impl Engine {
         locked(&self.shared.faults.controls).replay.pending = count;
     }
 
-    pub(crate) fn controls(&self) -> Arc<Mutex<ControlState>> {
-        Arc::clone(&self.shared.faults.controls)
-    }
-
-    pub fn pause(&self) {
-        let c = locked(&self.shared.faults.controls);
-        let _ = (!c.no_pause).then(|| self.shared.faults.paused.store(true, Ordering::Relaxed));
-    }
-
-    pub fn resume(&self) {
-        self.shared.faults.paused.store(false, Ordering::Relaxed);
-        self.shared.resume.notify_one();
-        self.shared.resumed.notify_waiters();
+    pub(crate) fn controls(&self) -> &Arc<Mutex<ControlState>> {
+        &self.shared.faults.controls
     }
 
     pub(crate) async fn until_resumed(&self) {
@@ -1790,7 +1797,7 @@ impl Engine {
             load_muted: f.load_muted.load(Ordering::Relaxed),
             generation: controls.generation.0,
             restarts: controls.generation.0,
-            replay_page_cap: controls.replay_page_cap,
+            replay_page_cap: controls.cap,
             replay_drop_pending: controls.replay.pending,
             replay_dropped_total: controls.replay.taken,
             fail,
@@ -2487,7 +2494,7 @@ fn handle_msg(
         // The rank ended while the restart was queued: dropping `ack` refuses it.
         EngineMsg::RestartPublisher(..) if shared.oracle_retired.load(Ordering::Acquire) => {}
         EngineMsg::RestartPublisher(start_seq, ack) => {
-            (state.kv_seq, state.next_kv_seq) = (0, Some(start_seq.max(1)));
+            state.restart_publisher(start_seq);
             let mut buf = shared.kv_replay.lock().unwrap_or_else(|p| p.into_inner());
             buf.clear();
             // A batch that waits for its pair belongs to the old sequence.
@@ -2919,6 +2926,11 @@ impl SchedulerState {
             });
         }
         Some(self.build_kv_batch(kv, p))
+    }
+
+    fn restart_publisher(&mut self, start_seq: u64) {
+        self.kv_seq = 0;
+        self.next_kv_seq = Some(start_seq.max(1));
     }
 
     fn is_idle(&self) -> bool {

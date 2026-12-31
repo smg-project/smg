@@ -164,7 +164,7 @@ pub(crate) type Sub = (
 );
 
 pub(crate) fn subscribe(e: &Engine) -> Sub {
-    (e.subscribe_published(), e.controls())
+    (e.subscribe_published(), e.controls().clone())
 }
 
 pub(crate) async fn run_logged(e: Engine, sub: Sub, b: Bound, s: impl Future<Output = ()>) {
@@ -290,7 +290,7 @@ async fn forward(
     publisher: &mut PubSocket,
     item: &Published,
 ) {
-    state.sync(None, generation);
+    state.sync(false, generation);
     if item.generation < *generation {
         return;
     }
@@ -312,11 +312,11 @@ struct Publisher {
     topic: Vec<u8>,
     seq: u64,
     ctrl: std::sync::Arc<std::sync::Mutex<crate::engine::ControlState>>,
-    /// The engine's last batch, and what it was numbered here since the restart, if it was.
-    last: (u64, Option<u64>),
+    /// `(last engine batch, its seq since restart, held ahead batch)`.
+    at: (u64, Option<u64>, u64),
     /// The second of a swapped pair takes no sequence and no buffer place until the first follows,
     /// so no replay holds the second without the first.
-    ahead: Option<(u64, Vec<u8>, bool, bool)>,
+    ahead: Option<(Vec<u8>, (bool, bool))>,
     buffer: VecDeque<(u64, Vec<u8>)>,
     buffer_steps: usize,
     dp_rank: Option<i32>,
@@ -329,7 +329,7 @@ impl Publisher {
             topic,
             seq: 0,
             ctrl: Default::default(),
-            last: (0, None),
+            at: (0, None, 0),
             ahead: None,
             buffer: VecDeque::new(),
             buffer_steps: buffer_steps.max(1),
@@ -353,8 +353,11 @@ impl Publisher {
     /// only [`END_SEQ`] is left.
     fn keep(&mut self, payload: Vec<u8>, unreplayable: bool) -> Option<ZmqMessage> {
         let seq = self.seq;
-        (self.seq, self.last.1) = (seq.checked_add(1)?, Some(seq));
-        let _ = (!unreplayable).then(|| self.buffer.push_back((seq, payload.clone())));
+        (self.seq, self.at.1) = (seq.checked_add(1)?, Some(seq));
+        if unreplayable {
+            return Some(frame(&self.topic, seq, payload));
+        }
+        self.buffer.push_back((seq, payload.clone()));
         while self.buffer.len() > self.buffer_steps {
             self.buffer.pop_front();
         }
@@ -363,7 +366,7 @@ impl Publisher {
 
     /// [`Self::keep`], the message going to `live` unless a drop hook lost
     /// the batch.
-    fn keep_into(&mut self, (p, lost, unrep): (Vec<u8>, bool, bool), live: &mut Vec<ZmqMessage>) {
+    fn keep_into(&mut self, p: Vec<u8>, (lost, unrep): (bool, bool), live: &mut Vec<ZmqMessage>) {
         let message = self.keep(p, unrep);
         if !lost {
             live.extend(message);
@@ -383,44 +386,42 @@ impl Publisher {
         let payload = encode_batch(&item.batch, self.dp_rank, self.wire, &item.spans);
         let mut live = Vec::with_capacity(2);
         // Read before a stray second of a pair takes a sequence of its own.
-        let batch = item.batch.sequence_number;
-        let original = self.last.1.filter(|_| self.last.0 == batch);
-        self.last = (batch, original);
+        let b = item.batch.sequence_number;
+        let original = self.at.1.filter(|_| self.at.0 == b);
+        (self.at.0, self.at.1) = (b, original);
         match (item.place, self.ahead.take()) {
-            (Place::Behind, Some((ahead, p, l, u))) if batch.checked_add(1) == Some(ahead) => {
+            (Place::Behind, Some((second, second_lost))) if b.checked_add(1) == Some(self.at.2) => {
                 let first = self.keep(payload, item.unreplayable);
-                self.keep_into((p, l, u), &mut live);
+                self.keep_into(second, second_lost, &mut live);
                 if !item.dropped {
                     live.extend(first);
                 }
             }
             (place, stray) => {
-                if let Some((_, p, l, u)) = stray {
-                    self.keep_into((p, l, u), &mut live);
+                if let Some((second, second_lost)) = stray {
+                    self.keep_into(second, second_lost, &mut live);
                 }
-                let held = (payload, item.dropped, item.unreplayable);
+                let f = (item.dropped, item.unreplayable);
                 match (place, original) {
-                    (Place::Ahead, _) => self.ahead = Some((batch, held.0, held.1, held.2)),
-                    (Place::Again, Some(seq)) => live.push(frame(&self.topic, seq, held.0)),
-                    _ => self.keep_into(held, &mut live),
+                    (Place::Ahead, _) => (self.at.2, self.ahead) = (b, Some((payload, f))),
+                    (Place::Again, Some(seq)) => live.push(frame(&self.topic, seq, payload)),
+                    _ => self.keep_into(payload, f, &mut live),
                 }
             }
         }
         live
     }
 
-    fn sync(&mut self, next: Option<(u64, u64)>, gen: &mut u64) {
-        let (g, s) = next.unwrap_or_else(|| crate::engine::locked(&self.ctrl).generation);
-        let true = g > *gen else { return };
-        (*gen, self.seq, self.last.1) = (g, s, None);
+    fn sync(&mut self, replay: bool, gen: &mut u64) -> Option<Option<usize>> {
+        let mut c = crate::engine::locked(&self.ctrl);
+        let cap = (!(replay && crate::engine::take_armed(&mut c.replay))).then_some(c.cap)?;
+        if c.generation.0 <= *gen {
+            return Some(cap);
+        }
+        (*gen, self.seq, self.at.1) = (c.generation.0, c.generation.1, None);
         self.ahead = None;
         self.buffer.clear();
-    }
-
-    #[cfg(test)]
-    fn restart_at(&mut self, start_seq: u64) {
-        (self.seq, self.last.1, self.ahead) = (start_seq, None, None);
-        self.buffer.clear();
+        Some(cap)
     }
 
     /// Replies to a replay request as vLLM frames them (see the module doc);
@@ -436,13 +437,12 @@ impl Publisher {
         let start = u64::from_be_bytes([
             start[0], start[1], start[2], start[3], start[4], start[5], start[6], start[7],
         ]);
-        let Some(((g, s), cap)) = crate::engine::take_replay_action(&self.ctrl) else {
+        let Some(cap) = self.sync(true, generation) else {
             return Vec::new();
         };
-        self.sync(Some((g, s)), generation);
         let first = self.buffer.partition_point(|(seq, _)| *seq < start);
         let mut replies = Vec::new();
-        for (seq, payload) in self.buffer.range(first..).take(cap) {
+        for (seq, payload) in self.buffer.range(first..).take(cap.unwrap_or(usize::MAX)) {
             let mut message = routed(routing);
             if self.wire == Wire::Vllm {
                 message.push_back(self.topic.clone().into());
@@ -451,13 +451,16 @@ impl Publisher {
             message.push_back(payload.clone().into());
             replies.push(message);
         }
+        if first + replies.len() != self.buffer.len() {
+            return replies;
+        }
         let mut end = routed(routing);
         if self.wire == Wire::Vllm {
             end.push_back(Vec::new().into());
         }
         end.push_back(END_SEQ.to_vec().into());
         end.push_back(Vec::new().into());
-        let _ = (first + replies.len() == self.buffer.len()).then(|| replies.push(end));
+        replies.push(end);
         replies
     }
 }
@@ -3516,8 +3519,7 @@ mod fault_tests {
 
     use super::*;
     use crate::engine::{
-        locked, take_replay_action, Armed, Engine, EngineParams, FaultStatus, GenEvent, NewRequest,
-        TimingModel,
+        locked, Armed, Engine, EngineParams, FaultStatus, GenEvent, NewRequest, TimingModel,
     };
 
     fn sample_batch() -> common::KvEventBatch {
@@ -3599,9 +3601,19 @@ mod fault_tests {
         request
     }
 
+    fn sync_restart(publisher: &mut Publisher, generation: &mut u64, start_seq: u64) {
+        let next = *generation + 1;
+        locked(&publisher.ctrl).generation = (next, start_seq);
+        publisher.sync(false, generation);
+        assert_eq!(*generation, next);
+    }
+
     fn replies(publisher: &mut Publisher, start: u64, page_cap: Option<usize>) -> Vec<ZmqMessage> {
-        locked(&publisher.ctrl).replay_page_cap = page_cap;
-        let mut generation = 0;
+        let mut generation = {
+            let mut c = locked(&publisher.ctrl);
+            c.cap = page_cap;
+            c.generation.0
+        };
         publisher.replay(&replay_request(start), &mut generation)
     }
 
@@ -3755,7 +3767,8 @@ mod fault_tests {
             "only the end marker"
         );
 
-        publisher.restart_at(0);
+        let mut gen = 0;
+        sync_restart(&mut publisher, &mut gen, 0);
         assert_eq!(publisher.next_seq(), 0);
         assert_eq!(
             replies(&mut publisher, 1, None).len(),
@@ -3956,8 +3969,9 @@ mod fault_tests {
     #[test]
     fn a_copy_whose_original_never_came_is_numbered_as_the_original() {
         let mut publisher = Publisher::new(b"kv".to_vec(), 16, None, Wire::Vllm);
+        let mut gen = 0;
         publisher.released(&numbered(1, Place::InTurn));
-        publisher.restart_at(50);
+        sync_restart(&mut publisher, &mut gen, 50);
         let orphan = publisher.released(&numbered(1, Place::Again));
         assert_eq!(sent(&orphan), [50]);
         assert_eq!(replayed(&mut publisher, 0, None), (vec![50], true));
@@ -3980,7 +3994,8 @@ mod fault_tests {
     fn a_spent_sequence_never_reaches_the_end_marker() {
         let last = u64::MAX - 1;
         let mut publisher = Publisher::new(b"kv".to_vec(), 16, None, Wire::Vllm);
-        publisher.restart_at(last);
+        let mut gen = 0;
+        sync_restart(&mut publisher, &mut gen, last);
         assert_eq!(
             sent(&publisher.released(&numbered(1, Place::InTurn))),
             [last]
@@ -3997,7 +4012,7 @@ mod fault_tests {
         assert_eq!(publisher.next_seq(), u64::MAX);
         assert_eq!(replayed(&mut publisher, 0, None), (vec![last], true));
 
-        publisher.restart_at(3);
+        sync_restart(&mut publisher, &mut gen, 3);
         assert_eq!(sent(&publisher.released(&numbered(1, Place::InTurn))), [3]);
     }
 
@@ -4068,31 +4083,35 @@ mod fault_tests {
     }
 
     #[test]
-    fn restart_at_sets_counter_clears_ahead_and_buffer_and_sync_generation() {
+    fn sync_sets_counter_clears_held_ahead_and_buffer_on_generation_bump() {
         let mut publisher = Publisher::new(b"kv".to_vec(), 16, None, Wire::Vllm);
+        let mut gen = 0;
         publisher.publish(&sample_batch());
         assert!(publisher
             .released(&published_item(2.0, Place::Ahead, false, false, 0))
             .is_empty());
-        publisher.restart_at(50);
+        sync_restart(&mut publisher, &mut gen, 50);
         assert_eq!(publisher.next_seq(), 50);
         assert_eq!(replayed(&mut publisher, 0, None), (vec![], true));
         let next = publisher.released(&published_item(3.0, Place::InTurn, false, false, 1));
         assert_eq!(sent(&next), [50]);
 
-        let mut gen = 0;
-        locked(&publisher.ctrl).generation = (0, 0);
         let kept = publisher.replay(&replay_request(0), &mut gen);
         assert_eq!(kept.len(), 2);
-        assert_eq!(gen, 0);
+        assert_eq!(gen, 1);
         assert_eq!(publisher.next_seq(), 51);
         assert_eq!(replayed(&mut publisher, 0, None), (vec![50], true));
 
-        locked(&publisher.ctrl).generation = (1, 70);
+        assert!(publisher
+            .released(&published_item(4.0, Place::Ahead, false, false, 1))
+            .is_empty());
+        locked(&publisher.ctrl).generation = (2, 70);
         let after = publisher.replay(&replay_request(0), &mut gen);
         assert_eq!(after.len(), 1);
-        assert_eq!(gen, 1);
+        assert_eq!(gen, 2);
         assert_eq!(publisher.next_seq(), 70);
+        let fresh = publisher.released(&published_item(5.0, Place::InTurn, false, false, 2));
+        assert_eq!(sent(&fresh), [70]);
     }
 
     #[tokio::test]
@@ -4313,7 +4332,7 @@ mod fault_tests {
     async fn a_replay_request_reads_the_controls_of_one_moment() {
         const ROUNDS: usize = 10_000;
         let engine = fast_engine();
-        let controls = engine.controls();
+        let controls = engine.controls().clone();
         let written = AtomicUsize::new(0);
         let met = AtomicUsize::new(0);
         let aborted = AtomicBool::new(false);
@@ -4335,6 +4354,9 @@ mod fault_tests {
             let _abort = AbortOnPanic(&aborted);
             // The cap is set last: a request that reads it has the generation, and one before it took
             // the drop.
+            let mut publisher = Publisher::new(b"kv".to_vec(), 4, None, Wire::Vllm);
+            publisher.ctrl = Arc::clone(&controls);
+            let mut synced = 0;
             let mut torn = 0;
             for round in 1..=ROUNDS {
                 let (mut dropped, mut generation, mut tries) = (false, None, 0);
@@ -4342,10 +4364,10 @@ mod fault_tests {
                 while generation.is_none() && tries < 2 {
                     peer_lives();
                     tries += usize::from(written.load(Ordering::Acquire) == round);
-                    match take_replay_action(&controls) {
+                    match publisher.sync(true, &mut synced) {
                         None => dropped = true,
-                        Some(((gen, _), cap)) if cap == round => {
-                            generation = Some(gen);
+                        Some(Some(cap)) if cap == round => {
+                            generation = Some(synced);
                         }
                         Some(_) => std::thread::yield_now(),
                     }
