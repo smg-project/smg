@@ -3129,11 +3129,11 @@ mod tests {
         engine.restart_publisher().await;
         assert_eq!(engine.in_flight(), 1);
         let mut stream = response.into_body().into_data_stream();
-        let error_bytes = tokio::time::timeout(Duration::from_secs(5), stream.next())
+        let first_bytes = tokio::time::timeout(Duration::from_secs(5), stream.next())
             .await
-            .expect("timed out waiting for error frame")
-            .expect("error frame")
-            .expect("clean error bytes");
+            .expect("timed out waiting for first frame")
+            .expect("first frame")
+            .expect("clean first frame bytes");
         // Assert release while the body is still open (before [DONE] / EOF is polled).
         engine.restart_publisher().await;
         assert_eq!(engine.in_flight(), 0);
@@ -3141,7 +3141,7 @@ mod tests {
         assert_eq!(engine.fault_status().cut_total, 1);
         assert_eq!(state.ops.status()["aborts"]["count"], 0);
 
-        let mut raw = error_bytes.to_vec();
+        let mut raw = first_bytes.to_vec();
         tokio::time::timeout(Duration::from_secs(5), async {
             while let Some(chunk) = stream.next().await {
                 raw.extend_from_slice(&chunk.expect("clean trailing frame"));
@@ -6561,7 +6561,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chat_stream_omits_role_chunk_on_pre_output_failures_and_keeps_it_for_later_cuts() {
+    async fn chat_stream_keeps_role_chunk_on_engine_errors_and_omits_it_on_cuts_and_eof() {
         let state = realistic_state("http:role-chunk-failures", 5);
         let engine = state.engine.as_ref().expect("realistic engine").clone();
         let req = Bytes::from(

@@ -31,7 +31,8 @@ Two modes:
   a closed engine channel, matching vLLM `v0.35.0`
   `chat_completion_stream_generator_raw` in
   `vllm/entrypoints/openai/chat_completion/serving.py`, lines 601–694 before
-  703, and 977–981); realistic and scripted
+  `_raise_if_error` at 703 and `except GenerationError` at 977–980; no-output
+  generator exceptions hit `except Exception` at 981–983); realistic and scripted
   `/generate` take a flat `input_ids` list of 32-bit IDs as their prompt ahead
   of `text` (falling back to `text` for any other non-batch `input_ids`; a
   batch of ID lists is never answered from a script: a realistic worker refuses
