@@ -1,4 +1,9 @@
-"""The recorded policy sheets under ``crates/grand_central/tests/classic/sheets``.
+"""The recorded policy sheets under ``crates/grand_central/tests/classic/sheets`` and ``EXTRA_SHEETS``.
+
+Relocated sheets listed in ``EXTRA_SHEETS`` (such as
+``crates/grand_central/tests/unit/worker_host/found/media_refs.json``) are validated alongside
+``crates/grand_central/tests/classic/sheets`` against the README table: a sheet name present in
+both locations is refused, and a missing relocated path is refused.
 
 Grand Central's replay runs the rows of a sheet it has a module for and reads no row of
 the others, so the table in the sheets' README is the only statement of what each sheet is. This
@@ -202,9 +207,9 @@ def turned(at: str, recorded: dict, paired: bool) -> None:
 def sheet_paths() -> dict[str, pathlib.Path]:
     """Each recorded sheet on disk, keyed by file name."""
     paths = [*SHEETS.glob("*.json"), *EXTRA_SHEETS]
-    once([path.name for path in paths], "the sheets on disk")
     for path in paths:
         assert path.is_file(), f"missing relocated sheet {shown(path)}"
+    once([path.name for path in paths], "the sheets on disk")
     return {path.name: path for path in paths}
 
 
@@ -605,8 +610,11 @@ def test_relocated_sheets_are_checked_once_and_must_exist(tmp_path, monkeypatch)
     (sheets / "moved.json").write_text("{}")
     with pytest.raises(AssertionError, match="the sheets on disk names a sheet twice"):
         sheet_paths()
-    (sheets / "moved.json").unlink()
 
     relocated.unlink()
+    with pytest.raises(AssertionError, match=r"missing relocated sheet elsewhere/moved\.json"):
+        sheet_paths()
+
+    (sheets / "moved.json").unlink()
     with pytest.raises(AssertionError, match=r"missing relocated sheet elsewhere/moved\.json"):
         sheet_paths()
