@@ -878,6 +878,8 @@ enum EngineMsg {
         ack: oneshot::Sender<bool>,
     },
     RestartPublisher(oneshot::Sender<()>),
+    #[cfg(test)]
+    StopForTest,
 }
 
 #[derive(Clone, Debug)]
@@ -898,6 +900,12 @@ pub(crate) struct RequestRecord {
 fn fleet() -> &'static Mutex<Arc<Vec<Engine>>> {
     static FLEET: OnceLock<Mutex<Arc<Vec<Engine>>>> = OnceLock::new();
     FLEET.get_or_init(|| Mutex::new(Arc::new(Vec::new())))
+}
+
+static ORACLE_ONLY: OnceLock<Mutex<Arc<Vec<Engine>>>> = OnceLock::new();
+
+fn oracle_only() -> &'static Mutex<Arc<Vec<Engine>>> {
+    ORACLE_ONLY.get_or_init(|| Mutex::new(Arc::new(Vec::new())))
 }
 
 fn records() -> &'static Mutex<(u64, VecDeque<RequestRecord>)> {
@@ -1065,6 +1073,16 @@ fn fleet_shared() -> Arc<Vec<Engine>> {
     Arc::clone(&fleet().lock().unwrap_or_else(|p| p.into_inner()))
 }
 
+pub(crate) fn oracle_only_engines() -> Vec<Engine> {
+    oracle_only_shared().map_or_else(Vec::new, |list| list.to_vec())
+}
+
+fn oracle_only_shared() -> Option<Arc<Vec<Engine>>> {
+    ORACLE_ONLY
+        .get()
+        .map(|m| Arc::clone(&m.lock().unwrap_or_else(|p| p.into_inner())))
+}
+
 #[cfg(test)]
 thread_local! {
     static FLEET_HANDLES_CLONED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1159,6 +1177,13 @@ impl Engine {
         engine
     }
 
+    pub(crate) fn spawn_oracle_only(params: EngineParams, name: String) -> Engine {
+        let engine = Self::spawn_named(params, name, false);
+        let mut list = oracle_only().lock().unwrap_or_else(|p| p.into_inner());
+        Arc::make_mut(&mut list).push(engine.clone());
+        engine
+    }
+
     pub fn submit(&self, req: NewRequest) {
         self.submit_keyed_salted(req, None, None);
     }
@@ -1190,6 +1215,12 @@ impl Engine {
 
     pub(crate) fn retire_from_oracle(&self) {
         self.shared.oracle_retired.store(true, Ordering::Release);
+        if let Some(list) = ORACLE_ONLY.get() {
+            let mut guard = list.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.iter().any(|e| Arc::ptr_eq(&e.shared, &self.shared)) {
+                Arc::make_mut(&mut guard).retain(|e| !Arc::ptr_eq(&e.shared, &self.shared));
+            }
+        }
     }
 
     pub(crate) fn clock(&self) -> Instant {
@@ -1199,6 +1230,11 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn in_flight(&self) -> usize {
         self.shared.in_flight.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stop_for_test(&self) {
+        let _ = self.tx.send(EngineMsg::StopForTest);
     }
 
     pub fn reset(&self) {
@@ -1768,6 +1804,10 @@ async fn run(
     let mut schedule = PassSchedule::default();
     loop {
         while let Ok(msg) = rx.try_recv() {
+            #[cfg(test)]
+            if matches!(msg, EngineMsg::StopForTest) {
+                return;
+            }
             handle_msg(&mut state, &shared, &params, msg);
         }
         if state.is_idle() {
@@ -1777,6 +1817,10 @@ async fn run(
                 Some(msg) => msg,
                 None => return, // all handles dropped
             };
+            #[cfg(test)]
+            if matches!(msg, EngineMsg::StopForTest) {
+                return;
+            }
             schedule.arm(tokio::time::Instant::now());
             handle_msg(&mut state, &shared, &params, msg);
             continue;
@@ -1786,7 +1830,13 @@ async fn run(
             tokio::select! {
                 () = shared.resume.notified() => {}
                 msg = rx.recv() => match msg {
-                    Some(msg) => handle_msg(&mut state, &shared, &params, msg),
+                    Some(msg) => {
+                        #[cfg(test)]
+                        if matches!(msg, EngineMsg::StopForTest) {
+                            return;
+                        }
+                        handle_msg(&mut state, &shared, &params, msg);
+                    }
                     None => return,
                 },
             }
@@ -2000,8 +2050,11 @@ fn arrival_oracle_tokens(
     let mut own_local: Option<usize> = None;
     let mut other_classes: Vec<((u32, usize, bool), usize)> = Vec::new();
     let fleet = fleet_shared();
+    let extra = oracle_only_shared();
+    let extra_slice = extra.as_deref().map_or(&[][..], Vec::as_slice);
     for engine in fleet
         .iter()
+        .chain(extra_slice.iter())
         .map(|e| e.shared.as_ref())
         .filter(|e| !e.oracle_retired.load(Ordering::Acquire))
         .chain(std::iter::once(shared))
@@ -2168,6 +2221,8 @@ fn handle_msg(
             shared.kv_incarnation.store(next, Ordering::Release);
             let _ = ack.send(());
         }
+        #[cfg(test)]
+        EngineMsg::StopForTest => {}
     }
 }
 
@@ -5786,6 +5841,25 @@ mod tests {
             .expect("deferred Engine::reset clear")
             .expect("open");
         assert!(is_cleared(&second_clear.batch.events[0]));
+    }
+
+    #[tokio::test]
+    async fn spawn_oracle_only_is_listed_until_retire_from_oracle_removes_it() {
+        let engine =
+            Engine::spawn_oracle_only(EngineParams::default(), "zmq:unit-oracle-prune".to_string());
+        assert!(
+            oracle_only_engines()
+                .iter()
+                .any(|e| Arc::ptr_eq(&e.shared, &engine.shared)),
+            "live oracle-only engine must appear in oracle_only_engines"
+        );
+        engine.retire_from_oracle();
+        assert!(
+            oracle_only_engines()
+                .iter()
+                .all(|e| !Arc::ptr_eq(&e.shared, &engine.shared)),
+            "retire_from_oracle must remove the engine from oracle_only_engines"
+        );
     }
 
     #[test]

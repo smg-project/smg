@@ -535,7 +535,9 @@ async fn ops_status(Path(worker): Path<String>) -> Response {
 }
 
 async fn reset_all() -> Json<Value> {
-    reset_fleet(&engine::fleet_engines(), &AdminOps::all())
+    let mut engines = engine::fleet_engines();
+    engines.extend(engine::oracle_only_engines());
+    reset_fleet(&engines, &AdminOps::all())
 }
 
 fn reset_fleet(engines: &[Engine], workers: &[Arc<AdminOps>]) -> Json<Value> {
