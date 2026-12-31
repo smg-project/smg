@@ -1539,11 +1539,11 @@ struct ServingArgs {
     #[arg(long, num_args = 0.., help_heading = "Request Handling")]
     cors_allowed_origins: Vec<String>,
 
-    /// Maximum standing concurrent requests. Each admission permit is held
-    /// for the full response, including streaming bodies. -1 (default)
-    /// derives the bound from the host (1024 per available core, at least
-    /// 4096) so an overloaded router sheds with 429/503 instead of queueing
-    /// without bound; 0 disables the bound.
+    /// Standing concurrent requests; permits last through streaming responses.
+    /// -1 (default) bounds single-model standalone fleets to 90% of healthy
+    /// servers' max_running_requests per gateway (unstated peers take the
+    /// reporting mean; fallback 1024/core, min 4096, when none reports,
+    /// multi-model, holding spec, or controller); 0 = off.
     #[arg(long, default_value_t = -1, allow_negative_numbers = true, help_heading = "Rate Limiting")]
     max_concurrent_requests: i32,
 
