@@ -8,7 +8,7 @@ use std::{
         Arc,
     },
     task::Poll,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -214,7 +214,7 @@ async fn models(State(state): State<Arc<AppState>>) -> Response {
         "data": [{
             "id": state.cfg.model_id,
             "object": "model",
-            "created": 0,
+            "created": unix_timestamp(),
             "owned_by": "sglang",
             "root": state.cfg.model_id,
             "max_model_len": state.cfg.context_length,
@@ -386,10 +386,15 @@ async fn model_info(State(state): State<Arc<AppState>>) -> Response {
     Json(json!({ "model_path": state.cfg.model_id, "is_generation": true })).into_response()
 }
 
-fn bootstrap_of(request: &Value, own_port: Option<u16>) -> Result<(), String> {
+fn bootstrap_of(request: &Value, own_port: Option<u16>) -> Result<(), (&'static str, String)> {
     match request.get("bootstrap_room") {
         Some(room) if !room.is_null() => {}
-        _ => return Err("a disaggregated request carries no bootstrap_room".to_string()),
+        _ => {
+            return Err((
+                "bootstrap_room",
+                "a disaggregated request carries no bootstrap_room".to_string(),
+            ));
+        }
     }
     let Some(own) = own_port else {
         return Ok(());
@@ -405,20 +410,39 @@ fn bootstrap_of(request: &Value, own_port: Option<u16>) -> Result<(), String> {
         None => &[Value::Null],
     };
     if named.is_empty() || !named.iter().all(names_own) {
-        return Err(format!(
-            "bootstrap_port {} is not this worker's {own} (a missing port means {DEFAULT_BOOTSTRAP_PORT})",
-            request.get("bootstrap_port").unwrap_or(&Value::Null)
+        return Err((
+            "bootstrap_port",
+            format!(
+                "bootstrap_port {} is not this worker's {own} (a missing port means {DEFAULT_BOOTSTRAP_PORT})",
+                request.get("bootstrap_port").unwrap_or(&Value::Null)
+            ),
         ));
     }
     Ok(())
 }
 
-fn bad_request(why: String) -> Response {
+fn error_response(status: StatusCode, kind: &str, message: &str, param: Option<&str>) -> Response {
     (
-        StatusCode::BAD_REQUEST,
-        Json(json!({"error": {"message": why, "type": "invalid_request_error"}})),
+        status,
+        Json(json!({
+            "error": {
+                "message": message,
+                "type": kind,
+                "param": param,
+                "code": status.as_u16(),
+            }
+        })),
     )
         .into_response()
+}
+
+fn bad_request(param: &'static str, why: String) -> Response {
+    error_response(
+        StatusCode::BAD_REQUEST,
+        "invalid_request_error",
+        &why,
+        Some(param),
+    )
 }
 
 fn prompt_side_response(
@@ -428,6 +452,7 @@ fn prompt_side_response(
     finish_reason: &str,
     stream: bool,
     started: Instant,
+    created: u64,
 ) -> Response {
     if matches!(route, Route::Generate) {
         let id = next_request_id();
@@ -451,7 +476,7 @@ fn prompt_side_response(
             }
         };
         let frames: [Result<Event, Infallible>; 2] = [
-            Ok(Event::default().data(scripted_chunk(endpoint, model, finish).to_string())),
+            Ok(Event::default().data(scripted_chunk(endpoint, created, model, finish).to_string())),
             Ok(Event::default().data("[DONE]")),
         ];
         return Sse::new(stream::iter(frames)).into_response();
@@ -466,7 +491,7 @@ fn prompt_side_response(
         Endpoint::Chat => json!({
             "id": id,
             "object": "chat.completion",
-            "created": 0,
+            "created": created,
             "model": model,
             "choices": [{
                 "index": 0,
@@ -478,7 +503,7 @@ fn prompt_side_response(
         Endpoint::Completions => json!({
             "id": id,
             "object": "text_completion",
-            "created": 0,
+            "created": created,
             "model": model,
             "choices": [{"index": 0, "text": "", "finish_reason": finish_reason}],
             "usage": usage,
@@ -534,6 +559,7 @@ fn vllm_prefill_response(
     req_params: &serde_json::Map<String, Value>,
     finish_reason: &str,
     stream: bool,
+    created: u64,
 ) -> Response {
     let errored = finish_reason == "error";
     let id = next_request_id();
@@ -555,10 +581,10 @@ fn vllm_prefill_response(
     if stream {
         let mut events: Vec<Result<Event, Infallible>> = Vec::with_capacity(3);
         if !errored {
-            let tok = token_chunk(endpoint, &id, model);
+            let tok = token_chunk(endpoint, &id, created, model);
             events.push(Ok(Event::default().data(tok.to_string())));
         }
-        let mut finish = final_chunk(endpoint, &id, model, reason);
+        let mut finish = final_chunk(endpoint, &id, created, model, reason);
         if let Some(params) = kv_params {
             finish["kv_transfer_params"] = params;
         }
@@ -576,7 +602,7 @@ fn vllm_prefill_response(
         Endpoint::Chat => json!({
             "id": id,
             "object": "chat.completion",
-            "created": 0,
+            "created": created,
             "model": model,
             "choices": [{
                 "index": 0,
@@ -588,7 +614,7 @@ fn vllm_prefill_response(
         Endpoint::Completions => json!({
             "id": id,
             "object": "text_completion",
-            "created": 0,
+            "created": created,
             "model": model,
             "choices": [{"index": 0, "text": content, "finish_reason": reason}],
             "usage": usage,
@@ -774,8 +800,8 @@ fn incoming(state: &AppState, parsed: Value, allow_kv_handoff: bool) -> Result<I
     if state.cfg.role.is_some() {
         let has_vllm_handoff = allow_kv_handoff && is_vllm_handoff_only(&parsed);
         if !has_vllm_handoff {
-            if let Err(why) = bootstrap_of(&parsed, state.bootstrap_port) {
-                return Err(bad_request(why));
+            if let Err((param, why)) = bootstrap_of(&parsed, state.bootstrap_port) {
+                return Err(bad_request(param, why));
             }
         }
     }
@@ -861,6 +887,7 @@ async fn submit_realistic(
 
 async fn handle(route: Route, state: Arc<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     let started = Instant::now();
+    let created = unix_timestamp();
     let allow_kv_handoff = matches!(route, Route::Chat | Route::Completions);
     receive_on(
         state,
@@ -868,7 +895,7 @@ async fn handle(route: Route, state: Arc<AppState>, headers: HeaderMap, body: By
         body,
         allow_kv_handoff,
         async move |state, input, request| {
-            completion_response(route, state, input, request, started).await
+            completion_response(route, state, input, request, started, created).await
         },
     )
     .await
@@ -880,6 +907,7 @@ async fn completion_response(
     input: Incoming,
     request: &mut RequestGuard,
     started: Instant,
+    created: u64,
 ) -> Response {
     let endpoint = route.endpoint();
     let Incoming {
@@ -905,6 +933,7 @@ async fn completion_response(
                     params,
                     finish_reason,
                     stream_requested,
+                    created,
                 );
             }
         }
@@ -922,6 +951,7 @@ async fn completion_response(
             finish_reason,
             stream_requested,
             started,
+            created,
         );
     }
 
@@ -981,6 +1011,7 @@ async fn completion_response(
                     answers,
                     prompt_ids.len(),
                     stream_requested,
+                    created,
                 )
                 .await;
             }
@@ -1014,6 +1045,7 @@ async fn completion_response(
             Sse::new(realistic_frames(
                 rx,
                 request_id,
+                created,
                 model,
                 endpoint,
                 include_usage,
@@ -1021,15 +1053,15 @@ async fn completion_response(
             ))
             .into_response()
         } else {
-            realistic_completion(rx, request_id, model, prompt_tokens, endpoint, cut).await
+            realistic_completion(rx, request_id, created, model, prompt_tokens, endpoint, cut).await
         };
     }
 
     request.admit_canned().await;
     if stream_requested {
-        canned_stream(route, &state.cfg, include_usage).into_response()
+        canned_stream(route, &state.cfg, created, include_usage).into_response()
     } else {
-        Json(canned_answer(route, &state.cfg)).into_response()
+        Json(canned_answer(route, &state.cfg, created)).into_response()
     }
 }
 
@@ -1428,13 +1460,13 @@ fn canned_usage(cfg: &Config) -> Value {
     })
 }
 
-fn canned_answer(route: Route, cfg: &Config) -> Value {
+fn canned_answer(route: Route, cfg: &Config, created: u64) -> Value {
     let usage = canned_usage(cfg);
     match route {
         Route::Chat => json!({
             "id": Endpoint::Chat.mock_id(),
             "object": "chat.completion",
-            "created": 0,
+            "created": created,
             "model": cfg.model_id,
             "choices": [{
                 "index": 0,
@@ -1446,7 +1478,7 @@ fn canned_answer(route: Route, cfg: &Config) -> Value {
         Route::Completions => json!({
             "id": Endpoint::Completions.mock_id(),
             "object": "text_completion",
-            "created": 0,
+            "created": created,
             "model": cfg.model_id,
             "choices": [{
                 "index": 0,
@@ -1476,26 +1508,27 @@ fn canned_answer(route: Route, cfg: &Config) -> Value {
 fn canned_stream(
     route: Route,
     cfg: &Config,
+    created: u64,
     include_usage: bool,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let mut events: Vec<Result<Event, Infallible>> = Vec::new();
     match route {
         Route::Generate => {
             events.push(Ok(
-                Event::default().data(canned_answer(route, cfg).to_string())
+                Event::default().data(canned_answer(route, cfg, created).to_string())
             ));
         }
         Route::Chat | Route::Completions => {
             let endpoint = route.endpoint();
             let id = endpoint.mock_id();
-            let token = token_chunk(endpoint, id, &cfg.model_id).to_string();
+            let token = token_chunk(endpoint, id, created, &cfg.model_id).to_string();
             for _ in 0..cfg.output_tokens {
                 events.push(Ok(Event::default().data(token.as_str())));
             }
-            let frame = final_chunk(endpoint, id, &cfg.model_id, "stop");
+            let frame = final_chunk(endpoint, id, created, &cfg.model_id, "stop");
             events.push(Ok(Event::default().data(frame.to_string())));
             if include_usage {
-                let frame = usage_chunk(endpoint, id, &cfg.model_id, canned_usage(cfg));
+                let frame = usage_chunk(endpoint, id, created, &cfg.model_id, canned_usage(cfg));
                 events.push(Ok(Event::default().data(frame.to_string())));
             }
         }
@@ -1597,6 +1630,7 @@ async fn scripted_response(
     answers: Vec<Answer>,
     prompt_len: usize,
     stream: bool,
+    created: u64,
 ) -> Response {
     let stall = Answer::stall_of(&answers);
     if !stall.is_zero() {
@@ -1614,6 +1648,7 @@ async fn scripted_response(
         let usage = wants_usage(request).then_some(usage);
         return Sse::new(scripted_frames(
             endpoint,
+            created,
             model,
             answers,
             want_logprobs,
@@ -1667,7 +1702,7 @@ async fn scripted_response(
         Endpoint::Chat => json!({
             "id": id,
             "object": "chat.completion",
-            "created": 0,
+            "created": created,
             "model": model,
             "choices": choices,
             "usage": usage,
@@ -1675,7 +1710,7 @@ async fn scripted_response(
         Endpoint::Completions => json!({
             "id": id,
             "object": "text_completion",
-            "created": 0,
+            "created": created,
             "model": model,
             "choices": choices,
             "usage": usage,
@@ -1686,6 +1721,7 @@ async fn scripted_response(
 
 fn scripted_frames(
     endpoint: Endpoint,
+    created: u64,
     model: String,
     answers: Vec<Answer>,
     want_logprobs: bool,
@@ -1701,6 +1737,7 @@ fn scripted_frames(
     }
     struct Scripted {
         endpoint: Endpoint,
+        created: u64,
         model: String,
         choices: std::collections::VecDeque<Choice>,
         want_logprobs: bool,
@@ -1720,6 +1757,7 @@ fn scripted_frames(
         .collect();
     let init = Scripted {
         endpoint,
+        created,
         model,
         choices,
         want_logprobs,
@@ -1747,12 +1785,18 @@ fn scripted_frames(
             if let Some(stop) = &choice.answer.matched_stop {
                 finish["matched_stop"] = stop.to_json();
             }
-            let frame = scripted_chunk(st.endpoint, &st.model, finish);
+            let frame = scripted_chunk(st.endpoint, st.created, &st.model, finish);
             return Some((Ok(Event::default().data(frame.to_string())), st));
         }
         let Some(choice) = st.choices.front_mut() else {
             if let Some(usage) = st.usage.take() {
-                let chunk = usage_chunk(st.endpoint, st.endpoint.mock_id(), &st.model, usage);
+                let chunk = usage_chunk(
+                    st.endpoint,
+                    st.endpoint.mock_id(),
+                    st.created,
+                    &st.model,
+                    usage,
+                );
                 return Some((Ok(Event::default().data(chunk.to_string())), st));
             }
             st.ended = true;
@@ -1789,13 +1833,20 @@ fn scripted_frames(
             );
         }
         choice.started = true;
-        let frame = scripted_chunk(st.endpoint, &st.model, delta);
+        let frame = scripted_chunk(st.endpoint, st.created, &st.model, delta);
         Some((Ok(Event::default().data(frame.to_string())), st))
     })
 }
 
-fn scripted_chunk(endpoint: Endpoint, model: &str, choice: Value) -> Value {
-    stream_chunk(endpoint, endpoint.mock_id(), model, vec![choice], None)
+fn scripted_chunk(endpoint: Endpoint, created: u64, model: &str, choice: Value) -> Value {
+    stream_chunk(
+        endpoint,
+        endpoint.mock_id(),
+        created,
+        model,
+        vec![choice],
+        None,
+    )
 }
 
 fn scripted_generate_frame(
@@ -1935,11 +1986,7 @@ fn injected_error(status: u16) -> Response {
         .ok()
         .filter(|code| code.is_client_error() || code.is_server_error())
         .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    (
-        code,
-        Json(json!({"error": {"message": "injected", "type": "fault"}})),
-    )
-        .into_response()
+    error_response(code, "fault", "injected", None)
 }
 
 fn engine_closed_error() -> io::Error {
@@ -1950,16 +1997,12 @@ fn engine_closed_error() -> io::Error {
 }
 
 fn engine_closed_response() -> Response {
-    (
+    error_response(
         StatusCode::INTERNAL_SERVER_ERROR,
-        Json(json!({
-            "error": {
-                "message": "engine closed stream before completion",
-                "type": "server_error",
-            }
-        })),
+        "server_error",
+        "engine closed stream before completion",
+        None,
     )
-        .into_response()
 }
 
 fn realistic_usage(prompt_tokens: u32, completion_tokens: u32, cached_tokens: u32) -> Value {
@@ -1975,6 +2018,7 @@ fn realistic_usage(prompt_tokens: u32, completion_tokens: u32, cached_tokens: u3
 async fn realistic_completion(
     mut rx: mpsc::UnboundedReceiver<engine::GenEvent>,
     request_id: String,
+    created: u64,
     model: String,
     prompt_tokens: u32,
     endpoint: Endpoint,
@@ -2009,7 +2053,7 @@ async fn realistic_completion(
         Endpoint::Chat => json!({
             "id": request_id,
             "object": "chat.completion",
-            "created": 0,
+            "created": created,
             "model": model,
             "choices": [{
                 "index": 0,
@@ -2021,7 +2065,7 @@ async fn realistic_completion(
         Endpoint::Completions => json!({
             "id": request_id,
             "object": "text_completion",
-            "created": 0,
+            "created": created,
             "model": model,
             "choices": [{
                 "index": 0,
@@ -2048,6 +2092,7 @@ fn stream_error_frame() -> Value {
 fn realistic_frames(
     rx: mpsc::UnboundedReceiver<engine::GenEvent>,
     request_id: String,
+    created: u64,
     model: String,
     endpoint: Endpoint,
     include_usage: bool,
@@ -2064,7 +2109,7 @@ fn realistic_frames(
         Ended,
     }
 
-    let token_frame = token_chunk(endpoint, &request_id, &model).to_string();
+    let token_frame = token_chunk(endpoint, &request_id, created, &model).to_string();
     stream::unfold(
         (
             St::Active { rx, served: 0, cut },
@@ -2114,11 +2159,12 @@ fn realistic_frames(
                         cached_tokens,
                         ..
                     }) => {
-                        let frame = final_chunk(endpoint, &request_id, &model, finish_reason);
+                        let frame =
+                            final_chunk(endpoint, &request_id, created, &model, finish_reason);
                         let next = if include_usage {
                             let usage =
                                 realistic_usage(prompt_tokens, completion_tokens, cached_tokens);
-                            St::Usage(usage_chunk(endpoint, &request_id, &model, usage))
+                            St::Usage(usage_chunk(endpoint, &request_id, created, &model, usage))
                         } else {
                             St::Closing
                         };
@@ -2269,6 +2315,7 @@ fn realistic_generate_frames(
 fn stream_chunk(
     endpoint: Endpoint,
     id: &str,
+    created: u64,
     model: &str,
     choices: Vec<Value>,
     usage: Option<Value>,
@@ -2279,7 +2326,7 @@ fn stream_chunk(
         "object".into(),
         Value::String(endpoint.stream_object().into()),
     );
-    map.insert("created".into(), Value::from(0));
+    map.insert("created".into(), Value::from(created));
     map.insert("model".into(), Value::String(model.to_owned()));
     map.insert("choices".into(), Value::Array(choices));
     if let Some(usage) = usage {
@@ -2288,24 +2335,30 @@ fn stream_chunk(
     Value::Object(map)
 }
 
-fn token_chunk(endpoint: Endpoint, id: &str, model: &str) -> Value {
+fn token_chunk(endpoint: Endpoint, id: &str, created: u64, model: &str) -> Value {
     let choice = match endpoint {
         Endpoint::Chat => json!({"index": 0, "delta": {"content": "x"}, "finish_reason": null}),
         Endpoint::Completions => json!({"index": 0, "text": "x", "finish_reason": null}),
     };
-    stream_chunk(endpoint, id, model, vec![choice], None)
+    stream_chunk(endpoint, id, created, model, vec![choice], None)
 }
 
-fn final_chunk(endpoint: Endpoint, id: &str, model: &str, finish_reason: &str) -> Value {
+fn final_chunk(
+    endpoint: Endpoint,
+    id: &str,
+    created: u64,
+    model: &str,
+    finish_reason: &str,
+) -> Value {
     let choice = match endpoint {
         Endpoint::Chat => json!({"index": 0, "delta": {}, "finish_reason": finish_reason}),
         Endpoint::Completions => json!({"index": 0, "text": "", "finish_reason": finish_reason}),
     };
-    stream_chunk(endpoint, id, model, vec![choice], None)
+    stream_chunk(endpoint, id, created, model, vec![choice], None)
 }
 
-fn usage_chunk(endpoint: Endpoint, id: &str, model: &str, usage: Value) -> Value {
-    stream_chunk(endpoint, id, model, Vec::new(), Some(usage))
+fn usage_chunk(endpoint: Endpoint, id: &str, created: u64, model: &str, usage: Value) -> Value {
+    stream_chunk(endpoint, id, created, model, Vec::new(), Some(usage))
 }
 
 fn extract_prompt_text(v: &Value) -> String {
@@ -2459,6 +2512,12 @@ fn extract_max_tokens(v: &Value) -> Option<u32> {
 fn next_request_id() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     format!("mock-http-{}", COUNTER.fetch_add(1, Ordering::Relaxed))
+}
+
+fn unix_timestamp() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
 }
 
 #[cfg(test)]
@@ -2781,6 +2840,7 @@ mod tests {
         let frames: Vec<Result<Event, io::Error>> = realistic_frames(
             rx,
             "mock-http-0".to_string(),
+            0,
             "m".to_string(),
             Endpoint::Chat,
             false,
@@ -3240,6 +3300,7 @@ mod tests {
         let frames: Vec<Result<Event, io::Error>> = realistic_frames(
             rx,
             "mock-http-0".to_string(),
+            0,
             "m".to_string(),
             Endpoint::Chat,
             false,
@@ -3262,6 +3323,7 @@ mod tests {
         let frames: Vec<Result<Event, io::Error>> = realistic_frames(
             truncated(),
             "mock-http-0".to_string(),
+            0,
             "m".to_string(),
             Endpoint::Chat,
             true,
@@ -3280,6 +3342,7 @@ mod tests {
         let completion = realistic_completion(
             truncated(),
             "mock-http-0".to_string(),
+            0,
             "m".to_string(),
             3,
             Endpoint::Chat,
@@ -3328,6 +3391,7 @@ mod tests {
         let response = realistic_completion(
             rx,
             "mock-http-0".to_string(),
+            0,
             "m".to_string(),
             3,
             Endpoint::Chat,
@@ -3402,6 +3466,111 @@ mod tests {
             StatusCode::INTERNAL_SERVER_ERROR
         );
         assert_eq!(injected_error(429).status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn http_error_bodies_carry_param_and_integer_code() {
+        let err = |message: &str, kind: &str, param: Value, code: u16| json!({"error": {"message": message, "type": kind, "param": param, "code": code}});
+
+        let prefill = state_of(Some(Role::Prefill), Some(8998), "http:error-shape-prefill");
+        let missing_room = handle(
+            Route::Chat,
+            Arc::clone(&prefill),
+            disaggregated_chat(None, None, false),
+        )
+        .await;
+        assert_eq!(missing_room.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            json_of(missing_room).await,
+            err(
+                "a disaggregated request carries no bootstrap_room",
+                "invalid_request_error",
+                json!("bootstrap_room"),
+                400,
+            )
+        );
+
+        let wrong_port_body = Bytes::from(
+            json!({"prompt": "hi", "bootstrap_room": 7, "bootstrap_port": 8999}).to_string(),
+        );
+        let wrong_port = handle(Route::Completions, prefill, wrong_port_body).await;
+        assert_eq!(wrong_port.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            json_of(wrong_port).await,
+            err(
+                "bootstrap_port 8999 is not this worker's 8998 (a missing port means 8998)",
+                "invalid_request_error",
+                json!("bootstrap_port"),
+                400,
+            )
+        );
+
+        let realistic = realistic_state("http:error-shape-fault", 2);
+        let engine = realistic.engine.as_ref().expect("realistic engine").clone();
+        let req = Bytes::from(
+            json!({"model": "mock-model", "messages": [{"role": "user", "content": "hi"}], "stream": false})
+                .to_string(),
+        );
+        for (raw, want_status, want_code) in [
+            (503u16, StatusCode::SERVICE_UNAVAILABLE, 503u16),
+            (429, StatusCode::TOO_MANY_REQUESTS, 429),
+            (999, StatusCode::INTERNAL_SERVER_ERROR, 500),
+            (200, StatusCode::INTERNAL_SERVER_ERROR, 500),
+        ] {
+            engine.fault_fail(Some(engine::RequestFault {
+                status: raw,
+                stall: Duration::ZERO,
+                after_tokens: None,
+                finish_error: false,
+                scope: engine::FaultScope::Requests(1),
+            }));
+            let resp = handle(Route::Chat, Arc::clone(&realistic), req.clone()).await;
+            assert_eq!(resp.status(), want_status, "raw={raw}");
+            assert_eq!(
+                json_of(resp).await,
+                err("injected", "fault", Value::Null, want_code),
+                "raw={raw}"
+            );
+        }
+
+        engine.fault_load_fail(503);
+        let load_resp = loads(State(Arc::clone(&realistic))).await;
+        assert_eq!(load_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            json_of(load_resp).await,
+            err("injected", "fault", Value::Null, 503)
+        );
+        engine.fault_load_fail(0);
+
+        let closed = err(
+            "engine closed stream before completion",
+            "server_error",
+            Value::Null,
+            500,
+        );
+        let truncated = || {
+            let (tx, rx) = mpsc::unbounded_channel();
+            tx.send(token()).unwrap();
+            rx
+        };
+        for resp in [
+            realistic_completion(
+                truncated(),
+                "mock-http-0".into(),
+                0,
+                "m".into(),
+                3,
+                Endpoint::Chat,
+                None,
+            )
+            .await,
+            realistic_generate_completion(truncated(), "mock-http-0".into(), Instant::now(), None)
+                .await,
+            messages_realistic_body(truncated(), "m", 3, None).await,
+        ] {
+            assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(json_of(resp).await, closed);
+        }
     }
 
     fn state_of(role: Option<Role>, bootstrap_port: Option<u16>, name: &str) -> Arc<AppState> {
@@ -4612,13 +4781,15 @@ mod tests {
                 "stream_options": {"include_usage": true},
             })
         };
+        let before = now_unix_secs();
         let chat = json_of(post(Route::Chat, chat_req(false)).await).await;
+        let chat_created = assert_created_in(&chat, before, now_unix_secs());
         assert_eq!(
             chat,
             json!({
                 "id": "chatcmpl-mock",
                 "object": "chat.completion",
-                "created": 0,
+                "created": chat_created,
                 "model": model,
                 "choices": [{
                     "index": 0,
@@ -4633,26 +4804,28 @@ mod tests {
                 "usage": usage,
             })
         );
+        let before = now_unix_secs();
         let chat_stream = sse_chunks(&text_of(post(Route::Chat, chat_req(true)).await).await);
+        let chat_stream_created = assert_stream_created_in(&chat_stream, before, now_unix_secs());
         assert_eq!(
             chat_stream,
             vec![
                 json!({
-                    "id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 0, "model": model,
+                    "id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": chat_stream_created, "model": model,
                     "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Hello"}, "finish_reason": null,
                                  "logprobs": {"content": [{"token": "Hello", "logprob": -0.5, "bytes": null, "top_logprobs": []}]}}],
                 }),
                 json!({
-                    "id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 0, "model": model,
+                    "id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": chat_stream_created, "model": model,
                     "choices": [{"index": 0, "delta": {"content": " world"}, "finish_reason": null,
                                  "logprobs": {"content": [{"token": " world", "logprob": -1.0, "bytes": null, "top_logprobs": []}]}}],
                 }),
                 json!({
-                    "id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 0, "model": model,
+                    "id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": chat_stream_created, "model": model,
                     "choices": [{"index": 0, "delta": {}, "finish_reason": "stop", "matched_stop": "\n"}],
                 }),
                 json!({
-                    "id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 0, "model": model,
+                    "id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": chat_stream_created, "model": model,
                     "choices": [], "usage": usage,
                 }),
             ]
@@ -4667,13 +4840,15 @@ mod tests {
                 "stream_options": {"include_usage": true},
             })
         };
+        let before = now_unix_secs();
         let cmpl = json_of(post(Route::Completions, cmpl_req(false)).await).await;
+        let cmpl_created = assert_created_in(&cmpl, before, now_unix_secs());
         assert_eq!(
             cmpl,
             json!({
                 "id": "cmpl-mock",
                 "object": "text_completion",
-                "created": 0,
+                "created": cmpl_created,
                 "model": model,
                 "choices": [{
                     "index": 0,
@@ -4690,29 +4865,31 @@ mod tests {
                 "usage": usage,
             })
         );
+        let before = now_unix_secs();
         let cmpl_stream =
             sse_chunks(&text_of(post(Route::Completions, cmpl_req(true)).await).await);
+        let cmpl_stream_created = assert_stream_created_in(&cmpl_stream, before, now_unix_secs());
         assert_eq!(
             cmpl_stream,
             vec![
                 json!({
-                    "id": "cmpl-mock", "object": "text_completion", "created": 0, "model": model,
+                    "id": "cmpl-mock", "object": "text_completion", "created": cmpl_stream_created, "model": model,
                     "choices": [{"index": 0, "text": "Hello", "finish_reason": null,
                                  "logprobs": {"tokens": ["Hello"], "token_logprobs": [-0.5],
                                               "top_logprobs": [{"Hello": -0.5}], "text_offset": []}}],
                 }),
                 json!({
-                    "id": "cmpl-mock", "object": "text_completion", "created": 0, "model": model,
+                    "id": "cmpl-mock", "object": "text_completion", "created": cmpl_stream_created, "model": model,
                     "choices": [{"index": 0, "text": " world", "finish_reason": null,
                                  "logprobs": {"tokens": [" world"], "token_logprobs": [-1.0],
                                               "top_logprobs": [{" world": -1.0}], "text_offset": []}}],
                 }),
                 json!({
-                    "id": "cmpl-mock", "object": "text_completion", "created": 0, "model": model,
+                    "id": "cmpl-mock", "object": "text_completion", "created": cmpl_stream_created, "model": model,
                     "choices": [{"index": 0, "text": "", "finish_reason": "stop", "matched_stop": "\n"}],
                 }),
                 json!({
-                    "id": "cmpl-mock", "object": "text_completion", "created": 0, "model": model,
+                    "id": "cmpl-mock", "object": "text_completion", "created": cmpl_stream_created, "model": model,
                     "choices": [], "usage": usage,
                 }),
             ]
@@ -4979,7 +5156,7 @@ mod tests {
                     engine_error_fired: None,
                     admitted: false,
                 };
-                completion_response(route, state, input, &mut guard, Instant::now()).await
+                completion_response(route, state, input, &mut guard, Instant::now(), 0).await
             }
         };
 
@@ -5533,8 +5710,16 @@ mod tests {
         };
         for endpoint in [Endpoint::Chat, Endpoint::Completions] {
             let body = json_of(
-                realistic_completion(aborted(), "req-abort".into(), "m".into(), 3, endpoint, None)
-                    .await,
+                realistic_completion(
+                    aborted(),
+                    "req-abort".into(),
+                    0,
+                    "m".into(),
+                    3,
+                    endpoint,
+                    None,
+                )
+                .await,
             )
             .await;
             assert_eq!(body["choices"][0]["finish_reason"], "abort", "{body}");
@@ -5544,6 +5729,7 @@ mod tests {
                     Sse::new(realistic_frames(
                         aborted(),
                         "req-abort".into(),
+                        0,
                         "m".into(),
                         endpoint,
                         false,
@@ -5965,6 +6151,156 @@ mod tests {
                 && frames.ends_with("data: [DONE]\n\n"),
             "{frames}"
         );
+    }
+
+    fn now_unix_secs() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock after Unix epoch")
+            .as_secs()
+    }
+
+    fn assert_created_in(value: &Value, before: u64, after: u64) -> u64 {
+        let created = value["created"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("expected u64 created in {value}"));
+        assert!(
+            (before..=after).contains(&created),
+            "created {created} outside [{before}, {after}]: {value}"
+        );
+        created
+    }
+
+    fn assert_stream_created_in(chunks: &[Value], before: u64, after: u64) -> u64 {
+        assert!(!chunks.is_empty(), "stream must contain at least one chunk");
+        let created = assert_created_in(&chunks[0], before, after);
+        for chunk in chunks {
+            assert_eq!(
+                chunk["created"].as_u64(),
+                Some(created),
+                "every chunk must share one created timestamp: {chunks:?}"
+            );
+        }
+        created
+    }
+
+    #[tokio::test]
+    async fn openai_answers_stamp_unix_created_across_routes_and_modes() {
+        let check_pair = |state: Arc<AppState>, extra: Value| async move {
+            let cases = [
+                (
+                    Route::Chat,
+                    json!({"model": "mock-model", "messages": [{"role": "user", "content": "hello world"}], "stream_options": {"include_usage": true}}),
+                ),
+                (
+                    Route::Completions,
+                    json!({"model": "mock-model", "prompt": "hello world", "stream_options": {"include_usage": true}}),
+                ),
+            ];
+            for (route, mut body) in cases {
+                for (k, v) in extra.as_object().into_iter().flatten() {
+                    body[k] = v.clone();
+                }
+                body["stream"] = json!(false);
+                let before = now_unix_secs();
+                let whole = post_json(&state, route, &body).await;
+                assert_created_in(&whole, before, now_unix_secs());
+
+                body["stream"] = json!(true);
+                let before = now_unix_secs();
+                let chunks = post_sse(&state, route, &body).await;
+                assert_stream_created_in(&chunks, before, now_unix_secs());
+            }
+        };
+
+        let canned = state_of(None, None, "http:created-canned");
+        let before = now_unix_secs();
+        let listed = json_of(models(State(Arc::clone(&canned))).await).await;
+        assert_created_in(&listed["data"][0], before, now_unix_secs());
+        check_pair(canned, json!({})).await;
+
+        let scripted = state_of(None, None, "http:created-scripted");
+        let answers = (0..4)
+            .map(|_| Answer::parse(&json!({"output_text": ["a", "b"]})).expect("answer"))
+            .collect();
+        script::enqueue("http:created-scripted", answers).expect("known worker");
+        check_pair(scripted, json!({})).await;
+
+        check_pair(realistic_state("http:created-realistic", 2), json!({})).await;
+
+        let prefill = state_of(Some(Role::Prefill), Some(8998), "http:created-prefill");
+        check_pair(
+            prefill,
+            json!({"bootstrap_room": 1, "bootstrap_port": 8998}),
+        )
+        .await;
+
+        let vllm_prefill = vllm_role_state(
+            Role::Prefill,
+            KvConnector::Nixl,
+            Some(8998),
+            "http:created-vllm-prefill",
+        );
+        check_pair(
+            vllm_prefill,
+            json!({"kv_transfer_params": {"do_remote_decode": true, "do_remote_prefill": false}}),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn created_is_read_once_at_request_acceptance_across_a_clock_tick() {
+        let state = realistic_state("http:created-clock-tick", 2);
+        let engine = state.engine.as_ref().expect("realistic engine").clone();
+        engine.pause();
+        engine.restart_publisher().await;
+
+        let before = now_unix_secs();
+        let stream_req = Bytes::from(
+            json!({"model": "mock-model", "messages": [{"role": "user", "content": "hold across tick"}], "max_tokens": 2, "stream": true, "stream_options": {"include_usage": true}})
+                .to_string(),
+        );
+        let whole_chat_req = Bytes::from(
+            json!({"model": "mock-model", "messages": [{"role": "user", "content": "hold across tick"}], "max_tokens": 2, "stream": false})
+                .to_string(),
+        );
+        let whole_cmpl_req = Bytes::from(
+            json!({"model": "mock-model", "prompt": "hold across tick", "max_tokens": 2, "stream": false})
+                .to_string(),
+        );
+        let stream_fut = async {
+            let resp = handle(Route::Chat, Arc::clone(&state), stream_req).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            sse_chunks(&text_of(resp).await)
+        };
+        let whole_chat_fut = async {
+            let resp = handle(Route::Chat, Arc::clone(&state), whole_chat_req).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            json_of(resp).await
+        };
+        let whole_cmpl_fut = async {
+            let resp = handle(Route::Completions, Arc::clone(&state), whole_cmpl_req).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            json_of(resp).await
+        };
+        let control_fut = async {
+            while engine.in_flight() < 3 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let mid = now_unix_secs();
+            while now_unix_secs() <= mid {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            engine.resume();
+            mid
+        };
+
+        let (chunks, whole_chat, whole_cmpl, mid) =
+            tokio::join!(stream_fut, whole_chat_fut, whole_cmpl_fut, control_fut);
+        assert_eq!(chunks.len(), 4, "2 tokens + finish + usage: {chunks:?}");
+        assert_stream_created_in(&chunks, before, mid);
+        assert_created_in(&whole_chat, before, mid);
+        assert_created_in(&whole_cmpl, before, mid);
     }
 
     #[tokio::test]
@@ -7218,7 +7554,7 @@ mod tests {
             assert_eq!(chunks[3]["choices"], json!([]));
             assert_eq!(
                 chunks[3]["usage"],
-                canned_answer(route, &state.cfg)["usage"]
+                canned_answer(route, &state.cfg, 0)["usage"]
             );
         }
     }
