@@ -5,7 +5,7 @@ use std::{
     any::{Any, TypeId},
     fmt,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
         Arc, OnceLock,
     },
 };
@@ -18,6 +18,12 @@ use crate::{
     metrics::writers::{Metrics, WorkerHandles},
 };
 
+#[derive(Default)]
+struct MetricsState {
+    retired: bool,
+    published: bool,
+}
+
 pub struct WorkerRoutingKeyLoad {
     metrics: WorkerHandles,
     /// Built by the first keyed request: the map takes four shards a CPU up
@@ -25,8 +31,9 @@ pub struct WorkerRoutingKeyLoad {
     active_routing_keys: OnceLock<dashmap::DashMap<String, usize>>,
     /// How many keys the map holds. The map's own length locks every shard (four a CPU).
     active_keys: AtomicUsize,
-    metrics_lock: Mutex<()>,
-    retired: AtomicBool,
+    /// Serializes gauge writes so the last write carries the final count; tracks retirement on
+    /// removal (cleared on re-registration) and whether this runtime published the gauge.
+    metrics_lock: Mutex<MetricsState>,
 }
 
 impl WorkerRoutingKeyLoad {
@@ -35,14 +42,30 @@ impl WorkerRoutingKeyLoad {
             metrics: WorkerHandles::new(url),
             active_routing_keys: OnceLock::new(),
             active_keys: AtomicUsize::new(0),
-            metrics_lock: Mutex::new(()),
-            retired: AtomicBool::new(false),
+            metrics_lock: Mutex::new(MetricsState::default()),
         }
     }
 
-    pub(crate) fn retire_metrics(&self) {
-        let _guard = self.metrics_lock.lock();
-        self.retired.store(true, Ordering::Relaxed);
+    pub(crate) fn retire_metrics(&self, reset_plain: bool) {
+        let mut state = self.metrics_lock.lock();
+        state.retired = true;
+        if reset_plain && state.published {
+            Metrics::reset_worker_routing_keys_active_plain(self.metrics.url());
+            state.published = false;
+        }
+    }
+
+    pub(crate) fn reactivate_metrics(&self) {
+        let mut state = self.metrics_lock.lock();
+        if !state.retired {
+            return;
+        }
+        state.retired = false;
+        let count = self.active_keys.load(Ordering::Relaxed);
+        if count > 0 {
+            Metrics::set_worker_routing_keys_active(&self.metrics, count);
+            state.published = true;
+        }
     }
 
     pub fn value(&self) -> usize {
@@ -125,14 +148,15 @@ impl WorkerRoutingKeyLoad {
     }
 
     fn update_metrics(&self) {
-        let _guard = self.metrics_lock.lock();
-        if self.retired.load(Ordering::Relaxed) {
+        let mut state = self.metrics_lock.lock();
+        if state.retired {
             return;
         }
         Metrics::set_worker_routing_keys_active(
             &self.metrics,
             self.active_keys.load(Ordering::Relaxed),
         );
+        state.published = true;
     }
 }
 

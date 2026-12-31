@@ -406,15 +406,17 @@ fn retired_worker_guard_drop_does_not_overwrite_reregistered_workers_gauge() {
                 .build(),
         );
         assert!(registry.register(Arc::clone(&worker_b)).is_some());
+        recorder.0.values.lock().clear();
+
         let guard_b1 = WorkerLoadGuard::with_key(Arc::clone(&worker_b), Some("key-b"));
-        assert_eq!(recorder.0.snapshot().last().copied(), Some(1.0));
+        assert_eq!(recorder.0.snapshot(), vec![1.0]);
 
         // Dropping retired A's in-flight guard must not overwrite B's active gauge with 0.0.
         drop(guard_a);
         assert_eq!(worker_a.routing_key_load(), 0);
         assert_eq!(
-            recorder.0.snapshot().last().copied(),
-            Some(1.0),
+            recorder.0.snapshot(),
+            vec![1.0],
             "retired worker guard drop must not overwrite re-registered worker gauge"
         );
 
@@ -422,10 +424,140 @@ fn retired_worker_guard_drop_does_not_overwrite_reregistered_workers_gauge() {
         let guard_b2 = WorkerLoadGuard::with_key(Arc::clone(&worker_b), Some("key-b"));
         drop(guard_b2);
         assert_eq!(worker_b.routing_key_load(), 1);
-        assert_eq!(recorder.0.snapshot().last().copied(), Some(1.0));
+        assert_eq!(recorder.0.snapshot(), vec![1.0]);
 
         drop(guard_b1);
         assert_eq!(worker_b.routing_key_load(), 0);
-        assert_eq!(recorder.0.snapshot().last().copied(), Some(0.0));
+        assert_eq!(recorder.0.snapshot(), vec![1.0, 0.0]);
+    });
+}
+
+#[test]
+fn plain_recorder_removal_resets_published_gauge_without_reregistration() {
+    use crate::{
+        test_support::{BasicWorkerBuilder, WorkerRegistry},
+        worker::WorkerType,
+    };
+
+    let recorder = OneGauge::<RecordingGauge>::default();
+    metrics::with_local_recorder(&recorder, || {
+        let registry = WorkerRegistry::new();
+
+        // Removing a worker that never published a keyed gauge emits no spurious 0.0 write.
+        let idle: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://plain-remove-idle:8000")
+                .worker_type(WorkerType::Regular)
+                .build(),
+        );
+        let idle_id = registry.register(Arc::clone(&idle)).expect("register idle");
+        assert!(registry.remove(&idle_id).is_some());
+        assert_eq!(recorder.0.snapshot(), Vec::<f64>::new());
+
+        // Removing a worker holding an active keyed guard resets the plain-recorder gauge to 0.0,
+        // and dropping the retired guard emits no further write.
+        let active: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://plain-remove-active:8000")
+                .worker_type(WorkerType::Regular)
+                .build(),
+        );
+        let active_id = registry
+            .register(Arc::clone(&active))
+            .expect("register active");
+        let guard = WorkerLoadGuard::with_key(Arc::clone(&active), Some("key-active"));
+        assert_eq!(recorder.0.snapshot(), vec![1.0]);
+
+        assert!(registry.remove(&active_id).is_some());
+        assert_eq!(
+            recorder.0.snapshot(),
+            vec![1.0, 0.0],
+            "plain-recorder removal must reset published gauge to 0.0"
+        );
+
+        drop(guard);
+        assert_eq!(active.routing_key_load(), 0);
+        assert_eq!(
+            recorder.0.snapshot(),
+            vec![1.0, 0.0],
+            "dropping a retired guard must not write again after plain-recorder reset"
+        );
+
+        // With `reset_plain = false` (series store installed), retiring does not emit a plain 0.0.
+        recorder.0.values.lock().clear();
+        let managed = WorkerRoutingKeyLoad::new("http://series-store-retire:8000");
+        managed.increment("k");
+        assert_eq!(recorder.0.snapshot(), vec![1.0]);
+        managed.reactivate_metrics();
+        assert_eq!(
+            recorder.0.snapshot(),
+            vec![1.0],
+            "reactivate_metrics on a non-retired runtime must be a no-op"
+        );
+        managed.retire_metrics(false);
+        assert_eq!(
+            recorder.0.snapshot(),
+            vec![1.0],
+            "retire_metrics(false) must not write a plain-recorder 0.0"
+        );
+        managed.decrement("k");
+        assert_eq!(recorder.0.snapshot(), vec![1.0]);
+    });
+}
+
+#[test]
+fn reregistering_removed_worker_handle_reactivates_and_republishes_gauge() {
+    use crate::{
+        test_support::{BasicWorkerBuilder, WorkerRegistry},
+        worker::WorkerType,
+    };
+
+    let recorder = OneGauge::<RecordingGauge>::default();
+    metrics::with_local_recorder(&recorder, || {
+        let registry = WorkerRegistry::new();
+
+        // Case (a): re-registering the removed handle while an active guard is still held
+        // republishes its live count (1.0), warm traffic stays 1.0, and final drop writes 0.0.
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://same-handle-active:8000")
+                .worker_type(WorkerType::Regular)
+                .build(),
+        );
+        let id1 = registry
+            .register(Arc::clone(&worker))
+            .expect("initial register");
+        let guard1 = WorkerLoadGuard::with_key(Arc::clone(&worker), Some("k1"));
+        assert_eq!(recorder.0.snapshot(), vec![1.0]);
+
+        let removed = registry.remove(&id1).expect("remove worker");
+        assert!(Arc::ptr_eq(&removed, &worker));
+        recorder.0.values.lock().clear();
+
+        let id2 = registry
+            .register(Arc::clone(&removed))
+            .expect("re-register active handle");
+        assert_eq!(
+            recorder.0.snapshot(),
+            vec![1.0],
+            "re-registering an active handle must republish its current count"
+        );
+        let guard2 = WorkerLoadGuard::with_key(Arc::clone(&removed), Some("k1"));
+        drop(guard2);
+        assert_eq!(recorder.0.snapshot(), vec![1.0]);
+        drop(guard1);
+        assert_eq!(recorder.0.snapshot(), vec![1.0, 0.0]);
+
+        // Case (b): re-registering after draining to 0 emits no idle 0.0, and subsequent keyed
+        // traffic publishes 1.0 then 0.0 normally.
+        let removed2 = registry.remove(&id2).expect("remove drained worker");
+        recorder.0.values.lock().clear();
+        assert!(registry.register(Arc::clone(&removed2)).is_some());
+        assert_eq!(
+            recorder.0.snapshot(),
+            Vec::<f64>::new(),
+            "idle re-registration must not emit a spurious 0.0"
+        );
+        let guard3 = WorkerLoadGuard::with_key(Arc::clone(&removed2), Some("k2"));
+        assert_eq!(recorder.0.snapshot(), vec![1.0]);
+        drop(guard3);
+        assert_eq!(recorder.0.snapshot(), vec![1.0, 0.0]);
     });
 }
