@@ -1436,7 +1436,7 @@ impl RelayCore {
         record.started_at = None;
         record.unknown_before = 0;
         record.replayed_ahead = None;
-        global.state.clear_rank(dp_rank);
+        global.state.restart_rank(dp_rank);
         record.counts.publisher_restarts += 1;
         generation
     }
@@ -4190,6 +4190,10 @@ fn split_frames(message: &RawFrames) -> Option<(u64, &[u8])> {
 #[cfg(test)]
 #[path = "../tests/unit/kv_events/golden.rs"]
 pub(crate) mod golden;
+
+#[cfg(test)]
+#[path = "../tests/unit/kv_events/hybrid_snapshot_tests.rs"]
+mod hybrid_snapshot_tests;
 
 #[cfg(test)]
 #[path = "../tests/unit/kv_events/tests.rs"]
