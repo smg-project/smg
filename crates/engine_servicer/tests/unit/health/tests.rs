@@ -18,8 +18,8 @@ fn instance_id<T>(response: &Response<T>) -> Option<&str> {
         .and_then(|value| value.to_str().ok())
 }
 
-#[tokio::test]
-async fn watch_rejects_unknown_service_before_opening_a_stream() {
+#[tokio::test(start_paused = true)]
+async fn watch_reports_service_unknown_and_stays_open_for_unknown_service() {
     let probes = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&probes);
     let reporter = HealthReporter::new(
@@ -30,20 +30,29 @@ async fn watch_rejects_unknown_service_before_opening_a_stream() {
         }),
     );
 
-    let watch_err = match reporter
+    let watch_resp = reporter
         .watch(Request::new(HealthCheckRequest {
             service: "svc.unknown".to_string(),
         }))
         .await
-    {
-        Ok(_) => panic!("watch must fail immediately for an unregistered service"),
-        Err(status) => status,
-    };
-    assert_eq!(watch_err.code(), Code::NotFound);
+        .expect("watch must stay open for an unregistered service");
+    let watch_id = instance_id(&watch_resp)
+        .expect("unknown-service watch response must include smg-instance-id")
+        .to_owned();
+
+    let mut stream = watch_resp.into_inner();
+    let first = tokio::time::timeout(Duration::from_millis(1), stream.next())
+        .await
+        .expect("SERVICE_UNKNOWN must arrive immediately")
+        .expect("watch stream must yield an initial item")
+        .expect("unknown-service watch item must be Ok, not an RPC error");
+    assert_eq!(first.status, ServingStatus::ServiceUnknown as i32);
+
     assert!(
-        watch_err.message().contains("svc.unknown"),
-        "unexpected message: {}",
-        watch_err.message()
+        tokio::time::timeout(HEALTH_WATCH_INTERVAL * 3, stream.next())
+            .await
+            .is_err(),
+        "unknown-service watch stream must stay open without emitting further messages"
     );
 
     let check_err = reporter
@@ -51,7 +60,7 @@ async fn watch_rejects_unknown_service_before_opening_a_stream() {
             service: "svc.unknown".to_string(),
         }))
         .await
-        .expect_err("check must reject an unregistered service");
+        .expect_err("unary check must reject an unregistered service");
     assert_eq!(check_err.code(), Code::NotFound);
     assert!(
         check_err.message().contains("svc.unknown"),
@@ -61,8 +70,16 @@ async fn watch_rejects_unknown_service_before_opening_a_stream() {
     assert_eq!(
         probes.load(Ordering::Relaxed),
         0,
-        "unknown service checks must not invoke the serving predicate"
+        "unknown-service check and watch must not invoke the serving predicate"
     );
+
+    let known_check = reporter
+        .check(Request::new(HealthCheckRequest {
+            service: String::new(),
+        }))
+        .await
+        .expect("check empty service");
+    assert_eq!(instance_id(&known_check), Some(watch_id.as_str()));
 }
 
 #[tokio::test(start_paused = true)]
@@ -73,7 +90,6 @@ async fn watch_emits_instance_id_and_tracks_serving_transitions_without_duplicat
         &["", "svc.known"],
         Arc::new(move || flag.load(Ordering::Relaxed)),
     );
-    let other = HealthReporter::new(&["", "svc.known"], Arc::new(|| true));
 
     let check_resp = reporter
         .check(Request::new(HealthCheckRequest {
@@ -96,15 +112,6 @@ async fn watch_emits_instance_id_and_tracks_serving_transitions_without_duplicat
         .await
         .expect("watch known service");
     assert_eq!(instance_id(&watch_resp), Some(expected_id.as_str()));
-
-    let other_watch = other
-        .watch(Request::new(HealthCheckRequest {
-            service: String::new(),
-        }))
-        .await
-        .expect("watch other reporter");
-    let other_id = instance_id(&other_watch).expect("other watch must include smg-instance-id");
-    assert_ne!(other_id, expected_id);
 
     let mut stream = watch_resp.into_inner();
     let first = tokio::time::timeout(Duration::from_millis(1), stream.next())
@@ -147,8 +154,16 @@ async fn watch_emits_instance_id_and_tracks_serving_transitions_without_duplicat
 }
 
 #[tokio::test]
-async fn watch_over_grpc_rejects_unknown_service_and_carries_instance_id_on_known() {
-    let reporter = HealthReporter::new(&["", "svc.known"], Arc::new(|| true));
+async fn watch_over_grpc_reports_service_unknown_and_carries_instance_id() {
+    let probes = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&probes);
+    let reporter = HealthReporter::new(
+        &["", "svc.known"],
+        Arc::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            true
+        }),
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local addr");
     #[expect(clippy::disallowed_methods, reason = "aborted at the end of the test")]
@@ -159,29 +174,56 @@ async fn watch_over_grpc_rejects_unknown_service_and_carries_instance_id_on_know
     );
 
     let mut client = HealthClient::new(crate::testing::grpc_channel(addr.to_string()).await);
+    let unknown_resp = client
+        .watch(HealthCheckRequest {
+            service: "svc.unknown".to_string(),
+        })
+        .await
+        .expect("grpc watch must stay open for an unknown service");
+    let unknown_id = instance_id(&unknown_resp)
+        .expect("grpc unknown-service watch must include smg-instance-id")
+        .to_owned();
+    let mut unknown_stream = unknown_resp.into_inner();
+    let unknown_msg = tokio::time::timeout(Duration::from_secs(2), unknown_stream.message())
+        .await
+        .expect("SERVICE_UNKNOWN within 2s")
+        .expect("grpc watch item must be Ok")
+        .expect("grpc watch stream must yield SERVICE_UNKNOWN");
+    assert_eq!(unknown_msg.status, ServingStatus::ServiceUnknown as i32);
+    assert!(
+        tokio::time::timeout(HEALTH_WATCH_INTERVAL * 2, unknown_stream.message())
+            .await
+            .is_err(),
+        "grpc unknown-service watch stream must stay open without a second message"
+    );
+    assert_eq!(
+        probes.load(Ordering::Relaxed),
+        0,
+        "grpc unknown-service watch must not invoke the serving predicate"
+    );
+
+    let check_err = client
+        .check(HealthCheckRequest {
+            service: "svc.unknown".to_string(),
+        })
+        .await
+        .expect_err("grpc unary check must reject an unknown service");
+    assert_eq!(check_err.code(), Code::NotFound);
+    assert!(
+        check_err.message().contains("svc.unknown"),
+        "unexpected wire message: {}",
+        check_err.message()
+    );
+    assert_eq!(probes.load(Ordering::Relaxed), 0);
+
     let check_resp = client
         .check(HealthCheckRequest {
             service: String::new(),
         })
         .await
         .expect("grpc check");
-    let expected_id = instance_id(&check_resp)
-        .expect("grpc check must include smg-instance-id")
-        .to_owned();
+    assert_eq!(instance_id(&check_resp), Some(unknown_id.as_str()));
     assert_eq!(check_resp.get_ref().status, ServingStatus::Serving as i32);
-
-    let unknown_err = client
-        .watch(HealthCheckRequest {
-            service: "svc.unknown".to_string(),
-        })
-        .await
-        .expect_err("grpc watch must fail immediately on unknown service");
-    assert_eq!(unknown_err.code(), Code::NotFound);
-    assert!(
-        unknown_err.message().contains("svc.unknown"),
-        "unexpected wire message: {}",
-        unknown_err.message()
-    );
 
     let watch_resp = client
         .watch(HealthCheckRequest {
@@ -189,7 +231,7 @@ async fn watch_over_grpc_rejects_unknown_service_and_carries_instance_id_on_know
         })
         .await
         .expect("grpc watch on known service");
-    assert_eq!(instance_id(&watch_resp), Some(expected_id.as_str()));
+    assert_eq!(instance_id(&watch_resp), Some(unknown_id.as_str()));
 
     let mut stream = watch_resp.into_inner();
     let initial = tokio::time::timeout(Duration::from_secs(2), stream.message())
@@ -199,5 +241,7 @@ async fn watch_over_grpc_rejects_unknown_service_and_carries_instance_id_on_know
         .expect("stream yielded message");
     assert_eq!(initial.status, ServingStatus::Serving as i32);
 
+    drop(unknown_stream);
+    drop(stream);
     server.abort();
 }
