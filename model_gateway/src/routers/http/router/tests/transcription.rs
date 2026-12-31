@@ -4,17 +4,15 @@ use std::{collections::BTreeSet, sync::Mutex};
 
 use axum::http::{header::RETRY_AFTER, Uri};
 use openai_protocol::{model_card::ModelCard, worker::WorkerStatus};
-use smg_grand_central::document::AppliedSpec;
 use smg_worker::test_support::no_health_check;
 
 use super::super::*;
 use crate::{
-    app_context::testing::app_context_for_tests,
-    config::{types::PolicyConfig, RouterConfig},
-    routers::{
-        common::placement::tests::{engine_on, Refusing},
-        grpc::backend_client::BasicWorkerBuilder,
+    app_context::testing::{
+        app_context_for_tests, app_context_placed_by, app_context_without_engine,
     },
+    config::{types::PolicyConfig, RouterConfig},
+    routers::{common::placement::tests::Refusing, grpc::backend_client::BasicWorkerBuilder},
     tenant::TenantKey,
 };
 
@@ -63,6 +61,8 @@ impl Member {
 enum Placer {
     Classic,
     Engine,
+    /// An engine the test sets.
+    Own,
 }
 
 const PLACERS: [Placer; 2] = [Placer::Classic, Placer::Engine];
@@ -103,12 +103,6 @@ impl Bed {
             worker_overload_shed: shed,
             ..RouterConfig::default()
         };
-        // The pool states overload by each worker's flag and reports no load: the engine reads
-        // the flags under no load limit.
-        let document = config
-            .unreported()
-            .policy_document()
-            .expect("the settings mean a document");
         let worker_registry = Arc::new(WorkerRegistry::new());
         worker_registry.set_overload_shed(config.worker_overload_shed);
         let mut workers = Vec::new();
@@ -134,14 +128,17 @@ impl Bed {
             worker_registry.set_worker_overloaded(&worker, member.state == State::Over);
             workers.push(worker);
         }
-        let context = app_context_for_tests(config, worker_registry);
+        let context = match placer {
+            Placer::Classic => {
+                let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+                app_context_placed_by(policies, config, worker_registry)
+            }
+            Placer::Engine => app_context_for_tests(config, worker_registry),
+            Placer::Own => app_context_without_engine(config, worker_registry),
+        };
         let router = Router::new(&context)
             .await
             .expect("the router builds over a test context");
-        if matches!(placer, Placer::Engine) {
-            let spec = AppliedSpec::validate(&document).expect("a valid document");
-            engine_on(&router.policy_registry, spec);
-        }
         Self { router, workers }
     }
 
@@ -247,7 +244,7 @@ async fn a_transcription_is_answered_by_the_engines_word() {
     const ONE: &[Member] = &[plain(0)];
     const TWO: &[Member] = &[plain(0), plain(1)];
     let answer = |refusing: Refusing, members: &'static [Member]| async move {
-        let bed = Bed::of(members, false, Placer::Classic).await;
+        let bed = Bed::of(members, false, Placer::Own).await;
         refusing.single_on(&bed.router.policy_registry);
         bed.answer()
     };
@@ -268,7 +265,7 @@ async fn a_transcription_is_answered_by_the_engines_word() {
         assert_eq!(answer(refusing, &[]).await, unserved, "{refusing:?}");
     }
 
-    let bed = Bed::of(ONE, false, Placer::Classic).await;
+    let bed = Bed::of(ONE, false, Placer::Own).await;
     Refusing::Nobody.single_on(&bed.router.policy_registry);
     let refusal = bed.select(&[]).expect_err("no worker passes the filter");
     assert_eq!(
@@ -288,7 +285,7 @@ async fn a_transcription_is_answered_by_the_engines_word() {
         (Refusing::Unbound, 501, "no_policy_plan_for_model"),
         (Refusing::Faulted, 500, "grand_central_decision_failed"),
     ] {
-        let bed = Bed::of(TWO, false, Placer::Classic).await;
+        let bed = Bed::of(TWO, false, Placer::Own).await;
         refusing.single_on(&bed.router.policy_registry);
         let tried = [bed.workers[0].base_url().to_string()];
         let refusal = bed

@@ -320,19 +320,43 @@ pub(crate) fn with_pre_admitted<T>(select: impl FnOnce() -> T) -> T {
     select()
 }
 
+pub(crate) fn admitted_load(
+    worker: &Arc<dyn Worker>,
+    info: &SelectWorkerInfo,
+    pre_admitted: bool,
+) -> Option<usize> {
+    if pre_admitted {
+        return Some(worker.load());
+    }
+    let state = worker.routing_state();
+    info.admits(state).then_some(state.load)
+}
+
+pub(crate) fn extend_healthy_worker_indices(
+    workers: &[Arc<dyn Worker>],
+    info: &SelectWorkerInfo,
+    out: &mut Vec<usize>,
+) {
+    if is_pre_admitted() {
+        out.extend(0..workers.len());
+        return;
+    }
+    out.extend(
+        workers
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| info.admits(w.routing_state()))
+            .map(|(idx, _)| idx),
+    );
+}
+
 pub(crate) fn get_healthy_worker_indices(
     workers: &[Arc<dyn Worker>],
     info: &SelectWorkerInfo,
 ) -> Vec<usize> {
-    if is_pre_admitted() {
-        return (0..workers.len()).collect();
-    }
-    workers
-        .iter()
-        .enumerate()
-        .filter(|(_, w)| info.admits(w.routing_state()))
-        .map(|(idx, _)| idx)
-        .collect()
+    let mut out = Vec::new();
+    extend_healthy_worker_indices(workers, info, &mut out);
+    out
 }
 
 const ELIGIBLE_DRAWS: u32 = 16;

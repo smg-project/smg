@@ -1,6 +1,8 @@
 //! Opt-in routing evidence, scoped to one pipeline run across async retries; epochs are withdrawn
 //! after a health failure, and several epochs do not identify a request's DP replica.
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::{
     cell::RefCell,
     future::Future,
@@ -125,7 +127,28 @@ tokio::task_local! {
     static CAPTURE: RefCell<Capture>;
 }
 
+#[cfg(test)]
+thread_local! {
+    static SUPPRESSED: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn without_tracing<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SUPPRESSED.with(|flag| flag.set(self.0));
+        }
+    }
+    let _reset = Reset(SUPPRESSED.with(|flag| flag.replace(true)));
+    f()
+}
+
 pub(crate) fn enabled() -> bool {
+    #[cfg(test)]
+    if SUPPRESSED.with(Cell::get) {
+        return false;
+    }
     configured() || CAPTURE.try_with(|_| ()).is_ok()
 }
 

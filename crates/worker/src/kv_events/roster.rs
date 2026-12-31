@@ -130,7 +130,7 @@ impl EngineRoster {
     /// too: a same-URL replacement reads the replaced flag once it has published its roster.
     pub(super) fn mark_connected(&self) {
         for connected in &self.connected {
-            connected.store(true, Ordering::SeqCst);
+            mark_flag_connected(connected);
         }
     }
 
@@ -168,7 +168,7 @@ impl EngineRoster {
             let live = self.gates[idx].read();
             if *live {
                 if mark_connected {
-                    self.connected[idx].store(true, Ordering::SeqCst);
+                    mark_flag_connected(&self.connected[idx]);
                 }
                 visit(&self.all[idx]);
                 hit = true;
@@ -188,6 +188,13 @@ impl EngineRoster {
             deliver(idx);
         }
         hit
+    }
+}
+
+#[inline]
+fn mark_flag_connected(connected: &AtomicBool) {
+    if !connected.load(Ordering::SeqCst) {
+        connected.store(true, Ordering::SeqCst);
     }
 }
 
@@ -349,3 +356,6 @@ mod tests {
         assert_eq!(roster.unpinned.len(), 2);
     }
 }
+
+#[cfg(test)]
+mod connected_guard_tests;

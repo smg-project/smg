@@ -15,12 +15,14 @@ use smg_grand_central::{
 use smg_worker::test_support::{no_health_check, RefusedAddress};
 
 use super::{
-    tests::{plain_worker, streamed_request, streaming_router},
+    tests::{plain_worker, streamed_request, streaming_router_with_registry},
     *,
 };
 use crate::{
-    config::types::PolicyConfig,
-    routers::{common::placement::tests::engine_on, grpc::backend_client::BasicWorkerBuilder},
+    routers::{
+        common::placement::tests::{engine_on, engine_registry},
+        grpc::backend_client::BasicWorkerBuilder,
+    },
     tenant::TenantKey,
 };
 
@@ -49,7 +51,8 @@ pub(super) async fn answering_worker() -> String {
 }
 
 fn under_no_session(worker: BasicWorker) -> (Router, LinkKeeper, RefusedAddress) {
-    let router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![worker]);
+    let router =
+        streaming_router_with_registry(Arc::new(engine_registry()), 1024 * 1024, vec![worker]);
     let policies = &router.policy_registry;
     let document = PolicySpec::preset("round_robin").expect("a stock preset");
     engine_on(policies, AppliedSpec::validate(&document).expect("valid"));

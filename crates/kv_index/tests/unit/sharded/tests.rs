@@ -1,3 +1,5 @@
+mod intern_race;
+
 use super::*;
 use crate::{
     chain_index::tests::{blocks_of, content},

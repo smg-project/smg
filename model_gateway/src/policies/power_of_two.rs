@@ -1,55 +1,44 @@
-use std::{
-    cell::{RefCell, RefMut},
-    cmp::Ordering,
-    sync::Arc,
-};
+use std::{cell::Cell, cmp::Ordering, mem, sync::Arc};
 
 use rand::RngExt;
 use smg_worker::{identity::basic::Worker, load::state::LoadReceiver};
 
 use super::{
-    draw_eligible, is_pre_admitted, LeastLoadPolicy, LoadBalancingPolicy, SelectWorkerInfo,
+    admitted_load, draw_eligible, extend_healthy_worker_indices, is_pre_admitted, LeastLoadPolicy,
+    LoadBalancingPolicy, SelectWorkerInfo,
 };
 use crate::config::PowerOfTwoLoadMetric;
 
+/// Retained scratch capacity per thread (32 KiB); larger pools still work by growing for that pick
+/// and shrinking back on drop (`LeastRequests` stores only tied minimum-load indices).
 const SCRATCH_CAP: usize = 4_096;
 
 thread_local! {
-    /// Per-thread scratch for eligible/tied worker indices; never held across user callbacks.
-    static SCRATCH: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    /// Per-thread scratch for eligible/tied worker indices, taken by value so re-entry stays safe.
+    static SCRATCH: Cell<Vec<usize>> = const { Cell::new(Vec::new()) };
 }
 
 fn with_scratch<T>(f: impl FnOnce(&mut Vec<usize>) -> T) -> T {
-    struct Reset<'a>(RefMut<'a, Vec<usize>>);
-    impl Drop for Reset<'_> {
+    struct Reset(Vec<usize>);
+    impl Drop for Reset {
         fn drop(&mut self) {
-            self.0.clear();
-            self.0.shrink_to(SCRATCH_CAP);
+            let mut buf = mem::take(&mut self.0);
+            buf.clear();
+            buf.shrink_to(SCRATCH_CAP);
+            let _ = SCRATCH.try_with(|cell| {
+                let existing = cell.take();
+                cell.set(if existing.capacity() > buf.capacity() {
+                    existing
+                } else {
+                    buf
+                });
+            });
         }
     }
-    SCRATCH.with(|cell| {
-        let mut guard = Reset(cell.borrow_mut());
-        debug_assert!(guard.0.is_empty());
-        f(&mut guard.0)
-    })
-}
-
-fn fill_healthy_indices(
-    workers: &[Arc<dyn Worker>],
-    info: &SelectWorkerInfo,
-    out: &mut Vec<usize>,
-) {
-    if is_pre_admitted() {
-        out.extend(0..workers.len());
-        return;
-    }
-    out.extend(
-        workers
-            .iter()
-            .enumerate()
-            .filter(|(_, w)| info.admits(w.routing_state()))
-            .map(|(idx, _)| idx),
-    );
+    let buf = SCRATCH.try_with(Cell::take).unwrap_or_default();
+    let mut guard = Reset(buf);
+    debug_assert!(guard.0.is_empty());
+    f(&mut guard.0)
 }
 
 /// Power-of-two choices: sample two distinct healthy workers uniformly and score them like
@@ -94,11 +83,10 @@ fn fewest_in_flight_into(
     let mut eligible = 0usize;
     let mut fewest = usize::MAX;
     for (i, worker) in workers.iter().enumerate() {
-        if !pre_admitted && !info.admits(worker.routing_state()) {
+        let Some(load) = admitted_load(worker, info, pre_admitted) else {
             continue;
-        }
+        };
         eligible += 1;
-        let load = worker.load();
         if load < fewest {
             fewest = load;
             ties.clear();
@@ -114,33 +102,27 @@ impl LoadBalancingPolicy for PowerOfTwoPolicy {
     fn select_worker(&self, workers: &[Arc<dyn Worker>], info: &SelectWorkerInfo) -> Option<usize> {
         if let PowerOfTwoLoadMetric::ResidentTokens { request_tokens } = self.load_metric {
             return with_scratch(|healthy| {
-                fill_healthy_indices(workers, info, healthy);
-                if healthy.is_empty() {
-                    return None;
+                extend_healthy_worker_indices(workers, info, healthy);
+                match healthy.as_slice() {
+                    [] => None,
+                    [only] => Some(*only),
+                    _ => self.scorer.select_min_resident_work(
+                        workers,
+                        healthy,
+                        info,
+                        self.name(),
+                        request_tokens,
+                    ),
                 }
-                if let [only] = healthy.as_slice() {
-                    return Some(*only);
-                }
-                self.scorer.select_min_resident_work(
-                    workers,
-                    healthy,
-                    info,
-                    self.name(),
-                    request_tokens,
-                )
             });
         }
         if self.load_metric == PowerOfTwoLoadMetric::LeastRequests {
-            return with_scratch(|ties| {
-                let eligible = fewest_in_flight_into(workers, info, ties);
-                if ties.is_empty() {
-                    return None;
-                }
-                if eligible == 1 {
-                    return Some(ties[0]);
-                }
-                self.scorer
-                    .select_min_expected_wait(workers, ties, info, self.name())
+            return with_scratch(|ties| match fewest_in_flight_into(workers, info, ties) {
+                0 => None,
+                1 => Some(ties[0]),
+                _ => self
+                    .scorer
+                    .select_min_expected_wait(workers, ties, info, self.name()),
             });
         }
 
@@ -151,7 +133,7 @@ impl LoadBalancingPolicy for PowerOfTwoPolicy {
             Some(pair) => pair,
             None => {
                 let fallback = with_scratch(|healthy| {
-                    fill_healthy_indices(workers, info, healthy);
+                    extend_healthy_worker_indices(workers, info, healthy);
                     match healthy.as_slice() {
                         [] => Err(None),
                         [only] => Err(Some(*only)),
