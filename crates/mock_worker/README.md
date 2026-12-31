@@ -63,7 +63,18 @@ Two modes:
   `stop`); realistic and scripted answers read the request's token limit from
   the first of `max_completion_tokens`, `max_tokens`, `max_new_tokens` and
   `sampling_params.max_new_tokens` that holds a non-negative integer that fits
-  in 32 bits (canned answers keep `--output-tokens`), and scripted answers read
+  in 32 bits (canned answers keep `--output-tokens`); following vLLM `v0.35.0`
+  (`vllm/sampling_params.py:726-731`, `chat_completion/serving.py:363-383`,
+  `completion/protocol.py:400,423`, `error_response.py:43-46`), `/v1/chat/completions`
+  refuses a non-positive effective limit (`max_completion_tokens` when non-null,
+  else `max_tokens`, `<= 0`) and `/v1/completions` refuses `max_tokens < 0` or
+  `max_tokens == 0` unless `echo` is `true` with HTTP 400
+  `{"error": {"message": "max_tokens must be at least 1, got N.", "type": "BadRequestError", "param": "max_tokens", "code": 400}}`
+  ahead of prefill, scripted, realistic, and canned handling (stated difference
+  from SGLang `v0.5.21`: SGLang's chat route reads `0` as unset at
+  `python/sglang/srt/entrypoints/openai/protocol.py:862-871,1132`, and its
+  completions route refuses `max_tokens <= 0` even when `echo` is `true` at
+  `protocol.py:416-421`; `/generate` and `/v1/messages` are unchanged), and scripted answers read
   the count of choices from `n` on `/v1/chat/completions` and `/v1/completions`
   and from `sampling_params.n` on `/generate` (0 counts as 1; canned and
   realistic answers always return one choice)
@@ -951,7 +962,8 @@ engines do not expose:
   cached blocks and preemptions under `"engine": "realistic"` and, in a
   canned process, each listener with its name under `"engine": "canned"`
   and, on an HTTP or gRPC worker, `requests`: the generation requests that
-  reached it since the process started, one it refused for its rendezvous or
+  reached it since the process started, one it refused for its rendezvous,
+  HTTP OpenAI non-positive `max_tokens`, or
   failed by a fault hook included, one its server could not read (a message
   the wire refuses, a body over the size limit) or a vLLM gRPC entry refusal
   of the transfer fields (`kv_transfer_params_json` that is empty, not JSON,
@@ -979,9 +991,12 @@ engines do not expose:
   record) and the streams it cut;
 - `GET /admin/received/{worker}?since=<seq>&limit=<n>` — one receipt for each
   generation request that reached the worker (`all`: every worker), filed
-  as the request arrives, by the counting rule of `requests` above (so vLLM
+  as the request arrives, by the counting rule of `requests` above (so an HTTP
+  OpenAI non-positive `max_tokens` 400 counts as an arrival and files a receipt
+  like the HTTP rendezvous 400 without moving any serving counter, whereas vLLM
   gRPC entry refusals of `kv_transfer_params_json` or legacy
-  `kv_transfer_params` leave no receipt in any role, while a decode worker's
+  `kv_transfer_params` never reach the counters and leave no receipt in any
+  role, while a decode worker's
   missing-rendezvous refusal files one). The two
   agree but for one case: on the TokenSpeed wire a prefill request waits for
   its encode side ahead of its count, so a request that the wait ends has a
@@ -1441,8 +1456,9 @@ otherwise. Because an HTTP worker carries no tokenizer, a limit above 0 that
 cuts an answer with `output_ids` whose non-empty `output_text` is not one piece
 per id is refused
 on the HTTP wire with 412 and the reason (the answers taken for the refused
-request are spent; give one piece per id to have the text cut); a limit of 0
-answers no text.
+request are spent; give one piece per id to have the text cut); on routes that
+accept a limit of 0 (`/v1/completions` with `echo: true`, `/generate`,
+`/v1/messages`), a limit of 0 answers no text.
 
 A worker that stalls is scripted with the same fields:
 
