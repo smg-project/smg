@@ -6284,9 +6284,19 @@ mod tests {
             json_of(resp).await
         };
         let control_fut = async {
-            while engine.in_flight() < 3 {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
+            const EXPECTED_IN_FLIGHT: usize = 3;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while engine.in_flight() < EXPECTED_IN_FLIGHT {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "timed out waiting for {EXPECTED_IN_FLIGHT} in-flight requests (saw {})",
+                    engine.in_flight()
+                )
+            });
             let mid = now_unix_secs();
             while now_unix_secs() <= mid {
                 tokio::time::sleep(Duration::from_millis(10)).await;
