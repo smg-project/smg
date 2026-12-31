@@ -398,8 +398,8 @@ A gateway counts the Ready gateway pods, not terminating, that its `--router-sel
 Without a selector it counts its mesh's live members once per address, itself among them.
 
 A gateway with neither a router selector nor a mesh states no count.
-It is then one gateway alone: it takes the whole, and it says so in one line when it starts.
-Its operator writes a number where several such gateways run.
+In the target design it takes the whole; here it finds its share from workers' load at 16 in flight and logs that at start.
+Its operator writes a number where several such gateways must hold fixed parts.
 
 Under a controller, the controller tells each gateway the count.
 

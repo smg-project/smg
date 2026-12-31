@@ -3476,7 +3476,7 @@ impl Admitted {
 
     pub(crate) fn needs(&self) -> (bool, bool) {
         let sizes = self.admissions.iter().any(Admission::sizes_prompts);
-        (self.has_load_limits(), sizes || self.trues)
+        (self.has_load_limits() || self.finds, sizes || self.trues)
     }
 
     pub(crate) fn sizes_prompts_at(&self, at: u32) -> bool {

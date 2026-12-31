@@ -25,7 +25,7 @@ use crate::{
             admitted::FoundShare,
             lists::PublishedList,
             membership::tests::{handed, registry},
-            task::tests::{publish_reports, url},
+            task::tests::{publish_reports, publish_reports_with_workers, url},
             InProcess,
         },
         DecisionEngine,
@@ -307,7 +307,7 @@ fn a_report_without_a_waiting_count_falls_back_to_running_and_skips_excluded_ran
         "omitted num_waiting_reqs falls back to running"
     );
 
-    let mut negative = omitted;
+    let mut negative = omitted.clone();
     negative.num_waiting_reqs = -8;
     let (engine, members) = finding(64);
     feed_each(engine, [8, 8], &make(negative, true), Instant::now(), 5);
@@ -315,6 +315,16 @@ fn a_report_without_a_waiting_count_falls_back_to_running_and_skips_excluded_ran
         passing_to(engine, &members, 128).len(),
         64,
         "negative waiting clamps to 0 and verdict_excluded rank is skipped"
+    );
+
+    let mut only_excluded = make(omitted, false);
+    only_excluded.get_mut(&url(1)).expect("worker 1").loads[0].verdict_excluded = true;
+    let (engine, members) = finding(64);
+    feed_each(engine, [8, 8], &only_excluded, Instant::now(), 5);
+    assert_eq!(
+        passing_to(engine, &members, 128).len(),
+        64,
+        "worker with no current rank does not inflate own while adding 0 to reported"
     );
 }
 
@@ -351,7 +361,14 @@ fn a_gateway_under_60_percent_of_its_workers_running_for_30_s_warns_once() {
 
 #[test]
 fn a_gateway_warns_again_only_once_its_share_rose_over_60_percent() {
-    let warned = said_over(&[(8, 32, 7), (4, 8, 1), (8, 32, 7), (24, 32, 1), (8, 32, 7)]);
+    let warned = said_over(&[
+        (8, 32, 7),
+        (4, 8, 1),
+        (16, 32, 1),
+        (8, 32, 7),
+        (24, 32, 1),
+        (8, 32, 7),
+    ]);
     assert_eq!(warned.len(), 2, "once each side of the rise: {warned:?}");
 }
 
@@ -379,4 +396,108 @@ fn a_copy_engine_under_finding_share_does_not_emit_a_duplicate_warning() {
         .filter(|line| line.contains(" WARN "))
         .collect();
     assert!(warned.is_empty(), "copy engine must not warn: {warned:?}");
+}
+
+#[test]
+fn a_gateway_at_10s_and_15s_poll_cadences_with_jitter_finds_its_share_and_warns_once() {
+    for (cadence, ticks_ms) in [
+        (
+            "10s+jitter",
+            &[0_u64, 10_002, 20_001, 30_003, 40_001, 50_002][..],
+        ),
+        ("15s+jitter", &[0_u64, 15_002, 30_001, 45_003, 60_002][..]),
+    ] {
+        let (start, mut share) = (Instant::now(), FoundShare::default());
+        let mut updates = Vec::new();
+        let said = logged(|| {
+            for &ms in ticks_ms {
+                if let Some(s) = share.read(16, 64, start + Duration::from_millis(ms)) {
+                    updates.push((ms, s));
+                }
+            }
+        });
+        assert!(
+            updates.first() == Some(&(ticks_ms[1], 0.25)),
+            "{cadence}: expected first share 0.25 at {} ms, got {updates:?}",
+            ticks_ms[1]
+        );
+        let warned: Vec<_> = said
+            .lines()
+            .filter(|line| line.contains(" WARN "))
+            .collect();
+        assert_eq!(warned.len(), 1, "{cadence}: must warn once: {warned:?}");
+        assert!(warned[0].contains("about 4 gateways"));
+    }
+
+    let (start, mut idle_share) = (Instant::now(), FoundShare::default());
+    let mut idle_updates = Vec::new();
+    let said = logged(|| {
+        for &ms in &[0_u64, 15_002, 30_001, 45_003] {
+            if let Some(s) = idle_share.read(0, 64, start + Duration::from_millis(ms)) {
+                idle_updates.push((ms, s));
+            }
+        }
+    });
+    assert_eq!(
+        idle_updates,
+        vec![(45_003, 0.5)],
+        "15s idle cadence must cap stale 1.0 to 0.5 after >= 30 s"
+    );
+    assert!(
+        !said.contains(" WARN "),
+        "idle cadence must not warn: {said}"
+    );
+
+    let (start, mut stalled) = (Instant::now(), FoundShare::default());
+    let said = logged(|| {
+        assert_eq!(stalled.read(16, 64, start), None);
+        assert_eq!(
+            stalled.read(16, 64, start + Duration::from_secs(45)),
+            Some(0.25)
+        );
+    });
+    assert!(
+        !said.contains(" WARN "),
+        "a single stalled window spanning >= 30 s must not warn alone: {said}"
+    );
+}
+
+#[test]
+fn a_gateway_uses_local_at_sample_instead_of_current_load_after_completions() {
+    let (engine, members) = finding(64);
+    let reg = registry(2);
+    let workers = reg.get_all();
+    engine.set_registry(handed(&reg));
+    let reports = load_reports(16, 0);
+    let start = Instant::now();
+    for second in 0..=5 {
+        for worker in &workers {
+            while worker.load() < 16 {
+                worker.increment_load();
+            }
+        }
+        publish_reports_with_workers(engine, &workers, &reports);
+        for worker in &workers {
+            while worker.load() > 1 {
+                worker.decrement_load();
+            }
+        }
+        engine.sweep(start + Duration::from_secs(second));
+    }
+    assert_eq!(
+        passing_to(engine, &members, 128).len(),
+        128,
+        "lone gateway with 32 local_at_sample against 32 reported must keep 1.0 after completions"
+    );
+}
+
+#[test]
+fn a_standalone_gateway_finding_share_logs_an_info_line_at_document_start() {
+    let said = logged(|| {
+        let _ = finding(64);
+    });
+    assert!(
+        said.contains("finds its share from its workers' reported load"),
+        "expected startup info line for finding_share, got: {said}"
+    );
 }

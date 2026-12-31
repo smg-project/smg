@@ -227,8 +227,7 @@ pub(super) fn admitted_of(
         }
         let places = || named.iter().map(|(place, _)| *place);
         let reads_sends = rules.iter().any(LoadLimitRule::reads_sends);
-        // Under `auto`, a host that states its count of hosts follows it; a host that states no
-        // count is one host alone.
+        // Under `auto`, a host follows its stated count or found share; with neither it stands alone.
         let stated = if !reads_sends && admission.rate_limits.is_empty() {
             Some(1.0)
         } else {

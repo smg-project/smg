@@ -245,6 +245,54 @@ async fn a_gateway_with_no_count_finds_its_share_from_its_workers_reports() {
     );
 }
 
+#[test]
+fn a_standalone_rate_limit_under_auto_requests_backend_loads_under_conditional_polling() {
+    use smg_worker::load::monitor::WorkerMonitor;
+
+    let rate_limit_spec: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "admissions":{"batch":{"rate_limits":
+                [{"requests_per_minute":16,"mode":"enforce"}]}},
+            "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch"}]}"#,
+    )
+    .expect("rate-limit-only auto spec");
+    let plain_spec: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "bindings":[{"match":{"model":"*"},"profile":"p"}]}"#,
+    )
+    .expect("plain round-robin spec");
+
+    for (document, wants_loads) in [(&rate_limit_spec, true), (&plain_spec, false)] {
+        let config = RouterConfig {
+            grand_central: true,
+            disable_load_monitoring: true,
+            ..RouterConfig::default()
+        };
+        let server = ServerConfig::minimal(config.clone());
+        let stages = config.stage_table(stages_of_the_count(&server, None));
+        let spec = config.hosted_policy(document, &stages).expect("valid spec");
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+        let policies = Arc::new(PolicyRegistry::of_config(&config));
+        policies.set_engine(engine);
+        let registry = Arc::new(WorkerRegistry::new());
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://127.0.0.1:9100")
+                .model(ModelCard::new("llama-3"))
+                .build(),
+        );
+        let _ = registry.register(Arc::clone(&worker));
+        let monitor = WorkerMonitor::new(registry, Arc::clone(&policies), 10, false, true);
+        assert_eq!(policies.needs_backend_loads(), wants_loads);
+        assert_eq!(
+            monitor.loads_wanted(std::slice::from_ref(&worker)),
+            wants_loads,
+            "conditional polling must match share: auto admission load requirement"
+        );
+    }
+}
+
 fn hosts_shown(engine: &InProcess) -> String {
     let mut page = String::new();
     engine.render_series(&mut page);

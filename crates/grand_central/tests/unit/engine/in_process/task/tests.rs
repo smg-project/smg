@@ -119,6 +119,24 @@ pub(in crate::engine::in_process) fn publish_reports(
     );
 }
 
+pub(in crate::engine::in_process) fn publish_reports_with_workers(
+    engine: &InProcess,
+    workers: &[Arc<dyn Worker>],
+    reports: &HashMap<String, WorkerLoadResponse>,
+) {
+    let mut channel = None;
+    let feed = TestFeed::attached_to(|loads| channel = loads);
+    feed.publish_with_workers(workers, reports);
+    let mut channel = channel.expect("the feed's channel");
+    let feed_gen = engine.loads.feed.lock().1;
+    engine.keep_loads(
+        &mut None,
+        &mut SignalCells::default(),
+        feed_gen,
+        Some(&mut channel),
+    );
+}
+
 pub(in crate::engine::in_process) struct Asks<'a> {
     pub(in crate::engine::in_process) request: Request<'a>,
     members: &'a PublishedList,

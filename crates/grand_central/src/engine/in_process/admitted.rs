@@ -60,20 +60,24 @@ const SHARED_FOR: Duration = Duration::from_secs(30);
 pub(super) struct FoundShare {
     window: Option<(Instant, u64, u64, u64)>,
     last: Option<f64>,
-    idle: Option<(Instant, Instant)>,
-    low: Option<(Instant, Instant)>,
+    idle: Option<(Instant, Instant, Duration)>,
+    low: Option<(Instant, Instant, Duration)>,
     said: bool,
 }
 
 impl FoundShare {
     pub(super) fn read(&mut self, own: u64, reported: u64, now: Instant) -> Option<f64> {
         let (from, reads, own, reported) = match self.window.take() {
-            Some((from, r, o, n)) if now.saturating_duration_since(from) <= FOUND_WINDOW * 2 => {
-                (from, r + 1, o + own, n + reported)
-            }
-            _ => (now, 1, own, reported),
+            Some((from, r, o, n)) => (
+                from,
+                r + 1,
+                o.saturating_add(own),
+                n.saturating_add(reported),
+            ),
+            None => (now, 1, own, reported),
         };
-        if now.saturating_duration_since(from) < FOUND_WINDOW {
+        let span = now.saturating_duration_since(from);
+        if reads < 2 || span < FOUND_WINDOW {
             self.window = Some((from, reads, own, reported));
             return None;
         }
@@ -81,14 +85,20 @@ impl FoundShare {
             (self.idle, self.low) = (None, None);
             return None;
         }
+        let step = |prev: Option<(Instant, Instant, Duration)>| match prev {
+            Some((s, e, p))
+                if from.saturating_duration_since(e) <= p.max(FOUND_WINDOW).saturating_mul(2) =>
+            {
+                (s, true)
+            }
+            _ => (from, false),
+        };
         if own == 0 {
             self.low = None;
-            let since = match self.idle {
-                Some((s, e)) if from.saturating_duration_since(e) <= FOUND_WINDOW * 2 => s,
-                _ => from,
-            };
-            self.idle = Some((since, now));
-            if now.saturating_duration_since(since) >= FOUND_IDLE_FOR
+            let (since, ran) = step(self.idle);
+            self.idle = Some((since, now, span));
+            if ran
+                && now.saturating_duration_since(since) >= FOUND_IDLE_FOR
                 && self.last.unwrap_or(1.0) > FOUND_IDLE_CAP
             {
                 self.last = Some(FOUND_IDLE_CAP);
@@ -102,12 +112,9 @@ impl FoundShare {
         if share >= SHARED_UNDER {
             (self.low, self.said) = (None, false);
         } else {
-            let since = match self.low {
-                Some((s, e)) if from.saturating_duration_since(e) <= FOUND_WINDOW * 2 => s,
-                _ => from,
-            };
-            self.low = Some((since, now));
-            if !self.said && now.saturating_duration_since(since) >= SHARED_FOR {
+            let (since, ran) = step(self.low);
+            self.low = Some((since, now, span));
+            if !self.said && ran && now.saturating_duration_since(since) >= SHARED_FOR {
                 self.said = true;
                 let gateways = (1.0 / share).round() as u32;
                 warn!(share, gateways, "this gateway's own requests in flight have stayed under 60% of the running and waiting requests its workers report for 30 s: about {gateways} gateways send to the same workers, and each places without seeing the others' requests. A Grand Central controller (smg-grand-central, named on each gateway by --grand-central-address) places for all of them");
@@ -1285,10 +1292,13 @@ impl InProcess {
         for (id, worker) in registry.standing() {
             let src = registry.load_source(&id, &worker);
             let src = src.as_ref().map_or(Some(&worker), Option::as_ref);
-            if let Some((report, ..)) = src.and_then(|s| kept.1.report_for_worker(s)) {
-                own = own.saturating_add(worker.load() as u64);
-                let in_flight: u64 = report
-                    .current_ranks()
+            if let Some((report, _, local)) = src.and_then(|s| kept.1.report_for_worker(s)) {
+                let mut ranks = report.current_ranks().peekable();
+                if ranks.peek().is_none() {
+                    continue;
+                }
+                own = own.saturating_add(local.unwrap_or_else(|| worker.load()) as u64);
+                let in_flight: u64 = ranks
                     .map(|r| r.num_running_reqs.max(0) as u64 + r.num_waiting_reqs.max(0) as u64)
                     .sum();
                 reported = reported.saturating_add(in_flight);
