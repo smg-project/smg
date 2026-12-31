@@ -101,10 +101,11 @@ for any interrupted choice (the binary's graceful `SIGTERM` drains live streams
 to completion rather than stopping the engine task). Known limits: engines that
 finish one more step on an aborted running request (SGLang's
 `Scheduler.abort_request`, TokenSpeed's next forward op) are not modeled, and
-the Python vLLM servicer's `INTERNAL` status with `EngineDeadError`'s message
-(`grpc_servicer/smg_grpc_servicer/vllm/servicer.py:829, 859`,
-`grpc_servicer/smg_grpc_servicer/vllm/errors.py:40`,
-`vllm/v1/engine/exceptions.py:14-30`) is not sent.
+the Python vLLM servicer's `INTERNAL` status with vLLM `v0.35.0`'s
+`EngineDeadError` message (`vllm/v1/engine/exceptions.py`, mapped by
+`VllmEngineServicer.Generate` in `grpc_servicer/smg_grpc_servicer/vllm/servicer.py`
+through `grpc_code_for` in `grpc_servicer/smg_grpc_servicer/vllm/errors.py`) is
+not sent.
 
 Only TokenSpeed reports resident tokens (`num_resident_tokens`) and active
 KV usage (`active_token_usage`) through `GetLoads` and pushed records.
