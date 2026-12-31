@@ -2817,6 +2817,8 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
   The copy carries the key that its worker is registered with, or none.
   `x-request-id` stays, so the two answers can be matched.
 
+- The body of a copy to a set by name always names the model, also where the client's request does not, because a shadow worker can serve several.
+
 - Both sides of every sent streamed copy are counted in [`smg_mirror_answers_total`](metrics.md#copies-of-a-shadow), and its two time histograms take the times of clean answers (#15050).
   A dropped copy is counted by its reason in [`smg_mirror_dropped_total`](metrics.md#copies-of-a-shadow).
 
@@ -2848,7 +2850,6 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
 - A request whose model stays `unknown` before placement gets no copy, and counts as `unjudged`.
   That holds for `/generate` without `model` on a multi-model or untagged fleet, and for an alias to `unknown`.
   Under a `shadow` without `labels`, only a set of untagged workers counts it.
-  Nor is a request that names no model copied to a shadow worker that serves another model too.
 
 - Embeddings, rerank, classify, Responses, decisions, `/v1/systemone` and token counts get none, and neither does a request of an `InferencePool`.
   Each is counted.

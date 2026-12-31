@@ -262,12 +262,9 @@ fn a_batch_waits_for_the_last_write_of_another_at_the_same_address() {
         let (sender, receiver) = mpsc::channel();
         let (second, other) = (ranks(!shadow_first), Arc::clone(&context));
         registration_hold::on_after_register(&format!("{base}@0"), move || {
-            assert!(
-                WRITES.is_locked(),
-                "a batch holds the lock between its writes"
-            );
             let ((begun, began), (done, end)) = (mpsc::channel(), mpsc::channel());
             let thread = thread::spawn(move || {
+                assert!(WRITES.try_lock().is_none(), "the first batch holds it");
                 let _ = begun.send(());
                 let written = upsert(&other, &second);
                 let _ = done.send(());

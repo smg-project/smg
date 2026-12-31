@@ -78,6 +78,7 @@ enum Does {
 struct Stub {
     url: String,
     seen: Arc<parking_lot::Mutex<Vec<HeaderMap>>>,
+    bodies: Arc<parking_lot::Mutex<Vec<Bytes>>>,
     finished: Arc<AtomicUsize>,
     closed: Arc<AtomicUsize>,
     gate: Arc<Notify>,
@@ -99,6 +100,8 @@ impl Drop for OnClose {
 
 async fn stub(does: Does) -> Stub {
     let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let bodies = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let read = Arc::clone(&bodies);
     let (finished, closed) = (Arc::<AtomicUsize>::default(), Arc::<AtomicUsize>::default());
     let gate = Arc::new(Notify::new());
     let (sent, ends, leaves, release) = (
@@ -107,8 +110,9 @@ async fn stub(does: Does) -> Stub {
         Arc::clone(&closed),
         Arc::clone(&gate),
     );
-    let app =
-        axum::Router::new().fallback(axum::routing::any(move |headers: HeaderMap, _: Bytes| {
+    let app = axum::Router::new().fallback(axum::routing::any(
+        move |headers: HeaderMap, body: Bytes| {
+            read.lock().push(body);
             sent.lock().push(headers);
             let (ends, leaves, release) =
                 (Arc::clone(&ends), Arc::clone(&leaves), Arc::clone(&release));
@@ -195,7 +199,8 @@ async fn stub(does: Does) -> Stub {
                 };
                 (head, body).into_response()
             }
-        }));
+        },
+    ));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await;
     let listener = listener.expect("a loopback port");
     let address = listener.local_addr().expect("the port's address");
@@ -207,6 +212,7 @@ async fn stub(does: Does) -> Stub {
     Stub {
         url: format!("http://{address}"),
         seen,
+        bodies,
         finished,
         closed,
         gate,
@@ -1472,6 +1478,8 @@ fn a_model_less_generate_is_copied_when_one_model_is_served() {
         })
         .await;
         assert_eq!((live.seen(), trial.seen()), (1, 1));
+        let by_labels = "a copy by `labels` keeps the live body";
+        assert_eq!(*trial.bodies.lock(), *live.bodies.lock(), "{by_labels}");
     });
     assert!(dropped(&page).is_empty(), "{page}");
     assert_eq!(
@@ -1484,7 +1492,7 @@ fn a_model_less_generate_is_copied_when_one_model_is_served() {
 }
 
 #[test]
-fn a_model_less_generate_is_copied_to_each_set_but_to_no_worker_of_several_models() {
+fn a_copy_to_a_set_by_name_names_the_model_that_its_request_leaves_out() {
     let page = page_of(async {
         let [live, new, wide] = [(); 3].map(|()| stub(Does::Answers));
         let (live, new, wide) = (live.await, new.await, wide.await);
@@ -1492,27 +1500,57 @@ fn a_model_less_generate_is_copied_to_each_set_but_to_no_worker_of_several_model
         let both = built(&wide.url, "live").models(vec![ModelCard::new("n"), ModelCard::new("m")]);
         let both = both.label(SHADOW_LABEL, "wide").build();
         router.worker_registry.register(Arc::new(both));
-        let request: GenerateRequest =
-            serde_json::from_value(json!({ "text": "hello" })).expect("a generate request");
-        let answer = router
-            .route_typed_request(None, None, request, "/generate", UNKNOWN_MODEL_ID)
-            .await;
-        assert_eq!(answer.status(), StatusCode::OK);
-        let _ = answer.into_body().collect().await.expect("live body");
-        let copies = copies_of(&router);
-        let ended = || ["new", "wide"].map(|name| free_of(copies, name).0) == [1024; 2];
-        until("both copies have ended", || new.seen() == 1 && ended()).await;
-        assert_eq!((live.seen(), wide.seen()), (1, 0));
-
-        let answer = answered(&router, &HeaderMap::new()).await;
-        assert_eq!(answer, (StatusCode::OK, whole()));
-        until("one that names m goes to both", || {
-            new.seen() + wide.seen() == 3
+        let unnamed: GenerateRequest =
+            serde_json::from_value(json!({ "text": "no model" })).expect("a generate request");
+        let unknown: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": UNKNOWN_MODEL_ID,
+            "messages": [{ "role": "user", "content": "hello" }],
+        }))
+        .expect("a chat request");
+        let answers = [
+            router
+                .route_typed_request(None, None, unnamed, "/generate", UNKNOWN_MODEL_ID)
+                .await,
+            router
+                .route_typed_request(
+                    None,
+                    None,
+                    unknown,
+                    "/v1/chat/completions",
+                    UNKNOWN_MODEL_ID,
+                )
+                .await,
+        ];
+        for answer in answers {
+            assert_eq!(answer.status(), StatusCode::OK);
+            let _ = answer.into_body().collect().await.expect("live body");
+        }
+        until("each set has both copies", || {
+            (new.seen(), wide.seen()) == (2, 2)
         })
         .await;
+        let models = |stub: &Stub| {
+            let bodies = stub.bodies.lock();
+            let mut models: Vec<_> = bodies
+                .iter()
+                .map(|body| {
+                    let text = std::str::from_utf8(body).expect("text");
+                    let body: Value = serde_json::from_str(text).expect("a JSON body");
+                    (text.matches("\"model\":").count(), body["model"].clone())
+                })
+                .collect();
+            models.sort_by_key(|(named, _)| *named);
+            models
+        };
+        assert_eq!(
+            models(&live),
+            [(0, Value::Null), (1, json!(UNKNOWN_MODEL_ID))]
+        );
+        for set in [&new, &wide] {
+            assert_eq!(models(set), [(1, json!("m")), (1, json!("m"))]);
+        }
     });
-    let row = r#"smg_mirror_dropped_total{binding="0",set="wide",reason="unjudged"} 1"#;
-    assert_eq!(dropped(&page), [row], "{page}");
+    assert!(dropped(&page).is_empty(), "{page}");
 }
 
 #[test]
