@@ -542,6 +542,8 @@ impl Rank {
         if !cfg.realistic {
             return Vec::new();
         }
+        static NEXT_GROUP: AtomicU64 = AtomicU64::new(1);
+        let group = NEXT_GROUP.fetch_add(1, Ordering::Relaxed);
         let size = Self::reported(cfg);
         let engine = cfg.engine_for(worker);
         (0..size)
@@ -554,7 +556,7 @@ impl Rank {
                     worker.to_string()
                 };
                 Rank {
-                    engine: Engine::spawn_named(params, name, true),
+                    engine: Engine::spawn_named(params, name, false).register_in_group(group),
                     prefill_pending: Arc::new(AtomicU64::new(0)),
                     in_flight: Arc::new(AtomicUsize::new(0)),
                 }
@@ -3376,6 +3378,187 @@ mod tests {
             assert!(live_ranks.iter().all(|r| !r.is_live()));
         }
 
+        let _ = admin_stop.send(());
+        tokio::time::timeout(Duration::from_secs(5), admin_server)
+            .await
+            .expect("admin stops")
+            .expect("admin join ok");
+    }
+
+    #[tokio::test]
+    async fn rebinding_a_grpc_worker_with_a_different_dp_width_replaces_old_ranks() {
+        let admin_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind admin");
+        let admin_port = admin_listener.local_addr().expect("addr").port();
+        let (admin_stop, admin_stopped) = oneshot::channel::<()>();
+        #[expect(clippy::disallowed_methods, reason = "joined before returning")]
+        let admin_server = tokio::spawn(crate::admin::serve_with_listener_until(
+            Arc::new(Config::default()),
+            admin_listener,
+            async move {
+                let _ = admin_stopped.await;
+            },
+        ));
+        crate::tls::install_crypto_provider();
+        #[expect(clippy::disallowed_methods, reason = "crypto provider installed above")]
+        let http = reqwest::Client::builder().no_proxy().build().expect("http");
+        let post = async |path: &str| {
+            let url = format!("http://127.0.0.1:{admin_port}/admin/{path}");
+            let answer = http.post(url).send().await.expect("admin response");
+            (answer.status().as_u16(), answer.text().await.expect("text"))
+        };
+        let get = async |path: &str| {
+            let url = format!("http://127.0.0.1:{admin_port}/admin/{path}");
+            let answer = http.get(url).send().await.expect("admin response");
+            (answer.status().as_u16(), answer.text().await.expect("text"))
+        };
+
+        let base = kv_zmq::alloc_non_ephemeral_port(5);
+        let (grpc_port, pub_base, replay_base) = (base, base + 1, base + 3);
+        let worker_name = format!("grpc:{grpc_port}");
+        let matches_worker = |name: &str| {
+            name.strip_prefix(&worker_name)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(":r"))
+        };
+        let wait_ports_free = async || {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !(pub_base..pub_base + 4)
+                    .all(|p| std::net::TcpListener::bind(("127.0.0.1", p)).is_ok())
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("publisher ports freed");
+        };
+        let spawn_grpc = async |dp_size: u16| {
+            let listener = TcpListener::bind(("127.0.0.1", grpc_port))
+                .await
+                .expect("bind grpc");
+            let cfg = Arc::new(Config {
+                realistic: true,
+                grpc_base_port: grpc_port,
+                grpc_count: 1,
+                grpc_dp_size: dp_size,
+                kv_events_zmq_base_port: Some(pub_base),
+                kv_events_zmq_replay_base_port: Some(replay_base),
+                ..Config::default()
+            });
+            let (stop, stopped) = oneshot::channel::<()>();
+            #[expect(clippy::disallowed_methods, reason = "joined before returning")]
+            let task = tokio::spawn(serve_with_listener_until(cfg, listener, async move {
+                let _ = stopped.await;
+            }));
+            let expected = usize::from(dp_size);
+            let live: Vec<Engine> = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let found: Vec<Engine> = engine::fleet_engines()
+                        .into_iter()
+                        .filter(|e| matches_worker(e.name()) && e.is_live())
+                        .collect();
+                    if found.len() == expected {
+                        return found;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("gRPC ranks join fleet");
+            (stop, task, live)
+        };
+
+        // 1. Start 2-rank gRPC worker, shut it down, verify 503 names both ranks.
+        let (stop1, task1, old_ranks) = spawn_grpc(2).await;
+        assert_eq!(
+            post(&format!("fault/{worker_name}/restart-publisher"))
+                .await
+                .0,
+            200
+        );
+        let _ = stop1.send(());
+        tokio::time::timeout(Duration::from_secs(5), task1)
+            .await
+            .expect("2-rank stops")
+            .expect("join 2-rank");
+        wait_ports_free().await;
+        assert!(old_ranks.iter().all(|r| !r.is_live()));
+        let (status, why) = post(&format!("fault/{worker_name}/restart-publisher")).await;
+        assert_eq!(status, 503, "{why}");
+        assert!(why.contains(&format!("{worker_name}:r0: ")), "{why}");
+        assert!(why.contains(&format!("{worker_name}:r1: ")), "{why}");
+
+        // 2. Rebind as 1-rank on the same port: worker restart 200, old :r0 is 404, /fault/all lists only grpc:P.
+        let (stop2, task2, single_vec) = spawn_grpc(1).await;
+        let single = &single_vec[0];
+        let (status, body) = post(&format!("fault/{worker_name}/restart-publisher")).await;
+        assert_eq!(status, 200, "{body}");
+        let parsed: serde_json::Value = serde_json::from_str(&body).expect("json");
+        let workers = parsed["workers"].as_array().expect("workers");
+        assert_eq!(workers.len(), 1, "{body}");
+        assert_eq!(workers[0]["worker"], worker_name);
+        assert_eq!(single.fault_status().generation, 1);
+        let (status, all_get) = get("fault/all").await;
+        assert_eq!(status, 200, "{all_get}");
+        let all_json: serde_json::Value = serde_json::from_str(&all_get).expect("json");
+        let port_rows: Vec<_> = all_json["workers"]
+            .as_array()
+            .expect("workers")
+            .iter()
+            .filter(|w| w["worker"].as_str().is_some_and(matches_worker))
+            .collect();
+        assert_eq!(port_rows.len(), 1, "{all_get}");
+        assert_eq!(port_rows[0]["worker"], worker_name);
+        assert_eq!(
+            post(&format!("fault/{worker_name}:r0/restart-publisher"))
+                .await
+                .0,
+            404
+        );
+
+        // 3. Shut down 1-rank (503 names only grpc:P), rebind as 2-rank (200).
+        let _ = stop2.send(());
+        tokio::time::timeout(Duration::from_secs(5), task2)
+            .await
+            .expect("1-rank stops")
+            .expect("join 1-rank");
+        wait_ports_free().await;
+        let (status, why) = post(&format!("fault/{worker_name}/restart-publisher")).await;
+        assert_eq!(status, 503, "{why}");
+        assert!(why.contains(&format!("{worker_name}: ")), "{why}");
+        assert!(!why.contains(&format!("{worker_name}:r0: ")), "{why}");
+
+        let (stop3, task3, new_ranks) = spawn_grpc(2).await;
+        let (status, body) = post(&format!("fault/{worker_name}/restart-publisher")).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).expect("json")["workers"]
+                .as_array()
+                .expect("workers")
+                .len(),
+            2
+        );
+        assert!(new_ranks.iter().all(|r| r.fault_status().generation == 1));
+
+        // 4. Stopping one rank within the active 2-rank group STILL returns 503.
+        new_ranks[0].stop_for_test();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while new_ranks[0].is_live() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("rank 0 stops");
+        let (status, why) = post(&format!("fault/{worker_name}/restart-publisher")).await;
+        assert_eq!(status, 503, "{why}");
+        assert!(why.contains(&format!("{worker_name}:r0: ")), "{why}");
+        assert!(!why.contains(&format!("{worker_name}:r1: ")), "{why}");
+        assert!(!why.contains(&format!("{worker_name}: restart")), "{why}");
+        assert_eq!(new_ranks[1].fault_status().generation, 2);
+
+        let _ = stop3.send(());
+        tokio::time::timeout(Duration::from_secs(5), task3)
+            .await
+            .expect("2-rank replacement stops")
+            .expect("join 2-rank replacement");
         let _ = admin_stop.send(());
         tokio::time::timeout(Duration::from_secs(5), admin_server)
             .await

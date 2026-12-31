@@ -46,14 +46,21 @@ async fn run_request(engine: &Engine, id: &str, base_tok: u32) -> anyhow::Result
         choice: 0,
         events: tx,
     });
-    while let Some(ev) = timeout(Duration::from_secs(5), rx.recv())
-        .await
-        .context("request finishes")?
-    {
-        if matches!(ev, GenEvent::Done { .. }) {
-            break;
+    let (mut tokens, mut reason) = (0usize, None);
+    timeout(Duration::from_secs(5), async {
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                GenEvent::Token { .. } => tokens += 1,
+                GenEvent::Done { finish_reason, .. } => {
+                    reason = Some(finish_reason);
+                    break;
+                }
+            }
         }
-    }
+    })
+    .await
+    .context("request finishes")?;
+    assert_eq!((tokens, reason), (1, Some("length")), "request {id}");
     Ok(())
 }
 

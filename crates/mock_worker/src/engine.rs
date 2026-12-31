@@ -771,10 +771,10 @@ pub(crate) struct ControlState {
     /// The generation and the sequence it starts at.
     pub generation: (u64, u64),
     pub replay_page_cap: Option<usize>,
-    /// Each `(armed, taken)`: batches lost live and to replay, lost live alone, replay requests.
-    pub unreplayable_drops: (u32, u64),
-    pub replayable_drops: (u32, u64),
-    pub replay_drops: (u32, u64),
+    /// `[unreplayable, replayable, replay]` drops, each `(armed, taken)`.
+    pub drops: [(u32, u64); 3],
+    no_pause: bool,
+    worker_group: u64,
 }
 
 pub(crate) fn locked(controls: &PublisherControls) -> MutexGuard<'_, ControlState> {
@@ -789,7 +789,7 @@ fn take_armed(p: &mut (u32, u64)) -> bool {
 /// The controls of one moment for one replay request, `None` for a request that is dropped.
 pub(crate) fn take_replay_action(controls: &PublisherControls) -> Option<ControlState> {
     let mut controls = locked(controls);
-    (!take_armed(&mut controls.replay_drops)).then_some(*controls)
+    (!take_armed(&mut controls.drops[2])).then_some(*controls)
 }
 
 #[derive(Default)]
@@ -830,9 +830,8 @@ pub struct RequestFault {
     pub scope: FaultScope,
 }
 
-/// The fault as an engine arms it, `None` for one that would do nothing: the admin API and
-/// [`Engine::fault_fail`] both check here.
-pub(crate) fn check_fault(mut f: RequestFault) -> Result<Option<RequestFault>, String> {
+/// The fault as an engine arms it, `None` for one that would do nothing.
+fn check_fault(mut f: RequestFault) -> Result<Option<RequestFault>, String> {
     check_status(f.status)?;
     let _ = f.finish_error.then(|| f.after_tokens.get_or_insert(0));
     match (f.finish_error, f.status, f.after_tokens, f.scope) {
@@ -847,7 +846,7 @@ fn invalid(why: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, why.into())
 }
 
-pub(crate) fn check_status(status: u16) -> Result<(), String> {
+fn check_status(status: u16) -> Result<(), String> {
     let why = format!("status must be 0 or an error status (400-599), got {status}");
     matches!(status, 0 | 400..=599).then_some(()).ok_or(why)
 }
@@ -934,6 +933,8 @@ enum EngineMsg {
         ack: oneshot::Sender<bool>,
     },
     RestartPublisher(u64, oneshot::Sender<()>),
+    #[cfg(test)]
+    StopForTest,
 }
 
 #[derive(Clone, Debug)]
@@ -954,6 +955,12 @@ pub(crate) struct RequestRecord {
 fn fleet() -> &'static Mutex<Arc<Vec<Engine>>> {
     static FLEET: OnceLock<Mutex<Arc<Vec<Engine>>>> = OnceLock::new();
     FLEET.get_or_init(|| Mutex::new(Arc::new(Vec::new())))
+}
+
+static ORACLE_ONLY: OnceLock<Mutex<Arc<Vec<Engine>>>> = OnceLock::new();
+
+fn oracle_only() -> &'static Mutex<Arc<Vec<Engine>>> {
+    ORACLE_ONLY.get_or_init(|| Mutex::new(Arc::new(Vec::new())))
 }
 
 fn records() -> &'static Mutex<(u64, VecDeque<RequestRecord>)> {
@@ -1121,6 +1128,16 @@ fn fleet_shared() -> Arc<Vec<Engine>> {
     Arc::clone(&fleet().lock().unwrap_or_else(|p| p.into_inner()))
 }
 
+pub(crate) fn oracle_only_engines() -> Vec<Engine> {
+    oracle_only_shared().map_or_else(Vec::new, |list| list.to_vec())
+}
+
+fn oracle_only_shared() -> Option<Arc<Vec<Engine>>> {
+    ORACLE_ONLY
+        .get()
+        .map(|m| Arc::clone(&m.lock().unwrap_or_else(|p| p.into_inner())))
+}
+
 #[cfg(test)]
 thread_local! {
     static FLEET_HANDLES_CLONED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1187,7 +1204,12 @@ pub(crate) struct Retire(pub(crate) Engine, pub(crate) bool);
 impl Drop for Retire {
     fn drop(&mut self) {
         self.0.retire_from_oracle();
-        let _ = self.1.then(|| self.0.resume());
+        if self.1 {
+            let controls = self.0.publisher_controls();
+            let mut c = locked(&controls);
+            c.no_pause = true;
+            self.0.resume();
+        }
     }
 }
 
@@ -1225,6 +1247,19 @@ impl Engine {
         engine
     }
 
+    pub(crate) fn register_in_group(self, group: u64) -> Self {
+        locked(&self.shared.faults.controls).worker_group = group;
+        Arc::make_mut(&mut fleet().lock().unwrap_or_else(|p| p.into_inner())).push(self.clone());
+        self
+    }
+
+    pub(crate) fn spawn_oracle_only(params: EngineParams, name: String) -> Engine {
+        let engine = Self::spawn_named(params, name, false);
+        let mut list = oracle_only().lock().unwrap_or_else(|p| p.into_inner());
+        Arc::make_mut(&mut list).push(engine.clone());
+        engine
+    }
+
     pub fn submit(&self, req: NewRequest) {
         self.submit_keyed_salted(req, None, None);
     }
@@ -1256,10 +1291,20 @@ impl Engine {
 
     pub(crate) fn retire_from_oracle(&self) {
         self.shared.oracle_retired.store(true, Ordering::Release);
+        if let Some(list) = ORACLE_ONLY.get() {
+            let mut guard = list.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.iter().any(|e| Arc::ptr_eq(&e.shared, &self.shared)) {
+                Arc::make_mut(&mut guard).retain(|e| !Arc::ptr_eq(&e.shared, &self.shared));
+            }
+        }
     }
 
     pub(crate) fn is_live(&self) -> bool {
         !self.shared.oracle_retired.load(Ordering::Acquire) && !self.tx.is_closed()
+    }
+
+    pub(crate) fn worker_group(&self) -> u64 {
+        locked(&self.shared.faults.controls).worker_group
     }
 
     pub(crate) fn clock(&self) -> Instant {
@@ -1269,6 +1314,11 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn in_flight(&self) -> usize {
         self.shared.in_flight.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stop_for_test(&self) {
+        let _ = self.tx.send(EngineMsg::StopForTest);
     }
 
     pub fn reset(&self) {
@@ -1296,12 +1346,12 @@ impl Engine {
     }
 
     pub fn fault_drop(&self, batches: u32) {
-        locked(&self.shared.faults.controls).replayable_drops.0 = batches;
+        locked(&self.shared.faults.controls).drops[1].0 = batches;
     }
 
     /// Omit the next `batches` KV batches from both live streams and replay buffers.
     pub fn fault_drop_unreplayable(&self, batches: u32) {
-        locked(&self.shared.faults.controls).unreplayable_drops.0 = batches;
+        locked(&self.shared.faults.controls).drops[0].0 = batches;
     }
 
     pub fn fault_duplicate(&self, batches: u32) {
@@ -1463,7 +1513,7 @@ impl Engine {
 
     /// Silently drop the next `count` ZMQ replay requests without replying.
     pub fn fault_replay_drop(&self, count: u32) {
-        locked(&self.shared.faults.controls).replay_drops.0 = count;
+        locked(&self.shared.faults.controls).drops[2].0 = count;
     }
 
     pub(crate) fn publisher_controls(&self) -> PublisherControls {
@@ -1471,7 +1521,8 @@ impl Engine {
     }
 
     pub fn pause(&self) {
-        self.shared.faults.paused.store(true, Ordering::Relaxed);
+        let c = locked(&self.shared.faults.controls);
+        let _ = (!c.no_pause).then(|| self.shared.faults.paused.store(true, Ordering::Relaxed));
     }
 
     pub fn resume(&self) {
@@ -1590,10 +1641,10 @@ impl Engine {
         };
         let controls = *locked(&f.controls);
         FaultStatus {
-            drop_pending: controls.replayable_drops.0,
-            drop_unreplayable_pending: controls.unreplayable_drops.0,
-            dropped_total: controls.replayable_drops.1 + controls.unreplayable_drops.1,
-            dropped_unreplayable_total: controls.unreplayable_drops.1,
+            drop_pending: controls.drops[1].0,
+            drop_unreplayable_pending: controls.drops[0].0,
+            dropped_total: controls.drops[1].1 + controls.drops[0].1,
+            dropped_unreplayable_total: controls.drops[0].1,
             duplicate_pending: f.duplicate_batches.load(Ordering::Relaxed),
             duplicated_total: f.duplicated_total.load(Ordering::Relaxed),
             swap_pending: f.swap_pairs.load(Ordering::Relaxed),
@@ -1613,8 +1664,8 @@ impl Engine {
             generation: controls.generation.0,
             restarts: controls.generation.0,
             replay_page_cap: controls.replay_page_cap,
-            replay_drop_pending: controls.replay_drops.0,
-            replay_dropped_total: controls.replay_drops.1,
+            replay_drop_pending: controls.drops[2].0,
+            replay_dropped_total: controls.drops[2].1,
             fail,
             failed_total: f.failed_total.load(Ordering::Relaxed),
             cut_total: f.cut_total.load(Ordering::Relaxed),
@@ -1880,6 +1931,10 @@ async fn run(
     let mut schedule = PassSchedule::default();
     loop {
         while let Ok(msg) = rx.try_recv() {
+            #[cfg(test)]
+            if matches!(msg, EngineMsg::StopForTest) {
+                return;
+            }
             handle_msg(&mut state, &shared, &params, msg);
         }
         if state.is_idle() {
@@ -1889,6 +1944,10 @@ async fn run(
                 Some(msg) => msg,
                 None => return, // all handles dropped
             };
+            #[cfg(test)]
+            if matches!(msg, EngineMsg::StopForTest) {
+                return;
+            }
             schedule.arm(tokio::time::Instant::now());
             handle_msg(&mut state, &shared, &params, msg);
             continue;
@@ -1898,7 +1957,13 @@ async fn run(
             tokio::select! {
                 () = shared.resume.notified() => {}
                 msg = rx.recv() => match msg {
-                    Some(msg) => handle_msg(&mut state, &shared, &params, msg),
+                    Some(msg) => {
+                        #[cfg(test)]
+                        if matches!(msg, EngineMsg::StopForTest) {
+                            return;
+                        }
+                        handle_msg(&mut state, &shared, &params, msg);
+                    }
                     None => return,
                 },
             }
@@ -2003,8 +2068,8 @@ fn stage_kv_batch(
             let mut buf = shared.kv_replay.lock().unwrap_or_else(|p| p.into_inner());
             // Counted under `buf`: whoever has read a replayable drop finds its batch kept.
             let mut c = locked(&shared.faults.controls);
-            let unreplayable = take_armed(&mut c.unreplayable_drops);
-            let dropped = unreplayable || take_armed(&mut c.replayable_drops);
+            let unreplayable = take_armed(&mut c.drops[0]);
+            let dropped = unreplayable || take_armed(&mut c.drops[1]);
             // Kept for replay, a batch clears the notice; unbuffered, `publish` clears on send.
             if !unreplayable && replay_capacity > 0 {
                 shared.faults.restart_notice.store(false, Ordering::Relaxed);
@@ -2081,9 +2146,8 @@ async fn publish(
     while let Some((item, release_at)) = rx.recv().await {
         tokio::time::sleep_until(release_at).await;
         if let Some(s) = (!item.dropped).then(|| shared.upgrade()).flatten() {
-            let c = locked(&s.faults.controls);
-            let _ = (item.generation == c.generation.0)
-                .then(|| s.faults.restart_notice.store(false, Ordering::Relaxed));
+            let same = item.generation == locked(&s.faults.controls).generation.0;
+            let _ = same.then(|| s.faults.restart_notice.store(false, Ordering::Relaxed));
         }
         let _ = kv_tx.send(item);
     }
@@ -2121,8 +2185,11 @@ fn arrival_oracle_tokens(
     let mut own_local: Option<usize> = None;
     let mut other_classes: Vec<((u32, usize, bool), usize)> = Vec::new();
     let fleet = fleet_shared();
+    let extra = oracle_only_shared();
+    let extra_slice = extra.as_deref().map_or(&[][..], Vec::as_slice);
     for engine in fleet
         .iter()
+        .chain(extra_slice.iter())
         .map(|e| e.shared.as_ref())
         .filter(|e| !e.oracle_retired.load(Ordering::Acquire))
         .chain(std::iter::once(shared))
@@ -2291,6 +2358,8 @@ fn handle_msg(
             shared.kv_incarnation.store(next, Ordering::Release);
             let _ = ack.send(());
         }
+        #[cfg(test)]
+        EngineMsg::StopForTest => {}
     }
 }
 
@@ -5909,6 +5978,25 @@ mod tests {
             .expect("deferred Engine::reset clear")
             .expect("open");
         assert!(is_cleared(&second_clear.batch.events[0]));
+    }
+
+    #[tokio::test]
+    async fn spawn_oracle_only_is_listed_until_retire_from_oracle_removes_it() {
+        let engine =
+            Engine::spawn_oracle_only(EngineParams::default(), "zmq:unit-oracle-prune".to_string());
+        assert!(
+            oracle_only_engines()
+                .iter()
+                .any(|e| Arc::ptr_eq(&e.shared, &engine.shared)),
+            "live oracle-only engine must appear in oracle_only_engines"
+        );
+        engine.retire_from_oracle();
+        assert!(
+            oracle_only_engines()
+                .iter()
+                .all(|e| !Arc::ptr_eq(&e.shared, &engine.shared)),
+            "retire_from_oracle must remove the engine from oracle_only_engines"
+        );
     }
 
     #[test]
@@ -12419,9 +12507,7 @@ mod tests {
             deliver_tx,
         );
         *locked(&shared.faults.controls) = ControlState {
-            unreplayable_drops: (2, 0),
-            replayable_drops: (1, 0),
-            replay_drops: (1, 0),
+            drops: [(2, 0), (1, 0), (1, 0)],
             ..ControlState::default()
         };
         let taken: Vec<_> = (0..4)
@@ -12434,9 +12520,9 @@ mod tests {
         let (unreplayable, replayable, sent) = ((true, true), (true, false), (false, false));
         assert_eq!(taken, [unreplayable, unreplayable, replayable, sent]);
         let left = *locked(&shared.faults.controls);
-        assert_eq!(left.unreplayable_drops, (0, 2));
-        assert_eq!(left.replayable_drops, (0, 1));
-        assert_eq!(left.replay_drops, (1, 0), "a replay request's own");
+        assert_eq!(left.drops[0], (0, 2));
+        assert_eq!(left.drops[1], (0, 1));
+        assert_eq!(left.drops[2], (1, 0), "a replay request's own");
     }
 
     #[tokio::test]

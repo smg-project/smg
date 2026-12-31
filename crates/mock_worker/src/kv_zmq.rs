@@ -261,10 +261,7 @@ async fn run(
             request = recv_replay(replay) => {
                 let Ok(request) = request else { continue };
                 let Some(router) = replay.as_mut() else { continue };
-                let Some((routing, start)) = parse_replay(&request) else { continue };
-                let Some(now) = crate::engine::take_replay_action(&ctrl) else { continue };
-                sync_generation(now.generation, &mut state, &mut generation);
-                'replies: for reply in state.replay(&routing, start, now.replay_page_cap) {
+                'replies: for reply in state.replay(&request, &ctrl, &mut generation) {
                     let mut send = std::pin::pin!(router.send(reply));
                     #[cfg(test)]
                     let mut send = std::pin::pin!(bind::replay_stall::watch(cfg.port, send.as_mut()));
@@ -329,7 +326,7 @@ struct Publisher {
     last: (u64, Option<u64>),
     /// The second of a swapped pair takes no sequence and no buffer place until the first follows,
     /// so no replay holds the second without the first.
-    ahead: Option<Held>,
+    ahead: Option<(u64, Held)>,
     buffer: VecDeque<(u64, Vec<u8>)>,
     buffer_steps: usize,
     dp_rank: Option<i32>,
@@ -399,7 +396,7 @@ impl Publisher {
         let original = self.last.1.filter(|_| self.last.0 == batch);
         self.last = (batch, original);
         match (item.place, self.ahead.take()) {
-            (Place::Behind, Some(second)) => {
+            (Place::Behind, Some((ahead, second))) if batch.checked_add(1) == Some(ahead) => {
                 let first = self.keep(payload, item.unreplayable);
                 self.keep_into(second, &mut live);
                 if !item.dropped {
@@ -407,12 +404,12 @@ impl Publisher {
                 }
             }
             (place, stray) => {
-                if let Some(second) = stray {
+                if let Some((_, second)) = stray {
                     self.keep_into(second, &mut live);
                 }
                 let held = (payload, item.dropped, item.unreplayable);
                 match (place, original) {
-                    (Place::Ahead, _) => self.ahead = Some(held),
+                    (Place::Ahead, _) => self.ahead = Some((batch, held)),
                     (Place::Again, Some(seq)) => live.push(frame(&self.topic, seq, held.0)),
                     _ => self.keep_into(held, &mut live),
                 }
@@ -427,10 +424,30 @@ impl Publisher {
         self.buffer.clear();
     }
 
-    /// Replies to a replay request as vLLM frames them (see the module doc).
-    fn replay(&self, routing: &[Vec<u8>], start: u64, page_cap: Option<usize>) -> Vec<ZmqMessage> {
+    /// Replies to a replay request as vLLM frames them (see the module doc);
+    /// a request without an 8-byte start sequence gets no reply.
+    fn replay(
+        &mut self,
+        request: &ZmqMessage,
+        ctrl: &crate::engine::PublisherControls,
+        generation: &mut u64,
+    ) -> Vec<ZmqMessage> {
+        let frames: Vec<Vec<u8>> = request.iter().map(|f| f.to_vec()).collect();
+        let Some((start, routing)) = frames.split_last() else {
+            return Vec::new();
+        };
+        if start.len() != 8 || routing.is_empty() {
+            return Vec::new();
+        }
+        let start = u64::from_be_bytes([
+            start[0], start[1], start[2], start[3], start[4], start[5], start[6], start[7],
+        ]);
+        let Some(now) = crate::engine::take_replay_action(ctrl) else {
+            return Vec::new();
+        };
+        sync_generation(now.generation, self, generation);
         let first = self.buffer.partition_point(|(seq, _)| *seq < start);
-        let cap = page_cap.unwrap_or(usize::MAX);
+        let cap = now.replay_page_cap.unwrap_or(usize::MAX);
         let mut replies = Vec::new();
         for (seq, payload) in self.buffer.range(first..).take(cap) {
             let mut message = routed(routing);
@@ -453,13 +470,6 @@ impl Publisher {
         replies.push(end);
         replies
     }
-}
-
-/// The routing frames and start sequence of a replay request; one without either gets no reply.
-fn parse_replay(request: &ZmqMessage) -> Option<(Vec<Vec<u8>>, u64)> {
-    let mut routing: Vec<Vec<u8>> = request.iter().map(|f| f.to_vec()).collect();
-    let start = <[u8; 8]>::try_from(routing.pop()?).ok()?;
-    (!routing.is_empty()).then(|| (routing, u64::from_be_bytes(start)))
 }
 
 /// A reply's routing prefix (the request's frames before the start sequence:
@@ -2864,8 +2874,9 @@ mod tests {
         let mut request = ZmqMessage::from(b"peer".to_vec());
         request.push_back(Vec::new().into());
         request.push_back(0u64.to_be_bytes().to_vec().into());
-        let (routing, start) = parse_replay(&request).expect("a request");
-        let replies = publisher.replay(&routing, start, None);
+        let ctrl = crate::engine::PublisherControls::default();
+        let mut generation = 0;
+        let replies = publisher.replay(&request, &ctrl, &mut generation);
         assert_eq!(replies.len(), 3, "two batches and the end marker");
         assert_eq!(replies[0].len(), 4, "[peer, empty, seq, payload]");
         assert_eq!(
@@ -3566,14 +3577,21 @@ mod fault_tests {
             choice: 0,
             events: tx,
         });
-        while let Some(ev) = timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .expect("request progresses")
-        {
-            if matches!(ev, GenEvent::Done { .. }) {
-                break;
+        let (mut tokens, mut reason) = (0usize, None);
+        timeout(Duration::from_secs(5), async {
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    GenEvent::Token { .. } => tokens += 1,
+                    GenEvent::Done { finish_reason, .. } => {
+                        reason = Some(finish_reason);
+                        break;
+                    }
+                }
             }
-        }
+        })
+        .await
+        .expect("request finishes");
+        assert_eq!((tokens, reason), (1, Some("length")), "request {id}");
     }
 
     fn seq_of(message: &ZmqMessage, frame: usize) -> u64 {
@@ -3592,12 +3610,18 @@ mod fault_tests {
         request
     }
 
-    fn replies(publisher: &Publisher, start: u64, page_cap: Option<usize>) -> Vec<ZmqMessage> {
-        let (routing, start) = parse_replay(&replay_request(start)).expect("a request");
-        publisher.replay(&routing, start, page_cap)
+    fn replies(publisher: &mut Publisher, start: u64, page_cap: Option<usize>) -> Vec<ZmqMessage> {
+        let ctrl = crate::engine::PublisherControls::default();
+        locked(&ctrl).replay_page_cap = page_cap;
+        let mut generation = 0;
+        publisher.replay(&replay_request(start), &ctrl, &mut generation)
     }
 
-    fn replayed(publisher: &Publisher, start: u64, page_cap: Option<usize>) -> (Vec<u64>, bool) {
+    fn replayed(
+        publisher: &mut Publisher,
+        start: u64,
+        page_cap: Option<usize>,
+    ) -> (Vec<u64>, bool) {
         let replies = replies(publisher, start, page_cap);
         let seq_frame = if publisher.wire == Wire::Vllm { 3 } else { 2 };
         let mut seqs = Vec::new();
@@ -3624,6 +3648,7 @@ mod fault_tests {
     ) -> Published {
         Published {
             batch: Arc::new(common::KvEventBatch {
+                sequence_number: at as u64,
                 timestamp: at,
                 ..sample_batch()
             }),
@@ -3718,7 +3743,7 @@ mod fault_tests {
         }
         assert_eq!(publisher.next_seq(), 5);
 
-        let kept = replies(&publisher, 1, None);
+        let kept = replies(&mut publisher, 1, None);
         // The buffer keeps the last three (2, 3, 4); 1 is gone.
         let seqs: Vec<u64> = kept[..kept.len() - 1]
             .iter()
@@ -3737,7 +3762,7 @@ mod fault_tests {
         assert!(end.get(4).is_some_and(|f| f.is_empty()));
 
         assert_eq!(
-            replies(&publisher, 99, None).len(),
+            replies(&mut publisher, 99, None).len(),
             1,
             "only the end marker"
         );
@@ -3745,7 +3770,7 @@ mod fault_tests {
         publisher.restart_at(0);
         assert_eq!(publisher.next_seq(), 0);
         assert_eq!(
-            replies(&publisher, 1, None).len(),
+            replies(&mut publisher, 1, None).len(),
             1,
             "the buffer is gone after a restart"
         );
@@ -3753,16 +3778,35 @@ mod fault_tests {
 
     #[test]
     fn a_replay_request_needs_a_routing_frame_and_an_eight_byte_start() {
-        let (routing, start) = parse_replay(&replay_request(7)).expect("a request");
-        assert_eq!((routing, start), (vec![b"peer".to_vec(), Vec::new()], 7));
+        let mut publisher = Publisher::new(b"kv".to_vec(), 4, None, Wire::Vllm);
+        let ctrl = crate::engine::PublisherControls::default();
+        locked(&ctrl).drops[2].0 = 1;
+        let mut gen = 0;
 
         let unrouted = ZmqMessage::from(7u64.to_be_bytes().to_vec());
-        assert_eq!(parse_replay(&unrouted), None);
+        assert!(publisher.replay(&unrouted, &ctrl, &mut gen).is_empty());
         for len in [0, 4, 7, 9] {
             let mut bad = ZmqMessage::from(b"peer".to_vec());
             bad.push_back(vec![1; len].into());
-            assert_eq!(parse_replay(&bad), None, "{len} bytes");
+            assert!(
+                publisher.replay(&bad, &ctrl, &mut gen).is_empty(),
+                "{len} bytes"
+            );
         }
+        assert_eq!(
+            locked(&ctrl).drops[2],
+            (1, 0),
+            "malformed requests must not consume armed replay drops"
+        );
+        // Valid request consumes the armed drop silently, next one gets the end marker.
+        assert!(publisher
+            .replay(&replay_request(7), &ctrl, &mut gen)
+            .is_empty());
+        assert_eq!(locked(&ctrl).drops[2], (0, 1));
+        assert_eq!(
+            publisher.replay(&replay_request(7), &ctrl, &mut gen).len(),
+            1
+        );
     }
 
     #[test]
@@ -3777,8 +3821,8 @@ mod fault_tests {
                 (seq, message.get(2).expect("payload").to_vec())
             })
             .collect();
-        let replayed = |start: u64| -> Vec<(u64, Vec<u8>)> {
-            let replies = replies(&publisher, start, None);
+        let mut replayed = |start: u64| -> Vec<(u64, Vec<u8>)> {
+            let replies = replies(&mut publisher, start, None);
             replies[..replies.len() - 1]
                 .iter()
                 .map(|m| {
@@ -3797,7 +3841,7 @@ mod fault_tests {
 
     #[test]
     fn a_copy_repeats_its_sequence_and_a_swapped_pair_keeps_its_turns() {
-        fn replayed_payloads(publisher: &Publisher) -> Vec<(u64, Vec<u8>)> {
+        fn replayed_payloads(publisher: &mut Publisher) -> Vec<(u64, Vec<u8>)> {
             let replies = replies(publisher, 0, None);
             replies[..replies.len() - 1]
                 .iter()
@@ -3822,14 +3866,14 @@ mod fault_tests {
         let once = publisher.released(&published_item(1.0, Place::InTurn, false, false, 0));
         let again = publisher.released(&published_item(1.0, Place::Again, false, false, 0));
         assert_eq!((sent(&once), sent(&again)), (vec![0], vec![0]));
-        assert_eq!(replayed_payloads(&publisher), kept(&[1.0]));
+        assert_eq!(replayed_payloads(&mut publisher), kept(&[1.0]));
 
         let ahead = publisher.released(&published_item(3.0, Place::Ahead, false, false, 0));
         assert!(ahead.is_empty());
-        assert_eq!(replayed_payloads(&publisher), kept(&[1.0]));
+        assert_eq!(replayed_payloads(&mut publisher), kept(&[1.0]));
         let pair = publisher.released(&published_item(2.0, Place::Behind, false, false, 0));
         assert_eq!(sent(&pair), [2, 1]);
-        assert_eq!(replayed_payloads(&publisher), kept(&[1.0, 2.0, 3.0]));
+        assert_eq!(replayed_payloads(&mut publisher), kept(&[1.0, 2.0, 3.0]));
 
         assert!(publisher
             .released(&published_item(5.0, Place::Ahead, true, false, 0))
@@ -3843,9 +3887,82 @@ mod fault_tests {
         assert_eq!(sent(&in_turn), [5, 6]);
         assert_eq!(publisher.next_seq(), 7);
         assert_eq!(
-            replayed_payloads(&publisher),
+            replayed_payloads(&mut publisher),
             kept(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
         );
+    }
+
+    #[test]
+    fn stray_ahead_followed_by_unpaired_behind_flushes_in_order() {
+        let mut publisher = Publisher::new(b"kv".to_vec(), 8, None, Wire::Vllm);
+        let p2 = encode_batch(
+            &common::KvEventBatch {
+                sequence_number: 2,
+                timestamp: 2.0,
+                ..sample_batch()
+            },
+            None,
+            Wire::Vllm,
+            &[],
+        );
+        let p3 = encode_batch(
+            &common::KvEventBatch {
+                sequence_number: 3,
+                timestamp: 3.0,
+                ..sample_batch()
+            },
+            None,
+            Wire::Vllm,
+            &[],
+        );
+        assert!(publisher
+            .released(&published_item(2.0, Place::Ahead, false, false, 0))
+            .is_empty());
+        let flushed = publisher.released(&published_item(3.0, Place::Behind, false, false, 0));
+        assert_eq!(sent(&flushed), [0, 1]);
+        assert_eq!(flushed[0].get(2).expect("p2").as_ref(), p2.as_slice());
+        assert_eq!(flushed[1].get(2).expect("p3").as_ref(), p3.as_slice());
+        let kept = replies(&mut publisher, 0, None);
+        let replayed: Vec<(u64, Vec<u8>)> = kept[..kept.len() - 1]
+            .iter()
+            .map(|m| (seq_of(m, 3), m.get(4).expect("payload").to_vec()))
+            .collect();
+        assert_eq!(replayed, vec![(0, p2), (1, p3)]);
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "request stopped-req")]
+    async fn run_request_panics_when_engine_channel_closes() {
+        let engine = fast_engine();
+        engine.stop_for_test();
+        timeout(Duration::from_secs(2), async {
+            while engine.is_live() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("engine stops");
+        run_request(&engine, "stopped-req", 1_000).await;
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "request aborted-req")]
+    async fn run_request_panics_when_request_is_aborted() {
+        let engine = fast_engine();
+        engine.pause();
+        let req = run_request(&engine, "aborted-req", 1_000);
+        tokio::pin!(req);
+        tokio::select! {
+            () = &mut req => unreachable!("paused request cannot finish before abort"),
+            () = async {
+                while engine.in_flight() == 0 {
+                    tokio::task::yield_now().await;
+                }
+                engine.abort("aborted-req".to_string());
+                engine.resume();
+                std::future::pending::<()>().await;
+            } => {}
+        }
     }
 
     #[test]
@@ -3855,7 +3972,7 @@ mod fault_tests {
         publisher.restart_at(50);
         let orphan = publisher.released(&numbered(1, Place::Again));
         assert_eq!(sent(&orphan), [50]);
-        assert_eq!(replayed(&publisher, 0, None), (vec![50], true));
+        assert_eq!(replayed(&mut publisher, 0, None), (vec![50], true));
 
         assert_eq!(sent(&publisher.released(&numbered(2, Place::InTurn))), [51]);
         assert_eq!(sent(&publisher.released(&numbered(2, Place::Again))), [51]);
@@ -3866,7 +3983,7 @@ mod fault_tests {
         let behind_a_stray = publisher.released(&numbered(7, Place::Again));
         assert_eq!(sent(&behind_a_stray), [53, 54]);
         assert_eq!(
-            replayed(&publisher, 0, None),
+            replayed(&mut publisher, 0, None),
             (vec![50, 51, 52, 53, 54], true)
         );
     }
@@ -3890,7 +4007,7 @@ mod fault_tests {
         }
         assert!(publisher.publish(&sample_batch()).is_none());
         assert_eq!(publisher.next_seq(), u64::MAX);
-        assert_eq!(replayed(&publisher, 0, None), (vec![last], true));
+        assert_eq!(replayed(&mut publisher, 0, None), (vec![last], true));
 
         publisher.restart_at(3);
         assert_eq!(sent(&publisher.released(&numbered(1, Place::InTurn))), [3]);
@@ -3929,7 +4046,10 @@ mod fault_tests {
         assert_eq!(sent(&after_stray), [8]);
 
         assert_eq!(publisher.next_seq(), 9);
-        assert_eq!(replayed(&publisher, 0, None), (vec![0, 2, 3, 6, 8], true));
+        assert_eq!(
+            replayed(&mut publisher, 0, None),
+            (vec![0, 2, 3, 6, 8], true)
+        );
     }
 
     #[test]
@@ -3939,18 +4059,21 @@ mod fault_tests {
             for _ in 0..5 {
                 publisher.publish(&sample_batch());
             }
-            assert_eq!(replayed(&publisher, 0, None), (vec![0, 1, 2, 3, 4], true));
-            assert_eq!(replayed(&publisher, 0, Some(2)), (vec![0, 1], false));
-            assert_eq!(replayed(&publisher, 2, Some(2)), (vec![2, 3], false));
-            assert_eq!(replayed(&publisher, 3, Some(2)), (vec![3, 4], true));
-            assert_eq!(replayed(&publisher, 4, Some(2)), (vec![4], true));
-            assert_eq!(replayed(&publisher, 5, Some(2)), (vec![], true));
             assert_eq!(
-                replayed(&publisher, 0, Some(5)),
+                replayed(&mut publisher, 0, None),
+                (vec![0, 1, 2, 3, 4], true)
+            );
+            assert_eq!(replayed(&mut publisher, 0, Some(2)), (vec![0, 1], false));
+            assert_eq!(replayed(&mut publisher, 2, Some(2)), (vec![2, 3], false));
+            assert_eq!(replayed(&mut publisher, 3, Some(2)), (vec![3, 4], true));
+            assert_eq!(replayed(&mut publisher, 4, Some(2)), (vec![4], true));
+            assert_eq!(replayed(&mut publisher, 5, Some(2)), (vec![], true));
+            assert_eq!(
+                replayed(&mut publisher, 0, Some(5)),
                 (vec![0, 1, 2, 3, 4], true)
             );
             assert_eq!(
-                replayed(&publisher, 0, Some(8)),
+                replayed(&mut publisher, 0, Some(8)),
                 (vec![0, 1, 2, 3, 4], true)
             );
         }
@@ -3965,7 +4088,7 @@ mod fault_tests {
             .is_empty());
         publisher.restart_at(50);
         assert_eq!(publisher.next_seq(), 50);
-        assert_eq!(replayed(&publisher, 0, None), (vec![], true));
+        assert_eq!(replayed(&mut publisher, 0, None), (vec![], true));
         let next = publisher.released(&published_item(3.0, Place::InTurn, false, false, 1));
         assert_eq!(sent(&next), [50]);
 
@@ -3973,7 +4096,7 @@ mod fault_tests {
         sync_generation((0, 0), &mut publisher, &mut gen);
         assert_eq!(gen, 0);
         assert_eq!(publisher.next_seq(), 51);
-        assert_eq!(replayed(&publisher, 0, None), (vec![50], true));
+        assert_eq!(replayed(&mut publisher, 0, None), (vec![50], true));
     }
 
     #[tokio::test]
