@@ -144,7 +144,6 @@ fn dropping_completed_stream_inside_and_outside_tokio_runtime_skips_abort() {
 fn deadline_release_outside_tokio_runtime_closes_stream_without_panicking() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .start_paused(true)
         .build()
         .unwrap();
 
@@ -154,8 +153,9 @@ fn deadline_release_outside_tokio_runtime_closes_stream_without_panicking() {
         let stream = client
             .generate(generate_request("deadline-no-rt"))
             .await
-            .unwrap()
-            .with_deadline(RequestDeadline::after(Duration::from_millis(10)));
+            .unwrap();
+        tokio::time::pause();
+        let stream = stream.with_deadline(RequestDeadline::after(Duration::from_millis(10)));
         tokio::time::advance(Duration::from_millis(25)).await;
         stream
     });

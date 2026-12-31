@@ -101,8 +101,7 @@ fn validate_manifest_rejects_mismatches_at_every_outside_media_position_for_both
             "managed padded_ids diverged from unpadded_ids outside media spans"
         );
 
-        // First token, last before first span, first/middle/last between spans, first/mid/last tail.
-        for idx in [0, 2, 5, 7, 8, 12, 14, 15] {
+        for idx in [0, 1, 2, 5, 6, 7, 8, 12, 13, 14, 15] {
             let mut mutated = base.clone();
             mutated.padded_ids[idx] += 1;
             assert_eq!(
@@ -125,6 +124,21 @@ fn validate_manifest_rejects_mismatches_at_every_outside_media_position_for_both
         // including two identical XOR deltas inside one chunk (which would cancel under `^=`).
         let long = manifest_with_spans(&binding, 36, &[(19, 20)], use_le);
         assert!(validate_manifest(&long, &binding, limits).is_ok());
+        let mut long_high = long.clone();
+        if use_le {
+            long_high.unpadded_ids_le[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        } else {
+            long_high.unpadded_ids[3] = u32::MAX;
+        }
+        long_high.padded_ids[3] = i64::from(u32::MAX);
+        assert!(validate_manifest(&long_high, &binding, limits).is_ok());
+        long_high.padded_ids[3] = -1;
+        assert_eq!(
+            validate_manifest(&long_high, &binding, limits)
+                .unwrap_err()
+                .message(),
+            "managed padded_ids diverged from unpadded_ids outside media spans"
+        );
         for idx in [0, 7, 8, 15, 18, 21, 28, 29, 35] {
             let mut mutated = long.clone();
             mutated.padded_ids[idx] ^= 1;
@@ -153,15 +167,12 @@ fn validate_manifest_handles_empty_leading_adjacent_and_trailing_spans_for_both_
     let binding = compact_binding();
     let limits = Limits::default();
     for use_le in [false, true] {
-        // Leading empty span (start == 0), adjacent spans (2..=3 right after 0..=1), and empty tail.
         let all_media = manifest_with_spans(&binding, 4, &[(0, 1), (2, 3)], use_le);
         assert!(validate_manifest(&all_media, &binding, limits).is_ok());
 
-        // Single-token manifest covered entirely by one media span.
         let one = manifest_with_spans(&binding, 1, &[(0, 0)], use_le);
         assert!(validate_manifest(&one, &binding, limits).is_ok());
 
-        // Adjacent spans with a single trailing non-media token: mismatch on that tail is caught.
         let mut tail = manifest_with_spans(&binding, 5, &[(0, 1), (2, 3)], use_le);
         assert!(validate_manifest(&tail, &binding, limits).is_ok());
         tail.padded_ids[4] ^= 1;
@@ -221,6 +232,11 @@ fn bench_validate_manifest() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(262_144);
+    assert!(
+        (320..=limits.tokens).contains(&count),
+        "BENCH_TOKENS={count} must be in 320..={}",
+        limits.tokens
+    );
     let iters: usize = std::env::var("BENCH_ITERS")
         .ok()
         .and_then(|v| v.parse().ok())
