@@ -722,12 +722,14 @@ async fn drive_watching<F>(
                 }
             }
             Ok(Err(error)) => {
-                info!(response_id = %id, error = %error, "Background response failed");
+                info!(response_id = %id, code = error["code"].as_str(), "Background response failed");
+                debug!(response_id = %id, %error, "Background response error text");
                 close_retrying(&storage, &id, "failed", Some(error), request_context, watch).await;
             }
             Err(panic) => {
                 let message = panic_message(panic.as_ref());
-                warn!(response_id = %id, panic = %message, "Background response task panicked");
+                warn!(response_id = %id, "Background response task panicked");
+                debug!(response_id = %id, panic = %message, "Background response panic text");
                 let error = json!({
                     "code": "server_error",
                     "message": format!("The response's task panicked: {message}"),

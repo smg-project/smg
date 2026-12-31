@@ -228,9 +228,30 @@ impl Held {
     /// The caller reports the refusal after it lets the `held` lock go.
     #[must_use]
     fn state(&mut self, row: &WorkerRow) -> Option<Refusal> {
-        self.unrank(row.id);
-        self.rank(row.id, &row.facts);
-        self.tables.as_ref()?.member(row)
+        let refusal = self.tables.as_ref().and_then(|tables| tables.member(row));
+        let (address, place) = (dial_address(&row.facts), (row.facts.dp_rank, row.id));
+        let ranked = self.ranks.get(address);
+        // A row stated again in place keeps its place, and with it its rank's events.
+        if !ranked.is_some_and(|rows| rows.contains(&place)) {
+            self.unrank(row.id);
+            self.rank(row.id, &row.facts);
+        }
+        if let (Some(tables), Some(rows)) = (&self.tables, self.ranks.get_mut(address)) {
+            tables.lanes_first(rows);
+        }
+        refusal
+    }
+
+    /// Frees the lane of a row that is stated or ends later: until then a batch goes to a row beside
+    /// it that holds a lane, if one does.
+    fn free_lane(&mut self, id: WorkerId) {
+        let Some(tables) = &self.tables else { return };
+        tables.free_lane(id);
+        let engine = self.objects.get(&id);
+        let engine = engine.map(|(_, laid)| engine_of(laid.object.as_ref()));
+        if let Some(rows) = engine.and_then(|engine| self.ranks.get_mut(engine)) {
+            tables.lanes_first(rows);
+        }
     }
 
     fn rank(&mut self, row: WorkerId, facts: &WorkerFacts) {
@@ -1086,7 +1107,8 @@ impl<G: Generation> Objects<G> {
     }
 
     /// The row of rank `rank` of the engine whose rank 0 row is `row` (`row` itself for rank 0);
-    /// `None` if `row` is no held rank 0 row or no held row has that rank.
+    /// `None` if `row` is no held rank 0 row or no held row has that rank. Of several rows of the
+    /// rank it is the first that has a KV lane, or the first where none has.
     pub fn rank_row(&self, row: WorkerId, rank: u16) -> Option<WorkerId> {
         let held = self.held.read();
         let (_, laid) = held.objects.get(&row)?;
@@ -1214,9 +1236,7 @@ impl<G: Generation> Objects<G> {
             }
             // Ahead of every row that takes a lane: one that finds its index full is not tried again.
             for &id in &vacated {
-                if let Some(tables) = &self.held.write().tables {
-                    tables.free_lane(id);
-                }
+                self.held.write().free_lane(id);
             }
             #[cfg(all(test, feature = "in-process", feature = "follower"))]
             let mut laid_done = 0usize;
@@ -1910,6 +1930,8 @@ impl<G: Generation> Objects<G> {
                     && labels::worker_takes_stripped_refs_side(worker),
                 media_hints: labels::worker_applies_hints(worker),
                 media_detail: labels::worker_takes_item_detail(worker),
+                native_realtime: worker.is_native_realtime_capable()
+                    && *worker.connection_mode() == smg_worker::worker::ConnectionMode::Grpc,
             },
         }
     }

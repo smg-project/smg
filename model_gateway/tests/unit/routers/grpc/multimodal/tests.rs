@@ -11,8 +11,8 @@ use llm_multimodal::{
 
 use super::{
     config_unavailable_response, encoder_budget::ItemOverEncoderBudget, invalid_multimodal_request,
-    processing_failed_message, processing_failed_response, record_decoder_availability,
-    report_jpeg_decoder, trim_on_a_period, Response,
+    loggable_failure, processing_failed_message, processing_failed_response,
+    record_decoder_availability, report_jpeg_decoder, trim_on_a_period, Response,
 };
 use crate::{middleware::test_support::json_of, routers::common::retry::NonRetryable};
 
@@ -476,4 +476,48 @@ async fn the_trimming_role_passes_on_a_period_behind_the_end_of_its_holder() {
         .await
         .is_err());
     assert_eq!(*calls.lock().unwrap(), [30, 60, 90, 130, 160]);
+}
+
+#[tokio::test]
+async fn a_log_shows_a_media_failure_by_its_kind_alone() {
+    let shown = |error: MediaConnectorError| loggable_failure(&anyhow::Error::new(error));
+    let panic = || async {
+        tokio::task::spawn_blocking(|| std::panic::panic_any("quotes the clip"))
+            .await
+            .expect_err("the panic")
+    };
+    let missing = || MediaConnectorError::DecoderUnavailable(std::io::ErrorKind::NotFound.into());
+
+    assert_eq!(
+        shown(missing()).as_deref(),
+        Some("media decoder unavailable: NotFound")
+    );
+    assert_eq!(
+        shown(MediaConnectorError::Blocking(panic().await)).as_deref(),
+        Some("the media decode task failed")
+    );
+    let first = MediaConnectorError::Blocking(panic().await);
+    let both = format!("{first}; {}", missing());
+    assert!(both.contains("quotes the clip"), "{both}");
+    assert_eq!(
+        shown(MediaConnectorError::fallback_failed(
+            first,
+            missing(),
+            both,
+            MediaConnectorError::AudioDecode,
+        ))
+        .as_deref(),
+        Some("I/O error while decoding media: Other")
+    );
+    let url = "https://media.example/?sig=1".to_string();
+    assert_eq!(shown(MediaConnectorError::InvalidUrl(url)), None);
+
+    assert_eq!(
+        loggable_failure(&anyhow::anyhow!("missing placeholder token")).as_deref(),
+        Some("missing placeholder token")
+    );
+    assert_eq!(
+        loggable_failure(&anyhow::Error::new(panic().await)).as_deref(),
+        Some("a task panicked")
+    );
 }

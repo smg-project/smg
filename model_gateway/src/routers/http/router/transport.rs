@@ -96,10 +96,10 @@ impl HttpSelection<Arc<dyn Worker>> {
             }
         }
         match execute_bodyless(selection, handoff, builder).await {
-            Ok(head) => {
-                head.buffer_simple(router.max_payload_size, Some(worker.url()))
-                    .await
-            }
+            Ok(head) => head
+                .buffer_simple(router.max_payload_size, Some(worker.url()))
+                .await
+                .unwrap_or_else(|unread| unread),
             Err(e) => {
                 error!(
                     worker = Endpoint::redacted_str(worker.url()),
@@ -169,6 +169,41 @@ async fn execute_bodyless(
     execute_retryable(first, || reserve_head(replay?, selection)).await
 }
 
+/// Shadow sends are best-effort, but must use the selection's registration
+/// and keep its upload and response alive just like a live HTTP request.
+pub(crate) struct CopyDispatch(HttpSelection<placement::Placed>);
+
+impl CopyDispatch {
+    pub(crate) fn bind(
+        snapshot: &super::ModelWorkerSnapshot,
+        placed: placement::Placed,
+    ) -> Result<Self, &'static str> {
+        super::bind_placement(snapshot, placed)
+            .map(Self)
+            .map_err(|_| "worker_changed")
+    }
+
+    pub(crate) fn placed(&self) -> &placement::Placed {
+        self.0.target()
+    }
+
+    pub(crate) fn prepare(
+        &self,
+        builder: RequestBuilder,
+        body: impl AsRef<[u8]> + Send + 'static,
+    ) -> Result<impl Future<Output = Result<RegularUpstream, reqwest::Error>>, &'static str> {
+        let handoff = self.0.reserve().map_err(|_| "worker_changed")?;
+        let bytes = Bytes::from_owner(AttemptBytes {
+            bytes: body,
+            _permit: handoff.as_ref().map(HttpDispatchHandoff::fork_upload),
+        });
+        let builder = builder
+            .header(CONTENT_LENGTH, bytes.len())
+            .body(reqwest::Body::wrap(Full::new(bytes)));
+        Ok(async move { execute_reserved(Reserved::build(builder, handoff)?, || {}).await })
+    }
+}
+
 pub(super) struct Admitted<'a> {
     selection: &'a HttpSelection<placement::Placed>,
     handoff: Option<HttpDispatchHandoff>,
@@ -186,6 +221,10 @@ impl HttpSelection<placement::Placed> {
 impl<'a> Admitted<'a> {
     pub(super) fn placed(&self) -> &'a placement::Placed {
         self.selection.target()
+    }
+
+    pub(super) fn relay_source(&self, model_id: &str, route: &'static str) -> RelaySource {
+        self.selection.relay_source(model_id, route)
     }
 
     pub(super) fn bind(
@@ -216,41 +255,46 @@ pub(super) struct BoundPost<'a> {
     headers: Option<&'a HeaderMap>,
 }
 
+/// Only a configured shadow needs shared storage before the first send.
+pub(super) enum Rendered {
+    Private(Vec<u8>),
+    Shared(Bytes),
+}
+
 impl BoundPost<'_> {
     pub(super) async fn send_serialized_request(
         self,
         router: &Router,
-        body: Vec<u8>,
+        body: Rendered,
         mode: StreamRelayMode,
-        model_id: &str,
-        route: &'static str,
-        (guard, count): (WorkerLoadGuard, CountAtSend),
+        mut source: RelaySource,
+        (guard, count): (&mut Option<WorkerLoadGuard>, CountAtSend),
     ) -> Response {
-        let selection = self.admitted.selection;
-        let worker = selection.target().worker();
-        let mut times = None;
-        let upstream = match self
-            .send(body, || {
-                WorkerMetrics::record_worker_request(worker.as_ref());
-                count.count();
-                times = AnswerTimes::sent_now(route, mode.hides_first_token);
-            })
-            .await
-        {
+        let worker = self.admitted.placed().worker();
+        let start = || {
+            WorkerMetrics::record_worker_request(worker.as_ref());
+            count.count();
+            source.times = AnswerTimes::sent_now(source.route(), mode.hides_first_token);
+        };
+        let sent = match body {
+            Rendered::Private(bytes) => self.send(bytes, start).await,
+            Rendered::Shared(bytes) => self.send(bytes, start).await,
+        };
+        let upstream = match sent {
             Ok(sent) => sent,
             Err(e) => {
+                source.cool_down_if_disconnected(&e);
+                source.end_mirror("error");
                 error!(worker_url = worker.redacted_url(), cause = %cause(&e), "Failed to send typed request");
                 return convert_reqwest_error(e);
             }
         };
-        let mut source = selection.relay_source(model_id, route);
-        source.times = times;
         upstream.forward(router, mode, source, guard).await
     }
 
     async fn send(
         self,
-        body: Vec<u8>,
+        body: impl AsRef<[u8]> + Into<Bytes> + Send + 'static,
         start: impl FnOnce(),
     ) -> Result<RegularUpstream, reqwest::Error> {
         let Self {
@@ -276,7 +320,7 @@ impl BoundPost<'_> {
             }
             builder
         };
-        let builder = head(body.len());
+        let builder = head(body.as_ref().len());
         start();
         // Only the retry future needs storage for the prepared request across the await.
         let send = {
@@ -363,20 +407,28 @@ fn guarded_reply(
 }
 
 #[derive(Debug)]
-pub(super) struct RegularUpstream {
+pub(crate) struct RegularUpstream {
     response: reqwest::Response,
     drain: Option<HttpDispatchPermit>,
 }
 
 impl RegularUpstream {
-    pub(super) fn status(&self) -> StatusCode {
+    pub(crate) fn status(&self) -> StatusCode {
         self.response.status()
     }
-    pub(super) fn headers(&self) -> &HeaderMap {
+    pub(crate) fn headers(&self) -> &HeaderMap {
         self.response.headers()
     }
 
-    pub(super) async fn buffer_simple(self, limit: usize, worker_url: Option<&str>) -> Response {
+    pub(crate) async fn chunk(&mut self) -> Result<Option<Bytes>, reqwest::Error> {
+        self.response.chunk().await
+    }
+
+    pub(super) async fn buffer_simple(
+        self,
+        limit: usize,
+        worker_url: Option<&str>,
+    ) -> Result<Response, Response> {
         let Self { response, drain } = self;
         let status = response.status();
         let headers = header_utils::preserve_response_headers(response.headers());
@@ -396,9 +448,9 @@ impl RegularUpstream {
                     *answer.headers_mut() = headers;
                     answer
                 }
-                Err(refusal) => refusal,
+                Err(unread) => return Err(at_edge(unread, drain)),
             };
-        at_edge(answer, drain)
+        Ok(at_edge(answer, drain))
     }
 
     pub(super) async fn forward(
@@ -406,7 +458,7 @@ impl RegularUpstream {
         router: &Router,
         mode: StreamRelayMode,
         source: RelaySource,
-        guard: WorkerLoadGuard,
+        guard: &mut Option<WorkerLoadGuard>,
     ) -> Response {
         let Self { response, drain } = self;
         let reply = guarded_reply(response, drain.as_ref().filter(|_| mode.is_stream));

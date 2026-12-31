@@ -4,4 +4,4 @@ spec: spec.yaml
 exit: 1
 contains:
   - "bindings[0].shadow"
-  - "the key `shadow` is written `compare`"
+  - "write this value under `compare`"

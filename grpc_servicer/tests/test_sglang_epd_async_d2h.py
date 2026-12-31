@@ -32,7 +32,7 @@ def _noop(*_a, **_kw):
 class _Tensor:
     def __init__(self, rows, device, on_to=None, rec_err=False, rec_streams=None, **kw):
         raw = isinstance(rows, bytearray)
-        self.rows, self.device = rows if raw else list(rows), device
+        self.rows, self.device = rows if (raw or kw.get("view")) else list(rows), device
         self._on_to, self._rec_err = on_to, rec_err
         self._s, self._e, self._on_copy = kw.get("s", 0), kw.get("e", len(rows)), kw.get("on_copy")
         self._pinned, self.dtype = kw.get("pinned", False), "uint8" if raw else "float16"
@@ -82,13 +82,15 @@ class _Tensor:
         )
 
     def __getitem__(self, sl):
-        s, e = self._s + (sl.start or 0), self._s + (self.nbytes if sl.stop is None else sl.stop)
+        limit = self.nbytes if isinstance(self.rows, bytearray) else len(self.rows)
+        s, e = self._s + (sl.start or 0), self._s + (limit if sl.stop is None else sl.stop)
         return _Tensor(
             self.rows,
             self.device,
             pinned=self._pinned,
             s=s,
             e=e,
+            view=True,
             on_copy=self._on_copy,
             st_nbytes=self._st_nbytes,
             st_ptr=self._st_ptr,
@@ -289,10 +291,10 @@ async def test_dedup_inflight_caps_and_clear_generation_guard(monkeypatch):
     cache = _Cache(max_bytes=16, max_inflight_batches=2)
     try:
         miss1 = _Tensor(
-            [1, 1], dev, lambda t, *_: (to_calls.append(t.rows[:]), entered.set(), release.wait(2))
+            [1], dev, lambda t, *_: (to_calls.append(t.rows[:]), entered.set(), release.wait(2))
         )
-        enc, _ = await _run_miss([k0, k0], miss1, budget=16, cache=cache)
-        assert entered.wait(2.0) and cache.inflight_bytes == 8
+        enc, out1 = await _run_miss([k0, k0], miss1, budget=16, cache=cache)
+        assert out1.rows == [1, 1] and entered.wait(2.0) and cache.inflight_bytes == 8
         await _run_miss([k0, k1, k2], _Tensor([1, 2, 3], dev), budget=16, encoder=enc)
         assert cache.inflight_bytes == 16 and cache.dropped_inserts == 1
         await _run_miss([k3], _Tensor([4], dev), budget=16, encoder=enc)

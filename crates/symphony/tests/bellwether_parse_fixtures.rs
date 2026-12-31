@@ -150,7 +150,12 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     ("ripple-65b-preview", GenerationPrompt::ModelDecides),
     ("ornith-1.5-122b", GenerationPrompt::OpensTheThought),
     ("zaya1-74b-preview", GenerationPrompt::OpensTheThought),
+    (
+        "zaya1-74b-preview-legacy",
+        GenerationPrompt::OpensTheThought,
+    ),
     ("zaya1-8b", GenerationPrompt::OpensTheThought),
+    ("zaya1-8b-legacy", GenerationPrompt::OpensTheThought),
     ("memt-1.0-nano", GenerationPrompt::OpensTheThought),
     ("sage-a1.5", GenerationPrompt::OpensTheThought),
     ("naive-n0.5-flash", GenerationPrompt::ModelWritesTheThought),
@@ -341,6 +346,8 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     ),
     ("llama-xlam-2-8b-fc-r", GenerationPrompt::Plain),
     ("xlam-2-1b-fc-r", GenerationPrompt::Plain),
+    ("xlam-2-3b-fc-r", GenerationPrompt::Plain),
+    ("xlam-2-32b-fc-r", GenerationPrompt::Plain),
     (
         "command-a-reasoning-08-2025",
         GenerationPrompt::ModelDecides,
@@ -565,6 +572,156 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     ("llama-3.3-70b-instruct", GenerationPrompt::Plain),
     ("functiongemma-270m-it", GenerationPrompt::Plain),
     ("beam-1.0-501b-a23b", GenerationPrompt::ModelDecides),
+    ("beam-1.0-501b-a23b-fp8", GenerationPrompt::ModelDecides),
+    ("beam-1.0-501b-a23b-nvfp4", GenerationPrompt::ModelDecides),
+    ("ergo", GenerationPrompt::OpensTheThought),
+    ("a.x-3.1", GenerationPrompt::Plain),
+    ("arcee-supernova-v1", GenerationPrompt::Plain),
+    ("baichuan-m2-32b", GenerationPrompt::ModelDecides),
+    ("cosineverifier-tool-4b", GenerationPrompt::ModelDecides),
+    ("exaone-4.0-32b", GenerationPrompt::OpensTheThoughtWhenAsked),
+    ("fun-audio-chat-8b", GenerationPrompt::ModelDecides),
+    ("game-rl-qwen2.5-vl-7b", GenerationPrompt::Plain),
+    ("granite-4.0-3b-vision", GenerationPrompt::Plain),
+    ("granite-4.0-h-1b", GenerationPrompt::Plain),
+    ("granite-4.0-h-tiny", GenerationPrompt::Plain),
+    ("granite-speech-4.1-2b-plus", GenerationPrompt::Plain),
+    ("granite-vision-4.1-4b", GenerationPrompt::Plain),
+    ("hermes-3-llama-3.1-8b", GenerationPrompt::Plain),
+    ("huatuogpt-3-grader-8b", GenerationPrompt::Plain),
+    ("hy-mt2-30b-a3b", GenerationPrompt::OpensTheThoughtByEffort),
+    (
+        "justrl-ii-base-model",
+        GenerationPrompt::ModelWritesTheThought,
+    ),
+    ("k-exaone-2.0-750b-a37b", GenerationPrompt::OpensTheThought),
+    ("kanana-2-30b-a3b-instruct", GenerationPrompt::ModelDecides),
+    (
+        "kanana-2-30b-a3b-instruct-2601",
+        GenerationPrompt::ModelDecides,
+    ),
+    (
+        "kanana-2-30b-a3b-thinking-2601",
+        GenerationPrompt::AlwaysOpensTheThought,
+    ),
+    ("kanana-2-3b-instruct", GenerationPrompt::Plain),
+    ("kimi-dev-72b", GenerationPrompt::Plain),
+    ("laguna-m.1", GenerationPrompt::MarkerAlone),
+    ("laguna-s-2.1", GenerationPrompt::OpensTheThought),
+    ("laguna-xs-2.1", GenerationPrompt::MarkerAlone),
+    ("ling-1t", GenerationPrompt::ModelDecides),
+    ("ling-2.6-1t", GenerationPrompt::ModelDecides),
+    ("ling-2.6-flash", GenerationPrompt::ModelDecides),
+    ("ling-3.0-flash-fin", GenerationPrompt::OpensTheThought),
+    ("ling-3.0-flash-vl-fp4", GenerationPrompt::OpensTheThought),
+    ("ling-3.0-tiny", GenerationPrompt::OpensTheThought),
+    ("ling-flash-2.0", GenerationPrompt::ModelDecides),
+    ("llava-critic-r1-7b-llama32v", GenerationPrompt::Plain),
+    ("marco-mini-instruct", GenerationPrompt::Plain),
+    ("marco-nano-instruct", GenerationPrompt::Plain),
+    ("mellum2-12b-a2.5b-instruct", GenerationPrompt::Plain),
+    (
+        "mellum2-12b-a2.5b-thinking",
+        GenerationPrompt::ModelWritesTheThought,
+    ),
+    (
+        "mellum2.1-12b-a2.5b-thinking",
+        GenerationPrompt::ModelWritesTheThought,
+    ),
+    ("mimo-embodied-7b", GenerationPrompt::Plain),
+    (
+        "mimo-v2.5-pro-base",
+        GenerationPrompt::ModelWritesTheThought,
+    ),
+    ("mimo-vl-7b-rl-2508", GenerationPrompt::Plain),
+    ("mindlink-32b-0801", GenerationPrompt::Plain),
+    ("mindlink-72b-0801", GenerationPrompt::Plain),
+    ("minicpm-v-4.6", GenerationPrompt::OpensTheThoughtWhenAsked),
+    ("minicpm-v-4.6-thinking", GenerationPrompt::OpensTheThought),
+    ("minimax-m2.1", GenerationPrompt::AlwaysOpensTheThought),
+    ("moss-vl-realtime", GenerationPrompt::Plain),
+    ("moss-vl-realtime-sglang", GenerationPrompt::Plain),
+    ("nanbeige4.1-3b", GenerationPrompt::ModelDecides),
+    (
+        "north-mini-code-1.0",
+        GenerationPrompt::AlwaysOpensTheThought,
+    ),
+    (
+        "nvidia-nemotronlabs-ai-for-media-sports-tennis",
+        GenerationPrompt::OpensTheThought,
+    ),
+    ("olmo-3-7b-instruct-dpo", GenerationPrompt::Plain),
+    ("olmo-3-7b-instruct-sft", GenerationPrompt::Plain),
+    ("olmo-3.1-32b-instruct", GenerationPrompt::Plain),
+    ("olmo-hybrid-instruct-sft-7b", GenerationPrompt::Plain),
+    ("oreal-32b-sft", GenerationPrompt::Plain),
+    ("oreal-7b", GenerationPrompt::Plain),
+    ("oreal-7b-sft", GenerationPrompt::Plain),
+    (
+        "preferred-medrect-32b",
+        GenerationPrompt::ModelWritesTheThought,
+    ),
+    ("qwen-image-bench", GenerationPrompt::OpensTheThought),
+    ("qwen2.5-32b-dialoguereason", GenerationPrompt::Plain),
+    ("qwen2.5-vl-7b-surg-cholect50", GenerationPrompt::Plain),
+    (
+        "qwen3-nemotron-32b-genrm-principle",
+        GenerationPrompt::ModelWritesTheThought,
+    ),
+    ("qwen3-next-moe", GenerationPrompt::ModelDecides),
+    ("ring-2.6-1t", GenerationPrompt::ModelDecides),
+    ("rnj-1-instruct", GenerationPrompt::Plain),
+    ("scijudge-30b", GenerationPrompt::Plain),
+    ("scijudge-30b-2605", GenerationPrompt::Plain),
+    ("sepsisagent-4b", GenerationPrompt::Plain),
+    ("shieldvlm-7b-qwen", GenerationPrompt::Plain),
+    ("singguard-0.8b", GenerationPrompt::OpensTheThoughtWhenAsked),
+    ("singguard-2b", GenerationPrompt::Plain),
+    ("singguard-4b", GenerationPrompt::Plain),
+    (
+        "stage2-umt-qwen2-5-7b-1m-tome16-mlp",
+        GenerationPrompt::Plain,
+    ),
+    ("tcandon-router", GenerationPrompt::Plain),
+    ("tiny-qwen3-moe-2.8b-0.7b", GenerationPrompt::Plain),
+    ("tiny-qwen35-1.8b-a0.8b", GenerationPrompt::OpensTheThought),
+    ("tmax-4b", GenerationPrompt::OpensTheThought),
+    ("tmax-8b", GenerationPrompt::ModelWritesTheThought),
+    ("tmax-9b", GenerationPrompt::OpensTheThought),
+    ("tmax-sft-8b", GenerationPrompt::ModelWritesTheThought),
+    ("trinity-large-preview", GenerationPrompt::Plain),
+    (
+        "trinity-large-thinking",
+        GenerationPrompt::AlwaysOpensTheThought,
+    ),
+    ("trinity-nano-preview", GenerationPrompt::Plain),
+    ("ui-venus-2-9b", GenerationPrompt::OpensTheThought),
+    (
+        "ultravox-v0-7-glm-4-6",
+        GenerationPrompt::ModelWritesTheThought,
+    ),
+    ("virtuoso-large", GenerationPrompt::Plain),
+    ("virtuoso-medium-v2", GenerationPrompt::Plain),
+    ("virtuoso-small-v2", GenerationPrompt::Plain),
+];
+
+const TABLES_WITHOUT_A_SLUG: &[(Table, &str)] = &[
+    (
+        Table::Steptml,
+        "bellwether has render fixtures for step3 and no parse sets",
+    ),
+    (
+        Table::GptOss,
+        "no group in the registry and no parse sets in bellwether",
+    ),
+    (
+        Table::Kimi,
+        "no group in the registry and no parse sets in bellwether",
+    ),
+    (
+        Table::Sarashina,
+        "no group in the registry and no parse sets in bellwether",
+    ),
 ];
 
 trait Recorded: Copy {
@@ -591,6 +748,7 @@ impl Recorded for Table {
             Self::Command => ("<|START_THINKING|>", "<|END_THINKING|>"),
             Self::MistralV13 => ("[THINK]", "[/THINK]"),
             Self::Beam => ("<|channel|>analysis<|message|>", "<|end|>"),
+            Self::Ergo => ("<ctrl1>", "<ctrl2>"),
             _ => ("<think>", "</think>"),
         }
     }
@@ -598,7 +756,7 @@ impl Recorded for Table {
     fn respells_arguments(self) -> bool {
         matches!(
             self,
-            Self::Inkling | Self::Inkling2 | Self::Gemma4 | Self::FunctionGemma
+            Self::Inkling | Self::Inkling2 | Self::Gemma4 | Self::FunctionGemma | Self::Ergo
         )
     }
 
@@ -781,6 +939,43 @@ fn every_recorded_model_is_in_the_registry() {
     }
 }
 
+#[test]
+#[expect(
+    clippy::print_stdout,
+    reason = "prints the reached-table count as test diagnostic output"
+)]
+fn every_table_has_a_slug_or_the_reason_it_has_none() {
+    let mut reached = [false; Table::ALL.len()];
+    for (slug, _) in MODELS {
+        if SKIPPED.iter().any(|(skipped, _)| skipped == slug) {
+            continue;
+        }
+        let table =
+            table_for(&model_of(slug)).unwrap_or_else(|| panic!("{slug}: not in the registry"));
+        reached[table as usize] = true;
+    }
+    let mut problems = Vec::new();
+    for table in Table::ALL {
+        let is_reached = reached[table as usize];
+        let is_listed = TABLES_WITHOUT_A_SLUG.iter().any(|(t, _)| *t == table);
+        if !is_reached && !is_listed {
+            problems.push(format!(
+                "{}: reached by no unskipped slug in MODELS and not listed in \
+                 TABLES_WITHOUT_A_SLUG",
+                table.name()
+            ));
+        } else if is_reached && is_listed {
+            problems.push(format!(
+                "{}: listed in TABLES_WITHOUT_A_SLUG but reached by MODELS; remove it",
+                table.name()
+            ));
+        }
+    }
+    let count = reached.iter().filter(|&&hit| hit).count();
+    println!("{count} of {} tables reached by a slug", Table::ALL.len());
+    assert!(problems.is_empty(), "\n{}", problems.join("\n"));
+}
+
 const MEASURED_OPENERS: &[(&str, &str)] = &[
     ("k-exaone-236b-a23b", "<|assistant|>"),
     (
@@ -845,6 +1040,48 @@ const MEASURED_OPENERS: &[(&str, &str)] = &[
         "<|start_header_id|>assistant<|end_header_id|>",
     ),
     ("youtu-parsing-omni", "<|begin_of_text|>assistant\n"),
+    ("a.x-3.1", "<|im_start|><|assistant|>"),
+    (
+        "arcee-supernova-v1",
+        "<|start_header_id|>assistant<|end_header_id|>",
+    ),
+    ("exaone-4.0-32b", "[|assistant|]"),
+    (
+        "granite-4.0-3b-vision",
+        "<|start_of_role|>assistant<|end_of_role|>",
+    ),
+    (
+        "granite-4.0-h-1b",
+        "<|start_of_role|>assistant<|end_of_role|>",
+    ),
+    (
+        "granite-4.0-h-tiny",
+        "<|start_of_role|>assistant<|end_of_role|>",
+    ),
+    (
+        "granite-speech-4.1-2b-plus",
+        "<|start_of_role|>assistant<|end_of_role|>",
+    ),
+    (
+        "granite-vision-4.1-4b",
+        "<|start_of_role|>assistant<|end_of_role|>",
+    ),
+    ("k-exaone-2.0-750b-a37b", "<|assistant|>"),
+    ("laguna-m.1", "<assistant>"),
+    ("laguna-s-2.1", "<assistant>"),
+    ("laguna-xs-2.1", "<assistant>"),
+    ("ling-1t", "<role>ASSISTANT</role>"),
+    ("ling-2.6-1t", "<role>ASSISTANT</role>"),
+    ("ling-2.6-flash", "<role>ASSISTANT</role>"),
+    ("ling-flash-2.0", "<role>ASSISTANT</role>"),
+    (
+        "llava-critic-r1-7b-llama32v",
+        "<|start_header_id|>assistant<|end_header_id|>",
+    ),
+    (
+        "rnj-1-instruct",
+        "<|start_header_id|>assistant<|end_header_id|>",
+    ),
 ];
 
 const MEASURED_AFTER: &[(&str, &str)] = &[
@@ -868,6 +1105,8 @@ const MEASURED_AFTER: &[(&str, &str)] = &[
     ("lfm3-vl-2b", ""),
     ("lfm3-omni-2b", ""),
     ("d1-2b", ""),
+    ("nvidia-nemotronlabs-ai-for-media-sports-tennis", "\n"),
+    ("trinity-large-thinking", "\n"),
 ];
 
 #[test]
@@ -1512,6 +1751,32 @@ const REFUSED_PROBES: &[(&str, &str)] = &[
         "nvidia-nemotronlabs-ai-for-media-sports-basketball",
         "parse/content-with-marker-in-code-fence",
     ),
+    (
+        "kanana-2-30b-a3b-thinking-2601",
+        "parse/content-with-marker-in-code-fence",
+    ),
+    (
+        "mellum2.1-12b-a2.5b-thinking",
+        "parse/content-with-marker-in-code-fence",
+    ),
+    (
+        "nvidia-nemotronlabs-ai-for-media-sports-tennis",
+        "parse/content-with-marker-in-code-fence",
+    ),
+    ("tmax-4b", "parse/content-with-marker-in-code-fence"),
+    ("tmax-8b", "parse/content-with-marker-in-code-fence"),
+    ("tmax-9b", "parse/content-with-marker-in-code-fence"),
+    ("tmax-sft-8b", "parse/content-with-marker-in-code-fence"),
+    (
+        "trinity-large-thinking",
+        "parse/content-with-marker-in-code-fence",
+    ),
+    ("ui-venus-2-9b", "parse/content-with-marker-in-code-fence"),
+    (
+        "nvidia-nemotronlabs-ai-for-media-sports-tennis",
+        "parse/reasoning-with-marker-text",
+    ),
+    ("ultravox-v0-7-glm-4-6", "parse/reasoning-with-marker-text"),
 ];
 
 const REASONING_PROBE: KnownDifference = KnownDifference {

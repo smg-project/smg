@@ -102,7 +102,7 @@ router:
   mesh:
     enabled: false
     port: 39527               # mesh gossip port
-    # peerUrls: []            # ip:port entries, one flag each; a hostname is refused
+    # peerUrls: []            # ip:port or host:port entries, one flag each
     # Without peerUrls the routers find each other among the release's router
     # pods through the Kubernetes API, which the gateway runs only inside
     # Kubernetes discovery; with the file, slurm or consul discovery
@@ -737,7 +737,8 @@ auth:
 # History / Storage Backend
 # =============================================================================
 history:
-  # -- Backend type: none, memory, postgres, redis, oracle
+  # -- Backend type: none, memory, postgres, redis, oracle. With none, the
+  #    Messages route keeps no message threads either
   backend: memory
 
   postgres:

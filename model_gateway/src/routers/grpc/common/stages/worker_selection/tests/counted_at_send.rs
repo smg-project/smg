@@ -7,7 +7,9 @@ use smg_worker::test_support::RefusedAddress;
 use super::*;
 use crate::routers::{
     common::{
-        attempt_ledger::AttemptLedger, placement::tests::engine_on, prefill_load::PrefillAhead,
+        attempt_ledger::AttemptLedger,
+        placement::tests::{engine_on, engine_registry},
+        prefill_load::PrefillAhead,
     },
     grpc::{
         common::stages::{
@@ -100,7 +102,7 @@ impl Pair {
         ] {
             registry.register(worker(url, side)).unwrap();
         }
-        let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        let policies = Arc::new(engine_registry());
         let document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
         engine_on(&policies, AppliedSpec::validate(&document).expect("valid"));
         let admission = Arc::new(PrefillAdmission::new(1, 1, Duration::from_secs(5)));
@@ -374,7 +376,10 @@ async fn a_zmq_encode_frame_the_adapter_refuses_counts_nothing() {
     };
     let count = single.workers.take_count();
     let sent = send_tokenspeed_encode_frame(&encoder, &rendezvous, Default::default(), count);
-    let refused = sent.await.expect_err("the adapter refuses the frame");
+    let refused = sent
+        .await
+        .expect_err("the adapter refuses the frame")
+        .to_string();
     assert!(refused.contains("encode request to"), "{refused}");
     assert_eq!(counted(&single.stage), 0);
     single.keeper.stop().await;
@@ -745,8 +750,6 @@ fn policies_keeping_no_encoder() -> PolicyRegistry {
         stages::StageRegistry,
     };
 
-    use crate::config::types::RoutingKeyOverrideConfig;
-
     #[derive(Debug)]
     struct KeepsNone;
 
@@ -771,10 +774,7 @@ fn policies_keeping_no_encoder() -> PolicyRegistry {
         .filter
         .push("keeps_none".into());
     let spec = AppliedSpec::validate_in(&document, &stages, &[]);
-    let policies = PolicyRegistry::for_engine(
-        PolicyConfig::RoundRobin,
-        RoutingKeyOverrideConfig::default(),
-    );
+    let policies = engine_registry();
     engine_on(&policies, spec.expect("the stages hold the filter"));
     policies
 }

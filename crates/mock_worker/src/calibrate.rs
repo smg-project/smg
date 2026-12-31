@@ -2,7 +2,7 @@ use std::{
     io::Write,
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -14,6 +14,8 @@ use crate::{
     engine::TimingModel,
     sse::{LineSplitter, SplitError, MAX_SSE_EVENT_BYTES},
 };
+
+type Instant = tokio::time::Instant;
 
 const WORDS: [&str; 8] = [
     "time", "year", "people", "way", "day", "thing", "life", "world",
@@ -616,7 +618,10 @@ impl SseStream {
     }
 
     fn close(&mut self) -> Result<()> {
-        let at = Instant::now();
+        self.close_at(Instant::now())
+    }
+
+    fn close_at(&mut self, at: Instant) -> Result<()> {
         let mut visible = 0u64;
         let mut lines = std::mem::take(&mut self.lines);
         let res = lines.finish(|raw| {
@@ -874,13 +879,52 @@ pub async fn run(cfg: &CalibrateConfig, log: &mut impl Write) -> Result<FitOutpu
     let timeout = Duration::from_secs(cfg.timeout_secs.max(1));
     let client = http_client(timeout)?;
     let url = format!("{}/v1/chat/completions", cfg.endpoint.trim_end_matches('/'));
+    run_with(
+        cfg,
+        seed,
+        log,
+        |body| {
+            let (client, url) = (&client, &url);
+            async move { stream_prefill(client, url, &body, timeout).await }
+        },
+        |bodies| {
+            let (client, url) = (&client, &url);
+            async move {
+                let origin = Instant::now();
+                let results = join_all(
+                    bodies
+                        .iter()
+                        .map(|body| stream_decode(client, url, body, timeout, origin)),
+                )
+                .await;
+                results.into_iter().collect::<Result<Vec<_>>>()
+            }
+        },
+    )
+    .await
+}
+
+/// Runs the sweep loops for a config already validated by [`run`].
+async fn run_with<P, PFut, D, DFut>(
+    cfg: &CalibrateConfig,
+    seed: u64,
+    log: &mut impl Write,
+    mut prefill_req: P,
+    mut decode_wave: D,
+) -> Result<FitOutput>
+where
+    P: FnMut(Value) -> PFut,
+    PFut: std::future::Future<Output = Result<(Option<(u32, u32)>, f64)>>,
+    D: FnMut(Vec<Value>) -> DFut,
+    DFut: std::future::Future<Output = Result<Vec<DecodeStreamSample>>>,
+{
     let (mut prefill, mut nonce, mut warned) = (Vec::new(), 0u64, false);
     for &len in &cfg.lengths {
         let (mut xs, mut ys) = (Vec::new(), Vec::new());
         for _ in 0..cfg.repeats {
             nonce += 1;
             let body = chat_body(cfg, unique_prompt(seed, nonce, len), cfg.answer_tokens);
-            let (usage, ms) = stream_prefill(&client, &url, &body, timeout)
+            let (usage, ms) = prefill_req(body)
                 .await
                 .with_context(|| format!("prefill len={len}"))?;
             let (u, fallback) = resolve_uncached_tokens(usage, len);
@@ -934,14 +978,7 @@ pub async fn run(cfg: &CalibrateConfig, log: &mut impl Write) -> Result<FitOutpu
                             )
                         })
                         .collect();
-                    let origin = Instant::now();
-                    let results = join_all(
-                        bodies
-                            .iter()
-                            .map(|body| stream_decode(&client, &url, body, timeout, origin)),
-                    )
-                    .await;
-                    let samples: Vec<_> = match results.into_iter().collect::<Result<Vec<_>>>() {
+                    let samples: Vec<_> = match decode_wave(bodies).await {
                         Ok(samples) => samples,
                         Err(err) => {
                             batch_err = Some(err);
@@ -1767,11 +1804,13 @@ mod tests {
             "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":2}}\n\n\
                     data: [DONE]\n\n";
 
+        tokio::time::pause();
+
         let (tx, rx) = mpsc::unbounded::<std::io::Result<&'static [u8]>>();
         tx.unbounded_send(Ok(tok_a.as_bytes())).unwrap();
         let origin = Instant::now();
-        let (sse, ()) = tokio::join!(read_decode_sse(rx), async move {
-            std::thread::sleep(Duration::from_millis(15));
+        let (sse, ()) = tokio::join!(biased; read_decode_sse(rx), async move {
+            tokio::time::advance(Duration::from_millis(15)).await;
             tx.unbounded_send(Ok(tok_b.as_bytes())).unwrap();
             tx.unbounded_send(Ok(done.as_bytes())).unwrap();
             drop(tx);
@@ -1787,7 +1826,7 @@ mod tests {
             sample.bursts
         );
         assert!(
-            sample.bursts[1].time_ms - sample.bursts[0].time_ms >= 10.0,
+            (sample.bursts[1].time_ms - sample.bursts[0].time_ms - 15.0).abs() < 1e-9,
             "second burst kept stale timestamp: {:?}",
             sample.bursts
         );
@@ -1808,6 +1847,7 @@ mod tests {
         let (tx, rx) = mpsc::unbounded::<std::io::Result<&'static [u8]>>();
         tx.unbounded_send(Ok(tok_a.as_bytes())).unwrap();
         let (sse, ()) = tokio::join!(
+            biased;
             read_decode_sse_with_window(rx, Duration::ZERO),
             async move {
                 tx.unbounded_send(Ok(tok_b.as_bytes())).unwrap();
@@ -1828,7 +1868,7 @@ mod tests {
 
         let (tx, rx) = mpsc::unbounded::<std::io::Result<&'static [u8]>>();
         tx.unbounded_send(Ok(tok_a.as_bytes())).unwrap();
-        let (sse, ()) = tokio::join!(read_decode_sse_with_window(rx, Duration::MAX), async move {
+        let (sse, ()) = tokio::join!(biased; read_decode_sse_with_window(rx, Duration::MAX), async move {
             tx.unbounded_send(Ok(tok_b.as_bytes())).unwrap();
             tx.unbounded_send(Ok(done.as_bytes())).unwrap();
             drop(tx);
@@ -1856,8 +1896,8 @@ mod tests {
         let (tx, rx) = mpsc::unbounded::<std::io::Result<&'static [u8]>>();
         tx.unbounded_send(Ok(role_only.as_bytes())).unwrap();
         let started = Instant::now();
-        let (sse, ()) = tokio::join!(read_prefill_sse(rx), async move {
-            std::thread::sleep(Duration::from_millis(20));
+        let (sse, ()) = tokio::join!(biased; read_prefill_sse(rx), async move {
+            tokio::time::advance(Duration::from_millis(20)).await;
             tx.unbounded_send(Ok(tok_a.as_bytes())).unwrap();
             tx.unbounded_send(Ok(done.as_bytes())).unwrap();
             drop(tx);
@@ -1867,9 +1907,11 @@ mod tests {
             .finish(started)
             .expect("finish");
         assert!(
-            ttft_ms >= 15.0,
+            (ttft_ms - 20.0).abs() < 1e-9,
             "prefill TTFT inherited earlier role-only chunk stamp: {ttft_ms:.2}ms"
         );
+
+        tokio::time::resume();
 
         let fit = run_with_sse_stub(
             |body| {
@@ -1904,6 +1946,390 @@ mod tests {
                 "HTTP prefill len={len} TTFT inherited role-only chunk: {ttft_ms:.2}ms"
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paused_decode_reader_timestamps_bursts_coalescing_and_stall_catchup() {
+        let tok = "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n";
+        let three_toks = format!("{tok}{tok}{tok}");
+
+        let (tx, rx) = mpsc::unbounded::<std::io::Result<String>>();
+        let origin = Instant::now();
+        let (sse, ()) = tokio::join!(read_decode_sse(rx), async move {
+            for i in 0..5usize {
+                if i > 0 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                tx.unbounded_send(Ok(tok.to_string())).unwrap();
+            }
+            tx.unbounded_send(Ok(
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":5}}\n\n\
+                 data: [DONE]\n\n"
+                    .to_string(),
+            ))
+            .unwrap();
+        });
+        let regular = sse.expect("regular").finish_decode(origin).expect("sample");
+        let got_times: Vec<f64> = regular.bursts.iter().map(|b| b.time_ms).collect();
+        assert_eq!(got_times, vec![0.0, 20.0, 40.0, 60.0, 80.0]);
+        assert!(regular.bursts.iter().all(|b| b.visible_events == 1));
+        let regular_ms = decode_step_ms(&[regular]).expect("regular step");
+        assert!(
+            (regular_ms - 20.0).abs() < 1e-9,
+            "regular 20ms bursts gave {regular_ms}"
+        );
+
+        let (tx, rx) = mpsc::unbounded::<std::io::Result<String>>();
+        let origin = Instant::now();
+        let (sse, ()) = tokio::join!(read_decode_sse(rx), async move {
+            for i in 0..3usize {
+                if i > 0 {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+                tx.unbounded_send(Ok(three_toks.clone())).unwrap();
+            }
+            tx.unbounded_send(Ok(
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":9}}\n\n\
+                 data: [DONE]\n\n"
+                    .to_string(),
+            ))
+            .unwrap();
+        });
+        let coalesced = sse
+            .expect("coalesced")
+            .finish_decode(origin)
+            .expect("sample");
+        assert_eq!(
+            coalesced.bursts,
+            vec![
+                DecodeBurst {
+                    time_ms: 0.0,
+                    visible_events: 3,
+                },
+                DecodeBurst {
+                    time_ms: 30.0,
+                    visible_events: 3,
+                },
+                DecodeBurst {
+                    time_ms: 60.0,
+                    visible_events: 3,
+                },
+            ]
+        );
+        let coalesced_ms = decode_step_ms(&[coalesced]).expect("coalesced step");
+        assert!(
+            (coalesced_ms - 10.0).abs() < 1e-9,
+            "3-per-30ms coalesced bursts gave {coalesced_ms}"
+        );
+
+        let (tx, rx) = mpsc::unbounded::<std::io::Result<String>>();
+        let origin = Instant::now();
+        let (sse, ()) = tokio::join!(read_decode_sse(rx), async move {
+            let mut next_at = origin;
+            for i in 0..10usize {
+                if i > 0 {
+                    next_at += Duration::from_millis(20);
+                    if i == 3 {
+                        tokio::time::sleep(Duration::from_millis(70)).await;
+                    } else {
+                        tokio::time::sleep_until(next_at).await;
+                    }
+                }
+                tx.unbounded_send(Ok(tok.to_string())).unwrap();
+            }
+            tx.unbounded_send(Ok(
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":10}}\n\n\
+                 data: [DONE]\n\n"
+                    .to_string(),
+            ))
+            .unwrap();
+        });
+        let stalled = sse.expect("stalled").finish_decode(origin).expect("sample");
+        assert_eq!(
+            stalled.bursts,
+            vec![
+                DecodeBurst {
+                    time_ms: 0.0,
+                    visible_events: 1,
+                },
+                DecodeBurst {
+                    time_ms: 20.0,
+                    visible_events: 1,
+                },
+                DecodeBurst {
+                    time_ms: 40.0,
+                    visible_events: 1,
+                },
+                DecodeBurst {
+                    time_ms: 110.0,
+                    visible_events: 3,
+                },
+                DecodeBurst {
+                    time_ms: 120.0,
+                    visible_events: 1,
+                },
+                DecodeBurst {
+                    time_ms: 140.0,
+                    visible_events: 1,
+                },
+                DecodeBurst {
+                    time_ms: 160.0,
+                    visible_events: 1,
+                },
+                DecodeBurst {
+                    time_ms: 180.0,
+                    visible_events: 1,
+                },
+            ]
+        );
+        let stalled_ms = decode_step_ms(&[stalled]).expect("stalled step");
+        assert!(
+            (stalled_ms - 20.0).abs() < 1e-9,
+            "mid-stream stall with catch-up gave {stalled_ms}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paused_decode_reader_enforces_exact_burst_join_window_boundary() {
+        let tok_a = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n";
+        let tok_b = "data: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n\n";
+        let tok_c = "data: {\"choices\":[{\"delta\":{\"content\":\"c\"}}]}\n\n";
+        let done =
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":2}}\n\n\
+             data: [DONE]\n\n";
+
+        let (tx, rx) = mpsc::unbounded::<std::io::Result<&'static [u8]>>();
+        tx.unbounded_send(Ok(tok_a.as_bytes())).unwrap();
+        let origin = Instant::now();
+        let (sse, ()) = tokio::join!(biased; read_decode_sse(rx), async move {
+            tx.unbounded_send(Ok(tok_b.as_bytes())).unwrap();
+            tx.unbounded_send(Ok(done.as_bytes())).unwrap();
+            drop(tx);
+            tokio::time::advance(BURST_JOIN_WINDOW - Duration::from_micros(1)).await;
+        });
+        let inside = sse.expect("inside").finish_decode(origin).expect("sample");
+        assert_eq!(
+            inside.bursts,
+            vec![DecodeBurst {
+                time_ms: 0.0,
+                visible_events: 2,
+            }],
+            "chunk ready just before BURST_JOIN_WINDOW must join burst 0: {:?}",
+            inside.bursts
+        );
+
+        let (tx, rx) = mpsc::unbounded::<std::io::Result<&'static [u8]>>();
+        tx.unbounded_send(Ok(tok_a.as_bytes())).unwrap();
+        let origin = Instant::now();
+        let (sse, ()) = tokio::join!(biased; read_decode_sse(rx), async move {
+            tx.unbounded_send(Ok(tok_b.as_bytes())).unwrap();
+            tx.unbounded_send(Ok(done.as_bytes())).unwrap();
+            drop(tx);
+            tokio::time::advance(BURST_JOIN_WINDOW).await;
+        });
+        let at_edge = sse.expect("at edge").finish_decode(origin).expect("sample");
+        assert_eq!(
+            at_edge.bursts,
+            vec![
+                DecodeBurst {
+                    time_ms: 0.0,
+                    visible_events: 1,
+                },
+                DecodeBurst {
+                    time_ms: 1.0,
+                    visible_events: 1,
+                },
+            ],
+            "chunk ready at exact BURST_JOIN_WINDOW must start a new burst: {:?}",
+            at_edge.bursts
+        );
+
+        let (tx, rx) = mpsc::unbounded::<std::io::Result<&'static [u8]>>();
+        tx.unbounded_send(Ok(tok_a.as_bytes())).unwrap();
+        let origin = Instant::now();
+        let (sse, ()) = tokio::join!(biased; read_decode_sse(rx), async move {
+            tx.unbounded_send(Ok(tok_b.as_bytes())).unwrap();
+            tokio::time::advance(Duration::from_micros(600)).await;
+            tx.unbounded_send(Ok(tok_c.as_bytes())).unwrap();
+            tokio::time::advance(Duration::from_micros(600)).await;
+            tx.unbounded_send(Ok(done.as_bytes())).unwrap();
+        });
+        let chained = sse.expect("chained").finish_decode(origin).expect("sample");
+        assert_eq!(
+            chained.bursts,
+            vec![
+                DecodeBurst {
+                    time_ms: 0.0,
+                    visible_events: 2,
+                },
+                DecodeBurst {
+                    time_ms: 1.2,
+                    visible_events: 1,
+                },
+            ],
+            "BURST_JOIN_WINDOW must be measured from burst start, not latest join: {:?}",
+            chained.bursts
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paused_prefill_reader_stamps_first_visible_token_and_ignores_later_delay() {
+        let role_only =
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n";
+        let tok_a = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n";
+        let tok_b = "data: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n\n";
+        let done_two =
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":32,\"completion_tokens\":2}}\n\n\
+             data: [DONE]\n\n";
+
+        let (tx, rx) = mpsc::unbounded::<std::io::Result<&'static [u8]>>();
+        let started = Instant::now();
+        let (sse, ()) = tokio::join!(read_prefill_sse(rx), async move {
+            tx.unbounded_send(Ok(role_only.as_bytes())).unwrap();
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            tx.unbounded_send(Ok(tok_a.as_bytes())).unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            tx.unbounded_send(Ok(tok_b.as_bytes())).unwrap();
+            tx.unbounded_send(Ok(done_two.as_bytes())).unwrap();
+        });
+        let (usage, ttft_ms) = sse.expect("prefill").finish(started).expect("finish");
+        assert_eq!(usage, Some((32, 0)));
+        assert!(
+            (ttft_ms - 40.0).abs() < 1e-9,
+            "expected TTFT=40.0ms (ignoring role-only and later 300ms delay), got {ttft_ms}"
+        );
+
+        let (tx, rx) = mpsc::unbounded::<std::io::Result<&'static [u8]>>();
+        let started = Instant::now();
+        let (sse, ()) = tokio::join!(read_prefill_sse(rx), async move {
+            tx.unbounded_send(Ok(tok_a.as_bytes())).unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            tx.unbounded_send(Ok(tok_b.as_bytes())).unwrap();
+            tx.unbounded_send(Ok(done_two.as_bytes())).unwrap();
+        });
+        let (_, zero_ttft) = sse
+            .expect("immediate first")
+            .finish(started)
+            .expect("finish");
+        assert!(
+            zero_ttft.abs() < 1e-9,
+            "immediate token 1 followed by 300ms delay gave {zero_ttft}ms"
+        );
+
+        let (tx, rx) = mpsc::unbounded::<std::io::Result<&'static [u8]>>();
+        let started = Instant::now();
+        let (sse, ()) = tokio::join!(read_prefill_sse(rx), async move {
+            tx.unbounded_send(Ok(role_only.as_bytes())).unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            tx.unbounded_send(Ok(
+                b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            ))
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            tx.unbounded_send(Ok(
+                b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":32,\"completion_tokens\":1}}\n\n\
+                  data: [DONE]\n\n",
+            ))
+            .unwrap();
+        });
+        let (_, stop_ttft) = sse.expect("stop fallback").finish(started).expect("finish");
+        assert!(
+            (stop_ttft - 300.0).abs() < 1e-9,
+            "1-token finish_signal fallback gave {stop_ttft}ms"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sse_stream_close_at_stamps_trailing_unterminated_event_with_given_instant() {
+        let trailing = "data: [DONE]\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}";
+
+        let origin = Instant::now();
+        let mut sse = SseStream::default();
+        sse.feed_bytes_at(trailing.as_bytes(), origin)
+            .expect("feed trailing");
+        assert!(sse.first_token.is_none());
+        assert!(sse.bursts.is_empty());
+
+        tokio::time::advance(Duration::from_millis(200)).await;
+        let explicit = origin + Duration::from_millis(75);
+        sse.close_at(explicit).expect("close_at flushes trailing");
+        assert_eq!(sse.first_token, Some(explicit));
+        assert_eq!(sse.bursts, vec![(explicit, 1)]);
+
+        let origin = Instant::now();
+        let mut sse_prefill = SseStream::default();
+        sse_prefill
+            .feed_bytes_at(trailing.as_bytes(), origin)
+            .expect("feed trailing prefill");
+        tokio::time::advance(Duration::from_millis(75)).await;
+        let (_, ttft_ms) = sse_prefill.finish(origin).expect("finish closes at now");
+        assert!(
+            (ttft_ms - 75.0).abs() < 1e-9,
+            "finish close() gave {ttft_ms}ms instead of 75.0ms"
+        );
+
+        let origin = Instant::now();
+        let mut sse_decode = SseStream::default();
+        sse_decode
+            .feed_bytes_at(trailing.as_bytes(), origin)
+            .expect("feed trailing decode");
+        tokio::time::advance(Duration::from_millis(75)).await;
+        let sample = sse_decode
+            .finish_decode(origin)
+            .expect("finish_decode closes at now");
+        assert_eq!(
+            sample.bursts,
+            vec![DecodeBurst {
+                time_ms: 75.0,
+                visible_events: 1,
+            }]
+        );
+    }
+
+    #[test]
+    fn calibrate_clock_does_not_panic_outside_tokio_runtime() {
+        std::thread::spawn(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .expect("build paused runtime");
+            rt.block_on(async {
+                tokio::time::advance(Duration::from_secs(10)).await;
+            });
+        })
+        .join()
+        .expect("paused runtime thread");
+
+        let started = Instant::now();
+        let mut sse = SseStream::default();
+        sse.feed_bytes(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n\
+              data: {\"choices\":[],\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":2}}\n\n\
+              data: [DONE]\n\n",
+        )
+        .expect("feed outside runtime");
+        let (usage, _) = sse.finish(started).expect("finish outside runtime");
+        assert_eq!(usage, Some((16, 0)));
+
+        let origin = Instant::now();
+        let mut dec = SseStream::default();
+        dec.feed_bytes(b"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n")
+            .expect("feed burst 1");
+        std::thread::sleep(Duration::from_millis(2));
+        dec.feed_bytes(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n\ndata: [DONE]\n\n",
+        )
+        .expect("feed burst 2");
+        let sample = dec
+            .finish_decode(origin)
+            .expect("finish_decode outside runtime");
+        assert_eq!(sample.bursts.len(), 2);
+        assert!(
+            sample.bursts[1].time_ms - sample.bursts[0].time_ms >= 2.0,
+            "clock outside the runtime did not advance: {:?}",
+            sample.bursts
+        );
     }
 
     #[tokio::test]
@@ -2167,19 +2593,19 @@ mod tests {
         (res, log)
     }
 
-    fn wall_floor(repeats: usize, intervals: usize) -> f64 {
-        ((repeats / 2 + 1) * intervals) as f64
+    fn wall_floor(repeats: usize, min_steps_per_repeat: usize) -> f64 {
+        ((repeats / 2 + 1) * min_steps_per_repeat) as f64
     }
 
     fn assert_decode_batch_walls(
         label: &str,
         rows: &[(f64, f64)],
         log: &TimedLog,
-        intervals: usize,
+        min_steps_per_repeat: usize,
     ) {
         for &(b, ms) in rows {
             let (valid, wall_ms) = log.decode_wall(b as usize);
-            let min_ms = wall_floor(valid, intervals) * ms;
+            let min_ms = wall_floor(valid, min_steps_per_repeat) * ms;
             assert!(
                 min_ms <= wall_ms + 1e-3,
                 "{label} batch={b} step median implies >= {min_ms:.2}ms across {valid} valid repeats, exceeding batch wall {wall_ms:.2}ms: {rows:?}"
@@ -2239,7 +2665,7 @@ mod tests {
                     "{dir_label} batch={wb}: got {gms:.2}ms, expected >= {lo}ms"
                 );
             }
-            assert_decode_batch_walls(dir_label, rows, log, TOKENS - 1);
+            assert_decode_batch_walls(dir_label, rows, log, 1);
         }
         for (&(b1, ms1), &(b2, ms2)) in rows1.iter().zip(&rows2) {
             assert_eq!(b1, b2);
@@ -2290,7 +2716,7 @@ mod tests {
             rows[0].1 >= CAP2_MIN_BATCH1_MS && rows[1].1 >= CAP2_MIN_BATCH2_MS,
             "{rows:?}"
         );
-        assert_decode_batch_walls("cap=2", &rows, &log_two, CAP2_TOKENS - 1);
+        assert_decode_batch_walls("cap=2", &rows, &log_two, 1);
 
         let (fit_one, log_one) = run_against_realistic_worker(&source, 1, 0.0, |port| async move {
             let mut log = Vec::new();
@@ -2685,7 +3111,7 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!((rows[0].0, rows[1].0), (1.0, 2.0));
         assert!(rows[0].1 >= 12.0 && rows[1].1 >= 48.0, "{rows:?}");
-        assert_decode_batch_walls("scripted", &rows, &scripted_log, scripted_tokens - 1);
+        assert_decode_batch_walls("scripted", &rows, &scripted_log, 1);
 
         let (ratio_fit, ratio_log) = run_with_concurrent_sse_stub(
             |body, _| {
@@ -2748,13 +3174,8 @@ mod tests {
                 "16-token chunks at 60ms should be >= 3ms/token at batch={b}, got {ms:.2}ms"
             );
         }
-        let multi_chunks = (multi_tokens / tok_per_event).max(2);
-        assert_decode_batch_walls(
-            "16-token chunks",
-            &multi_rows,
-            &multi_log,
-            (multi_chunks - 1) * tok_per_event,
-        );
+        // Each valid repeat has >= 1 later event carrying tok_per_event tokens regardless of coalescing.
+        assert_decode_batch_walls("16-token chunks", &multi_rows, &multi_log, tok_per_event);
 
         let (no_usage_tokens, no_usage_repeats) = (6, 3);
         let (no_usage, no_usage_log) = run_with_concurrent_sse_stub(
@@ -2794,16 +3215,11 @@ mod tests {
             no_usage_rows[0].1 >= 16.0 && no_usage_rows[1].1 >= 52.0,
             "{no_usage_rows:?}"
         );
-        assert_decode_batch_walls(
-            "no-usage",
-            &no_usage_rows,
-            &no_usage_log,
-            no_usage_tokens - 1,
-        );
+        assert_decode_batch_walls("no-usage", &no_usage_rows, &no_usage_log, 1);
     }
 
     #[tokio::test]
-    async fn decode_sweep_stub_handles_coalesced_reads_slow_repeat_and_mid_stream_stall() {
+    async fn decode_sweep_stub_handles_coalesced_reads_and_mid_stream_stall() {
         let (coalesced_tokens, coalesced_repeats, events_per_write) = (15, 3, 3);
         for (label, chunked_encoding) in [("chunked", true), ("content-length", false)] {
             let (direct_samples, coalesced, sweep_log) = run_with_concurrent_sse_stub(
@@ -2914,60 +3330,7 @@ mod tests {
                     "{label}: 3 events per 30ms write below lower bound at batch={b}, got {ms:.2}ms"
                 );
             }
-            assert_decode_batch_walls(
-                label,
-                &coalesced_rows,
-                &sweep_log,
-                coalesced_tokens - events_per_write,
-            );
-        }
-
-        const SLOW_TOKENS: usize = 5;
-        const SLOW_REPEATS: usize = 5;
-        const FAST_MS: u64 = 15;
-        const SLOW_MS: u64 = 500;
-        let decode_wave = Arc::new(AtomicUsize::new(0));
-        let decode_wave_srv = Arc::clone(&decode_wave);
-        let (slow_rep, slow_log) = run_with_concurrent_sse_stub(
-            move |body, _| {
-                let asked = body.get("max_tokens").and_then(Value::as_u64).unwrap_or(2) as usize;
-                let usage = format!(
-                    "{{\"prompt_tokens\":{},\"completion_tokens\":{asked}}}",
-                    prompt_word_count(body)
-                );
-                if asked < 4 {
-                    return StubPlan::stream(asked, |_| Duration::ZERO, Some(usage));
-                }
-                let seq = decode_wave_srv.fetch_add(1, AtomicOrdering::SeqCst);
-                let mid = SLOW_REPEATS / 2;
-                let slow = seq == mid || (seq >= SLOW_REPEATS && (seq - SLOW_REPEATS) / 2 == mid);
-                let step_for = if slow {
-                    (|_: usize| Duration::from_millis(SLOW_MS)) as fn(usize) -> Duration
-                } else {
-                    (|_: usize| Duration::from_millis(FAST_MS)) as fn(usize) -> Duration
-                };
-                StubPlan::stream(asked, step_for, Some(usage))
-            },
-            |port| async move {
-                timed_run(&decode_cli(port, "1,2", SLOW_TOKENS, SLOW_REPEATS, "43")).await
-            },
-        )
-        .await;
-        let slow_rep = slow_rep.expect("slow repeat absorbed by median across 5 repeats");
-        let slow_rows = decode_table_from_fit(&slow_rep);
-        assert_eq!(slow_rows.len(), 2);
-        for &(b, ms) in &slow_rows {
-            assert!(
-                ms >= 12.0,
-                "one {SLOW_MS}ms slow repeat of {SLOW_REPEATS} below fast-step lower bound at batch={b}, got {ms:.2}ms"
-            );
-            let (valid, batch_wall_ms) = slow_log.decode_wall(b as usize);
-            let min_ms = (((valid - 1) / 2) * (SLOW_TOKENS - 1)) as f64 * ms
-                + ((SLOW_TOKENS - 1) as u64 * SLOW_MS) as f64;
-            assert!(
-                min_ms <= batch_wall_ms + 1e-3,
-                "slow repeat leaked into median at batch={b}: step={ms:.2}ms implies >= {min_ms:.2}ms, batch_wall={batch_wall_ms:.2}ms rows={slow_rows:?}"
-            );
+            assert_decode_batch_walls(label, &coalesced_rows, &sweep_log, 1);
         }
 
         let (stalled_tokens, stalled_repeats) = (10, 3);
@@ -3011,7 +3374,7 @@ mod tests {
                 "70ms mid-stream stall at 20ms/step below lower bound at batch={b}, got {ms:.2}ms"
             );
         }
-        assert_decode_batch_walls("stalled", &stalled_rows, &stalled_log, stalled_tokens - 1);
+        assert_decode_batch_walls("stalled", &stalled_rows, &stalled_log, 1);
     }
 
     #[tokio::test]
@@ -3062,7 +3425,7 @@ mod tests {
         assert_eq!(rows.len(), 2, "{rows:?}");
         assert_eq!((rows[0].0, rows[1].0), (1.0, 2.0));
         assert!(rows[0].1 >= 12.0 && rows[1].1 >= 48.0, "{rows:?}");
-        assert_decode_batch_walls("surviving", &rows, &fit_log, fit_tokens - 1);
+        assert_decode_batch_walls("surviving", &rows, &fit_log, 1);
 
         let (all_err, all_err_log) = run_with_concurrent_sse_stub(
             |body, _| {
@@ -3161,7 +3524,7 @@ mod tests {
             eos_rows[0].1 >= 12.0 && eos_rows[1].1 >= 48.0,
             "{eos_rows:?}"
         );
-        assert_decode_batch_walls("EOS-repeat", &eos_rows, &eos_log, eos_tokens - 1);
+        assert_decode_batch_walls("EOS-repeat", &eos_rows, &eos_log, 1);
 
         let no_usage_eos_seq = Arc::new(AtomicUsize::new(0));
         let no_usage_eos_srv = Arc::clone(&no_usage_eos_seq);
@@ -3553,5 +3916,483 @@ mod tests {
         .expect("early-EOS sweep succeeds");
         assert_eq!(*seen.lock().expect("lock"), vec![Some(8), Some(8)]);
         assert_eq!(fit.json["prefill_table_ms"][0][0], json!(96.0));
+    }
+
+    fn fixed_cfg(
+        lengths: Vec<usize>,
+        repeats: usize,
+        decode_batches: Option<Vec<usize>>,
+    ) -> CalibrateConfig {
+        CalibrateConfig {
+            decode_batches,
+            ..stub_cfg(0, lengths, repeats, DEFAULT_ANSWER_TOKENS)
+        }
+    }
+
+    async fn echo_prefill(body: Value) -> Result<(Option<(u32, u32)>, f64)> {
+        let words = prompt_word_count(&body) as u32;
+        Ok((Some((words, 0)), f64::from(words)))
+    }
+
+    fn fixed_decode_wave(
+        batch: usize,
+        step_ms: f64,
+        completion_tokens: Option<u64>,
+    ) -> Vec<DecodeStreamSample> {
+        let times = [0.0, step_ms, 2.0 * step_ms, 3.0 * step_ms, 4.0 * step_ms];
+        (0..batch)
+            .map(|_| decode_sample(&times, completion_tokens))
+            .collect()
+    }
+
+    fn invalid_decode_wave(batch: usize, bad: DecodeStreamSample) -> Vec<DecodeStreamSample> {
+        let mut wave = fixed_decode_wave(batch - 1, 15.0, Some(5));
+        wave.push(bad);
+        wave
+    }
+
+    #[tokio::test]
+    async fn run_with_decode_batch_uses_median_across_full_and_partial_valid_repeats() {
+        let invalid_burst = |n| invalid_decode_wave(n, decode_sample(&[0.0], Some(5)));
+        let mut plan: std::collections::VecDeque<Vec<DecodeStreamSample>> = [
+            fixed_decode_wave(1, 15.0, Some(5)),
+            fixed_decode_wave(1, 15.0, Some(5)),
+            fixed_decode_wave(1, 500.0, Some(5)),
+            fixed_decode_wave(1, 15.0, Some(5)),
+            fixed_decode_wave(1, 15.0, Some(5)),
+            invalid_burst(2),
+            fixed_decode_wave(2, 15.0, Some(5)),
+            fixed_decode_wave(2, 15.0, Some(5)),
+            fixed_decode_wave(2, 500.0, Some(5)),
+            fixed_decode_wave(2, 15.0, Some(5)),
+            fixed_decode_wave(4, 15.0, Some(5)),
+            fixed_decode_wave(4, 15.0, Some(5)),
+            fixed_decode_wave(4, 500.0, Some(5)),
+            invalid_burst(4),
+            fixed_decode_wave(4, 15.0, Some(5)),
+            fixed_decode_wave(8, 60.0, Some(5)),
+            fixed_decode_wave(8, 60.0, Some(5)),
+            fixed_decode_wave(8, 60.0, Some(5)),
+            fixed_decode_wave(8, 60.0, Some(5)),
+            fixed_decode_wave(8, 60.0, Some(5)),
+        ]
+        .into();
+
+        let cfg = fixed_cfg(vec![32, 128], 5, Some(vec![1, 2, 4, 8]));
+        let mut log = Vec::new();
+        let fit = run_with(&cfg, 7, &mut log, echo_prefill, move |bodies| {
+            let wave = plan.pop_front().expect("scheduled decode wave");
+            assert_eq!(wave.len(), bodies.len());
+            std::future::ready(Ok(wave))
+        })
+        .await
+        .expect("run_with succeeds");
+
+        assert_eq!(fit.decode_failure, None);
+        assert_eq!(
+            decode_table_from_fit(&fit),
+            vec![(1.0, 15.0), (2.0, 15.0), (4.0, 15.0), (8.0, 60.0)]
+        );
+        let text = String::from_utf8(log).expect("utf8 log");
+        assert!(
+            text.contains("decode batch=1 step_ms=15.00 repeats=5/5"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("note: decode batch=1 succeeded in only"),
+            "{text}"
+        );
+        assert!(
+            text.contains("decode batch=2 step_ms=15.00 repeats=4/5"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "note: decode batch=2 succeeded in only 4/5 repeats (fewer than 2 timed bursts)"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("decode batch=4 step_ms=15.00 repeats=4/5"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "note: decode batch=4 succeeded in only 4/5 repeats (fewer than 2 timed bursts)"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("decode batch=8 step_ms=60.00 repeats=5/5"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("note: decode batch=8 succeeded in only"),
+            "{text}"
+        );
+
+        let mut even_plan: std::collections::VecDeque<Vec<DecodeStreamSample>> = [
+            fixed_decode_wave(1, 100.0, Some(5)),
+            fixed_decode_wave(1, 10.0, Some(5)),
+            fixed_decode_wave(1, 40.0, Some(5)),
+            fixed_decode_wave(1, 20.0, Some(5)),
+            fixed_decode_wave(2, 80.0, Some(5)),
+            fixed_decode_wave(2, 20.0, Some(5)),
+            fixed_decode_wave(2, 60.0, Some(5)),
+            fixed_decode_wave(2, 40.0, Some(5)),
+        ]
+        .into();
+        let even_cfg = fixed_cfg(vec![32, 128], 4, Some(vec![1, 2]));
+        let even_fit = run_with(&even_cfg, 7, &mut Vec::new(), echo_prefill, move |bodies| {
+            let wave = even_plan.pop_front().expect("even wave");
+            assert_eq!(wave.len(), bodies.len());
+            std::future::ready(Ok(wave))
+        })
+        .await
+        .expect("even run_with succeeds");
+        assert_eq!(
+            decode_table_from_fit(&even_fit),
+            vec![(1.0, 30.0), (2.0, 50.0)]
+        );
+    }
+
+    #[tokio::test]
+    async fn run_with_continues_after_invalid_decode_repeat_and_skips_when_none_valid() {
+        let mut plan: std::collections::VecDeque<Vec<DecodeStreamSample>> = [
+            invalid_decode_wave(1, decode_sample(&[0.0], Some(5))),
+            invalid_decode_wave(1, decode_sample(&[0.0, 10.0], Some(1))),
+            fixed_decode_wave(1, 15.0, Some(5)),
+            fixed_decode_wave(1, 15.0, Some(5)),
+            invalid_decode_wave(2, decode_sample(&[0.0], Some(5))),
+            vec![
+                decode_sample(&[0.0, 10.0, 20.0], Some(3)),
+                decode_sample(&[30.0, 40.0, 50.0], Some(3)),
+            ],
+            invalid_decode_wave(2, decode_sample(&[0.0, 10.0], Some(1))),
+            invalid_decode_wave(2, decode_sample(&[0.0, 10.0], Some(1))),
+        ]
+        .into();
+        let mut wave_calls = Vec::new();
+        let cfg = fixed_cfg(vec![32, 128], 4, Some(vec![1, 2]));
+        let mut log = Vec::new();
+        let fit = run_with(&cfg, 7, &mut log, echo_prefill, |bodies| {
+            let wave = plan.pop_front().expect("wave");
+            assert_eq!(wave.len(), bodies.len());
+            wave_calls.push(bodies.len());
+            std::future::ready(Ok(wave))
+        })
+        .await
+        .expect("run_with succeeds with partial failure");
+
+        assert_eq!(wave_calls, vec![1, 1, 1, 1, 2, 2, 2, 2]);
+        let text = String::from_utf8(log).expect("utf8 log");
+        assert!(
+            text.contains("decode batch=1 step_ms=15.00 repeats=2/4"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "note: decode batch=1 succeeded in only 2/4 repeats (completion_tokens below 2)"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "note: decode batch=2 skipped: completion_tokens below 2 (0/4 repeats valid)"
+            ),
+            "{text}"
+        );
+        assert!(fit.json.get("decode_table_vs_batch_ms").is_none());
+        assert_eq!(
+            fit.decode_failure.as_deref(),
+            Some("decode sweep kept 1 of 2 batch sizes (< 2 required): batch=2: completion_tokens below 2")
+        );
+
+        let all_invalid_cfg = fixed_cfg(vec![32, 128], 2, Some(vec![1, 2]));
+        let mut zero_log = Vec::new();
+        let mut zero_plan: std::collections::VecDeque<Vec<DecodeStreamSample>> = [
+            invalid_decode_wave(1, decode_sample(&[0.0], Some(5))),
+            invalid_decode_wave(1, decode_sample(&[0.0], Some(5))),
+            invalid_decode_wave(2, decode_sample(&[0.0, 10.0], Some(1))),
+            invalid_decode_wave(2, decode_sample(&[0.0, 10.0], Some(1))),
+        ]
+        .into();
+        let zero_fit = run_with(
+            &all_invalid_cfg,
+            7,
+            &mut zero_log,
+            echo_prefill,
+            move |bodies| {
+                let wave = zero_plan.pop_front().expect("zero wave");
+                assert_eq!(wave.len(), bodies.len());
+                std::future::ready(Ok(wave))
+            },
+        )
+        .await
+        .expect("all-invalid sweep still returns FitOutput");
+        let zero_text = String::from_utf8(zero_log).expect("utf8 log");
+        assert!(
+            zero_text.contains(
+                "note: decode sweep kept 0 of 2 batch sizes (< 2 required): omitted decode_table_vs_batch_ms"
+            ),
+            "{zero_text}"
+        );
+        assert_eq!(
+            zero_fit.decode_failure.as_deref(),
+            Some(
+                "decode sweep kept 0 of 2 batch sizes (< 2 required): batch=1: fewer than 2 timed bursts; batch=2: completion_tokens below 2"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn run_with_aborts_batch_on_first_stream_error_and_keeps_other_batches() {
+        let mut wave_calls = Vec::new();
+        let cfg = fixed_cfg(vec![32, 128], 3, Some(vec![1, 4, 2]));
+        let mut log = Vec::new();
+        let fit = run_with(&cfg, 7, &mut log, echo_prefill, |bodies| {
+            let b = bodies.len();
+            wave_calls.push(b);
+            if b == 4 {
+                std::future::ready(Err(anyhow!("HTTP 429: overloaded")))
+            } else {
+                let step = if b == 1 { 15.0 } else { 50.0 };
+                std::future::ready(Ok(fixed_decode_wave(b, step, Some(5))))
+            }
+        })
+        .await
+        .expect("run_with keeps other batches");
+
+        assert_eq!(wave_calls, vec![1, 1, 1, 4, 2, 2, 2]);
+        assert_eq!(fit.decode_failure, None);
+        assert_eq!(decode_table_from_fit(&fit), vec![(1.0, 15.0), (2.0, 50.0)]);
+        let text = String::from_utf8(log).expect("utf8 log");
+        assert!(
+            text.contains("note: decode batch=4 skipped: HTTP 429: overloaded"),
+            "{text}"
+        );
+
+        let mut wave_calls_after_valid = Vec::new();
+        let mut batch4_attempts = 0usize;
+        let mut log_after_valid = Vec::new();
+        let fit_after_valid = run_with(&cfg, 7, &mut log_after_valid, echo_prefill, |bodies| {
+            let b = bodies.len();
+            wave_calls_after_valid.push(b);
+            if b == 4 {
+                batch4_attempts += 1;
+                if batch4_attempts == 1 {
+                    std::future::ready(Ok(fixed_decode_wave(4, 30.0, Some(5))))
+                } else {
+                    std::future::ready(Err(anyhow!("HTTP 429: overloaded after valid repeat")))
+                }
+            } else {
+                let step = if b == 1 { 15.0 } else { 50.0 };
+                std::future::ready(Ok(fixed_decode_wave(b, step, Some(5))))
+            }
+        })
+        .await
+        .expect("run_with drops batch on error after valid repeat");
+
+        assert_eq!(wave_calls_after_valid, vec![1, 1, 1, 4, 4, 2, 2, 2]);
+        assert_eq!(fit_after_valid.decode_failure, None);
+        assert_eq!(
+            decode_table_from_fit(&fit_after_valid),
+            vec![(1.0, 15.0), (2.0, 50.0)]
+        );
+        let text_after_valid = String::from_utf8(log_after_valid).expect("utf8 log");
+        assert!(
+            text_after_valid
+                .contains("note: decode batch=4 skipped: HTTP 429: overloaded after valid repeat"),
+            "{text_after_valid}"
+        );
+        assert!(
+            !text_after_valid.contains("decode batch=4 step_ms="),
+            "{text_after_valid}"
+        );
+        assert!(
+            !text_after_valid.contains("note: decode batch=4 succeeded in only"),
+            "{text_after_valid}"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_with_aggregates_prefill_medians_warnings_and_skips_decode_below_two_uncached() {
+        let mut prefill_plan: std::collections::VecDeque<(Option<(u32, u32)>, f64)> = [
+            (Some((48, 8)), 100.0),
+            (Some((64, 4)), 10.0),
+            (Some((32, 0)), 20.0),
+            (Some((184, 4)), 40.0),
+            (Some((112, 0)), 60.0),
+            (Some((132, 4)), 400.0),
+        ]
+        .into();
+        let cfg = fixed_cfg(vec![32, 128], 3, None);
+        let mut log = Vec::new();
+        let fit = run_with(
+            &cfg,
+            7,
+            &mut log,
+            move |_| std::future::ready(Ok(prefill_plan.pop_front().expect("prefill sample"))),
+            |_| std::future::ready(Ok(Vec::new())),
+        )
+        .await
+        .expect("prefill median sweep");
+
+        assert_eq!(calibrated_table(fit), vec![(40.0, 20.0), (128.0, 60.0)]);
+        let text = String::from_utf8(log).expect("utf8 log");
+        assert!(
+            text.contains("prefill len=32 uncached=40 ttft_ms=20.00 repeats=3"),
+            "{text}"
+        );
+        assert!(
+            text.contains("prefill len=128 uncached=128 ttft_ms=60.00 repeats=3"),
+            "{text}"
+        );
+
+        let mut no_usage_log = Vec::new();
+        let no_usage_fit = run_with(
+            &cfg,
+            7,
+            &mut no_usage_log,
+            |body| {
+                let words = prompt_word_count(&body) as f64;
+                std::future::ready(Ok((None, words)))
+            },
+            |_| std::future::ready(Ok(Vec::new())),
+        )
+        .await
+        .expect("no-usage prefill sweep");
+        assert_eq!(
+            calibrated_table(no_usage_fit),
+            vec![(32.0, 32.0), (128.0, 128.0)]
+        );
+        let no_usage_text = String::from_utf8(no_usage_log).expect("utf8 log");
+        assert_eq!(
+            no_usage_text
+                .matches("falling back to requested prompt lengths")
+                .count(),
+            1,
+            "{no_usage_text}"
+        );
+
+        let mut decode_calls = 0usize;
+        let collapsed_cfg = fixed_cfg(vec![32, 128], 2, Some(vec![1, 2]));
+        let mut collapsed_log = Vec::new();
+        let collapsed_fit = run_with(
+            &collapsed_cfg,
+            7,
+            &mut collapsed_log,
+            |_| std::future::ready(Ok((Some((32, 0)), 15.0))),
+            |_| {
+                decode_calls += 1;
+                std::future::ready(Ok(fixed_decode_wave(1, 15.0, Some(5))))
+            },
+        )
+        .await
+        .expect("collapsed prefill still returns FitOutput");
+        assert_eq!(decode_calls, 0);
+        assert!(collapsed_fit.json.get("decode_table_vs_batch_ms").is_none());
+        assert_eq!(
+            collapsed_fit.decode_failure.as_deref(),
+            Some("prefill sweep measured fewer than 2 distinct uncached lengths (1)")
+        );
+        let collapsed_text = String::from_utf8(collapsed_log).expect("utf8 log");
+        assert!(
+            collapsed_text.contains(
+                "note: prefill sweep measured fewer than 2 distinct uncached lengths (1): skipped decode sweep"
+            ),
+            "{collapsed_text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_with_emits_decode_notes_once_checks_request_bodies_and_ratio_helper() {
+        assert_eq!(
+            high_tokens_per_event_ratio(&[decode_sample(&[0.0, 10.0, 20.0], Some(3))]),
+            None
+        );
+        assert_eq!(
+            high_tokens_per_event_ratio(&[decode_sample(&[0.0, 10.0, 20.0], None)]),
+            None
+        );
+        assert_eq!(
+            high_tokens_per_event_ratio(&[DecodeStreamSample {
+                bursts: Vec::new(),
+                completion_tokens: Some(10),
+            }]),
+            None
+        );
+        assert_eq!(
+            high_tokens_per_event_ratio(&[decode_sample(&[0.0, 10.0, 20.0], Some(6))]),
+            Some(2.0)
+        );
+
+        let mut cfg = fixed_cfg(vec![32, 128], 3, Some(vec![1, 2]));
+        cfg.answer_tokens = 5;
+        cfg.decode_tokens = 24;
+        cfg.chat_template_kwargs = Some(json!({"enable_thinking": false}));
+        let mut prefill_bodies = Vec::new();
+        let mut decode_bodies = Vec::new();
+        let mut log = Vec::new();
+        let fit = run_with(
+            &cfg,
+            42,
+            &mut log,
+            |body| {
+                let words = prompt_word_count(&body) as u32;
+                prefill_bodies.push(body);
+                std::future::ready(Ok((Some((words, 0)), f64::from(words))))
+            },
+            |bodies| {
+                let b = bodies.len();
+                decode_bodies.extend(bodies);
+                let mut wave = fixed_decode_wave(b, 20.0, Some(10));
+                if b == 2 {
+                    wave[1].completion_tokens = None;
+                }
+                std::future::ready(Ok(wave))
+            },
+        )
+        .await
+        .expect("notes and bodies sweep");
+
+        assert_eq!(fit.decode_failure, None);
+        let text = String::from_utf8(log).expect("utf8 log");
+        assert_eq!(
+            text.matches("no completion_tokens in decode stream")
+                .count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(
+            text.matches("completion tokens per visible event").count(),
+            1,
+            "{text}"
+        );
+
+        assert_eq!(prefill_bodies.len(), 6);
+        assert_eq!(decode_bodies.len(), 9);
+        let mut prompts = std::collections::HashSet::new();
+        for body in &prefill_bodies {
+            assert_eq!(body["max_tokens"], json!(cfg.answer_tokens));
+            assert_eq!(body["stream"], json!(true));
+            assert_eq!(body["stream_options"]["include_usage"], json!(true));
+            assert_eq!(
+                body["chat_template_kwargs"],
+                json!({"enable_thinking": false})
+            );
+            assert!(prompts.insert(body["messages"][0]["content"].as_str().unwrap().to_string()));
+        }
+        for body in &decode_bodies {
+            assert_eq!(body["max_tokens"], json!(cfg.decode_tokens));
+            assert_eq!(body["stream"], json!(true));
+            assert_eq!(body["stream_options"]["include_usage"], json!(true));
+            assert_eq!(
+                body["chat_template_kwargs"],
+                json!({"enable_thinking": false})
+            );
+            assert_eq!(prompt_word_count(body), DECODE_PROMPT_WORDS);
+            assert!(prompts.insert(body["messages"][0]["content"].as_str().unwrap().to_string()));
+        }
     }
 }

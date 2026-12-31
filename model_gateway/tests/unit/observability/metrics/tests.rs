@@ -28,12 +28,12 @@ use super::{
     *,
 };
 use crate::{
-    config::types::{PolicyConfig, RouterConfig},
+    config::types::RouterConfig,
     policies::PolicyRegistry,
     routers::common::{
         placement::{
             decode_again, select_pair, select_single,
-            tests::{engine_on, one_pair, pairs_of, MODEL},
+            tests::{engine_on, engine_registry, one_pair, pairs_of, MODEL},
             PlacementInputs, Stated,
         },
         snapshot::{RoutingPool, WorkerRegistry},
@@ -95,7 +95,7 @@ impl Shadowing {
         let workers = WorkerRegistry::new();
         let worker = ready_worker("http://h:1", "m");
         workers.register(worker).expect("the worker registers");
-        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let policies = engine_registry();
         policies.set_engine(Box::leak(Box::new(InProcess::new(shadowing_spec()))));
         let engine = policies.engine().expect("the engine that was set");
         Self {
@@ -178,7 +178,7 @@ fn a_pair_bindings_shadow_counts_are_published_by_side() {
         let config = RouterConfig::default();
         let spec = config.hosted_policy(&document, &StageRegistry::builtin());
         let registry = one_pair();
-        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let policies = engine_registry();
         engine_on(&policies, spec.expect("the gateway loads a pair's shadows"));
         let engine = policies.engine().expect("the engine that was set");
 
@@ -298,7 +298,7 @@ impl Faulty {
         }
         let spec = AppliedSpec::validate_in(&document, &stages, &[]);
         let spec = spec.expect("the stages hold the scorer");
-        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let policies = engine_registry();
         policies.set_engine(Box::leak(Box::new(InProcess::new(spec))));
         let engine = policies.engine().expect("the engine that was set");
         engine.set_registry(Arc::new(PanicsAtItsEvents));
@@ -592,6 +592,7 @@ fn first_token_and_per_output_token_families_render_on_their_own_edges() {
     let handle = recorder.handle();
     metrics::with_local_recorder(&recorder, || {
         Metrics::record_streaming_metrics(StreamingMetricsParams {
+            request_id: None,
             router_type: metrics_labels::ROUTER_GRPC,
             backend_type: metrics_labels::BACKEND_REGULAR,
             model_id: "m1",
@@ -667,6 +668,7 @@ fn a_streamed_answer_files_its_first_token_under_its_picks_class() {
         outcome: "deepest_holder",
     };
     let answer = |ttft: Option<Duration>, selection| StreamingMetricsParams {
+        request_id: None,
         router_type: metrics_labels::ROUTER_GRPC,
         backend_type: metrics_labels::BACKEND_REGULAR,
         model_id: "m1",
@@ -716,6 +718,7 @@ fn the_dispatch_wait_renders_on_the_request_duration_edges() {
     let handle = recorder.handle();
     metrics::with_local_recorder(&recorder, || {
         Metrics::record_streaming_metrics(StreamingMetricsParams {
+            request_id: None,
             router_type: metrics_labels::ROUTER_GRPC,
             backend_type: metrics_labels::BACKEND_REGULAR,
             model_id: "m1",
@@ -763,6 +766,7 @@ fn the_dispatch_wait_after_body_renders_on_the_dispatch_wait_edges() {
     let handle = recorder.handle();
     metrics::with_local_recorder(&recorder, || {
         Metrics::record_streaming_metrics(StreamingMetricsParams {
+            request_id: None,
             router_type: metrics_labels::ROUTER_GRPC,
             backend_type: metrics_labels::BACKEND_REGULAR,
             model_id: "m1",
@@ -842,6 +846,10 @@ fn duration_bucket_override_leaves_the_token_timing_families_alone() {
     );
     for (family, edges) in [
         (TIME_TO_FIRST_TOKEN_SECONDS, TIME_TO_FIRST_TOKEN_BUCKETS),
+        (
+            "smg_mirror_first_token_seconds",
+            TIME_TO_FIRST_TOKEN_BUCKETS,
+        ),
         (
             REQUEST_TIME_PER_OUTPUT_TOKEN_SECONDS,
             REQUEST_TIME_PER_OUTPUT_TOKEN_BUCKETS,
@@ -1252,6 +1260,7 @@ fn router_stream_families_name_the_attempt_anchor() {
     let (rendered, ()) = with_test_recorder(|| {
         init_metrics();
         Metrics::record_streaming_metrics(StreamingMetricsParams {
+            request_id: None,
             router_type: metrics_labels::ROUTER_GRPC,
             backend_type: metrics_labels::BACKEND_REGULAR,
             model_id: "m",
@@ -1304,6 +1313,7 @@ fn the_dispatch_wait_help_names_its_clock_its_answers_and_its_sum_with_the_ttft(
     let (rendered, ()) = with_test_recorder(|| {
         init_metrics();
         Metrics::record_streaming_metrics(StreamingMetricsParams {
+            request_id: None,
             router_type: metrics_labels::ROUTER_GRPC,
             backend_type: metrics_labels::BACKEND_REGULAR,
             model_id: "m",
@@ -1343,6 +1353,7 @@ fn the_dispatch_wait_after_body_help_names_what_it_takes_off_and_what_each_famil
     let (rendered, ()) = with_test_recorder(|| {
         init_metrics();
         Metrics::record_streaming_metrics(StreamingMetricsParams {
+            request_id: None,
             router_type: metrics_labels::ROUTER_GRPC,
             backend_type: metrics_labels::BACKEND_REGULAR,
             model_id: "m",
@@ -1384,6 +1395,7 @@ fn the_dispatch_wait_after_body_is_recorded_beside_the_dispatch_wait() {
             ("unstamped", Some(Duration::from_millis(40)), None),
         ] {
             Metrics::record_streaming_metrics(StreamingMetricsParams {
+                request_id: None,
                 router_type: metrics_labels::ROUTER_GRPC,
                 backend_type: metrics_labels::BACKEND_PD,
                 model_id,
@@ -1439,6 +1451,7 @@ fn the_dispatch_wait_after_body_is_recorded_beside_the_dispatch_wait() {
 fn the_dispatch_wait_is_recorded_whenever_an_answer_carries_one() {
     let record = |model_id: &str, ttft: Option<Duration>, dispatch_wait: Option<Duration>| {
         Metrics::record_streaming_metrics(StreamingMetricsParams {
+            request_id: None,
             router_type: metrics_labels::ROUTER_GRPC,
             backend_type: metrics_labels::BACKEND_PD,
             model_id,
@@ -1667,6 +1680,7 @@ fn the_stream_timing_set_renders_the_same_through_kept_handles() {
             (Some(Duration::from_millis(5)), None, 1, Some(7)),
         ] {
             Metrics::record_streaming_metrics(StreamingMetricsParams {
+                request_id: None,
                 router_type: metrics_labels::ROUTER_GRPC,
                 backend_type: metrics_labels::BACKEND_REGULAR,
                 model_id: "m1",
@@ -1682,6 +1696,7 @@ fn the_stream_timing_set_renders_the_same_through_kept_handles() {
             });
         }
         Metrics::record_streaming_metrics(StreamingMetricsParams {
+            request_id: None,
             router_type: metrics_labels::ROUTER_GRPC,
             backend_type: metrics_labels::BACKEND_REGULAR,
             model_id: "m2",
@@ -1760,6 +1775,7 @@ fn a_static_label_at_two_addresses_counts_into_one_series() {
             rounds += 1;
             for (endpoint, model_id) in streams {
                 Metrics::record_streaming_metrics(StreamingMetricsParams {
+                    request_id: None,
                     router_type: "grpc",
                     backend_type: "regular",
                     model_id,
@@ -1821,6 +1837,7 @@ fn the_selection_series_render_the_same_through_kept_handles() {
             [("m1", deepest, 40), ("m1", deepest, 60), ("m2", miss, 90)]
         {
             Metrics::record_streaming_metrics(StreamingMetricsParams {
+                request_id: None,
                 router_type: metrics_labels::ROUTER_GRPC,
                 backend_type: metrics_labels::BACKEND_REGULAR,
                 model_id,
@@ -1935,6 +1952,7 @@ fn time_per_router_record() {
     let streamed = |dispatch_wait: Option<Duration>| {
         request(STREAMING_TRUE);
         Metrics::record_streaming_metrics(StreamingMetricsParams {
+            request_id: None,
             router_type: metrics_labels::ROUTER_GRPC,
             backend_type: metrics_labels::BACKEND_REGULAR,
             model_id: MODEL,
@@ -2145,7 +2163,7 @@ fn gateway_under(model: &str, profile: &str) -> (WorkerRegistry, PolicyRegistry)
     let workers = WorkerRegistry::new();
     let registered = workers.register(ready_worker("http://h:1", model));
     assert!(registered.is_some(), "the worker registers");
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     let (_, spec) = spec_of_profile(profile, 1);
     policies.set_engine(Box::leak(Box::new(InProcess::new(spec))));
     (workers, policies)

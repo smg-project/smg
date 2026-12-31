@@ -4,6 +4,8 @@ use xxhash_rust::xxh3::Xxh3;
 
 use super::*;
 
+mod recorded_hashes;
+
 fn namespaced_content_hash(
     token_ids: &[u32],
     lora_name: Option<&str>,

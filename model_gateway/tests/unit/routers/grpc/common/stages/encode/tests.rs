@@ -346,7 +346,7 @@ async fn a_failed_encode_send_names_its_worker_masked() {
         ) -> std::result::Result<tonic::Response<tokenspeed_encoder::EncodeResponse>, tonic::Status>
         {
             if self.fails {
-                return Err(tonic::Status::internal("the encoder failed"));
+                return Err(tonic::Status::internal("bad value: my private prompt"));
             }
             Ok(tonic::Response::new(tokenspeed_encoder::EncodeResponse {
                 accepted: false,
@@ -409,8 +409,13 @@ async fn a_failed_encode_send_names_its_worker_masked() {
     }
     let unmasked: Vec<_> = failures
         .iter()
-        .filter(|(_, port, text)| {
-            text.contains("s3cret") || !text.contains(&format!("http://***@127.0.0.1:{port}"))
+        .filter(|(_, port, failure)| {
+            let logged = failure.logged();
+            logged.contains("my private prompt")
+                || [failure.to_string(), logged].iter().any(|text| {
+                    text.contains("s3cret")
+                        || !text.contains(&format!("http://***@127.0.0.1:{port}"))
+                })
         })
         .collect();
     assert!(
@@ -457,7 +462,8 @@ async fn an_encode_call_sends_the_workers_api_key() {
     let refusal = grpc_encode_item()
         .dispatch(&ambiguous, EncodeTarget::Grpc, 42, CountAtSend::default())
         .await
-        .expect_err("the key needs an explicit grpc:// URL");
+        .expect_err("the key needs an explicit grpc:// URL")
+        .to_string();
     assert!(refusal.contains("explicit grpc:// URL"), "{refusal}");
     assert_eq!(encoder.key_refusals(), 0);
     let message = credential_refusal(tonic::Code::Unauthenticated).expect("redacted refusal");
@@ -496,7 +502,7 @@ async fn an_encode_call_sends_the_workers_api_key() {
             assert_eq!(encoder.key_refusals(), before);
         } else {
             assert_eq!(encoder.key_refusals(), before + 1);
-            let error = sent.expect_err("the encoder refused the call");
+            let error = sent.expect_err("the encoder refused the call").to_string();
             assert_eq!(error, format!("encode RPC to {url} failed: {message}"));
         }
     }
@@ -545,7 +551,10 @@ async fn a_queued_encode_rechecks_its_own_pool_before_sending() {
         if revoke {
             assert!(futures::poll!(&mut send).is_pending());
             registry.replace(HashMap::new());
-            let error = send.await.expect_err("the queued encode was sent");
+            let error = send
+                .await
+                .expect_err("the queued encode was sent")
+                .to_string();
             assert!(error.contains(STALE_POOL_TLS_POLICY), "{error}");
         } else {
             send.await.expect("this pool allows plaintext");
@@ -579,7 +588,8 @@ async fn an_encode_call_is_not_sent_once_the_pool_revokes_plaintext() {
     let sent = grpc_encode_item()
         .dispatch(&worker, EncodeTarget::Grpc, 42, CountAtSend::default())
         .await;
-    assert_eq!(sent, Err(STALE_POOL_TLS_POLICY.to_string()));
+    let refused = sent.map_err(|failure| failure.to_string());
+    assert_eq!(refused, Err(STALE_POOL_TLS_POLICY.to_string()));
     engine.abort();
 }
 
@@ -823,6 +833,7 @@ mod prepared_input_plan {
             details: vec![None],
             digests: vec![vec![1; 32]],
             deadline: Instant::now() + Duration::from_secs(30),
+            request_deadline: None,
         }
     }
 
@@ -933,6 +944,7 @@ mod prepared_input_plan {
             details: media.iter().map(|(_, _, detail)| *detail).collect(),
             digests: vec![vec![1; 32]],
             deadline: Instant::now() + Duration::from_secs(30),
+            request_deadline: None,
         }
     }
 
@@ -947,12 +959,20 @@ mod prepared_input_plan {
         let mut request = base_gen_request();
         request.mm_inputs = Some(Box::default());
         request.extra_mm_inputs = vec![sglang_proto::MultimodalInputs::default()];
-        let job = prepared_over(media).job(&mut request, &workers).unwrap();
+        let mut plan = prepared_over(media);
+        let original = plan.deadline;
+        plan.limit_deadline(RequestDeadline::after(Duration::from_secs(600)));
+        assert_eq!(plan.deadline, original);
+        assert!(plan.request_deadline.is_none());
+        let limit = RequestDeadline::after(Duration::from_secs(5));
+        plan.limit_deadline(limit);
+        let job = plan.job(&mut request, &workers).unwrap();
+        assert_eq!(job.deadline(), limit.at());
         assert_eq!(request.request_id, "client");
         assert!(request.mm_inputs.is_none() && request.extra_mm_inputs.is_empty());
 
         let mut built = proto::PrefillStart::decode(request.prepared_control.as_slice()).unwrap();
-        assert!((1..=30_000).contains(&built.timeout_ms));
+        assert!((1..=5_000).contains(&built.timeout_ms));
         assert_eq!(job.timeout.as_millis() as u64, built.timeout_ms);
         built.timeout_ms = 1_500;
         let binding = built.binding.as_mut().unwrap();
@@ -1902,18 +1922,23 @@ async fn tokenspeed_grpc_encode_dispatch_counts_sent_rpcs_and_skips_pre_send_ref
         .dispatch(&ranked, EncodeTarget::Grpc, 45, CountAtSend::default())
         .await
         .expect_err("post-send encoder rejection");
-    assert!(declined.contains("did not accept"), "{declined}");
+    assert!(
+        declined.to_string().contains("did not accept"),
+        "{declined}"
+    );
     assert_eq!(
         grpc_encode_item()
             .dispatch(&stale_tls, EncodeTarget::Grpc, 43, CountAtSend::default())
             .await
-            .expect_err("stale TLS refused"),
+            .expect_err("stale TLS refused")
+            .to_string(),
         STALE_POOL_TLS_POLICY
     );
     assert!(grpc_encode_item()
         .dispatch(&bad_dial, EncodeTarget::Grpc, 44, CountAtSend::default())
         .await
         .expect_err("ambiguous http:// key refused")
+        .to_string()
         .contains("explicit grpc:// URL"));
 
     let rendered = handle.render();
@@ -2095,4 +2120,125 @@ fn item_digest_uses_blake3_and_separates_modality_url_and_detail() {
     assert_ne!(low, high);
     assert_ne!(auto_none, video_auto);
     assert_ne!(auto_none, other_auto);
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "bounded loopback h2 peer for test; ends with the test runtime"
+)]
+async fn multi_conn_peer(dies: bool) -> String {
+    use smg_grpc_client::h2;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let url = format!("grpc://{}", listener.local_addr().expect("addr"));
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let Ok(mut peer) = h2::server::handshake(socket).await else {
+                    return;
+                };
+                if let Some(Ok((_req, mut answer))) = peer.accept().await {
+                    if dies {
+                        drop((answer, peer));
+                        return;
+                    }
+                    answer.send_reset(h2::Reason::CANCEL);
+                    let _ = std::future::poll_fn(|cx| peer.poll_closed(cx)).await;
+                }
+            });
+        }
+    });
+    url
+}
+
+#[tokio::test]
+async fn a_dead_encode_worker_cools_down_and_a_reset_leaves_it_in() {
+    use std::collections::HashMap;
+
+    use openai_protocol::model_card::ModelCard;
+    use smg_grpc_client::SglangSchedulerClient;
+    use smg_worker::{
+        identity::basic::{ConnectionMode, WorkerLoadGuard, WorkerType},
+        runtime::StallReason,
+        test_support::no_health_check,
+        worker::RuntimeType,
+    };
+
+    use crate::routers::grpc::proto_wrapper::{TokenSpeedModality, TokenSpeedTensor};
+
+    // SGLang encode via PreparedInputPart::dispatch.
+    for should_cool in [true, false] {
+        let url = multi_conn_peer(should_cool).await;
+        let client = SglangSchedulerClient::connect(&url).await.expect("connect");
+        let encoder: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(&url)
+                .worker_type(WorkerType::Encode)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .model(ModelCard::new("m"))
+                .health_config(no_health_check())
+                .engine_connection(BackendClient::Grpc(GrpcClient::Sglang(client)))
+                .build(),
+        );
+        let part = PreparedInputPart {
+            worker: Arc::clone(&encoder),
+            request: EncodeRequest::default(),
+            _load_guard: WorkerLoadGuard::with_key(Arc::clone(&encoder), None),
+        };
+        let result = part
+            .dispatch(
+                Duration::from_secs(5),
+                CountAtSend::default(),
+                &Charges::default(),
+            )
+            .await;
+        assert!(result.is_err(), "sglang cool={should_cool}");
+        assert_eq!(
+            encoder.is_available(),
+            !should_cool,
+            "sglang cool={should_cool}"
+        );
+        assert_eq!(
+            encoder.stall_reason(),
+            should_cool.then_some(StallReason::Unreachable),
+            "sglang cool={should_cool}"
+        );
+    }
+
+    // TokenSpeed gRPC encode via PreparedEncodeJob::dispatch.
+    for should_cool in [true, false] {
+        let url = multi_conn_peer(should_cool).await;
+        let encoder: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(&url)
+                .worker_type(WorkerType::Encode)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .model(ModelCard::new("m"))
+                .health_config(no_health_check())
+                .build(),
+        );
+        let item = TokenSpeedMultimodalItem {
+            modality: TokenSpeedModality::Image,
+            encoder_input: TokenSpeedTensor::inline(vec![0; 4], vec![1], "float32".to_string()),
+            model_specific_tensors: HashMap::new(),
+            placeholder_token_id: None,
+            mm_placeholders: Vec::new(),
+            content_hash: Vec::new(),
+        };
+        let job = PreparedEncodeJob {
+            item: PreparedEncodeItem::tokenspeed(item, false, usize::MAX),
+            target: EncodeTarget::Grpc,
+            worker: Arc::clone(&encoder),
+            bootstrap_room: 1,
+        };
+        let result = job.dispatch(CountAtSend::default()).await;
+        assert!(result.is_err(), "tokenspeed cool={should_cool}");
+        assert_eq!(
+            encoder.is_available(),
+            !should_cool,
+            "tokenspeed cool={should_cool}"
+        );
+    }
 }

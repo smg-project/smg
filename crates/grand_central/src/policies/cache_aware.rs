@@ -530,7 +530,8 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             AffinitySource::Index => 0,
             AffinitySource::Predictor | AffinitySource::Merged
                 if held.predicted_blocks > 0
-                    && (whole.clears(held.predicted_blocks, self.threshold)
+                    && (held.cut && self.threshold < 1.0
+                        || whole.clears(held.predicted_blocks, self.threshold)
                         || (TEMPERED && self.accounts)) =>
             {
                 held.predicted_blocks

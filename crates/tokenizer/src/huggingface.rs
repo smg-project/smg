@@ -993,7 +993,12 @@ impl EncoderCore {
     /// token for is text, joined with the plain text around it so that its
     /// pieces merge with their neighbours as the flat encode merged them.
     fn encode_segments(&self, segments: &[PromptSegment]) -> Result<Vec<u32>> {
-        let mut ids = Vec::with_capacity(segments.iter().map(|s| s.text_ref().len() / 3 + 1).sum());
+        let total_bytes: usize = segments.iter().map(|s| s.text_ref().len()).sum();
+        let mut ids = Vec::with_capacity(total_bytes / 3 + segments.len());
+        let mut session = self
+            .native
+            .as_ref()
+            .map(|n| n.open_piece_session(total_bytes));
         let mut plain = String::new();
         for segment in segments {
             let control = segment
@@ -1003,7 +1008,7 @@ impl EncoderCore {
             match control {
                 Some(id) => {
                     if !plain.is_empty() {
-                        self.encode_plain(&plain, ids.is_empty(), &mut ids)?;
+                        self.encode_plain(session.as_mut(), &plain, ids.is_empty(), &mut ids)?;
                         plain.clear();
                     }
                     ids.push(id);
@@ -1020,7 +1025,7 @@ impl EncoderCore {
             }
         }
         if !plain.is_empty() {
-            self.encode_plain(&plain, ids.is_empty(), &mut ids)?;
+            self.encode_plain(session.as_mut(), &plain, ids.is_empty(), &mut ids)?;
         }
         Ok(ids)
     }
@@ -1031,13 +1036,17 @@ impl EncoderCore {
     /// vocabulary, as the region at the start of the prompt (`at_start`) or
     /// after a control. The opt-in v1 pipeline has no such mode and is
     /// passed by.
-    fn encode_plain(&self, text: &str, at_start: bool, ids: &mut Vec<u32>) -> Result<()> {
-        if let Some(native) = &self.native {
-            match native.encode_plain(Some(self.tokenizer.get_model()), text, at_start) {
-                Ok(plain) => {
-                    ids.extend(plain);
-                    return Ok(());
-                }
+    fn encode_plain(
+        &self,
+        session: Option<&mut crate::native::PieceSession<'_>>,
+        text: &str,
+        at_start: bool,
+        ids: &mut Vec<u32>,
+    ) -> Result<()> {
+        if let Some(session) = session {
+            match session.encode_into(Some(self.tokenizer.get_model()), text, false, at_start, ids)
+            {
+                Ok(()) => return Ok(()),
                 Err(fallback) => encode_path::note_fallback(fallback),
             }
         }
@@ -4637,6 +4646,10 @@ impl TokenizerTrait for HuggingFaceTokenizer {
         self.template_answers().content_format_for_tools(has_tools)
     }
 
+    fn one_call_a_message(&self, tools: Option<usize>) -> bool {
+        self.template_answers().one_call_a_message(tools)
+    }
+
     fn rendered_message_order(&self, roles: &[&str], tools: Option<usize>) -> Option<Vec<usize>> {
         let has_tools = tools.is_some();
         let rewrites = match self.renderer {
@@ -4703,6 +4716,13 @@ impl TokenizerTrait for HuggingFaceTokenizer {
 
     fn messages_thinking_overrides_effort(&self) -> bool {
         matches!(self.renderer, Renderer::DeepseekV41(_))
+    }
+
+    fn keeps_empty_tool_calls(&self) -> bool {
+        matches!(
+            self.renderer,
+            Renderer::DeepseekV4 | Renderer::DeepseekV41(_)
+        )
     }
 
     fn native_thinking_mode(

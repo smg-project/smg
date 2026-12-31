@@ -872,7 +872,7 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
                 {
                     let mut responses = json_response(
                         &resp_name,
-                        "The first 2xx ends the search. If none succeeds, the gateway returns the last failure from an attempted branch, ignoring skipped workers.",
+                        "The first 2xx ends the search. Otherwise a worker refusal takes priority over a transport or body read failure, and either takes priority over a 404. Skipped workers do not count.",
                     );
                     for (status, reason) in [
                         ("404", "A 404 can miss the response holder if that worker was skipped. It does not prove the response is absent or cancelled."),

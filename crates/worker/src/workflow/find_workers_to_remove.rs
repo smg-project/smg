@@ -30,7 +30,8 @@ pub struct WorkerRemovalRequest {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub enum RemovalSelection {
     /// No map selects every match. Otherwise only listed IDs qualify, at the given runtime
-    /// revision or at any revision for a `None` pin.
+    /// revision or at any revision for a `None` pin. [`WorkerRemovalRequest::group_pin`]
+    /// pins a whole data-parallel group.
     #[serde(rename = "expected_revisions")]
     ByUrl(Option<HashMap<String, Option<u64>>>),
     /// Only this registration, regardless of its runtime revision.
@@ -64,6 +65,14 @@ impl From<SavedRemovalRequest> for WorkerRemovalRequest {
                 None => RemovalSelection::ByUrl(saved.expected_revisions),
             },
         }
+    }
+}
+
+impl WorkerRemovalRequest {
+    /// The pin that asks for a data-parallel group, whatever is pinned beside it: every worker at
+    /// the URL goes if `id` names the URL when the removal runs and has no worker of its own.
+    pub fn group_pin(id: &crate::registry::WorkerId) -> String {
+        format!("group:{}", id.as_str())
     }
 }
 
@@ -110,6 +119,15 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for FindWorkers
                         }
                     }
                 }
+            }
+            // Read when the removal runs: a registration that failed has given its id back by then.
+            let named = registry.get_id_by_url_or_reservation(&request.url);
+            let group = named.filter(|id| registry.get(id).is_none());
+            let pin = group.map(|id| WorkerRemovalRequest::group_pin(&id));
+            if pin.is_some_and(|pin| expected_revisions.contains_key(&pin)) {
+                let ranks = workers_to_remove.iter();
+                let ids = ranks.filter_map(|rank| registry.get_id_by_url(rank.url()));
+                expected_revisions.extend(ids.map(|id| (id.as_str().to_owned(), None)));
             }
             // An id absent from the map or a moved revision means a different worker, skipped until
             // the next reconcile pass.
@@ -223,5 +241,98 @@ mod tests {
         assert_eq!(registry.len(), 1);
         assert!(registry.get(&sibling).is_some());
         assert!(registry.get_url_by_id(&id).is_none());
+    }
+
+    /// Runs the removal's selection, `between`, and the registry step at `http://group:8000`.
+    async fn remove_pinned(
+        registry: &Arc<WorkerRegistry>,
+        pins: HashMap<String, Option<u64>>,
+        between: impl FnOnce(),
+    ) {
+        use wfaas::{StepExecutor, WorkflowContext, WorkflowInstanceId};
+
+        use crate::{
+            jobs::WorkerJobAsker,
+            workflow::{DrainWorkersStep, RemoveFromWorkerRegistryStep},
+        };
+
+        let data = WorkerRemovalWorkflowData {
+            config: WorkerRemovalRequest {
+                url: "http://group:8000".to_owned(),
+                selection: RemovalSelection::ByUrl(Some(pins)),
+            },
+            asker: WorkerJobAsker::Api,
+            workers_to_remove: None,
+            worker_urls: Vec::new(),
+            affected_models: Default::default(),
+            host: Some(Arc::new(RegistryHost {
+                worker_registry: Arc::clone(registry),
+            })),
+            actual_workers_to_remove: None,
+            drained_workers: Vec::new(),
+            removed_workers: Vec::new(),
+        };
+        let mut context = WorkflowContext::new(WorkflowInstanceId::new(), data);
+        FindWorkersToRemoveStep.execute(&mut context).await.unwrap();
+        between();
+        DrainWorkersStep.execute(&mut context).await.unwrap();
+        let removed = RemoveFromWorkerRegistryStep.execute(&mut context).await;
+        removed.unwrap();
+    }
+
+    fn rank(rank: usize) -> Arc<dyn Worker> {
+        let builder = BasicWorkerBuilder::new("http://group:8000");
+        Arc::new(builder.dp_config(rank, 2).build())
+    }
+
+    #[tokio::test]
+    async fn a_groups_pin_takes_its_ranks_as_they_stand_and_its_id_alone_takes_none() {
+        let url = "http://group:8000";
+        for (case, left) in [
+            ("the group's pin", 0),
+            ("the group's pin, a rank rebuilt since the selection", 0),
+            ("the group's pin beside a rank's and another id's", 0),
+            ("the id alone", 2),
+            ("the id beside a rank's", 1),
+            ("the group's pin of an id that was given back", 2),
+        ] {
+            let registry = Arc::new(WorkerRegistry::new());
+            let id = registry.reserve_id_for_url(url);
+            let ids: Vec<_> = (0..2)
+                .map(|at| registry.register(rank(at)).unwrap())
+                .collect();
+            if case.ends_with("was given back") {
+                registry.release_reservation_if_id(url, &id);
+                registry.reserve_id_for_url(url);
+            }
+            let mut pins = HashMap::from([(id.as_str().to_owned(), None)]);
+            if case.starts_with("the group's pin") {
+                pins.insert(WorkerRemovalRequest::group_pin(&id), None);
+            }
+            if case.contains("beside a rank's") {
+                pins.insert(ids[0].as_str().to_owned(), None);
+                pins.insert("another id".to_owned(), None);
+            }
+            remove_pinned(&registry, pins, || {
+                if case.ends_with("since the selection") {
+                    assert!(registry.replace(&ids[0], rank(0)));
+                }
+            })
+            .await;
+            assert_eq!(registry.len(), left, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_id_with_a_worker_of_its_own_takes_that_worker_alone() {
+        let registry = Arc::new(WorkerRegistry::new());
+        let worker = BasicWorkerBuilder::new("http://group:8000").build();
+        let id = registry.register(Arc::new(worker)).unwrap();
+        registry.register(rank(0)).unwrap();
+        let pins = [id.as_str().to_owned(), WorkerRemovalRequest::group_pin(&id)];
+        let pins = pins.into_iter().map(|pin| (pin, None)).collect();
+        remove_pinned(&registry, pins, || ()).await;
+        assert_eq!(registry.len(), 1);
+        assert!(registry.get(&id).is_none());
     }
 }

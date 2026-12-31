@@ -363,6 +363,9 @@ It counts those requests itself, by `share`: under `auto` it divides by the cont
 A request of a band that an admission holds waits at its gateway instead: the gateway waits for the controller's answer still due, or asks it again.
 The last table of this page says what a change of the controller's leader does.
 
+The controller is not asked about a request for [a model that an external provider serves](rate-limit.md#a-model-that-an-external-provider-serves).
+Each gateway counts those itself, by `share`, beside what the controller counts.
+
 At the worst a tenant spends, in one minute, the controller's full bucket and its refill, and as much again at the gateways together.
 Without `burst_s` that is four budgets, or five if a new leader missed a burst.
 Requests that ask more than one gateway's part raise that minute: each gateway can pass one of up to the limit's amount.

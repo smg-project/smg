@@ -143,15 +143,32 @@ PY
   "api repos/example/repo/actions/workflows/pr-test-rust.yml/runs?head_sha="*)
     [ -z "${GH_STUB_RUNS_ERROR-}" ] || api_error "$GH_STUB_RUNS_ERROR" 401
     # one commit's own runs when a test sets GH_STUB_RUNS_<sha> (a version-only head's parent); else GH_STUB_RUNS;
-    # a line is "<conclusion> <url>", with the run's event as a third word when a test gives one: a pull_request
-    # line is dropped when the read selects on the event, as the API would
+    # a line is "<state> <url> [event] [head_branch]" (defaults: push, release/1.14), serialized as a GitHub Actions
+    # workflow_runs JSON payload and filtered by jq (resolved via GH_STUB_JQ) with the caller's --jq expression ($4)
     sha=${2#*head_sha=}; sha=${sha%%&*}; of_sha="GH_STUB_RUNS_$sha"; runs=${!of_sha-${GH_STUB_RUNS-}}
     case "$runs" in
       none) ;;
       "") echo "success https://example.invalid/runs/1" ;;
-      *) printf '%b\n' "$runs" | while read -r conclusion url event; do
-           [[ "$event" == pull_request && "$4" == *'.event != "pull_request"'* ]] || echo "$conclusion $url"
-         done ;;
+      *) printf '%b\n' "$runs" | python3 -c '
+import json, sys
+rows = []
+for raw in sys.stdin:
+    parts = raw.split()
+    if not parts:
+        continue
+    state, url = parts[0], parts[1]
+    event = parts[2] if len(parts) > 2 else "push"
+    branch = parts[3] if len(parts) > 3 else "release/1.14"
+    in_flight = state in ("queued", "in_progress", "waiting", "requested", "pending")
+    rows.append({
+        "status": state if in_flight else "completed",
+        "conclusion": None if in_flight else state,
+        "html_url": url,
+        "event": event,
+        "head_branch": branch,
+    })
+print(json.dumps({"workflow_runs": rows}))
+' | "${GH_STUB_JQ:-jq}" -r "$4" ;;
     esac ;;
 esac
 """
@@ -280,6 +297,8 @@ class Sandbox:
     # --- running things -------------------------------------------------------
 
     def env(self, **extra: str) -> dict[str, str]:
+        # Resolve jq on the host PATH before replacing PATH with the sandbox's minimal entries.
+        jq_bin = shutil.which("jq") or ""
         env = {
             "PATH": os.pathsep.join(
                 [str(self.bin), str(Path(sys.executable).parent), "/usr/bin", "/bin"]
@@ -292,6 +311,7 @@ class Sandbox:
             "GIT_EDITOR": "true",
             "GH_STUB_LOG": str(self.gh_log),
             "GH_STUB_ORIGIN": str(self.origin),
+            "GH_STUB_JQ": jq_bin,
             "CARGO_STUB_LOG": str(self.cargo_log),
             "CURL_STUB_LOG": str(self.curl_log),
             "PYTHONDONTWRITEBYTECODE": "1",
@@ -2346,6 +2366,8 @@ def test_check_reports_that_a_candidate_never_reaches_the_registries(repo: Sandb
 
 
 def test_check_fails_on_a_version_mismatch_or_red_ci(repo: Sandbox) -> None:
+    if shutil.which("jq") is None:
+        pytest.skip("the stub evaluates --jq expressions with jq")
     repo.cut()
     done = repo.tool("check", "1.14.0-rc.2", check=False)
     assert done.returncode == 1
@@ -2370,6 +2392,8 @@ def test_check_fails_on_a_version_mismatch_or_red_ci(repo: Sandbox) -> None:
 def test_check_requires_a_run_of_the_test_matrix_on_the_head(repo: Sandbox) -> None:
     """A documentation-only merge to the branch runs no matrix (the push trigger's paths-ignore) and the pull
     request's run was for the merge ref: the gate wants a successful run for the head commit itself."""
+    if shutil.which("jq") is None:
+        pytest.skip("the stub evaluates --jq expressions with jq")
     repo.cut()
     none = repo.tool("check", "1.14.0-rc.1", check=False, GH_STUB_RUNS="none")
     assert none.returncode == 1
@@ -2392,6 +2416,8 @@ def test_check_takes_the_parents_run_for_a_head_that_changes_nothing_but_version
     card tier from that commit when its run passed, and the gate reads that run while the head's own host rows are
     pending or not started. A red on the head, a parent whose run did not pass or whose only passed run is a
     pull request's, or code beside the bump: nothing is inherited."""
+    if shutil.which("jq") is None:
+        pytest.skip("the stub evaluates --jq expressions with jq")
     repo.cut()
     head = repo.origin_ref("refs/heads/release/1.14")
     assert head is not None
@@ -2494,6 +2520,58 @@ def test_check_takes_the_parents_run_for_a_head_that_changes_nothing_but_version
     assert pull_request.returncode == 1
     assert "[FAIL] CI: 0 green, 0 red, 1 pending" in pull_request.stdout
     assert "[FAIL] PR Test (SMG): no successful run on" in pull_request.stdout
+    # a CPU-only push run on main skips the card lanes too and stands for nothing,
+    # while schedule and workflow_dispatch runs on main still qualify
+    main_push = repo.tool(
+        "check",
+        "1.14.0-rc.1",
+        check=False,
+        GH_STUB_CHECKS="in_progress build",
+        GH_STUB_RUNS="queued https://example.invalid/runs/3",
+        **{
+            **passed,
+            f"GH_STUB_RUNS_{parent}": "success https://example.invalid/runs/8 push main",
+        },
+    )
+    assert main_push.returncode == 1
+    assert "[FAIL] PR Test (SMG): no successful run on" in main_push.stdout
+    for qualifying_event, run_id in (("schedule", "11"), ("workflow_dispatch", "12")):
+        qual = repo.tool(
+            "check",
+            "1.14.0-rc.1",
+            GH_STUB_CHECKS="in_progress build",
+            GH_STUB_RUNS="queued https://example.invalid/runs/3",
+            **{
+                **passed,
+                f"GH_STUB_RUNS_{parent}": (
+                    "success https://example.invalid/runs/8 push main\n"
+                    f"success https://example.invalid/runs/{run_id} {qualifying_event} main"
+                ),
+            },
+        ).stdout
+        assert f"https://example.invalid/runs/{run_id}" in qual, qualifying_event
+    # ci_rows on the head commit itself also ignores a CPU-only push run on main
+    head_main_push = repo.tool(
+        "check",
+        "1.14.0-rc.1",
+        check=False,
+        GH_STUB_CHECKS="success build",
+        GH_STUB_RUNS="success https://example.invalid/runs/8 push main",
+        **{**passed, f"GH_STUB_RUNS_{parent}": "none"},
+    )
+    assert head_main_push.returncode == 1
+    assert "[FAIL] PR Test (SMG): no run on" in head_main_push.stdout
+    head_sched = repo.tool(
+        "check",
+        "1.14.0-rc.1",
+        GH_STUB_CHECKS="success build",
+        GH_STUB_RUNS=(
+            "success https://example.invalid/runs/8 push main\n"
+            "success https://example.invalid/runs/14 schedule main"
+        ),
+    ).stdout
+    assert "[ok]   PR Test (SMG): a successful run on" in head_sched
+    assert "https://example.invalid/runs/14" in head_sched
     # code lands on the branch after the bump: that head inherits nothing, whatever the bump's run
     repo.git("switch", "--quiet", "--detach", "origin/release/1.14")
     repo.put("model_gateway/src/main.rs", 'fn main() {\n    println!("three");\n}\n')
@@ -3340,6 +3418,8 @@ def test_ship_stops_when_the_bump_pull_request_is_not_merged_in_time_and_resumes
 
 
 def test_ship_stops_on_a_red_ci_row_and_goes_on_past_a_pending_one(repo: Sandbox) -> None:
+    if shutil.which("jq") is None:
+        pytest.skip("the stub evaluates --jq expressions with jq")
     repo.cut()
     red = repo.tool(
         "ship",

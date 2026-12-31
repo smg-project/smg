@@ -20,7 +20,7 @@ const HOOK_MID_COUNT_MOVE: u8 = 10;
 const HOOK_AFTER_COUNT_MOVE: u8 = 11;
 const HOOK_AFTER_CLEAR: u8 = 12;
 
-struct StopOnDrop<'a>(&'a AtomicBool);
+pub(super) struct StopOnDrop<'a>(pub(super) &'a AtomicBool);
 impl Drop for StopOnDrop<'_> {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Release);
@@ -187,6 +187,55 @@ fn circuit_breaker_state_clears_open_bit_when_overloaded_and_updates_summary() {
         assert_no_publish_on(&worker, |w| w.circuit_breaker_state()),
         CircuitState::HalfOpen
     );
+}
+
+#[test]
+fn a_pools_healthy_and_available_counts_are_those_of_a_live_read() {
+    let states: [&dyn Fn(&BasicWorker); 10] = [
+        &|_| {},
+        &|worker| worker.set_status(WorkerStatus::Pending),
+        &|worker| worker.set_status(WorkerStatus::NotReady),
+        &|worker| worker.set_status(WorkerStatus::Failed),
+        &|worker| worker.set_status(WorkerStatus::Draining),
+        &|worker| assert!(worker.set_overloaded(true)),
+        &|worker| assert!(worker.set_stall(Some(StallReason::Unreachable))),
+        &|worker| assert!(worker.set_stall(Some(StallReason::Wedged))),
+        &|worker| {
+            assert!(worker.set_overloaded(true));
+            worker.record_circuit_breaker_outcome(false);
+        },
+        &|worker| {
+            worker.set_status(WorkerStatus::NotReady);
+            worker.record_circuit_breaker_outcome(false);
+        },
+    ];
+    let mut workers = Vec::new();
+    for (at, enter) in states.iter().enumerate() {
+        let worker = BasicWorkerBuilder::new(format!("http://worker-{at}:8000"))
+            .health_config(no_health_check())
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 1,
+                ..CircuitBreakerConfig::default()
+            });
+        let worker = Arc::new(worker.build());
+        worker.set_status(WorkerStatus::Ready);
+        enter(&worker);
+        let kept = summary_of(&[Arc::clone(&worker)]).try_snapshot();
+        assert_eq!(
+            kept.expect("quiescent").healthy_and_available(),
+            Some((
+                usize::from(worker.is_healthy()),
+                usize::from(worker.is_available())
+            )),
+            "state {at}"
+        );
+        workers.push(worker);
+    }
+    let kept = || summary_of(&workers).try_snapshot().expect("quiescent");
+    assert_eq!(kept().healthy_and_available(), Some((5, 1)));
+    // A breaker that opened may allow requests again by now, which only a live read learns.
+    workers[0].record_circuit_breaker_outcome(false);
+    assert_eq!(kept().healthy_and_available(), None);
 }
 
 #[test]

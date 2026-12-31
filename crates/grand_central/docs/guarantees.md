@@ -191,8 +191,8 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 
 ### A gateway's session
 
-- The session expects `Hello` as its first frame, with a matching principal and protocol 2 or 3 in range.
-  A gateway that speaks protocol 1 alone is refused: upgrade it before its controller.
+- The session expects `Hello` as its first frame, with a matching principal and protocol 3 or 4 in range.
+  A gateway that speaks protocol 2 or earlier alone is refused: upgrade it before its controller.
 
 - For the count of gateways that a controller's frames state, either order of an upgrade is safe.
   A gateway older than the field reads past it.
@@ -511,8 +511,8 @@ Two rules keep one lease standing for one request.
   No gateway could use them.
 
 - **A request asked again.**
-  A gateway whose stream ended sends each unanswered request again and marks it `again` (`DecideRequest.again` in [`contracts`](../contracts)).
-  The controller ends the lease of the earlier ask at once, where it still waits for a dispatch, and decides the request anew.
+  After a stream ends, a gateway resends each unanswered request other than a `DecideRequest.mirror` copy with `DecideRequest.again` ([`contracts`](../contracts)).
+  The controller ends any waiting lease and decides anew; a copy keeps no retry marker and ends no lease.
 
 What a gateway must hold to:
 
@@ -1093,6 +1093,12 @@ A host that embeds the store takes the same door with the crate's `operator` fea
 
 - A file that moves at several looks in a row counts as one that cannot be read, until it rests.
   A file that passed and is unchanged keeps 0 when a later read of it fails.
+
+- A path that cannot be looked up, as on a stale network mount, counts as a file that cannot be read, until a look finds it.
+  What was known of the file stands meanwhile: the same file found again is no change, a missing one is.
+
+- A file that a volume mounted anew shows under another device number counts as a change.
+  So does an empty mount point, which has no file.
 
 - A leader's snapshot always states its standing generation number to a standby sending `x-smg-snapshot-generation` set to `1`, even at generation 0 or with no document held.
   A standby whose generation differs from a document-less snapshot refuses it, drops sync and requests another snapshot on retry.

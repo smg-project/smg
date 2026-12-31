@@ -420,7 +420,7 @@ async fn cancel_skips_only_fenced_branches() {
 }
 
 #[tokio::test]
-async fn cancel_releases_losers_and_keeps_last_real_answer() {
+async fn cancel_releases_losers_and_prefers_a_refusal_to_a_miss() {
     for (first, limit) in [
         (StatusCode::OK, WINDOW + 1),
         (StatusCode::OK, WINDOW),

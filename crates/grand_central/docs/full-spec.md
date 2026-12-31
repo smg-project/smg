@@ -78,7 +78,7 @@ view:
 index:
   "*":                             # a model pattern: an exact id, prefix*, *suffix or *
     kind: tree                     # tree | hash
-    ttl_s: 180                     # under hash: the seconds that a placement lives
+    ttl_s: 86400                   # the seconds that an unused prefix or placement lives
     max_size: 67108864             # a tree's size bound, summed over its workers
     sweep_s: 120                   # seconds between sweeps
     peer_reads:                    # how a request names a peer: the worker its own worker reads a cached prefix from
@@ -270,6 +270,10 @@ bindings:                          # read in order, and the first match wins; de
     labels: []                     # a worker must carry every label to serve the binding's requests; each listed in view.labels
     override: locked               # allowed | locked: may a request name the profile that decides it
     compare:                       # a profile's name, or a map by role: it decides beside the live one and is only counted
+
+    shadow:                        # the workers that get a copy of the binding's requests, on a host that sends copies
+      labels: []                   # a worker must carry every label to get the copies; each listed in view.labels
+      percent: 100                 # the percent of routing keys whose requests are copied; 1 to 100
 
     canary:                        # a second profile that decides a share of the requests
       profile:                     # a profile's name, or a map of role to profile name

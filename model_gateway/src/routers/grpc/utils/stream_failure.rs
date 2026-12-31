@@ -10,7 +10,7 @@ use smg_worker::identity::{
     basic::{ConnectionModeExt, Worker, WorkerTypeExt},
     endpoint::Endpoint,
 };
-use tracing::{error, warn};
+use tracing::{debug, error, warn};
 
 use super::{
     chat_utils::{send_error_sse_with_code, SseSender},
@@ -18,7 +18,7 @@ use super::{
     metrics::error_type_from_status,
     pd_bootstrap::{account_pd_side_failure, dead_rendezvous_of, DeadRendezvous},
     tonic_ext::{
-        is_the_engines_own_report, TonicStatusExt, CONSTRAINT_FAILED_CODE,
+        is_the_engines_own_report, LogStatus, TonicStatusExt, CONSTRAINT_FAILED_CODE,
         UNSUPPORTED_CONSTRAINT_CODE,
     },
 };
@@ -26,7 +26,10 @@ use crate::{
     observability::metrics::{metrics_labels, Metrics},
     routers::{
         error::error_type_for_status,
-        grpc::context::{DispatchMetadata, WorkerSelection},
+        grpc::{
+            context::{DispatchMetadata, WorkerSelection},
+            proto_wrapper::ProtoStream,
+        },
     },
 };
 
@@ -122,6 +125,29 @@ impl UpstreamClass {
             error_type_for_status(self.http)
         }
     }
+}
+
+/// Takes a worker out of routing when its connection failed under a call. Call it before the
+/// call's load guard drops.
+pub(crate) fn cool_down_if_disconnected(worker: Option<&Arc<dyn Worker>>, status: &tonic::Status) {
+    use smg_worker::health::liveness;
+
+    if let (Some(worker), Some(cause)) = (worker, status.connection_failure()) {
+        liveness::on_request_transport_failure(worker, cause);
+    }
+}
+
+/// Applies one-shot cooldown to a stream dispatch: cools on `Err`, or wraps `Ok` at the wire layer.
+pub(crate) fn cool_down_stream(
+    result: Result<ProtoStream, tonic::Status>,
+    worker: Option<&Arc<dyn Worker>>,
+) -> Result<ProtoStream, tonic::Status> {
+    result
+        .map(|s| match worker {
+            Some(w) => s.cool_on_disconnect(Arc::clone(w)),
+            None => s,
+        })
+        .inspect_err(|status| cool_down_if_disconnected(worker, status))
 }
 
 #[derive(Debug)]
@@ -325,6 +351,7 @@ impl StreamSource {
             UpstreamStream::Prefill => (self.prefill.as_ref(), metrics_labels::WORKER_PREFILL),
         };
         let class = UpstreamClass::of(status);
+        debug!(request_id = %self.request_id, error = %status, "Worker failure text");
         let worker_url = worker.map_or("none", |worker| worker.url());
         match rendezvous {
             Some(DeadRendezvous(port)) => warn!(
@@ -343,7 +370,7 @@ impl StreamSource {
                 probe_error = %port.error,
                 "Stream ended by the engine before completion, and the prefill side's bootstrap \
                  port did not accept a connection: the sides could not rendezvous: {}",
-                status.message()
+                LogStatus(status)
             ),
             None => warn!(
                 request_id = %self.request_id,
@@ -355,7 +382,7 @@ impl StreamSource {
                 error_type = class.error_type,
                 reason = class.reason,
                 "Stream ended by the engine before completion: {}",
-                status.message()
+                LogStatus(status)
             ),
         }
         if let (Some(worker), Some(sample)) = (worker, class.breaker_sample) {

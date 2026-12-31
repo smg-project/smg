@@ -20,7 +20,7 @@ use tokio::sync::Notify;
 
 use super::{
     realtime_sessions::holding_on,
-    tests::{plain_worker, streaming_router},
+    tests::{plain_worker, streaming_router, Wrapper},
     *,
 };
 use crate::{
@@ -912,6 +912,111 @@ async fn stale_handback(rate_limited: bool) {
 }
 
 #[tokio::test]
+async fn a_chat_placed_as_an_alias_appears_is_read_and_sent_under_its_models_name() {
+    let (url, seen) = capturing_worker(StatusCode::OK).await;
+    let mut router = streaming_router(
+        PolicyConfig::RoundRobin,
+        1024 * 1024,
+        vec![worker_of(&url, "m")],
+    );
+    router.retry_config.max_retries = 1;
+    holding_rpm_on(&router, 1).await;
+
+    let mut chat = asking("hello", false);
+    chat.model = "m-latest".to_owned();
+    let (caller, body, rows) = wait_and_hand_back(
+        &router,
+        streamed(&chat),
+        "/v1/chat/completions",
+        "auth:caller",
+        || {
+            let aliased = BasicWorkerBuilder::new("grpc://127.0.0.1:9")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .model(ModelCard::new("m").with_alias("m-latest"))
+                .build();
+            router
+                .worker_registry
+                .register_or_replace(Arc::new(aliased));
+        },
+    )
+    .await;
+    assert_eq!(router.worker_registry.model_count(), 1);
+    assert_eq!(
+        rows,
+        [r#"smg_router_request_body_path_total{path="buffered",reason="model_ambiguous"} 1"#]
+    );
+
+    let chat: ChatCompletionRequest = serde_json::from_slice(&body).expect("the chat body");
+    let answer = router
+        .route_chat(None, &caller, Arc::new(chat), "m-latest")
+        .await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    let sent: Vec<Value> = seen
+        .lock()
+        .iter()
+        .map(|body| body["model"].clone())
+        .collect();
+    assert_eq!(sent, ["m"]);
+}
+
+/// The registration stands still where the alias resolves and the fleet does not show it yet.
+#[tokio::test]
+async fn a_chat_placed_between_an_alias_and_its_fleet_is_handed_back_unread() {
+    use std::sync::mpsc;
+
+    let mut router = streaming_router(
+        PolicyConfig::RoundRobin,
+        1024 * 1024,
+        vec![worker_of("http://127.0.0.1:9", "m")],
+    );
+    router.retry_config.max_retries = 1;
+    holding_rpm_on(&router, 1).await;
+    let (reached, at_pause) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    let aliased = BasicWorkerBuilder::new("grpc://127.0.0.1:9")
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .health_config(no_health_check())
+        .model(ModelCard::new("m").with_alias("m-latest"))
+        .build();
+    // Its entry and its model's index read the models once each, then the publication does.
+    let aliased = Arc::new(Wrapper::pausing(aliased, (2, reached, paused)));
+    let mut chat = asking("hello", false);
+    chat.model = "m-latest".to_owned();
+
+    let registry = Arc::clone(&router.worker_registry);
+    let mut registering = None;
+    let started = &mut registering;
+    let stand_still = {
+        let registry = Arc::clone(&registry);
+        move || {
+            let entered = Arc::clone(&registry);
+            *started = Some(std::thread::spawn(move || entered.register(aliased)));
+            at_pause
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the registration reaches its publication");
+            let named = registry.resolve_model_alias("m-latest");
+            assert_eq!(named.as_deref(), Some("m"), "the alias resolves");
+            assert!(!registry.global_generation().aliased());
+        }
+    };
+    let route = "/v1/chat/completions";
+    let (_, body, rows) =
+        wait_and_hand_back(&router, streamed(&chat), route, "auth:caller", stand_still).await;
+    resume.send(()).expect("the registration waits");
+    let registered = registering.expect("started").join().expect("it ends");
+    assert!(registered.is_some());
+    assert!(registry.global_generation().aliased());
+    let sent = serde_json::to_vec(&chat).expect("a body");
+    assert_eq!(body, sent, "the request comes back unread");
+    assert_eq!(
+        rows,
+        [r#"smg_router_request_body_path_total{path="buffered",reason="model_ambiguous"} 1"#]
+    );
+}
+#[tokio::test]
 async fn a_placement_handed_back_by_a_mutating_worker_is_reused_and_mutates_the_body() {
     let (dp_url, seen_dp) = capturing_worker(StatusCode::OK).await;
     let plain_url = "http://127.0.0.1:9";
@@ -1350,7 +1455,7 @@ async fn cross_model_handback_preserves_paid_admission_after_buffering_preemptio
     use tokio_stream::wrappers::UnboundedReceiverStream;
     use tower::ServiceExt;
 
-    use crate::middleware::scheduler::HEADER_X_SMG_PREEMPTED;
+    use crate::middleware::HEADER_X_SMG_PREEMPTED;
 
     for preempt_target in [false, true] {
         let (url_m, taken_m, let_go_m) = holding_worker().await;
@@ -1923,7 +2028,7 @@ async fn a_carried_placement_stays_preemptible_across_buffering_and_typed_dispat
     use tokio_stream::wrappers::UnboundedReceiverStream;
     use tower::ServiceExt;
 
-    use crate::middleware::scheduler::HEADER_X_SMG_PREEMPTED;
+    use crate::middleware::HEADER_X_SMG_PREEMPTED;
 
     #[derive(Clone, Copy, Debug)]
     enum Mode {
@@ -2417,7 +2522,7 @@ async fn igw_honors_deferred_preemption_when_model_switches_from_http_to_grpc_du
     use tokio_stream::wrappers::UnboundedReceiverStream;
     use tower::ServiceExt;
 
-    use crate::middleware::scheduler::HEADER_X_SMG_PREEMPTED;
+    use crate::middleware::HEADER_X_SMG_PREEMPTED;
 
     let (url, taken, let_go) = holding_worker().await;
     let PreemptingIgwApp {
@@ -2542,7 +2647,7 @@ async fn igw_honors_same_poll_preemption_when_model_switches_to_grpc() {
     use tokio_stream::wrappers::UnboundedReceiverStream;
     use tower::ServiceExt;
 
-    use crate::middleware::scheduler::HEADER_X_SMG_PREEMPTED;
+    use crate::middleware::HEADER_X_SMG_PREEMPTED;
 
     let (url, _taken, let_go) = holding_worker().await;
     let PreemptingIgwApp {
@@ -2812,9 +2917,12 @@ async fn igw_grpc_switch_setup(
     let ctx = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
     let http_router = Arc::new(Router::new(&ctx).await.expect("http router"));
     let grpc_hits = Arc::new(AtomicUsize::new(0));
-    let gateway = Gateway::from_config(&ServerConfig::minimal(router_config), &ctx)
-        .await
-        .expect("igw gateway");
+    let gateway = Box::pin(Gateway::from_config(
+        &ServerConfig::minimal(router_config),
+        &ctx,
+    ))
+    .await
+    .expect("igw gateway");
     gateway.register_router(
         router_ids::HTTP_REGULAR,
         Arc::clone(&http_router) as Arc<dyn RouterTrait>,
@@ -3426,7 +3534,7 @@ mod under_controller {
         *,
     };
     use crate::{
-        app_context::worker_follower_tests::{shadows_in, MODEL},
+        app_context::worker_follower_tests::{shadows_in, spec_applied, MODEL},
         routers::common::placement::hold::holding_spec,
         server::http_client_builder,
     };
@@ -3504,7 +3612,7 @@ mod under_controller {
             let row = tell(&served, &url, false);
             let (app, router) = gateway(served.address, 1).await;
             let engine = app.policy_registry.engine().expect("the engine runs");
-            let in_force = || engine.spec().digest() == Some(pushed);
+            let in_force = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
             until("the controller's spec in force", in_force).await;
             let (page, at_worker) = (Page::of(served.admin), || taken.load(Ordering::SeqCst));
             let (answered, filled) = (Cell::new(false), Cell::new(false));
@@ -3578,7 +3686,7 @@ mod under_controller {
             router.retry_config.max_retries = 1;
             let engine = app.policy_registry.engine().expect("the engine runs");
             let in_force = || {
-                engine.spec().digest() == Some(pushed)
+                spec_applied(engine, |spec| spec.digest() == Some(pushed))
                     && app.policy_registry.any_policy_needs_request_body(None)
             };
             until("the controller's spec and body policy in force", in_force).await;
@@ -3672,7 +3780,7 @@ mod under_controller {
         let (app, router) = gateway(served.address, 1).await;
         let pushed = spec.digest().expect("the spec's digest");
         let engine = app.policy_registry.engine().expect("the engine runs");
-        let in_force = || engine.spec().digest() == Some(pushed);
+        let in_force = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
         until("the controller's spec in force", in_force).await;
         (app, router)
     }
@@ -3946,7 +4054,7 @@ mod under_controller {
             router.retry_config.max_retries = 1;
             let engine = app.policy_registry.engine().expect("engine runs");
             until("controller spec in force", || {
-                engine.spec().digest() == Some(pushed)
+                spec_applied(engine, |spec| spec.digest() == Some(pushed))
             })
             .await;
             let page = Page::of(served.admin);

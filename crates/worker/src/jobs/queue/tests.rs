@@ -624,36 +624,74 @@ async fn a_take_back_tells_whether_its_mark_still_stood() {
     let id = WorkerId::new();
 
     queue.set_cancel_mark(&id);
-    assert!(queue.take_back_cancel_mark(&id), "the mark stood");
+    assert!(queue.take_back_cancel_mark(&id, false), "the mark stood");
     assert!(marks.is_empty() && queue.mark_holders.is_empty());
 
     queue.set_cancel_mark(&id);
     queue.set_cancel_mark(&id);
-    assert!(queue.take_back_cancel_mark(&id));
+    assert!(queue.take_back_cancel_mark(&id, false));
     assert!(marks.contains(&id));
     Queue::end_mark(&DashMap::new(), marks, &id);
-    assert!(!queue.take_back_cancel_mark(&id), "the mark was taken");
+    assert!(
+        !queue.take_back_cancel_mark(&id, false),
+        "the mark was taken"
+    );
     assert!(queue.mark_holders.is_empty());
-    assert!(!queue.take_back_cancel_mark(&id), "no hold is left");
+    assert!(!queue.take_back_cancel_mark(&id, false), "no hold is left");
 
     queue.set_cancel_mark(&id);
     queue.set_cancel_mark(&id);
     Queue::end_mark(&DashMap::new(), marks, &id);
     assert!(
-        !queue.take_back_cancel_mark(&id),
+        !queue.take_back_cancel_mark(&id, false),
         "the first of two holders learns that the mark was taken"
     );
-    assert!(!queue.take_back_cancel_mark(&id), "and so does the second");
+    assert!(
+        !queue.take_back_cancel_mark(&id, false),
+        "and so does the second"
+    );
     assert!(queue.mark_holders.is_empty());
 
     queue.set_cancel_mark(&id);
     queue.set_cancel_mark(&id);
-    assert!(queue.take_back_cancel_mark(&id));
+    assert!(queue.take_back_cancel_mark(&id, false));
     assert!(
-        queue.take_back_cancel_mark(&id),
+        queue.take_back_cancel_mark(&id, false),
         "the last holder takes back a mark that stood"
     );
     assert!(marks.is_empty() && queue.mark_holders.is_empty());
+}
+
+#[tokio::test]
+async fn a_mark_taken_back_takes_the_failure_along_if_one_holder_was_accepted() {
+    type Queue = JobQueue<Script<Work>>;
+    let queue = ScriptQueue::<Work>::new(false).queue;
+    let (statuses, marks) = (&queue.status_map, &queue.cancelled_before_start);
+    let id = WorkerId::new();
+    for (first, last) in [(true, false), (false, true), (true, true), (false, false)] {
+        Queue::keep_own_failure(statuses, marks, &id, false, "Other", "one-key", "refused");
+        queue.set_cancel_mark(&id);
+        queue.set_cancel_mark(&id);
+        assert!(queue.take_back_cancel_mark(&id, first));
+        assert!(
+            statuses.contains_key(id.as_str()),
+            "another `DELETE` still holds the mark"
+        );
+        assert!(queue.take_back_cancel_mark(&id, last));
+        let kept = statuses.remove(id.as_str()).is_some();
+        assert_eq!(kept, !first && !last, "accepted: {first}, then {last}");
+        assert!(marks.is_empty() && queue.mark_holders.is_empty());
+    }
+
+    // A holder joins after an accepted take-back: the last holder still takes the failure along.
+    Queue::keep_own_failure(statuses, marks, &id, false, "Other", "one-key", "refused");
+    queue.set_cancel_mark(&id);
+    queue.set_cancel_mark(&id);
+    assert!(queue.take_back_cancel_mark(&id, true));
+    queue.set_cancel_mark(&id);
+    assert!(queue.take_back_cancel_mark(&id, false));
+    assert!(queue.take_back_cancel_mark(&id, false));
+    assert!(statuses.is_empty() && marks.is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1381,7 +1419,7 @@ async fn after_a_panic_no_delete_is_kept_between_the_last_look_and_the_end_of_th
     assert!(queue.kept.is_empty(), "no job and no empty entry is left");
     assert!(post_gets_in(), "a POST yields to registrations alone");
     let id = host.registry.reserve_id_for_url(url);
-    assert_eq!(next(&mut started).await, ("delete", false));
+    assert_eq!(next(&mut started).await.0, "delete");
     queue.submit_claimed(Work::Other("post")).await.unwrap();
     assert_eq!(next(&mut started).await, ("post", true));
     assert!(host.registry.get(&id).is_some(), "the POST has its worker");
@@ -1537,7 +1575,7 @@ async fn a_registrations_count_stands_while_its_failure_is_told() {
 }
 
 #[tokio::test]
-async fn a_registration_counts_from_its_slot_to_its_end() {
+async fn a_registration_counts_from_its_claim_or_its_slot_to_its_end() {
     for claimed in [true, false] {
         let ScriptQueue {
             host,
@@ -1550,8 +1588,8 @@ async fn a_registration_counts_from_its_slot_to_its_end() {
         if claimed {
             assert!(queue.claim_if_idle(&add));
             assert!(
-                !queue.has_registration_in_flight(url),
-                "a claim holds the entry and no count"
+                queue.has_registration_in_flight(url),
+                "the claimed registration counts"
             );
             queue.submit_claimed(add).await.unwrap();
         } else {
@@ -1580,6 +1618,222 @@ async fn a_registration_counts_from_its_slot_to_its_end() {
         );
         drop(host);
     }
+}
+
+/// Its registrations own the id that their URL names. Each job tells that id and whether its cancel
+/// mark stands when it starts; a registration that failed tells its id and whether it still counts.
+struct IdHost {
+    registry: crate::test_support::WorkerRegistry,
+    queue: OnceLock<Weak<JobQueue<Self>>>,
+    started: mpsc::UnboundedSender<(&'static str, Option<WorkerId>, bool)>,
+    failed: Mutex<Vec<(Option<WorkerId>, bool)>>,
+}
+
+#[async_trait]
+impl JobHost for IdHost {
+    type Job = Work;
+    const NAME: &'static str = "IdHost";
+
+    async fn execute(self: &Arc<Self>, job: &Work, run: &JobRun<'_>) -> Result<String, String> {
+        let (Work::Other(name) | Work::Removal(name) | Work::Told(name, _)) = job;
+        let id = self.registry.get_id_by_url_or_reservation(job.key());
+        let marked = id
+            .as_ref()
+            .is_some_and(|id| run.cancelled_before_start.contains(id));
+        self.started.send((*name, id, marked)).unwrap();
+        Ok("done".to_string())
+    }
+
+    fn mark_id(&self, job: &Work) -> Option<WorkerId> {
+        matches!(job, Work::Other(_))
+            .then(|| self.registry.get_id_by_url_or_reservation(job.key()))
+            .flatten()
+    }
+
+    fn failed_with_id(&self, job: &Work, own_id: Option<&WorkerId>) {
+        let queue = self.queue.get().and_then(Weak::upgrade).expect("the queue");
+        let counted = queue.has_registration_in_flight(job.key());
+        self.failed.lock().unwrap().push((own_id.cloned(), counted));
+        if let Some(id) = own_id {
+            self.registry.release_reservation_if_id(job.key(), id);
+        }
+    }
+}
+
+type IdStarted = mpsc::UnboundedReceiver<(&'static str, Option<WorkerId>, bool)>;
+
+fn id_queue() -> (Arc<IdHost>, Arc<JobQueue<IdHost>>, IdStarted) {
+    let (events, started) = mpsc::unbounded_channel();
+    let host = Arc::new(IdHost {
+        registry: crate::test_support::WorkerRegistry::new(),
+        queue: OnceLock::new(),
+        started: events,
+        failed: Mutex::default(),
+    });
+    let config = JobQueueConfig {
+        queue_capacity: 1,
+        max_concurrent_jobs: 1,
+    };
+    let queue = JobQueue::new(config, Arc::downgrade(&host));
+    assert!(host.queue.set(Arc::downgrade(&queue)).is_ok());
+    (host, queue, started)
+}
+
+async fn polled_once<F: std::future::Future + Unpin>(future: &mut F) -> bool {
+    std::future::poll_fn(|cx| std::task::Poll::Ready(std::pin::Pin::new(&mut *future).poll(cx)))
+        .await
+        .is_pending()
+}
+
+#[tokio::test]
+async fn a_claimed_registration_that_waits_for_its_slot_counts_and_gives_back_its_id_when_dropped()
+{
+    let (host, queue, mut started) = id_queue();
+    let url = Work::Other("post").key();
+    let slot = queue.tx.reserve().await.unwrap();
+
+    assert!(queue.claim_if_idle(&Work::Other("post")));
+    let id = host.registry.reserve_id_for_url(url);
+    let mut post = Box::pin(queue.submit_claimed(Work::Other("post")));
+    assert!(polled_once(&mut post).await, "it waits for its slot");
+
+    // A late job wrote its own entry over the registration's, and ended.
+    queue.status_map.remove(url);
+    assert!(!queue.claim_if_idle(&Work::Other("second")));
+    let update = queue.submit_unless_registering(Work::Removal("update"));
+    assert_eq!(update.await, Ok(false));
+    assert!(queue.any_in_flight(url));
+    assert_eq!(
+        queue.submit_or_defer(Work::Removal("kept")).await,
+        Ok(false)
+    );
+    queue.set_cancel_mark(&id);
+
+    drop(post);
+    assert_eq!(
+        *host.failed.lock().unwrap(),
+        [(Some(id.clone()), true)],
+        "the host takes the id back while the URL is still held"
+    );
+    assert!(queue.cancelled_before_start.is_empty(), "the mark is gone");
+    assert!(!queue.has_registration_in_flight(url));
+    drop(slot);
+    assert_eq!(
+        next(&mut started).await,
+        ("kept", None, false),
+        "the job kept behind it has its turn, and the id names nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_claimed_registration_that_the_queue_refuses_gives_back_its_id() {
+    let (host, queue, _started) = id_queue();
+    let url = Work::Other("post").key();
+    // The dispatcher stops at its next job.
+    queue.concurrency_limit.close();
+    queue.submit(Work::Removal("last")).await.unwrap();
+    queue.tx.closed().await;
+
+    assert!(queue.claim_if_idle(&Work::Other("post")));
+    let id = host.registry.reserve_id_for_url(url);
+    assert!(queue.submit_claimed(Work::Other("post")).await.is_err());
+    assert_eq!(
+        *host.failed.lock().unwrap(),
+        [(Some(id), false)],
+        "the host takes the id back once the refused claim has freed the URL"
+    );
+    assert_eq!(host.registry.get_id_by_url_or_reservation(url), None);
+    assert!(!queue.has_registration_in_flight(url));
+}
+
+#[tokio::test]
+async fn a_dropped_registration_gives_back_the_id_it_had_and_not_a_later_one() {
+    let (host, queue, _started) = id_queue();
+    let url = Work::Other("post").key();
+    let _slot = queue.tx.reserve().await.unwrap();
+    assert!(queue.claim_if_idle(&Work::Other("post")));
+    let id = host.registry.reserve_id_for_url(url);
+    let mut post = Box::pin(queue.submit_claimed(Work::Other("post")));
+    assert!(polled_once(&mut post).await, "it waits for its slot");
+    queue.set_cancel_mark(&id);
+
+    // The URL is bound to another id during the wait.
+    host.registry.release_reservation_if_id(url, &id);
+    let later = host.registry.reserve_id_for_url(url);
+    drop(post);
+    assert_eq!(*host.failed.lock().unwrap(), [(Some(id), true)]);
+    assert_eq!(
+        host.registry.get_id_by_url_or_reservation(url),
+        Some(later),
+        "the later id is another registration's"
+    );
+    assert!(
+        queue.cancelled_before_start.is_empty(),
+        "its own mark is gone"
+    );
+}
+
+#[tokio::test]
+async fn a_mark_cancels_the_registration_it_was_set_for_and_no_later_one() {
+    let (host, queue, mut started) = id_queue();
+    let url = Work::Other("post").key();
+    let id = host.registry.reserve_id_for_url(url);
+    for (name, marks_it) in [
+        ("marked before its claim", false),
+        ("marked after its claim", true),
+        ("marked in its wait", true),
+    ] {
+        if name == "marked before its claim" {
+            queue.set_cancel_mark(&id);
+        }
+        let slot = queue.tx.reserve().await.unwrap();
+        assert!(queue.claim_if_idle(&Work::Other(name)));
+        if name == "marked after its claim" {
+            queue.set_cancel_mark(&id);
+        }
+        let mut post = Box::pin(queue.submit_claimed(Work::Other(name)));
+        assert!(polled_once(&mut post).await, "it waits for its slot");
+        if name == "marked in its wait" {
+            queue.set_cancel_mark(&id);
+        }
+        assert!(!queue.claim_if_idle(&Work::Other("refused")));
+        drop(slot);
+        post.await.unwrap();
+        assert_eq!(next(&mut started).await, (name, Some(id.clone()), marks_it));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while queue.any_in_flight(url) || !queue.cancelled_before_start.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the job ends");
+    }
+}
+
+#[tokio::test]
+async fn an_old_mark_goes_before_the_claim_can_be_seen() {
+    let (host, queue, _started) = id_queue();
+    let url = Work::Other("post").key();
+    let id = host.registry.reserve_id_for_url(url);
+    queue.set_cancel_mark(&id);
+    let ended = JobStatus::failed("Other", url, "ended".to_string());
+    queue.status_map.insert(url.to_string(), ended);
+
+    // The mark cannot go while the test reads it, and a `DELETE` cannot read the entry meanwhile.
+    let mark = queue.cancelled_before_start.get(&id).expect("the mark");
+    let (locked, claimed) = std::thread::scope(|scope| {
+        let claim = scope.spawn(|| queue.claim_if_idle(&Work::Other("post")));
+        let locked = wait_for_locked_status(&queue.status_map, url, &["failed"]);
+        drop(mark);
+        (locked, claim.join().unwrap())
+    });
+    assert!(claimed);
+    assert_eq!(
+        locked,
+        Ok(()),
+        "the claim shows before the old mark is gone"
+    );
+    assert!(queue.cancelled_before_start.is_empty());
 }
 
 #[tokio::test]
@@ -1797,7 +2051,8 @@ async fn retirement_on_success_drops_count_under_status_lock() {
                 .unwrap();
             }
         );
-        assert!(!queue.has_registration_in_flight(&url));
+        // The retry's claim counts.
+        assert_eq!(queue.has_registration_in_flight(&url), late_patch);
         if !late_patch {
             assert!(queue.get_status(&url).is_none());
         }
@@ -1901,7 +2156,8 @@ async fn retirement_on_failure_drops_count_under_status_lock() {
                 .unwrap();
             }
         );
-        assert!(!queue.has_registration_in_flight(&url));
+        // The retry's claim counts.
+        assert_eq!(queue.has_registration_in_flight(&url), late_patch);
         if !late_patch {
             assert_eq!(
                 queue.get_status(&url).map(|s| s.status),

@@ -3,7 +3,7 @@ use std::{sync::mpsc::channel, thread};
 use tonic::codegen::tokio_stream::StreamExt as _;
 
 use super::*;
-use crate::service::controller::hello_pages::tests::counted;
+use crate::service::controller::hello_pages::{tests::counted, Pages};
 
 fn counting(leases: u32) -> proto::GatewayFrame {
     let Some(Frame::Hello(said)) = hello(GATEWAY).frame else {
@@ -699,28 +699,25 @@ async fn a_stream_that_drips_its_pages_is_ended_by_their_whole_wait() {
 
 #[tokio::test]
 async fn a_session_of_the_protocol_before_is_asked_for_no_page() {
-    let mut bed = bed(PATIENT).await;
-    bed.leads(1);
     let Some(Frame::Hello(said)) = counting(4).frame else {
         panic!("a Hello");
     };
+    assert!(
+        Pages::counted(&said, 2)
+            .expect("below paged protocol")
+            .is_none(),
+        "protocol 2 expects no page"
+    );
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
     let older = proto::Hello {
-        protocol_min: PROTOCOL_FLOOR,
-        protocol_max: PROTOCOL_FLOOR,
+        protocol_min: 2,
+        protocol_max: 2,
         ..said
     };
     let mut session = open(bed.addr).await;
     session.send(frame(0, Some(Frame::Hello(older)))).await;
-    let answer = session.frame().await;
-    let Some(controller_frame::Frame::Welcome(welcome)) = answer.frame else {
-        panic!("a Welcome answers the Hello: {answer:?}");
-    };
-    assert_eq!(
-        (welcome.protocol, welcome.leases_restored),
-        (PROTOCOL_FLOOR, 0)
-    );
-    session.send(paged(1, vec![single(1)], true)).await;
-    assert_eq!(session.status().await.0, Code::Unimplemented);
+    assert_eq!(session.status().await.0, Code::FailedPrecondition);
 }
 
 fn counting_nothing(whole: bool, protocol: u32) -> proto::GatewayFrame {
@@ -741,10 +738,10 @@ async fn a_hello_that_states_all_and_counts_nothing_releases_what_its_gateway_le
     let forms = [
         (false, PROTOCOL_VERSION, (1, 1)),
         (true, PROTOCOL_VERSION, (0, 0)),
-        (true, PROTOCOL_FLOOR, (1, 1)),
+        (true, PROTOCOL_FLOOR, (0, 0)),
     ];
     for (whole, protocol, left) in forms {
-        let mut bed = bed(PATIENT).await;
+        let mut bed = bed_with(PATIENT, Some((LONG_GRACE, PRESENT_MAX)), None).await;
         bed.leads(1);
         bed.store.set_term(1);
         let gateway = told(GATEWAY).gateway();
@@ -790,7 +787,7 @@ async fn a_hello_that_states_all_and_counts_nothing_releases_what_its_gateway_le
 
 #[tokio::test]
 async fn a_lease_no_hello_lists_is_freed_by_its_end_behind_the_welcome() {
-    let mut bed = bed(PATIENT).await;
+    let mut bed = bed_with(PATIENT, Some((LONG_GRACE, PRESENT_MAX)), None).await;
     bed.leads(1);
     bed.store.set_term(1);
     let gateway = told(GATEWAY).gateway();
@@ -843,7 +840,7 @@ async fn a_hello_that_states_all_behind_pages_releases_the_pair_no_page_lists() 
     use crate::service::controller::hello_pages::tests::{pin_page, sided};
 
     for (whole, left) in [(false, (1, 1, 1)), (true, (0, 0, 0))] {
-        let mut bed = bed(PATIENT).await;
+        let mut bed = bed_with(PATIENT, Some((LONG_GRACE, PRESENT_MAX)), None).await;
         bed.leads(1);
         bed.store.set_term(1);
         let gateway = told(GATEWAY).gateway();

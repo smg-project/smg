@@ -1,9 +1,12 @@
 use openai_protocol::worker::WorkerStatus;
-use smg_grand_central::policies::consistent_hashing::LentRing;
+use smg_grand_central::policies::consistent_hashing::{Head, LentRing};
 use smg_worker::identity::basic::WorkerLoadGuard;
 
 use super::*;
-use crate::policies::{hash_ring::Unfilled, test_support::make_workers};
+use crate::{
+    engine_host::hash_ring::{HashRing, Unfilled},
+    policies::test_support::make_workers,
+};
 
 #[test]
 fn text_is_wanted_only_without_token_ids() {

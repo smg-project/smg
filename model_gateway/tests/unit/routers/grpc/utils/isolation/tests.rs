@@ -1,39 +1,10 @@
 use super::*;
+use crate::observability::logging::test_support::every_line;
 
 fn at_once<T>(reading: impl Future<Output = T>) -> T {
     reading
         .now_or_never()
         .expect("a reading that never awaits ends on its first poll")
-}
-
-#[test]
-fn a_slice_panics_quoted_bytes_are_elided() {
-    assert_eq!(
-        sanitized("byte index 7 is out of bounds of `secret text`"),
-        "byte index 7 is out of bounds of `...`"
-    );
-    assert_eq!(
-        sanitized("begin <= end (4 <= 2) when slicing `abc`[...]"),
-        "begin <= end (4 <= 2) when slicing `...`[...]"
-    );
-    assert_eq!(
-        sanitized("byte index 1 is not a char boundary; it is inside 'é' (bytes 0..2) of `é`"),
-        "byte index 1 is not a char boundary; it is inside 'é' (bytes 0..2) of `...`"
-    );
-    assert_eq!(sanitized("the output was `abc"), "the output was `...`");
-    assert_eq!(
-        sanitized("index out of bounds: the len is 3 but the index is 5"),
-        "index out of bounds: the len is 3 but the index is 5"
-    );
-}
-
-#[test]
-fn a_long_message_is_cut_on_a_character_boundary() {
-    let long = "é".repeat(200);
-    let shown = sanitized(&long);
-    assert!(shown.ends_with("..."), "{shown}");
-    assert!(shown.len() <= MESSAGE_SHOWN + 3, "{}", shown.len());
-    assert!(shown.trim_end_matches("...").chars().all(|c| c == 'é'));
 }
 
 #[test]
@@ -52,7 +23,7 @@ fn a_panics_payload_of_either_text_kind_is_its_message() {
     let sprung = caught.expect_err("the trap");
     assert_eq!(
         sprung.message(),
-        "the test trap sprang: the response carried `...`"
+        "the test trap sprang: the response carried `MARK`"
     );
 }
 
@@ -89,13 +60,25 @@ async fn a_future_that_panics_is_the_requests_failure_and_one_that_does_not_is_i
         "{}",
         panicked.message()
     );
-    assert!(
-        !panicked.message().contains("model output"),
-        "{}",
-        panicked.message()
-    );
     assert_eq!(
         panicked.to_string(),
         "the gateway's reader of the response panicked"
     );
+}
+
+#[tokio::test]
+async fn a_panics_message_is_logged_at_debug_only() {
+    let logs = every_line();
+    let quoting = "begin <= end (4 <= 2) when slicing `call `my private prompt` now`";
+
+    let caught: Result<(), _> = isolated(async { std::panic::panic_any(quoting) }).await;
+    caught.expect_err("the panic").record("req_1", "a-model");
+    let failed = tokio::task::spawn_blocking(move || std::panic::panic_any(quoting)).await;
+    assert_eq!(
+        unfinished(&failed.expect_err("the panic")),
+        "the task panicked"
+    );
+
+    assert!(logs.contain("The response's reader panicked"));
+    logs.assert_only_debug_quotes("my private prompt");
 }

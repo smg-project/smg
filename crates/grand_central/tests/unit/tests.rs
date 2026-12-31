@@ -13,6 +13,22 @@ pub(crate) mod logs;
 #[path = "../common/shutdown.rs"]
 pub(crate) mod shutdown;
 
+#[cfg(feature = "in-process")]
+thread_local! {
+    static LABEL_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(feature = "in-process")]
+pub(crate) fn note_label_read() {
+    LABEL_READS.set(LABEL_READS.get() + 1);
+}
+
+/// How many labels of a `shadow` this thread looked up on a worker.
+#[cfg(feature = "in-process")]
+pub(crate) fn label_reads() -> usize {
+    LABEL_READS.get()
+}
+
 #[test]
 fn the_draw_is_deterministic_per_seed_and_stays_below_the_bound() {
     let mut a = Draw::new(7);

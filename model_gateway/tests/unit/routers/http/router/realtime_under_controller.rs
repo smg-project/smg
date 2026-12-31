@@ -24,8 +24,8 @@ use super::*;
 use crate::{
     app_context::worker_follower_tests::{
         binding_the_tenant_alone, controller_config, gateway_no_controller_answers,
-        kept_by_the_controller, link, proven_from_its_first_lead, until, until_one_waits, MODEL,
-        PUSHED,
+        kept_by_the_controller, link, proven_from_its_first_lead, spec_applied, until,
+        until_one_waits, MODEL, PUSHED,
     },
     config::types::RouterConfig,
     middleware::request_id::OWN_REQUEST_ID,
@@ -557,10 +557,12 @@ async fn an_asked_set_up_is_taken_by_the_binding_its_caller_names() {
         let recorder = PrometheusBuilder::new().build_recorder();
         let acme = TenantRequestMeta::new(TenantKey::new("auth:acme"));
         let other = TenantRequestMeta::new(TenantKey::new("auth:other"));
+        let engine = app.policy_registry.engine().expect("the engine runs");
+        let pushed = served.store.with_snapshot(|world| world.spec().digest());
         let binds = || {
             let callers = app.policy_registry.callers();
             let stated = callers.states(placement::Stated::nothing(), Some(&acme));
-            stated.tenant != 0
+            stated.tenant != 0 && spec_applied(engine, |spec| spec.digest() == pushed)
         };
         until("the spec that binds the tenant", binds).await;
         let unbound = || async {
@@ -675,7 +677,7 @@ async fn a_gateway_that_starts_again_gives_a_load_limit_back_the_session_it_left
         let told = tell(&served, LABELLED, true);
         let took = |app: &AppContext| {
             let engine = app.policy_registry.engine().expect("the engine runs");
-            engine.spec().digest() == Some(pushed)
+            spec_applied(engine, |spec| spec.digest() == Some(pushed))
         };
 
         let (front, end) = front_that_ends(served.address).await;
@@ -732,7 +734,7 @@ async fn a_set_up_its_controller_holds_waits_for_its_turn_and_is_placed() {
         let (app, router) = gateway(served.address, 1).await;
         let engine = app.policy_registry.engine().expect("the engine runs");
         until("the controller's spec in force", || {
-            engine.spec().digest() == Some(pushed)
+            spec_applied(engine, |spec| spec.digest() == Some(pushed))
         })
         .await;
         let ahead = kept_by_the_controller(&app).await;

@@ -112,6 +112,7 @@ wfaas = { workspace = true, optional = true }
 # The test servers speak HTTP/2 to the prior-knowledge clients.
 axum = { workspace = true, features = ["http2"] }
 base64 = "0.23"
+criterion = "0.8"
 http.workspace = true
 openssl = "0.10.81"
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "test-util", "time"] }
@@ -122,6 +123,11 @@ tracing-test = "0.2"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
 libc = "0.2"
+
+[[bench]]
+name = "kv_event_batch"
+harness = false
+required-features = ["runtime"]
 
 [build-dependencies]
 # The generator, with the feature `tonic-prost-build` gives the engine

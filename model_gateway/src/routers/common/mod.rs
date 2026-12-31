@@ -2,6 +2,8 @@
 
 pub(crate) mod attempt_ledger;
 pub mod body_policy;
+pub mod cache_namespace;
+pub(crate) mod copies;
 pub(crate) mod decisions;
 pub use smg_external_router::header_utils;
 pub(crate) mod kv_transfer;

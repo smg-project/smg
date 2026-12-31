@@ -7,7 +7,7 @@ use crate::routers::{
     common::placement::controller_answers_within,
     error::extract_error_code_from_response,
     grpc::{mode::Mode, router::GrpcRouter},
-    http::tenant_rate_limit::TenantCharge,
+    http::token_estimate::TenantCharge,
 };
 
 mod kinds;

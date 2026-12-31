@@ -4310,6 +4310,513 @@ fn merged_fast_handover_resumes_both_automata_at_relative_offset() {
 }
 
 #[test]
+fn serial_stream_merged_fast_matches_materialized_on_edges_handover_declined_and_registries() {
+    let materialized = |enc: &NativeEncoder,
+                        model: Option<&ModelWrapper>,
+                        text: &str,
+                        at_start: bool|
+     -> Result<Vec<u32>, Fallback> {
+        let units = enc.units(text, false, true);
+        let mut ids = Vec::new();
+        let mut mapped = String::new();
+        let mut cache = enc.piece_cache_for_text(text.len());
+        enc.encode_serial(
+            model,
+            units.as_slice(),
+            text.len() >= WORD_SCAN_MIN_BYTES,
+            at_start,
+            &mut mapped,
+            &mut ids,
+            &mut cache,
+        )?;
+        Ok(ids)
+    };
+    let streamed = |enc: &NativeEncoder,
+                    model: Option<&ModelWrapper>,
+                    text: &str|
+     -> Result<Vec<u32>, Fallback> {
+        let merged = enc.merged_fast.as_ref().expect("merged_fast");
+        let mut ids = Vec::new();
+        let mut cache = enc.piece_cache_for_text(text.len());
+        enc.encode_serial_merged_fast(
+            model,
+            merged,
+            text,
+            text.len() >= WORD_SCAN_MIN_BYTES,
+            &mut ids,
+            &mut cache,
+        )?;
+        Ok(ids)
+    };
+
+    // 1. BPE merged_fast: edges, consecutive added, handover boundaries, waiting tail, framed.
+    let (mut hf_bpe, _) = byte_level_two_set_tokenizer(
+        "null",
+        &["<bos>", "<eos>", "<r>", "<r_long_padding_token_1234567890>"],
+        &["<n>"],
+    );
+    let bos_id = hf_bpe.token_to_id("<bos>").expect("<bos> id");
+    let eos_id = hf_bpe.token_to_id("<eos>").expect("<eos> id");
+    assert_ne!(bos_id, eos_id);
+    hf_bpe.with_post_processor(Some(PostProcessorWrapper::Template(template(
+        "<bos> $A <eos>",
+        vec![
+            SpecialToken::from(("<bos>".to_owned(), bos_id)),
+            SpecialToken::from(("<eos>".to_owned(), eos_id)),
+        ],
+    ))));
+    let enc_bpe = NativeEncoder::from_tokenizer(&hf_bpe).expect("framed merged_fast encoder");
+    assert!(enc_bpe.merged_fast.is_some());
+    assert_eq!(enc_bpe.frame.before, vec![bos_id]);
+    assert_eq!(enc_bpe.frame.after, vec![eos_id]);
+    let miss_lim = usize::from(fast_added::HANDOVER_MISS_LIMIT);
+    let miss_long = format!("<r{}>", "q".repeat(28));
+    let mut bpe_cases: Vec<String> = vec![
+        String::new(),
+        "hello world".into(),
+        "<r>".into(),
+        "<r><n><r>".into(),
+        "<r>lead".into(),
+        "tail<n>".into(),
+        "ab<r>cd<n>ef".into(),
+        format!("<r>{}tail words after last match", "w ".repeat(24)),
+        format!("{}<r><n>", "<x".repeat(miss_lim - 1)),
+        format!("{}<r><n>", "<x".repeat(miss_lim)),
+        format!("{}<r><n>", "<x".repeat(miss_lim + 1)),
+        format!("<r>{}<n>tail", "<x".repeat(miss_lim - 1)),
+        format!("<r>{}<n>tail", "<x".repeat(miss_lim)),
+        format!("<r>{}<n>tail", "<x".repeat(miss_lim + 1)),
+        format!("{miss_long}<r>end"),
+        format!("{miss_long}{miss_long}<n>end"),
+        format!("<r>{miss_long}{miss_long}<n>end"),
+    ];
+    let mut rng = 0x5EED_CAFE_1234_9876u64;
+    let atoms = [
+        "a",
+        " ",
+        "word",
+        "<r>",
+        "<n>",
+        "<x",
+        "<<",
+        "123",
+        "é",
+        "中",
+        "人工智能",
+        "😀",
+        "—",
+    ];
+    for _ in 0..256 {
+        let mut s = String::new();
+        for _ in 0..=((rng % 24) as usize) {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            s.push_str(atoms[(rng as usize) % atoms.len()]);
+        }
+        bpe_cases.push(s);
+    }
+    for text in &bpe_cases {
+        let got = streamed(&enc_bpe, Some(hf_bpe.get_model()), text).unwrap();
+        let want = materialized(&enc_bpe, Some(hf_bpe.get_model()), text, true).unwrap();
+        assert_eq!(got, want, "bpe mismatch text={text:?}");
+        let unframed = enc_bpe
+            .encode_with(Some(hf_bpe.get_model()), text, false, false)
+            .unwrap();
+        let framed = enc_bpe
+            .encode_with(Some(hf_bpe.get_model()), text, false, true)
+            .unwrap();
+        assert_eq!(
+            unframed,
+            hf_bpe.encode(text.as_str(), false).unwrap().get_ids(),
+            "framed=false text={text:?}"
+        );
+        assert_eq!(
+            framed,
+            hf_bpe.encode(text.as_str(), true).unwrap().get_ids(),
+            "framed=true text={text:?}"
+        );
+        assert_ne!(framed, unframed, "non-empty frame must change ids");
+        assert_eq!(framed.first().copied(), Some(bos_id));
+        assert_eq!(framed.last().copied(), Some(eos_id));
+    }
+
+    // 1b. Seeded waiting misses require `answer_rest` before return (text tail, added tail, cold).
+    let (mut wait_tok, _) = waiting_fixture();
+    wait_tok
+        .add_special_tokens([AddedToken::from("<r>", true)])
+        .unwrap();
+    wait_tok
+        .add_tokens([AddedToken::from("<n>", false).normalized(true)])
+        .unwrap();
+    let wait_enc = seeded(&wait_tok);
+    assert!(wait_enc.misses_wait && wait_enc.merged_fast.is_some());
+    for wait_sample in ["<r>xy ab xy ab xy ab", "xy ab xy ab <r>", "xy ab <r>"] {
+        let wait_got = wait_enc
+            .encode_with(Some(wait_tok.get_model()), wait_sample, false, false)
+            .unwrap();
+        let wait_want = wait_tok
+            .encode(wait_sample, false)
+            .unwrap()
+            .get_ids()
+            .to_vec();
+        assert_eq!(wait_got, wait_want, "waiting tail sample={wait_sample:?}");
+    }
+    let cold_wait_enc = NativeEncoder::from_tokenizer(&wait_tok).expect("cold wait encoder");
+    let cold_got = cold_wait_enc
+        .encode_with(Some(wait_tok.get_model()), "xy ab <r>", false, false)
+        .unwrap();
+    let cold_want = wait_tok
+        .encode("xy ab <r>", false)
+        .unwrap()
+        .get_ids()
+        .to_vec();
+    assert_eq!(cold_got, cold_want, "cold waiting tail before added token");
+
+    // 2. Fallback::PieceDeclined matches materialized path on all 3 exits; next call starts clean.
+    let mut decl_tok = byte_level_tokenizer_without_0x7f(Some("<unk>"), true, &["<r>"]);
+    decl_tok
+        .add_tokens([AddedToken::from("<n>", false).normalized(true)])
+        .unwrap();
+    let mut decl_enc = NativeEncoder::from_tokenizer(&decl_tok).expect("declined encoder");
+    decl_enc.misses_wait = true;
+    let decl_merged = decl_enc.merged_fast.as_ref().expect("merged_fast");
+    let declined_samples = [
+        "<r>xy ab !!!!!!!!!!!!!!!!!!!!\x7F<n>".to_string(),
+        format!(
+            "<r>{} xy ab !!!!!!!!!!!!!!!!!!!!\x7F",
+            "<x".repeat(miss_lim)
+        ),
+        "<r>xy ab !!!!!!!!!!!!!!!!!!!!\x7F".to_string(),
+    ];
+    for sample in &declined_samples {
+        let mut s_ids = Vec::new();
+        let mut s_cache = decl_enc.piece_cache_for_text(sample.len());
+        let share = s_cache.share;
+        s_cache.clear_short(share);
+        let s_err = decl_enc.encode_serial_merged_fast(
+            None,
+            decl_merged,
+            sample,
+            false,
+            &mut s_ids,
+            &mut s_cache,
+        );
+        assert_eq!(s_err, Err(Fallback::PieceDeclined), "stream {sample:?}");
+        drop(s_cache);
+
+        let mut m_ids = Vec::new();
+        let mut m_mapped = String::new();
+        let units = decl_enc.units(sample, false, true);
+        let mut m_cache = decl_enc.piece_cache_for_text(sample.len());
+        let m_err = decl_enc.encode_serial(
+            None,
+            units.as_slice(),
+            false,
+            true,
+            &mut m_mapped,
+            &mut m_ids,
+            &mut m_cache,
+        );
+        assert_eq!(m_err, Err(Fallback::PieceDeclined), "mat {sample:?}");
+        drop(m_cache);
+        assert_eq!(
+            decl_enc.encode_with(None, sample, false, false),
+            Err(Fallback::PieceDeclined),
+            "encode_with error matches {sample:?}"
+        );
+        let clean = "<r>xy ab<n>";
+        assert_eq!(
+            decl_enc.encode_with(None, clean, false, false).unwrap(),
+            decl_tok.encode(clean, false).unwrap().get_ids(),
+            "next call after decline clears waiting via piece_cache_for_call"
+        );
+    }
+
+    // 3. Registries (inside, last_long, threads, waiting) across 5 scenarios + 8 threads.
+    let (hf_reg, mut enc_reg) = byte_level_two_set_tokenizer("null", &["<r>"], &["<n>"]);
+    enc_reg.processors = 1;
+    let reg_scenarios = [
+        (
+            "text_and_added",
+            format!("<r>{}<n>", "xy ".repeat(READ_BACK_MIN_BYTES)),
+            true,
+        ),
+        ("added_only", "<r><n>".repeat(READ_BACK_MIN_BYTES / 3), true),
+        (
+            "handover",
+            format!(
+                "<r>{}{}<n>tail",
+                "xy ".repeat(READ_BACK_MIN_BYTES),
+                "<x".repeat(miss_lim)
+            ),
+            true,
+        ),
+        ("short_below_read_back", "<r>xy ab<n>".to_string(), false),
+    ];
+    for (label, text, is_long) in &reg_scenarios {
+        for (others, noted) in [(1usize, *is_long), (0usize, false)] {
+            enc_reg.inside.store(others, Ordering::Relaxed);
+            enc_reg.thread_piece_cache().borrow_mut().last_long = None;
+            let got = enc_reg
+                .encode_with(Some(hf_reg.get_model()), text, false, false)
+                .unwrap();
+            let want = materialized(&enc_reg, Some(hf_reg.get_model()), text, true).unwrap();
+            assert_eq!(got, want, "registry {label}");
+            let c = enc_reg.thread_piece_cache().borrow();
+            assert_eq!(c.last_long.is_some(), noted, "{label} last_long {others}");
+            assert!(c.waiting.is_empty(), "{label} waiting empty");
+            drop(c);
+            assert_eq!(
+                enc_reg.inside.load(Ordering::Relaxed),
+                others,
+                "{label} inside"
+            );
+        }
+    }
+    let long_decl = format!(
+        "<r>{}xy ab !!!!!!!!!!!!!!!!!!!!\x7F",
+        "xy ".repeat(READ_BACK_MIN_BYTES)
+    );
+    assert_eq!(
+        decl_enc.encode_with(None, &long_decl, false, false),
+        Err(Fallback::PieceDeclined)
+    );
+    assert_eq!(
+        decl_enc.inside.load(Ordering::Relaxed),
+        0,
+        "declined releases inside"
+    );
+    assert_eq!(
+        decl_enc
+            .encode_with(None, "<r>xy ab<n>", false, false)
+            .unwrap(),
+        decl_tok.encode("<r>xy ab<n>", false).unwrap().get_ids()
+    );
+
+    let enc_ref = &enc_reg;
+    let hf_ref = &hf_reg;
+    let barrier = std::sync::Barrier::new(8);
+    let bar_ref = &barrier;
+    let results = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for t in 0..8usize {
+            let s = format!("<r>thread {t} hello<n>world");
+            let want = hf_ref.encode(s.as_str(), false).unwrap().get_ids().to_vec();
+            handles.push(scope.spawn(move || {
+                bar_ref.wait();
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    enc_ref.encode_with(Some(hf_ref.get_model()), &s, false, false)
+                }));
+                // Keep all 8 workers alive until each has registered: `thread_local` reuses
+                // exited thread IDs, which would let a peer skip `threads.fetch_add`.
+                bar_ref.wait();
+                let seen_threads = enc_ref.threads.load(Ordering::Relaxed);
+                (t, outcome, seen_threads, want)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    for (t, outcome, seen_threads, want) in results {
+        let got = outcome
+            .unwrap_or_else(|_| panic!("worker {t} panicked inside encode_with"))
+            .unwrap_or_else(|e| panic!("worker {t} encode_with err: {e:?}"));
+        assert_eq!(got, want, "worker {t} ids");
+        assert_eq!(seen_threads, 9, "worker {t} concurrent threads registered");
+    }
+    assert_eq!(
+        enc_reg.inside.load(Ordering::Relaxed),
+        0,
+        "8-thread inside=0"
+    );
+    assert_eq!(
+        enc_reg.threads.load(Ordering::Relaxed),
+        9,
+        "main + 8 threads registered"
+    );
+}
+
+#[test]
+fn serial_stream_dispatch_guards_all_conditions() {
+    // All 4 conditions for `encode_units_merged_fast`:
+    // (1) !parallel, (2) merged_fast.is_some(), (3) Normalizer::None (no gaps),
+    // (4) added-token entry (`encode_with`, not `encode_plain`).
+    let long_cuttable = "<r>hello world <n>foo bar ".repeat((PARALLEL_MIN_BYTES / 26) + 16);
+    assert!(long_cuttable.len() >= PARALLEL_MIN_BYTES);
+    let tag_dense = "<r>a<n>b".repeat(INLINE_UNITS);
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        AllTrueSerial,
+        NegParallel,
+        NegNoMergedFast,
+        NegNormalizerGaps,
+        NegEncodePlain,
+    }
+    let table = [
+        ("all_true_serial", Mode::AllTrueSerial),
+        ("neg_parallel", Mode::NegParallel),
+        ("neg_no_merged_fast", Mode::NegNoMergedFast),
+        ("neg_normalizer_gaps", Mode::NegNormalizerGaps),
+        ("neg_encode_plain", Mode::NegEncodePlain),
+    ];
+
+    for (label, mode) in table {
+        assert!(
+            rayon::current_thread_index().is_none(),
+            "{label}: test thread must not be a rayon pool worker"
+        );
+        MERGED_FAST_SERIAL_CALLS.with(|n| n.set(0));
+        UNITS_MATERIALIZED.with(|n| n.set(0));
+        match mode {
+            Mode::AllTrueSerial => {
+                let (hf, enc) = byte_level_two_set_tokenizer("null", &["<r>"], &["<n>"]);
+                assert!(enc.merged_fast.is_some());
+                assert_eq!(enc.normalizer, Normalizer::None);
+                assert!(enc.chars.is_none());
+                let got = enc
+                    .encode_with(Some(hf.get_model()), &long_cuttable, false, false)
+                    .unwrap();
+                assert_eq!(
+                    MERGED_FAST_SERIAL_CALLS.with(Cell::get),
+                    1,
+                    "{label}: must enter encode_units_merged_fast"
+                );
+                assert_eq!(
+                    UNITS_MATERIALIZED.with(Cell::get),
+                    0,
+                    "{label}: must not materialize Units"
+                );
+                assert!(
+                    enc.piece_cache.get().is_some(),
+                    "{label}: serial streamed path must register caller cache"
+                );
+                assert_eq!(enc.callers.load(Ordering::Relaxed), 1, "{label}: callers");
+                assert_eq!(enc.threads.load(Ordering::Relaxed), 1, "{label}: threads");
+                assert_eq!(
+                    got,
+                    hf.encode(long_cuttable.as_str(), false).unwrap().get_ids(),
+                    "{label}: ids"
+                );
+                let dense_got = enc
+                    .encode_with(Some(hf.get_model()), &tag_dense, false, false)
+                    .unwrap();
+                assert_eq!(
+                    MERGED_FAST_SERIAL_CALLS.with(Cell::get),
+                    2,
+                    "{label}: tag-dense input (> INLINE_UNITS) must stream"
+                );
+                assert_eq!(
+                    UNITS_MATERIALIZED.with(Cell::get),
+                    0,
+                    "{label}: tag-dense input (> INLINE_UNITS) must not materialize Units"
+                );
+                assert_eq!(
+                    dense_got,
+                    hf.encode(tag_dense.as_str(), false).unwrap().get_ids(),
+                    "{label}: tag-dense ids"
+                );
+            }
+            Mode::NegParallel => {
+                let (hf, enc) = byte_level_two_set_tokenizer("null", &["<r>"], &["<n>"]);
+                assert!(enc.merged_fast.is_some());
+                let got = enc
+                    .encode_with(Some(hf.get_model()), &long_cuttable, true, false)
+                    .unwrap();
+                assert_eq!(
+                    MERGED_FAST_SERIAL_CALLS.with(Cell::get),
+                    0,
+                    "{label}: parallel must not enter encode_units_merged_fast"
+                );
+                assert!(
+                    enc.piece_cache.get().is_none(),
+                    "{label}: parallel path must not run streamed serial on caller thread"
+                );
+                assert_eq!(
+                    enc.callers.load(Ordering::Relaxed),
+                    0,
+                    "{label}: parallel path must register zero non-pool callers"
+                );
+                assert!(
+                    enc.threads.load(Ordering::Relaxed) >= 1,
+                    "{label}: rayon workers must execute parallel units"
+                );
+                assert_eq!(
+                    got,
+                    hf.encode(long_cuttable.as_str(), false).unwrap().get_ids(),
+                    "{label}: ids"
+                );
+            }
+            Mode::NegNoMergedFast => {
+                let (hf, enc) = byte_level_two_set_tokenizer("null", &[], &[]);
+                assert!(enc.merged_fast.is_none(), "{label}: no merged_fast matcher");
+                let sample = "hello world foo bar";
+                let got = enc
+                    .encode_with(Some(hf.get_model()), sample, false, false)
+                    .unwrap();
+                assert_eq!(
+                    MERGED_FAST_SERIAL_CALLS.with(Cell::get),
+                    0,
+                    "{label}: no merged_fast must not enter encode_units_merged_fast"
+                );
+                assert_eq!(
+                    got,
+                    hf.encode(sample, false).unwrap().get_ids(),
+                    "{label}: ids"
+                );
+            }
+            Mode::NegNormalizerGaps => {
+                let (hf, enc) =
+                    byte_level_two_set_tokenizer(r#"{"type":"NFC"}"#, &["<r>"], &["<n>"]);
+                assert_ne!(enc.normalizer, Normalizer::None, "{label}: has normalizer");
+                assert!(enc.merged_fast.is_none(), "{label}: normalizer disables");
+                let gapped = "e\u{0301}<r>hello<n>";
+                let got = enc
+                    .encode_with(Some(hf.get_model()), gapped, false, false)
+                    .unwrap();
+                assert_eq!(
+                    MERGED_FAST_SERIAL_CALLS.with(Cell::get),
+                    0,
+                    "{label}: gapped NFC must not enter encode_units_merged_fast"
+                );
+                assert_eq!(
+                    got,
+                    hf.encode(gapped, false).unwrap().get_ids(),
+                    "{label}: gapped NFC ids"
+                );
+            }
+            Mode::NegEncodePlain => {
+                let (hf, enc) = byte_level_two_set_tokenizer("null", &["<r>"], &["<n>"]);
+                assert!(enc.merged_fast.is_some());
+                let sample = "<r>hello<n>";
+                let plain = enc
+                    .encode_plain(Some(hf.get_model()), sample, true)
+                    .unwrap();
+                assert_eq!(
+                    MERGED_FAST_SERIAL_CALLS.with(Cell::get),
+                    0,
+                    "{label}: encode_plain must not enter encode_units_merged_fast"
+                );
+                let added = enc
+                    .encode_with(Some(hf.get_model()), sample, false, false)
+                    .unwrap();
+                assert_ne!(
+                    plain, added,
+                    "{label}: encode_plain must not take merged_fast added-token stream"
+                );
+                let plain_mat = enc
+                    .encode_units(Some(hf.get_model()), sample, false, false, false, true)
+                    .unwrap();
+                assert_eq!(plain, plain_mat, "{label}: matches plain encode_units");
+            }
+        }
+    }
+}
+
+#[test]
 fn ranges_equal_verifies_controls_gaps_prefixes_and_invalid_spans() {
     let tokens = deepseek_shaped_added(&[
         "<｜DSML｜",
@@ -7498,6 +8005,69 @@ fn callers_of_long_texts_alone_are_not_counted() {
     assert!(native.threads.load(Ordering::Relaxed) > 0);
     assert_eq!(native.callers.load(Ordering::Relaxed), 0);
     assert!(native.learned.get().is_none(), "no table is made");
+
+    // Same invariant through the segmented PieceSession entry: opening a session that is
+    // dropped unused (e.g. a single long checkpoint piece in tiktoken.rs) must never touch
+    // thread caches or count callers, even on a one-thread pool.
+    let (_unused_tok, unused_native) = waiting_fixture();
+    let unused_share = unused_native.piece_cache_share();
+    let unused_barrier = &std::sync::Barrier::new(LEARNED_FROM_THREADS);
+    let unused_ref = &unused_native;
+    let text_len = text.len();
+    std::thread::scope(|scope| {
+        for _ in 0..LEARNED_FROM_THREADS {
+            scope.spawn(move || {
+                unused_barrier.wait();
+                let session = unused_ref.open_piece_session(text_len);
+                drop(session);
+            });
+        }
+    });
+    assert_eq!(unused_native.threads.load(Ordering::Relaxed), 0);
+    assert_eq!(unused_native.callers.load(Ordering::Relaxed), 0);
+    assert_eq!(unused_native.piece_cache_share(), unused_share);
+
+    // When the global pool has >1 worker, pool-only PieceSessions also leave callers at 0.
+    if NativeEncoder::worth_the_pool(&text) {
+        let (seg_tok, seg_native) = waiting_fixture();
+        let seg_model = seg_tok.get_model();
+        let seg_barrier = &std::sync::Barrier::new(LEARNED_FROM_THREADS);
+        let seg_native_ref = &seg_native;
+        let text_ref = text.as_str();
+        let one_ref = one.as_slice();
+        std::thread::scope(|scope| {
+            for _ in 0..LEARNED_FROM_THREADS {
+                scope.spawn(move || {
+                    seg_barrier.wait();
+                    let mut session = seg_native_ref.open_piece_session(text_ref.len());
+                    let mut ids = Vec::new();
+                    session
+                        .encode_into(Some(seg_model), text_ref, true, true, &mut ids)
+                        .expect("pool-only session encode_into");
+                    assert_eq!(ids, one_ref, "pool-only session ids must match flat encode");
+                });
+            }
+        });
+        let pool_threads = seg_native.threads.load(Ordering::Relaxed);
+        assert!(pool_threads > 0);
+        let unquartered =
+            (PIECE_CACHE_TOTAL_CAPACITY / pool_threads).clamp(1, PIECE_CACHE_CAPACITY);
+        assert_eq!(
+            seg_native.callers.load(Ordering::Relaxed),
+            0,
+            "pool-only PieceSessions must not count non-pool callers"
+        );
+        assert!(
+            !seg_native.enough_callers(),
+            "pool-only sessions must not trip enough_callers"
+        );
+        assert_eq!(
+            seg_native.piece_cache_share(),
+            unquartered,
+            "cache share must stay unquartered"
+        );
+        assert!(seg_native.learned.get().is_none(), "no learned table made");
+    }
 }
 
 #[test]
@@ -9338,6 +9908,8 @@ fn plain_segments_match_tokenizers_without_its_added_vocabulary_for_every_senten
                 "{}: empty (at_start {at_start})",
                 shape.name
             );
+            let mut cases = Vec::with_capacity(121);
+            cases.push((String::new(), Vec::new()));
             for round in 0..120 {
                 let mut text = random_text(&mut state, 1 + round % 60, &added);
                 if round % 3 == 1 {
@@ -9350,10 +9922,27 @@ fn plain_segments_match_tokenizers_without_its_added_vocabulary_for_every_senten
                     .to_vec();
                 assert_eq!(
                     native.encode_plain(Some(model), &text, at_start),
-                    Ok(expected),
+                    Ok(expected.clone()),
                     "{}: {text:?} (at_start {at_start})",
                     shape.name
                 );
+                cases.push((text, expected));
+            }
+            {
+                let mut ids = vec![7];
+                let mut session = native.open_piece_session(1 << 12);
+                for (text, expected) in &cases {
+                    let from = ids.len();
+                    session
+                        .encode_into(Some(model), text, false, at_start, &mut ids)
+                        .expect("session ids");
+                    assert_eq!(
+                        &ids[from..],
+                        expected.as_slice(),
+                        "session {}: {text:?} (at_start {at_start})",
+                        shape.name
+                    );
+                }
             }
         }
     }
@@ -10973,7 +11562,6 @@ fn which_walks_ask_by_the_folded_forms() {
         let counted = Walks::counted();
         for (walk, name) in [
             (Walks::NONE, "a walk not tagged"),
-            (Walks::CASED_BLOCKS, "the cased block walk"),
             (Walks::CASED_ASKED_AHEAD, "the cased walk that asks ahead"),
         ] {
             assert_eq!(
@@ -10992,6 +11580,7 @@ fn which_walks_ask_by_the_folded_forms() {
         for walk in 0..Walks::COUNT {
             total.units[walk] += counted.units[walk];
             total.folded_reads[walk] += counted.folded_reads[walk];
+            total.in_window_reads[walk] += counted.in_window_reads[walk];
             total.split_reads[walk] += counted.split_reads[walk];
             total.folded_compares[walk] += counted.folded_compares[walk];
         }
@@ -11004,6 +11593,7 @@ fn which_walks_ask_by_the_folded_forms() {
     for (walk, name) in [
         (Walks::SINGLE_STAGE, "encode_single_stage"),
         (Walks::UNCASED_BLOCKS, "the uncased block walk"),
+        (Walks::CASED_BLOCKS, "the cased block walk"),
         (Walks::CHAIN, "the chain"),
     ] {
         assert!(
@@ -11013,6 +11603,13 @@ fn which_walks_ask_by_the_folded_forms() {
         );
     }
     assert!(
+        total.in_window_reads[Walks::CASED_BLOCKS] > 0
+            && total.in_window_reads[Walks::UNCASED_BLOCKS] == 0
+            && total.folded_reads[Walks::CASED_BLOCKS]
+                == total.in_window_reads[Walks::CASED_BLOCKS],
+        "only cased blocks take in_window and never at_folded on misses: {total:?}"
+    );
+    assert!(
         total.folded_reads[Walks::UNCASED_ASKED_AHEAD] > 0,
         "the uncased walk that asks ahead reads by the folded form: {total:?}"
     );
@@ -11021,6 +11618,227 @@ fn which_walks_ask_by_the_folded_forms() {
             assert_eq!(
                 total.split_reads[walk], 0,
                 "only the chain walk takes in_window_split (walk {walk}): {total:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn single_stage_blocks_in_place_tail_edge_long_words_and_declined() {
+    let mut state = 0x5C0F_E000_0000_1257u64;
+    let cased_shape = Shape {
+        name: "cased-blocks-inplace",
+        normalizer: Normalizer::None,
+        pre_tokenizers: vec![
+            split(CASED, SplitDelimiterBehavior::Isolated, false),
+            byte_level(false),
+        ],
+        ignore_merges: false,
+        special: &["<|endoftext|>"],
+        added: &[],
+        stripped: &[],
+    };
+    let uncased_shape = shapes()
+        .into_iter()
+        .find(|s| s.name == "cl100k-ignore-merges")
+        .expect("cl100k shape");
+    let prefix = "Alpha beta Gamma delta 12345 foo/bar don't stop. ".repeat(14);
+    assert!(prefix.len() >= block::MIN_BYTES);
+
+    for (walk, shape) in [
+        (Walks::CASED_BLOCKS, &cased_shape),
+        (Walks::UNCASED_BLOCKS, &uncased_shape),
+    ] {
+        let tok = tokenizer_of(shape, &mut state);
+        let nat = seeded(&tok);
+        let check = |label: &str, text: &str| -> Walks {
+            let want = tok.encode(text, false).expect("ref").get_ids().to_vec();
+            let mut last = Walks::NONE_YET;
+            for pass in 0..2 {
+                Walks::reset();
+                let got = nat
+                    .encode_with(Some(tok.get_model()), text, false, false)
+                    .expect("native");
+                assert_eq!(got, want, "{} {label} pass={pass}", shape.name);
+                let w = Walks::counted();
+                assert!(
+                    w.units[walk] > 0
+                        && w.folded_reads[walk] > 0
+                        && (walk != Walks::CASED_BLOCKS
+                            || w.folded_reads[walk] == w.in_window_reads[walk]),
+                    "{} {label} must use block walk without folded misses: {w:?}",
+                    shape.name
+                );
+                last = w;
+            }
+            last
+        };
+        // Every single-piece length 1..=48 ending at every offset 0..=20 from the unit's end.
+        let letters = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuv";
+        let pad = " 12345678901234567890";
+        for len in 1..=48 {
+            for off in 0..=20 {
+                let text = format!("{prefix}\n{}{}", &letters[..len], &pad[..off]);
+                let w = check(&format!("tail_len{len}_off{off}"), &text);
+                if walk == Walks::CASED_BLOCKS {
+                    assert_eq!(
+                        w.in_window_longs[walk],
+                        usize::from(len > SHORT_PIECE_MAX_BYTES),
+                        "len={len} off={off} must stay one piece across the 15/16-byte split"
+                    );
+                    if off == 0 && len == SHORT_PIECE_MAX_BYTES {
+                        assert_eq!(
+                            w.in_window_edges[walk], 1,
+                            "15-byte piece at off=0 must cross the tail-edge arm"
+                        );
+                    }
+                    if off == 1 && len == SHORT_PIECE_MAX_BYTES {
+                        assert_eq!(
+                            w.in_window_edges[walk], 1,
+                            "15-byte piece at off=1 stays in-window; only the pad hits tail-edge"
+                        );
+                    }
+                    if off == 0 && len == SHORT_PIECE_MAX_BYTES + 1 {
+                        assert_eq!(
+                            w.in_window_edges[walk], 0,
+                            "16-byte piece at off=0 must take the long arm, not the tail-edge arm"
+                        );
+                    }
+                }
+            }
+        }
+        // Mixed case, non-ASCII scripts, and a >4-token short piece hitting the spill table.
+        for (label, tail) in [
+            ("mixed_case", " Hello hello HELLO HeLLo World world WORLD!"),
+            (
+                "non_ascii",
+                " שלום עולם العربية 한국어 日本語 😀👍🏽 TailWord",
+            ),
+            (
+                "spill_short_piece",
+                " qzxvjwkp qzxvjwkp qzxvjwkp trailing words here",
+            ),
+        ] {
+            check(label, &format!("{prefix}{tail}"));
+            if label == "spill_short_piece" && walk == Walks::CASED_BLOCKS {
+                assert!(
+                    nat.thread_piece_cache().borrow().packed.spill_len() > 0,
+                    "spill_short_piece must populate the spill table"
+                );
+            }
+        }
+        // Fixed-seed sweep around block edges and mixed lengths.
+        let frags = [
+            "Hello ",
+            "hello ",
+            "CamelCaseWord ",
+            "supercalifragilisticexpialidocious ",
+            "12345 ",
+            "a/b/c ",
+            "don't ",
+            "caf\u{e9} ",
+            "שלום ",
+            "한국어 ",
+            "\n  ",
+        ];
+        for i in 0..80 {
+            let mut s = prefix.clone();
+            for _ in 0..(4 + (pseudo_random(&mut state) % 16) as usize) {
+                s.push_str(frags[(pseudo_random(&mut state) as usize) % frags.len()]);
+            }
+            check(&format!("seeded_{i}"), &s);
+        }
+    }
+
+    // Cold unseeded cased encode must populate `packed` via the vacancy without re-probing.
+    let cold_tok = tokenizer_of(&cased_shape, &mut state);
+    let cold_nat = NativeEncoder::from_tokenizer(&cold_tok).expect("native");
+    let cold_sample = format!(
+        "{prefix} Hello hello HELLO qzxvjwkp qzxvjwkp {}",
+        "a".repeat(20)
+    );
+    let cold_want = cold_tok
+        .encode(cold_sample.as_str(), false)
+        .expect("ref")
+        .get_ids()
+        .to_vec();
+    let cold_got = cold_nat
+        .encode_with(Some(cold_tok.get_model()), &cold_sample, false, false)
+        .expect("native");
+    assert_eq!(cold_got, cold_want, "unseeded cold cased encode parity");
+    {
+        let cache = cold_nat.thread_piece_cache().borrow();
+        assert_eq!(
+            cache.packed.len(),
+            17,
+            "unseeded cold cased encode must populate packed via vacancy"
+        );
+        assert_eq!(
+            cache.packed.probed_inserts, 0,
+            "unseeded cold cased encode must reuse vacancy without re-inserting"
+        );
+        assert_eq!(
+            cache.packed.probe_count(),
+            0,
+            "unseeded cold cased encode must reuse vacancy without re-probing"
+        );
+    }
+
+    // Declined piece (missing 0x7F) on in-window, tail-edge, and >16-byte long pieces.
+    let table = bytes_char();
+    let mut vocab = Vocab::default();
+    for ch in table.iter().filter(|&&c| c != table[0x7F]) {
+        let id = vocab.len() as u32;
+        vocab.insert(ch.to_string(), id);
+    }
+    let mut bpe = BPE::builder()
+        .vocab_and_merges(vocab, Merges::new())
+        .build()
+        .expect("bpe");
+    bpe.unk_token = Some("<unk>".to_owned());
+    let mut declined_tok = tokenizer_of(&cased_shape, &mut state);
+    declined_tok.with_model(bpe);
+    let declined_nat = NativeEncoder::from_tokenizer(&declined_tok).expect("native");
+    for (label, sample, want_longs, want_edge) in [
+        (
+            "in_window",
+            format!("{prefix} bad\u{7F} trailing words here"),
+            0,
+            None,
+        ),
+        ("tail_edge", format!("{prefix} bad\u{7F}"), 0, Some(true)),
+        (
+            "long_word",
+            format!("{prefix} x\u{7F}{}", "a".repeat(20)),
+            1,
+            Some(false),
+        ),
+    ] {
+        Walks::reset();
+        let mut out = Vec::new();
+        assert_eq!(
+            declined_nat.open_piece_session(sample.len()).encode_into(
+                Some(declined_tok.get_model()),
+                &sample,
+                false,
+                true,
+                &mut out,
+            ),
+            Err(Fallback::PieceDeclined),
+            "{label} must report PieceDeclined"
+        );
+        assert!(out.is_empty(), "{label} must push no ids on PieceDeclined");
+        let w = Walks::counted();
+        assert_eq!(
+            w.in_window_longs[Walks::CASED_BLOCKS],
+            want_longs,
+            "{label} long-arm count mismatch: {w:?}"
+        );
+        if let Some(edge) = want_edge {
+            assert_eq!(
+                w.in_window_edges[Walks::CASED_BLOCKS] > 0,
+                edge,
+                "{label} tail-edge arm mismatch: {w:?}"
             );
         }
     }
@@ -11454,9 +12272,10 @@ fn chain_walk_splits_window_long_and_edge_keys() {
             he_counts.chain_block_words,
             he_counts.chain_block_non_words,
             he_counts.chain_as_words,
+            he_counts.chain_as_ascii,
             he_counts.chain_as_non_words,
         ),
-        (0, 0, 0, 2),
+        (0, 0, 0, 0, 2),
         "non-ASCII template prose must run pieces_as::<false> only: {he_counts:?}"
     );
     assert!(
@@ -11473,10 +12292,23 @@ fn chain_walk_splits_window_long_and_edge_keys() {
             hello_counts.chain_block_words,
             hello_counts.chain_block_non_words,
             hello_counts.chain_as_words,
+            hello_counts.chain_as_ascii,
             hello_counts.chain_as_non_words,
         ),
-        (0, 0, 2, 0),
-        "short 5-byte ASCII unit must run pieces_as::<true> only: {hello_counts:?}"
+        (0, 0, 2, 2, 0),
+        "short 5-byte ASCII unit must run pieces_as::<true, true> only: {hello_counts:?}"
+    );
+    let mixed_counts = encode_and_check("hello world caf\u{e9}");
+    assert_eq!(
+        (
+            mixed_counts.chain_block_words,
+            mixed_counts.chain_block_non_words,
+            mixed_counts.chain_as_words,
+            mixed_counts.chain_as_ascii,
+            mixed_counts.chain_as_non_words,
+        ),
+        (0, 0, 2, 0, 0),
+        "unit with one non-ASCII byte must take general road: {mixed_counts:?}"
     );
     assert!(
         hello_counts.split_edges[Walks::CHAIN] > 0 && hello_counts.split_hits[Walks::CHAIN] == 0,
@@ -11527,21 +12359,411 @@ fn chain_walk_splits_window_long_and_edge_keys() {
     );
 
     let long_ascii = "Plain words and longer vocabulary runs for block scanning. ".repeat(16);
-    let block_counts = encode_and_check(&long_ascii);
+    let u511_counts = encode_and_check(&long_ascii[..block::MIN_BYTES - 1]);
+    assert_eq!(
+        (u511_counts.chain_block_words, u511_counts.chain_as_ascii),
+        (0, 2),
+        "511-byte pure-ASCII unit must take ASCII road: {u511_counts:?}"
+    );
+    let block_counts = encode_and_check(&long_ascii[..block::MIN_BYTES]);
     assert_eq!(
         (
             block_counts.chain_block_words,
             block_counts.chain_block_non_words,
             block_counts.chain_as_words,
+            block_counts.chain_as_ascii,
             block_counts.chain_as_non_words,
         ),
-        (2, 0, 0, 0),
-        "long ASCII unit over block threshold must run pieces_by_blocks::<true> only: {block_counts:?}"
+        (2, 0, 0, 0, 0),
+        "512-byte ASCII unit must hand off to pieces_by_blocks::<true>: {block_counts:?}"
     );
     assert!(
         block_counts.folded_reads[Walks::CHAIN] > 0
             && block_counts.split_reads[Walks::CHAIN] == 0
             && block_counts.folded_compares[Walks::CHAIN] > 0,
         "block-words chain walk must keep in_window (not in_window_split): {block_counts:?}"
+    );
+}
+
+/// Builds a regex-splitting `ByteLevel` HuggingFace tokenizer whose vocabulary holds every byte
+/// except `0x7F` (ids `0..=255`), so `"ok \x7F"` writes `"ok"` before declining `" \x7F"`.
+/// When `unk_in_vocab` is true, `unk_token` is inserted at id `256`; `specials` start at id `257`.
+pub(crate) fn byte_level_tokenizer_without_0x7f(
+    unk_token: Option<&str>,
+    unk_in_vocab: bool,
+    specials: &[&str],
+) -> tokenizers::Tokenizer {
+    use tokenizers::{
+        decoders::byte_level::ByteLevel as HfByteLevelDecoder,
+        models::bpe::{Merges, Vocab, BPE},
+        pre_tokenizers::byte_level::ByteLevel as HfByteLevelPre,
+        AddedToken, Tokenizer as HfTokenizer,
+    };
+
+    let mut vocab = Vocab::default();
+    let mut next_escape = 0x100u32;
+    for b in 0u8..=255 {
+        let ch = if (b'!'..=b'~').contains(&b)
+            || (0xA1..=0xAC).contains(&b)
+            || (0xAE..=0xFF).contains(&b)
+        {
+            char::from(b)
+        } else {
+            let c = char::from_u32(next_escape).expect("valid escape scalar");
+            next_escape += 1;
+            c
+        };
+        if b != 0x7F {
+            vocab.insert(ch.to_string(), u32::from(b));
+        }
+    }
+    if let Some(unk) = unk_token.filter(|_| unk_in_vocab) {
+        vocab.insert(unk.to_owned(), 256);
+    }
+    for (idx, sp) in specials.iter().enumerate() {
+        vocab.insert((*sp).to_owned(), 257 + idx as u32);
+    }
+    let mut builder = BPE::builder().vocab_and_merges(vocab, Merges::new());
+    if let Some(unk) = unk_token.filter(|_| unk_in_vocab) {
+        builder = builder.unk_token(unk.to_owned());
+    }
+    let mut bpe = builder.build().expect("byte-level BPE");
+    bpe.unk_token = unk_token.map(str::to_owned);
+    let mut hf = HfTokenizer::new(bpe);
+    hf.with_pre_tokenizer(Some(HfByteLevelPre::new(false, true, true)));
+    hf.with_decoder(Some(HfByteLevelDecoder::new(false, true, true)));
+    if !specials.is_empty() {
+        let added: Vec<AddedToken> = specials
+            .iter()
+            .map(|sp| AddedToken::from(*sp, true))
+            .collect();
+        let _ = hf.add_special_tokens(added);
+    }
+    hf
+}
+
+#[test]
+fn piece_session_waiting_pieces_clear_on_rollback_at_all_positions() {
+    let hf = byte_level_tokenizer_without_0x7f(Some("<unk>"), true, &["<|sp|>"]);
+    let mut native = NativeEncoder::from_tokenizer(&hf).unwrap();
+    native.misses_wait = true;
+
+    let declining_seg = "ab cd<|sp|>!!!!!!!!!!!!!!!!!!!!\x7F";
+    let declining_fallback: Vec<u32> = [
+        &[97u32, 98, 32, 99, 100, 257][..],
+        &[33u32; 20][..],
+        &[256u32][..],
+    ]
+    .concat();
+    let cases: [(&str, [&str; 3], Vec<u32>); 3] = [
+        (
+            "first",
+            [declining_seg, "xy", "zw"],
+            [&declining_fallback[..], &[120, 121, 122, 119]].concat(),
+        ),
+        (
+            "middle",
+            ["xy", declining_seg, "zw"],
+            [&[120, 121][..], &declining_fallback[..], &[122, 119]].concat(),
+        ),
+        (
+            "last",
+            ["xy", "zw", declining_seg],
+            [&[120, 121, 122, 119][..], &declining_fallback[..]].concat(),
+        ),
+    ];
+    for (pos, segs, want) in cases {
+        let mut ids = Vec::with_capacity(64);
+        let mut session = native.open_piece_session(64);
+        for seg in segs {
+            let prefix_len = ids.len();
+            if session
+                .encode_into(None, seg, true, false, &mut ids)
+                .is_err()
+            {
+                assert_eq!(
+                    ids.len(),
+                    prefix_len,
+                    "added=true else-loop rollback at {pos} must leave prefix intact"
+                );
+                assert!(
+                    native.thread_piece_cache().borrow().waiting.is_empty(),
+                    "added=true else-loop rollback at {pos} must clear cache.waiting"
+                );
+                ids.extend_from_slice(&declining_fallback);
+            }
+        }
+        assert_eq!(ids, want, "added=true else-loop final ids at {pos}");
+    }
+}
+
+#[test]
+fn piece_session_parallel_branch_preserves_added_and_at_start() {
+    let mut state = 0x5049_4543_4553_4553u64;
+    let shape = sentencepiece_shapes()
+        .into_iter()
+        .find(|s| s.name == "metaspace-first")
+        .expect("metaspace-first shape");
+    let hf = sentencepiece_tokenizer(&shape, &mut state);
+    let native = seeded(&hf);
+
+    let long_plain = "a ".repeat(40_000);
+    let long_added = format!("{}<|strip|> {}", "a ".repeat(20_000), "a ".repeat(20_000));
+    assert!(
+        native.units(&long_plain, true, false).as_slice().len() >= 2,
+        "long_plain must cut into >= 2 units so encode_units takes its parallel branch"
+    );
+    assert!(
+        native.units(&long_added, true, true).as_slice().len() >= 2,
+        "long_added must cut into >= 2 units so encode_units takes its parallel branch"
+    );
+
+    let plain_start = plain_tokenizer(&hf, true);
+    let plain_mid = plain_tokenizer(&hf, false);
+    let ref_long_plain_start = plain_start
+        .encode(long_plain.as_str(), false)
+        .expect("hf plain start")
+        .get_ids()
+        .to_vec();
+    let ref_long_plain_mid = plain_mid
+        .encode(long_plain.as_str(), false)
+        .expect("hf plain mid")
+        .get_ids()
+        .to_vec();
+    assert_ne!(
+        ref_long_plain_start, ref_long_plain_mid,
+        "metaspace-first must distinguish at_start=true from at_start=false"
+    );
+    let ref_long_added_true = hf
+        .encode(long_added.as_str(), false)
+        .expect("hf added true")
+        .get_ids()
+        .to_vec();
+    let ref_long_added_false = plain_mid
+        .encode(long_added.as_str(), false)
+        .expect("hf added false")
+        .get_ids()
+        .to_vec();
+    assert_ne!(
+        ref_long_added_true, ref_long_added_false,
+        "<|strip|> must split when added=true and stay literal text when added=false"
+    );
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .expect("4-thread pool");
+    pool.install(|| {
+        assert!(NativeEncoder::worth_the_pool(&long_plain));
+        assert!(NativeEncoder::worth_the_pool(&long_added));
+        for (label, text, added, at_start, want) in [
+            (
+                "long_plain_at_start",
+                long_plain.as_str(),
+                false,
+                true,
+                &ref_long_plain_start,
+            ),
+            (
+                "long_plain_mid",
+                long_plain.as_str(),
+                false,
+                false,
+                &ref_long_plain_mid,
+            ),
+            (
+                "long_added_true",
+                long_added.as_str(),
+                true,
+                true,
+                &ref_long_added_true,
+            ),
+            (
+                "long_added_false",
+                long_added.as_str(),
+                false,
+                false,
+                &ref_long_added_false,
+            ),
+        ] {
+            let mut ids = Vec::new();
+            let mut session = native.open_piece_session(text.len() + 4);
+            session
+                .encode_into(Some(hf.get_model()), "hi", false, false, &mut ids)
+                .expect("warm cache borrow before parallel handoff");
+            let prefix = ids.len();
+            session
+                .encode_into(Some(hf.get_model()), text, added, at_start, &mut ids)
+                .expect("parallel encode_into");
+            assert_eq!(&ids[prefix..], want.as_slice(), "parallel {label}");
+        }
+    });
+
+    let short = "hello <|strip|> world";
+    for (label, added, at_start, want) in [
+        (
+            "short_added_start",
+            true,
+            true,
+            hf.encode(short, false).expect("hf").get_ids().to_vec(),
+        ),
+        (
+            "short_plain_start",
+            false,
+            true,
+            plain_start
+                .encode(short, false)
+                .expect("hf")
+                .get_ids()
+                .to_vec(),
+        ),
+        (
+            "short_plain_mid",
+            false,
+            false,
+            plain_mid
+                .encode(short, false)
+                .expect("hf")
+                .get_ids()
+                .to_vec(),
+        ),
+    ] {
+        let mut ids = Vec::new();
+        let mut session = native.open_piece_session(short.len());
+        session
+            .encode_into(Some(hf.get_model()), short, added, at_start, &mut ids)
+            .expect("leaf encode_into");
+        assert_eq!(ids, want, "leaf {label}");
+    }
+}
+
+#[test]
+fn piece_session_pool_handoff_releases_inside_guard_at_64kib() {
+    let (hf, mut native) = waiting_fixture();
+    native.processors = 1;
+    let model = hf.get_model();
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .expect("4-thread pool");
+    pool.install(|| {
+        for len in [
+            PARALLEL_MIN_BYTES - 1,
+            PARALLEL_MIN_BYTES,
+            PARALLEL_MIN_BYTES + 1,
+        ] {
+            let text = "a".repeat(len);
+            if len == PARALLEL_MIN_BYTES {
+                assert!(NativeEncoder::worth_the_pool(&text));
+                assert_eq!(
+                    native.units(&text, true, false).as_slice().len(),
+                    1,
+                    "64 KiB plain ASCII qualifies for pool handoff yet stays one unit"
+                );
+            }
+            let mut ids = Vec::new();
+            let mut session = native.open_piece_session(len + 16);
+            assert_eq!(
+                native.inside.load(Ordering::Relaxed),
+                0,
+                "open_piece_session must not increment inside before first serial piece"
+            );
+            session
+                .encode_into(Some(model), "hi", false, true, &mut ids)
+                .expect("warm serial piece");
+            assert_eq!(native.inside.load(Ordering::Relaxed), 1);
+            session
+                .encode_into(Some(model), &text, false, false, &mut ids)
+                .expect("boundary piece");
+            if len >= PARALLEL_MIN_BYTES {
+                assert_eq!(
+                    native.inside.load(Ordering::Relaxed),
+                    0,
+                    "pool handoff must release the session's inside guard (len={len})"
+                );
+                assert!(
+                    native.piece_cache_for_call().last_long.is_none(),
+                    "single-thread handoff at len={len} must not see self as contention"
+                );
+                // Resuming serial work re-acquires the inside guard once.
+                session
+                    .encode_into(Some(model), "ok", false, false, &mut ids)
+                    .expect("resume serial");
+                assert_eq!(native.inside.load(Ordering::Relaxed), 1);
+            } else {
+                assert_eq!(native.inside.load(Ordering::Relaxed), 1);
+            }
+            drop(session);
+            assert_eq!(native.inside.load(Ordering::Relaxed), 0);
+        }
+    });
+}
+
+#[test]
+fn piece_session_resume_does_not_repeat_calls_to_read_or_reads_back() {
+    // Resuming serial work after a rollback releases the borrow must not decrement
+    // `calls_to_read` a second time for the same prompt.
+    let hf_dec = byte_level_tokenizer_without_0x7f(Some("<missing>"), false, &[]);
+    let dec = NativeEncoder::from_tokenizer(&hf_dec).unwrap();
+    dec.piece_cache_for_call().calls_to_read = 5;
+    {
+        let mut ids = Vec::new();
+        let mut session = dec.open_piece_session(128);
+        session
+            .encode_into(Some(hf_dec.get_model()), "ok", false, true, &mut ids)
+            .expect("first serial decrements calls_to_read once");
+        assert!(session
+            .encode_into(Some(hf_dec.get_model()), "ok \x7F", false, false, &mut ids)
+            .is_err());
+        session
+            .encode_into(Some(hf_dec.get_model()), "ok", false, false, &mut ids)
+            .expect("resumed serial must not decrement calls_to_read again");
+    }
+    assert_eq!(
+        dec.piece_cache_for_call().calls_to_read,
+        4,
+        "calls_to_read must decrement at most once per PieceSession"
+    );
+
+    // Resuming serial work after a rollback on a long prompt must release `inside` on rollback,
+    // re-acquire it on resume, and not invoke `reads_back` (updating `last_long`) a second time.
+    let mut dec_rb = NativeEncoder::from_tokenizer(&hf_dec).unwrap();
+    dec_rb.processors = 1;
+    {
+        let mut ids = Vec::new();
+        let mut session = dec_rb.open_piece_session(READ_BACK_MIN_BYTES + 64);
+        session
+            .encode_into(Some(hf_dec.get_model()), "ok", false, true, &mut ids)
+            .expect("first serial clears last_long when uncontended");
+        assert!(session
+            .encode_into(Some(hf_dec.get_model()), "ok \x7F", false, false, &mut ids)
+            .is_err());
+        assert_eq!(
+            dec_rb.inside.load(Ordering::Relaxed),
+            0,
+            "rollback must release the contention guard"
+        );
+        // Simulate another active encoder before resuming serial work on the same session:
+        // the guard is re-acquired, while the read-back choice runs only on the first acquisition.
+        let _other = Inside(&dec_rb.inside);
+        dec_rb.inside.fetch_add(1, Ordering::Relaxed);
+        session
+            .encode_into(Some(hf_dec.get_model()), "ok", false, false, &mut ids)
+            .expect("resumed serial skips second reads_back");
+        assert_eq!(
+            dec_rb.inside.load(Ordering::Relaxed),
+            2,
+            "resumed serial encode must re-acquire the contention guard alongside _other"
+        );
+    }
+    assert_eq!(
+        dec_rb.inside.load(Ordering::Relaxed),
+        0,
+        "every contention guard taken by the session must be released on drop"
+    );
+    assert!(
+        dec_rb.piece_cache_for_call().last_long.is_none(),
+        "reads_back must run at most once per PieceSession"
     );
 }

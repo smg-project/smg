@@ -19,8 +19,8 @@ use parking_lot::{Mutex, MutexGuard};
 
 use super::{
     booked::{Booked, Left, DECODES, FIRST},
-    fits, has_room, over_bit, Admitted, BandEntries, LoadLimitRule, LoadLimits, Part, WorkerLoad,
-    WAITS,
+    fits, has_room, over_bit, Admitted, BandEntries, DeferredPayloads, LoadDefer, LoadLimitRule,
+    LoadLimits, Part, WorkerLoad, WAITS,
 };
 use crate::{
     document::spec::QueuePreemptible,
@@ -731,6 +731,8 @@ pub(crate) enum PutOut {
     Evicted(i32),
     None,
     Deferred,
+    /// Only upkeep may walk the open pool to check a sized arrival.
+    OffPath,
 }
 
 /// Keep the report separate so a large send cannot round away a small excess.
@@ -889,7 +891,7 @@ impl LoadLimits {
             let back = self.is_back(marks, held, added, back_credit);
             let takes = sized.is_none_or(|part| {
                 let req = rule.request_terms.load_of(part.tokens, part.output);
-                if req > 0.0 {
+                if req > 0.0 && !self.counts_nothing(rule) {
                     let (load, bound, _) = self.own_sides(marks.0, held, added);
                     let scaled = load + req * self.report_weight(held, added);
                     if super::reaches(scaled, bound, back_credit) {
@@ -1008,8 +1010,14 @@ impl LoadLimits {
     }
 
     /// [`PutOut::Deferred`] means an unobservable `candidate.in_flight` unbook hold or stale refresh is
-    /// active: defer eviction until the post-unbook refresh completes.
-    pub(crate) fn put_out_checked(&self, band: i32, arrival: Option<(Part, u8)>) -> PutOut {
+    /// active: defer eviction until the post-unbook refresh completes. A starved ticket (`aged`)
+    /// books at the whole ceiling, so it looks there too.
+    pub(crate) fn put_out_checked(
+        &self,
+        (band, aged): (i32, bool),
+        arrival: Option<(Part, u8)>,
+        scan_open: bool,
+    ) -> PutOut {
         let Some(list) = self.outs.as_deref() else {
             return PutOut::None;
         };
@@ -1019,7 +1027,8 @@ impl LoadLimits {
         if self.waiting_for_count() || !list.any_under(floor) {
             return PutOut::None;
         }
-        let level = self.hold.entries.level_of(band);
+        let own = (!aged).then_some(band);
+        let level = own.map_or(0, |band| self.hold.entries.level_of(band));
         let (lacking, saw_unbooking) = self.lacking_checked(level);
         if saw_unbooking {
             return PutOut::Deferred;
@@ -1027,10 +1036,16 @@ impl LoadLimits {
         if lacking == 0 || lacking & !(FIRST | DECODES) != 0 {
             return PutOut::None;
         }
+        let open_pools = |pools: u8| pools & self.enforced_queue_pools() & !lacking;
+        if !scan_open && arrival.is_some_and(|(_, pools)| open_pools(pools) != 0) {
+            return PutOut::OffPath;
+        }
+        let mut p = DeferredPayloads::default();
+        let _defer = self.reads_in_flight().then(|| LoadDefer::enter(&mut p));
         // Read anew at each look: a dispatch between the two can take the room it saw.
         let untaken = || {
             arrival.map_or(0, |(part, pools)| {
-                let open = pools & self.enforced_queue_pools() & !lacking;
+                let open = open_pools(pools);
                 let pools = (0..self.pools.len()).filter(|&pool| open & (1 << pool) != 0);
                 let untaken = pools.filter(|&pool| !self.taken_on(pool, (level, part), false));
                 untaken.fold(0, |untaken, pool| untaken | 1 << pool)
@@ -1065,10 +1080,11 @@ impl LoadLimits {
         PutOut::Evicted(out.band)
     }
 
+    #[cfg(test)]
     pub(crate) fn put_out(&self, band: i32, arrival: Option<(Part, u8)>) -> Option<i32> {
-        match self.put_out_checked(band, arrival) {
+        match self.put_out_checked((band, false), arrival, true) {
             PutOut::Evicted(band) => Some(band),
-            PutOut::None | PutOut::Deferred => None,
+            PutOut::None | PutOut::Deferred | PutOut::OffPath => None,
         }
     }
 

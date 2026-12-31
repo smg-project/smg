@@ -650,7 +650,12 @@ fn a_lent_map_is_read_and_written_at_the_decisions_instant() {
     let (engine, map) = lending_map(None);
     let list = pool(8);
     let members = PublishedList::new(Arc::clone(&list));
-    let life = Duration::from_secs(u64::from(IndexSpec::default().ttl_s));
+    let hash = IndexSpec {
+        kind: IndexKind::Hash,
+        ..IndexSpec::default()
+    };
+    assert_eq!(hash.ttl_seconds(), 180);
+    let life = Duration::from_secs(180);
     let (began, second) = (Instant::now(), Duration::from_secs(1));
     let said: Vec<u32> = (0..256).collect();
     let first = sent_by_map_at(&engine, &members, &said, 0, None, began);

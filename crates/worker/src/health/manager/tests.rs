@@ -6,6 +6,8 @@ use std::{
     },
 };
 
+use crate::worker::EngineConnectError;
+
 #[test]
 fn the_engine_id_is_re_read_after_a_failure_while_pending_without_one_or_until_confirmed() {
     let worker = |kv_engine_id: Option<&str>| -> Arc<dyn Worker> {
@@ -121,8 +123,8 @@ impl EngineConnector for EchoingConnector {
         &self,
         base_url: &str,
         _runtime: RuntimeType,
-    ) -> Result<Arc<dyn EngineConnection>, String> {
-        Err(base_url.to_string())
+    ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
+        Err(EngineConnectError::failed(base_url))
     }
 
     async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
@@ -172,7 +174,7 @@ impl EngineConnector for RevokingConnector {
         &self,
         _base_url: &str,
         _runtime: RuntimeType,
-    ) -> Result<Arc<dyn EngineConnection>, String> {
+    ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
         self.connects.fetch_add(1, Ordering::SeqCst);
         self.registry
             .replace_snapshot(HashMap::new(), HashSet::new());
@@ -5040,9 +5042,9 @@ async fn a_grpc_dp_engine_deduplicates_timeouts_and_falls_back_past_a_broken_ran
             &self,
             _base_url: &str,
             _runtime: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
             self.0.fetch_add(1, Ordering::SeqCst);
-            Err("connect timed out".to_string())
+            Err(EngineConnectError::failed("connect timed out"))
         }
         async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
             Err(link.base_url)
@@ -5075,7 +5077,7 @@ async fn a_grpc_dp_engine_deduplicates_timeouts_and_falls_back_past_a_broken_ran
     assert_eq!(failed[1].0, "grpc://dead-dial:9000@1");
     for (worker, err) in &failed {
         assert!(
-            err.starts_with(&format!("Connection failed for worker {worker}: ")),
+            err.starts_with(&format!("Network error for worker {worker}: ")),
             "error for {worker} must name its own URL: {err}"
         );
     }
@@ -5180,17 +5182,26 @@ async fn an_http_dp_engine_falls_back_past_a_rank_builder_error() {
 #[tokio::test]
 async fn a_grpc_dp_engine_falls_back_past_a_rank_with_unsupported_runtime() {
     #[derive(Debug)]
-    struct RuntimeCheckingConnector(FlushedEngine);
+    struct RuntimeCheckingConnector {
+        engine: FlushedEngine,
+        unsupported_calls: AtomicUsize,
+    }
+
     #[async_trait]
     impl EngineConnector for RuntimeCheckingConnector {
         async fn connect_grpc(
             &self,
             _base_url: &str,
             runtime: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
             match runtime {
-                RuntimeType::Sglang => Ok(Arc::new(self.0.clone())),
-                other => Err(format!("Unknown runtime type: {other}")),
+                RuntimeType::Sglang => Ok(Arc::new(self.engine.clone())),
+                other => {
+                    self.unsupported_calls.fetch_add(1, Ordering::SeqCst);
+                    Err(EngineConnectError::not_dialed(format!(
+                        "Unknown runtime type: {other}"
+                    )))
+                }
             }
         }
         async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
@@ -5202,13 +5213,21 @@ async fn a_grpc_dp_engine_falls_back_past_a_rank_with_unsupported_runtime() {
     }
 
     let engine = FlushedEngine::default();
-    let connector = Arc::new(RuntimeCheckingConnector(engine.clone())) as Arc<dyn EngineConnector>;
+    let rt_connector = Arc::new(RuntimeCheckingConnector {
+        engine: engine.clone(),
+        unsupported_calls: AtomicUsize::new(0),
+    });
+    let connector = Arc::clone(&rt_connector) as Arc<dyn EngineConnector>;
     let registry = WorkerRegistry::new();
-    for (rank, runtime) in [(0, RuntimeType::Unspecified), (1, RuntimeType::Sglang)] {
+    for (rank, runtime) in [
+        (0, RuntimeType::Unspecified),
+        (1, RuntimeType::Unspecified),
+        (2, RuntimeType::Sglang),
+    ] {
         let worker = BasicWorkerBuilder::new("grpc://rt-mismatch:9000")
             .connection_mode(ConnectionMode::Grpc)
             .runtime_type(runtime)
-            .dp_config(rank, 2)
+            .dp_config(rank, 3)
             .engine_connector(Arc::clone(&connector))
             .build();
         registry.register(Arc::new(worker)).unwrap();
@@ -5216,14 +5235,23 @@ async fn a_grpc_dp_engine_falls_back_past_a_rank_with_unsupported_runtime() {
 
     let (result, mut flushed) = WorkerManager::flush_cache_all_with_keys(&registry).await;
     assert_eq!(
+        rt_connector.unsupported_calls.load(Ordering::SeqCst),
+        1,
+        "duplicate connector-originated NotDialed ranks must be deduplicated"
+    );
+    assert_eq!(
         engine.flushes(),
         1,
-        "unsupported runtime on rank 0 must fall back to rank 1"
+        "unsupported runtime on ranks 0 and 1 must fall back to rank 2"
     );
     flushed.sort();
     assert_eq!(
         flushed,
-        ["grpc://rt-mismatch:9000@0", "grpc://rt-mismatch:9000@1"]
+        [
+            "grpc://rt-mismatch:9000@0",
+            "grpc://rt-mismatch:9000@1",
+            "grpc://rt-mismatch:9000@2"
+        ]
     );
     assert!(result.failed.is_empty(), "{:?}", result.failed);
 }
@@ -5312,8 +5340,8 @@ async fn an_uninitialized_grpc_dp_engine_deduplicates_auth_failures_by_connector
             &self,
             _base_url: &str,
             _runtime: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
-            Err("connect_grpc_with expected".to_string())
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
+            Err(EngineConnectError::not_dialed("connect_grpc_with expected"))
         }
 
         async fn connect_grpc_with(
@@ -5321,7 +5349,7 @@ async fn an_uninitialized_grpc_dp_engine_deduplicates_auth_failures_by_connector
             _base_url: &str,
             _runtime: RuntimeType,
             dial: &EngineDial,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
             match dial.api_key() {
                 Some("fresh-key") => {
                     self.fresh_connects.fetch_add(1, Ordering::SeqCst);
@@ -8156,8 +8184,8 @@ async fn a_grpc_dp_engine_profiles_once_across_ranks_and_falls_back_on_auth_or_p
             &self,
             _base_url: &str,
             _runtime: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
-            Err("connect_grpc_with expected".to_string())
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
+            Err(EngineConnectError::not_dialed("connect_grpc_with expected"))
         }
 
         async fn connect_grpc_with(
@@ -8165,7 +8193,7 @@ async fn a_grpc_dp_engine_profiles_once_across_ranks_and_falls_back_on_auth_or_p
             _base_url: &str,
             _runtime: RuntimeType,
             dial: &EngineDial,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
             match dial.api_key() {
                 Some("fresh-key") => {
                     self.fresh_connects.fetch_add(1, Ordering::SeqCst);
@@ -8235,9 +8263,9 @@ async fn a_grpc_dp_engine_profiles_once_across_ranks_and_falls_back_on_auth_or_p
             &self,
             _base_url: &str,
             _runtime: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
             self.0.fetch_add(1, Ordering::SeqCst);
-            Err("connect timed out".to_string())
+            Err(EngineConnectError::failed("connect timed out"))
         }
 
         async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
@@ -8273,7 +8301,7 @@ async fn a_grpc_dp_engine_profiles_once_across_ranks_and_falls_back_on_auth_or_p
     assert_eq!(failed[1].0, "grpc://***@dead-prof:9000@1");
     for (worker, err) in &failed {
         assert!(
-            err.starts_with(&format!("Connection failed for worker {worker}: ")),
+            err.starts_with(&format!("Network error for worker {worker}: ")),
             "{err}"
         );
         assert!(
@@ -8298,8 +8326,8 @@ async fn a_grpc_dp_engine_profile_falls_back_when_connector_rejects_stale_api_ke
             &self,
             _base_url: &str,
             _runtime: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
-            Err("connect_grpc_with expected".to_string())
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
+            Err(EngineConnectError::not_dialed("connect_grpc_with expected"))
         }
 
         async fn connect_grpc_with(
@@ -8307,7 +8335,7 @@ async fn a_grpc_dp_engine_profile_falls_back_when_connector_rejects_stale_api_ke
             _base_url: &str,
             _runtime: RuntimeType,
             dial: &EngineDial,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
             match dial.api_key() {
                 Some("fresh-key") => {
                     self.fresh_connects.fetch_add(1, Ordering::SeqCst);
@@ -8315,7 +8343,9 @@ async fn a_grpc_dp_engine_profile_falls_back_when_connector_rejects_stale_api_ke
                 }
                 _ => {
                     self.stale_connects.fetch_add(1, Ordering::SeqCst);
-                    Err("stale api key rejected at connect".to_string())
+                    Err(EngineConnectError::failed(
+                        "stale api key rejected at connect",
+                    ))
                 }
             }
         }
@@ -8408,8 +8438,8 @@ async fn a_grpc_dp_engine_reuses_transport_connect_failure_across_distinct_api_k
             &self,
             _base_url: &str,
             _runtime: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
-            Err("connect_grpc_with expected".to_string())
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
+            Err(EngineConnectError::not_dialed("connect_grpc_with expected"))
         }
 
         async fn connect_grpc_with(
@@ -8417,14 +8447,16 @@ async fn a_grpc_dp_engine_reuses_transport_connect_failure_across_distinct_api_k
             _base_url: &str,
             _runtime: RuntimeType,
             dial: &EngineDial,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
             self.connects.fetch_add(1, Ordering::SeqCst);
             if self.fail_transport {
-                return Err(TRANSPORT_ERR.to_string());
+                return Err(EngineConnectError::failed(TRANSPORT_ERR));
             }
             match dial.api_key() {
                 Some("fresh-key") => Ok(Arc::new(self.fresh_engine.clone())),
-                _ => Err("stale api key rejected at connect".to_string()),
+                _ => Err(EngineConnectError::failed(
+                    "stale api key rejected at connect",
+                )),
             }
         }
 
@@ -10953,6 +10985,72 @@ async fn an_unreachable_veto_on_a_ready_worker_brings_forward_its_probes_to_demo
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_failed_request_transport_brings_the_next_probe_forward() {
+    for wedged in [false, true] {
+        a_failed_request_transport_is_probed(wedged).await;
+    }
+}
+
+async fn a_failed_request_transport_is_probed(wedged: bool) {
+    let registry = Arc::new(WorkerRegistry::new());
+    let healthy = Ok(HealthAnswer {
+        healthy: true,
+        message: String::new(),
+    });
+    let worker = scripted_signalled_worker(
+        &registry,
+        "grpc://transport-failed:1",
+        Arc::new(ScriptedAnswers::answering_health(healthy)),
+        HealthCheckConfig {
+            check_interval_secs: 60,
+            timeout_secs: 5,
+            ..HealthCheckConfig::default()
+        },
+    );
+    registry.register(Arc::clone(&worker)).unwrap();
+    let probes = Arc::new(AtomicUsize::new(0));
+    let sink: Arc<dyn HealthSink> = Arc::new(CountingRegistrySink {
+        registry: Arc::clone(&registry),
+        probes: Arc::clone(&probes),
+    });
+    let mut manager = WorkerManager::start_with_sink(
+        Arc::clone(&registry),
+        sink,
+        WorkerManagerConfig {
+            default_check_interval_secs: 60,
+            remove_unhealthy: UnhealthyRemovalScope::Disabled,
+        },
+        None,
+    );
+    let soon = || tokio::time::Instant::now() + Duration::from_millis(100);
+    wait_until(
+        soon(),
+        "the registration probe did not ready the worker",
+        || worker.status() == WorkerStatus::Ready,
+    )
+    .await;
+    if wedged {
+        assert!(worker.set_stall(Some(StallReason::Wedged)));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(probes.load(Ordering::SeqCst), 1, "a wedge alone waits");
+
+    liveness::on_request_transport_failure(&worker, "connection lost");
+    wait_until(soon(), "the failed transport launched no probe", || {
+        probes.load(Ordering::SeqCst) == 2
+    })
+    .await;
+    assert!(
+        !worker.is_available(),
+        "a passing probe does not end the cooldown"
+    );
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    assert_eq!(worker.is_available(), !wedged);
+
+    manager.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn rapid_liveness_churn_bounds_unreachable_probes_to_one_per_timeout_and_clears_false_veto() {
     use crate::runtime::StallReason;
 
@@ -11336,7 +11434,7 @@ impl EngineConnector for GatedProbeConnector {
         &self,
         _base_url: &str,
         _runtime: RuntimeType,
-    ) -> Result<Arc<dyn EngineConnection>, String> {
+    ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
         Ok(Arc::new(self.0.clone()))
     }
 

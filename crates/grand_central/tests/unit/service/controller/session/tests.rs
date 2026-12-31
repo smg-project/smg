@@ -95,6 +95,9 @@ const ADDRESS: &str = "10.0.0.7:30100";
 const IDENTITY: &str = "controller-0@10.0.0.7:30100";
 const GATEWAY: &str = "gateway-a";
 
+/// A grace period that outlasts a stalled test and ends inside a [`PATIENT`] lease.
+const LONG_GRACE: Duration = Duration::from_secs(600);
+
 struct Bed {
     elector: Elector,
     standing: watch::Sender<ElectionObservation>,
@@ -131,12 +134,8 @@ async fn bed_with(
     )
     .expect("the deciders start");
     if let Some((grace, ceiling)) = table {
-        shared.gateways = Arc::new(Gateways::new(
-            grace,
-            ceiling,
-            elector.fence(),
-            Arc::clone(&store),
-        ));
+        let gateways = Gateways::new(grace, ceiling, elector.fence(), Arc::clone(&store));
+        shared.gateways = Arc::new(gateways.reading(shared.objects.kv_tables()));
     }
     if let Some(hello_deadline) = hello_deadline {
         shared.hello_deadline = hello_deadline;
@@ -338,8 +337,9 @@ fn not_leader(seq: u64, term: u64, leader_address: &str) -> proto::ControllerFra
 #[tokio::test]
 async fn a_hello_is_welcomed_under_the_fences_term_and_the_gateway_is_present() {
     let mut bed = bed(PATIENT).await;
-    bed.leads(1);
+    // Ahead of the take: a look behind it would start the grace period before the Hello comes.
     assert!(!bed.present(Instant::now()));
+    bed.leads(1);
 
     let mut session = open(bed.addr).await;
     session.send(hello(GATEWAY)).await;
@@ -368,6 +368,7 @@ async fn a_hello_is_welcomed_under_the_fences_term_and_the_gateway_is_present() 
                 leases_restored: 0,
                 pins_restored: 0,
                 vetoes_restored: 0,
+                supports_tried_engines: false,
             })),
             gateways: Some(0),
         }
@@ -391,15 +392,15 @@ async fn a_welcome_tells_the_grace_period_of_its_sessions_table() {
 
 #[tokio::test]
 async fn a_hello_is_welcomed_on_the_newest_version_its_range_shares_with_this_build() {
-    assert_eq!((PROTOCOL_FLOOR, PROTOCOL_VERSION), (2, 3));
+    assert_eq!((PROTOCOL_FLOOR, PROTOCOL_VERSION), (3, 4));
     let ranges = [
-        (2, 2, 2),
-        (2, 3, 3),
         (3, 3, 3),
-        (3, 9, 3),
-        (0, 2, 2),
-        (1, 2, 2),
-        (0, 9, 3),
+        (3, 4, 4),
+        (4, 4, 4),
+        (4, 9, 4),
+        (0, 3, 3),
+        (2, 3, 3),
+        (0, 9, 4),
     ];
     for (min, max, chosen) in ranges {
         assert_eq!(spoken(min, max), Some(chosen), "{min} to {max}");
@@ -407,10 +408,11 @@ async fn a_hello_is_welcomed_on_the_newest_version_its_range_shares_with_this_bu
     let none = [
         (0, 0),
         (1, 1),
-        (0, 1),
-        (4, 5),
-        (4, 2),
-        (3, 2),
+        (2, 2),
+        (0, 2),
+        (5, 6),
+        (5, 3),
+        (4, 3),
         (u32::MAX, u32::MAX),
     ];
     for (min, max) in none {
@@ -420,7 +422,7 @@ async fn a_hello_is_welcomed_on_the_newest_version_its_range_shares_with_this_bu
     let mut bed = bed(PATIENT).await;
     bed.leads(1);
     let mut welcomes = Vec::new();
-    for (min, max) in [(3, 3), (2, 2), (2, 3)] {
+    for (min, max) in [(4, 4), (3, 3), (3, 4)] {
         let mut session = open(bed.addr).await;
         let mut offered = hello(GATEWAY);
         if let Some(Frame::Hello(hello)) = offered.frame.as_mut() {
@@ -436,7 +438,7 @@ async fn a_hello_is_welcomed_on_the_newest_version_its_range_shares_with_this_bu
     let [own, older, both] = &welcomes[..] else {
         panic!("three welcomes");
     };
-    assert_eq!((own.protocol, older.protocol, both.protocol), (3, 2, 3));
+    assert_eq!((own.protocol, older.protocol, both.protocol), (4, 3, 4));
     let numbered = proto::Welcome {
         protocol: own.protocol,
         ..older.clone()
@@ -490,7 +492,7 @@ async fn a_stream_begins_with_a_hello_of_its_own_gateway_in_a_version_this_build
         session.status().await,
         (
             Code::FailedPrecondition,
-            "no protocol version in common: the gateway speaks 4 to 5, this controller 2 to 3"
+            "no protocol version in common: the gateway speaks 5 to 6, this controller 3 to 4"
                 .to_owned()
         )
     );
@@ -498,14 +500,14 @@ async fn a_stream_begins_with_a_hello_of_its_own_gateway_in_a_version_this_build
     let mut session = open(bed.addr).await;
     let mut behind = hello(GATEWAY);
     if let Some(Frame::Hello(hello)) = behind.frame.as_mut() {
-        (hello.protocol_min, hello.protocol_max) = (1, 1);
+        (hello.protocol_min, hello.protocol_max) = (2, 2);
     }
     session.send(behind).await;
     assert_eq!(
         session.status().await,
         (
             Code::FailedPrecondition,
-            "no protocol version in common: the gateway speaks 1 to 1, this controller 2 to 3"
+            "no protocol version in common: the gateway speaks 2 to 2, this controller 3 to 4"
                 .to_owned()
         )
     );
@@ -668,8 +670,8 @@ async fn a_second_session_ends_the_first_and_the_last_streams_end_starts_the_gra
     );
     assert!(bed.present(Instant::now() + 100 * GRACE_PERIOD));
 
-    drop(second);
     let started = Instant::now();
+    drop(second);
     while bed.present(Instant::now() + GRACE_PERIOD) {
         assert!(
             started.elapsed() < Duration::from_secs(20),
@@ -677,7 +679,8 @@ async fn a_second_session_ends_the_first_and_the_last_streams_end_starts_the_gra
         );
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
-    assert!(bed.present(Instant::now()));
+    // The stream ended behind `started`, so its period covers this instant however late the look.
+    assert!(bed.present(started + GRACE_PERIOD - Duration::from_nanos(1)));
 }
 
 #[tokio::test]

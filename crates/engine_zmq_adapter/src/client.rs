@@ -6,9 +6,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap},
+    error::Error as StdError,
+    hash::{BuildHasher, RandomState},
     num::NonZeroUsize,
     path::Path,
-    sync::{Arc, OnceLock},
+    sync::{Arc, LazyLock, OnceLock},
     time::Duration,
 };
 
@@ -24,7 +26,10 @@ use engine_zmq_client::{
         cache_hits::CacheHits,
         handshake::{EngineCoreReadyResponse, REQUEST_KIND_ENCODE},
         kv_transfer::KvTransferStats,
-        sglang::{request::SglangRequest, takes_dispatch_notices, SglangProtocol},
+        sglang::{
+            request::{GenerateLayout, SglangRequest},
+            takes_dispatch_notices, SglangProtocol,
+        },
         tokenspeed::{
             request::TokenSpeedRequestType, wire_carries_control_calls, TokenSpeedProtocol,
         },
@@ -42,6 +47,7 @@ use smg_grpc_client::{
     trtllm_proto, vllm_proto as vllm,
 };
 use tokio::{sync::watch, time::Instant};
+use tonic::metadata::MetadataValue;
 
 #[cfg(unix)]
 use crate::sockets::{is_leftover_handshake_socket, unlink_stale_socket};
@@ -60,7 +66,8 @@ use crate::{
     sockets::{ensure_ipc_socket_dir, zmq_socket_addresses, Handshake},
     stream::{RequestDeadline, ZmqGenerateStream},
     structured_outputs::{
-        refuse_unenforceable_constraint, StructuredOutputsBackendConfig, StructuredOutputsSupport,
+        refuse_unenforceable_constraint_by, ConstraintRef, StructuredOutputsBackendConfig,
+        StructuredOutputsSupport,
     },
     tokenspeed::{
         constraint_ref as tokenspeed_constraint_ref, fan_out_tokenspeed_requests, loads_by_rank,
@@ -77,7 +84,7 @@ use crate::{
     vllm::{
         constraint_ref as vllm_constraint_ref, fan_out_requests, has_media, kv_transfer_params,
         now_secs, pulls_on_do_remote_prefill, ranked_candidate_count, refuse_greedy_choices,
-        refuse_too_many_stop_token_ids,
+        refuse_too_many_stop_token_ids, release_of,
         send_answer_tag_as_schema as vllm_send_answer_tag_as_schema, translate_media,
         translate_request_with_media, translated_from_processed, validate_token_ids,
         ProcessedMedia, StopIdCaps, TranslatedMedia, VllmGenerateStream, VocabBounds,
@@ -139,6 +146,29 @@ pub(crate) fn default_structured_outputs_support(dialect: ZmqDialect) -> Structu
             StructuredOutputsBackendConfig::Other.into()
         }
     }
+}
+
+/// Whether an engine may run an xgrammar before 0.2.7, by the versions its release allows; a
+/// version that tells nothing (a source build's) counts as current.
+fn xgrammar_before_0_2_7(dialect: ZmqDialect, engines: &[ConnectedEngine]) -> bool {
+    engines.iter().any(|engine| {
+        let ready = &engine.ready_response;
+        match dialect {
+            ZmqDialect::Vllm => release_of(&ready.vllm_version).is_some_and(|it| it < (0, 31, 0)),
+            ZmqDialect::Sglang => {
+                SglangProtocol::read_layout(ready).generate == GenerateLayout::Before0_5_21
+            }
+            // Its first candidates of 1.4.0 still pin 0.1.32.
+            ZmqDialect::Trtllm => {
+                let version = &ready.vllm_version;
+                let version = version.strip_prefix("trtllm-").unwrap_or(version);
+                version.starts_with("1.4.0rc")
+                    || release_of(version).is_some_and(|it| it < (1, 4, 0))
+            }
+            // Its one supported commit pins 0.2.9.
+            ZmqDialect::TokenSpeed => false,
+        }
+    })
 }
 
 /// What a refused request must still release: NIXL's `do_remote_prefill` marks a PD decode side
@@ -206,8 +236,27 @@ impl ZmqBackend {
     }
 }
 
+const OWN_REPORT_METADATA_KEY: &str = "smg-zmq-own-report";
+
+/// Random for each process, so that no worker can send it.
+static OWN_REPORT_MARK: LazyLock<u64> = LazyLock::new(|| RandomState::new().hash_one(0));
+
+/// Marks a status whose words are this side's, not an engine's, so a log may show them.
+pub(crate) fn own_report(mut status: tonic::Status) -> tonic::Status {
+    let mark = MetadataValue::from(*OWN_REPORT_MARK);
+    status.metadata_mut().insert(OWN_REPORT_METADATA_KEY, mark);
+    status
+}
+
+pub fn is_own_report(status: &tonic::Status) -> bool {
+    status
+        .metadata()
+        .get(OWN_REPORT_METADATA_KEY)
+        .is_some_and(|mark| *mark == MetadataValue::from(*OWN_REPORT_MARK))
+}
+
 pub(crate) fn no_engine() -> tonic::Status {
-    tonic::Status::unavailable("no connected ZMQ engine")
+    own_report(tonic::Status::unavailable("no connected ZMQ engine"))
 }
 
 fn only_on(operation: &str, backend: &str) -> tonic::Status {
@@ -227,6 +276,7 @@ pub(crate) struct ZmqConnectionMeta {
     /// Lives here rather than on the client so every clone shares the one adoption.
     tokenizer_eos: OnceLock<EosTokenIds>,
     structured_outputs: OnceLock<StructuredOutputsSupport>,
+    xgrammar_before_0_2_7: bool,
     vocab_bounds: OnceLock<VocabBounds>,
     remote_kv_local_tail: OnceLock<NonZeroUsize>,
     supported_tasks: tokio::sync::OnceCell<Arc<[String]>>,
@@ -492,8 +542,7 @@ impl ZmqEngineClient {
         if let Some(sp) = req.sampling_params.as_mut() {
             let support = self.structured_outputs_support();
             sglang_send_answer_tag_as_schema(sp, support);
-            refuse_unenforceable_constraint(sglang_constraint_ref(sp), support)
-                .map_err(constraint_refused_status)?;
+            self.refuse_unenforceable_constraint(sglang_constraint_ref(sp), support)?;
         }
         let original_text = req.tokenized.as_ref().map(|t| t.original_text.clone());
         let bootstrap = binding
@@ -760,11 +809,12 @@ impl ZmqEngineClient {
                 StopIdCaps::default()
             }
         };
+        let xgrammar_before_0_2_7 = xgrammar_before_0_2_7(dialect, &transport.engines);
         let backend = match dialect {
             ZmqDialect::Vllm => ZmqBackend::Vllm(Arc::new(EngineCoreClient::new(transport))),
-            ZmqDialect::TokenSpeed => {
-                ZmqBackend::TokenSpeed(Arc::new(TokenSpeedClient::new(transport)))
-            }
+            ZmqDialect::TokenSpeed => ZmqBackend::TokenSpeed(Arc::new(
+                TokenSpeedClient::with_load_keys(transport, tokenspeed.ranks.load_keys()),
+            )),
             ZmqDialect::Sglang => ZmqBackend::Sglang(Arc::new(SglangClient::new(transport))),
             ZmqDialect::Trtllm => ZmqBackend::Trtllm(Arc::new(TrtllmClient::new(transport))),
         };
@@ -775,6 +825,7 @@ impl ZmqEngineClient {
                 eos,
                 tokenizer_eos: OnceLock::new(),
                 structured_outputs: OnceLock::new(),
+                xgrammar_before_0_2_7,
                 vocab_bounds: OnceLock::new(),
                 remote_kv_local_tail: OnceLock::new(),
                 supported_tasks: tokio::sync::OnceCell::new(),
@@ -834,6 +885,15 @@ impl ZmqEngineClient {
             .get()
             .copied()
             .unwrap_or_else(|| default_structured_outputs_support(self.dialect()))
+    }
+
+    fn refuse_unenforceable_constraint(
+        &self,
+        constraint: Option<ConstraintRef<'_>>,
+        support: StructuredOutputsSupport,
+    ) -> Result<(), tonic::Status> {
+        refuse_unenforceable_constraint_by(constraint, support, self.meta.xgrammar_before_0_2_7)
+            .map_err(constraint_refused_status)
     }
 
     /// Set once: a later call changes nothing.
@@ -1012,20 +1072,21 @@ impl ZmqEngineClient {
         self.engines().first().map(|engine| &engine.ready_response)
     }
 
-    /// The handshake `READY` response of the engine serving `dp_rank`, resolving TokenSpeed's
-    /// handshake rank table when running on TokenSpeed and matching by engine index (or a unique
-    /// opaque peer declaring `dp_rank`) otherwise.
+    /// The handshake `READY` response of the engine serving `dp_rank`, found by the engine index
+    /// TokenSpeed's handshake rank table gives (`dp_rank` itself on the other dialects), else a
+    /// unique peer declaring `dp_rank` (opaque-only on non-TokenSpeed dialects).
     pub fn ready_response_for_rank(&self, dp_rank: u32) -> Option<&EngineCoreReadyResponse> {
-        let index = self.engine_index_of_rank(dp_rank)?;
+        let index = self.engine_index_of_rank(dp_rank);
         self.engines()
             .iter()
-            .find(|engine| engine.engine_id.engine_index() == Some(index))
+            .find(|engine| index.is_some() && engine.engine_id.engine_index() == index)
             .or_else(|| {
-                if matches!(self.backend, ZmqBackend::TokenSpeed(_)) {
+                let ts = matches!(self.backend, ZmqBackend::TokenSpeed(_));
+                if ts && usize::try_from(dp_rank).ok()? >= self.meta.tokenspeed.ranks.len() {
                     return None;
                 }
                 let mut matches = self.engines().iter().filter(|engine| {
-                    engine.engine_id.engine_index().is_none()
+                    (ts || engine.engine_id.engine_index().is_none())
                         && engine.ready_response.data_parallel_rank == dp_rank
                 });
                 matches.next().filter(|_| matches.next().is_none())
@@ -1211,8 +1272,7 @@ impl ZmqEngineClient {
         if let Some(sp) = req.sampling_params.as_mut() {
             vllm_send_answer_tag_as_schema(sp, support);
             refuse_greedy_choices(sp).map_err(tonic::Status::invalid_argument)?;
-            refuse_unenforceable_constraint(vllm_constraint_ref(sp), support)
-                .map_err(constraint_refused_status)?;
+            self.refuse_unenforceable_constraint(vllm_constraint_ref(sp), support)?;
         }
         // After the media translation: an SHM payload must be read (and so unlinked) even when the
         // request is then refused, and the translation says which positions the media fills.
@@ -1424,8 +1484,7 @@ impl ZmqEngineClient {
         if let Some(sp) = req.sampling_params.as_mut() {
             let support = self.structured_outputs_support();
             tokenspeed_send_answer_tag_as_schema(sp, support);
-            refuse_unenforceable_constraint(tokenspeed_constraint_ref(sp), support)
-                .map_err(constraint_refused_status)?;
+            self.refuse_unenforceable_constraint(tokenspeed_constraint_ref(sp), support)?;
         }
         let connection = TokenSpeedConnection {
             grid_tensors,
@@ -1608,8 +1667,7 @@ impl ZmqEngineClient {
         if let Some(sp) = req.sampling_params.as_mut() {
             let support = self.structured_outputs_support();
             sglang_send_answer_tag_as_schema(sp, support);
-            refuse_unenforceable_constraint(sglang_constraint_ref(sp), support)
-                .map_err(constraint_refused_status)?;
+            self.refuse_unenforceable_constraint(sglang_constraint_ref(sp), support)?;
         }
         let max_model_len = self.prompt_bound()?;
         let placement = if self.meta.engine_places_by_rendezvous_room.get().is_none() {
@@ -1781,8 +1839,7 @@ impl ZmqEngineClient {
         };
         let support = self.structured_outputs_support();
         trtllm_send_answer_tag_as_schema(&mut req, support);
-        refuse_unenforceable_constraint(trtllm_constraint_ref(&req), support)
-            .map_err(constraint_refused_status)?;
+        self.refuse_unenforceable_constraint(trtllm_constraint_ref(&req), support)?;
         let max_model_len = self.prompt_bound()?;
         let mut streams = Vec::new();
         for (index, sub) in fan_out_trtllm_requests(req).enumerate() {
@@ -2589,6 +2646,27 @@ impl ZmqEngineClient {
     }
 }
 
+/// Source attached to a `tonic::Status` when a ZMQ engine or its link is lost (not pushback).
+#[derive(Debug, Default)]
+pub struct EngineLost;
+
+impl std::fmt::Display for EngineLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ZMQ engine connection lost")
+    }
+}
+
+impl StdError for EngineLost {}
+
+/// Whether `status` carries a lost ZMQ engine or link error.
+pub fn is_engine_lost_status(status: &tonic::Status) -> bool {
+    std::iter::successors(status.source(), |&e| e.source()).any(|e| {
+        e.is::<EngineLost>()
+            || e.downcast_ref::<engine_zmq_client::Error>()
+                .is_some_and(is_engine_lost)
+    })
+}
+
 pub(crate) fn zmq_status(error: engine_zmq_client::Error) -> tonic::Status {
     zmq_status_of(&error)
 }
@@ -2600,9 +2678,22 @@ fn zmq_status_of(error: &engine_zmq_client::Error) -> tonic::Status {
     // A terminal `Shared(Decode)` is INTERNAL while a later submit on the same dead client is
     // UNAVAILABLE, on purpose: a protocol mismatch is not cured by replaying on another worker.
     if is_served_elsewhere(error) {
-        tonic::Status::unavailable(error.to_string())
+        let mut status = own_report(tonic::Status::unavailable(error.to_string()));
+        if is_engine_lost(error) {
+            status.set_source(Arc::new(EngineLost));
+        }
+        status
     } else {
         tonic::Status::internal(error.to_string())
+    }
+}
+
+fn is_engine_lost(error: &engine_zmq_client::Error) -> bool {
+    use engine_zmq_client::Error as E;
+    match error {
+        E::EngineCoreDead | E::Io(_) | E::Transport(_) | E::ClientClosed { .. } => true,
+        E::Shared(inner) => is_engine_lost(inner),
+        _ => false,
     }
 }
 
@@ -3567,6 +3658,81 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_closed_managed_sglang_client_keeps_direct_source_and_marks_engine_lost() {
+        use engine_zmq_client::{
+            mock_engine::{connect_to_frontend, sglang_ready_response},
+            protocol::handshake::ManagedSglangHandshake,
+            EngineId, Error,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+        let (handshake, input, output) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+        let mut ready = sglang_ready_response();
+        ready.sglang_managed = Some(ManagedSglangHandshake {
+            version: 1,
+            role: "prefill".into(),
+            layout: smg_grpc_client::sglang_managed::LAYOUT.into(),
+            layouts: Vec::new(),
+            envelope: Some("b64".into()),
+        });
+        let (client, engine) = tokio::join!(
+            ZmqEngineClient::connect(
+                &handshake,
+                &input,
+                &output,
+                1,
+                "model".to_string(),
+                crate::eos::EosTokenIds::default(),
+                RuntimeType::Sglang,
+                Duration::from_secs(10),
+            ),
+            connect_to_frontend(&handshake, EngineId::from_engine_index(0), ready),
+        );
+        let client = client.unwrap();
+        let engine = engine.unwrap();
+        // Dropping the mock engine closes the IPC peer; wait on `closed()` so `submit_owned`
+        // returns pre-enqueue `ClientClosed`.
+        let mut closed = client.closed();
+        drop(engine);
+        tokio::time::timeout(Duration::from_secs(5), closed.wait_for(|&c| c))
+            .await
+            .expect("client closes when engine drops")
+            .expect("closed watch stays live");
+
+        let binding = managed::InputBinding {
+            prefill_rid: "prefill-closed".into(),
+            decode_rid: "decode-closed".into(),
+            bootstrap: Some(managed::Bootstrap {
+                host: "prefill".into(),
+                port: 8998,
+                room: 12,
+            }),
+            layout_contract: smg_grpc_client::sglang_managed::LAYOUT.into(),
+            processor_contract: "qwen3".into(),
+            model_revision: "weights".into(),
+        };
+        let ext = ManagedExternalEncode::single("http://enc:30000", 1, 0);
+        let mut req = managed_decode_request();
+        req.request_id = "closed-req".into();
+        req.tokenized.as_mut().unwrap().original_text = "media prompt".into();
+        let status = match client
+            .generate_sglang_managed_with_trace(req, &binding, Some(&ext), None, None)
+            .await
+        {
+            Ok(_) => panic!("closed managed client must fail"),
+            Err(status) => status,
+        };
+        assert_eq!(status.code(), Code::Unavailable);
+        let direct = StdError::source(&status).and_then(|s| s.downcast_ref::<Error>());
+        assert!(
+            matches!(direct, Some(Error::ClientClosed { .. })),
+            "managed cleanup relies on direct ClientClosed source: {status:?}"
+        );
+        assert!(is_engine_lost_status(&status));
+    }
+
     #[test]
     fn a_json_body_becomes_a_msgpack_argument_field_by_field() {
         let value = json_to_msgpack(serde_json::json!({
@@ -3622,6 +3788,10 @@ mod tests {
             closed.message().contains("client is shutting down"),
             "{closed:?}"
         );
+        assert!(
+            is_own_report(&closed),
+            "a log may show the client's own words"
+        );
         assert_eq!(
             zmq_status(engine_zmq_client::Error::EngineCoreDead).code(),
             Code::Unavailable
@@ -3631,6 +3801,10 @@ mod tests {
             message: "bad frame".to_string(),
         });
         assert_eq!(engine_failure.code(), Code::Internal, "{engine_failure:?}");
+        assert!(
+            !is_own_report(&engine_failure),
+            "its text may quote an output"
+        );
     }
 
     #[test]
@@ -3706,6 +3880,92 @@ mod tests {
         assert_eq!(zmq_status(decode()).code(), Code::Internal);
         let shared_decode = Error::Shared(Arc::new(decode()));
         assert_eq!(zmq_status(shared_decode).code(), Code::Internal);
+    }
+
+    #[test]
+    fn only_dead_or_disconnected_zmq_errors_attach_engine_lost() {
+        use engine_zmq_client::Error;
+
+        let has_engine_lost = |status: &tonic::Status| {
+            std::iter::successors(status.source(), |&e| e.source())
+                .any(|e| e.downcast_ref::<EngineLost>().is_some())
+        };
+        type Case = (&'static str, fn() -> Error, bool);
+        let cases: [Case; 11] = [
+            ("dead", || Error::EngineCoreDead, true),
+            (
+                "io",
+                || Error::Io(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
+                true,
+            ),
+            (
+                "transport",
+                || Error::Transport(zeromq::ZmqError::NoMessage),
+                true,
+            ),
+            (
+                "closed",
+                || Error::ClientClosed {
+                    message: "reader exited".into(),
+                },
+                true,
+            ),
+            (
+                "input full",
+                || Error::EngineInputFull {
+                    frames: 10,
+                    bytes: 10,
+                    request_bytes: 1,
+                    limit_frames: 10,
+                    limit_bytes: 10,
+                },
+                false,
+            ),
+            (
+                "input bytes full",
+                || Error::EngineInputBytesFull {
+                    retained_bytes: 10,
+                    request_bytes: 1,
+                    limit_bytes: 10,
+                },
+                false,
+            ),
+            ("cancel capacity", || Error::CancellationCapacity, false),
+            (
+                "cancel pending",
+                || Error::CancellationPending {
+                    request_id: "r".into(),
+                },
+                false,
+            ),
+            (
+                "input blocked",
+                || Error::EngineInputBlocked {
+                    timeout: Duration::from_secs(1),
+                },
+                false,
+            ),
+            (
+                "stream closed",
+                || Error::RequestStreamClosed {
+                    request_id: "r".into(),
+                },
+                false,
+            ),
+            (
+                "decode",
+                || Error::Decode {
+                    target_type: "EngineCoreOutputs",
+                    message: "bad frame".into(),
+                },
+                false,
+            ),
+        ];
+        for (name, make, lost) in cases {
+            assert_eq!(has_engine_lost(&zmq_status(make())), lost, "bare {name}");
+            let shared = Error::Shared(Arc::new(make()));
+            assert_eq!(has_engine_lost(&zmq_status(shared)), lost, "shared {name}");
+        }
     }
 
     async fn connected_client(dir: &Path, prefix: &str, eos: EosTokenIds) -> ZmqEngineClient {
@@ -3994,6 +4254,117 @@ mod tests {
                 .strip_prefix("tcp://127.0.0.1:")
                 .unwrap_or_else(|| panic!("a data-plane address on the worker's host: {address}"));
             assert_ne!(bound.parse::<u16>().unwrap(), 0, "{address}");
+        }
+    }
+
+    #[test]
+    fn one_rank_that_may_run_an_older_xgrammar_is_enough() {
+        let rank = |index, version: &str| ConnectedEngine {
+            engine_id: EngineId::from_engine_index(index),
+            ready_response: EngineCoreReadyResponse {
+                vllm_version: version.to_string(),
+                ..default_ready_response()
+            },
+        };
+        let old = |versions: [&str; 2]| {
+            let ranks = [rank(0, versions[0]), rank(1, versions[1])];
+            xgrammar_before_0_2_7(ZmqDialect::Vllm, &ranks)
+        };
+        assert!(old(["0.31.0", "0.30.0"]));
+        assert!(!old(["0.31.0", "0.31.0"]));
+    }
+
+    #[tokio::test]
+    async fn an_engine_that_pins_an_older_xgrammar_is_sent_no_schema_it_would_drop() {
+        use engine_zmq_client::protocol::vllm::structured_outputs::StructuredOutputBackend;
+        use smg_grpc_client::trtllm_proto as trtllm;
+
+        use crate::test_support::connected_pair_declaring;
+
+        let record = r#"{"type":"object","propertyNames":{"type":"string"},"additionalProperties":{"type":"integer"}}"#;
+        let tag = format!(
+            r#"{{"format":{{"type":"tag","begin":"<tool_call>","content":{{"type":"json_schema","json_schema":{record}}},"end":"</tool_call>"}}}}"#
+        );
+        for (runtime, version, refused) in [
+            (RuntimeType::Vllm, "0.30.0", true),
+            (RuntimeType::Vllm, "0.31.0", false),
+            (RuntimeType::Vllm, "0.1.dev1+g4cc0dd4", false),
+            (RuntimeType::Sglang, "sglang-0.5.20", true),
+            (RuntimeType::Sglang, "sglang-0.5.21", false),
+            (RuntimeType::Trtllm, "trtllm-1.3.0", true),
+            (RuntimeType::Trtllm, "1.3.0", true),
+            (RuntimeType::Trtllm, "trtllm-1.4.0rc2", true),
+            (RuntimeType::Trtllm, "trtllm-1.4.0", false),
+        ] {
+            let ready = EngineCoreReadyResponse {
+                vllm_version: version.to_string(),
+                ..default_ready_response()
+            };
+            let (client, _engine, _dir) = connected_pair_declaring(runtime, ready).await;
+            client.set_structured_outputs_support(
+                StructuredOutputsBackendConfig::Pinned(StructuredOutputBackend::Xgrammar).into(),
+            );
+            let outcome = match runtime {
+                RuntimeType::Vllm => {
+                    let request = vllm::GenerateRequest {
+                        request_id: "r".to_string(),
+                        input: Some(vllm::generate_request::Input::Tokenized(
+                            vllm::TokenizedInput {
+                                input_ids: vec![1, 2, 3],
+                                ..Default::default()
+                            },
+                        )),
+                        sampling_params: Some(vllm::SamplingParams {
+                            constraint: Some(vllm::sampling_params::Constraint::StructuralTag(
+                                tag.clone(),
+                            )),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    };
+                    client.generate_vllm_streams(request).await.err()
+                }
+                RuntimeType::Sglang => {
+                    let request = sglang_proto::GenerateRequest {
+                        request_id: "r".to_string(),
+                        tokenized: Some(sglang_proto::TokenizedInput {
+                            input_ids: vec![1, 2, 3],
+                            ..Default::default()
+                        }),
+                        sampling_params: Some(sglang_proto::SamplingParams {
+                            constraint: Some(
+                                sglang_proto::sampling_params::Constraint::StructuralTag(
+                                    tag.clone(),
+                                ),
+                            ),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    };
+                    client.generate_sglang_streams(request).await.err()
+                }
+                _ => {
+                    let request = trtllm::GenerateRequest {
+                        request_id: "r".to_string(),
+                        tokenized: Some(trtllm::TokenizedInput {
+                            input_token_ids: vec![1, 2, 3],
+                            ..Default::default()
+                        }),
+                        guided_decoding: Some(trtllm::GuidedDecodingParams {
+                            guide_type: trtllm::guided_decoding_params::GuideType::StructuralTag
+                                as i32,
+                            guide: tag.clone(),
+                        }),
+                        max_tokens: 8,
+                        ..Default::default()
+                    };
+                    client.generate_trtllm_streams(request, None).await.err()
+                }
+            };
+            let named = outcome
+                .as_ref()
+                .map(|status| status.message().contains("enforced from xgrammar 0.2.7"));
+            assert_eq!(named, refused.then_some(true), "{version}: {outcome:?}");
         }
     }
 
@@ -4355,6 +4726,250 @@ mod tests {
             TokenSpeedRequestType::from_frame(frames[0].as_ref()),
             Some(TokenSpeedRequestType::Encode)
         );
+    }
+
+    #[tokio::test]
+    async fn tokenspeed_opaque_encoder_groups_report_each_ranks_own_load() {
+        use engine_zmq_client::{
+            codec::encode_msgpack, protocol::tokenspeed::output::BatchTokenIDOutSlim,
+        };
+
+        let cases = [
+            (
+                "mixed",
+                [
+                    (EngineId::from_engine_index(4), 1u32, 4u32, 11u64),
+                    (EngineId::from(b"enc-b"), 0, 0, 3),
+                ],
+            ),
+            (
+                "all-opaque",
+                [
+                    (EngineId::from(b"enc-a"), 1, 1, 9),
+                    (EngineId::from(b"enc-b"), 0, 0, 2),
+                ],
+            ),
+        ];
+
+        for (label, peers) in &cases {
+            let dir = tempfile::tempdir().unwrap();
+            let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+            let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+            let ready = |rank: u32| EngineCoreReadyResponse {
+                num_gpu_blocks: 0,
+                data_parallel_rank: rank,
+                request_types: vec![REQUEST_KIND_ENCODE.to_string()],
+                ..default_ready_response()
+            };
+            let (client, first, second) = tokio::join!(
+                ZmqEngineClient::connect(
+                    &hs,
+                    &inp,
+                    &out,
+                    2,
+                    "test-model".into(),
+                    EosTokenIds::default(),
+                    RuntimeType::TokenSpeed,
+                    Duration::from_secs(10),
+                ),
+                connect_to_frontend(&hs, peers[0].0.clone(), ready(peers[0].1)),
+                connect_to_frontend(&hs, peers[1].0.clone(), ready(peers[1].1)),
+            );
+            let client = client.expect("connect");
+            let mut updates = client.load_updates();
+            let mut engines = [first.expect("first peer"), second.expect("second peer")];
+            for (engine, (_, _, wire_index, running)) in engines.iter_mut().zip(peers) {
+                updates.borrow_and_update();
+                let batch = BatchTokenIDOutSlim {
+                    engine_index: *wire_index,
+                    num_running: *running,
+                    kv_total_pages: 1,
+                    ..Default::default()
+                };
+                engine
+                    .send_output(vec![bytes::Bytes::from(encode_msgpack(&batch).unwrap())])
+                    .await
+                    .unwrap();
+                tokio::time::timeout(Duration::from_secs(2), updates.changed())
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!(
+                            "{label}: wire_index {wire_index} load report did not wake load_updates"
+                        )
+                    })
+                    .expect("load_updates channel stays open");
+            }
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !client.get_loads_by_rank().lists_every_rank() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "{label}: expected all ranks to report load, got {:?}",
+                    client.get_loads_by_rank()
+                )
+            });
+
+            let loads: Vec<(i32, i32)> = client
+                .get_loads_by_rank()
+                .loads
+                .iter()
+                .map(|row| (row.dp_rank, row.num_running_reqs))
+                .collect();
+            let mut expected: Vec<(i32, i32)> = peers
+                .iter()
+                .map(|(_, rank, _, running)| (*rank as i32, *running as i32))
+                .collect();
+            expected.sort_unstable_by_key(|&(rank, _)| rank);
+            assert_eq!(loads, expected, "{label}: get_loads_by_rank");
+            for (rank, expected_running) in expected {
+                let sample = client
+                    .rank_load_sample_by_rank(rank as u32)
+                    .unwrap_or_else(|| panic!("{label}: rank {rank} sample missing"));
+                assert_eq!(
+                    sample.snapshot.num_running_reqs, expected_running,
+                    "{label}"
+                );
+                assert_eq!(
+                    client
+                        .ready_response_for_rank(rank as u32)
+                        .map(|r| r.data_parallel_rank),
+                    Some(rank as u32),
+                    "{label}: ready_response_for_rank({rank})"
+                );
+            }
+        }
+
+        // Key collision (indexed 1 at rank 0, opaque enc-b at rank 1 -> both wire key 1):
+        // READY responses stay addressable by declared rank while colliding load batches are dropped.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+            let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+            let ready = |rank: u32, tokens: u64| EngineCoreReadyResponse {
+                num_gpu_blocks: 0,
+                data_parallel_rank: rank,
+                kv_cache_size_tokens: Some(tokens),
+                request_types: vec![REQUEST_KIND_ENCODE.to_string()],
+                ..default_ready_response()
+            };
+            let (client, mut indexed, mut opaque) = tokio::join!(
+                ZmqEngineClient::connect(
+                    &hs,
+                    &inp,
+                    &out,
+                    2,
+                    "test-model".into(),
+                    EosTokenIds::default(),
+                    RuntimeType::TokenSpeed,
+                    Duration::from_secs(10),
+                ),
+                connect_to_frontend(&hs, EngineId::from_engine_index(1), ready(0, 10_000)),
+                connect_to_frontend(&hs, EngineId::from(b"enc-b"), ready(1, 20_000)),
+            );
+            let client = client.expect("connect colliding TokenSpeed group");
+            assert_eq!(
+                client
+                    .ready_response_for_rank(0)
+                    .and_then(|r| r.kv_cache_size_tokens),
+                Some(10_000),
+                "colliding TokenSpeed rank 0 keeps its READY response"
+            );
+            assert_eq!(
+                client
+                    .ready_response_for_rank(1)
+                    .and_then(|r| r.kv_cache_size_tokens),
+                Some(20_000),
+                "colliding TokenSpeed rank 1 keeps its READY response"
+            );
+            let indexed = indexed.as_mut().expect("indexed peer");
+            let opaque = opaque.as_mut().expect("opaque peer");
+            for (peer, running) in [(indexed, 5u64), (opaque, 8)] {
+                let batch = BatchTokenIDOutSlim {
+                    engine_index: 1,
+                    num_running: running,
+                    kv_total_pages: 1,
+                    ..Default::default()
+                };
+                let frame = bytes::Bytes::from(encode_msgpack(&batch).unwrap());
+                send_output_past_dispatcher(&client, peer, frame).await;
+            }
+            assert!(client.get_loads_by_rank().loads.is_empty());
+            assert!(client.rank_load_sample_by_rank(0).is_none());
+            assert!(client.rank_load_sample_by_rank(1).is_none());
+            assert!(client.engine_load(1).is_none());
+        }
+    }
+
+    async fn send_output_past_dispatcher(
+        client: &ZmqEngineClient,
+        peer: &mut MockEngine,
+        frame: bytes::Bytes,
+    ) {
+        for _ in 0..2 {
+            let before = client.last_output_at();
+            peer.send_output(vec![frame.clone()]).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while client.last_output_at() <= before {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .expect("dispatcher observed output batch");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn opaque_non_tokenspeed_peers_do_not_admit_loads_by_declared_rank() {
+        use engine_zmq_client::{
+            codec::encode_msgpack,
+            protocol::vllm::{
+                output::{EngineCoreOutputs, RequestBatchOutputs},
+                stats::SchedulerStats,
+            },
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+        let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+        let (client, mut a, mut b) = tokio::join!(
+            ZmqEngineClient::connect(
+                &hs,
+                &inp,
+                &out,
+                2,
+                "test-model".into(),
+                EosTokenIds::default(),
+                RuntimeType::Vllm,
+                Duration::from_secs(10),
+            ),
+            connect_to_frontend(&hs, EngineId::from(b"vllm-a"), default_ready_response()),
+            connect_to_frontend(&hs, EngineId::from(b"vllm-b"), default_ready_response()),
+        );
+        let client = client.expect("connect opaque vLLM pair");
+        let a = a.as_mut().expect("vllm-a");
+        let b = b.as_mut().expect("vllm-b");
+        for (peer, running) in [(a, 4u64), (b, 7)] {
+            let batch = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+                engine_index: 0,
+                scheduler_stats: Some(SchedulerStats {
+                    num_running_reqs: running,
+                    kv_cache_usage: 0.5,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            let frame = bytes::Bytes::from(encode_msgpack(&batch).unwrap());
+            send_output_past_dispatcher(&client, peer, frame).await;
+        }
+        assert!(
+            client.engine_load(0).is_none(),
+            "opaque vLLM peers must not admit index-0 load by rank"
+        );
+        assert!(client.get_loads().loads.is_empty());
     }
 
     #[test]

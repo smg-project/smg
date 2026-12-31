@@ -7,7 +7,7 @@ Section 15 of [the design](design.md), on a page of its own: section 15 and its 
 Each is the maintainer's.
 Work inside the crate goes on where a decision is not needed for it.
 
-All twenty at a glance.
+All twenty-one at a glance.
 An answer can be as short as the numbers with their letters.
 The last column says what of each is on main, and names the option that stands there.
 Its marks are the design's three: **[built]** is on main as described, **[partly]** is on main in part, and **[planned]** is not on main.
@@ -34,6 +34,7 @@ Its marks are the design's three: **[built]** is on main as described, **[partly
 | 18 | The workers a tree decision reads over a large list | decided: (a) the engine reads a draw of 16 and the workers its host names | rule 6, for `cache_aware` in a tree over more than 32 workers, with its `kv-pressure` gate off | (a) **[built]** |
 | 19 | A worker whose card states a context window of 0 | decided: (a) a window of 0 states none, and such a card gives its worker's row no window | rule 6, for a found worker whose card states 0 itself | (a) **[built]** |
 | 20 | The requests that the KV limits leave to load | decided: (a) the engine judges the worker a request would follow, under every document | rule 6, for `cache_aware` where `--balance-token-usage-threshold` or `--overload-token-usage-threshold` is under 1 | (a) **[built]** |
+| 21 | An encoder over its thresholds beside an open one | decided: (a) the engine keeps the encoder overload veto while any encoder is open | rule 6, for an `epd` binding that steers, where an open encoder serves no pair classic can place | (a) **[built]** |
 
 ### Decision 1: the name of a cache partition
 
@@ -157,7 +158,7 @@ The costs of (b):
 
 - Gateways and controller must be built with the same stages.
 
-- The gateway decides without load reports and cache events, over a worker list that no longer changes: a worker that dies meanwhile is seen by the gateway's circuit breaker only.
+- The gateway decides without load reports and cache events, over a worker list that no longer changes: a worker that dies meanwhile is seen by the gateway's own failed requests only.
 
 - The controller's in-flight counts miss a request that a gateway placed by itself: its dispatch message names no worker.
 
@@ -710,3 +711,22 @@ Where no worker is past a limit, or the worker the request would follow is past 
 
 **Decided: (a).**
 The engine's rule stays, and the help of both flags says what each means under `--grand-central on`.
+
+### Decision 21: an encoder over its thresholds beside an open one
+
+*Needed for:* rule 6 (section 1), for an `epd` binding that steers, where an open encoder serves no pair classic can place and an overloaded one does.
+
+With overload shedding off, the encode pass lifts the encoder overload veto only where it left no encoder open (section 5.6, step 8).
+In a model with two encode classes, one open encoder keeps the veto on every overloaded encoder.
+Where that open encoder serves no usable prefill and decode pair, the engine answers 503 `no_available_workers` while classic places the request on the overloaded encoder's healthy pair.
+Where the open encoder serves a prefill under a liveness doubt while the overloaded encoder serves a healthy pair, the engine takes the doubted pair and classic takes the healthy one.
+The test `an_encoder_over_its_thresholds_beside_a_healthy_one_is_taken_by_classic_alone` in `model_gateway/src/routers/grpc/common/stages/worker_selection.rs` holds both cases.
+
+| Option | Cost |
+|---|---|
+| (a) The engine keeps the veto while an encoder is open. | A 503, or another pair, where classic places the request (`an_encoder_over_its_thresholds_beside_a_healthy_one_is_taken_by_classic_alone`). |
+| (b) Lift the veto where no open encoder serves a usable pair. | A further pass over the pairs for each refused request, and an encoder answer that hangs on pairs instead of on encoders. |
+
+**Decided: (a).**
+The case needs two encode classes in one model with one overloaded.
+The operator can end it with more encoders in that class or a higher load limit.

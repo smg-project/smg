@@ -8,14 +8,14 @@
 //! This module turns those failures into a routing veto and clears it on the
 //! first successful contact.
 //!
-//! Two vetoes, both read by routing through [`Worker::stall_reason`]
-//! (the second reached by two rules):
+//! [`on_request_transport_failure`] takes a worker out for a fixed time. Two vetoes end by a rule.
+//! Routing reads all three through [`Worker::stall_reason`] (the second veto reached by two rules):
 //!
 //! - **unreachable**: a connection failure (load poll, KV event stream) while
-//!   nothing has been heard from the worker for the stall threshold. Any
-//!   successful contact clears it. Health probes count as contact when they
-//!   pass; a failed probe is left to the health state machine, because probe
-//!   timeouts on a slow but streaming worker are not unreachability.
+//!   nothing has been heard from the worker for the stall threshold. A contact on the connection
+//!   that failed clears it. Health probes count as contact when they pass; a failed probe is left
+//!   to the health state machine, because probe timeouts on a slow but streaming worker are not
+//!   unreachability.
 //! - **wedged**: the worker still answers polls but has produced no token or
 //!   completion for the wedge bound while it holds in-flight requests and
 //!   its waiting queue grows. Progress clears it; so does an empty pile (the
@@ -142,6 +142,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use tokio::runtime::Handle;
 use tracing::{info, warn};
 
 use crate::{
@@ -160,6 +161,9 @@ const DEFAULT_UNREACHABLE_TRIAL: Duration = Duration::from_secs(30);
 const TRIAL_CAUSE: &str = "unreachable trial";
 
 pub(crate) const SWEEP_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Past [`DEFAULT_STALL`] and a sweep: by default, a dead worker is vetoed before this ends.
+pub(crate) const COOLDOWN_MS: u64 = 2_500;
 
 /// This many in flight with no token for the wedge threshold is a wedge even when nothing new
 /// arrives; fewer could be a long prefill.
@@ -658,7 +662,7 @@ pub fn is_connection_code(code: tonic::Code) -> bool {
 }
 
 fn stall_reason_of(worker: &Arc<dyn Worker>, state: Option<&WorkerRuntime>) -> Option<StallReason> {
-    state.map_or_else(|| worker.stall_reason(), WorkerRuntime::stall_reason)
+    state.map_or_else(|| worker.stall_reason(), WorkerRuntime::liveness_veto)
 }
 
 fn is_superseded(worker: &Arc<dyn Worker>) -> bool {
@@ -666,6 +670,15 @@ fn is_superseded(worker: &Arc<dyn Worker>) -> bool {
         .as_any()
         .downcast_ref::<BasicWorker>()
         .is_some_and(|worker| worker.superseded.load(Ordering::Acquire))
+}
+
+/// Whether the registry has let go of `worker`. One whose replacement has another breaker config is
+/// superseded ahead of that, while its stream still speaks for the engine of both.
+fn is_retired(worker: &Arc<dyn Worker>) -> bool {
+    worker
+        .as_any()
+        .downcast_ref::<BasicWorker>()
+        .is_some_and(|worker| worker.liveness_retired.load(Ordering::Acquire))
 }
 
 /// A reachable transport is not health: a draining engine answering 503 on `/health` still relays
@@ -713,6 +726,7 @@ fn clear_unreachable_on_contact(worker: &Arc<dyn Worker>, state: Option<&WorkerR
     tests::fire_liveness_hook(tests::LivenessHook::ContactBeforeLivenessLock);
     let liveness = state.map(WorkerRuntime::liveness_lock);
     if stall_reason_of(worker, state) != Some(StallReason::Unreachable)
+        || state.is_some_and(|state| !is_of_same_engine(worker, state))
         || state.is_some_and(WorkerRuntime::contact_failure_active)
     {
         return;
@@ -731,9 +745,28 @@ pub fn on_sibling_contact(worker: &Arc<dyn Worker>) {
     }
 }
 
+/// A record of the worker's came over a sibling's connection: it is fresh, and an `Unreachable`
+/// veto ends unless a failure of its own transport holds it.
+pub(crate) fn on_sibling_record(worker: &Arc<dyn Worker>) {
+    if let Some(state) = worker.runtime_state() {
+        with_live_worker(&state, worker, true, |target| {
+            state.note_sibling_contact();
+            clear_unreachable_on_contact(target, Some(&state));
+        });
+    }
+}
+
+/// The engine refused the sibling's stream that the worker's records come on: the sweep vetoes the
+/// worker once it is silent, until the next record or contact.
+pub(crate) fn on_sibling_refused(worker: &Arc<dyn Worker>) {
+    if let Some(state) = worker.runtime_state() {
+        with_live_worker(&state, worker, false, |_| state.note_stream_refused());
+    }
+}
+
 /// Whether the worker has an unresolved primary transport failure or `Unreachable` veto.
 pub(crate) fn needs_recovery(worker: &Arc<dyn Worker>) -> bool {
-    worker.stall_reason() == Some(StallReason::Unreachable)
+    stall_reason_of(worker, worker.runtime_state().as_deref()) == Some(StallReason::Unreachable)
         || worker
             .runtime_state()
             .is_some_and(|state| state.transport_failure_pending())
@@ -746,12 +779,19 @@ fn with_live_worker(
     f: impl FnOnce(&Arc<dyn Worker>),
 ) -> bool {
     match worker.as_any().downcast_ref::<BasicWorker>() {
-        Some(basic) => basic.with_liveness_target(runtime, worker, need_target, f),
+        Some(basic) => basic.with_liveness_target(runtime, worker, need_target, true, f),
         None => {
             f(worker);
             true
         }
     }
+}
+
+/// Asked under `liveness_lock`, which a replacement by another engine holds as it takes over the
+/// runtime: past that, `worker` says nothing of the veto on it.
+fn is_of_same_engine(worker: &Arc<dyn Worker>, runtime: &WorkerRuntime) -> bool {
+    let activity = worker.engine_activity();
+    activity.is_none_or(|own| Arc::ptr_eq(&own, &runtime.engine_activity()))
 }
 
 /// Confirm primary-transport contact for a decoded reply, honoring any active liveness guard.
@@ -852,6 +892,81 @@ fn on_contact_failed_on(
     }
 }
 
+/// Takes `worker` out of routing after a request failed with its transport, whatever was last heard
+/// from it. A timer brings it back 2.5 seconds later, with its breaker and its stall veto as they
+/// were; without a Tokio runtime to run one, the worker stays in. Call it while the request still
+/// counts on the worker, or a request that waits for that place is sent to a dead one.
+pub fn on_request_transport_failure(worker: &Arc<dyn Worker>, cause: &'static str) {
+    let (Some(basic), Some(rt), Ok(tokio)) = (
+        worker.as_any().downcast_ref::<BasicWorker>(),
+        worker.runtime_state(),
+        Handle::try_current(),
+    ) else {
+        return;
+    };
+    let _defer = WorkerRuntime::defer_readiness_notifications();
+    let mut timer = CooldownTimer(None);
+    {
+        let _liveness = rt.liveness_lock();
+        basic.with_liveness_target(&rt, worker, true, true, |target| {
+            let _in_flight = rt.begin_routing_mutation();
+            if rt.extend_transport_cooldown() {
+                timer.0 = Some((Arc::clone(worker), Arc::clone(&rt)));
+                if let Some(basic) = target.as_any().downcast_ref::<BasicWorker>() {
+                    basic.notify_stall_changed();
+                }
+            }
+        });
+    }
+    if timer.0.is_some() {
+        // Outside the lock: a runtime that is shut down drops the timer at once, which takes it.
+        tokio.spawn(timer.run());
+        warn!(
+            worker_url = %worker.redacted_url(),
+            cause,
+            "Worker out of routing after a request failed with its transport"
+        );
+    }
+}
+
+/// The timer of a cooldown, empty once it has no more work. Dropped with its Tokio runtime, it ends
+/// the cooldown early: nobody else would.
+struct CooldownTimer(Option<(Arc<dyn Worker>, Arc<WorkerRuntime>)>);
+
+impl CooldownTimer {
+    async fn run(mut self) {
+        while let Some(left) = self.end(false) {
+            tokio::time::sleep(left).await;
+        }
+    }
+
+    fn end(&mut self, cut: bool) -> Option<Duration> {
+        let _defer = WorkerRuntime::defer_readiness_notifications();
+        let (worker, rt) = self.0.take()?;
+        let _liveness = rt.liveness_lock();
+        let _in_flight = rt.begin_routing_mutation();
+        if let Some(left) = rt.end_transport_cooldown(cut) {
+            drop((_in_flight, _liveness));
+            self.0 = Some((worker, rt));
+            return Some(left);
+        }
+        if let Some(basic) = worker.as_any().downcast_ref::<BasicWorker>() {
+            basic.with_liveness_target(&rt, &worker, true, false, |target| {
+                if let Some(basic) = target.as_any().downcast_ref::<BasicWorker>() {
+                    basic.notify_stall_changed();
+                }
+            });
+        }
+        None
+    }
+}
+
+impl Drop for CooldownTimer {
+    fn drop(&mut self) {
+        self.end(true);
+    }
+}
+
 pub(crate) fn sweep(worker: &Arc<dyn Worker>) {
     let (stall, wedge, stale) = thresholds();
     sweep_with(worker, stall, wedge, stale);
@@ -873,15 +988,13 @@ fn sweep_trial(worker: &Arc<dyn Worker>, b: (Duration, Duration, Duration), tria
     let _liveness = state.map(WorkerRuntime::liveness_lock);
     let load = state.map_or(0, WorkerRuntime::tracked_load);
     let previous_load = state.map_or(0, |state| state.swap_load_sample(load));
-    let contact_age = state.map_or(Duration::ZERO, WorkerRuntime::contact_age);
-    let silent_after_failure =
-        state.is_some_and(WorkerRuntime::transport_failure_pending) && stalled(contact_age, stall);
+    let silent_after_failure = state.is_some_and(|state| state.silent_since_failure(stall));
     let records_stopped = records_stopped(
         state.is_some_and(WorkerRuntime::pushes_load_records),
         state.map_or(Duration::ZERO, WorkerRuntime::latest_contact_age),
         stale,
     );
-    match worker.stall_reason() {
+    match stall_reason_of(worker, state) {
         Some(u @ StallReason::Unreachable) => {
             if let Some(s) = state.filter(|s| {
                 worker.metadata().health_config.disable_health_check
@@ -995,7 +1108,10 @@ pub fn on_token_contact_on(runtime: &WorkerRuntime, worker: &Arc<dyn Worker>, no
         #[cfg(test)]
         tests::fire_liveness_hook(tests::LivenessHook::TokenBeforeLivenessLock);
         let liveness = runtime.liveness_lock();
-        match runtime.stall_reason() {
+        if !is_of_same_engine(target, runtime) {
+            return;
+        }
+        match runtime.liveness_veto() {
             Some(StallReason::Unreachable) if !runtime.contact_failure_active() => {
                 set(target, Some(runtime), None, "contact");
                 drop(liveness);
@@ -1034,7 +1150,7 @@ pub(crate) fn retire_engine_stall_if(
     }
     if state.engine_stalled() {
         state.note_engine_stall(false);
-        if state.stall_reason() == Some(StallReason::Wedged) && state.tracked_load() == 0 {
+        if state.liveness_veto() == Some(StallReason::Wedged) && state.tracked_load() == 0 {
             set(worker, Some(&state), None, cause);
         }
     }
@@ -1056,6 +1172,20 @@ enum Silence {
 pub(crate) fn on_load_poll(worker: &Arc<dyn Worker>, state: Option<&WorkerRuntime>, waiting: i64) {
     let (_, wedge, _) = thresholds();
     on_load_report_on(worker, state, waiting, Silence::Poll, false, None, wedge);
+}
+
+/// From its first load record on, `worker` is judged by its stream's cadence. A record that comes
+/// in behind the worker's replacement says nothing of the stream of the runtime's new owner.
+pub(crate) fn on_load_record(worker: &Arc<dyn Worker>, state: &WorkerRuntime) {
+    if state.pushes_load_records() {
+        return;
+    }
+    let _liveness = state.liveness_lock();
+    let activity = worker.engine_activity();
+    let same_engine = activity.is_none_or(|own| Arc::ptr_eq(&own, &state.engine_activity()));
+    if same_engine && !is_retired(worker) {
+        state.note_load_record();
+    }
 }
 
 pub(crate) fn on_load_report(
@@ -1257,7 +1387,7 @@ fn set(
     reason: Option<StallReason>,
     cause: &'static str,
 ) {
-    let previous = worker.stall_reason();
+    let previous = stall_reason_of(worker, state);
     if !worker.set_stall(reason) {
         return;
     }
@@ -1322,8 +1452,11 @@ mod tests {
     use super::*;
     use crate::{
         health::circuit_breaker::CircuitBreakerConfig,
+        identity::basic::tests::transport_hook_of,
         registry::event::{WorkerConnected, WorkerSignal},
+        runtime::STALE_BIT,
         test_support::{no_health_check, BasicWorkerBuilder},
+        worker::{ConnectionMode, TransportState, WorkerSpec},
     };
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -5447,6 +5580,143 @@ mod tests {
             rt.token_progress_age()
         );
         old_activity.note_output_ended();
+    }
+
+    type Recover = fn(&Arc<dyn Worker>, &WorkerRuntime);
+
+    const RECOVERIES: [(&str, LivenessHook, Recover); 3] = [
+        (
+            "contact",
+            LivenessHook::ContactBeforeLivenessLock,
+            |w, _| {
+                on_contact(w);
+            },
+        ),
+        ("token", LivenessHook::TokenBeforeLivenessLock, |w, rt| {
+            on_token_contact_on(rt, w, now_ms());
+        }),
+        (
+            "transport",
+            LivenessHook::ContactBeforeLivenessLock,
+            |w, _| {
+                transport_hook_of(w.as_ref())(TransportState::Connected);
+            },
+        ),
+    ];
+
+    /// Runs `recover` on `old` and `between` at the moment it has found its target and asks for the
+    /// liveness lock.
+    fn recover_around(
+        (point, recover): (LivenessHook, Recover),
+        old: &Arc<dyn Worker>,
+        between: impl Fn() + 'static,
+    ) {
+        use std::sync::atomic::AtomicBool;
+
+        let reached = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&reached);
+        LIVENESS_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |at| {
+                if at == point && !seen.swap(true, Ordering::AcqRel) {
+                    between();
+                }
+            }));
+        });
+        recover(old, &old.runtime_state().unwrap());
+        LIVENESS_HOOK.with(|slot| *slot.borrow_mut() = None);
+        assert!(reached.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_recovery_overtaken_by_a_replacement_lets_no_request_past_its_open_breaker() {
+        use metrics_exporter_prometheus::PrometheusBuilder;
+
+        use crate::health::circuit_breaker::CircuitState;
+
+        let build = |failure_threshold| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new("grpc://w-breaker-swap:8000")
+                    .connection_mode(ConnectionMode::Grpc)
+                    .health_config(no_health_check())
+                    .circuit_breaker_config(CircuitBreakerConfig {
+                        failure_threshold,
+                        ..CircuitBreakerConfig::default()
+                    })
+                    .build(),
+            )
+        };
+        for ((name, point, recover), opens) in
+            RECOVERIES.into_iter().flat_map(|r| [(r, true), (r, false)])
+        {
+            let recorder = PrometheusBuilder::new().build_recorder();
+            let handle = recorder.handle();
+            let third = metrics::with_local_recorder(&recorder, || {
+                let old = build(3);
+                old.set_stall(Some(StallReason::Unreachable));
+                let second = build(2);
+                assert!(second.inherit_shared_state_from(old.as_ref()));
+                let third = build(1);
+                let next = Arc::clone(&third);
+                recover_around((point, recover), &old, move || {
+                    assert!(next.inherit_shared_state_from(second.as_ref()));
+                    let published = next.runtime_state().unwrap().published_state();
+                    assert_eq!(published & STALE_BIT, 0, "it speaks for itself at once");
+                    if opens {
+                        next.record_circuit_breaker_outcome(false);
+                    }
+                });
+                third
+            });
+
+            assert_eq!(third.stall_reason(), None, "{name}: the engine was heard");
+            let reason = if opens { "circuit_open" } else { "none" };
+            let shown = handle.render();
+            let shown: Vec<_> = shown
+                .lines()
+                .filter(|line| line.starts_with("smg_worker_state{") && line.ends_with(" 1"))
+                .collect();
+            assert!(
+                shown.len() == 1 && shown[0].contains(&format!("reason=\"{reason}\"")),
+                "{name}: ahead of any read, with its breaker open: {opens}: {shown:?}"
+            );
+            assert_eq!(third.published_available(), !opens, "{name}");
+            let open = third.circuit_breaker_state() == CircuitState::Open;
+            assert_eq!(open, opens, "{name}");
+            assert_eq!(third.is_available(), !opens, "{name}: open: {opens}");
+            assert_eq!(third.routing_state().can_execute, !opens, "{name}");
+            third.reset_circuit_breaker();
+            assert!(third.published_available(), "{name}: its own publish holds");
+        }
+    }
+
+    #[test]
+    fn a_recovery_overtaken_by_a_replacement_keeps_the_veto_of_another_engine() {
+        let build = |engine: &str| -> Arc<dyn Worker> {
+            let mut spec = WorkerSpec::new("grpc://w-veto-swap:8000");
+            spec.connection_mode = ConnectionMode::Grpc;
+            spec.dp_base_url = Some(engine.to_string());
+            Arc::new(
+                BasicWorkerBuilder::from_spec(spec)
+                    .health_config(no_health_check())
+                    .build(),
+            )
+        };
+        let unreachable = Some(StallReason::Unreachable);
+        for (name, point, recover) in RECOVERIES {
+            for (engine, left) in [
+                ("grpc://eng-b:8000", unreachable),
+                ("grpc://eng-a:8000", None),
+            ] {
+                let old = build("grpc://eng-a:8000");
+                old.set_stall(unreachable);
+                let new = build(engine);
+                let (next, previous) = (Arc::clone(&new), Arc::clone(&old));
+                recover_around((point, recover), &old, move || {
+                    assert!(next.inherit_shared_state_from(previous.as_ref()));
+                });
+                assert_eq!(new.stall_reason(), left, "{name}: {engine}");
+            }
+        }
     }
 
     #[test]

@@ -113,7 +113,7 @@ fn the_registry_names_what_a_registration_left_in_it() {
     );
     assert_eq!(
         registered_entries(&registry, &state),
-        HashMap::from([(id.as_str().to_string(), worker.revision())]),
+        HashMap::from([(id.as_str().to_string(), Some(worker.revision()))]),
         "the registration's worker is the entry under its URL"
     );
     registry.remove(&id);
@@ -122,6 +122,60 @@ fn the_registry_names_what_a_registration_left_in_it() {
     assert!(
         registered_entries(&registry, &state).is_empty(),
         "the worker under the URL is not this registration's"
+    );
+}
+
+#[tokio::test]
+async fn registered_entries_keeps_same_id_rebuilds_and_excludes_fresh_ids() {
+    use openai_protocol::worker::WorkerSpec;
+    use wfaas::{WorkflowContext, WorkflowId, WorkflowInstanceId};
+
+    use crate::{
+        app_context::testing::app_context_for_tests, config::RouterConfig,
+        routers::common::snapshot::WorkerRegistry, workflow::steps::create_worker_workflow_data,
+    };
+    let base = "http://worker:8080";
+    let make_rank = |rank| -> Arc<dyn Worker> {
+        Arc::new(BasicWorkerBuilder::new(base).dp_config(rank, 2).build())
+    };
+    let registry = Arc::new(WorkerRegistry::new());
+    let app_context = app_context_for_tests(RouterConfig::default(), Arc::clone(&registry));
+    let mut data = create_worker_workflow_data(
+        WorkerSpec::new(base),
+        WorkerRegistrationMode::CreateOnly,
+        app_context,
+        WorkerJobAsker::Api,
+    );
+    data.actual_workers = Some(vec![make_rank(0), make_rank(1)]);
+    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    RegisterWorkersStep
+        .execute(&mut ctx)
+        .await
+        .expect("both ranks register");
+    let r0 = registry.get_id_by_url(&format!("{base}@0")).unwrap();
+    let r1 = registry.get_id_by_url(&format!("{base}@1")).unwrap();
+    let state = WorkflowState::new(
+        WorkflowInstanceId::new(),
+        WorkflowId::new("worker_registration"),
+        ctx.data,
+    );
+    // Both ranks rebuilt under their acquired ids still match with no revision guard.
+    assert!(registry.replace_claiming_local(&r0, make_rank(0), 0));
+    assert!(registry.replace_claiming_local(&r1, make_rank(1), 0));
+    assert_eq!(
+        registered_entries(&registry, &state),
+        HashMap::from([
+            (r0.as_str().to_string(), None),
+            (r1.as_str().to_string(), None),
+        ])
+    );
+    // Rank 1 removed and claimed under a fresh id is excluded while rebuilt rank 0 stays.
+    registry.remove(&r1);
+    let r1_fresh = registry.register(make_rank(1)).expect("fresh owner claims");
+    assert_ne!(r1_fresh, r1);
+    assert_eq!(
+        registered_entries(&registry, &state),
+        HashMap::from([(r0.as_str().to_string(), None)])
     );
 }
 
@@ -442,6 +496,7 @@ async fn a_model_reads_the_gateways_retries_once_no_worker_overrides_them() {
         &[Arc::clone(&first)],
         &WorkerRegistrationMode::CreateOnly,
         None,
+        None,
     )
     .expect("the worker with the override registers");
     assert_eq!(
@@ -457,6 +512,7 @@ async fn a_model_reads_the_gateways_retries_once_no_worker_overrides_them() {
         &registry,
         &[worker_at(url, "model")],
         &replace_by_id(&id, first.revision()),
+        None,
         None,
     )
     .expect("a spec without an override replaces it");
@@ -486,6 +542,7 @@ async fn a_model_keeps_the_retries_another_of_its_workers_still_overrides() {
             &[worker],
             &WorkerRegistrationMode::CreateOnly,
             None,
+            None,
         )
         .expect("a worker with the override registers");
     }
@@ -495,6 +552,7 @@ async fn a_model_keeps_the_retries_another_of_its_workers_still_overrides() {
         &registry,
         &[worker_at(url, "model")],
         &replace_by_id(&id, first.revision()),
+        None,
         None,
     )
     .expect("a spec without an override replaces the first worker");
@@ -525,6 +583,7 @@ async fn a_model_reads_the_gateways_retries_once_its_overriding_worker_left() {
             &registry,
             &[worker],
             &WorkerRegistrationMode::CreateOnly,
+            None,
             None,
         )
         .expect("a worker of the model registers");

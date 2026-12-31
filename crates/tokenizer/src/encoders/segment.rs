@@ -50,12 +50,11 @@ impl PartialEq<str> for SegmentText {
 #[derive(Debug, Clone)]
 pub(crate) struct PromptSegment {
     text: SegmentText,
-    /// `true`: special-token strings map to their control ids (structural
-    /// markers emitted by the renderer). `false`: ordinary BPE, so a literal
-    /// marker string inside message text stays text.
+    /// `true` allows special tokens (plain control spelling or pieced tag via
+    /// [`PromptSegment::piece_allow_special`]); `false` forces ordinary BPE.
     allow_special: bool,
     /// 1-based sealed static tag ID (`0` when uncached; `1..=SEAM_TAG_COUNT` pieced
-    /// via [`k3_tags::STATIC_SEAM_TABLES`]; `11..=STATIC_TAG_COUNT` unsplit cached).
+    /// via [`k3_tags::STATIC_SEAM_TABLES`]; `48..=STATIC_TAG_COUNT` unsplit cached).
     tag_id: u8,
 }
 
@@ -148,13 +147,15 @@ impl PromptSegment {
         }
     }
 
-    #[inline]
-    pub(crate) fn cow_text(text: Cow<'static, str>) -> Self {
-        Self {
-            text: SegmentText(text),
-            allow_special: false,
-            tag_id: 0,
-        }
+    /// Whether `piece` may resolve as a special token. Pieced control tags
+    /// (`!seam_offsets().is_empty()`) mix structural `<|...|>` markers with plain
+    /// words and must be encoded piece by piece through this method, never as one
+    /// control spelling; unsplit segments defer directly to `allow_special`.
+    #[inline(always)]
+    pub(crate) fn piece_allow_special(&self, piece: &str) -> bool {
+        self.allow_special
+            && (self.seam_offsets().is_empty()
+                || (piece.starts_with("<|") && piece.ends_with("|>")))
     }
 }
 
@@ -203,36 +204,13 @@ mod tests {
             ("control", PromptSegment::control("c")),
             ("text", PromptSegment::text("t")),
             ("static_text", PromptSegment::static_text("s")),
-            ("cow_text", PromptSegment::cow_text(Cow::Borrowed("w"))),
         ] {
             assert_eq!(seg.tag_index(), None, "{label}: tag_index");
             assert!(seg.seam_offsets().is_empty(), "{label}: seams");
         }
-        let all: [PromptSegment; STATIC_TAG_COUNT] = [
-            PromptSegment::from_static_tag(k3_tags::ROLE_USER_PLAIN),
-            PromptSegment::from_static_tag(k3_tags::ROLE_SYSTEM_PLAIN),
-            PromptSegment::from_static_tag(k3_tags::ROLE_ASSISTANT_PLAIN),
-            PromptSegment::from_static_tag(k3_tags::ROLE_USER_NAME),
-            PromptSegment::from_static_tag(k3_tags::ROLE_SYSTEM_NAME),
-            PromptSegment::from_static_tag(k3_tags::ROLE_ASSISTANT_NAME),
-            PromptSegment::from_static_tag(k3_tags::SYS_TOOL_DECLARE),
-            PromptSegment::from_static_tag(k3_tags::SYS_THINKING_EFFORT),
-            PromptSegment::from_static_tag(k3_tags::SYS_TOOL_CHOICE),
-            PromptSegment::from_static_tag(k3_tags::SYS_RESPONSE_FORMAT),
-            PromptSegment::from_static_tag(k3_tags::THINK),
-            PromptSegment::from_static_tag(k3_tags::RESPONSE),
-            PromptSegment::from_static_tag(k3_tags::TOOLS),
-            PromptSegment::from_static_tag(k3_tags::MESSAGE),
-            PromptSegment::from_static_tag(k3_tags::QUOTE),
-            PromptSegment::from_static_tag(k3_tags::JSON),
-            PromptSegment::from_static_tag(k3_tags::CALL),
-            PromptSegment::from_static_tag(k3_tags::ARGUMENT),
-            PromptSegment::from_static_tag(k3_tags::OPEN),
-            PromptSegment::from_static_tag(k3_tags::CLOSE),
-            PromptSegment::from_static_tag(k3_tags::SEP),
-            PromptSegment::from_static_tag(k3_tags::END_OF_MSG),
-            PromptSegment::from_static_tag(k3_tags::MEDIA_ANCHOR),
-        ];
+        let all = super::super::tests::all_static_tag_segments();
+        assert_eq!(SEAM_TAG_COUNT, 47);
+        assert_eq!(STATIC_TAG_COUNT, 54);
         for (idx, seg) in all.iter().enumerate() {
             let tag_id = idx + 1;
             assert_eq!(
@@ -245,15 +223,19 @@ mod tests {
                 tag_id > SEAM_TAG_COUNT,
                 "tag_id={tag_id} seams"
             );
+            let want_ctrl = matches!(tag_id, 1..=3 | 7..=10 | 37..=47 | 52..=54);
             assert_eq!(
                 seg.allow_special(),
-                tag_id >= 19,
+                want_ctrl,
                 "tag_id={tag_id} (idx={idx}) allow_special"
             );
         }
         let user = PromptSegment::from_static_tag(k3_tags::ROLE_USER_PLAIN);
         assert_eq!(user.tag_index(), Some(0));
-        assert_ne!(user, PromptSegment::static_text("message role=\"user\""));
+        assert_ne!(
+            user,
+            PromptSegment::static_text("<|open|>message role=\"user\"<|sep|>")
+        );
         assert_ne!(
             PromptSegment::control("think"),
             PromptSegment::text("think")
@@ -263,17 +245,18 @@ mod tests {
             PromptSegment::text("response")
         );
         assert_eq!(
-            PromptSegment::from_static_tag(k3_tags::THINK),
-            PromptSegment::static_text("think")
+            PromptSegment::from_static_tag(k3_tags::TRUE_VAL),
+            PromptSegment::static_text("true")
         );
         assert_eq!(
             PromptSegment::from_static_tag(k3_tags::OPEN),
             PromptSegment::control(super::super::kimi_k3_xtml::OPEN_TOKEN)
         );
-        assert!(
-            format!("{:?}", PromptSegment::from_static_tag(k3_tags::MESSAGE))
-                .contains("tag_id: 14")
-        );
+        assert!(format!(
+            "{:?}",
+            PromptSegment::from_static_tag(k3_tags::CLOSE_MESSAGE_EOM)
+        )
+        .contains("tag_id: 47"));
     }
 
     #[cfg(debug_assertions)]
@@ -305,5 +288,62 @@ mod tests {
             tag_id: 1,
         };
         let _ = cache.fill(&forged, |_| Ok(vec![9]));
+    }
+
+    #[test]
+    fn piece_allow_special_is_false_for_every_unsealed_text_constructor_and_marker() {
+        let markers = ["<|open|>", "<|close|>", "<|sep|>", "<|end_of_msg|>"];
+        type Ctor = (&'static str, fn(&'static str) -> PromptSegment);
+        let constructors: [Ctor; 2] = [
+            ("text", |s| PromptSegment::text(s)),
+            ("static_text", PromptSegment::static_text),
+        ];
+        for (ctor, build) in constructors {
+            for marker in markers {
+                let exact = build(marker);
+                assert!(
+                    !exact.piece_allow_special(marker),
+                    "{ctor} exact {marker:?} must never allow_special"
+                );
+                let wrapped = format!("x{marker}y");
+                let sub = build(marker);
+                assert!(
+                    !sub.piece_allow_special(&wrapped),
+                    "{ctor} substring {wrapped:?} must never allow_special"
+                );
+                let text_wrapped = PromptSegment::text(wrapped.clone());
+                assert!(
+                    !text_wrapped.piece_allow_special(&wrapped),
+                    "text substring {wrapped:?} must never allow_special"
+                );
+                assert!(
+                    !text_wrapped.piece_allow_special(marker),
+                    "text segment given marker piece {marker:?} must never allow_special"
+                );
+            }
+        }
+        for marker in markers {
+            assert!(
+                !PromptSegment::from_static_tag(k3_tags::TRUE_VAL).piece_allow_special(marker),
+                "non-control StaticTag must never allow_special on {marker:?}"
+            );
+            let wrapped = format!("x{marker}y");
+            assert!(
+                !PromptSegment::from_static_tag(k3_tags::ROLE_USER_PLAIN)
+                    .piece_allow_special(&wrapped),
+                "pieced control tag substring {wrapped:?} must not allow_special"
+            );
+        }
+        assert!(
+            !PromptSegment::from_static_tag(k3_tags::ROLE_USER_PLAIN)
+                .piece_allow_special("message"),
+            "pieced control tag inner word must stay plain text"
+        );
+        for unsplit in ["[EOS]", "</think>", "x<|open|>y"] {
+            assert!(
+                PromptSegment::control(unsplit).piece_allow_special(unsplit),
+                "unsplit control segment {unsplit:?} must preserve allow_special"
+            );
+        }
     }
 }

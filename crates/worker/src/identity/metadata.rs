@@ -3,11 +3,11 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use crate::{
     health::overload::OverloadThresholds,
     identity::{
-        basic::{card_by_name, index_card_names},
+        basic::{card_by_name, index_card_names, shared_card_provider},
         endpoint::Scheme,
         error::{WorkerError, WorkerResult},
     },
-    labels::PeerPrefix,
+    labels::{MediaRefSchemes, PeerPrefix, DECLARED_PROVIDER_LABEL},
     model_card::ModelCard,
     model_type::{Endpoint, ModelType},
     pd::pairing::PdPairing,
@@ -20,20 +20,31 @@ use crate::{
 
 /// Name index over the spec it was built from. The `Weak` pins that allocation, so a replaced
 /// `WorkerMetadata::spec` never shares its address and `find` falls back to a scan.
+/// The declared provider outlives the spec's cards when discovered ones replaced them.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SpecCardIndex(
     std::sync::Weak<WorkerSpec>,
     Arc<rustc_hash::FxHashMap<String, usize>>,
     bool,
+    Option<ProviderType>,
 );
 
 impl SpecCardIndex {
     pub(crate) fn for_spec(spec: &Arc<WorkerSpec>) -> Self {
+        let declared = match spec.labels.get(DECLARED_PROVIDER_LABEL) {
+            Some(name) => serde_json::from_value(name.as_str().into()).ok(),
+            None => shared_card_provider(spec.models.all()).cloned(),
+        };
         Self(
             Arc::downgrade(spec),
             Arc::new(index_card_names(spec.models.all())),
             false,
+            declared.filter(|p: &ProviderType| !p.as_str().is_empty()),
         )
+    }
+
+    pub(crate) fn declared_provider(&self) -> Option<&ProviderType> {
+        self.3.as_ref()
     }
 
     pub(crate) fn with_discovered(mut self, discovered: bool) -> Self {
@@ -83,6 +94,8 @@ pub struct WorkerMetadata {
     pub running_window: Option<u16>,
     /// The peer the labels name, parsed once at construction: a request's path reads it.
     pub peer_prefix: Option<PeerPrefix>,
+    /// Parsed once at construction: a request with media references reads it.
+    pub media_ref_schemes: MediaRefSchemes,
     /// Effective bootstrap port for PD/EPD mode: the explicitly configured
     /// `spec.bootstrap_port`, else a non-zero `disaggregation_bootstrap_port`
     /// label on `Prefill` / `Encode` workers. Resolved once at construction so
@@ -131,19 +144,22 @@ pub struct DecodingLabels {
     pub policy: ConstrainedDecoding,
     pub start: GrammarStart,
     pub vocabulary: TagVocabulary,
+    /// The engine says that it compiles `vocabulary`'s current form; without the label it is only
+    /// assumed to.
+    pub compiles_tags: bool,
 }
 
 impl DecodingLabels {
     /// The labels of `spec`, read once.
     pub fn of(spec: &WorkerSpec) -> Self {
+        let vocabulary = spec.labels.get(TagVocabulary::LABEL).map(String::as_str);
         Self {
             policy: ConstrainedDecoding::of(spec),
             start: GrammarStart::from_label(
                 spec.labels.get(GrammarStart::LABEL).map(String::as_str),
             ),
-            vocabulary: TagVocabulary::from_label(
-                spec.labels.get(TagVocabulary::LABEL).map(String::as_str),
-            ),
+            vocabulary: TagVocabulary::from_label(vocabulary),
+            compiles_tags: vocabulary == Some(TagVocabulary::XGRAMMAR_0_2_7),
         }
     }
 }

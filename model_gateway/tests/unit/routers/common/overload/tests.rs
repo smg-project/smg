@@ -513,17 +513,13 @@ fn refusal_verdict_tracks_membership_swaps_wire_pins_and_pair_summaries_without_
         pd::pairing::PdPairingMode, registry::RoutingPool,
     };
 
-    use crate::{
-        config::PolicyConfig,
-        policies::{PolicyRegistry, WorkerRole},
-        routers::common::{
-            pair_index::PdWire,
-            placement::{
-                miss_failure, select_pair, single_failure, PipelinePin, PlacementFailure,
-                PlacementInputs, SingleMiss, Stated, WireConstraint,
-            },
-            snapshot::{WorkerRegistry, WorkerRegistryExt},
+    use crate::routers::common::{
+        pair_index::PdWire,
+        placement::{
+            miss_failure, select_pair, single_failure, tests::engine_registry, PipelinePin,
+            PlacementFailure, PlacementInputs, SingleMiss, Stated, WireConstraint, WorkerRole,
         },
+        snapshot::{WorkerRegistry, WorkerRegistryExt},
     };
 
     // Membership updates and generation swaps preserve O(1) parity without locking summaries.
@@ -694,7 +690,7 @@ fn refusal_verdict_tracks_membership_swaps_wire_pins_and_pair_summaries_without_
         );
         pd_reg.register(d).expect("register decode");
     }
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     let mut sheds = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let mut overload = OverloadSpec::default();
     overload.shed_when_all_vetoed = true;
@@ -1156,4 +1152,42 @@ fn concurrent_registration_during_breaker_replacement_does_not_suppress_overload
         PlacementFailure::Unavailable
     ));
     assert_eq!(take_selection_overloaded_scan_steps(), 0);
+}
+
+#[tokio::test]
+async fn a_transport_cooldown_reads_as_a_liveness_doubt() {
+    use smg_worker::health::liveness::on_request_transport_failure;
+
+    let steered = |pool: &[Arc<dyn Worker>], read| match evaluate_veto_miss(
+        pool,
+        "m",
+        STAGE_SELECTION,
+        false,
+        false,
+        false,
+        read,
+    ) {
+        VetoOutcome::Steered(worker) => worker.url().to_owned(),
+        other => panic!("{other:?}"),
+    };
+    let failed = worker("http://127.0.0.1:9891", "m");
+    on_request_transport_failure(&failed, "connection lost");
+    let sole = [Arc::clone(&failed)];
+    for read in [VetoRead::Published, VetoRead::Live] {
+        assert_eq!(
+            steered(&sole, read),
+            failed.url(),
+            "a sole worker still takes it"
+        );
+    }
+
+    let busy = worker("http://127.0.0.1:9892", "m");
+    busy.increment_load();
+    for worker in [&failed, &busy] {
+        worker.set_overloaded(true);
+    }
+    let both = [failed, Arc::clone(&busy)];
+    for read in [VetoRead::Published, VetoRead::Live] {
+        assert_eq!(steered(&both, read), busy.url(), "overload is lifted first");
+    }
 }

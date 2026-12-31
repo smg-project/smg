@@ -55,6 +55,9 @@ pub use crate::tenant::{
     DataPlaneCaller, RouteRequestMeta, TenantIdentity, TenantKey, TenantResolutionError,
 };
 
+/// Lets clients and proxies tell a preemption 503 apart from an ordinary overload 503.
+pub const HEADER_X_SMG_PREEMPTED: &str = "X-SMG-Preempted";
+
 /// `Retry-After` seconds on overload sheds: sheds must signal back-off; 408
 /// reads as a client transport error and gets instant proxy retries.
 pub(crate) const SHED_RETRY_AFTER_SECS: u32 = 2;

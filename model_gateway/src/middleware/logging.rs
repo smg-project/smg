@@ -38,7 +38,7 @@ use super::{
     metrics::{matched_path_label, BodyProgress, CLIENT_CLOSED_REQUEST_STATUS},
     request_id::RequestId,
     request_start::{clock_now, RequestStarted},
-    scheduler::HEADER_X_SMG_PREEMPTED,
+    HEADER_X_SMG_PREEMPTED,
 };
 #[cfg(feature = "gateway-api")]
 use crate::gateway_api::listeners::ClientCertIdentity as GatewayClientCertIdentity;

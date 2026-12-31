@@ -22,13 +22,13 @@ use symphony::grammar::GrammarStart;
 
 use crate::{
     endpoints::models::ServedModels,
-    policies::hash_ring::HashRing,
+    engine_host::hash_ring::HashRing,
     routers::{
         common::{
             pair_index::{PdPairIndex, PdWire},
             place_request::stated_facts,
         },
-        grpc::multimodal::MediaFacts,
+        grpc::{multimodal::MediaFacts, regular::stages::transcription::family_for_members},
     },
 };
 
@@ -51,7 +51,6 @@ pub(crate) struct ModelLabels {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BodyFacts {
-    pub(crate) aliased: bool,
     pub(crate) mutates: bool,
 }
 
@@ -80,6 +79,11 @@ pub struct ModelWorkerSnapshot {
     encode_rules: [RuleCell; 4],
     hash_ring: OnceLock<Arc<HashRing>>,
     body_facts: OnceLock<Option<BodyFacts>>,
+    /// Whether the registry published this fleet with an active model alias; `false` on per-model
+    /// generations.
+    aliased: bool,
+    /// Minimum matching transcription family index across `members` on per-model generations.
+    transcription_family: Option<u8>,
     /// Published model entries for fleet generations; `None` on per-model generations.
     served_models: Option<Arc<ServedModels>>,
 }
@@ -101,6 +105,8 @@ impl ModelWorkerSnapshot {
             encode_rules: std::array::from_fn(|_| RuleCell::new()),
             hash_ring: OnceLock::new(),
             body_facts: OnceLock::new(),
+            aliased: false,
+            transcription_family: None,
             served_models: None,
         }
     }
@@ -108,6 +114,8 @@ impl ModelWorkerSnapshot {
     /// A policy refresh leaves both the routing pools and published model cards unchanged.
     fn with_fresh_caches(&self) -> Self {
         Self {
+            aliased: self.aliased,
+            transcription_family: self.transcription_family,
             served_models: self.served_models.clone(),
             ..Self::from_routing(Arc::clone(&self.routing))
         }
@@ -165,6 +173,19 @@ impl ModelWorkerSnapshot {
         *self
             .body_facts
             .get_or_init(|| read(self.pool(RoutingPool::HttpRegular)))
+    }
+
+    pub(crate) fn aliased(&self) -> bool {
+        self.aliased
+    }
+
+    pub(crate) fn transcription_family(&self) -> Option<u8> {
+        self.transcription_family
+    }
+
+    fn with_family(mut self, family: Option<u8>) -> Self {
+        self.transcription_family = family;
+        self
     }
 
     /// Filled once a generation for each `(hinted, detailed)` by its first caller, so `offer`
@@ -304,15 +325,18 @@ impl RoutedGeneration for ModelWorkerSnapshot {
     }
 
     fn from_model(_: &str, routing: RoutingSnapshot) -> Self {
-        Self::from_routing(Arc::new(routing))
+        let family = family_for_members(routing.members());
+        Self::from_routing(Arc::new(routing)).with_family(family)
     }
 
     fn from_fleet(
         routing: RoutingSnapshot,
         aliases: impl FnOnce() -> Vec<PublishedModelAlias>,
     ) -> Self {
-        let served = ServedModels::of(routing.members(), &aliases());
+        let aliases = aliases();
+        let served = ServedModels::of(routing.members(), &aliases);
         let mut fleet = Self::from_routing(Arc::new(routing));
+        fleet.aliased = !aliases.is_empty();
         fleet.served_models = Some(Arc::new(served));
         fleet
     }
@@ -325,6 +349,13 @@ impl Generation for ModelWorkerSnapshot {
 
     fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
         Self::new(members)
+    }
+
+    fn of_model(model_id: &str, members: &Arc<[Arc<dyn Worker>]>) -> Option<Self> {
+        Some(Self::from_model(
+            model_id,
+            RoutingSnapshot::of(Arc::clone(members)),
+        ))
     }
 
     fn of_fleet(
@@ -351,6 +382,13 @@ impl Generation for ModelWorkerSnapshot {
 
     fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
         self.routing.members()
+    }
+
+    fn refreshed_model(&self, _model_id: &str) -> Option<Self> {
+        Some(
+            Self::from_routing(Arc::new(self.routing.again()))
+                .with_family(self.transcription_family),
+        )
     }
 }
 

@@ -34,10 +34,11 @@ use smg_worker::metrics::{
         KV_EVENT_LAG_SECONDS, PD_ADMISSION_WINDOW,
     },
 };
+use tracing::debug;
 
 use crate::{
     config::{ConfigError, ConfigResult},
-    policies::selection_tag::PickClass,
+    observability::selection_tag::PickClass,
     routers::{common::placement, grpc::regular::symphony::telemetry as symphony_telemetry},
 };
 
@@ -916,6 +917,14 @@ pub(crate) fn init_metrics() {
          the profile is asked beside (single, prefill, decode, decode-again) and by kind \
          (agreed, other-target, other-outcome, skipped); a decision that panicked is not counted"
     );
+    describe_counter!(
+        "smg_mirror_dropped_total",
+        "Copies of a `shadow` that were not sent or ended early, by the binding's place from 0 \
+         and by reason"
+    );
+    describe_counter!("smg_mirror_answers_total", "Copied answers by side");
+    describe_histogram!("smg_mirror_first_token_seconds", "Copied first-token time");
+    describe_histogram!("smg_mirror_duration_seconds", "Copied generation time");
     describe_counter!(POLICY_FAULTS_TOTAL, POLICY_FAULTS_HELP);
     describe_histogram!(
         "smg_cache_aware_match_ratio",
@@ -1290,6 +1299,10 @@ fn histogram_bucket_overrides(duration_buckets: Option<Vec<f64>>) -> HashMap<Mat
             REQUEST_TIME_PER_OUTPUT_TOKEN_BUCKETS.to_vec(),
         ),
         (
+            Matcher::Full("smg_mirror_first_token_seconds".into()),
+            TIME_TO_FIRST_TOKEN_BUCKETS.to_vec(),
+        ),
+        (
             canary_matcher,
             super::runtime_metrics::EVENT_LOOP_DELAY_BUCKETS.to_vec(),
         ),
@@ -1341,6 +1354,9 @@ pub struct LocalStopAbort<'a> {
 /// What [`Metrics::record_streaming_metrics`] records for one answer.
 #[derive(Default)]
 pub struct StreamingMetricsParams<'a> {
+    /// The ID on the answer's log line, the one of its `grpc_execute` span. `None` writes no line,
+    /// as for a stream that ended without its token counts.
+    pub request_id: Option<&'a str>,
     pub router_type: &'static str,
     pub backend_type: &'static str,
     pub model_id: &'a str,
@@ -1885,6 +1901,7 @@ impl Metrics {
     /// a collected response.
     pub fn record_streaming_metrics(params: StreamingMetricsParams<'_>) {
         let StreamingMetricsParams {
+            request_id,
             router_type,
             backend_type,
             model_id,
@@ -1898,6 +1915,20 @@ impl Metrics {
             output_tokens,
             selection,
         } = params;
+        if let Some(request_id) = request_id {
+            debug!(
+                target: "smg::generation",
+                request_id,
+                model = model_id,
+                endpoint,
+                ttft_us = ttft.map(|ttft| ttft.as_micros() as u64),
+                duration_us = generation_duration.as_micros() as u64,
+                input_tokens,
+                cached_tokens,
+                output_tokens,
+                "generation finished"
+            );
+        }
         if let (Some(class), Some(ttft)) = (selection, ttft) {
             Self::record_selection_first_token(model_id, class, ttft);
         }
@@ -2216,6 +2247,27 @@ impl Metrics {
     pub(crate) fn policy_spec_applied() {
         // Relaxed: the count orders no other memory, and a late reader only drops later.
         handles::SPECS_APPLIED.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_copy_dropped(binding: u32, reason: &'static str) {
+        let binding = binding.min(15).to_string();
+        counter!("smg_mirror_dropped_total", "binding" => binding, "reason" => reason).increment(1);
+    }
+
+    pub(crate) fn record_mirror_answer(
+        model_id: &str,
+        binding: u32,
+        side: &'static str,
+        (outcome, times): (&'static str, Option<(Option<Duration>, Duration)>),
+    ) {
+        let (m, b) = (intern_model_label(model_id), binding.min(15).to_string());
+        counter!("smg_mirror_answers_total", "model" => m.clone(), "binding" => b.clone(), "side" => side, "outcome" => outcome).increment(1);
+        let Some((ttft, whole)) = times else { return };
+        let h = |n| histogram!(n, "model" => m.clone(), "binding" => b.clone(), "side" => side);
+        h("smg_mirror_duration_seconds").record(whole.as_secs_f64());
+        if let Some(ttft) = ttft {
+            h("smg_mirror_first_token_seconds").record(ttft.as_secs_f64());
+        }
     }
 
     pub fn record_worker_error(

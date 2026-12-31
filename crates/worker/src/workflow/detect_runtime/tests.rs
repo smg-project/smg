@@ -12,6 +12,7 @@ use serde_json::json;
 use tokio::net::TcpListener;
 use wfaas::WorkflowInstanceId;
 
+use self::held_clock::{on_held_clock, run_on_held_clock};
 use super::*;
 use crate::{
     connection::engine::HealthAnswer,
@@ -20,6 +21,8 @@ use crate::{
     worker::WorkerSpec,
     workflow::host::testing::{worker_client, ProbingHost},
 };
+
+mod held_clock;
 
 #[tokio::test]
 async fn grpc_detection_identifies_a_runtime_that_reports_not_healthy() {
@@ -471,15 +474,24 @@ async fn http_detection_aborts_before_fallback_probes_when_policy_guard_goes_sta
 
 #[tokio::test(start_paused = true)]
 async fn detect_runtime_step_identifies_slow_sglang_within_step_budget() {
+    const ANSWERS_AFTER: Duration = Duration::from_secs(DETECT_RUNTIME_TIMEOUT_SECS / 2 + 1);
+    let entered = Arc::new(AtomicBool::new(false));
+    let step_done = AtomicBool::new(false);
+
+    let entered_h = Arc::clone(&entered);
     let router = models_route(json!({
         "object": "list",
         "data": [{"id": "m", "object": "model", "owned_by": "self_hosted"}]
     }))
     .route(
         "/server_info",
-        get(|| async {
-            tokio::time::sleep(Duration::from_secs(6)).await;
-            Json(json!({}))
+        get(move || {
+            let entered = Arc::clone(&entered_h);
+            async move {
+                entered.store(true, Ordering::Release);
+                tokio::time::sleep(ANSWERS_AFTER).await;
+                Json(json!({}))
+            }
         }),
     );
     let (url, server) = serve_router(router).await;
@@ -490,15 +502,33 @@ async fn detect_runtime_step_identifies_slow_sglang_within_step_budget() {
     );
     ctx.data.http_client_handle = Some(worker_client());
 
-    let result = tokio::time::timeout(
-        Duration::from_secs(DETECT_RUNTIME_TIMEOUT_SECS),
-        DetectRuntimeStep.execute(&mut ctx),
-    )
-    .await
-    .expect("detection must finish within the step timeout")
-    .unwrap();
+    let (result, ()) = tokio::join!(
+        async {
+            let res = tokio::time::timeout(
+                Duration::from_secs(DETECT_RUNTIME_TIMEOUT_SECS),
+                DetectRuntimeStep.execute(&mut ctx),
+            )
+            .await;
+            step_done.store(true, Ordering::Release);
+            res
+        },
+        // The clock stands while a request or an answer crosses the real socket.
+        async {
+            if hold_clock_until(&step_done, || entered.load(Ordering::Acquire)).await {
+                tokio::time::sleep(ANSWERS_AFTER).await;
+                hold_clock_until(&step_done, || step_done.load(Ordering::Acquire)).await;
+            }
+        }
+    );
     server.abort();
 
+    let result = result
+        .expect("detection must finish within the step timeout")
+        .unwrap();
+    assert!(
+        entered.load(Ordering::Acquire),
+        "/server_info never reached server"
+    );
     assert_eq!(result, StepResult::Success);
     assert_eq!(ctx.data.detected_runtime_type.as_deref(), Some("sglang"));
 }
@@ -506,10 +536,13 @@ async fn detect_runtime_step_identifies_slow_sglang_within_step_budget() {
 #[tokio::test(start_paused = true)]
 async fn detect_runtime_step_returns_decisive_http_match_without_waiting_for_stalled_lower_priority_probe(
 ) {
+    let models_asked = Arc::new(AtomicBool::new(false));
+    let models_asked_h = Arc::clone(&models_asked);
     let router = Router::new()
         .route(
             "/v1/models",
-            get(|| async {
+            get(move || async move {
+                models_asked_h.store(true, Ordering::Release);
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 Json(json!({
                     "object": "list",
@@ -533,14 +566,16 @@ async fn detect_runtime_step_returns_decisive_http_match_without_waiting_for_sta
     );
     ctx.data.http_client_handle = Some(worker_client());
 
-    let result = tokio::time::timeout(
-        Duration::from_secs(DETECT_RUNTIME_TIMEOUT_SECS),
+    // The clock stands from the answer on: waiting for the stalled /server_info fails the test.
+    let result = on_held_clock(
         DetectRuntimeStep.execute(&mut ctx),
+        || models_asked.load(Ordering::Acquire),
+        Duration::from_secs(1),
     )
     .await
-    .expect("decisive /version match must not wait for stalled /server_info")
     .unwrap();
     server.abort();
+    assert!(models_asked.load(Ordering::Acquire));
 
     assert_eq!(result, StepResult::Success);
     assert_eq!(ctx.data.detected_runtime_type.as_deref(), Some("vllm"));
@@ -548,10 +583,15 @@ async fn detect_runtime_step_returns_decisive_http_match_without_waiting_for_sta
 
 #[tokio::test(start_paused = true)]
 async fn detect_runtime_step_reserves_budget_for_fallback_when_models_stalls() {
+    let models_asked = Arc::new(AtomicBool::new(false));
+    let models_asked_h = Arc::clone(&models_asked);
     let router = Router::new()
         .route(
             "/v1/models",
-            get(|| async { std::future::pending::<StatusCode>().await }),
+            get(move || async move {
+                models_asked_h.store(true, Ordering::Release);
+                std::future::pending::<StatusCode>().await
+            }),
         )
         .route(
             "/version",
@@ -565,14 +605,16 @@ async fn detect_runtime_step_reserves_budget_for_fallback_when_models_stalls() {
     );
     ctx.data.http_client_handle = Some(worker_client());
 
-    let result = tokio::time::timeout(
-        Duration::from_secs(DETECT_RUNTIME_TIMEOUT_SECS),
+    // The clock stands from half of the budget on: the fallback has to answer without more time.
+    let result = on_held_clock(
         DetectRuntimeStep.execute(&mut ctx),
+        || models_asked.load(Ordering::Acquire),
+        Duration::from_secs(DETECT_RUNTIME_TIMEOUT_SECS) / 2,
     )
     .await
-    .expect("stalled /v1/models must leave budget for fallback probes")
     .unwrap();
     server.abort();
+    assert!(models_asked.load(Ordering::Acquire));
 
     assert_eq!(result, StepResult::Success);
     assert_eq!(ctx.data.detected_runtime_type.as_deref(), Some("vllm"));
@@ -593,7 +635,7 @@ async fn detect_grpc_runtime_reserves_budget_when_first_runtime_stalls() {
             &self,
             _base_url: &str,
             runtime: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
+        ) -> Result<Arc<dyn EngineConnection>, crate::worker::EngineConnectError> {
             if runtime == GRPC_DETECTION_ORDER[0] {
                 std::future::pending::<()>().await;
             }
@@ -732,10 +774,15 @@ async fn worker_registration_fails_when_inconclusive_runtime_detection_exhausts_
             WorkerJobAsker::Api,
         );
         data.worker_kind = Some(WorkerKind::Local);
-        let id = engine
-            .start_workflow(WorkflowId::new(WORKER_REGISTRATION_WORKFLOW), data)
-            .await
-            .unwrap();
+        let definition = WorkflowId::new(WORKER_REGISTRATION_WORKFLOW);
+        let started = Instant::now();
+        let id = tokio::time::timeout(
+            Duration::from_secs(60),
+            run_on_held_clock(&engine, definition, data),
+        )
+        .await
+        .expect("retries must end within 60 s of the paused clock");
+        let elapsed = started.elapsed();
         let state = engine
             .wait_for_terminal_state(id, &url, Duration::from_secs(60))
             .await
@@ -757,6 +804,8 @@ async fn worker_registration_fails_when_inconclusive_runtime_detection_exhausts_
             "{label}: {:?}",
             detect.last_error
         );
+        // The clock follows any pause, so their sum is checked: 1 s and 2 s.
+        assert_eq!(elapsed, Duration::from_secs(3), "{label}");
     }
 }
 
@@ -776,7 +825,7 @@ async fn detect_grpc_runtime_keeps_slow_first_runtime_eligible_under_shared_dead
             &self,
             _base_url: &str,
             runtime: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
+        ) -> Result<Arc<dyn EngineConnection>, crate::worker::EngineConnectError> {
             if runtime == GRPC_DETECTION_ORDER[0] {
                 tokio::time::sleep(self.delay).await;
                 return Ok(Arc::clone(&self.first) as Arc<dyn EngineConnection>);
@@ -922,7 +971,7 @@ async fn detect_runtime_step_keeps_slow_models_request_alive_past_halfway_mark()
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn worker_registration_detects_legacy_sglang_via_get_server_info_fallback() {
     use wfaas::{WorkflowEngine, WorkflowId, WorkflowStatus};
 
@@ -1563,7 +1612,13 @@ async fn http_detection_does_not_fall_back_to_generic_on_inconclusive_probe() {
         }))
     };
 
-    let (url, server) = serve_router(models().route(
+    let version_consumed = Arc::new(AtomicBool::new(false));
+    let version_consumed_h = Arc::clone(&version_consumed);
+    let version = get(move || async move {
+        let consumed = move || version_consumed_h.store(true, Ordering::Release);
+        (StatusCode::NOT_FOUND, body_notifying_on_drop(consumed))
+    });
+    let (url, server) = serve_router(models().route("/version", version).route(
         "/server_info",
         get(|| async {
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -1571,11 +1626,24 @@ async fn http_detection_does_not_fall_back_to_generic_on_inconclusive_probe() {
         }),
     ))
     .await;
-    let err = detect_http_runtime(&url, 1, &worker_client(), None, None)
-        .await
-        .expect_err("timed-out /server_info must retry instead of falling back to Generic");
+    let started = Instant::now();
+    let (result, elapsed) = on_held_clock(
+        async {
+            let result = detect_http_runtime(&url, 1, &worker_client(), None, None).await;
+            (result, started.elapsed())
+        },
+        || version_consumed.load(Ordering::Acquire),
+        Duration::from_secs(1),
+    )
+    .await;
+    let err =
+        result.expect_err("timed-out /server_info must retry instead of falling back to Generic");
     server.abort();
-    assert!(err.contains("/server_info"), "{err}");
+    // The other servers answer at once: their detections need no paused clock.
+    tokio::time::resume();
+    assert!(err.contains("/version: returned 404"), "{err}");
+    assert!(err.contains("/server_info: Failed to reach"), "{err}");
+    assert_eq!(elapsed, Duration::from_secs(1), "{err}");
 
     let (url, server) = serve_router(models().route(
         "/server_info",

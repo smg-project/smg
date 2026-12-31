@@ -64,7 +64,8 @@ pub trait JobHost: Send + Sync + 'static {
     fn accepted(&self, _job: &Self::Job) {}
     /// Called on failure before the job's status turns terminal.
     fn failed(&self, _job: &Self::Job) {}
-    /// Called on failure before the job's status turns terminal, with [`Self::mark_id`]'s id.
+    /// Called on failure before the job's status turns terminal, with [`Self::mark_id`]'s id. Also
+    /// for a job of [`JobQueue::submit_claimed`] that ends before its slot, if it has such an id.
     fn failed_with_id(&self, job: &Self::Job, _own_id: Option<&WorkerId>) {
         self.failed(job);
     }
@@ -105,10 +106,12 @@ pub struct JobQueue<H: JobHost> {
     next_waiter_id: AtomicU64,
     kept: Arc<DashMap<String, Kept<H::Job>>>,
     cancelled_before_start: Arc<DashSet<WorkerId>>,
-    mark_holders: DashMap<WorkerId, usize>,
+    /// How many `DELETE`s hold each mark, and whether one that took it back was accepted.
+    mark_holders: DashMap<WorkerId, (usize, bool)>,
 }
 
-/// Counts one registration in flight for its URL until dropped with the job's last status update.
+/// Counts one registration in flight for its URL until dropped with its unused claim or the job's
+/// last status update.
 struct ActiveRegGuard {
     active_registrations: Arc<DashMap<String, usize>>,
     key: String,
@@ -117,6 +120,11 @@ struct ActiveRegGuard {
 impl ActiveRegGuard {
     fn acquire(active_registrations: &Arc<DashMap<String, usize>>, key: &str) -> Self {
         *active_registrations.entry(key.to_string()).or_insert(0) += 1;
+        Self::of_claim(active_registrations, key)
+    }
+
+    /// Takes over the count that [`JobQueue::place_claim`] raised.
+    fn of_claim(active_registrations: &Arc<DashMap<String, usize>>, key: &str) -> Self {
         Self {
             active_registrations: Arc::clone(active_registrations),
             key: key.to_string(),
@@ -269,6 +277,7 @@ struct Claim<'a, H: JobHost> {
     queue: &'a JobQueue<H>,
     url: &'a str,
     job_type: &'static str,
+    count: Option<ActiveRegGuard>,
     held: bool,
     refused: bool,
 }
@@ -283,10 +292,27 @@ impl<H: JobHost> Drop for Claim<'_, H> {
             self.url,
             self.job_type,
             None,
-            None,
+            self.count.take(),
         );
         if !self.refused {
             self.queue.start_kept_turn(self.job_type, self.url, None);
+        }
+    }
+}
+
+/// Dropped before its slot is held, a claimed job ends as a failed one does: the host takes back the
+/// id that the job had when it was submitted, and the id's cancel marks go.
+struct Unsent<'a, H: JobHost> {
+    queue: &'a JobQueue<H>,
+    own: Option<(H::Job, WorkerId)>,
+}
+
+impl<H: JobHost> Drop for Unsent<'_, H> {
+    fn drop(&mut self) {
+        let queue = self.queue;
+        if let (Some((job, id)), Some(host)) = (self.own.take(), queue.host()) {
+            host.failed_with_id(&job, Some(&id));
+            JobQueue::<H>::end_mark(&queue.status_map, &queue.cancelled_before_start, &id);
         }
     }
 }
@@ -424,20 +450,41 @@ impl<H: JobHost> JobQueue<H> {
     }
 
     /// Only the caller that holds the claim can prepare the job and pass it to
-    /// [`Self::submit_claimed`].
+    /// [`Self::submit_claimed`]. A registration counts as in flight from here on, and a claim that
+    /// is never submitted holds the URL for good. A cancel mark already set for the job's
+    /// [`JobHost::mark_id`] is dropped: it was set for another job, which never took it.
     pub fn claim_if_idle(&self, job: &H::Job) -> bool {
-        self.claim(job.key(), Some(job.job_type()), job.job_type())
+        let job_type = job.job_type();
+        let own_id = self.host().and_then(|host| host.mark_id(job));
+        let entry = self.status_map.entry(job.key().to_string());
+        if Self::holds(&entry, &self.active_registrations, 0, Some(job_type)) {
+            return false;
+        }
+        // Under the entry's lock: a `DELETE` that sees the claim can mark this job.
+        if let Some(id) = own_id {
+            self.cancelled_before_start.remove(&id);
+        }
+        Self::place_claim(entry, &self.active_registrations, job_type);
+        true
     }
 
     /// Submit a job whose URL the caller claimed with [`Self::claim_if_idle`].
     /// A submission refused or dropped before it holds a slot owns no job, so
     /// its claim goes with it (`submit_inner`'s hold on the entry).
     pub async fn submit_claimed(&self, job: H::Job) -> Result<(), String> {
-        self.submit_inner(job, true, None).await
+        let own_id = self.host().and_then(|host| host.mark_id(&job));
+        let own = own_id.map(|id| (job.clone(), id));
+        // Declared before the guard, so in a dropped wait the claim frees the URL after the id that
+        // the job held is given back. A refusal frees it first: the queue takes no retry.
+        let submission = pin!(self.submit_inner(job, true, None));
+        let mut unsent = Unsent { queue: self, own };
+        submission.await?;
+        unsent.own = None;
+        Ok(())
     }
 
-    /// Whether a registration is in flight for `key`, from its queue slot to its end; one that is
-    /// claimed and still waits for its slot shows only in the status entry.
+    /// Whether a registration is in flight for `key`: from its claim, or from its queue slot when
+    /// it was submitted without one, to its end.
     pub fn has_registration_in_flight(&self, key: &str) -> bool {
         self.active_registrations.contains_key(key)
     }
@@ -486,8 +533,21 @@ impl<H: JobHost> JobQueue<H> {
         if Self::holds(&entry, active_registrations, own, guard_type) {
             return false;
         }
-        entry.insert(JobStatus::pending(job_type, url));
+        Self::place_claim(entry, active_registrations, job_type);
         true
+    }
+
+    /// A registration counts from here on; its submission takes the count over.
+    fn place_claim(
+        entry: Entry<'_, String, JobStatus>,
+        active_registrations: &DashMap<String, usize>,
+        job_type: &'static str,
+    ) {
+        let url = entry.key().clone();
+        if job_type == H::Job::REGISTRATION_TYPE {
+            *active_registrations.entry(url.clone()).or_insert(0) += 1;
+        }
+        entry.insert(JobStatus::pending(job_type, &url));
     }
 
     /// `Ok(false)` when a job of any type is in flight; the caller's next occasion submits again.
@@ -618,7 +678,7 @@ impl<H: JobHost> JobQueue<H> {
             let mut held = HeldCount {
                 queue: turn.queue.clone(),
                 count: (job_type == H::Job::REGISTRATION_TYPE)
-                    .then(|| ActiveRegGuard::acquire(counts, worker_url)),
+                    .then(|| ActiveRegGuard::of_claim(counts, worker_url)),
             };
             debug!(
                 asker = job.asker().map(field::debug),
@@ -683,12 +743,15 @@ impl<H: JobHost> JobQueue<H> {
     ) -> Result<(), String> {
         let job_type = job.job_type();
         let worker_url = job.key().to_string();
+        let registers = job_type == H::Job::REGISTRATION_TYPE;
+        let counts = &self.active_registrations;
         // A plain submission builds no guard: built eagerly, it would drop at once and take another
         // job's same-type entry with it.
         let mut claim = claimed.then(|| Claim {
             queue: self,
             url: &worker_url,
             job_type,
+            count: registers.then(|| ActiveRegGuard::of_claim(counts, &worker_url)),
             held: false,
             refused: false,
         });
@@ -709,13 +772,15 @@ impl<H: JobHost> JobQueue<H> {
             return Err("Job queue closed: its dispatcher stopped".to_string());
         };
 
-        if let Some(claim) = claim.as_mut() {
+        let count = if let Some(claim) = claim.as_mut() {
             claim.held = true;
-        }
+            claim.count.take()
+        } else {
+            registers.then(|| ActiveRegGuard::acquire(counts, &worker_url))
+        };
         let held = HeldCount {
             queue: self.this.clone(),
-            count: (job_type == H::Job::REGISTRATION_TYPE)
-                .then(|| ActiveRegGuard::acquire(&self.active_registrations, &worker_url)),
+            count,
         };
         Self::write_pending(&self.status_map, &worker_url, job_type, claimed);
         host.accepted(&job);
@@ -798,30 +863,37 @@ impl<H: JobHost> JobQueue<H> {
         // A mark its job or the job's end took leaves its count behind.
         self.mark_holders.retain(|held, _| marks.contains(held));
         // The set changes under the count's lock, here and in a take-back.
-        let mut count = self.mark_holders.entry(id.clone()).or_insert(0);
-        *count = if marks.insert(id.clone()) {
-            1
+        let mut holders = self.mark_holders.entry(id.clone()).or_default();
+        *holders = if marks.insert(id.clone()) {
+            (1, false)
         } else {
-            *count + 1
+            (holders.0 + 1, holders.1)
         };
     }
 
     /// Takes back the mark one `DELETE` set for this id.
     pub fn clear_cancel_mark(&self, id: &WorkerId) {
-        self.take_back_cancel_mark(id);
+        self.take_back_cancel_mark(id, false);
     }
 
     /// As [`Self::clear_cancel_mark`]; `false` when the job, or the job's end, had taken the mark.
-    pub fn take_back_cancel_mark(&self, id: &WorkerId) -> bool {
-        let Entry::Occupied(mut count) = self.mark_holders.entry(id.clone()) else {
+    /// If one holder was `accepted`, the last takes the failure kept under the id with the mark.
+    pub fn take_back_cancel_mark(&self, id: &WorkerId, accepted: bool) -> bool {
+        let Entry::Occupied(mut holders) = self.mark_holders.entry(id.clone()) else {
             return false;
         };
-        *count.get_mut() -= 1;
-        if *count.get() > 0 {
+        let (count, one_accepted) = holders.get_mut();
+        *count -= 1;
+        *one_accepted |= accepted;
+        if *count > 0 {
             return self.cancelled_before_start.contains(id);
         }
-        let stood = self.cancelled_before_start.remove(id).is_some();
-        count.remove();
+        let stood = if *one_accepted {
+            Self::end_mark(&self.status_map, &self.cancelled_before_start, id)
+        } else {
+            self.cancelled_before_start.remove(id).is_some()
+        };
+        holders.remove();
         stood
     }
 
@@ -953,10 +1025,16 @@ impl<H: JobHost> JobQueue<H> {
 
     /// A mark still set was set after the job's reads by a `DELETE` told it ended the registration,
     /// so the failure kept under the id goes with it.
-    fn end_mark(status_map: &DashMap<String, JobStatus>, marks: &DashSet<WorkerId>, id: &WorkerId) {
-        if marks.remove(id).is_some() {
+    fn end_mark(
+        status_map: &DashMap<String, JobStatus>,
+        marks: &DashSet<WorkerId>,
+        id: &WorkerId,
+    ) -> bool {
+        let stood = marks.remove(id).is_some();
+        if stood {
             status_map.remove(id.as_str());
         }
+        stood
     }
 
     fn record_job_completion(

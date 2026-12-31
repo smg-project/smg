@@ -54,9 +54,14 @@ const PART: Part = Part {
 
 impl Turned {
     #[cfg(feature = "controller")]
+    pub(crate) fn current_wake(&self) -> Arc<Notify> {
+        self.wake()
+    }
+
+    #[cfg(feature = "controller")]
     pub(crate) fn tell(&self, id: u64) {
         self.list((Instant::now(), Reverse(0), id));
-        self.wake.notify_one();
+        self.wake().notify_one();
     }
 
     pub(crate) fn take(&self) -> Vec<u64> {
@@ -67,13 +72,13 @@ impl Turned {
     pub(crate) fn tell_named(&self, lease: u64) -> bool {
         let took = self.name(lease);
         if took {
-            self.wake.notify_one();
+            self.wake().notify_one();
         }
         took
     }
 
     #[cfg(feature = "controller")]
-    pub(crate) fn lock_named(&self) -> MutexGuard<'_, Vec<u64>> {
+    pub(crate) fn lock_named(&self) -> MutexGuard<'_, VecDeque<u64>> {
         self.named.lock()
     }
 }
@@ -123,12 +128,23 @@ pub(in crate::engine::in_process) fn take_wake(notify: &Notify) -> bool {
     pin!(notify.notified()).poll(&mut cx).is_ready()
 }
 
+impl Tickets {
+    pub(crate) fn turned_for(&self, id: u64, model: &str, pools: u8) -> bool {
+        self.turned_under(id, model, pools).is_some()
+    }
+
+    pub(crate) fn turned_under(&self, id: u64, model: &str, pools: u8) -> Option<u64> {
+        self.turned_charged(id, "", model, pools)
+            .map(|(under, ..)| under)
+    }
+}
+
 thread_local! {
     /// A case's step, run once where this thread's request reaches the file's lock.
     static AT_THE_FILE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     /// A case's step, run once at entry to `LeftCleanup::drop`'s `room.unbook`.
     static AT_THE_LEFT_CLEANUP_UNBOOK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
-    /// Runs once when `Tickets::seek_with` enters `PutOut::Deferred`, before acquiring `self.file`.
+    /// Runs before a deferred seek reacquires the ticket lock.
     static AT_THE_SEEK_DEFERRED: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     /// Runs once on entry to `Tickets::wake_one`, before acquiring `self.file`.
     static AT_THE_WAKE_ONE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
@@ -196,6 +212,8 @@ struct Pool {
     number: u64,
     ended: RefCell<Vec<(i32, TicketEnd, Duration)>>,
     seekers: RefCell<Vec<i32>>,
+    /// Of each seeker, whether its look said that it is starved.
+    aged: RefCell<Vec<bool>>,
     turns: RefCell<Vec<i32>>,
     carried: RefCell<Vec<Carried>>,
     sought: Cell<(bool, bool)>,
@@ -207,6 +225,7 @@ impl Pool {
     fn with_room(free: u32) -> Self {
         Self {
             seekers: RefCell::default(),
+            aged: RefCell::default(),
             turns: RefCell::default(),
             carried: RefCell::default(),
             sought: Cell::new((true, true)),
@@ -342,16 +361,12 @@ impl Room for Pool {
         self.ended.borrow_mut().push((band, end, waited));
     }
 
-    fn put_out(&self, _: Part, _: u8, band: i32) -> bool {
-        self.seekers.borrow_mut().push(band);
-        false
-    }
-
-    fn put_out_checked(&self, _: Part, _: u8, band: i32) -> PutOut {
+    fn put_out_checked(&self, _: Part, _: u8, (band, aged): (i32, bool), _: bool) -> PutOut {
         if self.unbooking.get() {
             return PutOut::Deferred;
         }
         self.seekers.borrow_mut().push(band);
+        self.aged.borrow_mut().push(aged);
         PutOut::None
     }
 

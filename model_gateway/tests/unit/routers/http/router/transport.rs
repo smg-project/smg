@@ -684,7 +684,9 @@ fn relay_abort_releases_only_the_reader() {
                         hides_first_token: false,
                     };
                     let source = winner.relay_source(UNKNOWN_MODEL_ID, "/generate");
-                    upstream.forward(&router, mode, source, guard).await
+                    upstream
+                        .forward(&router, mode, source, &mut Some(guard))
+                        .await
                 };
                 let mut body = at_the_edge(answer).into_body();
                 router.worker_registry.remove_by_url(LOCAL).unwrap();

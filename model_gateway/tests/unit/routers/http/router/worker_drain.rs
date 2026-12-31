@@ -111,10 +111,8 @@ async fn assert_no_stale_dispatch(stream_request: bool) {
             Ok(admitted) => admitted,
             Err(fenced) => return fenced.response(),
         };
-        let start = (
-            WorkerLoadGuard::with_key(Arc::clone(selected), None),
-            CountAtSend::default(),
-        );
+        let mut guard = Some(WorkerLoadGuard::with_key(Arc::clone(selected), None));
+        let start = (&mut guard, CountAtSend::default());
         let body = Bytes::from_static(br#"{"text":"hello"}"#);
         if stream_request {
             router
@@ -135,7 +133,7 @@ async fn assert_no_stale_dispatch(stream_request: bool) {
                 .unwrap()
                 .send_serialized_request(
                     &router,
-                    body.to_vec(),
+                    transport::Rendered::Private(body.to_vec()),
                     StreamRelayMode {
                         is_stream: false,
                         chat_wire: None,
@@ -144,8 +142,7 @@ async fn assert_no_stale_dispatch(stream_request: bool) {
                         keeps_frame: false,
                         hides_first_token: false,
                     },
-                    UNKNOWN_MODEL_ID,
-                    "/generate",
+                    selection.relay_source(UNKNOWN_MODEL_ID, "/generate"),
                     start,
                 )
                 .await

@@ -158,7 +158,7 @@ impl std::fmt::Display for ConnectionMode {
 /// premature removal of workers that haven't been locally verified.
 ///
 /// Uses `#[repr(u8)]` with explicit discriminants so atomic storage
-/// (`AtomicU8`) and wire compatibility do not depend on enum ordering.
+/// (one byte) and wire compatibility do not depend on enum ordering.
 #[repr(u8)]
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default, schemars::JsonSchema,
@@ -656,12 +656,12 @@ impl JsonSchema for WorkerModels {
 }
 
 /// When the gateway hands a worker's engine a grammar: only when the request
-/// asks for one (a forced tool choice or a JSON response format), which every
-/// worker does unless told otherwise, or on every turn, for a model trained
-/// to be read through one. Set on the worker spec, as the `constrained_decoding`
-/// worker label, or reported by the engine's servicer in server info; the spec
-/// wins over the labels, and a configured label over a discovered one
-/// ([`ConstrainedDecoding::of`]).
+/// asks for one (a forced tool choice, a strict tool the model may call, or a
+/// JSON response format), which every worker does unless told otherwise, or on
+/// every turn, for a model trained to be read through one. Set on the worker
+/// spec, as the `constrained_decoding` worker label, or reported by the engine's
+/// servicer in server info; the spec wins over the labels, and a configured
+/// label over a discovered one ([`ConstrainedDecoding::of`]).
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default, schemars::JsonSchema,
 )]
@@ -738,6 +738,9 @@ pub enum TagVocabulary {
 impl TagVocabulary {
     /// The worker label that carries it.
     pub const LABEL: &'static str = "structural_tag_vocabulary";
+    /// The label's value for [`Self::Current`], from an engine known to compile a strict tool's tag
+    /// under `auto`. It names the first xgrammar release that does; later ones report it too.
+    pub const XGRAMMAR_0_2_7: &'static str = "xgrammar-0.2.7";
     /// The label's value for [`Self::Older`].
     pub const OLDER: &'static str = "older";
 
@@ -1080,6 +1083,12 @@ impl WorkerSpec {
         }
     }
 
+    /// The provider the spec names, else the one its URL names.
+    pub fn reached_provider(&self) -> Option<ProviderType> {
+        let named = self.provider.clone();
+        named.or_else(|| ProviderType::from_url(&self.url))
+    }
+
     /// Whether [`Self::url`] carries a rank: it is the spec's base
     /// ([`Self::dp_base_url`]), an `@` and digits, as a registration writes
     /// a rank's address beside its base. In any other address an `@` and
@@ -1248,12 +1257,48 @@ impl std::fmt::Display for GrpcPolicyRefusal {
 
 impl std::error::Error for GrpcPolicyRefusal {}
 
+/// Why a gRPC connect failed: refused by this process, or failed dialing or awaiting the engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineConnectError {
+    /// Refused by this process (before a dial, or by its send policy after one); never charged.
+    NotDialed(String),
+    /// Failed dialing or awaiting the engine (refused socket, timeout, TLS, transport); charged.
+    Failed(String),
+}
+
+impl EngineConnectError {
+    pub fn not_dialed(reason: impl std::fmt::Display) -> Self {
+        Self::NotDialed(reason.to_string())
+    }
+
+    pub fn failed(reason: impl std::fmt::Display) -> Self {
+        Self::Failed(reason.to_string())
+    }
+
+    /// Unwraps a boxed [`EngineConnectError`], or classifies any other error as [`Self::Failed`].
+    pub fn from_boxed(error: Box<dyn std::error::Error + Send + Sync>) -> Self {
+        error
+            .downcast::<Self>()
+            .map_or_else(|other| Self::Failed(other.to_string()), |typed| *typed)
+    }
+}
+
+impl std::fmt::Display for EngineConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::NotDialed(reason) | Self::Failed(reason)) = self;
+        f.write_str(reason)
+    }
+}
+
+impl std::error::Error for EngineConnectError {}
+
 /// Primary HTTP/2 transport transitions reported on an [`EngineDial`] channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportState {
     Connected,
     Failed,
 }
+/// May do only one of the three things that the README lists, then return: "The transport hook of a gRPC channel".
 pub type TransportStateHook = Arc<dyn Fn(TransportState) + Send + Sync>;
 
 /// The live transport policy and bearer key for every gRPC call. Debug output masks the key.

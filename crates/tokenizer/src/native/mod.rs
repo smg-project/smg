@@ -203,6 +203,106 @@ fn processors() -> usize {
     std::thread::available_parallelism().map_or(usize::MAX, usize::from)
 }
 
+/// Appends the ids of a prompt's serial segments straight to the caller's buffer, lazily borrowing
+/// this thread's [`PieceCache`] at the first serial piece and reusing `mapped`. A pool-sized piece
+/// (which encodes into a temporary buffer and copies) or a declined piece releases the borrow.
+pub(crate) struct PieceSession<'a> {
+    encoder: &'a NativeEncoder,
+    total_bytes: usize,
+    cache: Option<RefMut<'a, PieceCache>>,
+    mapped: String,
+    inside: Option<Inside<'a>>,
+    warmed: bool,
+}
+
+impl PieceSession<'_> {
+    /// Appends the ids of `text` to `ids`. On `Err`, `ids` is truncated back to its length on
+    /// entry and the cache borrow and contention guard are released for the caller's fallback.
+    /// After a non-empty serial call the session retains this thread's piece cache until a pool
+    /// handoff, `Err`, or drop; while held, another encode on the same encoder on this thread
+    /// panics in `borrow_mut`.
+    pub(crate) fn encode_into(
+        &mut self,
+        model: Option<&ModelWrapper>,
+        text: &str,
+        added: bool,
+        at_start: bool,
+        ids: &mut Vec<u32>,
+    ) -> Result<(), Fallback> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        if NativeEncoder::worth_the_pool(text) {
+            self.cache = None;
+            self.inside = None;
+            let tmp = self
+                .encoder
+                .encode_units(model, text, true, added, false, at_start)?;
+            ids.extend_from_slice(&tmp);
+            return Ok(());
+        }
+        let cache = self.cache.get_or_insert_with(|| {
+            let first = !std::mem::replace(&mut self.warmed, true);
+            let mut cache = if first {
+                self.encoder.piece_cache_for_text(self.total_bytes)
+            } else {
+                self.encoder.piece_cache_for_call()
+            };
+            if self.total_bytes >= READ_BACK_MIN_BYTES {
+                let others = self.encoder.inside.fetch_add(1, Ordering::Relaxed);
+                self.inside = Some(Inside(&self.encoder.inside));
+                if first {
+                    if others >= self.encoder.processors {
+                        if cache.reads_back(Instant::now(), self.total_bytes) {
+                            cache.packed.read_through();
+                        }
+                    } else {
+                        cache.last_long = None;
+                    }
+                }
+            }
+            cache
+        });
+        let words = text.len() >= WORD_SCAN_MIN_BYTES;
+        let saved = ids.len();
+        let res = if !added && self.encoder.normalizer == Normalizer::None {
+            self.encoder.encode_serial(
+                model,
+                &[Segment::Text(text)],
+                words,
+                at_start,
+                &mut self.mapped,
+                ids,
+                cache,
+            )
+        } else {
+            let gaps = (self.encoder.normalizer != Normalizer::None && !self.encoder.in_form(text))
+                .then(|| self.encoder.normalized_gaps(text, added));
+            let units = match &gaps {
+                Some(gaps) => self.encoder.units_of(gaps, false, added),
+                None => self.encoder.units(text, false, added),
+            };
+            self.encoder.encode_serial(
+                model,
+                units.as_slice(),
+                words,
+                at_start,
+                &mut self.mapped,
+                ids,
+                cache,
+            )
+        };
+        if let Err(fb) = res {
+            cache.waiting.clear();
+            ids.truncate(saved);
+            self.cache = None;
+            self.inside = None;
+            return Err(fb);
+        }
+        Ok(())
+    }
+}
+
 struct Inside<'a>(&'a AtomicUsize);
 
 impl Drop for Inside<'_> {
@@ -315,6 +415,9 @@ struct Walks {
     walk: usize,
     units: [usize; Walks::COUNT],
     folded_reads: [usize; Walks::COUNT],
+    in_window_reads: [usize; Walks::COUNT],
+    in_window_longs: [usize; Walks::COUNT],
+    in_window_edges: [usize; Walks::COUNT],
     split_reads: [usize; Walks::COUNT],
     split_hits: [usize; Walks::COUNT],
     split_longs: [usize; Walks::COUNT],
@@ -322,6 +425,7 @@ struct Walks {
     chain_block_words: usize,
     chain_block_non_words: usize,
     chain_as_words: usize,
+    chain_as_ascii: usize,
     chain_as_non_words: usize,
     folded_compares: [usize; Walks::COUNT],
 }
@@ -331,6 +435,8 @@ thread_local! {
     static WALKS: Cell<Walks> = const { Cell::new(Walks::NONE_YET) };
     static CASED_ASCII_UNITS: Cell<usize> = const { Cell::new(0) };
     static CASED_GENERAL_UNITS: Cell<usize> = const { Cell::new(0) };
+    static MERGED_FAST_SERIAL_CALLS: Cell<usize> = const { Cell::new(0) };
+    static UNITS_MATERIALIZED: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -347,6 +453,9 @@ impl Walks {
         walk: Self::NONE,
         units: [0; Self::COUNT],
         folded_reads: [0; Self::COUNT],
+        in_window_reads: [0; Self::COUNT],
+        in_window_longs: [0; Self::COUNT],
+        in_window_edges: [0; Self::COUNT],
         split_reads: [0; Self::COUNT],
         split_hits: [0; Self::COUNT],
         split_longs: [0; Self::COUNT],
@@ -354,6 +463,7 @@ impl Walks {
         chain_block_words: 0,
         chain_block_non_words: 0,
         chain_as_words: 0,
+        chain_as_ascii: 0,
         chain_as_non_words: 0,
         folded_compares: [0; Self::COUNT],
     };
@@ -388,6 +498,21 @@ impl Walks {
         Self::update(|walks| walks.folded_reads[walks.walk] += 1);
     }
 
+    fn count_in_window_read() {
+        Self::update(|walks| {
+            walks.folded_reads[walks.walk] += 1;
+            walks.in_window_reads[walks.walk] += 1;
+        });
+    }
+
+    fn count_in_window_long() {
+        Self::update(|walks| walks.in_window_longs[walks.walk] += 1);
+    }
+
+    fn count_in_window_edge() {
+        Self::update(|walks| walks.in_window_edges[walks.walk] += 1);
+    }
+
     fn count_split_arm(arm: WindowKey) {
         Self::update(|walks| {
             walks.split_reads[walks.walk] += 1;
@@ -409,10 +534,13 @@ impl Walks {
         });
     }
 
-    fn count_chain_as(words: bool) {
+    fn count_chain_as(words: bool, ascii: bool) {
         Self::update(|walks| {
             if words {
                 walks.chain_as_words += 1;
+                if ascii {
+                    walks.chain_as_ascii += 1;
+                }
             } else {
                 walks.chain_as_non_words += 1;
             }
@@ -3176,6 +3304,17 @@ impl NativeEncoder {
         )
     }
 
+    pub(crate) fn open_piece_session(&self, total_bytes: usize) -> PieceSession<'_> {
+        PieceSession {
+            encoder: self,
+            total_bytes,
+            cache: None,
+            mapped: String::new(),
+            inside: None,
+            warmed: false,
+        }
+    }
+
     pub(crate) fn encode_with(
         &self,
         model: Option<&ModelWrapper>,
@@ -3183,7 +3322,99 @@ impl NativeEncoder {
         parallel: bool,
         add_special_tokens: bool,
     ) -> Result<Vec<u32>, Fallback> {
+        if !parallel {
+            if let Some(merged) = &self.merged_fast {
+                debug_assert_eq!(self.normalizer, Normalizer::None);
+                debug_assert!(self.chars.is_none());
+                return self.encode_units_merged_fast(model, merged, text, add_special_tokens);
+            }
+        }
         self.encode_units(model, text, parallel, true, add_special_tokens, true)
+    }
+
+    #[inline(always)]
+    fn enter_serial_read_back(&self, bytes: usize, cache: &mut PieceCache) -> Option<Inside<'_>> {
+        let (guard, others) = (bytes >= READ_BACK_MIN_BYTES).then(|| {
+            let others = self.inside.fetch_add(1, Ordering::Relaxed);
+            (Inside(&self.inside), others)
+        })?;
+        if others >= self.processors {
+            if cache.reads_back(Instant::now(), bytes) {
+                cache.packed.read_through();
+            }
+        } else {
+            // A long text run with a processor to spare: the next gap is not measured across it.
+            cache.last_long = None;
+        }
+        Some(guard)
+    }
+
+    #[inline(never)]
+    fn encode_units_merged_fast(
+        &self,
+        model: Option<&ModelWrapper>,
+        merged: &MergedFast,
+        text: &str,
+        framed: bool,
+    ) -> Result<Vec<u32>, Fallback> {
+        #[cfg(test)]
+        MERGED_FAST_SERIAL_CALLS.with(|n| n.set(n.get() + 1));
+        let words = text.len() >= WORD_SCAN_MIN_BYTES;
+        let (before, after): (&[u32], &[u32]) = if framed {
+            (&self.frame.before, &self.frame.after)
+        } else {
+            (&[], &[])
+        };
+        let mut ids = Vec::with_capacity(before.len() + text.len() / 3 + 8 + after.len());
+        ids.extend_from_slice(before);
+        let mut cache = self.piece_cache_for_text(text.len());
+        let _inside = self.enter_serial_read_back(text.len(), &mut cache);
+        self.encode_serial_merged_fast(model, merged, text, words, &mut ids, &mut cache)?;
+        ids.extend_from_slice(after);
+        Ok(ids)
+    }
+
+    #[inline(always)]
+    fn encode_serial_merged_fast(
+        &self,
+        model: Option<&ModelWrapper>,
+        merged: &MergedFast,
+        text: &str,
+        words: bool,
+        ids: &mut Vec<u32>,
+        cache: &mut PieceCache,
+    ) -> Result<(), Fallback> {
+        let mut mapped = String::new();
+        let mut state = FastState::default();
+        let mut cursor = 0usize;
+        while let Some((range, index)) = merged.fast.next_match(text, &mut state) {
+            if range.start > cursor {
+                let unit = Segment::Text(&text[cursor..range.start]);
+                self.encode_unit(model, &unit, false, words, &mut mapped, ids, cache)?;
+            }
+            ids.push(merged.ids[index]);
+            cursor = range.end;
+        }
+        if state.handed_over && cursor < text.len() {
+            // `FastAdded::next_match` ruled out every token start in `cursor..state.at`.
+            let mut tail = Units::new();
+            self.push_two_set_from(&text[cursor..], state.at - cursor, false, &mut tail);
+            return self.encode_serial(
+                model,
+                tail.as_slice(),
+                words,
+                false,
+                &mut mapped,
+                ids,
+                cache,
+            );
+        }
+        if cursor < text.len() {
+            let unit = Segment::Text(&text[cursor..]);
+            self.encode_unit(model, &unit, false, words, &mut mapped, ids, cache)?;
+        }
+        self.answer_rest(ids, cache);
+        Ok(())
     }
 
     fn encode_units(
@@ -3202,6 +3433,8 @@ impl NativeEncoder {
             Some(gaps) => self.units_of(gaps, parallel, added),
             None => self.units(text, parallel, added),
         };
+        #[cfg(test)]
+        UNITS_MATERIALIZED.with(|n| n.set(n.get() + 1));
         let units = units.as_slice();
         let (before, after): (&[u32], &[u32]) = if framed {
             (&self.frame.before, &self.frame.after)
@@ -3304,38 +3537,36 @@ impl NativeEncoder {
         let mut ids = Vec::with_capacity(before.len() + text.len() / 3 + 8 + after.len());
         ids.extend_from_slice(before);
         let mut cache = self.piece_cache_for_text(text.len());
-        let inside = (text.len() >= READ_BACK_MIN_BYTES).then(|| {
-            let others = self.inside.fetch_add(1, Ordering::Relaxed);
-            (Inside(&self.inside), others)
-        });
-        match &inside {
-            Some((_, others)) if *others >= self.processors => {
-                if cache.reads_back(Instant::now(), text.len()) {
-                    cache.packed.read_through();
-                }
-            }
-            // A long text run with a processor to spare: the next gap is not measured across it.
-            Some(_) => cache.last_long = None,
-            None => {}
-        }
-        self.encode_serial(model, units, words, at_start, &mut ids, &mut cache)?;
+        let _inside = self.enter_serial_read_back(text.len(), &mut cache);
+        let mut mapped = String::new();
+        self.encode_serial(
+            model,
+            units,
+            words,
+            at_start,
+            &mut mapped,
+            &mut ids,
+            &mut cache,
+        )?;
         ids.extend_from_slice(after);
         Ok(ids)
     }
 
+    #[inline(always)]
+    #[expect(clippy::too_many_arguments)]
     fn encode_serial(
         &self,
         model: Option<&ModelWrapper>,
         units: &[Segment<'_>],
         words: bool,
         at_start: bool,
+        mapped: &mut String,
         ids: &mut Vec<u32>,
         cache: &mut PieceCache,
     ) -> Result<(), Fallback> {
-        let mut mapped = String::new();
         for (index, unit) in units.iter().enumerate() {
             let marker = self.marker_before(units, index, at_start);
-            self.encode_unit(model, unit, marker, words, &mut mapped, ids, cache)?;
+            self.encode_unit(model, unit, marker, words, mapped, ids, cache)?;
         }
         self.answer_rest(ids, cache);
         Ok(())
@@ -3348,11 +3579,20 @@ impl NativeEncoder {
             "Caf\u{e9} na\u{ef}ve \u{4f60}\u{597d} \u{2014} the user's question: what is 2 + 2?\n",
         ];
         let mut cache = PieceCache::with_share(self.piece_cache_share());
+        let mut mapped = String::new();
         for text in TEXTS {
             let units = self.units(text, false, true);
             let mut ids = Vec::with_capacity(text.len() / 3 + 8);
             if self
-                .encode_serial(model, units.as_slice(), false, true, &mut ids, &mut cache)
+                .encode_serial(
+                    model,
+                    units.as_slice(),
+                    false,
+                    true,
+                    &mut mapped,
+                    &mut ids,
+                    &mut cache,
+                )
                 .is_err()
             {
                 break;
@@ -3385,6 +3625,11 @@ impl NativeEncoder {
             let starts_text = index == 0 || matches!(units[index - 1], Segment::Added(_));
             chars.prepends(starts_text, index == 0 && at_start)
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unit_count_for_test(&self, text: &str, chunked: bool, added: bool) -> usize {
+        self.units(text, chunked, added).as_slice().len()
     }
 
     fn units<'t>(&self, text: &'t str, chunked: bool, added: bool) -> Units<'t> {
@@ -3768,6 +4013,7 @@ impl NativeEncoder {
                     chain.pieces_other(
                         text,
                         words,
+                        cache.unit_ascii,
                         #[inline(always)]
                         move |start, end| {
                             if let Err(declined) = self.tokenize_piece_in_place_split(
@@ -4363,9 +4609,75 @@ impl NativeEncoder {
         cache: &mut PieceCache,
     ) -> Result<(), Fallback> {
         if CASED {
-            self.tokenize_piece_at(model, text, piece, mapped, ids, cache)
+            self.tokenize_piece_in_place_cased(model, text, piece, mapped, ids, cache)
         } else {
             self.tokenize_piece_at_folded(model, text, piece, mapped, ids, cache)
+        }
+    }
+
+    #[inline(always)]
+    fn tokenize_piece_in_place_cased(
+        &self,
+        model: Option<&ModelWrapper>,
+        text: &str,
+        piece: Range<usize>,
+        mapped: &mut String,
+        ids: &mut Vec<u32>,
+        cache: &mut PieceCache,
+    ) -> Result<(), Fallback> {
+        let bytes = text.as_bytes();
+        match ShortPieceKey::in_window(bytes, piece.start, piece.end) {
+            Some(key) => match cache.packed.lookup_inline_slot(key, ids) {
+                Ok(()) => Ok(()),
+                Err(short_pieces::InlineMiss::Vacant(vacancy))
+                    if self.seeded(vacancy, ids, cache) =>
+                {
+                    Ok(())
+                }
+                Err(miss) => {
+                    self.tokenize_cased_miss(model, text, piece, Some(miss), mapped, ids, cache)
+                }
+            },
+            None if piece.len() > SHORT_PIECE_MAX_BYTES => {
+                #[cfg(test)]
+                Walks::count_in_window_long();
+                self.tokenize_piece_slow(model, &bytes[piece], None, mapped, ids, cache)
+            }
+            None => {
+                #[cfg(test)]
+                Walks::count_in_window_edge();
+                self.tokenize_cased_miss(model, text, piece, None, mapped, ids, cache)
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[expect(clippy::too_many_arguments)]
+    fn tokenize_cased_miss(
+        &self,
+        model: Option<&ModelWrapper>,
+        text: &str,
+        piece: Range<usize>,
+        miss: Option<short_pieces::InlineMiss>,
+        mapped: &mut String,
+        ids: &mut Vec<u32>,
+        cache: &mut PieceCache,
+    ) -> Result<(), Fallback> {
+        match miss {
+            Some(short_pieces::InlineMiss::Spill(slot)) => {
+                cache.packed.append_spill_at(slot, ids);
+                Ok(())
+            }
+            Some(short_pieces::InlineMiss::Vacant(vacancy)) => self.tokenize_piece_slow(
+                model,
+                &text.as_bytes()[piece],
+                Some(vacancy),
+                mapped,
+                ids,
+                cache,
+            ),
+            None => self.tokenize_piece_at(model, text, piece, mapped, ids, cache),
         }
     }
 
@@ -5134,3 +5446,5 @@ impl NativeEncoder {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::byte_level_tokenizer_without_0x7f;

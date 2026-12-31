@@ -427,8 +427,9 @@ class RouterArgs:
     # cache_aware index under-layer: "tree" or "hash"
     cache_index: str = "tree"
     cache_threshold: float = 0.3
-    # Seconds a cache-affinity placement stays routable
-    cache_ttl_secs: int = 180
+    # Seconds an unused cache-affinity placement or prompt prefix stays routable; None is
+    # 180 for the hash index and 86400 for the trees
+    cache_ttl_secs: int | None = None
     # Circuit breaker configuration (disable_circuit_breaker switches it off)
     cb_failure_threshold: int = 10
     cb_success_threshold: int = 3
@@ -1692,8 +1693,12 @@ class RouterArgs:
             type=int,
             default=RouterArgs.cache_ttl_secs,
             help=(
-                "Seconds a cache-affinity placement stays routable; should"
-                " approximate serving-engine cache retention. Defaults to 180."
+                "Seconds a cache-affinity placement (--cache-index hash), or a prompt"
+                " prefix in the routing trees, stays routable and in memory after its"
+                " last use. Defaults to 180 for hash, which should approximate"
+                " serving-engine cache retention, and to 86400 (24 hours) for the trees."
+                " Applied every --eviction-interval; a prefix a mesh peer sends"
+                " keeps its idle time."
             ),
         )
         routing_group.add_argument(
@@ -1732,8 +1737,8 @@ class RouterArgs:
                 "Most bytes the router may hold for a request it buffers only"
                 " to keep it retryable. Requests the router must parse buffer"
                 " regardless (bounded by max-payload-size); other eligible"
-                " requests buffer up to this many bytes when router retries"
-                " are enabled and otherwise stream to the worker verbatim,"
+                " requests buffer up to this many bytes under router retries"
+                " or a shadow and otherwise stream to the worker verbatim,"
                 " forfeiting router-level retries; a streamed request reaches"
                 " the worker as the client sent it: JSON validation defers to"
                 " the worker, and the provider profile's request normalization"
@@ -3151,7 +3156,10 @@ class RouterArgs:
             type=str,
             default=RouterArgs.history_backend,
             choices=["memory", "none", "oracle", "postgres", "redis"],
-            help="History storage backend for conversations and responses (default: memory)",
+            help=(
+                "History storage backend for conversations and responses. With none, the"
+                " Messages route keeps no message threads either (default: memory)"
+            ),
         )
         backend_group.add_argument(
             f"--{prefix}history-memory-max-responses",
@@ -3161,7 +3169,7 @@ class RouterArgs:
                 "Most stored responses the memory history backend keeps; the oldest go"
                 " first, on every write (a stored response takes about 12 KB). The"
                 " Messages thread store keeps that many turns under every history"
-                " backend, the oldest evicted first."
+                " backend but `none`, the oldest evicted first."
             ),
         )
         backend_group.add_argument(
@@ -3184,7 +3192,7 @@ class RouterArgs:
                 " conversation is kept that long after its last use (created, read or"
                 " updated); a background response still running is not dropped by a"
                 " count bound. The Messages thread store keeps a turn that long after it"
-                " was written, under every history backend."
+                " was written, under every history backend but `none`."
             ),
         )
 
@@ -3597,7 +3605,7 @@ class RouterArgs:
             default=[],
             help=(
                 "Mesh listeners of other members to join, as ip:port (a hostname is"
-                " refused), separate values or one comma-separated list"
+                " looked up), separate values or one comma-separated list"
             ),
         )
         mesh_group.add_argument(

@@ -1,0 +1,21 @@
+shows: With every worker of the shadow gone, each request is still answered by a live worker, and each copy is dropped and counted.
+
+workers:
+  - name: live
+    args: [--context-length, "65536"]
+  - name: trial
+    args: [--context-length, "32768"]
+
+script:
+  - send: { as: before, count: 2 }
+  - until:
+      metric: { name: smg_worker_requests_total, labels: { worker: "${trial}" }, is: 2 }
+  - leave: trial
+  - send: { as: after, count: 6 }
+  - until:
+      metric: { name: smg_mirror_dropped_total, labels: { reason: no_worker }, is: 6 }
+
+expect:
+  - answers: { of: before, status: 200, worker: { live: 2 } }
+  - answers: { of: after, status: 200, worker: { live: 6 } }
+  - received: { live: 8 }

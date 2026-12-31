@@ -457,6 +457,20 @@ fn spec_counted(app: &AppContext) -> (u64, u64, u64) {
         .policy_registry
         .engine()
         .expect("the gateway's own engine");
+    spec_counts(engine)
+}
+
+/// Whether `engine` has applied in full the spec that `is` names. An apply stores the document, its
+/// number and its flags in separate steps and is counted last, so a request behind a wait on `spec()`
+/// alone can meet the old document or the old flags. The count equals the generation only for an
+/// engine whose first spec is generation 1 and whose applies add one each; else this never holds.
+pub(crate) fn spec_applied(engine: &InProcess, is: impl FnOnce(&AppliedSpec) -> bool) -> bool {
+    let spec = engine.spec();
+    let (generation, counted, _) = spec_counts(engine);
+    is(&spec) && generation == spec.generation() && counted == generation
+}
+
+fn spec_counts(engine: &InProcess) -> (u64, u64, u64) {
     let mut page = String::new();
     engine.render_series(&mut page);
     let read = |row: &str| {
@@ -928,8 +942,9 @@ async fn a_gateway_under_a_controller_comes_to_run_the_spec_its_controller_pushe
         assert_eq!(sent.load(Ordering::SeqCst), 2);
 
         std::fs::write(file.path(), BINDS_ANOTHER_MODEL).expect("the third spec is written");
+        let engine = app.policy_registry.engine().expect("the engine runs");
         until("the spec that binds another model", || {
-            in_force(&app).0 == own_number + 3
+            spec_applied(engine, |spec| spec.generation() == own_number + 3)
         })
         .await;
         assert_eq!(generate(&router).await, StatusCode::NOT_IMPLEMENTED);
@@ -944,7 +959,7 @@ async fn a_gateway_under_a_controller_comes_to_run_the_spec_its_controller_pushe
 
         std::fs::write(file.path(), PUSHED[0]).expect("the fifth spec is written");
         until("the spec behind the refused one", || {
-            in_force(&app).0 == own_number + 4
+            spec_applied(engine, |spec| spec.generation() == own_number + 4)
         })
         .await;
         assert_eq!(generate(&router).await, StatusCode::OK);
@@ -2361,8 +2376,9 @@ async fn the_controllers_worker_leads(kind: Sent, pushed: &str) {
             settings.max_buffered_request_bytes = 0;
         }
         let app = gateway_of(settings, address, &told_url).await;
+        let engine = app.policy_registry.engine().expect("the engine runs");
         until("the controller's spec in force", || {
-            in_force(&app).0 == own_number + 1
+            spec_applied(engine, |spec| spec.generation() == own_number + 1)
         })
         .await;
         let (own_url, own) = counting_worker().await;
@@ -2631,7 +2647,7 @@ async fn a_request_its_controller_holds_waits_its_bands_own_wait() {
     tell(&apart.store, &apart.holder, &url, Role::Single, MODEL);
     let app = gateway_of(RouterConfig::default(), apart.address, &url).await;
     let engine = app.policy_registry.engine().expect("the engine runs");
-    let taken = || engine.spec().digest() == Some(pushed);
+    let taken = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
     until("the controller's spec in force", taken).await;
     let router = Router::new(&app).await.expect("the HTTP router");
     let ahead = kept_by_the_controller(&app).await;
@@ -2664,7 +2680,7 @@ async fn a_request_its_controller_holds_is_cut_to_its_tenants_highest_band() {
     tell(&apart.store, &apart.holder, &url, Role::Single, MODEL);
     let app = gateway_of(RouterConfig::default(), apart.address, &url).await;
     let engine = app.policy_registry.engine().expect("the engine runs");
-    let taken = || engine.spec().digest() == Some(pushed);
+    let taken = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
     until("the controller's spec in force", taken).await;
     let router = Router::new(&app).await.expect("the HTTP router");
     let ahead = kept_by_the_controller(&app).await;
@@ -2795,9 +2811,12 @@ async fn a_request_its_controller_holds_waits_for_its_turn(kind: Sent, takes: bo
         };
         let app = gateway_of(settings, address, &url).await;
         let engine = app.policy_registry.engine().expect("the engine runs");
-        let taken = || engine.spec().digest() == Some(pushed);
         if takes {
+            let taken = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
             until("the controller's spec in force", taken).await;
+        } else {
+            let refused = || spec_counts(engine).2 > 0;
+            until("the controller's spec refused", refused).await;
         }
         let router = Router::new(&app).await.expect("the HTTP router");
         let ahead = kept_by_the_controller(&app).await;
@@ -2820,7 +2839,8 @@ async fn a_request_its_controller_holds_waits_for_its_turn(kind: Sent, takes: bo
         assert_eq!(answered, StatusCode::OK);
         let at_its_turn = sent.load(Ordering::SeqCst) - before;
         assert_eq!(at_its_turn, 1, "the worker is sent the request at its turn");
-        assert_eq!(taken(), takes, "the spec in force at the gateway");
+        let stands = engine.spec().digest() == Some(pushed);
+        assert_eq!(stands, takes, "the spec in force at the gateway");
         if takes {
             assert_eq!(placed_without_controller(&app, &[]), 0);
         }
@@ -2911,7 +2931,7 @@ async fn a_controller_fills_a_lines_whole_room_at_a_share_under_one() {
         tell(&store, &holder, &url, Role::Single, MODEL);
         let app = gateway_following(address, &url).await;
         let engine = app.policy_registry.engine().expect("the engine runs");
-        let taken = || engine.spec().digest() == Some(pushed);
+        let taken = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
         until("the controller's spec in force", taken).await;
         let router = Router::new(&app).await.expect("the HTTP router");
         let first = kept_by_the_controller(&app).await;
@@ -2965,7 +2985,7 @@ async fn a_controller_keeps_a_bands_reserve_from_the_bands_under_it() {
     tell(&apart.store, &apart.holder, &url, Role::Single, MODEL);
     let app = gateway_of(RouterConfig::default(), apart.address, &url).await;
     let engine = app.policy_registry.engine().expect("the engine runs");
-    let taken = || engine.spec().digest() == Some(pushed);
+    let taken = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
     until("the controller's spec in force", taken).await;
     let router = Router::new(&app).await.expect("the HTTP router");
     let headers = headers_of(&[(PRIORITY_HEADER, "bulk")]);
@@ -3058,7 +3078,7 @@ async fn a_fleets_queue_over_each_gateways_bound_holds_no_request_of_a_higher_ba
         let all_took = || {
             fleet.iter().all(|app| {
                 let engine = app.policy_registry.engine().expect("the engine runs");
-                engine.spec().digest() == Some(pushed)
+                spec_applied(engine, |spec| spec.digest() == Some(pushed))
             })
         };
         let took = tokio::time::timeout(WITHIN, async {
@@ -3169,7 +3189,7 @@ async fn a_gateway_that_starts_again_gives_a_load_limit_back_the_send_it_left() 
         tell(&store, &holder, &url, Role::Single, MODEL);
         let took = |app: &AppContext| {
             let engine = app.policy_registry.engine().expect("the engine runs");
-            engine.spec().digest() == Some(pushed)
+            spec_applied(engine, |spec| spec.digest() == Some(pushed))
         };
         let at_the_worker = || taken.load(Ordering::SeqCst);
         let dispatched = dispatched_whole(1);
@@ -3443,7 +3463,7 @@ async fn a_controller_that_answers_nothing_holds_no_request_past_the_gateways_ro
     let size = settings.max_payload_size;
     let context = gateway_of(settings, apart.address, &url).await;
     let engine = context.policy_registry.engine().expect("the engine runs");
-    let taken = || engine.spec().digest() == Some(pushed);
+    let taken = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
     until("the controller's spec in force", taken).await;
     let app = front_door(&context, size).await;
     let let_go = apart.held().await;
@@ -3481,7 +3501,7 @@ async fn a_streamed_request_that_waited_is_answered_where_it_misses() {
     };
     let app = gateway_of(settings, apart.address, &url).await;
     let engine = app.policy_registry.engine().expect("the engine runs");
-    let taken = || engine.spec().digest() == Some(pushed);
+    let taken = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
     until("the controller's spec in force", taken).await;
     let router = Router::new(&app).await.expect("the HTTP router");
     let ahead = kept_by_the_controller(&app).await;
@@ -3546,7 +3566,7 @@ async fn a_held_request_no_controller_answers_waits_its_whole_wait() {
         let spec: PolicySpec = serde_json::from_str(HOLDS_BY_A_REPORT).expect("a policy spec");
         let pushed = spec.digest().expect("the spec's digest");
         let engine = app.policy_registry.engine().expect("the engine runs");
-        let taken = || engine.spec().digest() == Some(pushed);
+        let taken = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
         until("the controller's spec in force", taken).await;
         let router = Router::new(&app).await.expect("the HTTP router");
         stop.send(()).expect("the controller still serves");
@@ -3663,8 +3683,9 @@ async fn a_request_whose_named_worker_cannot_take_it_is_answered_as_in_process()
         let (told_url, told) = counting_worker().await;
         tell(&store, &holder, &told_url, Role::Single, MODEL);
         let app = gateway_following(address, &told_url).await;
+        let engine = app.policy_registry.engine().expect("the engine runs");
         until("the controller's spec in force", || {
-            in_force(&app).0 == own_number + 1
+            spec_applied(engine, |spec| spec.generation() == own_number + 1)
         })
         .await;
         let (own_url, own) = counting_worker().await;
@@ -3828,8 +3849,9 @@ async fn a_session_keeps_its_worker_under_a_rule_beside_a_match_on_the_request()
             workers.len() == 2 && workers.iter().all(|worker| worker.is_healthy())
         })
         .await;
+        let engine = app.policy_registry.engine().expect("the engine runs");
         until("the controller's spec in force", || {
-            in_force(&app).0 == own_number + 1
+            spec_applied(engine, |spec| spec.generation() == own_number + 1)
         })
         .await;
         let router = Router::new(&app).await.expect("the HTTP router");
@@ -3926,8 +3948,9 @@ async fn a_routing_key_has_one_worker_under_a_controller_and_in_the_gateways_own
             workers.len() == 2 && workers.iter().all(|worker| worker.is_healthy())
         })
         .await;
+        let engine = app.policy_registry.engine().expect("the engine runs");
         until("the controller's spec in force", || {
-            in_force(&app).0 == own_number + 1
+            spec_applied(engine, |spec| spec.generation() == own_number + 1)
         })
         .await;
         until("the gateway's ring of the two workers", || {
@@ -4512,8 +4535,10 @@ async fn an_asked_request_states_its_caller(answered: bool) {
             let callers = app.policy_registry.callers();
             callers.states(Stated::nothing(), Some(caller))
         };
+        let engine = app.policy_registry.engine().expect("the engine runs");
+        let pushed = store.with_snapshot(|world| world.spec().digest());
         until("the spec that binds the tenant", || {
-            states(&acme).tenant != 0
+            states(&acme).tenant != 0 && spec_applied(engine, |spec| spec.digest() == pushed)
         })
         .await;
 
@@ -5112,13 +5137,14 @@ async fn gateway_under_the_limit(address: SocketAddr, url: &str) -> (Arc<AppCont
         grand_central: true,
         ..RouterConfig::default()
     };
-    let alone = AppContext::from_config(flags, 60, None, None)
+    let alone = Box::pin(AppContext::from_config(flags, 60, None, None))
         .await
         .expect("a gateway of its own flags starts");
     let own_number = in_force(&alone).0;
-    let app = gateway_following(address, url).await;
+    let app = Box::pin(gateway_following(address, url)).await;
+    let engine = app.policy_registry.engine().expect("the engine runs");
     until("the controller's spec in force", || {
-        in_force(&app).0 == own_number + 1
+        spec_applied(engine, |spec| spec.generation() == own_number + 1)
     })
     .await;
     let router = Router::new(&app).await.expect("the HTTP router");

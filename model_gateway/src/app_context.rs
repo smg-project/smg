@@ -42,6 +42,7 @@ use tracing::{debug, info};
 use crate::{
     admin::worker_service::WorkerService,
     config::{validation::ConfigValidator, RouterConfig},
+    engine_host::labels::Respec,
     kv_events::event_monitor::KvEventMonitor,
     middleware::{scheduler::SchedulerSettings, AuthConfig, TokenBucket},
     observability::inflight_tracker::InFlightRequestTracker,
@@ -50,6 +51,7 @@ use crate::{
     rl_adapter,
     routers::{
         common::{
+            copies::Copies,
             openai_bridge::FormatRegistry,
             overload, pd_admission,
             placement::NO_PLAN_BOUND_CODE,
@@ -748,6 +750,10 @@ impl AppContextBuilder {
             .and_then(|follower| follower.http_client_cache())
             .unwrap_or_else(|| Arc::clone(&worker_client_cache));
         let rl = rl_adapter::build_rl_state(&worker_registry, &rl_client_cache, &router_config);
+        if let Some(ref rl) = rl {
+            let remote = router_config.grand_central_address.is_some();
+            rl.set_cache_flush_hook(crate::server::rl_flush_hook(&policy_registry, remote));
+        }
         let tokenizer_registry = self
             .tokenizer_registry
             .ok_or(AppContextBuildError::MissingField("tokenizer_registry"))?;
@@ -840,6 +846,14 @@ impl AppContextBuilder {
         ConfigValidator::validate_grand_central_address(&router_config)
             .map_err(|refused| format!("Grand Central: {refused}"))?;
         let under_controller = router_config.grand_central_address.is_some();
+        let mut copies = None;
+        if let Some(document) = policy.as_ref().and_then(|(spec, _)| spec.for_copies()) {
+            let stock = router_config.stage_table(None);
+            let stages = policy_stages.as_ref().unwrap_or(&stock);
+            let spec = router_config.hosted_policy(&document, stages);
+            let spec = spec.map_err(|refused| format!("Grand Central: {refused}"))?;
+            copies = Some(Box::new((document, spec)));
+        }
         let supplied = router_config.policy_spec.is_some();
         let (respec, pushed_stages) = match (policy.is_some(), under_controller) {
             (true, false) if supplied => (
@@ -881,7 +895,7 @@ impl AppContextBuilder {
             .await?
             .with_wasm_manager(&router_config)
             .with_kv_event_monitor()
-            .with_engine(policy, respec, under_controller)?
+            .with_engine(policy, copies, respec, under_controller)?
             .with_worker_follower(&router_config, pushed_stages, caps)?
             .webrtc_bind_addr(
                 webrtc_bind_addr.or_else(|| Some(default_bind_addr(&router_config.host))),
@@ -1148,7 +1162,8 @@ impl AppContextBuilder {
     fn with_engine(
         self,
         policy: Option<(PolicySpec, AppliedSpec)>,
-        respec: Option<crate::policies::Respec>,
+        copies: Option<Box<(PolicySpec, AppliedSpec)>>,
+        respec: Option<Respec>,
         pushed: bool,
     ) -> Result<Self, String> {
         let Some((document, spec)) = policy else {
@@ -1179,6 +1194,11 @@ impl AppContextBuilder {
             Self::engine_caches(&document, &spec, events, policies, registry, later),
         );
         Self::start_engine(spec, data, policies, registry, respec)?;
+        if let Some((document, spec)) = copies.map(|own| *own) {
+            let (workers, loads) = (Arc::clone(registry), monitor.subscribe());
+            let copies = Copies::start(&document, spec, workers, Some(loads), events.cloned());
+            policies.copies.get_or_init(|| Box::leak(Box::new(copies)));
+        }
         Ok(self)
     }
 
@@ -1186,7 +1206,7 @@ impl AppContextBuilder {
         config: &RouterConfig,
         stages: Option<StageRegistry>,
         caps: Option<SchedulerSettings>,
-    ) -> crate::policies::Respec {
+    ) -> Respec {
         let config = config.clone();
         let stages = stages.unwrap_or_else(|| config.stage_table(None));
         Box::new(move |labels, generation| {
@@ -1214,7 +1234,7 @@ impl AppContextBuilder {
         data: WorkerData,
         policies: &PolicyRegistry,
         workers: &Arc<WorkerRegistry>,
-        respec: Option<crate::policies::Respec>,
+        respec: Option<Respec>,
     ) -> Result<(), String> {
         let runtime = tokio::runtime::Handle::try_current().map_err(|error| {
             format!("Grand Central: the engine's task needs a Tokio runtime: {error}")
@@ -1328,12 +1348,17 @@ impl AppContextBuilder {
             return self;
         };
         let pairing = config.pd_pairing_in_force();
+        let for_copies = |spec: &PolicySpec| spec.for_copies().map(|copies| copies.digest().ok());
+        let copied = config.policy_spec.as_ref().and_then(for_copies);
         let mut edited = config.clone();
         let check = move |document: PolicySpec| {
             let asks =
                 document.explain.sample != 0 || document.issued_session_headers().next().is_some();
             edited.policy_spec = Some(document);
             let checked = Self::policy_in_force(&edited, stages.as_ref(), caps.as_ref())?;
+            if edited.policy_spec.as_ref().and_then(for_copies) != copied {
+                return Err("Grand Central: the edit changes the workers of a `shadow`, or what its copies are placed by: this gateway reads both at its start alone: restart it".to_owned());
+            }
             if edited.pd_pairing_in_force() != pairing
                 || asks && !engine.keeps_sample() && !engine.issues_session_ids()
             {
@@ -1703,7 +1728,7 @@ mod tests {
             overlap_decay: 1.0,
             selection_temperature: 0.0,
             cache_index: Default::default(),
-            cache_ttl_secs: 180,
+            cache_ttl_secs: None,
             cache_boundaries: Vec::new(),
             selection_policy: None,
             selection_accounting_ttl_ms: 0,

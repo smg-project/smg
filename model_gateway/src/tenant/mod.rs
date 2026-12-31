@@ -4,6 +4,10 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
+mod serving;
+
+pub(crate) use serving::ServingTenants;
+
 pub const DEFAULT_TENANT_HEADER_NAME: &str = "x-smg-tenant-id";
 
 /// Byte limit for tenant IDs from trusted headers or tenant API keys. With `header:` or `auth:`,

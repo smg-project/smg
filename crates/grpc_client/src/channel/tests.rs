@@ -2,6 +2,9 @@ mod credentials;
 #[cfg(feature = "engine-port")]
 mod policy;
 mod probe;
+mod transport_hook;
+#[cfg(all(feature = "engine-port", feature = "test-util"))]
+mod transport_hook_liveness;
 
 use std::{
     future::{poll_fn, Future},
@@ -786,6 +789,31 @@ async fn connect_channel_rejects_malformed_key_before_dialing() {
             .is_err(),
         "malformed key must fail before dialing the peer"
     );
+}
+
+#[tokio::test]
+async fn a_connect_error_marks_a_refusal_only_when_nothing_was_dialed() {
+    use smg_worker::worker::EngineConnectError;
+
+    let refused = testing::refused_endpoint();
+    let tls = refused.url.replacen("grpc://", "grpcs://", 1);
+    let dial = EngineDial::default();
+    for (endpoint, is_refusal) in [
+        (tls.as_str(), true),
+        ("worker:8080", true),
+        (refused.url.as_str(), false),
+    ] {
+        let connected = super::connect_channel_with(endpoint, DEFAULT_CONNECT_TIMEOUT, &dial).await;
+        let failure = connected.err().expect("nothing listens there");
+        assert_eq!(
+            matches!(
+                EngineConnectError::from_boxed(failure),
+                EngineConnectError::NotDialed(_)
+            ),
+            is_refusal,
+            "{endpoint}"
+        );
+    }
 }
 
 #[test]

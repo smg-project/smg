@@ -18,7 +18,10 @@ use crate::routers::{
         backend_client::get_backend_client,
         context::EncodeWorkerAssignment,
         proto_wrapper::{ProtoGenerateRequest, ProtoGenerateResponse},
-        utils::tonic_ext::TonicStatusExt,
+        utils::{
+            stream_failure::cool_down_stream,
+            tonic_ext::{LogStatus, TonicStatusExt},
+        },
     },
 };
 
@@ -97,10 +100,11 @@ impl PushEncodePlan {
         let mut client = backend.as_ref().clone();
         let encoder = ProtoGenerateRequest::Vllm(Box::new(encoder));
         WorkerMetrics::record_worker_request(worker.as_ref());
-        let mut stream = client
+        let sent = client
             .generate_with_cache_session(encoder, None, count)
-            .await
-            .map_err(|e| encode_start_failure(&e))?;
+            .await;
+        let mut stream =
+            cool_down_stream(sent, Some(worker)).map_err(|e| encode_start_failure(&e))?;
         while let Some(reply) = stream.next().await {
             let reply =
                 reply.map_err(|e| e.to_http_error("ec_encode_failed", e.message().to_string()))?;
@@ -137,7 +141,8 @@ impl PushEncodePlan {
 
 /// A failed dial's status names the encoder's address for the log; the client's answer omits it.
 fn encode_start_failure(status: &tonic::Status) -> Response {
-    tracing::warn!(error = %status, "The encoder did not start the encode call");
+    tracing::warn!(error = %LogStatus(status), "The encoder did not start the encode call");
+    tracing::debug!(error = %status, "Worker failure text");
     status.to_http_error("ec_encode_failed", status.client_message().to_string())
 }
 

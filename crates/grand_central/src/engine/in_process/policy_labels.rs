@@ -8,7 +8,10 @@ use crate::{
         spec::{AppliedSpec, PolicySpec, PRESETS},
         RoutingSettings,
     },
-    engine::view::Phase,
+    engine::{
+        framework::admission::{DeferredPayloads, LoadDefer},
+        view::Phase,
+    },
 };
 
 /// [`PolicyLabels`] invokes these callbacks under its lock.
@@ -65,6 +68,8 @@ impl<H: PolicyLabelHost> PolicyLabels<H> {
     /// On `true` a new spec took effect and the caller must refresh its copy. A refused label gets
     /// no retry until [`Self::unserved`].
     pub fn registered(&self, engine: &InProcess, model: &str, hint: Option<&str>) -> bool {
+        let mut payloads = DeferredPayloads::default();
+        let _load_defer = LoadDefer::enter(&mut payloads);
         let mut decided = self.decided.lock();
         if decided.contains_key(model) {
             return false;
@@ -91,6 +96,8 @@ impl<H: PolicyLabelHost> PolicyLabels<H> {
         model: &str,
         unserved: impl FnOnce() -> bool,
     ) -> bool {
+        let mut payloads = DeferredPayloads::default();
+        let _load_defer = LoadDefer::enter(&mut payloads);
         let mut decided = self.decided.lock();
         if !unserved() {
             return false;

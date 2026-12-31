@@ -5,6 +5,7 @@ use std::{
 
 use serde::Deserialize;
 use serde_yaml::Value;
+use smg_grand_central::document::{PlanName, ProfileNames, ProfileSpec};
 
 use super::*;
 
@@ -122,6 +123,85 @@ fn started(path: &Path) -> Result<(), String> {
         .hosted_policy(&document, &stages)
         .map(|_| ())
         .map_err(|error| error.to_string())
+}
+
+fn yaml_files(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut open = vec![root.to_path_buf()];
+    while let Some(dir) = open.pop() {
+        for entry in std::fs::read_dir(&dir).expect("a readable folder") {
+            let path = entry.expect("a folder entry").path();
+            if path.is_dir() {
+                open.push(path);
+            } else if path.extension().is_some_and(|kind| kind == "yaml") {
+                found.push(path);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// `document` over two sets of workers, with a `shadow` on each binding that may have one.
+fn shadowed(mut document: PolicySpec) -> PolicySpec {
+    let sides = ["lane=live", "lane=trial"].map(str::to_owned);
+    document.view.labels.extend(sides);
+    if document.bindings.is_empty() {
+        let every = r#"[{"profile":""}]"#;
+        document.bindings = serde_json::from_str(every).expect("a binding");
+        let only = document.profiles.keys().next().cloned();
+        document.bindings[0].profile = only.map(ProfileNames::One);
+    }
+    for binding in &mut document.bindings {
+        binding.labels.push("lane=live".to_owned());
+        if binding.plan.unwrap_or_default() == PlanName::Single {
+            let copies = r#"{"labels":["lane=trial"]}"#;
+            binding.shadow = serde_json::from_str(copies).expect("a shadow");
+        }
+    }
+    document
+}
+
+#[test]
+fn every_spec_that_takes_a_shadow_gives_a_document_for_its_copies() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/gateway_e2e");
+    let config = RouterConfig::builder()
+        .grand_central(true)
+        .trust_tenant_header(true)
+        .build_with_validation(false)
+        .expect("a gateway");
+    let stages = config.stage_table(None).sending_copies();
+    let (mut taken, mut timed, mut refused) = (0, 0, Vec::new());
+    for path in ["cells", "documents"]
+        .map(|part| yaml_files(&root.join(part)))
+        .concat()
+    {
+        let text = std::fs::read_to_string(&path).expect("a readable file");
+        let Ok(document) = serde_yaml::from_str::<PolicySpec>(&text) else {
+            continue;
+        };
+        let document = shadowed(document);
+        // A document of pairs alone takes no `shadow`.
+        let Some(copies) = document.for_copies() else {
+            continue;
+        };
+        if config.hosted_policy(&document, &stages).is_err() {
+            continue;
+        }
+        taken += 1;
+        let states_a_time = |profile: &ProfileSpec| {
+            profile.sent_ttl_ms.is_some() || profile.sent_report_delay_ms.is_some()
+        };
+        timed += usize::from(document.profiles.values().any(states_a_time));
+        if let Err(why) = config.hosted_policy(&copies, &stages) {
+            refused.push(format!("{path:?}: {why}"));
+        }
+    }
+    assert!(refused.is_empty(), "{refused:#?}");
+    assert!(
+        taken >= 200 && timed > 0,
+        "{taken} specs, {timed} with a time of a send"
+    );
 }
 
 fn refused_specs(specs: &[PathBuf]) -> Vec<String> {
