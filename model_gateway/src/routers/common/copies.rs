@@ -475,8 +475,9 @@ impl RequestCopy {
                 .get(CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok());
             let sse = ok && self.is_stream && ct.is_none_or(names_event_stream);
-            let mut usage = (sse && self.logged_id.is_some())
-                .then(|| StreamUsageObserver::reading(None, self.route, None));
+            let logs = self.logged_id.is_some();
+            let mut usage =
+                (sse && logs).then(|| StreamUsageObserver::reading(None, self.route, None));
             let (total, collected) = (answer.content_length(), ok && !self.is_stream);
             let len_over = collected && total.is_some_and(exceeds_collected);
             if len_over {
@@ -506,9 +507,6 @@ impl RequestCopy {
                 }
             }
             let ok = ok && (self.is_stream || !keep || !states_failure(&body));
-            let whole = (keep && self.logged_id.is_some())
-                .then(|| usage_of_whole(self.route, &body, Some(self.samples)));
-            drop(body);
             let end = match (ok, self.is_stream, sse) {
                 (false, _, _) => ("error", None),
                 (true, true, false) => ("ok", None),
@@ -517,7 +515,11 @@ impl RequestCopy {
                     None => ("error", None),
                 },
             };
-            let usage = whole.unwrap_or_else(|| usage.and_then(|usage| usage.reported()));
+            let usage = match usage {
+                Some(usage) => usage.reported(),
+                None if keep && logs => usage_of_whole(self.route, &body, Some(self.samples)),
+                None => None,
+            };
             Ok::<_, reqwest::Error>(Some((status, end, usage)))
         };
         // Other labels stand on another worker object under the same URL.

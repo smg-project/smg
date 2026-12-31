@@ -2852,14 +2852,19 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
   A copy that ended before the cut has its line, though both sides count `cut`.
 
 - `outcome` is `ok` or `error`, as in `smg_mirror_answers_total`, and a copy that failed has no times.
-  A copy is sent only once, so an idle connection that its worker closed shows as a 502.
+  Where no whole answer came, `status` is 502, or 504 at the time limit.
+  A copy is sent only once, so a connection that its worker closed can cause that.
+
+- When the live request is sent again, its line is of the send that answered, while its copies went out with the first.
 
 - Where a non-streamed answer of a copy is over 64 KiB, its line has no tokens and does not show an error in a 200.
   The line is written also where the pair counts `answer_too_large`.
   A `/generate` has no cached tokens on either side.
 
 - The copy's `model` is the served one, where the live line has `unknown` for a request that named none.
-  While the log is on, up to 128 KiB of a set's request ids stay outside the 64 MiB, and so does the event that a streamed copy reads, up to about 2 MiB.
+
+- While the log is on, up to 128 KiB of a set's request ids stay outside the 64 MiB.
+  So does the event that each streamed copy reads, up to about 2 MiB a copy.
 
 **Which requests get a copy.**
 

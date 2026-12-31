@@ -1420,8 +1420,8 @@ impl Router {
                             cache_namespace: inputs.cache_namespace,
                         })
                     });
-                    let (slot, logged_id) = (&mut source.mirror, &source.logged_id);
                     let held = (held + edit, attempt.is_stream);
+                    let (slot, logged_id) = (&mut source.mirror, &source.logged_id);
                     return copies.send(sets, binding, held, policies, slot, || {
                         harmless.then(|| RequestCopy {
                             model: served.to_owned(),
