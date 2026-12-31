@@ -2611,7 +2611,7 @@ fn validate_openai_max_tokens(route: Route, parsed: &Value) -> Result<(), Respon
     let limit = match route {
         Route::Chat => parsed
             .get("max_completion_tokens")
-            .filter(|v| !v.is_null())
+            .filter(|v| v.as_i64().is_some_and(|n| n <= i64::from(u32::MAX)))
             .or_else(|| parsed.get("max_tokens")),
         Route::Completions => parsed.get("max_tokens"),
         Route::Generate => return Ok(()),
@@ -3846,16 +3846,45 @@ mod tests {
             &json!({"model": "m", "prompt": "hi", "max_tokens": 0, "echo": true, "stream": false}),
         )
         .await;
+        assert_eq!(echo_whole["object"], "text_completion", "{echo_whole}");
+        assert_eq!(
+            echo_whole["choices"],
+            json!([{"index": 0, "text": "", "finish_reason": "length"}]),
+            "{echo_whole}"
+        );
         assert_eq!(echo_whole["usage"]["completion_tokens"], 0, "{echo_whole}");
-        assert_eq!(echo_whole["choices"][0]["finish_reason"], "length");
         let echo_stream = post_sse(
             &state,
             Route::Completions,
-            &json!({"model": "m", "prompt": "hi", "max_tokens": 0, "echo": true, "stream": true}),
+            &json!({
+                "model": "m",
+                "prompt": "hi",
+                "max_tokens": 0,
+                "echo": true,
+                "stream": true,
+                "stream_options": {"include_usage": true},
+            }),
         )
         .await;
-        assert_eq!(echo_stream.len(), 1, "{echo_stream:?}");
+        assert_eq!(echo_stream.len(), 2, "finish + usage: {echo_stream:?}");
+        assert_eq!(echo_stream[0]["choices"][0]["text"], "");
         assert_eq!(echo_stream[0]["choices"][0]["finish_reason"], "length");
+        assert_eq!(echo_stream[1]["choices"], json!([]));
+        assert_eq!(echo_stream[1]["usage"]["completion_tokens"], 0);
+
+        let canned = state_of(None, None, "http:max-tokens-canned-echo");
+        for stream in [false, true] {
+            let resp = handle(
+                Route::Completions,
+                Arc::clone(&canned),
+                Bytes::from(
+                    json!({"model": "m", "prompt": "hi", "max_tokens": 0, "echo": true, "stream": stream})
+                        .to_string(),
+                ),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK, "canned echo stream={stream}");
+        }
 
         for body in [
             json!({"model": "m", "prompt": "hi", "max_completion_tokens": 0, "max_tokens": 5, "stream": false}),
@@ -3895,6 +3924,129 @@ mod tests {
         )
         .await;
         assert_eq!(gen["meta_info"]["completion_tokens"], 0, "{gen}");
+    }
+
+    #[tokio::test]
+    async fn chat_validation_falls_through_unusable_max_completion_tokens_to_max_tokens() {
+        let name = "http:chat-mct-fallthrough";
+        let state = state_of(None, None, name);
+        let five_tokens =
+            || Answer::parse(&json!({"output_text": ["a", "b", "c", "d", "e"]})).expect("answer");
+
+        let table: &[(Value, StatusCode, Option<i64>, Option<u64>)] = &[
+            (
+                json!({"max_completion_tokens": 4_294_967_296u64, "max_tokens": 0}),
+                StatusCode::BAD_REQUEST,
+                Some(0),
+                None,
+            ),
+            (
+                json!({"max_completion_tokens": "5", "max_tokens": 0}),
+                StatusCode::BAD_REQUEST,
+                Some(0),
+                None,
+            ),
+            (
+                json!({"max_completion_tokens": 5.0, "max_tokens": 0}),
+                StatusCode::BAD_REQUEST,
+                Some(0),
+                None,
+            ),
+            (
+                json!({"max_completion_tokens": true, "max_tokens": 0}),
+                StatusCode::BAD_REQUEST,
+                Some(0),
+                None,
+            ),
+            (
+                json!({"max_completion_tokens": u64::MAX, "max_tokens": 0}),
+                StatusCode::BAD_REQUEST,
+                Some(0),
+                None,
+            ),
+            (
+                json!({"max_completion_tokens": -1, "max_tokens": 5}),
+                StatusCode::BAD_REQUEST,
+                Some(-1),
+                None,
+            ),
+            (
+                json!({"max_completion_tokens": 4_294_967_296u64}),
+                StatusCode::OK,
+                None,
+                Some(5),
+            ),
+            (
+                json!({"max_completion_tokens": "5"}),
+                StatusCode::OK,
+                None,
+                Some(5),
+            ),
+            (
+                json!({"max_completion_tokens": u64::from(u32::MAX), "max_tokens": 0}),
+                StatusCode::OK,
+                None,
+                Some(5),
+            ),
+            (
+                json!({"max_completion_tokens": 3, "max_tokens": 0}),
+                StatusCode::OK,
+                None,
+                Some(3),
+            ),
+        ];
+
+        let mut expected_hits = 0u64;
+        for (extra, want_status, want_err_n, want_tokens) in table {
+            let mut body = json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": false,
+            });
+            for (k, v) in extra.as_object().expect("row object") {
+                body[k] = v.clone();
+            }
+            if *want_status == StatusCode::OK {
+                script::enqueue(name, vec![five_tokens()]).expect("registered worker");
+            }
+            let resp = handle(
+                Route::Chat,
+                Arc::clone(&state),
+                Bytes::from(body.to_string()),
+            )
+            .await;
+            assert_eq!(resp.status(), *want_status, "row={extra}");
+            let payload = json_of(resp).await;
+            if let Some(n) = want_err_n {
+                assert_eq!(
+                    payload,
+                    json!({
+                        "error": {
+                            "message": format!("max_tokens must be at least 1, got {n}."),
+                            "type": "BadRequestError",
+                            "param": "max_tokens",
+                            "code": 400,
+                        }
+                    }),
+                    "row={extra}"
+                );
+            } else {
+                let served = payload["usage"]["completion_tokens"]
+                    .as_u64()
+                    .expect("completion_tokens");
+                assert!(
+                    served >= 1,
+                    "no served row may have 0 tokens: row={extra} payload={payload}"
+                );
+                assert_eq!(Some(served), *want_tokens, "row={extra} payload={payload}");
+                expected_hits += 1;
+            }
+            assert_eq!(
+                script::status(name).expect("worker")["hits"],
+                expected_hits,
+                "row={extra}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -3980,6 +4132,9 @@ mod tests {
                     let resp =
                         handle(route, Arc::clone(&state), Bytes::from(body.to_string())).await;
                     assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{label} {body}");
+                    let err = json_of(resp).await;
+                    assert_eq!(err["error"]["type"], "BadRequestError", "{label} {err}");
+                    assert_eq!(err["error"]["param"], "max_tokens", "{label} {err}");
                     arrivals += 1;
                     check_arrival_only(&state, label, arrivals);
                 }
@@ -4003,9 +4158,11 @@ mod tests {
         )
         .await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let err = json_of(resp).await;
+        assert_eq!(err["error"]["type"], "BadRequestError", "{err}");
+        assert_eq!(err["error"]["param"], "max_tokens", "{err}");
         check_arrival_only(&scripted, scripted_name, 1);
         assert_eq!(script::status(scripted_name).expect("worker")["hits"], 0);
-        assert_eq!(script::asked(scripted_name), Some(vec![]));
 
         let served = post_json(
             &scripted,
@@ -4051,6 +4208,9 @@ mod tests {
         )
         .await;
         assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        let err = json_of(refused).await;
+        assert_eq!(err["error"]["type"], "BadRequestError", "{err}");
+        assert_eq!(err["error"]["param"], "max_tokens", "{err}");
         check_arrival_only(&faulty, faulty_name, 1);
 
         let hit = handle(
@@ -6067,13 +6227,11 @@ mod tests {
         let mut cmpl_req = json!({
             "model": "m",
             "prompt": "hello world",
-            "max_tokens": 0,
-            "echo": true,
             "stream": false,
         });
-        let cmpl = post_json(&state, Route::Completions, &cmpl_req).await;
+        let cmpl = post_json(&zero_chat_state, Route::Completions, &cmpl_req).await;
         cmpl_req["stream"] = json!(true);
-        let cmpl_chunks = post_sse(&state, Route::Completions, &cmpl_req).await;
+        let cmpl_chunks = post_sse(&zero_chat_state, Route::Completions, &cmpl_req).await;
         assert_eq!(cmpl["object"], "text_completion", "{cmpl}");
         assert_eq!(
             cmpl["choices"],
@@ -7218,12 +7376,10 @@ mod tests {
         let cmpl_zero = json!({
             "model": "mock-model",
             "prompt": "zero tokens",
-            "max_tokens": 0,
-            "echo": true,
             "stream": true,
             "stream_options": {"include_usage": true},
         });
-        let cmpl = post_sse(&state, Route::Completions, &cmpl_zero).await;
+        let cmpl = post_sse(&zero_chat_state, Route::Completions, &cmpl_zero).await;
         assert_eq!(cmpl.len(), 2, "finish + usage without role: {cmpl:?}");
         assert_eq!(cmpl[0]["choices"][0]["text"], "");
         assert_eq!(cmpl[0]["choices"][0]["finish_reason"], "length");
