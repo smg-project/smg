@@ -1669,7 +1669,8 @@ impl BasicWorker {
         self.engine_connection.adopt(&other.engine_connection);
     }
 
-    pub(crate) fn shares_dp_transport(&self, other: &dyn Worker) -> bool {
+    /// Same DP endpoint and dial credentials; gRPC ranks dial separate channels to it.
+    pub(crate) fn shares_dp_endpoint(&self, other: &dyn Worker) -> bool {
         let Some(b) = other.as_any().downcast_ref::<Self>() else {
             return false;
         };

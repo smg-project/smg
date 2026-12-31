@@ -139,7 +139,7 @@ async fn a_failed_call_on_one_dp_rank_cools_every_matching_rank_and_skips_rekeye
         let r0 = build("grpc://dp-engine:30000", 0, "key-1");
         let r1 = build("grpc://dp-engine:30000", 1, "key-1");
         let r2_rekeyed = build("grpc://dp-engine:30000", 2, "key-2");
-        let other = build("grpc://other-engine:30000", 0, "key-1");
+        let other = build("grpc://other-engine:30000", 1, "key-1");
         for w in [&r0, &r1, &r2_rekeyed, &other] {
             registry.register(Arc::clone(w)).expect("register");
         }
@@ -186,4 +186,140 @@ async fn a_failed_call_on_one_dp_rank_cools_every_matching_rank_and_skips_rekeye
             "embeds {embeds}: other engine stays in"
         );
     }
+}
+
+#[tokio::test]
+async fn a_dp_failure_during_registration_batch_cools_indexed_siblings_and_keep_alive_stays_local()
+{
+    use smg_grpc_client::keep_alive_timeout_status;
+    use smg_worker::{model_card::ModelCard, registry::Generation as _, runtime::StallReason};
+
+    use crate::routers::{
+        common::snapshot::WorkerRegistry,
+        grpc::testing::{call_ended, PeerEnd},
+    };
+
+    let build = |url: &str, rank: usize| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .dp_config(rank, 3)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .model(ModelCard::new("m"))
+                .health_config(no_health_check())
+                .build(),
+        )
+    };
+
+    // Case 1: inside batch_membership, model_index exposes ranks before global_generation publishes.
+    let lost = call_ended(PeerEnd::Dies).await;
+    let registry = Arc::new(WorkerRegistry::new());
+    let r0 = build("grpc://batch-dp:30000", 0);
+    let r1 = build("grpc://batch-dp:30000", 1);
+    registry.batch_membership(3, || {
+        registry.register(Arc::clone(&r0)).expect("register r0");
+        registry.register(Arc::clone(&r1)).expect("register r1");
+        assert!(
+            registry.global_generation().members().is_empty(),
+            "fleet snapshot stays deferred during batch_membership"
+        );
+        cool_down_if_disconnected(Some(&r0), Some(&registry), &lost);
+        assert!(!r0.is_available(), "failing rank cools inside batch");
+        assert!(
+            !r1.is_available(),
+            "already-indexed sibling cools inside batch before fleet publication"
+        );
+    });
+    assert!(!r1.is_available(), "sibling stays cooled after publication");
+    assert_eq!(r1.stall_reason(), Some(StallReason::Unreachable));
+
+    // Case 2: keep-alive timeout is channel-local and cools only the failing rank.
+    let registry2 = Arc::new(WorkerRegistry::new());
+    let k0 = build("grpc://ka-dp:30000", 0);
+    let k1 = build("grpc://ka-dp:30000", 1);
+    registry2.register(Arc::clone(&k0)).expect("register k0");
+    registry2.register(Arc::clone(&k1)).expect("register k1");
+    cool_down_if_disconnected(Some(&k0), Some(&registry2), &keep_alive_timeout_status());
+    assert!(!k0.is_available(), "keep-alive timeout cools its own rank");
+    assert!(
+        k1.is_available(),
+        "keep-alive timeout leaves sibling rank in rotation"
+    );
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "bounded loopback test peer; awaited before test returns"
+)]
+#[tokio::test]
+async fn a_single_dispatch_stream_disconnect_cools_matching_dp_siblings() {
+    use axum::http::Response;
+    use smg_grpc_client::h2;
+    use smg_worker::{model_card::ModelCard, runtime::StallReason};
+    use tokio::sync::oneshot;
+
+    use crate::routers::common::snapshot::WorkerRegistry;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (drop_tx, drop_rx) = oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut peer = h2::server::handshake(socket).await.unwrap();
+        let (_, mut respond) = peer.accept().await.unwrap().unwrap();
+        let resp = Response::builder()
+            .status(200)
+            .header("content-type", "application/grpc")
+            .body(())
+            .unwrap();
+        let body = respond.send_response(resp, false).unwrap();
+        tokio::select! {
+            _ = std::future::poll_fn(|cx| peer.poll_closed(cx)) => {}
+            _ = drop_rx => {}
+        }
+        drop((body, peer));
+    });
+    let client = GrpcClient::connect(&url, "vllm").await.unwrap();
+    let registry = Arc::new(WorkerRegistry::new());
+    let build = |rank: usize, key: &str| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new("grpc://dp-stream-booked:30000")
+                .dp_config(rank, 3)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .model(ModelCard::new("m"))
+                .api_key(key)
+                .health_config(no_health_check())
+                .build(),
+        )
+    };
+    let r0 = build(0, "k1");
+    let r1 = build(1, "k1");
+    let r2_rekeyed = build(2, "k2");
+    for w in [&r0, &r1, &r2_rekeyed] {
+        registry.register(Arc::clone(w)).unwrap();
+    }
+    let mut backend = BackendClient::Grpc(client);
+    let call = backend.generate_with_cache_session(
+        ProtoGenerateRequest::Vllm(Box::default()),
+        None,
+        CountAtSend::default(),
+    );
+    let mut stream =
+        dispatch_single_booked(call, Some(&r0), Some(&registry), 16, true, Instant::now())
+            .await
+            .expect("stream opens with headers");
+    let _ = drop_tx.send(());
+    assert!(stream.next().await.expect("disconnect error").is_err());
+    assert!(
+        !r0.is_available(),
+        "failing rank cools on open-stream disconnect"
+    );
+    assert!(
+        !r1.is_available(),
+        "matching sibling cools via dispatch_single_booked"
+    );
+    assert_eq!(r1.stall_reason(), Some(StallReason::Unreachable));
+    assert!(r2_rekeyed.is_available(), "rekeyed rank stays in");
+    let _ = server.await;
 }

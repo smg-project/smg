@@ -897,26 +897,32 @@ fn on_contact_failed_on(
 /// were; without a Tokio runtime to run one, the worker stays in. Call it while the request still
 /// counts on the worker, or a request that waits for that place is sent to a dead one.
 pub fn on_request_transport_failure(worker: &Arc<dyn Worker>, cause: &'static str) {
-    cool_down_one(worker, cause);
+    cool_down_one(worker, cause, None);
 }
 
-/// Like [`on_request_transport_failure`], also cooling live matching DP sibling ranks.
+/// Like [`on_request_transport_failure`], also cooling live matching DP siblings on cooldown start.
 pub fn on_request_transport_failure_with_siblings(
     worker: &Arc<dyn Worker>,
-    siblings: &[Arc<dyn Worker>],
     cause: &'static str,
+    visit_siblings: impl FnOnce(&mut dyn FnMut(&[Arc<dyn Worker>])),
 ) {
     let _defer = WorkerRuntime::defer_readiness_notifications();
-    if let Some(basic) = cool_down_one(worker, cause) {
-        for s in siblings {
-            if !Arc::ptr_eq(s, worker) && basic.shares_dp_transport(&**s) {
-                cool_down_one(s, cause);
+    if let Some(basic) = cool_down_one(worker, cause, None) {
+        visit_siblings(&mut |siblings| {
+            for s in siblings {
+                if !Arc::ptr_eq(s, worker) && basic.shares_dp_endpoint(&**s) {
+                    cool_down_one(s, cause, Some(worker));
+                }
             }
-        }
+        });
     }
 }
 
-fn cool_down_one<'a>(worker: &'a Arc<dyn Worker>, cause: &'static str) -> Option<&'a BasicWorker> {
+fn cool_down_one<'a>(
+    worker: &'a Arc<dyn Worker>,
+    cause: &'static str,
+    via: Option<&Arc<dyn Worker>>,
+) -> Option<&'a BasicWorker> {
     let (Some(basic), Some(rt), Ok(tokio)) = (
         worker.as_any().downcast_ref::<BasicWorker>(),
         worker.runtime_state(),
@@ -926,7 +932,7 @@ fn cool_down_one<'a>(worker: &'a Arc<dyn Worker>, cause: &'static str) -> Option
     };
     let _defer = WorkerRuntime::defer_readiness_notifications();
     let mut timer = CooldownTimer(None);
-    let accepted = {
+    {
         let _liveness = rt.liveness_lock();
         basic.with_liveness_target(&rt, worker, true, true, |target| {
             let _in_flight = rt.begin_routing_mutation();
@@ -936,18 +942,19 @@ fn cool_down_one<'a>(worker: &'a Arc<dyn Worker>, cause: &'static str) -> Option
                     basic.notify_stall_changed();
                 }
             }
-        })
-    };
+        });
+    }
     if timer.0.is_some() {
         // Outside the lock: a runtime that is shut down drops the timer at once, which takes it.
         tokio.spawn(timer.run());
-        warn!(
-            worker_url = %worker.redacted_url(),
-            cause,
-            "Worker out of routing after a request failed with its transport"
-        );
+        if let Some(t) = via {
+            warn!(worker_url = %worker.redacted_url(), via = %t.redacted_url(), cause, "Worker out of routing: a sibling DP rank's transport failed");
+        } else {
+            warn!(worker_url = %worker.redacted_url(), cause, "Worker out of routing after a request failed with its transport");
+        }
+        return Some(basic);
     }
-    accepted.then_some(basic)
+    None
 }
 
 /// The timer of a cooldown, empty once it has no more work. Dropped with its Tokio runtime, it ends

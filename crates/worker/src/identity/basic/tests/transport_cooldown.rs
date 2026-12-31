@@ -1197,11 +1197,18 @@ async fn a_late_failure_on_a_retired_http_transport_does_not_cool_the_replacemen
 }
 
 #[tokio::test(start_paused = true)]
+#[tracing_test::traced_test]
 async fn a_dead_dp_engine_cools_all_matching_ranks_and_skips_unrelated_or_replaced_ranks() {
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
     use crate::{
-        connection::backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+        connection::{
+            backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+            engine::EngineConnector,
+        },
         health::liveness::on_request_transport_failure_with_siblings,
         inference_pool::InferencePoolKey,
+        test_support::CountingConnector,
     };
 
     let make_rank = |url: &str,
@@ -1226,22 +1233,43 @@ async fn a_dead_dp_engine_cools_all_matching_ranks_and_skips_unrelated_or_replac
         Arc::new(w)
     };
 
-    // Three ranks of one engine + an unrelated engine at another base URL.
+    // Three ranks of one engine + an unrelated engine at another base URL (distinct rank so the
+    // base_url comparison is exercised rather than short-circuited by rank equality).
     let r0 = make_rank("grpc://engine:1", 0, RuntimeType::Sglang, Some("k1"), None);
     let r1 = make_rank("grpc://engine:1", 1, RuntimeType::Sglang, Some("k1"), None);
     let r2 = make_rank("grpc://engine:1", 2, RuntimeType::Sglang, Some("k1"), None);
-    let other_engine = make_rank("grpc://other:1", 0, RuntimeType::Sglang, Some("k1"), None);
+    let other_engine = make_rank("grpc://other:1", 1, RuntimeType::Sglang, Some("k1"), None);
     let siblings = vec![
         Arc::clone(&r0),
         Arc::clone(&r1),
         Arc::clone(&r2),
         Arc::clone(&other_engine),
     ];
-    on_request_transport_failure_with_siblings(&r0, &siblings, "connection lost");
+    let visits = AtomicUsize::new(0);
+    let fail_r0 = || {
+        on_request_transport_failure_with_siblings(&r0, "connection lost", |cool| {
+            visits.fetch_add(1, AtomicOrdering::Relaxed);
+            cool(&siblings);
+        });
+    };
+    fail_r0();
+    assert_eq!(visits.load(AtomicOrdering::Relaxed), 1, "runs on start");
     assert_eq!(reads(&r0), [false; 3]);
     assert_eq!(reads(&r1), [false; 3]);
     assert_eq!(reads(&r2), [false; 3]);
     assert_eq!(reads(&other_engine), [true; 3]);
+    assert!(logs_contain(
+        "Worker out of routing: a sibling DP rank's transport failed"
+    ));
+    assert!(logs_contain("via=grpc://engine:1@0"));
+    // Repeated failures extending an active cooldown must not walk or look up siblings again.
+    fail_r0();
+    fail_r0();
+    assert_eq!(
+        visits.load(AtomicOrdering::Relaxed),
+        1,
+        "extensions skip sibling lookup"
+    );
     pass(COOLDOWN).await;
     assert_eq!(reads(&r0), [true; 3]);
     assert_eq!(reads(&r1), [true; 3]);
@@ -1278,7 +1306,7 @@ async fn a_dead_dp_engine_cools_all_matching_ranks_and_skips_unrelated_or_replac
         Arc::clone(&diff_guard),
         Arc::clone(&diff_type),
     ];
-    on_request_transport_failure_with_siblings(&r0, &mixed, "connection lost");
+    on_request_transport_failure_with_siblings(&r0, "connection lost", |cool| cool(&mixed));
     assert_eq!(reads(&r0), [false; 3]);
     assert_eq!(reads(&diff_runtime), [true; 3], "other runtime stays in");
     assert_eq!(reads(&diff_key), [true; 3], "other key stays in");
@@ -1286,16 +1314,48 @@ async fn a_dead_dp_engine_cools_all_matching_ranks_and_skips_unrelated_or_replac
     assert_eq!(reads(&diff_type), [true; 3], "other worker type stays in");
     pass(COOLDOWN).await;
 
+    // TLS connector identity: same TLS Arc cools, different TLS Arc or TLS vs none stays in.
+    let tls_a: Arc<dyn EngineConnector> = Arc::new(CountingConnector::default().with_tls());
+    let tls_b: Arc<dyn EngineConnector> = Arc::new(CountingConnector::default().with_tls());
+    let make_tls = |rank: usize, conn: Option<Arc<dyn EngineConnector>>| -> Arc<dyn Worker> {
+        let mut b = BasicWorkerBuilder::new("grpcs://tls-dp:1")
+            .dp_config(rank, 4)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Sglang)
+            .health_config(no_health_check());
+        if let Some(c) = conn {
+            b = b.engine_connector(c);
+        }
+        let w = b.build();
+        w.set_status(WorkerStatus::Ready);
+        Arc::new(w)
+    };
+    let t0 = make_tls(0, Some(Arc::clone(&tls_a)));
+    let t1_same = make_tls(1, Some(Arc::clone(&tls_a)));
+    let t2_diff = make_tls(2, Some(tls_b));
+    let t3_none = make_tls(3, None);
+    let tls_group = vec![
+        Arc::clone(&t0),
+        Arc::clone(&t1_same),
+        Arc::clone(&t2_diff),
+        Arc::clone(&t3_none),
+    ];
+    on_request_transport_failure_with_siblings(&t0, "connection lost", |cool| cool(&tls_group));
+    assert_eq!(reads(&t0), [false; 3]);
+    assert_eq!(reads(&t1_same), [false; 3], "same TLS connector cools");
+    assert_eq!(reads(&t2_diff), [true; 3], "different TLS stays in");
+    assert_eq!(reads(&t3_none), [true; 3], "TLS vs none stays in");
+    pass(COOLDOWN).await;
+
     // A late failure on a superseded or removed rank 0 cools neither rank 0 nor rank 1.
     let r0_new = replaced(
         &r0,
         make_rank("grpc://engine:1", 0, RuntimeType::Sglang, Some("k2"), None),
     );
-    on_request_transport_failure_with_siblings(
-        &r0,
-        &[Arc::clone(&r0_new), Arc::clone(&r1)],
-        "connection lost",
-    );
+    let after_replace = [Arc::clone(&r0_new), Arc::clone(&r1)];
+    on_request_transport_failure_with_siblings(&r0, "connection lost", |cool| {
+        cool(&after_replace);
+    });
     assert_eq!(reads(&r0_new), [true; 3], "rekeyed rank 0 stays in");
     assert_eq!(reads(&r1), [true; 3], "stale rank 0 must not cool rank 1");
 
@@ -1306,12 +1366,11 @@ async fn a_dead_dp_engine_cools_all_matching_ranks_and_skips_unrelated_or_replac
     let obs = runtime(&p0).register_readiness_observer(Arc::new(OnReady(|| {
         panic!("rank 0 observer failed");
     })));
+    let panic_group = [Arc::clone(&p0), Arc::clone(&p1)];
     let unwound = catch_unwind(AssertUnwindSafe(|| {
-        on_request_transport_failure_with_siblings(
-            &p0,
-            &[Arc::clone(&p0), Arc::clone(&p1)],
-            "connection lost",
-        );
+        on_request_transport_failure_with_siblings(&p0, "connection lost", |cool| {
+            cool(&panic_group);
+        });
     }));
     assert!(unwound.is_err());
     assert_eq!(reads(&p0), [false; 3]);

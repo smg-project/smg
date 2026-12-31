@@ -290,7 +290,7 @@ async fn a_lost_stream_on_one_dp_rank_cools_all_matching_ranks_and_skips_rekeyed
         let r0 = build("grpc://dp-stream:30000", 0, "k1");
         let r1 = build("grpc://dp-stream:30000", 1, "k1");
         let r2_rekeyed = build("grpc://dp-stream:30000", 2, "k2");
-        let other = build("grpc://other-stream:30000", 0, "k1");
+        let other = build("grpc://other-stream:30000", 1, "k1");
         for w in [&r0, &r1, &r2_rekeyed, &other] {
             registry.register(Arc::clone(w)).expect("register");
         }

@@ -135,17 +135,22 @@ pub(crate) fn cool_down_if_disconnected(
     use smg_worker::{health::liveness, registry::RoutingPool};
 
     let regular = worker.filter(|worker| *worker.worker_type() == WorkerType::Regular);
-    if let (Some(worker), Some(cause)) = (regular, status.connection_failure()) {
-        let pool = RoutingPool::of(&**worker, worker.metadata().spec.runtime_type);
-        let snap = worker
+    if let (Some(w), Some(cause)) = (regular, status.connection_failure()) {
+        match w
             .dp_rank()
+            .filter(|_| cause != "keep-alive timeout")
             .and(registry)
-            .map(|r| r.global_generation());
-        let ranks = match (snap.as_ref(), pool) {
-            (Some(s), Some(p)) => s.routing().ranks_at(p, worker.base_url()),
-            _ => &[],
-        };
-        liveness::on_request_transport_failure_with_siblings(worker, ranks, cause);
+        {
+            Some(reg) => liveness::on_request_transport_failure_with_siblings(w, cause, |cool| {
+                if let Some(p) = RoutingPool::of(&**w, w.metadata().spec.runtime_type) {
+                    if let Some(s) = reg.canonical_model_generation(w.model_id()) {
+                        cool(s.routing().ranks_at(p, w.base_url()));
+                    }
+                    cool(reg.global_generation().routing().ranks_at(p, w.base_url()));
+                }
+            }),
+            None => liveness::on_request_transport_failure(w, cause),
+        }
     }
 }
 
