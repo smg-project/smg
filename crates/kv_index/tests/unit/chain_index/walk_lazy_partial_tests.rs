@@ -1,0 +1,403 @@
+use std::{
+    collections::BTreeMap,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Barrier,
+    },
+};
+
+use super::*;
+
+struct Pair {
+    index: ChainIndex,
+    reference: ReferenceIndexer,
+    maps: Vec<ChainBlockMap>,
+}
+
+impl Pair {
+    fn new(max_workers: usize, intern: u32) -> Self {
+        let index = ChainIndex::with_max_workers(max_workers);
+        for w in 0..intern {
+            assert_eq!(index.intern_worker(&format!("w{w}")), Ok(w));
+        }
+        Self {
+            index,
+            reference: ReferenceIndexer::new(),
+            maps: (0..intern).map(|_| ChainBlockMap::default()).collect(),
+        }
+    }
+
+    fn store(&mut self, worker: u32, blocks: &[StoredBlock], parent: Option<SequenceHash>) {
+        let map = &mut self.maps[worker as usize];
+        self.index
+            .apply_stored(worker, blocks, parent, map)
+            .expect("index store");
+        self.reference
+            .apply_stored(worker, blocks, parent)
+            .expect("ref store");
+    }
+
+    fn assert_parity(&self, prompt: &[ContentHash]) {
+        let full_want = self.reference.find_matches(prompt);
+        for early_exit in [false, true] {
+            let want: BTreeMap<u32, u32> = if early_exit {
+                full_want.keys().map(|&w| (w, 1)).collect()
+            } else {
+                full_want.clone()
+            };
+            let got_fm: BTreeMap<u32, u32> = self
+                .index
+                .find_matches(prompt, early_exit)
+                .scores
+                .into_iter()
+                .collect();
+            assert_eq!(got_fm, want, "find_matches early_exit={early_exit}");
+
+            let mut got_si = BTreeMap::new();
+            self.index.score_into(
+                prompt,
+                |c| c.0,
+                early_exit,
+                |w, s| {
+                    assert!(
+                        got_si.insert(w, s).is_none(),
+                        "duplicate worker {w} in score_into (early_exit={early_exit})"
+                    );
+                },
+            );
+            assert_eq!(got_si, want, "score_into early_exit={early_exit}");
+        }
+
+        // Also check deepest_into with all workers allowed and full cap.
+        let within = [u64::MAX; MAX_WORDS];
+        let mut kept = Vec::new();
+        self.index
+            .deepest_into(prompt, |c| c.0, &within, MAX_WORDS * 64, |_| 0, &mut kept);
+        let got_dp: BTreeMap<u32, u32> = kept.into_iter().collect();
+        assert_eq!(got_dp, full_want, "deepest_into");
+    }
+}
+
+fn blocks_for(stream: u64, start: usize, len: usize) -> Vec<StoredBlock> {
+    (start..start + len)
+        .map(|i| StoredBlock {
+            seq_hash: SequenceHash(stream * 100_000 + i as u64 + 1),
+            content_hash: ContentHash(stream * 100_000 + i as u64 + 1),
+        })
+        .collect()
+}
+
+fn hashes_of(blocks: &[StoredBlock]) -> Vec<ContentHash> {
+    blocks.iter().map(|b| b.content_hash).collect()
+}
+
+#[test]
+fn walk_from_handles_zero_coverage_words_on_empty_index() {
+    let index = ChainIndex::with_max_workers(128);
+    assert_eq!(index.coverage_words(), 0);
+    let prompt: Vec<ContentHash> = (1..=8).map(ContentHash).collect();
+    assert!(index.find_matches(&prompt, false).scores.is_empty());
+    assert!(index.find_matches(&prompt, true).scores.is_empty());
+    let mut hits = 0usize;
+    assert_eq!(
+        index.score_into(&prompt, |c| c.0, false, |_, _| hits += 1),
+        0
+    );
+    assert_eq!(hits, 0);
+    let mut kept = Vec::new();
+    assert_eq!(
+        index.deepest_into(&prompt, |c| c.0, &[u64::MAX; 2], 4, |_| 0, &mut kept),
+        0
+    );
+    assert!(kept.is_empty());
+}
+
+#[test]
+fn walk_from_parity_across_word_widths_and_partial_shapes() {
+    // Exercise words == 1 (16 workers), words == 2 (128 workers), and words > 2 (200 workers -> 4 words).
+    for (max_w, intern, w_whole, w_p1, w_p2, w_p3) in [
+        (64usize, 16u32, 0u32, 1u32, 2u32, 3u32),
+        (128, 128, 0, 63, 64, 127),
+        (256, 200, 0, 65, 130, 199),
+    ] {
+        // 1. partials == NONE (whole-run holder only)
+        let mut p = Pair::new(max_w, intern);
+        let run = blocks_for(1, 0, 8);
+        p.store(w_whole, &run, None);
+        p.assert_parity(&hashes_of(&run));
+        p.assert_parity(&hashes_of(&run[..4]));
+
+        // 2. Inline partial (1 partial worker, both with and without a whole-run holder)
+        let mut p = Pair::new(max_w, intern);
+        let run = blocks_for(2, 0, 8);
+        p.store(w_whole, &run, None);
+        p.store(w_p1, &run[..4], None);
+        // matched == 8 (> cutoff 4), matched == 4 (== cutoff 4), matched == 2 (< cutoff 4)
+        p.assert_parity(&hashes_of(&run));
+        p.assert_parity(&hashes_of(&run[..4]));
+        p.assert_parity(&hashes_of(&run[..2]));
+
+        // 3. Partial table (>= 2 partial workers at distinct cutoffs)
+        let mut p = Pair::new(max_w, intern);
+        let run = blocks_for(3, 0, 10);
+        p.store(w_whole, &run, None);
+        p.store(w_p1, &run[..3], None);
+        p.store(w_p2, &run[..6], None);
+        p.store(w_p3, &run[..8], None);
+        for match_len in [1, 3, 5, 6, 8, 10] {
+            p.assert_parity(&hashes_of(&run[..match_len]));
+        }
+
+        // 4. Partial-only run (whole-run holder removed, leaving only partials for early_exit & normal)
+        let mut p = Pair::new(max_w, intern);
+        let run = blocks_for(4, 0, 8);
+        p.store(w_whole, &run, None);
+        p.store(w_p1, &run[..3], None);
+        p.store(w_p2, &run[..5], None);
+        let seqs: Vec<SequenceHash> = run.iter().map(|b| b.seq_hash).collect();
+        p.index
+            .apply_removed(w_whole, &seqs, &mut p.maps[w_whole as usize]);
+        p.reference.apply_removed(w_whole, &seqs);
+        p.assert_parity(&hashes_of(&run));
+        p.assert_parity(&hashes_of(&run[..4]));
+    }
+}
+
+#[test]
+fn walk_from_multi_hop_hoisted_held_has_no_stale_words_across_hops() {
+    // Test both W=2 (words == 2) and W=MAX_WORDS (words == 4) multi-hop walks where active words
+    // shrink on hop 2 and other workers reappear on hop 3 (whole and partial).
+    for (max_w, intern, w0, w1, w2, w3) in [
+        (128usize, 128u32, 1u32, 70u32, 95u32, 127u32),
+        (256, 200, 1, 70, 135, 199),
+    ] {
+        let mut p = Pair::new(max_w, intern);
+        let hop1 = blocks_for(10, 0, 4);
+        let hop2 = blocks_for(10, 4, 4);
+        let hop3 = blocks_for(10, 8, 4);
+        let full: Vec<StoredBlock> = hop1.iter().chain(&hop2).chain(&hop3).copied().collect();
+        let alt_branch_from_hop1 = blocks_for(11, 4, 4);
+        let alt_branch_from_hop2 = blocks_for(12, 8, 4);
+
+        // Create run boundaries at 4 and 8 via branching chains.
+        p.store(w0, &full, None);
+        p.store(w1, &hop1, None);
+        p.store(w1, &alt_branch_from_hop1, Some(hop1[3].seq_hash));
+
+        // w2 holds hop1 + hop2, branches at hop2, and holds a partial into hop3 (cutoff 2).
+        p.store(w2, &hop1, None);
+        p.store(w2, &hop2, Some(hop1[3].seq_hash));
+        p.store(w2, &alt_branch_from_hop2, Some(hop2[3].seq_hash));
+        p.store(w2, &hop3[..2], Some(hop2[3].seq_hash));
+
+        // w3 holds hop1 + hop2 (with partial cutoff 3 on hop2) + another worker on hop3 only.
+        p.store(w3, &hop1, None);
+        p.store(w3, &hop2[..3], Some(hop1[3].seq_hash));
+
+        let prompt = hashes_of(&full);
+        p.assert_parity(&prompt);
+        p.assert_parity(&prompt[..7]);
+        p.assert_parity(&prompt[..10]);
+        p.assert_parity(&prompt[..4]);
+
+        // Also test hop 2 having a partial table with both an alive worker and a dead worker.
+        let mut p2 = Pair::new(max_w, intern);
+        p2.store(w0, &full, None);
+        p2.store(w1, &hop1, None);
+        p2.store(w1, &alt_branch_from_hop1, Some(hop1[3].seq_hash));
+        p2.store(w2, &hop1, None);
+        p2.store(w2, &hop2[..2], Some(hop1[3].seq_hash));
+        p2.store(w3, &hop1, None);
+        p2.store(w3, &hop2[..3], Some(hop1[3].seq_hash));
+        p2.assert_parity(&prompt);
+        p2.assert_parity(&prompt[..6]);
+        p2.assert_parity(&prompt[..8]);
+    }
+}
+
+#[test]
+fn walk_from_allows_reentrant_lookups_inside_report_callback() {
+    // Re-entering `score_into` / `find_matches` from inside `report` must never hit BorrowMutError,
+    // even when BOTH the outer and inner lookups traverse runs with partial tables (>= 2 partials)
+    // as well as inline partials, early_exit, and partials == NONE.
+    for (max_w, intern) in [(128usize, 128u32), (256, 200)] {
+        let mut p = Pair::new(max_w, intern);
+        let run_a = blocks_for(20, 0, 10);
+        let run_b = blocks_for(21, 0, 10);
+        let run_c = blocks_for(22, 0, 8);
+        let run_d = blocks_for(23, 0, 8);
+
+        // run_a: partial table (3 partial workers + 1 whole)
+        p.store(0, &run_a, None);
+        p.store(1, &run_a[..2], None);
+        p.store(2, &run_a[..5], None);
+        p.store(3, &run_a[..8], None);
+
+        // run_b: another partial table (3 different partial workers + 1 whole)
+        let w_hi = intern - 1;
+        p.store(w_hi, &run_b, None);
+        p.store(w_hi - 1, &run_b[..3], None);
+        p.store(w_hi - 2, &run_b[..6], None);
+        p.store(w_hi - 3, &run_b[..9], None);
+
+        // run_c: inline partial (1 partial worker + 1 whole)
+        p.store(0, &run_c, None);
+        p.store(4, &run_c[..4], None);
+
+        // run_d: partials == NONE
+        p.store(0, &run_d, None);
+
+        let pa = hashes_of(&run_a);
+        let pb = hashes_of(&run_b);
+        let pc = hashes_of(&run_c);
+        let pd = hashes_of(&run_d);
+        let want_b = p.reference.find_matches(&pb);
+
+        for (label, outer_prompt, early_exit) in [
+            ("table->table", &pa, false),
+            ("table(early_exit)->table", &pa, true),
+            ("inline->table", &pc, false),
+            ("none->table", &pd, false),
+        ] {
+            let want_outer: BTreeMap<u32, u32> = if early_exit {
+                p.reference
+                    .find_matches(outer_prompt)
+                    .keys()
+                    .map(|&w| (w, 1))
+                    .collect()
+            } else {
+                p.reference.find_matches(outer_prompt)
+            };
+            let mut got_outer = BTreeMap::new();
+            let mut inner_calls = 0usize;
+            p.index.score_into(
+                outer_prompt,
+                |c| c.0,
+                early_exit,
+                |w, s| {
+                    got_outer.insert(w, s);
+                    let mut got_inner = BTreeMap::new();
+                    p.index.score_into(
+                        &pb,
+                        |c| c.0,
+                        false,
+                        |iw, is| {
+                            got_inner.insert(iw, is);
+                        },
+                    );
+                    assert_eq!(got_inner, want_b, "{label}: inner score_into mismatch");
+                    let got_fm: BTreeMap<u32, u32> = p
+                        .index
+                        .find_matches(&pb, false)
+                        .scores
+                        .into_iter()
+                        .collect();
+                    assert_eq!(got_fm, want_b, "{label}: inner find_matches mismatch");
+                    inner_calls += 1;
+                },
+            );
+            assert_eq!(got_outer, want_outer, "{label}: outer mismatch");
+            assert_eq!(inner_calls, want_outer.len(), "{label}: every report ran");
+        }
+    }
+}
+
+#[test]
+fn walk_from_concurrent_reader_and_partial_writer_stays_consistent() {
+    let index = Arc::new(ChainIndex::with_max_workers(128));
+    for w in 0..80 {
+        assert_eq!(index.intern_worker(&format!("w{w}")), Ok(w));
+    }
+    let run = blocks_for(30, 0, 12);
+    let prompt = hashes_of(&run);
+    let mut base_map = ChainBlockMap::default();
+    index
+        .apply_stored(0, &run, None, &mut base_map)
+        .expect("seed base worker");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let barrier = Arc::new(Barrier::new(2));
+
+    let idx_w = Arc::clone(&index);
+    let stop_w = Arc::clone(&stop);
+    let bar_w = Arc::clone(&barrier);
+    let run_w = run.clone();
+    let writer = std::thread::spawn(move || {
+        let mut maps = [
+            ChainBlockMap::default(),
+            ChainBlockMap::default(),
+            ChainBlockMap::default(),
+        ];
+        bar_w.wait();
+        for round in 0..200 {
+            let cutoff = 2 + (round % 8);
+            for (i, w) in [1u32, 65, 79].into_iter().enumerate() {
+                let slice = &run_w[..cutoff];
+                let _ = idx_w.apply_stored(w, slice, None, &mut maps[i]);
+                let seqs: Vec<SequenceHash> = slice.iter().map(|b| b.seq_hash).collect();
+                idx_w.apply_removed(w, &seqs, &mut maps[i]);
+            }
+        }
+        stop_w.store(true, Ordering::Release);
+    });
+
+    barrier.wait();
+    let mut reads = 0usize;
+    while !stop.load(Ordering::Acquire) || reads < 32 {
+        let scores = index.find_matches(&prompt, false).scores;
+        assert_eq!(
+            scores.get(&0).copied(),
+            Some(12),
+            "steady worker 0 stays 12"
+        );
+        let early = index.find_matches(&prompt, true).scores;
+        assert_eq!(
+            early.get(&0).copied(),
+            Some(1),
+            "early_exit worker 0 stays 1"
+        );
+        reads += 1;
+    }
+    writer.join().expect("writer thread");
+}
+
+#[test]
+fn walk_from_reserves_exact_count_when_no_partials_exist() {
+    // 3 whole holders and no partials: `reserve` receives `count = 0` and reserves 3 (capacity 3);
+    // passing a spurious `count = 1` reserves 4 (hashbrown capacity 7).
+    let mut p = Pair::new(64, 4);
+    let run = blocks_for(40, 0, 8);
+    for w in 0..3 {
+        p.store(w, &run, None);
+    }
+    let out = p.index.find_matches(&hashes_of(&run), false);
+    assert_eq!(out.scores.len(), 3);
+    assert_eq!(out.scores.capacity(), 3);
+}
+
+#[test]
+fn walk_from_hop2_table_partials_when_all_64_workers_alive_and_none_whole() {
+    // All 64 workers hold hop 1 (`alive[0] == u64::MAX`), and on hop 2 no worker holds the whole
+    // run (`whole[0] == 0`, so `!whole[0] == u64::MAX` and `alive[0] ^ !whole[0] == 0`) while two
+    // workers hold partials in a partial table.
+    let mut p = Pair::new(64, 64);
+    let hop1 = blocks_for(50, 0, 4);
+    let hop2 = blocks_for(50, 4, 4);
+    let alt = blocks_for(51, 4, 4);
+    let full: Vec<StoredBlock> = hop1.iter().chain(&hop2).copied().collect();
+
+    p.store(0, &full, None);
+    p.store(1, &hop1, None);
+    p.store(1, &alt, Some(hop1[3].seq_hash));
+    for w in 2..64 {
+        p.store(w, &hop1, None);
+    }
+    p.store(1, &hop2[..2], Some(hop1[3].seq_hash));
+    p.store(2, &hop2[..3], Some(hop1[3].seq_hash));
+
+    let hop2_seqs: Vec<SequenceHash> = hop2.iter().map(|b| b.seq_hash).collect();
+    p.index.apply_removed(0, &hop2_seqs, &mut p.maps[0]);
+    p.reference.apply_removed(0, &hop2_seqs);
+
+    p.assert_parity(&hashes_of(&full));
+}

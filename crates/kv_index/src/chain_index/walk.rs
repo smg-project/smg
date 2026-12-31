@@ -116,127 +116,158 @@ impl ChainIndex {
         early_exit: bool,
         holders: &mut H,
     ) -> usize {
-        let (mut run_id, mut expected) = entry;
         // Only the words that can carry a holder, not the whole ceiling: reading and sweeping the
         // rest for every run visited would cost most of a lookup in a small fleet.
         let words = self.coverage_words();
-        let mut alive = [0u64; MAX_WORDS];
-        // The partial-holder entries of the run in hand live in a per-thread buffer: a walk writes
-        // the prefix it then reads, so nothing is zeroed per lookup. `report` must not look up.
-        PARTIAL_BUFFER.with(|buffer| {
-            let mut partial = buffer.borrow_mut();
-            let mut position = 0usize;
-            let mut walked = 0usize;
-            loop {
-                let (run, coverage) = self.slab.run_and_coverage(run_id);
-                let (window, version) = run.snapshot();
-                if (version >> 32) as u32 != expected {
-                    break;
-                }
-                let len = window.len as usize;
-                let available = len.min(content_hashes.len() - position);
-                let matched = self.matched_blocks(
-                    window.block + window.base,
-                    &content_hashes[position..position + available],
-                    &hash_of,
-                );
-                let mut held = [0u64; MAX_WORDS];
-                coverage.read_into(&mut held[..words]);
-                // A worker moving from a prefix to the whole run gains its bit before it loses its
-                // entry, so the coverage word is read again after a partial table and a bit seen
-                // either time counts.
-                let mut partials = 0usize;
+        match words {
+            0..=2 => self.walk_from_sized::<2, T, H>(
+                entry,
+                words,
+                content_hashes,
+                hash_of,
+                early_exit,
+                holders,
+            ),
+            _ => self.walk_from_sized::<MAX_WORDS, T, H>(
+                entry,
+                words,
+                content_hashes,
+                hash_of,
+                early_exit,
+                holders,
+            ),
+        }
+    }
+
+    fn walk_from_sized<const W: usize, T, H: Holders>(
+        &self,
+        entry: (u32, u32),
+        words: usize,
+        content_hashes: &[T],
+        hash_of: impl Fn(&T) -> u64,
+        early_exit: bool,
+        holders: &mut H,
+    ) -> usize {
+        let (mut run_id, mut expected) = entry;
+        let mut alive = [0u64; W];
+        let mut held = [0u64; W];
+        let mut position = 0usize;
+        let mut walked = 0usize;
+        loop {
+            let (run, coverage) = self.slab.run_and_coverage(run_id);
+            let (window, version) = run.snapshot();
+            if (version >> 32) as u32 != expected {
+                break;
+            }
+            let len = window.len as usize;
+            let available = len.min(content_hashes.len() - position);
+            let matched = self.matched_blocks(
+                window.block + window.base,
+                &content_hashes[position..position + available],
+                &hash_of,
+            );
+            coverage.read_into(&mut held[..words]);
+            let mut inline_partial = 0u32;
+            let mut table_partials = 0usize;
+            if window.partials != NONE {
                 if is_inline_partial(window.partials) {
-                    // Inline words change only inside a version step, after any bit they hand to
-                    // coverage is set: the snapshot settles them, so coverage is not read again.
-                    partials = Self::load_inline_partial(window.partials, &mut partial);
-                } else if window.partials != NONE
-                    && (position == 0
-                        || alive[..words]
-                            .iter()
-                            .zip(&held)
-                            .any(|(word, whole)| word & !whole != 0))
+                    inline_partial = window.partials;
+                } else if position == 0
+                    || alive[..words]
+                        .iter()
+                        .zip(&held[..words])
+                        .any(|(word, whole)| word & !whole != 0)
                 {
-                    partials = self.arena.read_partial_table(window.partials, &mut partial);
-                    coverage.or_into(&mut held[..words]);
-                }
-                let next = if position + matched < content_hashes.len() {
-                    self.arena.table_find(
-                        window.children,
-                        self.child_key(matched, hash_of(&content_hashes[position + matched])),
-                    )
-                } else {
-                    None
-                };
-                if !run.confirm(version) {
-                    continue;
-                }
-                walked += 1;
-                if matched == 0 {
-                    break;
-                }
-                if position == 0 {
-                    holders.reserve(&held[..words], partials);
-                    if early_exit {
-                        alive = held;
-                        for &entry in &partial[..partials] {
-                            let worker = entry as u32;
-                            alive[(worker / 64) as usize] |= 1u64 << (worker % 64);
-                        }
-                        emit(&alive[..words], 1, holders);
-                        return walked;
-                    }
-                }
-                // A split cuts a run before it makes the holders that reach the cut whole, so the
-                // stretch may be the whole run.
-                for &entry in &partial[..partials] {
-                    let worker = entry as u32;
-                    let (index, bit) = ((worker / 64) as usize, 1u64 << (worker % 64));
-                    if held[index] & bit != 0 || (position > 0 && alive[index] & bit == 0) {
-                        continue;
-                    }
-                    let cutoff = (entry >> 32) as usize;
-                    if cutoff >= matched {
-                        held[index] |= bit;
-                    } else {
-                        holders.one(worker, (position + cutoff) as u32);
-                        // Reported here: not among the holders dropped below.
-                        alive[index] &= !bit;
-                    }
-                }
-                let mut any = 0u64;
-                if position > 0 {
-                    for (index, word) in alive[..words].iter_mut().enumerate() {
-                        let kept = *word & held[index];
-                        let dropped = *word & !kept;
-                        *word = kept;
-                        any |= kept;
-                        if dropped != 0 {
-                            holders.word(index, dropped, position as u32);
-                        }
-                    }
-                } else {
-                    for (index, word) in alive[..words].iter_mut().enumerate() {
-                        let kept = held[index];
-                        *word = kept;
-                        any |= kept;
-                    }
-                }
-                if any == 0 {
-                    return walked;
-                }
-                position += matched;
-                match next {
-                    Some((child, generation)) => {
-                        run_id = child;
-                        expected = generation;
-                    }
-                    None => break,
+                    table_partials =
+                        self.read_table_partials(window.partials, coverage, &mut held[..words]);
                 }
             }
-            emit(&alive[..words], position as u32, holders);
-            walked
-        })
+            let next = if position + matched < content_hashes.len() {
+                self.arena.table_find(
+                    window.children,
+                    self.child_key(matched, hash_of(&content_hashes[position + matched])),
+                )
+            } else {
+                None
+            };
+            if !run.confirm(version) {
+                continue;
+            }
+            walked += 1;
+            if matched == 0 {
+                break;
+            }
+            if position == 0 {
+                let count = table_partials + usize::from(inline_partial != 0);
+                holders.reserve(&held[..words], count);
+                if early_exit {
+                    if inline_partial != 0 {
+                        let (worker, _) = decode_inline_partial(inline_partial);
+                        if let Some(word) = held[..words].get_mut((worker / 64) as usize) {
+                            *word |= 1u64 << (worker % 64);
+                        }
+                    } else if table_partials != 0 {
+                        Self::or_table_partials(table_partials, &mut held[..words]);
+                    }
+                    emit(&held[..words], 1, holders);
+                    return walked;
+                }
+            }
+            if inline_partial != 0 {
+                let (worker, cutoff) = decode_inline_partial(inline_partial);
+                let (index, bit) = ((worker / 64) as usize, 1u64 << (worker % 64));
+                if let Some(word) = held[..words].get_mut(index) {
+                    if *word & bit == 0 && (position == 0 || alive[index] & bit != 0) {
+                        if cutoff as usize >= matched {
+                            *word |= bit;
+                        } else {
+                            holders.one(worker, position as u32 + cutoff);
+                            alive[index] &= !bit;
+                        }
+                    }
+                }
+            } else if table_partials != 0 {
+                Self::apply_table_partials(
+                    table_partials,
+                    position,
+                    matched,
+                    &mut held[..words],
+                    &mut alive[..words],
+                    holders,
+                );
+            }
+            let mut any = 0u64;
+            if position > 0 {
+                for (index, word) in alive[..words].iter_mut().enumerate() {
+                    let kept = *word & held[index];
+                    let dropped = *word & !kept;
+                    *word = kept;
+                    any |= kept;
+                    if dropped != 0 {
+                        holders.word(index, dropped, position as u32);
+                    }
+                }
+            } else {
+                for (index, word) in alive[..words].iter_mut().enumerate() {
+                    let kept = held[index];
+                    *word = kept;
+                    any |= kept;
+                }
+            }
+            if any == 0 {
+                return walked;
+            }
+            position += matched;
+            match next {
+                Some((child, generation)) => {
+                    run_id = child;
+                    expected = generation;
+                }
+                None => break,
+            }
+        }
+        emit(&alive[..words], position as u32, holders);
+        walked
     }
 
     /// Kept out of the walk: inlined there, the loop takes six or eight instructions a block, by
@@ -251,10 +282,68 @@ impl ChainIndex {
     }
 
     #[cold]
-    fn load_inline_partial(raw: u32, partial: &mut [u64; MAX_PARTIAL]) -> usize {
-        let (worker, cutoff) = decode_inline_partial(raw);
-        partial[0] = (u64::from(cutoff) << 32) + u64::from(worker);
-        1
+    #[inline(never)]
+    fn read_table_partials(&self, table: u32, coverage: Coverage<'_>, held: &mut [u64]) -> usize {
+        // A worker moving from a prefix to the whole run gains its bit before it loses its entry,
+        // so coverage is read again after a partial table and a bit seen either time counts.
+        let partials = PARTIAL_BUFFER.with(|buffer| {
+            self.arena
+                .read_partial_table(table, &mut buffer.borrow_mut())
+        });
+        coverage.or_into(held);
+        partials
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn or_table_partials(partials: usize, held: &mut [u64]) {
+        PARTIAL_BUFFER.with(|buffer| {
+            for &entry in &buffer.borrow()[..partials] {
+                let worker = entry as u32;
+                if let Some(word) = held.get_mut((worker / 64) as usize) {
+                    *word |= 1u64 << (worker % 64);
+                }
+            }
+        });
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apply_table_partials<H: Holders>(
+        partials: usize,
+        position: usize,
+        matched: usize,
+        held: &mut [u64],
+        alive: &mut [u64],
+        holders: &mut H,
+    ) {
+        // Copy out on this cold frame before reporting so `PARTIAL_BUFFER` is not borrowed if
+        // `report` re-enters and lookups stay allocation-free.
+        let mut reported = [(0u32, 0u32); MAX_PARTIAL];
+        let mut count = 0usize;
+        PARTIAL_BUFFER.with(|buffer| {
+            for &entry in &buffer.borrow()[..partials] {
+                let worker = entry as u32;
+                let (index, bit) = ((worker / 64) as usize, 1u64 << (worker % 64));
+                let Some(word) = held.get_mut(index) else {
+                    continue;
+                };
+                if *word & bit != 0 || (position > 0 && alive[index] & bit == 0) {
+                    continue;
+                }
+                let cutoff = (entry >> 32) as usize;
+                if cutoff >= matched {
+                    *word |= bit;
+                } else {
+                    reported[count] = (worker, (position + cutoff) as u32);
+                    count += 1;
+                    alive[index] &= !bit;
+                }
+            }
+        });
+        for &(worker, score) in &reported[..count] {
+            holders.one(worker, score);
+        }
     }
 }
 
