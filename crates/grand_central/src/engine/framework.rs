@@ -5988,6 +5988,8 @@ pub struct Engine {
     host_holds: bool,
     #[cfg(feature = "in-process")]
     asks_ring_by_request: bool,
+    #[cfg(feature = "in-process")]
+    pub(crate) finds_share: bool,
     keepers: Vec<StagePlace>,
     takers: Takers,
     pub(crate) sent_credits: Vec<Arc<DispatchCredit>>,
@@ -7490,6 +7492,8 @@ impl Engine {
             host_holds: false,
             #[cfg(feature = "in-process")]
             asks_ring_by_request: false,
+            #[cfg(feature = "in-process")]
+            finds_share: false,
             keepers,
             takers,
             sent_credits: Vec::new(),
