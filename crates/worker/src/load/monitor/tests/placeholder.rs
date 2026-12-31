@@ -2315,6 +2315,8 @@ async fn unread_table_reads_by_slot_without_url_lookups_and_isolates_models() {
     assert!(!before.has_unread());
     assert!(!before.has_unread_for_model("m-grpc"));
     assert!(!before.has_unread_for_model("m-http"));
+    assert!(!before.has_unread_for_model(crate::UNKNOWN_MODEL_ID));
+    assert!(!before.has_unread_for_model(""));
 
     let t0 = Instant::now();
     let margin = PUSHED_ONE_WAY_MARGIN.as_millis() as u8;
@@ -2356,6 +2358,8 @@ async fn unread_table_reads_by_slot_without_url_lookups_and_isolates_models() {
     assert!(snap.has_unread());
     assert!(snap.has_unread_for_model("m-grpc"));
     assert!(snap.has_unread_for_model("m-zmq"));
+    assert!(snap.has_unread_for_model(crate::UNKNOWN_MODEL_ID));
+    assert!(snap.has_unread_for_model(""));
     assert!(!snap.has_unread_for_model("m-http"));
     assert!(!snap.has_unread_for_model("m-decode"));
     assert_eq!(table.get(&keys[0], g1.as_ref()), Some((0, margin)));
@@ -2549,4 +2553,128 @@ async fn unread_column_tracks_replacement_demotion_eviction_recovery_and_clear()
     let snap = feed_rx.as_ref().expect("rx").borrow().clone();
     assert!(snap.has_unread());
     assert!(snap.has_unread_for_model("any-model"));
+}
+
+#[tokio::test]
+async fn unread_index_tracks_multi_card_workers_reconciles_refresh_and_wildcard_models() {
+    use std::collections::HashMap;
+
+    use crate::load::state::{LoadSnapshot, TestFeed};
+
+    let (registry, monitor) = build_monitor();
+    let multi: Arc<dyn Worker> = {
+        let w = BasicWorkerBuilder::new("grpc://unread-multi.invalid:50051")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .models(vec![ModelCard::new("m-a"), ModelCard::new("m-b")])
+            .health_config(no_health_check())
+            .build();
+        w.set_status(WorkerStatus::Ready);
+        Arc::new(w)
+    };
+    registry
+        .register(Arc::clone(&multi))
+        .expect("register multi");
+    let t0 = Instant::now();
+    monitor.apply_pushed_load(&multi, 0, &push_with_both(Some(9_000), Some(0), false), t0);
+    monitor.flush_pushed();
+
+    let snap = monitor.load_snapshot();
+    assert!(snap.has_unread());
+    assert!(snap.has_unread_for_model("m-a"));
+    assert!(snap.has_unread_for_model("m-b"));
+    assert!(!snap.has_unread_for_model("m-c"));
+    assert!(snap.has_unread_for_model(crate::UNKNOWN_MODEL_ID));
+    assert!(snap.has_unread_for_model(""));
+
+    assert!(registry.refresh_models(&multi, vec![ModelCard::new("m-a"), ModelCard::new("m-c")]));
+    let existing = Arc::new(snap.get(multi.url()).expect("report").clone());
+    assert_eq!(
+        monitor.load_state.publish(vec![(
+            Arc::clone(&multi),
+            LoadOutcome::report(Arc::clone(&existing)).replayed(),
+        )]),
+        1
+    );
+    let after_refresh = monitor.load_snapshot();
+    assert!(after_refresh.has_unread_for_model("m-b"));
+    assert!(!after_refresh.has_unread_for_model("m-c"));
+
+    registry.register_or_replace(Arc::clone(&multi));
+    assert_eq!(
+        monitor.load_state.publish(vec![(
+            Arc::clone(&multi),
+            LoadOutcome::report(existing).replayed(),
+        )]),
+        1
+    );
+    let refreshed = monitor.load_snapshot();
+    assert!(refreshed.has_unread_for_model("m-a"));
+    assert!(!refreshed.has_unread_for_model("m-b"));
+    assert!(refreshed.has_unread_for_model("m-c"));
+
+    multi.set_models(vec![ModelCard::new("m-c")]);
+    registry.register_or_replace(Arc::clone(&multi));
+    monitor
+        .load_state
+        .publish(vec![(Arc::clone(&multi), LoadOutcome::Start)]);
+    assert!(!monitor.load_snapshot().has_unread_for_model("m-a"));
+    assert!(monitor.load_snapshot().has_unread_for_model("m-c"));
+
+    multi.set_models(vec![ModelCard::new("m-a"), ModelCard::new("m-c")]);
+    registry.register_or_replace(Arc::clone(&multi));
+    monitor.load_state.enqueue_eviction(Arc::clone(&multi));
+    monitor.load_state.apply_pending_evictions();
+    assert!(monitor.load_snapshot().has_unread_for_model("m-a"));
+    assert!(monitor.load_snapshot().has_unread_for_model("m-c"));
+
+    let pushed = WorkerLoadResponse {
+        dp_rank_count: 1,
+        source: LoadReportSource::Events,
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 0,
+            prefill_pending_tokens: Some(4_200),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut loads = HashMap::new();
+    loads.insert(multi.url().to_string(), pushed.clone());
+    let from_sources = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![(multi.url().to_string(), pushed)],
+        |u| (u == multi.url()).then(|| Arc::clone(&multi)),
+    );
+    assert!(from_sources.has_unread_for_model("m-a"));
+    assert!(from_sources.has_unread_for_model("m-c"));
+    assert!(!from_sources.has_unread_for_model("m-b"));
+
+    let mut feed_rx = None;
+    let feed = TestFeed::attached_to(|rx| feed_rx = rx);
+    feed.publish_with_workers(&[Arc::clone(&multi)], &loads);
+    let from_feed = feed_rx.as_ref().expect("rx").borrow().clone();
+    assert!(from_feed.has_unread_for_model("m-a"));
+    assert!(from_feed.has_unread_for_model("m-c"));
+    assert!(!from_feed.has_unread_for_model("m-b"));
+
+    let wild: Arc<dyn Worker> = {
+        let w = BasicWorkerBuilder::new("grpc://unread-wild.invalid:50051")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .build();
+        w.set_status(WorkerStatus::Ready);
+        Arc::new(w)
+    };
+    registry.register(Arc::clone(&wild)).expect("register wild");
+    monitor.apply_pushed_load(&wild, 0, &push_with_both(Some(1_000), Some(0), false), t0);
+    monitor.flush_pushed();
+    assert!(monitor
+        .load_snapshot()
+        .has_unread_for_model("unregistered-model"));
+    monitor
+        .load_state
+        .publish(vec![(Arc::clone(&wild), LoadOutcome::Empty)]);
+    assert!(!monitor
+        .load_snapshot()
+        .has_unread_for_model("unregistered-model"));
 }

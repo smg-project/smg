@@ -386,15 +386,7 @@ pub(super) struct ScoredRows {
 
 impl ScoredRows {
     pub(super) fn is_empty(&self) -> bool {
-        self.pages.is_empty()
-            && self.overlaps.is_empty()
-            && self.windows.is_empty()
-            && self.unread.is_empty()
-    }
-
-    #[inline(always)]
-    pub(super) fn has_unread(&self) -> bool {
-        !self.unread.is_empty()
+        self.pages.is_empty() && self.overlaps.is_empty() && self.windows.is_empty()
     }
 
     #[inline(always)]
@@ -444,9 +436,7 @@ impl ScoredRows {
         match unread
             .and_then(|(t, l)| NonZeroU64::new((1u64 << 40) | (u64::from(l) << 32) | u64::from(t)))
         {
-            Some(packed) => {
-                set_cell(&mut self.unread, page_idx, offset, (source, packed));
-            }
+            Some(packed) => set_cell(&mut self.unread, page_idx, offset, (source, packed)),
             None => clear_cell(&mut self.unread, page_idx, offset),
         }
     }
@@ -502,7 +492,9 @@ pub struct UnreadTable<'a> {
 }
 
 impl<'a> UnreadTable<'a> {
-    /// `(prefill_pending_tokens, observe_lead_ms)` for `key`, verified against `worker`.
+    /// `(prefill_pending_tokens, observe_lead_ms)` for `key`, verified against `worker`:
+    /// `observe_lead_ms` is how long after the row's sample instant the count may have been
+    /// read (the pushed one-way margin; 0 for ZMQ).
     #[inline(always)]
     pub fn get(self, key: &LoadKey, worker: &dyn Worker) -> Option<(u32, u8)> {
         let (page_idx, offset) = row_pos(key.slot()?);
