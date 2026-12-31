@@ -1987,10 +1987,21 @@ fn writer_reports_lost_after_restart_or_term_eviction() {
     assert_eq!(log.writer(restarts, 1, None), None);
     assert_eq!(log.writer(restarts, 2, None), Some(Some(take_b.clone())));
 
-    // A restart invalidates the pinned restart counter even for the same term.
+    // A restart invalidates the pinned restart counter even for the same term, and a mismatched
+    // reply position must return outer None rather than an unsigned Some(None).
+    log.start_turn();
+    assert_eq!(log.note_reply(at(4, 2)), Some(at(4, 2)));
     log.restoring_as(Some(&(take_b, 2)), || log.restart(at(5, 2)))
         .expect("restarted");
     assert_eq!(log.writer(restarts, 2, None), None);
+    assert_eq!(log.writer(restarts, 2, Some(5)), None);
+    assert_eq!(
+        log.writer(restarts, 2, Some(4)),
+        Some(Some(Take {
+            holder: "leader-b@10.0.0.2:30100".to_owned(),
+            stamp: 22,
+        }))
+    );
     assert_eq!(
         log.writer(log.head_and_restarts().1, 2, None),
         Some(Some(Take {

@@ -514,6 +514,11 @@ fn a_watch_error_clears_the_kept_writer_and_resets_resume_to_a_fresh_snapshot() 
     bad_order.acquired_at_micros = 22;
     bad_order.acquired_by = "leader-b".to_owned();
     assert_eq!(watcher.take(&bad_order, now), Err(WatchPositionLost::Order));
+    assert_eq!(
+        watcher.writer,
+        (0, String::new()),
+        "lay must clear the kept writer immediately on error"
+    );
     let reset = watcher.request();
     assert_eq!(
         (

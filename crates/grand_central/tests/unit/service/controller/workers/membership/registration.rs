@@ -701,14 +701,14 @@ fn a_membership_reply_after_a_same_term_restore_refuses_to_name_the_replacement_
         "reply must carry the take that wrote the event, not the replacement leader"
     );
 
-    // An unchanged read whose turn wrote nothing refuses to answer across a same-term restore.
+    // An unchanged read before a same-term restore keeps its writer, and one after is refused.
     let (_, door_b) = door();
     door_b.log.note_take(TERM, None, false, take_a.clone());
     door_b
         .register(&operator(), under(TERM), &ask(spec(URL), Mode::Add))
         .expect("seeded");
     let unchanged_req = ask(spec(URL), Mode::Upsert);
-    let refused = door_b
+    let kept = door_b
         .call("RegisterWorker", &by, under(TERM), |term| {
             let told = door_b.upsert(&by, &Registrant::Control, term, &unchanged_req)?;
             assert!(door_b.log.retire_lead(TERM, || true), "retired old lead");
@@ -723,6 +723,225 @@ fn a_membership_reply_after_a_same_term_restore_refuses_to_name_the_replacement_
                 .expect("restored under replacement take");
             Ok(told)
         })
+        .expect("pre-restore read keeps its writer");
+    assert_eq!(
+        (kept.acquired_at_micros, kept.acquired_by.as_str()),
+        (take_a.stamp, take_a.holder.as_str())
+    );
+
+    let (_, door_c) = door();
+    door_c.log.note_take(TERM, None, false, take_a.clone());
+    let seeded = door_c
+        .register(&operator(), under(TERM), &ask(spec(URL), Mode::Add))
+        .expect("seeded");
+    let refused = door_c
+        .call("RegisterWorker", &by, under(TERM), |term| {
+            assert!(door_c.log.retire_lead(TERM, || true), "retired old lead");
+            door_c
+                .log
+                .restoring_as(Some(&(take_b.clone(), TERM)), || {
+                    door_c.log.restart(Position {
+                        seq: seeded.seq,
+                        term: TERM,
+                    })
+                })
+                .expect("restored under replacement take");
+            door_c.upsert(&by, &Registrant::Control, term, &unchanged_req)
+        })
         .expect_err("no-write reply across a same-term restore must be refused");
     assert_eq!(refused.code(), Code::Unavailable);
+}
+
+#[test]
+fn a_wait_ready_registration_after_a_same_term_restore_never_returns_an_unsigned_cursor() {
+    use crate::service::elector::Take;
+
+    let take_a = Take {
+        holder: "leader-a@10.0.0.1:30100".to_owned(),
+        stamp: 11,
+    };
+    let take_b = Take {
+        holder: "leader-b@10.0.0.2:30100".to_owned(),
+        stamp: 22,
+    };
+    let by = operator();
+
+    // Single-rank wait_ready with unchecked worker: registration at n, connect signal at n+1.
+    let (_, door_single) = door();
+    door_single.log.note_take(TERM, None, false, take_a.clone());
+    let wait_req = proto::RegisterWorkerRequest {
+        wait_ready: true,
+        ..ask(unchecked(URL), Mode::Add)
+    };
+    let told = door_single
+        .call("RegisterWorker", &by, under(TERM), |term| {
+            let told = door_single.upsert(&by, &Registrant::Control, term, &wait_req)?;
+            assert!(door_single.log.retire_lead(TERM, || true), "retired");
+            door_single
+                .log
+                .restoring_as(Some(&(take_b.clone(), TERM)), || {
+                    door_single.log.restart(Position {
+                        seq: told.seq,
+                        term: TERM,
+                    })
+                })
+                .expect("restored");
+            Ok(told)
+        })
+        .expect("wait_ready write answers with its own writer");
+    assert_eq!(told.seq, 3, "connect signal advanced past registration seq");
+    assert_eq!(
+        (told.acquired_at_micros, told.acquired_by.as_str()),
+        (take_a.stamp, take_a.holder.as_str()),
+        "wait_ready reply must carry leader-a, never an unsigned cursor or leader-b"
+    );
+
+    // Multi-rank wait_ready with unchecked workers also carries leader-a across a restore.
+    let (_, door_ranks) = door();
+    door_ranks.log.note_take(TERM, None, false, take_a.clone());
+    let ranks_req = proto::RegisterWorkerRequest {
+        wait_ready: true,
+        ..ask(
+            proto::WorkerSpec {
+                dp_size: 2,
+                ..unchecked(URL)
+            },
+            Mode::Add,
+        )
+    };
+    let told = door_ranks
+        .call("RegisterWorker", &by, under(TERM), |term| {
+            let told = door_ranks.upsert(&by, &Registrant::Control, term, &ranks_req)?;
+            assert!(door_ranks.log.retire_lead(TERM, || true), "retired");
+            door_ranks
+                .log
+                .restoring_as(Some(&(take_b.clone(), TERM)), || {
+                    door_ranks.log.restart(Position {
+                        seq: told.seq,
+                        term: TERM,
+                    })
+                })
+                .expect("restored");
+            Ok(told)
+        })
+        .expect("ranks wait_ready answers with its own writer");
+    assert_eq!(
+        (told.acquired_at_micros, told.acquired_by.as_str()),
+        (take_a.stamp, take_a.holder.as_str())
+    );
+
+    // A position mismatch after a restart must be refused rather than returned unsigned.
+    let (_, door_mismatch) = door();
+    door_mismatch
+        .log
+        .note_take(TERM, None, false, take_a.clone());
+    let req = ask(spec(URL), Mode::Add);
+    let refused = door_mismatch
+        .call("RegisterWorker", &by, under(TERM), |term| {
+            let mut told = door_mismatch.upsert(&by, &Registrant::Control, term, &req)?;
+            told.seq += 1;
+            assert!(door_mismatch.log.retire_lead(TERM, || true), "retired");
+            door_mismatch
+                .log
+                .restoring_as(Some(&(take_b.clone(), TERM)), || {
+                    door_mismatch.log.restart(Position {
+                        seq: told.seq,
+                        term: TERM,
+                    })
+                })
+                .expect("restored");
+            Ok(told)
+        })
+        .expect_err("position mismatch after restore must not return an unsigned cursor");
+    assert_eq!(refused.code(), Code::Unavailable);
+
+    // A same-term restore between lay_row and published() must keep the committed write's own
+    // position and writer, never adopting the replacement leader's restored head or take.
+    let (_, log, _) = journaled_from(&LeasePlace::Process, 0);
+    struct RestoresAfterWrite {
+        log: Arc<replication::Log>,
+        take_b: Take,
+        done: AtomicBool,
+    }
+    impl store::Journal for RestoresAfterWrite {
+        fn member(
+            &self,
+            at: Option<Position>,
+            term: Option<u64>,
+            epoch: u64,
+            change: store::MembershipChange,
+            row: Option<&WorkerRow>,
+            left: Option<&WorkerRow>,
+        ) -> bool {
+            let ok = self.log.member(at, term, epoch, change, row, left);
+            if !self.done.swap(true, Ordering::Relaxed) {
+                assert!(self.log.retire_lead(TERM, || true));
+                self.log
+                    .restoring_as(Some(&(self.take_b.clone(), TERM)), || {
+                        self.log.restart(Position {
+                            seq: 40,
+                            term: TERM,
+                        })
+                    })
+                    .expect("same-term restore");
+            }
+            ok
+        }
+        fn status(
+            &self,
+            at: Option<Position>,
+            term: Option<u64>,
+            epoch: u64,
+            id: WorkerId,
+            from: WorkerStatus,
+            to: WorkerStatus,
+            overloaded: bool,
+            models: Arc<[String]>,
+        ) -> bool {
+            self.log
+                .status(at, term, epoch, id, from, to, overloaded, models)
+        }
+        fn generation(&self, at: Option<Position>, generation: u64) {
+            self.log.generation(at, generation);
+        }
+        fn term_rose(&self, term: u64) {
+            self.log.term_rose(term);
+        }
+        fn term_followed(&self, at: Position) {
+            self.log.term_followed(at);
+        }
+        fn head(&self) -> Position {
+            self.log.head()
+        }
+        fn followed(&self) -> Option<u64> {
+            self.log.followed()
+        }
+        fn led(&self) -> Option<u64> {
+            self.log.led()
+        }
+        fn released(&self) {
+            self.log.released();
+        }
+        fn restart(&self, at: Position) -> bool {
+            self.log.restart(at).is_ok()
+        }
+    }
+    let journal = Arc::new(RestoresAfterWrite {
+        log: Arc::clone(&log),
+        take_b: take_b.clone(),
+        done: AtomicBool::new(false),
+    });
+    let store = Arc::new(MemoryStore::journaled(journal).with_decision_slots(1));
+    MemoryStore::set_term(store.as_ref(), TERM);
+    log.note_take(TERM, None, false, take_a.clone());
+    let door_mid = MembershipCalls::based(Arc::clone(&store), log, 0, holder(&store));
+    let told = door_mid
+        .register(&by, under(TERM), &wait_req)
+        .expect("committed write answers its own position");
+    assert_eq!((told.seq, told.term), (2, TERM));
+    assert_eq!(
+        (told.acquired_at_micros, told.acquired_by.as_str()),
+        (take_a.stamp, take_a.holder.as_str()),
+        "mid-call same-term restore must not adopt replacement head or take"
+    );
 }

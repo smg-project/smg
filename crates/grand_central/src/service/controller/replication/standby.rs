@@ -312,6 +312,15 @@ impl Follower {
         {
             return Err(Halt::Unread(UNAPPLIED));
         }
+        let stated = |by: &String, at| Take::stated(by.clone(), at, batch.term);
+        let mut take = if batch.acquired_term == batch.term {
+            stated(&batch.acquired_by, batch.acquired_at_micros)
+        } else {
+            batch.events.iter().find_map(|e| match &e.event {
+                Some(Sent::Membership(m)) => stated(&m.acquired_by, m.acquired_at_micros),
+                _ => None,
+            })
+        };
         for (event, seq) in batch.events.iter().zip(batch.first_seq..) {
             let at = Position {
                 seq,
@@ -324,22 +333,21 @@ impl Follower {
                 // store's own.
                 Err(LogPositionLost) if matches!(event.event, Some(Sent::TermStart(_))) => {
                     self.log
-                        .join(at)
+                        .restoring_as(take.take().as_ref(), || self.log.join(at))
                         .map_err(|LogPositionLost| Halt::Lost(at))?;
                     self.store.follow_term(at);
                     continue;
                 }
                 Err(LogPositionLost) => return Err(Halt::Lost(at)),
             };
+            // Ahead of the event, so that no watch tells it without its take.
+            if let Some((t, _)) = take.take() {
+                self.log.note_take(at.term, None, true, t);
+            }
             match &event.event {
                 Some(Sent::Membership(told)) => {
                     let (epoch, change, row) =
                         worker_wire::told_change(told, now).map_err(Halt::Unread)?;
-                    // Ahead of the event, so that no watch tells it without its take.
-                    let by = told.acquired_by.clone();
-                    if let Some((take, _)) = Take::stated(by, told.acquired_at_micros, at.term) {
-                        self.log.note_take(at.term, None, true, take);
-                    }
                     self.objects.follow_at(&self.store, at, epoch, change, row);
                 }
                 // A leader of this build sends no load row, so this one is an older leader's. The
@@ -382,12 +390,6 @@ impl Follower {
             }
         }
         drop(spending);
-        if !batch.events.is_empty() && batch.acquired_term == batch.term {
-            let by = batch.acquired_by.clone();
-            if let Some((take, _)) = Take::stated(by, batch.acquired_at_micros, batch.term) {
-                self.log.note_take(batch.term, None, true, take);
-            }
-        }
         let place = self.place();
         if batch.head_seq == place.seq && self.awaiting_spending(batch.term) {
             return Err(Halt::Lost(place));

@@ -99,8 +99,7 @@ pub struct Watcher<G> {
     store: Arc<MemoryStore>,
     objects: Arc<Objects<G>>,
     stands: Stands,
-    /// The acquire stamp and the holder of the take that wrote the last event taken, as it states
-    /// them.
+    /// Acquire stamp and holder of the take that wrote the last event taken.
     writer: (u64, String),
     snapshots: u64,
 }
@@ -268,6 +267,7 @@ impl<G: Generation> Watcher<G> {
         let taken = self.taken(told, now);
         if taken.is_err() {
             self.stands = Stands::LetGo;
+            self.writer = Default::default();
         } else {
             self.writer.0 = told.acquired_at_micros;
             self.writer.1.clone_from(&told.acquired_by);

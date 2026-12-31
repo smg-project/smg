@@ -223,6 +223,8 @@ impl MembershipCalls {
             .store
             .published_health([&mut row], |_| false)
             .ok_or_else(moved)?;
+        let at = self.log.note_reply(at);
+        let at = at.ok_or_else(|| Status::unavailable(LEADS_NO_TERM))?;
         Ok((row, epoch, at))
     }
 
@@ -873,6 +875,8 @@ impl MembershipCalls {
                 !request.wait_ready && awaits_connect(row)
             })
             .ok_or_else(moved)?;
+        let at = self.log.note_reply(at);
+        let at = at.ok_or_else(|| Status::unavailable(LEADS_NO_TERM))?;
         let mut entries = laid.iter();
         let mut rows = Vec::with_capacity(wrote.len());
         for (rank, wrote) in wrote.into_iter().enumerate() {

@@ -255,7 +255,7 @@ struct Ring {
     #[cfg(feature = "controller")]
     writer: Option<(ThreadId, bool)>,
     #[cfg(feature = "controller")]
-    wrote: Option<(Position, Option<Take>)>,
+    wrote: (u64, Option<(Position, Option<Take>)>),
     leads: bool,
     alone: bool,
     /// The highest number taken under no term; later ones are past it ([`Ring::fresh`]) even after
@@ -376,7 +376,7 @@ impl Log {
                 #[cfg(feature = "controller")]
                 writer: None,
                 #[cfg(feature = "controller")]
-                wrote: None,
+                wrote: (0, None),
                 leads: false,
                 alone: false,
                 unnamed: 0,
@@ -497,7 +497,8 @@ impl Log {
     #[cfg(feature = "controller")]
     pub(crate) fn start_turn(&self) {
         let mut ring = self.ring.lock();
-        (ring.writer, ring.wrote) = (Some((thread::current().id(), false)), None);
+        let restarts = ring.restarts;
+        (ring.writer, ring.wrote) = (Some((thread::current().id(), false)), (restarts, None));
     }
 
     #[cfg(feature = "controller")]
@@ -663,7 +664,7 @@ impl Log {
                     at,
                     event: event.clone(),
                 });
-                ring.wrote = Some((at, ring.watched.take_for(at.term).cloned()));
+                ring.wrote.1 = Some((at, ring.watched.take_for(at.term).cloned()));
             }
         }
         self.append(&mut ring, at, event);
@@ -799,6 +800,13 @@ impl Log {
             return Err(LogPositionLost);
         }
         ring.start_after(first);
+        #[cfg(feature = "controller")]
+        if let Some(t) = RESTORE_TAKE.with(|s| match s.borrow().as_ref() {
+            Some((l, t, n)) if std::ptr::eq(*l, self) && *n == at.term => Some(t.clone()),
+            _ => None,
+        }) {
+            ring.watched.note_take(at.term, t);
+        }
         ring.adopting = None;
         self.follow(&mut ring, at);
         self.append(&mut ring, at, Event::Term);
@@ -890,10 +898,17 @@ impl Log {
         if at == ring.restarts && (term == 0 || term >= ring.watched.floor.term) {
             return Some(ring.watched.take_for(term).cloned());
         }
-        let place = Position { seq: seq?, term };
-        ring.wrote
-            .as_ref()
-            .map(|(w, t)| (*w == place).then(|| t.clone()).flatten())
+        let (w, t) = ring.wrote.1.as_ref()?;
+        (*w == Position { seq: seq?, term }).then(|| t.clone())
+    }
+
+    pub(crate) fn note_reply(&self, at: Position) -> Option<Position> {
+        let mut ring = self.ring.lock();
+        if ring.restarts == ring.wrote.0 && (at.term == 0 || at.term >= ring.watched.floor.term) {
+            ring.wrote.1 = Some((at, ring.watched.take_for(at.term).cloned()));
+            return Some(at);
+        }
+        ring.wrote.1.as_ref().map(|(w, _)| *w)
     }
 
     pub(crate) fn retire_lead(&self, term: u64, closed: impl FnOnce() -> bool) -> bool {
