@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import importlib.util
 import json
 import pickle
 import sys
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -283,6 +286,74 @@ def test_invalid_state_free_radix_env_raises_config_error(monkeypatch, default_s
         rust.SglangLauncher().facts(args)
     assert _view(args).max_running_requests is None
     assert not getattr(args, "_smg_start_defaults_decided", False)
+
+
+def test_python_serve_grpc_invalid_state_free_radix_exits_2(monkeypatch, caplog):
+    args = _setup(
+        monkeypatch,
+        disaggregation_mode="decode",
+        disaggregation_decode_enable_radix_cache=True,
+    )
+    monkeypatch.setenv("SMG_SGLANG_SERVICER_IMPL", "python")
+    monkeypatch.setenv("SGLANG_DECODE_STATE_FREE_RADIX", "maybe")
+    published = []
+
+    for name, attrs in (
+        ("grpc", {"aio": SimpleNamespace()}),
+        ("grpc_health", {}),
+        ("grpc_health.v1", {"health_pb2_grpc": SimpleNamespace()}),
+        ("grpc_reflection", {}),
+        ("grpc_reflection.v1alpha", {"reflection": SimpleNamespace()}),
+        ("sglang.srt.configs", {}),
+        ("sglang.srt.configs.model_config", {"ModelConfig": object}),
+        ("sglang.srt.disaggregation", {}),
+        (
+            "sglang.srt.disaggregation.utils",
+            {"FAKE_BOOTSTRAP_HOST": "2.2.2.2", "DisaggregationMode": object},
+        ),
+        ("sglang.srt.managers", {}),
+        ("sglang.srt.managers.disagg_service", {"start_disagg_service": lambda _a=None: None}),
+        ("sglang.srt.runtime_context", {"publish": lambda *_a, **_k: published.append(True)}),
+        ("sglang.srt.server_args", {"PortArgs": object, "ServerArgs": object}),
+        ("sglang.srt.utils", {"kill_process_tree": lambda _p: None}),
+        (
+            "smg_grpc_proto",
+            {
+                "sglang_scheduler_pb2": SimpleNamespace(),
+                "sglang_scheduler_pb2_grpc": SimpleNamespace(),
+            },
+        ),
+        ("smg_grpc_servicer.sglang.health_servicer", {"SGLangHealthServicer": object}),
+        (
+            "smg_grpc_servicer.sglang.request_manager",
+            {"GrpcRequestManager": object, "init_request_tracing": lambda: False},
+        ),
+        (
+            "smg_grpc_servicer.sglang.scheduler_launcher",
+            {
+                "SchedulerStartError": RuntimeError,
+                "launch_scheduler_process_only": lambda **_k: None,
+                "terminate_scheduler_processes": lambda _p: None,
+            },
+        ),
+        ("smg_grpc_servicer.sglang.servicer", {"SGLangSchedulerServicer": object}),
+    ):
+        monkeypatch.setitem(sys.modules, name, _mod(name, **attrs))
+
+    path = Path(__file__).parents[1] / "smg_grpc_servicer" / "sglang" / "server.py"
+    spec = importlib.util.spec_from_file_location("test_sglang_places_cap_server", path)
+    assert spec is not None and spec.loader is not None
+    server_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(server_mod)
+    monkeypatch.setattr(server_mod, "default_kv_events_config", lambda *_a, **_k: None)
+    monkeypatch.setattr(server_mod, "prepare_model_metadata", lambda _a: None)
+    monkeypatch.setattr(server_mod, "resolve_auto_parsers", lambda _a: None)
+
+    with caplog.at_level("ERROR"), pytest.raises(SystemExit) as exc:
+        asyncio.run(server_mod.serve_grpc(args))
+    assert exc.value.code == 2
+    assert "SGLANG_DECODE_STATE_FREE_RADIX" in caplog.text
+    assert not published
 
 
 def test_server_args_without_max_running_requests_field_is_untouched(monkeypatch):
