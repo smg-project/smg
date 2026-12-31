@@ -9,7 +9,8 @@ use bytes::Bytes;
 use engine_zmq_client::{
     codec::{decode_msgpack, dtype::ModelDtype, encode_msgpack, FrameStr},
     mock_engine::{
-        default_ready_response, hello_in_group, wait_for_endpoint, MockEngine, MockEngineOutput,
+        default_ready_response, hello_in_group, wait_for_endpoint, MockEngineInput,
+        MockEngineOutput,
     },
     protocol::{
         handshake::EngineCoreReadyResponse,
@@ -411,9 +412,38 @@ fn cancel_live(
     }
 }
 
+trait RankInput {
+    fn recv_frames(&mut self)
+        -> impl Future<Output = engine_zmq_client::Result<Vec<Bytes>>> + Send;
+}
+
+trait RankOutput {
+    fn send_frames(
+        &mut self,
+        frames: Vec<Bytes>,
+    ) -> impl Future<Output = engine_zmq_client::Result<()>> + Send;
+}
+
+impl RankInput for MockEngineInput {
+    fn recv_frames(
+        &mut self,
+    ) -> impl Future<Output = engine_zmq_client::Result<Vec<Bytes>>> + Send {
+        MockEngineInput::recv_frames(self)
+    }
+}
+
+impl RankOutput for MockEngineOutput {
+    fn send_frames(
+        &mut self,
+        frames: Vec<Bytes>,
+    ) -> impl Future<Output = engine_zmq_client::Result<()>> + Send {
+        MockEngineOutput::send_frames(self, frames)
+    }
+}
+
 async fn push_batch(
     idx: u32,
-    output: &mut MockEngineOutput,
+    output: &mut impl RankOutput,
     counts: &OutputCounts,
     batch: &BatchTokenIDOutSlim,
 ) -> bool {
@@ -492,7 +522,8 @@ pub(crate) fn run_rank_until(
                 }
             },
         };
-        serve_connected(cfg, idx, &name, mock, die_rx, shutdown).await;
+        let (input, output) = mock.split();
+        serve_connected(cfg, idx, &name, input, output, die_rx, shutdown).await;
     })
 }
 
@@ -500,11 +531,11 @@ async fn serve_connected(
     cfg: Arc<Config>,
     idx: u32,
     name: &str,
-    mock: MockEngine,
+    mut input: impl RankInput,
+    mut output: impl RankOutput,
     mut die_rx: watch::Receiver<bool>,
     mut shutdown: Pin<&mut impl Future<Output = ()>>,
 ) {
-    let (mut input, mut output) = mock.split();
     let counts = register_output_counts(name);
     let (out_tx, mut out_rx) = mpsc::channel::<(u64, BatchTokenIDOutSlim)>(OUTPUT_CHANNEL_CAPACITY);
     let (mut stopped, mut next_seq, mut dead, mut closed) = (false, 0u64, false, false);
@@ -522,9 +553,6 @@ async fn serve_connected(
     loop {
         if *die_rx.borrow() {
             dead = true;
-            break;
-        }
-        if stopped && realistic.is_some() && realistic_live.is_empty() {
             break;
         }
         tokio::select! {
@@ -639,13 +667,13 @@ async fn serve_connected(
                     }
                 }
                 None => {
-                    if !realistic_live.is_empty() {
-                        tracing::error!(
-                            "zmq tokenspeed {idx}: realistic engine exited with {} live request(s)",
-                            realistic_live.len()
-                        );
-                        dead = true;
-                    }
+                    // `RealisticRank` keeps the `Engine` handle alive for the whole loop, so
+                    // `pass_rx` closing here is always a premature engine exit.
+                    tracing::error!(
+                        "zmq tokenspeed {idx}: realistic engine exited with {} live request(s)",
+                        realistic_live.len()
+                    );
+                    dead = true;
                     break;
                 }
             },
@@ -665,6 +693,9 @@ async fn serve_connected(
                 if joined.is_none() {
                     break;
                 }
+            }
+            () = std::future::ready(()), if stopped && realistic.is_some() && realistic_live.is_empty() => {
+                break;
             }
         }
     }
@@ -1956,5 +1987,310 @@ mod tests {
                 .expect("stop")
                 .expect("join");
         }
+    }
+
+    struct TestInput(mpsc::UnboundedReceiver<Vec<Bytes>>);
+
+    impl RankInput for TestInput {
+        async fn recv_frames(&mut self) -> engine_zmq_client::Result<Vec<Bytes>> {
+            self.0.recv().await.ok_or_else(|| {
+                Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "test input closed",
+                ))
+            })
+        }
+    }
+
+    type SendHook = Box<dyn FnMut(&[Bytes]) + Send>;
+
+    struct TestOutput {
+        tx: mpsc::UnboundedSender<Vec<Bytes>>,
+        on_send: Option<SendHook>,
+    }
+
+    impl TestOutput {
+        fn new(tx: mpsc::UnboundedSender<Vec<Bytes>>) -> Self {
+            Self { tx, on_send: None }
+        }
+
+        fn with_hook(
+            tx: mpsc::UnboundedSender<Vec<Bytes>>,
+            on_send: impl FnMut(&[Bytes]) + Send + 'static,
+        ) -> Self {
+            Self {
+                tx,
+                on_send: Some(Box::new(on_send)),
+            }
+        }
+    }
+
+    impl RankOutput for TestOutput {
+        async fn send_frames(&mut self, frames: Vec<Bytes>) -> engine_zmq_client::Result<()> {
+            if let Some(hook) = &mut self.on_send {
+                hook(&frames);
+            }
+            self.tx.send(frames).map_err(|_| {
+                Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "test output closed",
+                ))
+            })
+        }
+    }
+
+    fn encode_add_frames(rid: &str, ids: Vec<u32>, max_new: u32) -> Vec<Bytes> {
+        use engine_zmq_client::protocol::{tokenspeed::TokenSpeedProtocol, EngineProtocol};
+        let layout = SlimOutputLayout::default();
+        let (payload, aux) =
+            TokenSpeedProtocol::encode_add(&ts_test_req(rid, ids, max_new), &layout)
+                .expect("encode add");
+        let mut frames = Vec::with_capacity(2 + aux.len());
+        frames.push(TokenSpeedProtocol::add_frame());
+        frames.push(Bytes::from(payload));
+        frames.extend(aux);
+        frames
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn realistic_idle_shutdown_aborts_ready_add_before_exit() {
+        use engine_zmq_client::protocol::{tokenspeed::TokenSpeedProtocol, EngineProtocol};
+
+        let idx = 310u32;
+        let name = format!("zmq:{idx}");
+        let cfg = wire_test_cfg(idx, 4, 64, false);
+        let (die_tx, die_rx) = watch::channel(false);
+        register_live_rank(&name, die_tx);
+
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        in_tx
+            .send(encode_add_frames("idle-late", vec![10, 20, 30, 40, 50], 2))
+            .expect("queue add");
+
+        serve_connected(
+            cfg,
+            idx,
+            &name,
+            TestInput(in_rx),
+            TestOutput::new(out_tx),
+            die_rx,
+            pin!(std::future::ready(())),
+        )
+        .await;
+        drop(in_tx);
+
+        let mut msgs = Vec::new();
+        while let Some(frames) = out_rx.recv().await {
+            msgs.push(frames);
+        }
+        assert_eq!(
+            msgs.len(),
+            1,
+            "idle realistic rank must answer a ready Add with one abort row before exiting"
+        );
+        let layout = SlimOutputLayout::default();
+        let batch = TokenSpeedProtocol::decode_batch(&msgs[0], &layout).expect("decode abort");
+        assert_eq!(batch.outputs.len(), 1);
+        let row = &batch.outputs[0];
+        assert_eq!(row.request_id.as_str(), "idle-late");
+        assert!(row.output_ids.is_empty());
+        assert_eq!(row.finish_reason.as_deref(), Some("abort"));
+        assert_eq!(row.prompt_tokens, 5);
+        assert_eq!(row.completion_tokens, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn realistic_last_finish_aborts_queued_post_stop_add_before_exit() {
+        use engine_zmq_client::protocol::{tokenspeed::TokenSpeedProtocol, EngineProtocol};
+
+        let idx = 311u32;
+        let name = format!("zmq:{idx}");
+        let cfg = wire_test_cfg(idx, 4, 64, false);
+        let (die_tx, die_rx) = watch::channel(false);
+        register_live_rank(&name, die_tx);
+
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        in_tx
+            .send(encode_add_frames("live", vec![1, 2, 3, 4], 2))
+            .expect("queue live");
+
+        let mut stop_tx = Some(stop_tx);
+        let late_in_tx = in_tx.clone();
+        let mut sent_late = false;
+        let output = TestOutput::with_hook(out_tx, move |frames| {
+            let layout = SlimOutputLayout::default();
+            let batch = TokenSpeedProtocol::decode_batch(frames, &layout).expect("decode hook");
+            if let Some(row) = batch
+                .outputs
+                .iter()
+                .find(|o| o.request_id.as_str() == "live")
+            {
+                if row.finish_reason.is_none() {
+                    if let Some(tx) = stop_tx.take() {
+                        let _ = tx.send(());
+                    }
+                } else if !sent_late {
+                    sent_late = true;
+                    let _ = late_in_tx.send(encode_add_frames("post-stop", vec![7, 8, 9], 1));
+                }
+            }
+        });
+
+        serve_connected(
+            cfg,
+            idx,
+            &name,
+            TestInput(in_rx),
+            output,
+            die_rx,
+            pin!(async move {
+                let _ = stop_rx.await;
+            }),
+        )
+        .await;
+        drop(in_tx);
+
+        let layout = SlimOutputLayout::default();
+        let mut live_tokens = 0usize;
+        let mut live_finish_idx = None;
+        let mut post_stop_rows = Vec::new();
+        let mut flat_idx = 0usize;
+        while let Some(frames) = out_rx.recv().await {
+            let batch = TokenSpeedProtocol::decode_batch(&frames, &layout).expect("decode batch");
+            for row in batch.outputs {
+                match row.request_id.as_str() {
+                    "live" => {
+                        live_tokens += row.output_ids.len();
+                        assert_eq!(row.prompt_tokens, 4);
+                        if row.finish_reason.is_some() {
+                            assert_eq!(row.finish_reason.as_deref(), Some("length"));
+                            assert_eq!(row.completion_tokens, 2);
+                            assert!(live_finish_idx.replace(flat_idx).is_none());
+                        }
+                    }
+                    "post-stop" => {
+                        post_stop_rows.push((
+                            flat_idx,
+                            row.output_ids.len(),
+                            row.finish_reason,
+                            row.prompt_tokens,
+                            row.completion_tokens,
+                        ));
+                    }
+                    other => panic!("unexpected request id {other}"),
+                }
+                flat_idx += 1;
+            }
+        }
+        let finish_idx = live_finish_idx.expect("live request must finish before exit");
+        assert_eq!(live_tokens, 2);
+        assert_eq!(
+            post_stop_rows,
+            vec![(finish_idx + 1, 0, Some("abort".to_string()), 3, 0)],
+            "post-stop Add queued as the last live request finishes must get one abort row"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn premature_engine_eof_when_idle_sends_engine_core_dead_sentinel() {
+        let idx = 312u32;
+        let name = format!("zmq:{idx}");
+        let cfg = wire_test_cfg(idx, 4, 64, false);
+        let (die_tx, die_rx) = watch::channel(false);
+        register_live_rank(&name, die_tx);
+
+        let (_in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let shutdown = pin!(std::future::pending::<()>());
+
+        let kill_name = name.clone();
+        tokio::join!(
+            serve_connected(
+                cfg,
+                idx,
+                &name,
+                TestInput(in_rx),
+                TestOutput::new(out_tx),
+                die_rx,
+                shutdown,
+            ),
+            async move {
+                loop {
+                    if let Some(engine) = crate::engine::oracle_only_engines()
+                        .into_iter()
+                        .find(|e| e.name() == kill_name)
+                    {
+                        engine.stop_for_test();
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }
+        );
+
+        let mut msgs = Vec::new();
+        while let Some(frames) = out_rx.recv().await {
+            msgs.push(frames);
+        }
+        assert_eq!(
+            msgs,
+            vec![vec![Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)]],
+            "premature engine EOF while idle must still emit ENGINE_CORE_DEAD"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn premature_engine_eof_when_stopped_and_drained_sends_engine_core_dead_sentinel() {
+        let idx = 313u32;
+        let name = format!("zmq:{idx}");
+        let cfg = wire_test_cfg(idx, 4, 64, false);
+        let (die_tx, die_rx) = watch::channel(false);
+        register_live_rank(&name, die_tx);
+
+        let (_in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+
+        // Stop the engine task and wait for its command channel to drop before resolving
+        // `shutdown`: iteration 1 takes `shutdown` (`stopped = true`), and iteration 2 sees
+        // `pass_rx` already closed ahead of the drained-rank exit branch.
+        let kill_name = name.clone();
+        let shutdown = pin!(async move {
+            let engine = loop {
+                if let Some(e) = crate::engine::oracle_only_engines()
+                    .into_iter()
+                    .find(|e| e.name() == kill_name)
+                {
+                    break e;
+                }
+                tokio::task::yield_now().await;
+            };
+            engine.stop_for_test();
+            // FIFO behind `StopForTest`: returns `false` once `Engine::run` exits and drops `pass_tx`.
+            assert!(!engine.reset_prefix_cache(false).await);
+        });
+
+        serve_connected(
+            cfg,
+            idx,
+            &name,
+            TestInput(in_rx),
+            TestOutput::new(out_tx),
+            die_rx,
+            shutdown,
+        )
+        .await;
+
+        let mut msgs = Vec::new();
+        while let Some(frames) = out_rx.recv().await {
+            msgs.push(frames);
+        }
+        assert_eq!(
+            msgs,
+            vec![vec![Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)]],
+            "premature engine EOF on a stopped, drained rank must still emit ENGINE_CORE_DEAD"
+        );
     }
 }

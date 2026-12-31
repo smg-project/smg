@@ -442,8 +442,10 @@ active-page counts) so `TokenSpeedProtocol::decode_batch` reports no load
 
 In `--engine realistic` mode, each rank runs a mock `Engine` for real
 prefill/decode timing, prefix caching (`cached_tokens`), and `--max-running`
-admission/queueing, and emits **one `BatchTokenIDOutSlim` message per scheduler
-pass** with one row per active request of that pass. Following TokenSpeed
+admission/queueing, and emits **at most one `BatchTokenIDOutSlim` message per
+scheduler pass**, with a row for each live request that has a token or a finish
+in that pass; a pass in which no live request has either (such as a prefill pass
+that does not finish its prompt) sends no message. Following TokenSpeed
 `v0.1.1` (`generation_output_processor.py:1252-1277, 1314-1324`), a finishing
 request's final token and finish reason travel together in one row (and
 `max_new_tokens = 0` emits one empty-id row with `"length"`). The only finish
