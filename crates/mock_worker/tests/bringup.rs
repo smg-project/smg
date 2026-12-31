@@ -1536,7 +1536,7 @@ fn child_port_helper_whole_http_reader_and_owner_decision() -> anyhow::Result<()
     );
 
     // Overall deadline checked between two reads: read 1 waits past `end` and returns our model
-    // id; the top-of-loop deadline check must stop before read 2 (which would return EOF).
+    // id; the top-of-loop deadline check must stop before read 2 (`after-deadline`, then EOF).
     let mut drip_outcome = None;
     let mut drip_stalls = Vec::new();
     for _ in 0..5 {
