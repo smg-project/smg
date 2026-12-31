@@ -102,9 +102,10 @@ Two modes:
   validation check and is then answered with 0 tokens (`length`), whereas vLLM
   `v0.35.0`'s `CompletionRequest` (`vllm/entrypoints/openai/completion/protocol.py:68`,
   `completion/serving.py:243`) has no `max_completion_tokens` field and ignores
-  it as an extra field, and a `/v1/chat/completions` request carrying
-  `max_new_tokens: 0` (top-level or under `sampling_params`) likewise passes
-  validation and is answered with 0 tokens (`length`)), and scripted answers read
+  it as an extra field; likewise, a `/v1/chat/completions` request whose limit
+  the reader takes from `max_new_tokens: 0` (top-level or under
+  `sampling_params`) passes validation and is answered with 0 tokens
+  (`length`)), and scripted answers read
   the count of choices from `n` on `/v1/chat/completions` and `/v1/completions`
   and from `sampling_params.n` on `/generate` (0 counts as 1; canned and
   realistic answers always return one choice)

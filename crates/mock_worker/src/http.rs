@@ -4035,9 +4035,32 @@ mod tests {
                 Some(3),
             ),
             (json!({"max_new_tokens": 0}), StatusCode::OK, None, Some(0)),
+            (
+                json!({"sampling_params": {"max_new_tokens": 0}}),
+                StatusCode::OK,
+                None,
+                Some(0),
+            ),
+            (
+                json!({"max_tokens": 5, "max_new_tokens": 0}),
+                StatusCode::OK,
+                None,
+                Some(5),
+            ),
+            (
+                json!({"max_new_tokens": 5, "sampling_params": {"max_new_tokens": 0}}),
+                StatusCode::OK,
+                None,
+                Some(5),
+            ),
         ];
 
+        let stated_zero_rows = [
+            json!({"max_new_tokens": 0}),
+            json!({"sampling_params": {"max_new_tokens": 0}}),
+        ];
         let mut expected_hits = 0u64;
+        let mut stated_zero_seen = 0usize;
         for (extra, want_status, want_err_n, want_tokens) in table {
             let mut body = json!({
                 "model": "m",
@@ -4075,15 +4098,20 @@ mod tests {
                 let served = payload["usage"]["completion_tokens"]
                     .as_u64()
                     .expect("completion_tokens");
-                if extra == &json!({"max_new_tokens": 0}) {
+                if stated_zero_rows.contains(extra) {
                     assert_eq!(
                         served, 0,
-                        "stated route-blind limit-reader limit on chat: max_new_tokens=0 passes validation and serves 0 tokens until extract_max_tokens becomes route-aware: payload={payload}"
+                        "stated route-blind limit-reader limit on chat: row={extra} passes validation and serves 0 tokens until extract_max_tokens becomes route-aware: payload={payload}"
                     );
+                    assert_eq!(
+                        payload["choices"][0]["finish_reason"], "length",
+                        "stated route-blind limit-reader limit on chat must finish with length: row={extra} payload={payload}"
+                    );
+                    stated_zero_seen += 1;
                 } else {
                     assert!(
                         served >= 1,
-                        "no served row (except stated max_new_tokens=0 limit) may have 0 tokens: row={extra} payload={payload}"
+                        "no served row (except stated max_new_tokens=0 rows) may have 0 tokens: row={extra} payload={payload}"
                     );
                 }
                 assert_eq!(Some(served), *want_tokens, "row={extra} payload={payload}");
@@ -4095,6 +4123,11 @@ mod tests {
                 "row={extra}"
             );
         }
+        assert_eq!(
+            stated_zero_seen,
+            stated_zero_rows.len(),
+            "every stated zero-token exception row must run"
+        );
     }
 
     #[tokio::test]
