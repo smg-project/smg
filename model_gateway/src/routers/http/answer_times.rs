@@ -10,7 +10,7 @@ use serde::{
     de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor},
     Deserialize,
 };
-use serde_json::Value;
+use serde_json::{value::RawValue, Value};
 
 use crate::routers::common::sse::SseDecoder;
 
@@ -105,14 +105,12 @@ pub(crate) fn states_failure(answer: &[u8]) -> bool {
         .unwrap_or(true)
 }
 
-/// Streamed JSON structure shapes for `states_failure` without materializing objects or arrays.
+/// Streamed JSON structure shapes for `states_failure`; `bool` means "states a failure".
 #[derive(Clone, Copy)]
 enum Shape {
     Top,
     Object,
     Seq,
-    OptObject,
-    OptSeq,
 }
 
 impl<'de> DeserializeSeed<'de> for Shape {
@@ -122,7 +120,6 @@ impl<'de> DeserializeSeed<'de> for Shape {
             Self::Top => d.deserialize_any(self),
             Self::Object => d.deserialize_map(self),
             Self::Seq => d.deserialize_seq(self),
-            Self::OptObject | Self::OptSeq => d.deserialize_option(self),
         }
     }
 }
@@ -131,16 +128,6 @@ impl<'de> Visitor<'de> for Shape {
     type Value = bool;
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a JSON object or array of objects")
-    }
-    fn visit_none<E>(self) -> Result<bool, E> {
-        Ok(false)
-    }
-    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<bool, D::Error> {
-        match self {
-            Self::OptObject => Self::Object.deserialize(d),
-            Self::OptSeq => Self::Seq.deserialize(d),
-            _ => Err(de::Error::custom("unexpected option")),
-        }
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
         let mut failed = false;
@@ -159,33 +146,34 @@ impl<'de> Visitor<'de> for Shape {
             seen |= 1 << bit;
             Ok(())
         };
-        while let Some(key) = map.next_key::<SaidKey>()? {
+        while let Some(key) = map.next_key::<Key>()? {
             match key {
-                SaidKey::Error => {
+                Key::Error => {
                     mark(0, "error")?;
-                    failed |= map.next_value_seed(ValueKind::Holds)?;
+                    let raw = map.next_value::<&'de RawValue>()?;
+                    failed |= !is_empty_error(raw.get());
                 }
-                SaidKey::Object => {
+                Key::Object => {
                     mark(1, "object")?;
-                    failed |= map.next_value_seed(ValueKind::IsError)?;
+                    failed |= map.next_value_seed(Check::IsError)?;
                 }
-                SaidKey::Type => {
+                Key::Type => {
                     mark(2, "type")?;
-                    failed |= map.next_value_seed(ValueKind::IsError)?;
+                    failed |= map.next_value_seed(Check::IsError)?;
                 }
-                SaidKey::FinishReason => {
+                Key::FinishReason => {
                     mark(3, "finish_reason")?;
-                    failed |= map.next_value_seed(ValueKind::FailReason)?;
+                    failed |= map.next_value_seed(Check::FailReason)?;
                 }
-                SaidKey::MetaInfo => {
+                Key::MetaInfo => {
                     mark(4, "meta_info")?;
-                    failed |= map.next_value_seed(Self::OptObject)?;
+                    failed |= map.next_value_seed(Opt(Self::Object))?;
                 }
-                SaidKey::Choices => {
+                Key::Choices => {
                     mark(5, "choices")?;
-                    failed |= map.next_value_seed(Self::OptSeq)?;
+                    failed |= map.next_value_seed(Opt(Self::Seq))?;
                 }
-                SaidKey::Other => {
+                Key::Other => {
                     map.next_value::<IgnoredAny>()?;
                 }
             }
@@ -194,7 +182,42 @@ impl<'de> Visitor<'de> for Shape {
     }
 }
 
-enum SaidKey {
+/// Optional wrapper around `Shape` that accepts JSON `null` as `false`.
+#[derive(Clone, Copy)]
+struct Opt(Shape);
+
+impl<'de> DeserializeSeed<'de> for Opt {
+    type Value = bool;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<bool, D::Error> {
+        d.deserialize_option(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Opt {
+    type Value = bool;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("null or a JSON object or array")
+    }
+    fn visit_none<E>(self) -> Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<bool, D::Error> {
+        self.0.deserialize(d)
+    }
+}
+
+/// The three falsy `error` values (`null`, `""`, empty array) are unconditionally valid JSON.
+fn is_empty_error(raw: &str) -> bool {
+    raw == "null"
+        || raw == "\"\""
+        || raw
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .is_some_and(|s| s.trim_matches([' ', '\t', '\r', '\n']).is_empty())
+}
+
+/// Classifies JSON object keys inspected by `states_failure` without allocating.
+enum Key {
     Error,
     Object,
     Type,
@@ -204,23 +227,23 @@ enum SaidKey {
     Other,
 }
 
-impl<'de> Deserialize<'de> for SaidKey {
+impl<'de> Deserialize<'de> for Key {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct V;
         impl Visitor<'_> for V {
-            type Value = SaidKey;
+            type Value = Key;
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("a JSON object key")
             }
             fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
                 Ok(match v {
-                    "error" => SaidKey::Error,
-                    "object" => SaidKey::Object,
-                    "type" => SaidKey::Type,
-                    "finish_reason" => SaidKey::FinishReason,
-                    "meta_info" => SaidKey::MetaInfo,
-                    "choices" => SaidKey::Choices,
-                    _ => SaidKey::Other,
+                    "error" => Key::Error,
+                    "object" => Key::Object,
+                    "type" => Key::Type,
+                    "finish_reason" => Key::FinishReason,
+                    "meta_info" => Key::MetaInfo,
+                    "choices" => Key::Choices,
+                    _ => Key::Other,
                 })
             }
         }
@@ -228,22 +251,23 @@ impl<'de> Deserialize<'de> for SaidKey {
     }
 }
 
+/// Checks applied to a streamed JSON value without materializing it; `bool` means "states a failure".
 #[derive(Clone, Copy)]
-enum ValueKind {
-    Holds,
+enum Check {
     IsError,
     FailReason,
-    FailReasonStr,
+    ReasonType,
+    Skip,
 }
 
-impl<'de> DeserializeSeed<'de> for ValueKind {
+impl<'de> DeserializeSeed<'de> for Check {
     type Value = bool;
     fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<bool, D::Error> {
         d.deserialize_any(self)
     }
 }
 
-impl<'de> Visitor<'de> for ValueKind {
+impl<'de> Visitor<'de> for Check {
     type Value = bool;
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a JSON value")
@@ -252,43 +276,38 @@ impl<'de> Visitor<'de> for ValueKind {
         Ok(false)
     }
     fn visit_bool<E>(self, _: bool) -> Result<bool, E> {
-        Ok(matches!(self, Self::Holds))
+        Ok(false)
     }
     fn visit_i64<E>(self, _: i64) -> Result<bool, E> {
-        Ok(matches!(self, Self::Holds))
+        Ok(false)
     }
     fn visit_u64<E>(self, _: u64) -> Result<bool, E> {
-        Ok(matches!(self, Self::Holds))
+        Ok(false)
     }
     fn visit_f64<E>(self, _: f64) -> Result<bool, E> {
-        Ok(matches!(self, Self::Holds))
+        Ok(false)
     }
     fn visit_str<E>(self, v: &str) -> Result<bool, E> {
         Ok(match self {
-            Self::Holds => !v.is_empty(),
             Self::IsError => v == "error",
-            Self::FailReason | Self::FailReasonStr => matches!(v, "error" | "abort" | "failed"),
+            Self::FailReason | Self::ReasonType => matches!(v, "error" | "abort" | "failed"),
+            Self::Skip => false,
         })
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
-        let first = seq.next_element::<IgnoredAny>()?.is_some();
-        while seq.next_element::<IgnoredAny>()?.is_some() {}
-        Ok(matches!(self, Self::Holds) && first)
+        while seq.next_element_seed(Self::Skip)?.is_some() {}
+        Ok(false)
     }
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
-        if matches!(self, Self::FailReason) {
-            let mut failed = false;
-            while let Some(key) = map.next_key::<SaidKey>()? {
-                if matches!(key, SaidKey::Type) {
-                    failed = map.next_value_seed(Self::FailReasonStr)?;
-                } else {
-                    map.next_value::<IgnoredAny>()?;
-                }
+        let mut failed = false;
+        while let Some(key) = map.next_key::<Key>()? {
+            if matches!((self, key), (Self::FailReason, Key::Type)) {
+                failed = map.next_value_seed(Self::ReasonType)?;
+            } else {
+                map.next_value_seed(Self::Skip)?;
             }
-            return Ok(failed);
         }
-        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-        Ok(matches!(self, Self::Holds))
+        Ok(failed)
     }
 }
 

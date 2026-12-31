@@ -257,7 +257,7 @@ fn an_answer_nobody_read_has_its_whole_time_alone() {
     }
 }
 
-/// Previous materializing `states_failure` kept here as the parity oracle.
+/// Materializing reference parse that `states_failure` must agree with.
 fn reference_states_failure(answer: &[u8]) -> bool {
     use memchr::memmem;
     use serde::Deserialize;
@@ -328,7 +328,8 @@ fn states_failure_matches_reference_across_corpus() {
         "{\"meta_info\":".repeat(200),
         "}".repeat(200)
     );
-    let long_ok_val = format!(r#"{{"text":"{long} \"error\"","finish_reason":"stop"}}"#);
+    let deep_arr = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    let long_ok_val = format!(r#"{{"text":"{long}","note":"error","finish_reason":"stop"}}"#);
     let long_err_val = format!(r#"{{"error":"{long}"}}"#);
     let long_key = format!(r#"{{"{long}":"error","finish_reason":"stop"}}"#);
     let long_obj = format!(r#"{{"object":"{long}","text":"error"}}"#);
@@ -420,6 +421,37 @@ fn states_failure_matches_reference_across_corpus() {
         r#"{"finish_reason":{"type":[]},"text":"error"}"#,
         r#"{"finish_reason":{"type":{}},"text":"error"}"#,
         r#"{"finish_reason":{"type":null},"text":"error"}"#,
+        r#"{"object":{"type":"error"},"text":"x"}"#,
+        r#"{"type":{"type":"error"}}"#,
+        r#"{"finish_reason":{"type":{"type":"abort"}}}"#,
+        r#"{"choices":[{"delta":{"content":"error"},"finish_reason":null}]}"#,
+        r#"{"message":{"type":"error","error":"x"},"text":"abort"}"#,
+        // Error field whitespace empty array
+        r#"{"error":[  
+	 ]}"#,
+        // Out-of-range numbers, bad escapes, lone surrogates, and duplicate keys across skip sites
+        r#"{"error":null,"finish_reason":{"type":"stop","detail":1e400}}"#,
+        r#"{"finish_reason":{"message":1e400},"text":"error"}"#,
+        r#"{"finish_reason":[1e400],"text":"error"}"#,
+        r#"{"finish_reason":{"type":[1e400]},"text":"error"}"#,
+        r#"{"object":[1e400],"text":"error"}"#,
+        r#"{"object":{"k":1e400},"text":"error"}"#,
+        r#"{"type":[1e400],"text":"error"}"#,
+        r#"{"type":{"k":1e400},"text":"error"}"#,
+        r#"{"error":1e400}"#,
+        r#"{"error":[1e400]}"#,
+        r#"{"other":1e400,"text":"error"}"#,
+        r#"{"finish_reason":{"type":"stop","detail":"\ud800"},"text":"error"}"#,
+        r#"{"finish_reason":{"type":"\x"},"text":"error"}"#,
+        r#"{"object":["\ud800"],"text":"error"}"#,
+        r#"{"object":{"\ud800":1},"text":"error"}"#,
+        r#"{"type":"\ud800","text":"error"}"#,
+        r#"{"error":"\ud800"}"#,
+        r#"{"other":"\ud800","text":"error"}"#,
+        r#"{"other":"\x","text":"error"}"#,
+        r#"{"object":{"k":1,"k":2},"text":"error"}"#,
+        r#"{"type":{"k":1,"k":2},"text":"error"}"#,
+        r#"{"finish_reason":{"type":{"k":1,"k":2}},"text":"error"}"#,
         // Malformed / wrong-shape marked bodies (must fail closed)
         r#""error""#,
         r#"["error"]"#,
@@ -448,21 +480,36 @@ fn states_failure_matches_reference_across_corpus() {
         deep_ok_choices,
         deep_fail_choices,
         too_deep,
+        format!(r#"{{"type":{deep_arr},"text":"error"}}"#),
+        format!(r#"{{"object":{deep_arr},"text":"error"}}"#),
+        format!(r#"{{"finish_reason":{{"detail":{deep_arr}}},"text":"error"}}"#),
+        format!(r#"{{"error":{deep_arr}}}"#),
+        format!(r#"{{"other":{deep_arr},"text":"error"}}"#),
         long_ok_val,
         long_err_val,
         long_key,
         long_obj,
         long_reason,
     ]);
-    // Every cut point across a marked nested body.
-    for cut in [1, 5, 12, 24, 35, 48, 60, cut_source.len() - 1] {
+    // Every cut point across a marked nested ASCII body.
+    for cut in 1..cut_source.len() {
         cases.push(cut_source[..cut].to_owned());
     }
 
-    for (idx, body) in cases.iter().enumerate() {
-        let got = states_failure(body.as_bytes());
-        let expected = reference_states_failure(body.as_bytes());
-        let preview = &body[..body.len().min(120)];
+    let mut byte_cases: Vec<Vec<u8>> = cases.into_iter().map(String::into_bytes).collect();
+    // Invalid UTF-8 bytes inside skipped and checked string values across each site.
+    byte_cases.extend([
+        b"{\"object\":[\"\xff\"],\"text\":\"error\"}".to_vec(),
+        b"{\"type\":{\"k\":\"\xff\"},\"text\":\"error\"}".to_vec(),
+        b"{\"finish_reason\":{\"type\":\"stop\",\"detail\":\"\xff\"},\"text\":\"error\"}".to_vec(),
+        b"{\"error\":\"\xff\"}".to_vec(),
+        b"{\"other\":\"\xff\",\"text\":\"error\"}".to_vec(),
+    ]);
+
+    for (idx, body) in byte_cases.iter().enumerate() {
+        let got = states_failure(body);
+        let expected = reference_states_failure(body);
+        let preview = String::from_utf8_lossy(&body[..body.len().min(120)]);
         assert_eq!(
             got,
             expected,
@@ -471,12 +518,18 @@ fn states_failure_matches_reference_across_corpus() {
         );
     }
 
-    // Documented disagreements where `#[derive(Deserialize)]` on the old struct accepted a JSON
-    // array as positional struct fields; the streaming check requires a JSON object and fails closed.
+    // Shapes where the streaming check intentionally fails closed while the reference returns false:
+    // positional arrays accepted as tuple fields by `#[derive(Deserialize)]`, and an object carrying
+    // `serde_json`'s private `RawValue` sentinel token that `Value` re-parses as `null`.
     for body in [
         r#"[{"text":"error"},[]]"#,
         r#"{"meta_info":[],"text":"error"}"#,
         r#"{"choices":[[]],"text":"error"}"#,
+        r#"[null,"abort"]"#,
+        r#"["","abort"]"#,
+        r#"[[],"abort"]"#,
+        r#"{"meta_info":[null,"abort"]}"#,
+        r#"{"error":{"$serde_json::private::RawValue":"null"}}"#,
     ] {
         assert!(!reference_states_failure(body.as_bytes()), "{body}");
         assert!(states_failure(body.as_bytes()), "{body}");
@@ -492,17 +545,17 @@ fn states_failure_matches_reference_across_corpus() {
 fn states_failure_checks_large_batches_and_error_values_within_fixed_allocation() {
     use crate::routers::grpc::testing::bytes_allocated_during;
 
-    let mut batch_fail = String::with_capacity(61_000);
+    let mut batch_fail = String::with_capacity(280_000);
     batch_fail.push_str(r#"[{"error":"x"}"#);
     for _ in 0..20_000 {
-        batch_fail.push_str(",{}");
+        batch_fail.push_str(r#",{"index":0}"#);
     }
     batch_fail.push(']');
 
-    let mut batch_ok = String::with_capacity(61_000);
+    let mut batch_ok = String::with_capacity(280_000);
     batch_ok.push_str(r#"[{"choices":[{"text":"error","finish_reason":"stop"}]}"#);
     for _ in 0..20_000 {
-        batch_ok.push_str(",{}");
+        batch_ok.push_str(r#",{"index":0}"#);
     }
     batch_ok.push(']');
 
@@ -522,15 +575,16 @@ fn states_failure_checks_large_batches_and_error_values_within_fixed_allocation(
     big_error_object.push_str("}}");
 
     let big_error_string = format!(r#"{{"error":"{}"}}"#, "a".repeat(128 << 10));
+    let big_escaped_error_string = format!(r#"{{"error":"\n{}"}}"#, "a".repeat(128 << 10));
 
-    let mut big_choices = String::with_capacity(65_000);
+    let mut big_choices = String::with_capacity(280_000);
     big_choices.push_str(r#"{"choices":[{"finish_reason":"abort"}"#);
     for _ in 0..20_000 {
-        big_choices.push_str(",{}");
+        big_choices.push_str(r#",{"index":0}"#);
     }
     big_choices.push_str("]}");
 
-    // Sanity check: the old materializing implementation allocates multi-MiB on these inputs.
+    // Verify the materializing reference allocates heavily on batches, arrays, and escaped strings.
     assert!(
         bytes_allocated_during(|| assert!(reference_states_failure(batch_fail.as_bytes())))
             > (1 << 20),
@@ -541,24 +595,33 @@ fn states_failure_checks_large_batches_and_error_values_within_fixed_allocation(
             > (1 << 20),
         "reference must allocate >1 MiB on 50k error array"
     );
+    assert!(
+        bytes_allocated_during(|| {
+            assert!(reference_states_failure(
+                big_escaped_error_string.as_bytes()
+            ));
+        }) > (128 << 10),
+        "reference must allocate >128 KiB on escaped error string"
+    );
 
-    const LIMIT: u64 = 4096;
     for (name, body, expected) in [
         ("20k_fail_batch", batch_fail.as_bytes(), true),
         ("20k_ok_batch", batch_ok.as_bytes(), false),
         ("50k_error_array", big_error_array.as_bytes(), true),
         ("10k_error_object", big_error_object.as_bytes(), true),
         ("128k_error_string", big_error_string.as_bytes(), true),
+        (
+            "128k_escaped_error_string",
+            big_escaped_error_string.as_bytes(),
+            true,
+        ),
         ("20k_choices", big_choices.as_bytes(), true),
     ] {
-        // Warm once so thread-local allocator state is steady, then measure the steady call.
+        // Warm once so thread-local allocator state is steady, then assert zero heap allocation.
         assert_eq!(states_failure(body), expected, "{name}");
         let allocated = bytes_allocated_during(|| {
             assert_eq!(states_failure(body), expected, "{name}");
         });
-        assert!(
-            allocated <= LIMIT,
-            "{name}: states_failure allocated {allocated} B (limit {LIMIT} B)"
-        );
+        assert_eq!(allocated, 0, "{name}: bytes states_failure allocated");
     }
 }
