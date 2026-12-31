@@ -479,9 +479,12 @@ fn non_dispatched_and_unknown_methods_match_raw_pycompat() {
 
 #[test]
 fn owned_map_inline_and_boxed_lookup_order_prefix_and_duplicates() {
-    assert_eq!(size_of::<Value>(), 24);
-    assert_eq!(size_of::<OwnedMap>(), 16);
-    assert_eq!(size_of::<OwnedMap<[(Value, Value); 2]>>(), 96);
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(size_of::<Value>(), 24);
+        assert_eq!(size_of::<OwnedMap>(), 16);
+        assert_eq!(size_of::<OwnedMap<[(Value, Value); 2]>>(), 96);
+    }
     assert_eq!(OWNED_MAP_LINEAR_MAX, 16);
 
     // 1. Representation boundary, hit/miss on every slot, and insertion order for 0..=4, 16, 17.

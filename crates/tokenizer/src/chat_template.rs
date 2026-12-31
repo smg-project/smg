@@ -5848,6 +5848,7 @@ pub(crate) enum WideOwnedMessage {
     Hashed,
 }
 
+/// Keys of 4..=16 bytes compare as fixed 4- and 8-byte windows: inline loads, no `bcmp` call.
 #[inline(always)]
 fn str_eq_short(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());

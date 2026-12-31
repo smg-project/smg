@@ -873,9 +873,7 @@ fn renders_of(tokenizer: &dyn Tokenizer) -> (usize, usize) {
 /// The render of an OpenAI-format template wraps every string content as a
 /// one-item part list first. On a borrowed slice that is a copy of every
 /// message; on a vector the caller hands over it happens in place, the
-/// prompt the same. Today: 166 calls against 91 for the seven messages of
-/// a two-turn tool conversation, after a warm-up render; a copy added to
-/// either path moves its count.
+/// prompt the same (a copy added to either path moves its pinned count).
 #[test]
 fn an_owned_render_of_an_openai_format_template_wraps_in_place_and_copies_no_message() {
     let (_dir, tokenizer) = parts_template_tokenizer();
@@ -896,9 +894,7 @@ fn an_owned_render_of_an_openai_format_template_wraps_in_place_and_copies_no_mes
 /// A borrowed slice is converted whole into maps of the template engine,
 /// every field of every message; a vector the caller hands over goes to the
 /// template as it stands, each message an object that owns its JSON and
-/// converts a field when the template reads it. Today: 58 calls against 47 for
-/// the seven messages of a two-turn tool conversation, after a warm-up
-/// render.
+/// converts a field when the template reads it.
 #[test]
 fn an_owned_render_of_a_string_format_template_converts_only_the_fields_read() {
     let (_dir, tokenizer) = tokenizer_of_template(STRING_TEMPLATE);
@@ -917,7 +913,6 @@ fn an_owned_render_of_a_string_format_template_converts_only_the_fields_read() {
 
 /// The gateway renders through the cached wrapper, whose owned entry must
 /// reach the renderer's for the in-place wrap to hold on the serving path.
-/// Today: 166 calls against 91 through the wrapper, as through the renderer.
 #[test]
 fn the_cached_wrappers_owned_render_wraps_in_place_as_the_renderers_does() {
     let (_dir, tokenizer) = parts_template_tokenizer();
@@ -1130,8 +1125,7 @@ fn a_tool_schema_reference_allocates_the_same_for_a_definition_of_any_size() {
 }
 
 /// Owned Tiktoken rendering wraps parts in place and stores two-field slots inline without reading
-/// unused fields. Today: 472 borrowed against 351 owned/unmarked `_and_controls` on parts, and 92
-/// against 71 on string format.
+/// unused fields.
 #[test]
 fn tiktoken_owned_parts_render_skips_message_clone() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2553,7 +2547,7 @@ fn deepseek_v41_tokenizer_entry_skips_message_clone() {
 }
 
 /// Marked parts-format Jinja `HuggingFaceTokenizer` forwards owned messages so part wrapping
-/// mutates in place. Today: 475 calls borrowed against 354 owned on 20 turns.
+/// mutates in place.
 #[test]
 fn marked_jinja_owned_entry_skips_message_clone() {
     use llm_tokenizer::traits::PromptEncoding;
