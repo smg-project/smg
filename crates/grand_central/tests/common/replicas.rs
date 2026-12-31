@@ -463,8 +463,8 @@ impl Replica {
                 .into_inner();
         let mut hello = Hello::default();
         hello.gateway_id = gateway.to_owned();
-        hello.protocol_min = 2;
-        hello.protocol_max = 2;
+        hello.protocol_min = 3;
+        hello.protocol_max = 3;
         frames
             .send({
                 let mut built = GatewayFrame::default();

@@ -91,41 +91,34 @@ fn learned(sizes: &DashMap<String, KvBlockSize>) -> Option<usize> {
 #[test]
 fn a_partial_entry_never_sets_the_block_size_below_the_full_block() {
     let sizes: DashMap<String, KvBlockSize> = DashMap::new();
-    let mut groups = index_sink::LearnedGroups::default();
-    KvEventMonitor::learn_block_size(
-        &sizes,
-        "m",
-        &stored_batch(&[(1, 64), (2, 128)]),
-        &mut groups,
-    );
+    KvEventMonitor::learn_block_size(&sizes, "m", &stored_batch(&[(1, 64), (2, 128)]));
     assert_eq!(learned(&sizes), Some(128));
-    KvEventMonitor::learn_block_size(&sizes, "m", &stored_batch(&[(3, 64)]), &mut groups);
+    KvEventMonitor::learn_block_size(&sizes, "m", &stored_batch(&[(3, 64)]));
     assert_eq!(learned(&sizes), Some(128));
-    KvEventMonitor::learn_block_size(&sizes, "m", &stored_batch(&[(4, 256)]), &mut groups);
+    KvEventMonitor::learn_block_size(&sizes, "m", &stored_batch(&[(4, 256)]));
     assert_eq!(learned(&sizes), Some(256));
 }
 
 #[test]
 fn the_first_stored_block_replaces_a_provisional_seed() {
     let sizes: DashMap<String, KvBlockSize> = DashMap::new();
-    let mut groups = index_sink::LearnedGroups::default();
     sizes.insert(
         "m".to_string(),
         KvBlockSize {
             tokens: 1152,
-            source: BlockSizeSource::Seed,
+            from_events: false,
         },
     );
-    KvEventMonitor::learn_block_size(&sizes, "m", &stored_batch(&[(1, 128)]), &mut groups);
+    KvEventMonitor::learn_block_size(&sizes, "m", &stored_batch(&[(1, 128)]));
     assert_eq!(
         sizes.get("m").map(|size| *size),
         Some(KvBlockSize {
             tokens: 128,
-            source: BlockSizeSource::Main,
+            from_events: true,
         })
     );
-    KvEventMonitor::learn_block_size(&sizes, "m", &stored_batch(&[(2, 0)]), &mut groups);
-    KvEventMonitor::learn_block_size(&sizes, "m", &KvEventBatch::default(), &mut groups);
+    KvEventMonitor::learn_block_size(&sizes, "m", &stored_batch(&[(2, 0)]));
+    KvEventMonitor::learn_block_size(&sizes, "m", &KvEventBatch::default());
     assert_eq!(learned(&sizes), Some(128));
 }
 

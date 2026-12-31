@@ -1,5 +1,5 @@
 use std::{
-    collections::{hash_map::Entry, HashMap, HashSet},
+    collections::{hash_map::Entry, HashMap},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, OnceLock,
@@ -11,7 +11,7 @@ use kv_index::WorkerIdExhausted;
 use parking_lot::Mutex;
 use rustc_hash::FxBuildHasher;
 use smg_grand_central::engine::{CacheIndex, PeerGroup};
-use smg_grpc_client::common_proto::{kv_cache_event, KvCacheEvent, KvEventBatch};
+use smg_grpc_client::common_proto::{kv_cache_event, KvBlocksStored, KvEventBatch};
 use smg_worker::{
     identity::{basic::Worker, endpoint::Endpoint},
     kv_events::{
@@ -29,7 +29,7 @@ use tracing::{debug, error, info, warn};
 use super::{
     admission::{self, RankTarget, WorkerStreamState},
     port::{BatchFacts, BatchOutcome, KvCursor, KvEventSink, ResyncReason, ResyncWatch},
-    BlockSizeSource, KvBlockSize, KvEventMonitor,
+    KvBlockSize, KvEventMonitor,
 };
 use crate::kv_events::index_backend::{KvIndex, WorkerBlocks};
 
@@ -50,9 +50,8 @@ struct Row {
     engine_key: Option<String>,
     model_id: String,
     state: Mutex<WorkerStreamState>,
-    groups_shown: Mutex<HashMap<i32, LearnedGroups>>,
     /// Held by `removed_count` from before it sets `state.removed` until its targets are purged, so
-    /// a caller that sees `removed` waits here for the purge. Lock order: `purge`, `state`, `groups_shown`, `block_sizes`.
+    /// a caller that sees `removed` waits here for the purge. Lock order: `purge`, then `state`.
     purge: Mutex<()>,
     refused_members: Mutex<Vec<String>>,
     resync_tx: watch::Sender<u64>,
@@ -174,63 +173,17 @@ impl Drop for OpenRow {
     }
 }
 
-#[derive(Default)]
-pub(super) struct LearnedGroups {
-    shown: GroupsShown,
-    main_groups: HashSet<u32>,
-}
-
-impl LearnedGroups {
-    fn for_each_store(
-        &mut self,
-        events: &[KvCacheEvent],
-        mut visit: impl FnMut(BlockSizeSource, usize),
-    ) {
-        let _ = self.shown.show_batch(events);
-        for event in events {
-            let Some(kv_cache_event::Data::Stored(stored)) = &event.data else {
-                continue;
-            };
-            let has_tokens = tokenful(stored);
-            let admission = self.shown.admit(
-                stored.kv_cache_spec_kind.as_deref(),
-                stored.group_idx,
-                has_tokens,
-                stored.locality,
-                stored.ownership.as_deref(),
-            );
-            if matches!(admission, Admission::Main) && stored.kv_cache_spec_kind.is_some() {
-                if let Some(group) = stored.group_idx {
-                    self.main_groups.insert(group);
-                }
-            }
-            if !has_tokens || stored_tier(stored).is_none() {
-                continue;
-            }
-            let source = match admission {
-                Admission::Main => {
-                    if stored
-                        .group_idx
-                        .is_none_or(|group| self.main_groups.contains(&group))
-                    {
-                        BlockSizeSource::Main
-                    } else {
-                        BlockSizeSource::NonMain
-                    }
-                }
-                Admission::MainSignal | Admission::MainAndGroup(_) => BlockSizeSource::NonMain,
-                Admission::Group(_)
-                | Admission::ForeignOwner
-                | Admission::Remote
-                | Admission::GroupNameless => continue,
-            };
-            let Some(tokens) = store_width(stored).and_then(|width| usize::try_from(width).ok())
-            else {
-                continue;
-            };
-            visit(source, tokens);
-        }
+fn is_main_block_store(stored: &KvBlocksStored) -> bool {
+    if !tokenful(stored) || stored_tier(stored).is_none() {
+        return false;
     }
+    GroupsShown::default().admit(
+        stored.kv_cache_spec_kind.as_deref(),
+        stored.group_idx,
+        true,
+        stored.locality,
+        stored.ownership.as_deref(),
+    ) == Admission::Main
 }
 
 impl KvEventMonitor {
@@ -238,25 +191,38 @@ impl KvEventMonitor {
         block_sizes: &DashMap<String, KvBlockSize>,
         model_id: &str,
         batch: &KvEventBatch,
-        groups: &mut LearnedGroups,
     ) {
-        groups.for_each_store(&batch.events, |source, tokens| {
-            let candidate = KvBlockSize { source, tokens };
-            let dominated = |current: KvBlockSize| candidate <= current;
-            if block_sizes.get(model_id).is_some_and(|s| dominated(*s)) {
-                return;
+        for event in &batch.events {
+            let Some(kv_cache_event::Data::Stored(stored)) = &event.data else {
+                continue;
+            };
+            let Some(tokens) = store_width(stored).and_then(|width| usize::try_from(width).ok())
+            else {
+                continue;
+            };
+            if block_sizes
+                .get(model_id)
+                .is_some_and(|size| size.from_events && tokens <= size.tokens)
+            {
+                continue;
+            }
+            if !is_main_block_store(stored) {
+                continue;
             }
             let mut entry = block_sizes
                 .entry(model_id.to_string())
                 .or_insert(KvBlockSize {
-                    source: BlockSizeSource::Seed,
                     tokens: 0,
+                    from_events: false,
                 });
-            if dominated(*entry) {
-                return;
+            if entry.from_events && tokens <= entry.tokens {
+                continue;
             }
             let previous = (entry.tokens > 0).then_some(entry.tokens);
-            *entry = candidate;
+            *entry = KvBlockSize {
+                tokens,
+                from_events: true,
+            };
             Metrics::set_kv_block_size(model_id, tokens);
             info!(
                 model_id = %model_id,
@@ -264,7 +230,7 @@ impl KvEventMonitor {
                 previous,
                 "Learned block_size from KV event"
             );
-        });
+        }
     }
 }
 
@@ -398,7 +364,6 @@ impl IndexSink {
             engine_key,
             model_id: model_id.to_string(),
             state: Mutex::new(state),
-            groups_shown: Mutex::new(HashMap::new()),
             purge: Mutex::new(()),
             refused_members: Mutex::new(Vec::new()),
             resync_tx: watch::channel(0).0,
@@ -479,9 +444,6 @@ impl IndexSink {
                 index: WorkerIndexState::default(),
             },
         );
-        if old.is_some() {
-            row.groups_shown.lock().remove(&dp_rank);
-        }
         if seen {
             row.resync_tx.send_modify(|rev| *rev = rev.wrapping_add(1));
         }
@@ -576,7 +538,6 @@ impl IndexSink {
                 if let Some(cursor) = ranks.get_mut(&rank) {
                     cursor.clear_pending_replay();
                 }
-                row.groups_shown.lock().remove(&rank);
                 targets.remove(&rank)
             })
         };
@@ -633,9 +594,7 @@ impl KvEventSink for IndexSink {
         let mut taken = false;
         let mut on_taken = |batch: &KvEventBatch| {
             taken = true;
-            let mut groups = row.groups_shown.lock();
-            let shown = groups.entry(batch.dp_rank.unwrap_or(0)).or_default();
-            KvEventMonitor::learn_block_size(&self.block_sizes, &row.model_id, batch, shown);
+            KvEventMonitor::learn_block_size(&self.block_sizes, &row.model_id, batch);
         };
         let outcome = KvEventMonitor::admit_batch(
             batch,
@@ -800,7 +759,7 @@ impl KvEventSink for IndexSink {
             .entry(model.to_string())
             .or_insert(KvBlockSize {
                 tokens: usize::try_from(size).unwrap_or(usize::MAX),
-                source: BlockSizeSource::Seed,
+                from_events: false,
             });
         // Under the entry's lock, as the learn site writes it, so a size a stream learns
         // meanwhile is not overwritten on the gauge by the seed.

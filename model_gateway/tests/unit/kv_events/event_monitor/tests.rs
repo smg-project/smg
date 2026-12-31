@@ -13,7 +13,6 @@ use crate::{
     kv_events::index_backend::WorkerBlocks, routers::grpc::backend_client::BasicWorkerBuilder,
 };
 
-mod block_size_learning;
 mod concurrent_recovery;
 mod hybrid_and_namespaces;
 

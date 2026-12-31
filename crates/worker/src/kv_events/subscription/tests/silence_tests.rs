@@ -237,7 +237,7 @@ impl EngineConnector for ChannelEngine {
         &self,
         _: &str,
         _: RuntimeType,
-    ) -> Result<Arc<dyn EngineConnection>, String> {
+    ) -> Result<Arc<dyn EngineConnection>, crate::worker::EngineConnectError> {
         Ok(Arc::new(self.clone()))
     }
 
