@@ -20,6 +20,8 @@ use crate::{
 const PATCH_SIZE: usize = 40;
 const TEMPORAL_PATCH_SIZE: usize = 2;
 const PATCH_VALUES: usize = TEMPORAL_PATCH_SIZE * PATCH_SIZE * PATCH_SIZE * 3;
+// Horizontal patch strip width keeping active dual-slot write streams within the L1 DTLB.
+const PATCH_X_TILE: usize = 8;
 // Keep the existing Inkling allocation bound; oversized inputs fail without resizing.
 const MAX_PATCHES: usize = super::inkling::DEFAULT_INKLING_MAX_PATCHES;
 const MEAN: [f32; 3] = [0.48145466, 0.4578275, 0.40821073];
@@ -132,6 +134,81 @@ impl Inkling2ImageProcessor {
         (scaled - MEAN[channel]) / STD[channel]
     }
 
+    fn write_rgb_image<E: Copy, const N: usize>(
+        rgb: &[[u8; 3]],
+        width: usize,
+        height: usize,
+        patch_cols: usize,
+        table: &[[[E; N]; 256]; 3],
+        padding: &[E],
+        img_dst: &mut [E],
+    ) {
+        let patch_elems = N * PATCH_VALUES;
+        let slot_elems = patch_elems / TEMPORAL_PATCH_SIZE;
+        let row_elems = N * PATCH_SIZE * 3;
+        let band_stride = patch_cols * patch_elems;
+
+        for (patch_y, band_row) in img_dst.chunks_exact_mut(band_stride).enumerate() {
+            for (tile_idx, tile_dst) in band_row.chunks_mut(PATCH_X_TILE * patch_elems).enumerate()
+            {
+                let px_base = tile_idx * PATCH_X_TILE;
+                for dy in 0..PATCH_SIZE {
+                    let y = patch_y * PATCH_SIZE + dy;
+                    let dy_off = dy * row_elems;
+                    if y < height {
+                        let src_row = &rgb[y * width..(y + 1) * width];
+                        for (local_px, patch_dst) in
+                            tile_dst.chunks_exact_mut(patch_elems).enumerate()
+                        {
+                            let patch_x = px_base + local_px;
+                            let (slot0, slot1) = patch_dst.split_at_mut(slot_elems);
+                            let d0 = &mut slot0[dy_off..dy_off + row_elems];
+                            let d1 = &mut slot1[dy_off..dy_off + row_elems];
+                            let x0 = patch_x * PATCH_SIZE;
+                            let x1 = (x0 + PATCH_SIZE).min(width);
+                            let count = x1 - x0;
+                            let (w0, pad0) = d0.split_at_mut(count * 3 * N);
+                            let (w1, pad1) = d1.split_at_mut(count * 3 * N);
+                            for ((&[r, g, b], o0), o1) in src_row[x0..x1]
+                                .iter()
+                                .zip(w0.chunks_exact_mut(3 * N))
+                                .zip(w1.chunks_exact_mut(3 * N))
+                            {
+                                let px = [
+                                    table[0][usize::from(r)],
+                                    table[1][usize::from(g)],
+                                    table[2][usize::from(b)],
+                                ];
+                                let flat = px.as_flattened();
+                                o0.copy_from_slice(flat);
+                                o1.copy_from_slice(flat);
+                            }
+                            for (o0, o1) in pad0
+                                .chunks_exact_mut(3 * N)
+                                .zip(pad1.chunks_exact_mut(3 * N))
+                            {
+                                o0.copy_from_slice(padding);
+                                o1.copy_from_slice(padding);
+                            }
+                        }
+                    } else {
+                        for patch_dst in tile_dst.chunks_exact_mut(patch_elems) {
+                            let (slot0, slot1) = patch_dst.split_at_mut(slot_elems);
+                            let d0 = &mut slot0[dy_off..dy_off + row_elems];
+                            let d1 = &mut slot1[dy_off..dy_off + row_elems];
+                            for (o0, o1) in
+                                d0.chunks_exact_mut(3 * N).zip(d1.chunks_exact_mut(3 * N))
+                            {
+                                o0.copy_from_slice(padding);
+                                o1.copy_from_slice(padding);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn batch<E: Copy, const N: usize>(
         images: &[&DynamicImage],
         take: impl FnOnce(usize) -> Result<Vec<E>, TransformError>,
@@ -165,109 +242,57 @@ impl Inkling2ImageProcessor {
             total = next_total;
         }
 
-        let mut output = take(N * total * PATCH_VALUES)?;
-        let padding = std::array::from_fn::<_, 3, _>(|channel| level(-1.0, channel));
+        let patch_elems = N * PATCH_VALUES;
+        let slot_elems = patch_elems / TEMPORAL_PATCH_SIZE;
+        let mut output = take(total * patch_elems)?;
+        let padding_arr = std::array::from_fn::<_, 3, _>(|channel| level(-1.0, channel));
+        let padding = padding_arr.as_flattened();
         let table: [[[E; N]; 256]; 3] = std::array::from_fn(|channel| {
             std::array::from_fn(|value| level(value as f32, channel))
         });
-        for image in images {
-            if let Some(rgba) = image.as_rgba8() {
-                let rgba = rgba.as_raw().as_chunks::<4>().0;
-                let (width, height) = (image.width() as usize, image.height() as usize);
-                let mut block = [[[0u8; 4]; PATCH_SIZE]; PATCH_SIZE];
-                for patch_y in 0..height.div_ceil(PATCH_SIZE) {
-                    for patch_x in 0..width.div_ceil(PATCH_SIZE) {
-                        let start = output.len();
-                        let columns = patch_x * PATCH_SIZE..((patch_x + 1) * PATCH_SIZE).min(width);
-                        let rows = patch_y * PATCH_SIZE..((patch_y + 1) * PATCH_SIZE).min(height);
-                        for (row, y) in block.iter_mut().zip(rows) {
-                            row[..columns.len()].copy_from_slice(
-                                &rgba[y * width + columns.start..y * width + columns.end],
-                            );
-                        }
-                        for y in patch_y * PATCH_SIZE..(patch_y + 1) * PATCH_SIZE {
-                            let copied = if y < height { columns.len() } else { 0 };
-                            let row = &block[y - patch_y * PATCH_SIZE][..copied];
-                            for (x, &[red, green, blue, alpha]) in columns.clone().zip(row) {
-                                let [red, green, blue] = if alpha == u8::MAX {
-                                    [red, green, blue]
-                                } else {
-                                    let alpha = u32::from(alpha);
-                                    let background =
-                                        if (x / 8 + y / 8) % 2 == 0 { 204 } else { 153 };
-                                    [red, green, blue].map(|value| {
-                                        ((u32::from(value) * alpha
-                                            + background * (255 - alpha)
-                                            + 127)
-                                            / 255) as u8
-                                    })
-                                };
-                                output.extend_from_slice(
-                                    [
-                                        table[0][usize::from(red)],
-                                        table[1][usize::from(green)],
-                                        table[2][usize::from(blue)],
-                                    ]
-                                    .as_flattened(),
-                                );
-                            }
-                            for _ in copied..PATCH_SIZE {
-                                output.extend_from_slice(padding.as_flattened());
-                            }
-                        }
-                        output.extend_from_within(
-                            start..start + N * PATCH_VALUES / TEMPORAL_PATCH_SIZE,
-                        );
-                    }
-                }
+        let mut out_patch_offset = 0usize;
+        for (image, &img_patches) in images.iter().zip(&counts) {
+            let img_dst = &mut output
+                [out_patch_offset * patch_elems..(out_patch_offset + img_patches) * patch_elems];
+            out_patch_offset += img_patches;
+            let (width, height) = (image.width() as usize, image.height() as usize);
+            let patch_rows = height.div_ceil(PATCH_SIZE);
+            let patch_cols = width.div_ceil(PATCH_SIZE);
+            if let Some(rgb) = image.as_rgb8() {
+                let rgb = rgb.as_raw().as_chunks::<3>().0;
+                Self::write_rgb_image(rgb, width, height, patch_cols, &table, padding, img_dst);
                 continue;
             }
-            // An RGB image is read where it stands: `to_rgba8` would copy it
-            // whole at four bytes a pixel.
-            let rgb = image.as_rgb8().map(|rgb| rgb.as_raw().as_chunks::<3>().0);
-            let rgba = rgb.is_none().then(|| image.to_rgba8());
-            let rgba = rgba
-                .as_ref()
-                .map_or(&[][..], |rgba| rgba.as_raw().as_chunks::<4>().0);
-            let (width, height) = (image.width() as usize, image.height() as usize);
-            let mut block = [[[0u8; 3]; PATCH_SIZE]; PATCH_SIZE];
-            for patch_y in 0..height.div_ceil(PATCH_SIZE) {
-                for patch_x in 0..width.div_ceil(PATCH_SIZE) {
-                    let start = output.len();
+            let owned_rgba;
+            let rgba = match image.as_rgba8() {
+                Some(rgba) => rgba,
+                None => {
+                    owned_rgba = image.to_rgba8();
+                    &owned_rgba
+                }
+            }
+            .as_raw()
+            .as_chunks::<4>()
+            .0;
+            let mut block = [[[0u8; 4]; PATCH_SIZE]; PATCH_SIZE];
+            let mut p_idx = 0usize;
+            for patch_y in 0..patch_rows {
+                for patch_x in 0..patch_cols {
+                    let patch_dst = &mut img_dst[p_idx * patch_elems..(p_idx + 1) * patch_elems];
+                    p_idx += 1;
+                    let (slot0, slot1) = patch_dst.split_at_mut(slot_elems);
                     let columns = patch_x * PATCH_SIZE..((patch_x + 1) * PATCH_SIZE).min(width);
-                    // The patch's pixels are copied out first: a decoder may leave the frame out of
-                    // the cache, and these short copies let its misses overlap.
-                    if let Some(rgb) = rgb {
-                        let rows = patch_y * PATCH_SIZE..((patch_y + 1) * PATCH_SIZE).min(height);
-                        for (row, y) in block.iter_mut().zip(rows) {
-                            row[..columns.len()].copy_from_slice(
-                                &rgb[y * width + columns.start..y * width + columns.end],
-                            );
-                        }
+                    let rows = patch_y * PATCH_SIZE..((patch_y + 1) * PATCH_SIZE).min(height);
+                    for (row, y) in block.iter_mut().zip(rows) {
+                        row[..columns.len()].copy_from_slice(
+                            &rgba[y * width + columns.start..y * width + columns.end],
+                        );
                     }
+                    let mut off = 0usize;
                     for y in patch_y * PATCH_SIZE..(patch_y + 1) * PATCH_SIZE {
-                        let on_image = if y < height {
-                            y * width + columns.start..y * width + columns.end
-                        } else {
-                            0..0
-                        };
-                        let copied = if rgb.is_some() { on_image.len() } else { 0 };
-                        for &[red, green, blue] in &block[y - patch_y * PATCH_SIZE][..copied] {
-                            output.extend_from_slice(
-                                [
-                                    table[0][usize::from(red)],
-                                    table[1][usize::from(green)],
-                                    table[2][usize::from(blue)],
-                                ]
-                                .as_flattened(),
-                            );
-                        }
-                        let with_alpha = if rgb.is_none() {
-                            &rgba[on_image.clone()]
-                        } else {
-                            &[]
-                        };
-                        for (x, &[red, green, blue, alpha]) in columns.clone().zip(with_alpha) {
+                        let copied = if y < height { columns.len() } else { 0 };
+                        let row = &block[y - patch_y * PATCH_SIZE][..copied];
+                        for (x, &[red, green, blue, alpha]) in columns.clone().zip(row) {
                             let [red, green, blue] = if alpha == u8::MAX {
                                 [red, green, blue]
                             } else {
@@ -278,21 +303,20 @@ impl Inkling2ImageProcessor {
                                         / 255) as u8
                                 })
                             };
-                            output.extend_from_slice(
-                                [
-                                    table[0][usize::from(red)],
-                                    table[1][usize::from(green)],
-                                    table[2][usize::from(blue)],
-                                ]
-                                .as_flattened(),
-                            );
+                            let px = [
+                                table[0][usize::from(red)],
+                                table[1][usize::from(green)],
+                                table[2][usize::from(blue)],
+                            ];
+                            slot0[off..off + 3 * N].copy_from_slice(px.as_flattened());
+                            off += 3 * N;
                         }
-                        for _ in on_image.len()..PATCH_SIZE {
-                            output.extend_from_slice(padding.as_flattened());
+                        for _ in copied..PATCH_SIZE {
+                            slot0[off..off + 3 * N].copy_from_slice(padding);
+                            off += 3 * N;
                         }
                     }
-                    output
-                        .extend_from_within(start..start + N * PATCH_VALUES / TEMPORAL_PATCH_SIZE);
+                    slot1.copy_from_slice(slot0);
                 }
             }
         }
@@ -339,7 +363,15 @@ impl VisionPreProcessor for Inkling2ImageProcessor {
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         Self::batch(
             images,
-            |elements| scratch::try_take_f32_cap(elements).map_err(refused),
+            |elements| {
+                let mut v = scratch::try_reserve_f32_for_whole_write(elements).map_err(refused)?;
+                if v.len() >= elements {
+                    v.truncate(elements);
+                } else {
+                    v.resize(elements, 0.0);
+                }
+                Ok(v)
+            },
             |raw, channel| [Self::normalized(raw, channel)],
             |output, total| {
                 ArrayD::from_shape_vec(IxDyn(&[total, 2, 40, 40, 3]), output)
@@ -363,7 +395,7 @@ impl VisionPreProcessor for Inkling2ImageProcessor {
             divisor: STD.map(|std| std * 255.0),
             channel_block: 1,
         };
-        let take = |elements: usize| buffer_pool::take_empty(elements).map_err(refused);
+        let take = |elements: usize| buffer_pool::try_take(elements).map_err(refused);
         let finish = |wire: Vec<u8>, total: usize| {
             EncoderInput::wire(wire, dtype, vec![total, 2, 40, 40, 3], norm)
                 .map_err(TransformError::ShapeError)
@@ -833,6 +865,287 @@ mod tests {
                 .unwrap()
                 == two_pass.encoder_input.write_as(EncoderDtype::Float32),
             "float32: the wire differs from the float tensor's bytes"
+        );
+    }
+
+    fn reference_rgb_f32(image: &DynamicImage) -> Vec<f32> {
+        let rgb = image.as_rgb8().expect("rgb image");
+        let (width, height) = (image.width() as usize, image.height() as usize);
+        let patch_rows = height.div_ceil(PATCH_SIZE);
+        let patch_cols = width.div_ceil(PATCH_SIZE);
+        let mut out = Vec::with_capacity(patch_rows * patch_cols * PATCH_VALUES);
+        for py in 0..patch_rows {
+            for px in 0..patch_cols {
+                let start = out.len();
+                for dy in 0..PATCH_SIZE {
+                    let y = py * PATCH_SIZE + dy;
+                    for dx in 0..PATCH_SIZE {
+                        let x = px * PATCH_SIZE + dx;
+                        if x < width && y < height {
+                            let p = rgb.get_pixel(x as u32, y as u32).0;
+                            for (c, &v) in p.iter().enumerate() {
+                                out.push(Inkling2ImageProcessor::normalized(f32::from(v), c));
+                            }
+                        } else {
+                            for c in 0..3 {
+                                out.push(Inkling2ImageProcessor::normalized(-1.0, c));
+                            }
+                        }
+                    }
+                }
+                out.extend_from_within(start..start + PATCH_VALUES / TEMPORAL_PATCH_SIZE);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn inkling2_tiled_rgb_writer_matches_reference_across_tile_borders_partial_edges_and_wires() {
+        use crate::buffer_pool::{allocation_capacity, with_pool, BufferPool, SMALLEST};
+
+        let processor = Inkling2ImageProcessor::new();
+        let tile_w = (PATCH_X_TILE * PATCH_SIZE) as u32;
+        let shapes = [
+            (1, 1),
+            (1, 41),
+            (41, 1),
+            (tile_w - PATCH_SIZE as u32, 40),
+            (tile_w - 1, 41),
+            (tile_w, 40),
+            (tile_w + 1, 81),
+            (tile_w + PATCH_SIZE as u32, 40),
+            (tile_w + PATCH_SIZE as u32 + 7, 43),
+        ];
+        for (w, h) in shapes {
+            let img = pixels(w, h, false);
+            let want_f32 = reference_rgb_f32(&img);
+            let got = processor.preprocess(&[&img]).expect("preprocess");
+            let got_f32 = got.encoder_input.flat_f32();
+            assert_eq!(got_f32.len(), want_f32.len(), "{w}x{h} len");
+            for (i, (&g, &e)) in got_f32.iter().zip(&want_f32).enumerate() {
+                assert_eq!(g.to_bits(), e.to_bits(), "{w}x{h} f32 mismatch at {i}");
+            }
+            for dtype in [
+                EncoderDtype::BFloat16,
+                EncoderDtype::Float16,
+                EncoderDtype::Float32,
+            ] {
+                let want_wire: Vec<u8> = match dtype {
+                    EncoderDtype::BFloat16 => want_f32
+                        .iter()
+                        .flat_map(|&v| f32_to_bf16_bits(v).to_le_bytes())
+                        .collect(),
+                    EncoderDtype::Float16 => want_f32
+                        .iter()
+                        .flat_map(|&v| f32_to_f16_bits(v).to_le_bytes())
+                        .collect(),
+                    EncoderDtype::Float32 => {
+                        want_f32.iter().flat_map(|&v| v.to_le_bytes()).collect()
+                    }
+                    EncoderDtype::Uint8 => continue,
+                };
+                let wire = processor
+                    .preprocess_wire(&[&img], dtype)
+                    .expect("wire supported")
+                    .expect("wire ok");
+                let got_wire = wire.encoder_input.into_bytes_as(dtype).expect("bytes");
+                assert_eq!(got_wire, want_wire, "{w}x{h} {dtype} wire mismatch");
+            }
+            assert!(processor
+                .preprocess_wire(&[&img], EncoderDtype::Uint8)
+                .is_none());
+        }
+
+        // Verify poisoned-pool overwrite (0..capacity including len..capacity tail) across
+        // every wire (bf16, f16, f32, uint8 fallback), four RGB shapes + RGBA keep-alpha,
+        // and that the consumer payload slice never exposes the poisoned tail.
+        static POISONED: BufferPool = BufferPool::new();
+        static POISONED_F32: scratch::Shelf<f32> = scratch::Shelf::new();
+        let poison_shapes = [
+            ("one_patch", pixels(40, 40, false)),
+            ("lt_8_across", pixels(123, 41, false)),
+            ("partial_last_tile", pixels(tile_w + 3, 41, false)),
+            ("large_640x480", pixels(640, 480, false)),
+            ("rgba_keep_alpha", pixels(41, 41, true)),
+        ];
+        // Also verify RGBA checkerboard channel order explicitly against pixel arithmetic.
+        let rgba_img = &poison_shapes[4].1;
+        let rgba_raw = rgba_img.as_rgba8().unwrap();
+        let rgba_out = processor
+            .preprocess(&[rgba_img])
+            .expect("rgba preprocess")
+            .encoder_input;
+        let rgba_flat = rgba_out.flat_f32();
+        for &(x, y) in &[(0u32, 0u32), (7, 3), (15, 11), (40, 40)] {
+            let [r, g, b, a] = rgba_raw.get_pixel(x, y).0;
+            let bg = if (x / 8 + y / 8) % 2 == 0 {
+                204u32
+            } else {
+                153u32
+            };
+            let comp = |v: u8| {
+                if a == u8::MAX {
+                    v
+                } else {
+                    ((u32::from(v) * u32::from(a) + bg * (255 - u32::from(a)) + 127) / 255) as u8
+                }
+            };
+            let px = (x as usize) / PATCH_SIZE;
+            let py = (y as usize) / PATCH_SIZE;
+            let cols = 41usize.div_ceil(PATCH_SIZE);
+            let base = (py * cols + px) * PATCH_VALUES
+                + ((y as usize) % PATCH_SIZE) * PATCH_SIZE * 3
+                + ((x as usize) % PATCH_SIZE) * 3;
+            for (c, v) in [comp(r), comp(g), comp(b)].into_iter().enumerate() {
+                let want = Inkling2ImageProcessor::normalized(f32::from(v), c);
+                assert_eq!(rgba_flat[base + c].to_bits(), want.to_bits(), "rgba ch {c}");
+                assert_eq!(
+                    rgba_flat[base + PATCH_VALUES / TEMPORAL_PATCH_SIZE + c].to_bits(),
+                    want.to_bits(),
+                    "rgba slot1 ch {c}"
+                );
+            }
+        }
+
+        with_pool(&POISONED, || {
+            scratch::with_f32_shelf(&POISONED_F32, || {
+                let _ = POISONED.trim_if_quiet() + POISONED.trim_if_quiet();
+                for (label, img) in &poison_shapes {
+                    let ref_input = processor.preprocess(&[img]).expect("ref").encoder_input;
+                    for dtype in [
+                        EncoderDtype::BFloat16,
+                        EncoderDtype::Float16,
+                        EncoderDtype::Float32,
+                    ] {
+                        let want = ref_input.write_as(dtype);
+                        let cap = allocation_capacity(want.len());
+                        for marker in [0xA5_u8, 0x5A_u8] {
+                            let _ = POISONED.trim_if_quiet() + POISONED.trim_if_quiet();
+                            let mut seed = Vec::with_capacity(cap);
+                            // Poison the whole capacity including len..capacity tail.
+                            seed.resize(cap, marker);
+                            seed.truncate(want.len());
+                            let ptr = seed.as_ptr();
+                            let pooled = cap >= SMALLEST;
+                            POISONED.recycle(seed);
+                            let out = processor
+                                .preprocess_wire(&[img], dtype)
+                                .expect("float wire supported")
+                                .expect("wire ok");
+                            let wire_bytes = out
+                                .encoder_input
+                                .into_wire_bytes_as(dtype)
+                                .expect("wire bytes");
+                            if pooled {
+                                assert_eq!(
+                                    wire_bytes.as_slice().as_ptr(),
+                                    ptr,
+                                    "{label} {dtype}: must reuse poisoned buffer"
+                                );
+                            }
+                            assert_eq!(
+                                wire_bytes.as_slice(),
+                                want.as_slice(),
+                                "{label} {dtype}: must overwrite every byte"
+                            );
+                            // Consumer payload exposes strictly 0..want.len(), hiding len..cap.
+                            let payload = wire_bytes.into_payload();
+                            assert_eq!(payload.len(), want.len(), "{label} {dtype}: payload len");
+                            assert_eq!(payload.as_ref(), want.as_slice());
+                            drop(payload);
+                        }
+                    }
+                    // Uint8 wire returns None -> gateway falls back to non-wire `preprocess` (f32).
+                    assert!(processor
+                        .preprocess_wire(&[img], EncoderDtype::Uint8)
+                        .is_none());
+                    let want_f32 = ref_input.flat_f32();
+                    let want_u8 = ref_input.write_as(EncoderDtype::Uint8);
+                    let f32_cap = want_f32.len() + 1024;
+                    for marker in [f32::NAN, -999.0_f32] {
+                        let mut seed = Vec::with_capacity(f32_cap);
+                        seed.resize(f32_cap, marker);
+                        scratch::give_f32_to_shelf(seed);
+                        let got = processor
+                            .preprocess(&[img])
+                            .expect("preprocess")
+                            .encoder_input;
+                        let got_f32 = got.flat_f32();
+                        assert_eq!(got_f32.len(), want_f32.len(), "{label} f32 len");
+                        assert!(
+                            got_f32
+                                .iter()
+                                .zip(want_f32.iter())
+                                .all(|(a, b)| a.to_bits() == b.to_bits()),
+                            "{label} f32 poisoned shelf mismatch"
+                        );
+                        assert_eq!(got.write_as(EncoderDtype::Uint8), want_u8, "{label} u8");
+                    }
+                }
+                // Multi-image RGB + RGBA batch matches reference on wire too.
+                let batch_ref = processor
+                    .preprocess(&[&poison_shapes[2].1, &poison_shapes[4].1])
+                    .expect("batch ref")
+                    .encoder_input
+                    .write_as(EncoderDtype::BFloat16);
+                let batch_wire = processor
+                    .preprocess_wire(
+                        &[&poison_shapes[2].1, &poison_shapes[4].1],
+                        EncoderDtype::BFloat16,
+                    )
+                    .unwrap()
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::BFloat16)
+                    .unwrap();
+                assert_eq!(batch_wire, batch_ref);
+
+                // Validation refusal must leave a poisoned pooled buffer untouched.
+                let _ = POISONED.trim_if_quiet() + POISONED.trim_if_quiet();
+                let cap = SMALLEST;
+                let seed = vec![0xA5_u8; cap];
+                POISONED.recycle(seed);
+                let bad = DynamicImage::ImageRgb8(RgbImage::new(0, 40));
+                assert!(processor
+                    .preprocess_wire(&[&bad], EncoderDtype::BFloat16)
+                    .unwrap()
+                    .is_err());
+                assert_eq!(POISONED.held(), cap);
+                let _ = POISONED.trim_if_quiet() + POISONED.trim_if_quiet();
+            });
+        });
+    }
+
+    #[test]
+    fn inkling2_batch_propagates_reservation_refusal() {
+        let img = pixels(40, 40, false);
+        let mut probe = Vec::<u8>::new();
+        let err = probe
+            .try_reserve_exact(usize::MAX)
+            .expect_err("usize::MAX reserve must fail");
+        let res = Inkling2ImageProcessor::batch::<u8, 2>(
+            &[&img],
+            |_elements| Err(refused(err)),
+            |raw, channel| {
+                f32_to_bf16_bits(Inkling2ImageProcessor::normalized(raw, channel)).to_le_bytes()
+            },
+            |wire, total| {
+                EncoderInput::wire(
+                    wire,
+                    EncoderDtype::BFloat16,
+                    vec![total, 2, 40, 40, 3],
+                    PixelNorm {
+                        scale: 1.0,
+                        offset: MEAN.map(|m| m * 255.0),
+                        divisor: STD.map(|s| s * 255.0),
+                        channel_block: 1,
+                    },
+                )
+                .map_err(TransformError::ShapeError)
+            },
+        );
+        assert!(
+            matches!(res, Err(TransformError::ReserveRefused(ref msg)) if msg.contains("Inkling2 patch allocation failed"))
         );
     }
 }
