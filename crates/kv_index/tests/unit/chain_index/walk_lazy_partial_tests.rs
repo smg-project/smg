@@ -54,7 +54,7 @@ impl Pair {
             assert_eq!(got_fm, want, "find_matches early_exit={early_exit}");
 
             let mut got_si = BTreeMap::new();
-            self.index.score_into(
+            let walked = self.index.score_into(
                 prompt,
                 |c| c.0,
                 early_exit,
@@ -66,6 +66,9 @@ impl Pair {
                 },
             );
             assert_eq!(got_si, want, "score_into early_exit={early_exit}");
+            if !want.is_empty() {
+                assert!(walked >= 1, "non-empty match must walk at least 1 run");
+            }
         }
 
         // Also check deepest_into with all workers allowed and full cap.
@@ -179,36 +182,46 @@ fn walk_from_multi_hop_hoisted_held_has_no_stale_words_across_hops() {
         let alt_branch_from_hop1 = blocks_for(11, 4, 4);
         let alt_branch_from_hop2 = blocks_for(12, 8, 4);
 
-        // Create run boundaries at 4 and 8 via branching chains.
-        p.store(w0, &full, None);
+        // Store each shared prefix before extending it so hop1, hop2, and hop3 are distinct runs.
+        p.store(w0, &hop1, None);
         p.store(w1, &hop1, None);
         p.store(w1, &alt_branch_from_hop1, Some(hop1[3].seq_hash));
+        p.store(w0, &hop2, Some(hop1[3].seq_hash));
 
         // w2 holds hop1 + hop2, branches at hop2, and holds a partial into hop3 (cutoff 2).
         p.store(w2, &hop1, None);
         p.store(w2, &hop2, Some(hop1[3].seq_hash));
         p.store(w2, &alt_branch_from_hop2, Some(hop2[3].seq_hash));
+        p.store(w0, &hop3, Some(hop2[3].seq_hash));
         p.store(w2, &hop3[..2], Some(hop2[3].seq_hash));
 
-        // w3 holds hop1 + hop2 (with partial cutoff 3 on hop2) + another worker on hop3 only.
+        // w3 holds hop1 + partial cutoff 3 on hop2.
         p.store(w3, &hop1, None);
         p.store(w3, &hop2[..3], Some(hop1[3].seq_hash));
 
         let prompt = hashes_of(&full);
+        let walked = p.index.score_into(&prompt, |c| c.0, false, |_, _| {});
+        assert!(walked >= 3, "expected >= 3 runs walked, got {walked}");
         p.assert_parity(&prompt);
         p.assert_parity(&prompt[..7]);
         p.assert_parity(&prompt[..10]);
         p.assert_parity(&prompt[..4]);
 
-        // Also test hop 2 having a partial table with both an alive worker and a dead worker.
+        // Hop 2 partial table with multiple alive/dropped workers across a 3-run chain.
         let mut p2 = Pair::new(max_w, intern);
-        p2.store(w0, &full, None);
+        p2.store(w0, &hop1, None);
         p2.store(w1, &hop1, None);
         p2.store(w1, &alt_branch_from_hop1, Some(hop1[3].seq_hash));
+        p2.store(w0, &hop2, Some(hop1[3].seq_hash));
+        p2.store(w1, &hop2, Some(hop1[3].seq_hash));
+        p2.store(w1, &alt_branch_from_hop2, Some(hop2[3].seq_hash));
+        p2.store(w0, &hop3, Some(hop2[3].seq_hash));
         p2.store(w2, &hop1, None);
         p2.store(w2, &hop2[..2], Some(hop1[3].seq_hash));
         p2.store(w3, &hop1, None);
         p2.store(w3, &hop2[..3], Some(hop1[3].seq_hash));
+        let walked2 = p2.index.score_into(&prompt, |c| c.0, false, |_, _| {});
+        assert!(walked2 >= 3, "expected >= 3 runs walked, got {walked2}");
         p2.assert_parity(&prompt);
         p2.assert_parity(&prompt[..6]);
         p2.assert_parity(&prompt[..8]);
@@ -303,7 +316,124 @@ fn walk_from_allows_reentrant_lookups_inside_report_callback() {
 }
 
 #[test]
+fn walk_from_allows_reentrant_lookups_inside_hash_of_callback() {
+    // Re-entering `find_matches` / `score_into` from `hash_of` while hashing the next block after
+    // a partial-table run must neither panic nor overwrite the outer walk's partial entries.
+    for (max_w, intern) in [(128usize, 128u32), (256, 200)] {
+        let mut p = Pair::new(max_w, intern);
+        let run_a = blocks_for(25, 0, 10);
+        let run_b = blocks_for(26, 0, 10);
+
+        p.store(0, &run_a, None);
+        p.store(1, &run_a[..2], None);
+        p.store(2, &run_a[..5], None);
+        p.store(3, &run_a[..8], None);
+
+        let w_hi = intern - 1;
+        p.store(w_hi, &run_b, None);
+        p.store(w_hi - 1, &run_b[..3], None);
+        p.store(w_hi - 2, &run_b[..6], None);
+        p.store(w_hi - 3, &run_b[..9], None);
+
+        let trailing = ContentHash(999_999_999);
+        let mut pa = hashes_of(&run_a);
+        pa.push(trailing);
+        let pb = hashes_of(&run_b);
+        let want_a = p.reference.find_matches(&pa);
+        let want_b = p.reference.find_matches(&pb);
+
+        for early_exit in [false, true] {
+            let want_outer: BTreeMap<u32, u32> = if early_exit {
+                want_a.keys().map(|&w| (w, 1)).collect()
+            } else {
+                want_a.clone()
+            };
+            let reentries = std::cell::Cell::new(0usize);
+            let mut got_outer = BTreeMap::new();
+            p.index.score_into(
+                &pa,
+                |c| {
+                    if *c == trailing {
+                        let got_fm: BTreeMap<u32, u32> = p
+                            .index
+                            .find_matches(&pb, false)
+                            .scores
+                            .into_iter()
+                            .collect();
+                        assert_eq!(got_fm, want_b, "inner find_matches mismatch");
+                        let mut got_si = BTreeMap::new();
+                        p.index.score_into(
+                            &pb,
+                            |x| x.0,
+                            false,
+                            |w, s| {
+                                got_si.insert(w, s);
+                            },
+                        );
+                        assert_eq!(got_si, want_b, "inner score_into mismatch");
+                        reentries.set(reentries.get() + 1);
+                    }
+                    c.0
+                },
+                early_exit,
+                |w, s| {
+                    assert!(
+                        got_outer.insert(w, s).is_none(),
+                        "duplicate worker {w} (early_exit={early_exit})"
+                    );
+                },
+            );
+            assert!(
+                reentries.get() >= 1,
+                "hash_of must re-enter on trailing block"
+            );
+            assert_eq!(
+                got_outer, want_outer,
+                "outer score_into corrupted by re-entrant hash_of (early_exit={early_exit})"
+            );
+        }
+
+        let reentries = std::cell::Cell::new(0usize);
+        let within = [u64::MAX; MAX_WORDS];
+        let mut kept = Vec::new();
+        p.index.deepest_into(
+            &pa,
+            |c| {
+                if *c == trailing {
+                    let got_fm: BTreeMap<u32, u32> = p
+                        .index
+                        .find_matches(&pb, false)
+                        .scores
+                        .into_iter()
+                        .collect();
+                    assert_eq!(got_fm, want_b);
+                    reentries.set(reentries.get() + 1);
+                }
+                c.0
+            },
+            &within,
+            MAX_WORDS * 64,
+            |_| 0,
+            &mut kept,
+        );
+        assert!(reentries.get() >= 1);
+        let got_dp: BTreeMap<u32, u32> = kept.into_iter().collect();
+        assert_eq!(
+            got_dp, want_a,
+            "deepest_into corrupted by re-entrant hash_of"
+        );
+    }
+}
+
+#[test]
 fn walk_from_concurrent_reader_and_partial_writer_stays_consistent() {
+    struct StopOnDrop(Arc<AtomicBool>);
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
     let index = Arc::new(ChainIndex::with_max_workers(128));
     for w in 0..80 {
         assert_eq!(index.intern_worker(&format!("w{w}")), Ok(w));
@@ -323,22 +453,28 @@ fn walk_from_concurrent_reader_and_partial_writer_stays_consistent() {
     let bar_w = Arc::clone(&barrier);
     let run_w = run.clone();
     let writer = std::thread::spawn(move || {
+        let _signal = StopOnDrop(stop_w);
         let mut maps = [
             ChainBlockMap::default(),
             ChainBlockMap::default(),
             ChainBlockMap::default(),
         ];
+        let workers = [1u32, 65, 79];
         bar_w.wait();
         for round in 0..200 {
-            let cutoff = 2 + (round % 8);
-            for (i, w) in [1u32, 65, 79].into_iter().enumerate() {
-                let slice = &run_w[..cutoff];
-                let _ = idx_w.apply_stored(w, slice, None, &mut maps[i]);
-                let seqs: Vec<SequenceHash> = slice.iter().map(|b| b.seq_hash).collect();
+            let base_cut = 2 + (round % 6);
+            // Store all three prefixes before removing any so 2-3 partials coexist in a table.
+            for (i, w) in workers.into_iter().enumerate() {
+                idx_w
+                    .apply_stored(w, &run_w[..base_cut + i], None, &mut maps[i])
+                    .expect("partial store");
+            }
+            for (i, w) in workers.into_iter().enumerate() {
+                let seqs: Vec<SequenceHash> =
+                    run_w[..base_cut + i].iter().map(|b| b.seq_hash).collect();
                 idx_w.apply_removed(w, &seqs, &mut maps[i]);
             }
         }
-        stop_w.store(true, Ordering::Release);
     });
 
     barrier.wait();
@@ -350,12 +486,24 @@ fn walk_from_concurrent_reader_and_partial_writer_stays_consistent() {
             Some(12),
             "steady worker 0 stays 12"
         );
+        for (&w, &s) in &scores {
+            assert!(
+                matches!(w, 0 | 1 | 65 | 79) && s <= 12,
+                "unexpected score ({w}, {s})"
+            );
+        }
         let early = index.find_matches(&prompt, true).scores;
         assert_eq!(
             early.get(&0).copied(),
             Some(1),
             "early_exit worker 0 stays 1"
         );
+        for (&w, &s) in &early {
+            assert!(
+                matches!(w, 0 | 1 | 65 | 79) && s == 1,
+                "unexpected early score ({w}, {s})"
+            );
+        }
         reads += 1;
     }
     writer.join().expect("writer thread");
@@ -386,9 +534,10 @@ fn walk_from_hop2_table_partials_when_all_64_workers_alive_and_none_whole() {
     let alt = blocks_for(51, 4, 4);
     let full: Vec<StoredBlock> = hop1.iter().chain(&hop2).copied().collect();
 
-    p.store(0, &full, None);
+    p.store(0, &hop1, None);
     p.store(1, &hop1, None);
     p.store(1, &alt, Some(hop1[3].seq_hash));
+    p.store(0, &hop2, Some(hop1[3].seq_hash));
     for w in 2..64 {
         p.store(w, &hop1, None);
     }
@@ -399,5 +548,32 @@ fn walk_from_hop2_table_partials_when_all_64_workers_alive_and_none_whole() {
     p.index.apply_removed(0, &hop2_seqs, &mut p.maps[0]);
     p.reference.apply_removed(0, &hop2_seqs);
 
-    p.assert_parity(&hashes_of(&full));
+    let prompt = hashes_of(&full);
+    let walked = p.index.score_into(&prompt, |c| c.0, false, |_, _| {});
+    assert!(walked >= 2, "expected >= 2 runs walked, got {walked}");
+    p.assert_parity(&prompt);
+}
+
+#[test]
+fn read_partial_table_into_skips_empty_and_tombstones_and_returns_none_on_overflow() {
+    let arena = WordArena::new();
+    let table = arena
+        .partials_from(&[(1, 3), (2, 5), (3, 7)])
+        .expect("alloc table");
+    assert_eq!(arena.partial_remove(table, 1), 2);
+
+    let mut roomy = [0u64; 8];
+    assert_eq!(arena.read_partial_table_into(table, &mut roomy), Some(2));
+    let mut got: Vec<(u32, u32)> = roomy[..2]
+        .iter()
+        .map(|&e| (e as u32, (e >> 32) as u32))
+        .collect();
+    got.sort_unstable();
+    assert_eq!(got, vec![(1, 3), (3, 7)]);
+
+    let mut exact = [0u64; 2];
+    assert_eq!(arena.read_partial_table_into(table, &mut exact), Some(2));
+
+    let mut too_small = [0u64; 1];
+    assert_eq!(arena.read_partial_table_into(table, &mut too_small), None);
 }
