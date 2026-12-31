@@ -401,11 +401,7 @@ pub(super) fn written_with<'a>(
         }
     }
     document.view.routing_key = key;
-    write_overload_limits(
-        &mut document,
-        config.overload_thresholds(),
-        config.worker_overload_shed,
-    );
+    write_overload_limits(&mut document, config, config.worker_overload_shed);
     Ok(document)
 }
 
@@ -1241,12 +1237,8 @@ fn override_rule(config: &RoutingSettings) -> Result<SessionsSpec, RoutingSettin
     })
 }
 
-fn write_overload_limits(
-    document: &mut PolicySpec,
-    (waiting, usage): (Option<usize>, Option<f64>),
-    shed: bool,
-) {
-    let limits: Vec<AdmissionLoadLimit> = [
+fn limit_entries((waiting, usage): (Option<usize>, Option<f64>)) -> Vec<AdmissionLoadLimit> {
+    [
         waiting.map(|waiting| {
             let waiting = u32::try_from(waiting).unwrap_or(u32::MAX);
             AdmissionLoadLimit::for_threshold("load.queued", f64::from(waiting))
@@ -1258,15 +1250,20 @@ fn write_overload_limits(
     ]
     .into_iter()
     .flatten()
-    .collect();
+    .collect()
+}
+
+fn write_overload_limits(document: &mut PolicySpec, config: &RoutingSettings, shed: bool) {
+    let of = |b: &BindingSpec| config.overload_thresholds_for(b.plan.unwrap_or_default());
     let overload = OverloadSpec {
-        enabled: !limits.is_empty(),
+        enabled: document.bindings.iter().any(|b| of(b) != (None, None)),
         shed_when_all_vetoed: shed,
         ..OverloadSpec::default()
     };
     let overload = unless(overload, OverloadSpec::default());
     for binding in &mut document.bindings {
         binding.overload.clone_from(&overload);
+        let limits = limit_entries(of(binding));
         if limits.is_empty() {
             continue;
         }

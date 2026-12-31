@@ -751,3 +751,45 @@ fn the_warning_says_that_the_settings_reach_no_followed_worker() {
     assert!(!warning.contains("the-gateways-key"), "{warning}");
     assert!(!warning.contains("/ready"), "{warning}");
 }
+
+#[test]
+fn stated_default_overload_thresholds_are_named_under_an_address() {
+    let base = || {
+        RouterConfig::builder()
+            .grand_central(true)
+            .maybe_grand_central_address(Some(ADDRESS.to_owned()))
+    };
+    assert_eq!(
+        ConfigValidator::grand_central_address_scope_warning(&base().build_unchecked()),
+        None
+    );
+
+    let waiting = base()
+        .worker_overload_waiting_requests(Some(8))
+        .build_unchecked();
+    assert_eq!(named(&waiting), ["worker_overload_waiting_requests"]);
+
+    let usage = base()
+        .worker_overload_token_usage(Some(0.8))
+        .build_unchecked();
+    assert_eq!(named(&usage), ["worker_overload_token_usage"]);
+
+    let both = base().worker_overload_protection(true).build_unchecked();
+    assert_eq!(
+        named(&both),
+        [
+            "worker_overload_waiting_requests",
+            "worker_overload_token_usage",
+        ]
+    );
+
+    let raised = base()
+        .worker_overload_waiting_requests(Some(16))
+        .build_unchecked();
+    let warning = ConfigValidator::grand_central_address_scope_warning(&raised).expect("warning");
+    assert_eq!(
+        warning.matches("worker_overload_waiting_requests").count(),
+        1,
+        "{warning}"
+    );
+}

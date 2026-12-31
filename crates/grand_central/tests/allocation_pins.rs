@@ -2253,6 +2253,7 @@ mod in_process {
 
         let settings = RoutingSettings {
             policy: PolicySettings::of_label("power_of_two").expect("a policy"),
+            worker_overload_stated: (true, true),
             ..RoutingSettings::default()
         };
         let mut document = settings.policy_document().expect("the settings' document");

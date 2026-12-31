@@ -353,6 +353,9 @@ pub struct RouterConfig {
     /// switches this signal off.
     #[serde(default = "default_worker_overload_token_usage")]
     pub worker_overload_token_usage: Option<f64>,
+    /// Whether `(waiting_requests, token_usage)` were explicitly stated.
+    #[serde(default, skip_serializing_if = "is_unstated")]
+    pub worker_overload_stated: (bool, bool),
     /// Refuse a request with a 503 (`worker_overload_protection_shed`,
     /// Retry-After the poll interval) when every worker it could use is
     /// overloaded, instead of steering it to the least-loaded one (or, for a
@@ -1006,6 +1009,11 @@ fn default_worker_overload_waiting_requests() -> Option<usize> {
 )]
 fn default_worker_overload_token_usage() -> Option<f64> {
     Some(DEFAULT_TOKEN_USAGE_CEILING)
+}
+
+#[expect(clippy::trivially_copy_pass_by_ref, reason = "serde")]
+fn is_unstated(stated: &(bool, bool)) -> bool {
+    *stated == (false, false)
 }
 
 fn default_worker_stall_secs() -> u64 {
@@ -2171,6 +2179,7 @@ impl Default for RouterConfig {
             worker_overload_protection: default_worker_overload_protection(),
             worker_overload_waiting_requests: default_worker_overload_waiting_requests(),
             worker_overload_token_usage: default_worker_overload_token_usage(),
+            worker_overload_stated: (false, false),
             worker_overload_shed: false,
             engine_metrics: false,
             multimodal_tensor_transport: None,

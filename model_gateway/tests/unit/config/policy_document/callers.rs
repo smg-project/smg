@@ -501,7 +501,10 @@ fn a_spec_rebuilt_for_a_workers_label_keeps_the_schedulers_caps() {
 fn local_flags_and_preset_keep_no_priority_table_while_controller_load_limits_do() {
     use smg_grand_central::engine::InProcess;
 
-    let mut local = RouterConfig::default();
+    let mut local = RouterConfig {
+        worker_overload_stated: (true, true),
+        ..RouterConfig::default()
+    };
     local.tenant_resolution.tenant_header_name = "x-smg-priority".to_owned();
     let local_stages = local.stage_table(None);
 
