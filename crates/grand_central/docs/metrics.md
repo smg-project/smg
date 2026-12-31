@@ -251,7 +251,7 @@ Its `document_awaited` counts the requests of a controller that holds no spec.
 **`smg_policy_faults_total`.**
 This is the family an embedded gateway publishes.
 
-- It is read from the store at each scrape and counted over every engine the store built.
+- It is read from the store at each scrape and counted over the live engine across policy specs.
   So it never starts again at a new policy spec.
 
 - `decision` is a decision that panicked, a compare profile's beside a live decision among them.
@@ -391,7 +391,7 @@ The HTTP route records no time that its stream does not show:
 - No first token on `/v1/messages`, or where the request sets `include_reasoning` or `stream_reasoning` to `false`.
 - No first token where a completion asks for its prompt back (`echo`): the stream can open with the prompt.
 - No time per token without a first token, or where the gateway does not read the answer's usage.
-  It reads the usage for the tenants' token metrics, and under a spec that limits tokens.
+  It reads the usage for the tenants' token metrics, under a spec that limits tokens, and while the log target `smg::generation` is at `debug`.
 - No time at all on `/v1/responses`, or where the request's body is passed on unread.
 - No time at all where the answer to a request for a stream is no event stream.
 - No time at all for an answer that says it failed: an error, or a finish reason of `error`, `abort` or `failed`.
