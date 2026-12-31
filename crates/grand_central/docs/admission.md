@@ -808,7 +808,9 @@ This section is a host's own process.
   A host may drop a pool's list before a request asks the next.
   A host that hands its lists (`ModelLists::pools_of`) has the engine take the next one itself: once a second, and while a request waits every 100 ms and at a join or a leave.
   It takes those of each phase that a binding of the model places, but no list that counts no worker, and no pair with such a side.
-  No host hands them yet.
+  A single-router SMG gateway in regular HTTP, gRPC or ZMQ mode hands a canonical model's regular single list when the model has no provider worker.
+  Pairs, encoders, multi-router (IGW) gateways and controllers hand none yet.
+  IGW mode is turned on by `--enable-igw`, or at start for discovery or `--grand-central-address` outside provider backends and native SGLang EPD; it always mounts the HTTP pair router.
 
 - **Between two lists of a host that hands none**, the pool counts no worker.
   One ticket's turn comes with no worker counted, each time that the engine looks and finds no list there.
@@ -1511,7 +1513,7 @@ A send leaves the controller's load limits where its lease ends, as at its gatew
 | A turn | A `Session` frame from a controller lists the tickets whose turn has come. A session that starts is told each turn that stands. The library's link reads it. | Used as it is. |
 | The ticket on an ask | `DecideRequest.ticket` carries it. The library's call under a controller states it, and a controller reads it. | Used as it is. The ask is that ticket's request, decided again. |
 | A host's word that it holds requests | `DecideRequest.holds_requests` carries it. A host that holds requests says so at each ask. | Used as it is. A controller issues a ticket to an ask that says so, and to no other. |
-| A protocol number | 2 and 3. A controller speaks its own and the one before it. | Used as it is. A controller issues no ticket over a session of 2. Over 3 each ask says whether its host holds. |
+| A protocol number | 3 and 4. A controller speaks its own and the one before it. | Used as it is. Over both versions each ask says whether its host holds. |
 
 - The cap's shed crosses the wire by its name.
   The client's door keeps `admission` among the names it reads, as it keeps `binding`.
@@ -1836,7 +1838,7 @@ A flag passes three steps, each in a release of its own:
 | 41 | The tenant rate limiter: `--tenant-rate-limit-enabled` and `--tenant-rate-limit-config`. | An admission's `rate_limits`. | Amounts of their own for any number of tenants. A model's rule on a tenant's budget. | It stays. The row is put again once the spec's limit has run beside it. |
 | 42 | The prefill admission: `--prefill-max-inflight-requests-per-worker`, `--prefill-queue-size` and `--prefill-queue-timeout-secs`. | A load limit of the `prefill` role on `candidate.in_flight`, and a queue of its admission's scheduler. | Hold requests that arrive at the same instant to the cap: each is checked before any of them is placed. Count the requests in flight under a controller's address: `candidate.in_flight` is refused there. | Step 1 is taken beside `--policy-spec`, under a controller too: the start refuses the three flags there. Under a controller with no `--policy-spec` they stay. |
 | 43 | A decode worker's rooms: `--pd-admission-wait-secs`, and `--disable-pd-admission`, which leaves admission to the decode engine. | The filter `has-room` reads them. | Claim a room, and wait for one. | They stay until a load limit of the `decode` role counts the requests in flight. |
-| 44 | Worker overload protection, both thresholds and `--worker-overload-shed`. | Each role's load limits and the binding's `overload.shed_when_all_vetoed`. | The gateway names each supplied binding's ignored `overload.enabled` switch in one warning. | The gateway refuses the flags beside `--policy-spec`. Otherwise it prints each active threshold as a load limit. |
+| 44 | Worker overload protection, both thresholds and `--worker-overload-shed`. | Each role's load limits and the binding's `overload.shed_when_all_vetoed`. | The gateway names each supplied binding's ignored `overload.enabled` switch in one warning. | The gateway refuses the flags beside `--policy-spec`. Otherwise it prints both thresholds on pairs (and non-IGW HTTP PD token counts), and on plain workers only thresholds stated via overload flags (or both with `--worker-overload-protection`). |
 | 45 | One process's guards: `--max-concurrent-requests`, `--max-connections`, `--max-payload-size`, `--multimodal-max-inflight-bytes` and `--max-background-responses`. | None. A spec is a fleet's word, and each of these guards one process. | | They stay flags. |
 
 - **Three clocks, one behind the other.**

@@ -160,7 +160,7 @@ fn string_attribute_calls(
             };
             Tag::new(
                 format!("{}{}\">\n", markers.call_open, tool.function.name),
-                arguments,
+                allow_blank_line(arguments),
                 format!("{}\n", markers.call_close),
             )
         })
@@ -169,6 +169,27 @@ fn string_attribute_calls(
     Some(block_of_invokes(
         tags, block, bare, in_thought, invokes, count,
     ))
+}
+
+/// DSML encoders write a blank line inside an empty invoke (`">\n\n</...invoke>`), which the
+/// checkpoints' tokenizers merge into a single `">\n\n` token. A sequence, not an `or` beside the
+/// arguments: xgrammar 0.1.33 refuses an `or` that mixes limited and unlimited arms.
+fn allow_blank_line(arguments: Grammar) -> Grammar {
+    let newline = || Grammar::Optional(Box::new(Grammar::ConstString("\n".to_string())));
+    match arguments {
+        Grammar::ConstString(ref text) if text.is_empty() => newline(),
+        arguments if may_be_empty(&arguments) => Grammar::Sequence(vec![newline(), arguments]),
+        arguments => arguments,
+    }
+}
+
+fn may_be_empty(grammar: &Grammar) -> bool {
+    match grammar {
+        Grammar::ConstString(text) => text.is_empty(),
+        Grammar::Optional(_) | Grammar::Star(_) => true,
+        Grammar::Sequence(elements) => elements.iter().all(may_be_empty),
+        _ => false,
+    }
 }
 
 fn typed(string: bool, value: Grammar) -> Grammar {
@@ -477,20 +498,65 @@ mod tests {
                 "$defs": {"Unit": unit},
             });
             let tags = invokes(&formats::deepseek_v4_1(), &[strict_tool("a", parameters)]);
-            let written = &tags[0]["content"]["elements"];
+            let written = &tags[0]["content"]["elements"][1]["elements"];
             assert_eq!(written[1]["content"]["content"], expected, "{property}");
             assert_eq!(written[2]["content"], word(""));
         }
     }
 
     #[test]
-    fn a_strict_dsml_tool_that_takes_nothing_is_called_with_nothing() {
+    fn dsml_invokes_that_may_be_empty_allow_a_blank_line_and_required_ones_do_not() {
         let closed = value!({"type": "object", "properties": {}, "additionalProperties": false});
-        let tags = invokes(&formats::deepseek_v4_1(), &[strict_tool("ping", closed)]);
-        assert_eq!(
-            tags[0]["content"],
-            value!({"type": "const_string", "value": ""})
-        );
+        let all_opt = value!({"type": "object", "properties": {"a": {"type": "string"}}});
+        let required = value!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "required": ["a"],
+        });
+        let impossible = value!({
+            "type": "object",
+            "properties": {"a": {"type": "string", "enum": []}},
+            "required": ["a"],
+            "additionalProperties": false,
+        });
+        for format in [
+            formats::deepseek_v3_2(),
+            formats::deepseek_v4(),
+            formats::deepseek_v4_1(),
+        ] {
+            let name = format.name();
+            let tags = invokes(
+                &format,
+                &[
+                    strict_tool("ping", closed.clone()),
+                    strict_tool("opt", all_opt.clone()),
+                    strict_tool("req", required.clone()),
+                    tool("free", all_opt.clone()),
+                    strict_tool("imp", impossible.clone()),
+                ],
+            );
+            let newline =
+                value!({"type": "optional", "content": {"type": "const_string", "value": "\n"}});
+            assert_eq!(tags[0]["content"], newline, "{name}");
+            assert_eq!(tags[1]["content"]["type"], "sequence", "{name}");
+            assert_eq!(tags[1]["content"]["elements"][0], newline, "{name}");
+            assert_eq!(
+                tags[1]["content"]["elements"][1]["type"], "sequence",
+                "{name}"
+            );
+            assert_eq!(tags[2]["content"]["type"], "sequence", "{name}");
+            assert_ne!(tags[2]["content"]["elements"][0], newline, "{name}");
+            assert_eq!(tags[3]["content"]["type"], "sequence", "{name}");
+            assert_eq!(tags[3]["content"]["elements"][0], newline, "{name}");
+            assert_eq!(tags[3]["content"]["elements"][1]["type"], "star", "{name}");
+            assert_eq!(tags[4]["content"]["type"], "sequence", "{name}");
+            assert_eq!(tags[4]["content"]["elements"][0], newline, "{name}");
+            assert_eq!(
+                tags[4]["content"]["elements"][1],
+                value!({"type": "sequence", "elements": [{"type": "const_string", "value": ""}]}),
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -595,7 +661,7 @@ mod tests {
             value!({"type": "optional", "content": {"type": "const_string", "value": "\n"}});
         assert_eq!(
             payload,
-            value!({"format": {
+            value!({"format": {"type": "sequence", "elements": [{
                 "type": "plus",
                 "content": {"type": "sequence", "elements": [{"type": "or", "elements": [{
                     "type": "tag",
@@ -618,7 +684,10 @@ mod tests {
                     ]},
                     "end": "</function>",
                 }]}, newline, newline]},
-            }})
+            }, {"type": "optional", "content": {
+                "type": "any_text",
+                "excludes": ["<function name=\""],
+            }}]}})
         );
     }
 

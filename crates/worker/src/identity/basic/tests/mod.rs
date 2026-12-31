@@ -4,6 +4,7 @@ mod one_moment;
 mod published_routing;
 mod readiness_observer;
 mod running_window_label;
+mod transport_cooldown;
 
 use std::{thread, time::Duration};
 
@@ -1679,6 +1680,126 @@ fn a_grpc_replacement_cannot_adopt_a_different_pools_channel() {
 }
 
 #[test]
+fn a_grpc_replacement_adopts_only_under_the_same_policy_guard() {
+    use std::collections::{HashMap, HashSet};
+
+    use crate::{
+        connection::{
+            backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+            client_factory::http_client_builder,
+            http_client::build_client,
+        },
+        inference_pool::InferencePoolKey,
+    };
+
+    let reg_a = Arc::new(PoolBackendTlsRegistry::new());
+    let reg_b = Arc::new(PoolBackendTlsRegistry::new());
+    let pool_a = InferencePoolKey::new("ml", "pool-a").expect("pool a");
+    let pool_b = InferencePoolKey::new("ml", "pool-b").expect("pool b");
+    reg_a.replace_snapshot(
+        HashMap::new(),
+        HashSet::from([pool_a.clone(), pool_b.clone()]),
+    );
+    let client = Arc::new(
+        build_client(http_client_builder, false, "gRPC test client").expect("ready client"),
+    );
+
+    // Metadata-only PATCH via `carrying` on a plaintext InferencePool gRPC worker keeps both the
+    // initialized client and the backend-client channel cell.
+    let old_basic = BasicWorkerBuilder::new("grpc://engine:30000")
+        .connection_mode(ConnectionMode::Grpc)
+        .api_key("same-key")
+        .http_client(Arc::clone(&client))
+        .http_client_policy_guard(PoolTlsPolicyGuard::plaintext(
+            Arc::clone(&reg_a),
+            pool_a.clone(),
+        ))
+        .build();
+    assert!(old_basic
+        .http_client_policy_guard()
+        .expect("guard")
+        .is_current());
+    let old: Arc<dyn Worker> = Arc::new(old_basic);
+    let patched = BasicWorkerBuilder::carrying(&old)
+        .label("refresh", "1")
+        .build();
+    assert!(patched
+        .http_client_policy_guard()
+        .expect("carried guard")
+        .is_current());
+    assert!(patched.inherit_shared_state_from(old.as_ref()));
+    assert!(
+        Arc::ptr_eq(&old.http_client(), &patched.http_client()),
+        "carrying keeps the initialized client"
+    );
+    let old_basic = old.as_any().downcast_ref::<BasicWorker>().expect("basic");
+    assert!(
+        Arc::ptr_eq(
+            &old_basic.engine_connection.load_full(),
+            &patched.engine_connection.load_full()
+        ),
+        "carrying PATCH with matching plaintext guard adopts gRPC channel slot"
+    );
+
+    let with_guard = |guard: PoolTlsPolicyGuard| {
+        BasicWorkerBuilder::new("grpc://engine:30000")
+            .connection_mode(ConnectionMode::Grpc)
+            .api_key("same-key")
+            .http_client_policy_guard(guard)
+            .build()
+    };
+    for (name, next, should_adopt) in [
+        (
+            "same registry and pool",
+            with_guard(PoolTlsPolicyGuard::plaintext(
+                Arc::clone(&reg_a),
+                pool_a.clone(),
+            )),
+            true,
+        ),
+        (
+            "different pool",
+            with_guard(PoolTlsPolicyGuard::plaintext(
+                Arc::clone(&reg_a),
+                pool_b.clone(),
+            )),
+            false,
+        ),
+        (
+            "different digest",
+            with_guard(PoolTlsPolicyGuard::new(
+                Arc::clone(&reg_a),
+                pool_a.clone(),
+                [9u8; 32],
+            )),
+            false,
+        ),
+        (
+            "different registry",
+            with_guard(PoolTlsPolicyGuard::plaintext(
+                Arc::clone(&reg_b),
+                pool_a.clone(),
+            )),
+            false,
+        ),
+    ] {
+        let base = with_guard(PoolTlsPolicyGuard::plaintext(
+            Arc::clone(&reg_a),
+            pool_a.clone(),
+        ));
+        assert!(next.inherit_shared_state_from(&base), "{name}");
+        assert_eq!(
+            Arc::ptr_eq(
+                &base.engine_connection.load_full(),
+                &next.engine_connection.load_full()
+            ),
+            should_adopt,
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn a_grpc_replacement_adopts_the_backend_client_only_under_the_same_api_key() {
     let build = |mode: ConnectionMode, key: Option<&str>| {
         let mut spec = WorkerSpec::new("grpc://engine:30000");
@@ -1726,11 +1847,12 @@ fn output_silence_is_read_only_while_a_stream_that_produced_output_is_open() {
     worker.runtime_state().unwrap().note_output_ended();
     assert!(worker.output_silence().is_none());
 }
-fn state_series(rendered: &str) -> Vec<((String, String), f64)> {
+fn state_series_for(rendered: &str, url: &str) -> Vec<((String, String), f64)> {
+    let prefix = format!("smg_worker_state{{worker=\"{url}\",");
     rendered
         .lines()
         .filter_map(|line| {
-            let rest = line.strip_prefix("smg_worker_state{worker=\"http://worker:8000\",")?;
+            let rest = line.strip_prefix(&prefix)?;
             let (labels, value) = rest.split_once("} ")?;
             let field = |name: &str| {
                 let after = labels.split_once(&format!("{name}=\""))?.1;
@@ -1741,8 +1863,12 @@ fn state_series(rendered: &str) -> Vec<((String, String), f64)> {
         .collect()
 }
 
-fn current_state(rendered: &str) -> String {
-    let series = state_series(rendered);
+fn state_series(rendered: &str) -> Vec<((String, String), f64)> {
+    state_series_for(rendered, "http://worker:8000")
+}
+
+fn state_for(rendered: &str, url: &str) -> String {
+    let series = state_series_for(rendered, url);
     let mut on = series
         .iter()
         .filter(|(_, value)| *value == 1.0)
@@ -1756,6 +1882,10 @@ fn current_state(rendered: &str) -> String {
         "{series:?}"
     );
     current
+}
+
+fn current_state(rendered: &str) -> String {
+    state_for(rendered, "http://worker:8000")
 }
 
 #[test]

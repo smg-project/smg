@@ -54,9 +54,14 @@ const PART: Part = Part {
 
 impl Turned {
     #[cfg(feature = "controller")]
+    pub(crate) fn current_wake(&self) -> Arc<Notify> {
+        self.wake()
+    }
+
+    #[cfg(feature = "controller")]
     pub(crate) fn tell(&self, id: u64) {
         self.list((Instant::now(), Reverse(0), id));
-        self.wake.notify_one();
+        self.wake().notify_one();
     }
 
     pub(crate) fn take(&self) -> Vec<u64> {
@@ -67,13 +72,13 @@ impl Turned {
     pub(crate) fn tell_named(&self, lease: u64) -> bool {
         let took = self.name(lease);
         if took {
-            self.wake.notify_one();
+            self.wake().notify_one();
         }
         took
     }
 
     #[cfg(feature = "controller")]
-    pub(crate) fn lock_named(&self) -> MutexGuard<'_, Vec<u64>> {
+    pub(crate) fn lock_named(&self) -> MutexGuard<'_, VecDeque<u64>> {
         self.named.lock()
     }
 }

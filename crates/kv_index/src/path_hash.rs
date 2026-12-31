@@ -23,11 +23,16 @@ pub fn hash_node_path(path: &str) -> u64 {
     reason = "blake3 always returns 32 bytes; [..8] into [u8; 8] cannot fail"
 )]
 pub fn hash_token_path(tokens: &[u32]) -> u64 {
-    let mut hasher = blake3::Hasher::new();
-    for t in tokens {
-        hasher.update(&t.to_le_bytes());
-    }
-    let hash = hasher.finalize();
+    #[cfg(target_endian = "little")]
+    let hash = blake3::hash(bytemuck::cast_slice(tokens));
+    #[cfg(target_endian = "big")]
+    let hash = {
+        let mut hasher = blake3::Hasher::new();
+        for t in tokens {
+            hasher.update(&t.to_le_bytes());
+        }
+        hasher.finalize()
+    };
     let h = u64::from_le_bytes(hash.as_bytes()[..8].try_into().unwrap());
     if h == GLOBAL_EVICTION_HASH {
         1

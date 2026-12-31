@@ -1573,6 +1573,9 @@ impl EngineHost {
         if let Some(trees) = self.lent_trees.get() {
             trees.forget_workers(worker_urls);
         }
+        if let Some(copies) = self.copies.get() {
+            copies.clear_cache(worker_urls);
+        }
     }
 }
 
@@ -1861,7 +1864,10 @@ mod tests {
             PolicyRegistry::any_policy_needs_request_text_with_tokens,
             PolicyRegistry::any_policy_needs_request_body,
         ];
-        let registry = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let registry = PolicyRegistry::for_engine(
+            PolicyConfig::RoundRobin,
+            RoutingKeyOverrideConfig::default(),
+        );
         let some = || Some(&registry);
         assert!(reads.iter().all(|reads| !reads(&registry, None)));
         assert_eq!(
@@ -1878,12 +1884,17 @@ mod tests {
     }
 
     #[test]
-    fn a_registry_made_for_the_engine_makes_no_classic_policy_object() {
+    fn classic_a_registry_counts_each_policy_object_it_makes() {
         let classic = PolicyRegistry::with_override(PolicyConfig::RoundRobin, enabled_override());
         assert_eq!(classic.classic_made_or_asked(), 2);
         every_making_step(&classic);
         assert_eq!(classic.classic_made_or_asked(), 8);
+        assert_eq!(classic.derive_rid_key(Some("session-A")), Some("session-A"));
+        assert!(Arc::new(classic).worker_completion_sink().is_some());
+    }
 
+    #[test]
+    fn a_registry_made_for_the_engine_makes_no_classic_policy_object() {
         let engine = PolicyRegistry::for_engine(PolicyConfig::RoundRobin, enabled_override());
         every_making_step(&engine);
         assert_eq!(engine.classic_made_or_asked(), 0);
@@ -1891,8 +1902,6 @@ mod tests {
         assert!(engine.get_dp_rank_policy().is_none());
         assert!(engine.routing_key_override_enabled());
         assert_eq!(engine.derive_rid_key(Some("session-A")), Some("session-A"));
-        assert_eq!(classic.derive_rid_key(Some("session-A")), Some("session-A"));
-        assert!(Arc::new(classic).worker_completion_sink().is_some());
         assert!(Arc::new(engine).worker_completion_sink().is_none());
     }
 
@@ -2067,7 +2076,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cache_aware_default_needs_the_text_the_load_poll_and_the_kv_events() {
+    fn classic_a_cache_aware_default_needs_the_text_the_load_poll_and_the_kv_events() {
         let registry = PolicyRegistry::new(PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096));
         let regular = worker_of("http://w1:8000", WorkerType::Regular);
         assert!(registry.any_policy_needs_request_text(None));
@@ -2232,7 +2241,7 @@ mod tests {
     }
 
     #[test]
-    fn an_encode_workers_kv_event_need_is_the_encode_policys_own() {
+    fn classic_an_encode_workers_kv_event_need_is_the_encode_policys_own() {
         let encode = worker_of("grpc://encode:9000", WorkerType::Encode);
         let regular = worker_of("http://w1:8000", WorkerType::Regular);
         let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
@@ -2255,7 +2264,7 @@ mod tests {
     }
 
     #[test]
-    fn override_eligibility_skips_key_native_policies() {
+    fn classic_override_eligibility_skips_key_native_policies() {
         let honors = |name: &str| {
             PolicyFactory::create_by_name(name)
                 .expect("a policy's name")
@@ -2269,7 +2278,7 @@ mod tests {
     }
 
     #[test]
-    fn override_routes_keyed_request_stickily() {
+    fn classic_override_routes_keyed_request_stickily() {
         let reg = PolicyRegistry::with_override(
             PolicyConfig::RoundRobin,
             RoutingKeyOverrideConfig {
@@ -2295,7 +2304,7 @@ mod tests {
     }
 
     #[test]
-    fn routing_key_override_keeps_model_pins_independent() {
+    fn classic_routing_key_override_keeps_model_pins_independent() {
         let reg = PolicyRegistry::with_override(
             PolicyConfig::RoundRobin,
             RoutingKeyOverrideConfig {
@@ -2334,7 +2343,7 @@ mod tests {
     }
 
     #[test]
-    fn header_key_outranks_rid_under_key_native_policies() {
+    fn classic_header_key_outranks_rid_under_key_native_policies() {
         for config in [
             PolicyConfig::Manual {
                 eviction_interval_secs: 60,
@@ -2396,7 +2405,7 @@ mod tests {
     }
 
     #[test]
-    fn override_without_key_uses_configured_policy() {
+    fn classic_override_without_key_uses_configured_policy() {
         let reg = PolicyRegistry::with_override(
             PolicyConfig::RoundRobin,
             RoutingKeyOverrideConfig {
@@ -2433,14 +2442,14 @@ mod tests {
     }
 
     #[test]
-    fn request_text_scan_is_false_for_text_free_policies() {
+    fn classic_request_text_scan_is_false_for_text_free_policies() {
         let reg = PolicyRegistry::new(PolicyConfig::RoundRobin);
         assert!(!reg.any_policy_needs_request_text(None));
         assert!(!reg.any_policy_needs_request_text(Some(&headers_with_routing_key("k"))));
     }
 
     #[test]
-    fn tokens_hint_lifts_text_requirement_only_when_valid() {
+    fn classic_tokens_hint_lifts_text_requirement_only_when_valid() {
         let reg = PolicyRegistry::new(cache_aware_config());
         assert!(reg.any_policy_needs_request_text(None));
         assert!(!reg.any_policy_needs_request_text(Some(&headers_with_tokens("1,2,3"))));
@@ -2450,7 +2459,7 @@ mod tests {
     }
 
     #[test]
-    fn key_hint_lifts_text_requirement_only_under_enabled_override() {
+    fn classic_key_hint_lifts_text_requirement_only_under_enabled_override() {
         let without = PolicyRegistry::new(cache_aware_config());
         assert!(without.any_policy_needs_request_text(Some(&headers_with_routing_key("session-A"))));
 
@@ -2462,7 +2471,7 @@ mod tests {
     }
 
     #[test]
-    fn per_model_text_policy_scanned_with_the_same_hint_rules() {
+    fn classic_per_model_text_policy_scanned_with_the_same_hint_rules() {
         let reg = PolicyRegistry::with_override(PolicyConfig::RoundRobin, enabled_override());
         assert!(!reg.any_policy_needs_request_text(None));
         reg.on_worker_added("llama-3", Some("cache_aware"));
@@ -2472,7 +2481,7 @@ mod tests {
     }
 
     #[test]
-    fn text_requirement_follows_the_per_model_policies() {
+    fn classic_text_requirement_follows_the_per_model_policies() {
         let reg = PolicyRegistry::new(PolicyConfig::RoundRobin);
         reg.on_worker_added("plain", None);
         assert!(!reg.any_policy_needs_request_text(None));
@@ -2492,7 +2501,7 @@ mod tests {
     }
 
     #[test]
-    fn text_requirement_under_a_key_counts_the_exempt_policies_only() {
+    fn classic_text_requirement_under_a_key_counts_the_exempt_policies_only() {
         let reg = PolicyRegistry::with_override(cache_aware_config(), enabled_override());
         let keyed = headers_with_routing_key("session-A");
         assert!(reg.any_policy_needs_request_text(None));
@@ -2585,7 +2594,7 @@ mod tests {
     }
 
     #[test]
-    fn text_beside_token_ids_is_wanted_only_by_a_policy_that_reads_it_there() {
+    fn classic_text_beside_token_ids_is_wanted_only_by_a_policy_that_reads_it_there() {
         let reg = PolicyRegistry::new(cache_aware_config());
         assert!(reg.any_policy_needs_request_text(None));
         assert!(!reg.any_policy_needs_request_text_with_tokens(None));
@@ -2608,7 +2617,7 @@ mod tests {
     }
 
     #[test]
-    fn override_disabled_ignores_key() {
+    fn classic_override_disabled_ignores_key() {
         let reg = PolicyRegistry::new(PolicyConfig::RoundRobin); // override off
         let policy = reg.get_default_policy();
         let workers = vec![
@@ -2641,7 +2650,7 @@ mod tests {
 
     #[test]
     fn resolve_routing_key_first_present_and_valid_wins() {
-        let reg = PolicyRegistry::with_override(
+        let reg = PolicyRegistry::for_engine(
             PolicyConfig::RoundRobin,
             override_with_headers(&["x-routing-key", "x-smg-routing-key"]),
         );
@@ -2665,7 +2674,7 @@ mod tests {
 
     #[test]
     fn default_headers_ignore_unconfigured_names() {
-        let reg = PolicyRegistry::with_override(PolicyConfig::RoundRobin, enabled_override());
+        let reg = PolicyRegistry::for_engine(PolicyConfig::RoundRobin, enabled_override());
         assert_eq!(
             reg.resolve_routing_key(Some(&headers_with("x-routing-key", "primary"))),
             None
@@ -2678,7 +2687,7 @@ mod tests {
 
     #[test]
     fn invalid_configured_header_names_are_skipped() {
-        let reg = PolicyRegistry::with_override(
+        let reg = PolicyRegistry::for_engine(
             PolicyConfig::RoundRobin,
             override_with_headers(&["not a header", "x-routing-key"]),
         );
@@ -2690,7 +2699,7 @@ mod tests {
 
     #[test]
     fn header_keys_share_rid_lineage_stripping() {
-        let reg = PolicyRegistry::with_override(PolicyConfig::RoundRobin, enabled_override());
+        let reg = PolicyRegistry::for_engine(PolicyConfig::RoundRobin, enabled_override());
         assert_eq!(
             reg.sticky_header_key(Some(&headers_with_routing_key("conv_t2"))),
             Some("conv")
@@ -2704,7 +2713,10 @@ mod tests {
             Some("_t1")
         );
 
-        let disabled = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let disabled = PolicyRegistry::for_engine(
+            PolicyConfig::RoundRobin,
+            RoutingKeyOverrideConfig::default(),
+        );
         assert_eq!(
             disabled.sticky_header_key(Some(&headers_with_routing_key("conv_t2"))),
             Some("conv_t2")
@@ -2712,7 +2724,7 @@ mod tests {
     }
 
     #[test]
-    fn header_turns_pin_the_same_sticky_entry() {
+    fn classic_header_turns_pin_the_same_sticky_entry() {
         let reg = PolicyRegistry::with_override(PolicyConfig::RoundRobin, enabled_override());
         let policy = reg.get_default_policy();
         let workers = vec![
@@ -2737,7 +2749,7 @@ mod tests {
     }
 
     #[test]
-    fn alternate_header_routes_stickily() {
+    fn classic_alternate_header_routes_stickily() {
         let reg = PolicyRegistry::with_override(
             PolicyConfig::RoundRobin,
             override_with_headers(&["x-routing-key", "x-smg-routing-key"]),
@@ -2760,7 +2772,7 @@ mod tests {
     }
 
     #[test]
-    fn alternate_header_lifts_text_gate() {
+    fn classic_alternate_header_lifts_text_gate() {
         let reg = PolicyRegistry::with_override(
             cache_aware_config(),
             override_with_headers(&["x-routing-key", "x-smg-routing-key"]),
@@ -2798,7 +2810,7 @@ mod tests {
 
     #[test]
     fn derive_rid_key_strips_turn_and_retry_suffixes() {
-        let reg = PolicyRegistry::with_override(
+        let reg = PolicyRegistry::for_engine(
             PolicyConfig::RoundRobin,
             rid_override(ManualAssignmentMode::Delegate),
         );
@@ -2819,12 +2831,15 @@ mod tests {
         let over_cap = format!("{}_t1", "k".repeat(200));
         assert_eq!(reg.derive_rid_key(Some(&over_cap)), None);
 
-        let disabled = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let disabled = PolicyRegistry::for_engine(
+            PolicyConfig::RoundRobin,
+            RoutingKeyOverrideConfig::default(),
+        );
         assert_eq!(disabled.derive_rid_key(Some("conv123_t1")), None);
     }
 
     #[test]
-    fn header_key_wins_over_rid_and_rid_is_fallback() {
+    fn classic_header_key_wins_over_rid_and_rid_is_fallback() {
         let (reg, policy, workers) = delegating_registry_with_two_workers();
 
         let headers = headers_with_routing_key("conversation-42");
@@ -2876,7 +2891,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_header_keys_fall_back_to_rid_for_selection_and_accounting() {
+    fn classic_invalid_header_keys_fall_back_to_rid_for_selection_and_accounting() {
         let reg = PolicyRegistry::with_override(PolicyConfig::RoundRobin, enabled_override());
         let rid_key = reg.derive_rid_key(Some("conversation_t2_r1"));
         let mut invalid_utf8 = HeaderMap::new();
@@ -2907,7 +2922,7 @@ mod tests {
     }
 
     #[test]
-    fn header_priority_accounts_inflight_requests_under_the_selected_key() {
+    fn classic_header_priority_accounts_inflight_requests_under_the_selected_key() {
         let (reg, policy, workers) = delegating_registry_with_two_workers();
         let headers = headers_with_routing_key("conversation_t1");
         let mut guards = Vec::new();
@@ -2940,7 +2955,7 @@ mod tests {
     }
 
     #[test]
-    fn delegate_assignment_routes_via_underlying_policy_then_pins() {
+    fn classic_delegate_assignment_routes_via_underlying_policy_then_pins() {
         let reg = PolicyRegistry::with_override(
             PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 10000),
             rid_override(ManualAssignmentMode::Delegate),
@@ -2992,7 +3007,7 @@ mod tests {
 
     #[test]
     #[traced_test]
-    fn sticky_selection_emits_decision_line_per_request() {
+    fn classic_sticky_selection_emits_decision_line_per_request() {
         let (reg, policy, workers) = delegating_registry_with_two_workers();
         let info = SelectWorkerInfo {
             rid_key: Some("conv1"),
@@ -3006,7 +3021,7 @@ mod tests {
     }
 
     #[test]
-    fn the_debug_lines_name_a_worker_masked() {
+    fn classic_the_debug_lines_name_a_worker_masked() {
         use crate::observability::logging::test_support::every_line;
         let logs = every_line();
         const LINES: [(&str, &str); 3] = [
@@ -3081,7 +3096,7 @@ mod tests {
 
     #[test]
     #[traced_test]
-    fn overloaded_sticky_pin_respills_through_the_stale_path() {
+    fn classic_overloaded_sticky_pin_respills_through_the_stale_path() {
         let (reg, policy, fleet) = delegating_registry_with_two_workers();
         let available = |fleet: &[Arc<dyn Worker>]| -> Vec<Arc<dyn Worker>> {
             fleet.iter().filter(|w| w.is_available()).cloned().collect()
@@ -3128,7 +3143,7 @@ mod tests {
 
     #[test]
     #[traced_test]
-    fn all_overloaded_leaves_sticky_selection_empty() {
+    fn classic_all_overloaded_leaves_sticky_selection_empty() {
         let (reg, policy, workers) = delegating_registry_with_two_workers();
         for w in &workers {
             w.set_overloaded(true);
@@ -3143,7 +3158,7 @@ mod tests {
     }
 
     #[test]
-    fn cap_respill_reassigns_and_pin_follows_strict_improvement() {
+    fn classic_cap_respill_reassigns_and_pin_follows_strict_improvement() {
         let (reg, policy, workers) = delegating_registry_with_two_workers();
         let info = SelectWorkerInfo {
             rid_key: Some("convA"),
@@ -3166,7 +3181,7 @@ mod tests {
     }
 
     #[test]
-    fn cap_respill_keeps_pin_when_no_strictly_better_pick() {
+    fn classic_cap_respill_keeps_pin_when_no_strictly_better_pick() {
         let (reg, policy, workers) = delegating_registry_with_two_workers();
         let info = SelectWorkerInfo {
             rid_key: Some("convB"),
@@ -3191,7 +3206,7 @@ mod tests {
     }
 
     #[test]
-    fn cap_respill_under_legacy_assignment() {
+    fn classic_cap_respill_under_legacy_assignment() {
         let reg = PolicyRegistry::with_override(
             PolicyConfig::RoundRobin,
             rid_override(ManualAssignmentMode::MinLoad),
@@ -3218,7 +3233,7 @@ mod tests {
     }
 
     #[test]
-    fn busy_worker_does_not_respill_idle_key() {
+    fn classic_busy_worker_does_not_respill_idle_key() {
         use crate::observability::logging::test_support::every_line;
         let logs = every_line();
         let (reg, policy, workers) = delegating_registry_with_two_workers();
@@ -3241,7 +3256,7 @@ mod tests {
 
     #[test]
     #[traced_test]
-    fn two_inflight_same_key_respill_the_third() {
+    fn classic_two_inflight_same_key_respill_the_third() {
         let (reg, policy, workers) = delegating_registry_with_two_workers();
         let info = SelectWorkerInfo {
             rid_key: Some("convE"),
@@ -3257,7 +3272,7 @@ mod tests {
 
     #[test]
     #[traced_test]
-    fn cap_lifts_when_key_inflight_drains() {
+    fn classic_cap_lifts_when_key_inflight_drains() {
         let reg = PolicyRegistry::with_override(
             PolicyConfig::RoundRobin,
             rid_override(ManualAssignmentMode::Delegate),
@@ -3284,7 +3299,7 @@ mod tests {
     }
 
     #[test]
-    fn test_policy_registry_basic() {
+    fn classic_policy_registry_basic() {
         let registry = PolicyRegistry::new(PolicyConfig::RoundRobin);
 
         let policy1 = registry.on_worker_added("llama-3", Some("cache_aware"));
@@ -3302,7 +3317,7 @@ mod tests {
     }
 
     #[test]
-    fn test_policy_registry_cleanup() {
+    fn classic_policy_registry_cleanup() {
         let registry = PolicyRegistry::new(PolicyConfig::RoundRobin);
 
         registry.on_worker_added("llama-3", Some("cache_aware"));
@@ -3317,7 +3332,7 @@ mod tests {
     }
 
     #[test]
-    fn a_policy_shared_between_slots_is_visited_once() {
+    fn classic_a_policy_shared_between_slots_is_visited_once() {
         let registry = PolicyRegistry::new(PolicyConfig::RoundRobin);
         for model in ["m1", "m2", "m3"] {
             registry.on_worker_added(model, None);
@@ -3335,7 +3350,7 @@ mod tests {
     }
 
     #[test]
-    fn loads_are_wanted_for_a_policy_that_reads_them_or_a_dp_rank_policy() {
+    fn classic_loads_are_wanted_for_a_policy_that_reads_them_or_a_dp_rank_policy() {
         let plain = PolicyRegistry::new(PolicyConfig::RoundRobin);
         assert!(!LoadConsumer::needs_loads(&plain));
 
@@ -3349,14 +3364,14 @@ mod tests {
     }
 
     #[test]
-    fn test_passthrough_is_not_load_aware() {
+    fn classic_passthrough_is_not_load_aware() {
         let registry = PolicyRegistry::new(PolicyConfig::Passthrough);
         registry.on_worker_added("m", Some("passthrough"));
         assert!(!registry.needs_backend_loads());
     }
 
     #[test]
-    fn the_load_feed_reaches_every_policy_that_scores_on_it() {
+    fn classic_the_load_feed_reaches_every_policy_that_scores_on_it() {
         fn report(queued_tokens: i32) -> WorkerLoadResponse {
             WorkerLoadResponse {
                 loads: vec![SchedulerLoadSnapshot {
@@ -3395,7 +3410,7 @@ mod tests {
     }
 
     #[test]
-    fn cache_aware_is_always_load_aware_for_expected_wait() {
+    fn classic_cache_aware_is_always_load_aware_for_expected_wait() {
         fn cache_aware(
             overlap_decay: f32,
             balance_token_usage_threshold: f32,
@@ -3436,7 +3451,7 @@ mod tests {
     }
 
     #[test]
-    fn test_default_policy() {
+    fn classic_default_policy() {
         let registry = PolicyRegistry::new(PolicyConfig::RoundRobin);
 
         let policy = registry.on_worker_added("unknown-model", None);
@@ -3447,7 +3462,7 @@ mod tests {
     }
 
     #[test]
-    fn hinted_policy_inherits_operator_cache_aware_config() {
+    fn classic_hinted_policy_inherits_operator_cache_aware_config() {
         let registry = PolicyRegistry::new(PolicyConfig::CacheAware {
             cache_threshold: 0.9,
             balance_abs_threshold: 64,
@@ -3487,7 +3502,7 @@ mod tests {
     }
 
     #[test]
-    fn hinted_policy_inherits_operator_least_load_config() {
+    fn classic_hinted_policy_inherits_operator_least_load_config() {
         let registry = PolicyRegistry::new(PolicyConfig::LeastLoad {
             kv_pressure_weight: 0.4,
             mean_prefill_tokens: 2048,
@@ -3501,7 +3516,7 @@ mod tests {
     }
 
     #[test]
-    fn hinted_policy_publication_races_integration_setter() {
+    fn classic_hinted_policy_publication_races_integration_setter() {
         use std::sync::Barrier;
 
         use crate::kv_events::event_monitor::KvEventMonitor;
@@ -3545,7 +3560,7 @@ mod tests {
     }
 
     #[test]
-    fn the_registry_builds_a_pairs_sides_from_their_settings() {
+    fn classic_the_registry_builds_a_pairs_sides_from_their_settings() {
         use crate::policies::RoundRobinPolicy;
 
         let classic = PolicyRegistry::new(PolicyConfig::RoundRobin);
@@ -3559,7 +3574,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pd_role_policies_receive_the_shared_state_set_before_them() {
+    async fn classic_pd_role_policies_receive_the_shared_state_set_before_them() {
         use std::collections::BTreeMap;
 
         use smg_mesh::MeshKV;
@@ -3604,7 +3619,7 @@ mod tests {
     }
 
     #[test]
-    fn hinted_policy_without_operator_config_uses_type_defaults() {
+    fn classic_hinted_policy_without_operator_config_uses_type_defaults() {
         let registry = PolicyRegistry::new(PolicyConfig::RoundRobin);
         let policy = registry.on_worker_added("llama-3", Some("cache_aware"));
         let config = as_cache_aware(policy.as_ref()).unwrap().config_for_test();
@@ -3618,7 +3633,7 @@ mod tests {
     }
 
     #[test]
-    fn test_pd_cache_aware_policy_initialization() {
+    fn classic_pd_cache_aware_policy_initialization() {
         let registry = PolicyRegistry::new(PolicyConfig::RoundRobin);
         registry.set_prefill_policy(cache_aware_policy());
         registry.set_decode_policy(cache_aware_policy());
@@ -3681,7 +3696,7 @@ mod tests {
     }
 
     #[test]
-    fn init_cache_aware_policy_fills_the_models_tree() {
+    fn classic_init_cache_aware_policy_fills_the_models_tree() {
         let (_registry, policy, _workers) = cache_aware_model();
         assert_eq!(
             tree_of(&policy, "llama-3"),
@@ -3690,14 +3705,14 @@ mod tests {
     }
 
     #[test]
-    fn remove_worker_from_cache_aware_drops_the_worker_from_the_tree() {
+    fn classic_remove_worker_from_cache_aware_drops_the_worker_from_the_tree() {
         let (registry, policy, _workers) = cache_aware_model();
         registry.remove_worker_from_cache_aware("llama-3", "http://w1:8000");
         assert_eq!(tree_of(&policy, "llama-3"), ["http://w2:8000"]);
     }
 
     #[test]
-    fn remove_workers_from_cache_aware_empties_the_models_tree() {
+    fn classic_remove_workers_from_cache_aware_empties_the_models_tree() {
         let (registry, policy, workers) = cache_aware_model();
         let urls: HashSet<String> = workers.iter().map(|w| w.url().to_string()).collect();
         registry.remove_workers_from_cache_aware("llama-3", &urls);
@@ -3705,7 +3720,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_cache_for_workers_prunes_flushed_workers_across_models_and_pd() {
+    fn classic_clear_cache_for_workers_prunes_flushed_workers_across_models_and_pd() {
         let registry = PolicyRegistry::new(cache_aware_config());
         let default_policy = registry.get_default_policy();
         let model_policy = registry.on_worker_added("model-b", Some("cache_aware"));
@@ -3744,7 +3759,10 @@ mod tests {
         ] {
             assert_eq!(tree_of(policy, model_id), ["http://w2:8000"]);
         }
+    }
 
+    #[test]
+    fn a_flush_under_the_engine_asks_no_classic_policy() {
         let engine = PolicyRegistry::for_engine(
             PolicyConfig::RoundRobin,
             RoutingKeyOverrideConfig::default(),
@@ -3794,7 +3812,7 @@ mod tests {
     }
 
     #[test]
-    fn init_pd_cache_aware_policies_fills_both_role_trees() {
+    fn classic_init_pd_cache_aware_policies_fills_both_role_trees() {
         let registry = PolicyRegistry::new(PolicyConfig::RoundRobin);
         registry.set_prefill_policy(cache_aware_policy());
         registry.set_decode_policy(cache_aware_policy());
@@ -3847,7 +3865,7 @@ mod tests {
     }
 
     #[test]
-    fn completion_sink_reports_to_the_policy_that_owns_the_worker_type() {
+    fn classic_completion_sink_reports_to_the_policy_that_owns_the_worker_type() {
         use smg_worker::identity::basic::WorkerLoadGuard;
 
         use crate::routers::grpc::backend_client::BasicWorkerBuilder;
@@ -3927,7 +3945,7 @@ mod tests {
     }
 
     #[test]
-    fn completion_sink_reports_to_no_policy_until_one_that_hears_enters() {
+    fn classic_completion_sink_reports_to_no_policy_until_one_that_hears_enters() {
         use smg_worker::identity::basic::WorkerLoadGuard;
 
         use crate::routers::grpc::backend_client::BasicWorkerBuilder;
@@ -3973,7 +3991,7 @@ mod tests {
     /// 0). A policy that hears is noted on every road it enters the registry
     /// by: as the default, for a model's hint and on each side.
     #[test]
-    fn a_policy_that_hears_is_noted_on_every_road_it_enters_by() {
+    fn classic_a_policy_that_hears_is_noted_on_every_road_it_enters_by() {
         let heard = |registry: &PolicyRegistry| registry.completion_heard.load(Ordering::Acquire);
         let quiet = || PolicyRegistry::new(PolicyConfig::Random);
 
@@ -4033,7 +4051,7 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_in_flight_reaches_the_policy_that_owns_the_worker_type() {
+    fn classic_reconcile_in_flight_reaches_the_policy_that_owns_the_worker_type() {
         use smg_worker::identity::basic::WorkerLoadGuard;
 
         use crate::routers::grpc::backend_client::BasicWorkerBuilder;
@@ -4092,7 +4110,7 @@ mod tests {
     }
 
     #[test]
-    fn worker_removal_reaches_every_policy_once() {
+    fn classic_worker_removal_reaches_every_policy_once() {
         let registry = PolicyRegistry::new(PolicyConfig::RoundRobin);
         let shared = Arc::new(RemovalRecorder::default());
         registry.set_prefill_policy(Arc::clone(&shared) as Arc<dyn LoadBalancingPolicy>);
@@ -4116,7 +4134,7 @@ mod tests {
     }
 
     #[test]
-    fn init_pd_bucket_policies_reaches_the_bucket_policy() {
+    fn classic_init_pd_bucket_policies_reaches_the_bucket_policy() {
         use crate::observability::logging::test_support::every_line;
         let logs = every_line();
         let registry = PolicyRegistry::new(PolicyConfig::RoundRobin);
@@ -4152,7 +4170,7 @@ mod tests {
     }
 
     #[test]
-    fn pd_lists_read_names_the_sides_the_init_calls_hand_their_workers() {
+    fn classic_pd_lists_read_names_the_sides_the_init_calls_hand_their_workers() {
         use crate::observability::logging::test_support::every_line;
         let logs = every_line();
         const KINDS: [&str; 10] = [
@@ -4213,7 +4231,7 @@ mod tests {
     }
 
     #[test]
-    fn removing_a_prefill_worker_reaches_the_bucket_policy() {
+    fn classic_removing_a_prefill_worker_reaches_the_bucket_policy() {
         let registry = PolicyRegistry::new(PolicyConfig::RoundRobin);
         registry.set_prefill_policy(Arc::new(BucketPolicy::with_config(BucketConfig {
             balance_abs_threshold: usize::MAX,
@@ -4249,7 +4267,7 @@ mod tests {
     }
 
     #[test]
-    fn the_replayed_keyed_requests_pick_the_recorded_sequence() {
+    fn classic_the_replayed_keyed_requests_pick_the_recorded_sequence() {
         const RECORDED: [usize; 48] = [
             0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 1, 3, 4, 3, 6, 7, 0, 1, 4, 3, 4,
             6, 6, 7, 0, 1, 1, 3, 4, 3, 6, 7, 0, 1, 4, 3, 4, 6, 6, 7,
@@ -4736,7 +4754,7 @@ mod tests {
     }
 
     #[test]
-    fn the_settings_name_each_policy_as_it_names_itself() {
+    fn classic_the_settings_name_each_policy_as_it_names_itself() {
         for name in [
             "random",
             "round_robin",
@@ -5482,7 +5500,7 @@ mod tests {
     }
 
     #[test]
-    fn default_encode_policy_is_cached_across_calls_and_clones() {
+    fn classic_default_encode_policy_is_cached_across_calls_and_clones() {
         let registry = PolicyRegistry::new(PolicyConfig::RoundRobin);
         let early_clone = registry.clone();
         assert_eq!(registry.classic_made_or_asked(), 1);

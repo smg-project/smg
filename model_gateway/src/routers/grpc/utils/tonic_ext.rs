@@ -57,6 +57,10 @@ pub(crate) trait TonicStatusExt {
 
     fn end_status(&self) -> Option<(u16, bool)>;
 
+    /// How the connection to the worker failed. `None` where the peer still spoke, a stream reset or
+    /// a GOAWAY included, and for a call that never left the gateway.
+    fn connection_failure(&self) -> Option<&'static str>;
+
     fn constraint_failure_response(&self) -> Option<Response>;
 
     fn constraint_refusal_response(&self) -> Option<Response>;
@@ -159,6 +163,7 @@ impl TonicStatusExt for tonic::Status {
             || self.code() == Code::Cancelled
             || dial_failure_without_peer(self).is_some()
             || is_keep_alive_timeout(self)
+            || engine_zmq_adapter::is_engine_lost_status(self)
     }
 
     fn client_message(&self) -> &str {
@@ -247,6 +252,25 @@ impl TonicStatusExt for tonic::Status {
     fn end_status(&self) -> Option<(u16, bool)> {
         self.breaker_status()
             .map(|status| (status, !self.is_no_answer()))
+    }
+
+    fn connection_failure(&self) -> Option<&'static str> {
+        if is_keep_alive_timeout(self) {
+            return Some("keep-alive timeout");
+        }
+        if engine_zmq_adapter::is_engine_lost_status(self) {
+            return Some("engine lost");
+        }
+        let mut cause = self.source();
+        while let Some(error) = cause {
+            let fault = error.downcast_ref::<smg_grpc_client::h2::Error>();
+            if fault.is_some_and(|fault| fault.is_io()) {
+                return Some("connection lost");
+            }
+            cause = error.source();
+        }
+        let dialed = policy_refusal(self).is_none() && dial_failure_without_peer(self).is_some();
+        dialed.then_some("connect failed")
     }
 
     fn constraint_failure_response(&self) -> Option<Response> {

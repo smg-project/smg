@@ -1,9 +1,11 @@
 mod emit_split;
 mod hy_v4;
 mod method_dispatch;
+mod qwen4;
 mod random_filter;
 mod render_context;
 mod render_copies;
+mod slice_lowering;
 
 use super::*;
 
@@ -7477,4 +7479,142 @@ fn a_prefill_the_rendered_bare_turn_opens_is_open() {
         assert_eq!(state.thinking_toggle(), ThinkingToggle::None, "{name}");
         assert!(state.prefill_opens_think_block(), "{name}");
     }
+}
+
+#[test]
+fn continuation_marker_agrees_with_match_indices_on_boundary_and_generated_strings() {
+    let words = CONTINUE_FINAL_MESSAGE_TAG.trim_end();
+    let params = ChatTemplateParams::default();
+
+    let mut samples = vec![
+        String::new(),
+        "x".to_string(),
+        words[..words.len() - 1].to_string(),
+        words[1..].to_string(),
+        format!("x{}", &words[1..]),
+        format!("{}x", &words[..words.len() - 1]),
+        words.to_string(),
+        format!("{words}_"),
+        format!("_{words}"),
+        format!("{words}x"),
+        format!("x{words}"),
+        format!("α{words}__β{words}____γ"),
+        format!("{words}{words}_"),
+        "中文".repeat(20),
+    ];
+    let alphabet = ["a", "_", "C", "G", "é", "中", words];
+    let mut state = 0x517c_c1b7_2722_0a95_u64;
+    for _ in 0..512 {
+        let mut s = String::new();
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let parts = ((state >> 32) % 8) as usize;
+        for _ in 0..parts {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            s.push_str(alphabet[((state >> 32) as usize) % alphabet.len()]);
+        }
+        samples.push(s);
+    }
+
+    for sample in &samples {
+        let expected_run = sample
+            .match_indices(words)
+            .map(|(at, _)| {
+                sample[at + words.len()..]
+                    .bytes()
+                    .take_while(|&b| b == b'_')
+                    .count()
+            })
+            .max();
+        let expected_marker = match expected_run {
+            Some(n) => Cow::Owned(format!("{words}{} ", "_".repeat(n + 1))),
+            None => Cow::Borrowed(CONTINUE_FINAL_MESSAGE_TAG),
+        };
+        let messages = [serde_json::json!({"role": "user", "content": sample})];
+        assert_eq!(
+            continuation_marker(&messages, &params),
+            expected_marker,
+            "marker for {sample:?}",
+        );
+    }
+}
+
+#[test]
+fn continuation_marker_walks_every_tree_position() {
+    let words = CONTINUE_FINAL_MESSAGE_TAG.trim_end();
+
+    let messages = [
+        serde_json::json!({"role": "user", "content": format!("{words}_")}),
+        serde_json::json!({
+            "role": "assistant",
+            "content": [
+                {"type": "text", "text": "first"},
+                {"type": "text", "text": format!("{words}__")},
+            ]
+        }),
+        serde_json::json!({"role": "user", "content": words}),
+    ];
+    assert_eq!(
+        continuation_marker(&messages, &ChatTemplateParams::default()),
+        format!("{words}___ "),
+    );
+
+    let key_msg = [serde_json::json!({"role": "user", format!("{words}__"): "ok"})];
+    assert_eq!(
+        continuation_marker(&key_msg, &ChatTemplateParams::default()),
+        format!("{words}___ "),
+    );
+
+    let plain = [serde_json::json!({"role": "user", "content": "hello"})];
+    let tools = [serde_json::json!({"name": "fn", "args": {"nested": format!("{words}___")}})];
+    assert_eq!(
+        continuation_marker(
+            &plain,
+            &ChatTemplateParams {
+                tools: Some(&tools),
+                ..Default::default()
+            },
+        ),
+        format!("{words}____ "),
+    );
+
+    let docs = [serde_json::json!({"text": format!("{words}_")})];
+    assert_eq!(
+        continuation_marker(
+            &plain,
+            &ChatTemplateParams {
+                documents: Some(&docs),
+                ..Default::default()
+            },
+        ),
+        format!("{words}__ "),
+    );
+
+    let mut kwargs = HashMap::new();
+    kwargs.insert(format!("{words}____"), serde_json::json!("v"));
+    assert_eq!(
+        continuation_marker(
+            &plain,
+            &ChatTemplateParams {
+                template_kwargs: Some(&kwargs),
+                ..Default::default()
+            },
+        ),
+        format!("{words}_____ "),
+    );
+
+    let mut kwargs_val = HashMap::new();
+    kwargs_val.insert(
+        "k".to_string(),
+        serde_json::json!(["first", format!("{words}__")]),
+    );
+    assert_eq!(
+        continuation_marker(
+            &plain,
+            &ChatTemplateParams {
+                template_kwargs: Some(&kwargs_val),
+                ..Default::default()
+            },
+        ),
+        format!("{words}___ "),
+    );
 }

@@ -14,7 +14,7 @@ use smg_data_connector::{
     MemoryConversationStorage, MemoryResponseStorage, ResponseStorage,
 };
 use smg_mcp::{McpConfig, McpOrchestrator};
-use smg_worker::identity::basic::WorkerType;
+use smg_worker::{identity::basic::WorkerType, test_support::RefusedAddress};
 
 use crate::{
     app_context::AppContext,
@@ -287,4 +287,55 @@ pub(crate) fn unreadable_model_dir() -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("config.json"), "no model configuration").expect("config.json");
     dir
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PeerEnd {
+    Dies,
+    ResetsTheStream,
+    RefusesByGoaway,
+}
+
+/// The address of a worker that ends its first call below gRPC, and takes no other connection.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "bounded test fixture; the task ends with the test"
+)]
+pub(crate) async fn peer_ending(end: PeerEnd) -> String {
+    use smg_grpc_client::h2;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a loopback port");
+    let url = format!("grpc://{}", listener.local_addr().expect("its address"));
+    tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.expect("a connection");
+        let mut peer = h2::server::handshake(socket).await.expect("a handshake");
+        if matches!(end, PeerEnd::RefusesByGoaway) {
+            peer.abrupt_shutdown(h2::Reason::ENHANCE_YOUR_CALM);
+        } else {
+            let call = peer.accept().await.expect("a call");
+            let (_request, mut answer) = call.expect("a request");
+            if matches!(end, PeerEnd::Dies) {
+                drop((answer, peer));
+                return std::future::pending().await;
+            }
+            answer.send_reset(h2::Reason::CANCEL);
+        }
+        let _ = std::future::poll_fn(|cx| peer.poll_closed(cx)).await;
+    });
+    url
+}
+
+/// The status of a call whose worker ends it below gRPC.
+pub(crate) async fn call_ended(end: PeerEnd) -> tonic::Status {
+    let client = smg_grpc_client::VllmEngineClient::connect(&peer_ending(end).await).await;
+    let answer = client.expect("a client").health_check().await;
+    answer.expect_err("the peer ended it")
+}
+
+pub(crate) async fn call_refused() -> tonic::Status {
+    let nobody = RefusedAddress::reserve();
+    let dialed = smg_grpc_client::connect_channel(&format!("grpc://{}", nobody.addr())).await;
+    tonic::Status::from_error(dialed.err().expect("nobody listens"))
 }

@@ -5338,6 +5338,45 @@ async fn a_stop_during_the_handshake_wait_releases_the_handshake_endpoint() {
     assert_handshake_released(&handshake).await;
 }
 
+#[tokio::test]
+async fn a_stop_leaves_no_public_or_live_socket_and_the_next_start_keeps_its_own() {
+    use std::os::unix::net::UnixStream;
+
+    let dir = tempfile::tempdir().unwrap();
+    let handshake = handshake_address(dir.path());
+    for connected in [false, true].repeat(10) {
+        let server =
+            VllmServicerServer::start(config(dir.path(), &handshake, model_info())).unwrap();
+        let endpoint = handshake.trim_start_matches("ipc://");
+        wait_until(|| fs::metadata(endpoint).is_ok()).await;
+        let mut engine = None;
+        if connected {
+            let id = EngineId::from_engine_index(0);
+            let dialed = connect_to_frontend(&handshake, id, ready_response()).await;
+            engine = Some(dialed.expect("mock engine handshake"));
+            wait_until(|| server.engine_ready()).await;
+        }
+
+        server.stop(Duration::from_secs(5)).unwrap();
+        let left: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|file| file.unwrap().file_name().into_string().unwrap())
+            .collect();
+        let public: Vec<_> = left.iter().filter(|n| !n.starts_with(".smg-")).collect();
+        assert!(
+            public.is_empty(),
+            "connected: {connected}, public left: {public:?}"
+        );
+        for side in &left {
+            assert!(
+                UnixStream::connect(dir.path().join(side)).is_err(),
+                "connected: {connected}, live side left: {side}"
+            );
+        }
+        drop(engine);
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_leftover_handshake_endpoint_does_not_fail_the_link() {

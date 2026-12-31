@@ -1,5 +1,5 @@
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     sync::{atomic::AtomicBool, mpsc, Arc},
     thread,
     time::{Duration, Instant},
@@ -10,6 +10,13 @@ use crate::common::LEAF_EVICTING;
 
 #[path = "internal_invariants.rs"]
 mod internal_invariants;
+
+#[path = "hit_state_tests.rs"]
+mod hit_state_tests;
+pub(super) use hit_state_tests::on_hit_gap;
+
+#[path = "inline_path_tests.rs"]
+mod inline_path_tests;
 
 fn on_threads(tree: &TokenTree, num_threads: usize, body: impl Fn(&TokenTree, usize) + Sync) {
     let body = &body;
@@ -5576,7 +5583,7 @@ fn remove_tenant_all_queues_detached_grandparent_after_concurrent_eviction() {
 
     let pass_state = Cell::new(1usize);
     let evicted_pass = Cell::new(0usize);
-    let parent_node: std::cell::RefCell<Option<NodeRef>> = std::cell::RefCell::new(None);
+    let parent_node: RefCell<Option<NodeRef>> = RefCell::new(None);
 
     tree.remove_tenant_all_inner(
         &tenant("t1"),

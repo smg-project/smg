@@ -2027,6 +2027,69 @@ fn thinking_enabled_beats_reasoning_effort_none() {
     assert_eq!(resolved_template_thinking(&request), Some(false));
 }
 
+pub(crate) const QWEN4_TEMPLATE: &str = "\
+{%- set enable_thinking = enable_thinking | default(none) -%}\
+{%- set reasoning_effort = reasoning_effort | default(none) -%}\
+{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}\
+{{- raise_exception('bad effort ' ~ reasoning_effort) -}}\
+{%- endif -%}\
+{%- if enable_thinking is none -%}\
+{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}\
+{%- elif enable_thinking -%}\
+{%- if reasoning_effort == 'off' -%}{{- raise_exception('conflict') -}}{%- endif -%}\
+{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}\
+{%- else -%}\
+{%- if reasoning_effort is not none and reasoning_effort != 'off' -%}{{- raise_exception('conflict') -}}{%- endif -%}\
+{%- set effort = 'off' -%}\
+{%- endif -%}effort={{ effort }}:<think>{% if effort == 'off' %}</think>{% endif %}";
+
+#[test]
+fn qwen4_chat_translates_bare_efforts_and_keeps_explicit_thinking_toggle() {
+    use crate::routers::grpc::utils::chat_reasoning_starts_in_rendered_prefill;
+    let mut tokenizer =
+        llm_tokenizer::TiktokenTokenizer::new(llm_tokenizer::TiktokenModel::Cl100kBase).unwrap();
+    tokenizer
+        .set_chat_template(QWEN4_TEMPLATE.to_string())
+        .unwrap();
+
+    for (body, expected) in [
+        (
+            json!({"model": "qwen4", "messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "minimal"}),
+            Some("effort=low:<think>"),
+        ),
+        (
+            json!({"model": "qwen4", "messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "none"}),
+            Some("effort=off:<think></think>"),
+        ),
+        (
+            json!({"model": "qwen4", "messages": [{"role": "user", "content": "hi"}], "thinking": {"type": "disabled"}, "reasoning_effort": "none"}),
+            Some("effort=off:<think></think>"),
+        ),
+        (
+            json!({"model": "qwen4", "messages": [{"role": "user", "content": "hi"}], "thinking": {"type": "disabled"}, "reasoning_effort": "high"}),
+            None,
+        ),
+        (
+            json!({"model": "qwen4", "messages": [{"role": "user", "content": "hi"}], "thinking": {"type": "enabled"}, "reasoning_effort": "none"}),
+            None,
+        ),
+    ] {
+        let req: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        let res = process_chat_messages(&req, &tokenizer, None);
+        match expected {
+            Some(want) => {
+                assert_eq!(res.unwrap().text, want);
+                assert_eq!(
+                    chat_reasoning_starts_in_rendered_prefill(&req, true, false, &tokenizer),
+                    !want.ends_with("</think>"),
+                    "{want}"
+                );
+            }
+            None => assert!(res.is_err(), "{res:?}"),
+        }
+    }
+}
+
 #[test]
 fn tool_and_output_controls_are_forwarded_to_renderer() {
     let request: ChatCompletionRequest = serde_json::from_value(json!({
@@ -4280,6 +4343,92 @@ fn each_replayed_field_alone_stays_out_of_the_template() {
     }
 }
 
+#[test]
+fn empty_tool_calls_list_is_omitted_from_the_template_turn() {
+    let request: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "m",
+        "messages": [
+            {"role": "user", "content": "Hi."},
+            {"role": "assistant", "content": "", "tool_calls": []},
+            {"role": "user", "content": "Still there?"}
+        ]
+    }))
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(&request.messages[1]).unwrap()["tool_calls"],
+        json!([])
+    );
+
+    let template = "{%- for m in messages -%}<{{ m.role }}>\
+        {%- if 'tool_calls' in m -%}\
+        {%- if m.tool_calls -%}[{% for c in m.tool_calls %}{{ c.function.name }}{% endfor %}]\
+        {%- elif m.content -%}{{ m.content }}\
+        {%- else -%}[]\n{%- endif -%}\
+        {%- else -%}{{ m.content }}{%- endif -%}</{{ m.role }}>{%- endfor -%}\
+        {%- if add_generation_prompt -%}<assistant>{%- endif -%}";
+    let mut tok =
+        llm_tokenizer::TiktokenTokenizer::new(llm_tokenizer::TiktokenModel::Cl100kBase).unwrap();
+    tok.set_chat_template(template.to_string()).unwrap();
+    assert_eq!(
+        process_chat_messages(&request, &tok, None).unwrap().text,
+        "<user>Hi.</user><assistant></assistant><user>Still there?</user><assistant>"
+    );
+
+    let tojson_template = "{%- for m in messages -%}{{ m | tojson }}{%- endfor -%}";
+    tok.set_chat_template(tojson_template.to_string()).unwrap();
+    let with_empty_and_reasoning: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "m",
+        "messages": [
+            {"role": "user", "content": "Hi."},
+            {"role": "assistant", "content": null, "tool_calls": [], "reasoning_content": "thought"}
+        ]
+    }))
+    .unwrap();
+    let without_calls_and_reasoning: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "m",
+        "messages": [
+            {"role": "user", "content": "Hi."},
+            {"role": "assistant", "content": null, "reasoning_content": "thought"}
+        ]
+    }))
+    .unwrap();
+    assert_eq!(
+        process_chat_messages(&with_empty_and_reasoning, &tok, None)
+            .unwrap()
+            .text,
+        process_chat_messages(&without_calls_and_reasoning, &tok, None)
+            .unwrap()
+            .text
+    );
+
+    let openai_template = "{%- for m in messages -%}<{{ m.role }}>\
+        {%- if 'tool_calls' in m -%}[]{%- else -%}\
+        {%- for p in m.content -%}{{ p.text }}{%- endfor -%}{%- endif -%}</{{ m.role }}>{%- endfor -%}";
+    tok.set_chat_template(openai_template.to_string()).unwrap();
+    assert_eq!(
+        process_chat_messages(&request, &tok, None).unwrap().text,
+        "<user>Hi.</user><assistant></assistant><user>Still there?</user>"
+    );
+
+    tok.set_chat_template(template.to_string()).unwrap();
+    let mixed: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "m",
+        "messages": [
+            {"role": "user", "content": "Hi."},
+            {"role": "assistant", "content": "", "tool_calls": []},
+            {"role": "user", "content": "Ping?"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "ping", "arguments": "{}"}}
+            ]}
+        ]
+    }))
+    .unwrap();
+    assert_eq!(
+        process_chat_messages(&mixed, &tok, None).unwrap().text,
+        "<user>Hi.</user><assistant></assistant><user>Ping?</user><assistant>[ping]</assistant><assistant>"
+    );
+}
+
 /// A list of content parts is written in the template's format in every role
 /// that takes one: under the string format each such turn reaches the
 /// template as one text.
@@ -4413,6 +4562,7 @@ fn a_thought_beside_calls_takes_the_tables_key_only_where_the_turn_hands_no_cont
             &key,
             None,
             &mut Vec::new(),
+            false,
         )
         .expect("the message as a template value")
         .0
@@ -4474,6 +4624,7 @@ fn a_thought_beside_calls_takes_the_tables_key_only_where_the_turn_hands_no_cont
         &key,
         None,
         &mut Vec::new(),
+        false,
     )
     .expect("the messages as template values");
     assert!(
@@ -4514,6 +4665,7 @@ fn a_turn_of_several_calls_is_handed_one_call_a_message_where_the_table_says_so(
             &table,
             None,
             &mut Vec::new(),
+            false,
         )
         .expect("the messages as template values")
         .0
@@ -4651,6 +4803,7 @@ fn a_long_turn_of_calls_is_split_in_one_walk_of_its_results() {
             &table,
             None,
             &mut Vec::new(),
+            false,
         )
         .expect("the messages as template values")
         .0

@@ -115,12 +115,7 @@ fn a_cache_aware_setting_lands_in_the_stage_that_reads_it() {
             "*": { "kind": "hash", "ttl_s": 300, "max_size": 16_777_216, "sweep_s": 60 }
         });
         let profile = &mut document["profiles"]["cache_aware"];
-        profile["score"][0] = json!({
-            "warmup-slice": {
-                "weight": 8.0, "secs": 0, "blocks": 2048, "thin_ratio": 0.0, "miss_share": 0.5
-            }
-        });
-        profile["score"][1] = json!({ "prefix-affinity": {
+        profile["score"][0] = json!({ "prefix-affinity": {
             "weight": 4.0,
             "threshold": 0.0,
             "temperature": 0.05,
@@ -129,9 +124,294 @@ fn a_cache_aware_setting_lands_in_the_stage_that_reads_it() {
                 "abs": 32, "rel": 1.1, "prefix_margin_tokens": 1024, "uncached_credit": true
             },
         }});
-        profile["score"][2] = json!({ "kv-pressure": { "spread": 0.3, "ceiling": 0.9 } });
+        profile["score"][1] = json!({ "kv-pressure": { "spread": 0.3, "ceiling": 0.9 } });
     });
     assert_eq!(tuned.policy_document(), Ok(expected));
+}
+
+#[test]
+fn cache_aware_default_omits_warmup_slice_while_explicit_tuning_keeps_it() {
+    fn names(spec: &PolicySpec) -> Vec<&str> {
+        use crate::document::spec::ScoreSpec;
+        spec.profiles["cache_aware"]
+            .score
+            .iter()
+            .map(ScoreSpec::name)
+            .collect()
+    }
+    let stock = preset("cache_aware");
+    assert_eq!(
+        names(&stock),
+        ["prefix-affinity", "kv-pressure", "least-load"]
+    );
+
+    let plain = config(at_flag_defaults("cache_aware"))
+        .policy_document()
+        .expect("default cache_aware");
+    assert_eq!(
+        names(&plain),
+        ["prefix-affinity", "kv-pressure", "least-load"]
+    );
+
+    let disabled = RoutingSettings {
+        worker_warmup_secs: 0,
+        ..config(at_flag_defaults("cache_aware"))
+    }
+    .policy_document()
+    .expect("zero warmup secs");
+    assert_eq!(
+        names(&disabled),
+        ["prefix-affinity", "kv-pressure", "least-load"]
+    );
+
+    let thin_zero = RoutingSettings {
+        worker_warmup_thin_ratio: 0.0,
+        ..config(at_flag_defaults("cache_aware"))
+    }
+    .policy_document()
+    .expect("zero thin ratio alone");
+    assert_eq!(
+        names(&thin_zero),
+        ["prefix-affinity", "kv-pressure", "least-load"]
+    );
+
+    use crate::document::spec::{ScoreStage, WarmupSliceParams};
+    let tuned = RoutingSettings {
+        worker_warmup_secs: 45,
+        ..config(at_flag_defaults("cache_aware"))
+    }
+    .policy_document()
+    .expect("tuned warmup secs");
+    assert_eq!(
+        tuned.profiles["cache_aware"].score[0],
+        ScoreStage::WarmupSlice(WarmupSliceParams {
+            weight: 8.0,
+            secs: Some(45),
+            ..WarmupSliceParams::default()
+        })
+        .into()
+    );
+    assert_eq!(validated(&tuned).err(), None);
+
+    let age_only = RoutingSettings {
+        worker_warmup_secs: 45,
+        worker_warmup_thin_ratio: 0.0,
+        ..config(at_flag_defaults("cache_aware"))
+    }
+    .policy_document()
+    .expect("tuned warmup secs with zero thin ratio");
+    assert_eq!(
+        names(&age_only),
+        [
+            "warmup-slice",
+            "prefix-affinity",
+            "kv-pressure",
+            "least-load"
+        ]
+    );
+    assert_eq!(
+        age_only.profiles["cache_aware"].score[0],
+        ScoreStage::WarmupSlice(WarmupSliceParams {
+            weight: 8.0,
+            secs: Some(45),
+            thin_ratio: Some(0.0),
+            ..WarmupSliceParams::default()
+        })
+        .into()
+    );
+    assert_eq!(validated(&plain).err(), None);
+    assert_eq!(validated(&age_only).err(), None);
+}
+
+#[test]
+fn invalid_warmup_fractions_fail_spec_validation() {
+    let set_threshold = |s: &mut RoutingSettings, v| {
+        if let PolicySettings::CacheAware {
+            cache_threshold, ..
+        } = &mut s.policy
+        {
+            *cache_threshold = v;
+        }
+    };
+    type Set = fn(&mut RoutingSettings, f32);
+    let setters: [(&str, Set); 3] = [
+        ("share", |s, v| s.worker_warmup_share = v),
+        ("thin_ratio", |s, v| s.worker_warmup_thin_ratio = v),
+        ("miss_share", set_threshold),
+    ];
+    for bad in [-0.1_f32, 1.5] {
+        for (field, set) in setters {
+            for hash in [false, true] {
+                let mut policy = at_flag_defaults("cache_aware");
+                if hash {
+                    if let PolicySettings::CacheAware {
+                        cache_index,
+                        cache_boundaries,
+                        ..
+                    } = &mut policy
+                    {
+                        *cache_index = IndexKind::Hash;
+                        *cache_boundaries = vec![512];
+                    }
+                }
+                let mut settings = config(policy);
+                set(&mut settings, bad);
+                let document = settings
+                    .policy_document()
+                    .expect("emits invalid slice for spec validation");
+                let json = serde_json::to_string(&document).expect("serializes");
+                let roundtripped: PolicySpec = serde_json::from_str(&json).expect("deserializes");
+                let err = validated(&roundtripped)
+                    .expect_err("spec validation must reject out-of-range warmup fraction");
+                assert_eq!(
+                    err.field_path(),
+                    format!("profiles.cache_aware.score[0].warmup-slice.{field}"),
+                    "{field} = {bad} (hash={hash}): {err}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn non_finite_warmup_and_cache_fractions_are_refused_before_planning() {
+    let set_threshold = |s: &mut RoutingSettings, v| {
+        if let PolicySettings::CacheAware {
+            cache_threshold, ..
+        } = &mut s.policy
+        {
+            *cache_threshold = v;
+        }
+    };
+    type Set = fn(&mut RoutingSettings, f32);
+    let setters: [(&str, Set); 3] = [
+        ("worker_warmup_share", |s, v| s.worker_warmup_share = v),
+        ("worker_warmup_thin_ratio", |s, v| {
+            s.worker_warmup_thin_ratio = v;
+        }),
+        ("cache_threshold", set_threshold),
+    ];
+    let hash_cache = || {
+        let mut policy = at_flag_defaults("cache_aware");
+        if let PolicySettings::CacheAware {
+            cache_index,
+            cache_boundaries,
+            ..
+        } = &mut policy
+        {
+            *cache_index = IndexKind::Hash;
+            *cache_boundaries = vec![512];
+        }
+        policy
+    };
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for (setting, set) in setters {
+            let bases = [
+                ("tree", config(at_flag_defaults("cache_aware"))),
+                ("hash", config(hash_cache())),
+                (
+                    "http_pd",
+                    RoutingSettings {
+                        mode: pair_mode(
+                            Some(at_flag_defaults("round_robin")),
+                            Some(at_flag_defaults("round_robin")),
+                        ),
+                        connection_mode: ConnectionModeSetting::Http,
+                        policy: at_flag_defaults("cache_aware"),
+                        ..defaults()
+                    },
+                ),
+            ];
+            for (kind, mut settings) in bases {
+                set(&mut settings, bad);
+                let result = settings.policy_document();
+                assert!(
+                    matches!(
+                        &result,
+                        Err(RoutingSettingsError::UnsupportedSetting {
+                            setting: named,
+                            reason: "must be a finite number",
+                            ..
+                        }) if *named == setting
+                    ),
+                    "{kind} {setting} = {bad}: got {result:?}"
+                );
+            }
+        }
+        let mut bad_cache = at_flag_defaults("cache_aware");
+        if let PolicySettings::CacheAware {
+            cache_threshold, ..
+        } = &mut bad_cache
+        {
+            *cache_threshold = bad;
+        }
+        let rr = at_flag_defaults("round_robin");
+        let overrides = [
+            (
+                "prefill_policy",
+                pair_mode(Some(bad_cache.clone()), Some(rr.clone())),
+            ),
+            (
+                "decode_policy",
+                pair_mode(Some(rr.clone()), Some(bad_cache.clone())),
+            ),
+            (
+                "encode_policy",
+                ModeSettings::EncodePrefillDecode {
+                    encode_policy: Some(bad_cache),
+                    prefill_policy: Some(rr.clone()),
+                    decode_policy: Some(rr.clone()),
+                },
+            ),
+        ];
+        for (side, mode) in overrides {
+            let settings = RoutingSettings {
+                mode,
+                policy: rr.clone(),
+                ..defaults()
+            };
+            let result = settings.policy_document();
+            assert!(
+                matches!(
+                    &result,
+                    Err(RoutingSettingsError::UnsupportedSetting {
+                        setting: "cache_threshold",
+                        reason: "must be a finite number",
+                        ..
+                    })
+                ),
+                "{side} cache_threshold = {bad}: got {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn invalid_warmup_fraction_in_http_pd_fails_validation_instead_of_dropping_single() {
+    let settings = RoutingSettings {
+        mode: pair_mode(
+            Some(at_flag_defaults("round_robin")),
+            Some(at_flag_defaults("round_robin")),
+        ),
+        connection_mode: ConnectionModeSetting::Http,
+        policy: at_flag_defaults("cache_aware"),
+        worker_warmup_share: 1.5,
+        ..defaults()
+    };
+    let document = settings
+        .policy_document()
+        .expect("translation preserves both bindings so spec validation rejects the share");
+    assert_eq!(
+        document.bindings.len(),
+        2,
+        "single-request binding must not be dropped"
+    );
+    let err =
+        validated(&document).expect_err("spec validation must reject worker_warmup_share = 1.5");
+    assert_eq!(
+        err.field_path(),
+        "profiles.cache_aware.score[0].warmup-slice.share"
+    );
 }
 
 #[test]
@@ -269,7 +549,7 @@ fn a_balance_threshold_past_the_documents_width_lands_as_its_largest_number() {
         ),
         (
             cache_aware,
-            "/profiles/cache_aware/score/1/prefix-affinity/spill/abs",
+            "/profiles/cache_aware/score/0/prefix-affinity/spill/abs",
         ),
     ] {
         let document = config.policy_document().expect("a document");

@@ -805,6 +805,7 @@ async fn parity_check_catches_real_flag_vs_spec_divergence() -> Result<()> {
         "--policy".to_owned(),
         "round_robin".to_owned(),
         "--worker-overload-shed".to_owned(),
+        "--worker-overload-protection".to_owned(),
     ];
     let err = parity::check(
         &gateway,

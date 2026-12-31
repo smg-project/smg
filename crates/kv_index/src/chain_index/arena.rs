@@ -42,6 +42,12 @@ pub(super) struct WordArena {
     pub(super) cap_words: usize,
     pub(super) next: CachePadded<AtomicU64>,
     #[cfg(test)]
+    pub(super) compared: AtomicUsize,
+    #[cfg(test)]
+    pub(super) walk_restarts: AtomicUsize,
+    #[cfg(test)]
+    pub(super) claim_exists: AtomicUsize,
+    #[cfg(test)]
     pub(super) take_probes: AtomicUsize,
     #[cfg(test)]
     pub(super) take_scans: AtomicUsize,
@@ -56,6 +62,12 @@ impl WordArena {
             dir: (0..WORD_DIR).map(|_| OnceLock::new()).collect(),
             cap_words: WORD_CHUNK,
             next: CachePadded::new(AtomicU64::new(1)),
+            #[cfg(test)]
+            compared: AtomicUsize::new(0),
+            #[cfg(test)]
+            walk_restarts: AtomicUsize::new(0),
+            #[cfg(test)]
+            claim_exists: AtomicUsize::new(0),
             #[cfg(test)]
             take_probes: AtomicUsize::new(0),
             #[cfg(test)]
@@ -99,10 +111,21 @@ impl WordArena {
 
     /// `None`, with nothing taken, where the words would pass the 2^32 words of the arena.
     pub(super) fn bump(&self, count: usize) -> Option<u32> {
+        self.bump_aligned::<0>(count)
+    }
+
+    /// Even-aligned bump so partial-table addresses keep bit 0 clear for inline tags.
+    pub(super) fn bump_even(&self, count: usize) -> Option<u32> {
+        self.bump_aligned::<1>(count)
+    }
+
+    #[inline(always)]
+    fn bump_aligned<const ALIGN_MASK: usize>(&self, count: usize) -> Option<u32> {
         debug_assert!(0 < count && count <= WORD_CHUNK);
         loop {
             let current = self.next.load(Ordering::Relaxed);
             let mut start = current as usize;
+            start = (start + ALIGN_MASK) & !ALIGN_MASK;
             if start >> WORD_CHUNK_BITS != (start + count - 1) >> WORD_CHUNK_BITS {
                 start = ((start >> WORD_CHUNK_BITS) + 1) << WORD_CHUNK_BITS;
             }
@@ -472,15 +495,44 @@ impl WordArena {
     }
 }
 
+const PARTIAL_INLINE: u32 = 1;
+const PARTIAL_WORKER_SHIFT: u32 = 1;
+const PARTIAL_WORKER_MASK: u32 = (1 << 10) - 1;
+const PARTIAL_CUTOFF_SHIFT: u32 = 11;
+
+const _: () = assert!(MAX_PARTIAL <= (PARTIAL_WORKER_MASK as usize) + 1);
+const _: () = assert!(WORD_CHUNK <= (1usize << (u32::BITS - PARTIAL_CUTOFF_SHIFT)));
+
+#[inline]
+pub(super) const fn is_inline_partial(partials: u32) -> bool {
+    partials & PARTIAL_INLINE != 0
+}
+
+#[inline]
+pub(super) const fn encode_inline_partial(worker: u32, cutoff: u32) -> u32 {
+    debug_assert!((worker as usize) < MAX_PARTIAL);
+    debug_assert!(cutoff > 0 && (cutoff as usize) < WORD_CHUNK);
+    (cutoff << PARTIAL_CUTOFF_SHIFT) + (worker << PARTIAL_WORKER_SHIFT) + PARTIAL_INLINE
+}
+
+#[inline]
+pub(super) const fn decode_inline_partial(partials: u32) -> (u32, u32) {
+    (
+        (partials >> PARTIAL_WORKER_SHIFT) & PARTIAL_WORKER_MASK,
+        partials >> PARTIAL_CUTOFF_SHIFT,
+    )
+}
+
 impl WordArena {
-    // A worker a partials table lists holds the run's blocks `[0, cutoff)` with `0 < cutoff < len`.
+    // A worker a partials word lists holds the run's blocks `[0, cutoff)` with `0 < cutoff < len`.
 
     pub(super) fn alloc_partials(&self, slots: usize) -> Option<u32> {
         let class = table_class(slots);
         let table = match Self::freed(&self.free_partials[class]) {
             Some(table) => table,
-            None => self.bump(2 + slots)?,
+            None => self.bump_even(2 + slots)?,
         };
+        debug_assert!(!is_inline_partial(table));
         for word in self.words(table + 2, slots) {
             word.store(0, Ordering::Relaxed);
         }
@@ -490,7 +542,7 @@ impl WordArena {
     }
 
     pub(super) fn free_partials(&self, table: u32) {
-        if table == NONE {
+        if table == NONE || is_inline_partial(table) {
             return;
         }
         let slots = self.word(table).load(Ordering::Relaxed) as u32 as usize;
@@ -500,13 +552,44 @@ impl WordArena {
     /// Pairs with `partial_put`'s release so lock-free readers see slots written before `used`.
     #[inline]
     pub(super) fn partials_shape(&self, table: u32) -> (usize, usize) {
+        debug_assert!(!is_inline_partial(table));
         let header = self.word(table).load(Ordering::Acquire);
         (header as u32 as usize, (header >> 32) as usize)
+    }
+
+    #[inline]
+    pub(super) fn partial_live(&self, partials: u32) -> usize {
+        if partials == NONE {
+            0
+        } else if is_inline_partial(partials) {
+            1
+        } else {
+            self.table_live(partials)
+        }
+    }
+
+    #[cold]
+    #[inline(always)]
+    pub(super) fn read_partial_table(&self, table: u32, out: &mut [u64; MAX_PARTIAL]) -> usize {
+        let mut count = 0usize;
+        let (_, used) = self.partials_shape(table);
+        for slot in self.words(table + 2, used) {
+            // Acquire pairs with partial_remove's Release TOMB; re-read sees promotion.
+            let entry = slot.load(Ordering::Acquire);
+            if entry != 0 && entry != TOMB && count < MAX_PARTIAL {
+                out[count] = entry;
+                count += 1;
+            }
+        }
+        count
     }
 
     pub(super) fn partial_entries(&self, table: u32) -> Vec<(u32, u32)> {
         if table == NONE {
             return Vec::new();
+        }
+        if is_inline_partial(table) {
+            return vec![decode_inline_partial(table)];
         }
         let (_, used) = self.partials_shape(table);
         self.words(table + 2, used)
@@ -517,7 +600,21 @@ impl WordArena {
             .collect()
     }
 
+    #[inline]
+    pub(super) fn partial_cutoff(&self, partials: u32, worker: u32) -> Option<u32> {
+        if partials == NONE {
+            return None;
+        }
+        if is_inline_partial(partials) {
+            let (held, cutoff) = decode_inline_partial(partials);
+            return (held == worker).then_some(cutoff);
+        }
+        self.partial_find(partials, worker)
+            .map(|(_, cutoff)| cutoff)
+    }
+
     pub(super) fn partial_find(&self, table: u32, worker: u32) -> Option<(usize, u32)> {
+        debug_assert!(!is_inline_partial(table));
         if table == NONE {
             return None;
         }
@@ -535,6 +632,9 @@ impl WordArena {
     pub(super) fn partial_max(&self, table: u32) -> usize {
         if table == NONE {
             return 0;
+        }
+        if is_inline_partial(table) {
+            return decode_inline_partial(table).1 as usize;
         }
         let (_, used) = self.partials_shape(table);
         self.words(table + 2, used)
@@ -656,13 +756,21 @@ impl WordArena {
     }
 
     pub(super) fn forwards_grown(&self, table: u32) -> Option<u32> {
-        let records = self.forward_records(table);
+        let count = if table == NONE {
+            0
+        } else {
+            self.forwards_shape(table).1
+        };
+        let max_slots = self.largest_table_slots();
+        if count >= max_slots {
+            return None;
+        }
         let mut slots = MIN_TABLE_SLOTS;
-        while slots < 2 * (records.len() + 1) {
+        while slots < 2 * (count + 1) && slots < max_slots {
             slots *= 2;
         }
         let grown = self.alloc_forwards(slots)?;
-        for (at, suffix, generation) in records {
+        for (at, suffix, generation) in self.forward_records(table) {
             self.forwards_push(grown, at, suffix, generation);
         }
         Some(grown)
@@ -671,6 +779,9 @@ impl WordArena {
     pub(super) fn partials_from(&self, entries: &[(u32, u32)]) -> Option<u32> {
         if entries.is_empty() {
             return Some(NONE);
+        }
+        if let &[(worker, cutoff)] = entries {
+            return Some(encode_inline_partial(worker, cutoff));
         }
         let mut slots = MIN_TABLE_SLOTS;
         while slots < 2 * entries.len() {
@@ -697,3 +808,7 @@ impl WordArena {
         Some(grown)
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/chain_index/arena/tests.rs"]
+mod tests;

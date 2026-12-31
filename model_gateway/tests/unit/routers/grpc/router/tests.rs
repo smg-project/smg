@@ -3207,6 +3207,26 @@ async fn route_chat_and_responses_resolve_aliases_and_reject_unknown_or_removed_
     let resp_body: serde_json::Value = serde_json::from_str(&resp_text).expect("json body");
     assert_eq!(resp_body["model"], CANONICAL, "{resp_body}");
 
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let gen_req: GenerateRequest =
+        serde_json::from_value(serde_json::json!({"model": ALIAS, "text": "Hello"})).unwrap();
+    let gen_resp = router
+        .route_generate(Some(&headers), &tenant, gen_req, ALIAS)
+        .await;
+    assert_eq!(gen_resp.status(), StatusCode::OK);
+
+    let comp_req: CompletionRequest =
+        serde_json::from_value(serde_json::json!({"model": ALIAS, "prompt": "Hello"})).unwrap();
+    let comp_resp = router
+        .route_completion(Some(&headers), &tenant, comp_req, ALIAS)
+        .await;
+    assert_eq!(comp_resp.status(), StatusCode::OK);
+    let comp_bytes = axum::body::to_bytes(comp_resp.into_body(), usize::MAX)
+        .await
+        .expect("completion body");
+    let comp_body: serde_json::Value = serde_json::from_slice(&comp_bytes).expect("json");
+    assert_eq!(comp_body["model"], CANONICAL, "{comp_body}");
+
     let (unknown_status, _, unknown_text) =
         responses(&router, UNKNOWN_MODEL_ID, &headers, false).await;
     assert_eq!(unknown_status, StatusCode::NOT_FOUND, "{unknown_text}");
@@ -3221,6 +3241,55 @@ async fn route_chat_and_responses_resolve_aliases_and_reject_unknown_or_removed_
     assert_eq!(gone_resp_status, StatusCode::NOT_FOUND, "{gone_resp_text}");
     let (gone_chat_status, _, gone_chat_body) = chat(&router, ALIAS, &headers).await;
     assert_eq!(gone_chat_status, StatusCode::NOT_FOUND, "{gone_chat_body}");
+    let gone_gen: GenerateRequest =
+        serde_json::from_value(serde_json::json!({"model": ALIAS, "text": "Hello"})).unwrap();
+    assert_eq!(
+        router
+            .route_generate(Some(&headers), &tenant, gone_gen, ALIAS)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let gone_comp: CompletionRequest =
+        serde_json::from_value(serde_json::json!({"model": ALIAS, "prompt": "Hello"})).unwrap();
+    assert_eq!(
+        router
+            .route_completion(Some(&headers), &tenant, gone_comp, ALIAS)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn route_generate_pd_resolves_alias_with_canonical_only_tokenizer() {
+    const CANONICAL: &str = "pd-canonical-model";
+    const ALIAS: &str = "pd-served-alias";
+
+    let ctx = grpc_ctx(pd_routing_mode()).await;
+    register_tokenizer_for(&ctx, CANONICAL, CHAT_TEMPLATE, ("Hello", 100)).await;
+    let prefill_port = spawn_engine(vec![100]).await;
+    let decode_port = spawn_engine(vec![100]).await;
+    register_worker(
+        &ctx,
+        &format!("grpc://127.0.0.1:{prefill_port}"),
+        WorkerType::Prefill,
+        ModelCard::new(CANONICAL).with_alias(ALIAS),
+    );
+    register_worker(
+        &ctx,
+        &format!("grpc://127.0.0.1:{decode_port}"),
+        WorkerType::Decode,
+        ModelCard::new(CANONICAL).with_alias(ALIAS),
+    );
+    let router = GrpcRouter::new(&ctx, Mode::PrefillDecode).expect("pd router");
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let req: GenerateRequest =
+        serde_json::from_value(serde_json::json!({"model": ALIAS, "text": "Hello"})).unwrap();
+    let resp = router
+        .route_generate(Some(&HeaderMap::new()), &tenant, req, ALIAS)
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
 }
 
 #[tokio::test]

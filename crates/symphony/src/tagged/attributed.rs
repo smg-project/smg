@@ -432,6 +432,8 @@ impl Assembler {
         if value.cdata == Cdata::Undecided {
             value.cdata = Cdata::Plain;
             let arrived = self.object.carried.split_off(value.start);
+            // Only a start of the opener arrived: with nothing after it, the end cut the opener
+            // short; with a held tail after it, the opener never came and it is the value's text.
             if tail.is_empty() && !arrived.is_empty() {
                 cut_tag = Some(arrived);
             } else {

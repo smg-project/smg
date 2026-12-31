@@ -1,5 +1,6 @@
 mod bounds;
 mod shapes;
+mod zero_copy_hashes;
 
 use serde_json::{json, Value};
 

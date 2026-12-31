@@ -1,4 +1,6 @@
-use super::{block_sizes::sizes_told, *};
+use std::task::Wake;
+
+use super::{super::spec_push, block_sizes::sizes_told, *};
 use crate::{
     service::controller::gateways::SessionPlace, worker_host::tests::block_size_of_record,
 };
@@ -167,36 +169,416 @@ async fn sizes_told_ahead_of_a_moved_count_state_it_and_it_is_told_no_more() {
     assert_eq!(first.frame().await, not_leader(4, 1, ""));
 }
 
-/// One pass wakes a session for both, and which goes first is chance: the rounds end once each did.
-/// The contract has no count alone where the sizes are due too: here it is let pass, not asked for.
-#[tokio::test]
-async fn a_count_and_a_block_size_that_move_in_one_pass_are_both_told_once() {
-    let mut bed = counting().await;
-    let tables = bed.shared.objects.kv_tables().expect("KV tables");
-    let mut first = counted_in(&bed, GATEWAY, 1).await;
-    let (mut seq, mut seats, mut orders) = (1, Vec::new(), [false; 2]);
-    for count in 2..=200 {
-        seats.push(seated(&bed, count));
-        block_size_of_record(&tables, "model-a", Some(count));
-        assert_eq!(pass(&bed), 0);
+/// A session polled by hand, behind its Welcome.
+fn driven(bed: &Bed, protocol: u32) -> Driven {
+    let mut session = Driven::over(&bed.shared);
+    let mut said = reading(GATEWAY);
+    if let Some(Frame::Hello(hello)) = said.frame.as_mut() {
+        (hello.protocol_min, hello.protocol_max) = (protocol, protocol);
+    }
+    session.hand(&said);
+    match session.poll() {
+        Poll::Ready(Some(Ok(welcome))) => assert_eq!(welcome.seq, 1, "{welcome:?}"),
+        other => panic!("a Welcome: {other:?}"),
+    }
+    assert!(session.poll().is_pending());
+    session
+}
 
-        seq += 1;
-        let mut told = first.frame().await;
-        let alone = told == count_alone(seq, count);
-        if alone {
-            seq += 1;
-            told = first.frame().await;
-        }
-        assert_eq!(told, size_told(seq, count, count));
-        orders[usize::from(alone)] = true;
-        if orders == [true; 2] {
-            break;
+/// A session takes its wakes in a random order. A spec's comes behind the count's in one round of
+/// seven, each other kind's more often.
+#[tokio::test]
+async fn a_moved_count_is_told_by_the_frame_that_is_due_and_not_alone() {
+    use controller_frame::Frame::{Preempt, Spec, Turns};
+
+    for kind in ["sizes", "spec", "turn", "named"] {
+        let bed = counting().await;
+        let tables = bed.shared.objects.kv_tables().expect("KV tables");
+        let turns = bed.shared.turned_of(told(GATEWAY).gateway());
+        let mut session = driven(&bed, PROTOCOL_VERSION);
+        let mut seats = Vec::new();
+        for count in 2..=100 {
+            seats.push(seated(&bed, count));
+            let id = u64::from(count);
+            let mut due = count_alone(id, count);
+            due.frame = match kind {
+                "sizes" => {
+                    block_size_of_record(&tables, "model-a", Some(count));
+                    size_told(id, count, count).frame
+                }
+                "spec" => {
+                    applied(&bed, &spec(count % 2 == 0));
+                    let document = bed.shared.generations.document(0);
+                    Some(Spec(spec_push(document.expect("a document stands"))))
+                }
+                "turn" => {
+                    turns.tell(id);
+                    Some(Turns(proto::Turns { tickets: vec![id] }))
+                }
+                _ => {
+                    assert!(turns.tell_named(id));
+                    let (lease_id, reason) = (id, String::new());
+                    Some(Preempt(proto::Preempt { lease_id, reason }))
+                }
+            };
+            assert_eq!(pass(&bed), 0);
+            match session.poll() {
+                Poll::Ready(Some(Ok(told))) => assert_eq!(told, due, "{kind}"),
+                other => panic!("{kind}, count {count}: {other:?}"),
+            }
+            assert!(session.poll().is_pending(), "{kind}, count {count}: once");
+            // The runtime bounds what a test polls between two awaits.
+            tokio::task::yield_now().await;
         }
     }
+}
 
-    assert!(bed.elector.release().expect("the release"));
-    bed.step("", 1);
-    assert_eq!(first.frame().await, not_leader(seq + 1, 1, ""));
+/// The pass wakes a session for sizes that its Welcome stated, too: no frame of them is due.
+#[tokio::test]
+async fn a_count_goes_alone_where_the_welcome_told_the_sizes() {
+    for round in 0..8 {
+        let bed = counting().await;
+        let tables = bed.shared.objects.kv_tables().expect("KV tables");
+        block_size_of_record(&tables, "model-a", Some(64));
+        let mut session = driven(&bed, PROTOCOL_VERSION);
+        let _second = seated(&bed, 2);
+        assert_eq!(pass(&bed), 0);
+        match session.poll() {
+            Poll::Ready(Some(Ok(told))) => assert_eq!(told, count_alone(2, 2)),
+            other => panic!("round {round}: {other:?}"),
+        }
+        assert!(session.poll().is_pending());
+    }
+}
+
+/// Runs its session inside each wake, as another thread would.
+struct AtWake {
+    session: Mutex<Option<Driven>>,
+    told: Mutex<Vec<proto::ControllerFrame>>,
+}
+
+impl Wake for AtWake {
+    fn wake(self: Arc<Self>) {
+        let waker = Waker::from(Arc::clone(&self));
+        // A send inside the poll wakes this too: the poll that runs takes what it sent.
+        let Some(mut held) = self.session.try_lock() else {
+            return;
+        };
+        let Some(session) = held.as_mut() else {
+            return;
+        };
+        let mut frames = Pin::new(&mut session.answers);
+        while let Poll::Ready(Some(told)) =
+            frames.as_mut().poll_next(&mut Context::from_waker(&waker))
+        {
+            self.told.lock().push(told.expect("a frame, not a status"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_session_that_runs_inside_the_pass_is_told_the_count_with_the_sizes() {
+    let bed = counting().await;
+    let tables = bed.shared.objects.kv_tables().expect("KV tables");
+    let session = Arc::new(AtWake {
+        session: Mutex::new(Some(driven(&bed, PROTOCOL_VERSION))),
+        told: Mutex::default(),
+    });
+    Arc::clone(&session).wake();
+    assert!(session.told.lock().is_empty());
+
+    let moves = bed.shared.gateways.counts();
+    let before = *moves.borrow();
+    let _second = seated(&bed, 2);
+    block_size_of_record(&tables, "model-a", Some(64));
+    assert_eq!(pass(&bed), 0);
+    assert_eq!(*session.told.lock(), [size_told(2, 2, 64)]);
+    assert_eq!(*moves.borrow(), before + 1, "passes that found it moved");
+    // The session keeps its waker, which keeps the session.
+    let ended = session.session.lock().take();
+    drop(ended);
+    assert_eq!(Arc::strong_count(&session), 1, "its waker went with it");
+}
+
+fn replace(bed: &Bed) -> SessionPlace {
+    let gateway = told(GATEWAY).gateway();
+    let newer = bed
+        .shared
+        .gateways
+        .welcome(gateway, GATEWAY, 1, Instant::now());
+    newer.expect("a seat")
+}
+
+/// The count's wake comes first in four rounds of seven. The older protocol's session has no list.
+#[tokio::test]
+async fn a_replaced_session_that_a_count_wakes_tells_nothing_and_leaves_what_is_listed() {
+    for protocol in [PROTOCOL_FLOOR, PROTOCOL_VERSION] {
+        let bed = counting().await;
+        let turns = bed.shared.turned_of(told(GATEWAY).gateway());
+        let mut seats = Vec::new();
+        for count in 2..=40 {
+            let mut session = driven(&bed, protocol);
+            seats.extend([replace(&bed), seated(&bed, count)]);
+            turns.tell(7);
+            assert!(turns.tell_named(41));
+            assert_eq!(pass(&bed), 0);
+            match session.poll() {
+                Poll::Ready(Some(Err(ended))) => assert_eq!(ended.code(), Code::Aborted),
+                other => panic!("protocol {protocol}, count {count}: {other:?}"),
+            }
+            assert_eq!((turns.take(), turns.take_named()), (vec![7], vec![41]));
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+/// Of 4,097 turns, or of twenty leases, the fifth frame waits: the stream has room for four.
+#[tokio::test]
+async fn a_session_replaced_as_a_frame_waits_for_room_leaves_the_leases_behind_it() {
+    for (listed, left) in [(4_097, 1..=20), (0, 6..=20)] {
+        for moves in [false, true] {
+            let bed = counting().await;
+            let turns = bed.shared.turned_of(told(GATEWAY).gateway());
+            let mut session = driven(&bed, PROTOCOL_VERSION);
+            let _second = moves.then(|| seated(&bed, 2));
+            (0..listed).for_each(|id| turns.tell(id));
+            assert!((1..=20).all(|lease| turns.tell_named(lease)));
+            let spare_wake = turns.told();
+            spare_wake.await;
+            assert_eq!(pass(&bed), 0);
+            let mut frames = 0;
+            let mut newer = None;
+            let ended = loop {
+                match session.poll() {
+                    Poll::Ready(Some(Ok(_))) => frames += 1,
+                    Poll::Ready(Some(Err(ended))) => break ended,
+                    other => panic!("the replaced stream ends: {other:?}"),
+                }
+                newer.get_or_insert_with(|| replace(&bed));
+            };
+            assert_eq!((frames, ended.code()), (5, Code::Aborted));
+            let left: Vec<_> = left.clone().collect();
+            assert_eq!(turns.take_named(), left, "a count moved: {moves}");
+            let woken = timeout(Duration::from_secs(5), turns.told()).await;
+            woken.expect("the newer session is woken for them");
+        }
+    }
+}
+
+/// Five named leases are one frame more than the stream has room for: a count that moves behind
+/// the last has a pass to come.
+#[tokio::test]
+async fn a_count_that_moves_as_the_stream_waits_goes_with_the_frame_that_came_due() {
+    for round in 0..16 {
+        let bed = counting().await;
+        let turns = bed.shared.turned_of(told(GATEWAY).gateway());
+        let mut session = driven(&bed, PROTOCOL_VERSION);
+        let _second = seated(&bed, 2);
+        assert!((1..=5).all(|lease| turns.tell_named(lease)));
+        assert_eq!(pass(&bed), 0);
+
+        let mut third = None;
+        let mut told = Vec::new();
+        while let Poll::Ready(Some(Ok(frame))) = session.poll() {
+            told.push((frame.gateways, frame.frame.is_some()));
+            third.get_or_insert_with(|| {
+                turns.tell(9);
+                seated(&bed, 3)
+            });
+        }
+        let named = [(Some(2), true); 5];
+        assert_eq!(told[..5], named, "round {round}");
+        assert_eq!(told[5..], [(Some(3), true)], "round {round}");
+    }
+}
+
+#[tokio::test]
+async fn leases_named_as_fast_as_they_are_read_keep_no_session_past_its_lead() {
+    let mut bed = counting().await;
+    let turns = bed.shared.turned_of(told(GATEWAY).gateway());
+    let mut session = driven(&bed, PROTOCOL_VERSION);
+    assert!((1..=5).all(|lease| turns.tell_named(lease)));
+    let mut told = Vec::new();
+    let ended = loop {
+        match session.poll() {
+            Poll::Ready(Some(Ok(frame))) => told.push(frame.frame),
+            Poll::Ready(Some(Err(ended))) => break ended,
+            other => panic!("{} frames, no end: {other:?}", told.len()),
+        }
+        if told.len() == 1 {
+            assert!(bed.elector.release().expect("the release"));
+        }
+        assert!(turns.tell_named(100));
+        assert!(told.len() < 50, "the session does not look at its lead");
+    };
+    assert_eq!(ended.code(), Code::Aborted);
+    let leases = told.iter().filter(|frame| {
+        matches!(frame, Some(controller_frame::Frame::Preempt(named)) if named.lease_id <= 5)
+    });
+    assert_eq!((leases.count(), told.len()), (5, 6), "then a NotLeader");
+}
+
+#[tokio::test]
+async fn a_named_lease_batch_returns_to_other_wakes_after_its_initial_count() {
+    for round in 0..40 {
+        let mut bed = bed_with(PATIENT, Some((LONG_GRACE, PRESENT_MAX)), None).await;
+        bed.leads(1);
+        let turns = bed.shared.turned_of(told(GATEWAY).gateway());
+        let mut session = driven(&bed, PROTOCOL_VERSION);
+        assert!((1..=5).all(|lease| turns.tell_named(lease)));
+        assert!(matches!(
+            session.poll(),
+            Poll::Ready(Some(Ok(told)))
+                if matches!(&told.frame, Some(controller_frame::Frame::Preempt(p)) if p.lease_id == 1)
+        ));
+        applied(&bed, &spec(false));
+        assert!(turns.tell_named(100));
+        // Frames 2..=5 finish the initial batch of 5; frame 6 is `Spec` when `entries` wins
+        // `select!` ahead of `told` (4 of 7 rounds), never if batch 1 took lease 100 too.
+        for id in 2..=5 {
+            assert!(matches!(
+                session.poll(),
+                Poll::Ready(Some(Ok(told)))
+                    if matches!(&told.frame, Some(controller_frame::Frame::Preempt(p)) if p.lease_id == id)
+            ));
+            assert!(turns.tell_named(100 + id));
+        }
+        match session.poll() {
+            Poll::Ready(Some(Ok(told)))
+                if matches!(told.frame, Some(controller_frame::Frame::Spec(_))) =>
+            {
+                return;
+            }
+            Poll::Ready(Some(Ok(told))) if matches!(&told.frame, Some(controller_frame::Frame::Preempt(p)) if p.lease_id == 100) =>
+                {}
+            other => panic!("round {round}: {other:?}"),
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("no round of 40 let the due spec ahead of a lease named behind the initial batch");
+}
+
+#[tokio::test]
+async fn a_spec_of_a_later_term_is_not_told_by_a_session_that_waited_past_its_own() {
+    for round in 0..16 {
+        let mut bed = counting().await;
+        let turns = bed.shared.turned_of(told(GATEWAY).gateway());
+        let mut session = driven(&bed, PROTOCOL_VERSION);
+        let _second = seated(&bed, 2);
+        assert!((1..=5).all(|lease| turns.tell_named(lease)));
+        assert_eq!(pass(&bed), 0);
+        let mut later = None;
+        let mut specs = 0;
+        let ended = loop {
+            match session.poll() {
+                Poll::Ready(Some(Ok(told))) => {
+                    specs +=
+                        u32::from(matches!(told.frame, Some(controller_frame::Frame::Spec(_))));
+                }
+                Poll::Ready(Some(Err(ended))) => break ended,
+                other => panic!("the session of term 1 ends: {other:?}"),
+            }
+            later.get_or_insert_with(|| {
+                assert!(bed.elector.release().expect("the release"));
+                let taken = bed.elector.tick(Instant::now()).expect("the take");
+                assert_eq!(taken, TickOutcome::Acquired { term: 2 });
+                applied(&bed, &spec(false));
+            });
+        };
+        assert_eq!((specs, ended.code()), (0, Code::Aborted), "round {round}");
+    }
+}
+
+#[tokio::test]
+async fn a_dropped_backpressured_stream_leaves_its_named_leases_for_the_replacement() {
+    for drop_first in [true, false] {
+        let mut bed = bed_with(PATIENT, Some((LONG_GRACE, PRESENT_MAX)), None).await;
+        bed.leads(1);
+        let turns = bed.shared.turned_of(told(GATEWAY).gateway());
+        let mut first = driven(&bed, PROTOCOL_VERSION);
+        assert!((1..=20).all(|lease| turns.tell_named(lease)));
+        let spare_wake = turns.told();
+        spare_wake.await;
+        assert!(matches!(
+            first.poll(),
+            Poll::Ready(Some(Ok(told)))
+                if matches!(&told.frame, Some(controller_frame::Frame::Preempt(p)) if p.lease_id == 1)
+        ));
+        let mut first = Some(first);
+        if drop_first {
+            first.take();
+        }
+        let mut next = Driven::over(&bed.shared);
+        next.hand(&reading(GATEWAY));
+        assert!(matches!(next.poll(), Poll::Ready(Some(Ok(w))) if w.seq == 1));
+        first.take();
+        let mut got = Vec::new();
+        while let Poll::Ready(Some(Ok(told))) = next.poll() {
+            if let Some(controller_frame::Frame::Preempt(named)) = told.frame {
+                got.push(named.lease_id);
+            }
+        }
+        assert!(next.poll().is_pending());
+        assert_eq!(got, (6..=20).collect::<Vec<_>>(), "drop_first={drop_first}");
+    }
+}
+
+#[tokio::test]
+async fn no_preempt_leaves_under_an_expired_term_after_waiting_for_room() {
+    for (listed, moves) in [(4_097, false), (4_097, true), (0, false), (0, true)] {
+        let rounds = if moves { 12 } else { 1 };
+        for round in 0..rounds {
+            let mut bed = counting().await;
+            let turns = bed.shared.turned_of(told(GATEWAY).gateway());
+            let mut session = driven(&bed, PROTOCOL_VERSION);
+            let _second = moves.then(|| seated(&bed, 2));
+            if listed > 0 {
+                (0..listed).for_each(|id| turns.tell(id));
+            } else {
+                assert!((1..=20).all(|lease| turns.tell_named(lease)));
+            }
+            if moves {
+                assert_eq!(pass(&bed), 0);
+            }
+            let mut later = None;
+            let mut preempts = Vec::new();
+            let ended = loop {
+                match session.poll() {
+                    Poll::Ready(Some(Ok(told))) => {
+                        if let Some(controller_frame::Frame::Preempt(named)) = told.frame {
+                            preempts.push(named.lease_id);
+                        }
+                    }
+                    Poll::Ready(Some(Err(ended))) => break ended,
+                    other => panic!("listed={listed} moves={moves} round={round}: {other:?}"),
+                }
+                later.get_or_insert_with(|| {
+                    assert!(bed.elector.release().expect("the release"));
+                    let taken = bed.elector.tick(Instant::now()).expect("the take");
+                    assert_eq!(taken, TickOutcome::Acquired { term: 2 });
+                    if listed > 0 {
+                        assert!(turns.tell_named(5_000));
+                    }
+                });
+            };
+            let expected: Vec<_> = if listed > 0 {
+                Vec::new()
+            } else {
+                (1..=5).collect()
+            };
+            assert_eq!(
+                (preempts, ended.code()),
+                (expected, Code::Aborted),
+                "listed={listed} moves={moves} round={round}"
+            );
+            let left: Vec<_> = if listed > 0 {
+                vec![5_000]
+            } else {
+                (6..=20).collect()
+            };
+            assert_eq!(turns.take_named(), left, "listed={listed} moves={moves}");
+        }
+    }
 }
 
 #[tokio::test]

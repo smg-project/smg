@@ -47,7 +47,7 @@ use crate::{
     middleware::ReportedRefusal,
     observability::log_throttle::KeyedLogThrottle,
     routers::{
-        common::sse,
+        common::{snapshot::ModelWorkerSnapshot, sse},
         error,
         grpc::{
             context::RequestContext,
@@ -150,17 +150,8 @@ pub(crate) fn resolve_tokenizer(
     ctx: &mut RequestContext,
     stage_name: &str,
 ) -> Result<Arc<dyn Tokenizer>, Box<Response>> {
+    canonical_model(ctx, stage_name).map_err(Box::new)?;
     let model_id = ctx.input.model_id.as_str();
-    if ctx.input.model_resolved
-        && model_id != UNKNOWN_MODEL_ID
-        && !ctx
-            .components
-            .worker_registry
-            .contains_canonical_model(model_id)
-    {
-        debug!(function = %stage_name, model = %model_id, "Unknown model");
-        return Err(Box::new(error::model_not_found(model_id)));
-    }
 
     let tokenizer = ctx
         .components
@@ -185,6 +176,19 @@ pub(crate) fn resolve_tokenizer(
     ctx.state.tokenizer = Some(tokenizer.clone());
 
     Ok(tokenizer)
+}
+
+pub(crate) type ModelGen = Option<Arc<ModelWorkerSnapshot>>;
+/// Live canonical generation, if any; `Err(model_not_found)` when resolved, non-wildcard, and
+/// unserved, or `Ok(None)` for `UNKNOWN_MODEL_ID` with no wildcard workers or an unresolved ctx.
+pub(crate) fn canonical_model(ctx: &RequestContext, stage: &str) -> Result<ModelGen, Response> {
+    let (id, reg) = (ctx.input.model_id.as_str(), &ctx.components.worker_registry);
+    let live = reg.canonical_model_generation(id).filter(|g| !g.is_empty());
+    if ctx.input.model_resolved && id != UNKNOWN_MODEL_ID && live.is_none() {
+        debug!(function = %stage, model = %id, "Unknown model");
+        return Err(error::model_not_found(id));
+    }
+    Ok(live)
 }
 
 /// Lines per second the tokenizer-window WARN admits per model, and the
@@ -978,7 +982,7 @@ fn clamped_effort(effort: &str) -> Option<&'static str> {
     Some(tier.as_str())
 }
 
-/// The thinking preference the prompt is rendered with: the typed toggle,
+/// The thinking preference when no native off effort words apply: the typed toggle,
 /// else the effective effort as the request's provider profile reads it
 /// (`ChatCompletionRequest::template_thinking_for`, with the profile the
 /// preparation stage derived once for the request).
@@ -1430,6 +1434,10 @@ pub(crate) fn can_split_by_template(msgs: &[Value], anchors: &[ControlSpan], con
 
 type SplitIndexMap = Option<Vec<Option<usize>>>;
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "chat render inputs and table asker"
+)]
 fn process_content_format_keyed(
     messages: &[ChatMessage],
     content_format: ChatTemplateContentFormat,
@@ -1438,6 +1446,7 @@ fn process_content_format_keyed(
     call_turns: &dyn Fn() -> CallTurns,
     message_index_map: Option<&[Option<usize>]>,
     anchors: &mut Vec<ControlSpan>,
+    keep_empty_tool_calls: bool,
 ) -> Result<(Vec<Value>, SplitIndexMap), PromptError> {
     // The transform below writes a media part without its text under the
     // OpenAI format, and under the string format wherever the template has
@@ -1532,6 +1541,11 @@ fn process_content_format_keyed(
                     ..
                 } = message
                 {
+                    if calls.is_empty() && !keep_empty_tool_calls {
+                        // Templates testing `'tool_calls' in m` take `[]` as a call turn;
+                        // renderers whose tool-result order clears on `[]` keep it.
+                        obj.shift_remove("tool_calls");
+                    }
                     several_calls |= calls.len() > 1;
                     let thought_beside_calls = !calls.is_empty()
                         && reasoning
@@ -1722,6 +1736,7 @@ pub(crate) fn process_content_format_with_order(
         &CallTurns::default,
         None,
         &mut Vec::new(),
+        false,
     )
     .map(|(values, _)| values)
 }
@@ -2636,6 +2651,7 @@ fn prepare_chat_template(
         call_turns,
         message_index_map,
         anchors,
+        tokenizer.keeps_empty_tool_calls(),
     )?;
     if tokenizer.one_call_a_message(request.tools.as_deref().map(<[_]>::len))
         && can_split_by_template(&messages, anchors, request.continues_final_assistant())
@@ -2723,7 +2739,12 @@ fn prepare_chat_template(
         tools,
         forced_calls: forced_calls.flatten(),
         kwargs,
-        thinking: resolve_template_thinking(request, provider),
+        // Render-side twin of `native_effort_thinking`: native off words own the effort switch.
+        thinking: if tokenizer.native_reasoning_effort_off_values().is_empty() {
+            resolve_template_thinking(request, provider)
+        } else {
+            request.thinking_toggle()
+        },
         add_generation_prompt: if continues {
             !native_continuation
         } else {
@@ -2933,6 +2954,8 @@ pub(crate) fn parse_finish_reason(
     }
 }
 
+#[cfg(test)]
+pub(crate) use tests::QWEN4_TEMPLATE;
 #[cfg(test)]
 pub(crate) use tests::{prompt_ids, tekken_with_string_template, ONE_CALL_TEMPLATE, PERMIT_CASES};
 

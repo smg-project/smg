@@ -63,8 +63,8 @@ use crate::{
         ROUTING_STATE_SERIES, SERIES_MASK, STALE_BIT,
     },
     worker::{
-        EngineDial, ProviderType, TransportState, TransportStateHook, WorkerInfo,
-        WorkerLoadResponse, WorkerModels, WorkerStatus,
+        EngineConnectError, EngineDial, ProviderType, TransportState, TransportStateHook,
+        WorkerInfo, WorkerLoadResponse, WorkerModels, WorkerStatus,
     },
 };
 pub use crate::{
@@ -1520,15 +1520,19 @@ impl BasicWorker {
         rt: &WorkerRuntime,
         worker: &Arc<dyn Worker>,
         need_target: bool,
+        match_slot: bool,
         f: impl FnOnce(&Arc<dyn Worker>),
     ) -> bool {
         let guard = rt.liveness_guard.load();
         if let Some(g) = guard.as_deref() {
-            if g.retired.load(Ordering::Acquire) || !self.engine_connection.slot_ptr_eq(&g.slot) {
+            if g.retired.load(Ordering::Acquire)
+                || (match_slot && !self.engine_connection.slot_ptr_eq(&g.slot))
+            {
                 return false;
             }
             if need_target
-                && (self.superseded.load(Ordering::Acquire)
+                && (!match_slot
+                    || self.superseded.load(Ordering::Acquire)
                     || !Arc::ptr_eq(&self.circuit_breaker.load(), &g.breaker))
             {
                 let view = self.liveness_view();
@@ -1603,13 +1607,13 @@ impl BasicWorker {
         self.adopt_backend_client_from(other);
         // Ahead of the publish, which goes by the breaker of the guard.
         self.attach_liveness_guard(true);
-        self.publish_state();
+        let _liveness = shared_runtime.liveness_lock();
         if !same_engine {
-            let _liveness = shared_runtime.liveness_lock();
             shared_runtime.forget_load_records();
             shared_runtime.note_engine_stall(false);
             shared_runtime.replace_activity(self.engine_activity.load_full());
         }
+        self.publish_state();
     }
 
     /// Adopt the replaced worker's backend-client cell so a same-URL
@@ -1622,8 +1626,8 @@ impl BasicWorker {
     /// Only a replacement that dials the same base address adopts it. The
     /// URL alone does not say so: a host may key a worker by a URL of its own
     /// and state the engine's address beside it, and a replacement under that
-    /// key whose address moved reads another engine. A gRPC channel also
-    /// retains its key, live policy, and TLS connector (adopted only from the same `Arc`).
+    /// key whose address moved reads another engine. gRPC and HTTP require the
+    /// same key and policy guard; HTTP's empty cell only identifies late failures.
     ///
     /// `zmq_connect_started` is deliberately left cleared rather than copied:
     /// the shared cell already dedupes a handshake in flight, and a cleared
@@ -1637,15 +1641,27 @@ impl BasicWorker {
             (Some(c), None) | (None, Some(c)) => c.supports_tls(),
             _ => false,
         };
+        let same_guard = PoolTlsPolicyGuard::same_optional(
+            self.http_client_policy_guard(),
+            other.http_client_policy_guard(),
+        );
+        let same_access = self.api_key() == other.api_key() && same_guard;
+        let keeps = match self.metadata.spec.connection_mode {
+            ConnectionMode::Grpc => same_access && !different_tls,
+            ConnectionMode::Http => {
+                same_access
+                    && self.metadata.http2 == other.metadata.http2
+                    && self.http_request_base_url == other.http_request_base_url
+                    && (Arc::ptr_eq(&self.http_client, &other.http_client)
+                        || self.http_client.same_transport(&other.http_client))
+            }
+            ConnectionMode::Zmq => true,
+        };
         if self.key_check.result().is_err()
             || self.metadata.spec.connection_mode != other.metadata.spec.connection_mode
             || self.metadata.spec.runtime_type != other.metadata.spec.runtime_type
             || self.metadata.base_url() != other.metadata.base_url()
-            || (self.metadata.spec.connection_mode == ConnectionMode::Grpc
-                && (self.api_key() != other.api_key()
-                    || self.http_client_policy_guard().is_some()
-                    || different_tls
-                    || other.http_client_policy_guard().is_some()))
+            || !keeps
             || self.engine_connection.load_full().get().is_some()
         {
             return;
@@ -2406,10 +2422,8 @@ impl Worker for BasicWorker {
         match self.metadata.spec.connection_mode {
             ConnectionMode::Http => Ok(None),
             ConnectionMode::Grpc => {
-                let refused = |reason: &str| WorkerError::ConnectionFailed {
-                    url: self.metadata.spec.url.clone(),
-                    reason: reason.to_owned(),
-                };
+                let refused =
+                    |reason: &str| WorkerError::refused_connect(&self.metadata.spec.url, reason);
                 self.key_check.result().map_err(refused)?;
                 let stale_err = || refused(STALE_POOL_TLS_POLICY);
                 if !self.http_client.is_policy_current() {
@@ -2426,9 +2440,9 @@ impl Worker for BasicWorker {
                             if !self.http_client.is_policy_current() {
                                 return Err(stale_err());
                             }
-                            let failure = |e: &str| WorkerError::ConnectionFailed {
+                            let failure = |e: &str| WorkerError::NetworkError {
                                 url: self.metadata.spec.url.clone(),
-                                reason: format!("{GRPC_CONNECT_FAILED}{e}"),
+                                error: format!("{GRPC_CONNECT_FAILED}{e}"),
                             };
                             if let Some(e) = self.engine_connection.failed.since(failed_before) {
                                 return Err(failure(&e));
@@ -2448,7 +2462,7 @@ impl Worker for BasicWorker {
                                         .connect_grpc_with(self.metadata.base_url(), runtime, &dial)
                                         .await
                                 }
-                                None => Err(NO_ENGINE_CONNECTOR.to_string()),
+                                None => Err(EngineConnectError::not_dialed(NO_ENGINE_CONNECTOR)),
                             };
                             if !self.http_client.is_policy_current() {
                                 return Err(stale_err());
@@ -2467,7 +2481,14 @@ impl Worker for BasicWorker {
                                         self.metadata.redacted_url,
                                         e
                                     );
-                                    Err(failure(&self.engine_connection.failed.record(e)))
+                                    match e {
+                                        EngineConnectError::NotDialed(reason) => {
+                                            Err(refused(&format!("{GRPC_CONNECT_FAILED}{reason}")))
+                                        }
+                                        EngineConnectError::Failed(reason) => Err(failure(
+                                            &self.engine_connection.failed.record(reason),
+                                        )),
+                                    }
                                 }
                             }
                         })

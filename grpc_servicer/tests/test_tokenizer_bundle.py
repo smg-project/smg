@@ -43,6 +43,42 @@ def test_build_tokenizer_zip_includes_processor_config(tmp_path):
         assert archive.read("image_preprocessing.json").decode("utf-8") == policy
 
 
+def test_build_tokenizer_zip_includes_tokenizer_compat_chat_template(tmp_path):
+    (tmp_path / "tiktoken.model").write_text("YQ== 0\n", encoding="utf-8")
+    compat = tmp_path / "tokenizer-compat"
+    compat.mkdir()
+    (compat / "chat_template.jinja").write_text("compat", encoding="utf-8")
+    (compat / "tokenizer.json").write_text("{}", encoding="utf-8")
+
+    bundle = build_tokenizer_zip(tmp_path)
+
+    with zipfile.ZipFile(bundle) as archive:
+        assert archive.namelist() == [
+            "tiktoken.model",
+            "tokenizer-compat/chat_template.jinja",
+        ]
+        assert archive.read("tokenizer-compat/chat_template.jinja") == b"compat"
+
+
+def test_build_tokenizer_zip_keeps_root_chat_template_when_listing_fails(tmp_path, monkeypatch):
+    (tmp_path / "tiktoken.model").write_text("YQ== 0\n", encoding="utf-8")
+    (tmp_path / "chat_template.jinja").write_text("root", encoding="utf-8")
+    compat = tmp_path / "tokenizer-compat"
+    compat.mkdir()
+    (compat / "chat_template.jinja").write_text("compat", encoding="utf-8")
+    monkeypatch.setattr(Path, "glob", lambda self, pattern: iter(()))
+
+    bundle = build_tokenizer_zip(tmp_path)
+
+    with zipfile.ZipFile(bundle) as archive:
+        assert archive.namelist() == [
+            "tiktoken.model",
+            "chat_template.jinja",
+            "tokenizer-compat/chat_template.jinja",
+        ]
+        assert archive.read("chat_template.jinja") == b"root"
+
+
 # ---------------------------------------------------------------------------
 # tokenizer_chunks: the one chunk loop every engine's GetTokenizer streams.
 # ---------------------------------------------------------------------------

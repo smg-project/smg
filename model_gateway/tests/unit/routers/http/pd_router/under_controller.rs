@@ -20,15 +20,15 @@ use tokio::sync::{oneshot, Notify};
 
 use super::{
     own_binding::{keyed_by_binding, stating, KEYED_ROWS},
-    tests::{create_test_pd_router, spawn_recording_stub, spawn_stub},
+    tests::{pd_router_without_engine, spawn_recording_stub, spawn_stub},
     *,
 };
 use crate::{
     app_context::worker_follower_tests::{
         controller_config, controller_shutdown, each_side_is_shadowed,
         gateway_no_controller_answers, placed_without_controller, proven_from_its_first_lead,
-        send_with_controller, shadowed_pair, side_shadows_in, until_one_waits, ANSWER_WAIT_MS,
-        SIDES,
+        send_with_controller, shadowed_pair, side_shadows_in, spec_applied, until_one_waits,
+        ANSWER_WAIT_MS, SIDES,
     },
     config::{RouterConfig, RoutingMode},
     middleware::request_id::OWN_REQUEST_ID,
@@ -324,7 +324,11 @@ fn later_decode() -> PolicySpec {
 
 async fn later_in_force(app: &AppContext) {
     let engine = app.policy_registry.engine().expect("the engine runs");
-    let later = || engine.spec().decode_pick() == DecodePick::AfterPrefill;
+    let later = || {
+        spec_applied(engine, |spec| {
+            spec.decode_pick() == DecodePick::AfterPrefill
+        })
+    };
     until("the controller's spec in force", later).await;
 }
 
@@ -528,7 +532,7 @@ async fn a_pair_beside_a_request_match_is_placed_by_its_requests_binding_under_a
         let (_, took, refused) = answer_at(control).await;
         assert!(took, "the gateway takes the pushed spec: {refused}");
         let engine = app.policy_registry.engine().expect("the engine runs");
-        let held = || engine.spec().digest() == Some(pushed);
+        let held = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
         until("the controller's spec in force", held).await;
 
         let mut talk = HeaderMap::new();
@@ -648,7 +652,7 @@ async fn a_pair_is_placed_by_its_band_and_its_prompts_size_under_a_controller() 
         let (_, took, refused) = answer_at(control).await;
         assert!(took, "the gateway takes the pushed spec: {refused}");
         let engine = app.policy_registry.engine().expect("the engine runs");
-        let held = || engine.spec().digest() == Some(pushed);
+        let held = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
         until("the controller's spec in force", held).await;
 
         // 2,000 bytes of text: 500 tokens at four bytes a token.
@@ -699,7 +703,7 @@ async fn a_controller_decodes_a_pair_of_the_pair_route_by_the_key_of_its_own_bin
         let (_, took, refused) = answer_at(control).await;
         assert!(took, "the gateway takes the pushed spec: {refused}");
         let engine = app.policy_registry.engine().expect("the engine runs");
-        let held = || engine.spec().digest() == Some(pushed);
+        let held = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
         until("the controller's spec in force", held).await;
 
         for (tier, kept, varied, one) in KEYED_ROWS {
@@ -756,7 +760,7 @@ async fn pair_under(
     assert!(took, "the gateway takes the pushed spec: {refused}");
     let pushed = document.digest().expect("the spec's digest");
     let engine = app.policy_registry.engine().expect("the engine runs");
-    let in_force = || engine.spec().digest() == Some(pushed);
+    let in_force = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
     until("the controller's spec in force", in_force).await;
     (app, router)
 }
@@ -1545,9 +1549,9 @@ async fn a_gateway_under_no_controller_asks_nothing_for_a_pair() {
         let decider = own.decider(&router.policy_registry);
         matches!(decider, placement::Decider::Controller(_))
     };
-    let classic = create_test_pd_router();
-    assert!(classic.policy_registry.engine().is_none());
-    assert!(!asks(&classic), "a classic gateway");
+    let engineless = pd_router_without_engine();
+    assert!(engineless.policy_registry.engine().is_none());
+    assert!(!asks(&engineless), "a gateway with no engine");
 
     let (app, router) = pair_gateway(None).await;
     assert!(app.policy_registry.engine().is_some(), "the engine runs");
@@ -1825,7 +1829,7 @@ async fn a_gateway_that_starts_again_gives_a_load_limit_back_the_pair_it_left() 
         tell_worker(&holder, &store, &decode.url, Role::Decode);
         let took = |app: &AppContext| {
             let engine = app.policy_registry.engine().expect("the engine runs");
-            engine.spec().digest() == Some(pushed)
+            spec_applied(engine, |spec| spec.digest() == Some(pushed))
         };
         let at_its_workers = || async {
             let both = async {
@@ -2090,7 +2094,7 @@ async fn controller_pair_ready(
     assert!(took, "the gateway takes the pushed spec: {refused}");
     let engine = app.policy_registry.engine().expect("the engine runs");
     until("the pushed spec in force", || {
-        engine.spec().digest() == Some(pushed)
+        spec_applied(engine, |spec| spec.digest() == Some(pushed))
     })
     .await;
     let gw = gateway_at(control).await;

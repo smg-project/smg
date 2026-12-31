@@ -1652,6 +1652,73 @@ fn a_collected_answer_records_its_token_and_generation_families() {
 }
 
 #[test]
+fn each_answer_writes_one_generation_line_with_its_request_id_and_counts() {
+    use crate::observability::logging::test_support::generation_lines;
+
+    let counters = Counters {
+        prompt: 12,
+        cached: 4,
+        spec_accepted: 0,
+        spec_drafted: 0,
+    };
+    let chat_request: ChatCompletionRequest =
+        serde_json::from_value(json!({"model": "eof-test", "messages": [], "n": 1}))
+            .expect("chat request");
+    let completion_request: CompletionRequest =
+        serde_json::from_value(json!({"model": "eof-test", "prompt": "hi", "n": 1}))
+            .expect("completion request");
+    let written = generation_lines();
+    runtime().block_on(async {
+        let answer = || engine_stream(frames(&["ab", "c"], 1, counters));
+        non_streamed_chat(answer().await, &chat_request).await;
+        non_streamed_completion(answer().await, &completion_request).await;
+        non_streamed_generate(answer().await, metrics_labels::ENDPOINT_GENERATE).await;
+        non_streamed_messages(answer().await, messages_spec(false)).await;
+        streamed_chat_events(answer().await, &chat_request, None).await;
+        streamed_completion_events(answer().await, &completion_request, None).await;
+        streamed_generate(answer().await, false, 1, None).await;
+        streamed_messages(answer().await, messages_spec(false), None).await;
+
+        // A stream that ends without its last frame has no counts to show, and writes no line.
+        let cut = || {
+            let mut frames = frames(&["ab", "c"], 1, counters);
+            frames.pop().expect("the Complete frame");
+            engine_stream(frames)
+        };
+        streamed_chat_events(cut().await, &chat_request, None).await;
+        streamed_completion_events(cut().await, &completion_request, None).await;
+        for logprobs in [false, true] {
+            streamed_generate(cut().await, logprobs, 1, None).await;
+        }
+        streamed_messages(cut().await, messages_spec(false), None).await;
+    });
+
+    let lines = written.read();
+    let endpoints = ["chat", "completions", "generate", "messages"];
+    assert_eq!(lines.len(), 2 * endpoints.len(), "{lines:#?}");
+    for (nth, line) in lines.iter().enumerate() {
+        let endpoint = endpoints[nth % endpoints.len()];
+        for (field, expected) in [
+            ("level", json!("DEBUG")),
+            ("request_id", json!("cmpl-usage")),
+            ("model", json!("eof-test")),
+            ("endpoint", json!(endpoint)),
+            ("input_tokens", json!(12)),
+            ("cached_tokens", json!(4)),
+            ("output_tokens", json!(3)),
+        ] {
+            assert_eq!(line[field], expected, "{field} of {line}");
+        }
+        let duration = line["duration_us"].as_u64().expect("a duration");
+        let streamed = nth >= endpoints.len();
+        match line["ttft_us"].as_u64() {
+            Some(ttft) => assert!(streamed && ttft <= duration, "{line}"),
+            None => assert!(!streamed, "{line}"),
+        }
+    }
+}
+
+#[test]
 fn a_collected_symphony_message_records_its_token_and_generation_families() {
     use crate::observability::metrics::test_support::render_with_recorder;
 

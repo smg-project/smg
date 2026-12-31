@@ -1038,6 +1038,13 @@ pub trait Tokenizer: Encoder + Decoder {
         false
     }
 
+    /// Whether a caller must hand the renderer an empty `tool_calls` list rather than drop it:
+    /// true where [`Self::rendered_tool_result_order`] resets on an empty `ToolTurn::Calls`
+    /// (DeepSeek V4 and V4.1, whose renderers reset only where the key is present).
+    fn keeps_empty_tool_calls(&self) -> bool {
+        false
+    }
+
     /// `true` where the answer is not known; the gateway leaves out a kwarg the renderer never
     /// reads.
     fn template_reads(&self, _name: &str) -> bool {

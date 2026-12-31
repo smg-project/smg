@@ -242,7 +242,7 @@ impl Drop for ServerThread {
     }
 }
 
-pub(crate) fn lock<T>(mutex: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, ServicerError> {
+fn lock<T>(mutex: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, ServicerError> {
     mutex.lock().map_err(|_| ServicerError::Poisoned)
 }
 

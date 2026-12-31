@@ -90,9 +90,19 @@ impl Reference {
             .map_or(&[], Vec::as_slice)
     }
 
-    fn matched(&self, text: &[u32]) -> (usize, BTreeSet<String>) {
-        let reach = self.reach(text);
-        (reach, self.tenants_at(&text[..reach]))
+    fn matched(&self, text: &[u32], held_only: bool) -> (usize, BTreeSet<String>) {
+        if !held_only {
+            let reach = self.reach(text);
+            return (reach, self.tenants_at(&text[..reach]));
+        }
+        let on_the_way = self.entries.iter().filter_map(|(path, tenants)| {
+            let units = common_units(path, text) / self.unit * self.unit;
+            let is_held = units > self.above(path).len() && !tenants.is_empty();
+            is_held.then(|| (units, tenants.clone()))
+        });
+        on_the_way
+            .max_by_key(|(units, _)| *units)
+            .unwrap_or_default()
     }
 
     /// `StringTree::prefix_match_tenant`: needs `tenant` on the entry and all non-root ancestors.
@@ -425,9 +435,10 @@ fn assert_answer(
     reference: &Reference,
     text: &[u32],
     answer: &Answer,
+    held_only: bool,
     met: &mut Met,
 ) {
-    let (matched, holders) = reference.matched(text);
+    let (matched, holders) = reference.matched(text, held_only);
     assert_eq!(
         (answer.matched, answer.input),
         (matched, text.len()),
@@ -547,7 +558,7 @@ fn run(production: &Production, seed: u64, calls: usize, label: &str, met: &mut 
         let inserted: Option<&str> = match op {
             0..=29 => {
                 let answer = production.match_and_insert(&text, tenant);
-                assert_answer(&at, production, &reference, &text, &answer, met);
+                assert_answer(&at, production, &reference, &text, &answer, false, met);
                 Some(tenant)
             }
             30..=51 => {
@@ -569,12 +580,12 @@ fn run(production: &Production, seed: u64, calls: usize, label: &str, met: &mut 
                     Some(&answer),
                     "{at}: the selector did not run with the answer returned"
                 );
-                assert_answer(&at, production, &reference, &text, &answer, met);
+                assert_answer(&at, production, &reference, &text, &answer, false, met);
                 routed
             }
             52..=69 => {
                 let answer = production.matched(&text);
-                assert_answer(&at, production, &reference, &text, &answer, met);
+                assert_answer(&at, production, &reference, &text, &answer, true, met);
                 if let Production::Text(tree) = production {
                     let own = tree.prefix_match_tenant(&string_of(&text), tenant);
                     assert_eq!(
