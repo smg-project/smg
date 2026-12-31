@@ -33,16 +33,29 @@ impl From<&common::NamedValue> for NamedValue {
     }
 }
 
+fn usage_is_finite(record: &common::EngineLoad) -> bool {
+    record.token_usage.is_finite() && record.active_token_usage.is_none_or(f64::is_finite)
+}
+
 /// A part the record left out is at the type's default and bears no mark; a reader of named values
 /// takes the record's entry from [`LoadRecord::snapshot`], which marks it.
 impl From<&common::EngineLoad> for SchedulerLoadSnapshot {
     fn from(record: &common::EngineLoad) -> Self {
         let values = read_values(&record.values);
         let signed = |value: u32| i32::try_from(value).unwrap_or(i32::MAX);
+        let f0 = |v: f64| if v.is_finite() { v } else { 0.0 };
+        let opt = |v: Option<f64>| v.filter(|x| x.is_finite());
+        // `+Inf` saturates to `1.0` so overload vetoes still trip; `NaN`/`-Inf` drop to `None`.
+        let usage = |v: f64| {
+            (v == f64::INFINITY)
+                .then_some(1.0)
+                .or_else(|| v.is_finite().then_some(v))
+        };
         let disagg = record.disaggregation.as_ref();
+        let token_usage = usage(record.token_usage).unwrap_or(0.0);
         Self {
-            is_placeholder: record.dp_rank_count == Some(0),
-            active_token_usage: record.active_token_usage,
+            is_placeholder: record.dp_rank_count == Some(0) || !usage_is_finite(record),
+            active_token_usage: record.active_token_usage.and_then(usage),
             num_resident_tokens: record
                 .num_resident_tokens
                 .map(|tokens| i64::try_from(tokens).unwrap_or(i64::MAX)),
@@ -57,21 +70,21 @@ impl From<&common::EngineLoad> for SchedulerLoadSnapshot {
             ),
             num_used_tokens: record.num_used_tokens.unwrap_or(0),
             max_total_num_tokens: record.max_total_num_tokens.unwrap_or(0),
-            token_usage: record.token_usage,
-            gen_throughput: record.gen_throughput,
-            prefill_throughput: record.prefill_throughput,
-            estimated_running_prefill_tokens: record.estimated_running_prefill_tokens,
-            estimated_prefill_token_rate: record.estimated_prefill_token_rate,
-            cache_hit_rate: record.cache_hit_rate.unwrap_or(0.0),
-            utilization: record.token_usage,
+            token_usage,
+            gen_throughput: f0(record.gen_throughput),
+            prefill_throughput: opt(record.prefill_throughput),
+            estimated_running_prefill_tokens: opt(record.estimated_running_prefill_tokens),
+            estimated_prefill_token_rate: opt(record.estimated_prefill_token_rate),
+            cache_hit_rate: opt(record.cache_hit_rate).unwrap_or(0.0),
+            utilization: token_usage,
             max_running_requests: signed(record.max_running_requests),
             memory: record
                 .memory
                 .as_ref()
                 .map(|memory| EngineMemoryMetricsSnapshot {
-                    weight_gb: memory.weight_gb,
-                    kv_cache_gb: memory.kv_cache_gb,
-                    graph_gb: memory.graph_gb,
+                    weight_gb: f0(memory.weight_gb),
+                    kv_cache_gb: f0(memory.kv_cache_gb),
+                    graph_gb: f0(memory.graph_gb),
                     token_capacity: memory.token_capacity,
                 }),
             queues: record
@@ -83,8 +96,8 @@ impl From<&common::EngineLoad> for SchedulerLoadSnapshot {
                     paused: queues.paused,
                     retracted: queues.retracted,
                 }),
-            kv_transfer_latency_ms: disagg.map(|d| d.kv_transfer_latency_ms),
-            kv_transfer_speed_gb_s: disagg.map(|d| d.kv_transfer_speed_gb_s),
+            kv_transfer_latency_ms: opt(disagg.map(|d| d.kv_transfer_latency_ms)),
+            kv_transfer_speed_gb_s: opt(disagg.map(|d| d.kv_transfer_speed_gb_s)),
             prefill_queue_reqs: disagg.map(|d| {
                 d.prefill_prealloc_queue_reqs
                     .saturating_add(d.prefill_inflight_queue_reqs)
@@ -112,7 +125,10 @@ impl LoadRecord for common::EngineLoad {
     #[inline]
     fn telemetry(&self) -> LoadTelemetry {
         let mut carried = LoadTelemetry::empty();
-        carried.set(LoadTelemetry::CACHE_HIT_RATE, self.cache_hit_rate.is_some());
+        carried.set(
+            LoadTelemetry::CACHE_HIT_RATE,
+            self.cache_hit_rate.is_some_and(f64::is_finite),
+        );
         carried.set(LoadTelemetry::USED_TOKENS, self.num_used_tokens.is_some());
         carried.set(
             LoadTelemetry::TOTAL_TOKENS,
@@ -153,6 +169,7 @@ impl LoadRecord for common::EngineLoad {
     #[inline]
     fn dp_rank_count(&self) -> Option<u32> {
         self.dp_rank_count
+            .map(|count| if usage_is_finite(self) { count } else { 0 })
     }
 
     #[inline]
@@ -432,5 +449,206 @@ mod tests {
         let older = common::EngineLoad::decode([].as_slice()).unwrap();
         assert_eq!(older.managed_rank_mask(), None);
         assert_eq!(Unstated.managed_rank_mask(), None);
+    }
+
+    #[test]
+    fn a_pushed_record_sanitizes_nonfinite_floats_and_round_trips_through_json() {
+        let raw = common::EngineLoad {
+            running_requests: 3,
+            token_usage: f64::NAN,
+            active_token_usage: Some(f64::INFINITY),
+            gen_throughput: f64::NEG_INFINITY,
+            prefill_throughput: Some(f64::NAN),
+            estimated_running_prefill_tokens: Some(f64::INFINITY),
+            estimated_prefill_token_rate: Some(f64::NEG_INFINITY),
+            cache_hit_rate: Some(f64::NAN),
+            dp_rank_count: Some(2),
+            memory: Some(common::EngineMemory {
+                weight_gb: f64::NAN,
+                kv_cache_gb: f64::INFINITY,
+                graph_gb: f64::NEG_INFINITY,
+                token_capacity: 4_096,
+            }),
+            disaggregation: Some(common::EngineDisaggregation {
+                kv_transfer_latency_ms: f64::NAN,
+                kv_transfer_speed_gb_s: f64::INFINITY,
+                prefill_prealloc_queue_reqs: 2,
+                decode_retracted_queue_reqs: 1,
+                mode: "decode".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let wire = raw.encode_to_vec();
+        let record = common::EngineLoad::decode(wire.as_slice()).unwrap();
+        let snapshot = record.snapshot();
+
+        assert_eq!(snapshot.token_usage, 0.0);
+        assert_eq!(snapshot.utilization, 0.0);
+        assert_eq!(snapshot.active_token_usage, Some(1.0));
+        assert_eq!(snapshot.gen_throughput, 0.0);
+        assert_eq!(snapshot.prefill_throughput, None);
+        assert_eq!(snapshot.estimated_running_prefill_tokens, None);
+        assert_eq!(snapshot.estimated_prefill_token_rate, None);
+        assert_eq!(snapshot.cache_hit_rate, 0.0);
+        assert!(!record.telemetry().contains(LoadTelemetry::CACHE_HIT_RATE));
+        let mem = snapshot.memory.as_ref().expect("memory present");
+        assert_eq!(
+            (
+                mem.weight_gb,
+                mem.kv_cache_gb,
+                mem.graph_gb,
+                mem.token_capacity
+            ),
+            (0.0, 0.0, 0.0, 4_096)
+        );
+        assert_eq!(snapshot.kv_transfer_latency_ms, None);
+        assert_eq!(snapshot.kv_transfer_speed_gb_s, None);
+        assert_eq!(snapshot.prefill_queue_reqs, Some(2));
+        assert_eq!(snapshot.decode_queue_reqs, Some(1));
+        assert!(snapshot.is_placeholder);
+        assert_eq!(LoadRecord::dp_rank_count(&record), Some(0));
+
+        let json = serde_json::to_string(&snapshot).expect("serialize snapshot");
+        let round_trip: SchedulerLoadSnapshot =
+            serde_json::from_str(&json).expect("finite snapshot must round-trip through JSON");
+        assert_eq!(round_trip.token_usage, 0.0);
+        assert_eq!(round_trip.active_token_usage, Some(1.0));
+    }
+
+    #[test]
+    fn nonfinite_usage_preserves_overload_veto_without_poisoning_peers_or_certifying_active_kv() {
+        use crate::{health::overload::OverloadThresholds, worker::WorkerLoadResponse};
+
+        // One NaN rank must not poison effective_kv_pressure() and bypass overload shedding.
+        let healthy = common::EngineLoad {
+            token_usage: 0.9,
+            dp_rank_count: Some(2),
+            ..Default::default()
+        };
+        let nan_rank = common::EngineLoad {
+            token_usage: f64::NAN,
+            dp_rank_count: Some(2),
+            ..Default::default()
+        };
+        let multi = WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![healthy.snapshot(), nan_rank.snapshot()],
+            ..Default::default()
+        };
+        let pressure = multi.effective_kv_pressure();
+        assert!(pressure.is_finite() && (pressure - 0.45).abs() < 1e-12);
+        let veto = OverloadThresholds {
+            waiting_requests: None,
+            token_usage: Some(0.4),
+        };
+        assert!(veto.is_overloaded(&multi));
+
+        // +Inf token_usage saturates to 1.0 (overload veto still trips) while staying unverified.
+        let inf_rank = common::EngineLoad {
+            running_requests: 2,
+            max_total_num_tokens: Some(1_000),
+            token_usage: f64::INFINITY,
+            dp_rank_count: Some(1),
+            ..Default::default()
+        };
+        let inf_snap = inf_rank.snapshot();
+        assert_eq!((inf_snap.token_usage, inf_snap.utilization), (1.0, 1.0));
+        assert!(inf_snap.is_placeholder);
+        assert_eq!(LoadRecord::dp_rank_count(&inf_rank), Some(0));
+        let inf_resp = WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![inf_snap],
+            ..Default::default()
+        };
+        assert!(OverloadThresholds {
+            waiting_requests: None,
+            token_usage: Some(0.95),
+        }
+        .is_overloaded(&inf_resp));
+        assert_eq!(inf_resp.total_active_kv_tokens(), None);
+
+        // NaN/-Inf active_token_usage drops to None (falling back to finite token_usage) and marks
+        // unverified; -Inf token_usage becomes 0.0 and marks unverified.
+        for bad in [f64::NAN, f64::NEG_INFINITY] {
+            let rec = common::EngineLoad {
+                token_usage: 0.9,
+                active_token_usage: Some(bad),
+                dp_rank_count: Some(1),
+                ..Default::default()
+            };
+            let snap = rec.snapshot();
+            assert_eq!(snap.active_token_usage, None);
+            assert_eq!(snap.token_usage, 0.9);
+            assert!(snap.is_placeholder);
+            assert_eq!(LoadRecord::dp_rank_count(&rec), Some(0));
+        }
+        let neg_inf = common::EngineLoad {
+            token_usage: f64::NEG_INFINITY,
+            dp_rank_count: None,
+            ..Default::default()
+        };
+        assert_eq!(neg_inf.snapshot().token_usage, 0.0);
+        assert!(neg_inf.snapshot().is_placeholder);
+        assert_eq!(LoadRecord::dp_rank_count(&neg_inf), None);
+
+        // Genuine finite values pass through unchanged with intact telemetry and rank count.
+        let good = common::EngineLoad {
+            token_usage: 0.42,
+            active_token_usage: Some(0.35),
+            gen_throughput: 128.5,
+            prefill_throughput: Some(512.25),
+            estimated_running_prefill_tokens: Some(64.0),
+            estimated_prefill_token_rate: Some(256.0),
+            cache_hit_rate: Some(0.75),
+            dp_rank_count: Some(2),
+            memory: Some(common::EngineMemory {
+                weight_gb: 14.5,
+                kv_cache_gb: 32.25,
+                graph_gb: 1.75,
+                token_capacity: 8_192,
+            }),
+            queues: Some(common::EngineQueues {
+                waiting: 3,
+                grammar: 1,
+                paused: 2,
+                retracted: 4,
+            }),
+            disaggregation: Some(common::EngineDisaggregation {
+                kv_transfer_latency_ms: 4.5,
+                kv_transfer_speed_gb_s: 12.25,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let snap = good.snapshot();
+        assert_eq!(snap.token_usage, 0.42);
+        assert_eq!(snap.utilization, 0.42);
+        assert_eq!(snap.active_token_usage, Some(0.35));
+        assert_eq!(snap.gen_throughput, 128.5);
+        assert_eq!(snap.prefill_throughput, Some(512.25));
+        assert_eq!(snap.estimated_running_prefill_tokens, Some(64.0));
+        assert_eq!(snap.estimated_prefill_token_rate, Some(256.0));
+        assert_eq!(snap.cache_hit_rate, 0.75);
+        assert!(good.telemetry().contains(LoadTelemetry::CACHE_HIT_RATE));
+        let mem = snap.memory.as_ref().expect("memory");
+        assert_eq!(
+            (mem.weight_gb, mem.kv_cache_gb, mem.graph_gb),
+            (14.5, 32.25, 1.75)
+        );
+        let q = snap.queues.as_ref().expect("queues");
+        assert_eq!((q.waiting, q.grammar, q.paused, q.retracted), (3, 1, 2, 4));
+        assert_eq!(snap.kv_transfer_latency_ms, Some(4.5));
+        assert_eq!(snap.kv_transfer_speed_gb_s, Some(12.25));
+        assert!(!snap.is_placeholder);
+        assert_eq!(LoadRecord::dp_rank_count(&good), Some(2));
+
+        // Explicit placeholder with finite usage keeps is_placeholder = true.
+        let placeholder = common::EngineLoad {
+            dp_rank_count: Some(0),
+            ..Default::default()
+        };
+        assert!(placeholder.snapshot().is_placeholder);
+        assert_eq!(LoadRecord::dp_rank_count(&placeholder), Some(0));
     }
 }
