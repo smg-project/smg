@@ -282,15 +282,15 @@ impl<'a> Live<'a> {
             Some(r) if r.unread.is_empty() => return run(facts),
             Some(r) => (UnreadView::Joined(&r.unread), r.unread_covered),
             None if pool.states.is_empty() => return run(facts),
-            None => (
-                UnreadView::Drawn(loads.unread_table(), &pool.states, workers),
-                false,
-            ),
+            None => {
+                let raw = UnreadView::Drawn(loads.unread_table(), &pool.states, workers);
+                (raw, false)
+            }
         };
         let view = DecodeKv {
             covered,
             unread: Some(unread),
-            ..DecodeKv::default()
+            ..Default::default()
         };
         let mut copy = RequestFacts {
             decode_kv: Some(&view),

@@ -3063,6 +3063,11 @@ mod unread_prompt_tests {
         ll.score(&RequestFacts::default(), &pair, &kept(2), &mut plain_pair);
         assert_eq!(mixed_pair, plain_pair);
 
+        // A pass that keeps two stating rows out of a mixed pool compares them by unread.
+        let mut stating_pair = [0.0f32; 2];
+        ll.score(&facts, &pool, &[0, 1], &mut stating_pair);
+        assert!(stating_pair[1] > stating_pair[0]);
+
         let (mut front, mut plain_front) = ([0.0f32; 2], [0.0f32; 2]);
         let (_, said) = ll.score_front(&facts, &pool, &kept_all, &[0, 1], &mut front);
         let (_, plain_said) = ll.score_front(

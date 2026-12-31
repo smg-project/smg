@@ -18,7 +18,7 @@ use crate::{
     tracking::{
         dispatch_credit::{DispatchCredit, ReportedSends, SentSettings},
         lease::{EventKind, EventSet, Lease, Membership, Side},
-        rank_credit::{RankCredit, SentCredit, UnreadSends},
+        rank_credit::{RankCredit, SentCredit},
     },
 };
 
@@ -263,7 +263,6 @@ impl LeastLoad {
         owed / drain + self.kv_term(r)
     }
 
-    #[cold]
     #[inline(never)]
     fn unread_owed(
         &self,
@@ -273,18 +272,12 @@ impl LeastLoad {
         (stated, lead_ms): (u32, u8),
         mean: f32,
     ) -> f32 {
-        let s = match entry {
-            None => UnreadSends::default(),
+        let (s, prev_t, prev_u) = match entry {
+            None => (SentCredit::default(), 0, 0),
             Some((since, at)) => {
                 let (sampled, delay) = (c.load_sampled_at_micros, self.sent.report_delay_micros);
-                let hi = if sampled == 0 {
-                    0
-                } else {
-                    sampled
-                        .saturating_add(u64::from(lead_ms) * 1_000)
-                        .saturating_sub(delay)
-                        .max(at)
-                };
+                let hi = sampled.saturating_add(u64::from(lead_ms) * 1_000);
+                let hi = u64::from(sampled != 0) * hi.saturating_sub(delay).max(at);
                 since.partition_unread(at, hi, delay > 0)
             }
         };
@@ -292,10 +285,10 @@ impl LeastLoad {
         let q = u64::from(r.waiting_uncached_tokens);
         let q = q.max(u64::from(q == 0) * u64::from(r.queued) * m);
         let tok = |t: u64, u: u32| t.saturating_add(u64::from(u).saturating_mul(m));
-        let prev = u64::from(stated)
+        let work = u64::from(stated)
             .max(q)
-            .max(tok(s.prev_tokens, s.prev_unsized));
-        let work = prev.saturating_add(tok(s.curr_tokens, s.curr_unsized));
+            .max(tok(prev_t, prev_u))
+            .saturating_add(tok(s.tokens - prev_t, s.unsized_requests - prev_u));
         let seen = u64::from(r.running) + u64::from(r.queued) + u64::from(s.requests);
         let extra = u64::from(in_flight).saturating_sub(seen) + u64::from(r.running);
         work as f32 + extra as f32 * mean

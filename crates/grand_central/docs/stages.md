@@ -215,10 +215,10 @@ The two are drawn among every worker the filters keep, so one of them can be a w
 - A pushed gRPC or direct-ZMQ report can also state the prompt tokens of every request that has no output yet (`prefill_pending_tokens`).
   An engine's queue leaves out the prompts that it is reading; this figure does not.
 
-- For a `single` worker of one rank stating it, work is the largest of those tokens, the queue's tokens, and this gateway's sends up to the report's arrival window.
-  Sends dispatched after that window, or counted ahead of dispatch, add on top.
+- For a `single` worker of one rank stating it, work is the largest of those tokens, the queue's tokens, and sends up to the report's arrival window.
+  Sends dispatched after that window add on top, as do sends counted ahead of dispatch unless the profile sets a report delay.
 
-- Workers are compared by it only if each reporting worker in the pool states it, or in a draw if each worker drawn states it.
+- Workers are compared by it only if each reporting worker in the pool states it, or if both do when a draw or pass keeps two.
   Otherwise all of them are priced as if none stated it.
 
 - To that work each running request adds a quarter of `mean_prefill_tokens`, and so does each of this gateway's that neither the report nor those sends hold.
