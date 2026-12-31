@@ -162,7 +162,6 @@ impl Kept {
         self.takes.iter().rfind(|(t, _)| *t == term).map(|(_, k)| k)
     }
 
-    /// Whether `term` is known to be of another take than the one a reader states.
     #[cfg(feature = "controller")]
     fn of_another(&self, term: u64, by: Option<&Take>) -> bool {
         by.is_some_and(|by| self.take_for(term).is_some_and(|take| take != by))
@@ -255,7 +254,7 @@ struct Ring {
     #[cfg(feature = "controller")]
     writer: Option<(ThreadId, bool)>,
     #[cfg(feature = "controller")]
-    wrote: (u64, Option<(Position, Option<Take>)>),
+    wrote: (u64, bool, Option<(Position, Option<Take>)>),
     leads: bool,
     alone: bool,
     /// The highest number taken under no term; later ones are past it ([`Ring::fresh`]) even after
@@ -265,11 +264,6 @@ struct Ring {
 }
 
 impl Ring {
-    fn holds(&self, at: Position) -> bool {
-        (at == Position::default() || (at.term != 0 && self.reused != at.term))
-            && self.continues(at)
-    }
-
     fn continues(&self, at: Position) -> bool {
         self.after(at).is_some()
     }
@@ -376,7 +370,7 @@ impl Log {
                 #[cfg(feature = "controller")]
                 writer: None,
                 #[cfg(feature = "controller")]
-                wrote: (0, None),
+                wrote: (0, false, None),
                 leads: false,
                 alone: false,
                 unnamed: 0,
@@ -497,8 +491,8 @@ impl Log {
     #[cfg(feature = "controller")]
     pub(crate) fn start_turn(&self) {
         let mut ring = self.ring.lock();
-        let restarts = ring.restarts;
-        (ring.writer, ring.wrote) = (Some((thread::current().id(), false)), (restarts, None));
+        ring.writer = Some((thread::current().id(), false));
+        ring.wrote = (ring.restarts, false, None);
     }
 
     #[cfg(feature = "controller")]
@@ -512,14 +506,17 @@ impl Log {
     /// that position under that term and retains every event after it.
     /// False under a term reused by a different or unverified take's restart; reads still work.
     pub fn holds(&self, at: Position) -> bool {
-        self.ring.lock().holds(at)
+        let r = self.ring.lock();
+        (at == Position::default() || (at.term != 0 && r.reused != at.term)) && r.continues(at)
     }
 
     /// [`Log::holds`], unless `at` is known to be of another take than the one the reader states.
     #[cfg(feature = "controller")]
     pub(crate) fn holds_of(&self, at: Position, by: Option<&Take>) -> bool {
-        let ring = self.ring.lock();
-        ring.holds(at) && !ring.watched.of_another(at.term, by)
+        let r = self.ring.lock();
+        (at == Position::default() || (at.term != 0 && r.reused != at.term))
+            && r.continues(at)
+            && !r.watched.of_another(at.term, by)
     }
 
     #[cfg(feature = "controller")]
@@ -664,8 +661,12 @@ impl Log {
                     at,
                     event: event.clone(),
                 });
-                ring.wrote.1 = Some((at, ring.watched.take_for(at.term).cloned()));
+                ring.wrote.2 = Some((at, ring.watched.take_for(at.term).cloned()));
             }
+        } else if under.is_some() && matches!(event, Event::Status { .. }) {
+            ring.wrote.1 |= ring
+                .writer
+                .is_some_and(|(w, _)| w == thread::current().id());
         }
         self.append(&mut ring, at, event);
         ring.landed = lands.map(|_| ring.adoptions);
@@ -872,7 +873,8 @@ impl Log {
         ReadStamp(None, Some(restarts))
     }
 
-    /// Scopes `by` (the take and term) to restarts, joins, and adoptions on the calling thread.
+    /// `f` must restart this log on the calling thread: only there does the restart see `by` (the
+    /// take and the term it acquired), and a restart without it counts as unverified.
     pub(crate) fn restoring_as<R>(&self, by: Option<&(Take, u64)>, f: impl FnOnce() -> R) -> R {
         struct Reset(Option<(*const Log, Take, u64)>);
         impl Drop for Reset {
@@ -899,17 +901,17 @@ impl Log {
         if at == ring.restarts && (term == 0 || term >= ring.watched.floor.term) {
             return Some(ring.watched.take_for(term).cloned());
         }
-        let (w, t) = ring.wrote.1.as_ref()?;
+        let (w, t) = ring.wrote.2.as_ref()?;
         (*w == Position { seq: seq?, term }).then(|| t.clone())
     }
 
-    pub(crate) fn note_reply(&self, at: Position) -> Option<Position> {
+    pub(crate) fn note_reply(&self, at: Position) -> Result<Position, bool> {
         let mut ring = self.ring.lock();
         if ring.restarts != ring.wrote.0 || (at.term != 0 && at.term < ring.watched.floor.term) {
-            return None;
+            return Err(ring.wrote.1);
         }
-        ring.wrote.1 = Some((at, ring.watched.take_for(at.term).cloned()));
-        Some(at)
+        ring.wrote.2 = Some((at, ring.watched.take_for(at.term).cloned()));
+        Ok(at)
     }
 
     pub(crate) fn retire_lead(&self, term: u64, closed: impl FnOnce() -> bool) -> bool {

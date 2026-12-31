@@ -1394,10 +1394,9 @@ impl Feed {
             }
             Err(Miss::Superseded) => return self.resync(Why::Superseded, now),
         };
-        let quiet = !events
-            .iter()
-            .any(|e| matches!(e.event, Some(Sent::Membership(_))));
-        if first.term != self.term && self.place.term != first.term && w.is_some() && quiet {
+        let m = |e: &proto::ReplicationEvent| matches!(e.event, Some(Sent::Membership(_)));
+        let stale = first.term != self.term && self.place.term != first.term && w.is_some();
+        if stale && !events.iter().any(m) {
             return self.resync(Why::UnstatedTerm(first.term), now);
         }
         if let (Some(set), Some(documents)) = (&samples, documents) {

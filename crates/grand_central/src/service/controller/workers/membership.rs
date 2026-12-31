@@ -223,7 +223,7 @@ impl MembershipCalls {
             .store
             .published_health([&mut row], |_| false, |at| self.log.note_reply(at))
             .ok_or_else(moved)?;
-        let at = at.ok_or_else(|| Status::unavailable(LEADS_NO_TERM))?;
+        let at = at.map_err(|_| Status::unavailable(LEADS_NO_TERM))?;
         Ok((row, epoch, at))
     }
 
@@ -460,9 +460,15 @@ impl MembershipCalls {
             self.connect_row(row.id, row.revision, admitted);
         }
         if request.wait_ready {
-            if let Ok((now, epoch, at)) = self.published(row.clone()) {
-                let (_, event) = worker_wire::member_at(&entry, Some(&now)).ok_or_else(moved)?;
-                return Ok(told(REGISTER, by, event, true, epoch, at));
+            let (mut now, note) = (row.clone(), |at| self.log.note_reply(at));
+            match self.store.published_health([&mut now], |_| false, note) {
+                Some((epoch, Ok(at))) => {
+                    let (_, ev) = worker_wire::member_at(&entry, Some(&now)).ok_or_else(moved)?;
+                    return Ok(told(REGISTER, by, ev, true, epoch, at));
+                }
+                Some((_, Err(false))) => {}
+                Some((_, Err(true))) => return Err(Status::unavailable(LEADS_NO_TERM)),
+                None => return Err(moved()),
             }
         }
         let (epoch, event) = worker_wire::member_at(&entry, None).ok_or_else(moved)?;
@@ -876,14 +882,14 @@ impl MembershipCalls {
             .published_health(stood.iter_mut().flatten(), keep, note)
             .ok_or_else(moved)?;
         let (epoch, at) = match published {
-            (epoch, Some(at)) => (epoch, at),
-            (_, None) if laid.len() == wrote.len() => {
+            (epoch, Ok(at)) => (epoch, at),
+            (_, Err(c)) if laid.len() == wrote.len() && (!request.wait_ready || !c) => {
                 stood.fill(None);
                 let last = laid.last().ok_or_else(moved)?;
                 let (epoch, _) = worker_wire::member_at(last, None).ok_or_else(moved)?;
                 (epoch, last.at)
             }
-            (_, None) => return Err(Status::unavailable(LEADS_NO_TERM)),
+            (_, Err(_)) => return Err(Status::unavailable(LEADS_NO_TERM)),
         };
         let mut entries = laid.iter();
         let mut rows = Vec::with_capacity(wrote.len());

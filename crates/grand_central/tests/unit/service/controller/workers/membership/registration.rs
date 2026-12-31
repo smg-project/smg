@@ -965,7 +965,7 @@ fn a_wait_ready_restore_after_connect_never_rewinds_the_cursor_behind_ready() {
     };
 
     // Case 1: restore lands right after connect_row commits Ready at seq 3 (before published_health).
-    // Case 2: restore lands inside head() right after published_health reads Ready at seq 3.
+    // Case 2: restore lands inside head(), which published_health calls before it reads any health.
     for restore_in_head in [false, true] {
         let (_, log, _) = journaled_from(&LeasePlace::Process, 0);
         struct RestoresAfterConnect {
@@ -1062,33 +1062,21 @@ fn a_wait_ready_restore_after_connect_never_rewinds_the_cursor_behind_ready() {
         MemoryStore::set_term(store.as_ref(), TERM);
         log.note_take(TERM, None, false, take_a.clone());
         let door_c = MembershipCalls::based(Arc::clone(&store), log, 0, holder(&store));
-        let told = door_c
+        let refused = door_c
             .register(&by, under(TERM), &wait_req)
-            .expect("committed registration answers from its own write entry");
+            .expect_err("wait_ready after connect succeeded must not fall back to Pending");
         assert_eq!(
-            (
-                told.seq,
-                told.term,
-                told.membership_epoch,
-                row_of(&told).status,
-                told.acquired_at_micros,
-                told.acquired_by.as_str(),
-            ),
-            (
-                2,
-                TERM,
-                1,
-                proto::WorkerStatus::Pending as i32,
-                take_a.stamp,
-                take_a.holder.as_str(),
-            ),
-            "restore_in_head={restore_in_head}: must never pair seq 2 with Ready or epoch 2"
+            refused.code(),
+            Code::Unavailable,
+            "restore_in_head={restore_in_head}: must return Unavailable after connect + restore"
         );
     }
 }
 
 #[test]
 fn a_wait_ready_relabel_across_an_equal_epoch_checkpoint_restore_never_returns_restored_health() {
+    use std::sync::Weak;
+
     use crate::service::elector::Take;
 
     let take_a = Take {
@@ -1135,7 +1123,7 @@ fn a_wait_ready_relabel_across_an_equal_epoch_checkpoint_restore_never_returns_r
     let (_, log_a, _) = journaled_from(&LeasePlace::Process, 0);
     struct RestoresCheckpoint {
         log: Arc<replication::Log>,
-        store: Mutex<Option<Arc<MemoryStore>>>,
+        store: Mutex<Weak<MemoryStore>>,
         cut: Mutex<Option<store::StoreCheckpoint>>,
         take_b: Take,
         armed: AtomicBool,
@@ -1192,8 +1180,8 @@ fn a_wait_ready_relabel_across_an_equal_epoch_checkpoint_restore_never_returns_r
                     .store
                     .lock()
                     .expect("store")
-                    .clone()
-                    .expect("store set");
+                    .upgrade()
+                    .expect("store alive");
                 assert!(self.log.retire_lead(TERM, || true));
                 self.log
                     .restoring_as(Some(&(self.take_b.clone(), TERM)), || {
@@ -1207,13 +1195,13 @@ fn a_wait_ready_relabel_across_an_equal_epoch_checkpoint_restore_never_returns_r
     }
     let journal = Arc::new(RestoresCheckpoint {
         log: Arc::clone(&log_a),
-        store: Mutex::new(None),
+        store: Mutex::new(Weak::new()),
         cut: Mutex::new(Some(cut_b)),
         take_b: take_b.clone(),
         armed: AtomicBool::new(false),
     });
     let store_a = Arc::new(MemoryStore::journaled(journal.clone()).with_decision_slots(1));
-    *journal.store.lock().expect("store") = Some(Arc::clone(&store_a));
+    *journal.store.lock().expect("store") = Arc::downgrade(&store_a);
     MemoryStore::set_term(store_a.as_ref(), TERM);
     log_a.note_take(TERM, None, false, take_a.clone());
     let door_a = MembershipCalls::based(Arc::clone(&store_a), log_a, 0, holder(&store_a));
@@ -1298,7 +1286,7 @@ fn a_wait_ready_relabel_across_an_equal_epoch_checkpoint_restore_never_returns_r
     let (_, log_ra, _) = journaled_from(&LeasePlace::Process, 0);
     struct RestoresAfterNthRelease {
         log: Arc<replication::Log>,
-        store: Mutex<Option<Arc<MemoryStore>>>,
+        store: Mutex<Weak<MemoryStore>>,
         cut: Mutex<Option<store::StoreCheckpoint>>,
         take_b: Take,
         remaining: AtomicUsize,
@@ -1360,8 +1348,8 @@ fn a_wait_ready_relabel_across_an_equal_epoch_checkpoint_restore_never_returns_r
                     .store
                     .lock()
                     .expect("store")
-                    .clone()
-                    .expect("store set");
+                    .upgrade()
+                    .expect("store alive");
                 assert!(self.log.retire_lead(TERM, || true));
                 self.log
                     .restoring_as(Some(&(self.take_b.clone(), TERM)), || {
@@ -1375,14 +1363,14 @@ fn a_wait_ready_relabel_across_an_equal_epoch_checkpoint_restore_never_returns_r
     }
     let journal_r = Arc::new(RestoresAfterNthRelease {
         log: Arc::clone(&log_ra),
-        store: Mutex::new(None),
+        store: Mutex::new(Weak::new()),
         cut: Mutex::new(Some(cut_rb)),
         take_b,
         remaining: AtomicUsize::new(usize::MAX),
         fire: AtomicBool::new(false),
     });
     let store_ra = Arc::new(MemoryStore::journaled(journal_r.clone()).with_decision_slots(1));
-    *journal_r.store.lock().expect("store") = Some(Arc::clone(&store_ra));
+    *journal_r.store.lock().expect("store") = Arc::downgrade(&store_ra);
     MemoryStore::set_term(store_ra.as_ref(), TERM);
     log_ra.note_take(TERM, None, false, take_a.clone());
     let door_ra = MembershipCalls::based(Arc::clone(&store_ra), log_ra, 0, holder(&store_ra));
@@ -1428,4 +1416,227 @@ fn a_wait_ready_relabel_across_an_equal_epoch_checkpoint_restore_never_returns_r
         );
         assert_eq!(r.labels.get("tier").map(String::as_str), Some("gold"));
     }
+}
+
+#[test]
+fn a_wait_ready_registration_whose_row_is_removed_without_a_restart_returns_aborted() {
+    use std::sync::Weak;
+
+    use crate::service::elector::Take;
+
+    let take_a = Take {
+        holder: "leader-a@10.0.0.1:30100".to_owned(),
+        stamp: 11,
+    };
+    let (_, log, _) = journaled_from(&LeasePlace::Process, 0);
+    struct RemovesRowWithoutRestart {
+        log: Arc<replication::Log>,
+        store: Mutex<Weak<MemoryStore>>,
+        remove_row: Mutex<Option<WorkerRow>>,
+    }
+    impl store::Journal for RemovesRowWithoutRestart {
+        fn member(
+            &self,
+            at: Option<Position>,
+            term: Option<u64>,
+            epoch: u64,
+            change: store::MembershipChange,
+            row: Option<&WorkerRow>,
+            left: Option<&WorkerRow>,
+        ) -> bool {
+            let ok = self.log.member(at, term, epoch, change, row, left);
+            if ok && matches!(change, store::MembershipChange::Registered { .. }) {
+                *self.remove_row.lock().expect("row") = row.cloned();
+            }
+            ok
+        }
+        fn status(
+            &self,
+            at: Option<Position>,
+            term: Option<u64>,
+            epoch: u64,
+            id: WorkerId,
+            from: WorkerStatus,
+            to: WorkerStatus,
+            overloaded: bool,
+            models: Arc<[String]>,
+        ) -> bool {
+            self.log
+                .status(at, term, epoch, id, from, to, overloaded, models)
+        }
+        fn generation(&self, at: Option<Position>, generation: u64) {
+            self.log.generation(at, generation);
+        }
+        fn term_rose(&self, term: u64) {
+            self.log.term_rose(term);
+        }
+        fn term_followed(&self, at: Position) {
+            self.log.term_followed(at);
+        }
+        fn head(&self) -> Position {
+            self.log.head()
+        }
+        fn followed(&self) -> Option<u64> {
+            self.log.followed()
+        }
+        fn led(&self) -> Option<u64> {
+            self.log.led()
+        }
+        fn released(&self) {
+            self.log.released();
+            let row = self.remove_row.lock().expect("row").take();
+            if let Some(mut row) = row {
+                // Incremental replication removal without restarting the log.
+                let store = self
+                    .store
+                    .lock()
+                    .expect("store")
+                    .upgrade()
+                    .expect("store alive");
+                assert!(self.log.retire_lead(TERM, || true));
+                let next = Position {
+                    seq: self.log.head().seq + 1,
+                    term: TERM + 1,
+                };
+                let _guard = self.log.adopt(next).expect("adopt incremental removal");
+                let id = row.id;
+                assert!(store.follow_landed(
+                    next,
+                    2,
+                    store::MembershipChange::Removed { id },
+                    None,
+                    Some(&mut row),
+                ));
+            }
+        }
+        fn restart(&self, at: Position) -> bool {
+            self.log.restart(at).is_ok()
+        }
+    }
+    let journal = Arc::new(RemovesRowWithoutRestart {
+        log: Arc::clone(&log),
+        store: Mutex::new(Weak::new()),
+        remove_row: Mutex::new(None),
+    });
+    let store = Arc::new(MemoryStore::journaled(journal.clone()).with_decision_slots(1));
+    *journal.store.lock().expect("store") = Arc::downgrade(&store);
+    MemoryStore::set_term(store.as_ref(), TERM);
+    log.note_take(TERM, None, false, take_a);
+    let door = MembershipCalls::based(Arc::clone(&store), log, 0, holder(&store));
+    let wait_req = proto::RegisterWorkerRequest {
+        wait_ready: true,
+        ..ask(unchecked(URL), Mode::Add)
+    };
+    let refused = door
+        .register(&operator(), under(TERM), &wait_req)
+        .expect_err("row removed without a log restart must return ABORTED");
+    assert_eq!(refused.code(), Code::Aborted);
+}
+
+#[test]
+fn a_wait_ready_ranks_registration_after_rank0_connect_and_restore_returns_unavailable() {
+    use crate::service::elector::Take;
+
+    let take_a = Take {
+        holder: "leader-a@10.0.0.1:30100".to_owned(),
+        stamp: 11,
+    };
+    let take_b = Take {
+        holder: "leader-b@10.0.0.2:30100".to_owned(),
+        stamp: 22,
+    };
+    let (_, log, _) = journaled_from(&LeasePlace::Process, 0);
+    struct RestoresAfterSecondRankMember {
+        log: Arc<replication::Log>,
+        take_b: Take,
+        members: AtomicUsize,
+    }
+    impl store::Journal for RestoresAfterSecondRankMember {
+        fn member(
+            &self,
+            at: Option<Position>,
+            term: Option<u64>,
+            epoch: u64,
+            change: store::MembershipChange,
+            row: Option<&WorkerRow>,
+            left: Option<&WorkerRow>,
+        ) -> bool {
+            let ok = self.log.member(at, term, epoch, change, row, left);
+            // Rank 0 registers at seq 2 and connects Ready at seq 3; rank 1 registers at seq 4,
+            // then a same-term restore lands before published_health.
+            if ok && self.members.fetch_add(1, Ordering::Relaxed) == 1 {
+                assert!(self.log.retire_lead(TERM, || true));
+                self.log
+                    .restoring_as(Some(&(self.take_b.clone(), TERM)), || {
+                        self.log.restart(Position {
+                            seq: 40,
+                            term: TERM,
+                        })
+                    })
+                    .expect("same-term restore");
+            }
+            ok
+        }
+        fn status(
+            &self,
+            at: Option<Position>,
+            term: Option<u64>,
+            epoch: u64,
+            id: WorkerId,
+            from: WorkerStatus,
+            to: WorkerStatus,
+            overloaded: bool,
+            models: Arc<[String]>,
+        ) -> bool {
+            self.log
+                .status(at, term, epoch, id, from, to, overloaded, models)
+        }
+        fn generation(&self, at: Option<Position>, generation: u64) {
+            self.log.generation(at, generation);
+        }
+        fn term_rose(&self, term: u64) {
+            self.log.term_rose(term);
+        }
+        fn term_followed(&self, at: Position) {
+            self.log.term_followed(at);
+        }
+        fn head(&self) -> Position {
+            self.log.head()
+        }
+        fn followed(&self) -> Option<u64> {
+            self.log.followed()
+        }
+        fn led(&self) -> Option<u64> {
+            self.log.led()
+        }
+        fn released(&self) {
+            self.log.released();
+        }
+        fn restart(&self, at: Position) -> bool {
+            self.log.restart(at).is_ok()
+        }
+    }
+    let journal = Arc::new(RestoresAfterSecondRankMember {
+        log: Arc::clone(&log),
+        take_b,
+        members: AtomicUsize::new(0),
+    });
+    let store = Arc::new(MemoryStore::journaled(journal).with_decision_slots(1));
+    MemoryStore::set_term(store.as_ref(), TERM);
+    log.note_take(TERM, None, false, take_a);
+    let door = MembershipCalls::based(Arc::clone(&store), log, 0, holder(&store));
+    let req = proto::RegisterWorkerRequest {
+        wait_ready: true,
+        ..ask(
+            proto::WorkerSpec {
+                dp_size: 2,
+                ..unchecked(URL)
+            },
+            Mode::Add,
+        )
+    };
+    let refused = door
+        .register(&operator(), under(TERM), &req)
+        .expect_err("wait_ready ranks after rank 0 connected Ready must return Unavailable");
+    assert_eq!(refused.code(), Code::Unavailable);
 }

@@ -1461,11 +1461,12 @@ impl MemoryStore {
         &self,
         rows: impl IntoIterator<Item = &'a mut WorkerRow>,
         keep_status: impl Fn(&WorkerRow) -> bool,
-        admit: impl FnOnce(Position) -> Option<Position>,
-    ) -> Option<(u64, Option<Position>)> {
+        admit: impl FnOnce(Position) -> Result<Position, bool>,
+    ) -> Option<(u64, Result<Position, bool>)> {
         let workers = self.workers.lock();
-        let Some(at) = admit(self.position()) else {
-            return Some((0, None));
+        let at = match admit(self.position()) {
+            Ok(at) => at,
+            Err(connected) => return Some((0, Err(connected))),
         };
         for row in rows {
             let (status, veto) = workers.rows.get(&row.id)?.health();
@@ -1474,7 +1475,7 @@ impl MemoryStore {
             }
             row.overloaded = veto;
         }
-        Some((workers.epoch, Some(at)))
+        Some((workers.epoch, Ok(at)))
     }
 
     pub(crate) fn told(&self) -> Told {

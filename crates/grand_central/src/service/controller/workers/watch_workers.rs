@@ -426,7 +426,6 @@ pub(crate) struct Watching {
 }
 
 impl Watching {
-    /// Ahead of the stream's first step.
     pub(crate) fn resumed_by(mut self, asked: &proto::WatchWorkersRequest) -> Self {
         let by = asked.resume_acquired_by.clone();
         let by = Take::stated(by, asked.resume_acquired_at_micros, asked.resume_term);
