@@ -38,6 +38,10 @@ fn load(kv: u16, waiting: u32) -> EngineLoad {
 impl Bed {
     /// `prefills` workers that take local overflow, and one decode.
     fn under(document: &PolicySpec, prefills: usize) -> Self {
+        Self::under_pool(document, prefills, 1)
+    }
+
+    fn under_pool(document: &PolicySpec, prefills: usize, decodes: usize) -> Self {
         let registry = Arc::new(WorkerRegistry::new());
         let side = |name: &str, worker_type, count| -> Arc<[Arc<dyn Worker>]> {
             let made = (0..count).map(|at| {
@@ -58,7 +62,7 @@ impl Bed {
             made.collect()
         };
         let prefills = side("prefill", WorkerType::Prefill, prefills);
-        let decodes = side("decode", WorkerType::Decode, 1);
+        let decodes = side("decode", WorkerType::Decode, decodes);
         let spec = AppliedSpec::validate(document).expect("a valid document");
         let aware = Arc::new(LoadReaders::Aware);
         Self {
@@ -102,7 +106,8 @@ impl Bed {
         hashes: Option<&PromptHashes>,
         now: Instant,
     ) -> Decision {
-        let classes = every(self.host.prefills.len(), 1);
+        let decodes = u32::try_from(self.host.decodes.len()).expect("decode count");
+        let classes = every(self.host.prefills.len(), decodes);
         let mut asks = self.host.asks(&classes, false);
         asks.0.facts = facts();
         if let Some(hashes) = hashes {
@@ -301,4 +306,54 @@ async fn a_retry_counts_a_send_its_loads_estimate_once() {
         (None, 0),
         "no prefill is under its ceiling"
     );
+}
+
+#[tokio::test]
+async fn a_retired_pair_retries_on_a_live_interior_generation() {
+    let bed = Bed::under_pool(&overflowing("round_robin", |_| {}), 1, 33);
+    let now = Instant::now();
+    for worker in bed.host.decodes.iter() {
+        bed.monitor.apply_pushed_load(worker, 0, &load(800, 0), now);
+    }
+    bed.monitor
+        .apply_pushed_load(&bed.host.prefills[0], 0, &load(100, 0), now);
+    bed.monitor.flush_pushed_for_test();
+    let gen1 = bed.monitor.load_snapshot();
+
+    let gen2 = bed.publish(900, &[]);
+    let gen3 = bed.publish(800, &[]);
+    let gen4 = {
+        bed.monitor
+            .apply_pushed_load(&bed.host.prefills[0], 0, &load(150, 0), now);
+        bed.monitor.flush_pushed_for_test();
+        bed.monitor.load_snapshot()
+    };
+    let gen5 = {
+        bed.monitor
+            .apply_pushed_load(&bed.host.prefills[0], 0, &load(200, 0), now);
+        bed.monitor.flush_pushed_for_test();
+        bed.monitor.load_snapshot()
+    };
+
+    let decodes = bed.index(PairSide::Decode);
+    for loads in [&gen1, &gen3, &gen5, &gen4] {
+        assert!(decodes
+            .snapshot_for(&bed.host.decodes, Some(loads))
+            .is_some());
+    }
+    let _gen6 = {
+        bed.monitor
+            .apply_pushed_load(&bed.host.prefills[0], 0, &load(250, 0), now);
+        bed.monitor.flush_pushed_for_test();
+        bed.monitor.load_snapshot()
+    };
+    drop((gen3, gen5));
+
+    let decision = bed.decide(&gen2, None, now);
+    assert_eq!(
+        taken(&decision),
+        (Some(PairSide::Prefill), 0),
+        "retry must advance from gen2 to live interior gen4 instead of falling back at probe 32"
+    );
+    drop((gen1, gen4));
 }
