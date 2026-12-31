@@ -1574,10 +1574,6 @@ async fn tokenspeed_rank_refuses_unserved_configs_before_dialing() {
     let mut cfg_max_batch = (*ts_realistic_config(293, 4, 64)).clone();
     cfg_max_batch.engine.max_batched_tokens = 0;
     check_refused("realistic-max-batched-zero", cfg_max_batch, 293, None).await;
-
-    let mut cfg_overhead = (*ts_realistic_config(294, 4, 64)).clone();
-    cfg_overhead.engine.request_overhead_ms = 5.0;
-    check_refused("realistic-overhead-positive", cfg_overhead, 294, None).await;
 }
 
 fn ts_realistic_config(start_index: u32, max_running: usize, kv_pages: u64) -> Arc<Config> {
@@ -2427,6 +2423,83 @@ async fn tokenspeed_realistic_zero_kv_capacity_reports_no_load() {
         .await
         .expect("rank2 stop")
         .expect("rank2 join");
+}
+
+#[tokio::test]
+async fn tokenspeed_realistic_request_overhead_delivers_monotonic_per_pass_load() {
+    let dir = TempDir::new().expect("tempdir");
+    let (hs, inp, out) = ipc_endpoints(&dir);
+    let idx = 295u32;
+    let mut cfg = (*ts_realistic_config(idx, 4, 64)).clone();
+    cfg.engine.timing = mock_worker::engine::TimingModel::Linear {
+        prefill_tps: 100_000.0,
+        decode_base_ms: 100.0,
+        decode_per_req_ms: 0.0,
+    };
+    cfg.engine.pass_time_scale = 1.0;
+    cfg.engine.request_overhead_ms = 250.0;
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let rank = spawn_rank(zmq::serve_until(
+        Arc::new(cfg),
+        hs.clone(),
+        idx,
+        async move {
+            let _ = stop_rx.await;
+        },
+    ));
+
+    let mut transport = timeout(TIMEOUT, connect_handshake(&hs, 1, &inp, &out, TIMEOUT))
+        .await
+        .expect("hs")
+        .expect("hs ok");
+    let eid = transport.engines[0].engine_id.clone();
+    let layout = SlimOutputLayout::default();
+    let (p, a) =
+        TokenSpeedProtocol::encode_add(&ts_request("oh-1", (1..=14).collect(), Some(4)), &layout)
+            .expect("encode oh-1");
+    send_message(
+        &mut transport.input_send,
+        &eid,
+        TokenSpeedProtocol::add_frame(),
+        Bytes::from(p),
+        a,
+    )
+    .await
+    .expect("send oh-1");
+
+    let mut pages = Vec::new();
+    let mut running = Vec::new();
+    let mut waiting = Vec::new();
+    timeout(TIMEOUT, async {
+        while pages.len() < 5 {
+            let msg = transport
+                .output_socket
+                .recv()
+                .await
+                .expect("recv")
+                .into_vec();
+            let raw: rmpv::Value = rmp_serde::from_slice(&msg[0]).expect("raw msgpack");
+            let arr = raw.as_array().expect("positional array");
+            running.push(arr[10].as_u64().expect("num_running"));
+            waiting.push(arr[11].as_u64().expect("num_waiting"));
+            pages.push(arr[12].as_u64().expect("kv_active_pages"));
+            assert_eq!(arr[13].as_u64(), Some(64));
+        }
+    })
+    .await
+    .expect("overhead stream drain");
+
+    // 14-token prompt + 4 tokens at block_size = 16: tokens 1-2 fit in 1 block; tokens 3-4 + Done
+    // use 2 blocks. Each delayed row keeps its originating pass's snapshot.
+    assert_eq!(pages, vec![1, 1, 2, 2, 2]);
+    assert_eq!(running, vec![1, 1, 1, 1, 1]);
+    assert_eq!(waiting, vec![0, 0, 0, 0, 0]);
+
+    let _ = stop_tx.send(());
+    timeout(TIMEOUT, rank)
+        .await
+        .expect("rank stop")
+        .expect("rank join");
 }
 
 #[tokio::test]

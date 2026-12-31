@@ -28,6 +28,7 @@ use tokio::{
 use crate::{
     config::Config,
     drain::InFlight,
+    engine::{GenEvent, PassLoad},
     kv_zmq,
     zmq::{
         close_kv, register_live_rank, register_output_counts, retire_live_rank, wait_dead,
@@ -41,14 +42,6 @@ const OUTPUT_CHANNEL_CAPACITY: usize = 64;
 enum Inbound {
     Add(Box<TokenizedGenerateReqInput>),
     Abort(Vec<String>),
-}
-
-fn reported_pages(p: &crate::engine::EngineParams) -> u64 {
-    if p.kv_capacity_tokens > 0 {
-        p.capacity_blocks()
-    } else {
-        0
-    }
 }
 
 fn ready_response(cfg: &Config, idx: u32, name: &str) -> EngineCoreReadyResponse {
@@ -66,7 +59,7 @@ fn ready_response(cfg: &Config, idx: u32, name: &str) -> EngineCoreReadyResponse
         world_size: dp,
         data_parallel_size: dp,
         data_parallel_rank: idx.saturating_sub(cfg.zmq_start_index),
-        num_gpu_blocks: reported_pages(&p),
+        num_gpu_blocks: p.reported_kv_pages(),
         kv_cache_size_tokens: has_kv.then_some(p.kv_capacity_tokens),
         ..default_ready_response()
     }
@@ -81,95 +74,56 @@ struct Row<'a> {
     cached: u32,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct BatchLoad {
-    num_running: u64,
-    num_waiting: u64,
-    kv_active_pages: u64,
-    kv_total_pages: u64,
-}
-
-#[derive(Clone, Copy)]
-enum LoadView {
-    Current,
-    Running { req_tokens: u32 },
-    Finishing { req_tokens: u32 },
-}
-
-#[derive(Clone, Copy)]
-struct RankLimits {
-    block_size: u64,
-    max_running: u64,
-    kv_total_pages: u64,
-}
-
-fn batch_load_from_snapshot(
-    view: LoadView,
+fn current_load_from_snapshot(
     snap_running_reqs: i32,
     snap_waiting_reqs: i32,
     snap_used_tokens: i32,
-    limits: RankLimits,
-) -> BatchLoad {
-    if limits.kv_total_pages == 0 {
-        return BatchLoad::default();
+    block_size: u64,
+    kv_total_pages: u64,
+) -> PassLoad {
+    if kv_total_pages == 0 {
+        return PassLoad::default();
     }
-    let snap_running = u64::try_from(snap_running_reqs).unwrap_or(0);
-    let num_waiting = u64::try_from(snap_waiting_reqs).unwrap_or(0);
-    let snap_active = u64::try_from(snap_used_tokens)
-        .unwrap_or(0)
-        .div_ceil(limits.block_size);
-    let cap_running = limits.max_running.max(1);
-    let (num_running, kv_active_pages) = match view {
-        LoadView::Current => (snap_running, snap_active),
-        LoadView::Running { req_tokens } => {
-            let own_pages = u64::from(req_tokens).div_ceil(limits.block_size);
-            (snap_running.max(1), snap_active.max(own_pages))
-        }
-        LoadView::Finishing { req_tokens } => {
-            // Engine retires finished requests before publishing LoadSnapshot;
-            // restore TokenSpeed's pre-dispatch view.
-            let own_pages = u64::from(req_tokens).div_ceil(limits.block_size);
-            (
-                snap_running.saturating_add(1).min(cap_running),
-                snap_active.saturating_add(own_pages),
-            )
-        }
-    };
-    BatchLoad {
-        num_running,
-        num_waiting,
-        kv_active_pages: kv_active_pages.min(limits.kv_total_pages),
-        kv_total_pages: limits.kv_total_pages,
+    PassLoad {
+        num_running: u64::try_from(snap_running_reqs).unwrap_or(0),
+        num_waiting: u64::try_from(snap_waiting_reqs).unwrap_or(0),
+        kv_active_pages: u64::try_from(snap_used_tokens)
+            .unwrap_or(0)
+            .div_ceil(block_size)
+            .min(kv_total_pages),
+        kv_total_pages,
     }
 }
 
 #[derive(Clone)]
 struct RealisticRank {
     engine: crate::engine::Engine,
-    limits: RankLimits,
+    block_size: u64,
+    kv_total_pages: u64,
 }
 
 impl RealisticRank {
     fn new(cfg: &Config, name: &str) -> Self {
         let params = cfg.engine_for(name);
-        let limits = RankLimits {
-            block_size: u64::from(params.block_size.max(1)),
-            max_running: u64::try_from(params.max_running).unwrap_or(u64::MAX),
-            kv_total_pages: reported_pages(&params),
-        };
+        let block_size = u64::from(params.block_size.max(1));
+        let kv_total_pages = params.reported_kv_pages();
         // Oracle-only: joins arrival oracle and /admin/reset, not fault/fleet hooks.
         let engine = crate::engine::Engine::spawn_oracle_only(params, name.to_string());
-        Self { engine, limits }
+        Self {
+            engine,
+            block_size,
+            kv_total_pages,
+        }
     }
 
-    fn load(&self, view: LoadView) -> BatchLoad {
+    fn current_load(&self) -> PassLoad {
         let snap = self.engine.load();
-        batch_load_from_snapshot(
-            view,
+        current_load_from_snapshot(
             snap.num_running_reqs,
             snap.num_waiting_reqs,
             snap.num_used_tokens,
-            self.limits,
+            self.block_size,
+            self.kv_total_pages,
         )
     }
 
@@ -178,15 +132,10 @@ impl RealisticRank {
         request_id: String,
         prompt_token_ids: Vec<u32>,
         max_new: u32,
-        events: mpsc::UnboundedSender<crate::engine::GenEvent>,
+        events: mpsc::UnboundedSender<(GenEvent, PassLoad)>,
     ) {
-        self.engine.submit(crate::engine::NewRequest {
-            request_id,
-            prompt_token_ids,
-            max_new,
-            choice: 0,
-            events,
-        });
+        self.engine
+            .submit_with_pass_load(request_id, prompt_token_ids, max_new, events);
     }
 
     fn abort(&self, rid: &str) {
@@ -214,7 +163,7 @@ struct Job {
     max_new: u32,
 }
 
-fn slim_batch(idx: u32, row: Row<'_>, load: BatchLoad) -> BatchTokenIDOutSlim {
+fn slim_batch(idx: u32, row: Row<'_>, load: PassLoad) -> BatchTokenIDOutSlim {
     // `kv_total_pages == 0` makes TokenSpeedProtocol::decode_batch report `load: None`.
     BatchTokenIDOutSlim {
         rids: vec![FrameStr::from(row.rid.to_string())],
@@ -240,7 +189,7 @@ async fn forward_canned(
     tx: mpsc::Sender<(u64, BatchTokenIDOutSlim)>,
     _guard: InFlight,
 ) -> Option<(String, u64)> {
-    let load = BatchLoad::default();
+    let load = PassLoad::default();
     for i in 0..job.max_new {
         if !cfg.gen_delay.is_zero() {
             tokio::time::sleep(cfg.gen_delay).await;
@@ -281,15 +230,12 @@ async fn forward_canned(
 
 async fn forward_realistic(
     job: Job,
-    rank: RealisticRank,
-    mut gen_rx: mpsc::UnboundedReceiver<crate::engine::GenEvent>,
+    mut gen_rx: mpsc::UnboundedReceiver<(GenEvent, PassLoad)>,
     tx: mpsc::Sender<(u64, BatchTokenIDOutSlim)>,
     _guard: InFlight,
 ) -> Option<(String, u64)> {
-    use crate::engine::GenEvent;
-
     let mut emitted = 0u32;
-    while let Some(ev) = gen_rx.recv().await {
+    while let Some((ev, load)) = gen_rx.recv().await {
         match ev {
             GenEvent::Token {
                 token_id,
@@ -298,12 +244,6 @@ async fn forward_realistic(
                 ..
             } => {
                 emitted = emitted.saturating_add(1);
-                let req_tokens = prompt_tokens.saturating_add(emitted);
-                let view = if emitted >= job.max_new {
-                    LoadView::Finishing { req_tokens }
-                } else {
-                    LoadView::Running { req_tokens }
-                };
                 let row = Row {
                     rid: &job.rid,
                     tok: Some(token_id),
@@ -313,7 +253,7 @@ async fn forward_realistic(
                     cached: cached_tokens,
                 };
                 if tx
-                    .send((job.seq, slim_batch(job.idx, row, rank.load(view))))
+                    .send((job.seq, slim_batch(job.idx, row, load)))
                     .await
                     .is_err()
                 {
@@ -330,7 +270,6 @@ async fn forward_realistic(
                 if finish_reason == "abort" {
                     return None;
                 }
-                let req_tokens = prompt_tokens.saturating_add(completion_tokens);
                 let row = Row {
                     rid: &job.rid,
                     tok: None,
@@ -339,7 +278,6 @@ async fn forward_realistic(
                     comp: completion_tokens,
                     cached: cached_tokens,
                 };
-                let load = rank.load(LoadView::Finishing { req_tokens });
                 let _ = tx.send((job.seq, slim_batch(job.idx, row, load))).await;
                 return None;
             }
@@ -541,7 +479,7 @@ async fn serve_connected(
                             cancel_live(&req.rid, &mut live, &mut inflight, realistic.as_ref());
                             let load = realistic
                                 .as_ref()
-                                .map_or_else(BatchLoad::default, |r| r.load(LoadView::Current));
+                                .map_or_else(PassLoad::default, RealisticRank::current_load);
                             let row = Row {
                                 rid: &req.rid,
                                 tok: None,
@@ -576,13 +514,7 @@ async fn serve_connected(
                         let h = if let Some(rank) = &realistic {
                             let (gen_tx, gen_rx) = mpsc::unbounded_channel();
                             rank.submit(rid.clone(), req.input_ids, max_new, gen_tx);
-                            forwarders.spawn(forward_realistic(
-                                job,
-                                rank.clone(),
-                                gen_rx,
-                                out_tx.clone(),
-                                guard,
-                            ))
+                            forwarders.spawn(forward_realistic(job, gen_rx, out_tx.clone(), guard))
                         } else {
                             forwarders.spawn(forward_canned(
                                 job,
@@ -685,96 +617,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn batch_load_zero_kv_pages_returns_all_zeros() {
-        let zero_kv = RankLimits {
-            block_size: 16,
-            max_running: 4,
-            kv_total_pages: 0,
-        };
-        for view in [
-            LoadView::Current,
-            LoadView::Running { req_tokens: 32 },
-            LoadView::Finishing { req_tokens: 32 },
-        ] {
-            assert_eq!(
-                batch_load_from_snapshot(view, 3, 2, 64, zero_kv),
-                BatchLoad::default()
-            );
-        }
-    }
-
-    #[test]
-    fn batch_load_finishing_caps_running_at_max_running() {
-        let limits = RankLimits {
-            block_size: 16,
-            max_running: 2,
-            kv_total_pages: 64,
-        };
+    fn current_load_zero_kv_pages_returns_all_zeros() {
         assert_eq!(
-            batch_load_from_snapshot(LoadView::Finishing { req_tokens: 35 }, 2, 1, 32, limits),
-            BatchLoad {
-                num_running: 2,
-                num_waiting: 1,
-                kv_active_pages: 5,
-                kv_total_pages: 64,
-            }
+            current_load_from_snapshot(3, 2, 64, 16, 0),
+            PassLoad::default()
         );
     }
 
     #[test]
-    fn batch_load_running_floors_zero_snapshot_to_one_and_own_pages() {
-        let limits = RankLimits {
-            block_size: 16,
-            max_running: 4,
-            kv_total_pages: 64,
-        };
+    fn current_load_reports_snapshot_pages_and_clamps_to_total() {
         assert_eq!(
-            batch_load_from_snapshot(LoadView::Running { req_tokens: 33 }, 0, 1, 0, limits),
-            BatchLoad {
-                num_running: 1,
-                num_waiting: 1,
-                kv_active_pages: 3,
-                kv_total_pages: 64,
-            }
-        );
-        assert_eq!(
-            batch_load_from_snapshot(LoadView::Current, 0, 0, 0, limits),
-            BatchLoad {
+            current_load_from_snapshot(0, 0, 0, 16, 64),
+            PassLoad {
                 num_running: 0,
                 num_waiting: 0,
                 kv_active_pages: 0,
                 kv_total_pages: 64,
             }
         );
-    }
-
-    #[test]
-    fn batch_load_finishing_adds_pages_back_and_clamps_to_total() {
-        let tight = RankLimits {
-            block_size: 16,
-            max_running: 4,
-            kv_total_pages: 4,
-        };
         assert_eq!(
-            batch_load_from_snapshot(LoadView::Finishing { req_tokens: 35 }, 1, 0, 48, tight),
-            BatchLoad {
-                num_running: 2,
-                num_waiting: 0,
+            current_load_from_snapshot(1, 2, 80, 16, 4),
+            PassLoad {
+                num_running: 1,
+                num_waiting: 2,
                 kv_active_pages: 4,
                 kv_total_pages: 4,
-            }
-        );
-        let roomy = RankLimits {
-            kv_total_pages: 64,
-            ..tight
-        };
-        assert_eq!(
-            batch_load_from_snapshot(LoadView::Finishing { req_tokens: 35 }, 0, 0, 0, roomy),
-            BatchLoad {
-                num_running: 1,
-                num_waiting: 0,
-                kv_active_pages: 3,
-                kv_total_pages: 64,
             }
         );
     }
@@ -825,14 +692,7 @@ mod tests {
             prompt: 4,
             max_new: 2,
         };
-        let res = forward_realistic(
-            eof_job,
-            rank.clone(),
-            gen_rx,
-            out_tx.clone(),
-            InFlight::enter(),
-        )
-        .await;
+        let res = forward_realistic(eof_job, gen_rx, out_tx.clone(), InFlight::enter()).await;
         assert_eq!(res, Some(("stranded".into(), 7)));
         let live = HashMap::from([("stranded".to_string(), 7u64)]);
         assert_eq!(
@@ -843,13 +703,22 @@ mod tests {
         assert_eq!(live_engine_eof(Ok(res), &superseded), None);
 
         let (done_tx, done_rx) = mpsc::unbounded_channel();
-        let _ = done_tx.send(crate::engine::GenEvent::Done {
-            finish_reason: "length",
-            prompt_tokens: 4,
-            completion_tokens: 0,
-            cached_tokens: 0,
-            scheduling: Vec::new(),
-        });
+        let expected_load = PassLoad {
+            num_running: 2,
+            num_waiting: 1,
+            kv_active_pages: 5,
+            kv_total_pages: 64,
+        };
+        let _ = done_tx.send((
+            GenEvent::Done {
+                finish_reason: "length",
+                prompt_tokens: 4,
+                completion_tokens: 0,
+                cached_tokens: 0,
+                scheduling: Vec::new(),
+            },
+            expected_load,
+        ));
         drop(done_tx);
         let ok_job = Job {
             idx: 1,
@@ -858,10 +727,41 @@ mod tests {
             prompt: 4,
             max_new: 0,
         };
-        let done_res =
-            forward_realistic(ok_job, rank.clone(), done_rx, out_tx, InFlight::enter()).await;
+        let done_res = forward_realistic(ok_job, done_rx, out_tx.clone(), InFlight::enter()).await;
         assert_eq!(done_res, None);
-        assert!(out_rx.recv().await.is_some());
+        let (_, batch) = out_rx.recv().await.expect("done batch");
+        assert_eq!(
+            (
+                batch.num_running,
+                batch.num_waiting,
+                batch.kv_active_pages,
+                batch.kv_total_pages,
+            ),
+            (2, 1, 5, 64)
+        );
+
+        let (abort_tx, abort_rx) = mpsc::unbounded_channel();
+        let _ = abort_tx.send((
+            GenEvent::Done {
+                finish_reason: "abort",
+                prompt_tokens: 4,
+                completion_tokens: 1,
+                cached_tokens: 0,
+                scheduling: Vec::new(),
+            },
+            expected_load,
+        ));
+        drop(abort_tx);
+        let abort_job = Job {
+            idx: 1,
+            seq: 10,
+            rid: "aborted".into(),
+            prompt: 4,
+            max_new: 4,
+        };
+        let abort_res = forward_realistic(abort_job, abort_rx, out_tx, InFlight::enter()).await;
+        assert_eq!(abort_res, None);
+        assert!(out_rx.try_recv().is_err());
         rank.retire();
     }
 
@@ -1152,5 +1052,533 @@ mod tests {
             .await
             .expect("rank1 stop")
             .expect("rank1 join");
+    }
+
+    #[tokio::test]
+    async fn paused_engine_same_pass_shared_prefix_waiter_preemption_and_clamp_wire_loads() {
+        use std::time::Duration;
+
+        use engine_zmq_client::{
+            connect_handshake,
+            protocol::{
+                tokenspeed::{
+                    output::SlimOutputLayout, request::TokenizedGenerateReqInput,
+                    sampling::SamplingParams as TokenSpeedSamplingParams, TokenSpeedProtocol,
+                },
+                EngineProtocol,
+            },
+            transport::send_message,
+        };
+        use tempfile::TempDir;
+        use tokio::{sync::oneshot, time::timeout};
+        use zeromq::SocketRecv;
+
+        const BOUND: Duration = Duration::from_secs(15);
+
+        fn ts_req(rid: &str, ids: Vec<u32>, max_new: u32) -> TokenizedGenerateReqInput {
+            let mut sp = TokenSpeedSamplingParams {
+                max_new_tokens: Some(max_new),
+                ..TokenSpeedSamplingParams::default()
+            };
+            sp.normalize();
+            TokenizedGenerateReqInput {
+                rid: rid.into(),
+                input_ids: ids,
+                sampling_params: sp,
+                stream: true,
+                ..TokenizedGenerateReqInput::default()
+            }
+        }
+
+        async fn wait_oracle_engine(name: &str) -> crate::engine::Engine {
+            timeout(BOUND, async {
+                loop {
+                    if let Some(e) = crate::engine::oracle_only_engines()
+                        .into_iter()
+                        .find(|e| e.name() == name)
+                    {
+                        return e;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("oracle-only engine registered")
+        }
+
+        async fn wait_in_flight(engine: &crate::engine::Engine, want: usize) {
+            timeout(BOUND, async {
+                loop {
+                    let _ = engine.reset_prefix_cache(false).await;
+                    if engine.in_flight() == want {
+                        return;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("engine in_flight fence");
+        }
+
+        fn raw_tail(msg: &[Bytes]) -> (String, u32, String, (u64, u64, u64, u64)) {
+            let raw: rmpv::Value = rmp_serde::from_slice(&msg[0]).expect("raw msgpack");
+            let arr = raw.as_array().expect("positional array");
+            let rid = arr[1].as_array().expect("rids")[0]
+                .as_str()
+                .expect("rid")
+                .to_string();
+            let reason = arr[3].as_array().expect("reasons")[0]
+                .as_str()
+                .expect("reason")
+                .to_string();
+            let comp = arr[5].as_array().expect("comps")[0].as_u64().expect("comp") as u32;
+            let tail = (
+                arr[10].as_u64().expect("num_running"),
+                arr[11].as_u64().expect("num_waiting"),
+                arr[12].as_u64().expect("kv_active_pages"),
+                arr[13].as_u64().expect("kv_total_pages"),
+            );
+            (rid, comp, reason, tail)
+        }
+
+        let make_cfg = |idx: u32, max_running: usize, kv_pages: u64, prefix_cache: bool| {
+            Arc::new(Config {
+                realistic: true,
+                zmq_wire: crate::config::ZmqWire::TokenSpeed,
+                zmq_count: 1,
+                zmq_start_index: idx,
+                context_length: 4096,
+                output_tokens: 4,
+                model_id: "mock-ts-pass-load".into(),
+                engine: crate::engine::EngineParams {
+                    block_size: 16,
+                    kv_capacity_tokens: 16 * kv_pages,
+                    max_running,
+                    max_batched_tokens: 256,
+                    prefix_cache,
+                    pass_time_scale: 0.05,
+                    global_l3_blocks: 0,
+                    ..crate::engine::EngineParams::default()
+                },
+                ..Config::default()
+            })
+        };
+
+        // 1. Same-pass shared-prefix multi-finish: two requests sharing a 16-token block
+        //    finish together and both report (running=2, waiting=0, active=3, total=64).
+        {
+            let dir = TempDir::new().expect("tempdir 1");
+            let ep = |n: &str| format!("ipc://{}", dir.path().join(n).display());
+            let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+            let idx = 300u32;
+            let (stop_tx, stop_rx) = oneshot::channel::<()>();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test spawns one rank and awaits it before returning"
+            )]
+            let rank = tokio::spawn(run_rank_until(
+                make_cfg(idx, 2, 64, true),
+                hs.clone(),
+                idx,
+                None,
+                async move {
+                    let _ = stop_rx.await;
+                },
+            ));
+            let mut t = timeout(BOUND, connect_handshake(&hs, 1, &inp, &out, BOUND))
+                .await
+                .expect("hs1")
+                .expect("hs1 ok");
+            let eid = t.engines[0].engine_id.clone();
+            let layout = SlimOutputLayout::default();
+            let engine = wait_oracle_engine(&format!("zmq:{idx}")).await;
+            engine.pause();
+
+            let mut pa: Vec<u32> = (1..=16).collect();
+            pa.extend(101..=114);
+            let mut pb: Vec<u32> = (1..=16).collect();
+            pb.extend(201..=214);
+            for (rid, prompt) in [("sp-a", pa), ("sp-b", pb)] {
+                let (p, a) =
+                    TokenSpeedProtocol::encode_add(&ts_req(rid, prompt, 2), &layout).expect("enc");
+                send_message(
+                    &mut t.input_send,
+                    &eid,
+                    TokenSpeedProtocol::add_frame(),
+                    Bytes::from(p),
+                    a,
+                )
+                .await
+                .expect("send");
+            }
+            wait_in_flight(&engine, 2).await;
+            engine.resume();
+
+            let mut finished = 0usize;
+            timeout(BOUND, async {
+                while finished < 2 {
+                    let msg = t.output_socket.recv().await.expect("recv").into_vec();
+                    let (_rid, _comp, reason, tail) = raw_tail(&msg);
+                    assert_eq!(tail, (2, 0, 3, 64));
+                    if reason == "length" {
+                        finished += 1;
+                    }
+                }
+            })
+            .await
+            .expect("shared-prefix drain");
+            let _ = stop_tx.send(());
+            timeout(BOUND, rank).await.expect("stop").expect("join");
+        }
+
+        // 2. Same-pass finish with queued waiter (max_running = 1): A reports (1, 1, 1, 64) on
+        //    both its token and terminal rows; B admitted next pass reports (1, 0, 1, 64).
+        {
+            let dir = TempDir::new().expect("tempdir 2");
+            let ep = |n: &str| format!("ipc://{}", dir.path().join(n).display());
+            let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+            let idx = 301u32;
+            let (stop_tx, stop_rx) = oneshot::channel::<()>();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test spawns one rank and awaits it before returning"
+            )]
+            let rank = tokio::spawn(run_rank_until(
+                make_cfg(idx, 1, 64, false),
+                hs.clone(),
+                idx,
+                None,
+                async move {
+                    let _ = stop_rx.await;
+                },
+            ));
+            let mut t = timeout(BOUND, connect_handshake(&hs, 1, &inp, &out, BOUND))
+                .await
+                .expect("hs2")
+                .expect("hs2 ok");
+            let eid = t.engines[0].engine_id.clone();
+            let layout = SlimOutputLayout::default();
+            let engine = wait_oracle_engine(&format!("zmq:{idx}")).await;
+            engine.pause();
+
+            let (pa, aa) =
+                TokenSpeedProtocol::encode_add(&ts_req("w-a", (1..=14).collect(), 1), &layout)
+                    .expect("enc a");
+            send_message(
+                &mut t.input_send,
+                &eid,
+                TokenSpeedProtocol::add_frame(),
+                Bytes::from(pa),
+                aa,
+            )
+            .await
+            .expect("send a");
+            wait_in_flight(&engine, 1).await;
+
+            let (pb, ab) =
+                TokenSpeedProtocol::encode_add(&ts_req("w-b", (101..=114).collect(), 1), &layout)
+                    .expect("enc b");
+            send_message(
+                &mut t.input_send,
+                &eid,
+                TokenSpeedProtocol::add_frame(),
+                Bytes::from(pb),
+                ab,
+            )
+            .await
+            .expect("send b");
+            wait_in_flight(&engine, 2).await;
+            engine.resume();
+
+            let (mut rows_a, mut rows_b) = (Vec::new(), Vec::new());
+            timeout(BOUND, async {
+                while rows_a.len() < 2 || rows_b.len() < 2 {
+                    let msg = t.output_socket.recv().await.expect("recv").into_vec();
+                    let (rid, _comp, _reason, tail) = raw_tail(&msg);
+                    if rid == "w-a" {
+                        rows_a.push(tail);
+                    } else {
+                        assert_eq!(rid, "w-b");
+                        rows_b.push(tail);
+                    }
+                }
+            })
+            .await
+            .expect("waiter drain");
+            assert_eq!(rows_a, vec![(1, 1, 1, 64), (1, 1, 1, 64)]);
+            assert_eq!(rows_b, vec![(1, 0, 1, 64), (1, 0, 1, 64)]);
+            let _ = stop_tx.send(());
+            timeout(BOUND, rank).await.expect("stop").expect("join");
+        }
+
+        // 3. Preemption (max_running = 2, kv_pages = 2) + single-request force_reserve clamp
+        //    (max_running = 1, kv_pages = 1) over ZMQ.
+        {
+            let dir = TempDir::new().expect("tempdir 3");
+            let ep = |n: &str| format!("ipc://{}", dir.path().join(n).display());
+            let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+            let idx = 302u32;
+            let (stop_tx, stop_rx) = oneshot::channel::<()>();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test spawns one rank and awaits it before returning"
+            )]
+            let rank = tokio::spawn(run_rank_until(
+                make_cfg(idx, 2, 2, false),
+                hs.clone(),
+                idx,
+                None,
+                async move {
+                    let _ = stop_rx.await;
+                },
+            ));
+            let mut t = timeout(BOUND, connect_handshake(&hs, 1, &inp, &out, BOUND))
+                .await
+                .expect("hs3")
+                .expect("hs3 ok");
+            let eid = t.engines[0].engine_id.clone();
+            let layout = SlimOutputLayout::default();
+            let engine = wait_oracle_engine(&format!("zmq:{idx}")).await;
+            engine.pause();
+
+            let (pa, aa) =
+                TokenSpeedProtocol::encode_add(&ts_req("p-a", (1..=14).collect(), 3), &layout)
+                    .expect("enc a");
+            send_message(
+                &mut t.input_send,
+                &eid,
+                TokenSpeedProtocol::add_frame(),
+                Bytes::from(pa),
+                aa,
+            )
+            .await
+            .expect("send a");
+            wait_in_flight(&engine, 1).await;
+
+            let (pb, ab) =
+                TokenSpeedProtocol::encode_add(&ts_req("p-b", (101..=114).collect(), 3), &layout)
+                    .expect("enc b");
+            send_message(
+                &mut t.input_send,
+                &eid,
+                TokenSpeedProtocol::add_frame(),
+                Bytes::from(pb),
+                ab,
+            )
+            .await
+            .expect("send b");
+            wait_in_flight(&engine, 2).await;
+            engine.resume();
+
+            let (mut rows_a, mut rows_b) = (Vec::new(), Vec::new());
+            timeout(BOUND, async {
+                while rows_a.len() < 4 || rows_b.len() < 4 {
+                    let msg = t.output_socket.recv().await.expect("recv").into_vec();
+                    let (rid, _comp, _reason, tail) = raw_tail(&msg);
+                    if rid == "p-a" {
+                        rows_a.push(tail);
+                    } else {
+                        assert_eq!(rid, "p-b");
+                        rows_b.push(tail);
+                    }
+                }
+            })
+            .await
+            .expect("preempt drain");
+            // Passes 1 & 2: both run (2,0,2,2). Pass 3: p-a grows to 17 tokens and preempts p-b
+            // -> (1,1,2,2) on p-a's 3rd token and Done. Pass 4: p-b finishes alone -> (1,0,2,2).
+            assert_eq!(
+                rows_a,
+                vec![(2, 0, 2, 2), (2, 0, 2, 2), (1, 1, 2, 2), (1, 1, 2, 2)]
+            );
+            assert_eq!(
+                rows_b,
+                vec![(2, 0, 2, 2), (2, 0, 2, 2), (1, 0, 2, 2), (1, 0, 2, 2)]
+            );
+            let _ = stop_tx.send(());
+            timeout(BOUND, rank).await.expect("stop").expect("join");
+        }
+
+        {
+            let dir = TempDir::new().expect("tempdir 4");
+            let ep = |n: &str| format!("ipc://{}", dir.path().join(n).display());
+            let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+            let idx = 303u32;
+            let (stop_tx, stop_rx) = oneshot::channel::<()>();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test spawns one rank and awaits it before returning"
+            )]
+            let rank = tokio::spawn(run_rank_until(
+                make_cfg(idx, 1, 1, false),
+                hs.clone(),
+                idx,
+                None,
+                async move {
+                    let _ = stop_rx.await;
+                },
+            ));
+            let mut t = timeout(BOUND, connect_handshake(&hs, 1, &inp, &out, BOUND))
+                .await
+                .expect("hs4")
+                .expect("hs4 ok");
+            let eid = t.engines[0].engine_id.clone();
+            let layout = SlimOutputLayout::default();
+            let (pc, ac) =
+                TokenSpeedProtocol::encode_add(&ts_req("clamp", (1..=14).collect(), 3), &layout)
+                    .expect("enc clamp");
+            send_message(
+                &mut t.input_send,
+                &eid,
+                TokenSpeedProtocol::add_frame(),
+                Bytes::from(pc),
+                ac,
+            )
+            .await
+            .expect("send clamp");
+            let mut rows = Vec::new();
+            timeout(BOUND, async {
+                while rows.len() < 4 {
+                    let msg = t.output_socket.recv().await.expect("recv").into_vec();
+                    let (_rid, _comp, _reason, tail) = raw_tail(&msg);
+                    rows.push(tail);
+                }
+            })
+            .await
+            .expect("clamp drain");
+            assert_eq!(rows, vec![(1, 0, 1, 1); 4]);
+            let _ = stop_tx.send(());
+            timeout(BOUND, rank).await.expect("stop").expect("join");
+        }
+
+        // 5. Aborting a running request while a second runs emits no abort row and frees its
+        //    running slot + KV page so the surviving peer reports (1, 0, 1, 64) instead of (2, 0, 2, 64).
+        {
+            let dir = TempDir::new().expect("tempdir 5");
+            let ep = |n: &str| format!("ipc://{}", dir.path().join(n).display());
+            let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+            let idx = 304u32;
+            let (stop_tx, stop_rx) = oneshot::channel::<()>();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test spawns one rank and awaits it before returning"
+            )]
+            let rank = tokio::spawn(run_rank_until(
+                make_cfg(idx, 2, 64, false),
+                hs.clone(),
+                idx,
+                None,
+                async move {
+                    let _ = stop_rx.await;
+                },
+            ));
+            let mut t = timeout(BOUND, connect_handshake(&hs, 1, &inp, &out, BOUND))
+                .await
+                .expect("hs5")
+                .expect("hs5 ok");
+            let eid = t.engines[0].engine_id.clone();
+            let layout = SlimOutputLayout::default();
+            let engine = wait_oracle_engine(&format!("zmq:{idx}")).await;
+            engine.pause();
+
+            // Phase A: ab-a (long) and ab-b (2 tokens) run concurrently; ab-b sees (2, 0, 2, 64).
+            for (rid, prompt, max_new) in [
+                ("ab-a", (1..=14).collect(), 50_000),
+                ("ab-b", (101..=114).collect(), 2),
+            ] {
+                let (p, a) = TokenSpeedProtocol::encode_add(&ts_req(rid, prompt, max_new), &layout)
+                    .expect("enc");
+                send_message(
+                    &mut t.input_send,
+                    &eid,
+                    TokenSpeedProtocol::add_frame(),
+                    Bytes::from(p),
+                    a,
+                )
+                .await
+                .expect("send");
+            }
+            wait_in_flight(&engine, 2).await;
+            engine.resume();
+
+            let mut rows_b = Vec::new();
+            timeout(BOUND, async {
+                while rows_b.len() < 3 {
+                    let msg = t.output_socket.recv().await.expect("recv").into_vec();
+                    let (rid, _comp, reason, tail) = raw_tail(&msg);
+                    if rid == "ab-b" {
+                        rows_b.push((reason, tail));
+                    }
+                }
+            })
+            .await
+            .expect("ab-b drain");
+            assert_eq!(
+                rows_b,
+                vec![
+                    (String::new(), (2, 0, 2, 64)),
+                    (String::new(), (2, 0, 2, 64)),
+                    ("length".to_string(), (2, 0, 2, 64)),
+                ]
+            );
+
+            // Phase B: pause engine with running ab-a, queue ab-c, send 0x01 Abort(ab-a), wait
+            // until ab-a is gone from the engine, then resume: no abort row for ab-a, and ab-c
+            // reports (1, 0, 1, 64) on every row.
+            engine.pause();
+            let (pc, ac) =
+                TokenSpeedProtocol::encode_add(&ts_req("ab-c", (201..=214).collect(), 2), &layout)
+                    .expect("enc c");
+            send_message(
+                &mut t.input_send,
+                &eid,
+                TokenSpeedProtocol::add_frame(),
+                Bytes::from(pc),
+                ac,
+            )
+            .await
+            .expect("send c");
+            wait_in_flight(&engine, 2).await;
+
+            let abort_payload = TokenSpeedProtocol::encode_abort("ab-a").expect("enc abort");
+            send_message(
+                &mut t.input_send,
+                &eid,
+                TokenSpeedProtocol::abort_frame(),
+                Bytes::from(abort_payload),
+                Vec::new(),
+            )
+            .await
+            .expect("send abort");
+            wait_in_flight(&engine, 1).await;
+            engine.resume();
+
+            let mut rows_c = Vec::new();
+            timeout(BOUND, async {
+                while rows_c.len() < 3 {
+                    let msg = t.output_socket.recv().await.expect("recv").into_vec();
+                    let (rid, _comp, reason, tail) = raw_tail(&msg);
+                    assert_ne!(
+                        reason, "abort",
+                        "client Abort on TokenSpeed must emit no abort row (got rid={rid})"
+                    );
+                    if rid == "ab-c" {
+                        rows_c.push((reason, tail));
+                    }
+                }
+            })
+            .await
+            .expect("ab-c drain");
+            assert_eq!(
+                rows_c,
+                vec![
+                    (String::new(), (1, 0, 1, 64)),
+                    (String::new(), (1, 0, 1, 64)),
+                    ("length".to_string(), (1, 0, 1, 64)),
+                ]
+            );
+            let _ = stop_tx.send(());
+            timeout(BOUND, rank).await.expect("stop").expect("join");
+        }
     }
 }
