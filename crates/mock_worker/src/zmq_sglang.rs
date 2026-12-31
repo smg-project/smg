@@ -118,7 +118,7 @@ struct LiveEntry {
 enum Work {
     Input(Result<Vec<Bytes>, Error>),
     Output(u64, Box<BatchTokenIDSlimOutput>),
-    Joined(Option<Result<(), tokio::task::JoinError>>),
+    Joined,
 }
 
 struct Row<'a> {
@@ -787,8 +787,8 @@ async fn serve_connected(
             break;
         }
         if stopped && out_rx.is_empty() && forwarders.is_empty() {
-            // Bounded drain of already-ready inbound frames (e.g. a buffered late Add) so the
-            // randomized work select cannot exit before sending its shutdown abort row.
+            // Last read before closing so buffered late Adds receive their shutdown abort; the
+            // bound stops steady input from holding the rank open.
             for _ in 0..SHUTDOWN_INPUT_DRAIN_LIMIT {
                 let received = tokio::select! {
                     biased;
@@ -836,7 +836,7 @@ async fn serve_connected(
                 tokio::select! {
                     received = input.recv_frames() => Work::Input(received),
                     Some((seq, batch)) = out_rx.recv() => Work::Output(seq, Box::new(batch)),
-                    joined = forwarders.join_next(), if !forwarders.is_empty() => Work::Joined(joined),
+                    Some(_) = forwarders.join_next() => Work::Joined,
                 }
             } => work,
         };
@@ -864,8 +864,7 @@ async fn serve_connected(
                     break;
                 }
             }
-            Work::Joined(None) => break,
-            Work::Joined(Some(_)) => {}
+            Work::Joined => {}
         }
     }
 
