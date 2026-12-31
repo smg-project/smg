@@ -92,6 +92,8 @@ pub struct AppliedSpec {
     refusals: Arc<Refusals>,
     #[cfg(feature = "in-process")]
     copied: (Vec<(u32, CopySpec)>, Option<Digest>),
+    #[cfg(feature = "controller")]
+    copies: Option<Box<AppliedSpec>>,
 }
 
 impl AppliedSpec {
@@ -144,6 +146,21 @@ impl AppliedSpec {
         let spec = Self::of(document, digest()?, built);
         #[cfg(feature = "in-process")]
         let spec = spec.naming(document, catalog, denied_headers, checked);
+        #[cfg(feature = "controller")]
+        let spec = if let Some(copies) = catalog
+            .states_places_by_frames()
+            .then(|| document.for_copies())
+            .flatten()
+        {
+            let copies = Some(Box::new(Self::validate_in(
+                &copies,
+                catalog,
+                denied_headers,
+            )?));
+            Self { copies, ..spec }
+        } else {
+            spec
+        };
         Ok(spec)
     }
 
@@ -214,6 +231,8 @@ impl AppliedSpec {
             refusals: Arc::new(Refusals::of(document)),
             #[cfg(feature = "in-process")]
             copied: document.copied_bindings(),
+            #[cfg(feature = "controller")]
+            copies: None,
         }
     }
 
@@ -303,7 +322,14 @@ impl AppliedSpec {
             refusals: Arc::default(),
             #[cfg(feature = "in-process")]
             copied: Default::default(),
+            #[cfg(feature = "controller")]
+            copies: None,
         }
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn take_copies(&mut self) -> Option<Self> {
+        self.copies.take().map(|spec| *spec)
     }
 
     #[cfg(feature = "in-process")]
