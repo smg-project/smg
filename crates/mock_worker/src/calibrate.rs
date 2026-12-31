@@ -1638,6 +1638,15 @@ where
                             "batched prefill sweep kept {kept} of {} burst sizes (< 2 distinct totals required): {detail}",
                             batches.len()
                         ));
+                    } else if let Some(raw_slope) =
+                        line_stats(&finite(&batched_prefill)).2.filter(|&s| s < 0.0)
+                    {
+                        batched_prefill.clear();
+                        let reason = format!(
+                            "batched prefill sweep had negative raw slope ({raw_slope:.6} ms/token); rerun with more --repeats or burst sizes further apart"
+                        );
+                        let _ = writeln!(log, "note: {reason}: omitted prefill_pass_ms");
+                        batched_prefill_failure = Some(reason);
                     } else if let Some(([b0, b1], _)) = fit_line(&batched_prefill) {
                         let probe = json!({
                             "prefill": [0.0, 0.0, 0.0],
@@ -6408,6 +6417,80 @@ note: no decode points: wrote default decode polynomial
                 "batched prefill reference failed: reference request had zero uncached tokens (0/3 repeats valid)"
             )
         );
+
+        let mut slope_cfg = fixed_cfg(vec![128, 1024], 1, None);
+        slope_cfg.batched_prefill_batches = Some(vec![2, 4]);
+        slope_cfg.batched_prefill_length = 1024;
+        let mut falling_log = Vec::new();
+        let falling = run_with_sweeps(
+            &slope_cfg,
+            7,
+            &mut falling_log,
+            prefill_40ms,
+            |_| async { Ok(Vec::new()) },
+            move |_opener, burst, _lead| async move {
+                let k = burst.len();
+                let pass_ms = match k {
+                    1 => 40.0,
+                    2 => 60.0,
+                    _ => 50.0,
+                };
+                Ok(BatchedPrefillWave {
+                    opener_first_ms: 60.0,
+                    opener_finished_before_burst: false,
+                    burst: (0..k)
+                        .map(|i| sample(10.0 + i as f64 * 0.1, 60.0 + pass_ms, 1024))
+                        .collect(),
+                })
+            },
+        )
+        .await
+        .expect("falling batched sweep returns FitOutput");
+        assert!(falling.json.get("prefill_pass_ms").is_none());
+        let want_neg_msg = "batched prefill sweep had negative raw slope (-0.004883 ms/token); rerun with more --repeats or burst sizes further apart";
+        assert_eq!(
+            falling.batched_prefill_failure.as_deref(),
+            Some(want_neg_msg)
+        );
+        let falling_text = String::from_utf8(falling_log).expect("utf8");
+        assert!(
+            falling_text.contains(&format!("note: {want_neg_msg}: omitted prefill_pass_ms")),
+            "{falling_text}"
+        );
+        let falling_path = dir.path().join("falling-slope.json");
+        let falling_err = write_fit_output(&falling_path, &falling, &mut Vec::new())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            falling_err.contains(want_neg_msg) && falling_err.contains("holds no prefill_pass_ms"),
+            "{falling_err}"
+        );
+        Calibration::load(falling_path.to_str().unwrap())
+            .expect("fallback JSON after negative slope still loads");
+
+        let flat = run_with_sweeps(
+            &slope_cfg,
+            7,
+            &mut Vec::new(),
+            prefill_40ms,
+            |_| async { Ok(Vec::new()) },
+            move |_opener, burst, _lead| async move {
+                let k = burst.len();
+                let pass_ms = if k == 1 { 40.0 } else { 60.0 };
+                Ok(BatchedPrefillWave {
+                    opener_first_ms: 60.0,
+                    opener_finished_before_burst: false,
+                    burst: (0..k)
+                        .map(|i| sample(10.0 + i as f64 * 0.1, 60.0 + pass_ms, 1024))
+                        .collect(),
+                })
+            },
+        )
+        .await
+        .expect("flat batched sweep succeeds");
+        assert_eq!(flat.batched_prefill_failure, None);
+        let flat_cal = Calibration::from_value(&flat.json).expect("flat line loads");
+        assert_eq!(flat_cal.prefill_pass, Some((60.0, 0.0)));
     }
 
     #[tokio::test]
