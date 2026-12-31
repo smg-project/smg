@@ -36,20 +36,14 @@ pub(crate) fn grid_items(batch: &SglangWireMmItem) -> Option<Vec<SglangWireMmIte
         ranges.push(start as usize..patches as usize);
     }
     let feature = batch.feature.as_ref()?;
-    if feature.shape.first() != Some(&patches) {
+    let per_image = |tensor: &SglangWireTensor| tensor.shape.first() == Some(&images);
+    if feature.shape.first() != Some(&patches) || !tensors.values().all(per_image) {
         return None;
     }
     let item = |index: usize, offset, patch_rows: Range<usize>| {
         let model_specific_data = tensors
             .iter()
-            .map(|(key, tensor)| {
-                let range = match *tensor.shape.first()? {
-                    rows if rows == images => index..index + 1,
-                    rows if rows == patches => patch_rows.clone(),
-                    _ => return None,
-                };
-                Some((key.clone(), rows_of(tensor, range)?))
-            })
+            .map(|(key, tensor)| Some((key.clone(), rows_of(tensor, index..index + 1)?)))
             .collect::<Option<_>>()?;
         Some(SglangWireMmItem {
             modality: batch.modality,
@@ -87,7 +81,7 @@ mod tests {
         SglangWireMmItem, SglangWireModality, SglangWireTensor,
     };
 
-    use super::{grid_items, GRID_KEYS};
+    use super::grid_items;
 
     /// Each pixel row holds four bytes of its own index.
     const GRIDS: [[i64; 3]; 3] = [[1, 2, 3], [1, 2, 2], [1, 1, 4]];
@@ -123,7 +117,7 @@ mod tests {
 
     #[test]
     fn an_images_item_stays_the_same_when_the_conversation_gains_another() {
-        for grid_key in GRID_KEYS {
+        for grid_key in ["image_grid_thw", "grid_thws"] {
             let earlier = grid_items(&batch(grid_key, &GRIDS[..2])).unwrap();
             let later = grid_items(&batch(grid_key, &GRIDS)).unwrap();
             assert_eq!(later.len(), 3);

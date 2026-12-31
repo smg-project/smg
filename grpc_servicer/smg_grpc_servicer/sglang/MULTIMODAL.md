@@ -68,8 +68,8 @@ on. So the Rust servicer and a router connected to the scheduler directly cut an
 image batch with `image_grid_thw` or `grid_thws` into one item per image, as
 SGLang's own server does. These stay one item:
 
-- a batch whose grids, placeholders and pixel rows disagree, or with another
-  tensor that has a row for neither each image nor each patch;
+- a batch whose grids, placeholders and pixel rows disagree in number, or with
+  another tensor that does not have one row per image;
 - a batch under prefill/decode reuse (below), because the feature hash that both
   workers use covers the whole batch;
 - video batches, batches without such a grid, and every batch but a V4.1 one on
