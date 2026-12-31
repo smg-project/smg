@@ -1450,12 +1450,13 @@ unlimited element (a `token` node stays as derived).
 
 #### Start settings for SGLang
 
-On aggregated launches (`--disaggregation-mode` unset), the SGLang servicer sets two engine start defaults when the operator leaves them unstated and logs one line per chosen setting:
+When the operator leaves them unstated, the SGLang servicer sets these engine start defaults and logs one line per chosen setting:
 
-- `--prefill-decode-interval 2` (runs two decode steps between prefill chunks to shorten mid-answer pauses; a long prompt that arrives while answers are running starts answering later, so pass `--prefill-decode-interval 0` where time to first token matters more; explicit values, including `0`, and SGLang's own model-specific intervals are kept).
-- `--mamba-radix-cache-strategy extra_buffer_lazy` on hybrid models where SGLang resolves `extra_buffer` with overlap enabled and `--pp-size 1` (reserves fewer recurrent-state slots per request, raising `max_running_requests`).
+- `--prefill-decode-interval 2` on aggregated generation launches (runs two decode steps between prefill chunks to shorten mid-answer pauses; a long prompt that arrives while answers are running starts answering later, so pass `--prefill-decode-interval 0` where time to first token matters more; explicit values, including `0`, and SGLang's own model-specific intervals are kept).
+- `--mamba-radix-cache-strategy extra_buffer_lazy` on aggregated launches of hybrid models where SGLang resolves `extra_buffer` with overlap enabled and `--pp-size 1` (reserves fewer recurrent-state slots per request, raising `max_running_requests`).
+- `--max-running-requests` capped at SGLang's resolved decode CUDA-graph batch ceiling (`cuda_graph_config.decode.max_bs * attn_dp_width`) on aggregated launches and disaggregated decode launches started with `--disaggregation-decode-enable-radix-cache` (when decode CUDA graphs are enabled, radix cache is on and not state-free, and `--pp-size 1`), so a server neither runs nor states more places than its fast path can serve (smaller KV or state-cache bounds still apply, and an explicit `--max-running-requests` or `--cuda-graph-max-bs-decode` is respected; default disaggregated decode without decode radix cache stays uncapped because SGLang disables radix cache there and uses `max_running_requests` to size recurrent-state and sliding-window pools).
 
-Pass an explicit flag to override either setting, or set `SMG_SGLANG_SERVICER_DEFAULTS=off` (or `0`/`engine`) to leave all servicer start defaults off. On a multi-node launch, set it the same way on every pod and run the same servicer build on every pod: follower pods apply these defaults too, and ranks that disagree on them can hang.
+Pass an explicit flag to override any of these settings, or set `SMG_SGLANG_SERVICER_DEFAULTS=off` (or `0`/`engine`) to leave all servicer start defaults off. On a multi-node launch, set it the same way on every pod and run the same servicer build on every pod: follower pods apply these defaults too, and ranks that disagree on them can hang.
 
 Two things remain for the operator to configure:
 

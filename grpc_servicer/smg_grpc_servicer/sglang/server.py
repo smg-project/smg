@@ -240,6 +240,8 @@ async def serve_grpc(
         prepare_model_metadata(server_args)
         if getattr(server_args, "language_only", False):
             refuse_a_frontend_receiver(server_args, "Python")
+        resolve_server_args(server_args)
+        apply_start_defaults(server_args)
     except ServicerConfigError as error:
         # A knob the servicer cannot use: one named ERROR line and exit code
         # 2, before any scheduler or engine work, not a traceback.
@@ -256,8 +258,6 @@ async def serve_grpc(
     # Re-publish is last-publish-wins upstream, so this is safe if the caller
     # already published, provided it resolved any ``auto`` parser first:
     # SGLang refuses a declaration on a published record.
-    resolve_server_args(server_args)
-    apply_start_defaults(server_args)
     resolve_auto_parsers(server_args)
     publish(server_args, role="tokenizer")
 
