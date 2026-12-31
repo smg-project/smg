@@ -19340,11 +19340,23 @@ mod tests {
         let _l1 = engine.submit_for_pass("r1".into(), (1..=14).collect(), 4, 1, &pass_rx);
         let _l2 = engine.submit_for_pass("r2".into(), (101..=114).collect(), 2, 2, &pass_rx);
         fence(&engine).await;
+        let resumed_at = Instant::now();
         engine.resume();
 
+        // Pass 1 (28 prefill tokens at 100k tps = ~0.28ms) must NOT arrive before the 250ms
+        // request overhead elapses, and must arrive once it has elapsed.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(240), pass_rx.recv())
+                .await
+                .is_err(),
+            "pass batch arrived before request_overhead_ms elapsed"
+        );
+
         let mut batches = Vec::new();
+        let mut received_at = Vec::new();
         let mut done_seqs = 0usize;
         while let Some(batch) = pass_rx.recv().await {
+            received_at.push(resumed_at.elapsed());
             let seqs: Vec<(u64, bool)> = batch
                 .events
                 .iter()
@@ -19356,6 +19368,15 @@ mod tests {
                 break;
             }
         }
+        assert!(
+            received_at[0] >= Duration::from_millis(250),
+            "pass 1 arrived at {:?}, before 250ms request overhead",
+            received_at[0]
+        );
+        assert!(
+            received_at.windows(2).all(|w| w[1] >= w[0]),
+            "delayed pass batches must arrive in non-decreasing pass order: {received_at:?}"
+        );
         // Passes 1-2: r1 + r2 share (2, 0, 2, 64) with r2 finishing on pass 2; passes 3-4:
         // r1 grows to 2 pages alone (1, 0, 2, 64) and finishes on pass 4.
         assert_eq!(batches.len(), 4);

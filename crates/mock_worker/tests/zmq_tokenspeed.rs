@@ -1,6 +1,6 @@
 mod common;
 
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{collections::HashSet, future::Future, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use engine_zmq_adapter::{to_tokenspeed_response, EosTokenIds, ZmqEngineClient};
@@ -2836,7 +2836,13 @@ async fn tokenspeed_realistic_overlapping_finish_reports_pre_dispatch_running_on
             let kv_active_pages = arr[12].as_u64().expect("kv_active_pages");
             assert_eq!(arr[13].as_u64(), Some(512));
             let batch = TokenSpeedProtocol::decode_batch(&msg, &layout).expect("decode");
+            let mut seen = HashSet::with_capacity(batch.outputs.len());
             for item in &batch.outputs {
+                assert!(
+                    seen.insert(item.request_id.as_str()),
+                    "duplicate request id {} in a single BatchTokenIDOutSlim",
+                    item.request_id.as_str()
+                );
                 if item.request_id.as_str() == "short-a" {
                     if item.finish_reason.as_deref() == Some("length") {
                         assert_eq!(item.completion_tokens, 3);

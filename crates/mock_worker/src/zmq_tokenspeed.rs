@@ -1444,14 +1444,22 @@ mod tests {
                 .into_vec();
             let raw: rmpv::Value = rmp_serde::from_slice(&msg[0]).expect("raw msgpack");
             let arr = raw.as_array().expect("positional array");
+            use std::collections::HashSet;
+
             let rids = arr[1].as_array().expect("rids");
             let out_ids = arr[2].as_array().expect("output_ids");
             let reasons = arr[3].as_array().expect("reasons");
             let comps = arr[5].as_array().expect("comps");
+            let mut seen_rids = HashSet::with_capacity(rids.len());
             let rows = (0..rids.len())
                 .map(|i| {
+                    let rid = rids[i].as_str().expect("rid").to_string();
+                    assert!(
+                        seen_rids.insert(rid.clone()),
+                        "duplicate request id {rid} in a single BatchTokenIDOutSlim"
+                    );
                     (
-                        rids[i].as_str().expect("rid").to_string(),
+                        rid,
                         out_ids[i].as_array().expect("toks").len(),
                         comps[i].as_u64().expect("comp") as u32,
                         reasons[i].as_str().expect("reason").to_string(),
