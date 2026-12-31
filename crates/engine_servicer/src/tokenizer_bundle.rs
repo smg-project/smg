@@ -45,52 +45,68 @@ const TOKENIZER_FILES: [&str; 17] = [
 /// order (the Python `TOKENIZER_GLOBS`: `*.tiktoken`, `*.jinja`, `*.model`).
 const TOKENIZER_SUFFIXES: [&str; 3] = [".tiktoken", ".jinja", ".model"];
 
-fn invalid(msg: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, msg)
-}
-
-fn is_regular_file(dir: &Path, name: &str) -> bool {
-    let dir_ok = |(p, _)| fs::symlink_metadata(dir.join(p)).is_ok_and(|m| m.file_type().is_dir());
-    name.split_once('/').is_none_or(dir_ok)
-        && fs::symlink_metadata(dir.join(name)).is_ok_and(|m| m.file_type().is_file())
-}
-
 /// Suffix families are sorted by name where Python takes directory order; a missing directory
 /// selects nothing, as `Path.glob` does.
-pub(super) fn select_files(dir: &Path) -> Vec<(String, PathBuf)> {
+fn select_files_capped(dir: &Path, max_entries: usize) -> io::Result<Vec<(String, PathBuf)>> {
     let mut selected: Vec<(String, PathBuf)> = TOKENIZER_FILES
         .into_iter()
-        .filter(|name| is_regular_file(dir, name))
         .map(|name| (name.to_string(), dir.join(name)))
+        .filter(|(_, path)| path.is_file())
         .collect();
-    let mut names: Vec<String> = fs::read_dir(dir)
-        .map(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .filter(|entry| entry.file_type().is_ok_and(|ft| ft.is_file()))
-                .filter_map(|entry| entry.file_name().into_string().ok())
-                .collect()
-        })
-        .unwrap_or_default();
+    if selected.len() > max_entries {
+        let (d, n) = (dir.display(), selected.len());
+        return Err(invalid(format!("{d}: {n} > {max_entries} tokenizer files")));
+    }
+    let mut names = Vec::new();
+    if let Ok(entries) = fs::read_dir(dir) {
+        let mut iter = entries.filter_map(Result::ok).filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let ok = TOKENIZER_SUFFIXES.iter().any(|s| name.ends_with(s))
+                && !TOKENIZER_FILES.contains(&name.as_str())
+                && entry.path().is_file();
+            ok.then_some(name)
+        });
+        names.extend(iter.by_ref().take(max_entries - selected.len()));
+        if iter.next().is_some() {
+            let d = dir.display();
+            return Err(invalid(format!("{d}: > {max_entries} tokenizer files")));
+        }
+    }
     names.sort_unstable();
     for suffix in TOKENIZER_SUFFIXES {
         for name in names.iter().filter(|name| name.ends_with(suffix)) {
-            if !selected.iter().any(|(added, _)| added == name) {
-                selected.push((name.clone(), dir.join(name)));
-            }
+            selected.push((name.clone(), dir.join(name)));
         }
     }
-    selected
+    Ok(selected)
 }
 
-struct BoundedCursor(Cursor<Vec<u8>>, usize);
+#[derive(Clone, Copy)]
+struct Limits {
+    entries: usize,
+    uncompressed: u64,
+    compressed: usize,
+}
+
+fn invalid(msg: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg)
+}
+
+struct BoundedCursor {
+    inner: Cursor<Vec<u8>>,
+    limit: usize,
+}
 
 impl Write for BoundedCursor {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.0.position().saturating_add(buf.len() as u64) > self.1 as u64 {
-            return Err(invalid("compressed size limit"));
+        let end = self.inner.position().saturating_add(buf.len() as u64);
+        if end > self.limit as u64 {
+            return Err(invalid(format!(
+                "compressed bundle {end} B > {} B",
+                self.limit
+            )));
         }
-        self.0.write(buf)
+        self.inner.write(buf)
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
@@ -99,7 +115,7 @@ impl Write for BoundedCursor {
 
 impl Seek for BoundedCursor {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        self.0.seek(pos)
+        self.inner.seek(pos)
     }
 }
 
@@ -111,47 +127,49 @@ pub(super) struct TokenizerBundle {
 
 impl TokenizerBundle {
     pub(super) fn build(dir: &Path) -> io::Result<Self> {
-        let c = (
-            tb::MAX_ZIP_ENTRIES,
-            tb::MAX_UNCOMPRESSED_SIZE,
-            tb::MAX_STREAM_BUNDLE_SIZE,
-        );
-        Self::build_with_limits(dir, c)
+        Self::build_with_limits(
+            dir,
+            Limits {
+                entries: tb::MAX_ZIP_ENTRIES,
+                uncompressed: tb::MAX_UNCOMPRESSED_SIZE,
+                compressed: tb::MAX_STREAM_BUNDLE_SIZE,
+            },
+        )
     }
 
-    fn build_with_limits(dir: &Path, caps: (usize, u64, usize)) -> io::Result<Self> {
-        let files = select_files(dir);
+    fn build_with_limits(dir: &Path, limits: Limits) -> io::Result<Self> {
+        let files = select_files_capped(dir, limits.entries)?;
         if files.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("No tokenizer files found in {}", dir.display()),
             ));
         }
-        if files.len() > caps.0 {
-            return Err(invalid("entry count limit"));
-        }
         let options = SimpleFileOptions::default()
             .compression_method(CompressionMethod::Deflated)
             .unix_permissions(0o644);
-        let zip_err = |e| {
-            if let ZipError::Io(e) = e {
-                e
-            } else {
-                io::Error::other(e)
-            }
+        let zip_err = |e| match e {
+            ZipError::Io(e) => e,
+            e => io::Error::other(e),
         };
-        let mut writer = ZipWriter::new(BoundedCursor(Cursor::new(Vec::new()), caps.2));
-        let mut rem = caps.1;
+        let mut writer = ZipWriter::new(BoundedCursor {
+            inner: Cursor::new(Vec::new()),
+            limit: limits.compressed,
+        });
+        let mut rem = limits.uncompressed;
         for (name, path) in &files {
             writer.start_file(name.as_str(), options).map_err(zip_err)?;
-            let mut src = File::open(path)?.take(rem.saturating_add(1));
-            let copied = io::copy(&mut src, &mut writer)?;
+            let copied = io::copy(
+                &mut File::open(path)?.take(rem.saturating_add(1)),
+                &mut writer,
+            )?;
             if copied > rem {
-                return Err(invalid("uncompressed size limit"));
+                let (d, lim) = (dir.display(), limits.uncompressed);
+                return Err(invalid(format!("'{name}' in {d}: > {lim} B uncompressed")));
             }
             rem -= copied;
         }
-        let zip = writer.finish().map_err(zip_err)?.0.into_inner();
+        let zip = writer.finish().map_err(zip_err)?.inner.into_inner();
         let sha256 = hex_lower(&Sha256::digest(&zip));
         Ok(Self { zip, sha256 })
     }
