@@ -1193,6 +1193,11 @@ async fn run_rank_until_with_kv(
             .await;
         return;
     }
+    if cfg.zmq_wire == ZmqWire::Sglang {
+        drop(lockstep_member);
+        crate::zmq_sglang::run_rank_until(cfg, handshake_address, engine_index, kv, shutdown).await;
+        return;
+    }
     let Ok(rank_u16) = u16::try_from(engine_index) else {
         tracing::error!("zmq engine {engine_index}: engine_index exceeds u16::MAX");
         close_kv(kv).await;
