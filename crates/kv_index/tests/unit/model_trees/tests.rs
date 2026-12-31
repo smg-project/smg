@@ -298,3 +298,18 @@ fn an_idle_time_handed_from_gateway_to_gateway_never_shrinks_and_grows_by_an_int
         }
     }
 }
+
+#[test]
+fn string_trees_by_model_lists_each_created_string_tree_with_its_model_key() {
+    let trees = ModelTrees::new(2);
+    assert!(trees.string_trees_by_model().is_empty());
+    let alpha = trees.string_tree_or_new("alpha");
+    let beta = trees.string_tree_or_new("beta");
+    let mut by_model = trees.string_trees_by_model();
+    by_model.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(by_model.len(), 2);
+    assert_eq!(by_model[0].0, "alpha");
+    assert!(Arc::ptr_eq(&by_model[0].1, &alpha));
+    assert_eq!(by_model[1].0, "beta");
+    assert!(Arc::ptr_eq(&by_model[1].1, &beta));
+}

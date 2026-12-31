@@ -84,6 +84,8 @@ fn the_harness_own_table_names_its_cells_and_what_each_is_read_beside() {
             ("manual", None),
             ("cache-aware", None),
             ("cache-aware-held", None),
+            ("cache-aware-text", None),
+            ("cache-aware-text-shared", None),
             ("cache-aware-no-holder", None),
             ("pick-random", None),
             ("pick-round-robin", Some("pick-random")),
@@ -432,7 +434,15 @@ fn a_cell_whose_callers_prepare_their_prompts_prepares_the_longer_runs_in_both_r
         );
         prepared.push(cell.name.as_str());
     }
-    assert_eq!(prepared, ["cache-aware", "cache-aware-held"]);
+    assert_eq!(
+        prepared,
+        [
+            "cache-aware",
+            "cache-aware-held",
+            "cache-aware-text",
+            "cache-aware-text-shared"
+        ]
+    );
 }
 
 #[test]
