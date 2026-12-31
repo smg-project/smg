@@ -835,8 +835,10 @@ impl LoadLimits {
             .is_ok()
         {
             self.latched();
+            let latch = self.latch.load(SeqCst);
             let every = self.hold.entries.every_level();
-            if self.latch.load(SeqCst) & every != every {
+            let seeks = self.hold.entries.puts_out() && latch & WAITS != 0;
+            if latch & every != every || seeks {
                 self.owe();
                 return true;
             }

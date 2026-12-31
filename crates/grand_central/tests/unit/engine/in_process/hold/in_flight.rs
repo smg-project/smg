@@ -12206,7 +12206,7 @@ async fn unobservable_deferred_refresh_handles_load_panic_and_concurrent_stale_b
     let w0_url_cb = w0_url.clone();
     let _bump_hook = on_worker_load(move |w| {
         if w.url() == w0_url_cb && !bumped_cb.swap(true, Ordering::SeqCst) {
-            room_hook.mark_unobservable_stale();
+            room_hook.defer_unbook(FIRST, false);
         }
     });
     engine.wake_tickets(Instant::now());
@@ -12675,8 +12675,8 @@ async fn unobservable_deferred_return_next_arrival_does_not_scan_observable_work
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn unobservable_lead_taken_preserves_concurrent_new_leader_ticket_while_draining_stale_rooms()
-{
+async fn unobservable_lead_taken_preserves_new_leader_ticket_and_keeps_stale_rooms_for_deferred_wake(
+) {
     use std::sync::atomic::AtomicU64;
 
     use smg_worker::test_support::without_runtime_state;
@@ -12743,8 +12743,9 @@ async fn unobservable_lead_taken_preserves_concurrent_new_leader_ticket_while_dr
     let room_a = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("room A exists");
     assert!(!room_a.open() && room_a.unbooking_closed());
 
-    // While lead_taken drains stale_rooms unlocked after taking old tickets, a new-leader request
-    // arrives and files a ticket under the new term. It must survive in file.tickets and file.held.
+    // While lead_taken runs drain_left's unlocked refresh of room B for old-term _t_b (after
+    // taking old tickets), a new-leader arrival files a ticket under the new term. It must survive
+    // in file.tickets and file.held, and room A's stale_rooms entry must survive for wake_tickets.
     let new_term: u64 = 1 << 32;
     let new_ticket_id = Arc::new(AtomicU64::new(0));
     let new_ticket_id_cb = Arc::clone(&new_ticket_id);
@@ -12816,12 +12817,12 @@ async fn unobservable_lead_taken_preserves_concurrent_new_leader_ticket_while_dr
     );
     assert_eq!(engine.tickets.waiting(), vec![(Arc::from("batch"), 1)]);
     assert!(
-        engine.tickets.any_waits(),
-        "pending stale_rooms must keep any_waits true until deferred wake drains it"
+        room_a.unbooking_closed(),
+        "leave_all must keep room A's stale_rooms entry for the deferred wake task"
     );
 
-    // Dropping g_a_late and running wake_tickets drains room A from stale_rooms and wakes the
-    // surviving new-leader ticket cleanly.
+    // Dropping g_a_late and running wake_tickets drains room A from stale_rooms (even though
+    // leave_all cleared owed keys) and wakes the surviving new-leader ticket cleanly.
     drop((g_a_late, g_b));
     engine.wake_tickets(Instant::now());
     assert!(!room_a.unbooking_closed());
@@ -12833,4 +12834,105 @@ async fn unobservable_lead_taken_preserves_concurrent_new_leader_ticket_while_dr
     assert_eq!(turn_new.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
     engine.give_up(new_ticket, ReleaseReason::ClientGone);
     assert!(engine.tickets.waiting().is_empty());
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn unobservable_stale_clear_in_full_preempting_room_wakes_deferred_eviction() {
+    use smg_worker::test_support::without_runtime_state;
+
+    use crate::{
+        engine::{
+            framework::admission::Part,
+            in_process::tickets::{Admitted as TicketAdmitted, Asked},
+        },
+        store::GatewayId,
+        tracking::lease::LeaseId,
+    };
+
+    let raw = pool(1);
+    let w0 = without_runtime_state(Arc::clone(&raw[0]));
+    let members = PublishedList::new(Arc::from([Arc::clone(&w0)]));
+    let spec = putting_out(random_spec(
+        1,
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
+        4,
+    ));
+    let engine = counting_hosted(&spec);
+    let place = |priority: i32, ticket: Option<Ticket>| {
+        engine.place(&request(
+            priority,
+            0,
+            ticket,
+            WorkerLists::Single(members.lent()),
+        ))
+    };
+
+    // Place a listed low-priority victim filling the sole unobservable worker (1/1).
+    let (vic_res, vic_preempted) = engine.preemptible(|| place(-100, None));
+    let vic_p = vic_res.expect("victim places at 0/1 -> 1/1");
+    let vic_guard = placed_guard(vic_p);
+    let vic_preempted = vic_preempted.expect("victim is listed for preemption");
+    let mut vic_wait = pin!(vic_preempted.preempted());
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert!(vic_wait.as_mut().poll(&mut noop_cx).is_pending());
+
+    let doc = engine.in_force();
+    let admitted = doc.spec.engine().admitted().expect("admitted exists");
+    let room = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("room exists");
+
+    // Simulate a booking unwind marking stale capacity while no waiter exists, then drain owes.
+    room.mark_unobservable_stale();
+    let _ = admitted.takes_owed();
+    assert!(!room.open() && room.unbooking_closed());
+
+    // A high-priority arrival already past its load check queues against the stale-closed latch
+    // and enters Seek::Deferred without notifying upkeep.
+    let ask_high = Asked {
+        admission: "batch",
+        model: MODEL,
+        band: -5,
+        part: Part::default(),
+        pools: FIRST,
+        seed: 42,
+        tenant: 0,
+        ticket: None,
+        wait_left: None,
+        minted_under: LeaseId::OWN,
+        holds: true,
+        gateway: GatewayId::LOCAL,
+        held_tokens: 0,
+    };
+    let TicketAdmitted::Held { id: high_id, .. } =
+        engine
+            .tickets
+            .admit(&ask_high, &*room, &*doc, Instant::now())
+    else {
+        panic!("high-priority arrival must queue behind stale-closed latch");
+    };
+    engine.tickets.sought(high_id, &*room, -5, Instant::now());
+    assert!(
+        vic_wait.as_mut().poll(&mut noop_cx).is_pending(),
+        "deferred eviction must wait while stale hold is active"
+    );
+
+    // Next request arrives while the worker is still full (1/1): clearing the stale hold must
+    // still wake the preempting room so the Seek::Deferred arrival evicts the low-priority victim.
+    let Err(Unplaced::Held(t_low2)) = place(-100, None) else {
+        panic!("low-priority arrival must queue behind full worker");
+    };
+    assert!(!room.unbooking_closed());
+    let Poll::Ready(Unplaced::Held(t_put_back)) = vic_wait.as_mut().poll(&mut noop_cx) else {
+        panic!("clearing stale hold in a full preempting room must wake deferred eviction");
+    };
+
+    drop(vic_guard);
+    engine.give_up(
+        Ticket {
+            id: high_id,
+            max_wait_micros: 60_000_000,
+        },
+        ReleaseReason::ClientGone,
+    );
+    engine.give_up(t_low2, ReleaseReason::ClientGone);
+    engine.give_up(t_put_back, ReleaseReason::ClientGone);
 }

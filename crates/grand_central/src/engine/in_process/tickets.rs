@@ -285,6 +285,10 @@ impl Room for Handed<'_> {
         Room::end_unbook_hold(self.room);
     }
 
+    fn defer_unbook(&self, part: Part, pools: u8, unbook: bool) {
+        Room::defer_unbook(self.room, part, pools, unbook);
+    }
+
     fn mark_unobservable_stale(&self) {
         Room::mark_unobservable_stale(self.room);
     }
@@ -2560,8 +2564,9 @@ impl File {
             }
         }
         if !to_refresh.is_empty() || stale_all {
-            let mut seen = FxHashSet::default();
+            let mut extra_seen = FxHashSet::default();
             locked.unlocked(|| {
+                let mut seen = FxHashSet::default();
                 for (_, _, r) in &to_refresh {
                     if seen.insert(r.number()) {
                         rooms.refresh_unobservable(r);
@@ -2569,19 +2574,21 @@ impl File {
                 }
                 if stale_all {
                     rooms.refresh_stale_unobservable(&mut seen);
+                    for (_, _, r) in &to_refresh {
+                        seen.remove(&r.number());
+                    }
+                    extra_seen = seen;
                 }
             });
             if rooms.number() != locked.under {
                 return Vec::new();
             }
-            if stale_all {
+            if !extra_seen.is_empty() {
                 locked.each_order((rooms, None), |tickets, _, (order, _), room| {
-                    let keep = |r: &R::Room<'a>| {
-                        seen.contains(&r.number())
-                            && !to_refresh.iter().any(|(_, _, x)| x.number() == r.number())
-                    };
                     let head = order.first().and_then(|(_, id)| tickets.get(id));
-                    if let Some((room, t)) = room.filter(keep).zip(head) {
+                    if let Some((room, t)) =
+                        room.filter(|r| extra_seen.remove(&r.number())).zip(head)
+                    {
                         to_refresh.push((Arc::clone(&t.admission), Arc::clone(&t.model), room));
                     }
                 });
