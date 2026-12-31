@@ -31,7 +31,7 @@ pub const MAX_BATCHED_PREFILL_BATCH: usize = 4096;
 pub const BATCHED_PREFILL_REF_MIN_FRAC: f64 = 0.25;
 pub const BATCHED_PREFILL_PASS_MIN_FRAC: f64 = 0.5;
 pub const BATCHED_PREFILL_SPLIT_FRAC: f64 = 0.5;
-const OPENER_MAX_LEN: usize = 2048;
+const OPENER_MAX_LEN: usize = 1024;
 const OPENER_LEAD_FRAC: f64 = 0.2;
 const OPENER_LEAD_MIN_MS: f64 = 2.0;
 const OPENER_LEAD_MAX_MS: f64 = 15.0;
@@ -1048,19 +1048,27 @@ async fn stream_batched_prefill_wave(
 ) -> Result<BatchedPrefillWave> {
     let origin = Instant::now();
     let opener_fut = stream_prefill_at(client, url, opener, timeout, origin);
-    let burst_fut = async {
-        if !lead.is_zero() {
-            tokio::time::sleep(lead).await;
+    tokio::pin!(opener_fut);
+    let opener_done = if lead.is_zero() {
+        None
+    } else {
+        tokio::select! {
+            res = &mut opener_fut => Some(res?),
+            () = tokio::time::sleep(lead) => None,
         }
-        join_all(
-            burst
-                .iter()
-                .map(|body| stream_prefill_at(client, url, body, timeout, origin)),
-        )
-        .await
     };
-    let (opener_res, burst_res) = tokio::join!(opener_fut, burst_fut);
-    let opener_sample = opener_res?;
+    let burst_fut = join_all(
+        burst
+            .iter()
+            .map(|body| stream_prefill_at(client, url, body, timeout, origin)),
+    );
+    let (opener_sample, burst_res) = match opener_done {
+        Some(sample) => (sample, burst_fut.await),
+        None => {
+            let (opener_res, burst_res) = tokio::join!(opener_fut, burst_fut);
+            (opener_res?, burst_res)
+        }
+    };
     let burst_samples = burst_res.into_iter().collect::<Result<Vec<_>>>()?;
     Ok(BatchedPrefillWave {
         opener_first_ms: opener_sample.first_ms,
@@ -1423,8 +1431,17 @@ where
                 let why = ref_last_skip
                     .as_deref()
                     .unwrap_or("no valid reference repeats");
+                let hint = if why.contains("launching before opener") {
+                    format!(
+                        "; opener is too short, include a longer --lengths entry up to {OPENER_MAX_LEN}"
+                    )
+                } else if why.contains("at or before opener") {
+                    "; opener did not hold the reference into its own pass (opener too short or longer than the engine's per-pass budget, or a router is in between)".to_string()
+                } else {
+                    String::new()
+                };
                 Err(format!(
-                    "batched prefill reference failed: {why} ({}/{} repeats valid)",
+                    "batched prefill reference failed: {why} ({}/{} repeats valid){hint}",
                     ref_ys.len(),
                     cfg.repeats
                 ))
@@ -1433,8 +1450,15 @@ where
                 let t1 = prefill_table_ttft(&prefill_table, ref_tokens).unwrap_or(0.0);
                 let min_ref = BATCHED_PREFILL_REF_MIN_FRAC * t1;
                 if ref_pass_ms < min_ref {
+                    let lo = prefill_table.first().map_or(0.0, |p| p[0]);
+                    let hi = prefill_table.last().map_or(0.0, |p| p[0]);
+                    let hint = if ref_tokens < lo || ref_tokens > hi {
+                        "put --batched-prefill-length inside the range of --lengths or raise it"
+                    } else {
+                        "opener did not hold the reference into its own pass (opener too short or longer than the engine's per-pass budget, or a router is in between)"
+                    };
                     Err(format!(
-                        "batched prefill reference pass {ref_pass_ms:.2}ms is below {min_ref:.2}ms ({BATCHED_PREFILL_REF_MIN_FRAC} * single-request {t1:.2}ms)"
+                        "batched prefill reference pass {ref_pass_ms:.2}ms is below {min_ref:.2}ms ({BATCHED_PREFILL_REF_MIN_FRAC} * single-request {t1:.2}ms); {hint}"
                     ))
                 } else {
                     let _ = writeln!(
@@ -1449,10 +1473,7 @@ where
                 Err("batched prefill reference produced no finite pass time".into())
             };
             match ref_result {
-                Err(cause) => {
-                    let reason = format!(
-                        "{cause}; put --batched-prefill-length inside the range of --lengths or raise it"
-                    );
+                Err(reason) => {
                     let _ = writeln!(log, "note: {reason}: omitted prefill_pass_ms");
                     batched_prefill_failure = Some(reason);
                 }
@@ -1565,6 +1586,21 @@ where
                             "batched prefill sweep kept {kept} of {} burst sizes (< 2 distinct totals required): {detail}",
                             batches.len()
                         ));
+                    } else if let Some(([b0, b1], _)) = fit_line(&batched_prefill) {
+                        let probe = json!({
+                            "prefill": [0.0, 0.0, 0.0],
+                            "decode": [0.0, 0.0, 0.0],
+                            "prefill_pass_ms": {"intercept_ms": b0, "ms_per_token": b1},
+                        });
+                        if let Err(err) = crate::engine::Calibration::from_value(&probe) {
+                            batched_prefill.clear();
+                            let _ = writeln!(
+                                log,
+                                "note: fitted prefill_pass_ms rejected by loader ({err}): omitted prefill_pass_ms"
+                            );
+                            batched_prefill_failure =
+                                Some(format!("fitted prefill_pass_ms rejected by loader: {err}"));
+                        }
                     }
                 }
             }
@@ -3810,6 +3846,162 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(clippy::disallowed_methods)]
+    async fn batched_prefill_wave_races_opener_against_lead_and_drains_dispatched_burst() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn read_request(stream: &mut TcpStream) {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            let header_end = loop {
+                let n = stream.read(&mut chunk).await.expect("read req");
+                if n == 0 {
+                    return;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let header_str = String::from_utf8_lossy(&buf[..header_end]);
+            let content_len: usize = header_str
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while buf.len() < header_end + content_len {
+                let n = stream.read(&mut chunk).await.expect("read body");
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+        }
+
+        let timeout = Duration::from_secs(30);
+        let client = http_client(timeout).expect("http client");
+
+        // Case (a): opener fails during lead-in -> return error immediately and send 0 burst requests.
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.expect("bind a");
+        let port_a = listener_a.local_addr().unwrap().port();
+        let seen_a = Arc::new(AtomicUsize::new(0));
+        let seen_a_srv = Arc::clone(&seen_a);
+        let (stop_a_tx, mut stop_a_rx) = oneshot::channel::<()>();
+        let srv_a = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut stop_a_rx => break,
+                    Ok((mut s, _)) = listener_a.accept() => {
+                        let seen = Arc::clone(&seen_a_srv);
+                        tokio::spawn(async move {
+                            read_request(&mut s).await;
+                            seen.fetch_add(1, AtomicOrdering::SeqCst);
+                            let _ = s.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy").await;
+                        });
+                    }
+                }
+            }
+        });
+        let cfg_a = stub_cfg(port_a, vec![32, 128], 1, 2);
+        let opener_a = chat_body(&cfg_a, unique_prompt(31, 1, 32), 1);
+        let burst_a: Vec<Value> = (0..4)
+            .map(|i| chat_body(&cfg_a, unique_prompt(31, i + 2, 32), 2))
+            .collect();
+        let err_a = stream_batched_prefill_wave(
+            &client,
+            &format!("http://127.0.0.1:{port_a}/v1/chat/completions"),
+            &opener_a,
+            &burst_a,
+            Duration::from_secs(2),
+            timeout,
+        )
+        .await
+        .expect_err("immediate opener 503 must fail wave");
+        let _ = stop_a_tx.send(());
+        let _ = srv_a.await;
+        assert!(err_a.to_string().contains("503"), "{err_a:#}");
+        assert_eq!(
+            seen_a.load(AtomicOrdering::SeqCst),
+            1,
+            "must send 0 burst requests when opener fails before lead ends"
+        );
+
+        // Case (c): opener fails AFTER burst is dispatched -> drain entire burst and return opener error.
+        let listener_c = TcpListener::bind("127.0.0.1:0").await.expect("bind c");
+        let port_c = listener_c.local_addr().unwrap().port();
+        let seen_c = Arc::new(AtomicUsize::new(0));
+        let drained_c = Arc::new(AtomicUsize::new(0));
+        let burst_arrived = Arc::new(tokio::sync::Notify::new());
+        let seen_c_srv = Arc::clone(&seen_c);
+        let drained_c_srv = Arc::clone(&drained_c);
+        let arrived_srv = Arc::clone(&burst_arrived);
+        let (stop_c_tx, mut stop_c_rx) = oneshot::channel::<()>();
+        let srv_c = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut stop_c_rx => break,
+                    Ok((mut s, _)) = listener_c.accept() => {
+                        let seen = Arc::clone(&seen_c_srv);
+                        let drained = Arc::clone(&drained_c_srv);
+                        let arrived = Arc::clone(&arrived_srv);
+                        tokio::spawn(async move {
+                            read_request(&mut s).await;
+                            let idx = seen.fetch_add(1, AtomicOrdering::SeqCst);
+                            if idx == 0 {
+                                let _ = tokio::time::timeout(Duration::from_secs(10), async {
+                                    while seen.load(AtomicOrdering::SeqCst) < 3 {
+                                        arrived.notified().await;
+                                    }
+                                }).await;
+                                let _ = s.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nlate").await;
+                            } else {
+                                if seen.load(AtomicOrdering::SeqCst) >= 3 {
+                                    arrived.notify_waiters();
+                                }
+                                let body = "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":32,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n";
+                                let hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                                let _ = s.write_all(hdr.as_bytes()).await;
+                                tokio::time::sleep(Duration::from_millis(30)).await;
+                                let _ = s.write_all(body.as_bytes()).await;
+                                let _ = s.shutdown().await;
+                                drained.fetch_add(1, AtomicOrdering::SeqCst);
+                            }
+                        });
+                    }
+                }
+            }
+        });
+        let cfg_c = stub_cfg(port_c, vec![32, 128], 1, 2);
+        let opener_c = chat_body(&cfg_c, unique_prompt(32, 1, 32), 1);
+        let burst_c: Vec<Value> = (0..2)
+            .map(|i| chat_body(&cfg_c, unique_prompt(32, i + 2, 32), 2))
+            .collect();
+        let err_c = stream_batched_prefill_wave(
+            &client,
+            &format!("http://127.0.0.1:{port_c}/v1/chat/completions"),
+            &opener_c,
+            &burst_c,
+            Duration::from_millis(5),
+            timeout,
+        )
+        .await
+        .expect_err("late opener 503 must return opener error");
+        let _ = stop_c_tx.send(());
+        let _ = srv_c.await;
+        assert!(err_c.to_string().contains("503"), "{err_c:#}");
+        assert_eq!(seen_c.load(AtomicOrdering::SeqCst), 3);
+        assert_eq!(
+            drained_c.load(AtomicOrdering::SeqCst),
+            2,
+            "dispatched burst must be drained before returning late opener error"
+        );
+    }
+
+    #[tokio::test]
     async fn no_usage_stream_warns_once_per_sweep_and_uses_requested_lengths() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = listener.local_addr().expect("addr").port();
@@ -4891,13 +5083,32 @@ mod tests {
 
     #[tokio::test]
     async fn sweep_without_batched_prefill_flags_is_byte_for_byte_unchanged() {
+        // Frozen baseline bytes captured from main 5cad76f2c5 for fixed_cfg([128, 512], 3, None), seed 7.
+        const EXPECTED_JSON: &str = r#"{
+  "prefill_table_ms": [
+    [
+      128.0,
+      128.0
+    ],
+    [
+      512.0,
+      512.0
+    ]
+  ],
+  "decode_fit_vs_utilisation_ms": {
+    "d_ms": 5.74,
+    "e_ms_per_u": 54.01,
+    "f_ms_per_u2": -25.74
+  },
+  "prefill_answer_tokens": 8
+}"#;
+        const EXPECTED_LOG: &str = "\
+prefill len=128 uncached=128 ttft_ms=128.00 repeats=3
+prefill len=512 uncached=512 ttft_ms=512.00 repeats=3
+note: no decode points: wrote default decode polynomial
+";
         let cfg = fixed_cfg(vec![128, 512], 3, None);
-        let (mut log_old, mut log_new) = (Vec::new(), Vec::new());
-        let old_fit = run_with(&cfg, 7, &mut log_old, echo_prefill, |_| async {
-            Ok(Vec::new())
-        })
-        .await
-        .expect("baseline run_with");
+        let mut log_new = Vec::new();
         let new_fit = run_with_sweeps(
             &cfg,
             7,
@@ -4910,9 +5121,9 @@ mod tests {
         .expect("run_with_sweeps without batched flag");
         assert_eq!(
             serde_json::to_string_pretty(&new_fit.json).unwrap(),
-            serde_json::to_string_pretty(&old_fit.json).unwrap()
+            EXPECTED_JSON
         );
-        assert_eq!(log_new, log_old);
+        assert_eq!(String::from_utf8(log_new).unwrap(), EXPECTED_LOG);
         assert!(new_fit.json.get("prefill_pass_ms").is_none());
         assert_eq!(new_fit.batched_prefill_failure, None);
     }
@@ -5476,11 +5687,60 @@ mod tests {
             "{text}"
         );
 
-        let mut bad_ref_log = Vec::new();
-        let bad_ref = run_with_sweeps(
-            &cfg,
+        // Opener cap at 1024 words and smallest-entry fallback when every length exceeds 1024.
+        for (lengths, want_opener_words) in [
+            (vec![128, 1024, 2048, 4096], 1024usize),
+            (vec![2048, 4096], 2048usize),
+        ] {
+            let mut cap_cfg = fixed_cfg(lengths.clone(), 1, None);
+            cap_cfg.batched_prefill_batches = Some(vec![2, 4]);
+            cap_cfg.batched_prefill_length = 512;
+            let seen_openers = Arc::new(Mutex::new(Vec::<usize>::new()));
+            let seen_openers_cb = Arc::clone(&seen_openers);
+            let _ = run_with_sweeps(
+                &cap_cfg,
+                7,
+                &mut Vec::new(),
+                echo_prefill,
+                |_| async { Ok(Vec::new()) },
+                move |opener, burst, _lead| {
+                    seen_openers_cb
+                        .lock()
+                        .unwrap()
+                        .push(prompt_word_count(&opener));
+                    let k = burst.len();
+                    async move {
+                        Ok(BatchedPrefillWave {
+                            opener_first_ms: 50.0,
+                            burst: (0..k)
+                                .map(|i| sample(5.0 + i as f64 * 0.1, 100.0, 512))
+                                .collect(),
+                        })
+                    }
+                },
+            )
+            .await
+            .expect("opener cap sweep");
+            let got = seen_openers.lock().unwrap().clone();
+            assert!(!got.is_empty());
+            for words in got {
+                assert_eq!(
+                    words, want_opener_words,
+                    "lengths={lengths:?} expected opener {want_opener_words} words, got {words}"
+                );
+            }
+        }
+
+        // Per-cause reference failure hints.
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1) ref_pass_ms < 0.25 * T1 with ref_tokens OUTSIDE prefill table range -> --batched-prefill-length hint.
+        let mut out_range_cfg = cfg.clone();
+        out_range_cfg.batched_prefill_length = 2048;
+        let out_range_ref = run_with_sweeps(
+            &out_range_cfg,
             7,
-            &mut bad_ref_log,
+            &mut Vec::new(),
             prefill_40ms,
             |_| async { Ok(Vec::new()) },
             move |_opener, burst, _lead| async move {
@@ -5489,26 +5749,84 @@ mod tests {
                 Ok(BatchedPrefillWave {
                     opener_first_ms: 60.0,
                     burst: (0..k)
-                        .map(|i| sample(10.0 + i as f64 * 0.2, 60.0 + delta, 1024))
+                        .map(|i| sample(10.0 + i as f64 * 0.2, 60.0 + delta, 2048))
                         .collect(),
                 })
             },
         )
         .await
-        .expect("failed reference still returns FitOutput");
-        assert!(bad_ref.json.get("prefill_pass_ms").is_none());
-        let dir = tempfile::tempdir().expect("tempdir");
-        let out_path = dir.path().join("bad-ref.json");
-        let err = write_fit_output(&out_path, &bad_ref, &mut Vec::new())
+        .expect("out-of-range failed reference returns FitOutput");
+        assert!(out_range_ref.json.get("prefill_pass_ms").is_none());
+        let out_path = dir.path().join("bad-ref-out-range.json");
+        let err = write_fit_output(&out_path, &out_range_ref, &mut Vec::new())
             .unwrap_err()
             .to_string();
         assert!(
-            err.contains("inside the range of --lengths")
+            err.contains("put --batched-prefill-length inside the range of --lengths or raise it")
                 && err.contains("holds no prefill_pass_ms"),
             "{err}"
         );
         Calibration::load(out_path.to_str().unwrap()).expect("fallback JSON loads");
 
+        // 2) ref_pass_ms < 0.25 * T1 with ref_tokens INSIDE prefill table range -> opener-hold hint.
+        let mut in_range_cfg = cfg.clone();
+        in_range_cfg.batched_prefill_length = 512;
+        let in_range_ref = run_with_sweeps(
+            &in_range_cfg,
+            7,
+            &mut Vec::new(),
+            prefill_40ms,
+            |_| async { Ok(Vec::new()) },
+            move |_opener, burst, _lead| async move {
+                let k = burst.len();
+                Ok(BatchedPrefillWave {
+                    opener_first_ms: 60.0,
+                    burst: (0..k)
+                        .map(|i| sample(10.0 + i as f64 * 0.2, 62.0, 512))
+                        .collect(),
+                })
+            },
+        )
+        .await
+        .expect("in-range failed reference returns FitOutput");
+        let in_err = in_range_ref
+            .batched_prefill_failure
+            .as_deref()
+            .expect("in-range ref failure");
+        assert!(
+            in_err.contains("opener did not hold the reference into its own pass")
+                && !in_err.contains("inside the range of --lengths"),
+            "{in_err}"
+        );
+
+        // 3) reference arrived at/before opener -> opener-hold hint.
+        let shared_ref = run_with_sweeps(
+            &cfg,
+            7,
+            &mut Vec::new(),
+            prefill_40ms,
+            |_| async { Ok(Vec::new()) },
+            move |_opener, burst, _lead| async move {
+                let k = burst.len();
+                Ok(BatchedPrefillWave {
+                    opener_first_ms: 60.0,
+                    burst: (0..k).map(|_| sample(10.0, 59.0, 1024)).collect(),
+                })
+            },
+        )
+        .await
+        .expect("shared reference returns FitOutput");
+        let shared_err = shared_ref
+            .batched_prefill_failure
+            .as_deref()
+            .expect("shared ref failure");
+        assert!(
+            shared_err.contains("at or before opener")
+                && shared_err.contains("opener did not hold the reference into its own pass"),
+            "{shared_err}"
+        );
+
+        // 4) minority late-launched reference -> short-opener hint naming OPENER_MAX_LEN (1024).
         let mut minority_ref_seen = 0usize;
         let minority_ref = run_with_sweeps(
             &cfg,
@@ -5540,7 +5858,54 @@ mod tests {
             .batched_prefill_failure
             .as_deref()
             .expect("minority reference sets failure");
-        assert!(min_err.contains("1/3 repeats valid"), "{min_err}");
+        assert!(
+            min_err.contains("1/3 repeats valid")
+                && min_err.contains("longer --lengths entry up to 1024")
+                && !min_err.contains("inside the range of --lengths"),
+            "{min_err}"
+        );
+
+        // Fitted intercept outside loader +-86400000 bound -> omit line, loadable fallback, non-zero exit.
+        let mut extreme_cfg = fixed_cfg(vec![128, 1024], 1, None);
+        extreme_cfg.batched_prefill_batches = Some(vec![2, 4]);
+        extreme_cfg.batched_prefill_length = 1024;
+        let extreme_fit = run_with_sweeps(
+            &extreme_cfg,
+            7,
+            &mut Vec::new(),
+            prefill_40ms,
+            |_| async { Ok(Vec::new()) },
+            move |_opener, burst, _lead| async move {
+                let k = burst.len();
+                let (pass_ms, prompts): (f64, Vec<u32>) = match k {
+                    1 => (40.0, vec![1024]),
+                    2 => (2_000.0, vec![32_768, 32_768]), // total = 65536
+                    _ => (4_000.0, vec![16_384, 16_384, 16_384, 16_385]), // total = 65537 -> intercept = -131_070_000
+                };
+                Ok(BatchedPrefillWave {
+                    opener_first_ms: 60.0,
+                    burst: prompts
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, p)| sample(10.0 + i as f64 * 0.1, 60.0 + pass_ms, p))
+                        .collect(),
+                })
+            },
+        )
+        .await
+        .expect("out-of-bounds fitted line returns FitOutput");
+        assert!(extreme_fit.json.get("prefill_pass_ms").is_none());
+        let extreme_path = dir.path().join("extreme-fit.json");
+        let extreme_err = write_fit_output(&extreme_path, &extreme_fit, &mut Vec::new())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            extreme_err.contains("prefill_pass_ms.intercept_ms")
+                && extreme_err.contains("holds no prefill_pass_ms"),
+            "{extreme_err}"
+        );
+        Calibration::load(extreme_path.to_str().unwrap())
+            .expect("fallback JSON after rejected fit still loads");
 
         let collapsed_calls = Arc::new(AtomicUsize::new(0));
         let collapsed_calls_cb = Arc::clone(&collapsed_calls);
@@ -5593,6 +5958,7 @@ mod tests {
         assert!(
             both_err.contains("decode boom")
                 && both_err.contains("batched boom")
+                && !both_err.contains("inside the range of --lengths")
                 && both_err.contains("decode_table_vs_batch_ms")
                 && both_err.contains("prefill_pass_ms"),
             "{both_err}"
