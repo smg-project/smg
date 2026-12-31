@@ -1108,32 +1108,61 @@ async fn child_port_helper_reports_early_exit_during_final_probe() -> anyhow::Re
     Ok(())
 }
 
+const FIXTURE_ACCEPT_LIMIT: Duration = Duration::from_secs(5);
+
+fn accept_within(listener: &TcpListener, limit: Duration) -> anyhow::Result<std::net::TcpStream> {
+    listener
+        .set_nonblocking(true)
+        .context("set fixture listener nonblocking")?;
+    let end = Instant::now() + limit;
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream
+                    .set_nonblocking(false)
+                    .context("restore blocking mode on fixture stream")?;
+                return Ok(stream);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                let rem = end.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    anyhow::bail!("fixture listener timed out waiting {limit:?} for connect");
+                }
+                thread::sleep(rem.min(Duration::from_millis(5)));
+            }
+            Err(e) => return Err(e).context("fixture accept"),
+        }
+    }
+}
+
 #[test]
 fn child_port_helper_whole_http_reader_and_owner_decision() -> anyhow::Result<()> {
     // (i) Split headers and body across two writes separated by > 100 ms, then EOF.
     let split_listener = TcpListener::bind("127.0.0.1:0").context("bind split listener")?;
     let split_port = split_listener.local_addr()?.port();
-    let split_server = thread::spawn(move || {
-        let (mut stream, _) = split_listener.accept().expect("accept split");
+    let split_server = thread::spawn(move || -> anyhow::Result<()> {
+        let mut stream = accept_within(&split_listener, FIXTURE_ACCEPT_LIMIT)?;
         let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
         let mut req = [0u8; 256];
         let _ = stream.read(&mut req);
         stream
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n")
-            .expect("write headers");
-        stream.flush().expect("flush headers");
+            .context("write headers")?;
+        stream.flush().context("flush headers")?;
         thread::sleep(Duration::from_millis(150));
         stream
             .write_all(br#"{"data":[{"id":"split-model"}]}"#)
-            .expect("write body");
-        stream.flush().expect("flush body");
+            .context("write body")?;
+        stream.flush().context("flush body")?;
+        Ok(())
     });
     let whole = common::http_get_whole_sync(split_port, "/v1/models", Duration::from_secs(4), 4096);
-    split_server.join().expect("split server join");
+    let split_res = split_server.join().expect("split server thread panicked");
     let body = match whole {
         common::HttpProbe::Whole(body) => body,
-        other => panic!("expected whole split response, got {other:?}"),
+        other => panic!("expected whole split response, got {other:?} (server: {split_res:?})"),
     };
+    split_res.context("split server")?;
     assert!(
         body.contains("split-model"),
         "split body must be read to EOF: {body}"
@@ -1158,9 +1187,10 @@ fn child_port_helper_whole_http_reader_and_owner_decision() -> anyhow::Result<()
     let silent_listener = TcpListener::bind("127.0.0.1:0").context("bind silent listener")?;
     let silent_port = silent_listener.local_addr()?.port();
     let (done_tx, done_rx) = mpsc::channel();
-    let silent_server = thread::spawn(move || {
-        let _accepted = silent_listener.accept();
+    let silent_server = thread::spawn(move || -> anyhow::Result<()> {
+        let _accepted = accept_within(&silent_listener, FIXTURE_ACCEPT_LIMIT)?;
         let _ = done_rx.recv_timeout(Duration::from_secs(4));
+        Ok(())
     });
     let (probe_tx, probe_rx) = mpsc::channel();
     let prober = thread::spawn(move || {
@@ -1176,15 +1206,19 @@ fn child_port_helper_whole_http_reader_and_owner_decision() -> anyhow::Result<()
         .expect("whole reader hung past bound on silent listener");
     let _ = done_tx.send(());
     let _ = prober.join();
-    let _ = silent_server.join();
+    let silent_server_res = silent_server.join().expect("silent server thread panicked");
     assert!(
-        matches!(silent_res, common::HttpProbe::Incomplete(_)),
-        "silent listener must yield Incomplete, got {silent_res:?}"
+        matches!(silent_res, common::HttpProbe::Incomplete { .. }),
+        "silent listener must yield Incomplete, got {silent_res:?} (server: {silent_server_res:?})"
     );
+    silent_server_res.context("silent server")?;
     let mut tries = 0usize;
     let unknown_err = common::ensure_port_not_ours(silent_port, "any-model", 3, || {
         tries += 1;
-        common::HttpProbe::Incomplete("silent".into())
+        common::HttpProbe::Incomplete {
+            body: String::new(),
+            reason: "silent".into(),
+        }
     })
     .expect_err("all-Incomplete probes must fail, not pass silently");
     assert_eq!(tries, 3);
@@ -1193,64 +1227,313 @@ fn child_port_helper_whole_http_reader_and_owner_decision() -> anyhow::Result<()
         "{unknown_err:#}"
     );
 
-    // (iii) Refused connection (closed port) is treated as not ours; try up to 5 fresh released
-    // ports so a concurrent process taking one port between drop and connect does not flake.
-    let mut seen = Vec::new();
-    let mut refused_port = None;
-    for _ in 0..5 {
-        let closed = TcpListener::bind("127.0.0.1:0").context("bind closed port")?;
-        let port = closed.local_addr()?.port();
-        drop(closed);
-        match common::http_get_whole_sync(port, "/v1/models", Duration::from_secs(1), 4096) {
-            common::HttpProbe::RefusedOrReset => {
-                refused_port = Some(port);
-                break;
-            }
-            other => seen.push((port, other)),
-        }
-    }
-    let closed_port = refused_port.unwrap_or_else(|| {
-        panic!("expected RefusedOrReset on at least one of 5 closed ports; saw {seen:?}")
-    });
+    // (iii) Bound, non-listening TcpSocket held through the probe refuses connections
+    // deterministically without exposing the port to another test.
+    let held = tokio::net::TcpSocket::new_v4().context("create closed TCP socket")?;
+    held.bind("127.0.0.1:0".parse()?)
+        .context("bind closed TCP socket")?;
+    let closed_port = held.local_addr().context("closed socket address")?.port();
+    assert!(
+        TcpListener::bind(("127.0.0.1", closed_port)).is_err(),
+        "held non-listening socket must prevent another listener from binding port {closed_port}"
+    );
+    let refused =
+        common::http_get_whole_sync(closed_port, "/v1/models", Duration::from_secs(1), 4096);
+    drop(held);
+    assert_eq!(
+        refused,
+        common::HttpProbe::Refused,
+        "bound non-listening socket must yield Refused"
+    );
     assert!(
         common::ensure_port_not_ours(closed_port, "any-model", 3, || {
-            common::HttpProbe::RefusedOrReset
+            common::HttpProbe::Refused
         })
         .is_ok(),
-        "refused/reset connection must count as not ours"
+        "refused connection must count as not ours"
     );
 
-    // (iv) Oversized response without EOF stops at max_bytes well before the time limit.
+    // (iv) Oversized response naming our model without EOF stops at max_bytes well before the
+    // time limit and preserves the bytes read so far so the owner check fails as Ours on try 1.
     let cap_listener = TcpListener::bind("127.0.0.1:0").context("bind cap listener")?;
     let cap_port = cap_listener.local_addr()?.port();
     let (cap_done_tx, cap_done_rx) = mpsc::channel();
-    let cap_server = thread::spawn(move || {
-        if let Ok((mut stream, _)) = cap_listener.accept() {
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
-            let mut req = [0u8; 256];
-            let _ = stream.read(&mut req);
-            let _ = stream.write_all(&vec![b'x'; 8192]);
-            let _ = stream.flush();
-            let _ = cap_done_rx.recv_timeout(Duration::from_secs(6));
-        }
+    let cap_server = thread::spawn(move || -> anyhow::Result<()> {
+        let mut stream = accept_within(&cap_listener, FIXTURE_ACCEPT_LIMIT)?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
+        let mut req = [0u8; 256];
+        let _ = stream.read(&mut req);
+        let mut payload = b"HTTP/1.1 200 OK\r\n\r\n{\"data\":[{\"id\":\"cap-model\"}]}".to_vec();
+        payload.extend(std::iter::repeat_n(b'x', 8192));
+        let _ = stream.write_all(&payload);
+        let _ = stream.flush();
+        let _ = cap_done_rx.recv_timeout(Duration::from_secs(6));
+        Ok(())
     });
     let cap_started = Instant::now();
     let cap_res = common::http_get_whole_sync(cap_port, "/v1/models", Duration::from_secs(5), 4096);
     let cap_elapsed = cap_started.elapsed();
     let _ = cap_done_tx.send(());
-    let _ = cap_server.join();
-    match cap_res {
-        common::HttpProbe::Incomplete(why) => {
+    let cap_server_res = cap_server.join().expect("cap server thread panicked");
+    match &cap_res {
+        common::HttpProbe::Incomplete { body, reason } => {
             assert!(
-                why.contains("exceeded 4096 bytes"),
-                "oversized stream must report byte cap, got: {why}"
+                reason.contains("exceeded 4096 bytes"),
+                "oversized stream must report byte cap, got: {reason}"
+            );
+            assert!(
+                body.contains("cap-model"),
+                "oversized stream must preserve bytes read up to the cap: {body:?}"
             );
         }
-        other => panic!("oversized stream must yield Incomplete, got {other:?}"),
+        other => {
+            panic!("oversized stream must yield Incomplete, got {other:?} (server: {cap_server_res:?})")
+        }
     }
+    cap_server_res.context("cap server")?;
     assert!(
         cap_elapsed < Duration::from_secs(4),
         "oversized stream must stop at byte cap well before the 5 s limit; took {cap_elapsed:?}"
+    );
+    let mut cap_ours_tries = 0usize;
+    let cap_ours_err = common::ensure_port_not_ours(cap_port, "cap-model", 3, || {
+        cap_ours_tries += 1;
+        cap_res.clone()
+    })
+    .expect_err("oversized response naming our model must fail as Ours");
+    assert_eq!(cap_ours_tries, 1, "observed model match must fail on try 1");
+    let cap_ours_msg = format!("{cap_ours_err:#}");
+    assert!(
+        cap_ours_msg.contains("partial-bind child must be killed before retry")
+            && cap_ours_msg.contains("cap-model"),
+        "{cap_ours_msg}"
+    );
+    let mut cap_other_tries = 0usize;
+    let cap_other_err = common::ensure_port_not_ours(cap_port, "other-model", 3, || {
+        cap_other_tries += 1;
+        cap_res.clone()
+    })
+    .expect_err("oversized response without our model must fail as Unknown");
+    assert_eq!(cap_other_tries, 3);
+    assert!(
+        format!("{cap_other_err:#}").contains("could not identify listener"),
+        "{cap_other_err:#}"
+    );
+
+    // (v) Post-connect TCP RST after sending our model id preserves the match as Ours.
+    // Closing while the client's GET stays unread in the receive buffer emits a real RST.
+    let reset_ours_listener =
+        TcpListener::bind("127.0.0.1:0").context("bind reset-ours listener")?;
+    let reset_ours_port = reset_ours_listener.local_addr()?.port();
+    let reset_ours_server = thread::spawn(move || -> anyhow::Result<()> {
+        let mut stream = accept_within(&reset_ours_listener, FIXTURE_ACCEPT_LIMIT)?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
+        let mut peek = [0u8; 64];
+        let n = stream.peek(&mut peek).context("peek reset-ours request")?;
+        anyhow::ensure!(n > 0, "expected unread request bytes before reset");
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\n\r\n{\"data\":[{\"id\":\"reset-model\"}]}")
+            .context("write reset-ours partial body")?;
+        stream.flush().context("flush reset-ours partial body")?;
+        thread::sleep(Duration::from_millis(30));
+        drop(stream);
+        Ok(())
+    });
+    let reset_ours_res =
+        common::http_get_whole_sync(reset_ours_port, "/v1/models", Duration::from_secs(4), 4096);
+    let reset_ours_server_res = reset_ours_server
+        .join()
+        .expect("reset-ours server thread panicked");
+    match &reset_ours_res {
+        common::HttpProbe::Incomplete { body, reason } => {
+            assert!(
+                body.contains("reset-model"),
+                "partial body before RST must keep model id: {body:?} (reason: {reason})"
+            );
+            assert!(
+                reason.contains("ConnectionReset") || reason.contains("ConnectionAborted"),
+                "fixture must deliver a real reset, not EOF or timeout: {reason}"
+            );
+        }
+        other => panic!(
+            "partial response + RST must yield Incomplete carrying body, got {other:?} (server: {reset_ours_server_res:?})"
+        ),
+    }
+    reset_ours_server_res.context("reset-ours server")?;
+    let mut ours_tries = 0usize;
+    let ours_err = common::ensure_port_not_ours(reset_ours_port, "reset-model", 3, || {
+        ours_tries += 1;
+        reset_ours_res.clone()
+    })
+    .expect_err("partial reset carrying our model id must fail as Ours");
+    assert_eq!(ours_tries, 1, "observed model match must fail immediately");
+    let ours_msg = format!("{ours_err:#}");
+    assert!(
+        ours_msg.contains("partial-bind child must be killed before retry")
+            && ours_msg.contains("reset-model"),
+        "{ours_msg}"
+    );
+
+    // (vi) Post-connect TCP RST with nothing sent yields Incomplete -> Unknown, never NotOurs.
+    let reset_empty_listener =
+        TcpListener::bind("127.0.0.1:0").context("bind reset-empty listener")?;
+    let reset_empty_port = reset_empty_listener.local_addr()?.port();
+    let reset_empty_server = thread::spawn(move || -> anyhow::Result<()> {
+        let stream = accept_within(&reset_empty_listener, FIXTURE_ACCEPT_LIMIT)?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
+        let mut peek = [0u8; 64];
+        let n = stream.peek(&mut peek).context("peek reset-empty request")?;
+        anyhow::ensure!(n > 0, "expected unread request bytes before reset");
+        drop(stream);
+        Ok(())
+    });
+    let reset_empty_res =
+        common::http_get_whole_sync(reset_empty_port, "/v1/models", Duration::from_secs(4), 4096);
+    let reset_empty_server_res = reset_empty_server
+        .join()
+        .expect("reset-empty server thread panicked");
+    match &reset_empty_res {
+        common::HttpProbe::Incomplete { body, reason } => {
+            assert!(body.is_empty(), "empty RST must have empty body: {body:?}");
+            assert!(
+                reason.contains("ConnectionReset") || reason.contains("ConnectionAborted"),
+                "fixture must deliver a real reset, not EOF or timeout: {reason}"
+            );
+        }
+        other => panic!(
+            "accept + empty RST must yield Incomplete, got {other:?} (server: {reset_empty_server_res:?})"
+        ),
+    }
+    reset_empty_server_res.context("reset-empty server")?;
+    let mut empty_tries = 0usize;
+    let empty_err = common::ensure_port_not_ours(reset_empty_port, "any-model", 3, || {
+        empty_tries += 1;
+        reset_empty_res.clone()
+    })
+    .expect_err("post-connect RST with no match must fail as Unknown, never NotOurs");
+    assert_eq!(empty_tries, 3);
+    let empty_msg = format!("{empty_err:#}");
+    assert!(
+        empty_msg.contains("could not identify listener")
+            && (empty_msg.contains("ConnectionReset") || empty_msg.contains("ConnectionAborted")),
+        "{empty_msg}"
+    );
+
+    // (vii) Partial response naming our model that then goes silent until the read timeout
+    // preserves the read bytes so the owner check fails as Ours on try 1. Retry up to 5 times if
+    // a host stall expires the 250 ms limit before the first byte arrives.
+    const MAX_SLOW_TRIES: usize = 5;
+    let mut slow_stall_reasons = Vec::new();
+    let mut slow_outcome = None;
+    for _ in 0..MAX_SLOW_TRIES {
+        let slow_listener = TcpListener::bind("127.0.0.1:0").context("bind slow listener")?;
+        let slow_port = slow_listener.local_addr()?.port();
+        let (slow_done_tx, slow_done_rx) = mpsc::channel();
+        let slow_server = thread::spawn(move || -> anyhow::Result<()> {
+            let mut stream = accept_within(&slow_listener, FIXTURE_ACCEPT_LIMIT)?;
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
+            let mut req = [0u8; 256];
+            let _ = stream.read(&mut req);
+            let _ =
+                stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n{\"data\":[{\"id\":\"slow-model\"}]}");
+            let _ = stream.flush();
+            let _ = slow_done_rx.recv_timeout(Duration::from_secs(4));
+            Ok(())
+        });
+        let (slow_probe_tx, slow_probe_rx) = mpsc::channel();
+        let slow_prober = thread::spawn(move || {
+            let _ = slow_probe_tx.send(common::http_get_whole_sync(
+                slow_port,
+                "/v1/models",
+                Duration::from_millis(250),
+                4096,
+            ));
+        });
+        let slow_res = slow_probe_rx
+            .recv_timeout(Duration::from_secs(4))
+            .expect("whole reader hung past bound on slow partial listener");
+        let _ = slow_done_tx.send(());
+        let _ = slow_prober.join();
+        let slow_server_res = slow_server.join().expect("slow server thread panicked");
+        match &slow_res {
+            common::HttpProbe::Incomplete { body, reason }
+                if body.is_empty()
+                    && (reason.contains("timed out")
+                        || reason.contains("WouldBlock")
+                        || reason.contains("TimedOut")) =>
+            {
+                slow_stall_reasons.push(reason.clone());
+                continue;
+            }
+            common::HttpProbe::Incomplete { body, reason } => {
+                assert!(
+                    body.contains("slow-model"),
+                    "timed-out partial read must preserve model id: {body:?} (reason: {reason})"
+                );
+                assert!(
+                    reason.contains("read after") || reason.contains("timed out before EOF"),
+                    "slow partial listener must end on read timeout: {reason}"
+                );
+                slow_server_res.context("slow server")?;
+                slow_outcome = Some((slow_port, slow_res));
+                break;
+            }
+            other => panic!(
+                "partial response + read timeout must yield Incomplete carrying body, got {other:?} (server: {slow_server_res:?})"
+            ),
+        }
+    }
+    let (slow_port, slow_res) = slow_outcome.unwrap_or_else(|| {
+        panic!(
+            "slow partial fixture stalled before first byte on all {MAX_SLOW_TRIES} tries: {slow_stall_reasons:?}"
+        )
+    });
+    let mut slow_ours_tries = 0usize;
+    let slow_ours_err = common::ensure_port_not_ours(slow_port, "slow-model", 3, || {
+        slow_ours_tries += 1;
+        slow_res.clone()
+    })
+    .expect_err("timed-out partial response naming our model must fail as Ours");
+    assert_eq!(
+        slow_ours_tries, 1,
+        "observed model match must fail on try 1"
+    );
+    let slow_ours_msg = format!("{slow_ours_err:#}");
+    assert!(
+        slow_ours_msg.contains("partial-bind child must be killed before retry")
+            && slow_ours_msg.contains("slow-model"),
+        "{slow_ours_msg}"
+    );
+    let mut slow_other_tries = 0usize;
+    let slow_other_err = common::ensure_port_not_ours(slow_port, "other-model", 3, || {
+        slow_other_tries += 1;
+        slow_res.clone()
+    })
+    .expect_err("timed-out partial response without our model must fail as Unknown");
+    assert_eq!(slow_other_tries, 3);
+    assert!(
+        format!("{slow_other_err:#}").contains("could not identify listener"),
+        "{slow_other_err:#}"
+    );
+
+    // (viii) accept_within bounds fixture threads when no client connects.
+    let unused_listener = TcpListener::bind("127.0.0.1:0").context("bind unused listener")?;
+    let (acc_tx, acc_rx) = mpsc::channel();
+    let acc_thread = thread::spawn(move || {
+        let _ = acc_tx.send(
+            accept_within(&unused_listener, Duration::from_millis(100))
+                .err()
+                .map(|e| format!("{e:#}")),
+        );
+    });
+    let acc_err = acc_rx
+        .recv_timeout(Duration::from_secs(4))
+        .expect("accept_within hung past bound when no client connected")
+        .expect("accept_within must return Err when no client connects");
+    acc_thread.join().expect("unused accept thread panicked");
+    assert!(
+        acc_err.contains("timed out waiting"),
+        "accept_within must explain timeout: {acc_err}"
     );
     Ok(())
 }

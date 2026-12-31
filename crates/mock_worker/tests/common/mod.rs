@@ -262,11 +262,11 @@ fn check_attempt(
     Ok(false)
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HttpProbe {
     Whole(String),
-    RefusedOrReset,
-    Incomplete(String),
+    Refused,
+    Incomplete { body: String, reason: String },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -277,57 +277,49 @@ pub enum PortOwner {
 }
 
 /// Reads an HTTP response to EOF (up to `max_bytes`) within one overall `limit`.
+/// Only a refused connect returns `HttpProbe::Refused`; any post-connect reset or I/O error
+/// returns `HttpProbe::Incomplete` carrying whatever bytes were already read.
 pub fn http_get_whole_sync(port: u16, path: &str, limit: Duration, max_bytes: usize) -> HttpProbe {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let end = Instant::now() + limit;
     let mut stream = match TcpStream::connect_timeout(&addr, limit) {
         Ok(s) => s,
-        Err(e)
-            if matches!(
-                e.kind(),
-                ErrorKind::ConnectionRefused
-                    | ErrorKind::ConnectionReset
-                    | ErrorKind::ConnectionAborted
-            ) =>
-        {
-            return HttpProbe::RefusedOrReset;
+        Err(e) if e.kind() == ErrorKind::ConnectionRefused => return HttpProbe::Refused,
+        Err(e) => {
+            return HttpProbe::Incomplete {
+                body: String::new(),
+                reason: format!("connect ({:?}): {e}", e.kind()),
+            };
         }
-        Err(e) => return HttpProbe::Incomplete(format!("connect: {e}")),
     };
     let rem = end.saturating_duration_since(Instant::now());
     if rem.is_zero() {
-        return HttpProbe::Incomplete("timed out after connect".into());
+        return HttpProbe::Incomplete {
+            body: String::new(),
+            reason: "timed out after connect".into(),
+        };
     }
     let _ = stream.set_write_timeout(Some(rem));
     let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
     if let Err(e) = stream.write_all(req.as_bytes()) {
-        return if matches!(
-            e.kind(),
-            ErrorKind::ConnectionReset | ErrorKind::BrokenPipe | ErrorKind::ConnectionAborted
-        ) {
-            HttpProbe::RefusedOrReset
-        } else {
-            HttpProbe::Incomplete(format!("write: {e}"))
+        return HttpProbe::Incomplete {
+            body: String::new(),
+            reason: format!("write ({:?}): {e}", e.kind()),
         };
     }
     let mut body = Vec::new();
     let mut chunk = [0u8; 512];
-    loop {
+    let reason = loop {
         let rem = end.saturating_duration_since(Instant::now());
         if rem.is_zero() {
-            return HttpProbe::Incomplete(format!(
-                "timed out before EOF after {} byte(s)",
-                body.len()
-            ));
+            break format!("timed out before EOF after {} byte(s)", body.len());
         }
-        let _ = stream.set_read_timeout(Some(rem));
+        let _ = stream.set_read_timeout(Some(rem.max(Duration::from_micros(1))));
         match stream.read(&mut chunk) {
             Ok(0) => return HttpProbe::Whole(String::from_utf8_lossy(&body).into_owned()),
             Ok(n) => {
                 if body.len() + n > max_bytes {
-                    return HttpProbe::Incomplete(format!(
-                        "response exceeded {max_bytes} bytes without EOF"
-                    ));
+                    break format!("response exceeded {max_bytes} bytes without EOF");
                 }
                 body.extend_from_slice(&chunk[..n]);
             }
@@ -338,12 +330,16 @@ pub fn http_get_whole_sync(port: u16, path: &str, limit: Duration, max_bytes: us
                     ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
                 ) =>
             {
-                return HttpProbe::RefusedOrReset;
+                break format!("reset after {} byte(s) ({:?}): {e}", body.len(), e.kind());
             }
             Err(e) => {
-                return HttpProbe::Incomplete(format!("read after {} byte(s): {e}", body.len()));
+                break format!("read after {} byte(s) ({:?}): {e}", body.len(), e.kind());
             }
         }
+    };
+    HttpProbe::Incomplete {
+        body: String::from_utf8_lossy(&body).into_owned(),
+        reason,
     }
 }
 
@@ -356,8 +352,11 @@ pub fn classify_port_owner(
     for _ in 0..max_tries {
         match probe() {
             HttpProbe::Whole(body) if body.contains(needle) => return PortOwner::Ours(body),
-            HttpProbe::Whole(_) | HttpProbe::RefusedOrReset => return PortOwner::NotOurs,
-            HttpProbe::Incomplete(why) => last_incomplete = why,
+            HttpProbe::Whole(_) | HttpProbe::Refused => return PortOwner::NotOurs,
+            HttpProbe::Incomplete { body, .. } if body.contains(needle) => {
+                return PortOwner::Ours(body);
+            }
+            HttpProbe::Incomplete { reason, .. } => last_incomplete = reason,
         }
     }
     PortOwner::Unknown(last_incomplete)
