@@ -627,6 +627,52 @@ fn next_incarnation(previous: u64) -> u64 {
         .unwrap_or_else(|| previous.wrapping_add(1).max(1))
 }
 
+#[cfg(test)]
+#[derive(Default)]
+struct ReapTest {
+    scans: AtomicU64,
+    on_send: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    on_scan: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+#[cfg(test)]
+fn run_reap_hook(slot: &Mutex<Option<Box<dyn FnOnce() + Send>>>) {
+    if let Some(hook) = slot.lock().unwrap_or_else(|p| p.into_inner()).take() {
+        hook();
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static REAP_IN_SCAN: std::cell::RefCell<Option<Box<dyn FnOnce() + Send>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+struct InScanHook;
+
+#[cfg(test)]
+impl InScanHook {
+    fn arm(slot: &Mutex<Option<Box<dyn FnOnce() + Send>>>) -> Self {
+        let hook = slot.lock().unwrap_or_else(|p| p.into_inner()).take();
+        REAP_IN_SCAN.with(|cell| *cell.borrow_mut() = hook);
+        Self
+    }
+
+    fn fire() {
+        if let Some(hook) = REAP_IN_SCAN.with(|cell| cell.borrow_mut().take()) {
+            hook();
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for InScanHook {
+    fn drop(&mut self) {
+        REAP_IN_SCAN.with(|cell| *cell.borrow_mut() = None);
+    }
+}
+
 struct EngineShared {
     snapshot: RwLock<PublishedLoad>,
     kv_tx: broadcast::Sender<Published>,
@@ -650,8 +696,11 @@ struct EngineShared {
     output_clock: Instant,
     last_output_ms: AtomicU64,
     in_flight: AtomicUsize,
+    reap_pending: AtomicBool,
     #[cfg(test)]
     abort_mirror_wait: AtomicBool,
+    #[cfg(test)]
+    reap_test: ReapTest,
 }
 
 impl EngineShared {
@@ -685,8 +734,11 @@ impl EngineShared {
             output_clock: Instant::now(),
             last_output_ms: AtomicU64::new(0),
             in_flight: AtomicUsize::new(0),
+            reap_pending: AtomicBool::new(false),
             #[cfg(test)]
             abort_mirror_wait: AtomicBool::new(false),
+            #[cfg(test)]
+            reap_test: ReapTest::default(),
         }
     }
 
@@ -872,6 +924,7 @@ pub(crate) enum Place {
 enum EngineMsg {
     Request(NewRequest, Option<Vec<u32>>, Option<String>),
     Abort(String),
+    ReapClosed,
     Reset,
     ResetPrefixCache {
         reset_running_requests: bool,
@@ -1207,6 +1260,20 @@ impl Engine {
             key_token_ids,
             normalize_salt(cache_salt),
         ));
+    }
+
+    pub(crate) fn reap_closed(&self) {
+        // Receivers close before this call, so a pending message scans after them.
+        if !self.shared.reap_pending.swap(true, Ordering::AcqRel) {
+            #[cfg(test)]
+            run_reap_hook(&self.shared.reap_test.on_send);
+            let _ = self.tx.send(EngineMsg::ReapClosed);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_on_reap_send(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.shared.reap_test.on_send.lock().unwrap() = Some(Box::new(hook));
     }
 
     pub(crate) fn abort(&self, request_id: String) {
@@ -2142,8 +2209,18 @@ fn handle_msg(
             );
             shared.in_flight.store(state.in_flight(), Ordering::Relaxed);
         }
-        EngineMsg::Abort(request_id) => {
-            let aborted = state.abort_request(&request_id, params);
+        msg @ (EngineMsg::Abort(_) | EngineMsg::ReapClosed) => {
+            let aborted = if let EngineMsg::Abort(request_id) = msg {
+                state.abort_request(&request_id, params)
+            } else {
+                shared.reap_pending.swap(false, Ordering::AcqRel);
+                #[cfg(test)]
+                let _scan_hook = {
+                    shared.reap_test.scans.fetch_add(1, Ordering::Relaxed);
+                    InScanHook::arm(&shared.reap_test.on_scan)
+                };
+                state.reap_closed(params)
+            };
             if !aborted.inserted.is_empty() {
                 #[cfg(test)]
                 shared.abort_mirror_wait.store(true, Ordering::Release);
@@ -2157,7 +2234,7 @@ fn handle_msg(
             }
             let (replay_batch, evicted, replay_guard) =
                 stage_kv_batch(shared, aborted.batch, params.kv_replay_capacity);
-            if !aborted.sends.is_empty() {
+            if aborted.freed > 0 {
                 shared.in_flight.store(state.in_flight(), Ordering::Relaxed);
                 shared.publish(state, state.snapshot(params));
             }
@@ -2530,6 +2607,7 @@ struct CompletedBlock {
 }
 
 struct AbortOutcome {
+    freed: usize,
     sends: Vec<(mpsc::UnboundedSender<GenEvent>, GenEvent)>,
     batch: Option<common::KvEventBatch>,
     inserted: Vec<(u64, u8)>,
@@ -2675,6 +2753,7 @@ impl SchedulerState {
         let key = fnv_hash_str(request_id);
         let Some(held) = self.held_ids.remove(&key) else {
             return AbortOutcome {
+                freed: 0,
                 sends: Vec::new(),
                 batch: None,
                 inserted: Vec::new(),
@@ -2722,7 +2801,7 @@ impl SchedulerState {
         if gone.len() < held {
             self.held_ids.insert(key, held - gone.len());
         }
-        let sends = gone
+        let sends: Vec<_> = gone
             .into_iter()
             .map(
                 |(events, prompt_tokens, completion_tokens, cached_tokens)| {
@@ -2742,9 +2821,43 @@ impl SchedulerState {
         let batch = self.build_kv_batch(kv, p);
         let inserted = self.reconcile_inserted(inserted, p);
         AbortOutcome {
+            freed: sends.len(),
             sends,
             batch,
             inserted,
+        }
+    }
+
+    fn reap_closed(&mut self, p: &EngineParams) -> AbortOutcome {
+        let (mut freed, mut kv, mut inserted) = (0usize, Vec::new(), Vec::new());
+        let mut running = std::mem::take(&mut self.running);
+        running.retain(|r| {
+            if !r.events.is_closed() {
+                return true;
+            }
+            self.cache_mamba_on_free(r, &mut kv, &mut inserted, p);
+            self.release(r, p);
+            Self::forget(&mut self.held_ids, &r.request_id);
+            freed += 1;
+            false
+        });
+        self.running = running;
+        let held_ids = &mut self.held_ids;
+        self.waiting.retain(|w| {
+            if !w.req.events.is_closed() {
+                return true;
+            }
+            Self::forget(held_ids, &w.req.request_id);
+            freed += 1;
+            false
+        });
+        #[cfg(test)]
+        InScanHook::fire();
+        AbortOutcome {
+            freed,
+            sends: Vec::new(),
+            batch: self.build_kv_batch(kv, p),
+            inserted: self.reconcile_inserted(inserted, p),
         }
     }
 
@@ -5360,6 +5473,132 @@ mod tests {
         }
         assert!(st.is_idle());
         assert!(st.held_ids.is_empty(), "nothing is counted at idle");
+    }
+
+    #[test]
+    fn reap_closed_keeps_held_ids_in_sync_and_caches_mamba_on_free() {
+        let p = EngineParams {
+            block_size: 4,
+            max_running: 2,
+            kv_capacity_tokens: 64,
+            kv_cache_groups: vec![
+                KvCacheGroup::full_attention(),
+                KvCacheGroup {
+                    kind: "mamba".into(),
+                    sliding_window: 0,
+                },
+            ],
+            ..EngineParams::default()
+        };
+        let (mut st, mut rxs) = (SchedulerState::new(), Vec::new());
+        for (id, choice) in [("pair", 0), ("solo-r", 0), ("pair", 1), ("solo-w", 0)] {
+            let (mut r, rx) = req(id, vec![7; 4], 8);
+            r.choice = choice;
+            st.enqueue(r, &p);
+            rxs.push((id, choice, rx));
+        }
+        (0..5).for_each(|_| {
+            st.step(&p);
+        });
+        assert_eq!((st.running.len(), st.waiting.len()), (2, 2));
+        rxs.retain(|(id, c, _)| (*id, *c) == ("pair", 1));
+        let out = st.reap_closed(&p);
+        assert!(
+            out.freed == 3
+                && out.sends.is_empty()
+                && out.batch.is_some()
+                && !out.inserted.is_empty()
+        );
+        assert_eq!(st.held_ids.values().sum::<usize>(), st.in_flight());
+        assert_eq!(st.held_ids.get(&fnv_hash_str("pair")), Some(&1));
+        assert!(
+            !st.held_ids.contains_key(&fnv_hash_str("solo-r"))
+                && !st.held_ids.contains_key(&fnv_hash_str("solo-w"))
+        );
+        ABORT_ENTRIES_READ.set(0);
+        assert!(st.abort("solo-r", &p).is_empty() && ABORT_ENTRIES_READ.get() == 0);
+        assert_eq!(st.abort("pair", &p).len(), 1);
+        assert!(st.is_idle() && st.held_ids.is_empty());
+        let empty = st.reap_closed(&p);
+        assert!(empty.freed == 0 && empty.batch.is_none() && empty.inserted.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reap_closed_coalesces_burst_re_scans_mid_scan_drop_and_skips_no_op_publish() {
+        let engine = linear_engine(1e9, 10.0);
+        let fence = || async {
+            let n = engine.fault_status().restarts;
+            engine.restart_publisher().await;
+            assert!(engine.fault_status().restarts > n);
+        };
+        let mut rxs: Vec<_> = (0..32)
+            .map(|i| submit_with(&engine, &format!("b-{i}"), vec![1; 16], 4096))
+            .collect();
+        for rx in &mut rxs {
+            assert!(matches!(recv_event(rx).await, GenEvent::Token { .. }));
+        }
+        engine.pause();
+        fence().await;
+        assert_eq!(engine.load().num_running_reqs, 32);
+        let scans = || engine.shared.reap_test.scans.load(Ordering::Relaxed);
+        let s0 = scans();
+        for rx in rxs {
+            drop(rx);
+            engine.reap_closed();
+        }
+        fence().await;
+        let l = engine.load();
+        assert_eq!(
+            (
+                l.num_running_reqs,
+                l.num_waiting_reqs,
+                l.num_used_tokens,
+                scans() - s0
+            ),
+            (0, 0, 0, 1)
+        );
+
+        engine.resume();
+        let (mut rx1, mut rx2) = (
+            submit_with(&engine, "m-1", vec![2; 16], 4096),
+            submit_with(&engine, "m-2", vec![3; 16], 4096),
+        );
+        assert!(matches!(recv_event(&mut rx1).await, GenEvent::Token { .. }));
+        assert!(matches!(recv_event(&mut rx2).await, GenEvent::Token { .. }));
+        assert!(matches!(recv_event(&mut rx1).await, GenEvent::Token { .. }));
+        engine.pause();
+        fence().await;
+        let saw_clear = Arc::new(AtomicBool::new(false));
+        let saw = Arc::clone(&saw_clear);
+        let e2 = engine.clone();
+        *engine.shared.reap_test.on_scan.lock().unwrap() = Some(Box::new(move || {
+            saw.store(
+                !e2.shared.reap_pending.load(Ordering::Acquire),
+                Ordering::Release,
+            );
+            drop(rx2);
+            e2.reap_closed();
+        }));
+        drop(rx1);
+        engine.reap_closed();
+        fence().await;
+        assert!(
+            saw_clear.load(Ordering::Acquire),
+            "reap_pending must clear before scan"
+        );
+        assert_eq!((engine.load().num_running_reqs, scans() - s0), (0, 3));
+
+        let before = engine.load();
+        assert!(before.gen_throughput > 0.0);
+        engine.reap_closed();
+        fence().await;
+        assert_same_gen_tp(before.gen_throughput, engine.load().gen_throughput);
+        let _open = submit_with(&engine, "open-w", vec![4; 16], 4);
+        fence().await;
+        assert_eq!(engine.load().num_waiting_reqs, 0);
+        engine.reap_closed();
+        fence().await;
+        assert_eq!((engine.load().num_waiting_reqs, engine.in_flight()), (0, 1));
     }
 
     #[test]

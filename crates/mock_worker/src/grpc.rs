@@ -1073,9 +1073,13 @@ impl MockScheduler {
         );
         let (share, from_engine) =
             submit_choice(rank, input.request_id, input.prompt_ids, key_ids, 0, 0);
-        let frames = generate_stream(from_engine, share, false, None, 0);
+        let frames = EngineStream::new(
+            generate_stream(from_engine, share, false, None, 0),
+            placed,
+            rank.engine.clone(),
+            1,
+        );
         let stream = frames.map(move |item| {
-            let _placed = &placed;
             item.map(|frame| match frame {
                 Frame::Complete(mut complete) => {
                     if finish_error {
@@ -1316,34 +1320,16 @@ impl MockScheduler {
                     streams.push_back(frames);
                 }
             }
-            let stream = stream::unfold(
-                (
-                    FanOut {
-                        relays,
-                        streams,
-                        current,
-                    },
-                    false,
-                ),
-                |(mut rest, cut)| async move {
-                    // Read before the next choice is polled: polling it would
-                    // run that choice to its own cut, counted once more.
-                    if cut {
-                        return None;
-                    }
-                    let item = rest.next().await?;
-                    let cut = match &item {
-                        Err(_) => true,
-                        Ok(Frame::Complete(complete)) => complete.finish_reason == "error",
-                        Ok(_) => false,
-                    };
-                    Some((item, (rest, cut)))
+            let stream = EngineStream::new(
+                FanOut {
+                    relays,
+                    streams,
+                    current,
                 },
-            )
-            .map(move |item| {
-                let _placed = &placed;
-                item
-            });
+                placed,
+                rank.engine.clone(),
+                choices,
+            );
             return Ok(in_flight.until_done(stream));
         }
 
@@ -1796,6 +1782,75 @@ impl ChoiceRelay {
                     return;
                 }
                 Poll::Pending => return,
+            }
+        }
+    }
+}
+
+struct ReapGuard(Option<Engine>);
+
+impl Drop for ReapGuard {
+    fn drop(&mut self) {
+        if let Some(engine) = self.0.take() {
+            engine.reap_closed();
+        }
+    }
+}
+
+/// Drops fields in order: `inner` closes receivers and settles `PrefillShare`, `_placed` clears
+/// `rank.in_flight`, and `reap` wakes the engine last.
+struct LiveStream<S> {
+    inner: S,
+    _placed: Placed,
+    reap: ReapGuard,
+}
+
+struct EngineStream<S> {
+    live: Option<LiveStream<S>>,
+    choices_left: u32,
+}
+
+impl<S> EngineStream<S> {
+    fn new(inner: S, placed: Placed, engine: Engine, choices: u32) -> Self {
+        let live = LiveStream {
+            inner,
+            _placed: placed,
+            reap: ReapGuard(Some(engine)),
+        };
+        Self {
+            live: Some(live),
+            choices_left: choices,
+        }
+    }
+}
+
+impl<S: Stream<Item = Result<Frame, Status>> + Unpin> Stream for EngineStream<S> {
+    type Item = Result<Frame, Status>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = &mut *self;
+        let Some(live) = this.live.as_mut() else {
+            return Poll::Ready(None);
+        };
+        match live.inner.poll_next_unpin(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(None) => {
+                this.live = None;
+                Poll::Ready(None)
+            }
+            Poll::Ready(Some(item)) => {
+                match &item {
+                    Err(_) => this.live = None,
+                    Ok(Frame::Complete(c)) if c.finish_reason == "error" => this.live = None,
+                    Ok(Frame::Complete(_)) => {
+                        this.choices_left = this.choices_left.saturating_sub(1);
+                        if this.choices_left == 0 {
+                            live.reap.0 = None;
+                        }
+                    }
+                    Ok(Frame::Chunk(_)) => {}
+                }
+                Poll::Ready(Some(item))
             }
         }
     }
@@ -4118,6 +4173,437 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(11)).await;
         let after = rank1_tp().await;
         assert_eq!(after.to_bits(), before.to_bits(), "{before} -> {after}");
+    }
+
+    async fn fence(e: &Engine) {
+        let n = e.fault_status().restarts;
+        e.restart_publisher().await;
+        assert!(e.fault_status().restarts > n);
+    }
+
+    async fn pause(e: &Engine) {
+        e.pause();
+        fence(e).await;
+    }
+
+    fn triple(e: &Engine) -> (i32, i32, i32) {
+        let s = e.load();
+        (s.num_running_reqs, s.num_waiting_reqs, s.num_used_tokens)
+    }
+
+    async fn open_ts(
+        svc: &MockScheduler,
+        id: &str,
+        max_new: u32,
+        n: u32,
+        stream: bool,
+    ) -> Pin<Box<dyn Stream<Item = Result<ts::GenerateResponse, Status>> + Send>> {
+        let mut req = generate_request(id, None, max_new);
+        req.stream = stream;
+        req.sampling_params.as_mut().unwrap().n = n;
+        let res = TokenSpeedScheduler::generate(svc, Request::new(req)).await;
+        res.unwrap().into_inner()
+    }
+
+    async fn abort_ts(svc: &MockScheduler, id: &str) {
+        let req = ts::AbortRequest {
+            request_id: id.into(),
+            ..Default::default()
+        };
+        TokenSpeedScheduler::abort(svc, Request::new(req))
+            .await
+            .unwrap();
+    }
+
+    async fn finish_reason_of(
+        mut s: Pin<Box<dyn Stream<Item = Result<ts::GenerateResponse, Status>> + Send>>,
+    ) -> String {
+        let mut reason = None;
+        while let Some(f) = s.next().await {
+            if let Some(ts::generate_response::Response::Complete(c)) = f.unwrap().response {
+                reason = Some(c.finish_reason);
+            }
+        }
+        reason.expect("Complete")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drop_order_waiting_fanned_out_and_prefill_streams_release_paused_engine() {
+        use std::sync::atomic::AtomicBool;
+        let (svc, _s) = scheduler_with_ranks(1, 65_430);
+        let r = &svc.ranks[0];
+        let (tx, rx) = mpsc::unbounded_channel();
+        r.prefill_pending.fetch_add(8, Ordering::Relaxed);
+        let share = PrefillShare(Some((Arc::clone(&r.prefill_pending), 8)));
+        let inner = generate_stream(rx, share, true, None, 0);
+        let g = EngineStream::new(inner, svc.hold(0), r.engine.clone(), 1);
+        let seen = Arc::new(AtomicBool::new(false));
+        let (sh, ph, ih) = (
+            Arc::clone(&seen),
+            Arc::clone(&r.prefill_pending),
+            Arc::clone(&r.in_flight),
+        );
+        r.engine.set_on_reap_send(move || {
+            assert!(tx.is_closed() && ph.load(Ordering::Relaxed) == 0);
+            assert_eq!(ih.load(Ordering::Relaxed), 0);
+            sh.store(true, Ordering::Release);
+        });
+        drop(g);
+        assert!(seen.load(Ordering::Acquire));
+
+        let mut cfg1 = Config {
+            realistic: true,
+            ..Default::default()
+        };
+        cfg1.engine.max_running = 1;
+        cfg1.engine.timing = engine::TimingModel::linear();
+        let (svc1, _s1) = MockScheduler::for_tests(cfg1, 65_435);
+        let e = &svc1.ranks[0].engine;
+        let mut blk = open_ts(&svc1, "blk", 4096, 1, true).await;
+        assert!(blk.next().await.unwrap().is_ok());
+        pause(e).await;
+        while futures::poll!(blk.next()).is_ready() {}
+        let waiter = open_ts(&svc1, "wait-drop", 4, 1, false).await;
+        fence(e).await;
+        e.resume();
+        assert!(blk.next().await.unwrap().is_ok());
+        pause(e).await;
+        let l = e.load();
+        assert!(l.num_running_reqs == 1 && l.num_waiting_reqs == 1);
+        assert!(l.num_waiting_uncached_tokens > 0);
+        drop(waiter);
+        fence(e).await;
+        let l = e.load();
+        assert_eq!((l.num_running_reqs, l.num_waiting_reqs), (1, 0));
+        assert_eq!(l.num_waiting_uncached_tokens, 0);
+        let recs = engine::records_since(0, usize::MAX);
+        assert!(!recs.iter().any(|rec| rec.request_id == "wait-drop"));
+        while futures::poll!(blk.next()).is_ready() {}
+        let waiter2 = open_ts(&svc1, "wait-keep", 2, 1, false).await;
+        fence(e).await;
+        e.resume();
+        assert!(blk.next().await.unwrap().is_ok());
+        pause(e).await;
+        drop(blk);
+        fence(e).await;
+        assert_eq!(triple(e), (0, 1, 0));
+        e.resume();
+        assert_eq!(finish_reason_of(waiter2).await, "length");
+
+        let mut mid = open_ts(&svc1, "fan-mid", 16, 2, true).await;
+        while !matches!(mid.next().await.unwrap().unwrap().response, Some(ts::generate_response::Response::Complete(c)) if c.index == 0)
+        {
+        }
+        pause(e).await;
+        assert_eq!(e.in_flight(), 1);
+        drop(mid);
+        fence(e).await;
+        assert_eq!((triple(e), e.in_flight()), ((0, 0, 0), 0));
+
+        let mut pcfg = Config {
+            realistic: true,
+            role: Some(Role::Prefill),
+            prefill_engine: true,
+            ..Default::default()
+        };
+        pcfg.engine.timing = engine::TimingModel::linear();
+        let (psvc, _ps) = MockScheduler::for_tests(pcfg, 65_438);
+        let pr = &psvc.ranks[0];
+        pause(&pr.engine).await;
+        let mut preq = generate_request("prefill-drop", None, 4);
+        preq.kv_bootstrap_info = Some(ts::KvBootstrapInfo {
+            bootstrap_host: "127.0.0.1".into(),
+            bootstrap_port: 8998,
+            bootstrap_room: 1,
+        });
+        let ps = TokenSpeedScheduler::generate(&psvc, Request::new(preq))
+            .await
+            .unwrap()
+            .into_inner();
+        fence(&pr.engine).await;
+        assert_eq!(pr.engine.in_flight(), 1);
+        drop(ps);
+        fence(&pr.engine).await;
+        assert_eq!(pr.engine.in_flight(), 0);
+        assert_eq!(pr.prefill_pending.load(Ordering::Relaxed), 0);
+        assert_eq!(pr.in_flight.load(Ordering::Relaxed), 0);
+        pr.engine.resume();
+        fence(&pr.engine).await;
+        let recs = engine::records_since(0, usize::MAX);
+        assert!(!recs.iter().any(|rec| rec.request_id == "prefill-drop"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_cut_releases_paused_engine_before_stream_is_dropped() {
+        for (port, finish_error, n) in [(65_439, false, 1u32), (65_440, true, 2u32)] {
+            let (svc, _s) = scheduler_with_ranks(1, port);
+            let e = &svc.ranks[0].engine;
+            e.fault_fail(Some(RequestFault {
+                status: 503,
+                stall: Duration::ZERO,
+                after_tokens: Some(0),
+                finish_error,
+                scope: FaultScope::Requests(1),
+            }));
+            let mut cut = open_ts(&svc, "cut-req", 4096, n, true).await;
+            let probe = open_ts(&svc, "probe", 1, 1, false).await;
+            assert_eq!(finish_reason_of(probe).await, "length");
+            pause(e).await;
+            assert_eq!(e.load().num_running_reqs, n as i32);
+            let first = cut.next().await.unwrap();
+            if finish_error {
+                assert!(
+                    matches!(first.unwrap().response, Some(ts::generate_response::Response::Complete(c)) if c.finish_reason == "error")
+                );
+            } else {
+                assert_eq!(first.unwrap_err().code(), Code::Unavailable);
+            }
+            fence(e).await;
+            assert_eq!(triple(e), (0, 0, 0));
+            assert_eq!(e.fault_status().cut_total, 1);
+            assert_eq!(svc.ops.status()["aborts"]["count"], 0);
+            assert!(cut.next().await.is_none());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropped_stream_leaves_same_id_live_stream_running_and_abortable() {
+        let (svc, _s) = scheduler_with_ranks(1, 65_441);
+        let e = &svc.ranks[0].engine;
+        let mut s1 = open_ts(&svc, "dup", 4096, 1, true).await;
+        let mut s2 = open_ts(&svc, "dup", 16, 1, true).await;
+        assert!(s1.next().await.unwrap().is_ok() && s2.next().await.unwrap().is_ok());
+        pause(e).await;
+        assert_eq!(e.load().num_running_reqs, 2);
+        drop(s1);
+        fence(e).await;
+        assert!(matches!(triple(e), (1, 0, u) if u > 0));
+        e.resume();
+        assert_eq!(finish_reason_of(s2).await, "length");
+
+        let mut a1 = open_ts(&svc, "dup-ab", 4096, 1, true).await;
+        let mut a2 = open_ts(&svc, "dup-ab", 4096, 1, true).await;
+        assert!(a1.next().await.unwrap().is_ok() && a2.next().await.unwrap().is_ok());
+        pause(e).await;
+        drop(a1);
+        fence(e).await;
+        assert_eq!(e.load().num_running_reqs, 1);
+        abort_ts(&svc, "dup-ab").await;
+        fence(e).await;
+        assert_eq!(triple(e), (0, 0, 0));
+        assert_eq!(finish_reason_of(a2).await, "abort");
+        assert_eq!(svc.ops.status()["aborts"]["count"], 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drop_and_reused_id_new_request_in_either_order_keeps_new_request_alive() {
+        let (svc, _s) = scheduler_with_ranks(1, 65_442);
+        let e = &svc.ranks[0].engine;
+        for drop_first in [true, false] {
+            let id = if drop_first { "reuse-a" } else { "reuse-b" };
+            let mut old = open_ts(&svc, id, 4096, 1, true).await;
+            assert!(old.next().await.unwrap().is_ok());
+            pause(e).await;
+            let new_s = if drop_first {
+                drop(old);
+                fence(e).await;
+                assert_eq!(triple(e), (0, 0, 0));
+                let s = open_ts(&svc, id, 2, 1, false).await;
+                fence(e).await;
+                s
+            } else {
+                let s = open_ts(&svc, id, 2, 1, false).await;
+                fence(e).await;
+                assert_eq!(e.in_flight(), 2);
+                drop(old);
+                fence(e).await;
+                assert_eq!(triple(e), (0, 1, 0));
+                s
+            };
+            assert_eq!(e.in_flight(), 1);
+            e.resume();
+            assert_eq!(finish_reason_of(new_s).await, "length");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn normal_completion_disarms_guard_and_explicit_abort_interactions_are_harmless() {
+        let (svc, _s) = scheduler_with_ranks(1, 65_443);
+        let e = &svc.ranks[0].engine;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        e.submit(NewRequest {
+            request_id: "canary".into(),
+            prompt_token_ids: vec![1; 16],
+            max_new: 4096,
+            choice: 0,
+            events: tx,
+        });
+        let mut done = open_ts(&svc, "done-ok", 1, 1, false).await;
+        assert!(
+            matches!(done.next().await.unwrap().unwrap().response, Some(ts::generate_response::Response::Complete(c)) if c.finish_reason == "length")
+        );
+        assert!(rx.recv().await.is_some() && rx.recv().await.is_some());
+        pause(e).await;
+        drop(rx);
+        drop(done);
+        fence(e).await;
+        assert_eq!(e.load().num_running_reqs, 1);
+        e.reap_closed();
+        fence(e).await;
+        assert_eq!(triple(e), (0, 0, 0));
+
+        e.resume();
+        for drop_first in [true, false] {
+            let id = if drop_first { "ord-d" } else { "ord-a" };
+            let mut s = open_ts(&svc, id, 4096, 1, true).await;
+            assert!(s.next().await.unwrap().is_ok());
+            pause(e).await;
+            let tp = e.load().gen_throughput;
+            let aborts = svc.ops.status()["aborts"]["count"].as_u64().unwrap();
+            if drop_first {
+                drop(s);
+                fence(e).await;
+                assert_eq!(triple(e), (0, 0, 0));
+                abort_ts(&svc, id).await;
+            } else {
+                abort_ts(&svc, id).await;
+                fence(e).await;
+                assert_eq!(triple(e), (0, 0, 0));
+                drop(s);
+            }
+            fence(e).await;
+            assert_eq!(e.load().gen_throughput.to_bits(), tp.to_bits());
+            assert_eq!(svc.ops.status()["aborts"]["count"], aborts + 1);
+            e.resume();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn engine_stream_releases_placement_and_fuses_on_eof() {
+        struct PanicAfterEof(bool);
+        impl Stream for PanicAfterEof {
+            type Item = Result<Frame, Status>;
+            fn poll_next(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<Option<Self::Item>> {
+                assert!(!self.0, "inner stream polled after EOF");
+                self.0 = true;
+                Poll::Ready(None)
+            }
+        }
+
+        let (svc, _s) = scheduler_with_ranks(1, 65_445);
+        let r = &svc.ranks[0];
+        let mut s = open_ts(&svc, "eof-hold", 1, 1, false).await;
+        assert_eq!(r.in_flight.load(Ordering::Relaxed), 1);
+        assert!(s.next().await.unwrap().is_ok());
+        assert!(s.next().await.is_none());
+        assert_eq!(r.in_flight.load(Ordering::Relaxed), 0);
+        assert_eq!(triple(&r.engine), (0, 0, 0));
+        drop(s);
+
+        let mut fused = EngineStream::new(PanicAfterEof(false), svc.hold(0), r.engine.clone(), 1);
+        assert_eq!(r.in_flight.load(Ordering::Relaxed), 1);
+        assert!(fused.next().await.is_none());
+        assert_eq!(r.in_flight.load(Ordering::Relaxed), 0);
+        assert!(fused.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn raw_tonic_stream_drop_without_abort_rpc_frees_paused_engine_over_tcp() {
+        use smg_grpc_client::{
+            sglang_proto::{self as sg, sglang_scheduler_client::SglangSchedulerClient},
+            trtllm_proto::{self as trt, trtllm_service_client::TrtllmServiceClient},
+            vllm_proto::{self as vllm, vllm_engine_client::VllmEngineClient},
+        };
+        macro_rules! tcp_drop {
+            ($wire:ident, $client:ident, $proto:ident, $req:expr) => {{
+                let (listener, addr) = bind_unregistered_listener().await;
+                let name = format!("grpc:{}", addr.port());
+                let (stop, stopped) = oneshot::channel::<()>();
+                let mut cfg = Config {
+                    realistic: true,
+                    grpc_wire: SchedulerWire::$wire,
+                    output_tokens: 4096,
+                    ..Default::default()
+                };
+                cfg.engine.timing = engine::TimingModel::linear();
+                #[expect(clippy::disallowed_methods, reason = "stops and joins server")]
+                let srv = tokio::spawn(serve_with_listener_until(
+                    Arc::new(cfg),
+                    listener,
+                    async move {
+                        let _ = stopped.await;
+                    },
+                ));
+                let ep = Channel::from_shared(format!("http://{addr}")).unwrap();
+                let mut c = $client::new(ep.connect().await.unwrap());
+                let eng = engine::fleet_engines()
+                    .into_iter()
+                    .rev()
+                    .find(|e| e.name() == name)
+                    .unwrap();
+                let mut s = c.generate($req).await.unwrap().into_inner();
+                assert!(s.message().await.unwrap().is_some());
+                pause(&eng).await;
+                let r = c.get_loads($proto::GetLoadsRequest::default()).await;
+                assert_eq!(r.unwrap().into_inner().loads[0].num_running_reqs, 1);
+                let sub = common::SubscribeKvEventsRequest {
+                    loads_only: true,
+                    ..Default::default()
+                };
+                let mut loads = c.subscribe_kv_events(sub).await.unwrap().into_inner();
+                drop(s);
+                tokio::time::timeout(Duration::from_secs(15), async {
+                    while let Some(b) = loads.message().await.unwrap() {
+                        if b.load.is_some_and(|l| l.running_requests == 0) {
+                            return;
+                        }
+                    }
+                    panic!("loads stream closed");
+                })
+                .await
+                .unwrap();
+                let r = c.get_loads($proto::GetLoadsRequest::default()).await;
+                let l = &r.unwrap().into_inner().loads[0];
+                assert_eq!(
+                    (l.num_running_reqs, l.num_waiting_reqs, l.num_used_tokens),
+                    (0, 0, 0)
+                );
+                assert!(eng.output_silence().is_none() && eng.fault_status().cut_total == 0);
+                let ops = AdminOps::find(&name).unwrap().status();
+                assert_eq!(ops["aborts"]["count"], 0);
+                let _ = stop.send(());
+                srv.await.unwrap();
+            }};
+            ($wire:ident, $client:ident, $proto:ident) => {
+                tcp_drop!(
+                    $wire,
+                    $client,
+                    $proto,
+                    $proto::GenerateRequest {
+                        request_id: "t".into(),
+                        stream: true,
+                        ..Default::default()
+                    }
+                )
+            };
+        }
+        tcp_drop!(Vllm, VllmEngineClient, vllm);
+        tcp_drop!(Sglang, SglangSchedulerClient, sg);
+        tcp_drop!(TokenSpeed, TokenSpeedSchedulerClient, ts);
+        tcp_drop!(
+            Trtllm,
+            TrtllmServiceClient,
+            trt,
+            trt::GenerateRequest {
+                request_id: "t".into(),
+                max_tokens: 4096,
+                streaming: true,
+                ..Default::default()
+            }
+        );
     }
 
     #[tokio::test]
