@@ -19,6 +19,17 @@ fn assert_parses(name: &str, tmpl: &str) {
     );
 }
 
+fn compiled_source(state: &ChatTemplateState) -> String {
+    state
+        .env
+        .as_ref()
+        .expect("loaded state must hold an environment")
+        .get_template("chat")
+        .expect("loaded state must hold 'chat' template")
+        .source()
+        .to_owned()
+}
+
 fn load_state(template: &str, lower: bool) -> ChatTemplateState {
     let build = || ChatTemplateState::new(Some(template.to_owned()));
     if lower {
@@ -29,23 +40,40 @@ fn load_state(template: &str, lower: bool) -> ChatTemplateState {
     .unwrap_or_else(|e| panic!("template failed to load (lower={lower}): {e}\n{template}"))
 }
 
-fn render_with_params(
+/// Loads `template` with slice lowering enabled and disabled, verifies that the compiled source
+/// equals the proposed rewrite (when `expect_rewritten`) or matches the unlowered source (when
+/// `!expect_rewritten`), and returns those exact states so renders cannot silently hit a fallback.
+fn load_verified_state(
+    name: &str,
     template: &str,
-    messages: &[serde_json::Value],
-    params: ChatTemplateParams<'_>,
-    lower: bool,
-) -> Result<String, String> {
-    load_state(template, lower)
-        .apply(messages, params)
-        .map_err(|e| e.to_string())
-}
-
-fn render_with(
-    template: &str,
-    messages: &[serde_json::Value],
-    lower: bool,
-) -> Result<String, String> {
-    render_with_params(template, messages, ChatTemplateParams::default(), lower)
+    expect_rewritten: bool,
+) -> (ChatTemplateState, ChatTemplateState) {
+    let state_on = load_state(template, true);
+    let state_off = load_state(template, false);
+    let compiled_on = compiled_source(&state_on);
+    let compiled_off = compiled_source(&state_off);
+    let proposal = materialize_indexed_slices(&compiled_off);
+    assert_eq!(
+        proposal.is_some(),
+        expect_rewritten,
+        "rewrite expectation on {name}"
+    );
+    if let Some(ref rewritten) = proposal {
+        assert_eq!(
+            compiled_on, *rewritten,
+            "{name}: compiled template fell back instead of using proposed slice rewrite"
+        );
+        assert_ne!(
+            compiled_on, compiled_off,
+            "{name}: lowered compiled source must differ from unlowered source"
+        );
+    } else {
+        assert_eq!(
+            compiled_on, compiled_off,
+            "{name}: untouched template must compile identically to unlowered source"
+        );
+    }
+    (state_on, state_off)
 }
 
 #[test]
@@ -136,31 +164,18 @@ fn slice_look_alikes_match_unlowered_bytes_and_errors() {
     let (mut rewritten_ok, mut untouched_ok) = (0usize, 0usize);
     for &(name, tmpl, expect_rewritten) in cases {
         assert_parses(name, tmpl);
-        let did_rewrite = materialize_indexed_slices(tmpl).is_some();
-        assert_eq!(
-            did_rewrite, expect_rewritten,
-            "rewrite expectation on {name}"
-        );
-        let got = render_with(tmpl, &msgs, true);
-        let want = render_with(tmpl, &msgs, false);
+        let (state_on, state_off) = load_verified_state(name, tmpl, expect_rewritten);
+        let got = state_on
+            .apply(&msgs, ChatTemplateParams::default())
+            .map_err(|e| e.to_string());
+        let want = state_off
+            .apply(&msgs, ChatTemplateParams::default())
+            .map_err(|e| e.to_string());
         assert_eq!(got, want, "parity mismatch on {name}");
-        if did_rewrite {
+        if expect_rewritten {
             assert!(
                 got.is_ok(),
                 "{name}: rewritten case must render Ok: {got:?}"
-            );
-            let state = load_state(tmpl, true);
-            let compiled = state
-                .env
-                .as_ref()
-                .unwrap()
-                .get_template("chat")
-                .unwrap()
-                .source()
-                .to_owned();
-            assert!(
-                compiled.contains("| list)"),
-                "{name}: compiled template fell back to unlowered source: {compiled}"
             );
             rewritten_ok += 1;
         } else {
@@ -171,15 +186,17 @@ fn slice_look_alikes_match_unlowered_bytes_and_errors() {
 
     // Exercise both arms of the sibling-arm-only slice cases (45 and 70) so the rewritten true arm
     // executes at runtime as well as the false arm's loop.
-    for &(name, tmpl, _) in &[cases[44], cases[69]] {
+    for &(name, tmpl, expect_rewritten) in &[cases[44], cases[69]] {
+        let (state_on, state_off) = load_verified_state(name, tmpl, expect_rewritten);
         for (add_gen, expected) in [(true, ""), (false, "systemusertoolassistantuser")] {
             let make_params = || ChatTemplateParams {
                 add_generation_prompt: add_gen,
                 ..Default::default()
             };
-            let got = render_with_params(tmpl, &msgs, make_params(), true)
+            let got = state_on
+                .apply(&msgs, make_params())
                 .unwrap_or_else(|e| panic!("{name} add_generation_prompt={add_gen} lowered: {e}"));
-            let want = render_with_params(tmpl, &msgs, make_params(), false).unwrap_or_else(|e| {
+            let want = state_off.apply(&msgs, make_params()).unwrap_or_else(|e| {
                 panic!("{name} add_generation_prompt={add_gen} unlowered: {e}")
             });
             assert_eq!(got, want, "{name} add_generation_prompt={add_gen} parity");
@@ -192,19 +209,21 @@ fn slice_look_alikes_match_unlowered_bytes_and_errors() {
 
     // Exercise both the leading-system and non-system arms of cases 59, 60, and 69.
     let no_sys = &msgs[1..];
-    for &(name, tmpl, _) in &[cases[58], cases[59]] {
+    for &(name, tmpl, expect_rewritten) in &[cases[58], cases[59]] {
+        let (state_on, state_off) = load_verified_state(name, tmpl, expect_rewritten);
         for (label, input) in [("sys", msgs.as_slice()), ("no_sys", no_sys)] {
-            let got = render_with(tmpl, input, true)
+            let got = state_on
+                .apply(input, ChatTemplateParams::default())
                 .unwrap_or_else(|e| panic!("{name} {label} lowered: {e}"));
-            let want = render_with(tmpl, input, false)
+            let want = state_off
+                .apply(input, ChatTemplateParams::default())
                 .unwrap_or_else(|e| panic!("{name} {label} unlowered: {e}"));
             assert_eq!(got, want, "{name} {label} parity");
             assert_eq!(got, "usertoolassistantuser", "{name} {label} output");
         }
     }
-    let (name69, tmpl69, _) = cases[68];
-    let state69_on = load_state(tmpl69, true);
-    let state69_off = load_state(tmpl69, false);
+    let (name69, tmpl69, expect69) = cases[68];
+    let (state69_on, state69_off) = load_verified_state(name69, tmpl69, expect69);
     assert_eq!(
         state69_on
             .apply(&msgs, ChatTemplateParams::default())
@@ -246,7 +265,7 @@ fn slice_look_alikes_match_unlowered_bytes_and_errors() {
     // Normalized `{% generation %}` blocks become `{% if true %}` before lowering and must stay
     // unrewritten when they overwrite an earlier slice so no dead list is built.
     let gen_overwrite = "{%- set v = messages[1:] -%}{%- generation -%}{%- set v = messages -%}{%- endgeneration -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}";
-    let gen_state = load_state(gen_overwrite, true);
+    let (gen_state, gen_off) = load_verified_state("gen_overwrite", gen_overwrite, false);
     assert!(
         gen_state.original_source.is_none(),
         "generation-block overwrite must leave template unrewritten"
@@ -254,26 +273,17 @@ fn slice_look_alikes_match_unlowered_bytes_and_errors() {
     let gen_got = gen_state
         .apply(&msgs, ChatTemplateParams::default())
         .unwrap();
-    let gen_want = load_state(gen_overwrite, false)
-        .apply(&msgs, ChatTemplateParams::default())
-        .unwrap();
+    let gen_want = gen_off.apply(&msgs, ChatTemplateParams::default()).unwrap();
     assert_eq!(gen_got, gen_want);
     assert_eq!(gen_got, "systemusertoolassistantuser");
 
     // Confirm `macro` defined before `set` compiles with `(messages[1:] | list)` and renders roles.
-    let pre_macro = cases[56].1;
-    let pre_macro_state = ChatTemplateState::new(Some(pre_macro.to_owned())).unwrap();
-    let pre_macro_compiled = pre_macro_state
-        .env
-        .as_ref()
-        .unwrap()
-        .get_template("chat")
-        .unwrap()
-        .source()
-        .to_owned();
+    let (pre_macro_name, pre_macro, _) = cases[56];
+    let (pre_macro_state, _) = load_verified_state(pre_macro_name, pre_macro, true);
     assert!(
-        pre_macro_compiled.contains("(messages[1:] | list)"),
-        "pre-set macro must compile with rewrite: {pre_macro_compiled}"
+        compiled_source(&pre_macro_state).contains("(messages[1:] | list)"),
+        "pre-set macro must compile with rewrite: {}",
+        compiled_source(&pre_macro_state)
     );
     assert_eq!(
         pre_macro_state
@@ -284,14 +294,14 @@ fn slice_look_alikes_match_unlowered_bytes_and_errors() {
 
     // Confirm engine scoping on cases 49 & 50: inner `set` inside `for`/`macro` does not rebind
     // outer `v`, so rendered output keeps only `messages[1:]` (omitting `system`).
-    assert_eq!(
-        render_with(cases[48].1, &msgs, true).unwrap(),
-        "usertoolassistantuser"
-    );
-    assert_eq!(
-        render_with(cases[49].1, &msgs, true).unwrap(),
-        "usertoolassistantuser"
-    );
+    for &(name, tmpl, expect_rewritten) in &[cases[48], cases[49]] {
+        let (st_on, _) = load_verified_state(name, tmpl, expect_rewritten);
+        assert_eq!(
+            st_on.apply(&msgs, ChatTemplateParams::default()).unwrap(),
+            "usertoolassistantuser",
+            "{name} scoping output"
+        );
+    }
 }
 
 #[test]
@@ -347,14 +357,21 @@ fn all_2016_slice_template_combinations_match_unlowered() {
                     buf.push_str("] -%}");
                     buf.push_str(loop_body);
                     buf.push_str(tail);
-                    assert_parses(&format!("slice_grid#{total}"), &buf);
-                    let did_rewrite = materialize_indexed_slices(&buf).is_some();
+                    let label = format!("slice_grid#{total}");
+                    assert_parses(&label, &buf);
+                    let proposal = materialize_indexed_slices(&buf);
+                    let did_rewrite = proposal.is_some();
+                    let (state_on, state_off) = load_verified_state(&label, &buf, did_rewrite);
                     if did_rewrite {
                         rewritten += 1;
                     }
-                    let got = render_with(&buf, &msgs, true);
-                    let want = render_with(&buf, &msgs, false);
-                    assert_eq!(got, want, "slice_grid#{total}: {buf}");
+                    let got = state_on
+                        .apply(&msgs, ChatTemplateParams::default())
+                        .map_err(|e| e.to_string());
+                    let want = state_off
+                        .apply(&msgs, ChatTemplateParams::default())
+                        .map_err(|e| e.to_string());
+                    assert_eq!(got, want, "{label}: {buf}");
                     if bound == "undef_x:" {
                         let err = got.expect_err("undef_x slice bound must fail");
                         assert!(
@@ -446,18 +463,13 @@ fn parse_errors_and_think_block_probes_match_unlowered() {
 
     let both = "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ '<ctl>' ~ '[' ~ v[i]['role'] ~ ']' }}{%- endfor -%}";
     assert_parses("emit_split_and_slice_lower", both);
-    let mut state = ChatTemplateState::new(Some(both.to_owned())).unwrap();
-    let src_new = state
-        .env
-        .as_ref()
-        .unwrap()
-        .get_template("chat")
-        .unwrap()
-        .source()
-        .to_owned();
+    let (mut state, mut unlowered_state) =
+        load_verified_state("emit_split_and_slice_lower", both, true);
+    let both_expected_src = compiled_source(&state);
     assert!(
-        src_new.contains("__smg_cat") && src_new.contains("(messages[1:] | list)"),
-        "ChatTemplateState::new must apply both emit_split and slice lowering: {src_new}"
+        both_expected_src.contains("__smg_cat")
+            && both_expected_src.contains("(messages[1:] | list)"),
+        "ChatTemplateState::new must apply both emit_split and slice lowering: {both_expected_src}"
     );
 
     let msgs = vec![
@@ -471,21 +483,14 @@ fn parse_errors_and_think_block_probes_match_unlowered() {
     let specs = [crate::native::Added::plain("<ctl>".to_owned(), 1)];
     let controls = AddedTokens::build(&specs).unwrap().unwrap();
     state.mark_controls(&controls).unwrap();
-    let src_marked = state
-        .env
-        .as_ref()
-        .unwrap()
-        .get_template("chat")
-        .unwrap()
-        .source()
-        .to_owned();
-    assert!(
-        src_marked.contains("__smg_cat") && src_marked.contains("(messages[1:] | list)"),
-        "mark_controls must keep both emit_split and slice lowering: {src_marked}"
-    );
-    let mut unlowered_state =
-        with_slice_lowering_disabled(|| ChatTemplateState::new(Some(both.to_owned())).unwrap());
     with_slice_lowering_disabled(|| unlowered_state.mark_controls(&controls).unwrap());
+    let marked_proposal = materialize_indexed_slices(&compiled_source(&unlowered_state))
+        .expect("mark_controls unlowered source must propose slice rewrite");
+    assert_eq!(
+        compiled_source(&state),
+        marked_proposal,
+        "mark_controls must compile exact emit_split + slice rewrite"
+    );
     assert_eq!(
         state.apply(&msgs, ChatTemplateParams::default()).unwrap(),
         unlowered_state
@@ -494,50 +499,33 @@ fn parse_errors_and_think_block_probes_match_unlowered() {
     );
 
     state.set(both.to_owned()).unwrap();
-    let src_set = state
-        .env
-        .as_ref()
-        .unwrap()
-        .get_template("chat")
-        .unwrap()
-        .source()
-        .to_owned();
-    assert!(
-        src_set.contains("__smg_cat") && src_set.contains("(messages[1:] | list)"),
-        "ChatTemplateState::set must apply both emit_split and slice lowering: {src_set}"
+    assert_eq!(
+        compiled_source(&state),
+        both_expected_src,
+        "ChatTemplateState::set must keep exact emit_split + slice rewrite"
     );
 
     let proc_env = build_environment(both.to_owned()).unwrap();
     let src_proc = proc_env.get_template("chat").unwrap().source().to_owned();
-    assert!(
-        src_proc.contains("__smg_cat") && src_proc.contains("(messages[1:] | list)"),
-        "build_environment must apply both emit_split and slice lowering: {src_proc}"
+    assert_eq!(
+        src_proc, both_expected_src,
+        "build_environment must keep exact emit_split + slice rewrite"
     );
 
     // emit_split changes byte offsets (-8 B) before messages[1:]; slice lowering must re-parse emit_src.
     let emit_before_slice = "{{ '<<' ~ 'a' ~ 'b' ~ messages[0]['role'] ~ '>>' }}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}";
     assert_parses("emit_before_slice", emit_before_slice);
-    let ebs_state = ChatTemplateState::new(Some(emit_before_slice.to_owned())).unwrap();
-    let ebs_src = ebs_state
-        .env
-        .as_ref()
-        .unwrap()
-        .get_template("chat")
-        .unwrap()
-        .source()
-        .to_owned();
+    let (ebs_state, ebs_off) = load_verified_state("emit_before_slice", emit_before_slice, true);
     assert!(
-        ebs_src.contains("__smg_cat") && ebs_src.contains("(messages[1:] | list)"),
-        "emit_before_slice must keep both emit_split and slice lowering: {ebs_src}"
+        compiled_source(&ebs_state).contains("__smg_cat")
+            && compiled_source(&ebs_state).contains("(messages[1:] | list)"),
+        "emit_before_slice must keep both emit_split and slice lowering: {}",
+        compiled_source(&ebs_state)
     );
     let ebs_got = ebs_state
         .apply(&msgs, ChatTemplateParams::default())
         .unwrap();
-    let ebs_want = with_slice_lowering_disabled(|| {
-        ChatTemplateState::new(Some(emit_before_slice.to_owned())).unwrap()
-    })
-    .apply(&msgs, ChatTemplateParams::default())
-    .unwrap();
+    let ebs_want = ebs_off.apply(&msgs, ChatTemplateParams::default()).unwrap();
     assert_eq!(ebs_got, "<<absystem>>userassistant");
     assert_eq!(ebs_got, ebs_want);
 }
@@ -570,24 +558,11 @@ fn slice_lowering_only_never_registers_emit_split_filter() {
 
     for (label, tmpl, expect_ok) in cases {
         assert_parses(label, &tmpl);
-        let unlowered =
-            with_slice_lowering_disabled(|| ChatTemplateState::new(Some(tmpl.clone())).unwrap())
-                .apply(&msgs, ChatTemplateParams::default())
-                .map_err(|e| e.to_string());
-
-        let state_new = ChatTemplateState::new(Some(tmpl.clone())).unwrap();
-        let src_new = state_new
-            .env
-            .as_ref()
-            .unwrap()
-            .get_template("chat")
-            .unwrap()
-            .source()
-            .to_owned();
-        assert!(
-            src_new.contains("(messages[1:] | list)"),
-            "{label}: slice lowering must fire on ChatTemplateState::new: {src_new}"
-        );
+        let (state_new, state_off) = load_verified_state(label, &tmpl, true);
+        let expected_src = compiled_source(&state_new);
+        let unlowered = state_off
+            .apply(&msgs, ChatTemplateParams::default())
+            .map_err(|e| e.to_string());
         let got_new = state_new
             .apply(&msgs, ChatTemplateParams::default())
             .map_err(|e| e.to_string());
@@ -617,6 +592,11 @@ fn slice_lowering_only_never_registers_emit_split_filter() {
 
         let mut state_set = ChatTemplateState::new(None).unwrap();
         state_set.set(tmpl.clone()).unwrap();
+        assert_eq!(
+            compiled_source(&state_set),
+            expected_src,
+            "{label}: ChatTemplateState::set must compile proposed slice rewrite"
+        );
         let got_set = state_set
             .apply(&msgs, ChatTemplateParams::default())
             .map_err(|e| e.to_string());
@@ -626,12 +606,10 @@ fn slice_lowering_only_never_registers_emit_split_filter() {
         );
 
         let env = build_environment(tmpl.clone()).unwrap();
-        assert!(
-            env.get_template("chat")
-                .unwrap()
-                .source()
-                .contains("(messages[1:] | list)"),
-            "{label}: slice lowering must fire on build_environment"
+        assert_eq!(
+            env.get_template("chat").unwrap().source(),
+            expected_src,
+            "{label}: build_environment must compile proposed slice rewrite"
         );
         let ctx_msgs: Vec<Value> = msgs.iter().map(json_to_value).collect();
         let got_env = env
@@ -666,15 +644,8 @@ fn vendored_minimax_m2_and_three_loop_template_rewrite_and_match_unlowered() {
     let minimax_tmpl = include_str!("../../../tests/fixtures/minimax_m2/chat_template.jinja");
     assert_parses("minimax_m2_fixture", minimax_tmpl);
 
-    let state = ChatTemplateState::new(Some(minimax_tmpl.to_owned())).unwrap();
-    let compiled = state
-        .env
-        .as_ref()
-        .unwrap()
-        .get_template("chat")
-        .unwrap()
-        .source()
-        .to_owned();
+    let (state, unlowered) = load_verified_state("minimax_m2_fixture", minimax_tmpl, true);
+    let compiled = compiled_source(&state);
     assert!(
         compiled.contains("__smg_cat") && compiled.contains("(messages[1:] | list)"),
         "minimax_m2 fixture must apply both emit_split and slice lowering"
@@ -696,9 +667,6 @@ fn vendored_minimax_m2_and_three_loop_template_rewrite_and_match_unlowered() {
         json!({"role": "assistant", "content": "Done."}),
         json!({"role": "user", "content": "Thanks"}),
     ];
-    let unlowered = with_slice_lowering_disabled(|| {
-        ChatTemplateState::new(Some(minimax_tmpl.to_owned())).unwrap()
-    });
     for add_gen in [false, true] {
         let mk = || ChatTemplateParams {
             add_generation_prompt: add_gen,
@@ -731,22 +699,12 @@ fn vendored_minimax_m2_and_three_loop_template_rewrite_and_match_unlowered() {
             [{{ j }}:{{ loop_messages[j]['role'] }}:{{ j == ns.last_user }}]\
         {%- endfor -%}";
     assert_parses("three_loop_gemma_shape", three_loop);
-    let st3 = ChatTemplateState::new(Some(three_loop.to_owned())).unwrap();
-    let src3 = st3
-        .env
-        .as_ref()
-        .unwrap()
-        .get_template("chat")
-        .unwrap()
-        .source()
-        .to_owned();
+    let (st3, st3_off) = load_verified_state("three_loop_gemma_shape", three_loop, true);
     assert!(
-        src3.contains("(messages[1:] | list)"),
-        "three-loop template must materialize messages[1:]: {src3}"
+        compiled_source(&st3).contains("(messages[1:] | list)"),
+        "three-loop template must materialize messages[1:]: {}",
+        compiled_source(&st3)
     );
-    let st3_off = with_slice_lowering_disabled(|| {
-        ChatTemplateState::new(Some(three_loop.to_owned())).unwrap()
-    });
     let expected_three_loop =
         "T2:assistant;T3:tool;[0:user:False][1:assistant:False][2:tool:False][3:tool:False][4:assistant:False][5:user:True]";
     for (label, input) in [("sys", tool_conv.as_slice()), ("no_sys", &tool_conv[1..])] {
@@ -819,31 +777,18 @@ fn ast_kinds_and_binding_targets_fail_closed() {
     let (mut rewritten, mut untouched) = (0usize, 0usize);
     for (name, tmpl, expect_rewritten) in cases {
         assert_parses(name, tmpl);
-        let did_rewrite = materialize_indexed_slices(tmpl).is_some();
-        assert_eq!(
-            did_rewrite, *expect_rewritten,
-            "rewrite expectation on {name}"
-        );
-        let got = render_with(tmpl, &msgs, true);
-        let want = render_with(tmpl, &msgs, false);
+        let (state_on, state_off) = load_verified_state(name, tmpl, *expect_rewritten);
+        let got = state_on
+            .apply(&msgs, ChatTemplateParams::default())
+            .map_err(|e| e.to_string());
+        let want = state_off
+            .apply(&msgs, ChatTemplateParams::default())
+            .map_err(|e| e.to_string());
         assert_eq!(got, want, "parity mismatch on {name}");
-        if did_rewrite {
+        if *expect_rewritten {
             assert!(
                 got.is_ok(),
                 "{name}: rewritten case must render Ok: {got:?}"
-            );
-            let state = load_state(tmpl, true);
-            let compiled = state
-                .env
-                .as_ref()
-                .unwrap()
-                .get_template("chat")
-                .unwrap()
-                .source()
-                .to_owned();
-            assert!(
-                compiled.contains("| list)"),
-                "{name}: compiled template fell back to unlowered source: {compiled}"
             );
             rewritten += 1;
         } else {
