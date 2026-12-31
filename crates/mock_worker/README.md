@@ -1154,9 +1154,9 @@ rendezvous, so there is none to read. The encode role stays the gRPC wire's.
   neither field still answers 400, where real vLLM would compute the prompt
   locally, and an HTTP decode worker does not validate peer keys), on the gRPC
   wires `InvalidArgument` for a missing `kv_bootstrap_info` (TokenSpeed),
-  `disaggregated_params` (SGLang) or `kv_transfer_params_json` (vLLM, the typed
-  `kv_transfer_params` also taken, and refused under its own name when it names
-  no host or port), or for a named rendezvous without a host or a port (a room
+  `disaggregated_params` (SGLang) or `kv_transfer_params_json` (vLLM; a valid
+  legacy `kv_transfer_params` pair is also taken), or for a named rendezvous
+  without a host or a port (a room
   of 0 is one the gateway can mint, and is taken). On the
   vLLM wire the decode side alone refuses: the gateway names the pair to it,
   and the prefill request carries the connector's parameters only when a
@@ -1210,10 +1210,13 @@ rendezvous, so there is none to read. The encode role stays the gRPC wire's.
   and does not yet emit `kv_transfer_params` on ZMQ prefill ranks. As SMG's
   vLLM servicers do, a vLLM gRPC worker of any role (prefill, decode, encode,
   or regular) answers `InvalidArgument` to a set `kv_transfer_params_json`
-  that is empty, not JSON, or JSON other than an object, before the encode
-  branch, rendezvous checks, fault hooks, or engine see the request, and
-  does not fall back to the legacy `kv_transfer_params` field; it does not
-  check the types of the fields inside an object.
+  that is empty, not JSON, or JSON other than an object, or (when
+  `kv_transfer_params_json` is unset) to a legacy `kv_transfer_params` pair
+  with an empty `remote_host` or a `remote_port` outside 1–65535, before the
+  encode branch, rendezvous checks, fault hooks, or engine see the request;
+  a set `kv_transfer_params_json` takes precedence over the legacy field
+  without falling back, and field types inside a valid JSON object are not
+  checked.
 
 No KV moves between the two: the decode side has the prompt. One process
 gives the role to its HTTP workers alone or to its gRPC workers and ZMQ ranks
