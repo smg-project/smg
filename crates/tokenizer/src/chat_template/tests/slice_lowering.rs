@@ -3,6 +3,7 @@
 use minijinja::{
     machinery::{parse, WhitespaceConfig},
     syntax::SyntaxConfig,
+    ErrorKind,
 };
 use serde_json::json;
 
@@ -18,20 +19,25 @@ fn assert_parses(name: &str, tmpl: &str) {
     );
 }
 
+fn load_state(template: &str, lower: bool) -> ChatTemplateState {
+    let build = || ChatTemplateState::new(Some(template.to_owned()));
+    if lower {
+        build()
+    } else {
+        with_slice_lowering_disabled(build)
+    }
+    .unwrap_or_else(|e| panic!("template failed to load (lower={lower}): {e}\n{template}"))
+}
+
 fn render_with_params(
     template: &str,
     messages: &[serde_json::Value],
     params: ChatTemplateParams<'_>,
     lower: bool,
 ) -> Result<String, String> {
-    let build = || ChatTemplateState::new(Some(template.to_owned()));
-    let state = if lower {
-        build()
-    } else {
-        with_slice_lowering_disabled(build)
-    }
-    .map_err(|e| e.to_string())?;
-    state.apply(messages, params).map_err(|e| e.to_string())
+    load_state(template, lower)
+        .apply(messages, params)
+        .map_err(|e| e.to_string())
 }
 
 fn render_with(
@@ -139,7 +145,11 @@ fn slice_look_alikes_match_unlowered_bytes_and_errors() {
         let want = render_with(tmpl, &msgs, false);
         assert_eq!(got, want, "parity mismatch on {name}");
         if did_rewrite {
-            let state = ChatTemplateState::new(Some(tmpl.to_owned())).unwrap();
+            assert!(
+                got.is_ok(),
+                "{name}: rewritten case must render Ok: {got:?}"
+            );
+            let state = load_state(tmpl, true);
             let compiled = state
                 .env
                 .as_ref()
@@ -180,38 +190,75 @@ fn slice_look_alikes_match_unlowered_bytes_and_errors() {
         }
     }
 
-    // Exercise the non-system arm of cases 59, 60, and 69 (whose `msgs` input has a leading
-    // system message and otherwise skips the opposite arm).
+    // Exercise both the leading-system and non-system arms of cases 59, 60, and 69.
     let no_sys = &msgs[1..];
     for &(name, tmpl, _) in &[cases[58], cases[59]] {
-        let got = render_with(tmpl, no_sys, true)
-            .unwrap_or_else(|e| panic!("{name} no_sys lowered: {e}"));
-        let want = render_with(tmpl, no_sys, false)
-            .unwrap_or_else(|e| panic!("{name} no_sys unlowered: {e}"));
-        assert_eq!(got, want, "{name} no_sys parity");
-        assert_eq!(got, "usertoolassistantuser", "{name} no_sys output");
+        for (label, input) in [("sys", msgs.as_slice()), ("no_sys", no_sys)] {
+            let got = render_with(tmpl, input, true)
+                .unwrap_or_else(|e| panic!("{name} {label} lowered: {e}"));
+            let want = render_with(tmpl, input, false)
+                .unwrap_or_else(|e| panic!("{name} {label} unlowered: {e}"));
+            assert_eq!(got, want, "{name} {label} parity");
+            assert_eq!(got, "usertoolassistantuser", "{name} {label} output");
+        }
     }
     let (name69, tmpl69, _) = cases[68];
-    let got69 = render_with(tmpl69, no_sys, true);
-    let want69 = render_with(tmpl69, no_sys, false);
-    assert_eq!(got69, want69, "{name69} no_sys parity");
+    let state69_on = load_state(tmpl69, true);
+    let state69_off = load_state(tmpl69, false);
+    assert_eq!(
+        state69_on
+            .apply(&msgs, ChatTemplateParams::default())
+            .unwrap(),
+        "usertoolassistantuser",
+        "{name69} sys arm output"
+    );
+    let got69_err = state69_on
+        .apply(no_sys, ChatTemplateParams::default())
+        .expect_err("case 69 no_sys lowered must fail rendering undefined v | length")
+        .to_string();
+    let want69_err = state69_off
+        .apply(no_sys, ChatTemplateParams::default())
+        .expect_err("case 69 no_sys unlowered must fail rendering undefined v | length")
+        .to_string();
+    assert_eq!(got69_err, want69_err, "{name69} no_sys parity");
     assert!(
-        got69.is_err(),
-        "{name69} no_sys must match undefined-v error"
+        got69_err.starts_with("Failed to render template: ")
+            && got69_err.contains("invalid operation")
+            && got69_err.contains("length")
+            && got69_err.contains("undefined"),
+        "{name69} no_sys must fail with undefined-length render diagnostic, got: {got69_err}"
+    );
+    let ctx_no_sys: Vec<Value> = no_sys.iter().map(json_to_value).collect();
+    let raw69_err = state69_on
+        .env
+        .as_ref()
+        .unwrap()
+        .get_template("chat")
+        .unwrap()
+        .render(minijinja::context!(messages => ctx_no_sys))
+        .expect_err("case 69 raw render must fail on undefined v | length");
+    assert_eq!(
+        raw69_err.kind(),
+        ErrorKind::InvalidOperation,
+        "{name69} expected InvalidOperation, got: {raw69_err}"
     );
 
     // Normalized `{% generation %}` blocks become `{% if true %}` before lowering and must stay
     // unrewritten when they overwrite an earlier slice so no dead list is built.
     let gen_overwrite = "{%- set v = messages[1:] -%}{%- generation -%}{%- set v = messages -%}{%- endgeneration -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}";
-    let gen_state = ChatTemplateState::new(Some(gen_overwrite.to_owned())).unwrap();
+    let gen_state = load_state(gen_overwrite, true);
     assert!(
         gen_state.original_source.is_none(),
         "generation-block overwrite must leave template unrewritten"
     );
-    assert_eq!(
-        render_with(gen_overwrite, &msgs, true),
-        render_with(gen_overwrite, &msgs, false)
-    );
+    let gen_got = gen_state
+        .apply(&msgs, ChatTemplateParams::default())
+        .unwrap();
+    let gen_want = load_state(gen_overwrite, false)
+        .apply(&msgs, ChatTemplateParams::default())
+        .unwrap();
+    assert_eq!(gen_got, gen_want);
+    assert_eq!(gen_got, "systemusertoolassistantuser");
 
     // Confirm `macro` defined before `set` compiles with `(messages[1:] | list)` and renders roles.
     let pre_macro = cases[56].1;
@@ -334,6 +381,10 @@ fn parse_errors_and_think_block_probes_match_unlowered() {
             .unwrap_err()
             .to_string();
         assert_eq!(got, want, "parse-error message mismatch on: {bad}");
+        assert!(
+            got.contains("syntax error"),
+            "parse-error template must fail with syntax error, got: {got}"
+        );
     }
 
     let think_concat = "{%- for m in messages -%}{{ m.content }}{%- endfor -%}\
@@ -521,7 +572,17 @@ fn slice_lowering_only_never_registers_emit_split_filter() {
                 "{label}: literal mismatch"
             );
         } else {
-            assert!(got_new.is_err(), "{label}: must error as unlowered");
+            let err = got_new.expect_err("unregistered __smg_cat must error as unlowered");
+            assert!(
+                err.starts_with("Failed to render template: ") && err.contains("unknown filter"),
+                "{label}: expected unknown filter render diagnostic, got: {err}"
+            );
+            if label == "direct_filter" {
+                assert!(
+                    err.contains("__smg_cat"),
+                    "{label}: expected filter name __smg_cat in diagnostic, got: {err}"
+                );
+            }
         }
 
         let mut state_set = ChatTemplateState::new(None).unwrap();
@@ -546,19 +607,26 @@ fn slice_lowering_only_never_registers_emit_split_filter() {
         let got_env = env
             .get_template("chat")
             .unwrap()
-            .render(minijinja::context!(messages => ctx_msgs))
-            .map_err(|e| e.to_string());
-        assert_eq!(
-            got_env.is_ok(),
-            expect_ok.is_some(),
-            "{label}: build_environment"
-        );
+            .render(minijinja::context!(messages => ctx_msgs));
         if let Some(expected) = expect_ok {
             assert_eq!(
-                got_env.as_deref(),
-                Ok(expected),
+                got_env.as_deref().unwrap(),
+                expected,
                 "{label}: build_environment text"
             );
+        } else {
+            let env_err = got_env.expect_err("build_environment must reject __smg_cat");
+            assert_eq!(
+                env_err.kind(),
+                ErrorKind::UnknownFilter,
+                "{label}: build_environment expected UnknownFilter, got: {env_err}"
+            );
+            if label == "direct_filter" {
+                assert!(
+                    env_err.to_string().contains("__smg_cat"),
+                    "{label}: build_environment error must name __smg_cat, got: {env_err}"
+                );
+            }
         }
     }
 }
@@ -725,13 +793,15 @@ fn ast_kinds_and_binding_targets_fail_closed() {
             did_rewrite, *expect_rewritten,
             "rewrite expectation on {name}"
         );
-        assert_eq!(
-            render_with(tmpl, &msgs, true),
-            render_with(tmpl, &msgs, false),
-            "parity mismatch on {name}"
-        );
+        let got = render_with(tmpl, &msgs, true);
+        let want = render_with(tmpl, &msgs, false);
+        assert_eq!(got, want, "parity mismatch on {name}");
         if did_rewrite {
-            let state = ChatTemplateState::new(Some(tmpl.clone())).unwrap();
+            assert!(
+                got.is_ok(),
+                "{name}: rewritten case must render Ok: {got:?}"
+            );
+            let state = load_state(tmpl, true);
             let compiled = state
                 .env
                 .as_ref()
