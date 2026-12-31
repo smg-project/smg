@@ -18,6 +18,8 @@ use crate::{
     },
 };
 
+mod shared_prefixes;
+
 fn empty_cluster_state() -> ClusterState {
     Arc::new(RwLock::new(BTreeMap::new()))
 }

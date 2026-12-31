@@ -8,7 +8,8 @@ use std::{
 };
 
 use kv_index::{
-    ModelPlacements, ModelTrees, PlacementMap, StampClock, TenantId, TokenTree, Tree as StringTree,
+    hash_node_path, ModelPlacements, ModelTrees, PlacementMap, StampClock, StampKind, TenantId,
+    TokenTree, Tree as StringTree,
 };
 use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
 use smg_worker::{
@@ -99,6 +100,8 @@ pub struct LentTrees<H> {
     stores: Mutex<Vec<SizedTrees>>,
     placements: Mutex<Vec<TimedPlacements>>,
     keeps_sent: AtomicBool,
+    /// Serializes peer writes (`credit`, `apply_repair`) against worker purges.
+    purge: Mutex<()>,
     host: Arc<H>,
 }
 
@@ -226,6 +229,7 @@ impl<H: TreeHost> LentTrees<H> {
             stores: Mutex::new(Vec::new()),
             placements: Mutex::new(Vec::new()),
             keeps_sent: AtomicBool::new(false),
+            purge: Mutex::new(()),
             host: Arc::new(host),
         }
     }
@@ -487,17 +491,69 @@ impl<H: TreeHost> LentTrees<H> {
         out
     }
 
+    /// Credits `worker` on `model`'s string tree if `path_hash` is known; no store if declined.
+    pub fn credit(
+        &self,
+        (model, path_hash): (&str, u64),
+        worker: &str,
+        takes: impl FnOnce() -> bool,
+    ) -> bool {
+        let _guard = self.purge.lock();
+        takes()
+            .then(|| self.text_store(model))
+            .flatten()
+            .is_none_or(|(_, _, tree)| tree.insert_tenant_by_hash(path_hash, worker))
+    }
+
+    /// Applies peer repair entries for `model` with peer `idle_secs` (`None` when absent).
+    pub fn apply_repair<'t>(
+        &self,
+        model: &str,
+        entries: impl IntoIterator<Item = (&'t str, impl IntoIterator<Item = (&'t str, Option<u32>)>)>,
+        mut takes: impl FnMut(&str) -> bool,
+    ) -> usize {
+        let (mut applied, mut cached) = (0, None::<(Arc<ModelTrees>, StampClock)>);
+        for (text, holders) in entries.into_iter().filter(|(t, _)| !t.is_empty()) {
+            let (hash, _guard) = (hash_node_path(text), self.purge.lock());
+            let (now, mut slot) = (Instant::now(), None);
+            for (worker, idle_secs) in holders.into_iter().filter(|(w, _)| takes(w)) {
+                let (undated, trees, tree) =
+                    match slot.get_or_insert_with(|| self.text_store(model)) {
+                        Some(store) => store,
+                        None => break,
+                    };
+                let stamp = idle_secs.and_then(|idle| {
+                    let clock = match &mut cached {
+                        Some((same, clock)) if Arc::ptr_eq(same, trees) => clock,
+                        c => &c.insert((Arc::clone(trees), trees.stamp_clock())).1,
+                    };
+                    (!(*undated && clock.started_before(idle, now)))
+                        .then(|| clock.stamp(StampKind::String, idle, now))
+                });
+                tree.insert_text_with_hash_unless_named(text, worker, hash, stamp);
+                applied += 1;
+            }
+        }
+        applied
+    }
+
     /// The lent string tree of `model` and its clock, or `None` when its index is not a tree.
     pub fn dated_text_tree(&self, model: &str) -> Option<(StampClock, Arc<StringTree>)> {
+        self.text_store(model).map(|(_, m, t)| (m.stamp_clock(), t))
+    }
+
+    fn text_store(&self, model: &str) -> Option<(bool, Arc<ModelTrees>, Arc<StringTree>)> {
         let mut stores = self.stores.lock();
         let (page, entry) = self.sized_by(model);
         if entry.kind != IndexKind::Tree {
             return None;
         }
+        let undated = entry.sweep_s == u32::MAX || entry.ttl_seconds() == u32::MAX;
         let at = self.store_at(&mut stores, page, &entry);
         let trees = Arc::clone(&stores[at].trees);
         drop(stores);
-        Some((trees.stamp_clock(), self.lent_string_tree(&trees, model)))
+        let tree = self.lent_string_tree(&trees, model);
+        Some((undated, trees, tree))
     }
 
     fn takes(&self, key: &str, stays: impl Fn(&IndexSpec) -> bool) -> bool {
@@ -745,6 +801,7 @@ impl<H: TreeHost> LentTrees<H> {
         if let Some(events) = left.unheard() {
             self.host.says(TreeWord::Unheard { events });
         }
+        let _guard = self.purge.lock();
         // The stores are copied out and the lock let go first: a purge walks a
         // tree up to three times a worker, and a table's build asks under this lock.
         let stores: Vec<_> = self.stores.lock().iter().map(SizedTrees::maps).collect();

@@ -1,6 +1,9 @@
 use std::{
     collections::HashMap,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -1184,6 +1187,127 @@ fn a_reload_that_swaps_empty_and_unnamed_stores_inside_take_sent_keeps_new_sends
         .dated_text_tree(UNKNOWN_MODEL_ID)
         .expect("swapped unnamed tree");
     assert!(dated.insert_tenant_by_hash(next[0].1, "w-check"));
+}
+
+#[test]
+fn credit_skips_hash_and_rejected_without_creating_store_and_credits_known_hash() {
+    let mut stated = document(1_000, 0);
+    stated.index.insert("hashed".to_owned(), hashed(180, 60));
+    let trees = owner(stated);
+    let prompt = "creditable prefix";
+    let h = hash_node_path(prompt);
+
+    assert!(trees.credit((MODEL, h), "http://w1", || false));
+    assert!(trees.credit(("hashed", h), "http://w1", || true));
+    assert!(trees.stores.lock().is_empty(), "no store created");
+
+    assert!(!trees.credit((MODEL, h), "http://w1", || true));
+    trees.keep_sent();
+    sent_text(&trees, MODEL, prompt);
+    assert_eq!(trees.take_sent(|_, _, _| {}), 0);
+    assert!(trees.credit((MODEL, h), "http://w2", || true));
+    let found = trees.string_tree(MODEL).match_prefix_with_counts(prompt);
+    assert!(found
+        .matched_tenants
+        .iter()
+        .any(|w| w.as_ref() == "http://w2"));
+}
+
+#[test]
+fn apply_repair_preserves_peer_ages_handles_missing_ages_and_allocates_no_store_on_reject() {
+    let mut stated = document(1_000, 3_600);
+    stated.index.insert("hashed".to_owned(), hashed(180, 60));
+    let trees = owner(stated.clone());
+
+    assert_eq!(
+        trees.apply_repair("hashed", [("a", [("http://w1", Some(10))])], |_| true),
+        0
+    );
+    assert_eq!(
+        trees.apply_repair(MODEL, [("", [("http://w1", Some(10))])], |_| true),
+        0
+    );
+    assert_eq!(
+        trees.apply_repair(MODEL, [("a", [("http://w1", Some(10))])], |_| false),
+        0
+    );
+    assert!(
+        trees.stores.lock().is_empty(),
+        "rejected repairs allocate no store"
+    );
+
+    // Dated store preserves peer age for Some(idle) and applies None (v1.18 peer without idle_secs).
+    let applied = trees.apply_repair(
+        MODEL,
+        [
+            ("aged", [("http://w1", Some(540))]),
+            ("unaged", [("http://w2", None)]),
+        ],
+        |_| true,
+    );
+    assert_eq!(applied, 2);
+    let (clock, tree) = trees.dated_text_tree(MODEL).expect("dated tree");
+    let now = Instant::now();
+    let age_of = |path: &str| {
+        tree.iter_entries()
+            .find(|(p, _)| p == path)
+            .map(|(_, ts)| clock.idle_secs(StampKind::String, ts[0].1, now))
+            .expect("entry present")
+    };
+    assert!(
+        (540..=570).contains(&age_of("aged")),
+        "aged: {}",
+        age_of("aged")
+    );
+    assert!(age_of("unaged") <= 30, "unaged: {}", age_of("unaged"));
+    assert!(trees.credit((MODEL, hash_node_path("unaged")), "http://w3", || true));
+
+    // Reload mid-apply refreshes the cached store and clock cleanly.
+    let mut switched = false;
+    let applied = trees.apply_repair(
+        MODEL,
+        [
+            ("before-reload", [("http://w1", Some(120))]),
+            ("after-reload", [("http://w1", Some(240))]),
+        ],
+        |_| {
+            if switched {
+                trees.follow(sized(stated.clone(), 64));
+            } else {
+                switched = true;
+            }
+            true
+        },
+    );
+    assert_eq!(applied, 2);
+    assert_eq!(trees.stores.lock().len(), 2);
+    let (_, newer_tree) = trees.dated_text_tree(MODEL).expect("new store");
+    assert!(newer_tree.iter_entries().any(|(p, _)| p == "after-reload"));
+}
+
+#[test]
+fn forget_workers_serializes_with_credit_and_apply_repair() {
+    let trees = Arc::new(owner(document(1_000, 3_600)));
+    assert_eq!(
+        trees.apply_repair(MODEL, [("held", [("http://w1", Some(10))])], |_| true),
+        1
+    );
+    let guard = trees.purge.lock();
+    let (tx, rx) = mpsc::sync_channel(1);
+    let t = Arc::clone(&trees);
+    let handle = thread::spawn(move || {
+        t.forget_workers(&["http://w1"]);
+        let _ = tx.send(());
+    });
+    assert!(
+        rx.recv_timeout(Duration::from_millis(50)).is_err(),
+        "forget_workers waits behind the purge lock"
+    );
+    drop(guard);
+    rx.recv_timeout(Duration::from_secs(5))
+        .expect("forget_workers finishes after purge lock drops");
+    handle.join().expect("thread ends");
+    assert!(trees.string_tree(MODEL).get_tenant_char_count().is_empty());
 }
 
 #[test]
