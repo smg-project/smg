@@ -6264,6 +6264,7 @@ mod tests {
             json!({"model": "mock-model", "messages": [{"role": "user", "content": "hold across tick"}], "max_tokens": 2, "stream": false})
                 .to_string(),
         );
+        let later_req = whole_chat_req.clone();
         let whole_cmpl_req = Bytes::from(
             json!({"model": "mock-model", "prompt": "hold across tick", "max_tokens": 2, "stream": false})
                 .to_string(),
@@ -6311,6 +6312,11 @@ mod tests {
         assert_stream_created_in(&chunks, before, mid);
         assert_created_in(&whole_chat, before, mid);
         assert_created_in(&whole_cmpl, before, mid);
+
+        let later_resp = handle(Route::Chat, Arc::clone(&state), later_req).await;
+        assert_eq!(later_resp.status(), StatusCode::OK);
+        let later = json_of(later_resp).await;
+        assert_created_in(&later, mid + 1, now_unix_secs());
     }
 
     #[tokio::test]
