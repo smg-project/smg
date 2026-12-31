@@ -90,6 +90,8 @@ impl Circuit {
 
     fn succeed(&mut self, threshold: u32) {
         self.failures = 0;
+        // Before the record: a trial it closes zeroes the run behind it.
+        self.successes_in_a_row = self.successes_in_a_row.saturating_add(1);
         if self.state == CircuitState::HalfOpen {
             self.trial_successes = self.trial_successes.saturating_add(1);
             if self.trial_successes >= threshold {
@@ -99,6 +101,7 @@ impl Circuit {
     }
 
     fn fail(&mut self, config: &CircuitBreakerConfig, now: u64) {
+        self.successes_in_a_row = 0;
         let streak_ended = self.state == CircuitState::Closed
             && !config.window_duration.is_zero()
             && elapsed(self.last_failure_ms, now) > config.window_duration;
@@ -283,46 +286,55 @@ impl CircuitBreaker {
     }
 
     pub fn record_outcome(&self, success: bool) {
-        if success {
-            self.record_success();
-        } else {
-            self.record_failure();
-        }
-        self.publish_counts(Some(success));
+        self.record(success, true);
     }
 
     /// Record a successful request.
     pub fn record_success(&self) {
-        self.total_successes.fetch_add(1, Ordering::Relaxed);
-        let (read, _) = self.change(None, |circuit| {
-            // Before the record: a trial it closes zeroes the run behind it.
-            circuit.successes_in_a_row = circuit.successes_in_a_row.saturating_add(1);
-            circuit.succeed(self.config.success_threshold);
-        });
-        if read.state == CircuitState::Open {
-            tracing::warn!(
-                worker_url = %Endpoint::redacted_str(self.metric_label()),
-                "Success recorded while circuit is open"
-            );
-        }
+        self.record(true, false);
     }
 
     /// Record a failed request.
     pub fn record_failure(&self) {
-        self.total_failures.fetch_add(1, Ordering::Relaxed);
-        self.change(None, |circuit| {
-            circuit.successes_in_a_row = 0;
-            circuit.fail(&self.config, now_ms());
-        });
+        self.record(false, false);
+    }
+
+    fn record(&self, success: bool, publish_outcome: bool) {
+        let publish = publish_outcome.then_some(Some(success));
+        if success {
+            self.total_successes.fetch_add(1, Ordering::Relaxed);
+            let (read, _) = self.change_and_publish(None, |circuit| {
+                circuit.succeed(self.config.success_threshold);
+                publish
+            });
+            if read.state == CircuitState::Open {
+                tracing::warn!(
+                    worker_url = %Endpoint::redacted_str(self.metric_label()),
+                    "Success recorded while circuit is open"
+                );
+            }
+        } else {
+            self.total_failures.fetch_add(1, Ordering::Relaxed);
+            self.change_and_publish(None, |circuit| {
+                circuit.fail(&self.config, now_ms());
+                publish
+            });
+        }
     }
 
     /// Records only where the circuit stands closed and never reopens a trial; returns whether it
     /// stood closed, and `false` records nothing.
     pub fn record_outcome_while_closed(&self, success: bool) -> bool {
-        let (read, _) = self.change(None, |circuit| match circuit.state {
-            CircuitState::Closed if success => circuit.failures = 0,
-            CircuitState::Closed => circuit.fail(&self.config, now_ms()),
-            CircuitState::Open | CircuitState::HalfOpen => {}
+        let (read, _) = self.change_and_publish(None, |circuit| {
+            if circuit.state != CircuitState::Closed {
+                return None;
+            }
+            if success {
+                circuit.succeed(self.config.success_threshold);
+            } else {
+                circuit.fail(&self.config, now_ms());
+            }
+            Some(Some(success))
         });
         if read.state != CircuitState::Closed {
             return false;
@@ -332,28 +344,44 @@ impl CircuitBreaker {
         } else {
             self.total_failures.fetch_add(1, Ordering::Relaxed);
         }
-        self.publish_counts(Some(success));
         true
     }
 
-    /// Returns the circuit before and after the step. The routing word is stored under the circuit
-    /// lock so stores follow the order of moves; `entered` runs after, as it takes the lock again.
     fn change(
         &self,
         cause: Option<&'static str>,
         step: impl FnOnce(&mut Circuit),
+    ) -> (Circuit, Circuit) {
+        self.change_and_publish(cause, |circuit| {
+            step(circuit);
+            None
+        })
+    }
+
+    /// Returns the circuit before and after the step. Routing and count gauges publish under the
+    /// circuit lock so their writes follow the order of moves; `entered` runs after.
+    fn change_and_publish(
+        &self,
+        cause: Option<&'static str>,
+        step: impl FnOnce(&mut Circuit) -> Option<Option<bool>>,
     ) -> (Circuit, Circuit) {
         #[cfg(test)]
         crate::runtime::summary_hook(16);
         let (read, left) = {
             let mut circuit = self.circuit.lock();
             let read = *circuit;
-            step(&mut circuit);
-            if circuit.state != read.state {
+            let publish = step(&mut circuit);
+            let moved = circuit.state != read.state;
+            if moved {
                 #[cfg(test)]
                 crate::runtime::summary_hook(17);
                 self.routing
                     .store(circuit.routing_word(), Ordering::Release);
+            }
+            if let Some(outcome) = publish {
+                self.write_counts(&circuit, outcome);
+            } else if moved {
+                self.write_counts(&circuit, None);
             }
             (read, *circuit)
         };
@@ -374,7 +402,6 @@ impl CircuitBreaker {
         );
         Metrics::record_worker_cb_transition(self.metric_label(), from, to);
         self.publish_state_gauge();
-        self.publish_counts(None);
     }
 
     pub fn consecutive_failures(&self) -> u32 {
@@ -405,16 +432,15 @@ impl CircuitBreaker {
 
     /// Reset the circuit breaker to closed state.
     pub fn reset(&self) {
-        self.change(None, |circuit| {
+        self.change_and_publish(None, |circuit| {
             if circuit.state == CircuitState::Closed {
                 circuit.failures = 0;
                 circuit.successes_in_a_row = 0;
             } else {
                 circuit.enter(CircuitState::Closed, now_ms());
             }
+            Some(None)
         });
-        // A closed circuit makes no move, so `entered` publishes nothing: the counts go out here.
-        self.publish_counts(None);
     }
 
     /// Returns whether the circuit moved; a circuit that is not open is left alone.
@@ -430,25 +456,29 @@ impl CircuitBreaker {
     /// Forget the failure streak of a closed circuit, so the next failure starts a new one; a
     /// circuit that is not closed is left alone.
     pub fn clear_failure_streak(&self) {
-        let (read, _) = self.change(None, |circuit| {
+        self.change_and_publish(None, |circuit| {
             if circuit.state == CircuitState::Closed {
                 circuit.failures = 0;
+                Some(None)
+            } else {
+                None
             }
         });
-        if read.state == CircuitState::Closed {
-            self.publish_counts(None);
-        }
     }
 
     pub(crate) fn readmit(&self) -> bool {
-        let (read, _) = self.change(Some("health returned"), |circuit| match circuit.state {
-            CircuitState::Open => circuit.enter(CircuitState::HalfOpen, now_ms()),
-            CircuitState::Closed => circuit.failures = 0,
-            CircuitState::HalfOpen => {}
-        });
-        if read.state == CircuitState::Closed {
-            self.publish_counts(None);
-        }
+        let (read, _) =
+            self.change_and_publish(Some("health returned"), |circuit| match circuit.state {
+                CircuitState::Open => {
+                    circuit.enter(CircuitState::HalfOpen, now_ms());
+                    None
+                }
+                CircuitState::Closed => {
+                    circuit.failures = 0;
+                    Some(None)
+                }
+                CircuitState::HalfOpen => None,
+            });
         read.state == CircuitState::Open
     }
 
@@ -507,6 +537,11 @@ impl CircuitBreaker {
     /// Writes under the circuit lock, so the last write carries the counts of its last change.
     fn publish_counts(&self, outcome: Option<bool>) {
         let circuit = self.circuit.lock();
+        self.write_counts(&circuit, outcome);
+    }
+
+    /// Writes count gauges (and an outcome counter when given); callers must hold `self.circuit`.
+    fn write_counts(&self, circuit: &Circuit, outcome: Option<bool>) {
         let Some(success) = outcome else {
             Metrics::set_worker_cb_consecutive_failures(&self.metrics, circuit.failures);
             Metrics::set_worker_cb_consecutive_successes(&self.metrics, circuit.successes_in_a_row);
@@ -560,6 +595,8 @@ pub struct CircuitBreakerStats {
 
 #[cfg(test)]
 mod tests {
+    mod closed_streak;
+
     use std::thread;
 
     use tracing_test::traced_test;
