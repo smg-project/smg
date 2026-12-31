@@ -1652,7 +1652,19 @@ mod tests {
                 "{role:?}: starts empty"
             );
 
-            let mut bad_legacy = request("vw-cnt-legacy", &[1, 2, 3], false);
+            let base_request = |id: &str| {
+                let mut req = request(id, &[1, 2, 3], false);
+                if role == Some(Role::Encode) {
+                    req.ec_transfer_params_json = Some("{}".to_string());
+                    req.mm_inputs = Some(vllm::MultimodalInputs {
+                        mm_hashes: vec!["h1".to_string()],
+                        ..Default::default()
+                    });
+                }
+                req
+            };
+
+            let mut bad_legacy = base_request("vw-cnt-legacy");
             bad_legacy.kv_transfer_params = Some(vllm::KvTransferParams {
                 remote_host: "10.0.0.9".to_string(),
                 remote_port: 0,
@@ -1661,8 +1673,13 @@ mod tests {
                 .generate(Request::new(bad_legacy))
                 .await
                 .err()
-                .expect("invalid legacy pair refused");
+                .unwrap_or_else(|| panic!("{role:?}: invalid legacy pair must be refused"));
             assert_eq!(err.code(), Code::InvalidArgument, "{role:?}: {err:?}");
+            assert_eq!(
+                err.message(),
+                "Invalid kv_transfer_params: remote_host must be set and remote_port must be in [1, 65535].",
+                "{role:?}: {err:?}"
+            );
             assert_eq!(
                 worker.ops.requests(),
                 0,
@@ -1673,14 +1690,19 @@ mod tests {
                 "{role:?}: legacy refusal files no receipt"
             );
 
-            let mut bad_json = request("vw-cnt-json", &[1, 2, 3], false);
+            let mut bad_json = base_request("vw-cnt-json");
             bad_json.kv_transfer_params_json = Some("[1]".to_string());
             let err = worker
                 .generate(Request::new(bad_json))
                 .await
                 .err()
-                .expect("non-object JSON refused");
+                .unwrap_or_else(|| panic!("{role:?}: non-object JSON must be refused"));
             assert_eq!(err.code(), Code::InvalidArgument, "{role:?}: {err:?}");
+            assert_eq!(
+                err.message(),
+                "kv_transfer_params_json must be a JSON object",
+                "{role:?}: {err:?}"
+            );
             assert_eq!(worker.ops.requests(), 0, "{role:?}: JSON refusal uncounted");
             assert!(
                 received_ids(&worker.name).is_empty(),
@@ -1708,14 +1730,8 @@ mod tests {
                 );
             }
 
-            let mut valid = request("vw-cnt-valid", &[1, 2, 3], false);
-            if role == Some(Role::Encode) {
-                valid.ec_transfer_params_json = Some("{}".to_string());
-                valid.mm_inputs = Some(vllm::MultimodalInputs {
-                    mm_hashes: vec!["h1".to_string()],
-                    ..Default::default()
-                });
-            } else {
+            let mut valid = base_request("vw-cnt-valid");
+            if role != Some(Role::Encode) {
                 valid.kv_transfer_params_json = Some("{}".to_string());
             }
             let frames = read_frames(&worker, valid).await;
