@@ -2912,10 +2912,17 @@ pub struct CopySpec {
     pub labels: Vec<String>,
     /// A share in a hundred, 1 to 100, drawn as a canary's is: the requests
     /// of one routing key are all copied or none is. Left out beside `labels`,
-    /// every request is copied; without `labels` it must be written.
+    /// every request is copied; without `labels` it or `live_workers` must be
+    /// written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1, max = 100))]
     pub percent: Option<u8>,
+    /// Every request of this many live workers of the model, in place of a
+    /// `percent`. A hash of the workers' addresses picks them, so each gateway
+    /// picks the same ones. A number over the model's workers means all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
+    pub live_workers: Option<u32>,
 }
 
 /// Which decisions a decider keeps for explain.

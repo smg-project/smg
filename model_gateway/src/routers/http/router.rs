@@ -1377,12 +1377,19 @@ impl Router {
             let under = live.and_then(|live| {
                 let ask = |request: &PlaceRequest<'_>| live.copied_under(request);
                 let list = self.worker_registry.get_routing_snapshot(served);
-                placement::with_copy_request(live, &list, policies, served, &inputs, stated, ask)
+                let copied = placement::with_copy_request(
+                    live, &list, policies, served, &inputs, stated, ask,
+                )?;
+                let followed = |count| list.routing().is_among_the_first(worker, count);
+                copied.live_workers.is_none_or(followed).then_some(copied)
             });
-            let Some(under) = under else {
+            let Some(copied) = under else {
                 return;
             };
-            let (binding, sets) = (under.0, copies.sets(under, served));
+            let (binding, sets) = (
+                copied.binding,
+                copies.sets((copied.binding, copied.by_labels), served),
+            );
             let reason = match attempt.scope {
                 Some(_) => "inference_pool",
                 None if worker.mutates_request() => "worker_edit",
