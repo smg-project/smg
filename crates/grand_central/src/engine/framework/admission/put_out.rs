@@ -692,11 +692,11 @@ impl List {
         }
     }
 
-    pub(super) fn sweep(&self) {
+    pub(super) fn sweep(&self, out: &mut Vec<Arc<Listed>>) {
         for shard in &self.shards {
             let mut classes = shard.listed.lock();
             for of_class in classes.iter_mut().filter(|of_class| !of_class.is_empty()) {
-                of_class.retain(|kept| kept.stands());
+                out.extend(of_class.extract_if(.., |kept| !kept.stands()));
                 if of_class.is_empty() {
                     *of_class = Vec::new();
                 }
@@ -1065,7 +1065,16 @@ impl LoadLimits {
                 deferred.set(true);
                 return false;
             }
-            now_lacking == lacking && self.gives(listed, (lacking, untaken()), level, arrival)
+            if now_lacking != lacking {
+                return false;
+            }
+            // Turns before members, as in `fits`, and again after: a scan panic may close one.
+            let now_untaken = untaken();
+            let (after, unbook) = self.lacking_checked(level);
+            unbook.then(|| deferred.set(true));
+            !unbook
+                && after == lacking
+                && self.gives(listed, (lacking, now_untaken), level, arrival)
         };
         let Some(out) = list.put_out_held(floor, band, serves, holds) else {
             return if deferred.get() {
@@ -1093,10 +1102,10 @@ impl LoadLimits {
         self.counts.put_out(band, by);
     }
 
-    pub(super) fn sweep_put_out(&self) {
+    pub(super) fn sweep_put_out(&self, out: &mut Vec<Arc<Listed>>, forgive: bool) {
         if let Some(list) = self.outs.as_deref() {
-            list.sweep();
-            if self.latch.load(Relaxed) & WAITS == 0 {
+            list.sweep(out);
+            if forgive && self.latch.load(Relaxed) & WAITS == 0 {
                 list.forgive();
             }
         }

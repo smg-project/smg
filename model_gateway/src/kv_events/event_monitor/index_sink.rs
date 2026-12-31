@@ -1,5 +1,6 @@
 use std::{
     collections::{hash_map::Entry, HashMap},
+    num::NonZeroUsize,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, OnceLock,
@@ -29,7 +30,7 @@ use tracing::{debug, error, info, warn};
 use super::{
     admission::{self, RankTarget, WorkerStreamState},
     port::{BatchFacts, BatchOutcome, KvCursor, KvEventSink, ResyncReason, ResyncWatch},
-    KvBlockSize, KvEventMonitor,
+    BlockSizeSource, KvBlockSize, KvEventMonitor,
 };
 use crate::kv_events::index_backend::{KvIndex, WorkerBlocks};
 
@@ -173,20 +174,78 @@ impl Drop for OpenRow {
     }
 }
 
-fn is_main_block_store(stored: &KvBlocksStored) -> bool {
+fn supersedes(next: KvBlockSize, current: KvBlockSize) -> bool {
+    (next.source, next.tokens) > (current.source, current.tokens)
+}
+
+/// Stateless per-store classification used only for unindexed `other_rank` batches that have no
+/// `WorkerIndexState` on this row; indexed batches read directly from `WorkerIndexState`.
+fn batch_store_source(stored: &KvBlocksStored) -> Option<BlockSizeSource> {
     if !tokenful(stored) || stored_tier(stored).is_none() {
-        return false;
+        return None;
     }
-    GroupsShown::default().admit(
+    match GroupsShown::default().admit(
         stored.kv_cache_spec_kind.as_deref(),
         stored.group_idx,
         true,
         stored.locality,
         stored.ownership.as_deref(),
-    ) == Admission::Main
+    ) {
+        Admission::Main => Some(BlockSizeSource::Main),
+        Admission::MainSignal => Some(BlockSizeSource::Signal),
+        _ => None,
+    }
 }
 
 impl KvEventMonitor {
+    fn record_block_size(
+        block_sizes: &DashMap<String, KvBlockSize>,
+        model_id: &str,
+        width: u32,
+        source: BlockSizeSource,
+    ) {
+        let Ok(tokens) = usize::try_from(width) else {
+            return;
+        };
+        let next = KvBlockSize { tokens, source };
+        if block_sizes
+            .get(model_id)
+            .is_some_and(|size| !supersedes(next, *size))
+        {
+            return;
+        }
+        let mut entry = block_sizes
+            .entry(model_id.to_string())
+            .or_insert(KvBlockSize {
+                tokens: 0,
+                source: BlockSizeSource::Seed,
+            });
+        if !supersedes(next, *entry) {
+            return;
+        }
+        let previous = NonZeroUsize::new(entry.tokens).map(NonZeroUsize::get);
+        *entry = next;
+        Metrics::set_kv_block_size(model_id, tokens);
+        info!(
+            model_id = %model_id,
+            block_size = tokens,
+            previous,
+            "Learned block_size from KV event"
+        );
+    }
+
+    fn learn_from_worker_state(
+        block_sizes: &DashMap<String, KvBlockSize>,
+        model_id: &str,
+        state: &WorkerIndexState<WorkerBlocks>,
+    ) {
+        if let Some(width) = state.main_block_of_record() {
+            Self::record_block_size(block_sizes, model_id, width, BlockSizeSource::Main);
+        } else if let Some(width) = state.block_of_record() {
+            Self::record_block_size(block_sizes, model_id, width, BlockSizeSource::Signal);
+        }
+    }
+
     pub(super) fn learn_block_size(
         block_sizes: &DashMap<String, KvBlockSize>,
         model_id: &str,
@@ -196,40 +255,13 @@ impl KvEventMonitor {
             let Some(kv_cache_event::Data::Stored(stored)) = &event.data else {
                 continue;
             };
-            let Some(tokens) = store_width(stored).and_then(|width| usize::try_from(width).ok())
-            else {
+            let Some(width) = store_width(stored) else {
                 continue;
             };
-            if block_sizes
-                .get(model_id)
-                .is_some_and(|size| size.from_events && tokens <= size.tokens)
-            {
+            let Some(source) = batch_store_source(stored) else {
                 continue;
-            }
-            if !is_main_block_store(stored) {
-                continue;
-            }
-            let mut entry = block_sizes
-                .entry(model_id.to_string())
-                .or_insert(KvBlockSize {
-                    tokens: 0,
-                    from_events: false,
-                });
-            if entry.from_events && tokens <= entry.tokens {
-                continue;
-            }
-            let previous = (entry.tokens > 0).then_some(entry.tokens);
-            *entry = KvBlockSize {
-                tokens,
-                from_events: true,
             };
-            Metrics::set_kv_block_size(model_id, tokens);
-            info!(
-                model_id = %model_id,
-                block_size = tokens,
-                previous,
-                "Learned block_size from KV event"
-            );
+            Self::record_block_size(block_sizes, model_id, width, source);
         }
     }
 }
@@ -592,9 +624,8 @@ impl KvEventSink for IndexSink {
             return BatchOutcome::Skipped;
         }
         let mut taken = false;
-        let mut on_taken = |batch: &KvEventBatch| {
+        let mut on_taken = |_batch: &KvEventBatch| {
             taken = true;
-            KvEventMonitor::learn_block_size(&self.block_sizes, &row.model_id, batch);
         };
         let outcome = KvEventMonitor::admit_batch(
             batch,
@@ -605,6 +636,17 @@ impl KvEventSink for IndexSink {
             &mut state,
             &mut on_taken,
         );
+        if outcome == admission::BatchOutcome::Applied {
+            if let Some(worker_index) = state.index_for(batch.dp_rank.unwrap_or(0)) {
+                KvEventMonitor::learn_from_worker_state(
+                    &self.block_sizes,
+                    &row.model_id,
+                    worker_index,
+                );
+            }
+        } else if taken {
+            KvEventMonitor::learn_block_size(&self.block_sizes, &row.model_id, batch);
+        }
         match outcome {
             admission::BatchOutcome::Gap { expected, received } => {
                 BatchOutcome::Gap { expected, received }
@@ -759,7 +801,7 @@ impl KvEventSink for IndexSink {
             .entry(model.to_string())
             .or_insert(KvBlockSize {
                 tokens: usize::try_from(size).unwrap_or(usize::MAX),
-                from_events: false,
+                source: BlockSizeSource::Seed,
             });
         // Under the entry's lock, as the learn site writes it, so a size a stream learns
         // meanwhile is not overwritten on the gauge by the seed.

@@ -106,7 +106,7 @@ fn the_first_stored_block_replaces_a_provisional_seed() {
         "m".to_string(),
         KvBlockSize {
             tokens: 1152,
-            from_events: false,
+            source: BlockSizeSource::Seed,
         },
     );
     KvEventMonitor::learn_block_size(&sizes, "m", &stored_batch(&[(1, 128)]));
@@ -114,7 +114,7 @@ fn the_first_stored_block_replaces_a_provisional_seed() {
         sizes.get("m").map(|size| *size),
         Some(KvBlockSize {
             tokens: 128,
-            from_events: true,
+            source: BlockSizeSource::Main,
         })
     );
     KvEventMonitor::learn_block_size(&sizes, "m", &stored_batch(&[(2, 0)]));

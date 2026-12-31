@@ -7,6 +7,8 @@ use kv_index::{
 use super::*;
 use crate::common_proto::KvCacheCleared;
 
+mod main_block_tests;
+
 struct KvIndex {
     chain: ChainIndex,
     groups: GroupViews,

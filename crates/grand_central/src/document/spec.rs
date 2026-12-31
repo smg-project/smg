@@ -1205,6 +1205,7 @@ impl Match {
 
 /// The default queued-request threshold, summed over an engine's ranks.
 pub const OVERLOAD_WAITING_REQUESTS: u32 = 8;
+pub(crate) const OVERLOAD_TOKEN_USAGE: f64 = 0.8;
 
 /// How the binding handles an overloaded pool. The gateway uses the admission's
 /// role load limits. When loading a supplied spec, it requires bindings to agree
@@ -2904,18 +2905,25 @@ pub struct BindingSpec {
 pub struct CopySpec {
     /// The labels a worker must carry to get the copies, each one a selector
     /// of the view's `labels`. They and the `labels` of every binding give one
-    /// key two different values, so that no worker serves both.
-    #[schemars(length(min = 1), extend("uniqueItems" = true))]
+    /// key two different values, so that no worker serves both. Left out, the
+    /// copies go to the workers registered with the label `smg.ai/shadow`: its
+    /// value names a set of workers, and each set gets a copy of its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("uniqueItems" = true))]
     pub labels: Vec<String>,
-    /// A share in a hundred, 1 to 100 (the default), drawn as a canary's is:
-    /// the requests of one routing key are all copied or none is.
-    #[serde(default = "every_request")]
+    /// A share in a hundred, 1 to 100, drawn as a canary's is: the requests
+    /// of one routing key are all copied or none is. Left out beside `labels`,
+    /// every request is copied; without `labels` it or `live_workers` must be
+    /// written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1, max = 100))]
-    pub percent: u8,
-}
-
-const fn every_request() -> u8 {
-    100
+    pub percent: Option<u8>,
+    /// Every request of this many live workers of the model, in place of a
+    /// `percent`. A hash of the workers' addresses picks them, so each gateway
+    /// picks the same ones. A number over the model's workers means all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
+    pub live_workers: Option<u32>,
 }
 
 /// Which decisions a decider keeps for explain.

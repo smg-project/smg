@@ -112,7 +112,7 @@ fn deepseek_v41_prepared_tools_warm_skips_serialization_and_strips_lookalikes() 
         assert_eq!(resolve_prompt_ids(&tok41, warm), want_ids);
         assert_eq!(
             (uncached_calls, warm_calls),
-            (16, 9),
+            (9, 2),
             "exact per-thread alloc calls for uncached vs warm 4-tool V4.1 render"
         );
         assert!(

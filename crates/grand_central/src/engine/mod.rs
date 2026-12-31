@@ -87,7 +87,9 @@ pub use in_process::request::issued::IssuedSession;
 #[cfg(feature = "in-process")]
 pub use in_process::request::RuleCell;
 #[cfg(feature = "in-process")]
-pub use in_process::request::{HeaderRead, PlaceRequest, Prompt, PromptEntry, Ticket, WorkerRule};
+pub use in_process::request::{
+    Copied, HeaderRead, PlaceRequest, Prompt, PromptEntry, Ticket, WorkerRule,
+};
 #[cfg(feature = "in-process")]
 pub use in_process::request_hold::RequestHold;
 #[cfg(feature = "in-process")]

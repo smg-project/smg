@@ -347,6 +347,7 @@ fn a_side_whose_profile_is_named_no_row_walks_its_tree_too() {
 
     let mut document = aware();
     for profile in document.profiles.values_mut() {
+        profile.score.insert(0, "warmup-slice".into());
         let stage = WarmupSliceParams {
             weight: 1.0,
             secs: Some(7),

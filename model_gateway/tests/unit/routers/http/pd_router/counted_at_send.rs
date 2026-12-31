@@ -9,8 +9,9 @@ use smg_worker::test_support::RefusedAddress;
 
 use super::{
     tests::{
-        create_test_pd_router, moriio_call, register_moriio_pair_with, sequential_pair,
-        single_attempt_router, spawn_delayed_stub, spawn_recording_stub, CONCURRENT_WRITE,
+        classic_pd_router, moriio_call, pd_router_without_engine, register_moriio_pair_with,
+        sequential_pair, single_attempt_router, spawn_delayed_stub, spawn_recording_stub,
+        without_engine, CONCURRENT_WRITE,
     },
     *,
 };
@@ -24,7 +25,7 @@ async fn a_pair_counts_once_at_its_first_legs_send() {
     for (n, prefills_sent) in [(1, 1), (2, 0)] {
         let (prefill_url, prefill_seen) = spawn_recording_stub("{}").await;
         let (decode_url, _) = spawn_recording_stub(r#"{"object":"chat.completion"}"#).await;
-        let router = create_test_pd_router();
+        let router = pd_router_without_engine();
         for worker in sequential_pair(prefill_url, decode_url) {
             router.worker_registry.register_or_replace(worker);
         }
@@ -59,7 +60,7 @@ async fn a_concurrent_write_pair_counts_once_whichever_side_goes_out_first() {
     // The dispatch polls either side first by chance: over twenty pairs it
     // polls the decode first at least once, but for one chance in a million.
     for pair in 0..20 {
-        let router = single_attempt_router();
+        let router = without_engine(single_attempt_router());
         // The HTTP client refuses this scheme at the send's first poll.
         let decode_url = "ftp://decode.invalid:1".to_owned();
         register_moriio_pair_with(
@@ -115,7 +116,7 @@ fn classic_http_pd_router_counts_decode_selections_under_overload() {
         runtime.block_on(async {
             let (prefill_url, _) = spawn_recording_stub("{}").await;
             let (decode_url, _) = spawn_recording_stub(r#"{"object":"chat.completion"}"#).await;
-            let router = create_test_pd_router();
+            let router = classic_pd_router();
             router
                 .policy_registry
                 .set_prefill_policy(Arc::new(CacheAwarePolicy::new()));

@@ -207,14 +207,19 @@ impl PreparedEncodeJob {
 
     pub(crate) async fn dispatch(self, count: CountAtSend) -> Result<(), EncodeDispatchFailure> {
         let _load = WorkerLoadGuard::with_key(Arc::clone(&self.worker), None);
-        self.item
+        let result = self
+            .item
             .dispatch(
                 self.worker.as_ref(),
                 self.target,
                 self.bootstrap_room,
                 count,
             )
-            .await
+            .await;
+        if let Err(err) = &result {
+            err.cool_down_if_disconnected(&self.worker);
+        }
+        result
     }
 }
 
@@ -823,7 +828,9 @@ impl PreparedInputPart {
         let result =
             send_sglang_encode_rpc(self.worker.as_ref(), self.request, timeout, count, charges)
                 .await;
-        if result.is_ok() {
+        if let Err(err) = &result {
+            err.cool_down_if_disconnected(&self.worker);
+        } else {
             liveness::on_sibling_contact(&self.worker);
         }
         result.map_err(|failure| failure.on_encoder(self.worker.as_ref()))

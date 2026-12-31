@@ -252,6 +252,62 @@ async fn a_mesh_only_start_tells_its_engine_1_once_it_has_sought_its_peers() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_mesh_count_updates_auto_bound_in_classic_mode() {
+    use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+
+    let mut config = discovering(&[]);
+    config.health_check.disable_health_check = true;
+    let context = AppContext::from_config(config, 30, None, None).await;
+    let context = Arc::new(context.expect("a context"));
+    assert!(context.policy_registry.engine().is_none(), "classic");
+    let bucket = context.rate_limiter.as_ref().expect("rate limiter");
+    context
+        .worker_registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("http://w1:8000")
+                .status(WorkerStatus::Ready)
+                .label("max_running_requests", "200")
+                .build(),
+        ))
+        .expect("register");
+    for _ in 0..8 {
+        if bucket.available_tokens() == 180.0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(bucket.available_tokens(), 180.0);
+
+    let peers = [("g0", "10.1.0.1:7000"), ("g1", "10.1.0.2:7000")];
+    let state = mesh_of(&peers);
+    let (_tx, changes) = watch::channel(0u64);
+    let named = Some(MeshFeed {
+        self_name: "g0".to_owned(),
+        sought: Box::new(|| true),
+        changes,
+        members: MemberTable::new(Arc::clone(&state), "g0"),
+    });
+    let tasks = start_discovery(
+        None,
+        None,
+        &context,
+        Some(state),
+        named,
+        Some(39527),
+        CountSource::Mesh,
+    )
+    .await;
+    assert_eq!(tasks.0.len(), 1, "the mesh's count");
+    for _ in 0..8 {
+        if bucket.available_tokens() == 90.0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(bucket.available_tokens(), 90.0);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_start_whose_count_is_not_the_meshs_runs_no_mesh_count() {
     let mut config = discovering(&[]);
     config.health_check.disable_health_check = true;

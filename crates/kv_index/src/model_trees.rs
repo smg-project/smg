@@ -150,6 +150,14 @@ impl ModelTrees {
             .collect()
     }
 
+    /// Every string tree with its model, copied out as [`Self::token_trees`] does.
+    pub fn string_trees_by_model(&self) -> Vec<(String, Arc<Tree>)> {
+        self.string_trees
+            .iter()
+            .map(|tree| (tree.key().clone(), Arc::clone(tree.value())))
+            .collect()
+    }
+
     /// Inserts the empty prompt for `tenant` in the two trees of `model_id`, making them if the
     /// model is new.
     pub fn add_tenant(&self, model_id: &str, tenant: &str) {
@@ -215,22 +223,29 @@ impl ModelTrees {
         }
     }
 
-    /// `each` runs under the read guard of the model's map entry: it must not make a tree of this
-    /// store.
+    /// Snapshots the model entries first so no map guard is held across eviction or `each`.
     pub fn evict_string_trees(&self, max_size: usize, mut each: impl FnMut(&str, &Tree)) {
-        for tree_ref in &self.string_trees {
-            let tree = tree_ref.value();
+        let entries: Vec<(String, Arc<Tree>)> = self
+            .string_trees
+            .iter()
+            .map(|entry| (entry.key().clone(), Arc::clone(entry.value())))
+            .collect();
+        for (model_id, tree) in entries {
             tree.evict_tenant_by_size(max_size);
-            each(tree_ref.key(), tree);
+            each(&model_id, &tree);
         }
     }
 
-    /// As [`Self::evict_string_trees`], `each` must not make a tree of this store.
+    /// Snapshots the model entries first so no map guard is held across eviction or `each`.
     pub fn evict_token_trees(&self, max_size: usize, mut each: impl FnMut(&str, &TokenTree)) {
-        for tree_ref in &self.token_trees {
-            let tree = tree_ref.value();
+        let entries: Vec<(String, Arc<TokenTree>)> = self
+            .token_trees
+            .iter()
+            .map(|entry| (entry.key().clone(), Arc::clone(entry.value())))
+            .collect();
+        for (model_id, tree) in entries {
             tree.evict_tenant_by_size(max_size);
-            each(tree_ref.key(), tree);
+            each(&model_id, &tree);
         }
     }
 }

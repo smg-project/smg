@@ -372,6 +372,20 @@ counts = [20000, 60000]
 largest_size = 1024
 
 [[cell]]
+name = "cache-aware-text"
+part = "That turn by its text over the host's lent string tree, as for an HTTP worker: a prompt of 4,096 bytes grows by 256 a turn to 8,192."
+program = "in_process"
+args = "--cell cache_aware_text --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --prepared 60000"
+counts = [20000, 60000]
+
+[[cell]]
+name = "cache-aware-text-shared"
+part = "The same turn where the tree keeps each prompt's end for the other gateways of a mesh. The hashing is not in it: a thread of the gateway's does it."
+program = "in_process"
+args = "--cell cache_aware_text_shared --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --prepared 60000"
+counts = [20000, 60000]
+
+[[cell]]
 name = "cache-aware-no-holder"
 part = "The `cache_aware` preset over a prompt no worker holds: the host's cache-event index holds one block of another prompt, so the lookup names nobody."
 program = "in_process"

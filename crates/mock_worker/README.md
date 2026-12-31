@@ -22,7 +22,17 @@ Two modes:
   checks each side of a pair with it)
 - `GET /v1/models` → one model, `owned_by: sglang` (backend/model detection)
 - `POST /v1/chat/completions` · `/v1/completions` · `/generate` — non-stream JSON
-  or SSE (`data: {chunk}\n\n … data: [DONE]\n\n`); realistic and scripted
+  or SSE (`data: {chunk}\n\n … data: [DONE]\n\n`; streamed `/v1/chat/completions`
+  leads with one role chunk per choice carrying `delta: {"role": "assistant",
+  "content": ""}`, `logprobs: null`, and `finish_reason: null`, emitted when the
+  first engine output arrives — ahead of every engine output including an
+  in-band `finish=error` or error-finished answer — and omitted only when a
+  failure produces no output at all, namely a transport cut before any token or
+  a closed engine channel, matching vLLM `v0.35.0`
+  `chat_completion_stream_generator_raw` in
+  `vllm/entrypoints/openai/chat_completion/serving.py`, lines 601–694 before
+  `_raise_if_error` at 703 and `except GenerationError` at 977–980; no-output
+  generator exceptions hit `except Exception` at 981–983); realistic and scripted
   `/generate` take a flat `input_ids` list of 32-bit IDs as their prompt ahead
   of `text` (falling back to `text` for any other non-batch `input_ids`; a
   batch of ID lists is never answered from a script: a realistic worker refuses
@@ -67,8 +77,7 @@ Two modes:
   and updating `/v1/loads` before the next pass. A request that finishes
   normally sends no abort. Known limits: engines that let an aborted running
   request run one more decode pass (such as SGLang's
-  `Scheduler.abort_request`) or delay route-level aborts are not modeled, and
-  a bare gRPC stream drop without an `Abort` RPC is unchanged.
+  `Scheduler.abort_request`) or delay route-level aborts are not modeled.
 - `GET /v1/loads?include=core` → `WorkerLoadResponse` (load-aware policies)
 - `GET /model_info` · `/get_model_info` → the model path (the model id) and
   `is_generation: true`, which the gateway keeps as labels of the worker
@@ -87,7 +96,26 @@ workers accept `loads_only` subscriptions on all four wires. A canned worker
 reports its open requests as rank zero, with any overrides from
 `POST /admin/load/grpc:<port>`. It pushes a record at subscription, on changes
 and on idle heartbeats. KV events require a realistic engine with prefix
-caching and gRPC KV events enabled on TokenSpeed, vLLM or SGLang.
+caching and gRPC KV events enabled on TokenSpeed, vLLM or SGLang. On a
+realistic worker across all four wires, dropping a `Generate` stream early (or
+cutting it via `after_tokens`/`finish=error`) closes its event channels and
+frees only that stream's engine submissions at once — including while paused,
+without affecting another live stream with the same `request_id` or counting in
+`GET /admin/ops/{worker}` `aborts` (explicit `Abort` RPCs alone). If the
+simulated engine task exits before every choice finishes, `Generate` flushes
+any choice that already completed and ends the stream with a single
+`UNAVAILABLE` status carrying the Rust servicer's `"engine core reported fatal
+failure"` message (`crates/engine_zmq_client/src/error.rs` `Error::EngineCoreDead`,
+`crates/engine_zmq_adapter/src/client.rs` `zmq_status_of`), with no `Complete`
+for any interrupted choice (the binary's graceful `SIGTERM` drains live streams
+to completion rather than stopping the engine task). Known limits: engines that
+finish one more step on an aborted running request (SGLang's
+`Scheduler.abort_request`, TokenSpeed's next forward op) are not modeled, and
+the Python vLLM servicer's `INTERNAL` status with vLLM `v0.35.0`'s
+`EngineDeadError` message (`vllm/v1/engine/exceptions.py`, mapped by
+`VllmEngineServicer.Generate` in `grpc_servicer/smg_grpc_servicer/vllm/servicer.py`
+through `grpc_code_for` in `grpc_servicer/smg_grpc_servicer/vllm/errors.py`) is
+not sent.
 
 Only TokenSpeed reports resident tokens (`num_resident_tokens`) and active
 KV usage (`active_token_usage`) through `GetLoads` and pushed records.
@@ -296,10 +324,26 @@ batch's alone, travels with no extra batch, and is accepted as it stands: the
 worker's processor or an encoder would resolve it, and the mock has neither.
 `--capture` records the TokenSpeed wire's requests only. Beside the scheduler
 service the server hosts the standard `grpc.health.v1` service (`Check`,
-`Watch`): the empty name and the served scheduler service are SERVING exactly
-when `HealthCheck` answers healthy (`POST /admin/serving/{port}` flips both),
-any other name is unknown; the gateway detects a worker's runtime by the
-scheduler service that answers its health check, so a worker serves one.
+`Watch`): the known service names are SERVING exactly when `HealthCheck`
+answers healthy (`POST /admin/serving/{port}` flips both), and any other name
+is unknown (`NOT_FOUND` on `Check`, `SERVICE_UNKNOWN` on an open `Watch`
+stream); the gateway detects a worker's runtime by the scheduler service that
+answers its health check, so a worker serves one. Known `grpc.health.v1`
+service names by wire and `--worker-type` role are: vLLM (all roles) `""` and
+`vllm.grpc.engine.VllmEngine`; SGLang (non-encode roles) `""` and
+`sglang.grpc.scheduler.SglangScheduler`, and SGLang `--worker-type encode`
+`""`, `sglang.grpc.scheduler.SglangScheduler`, and
+`sglang.grpc.encoder.SglangEncoder` (matching `engine_servicer`'s SGLang
+encoder); TokenSpeed (non-encode roles) `""` and
+`tokenspeed.grpc.scheduler.TokenSpeedScheduler`, and TokenSpeed
+`--worker-type encode` `""` and `tokenspeed.grpc.encoder.TokenSpeedEncoder`;
+TRT-LLM (all roles) `""` and `trtllm.TrtllmService`. Each listening worker port
+generates a fresh 32-hex-character `smg-instance-id` metadata value when its
+server starts (matching `engine_servicer`'s `HealthReporter::new`, so distinct
+ports in one process carry distinct ids and restarting a port reports a new id)
+and attaches it to `Check` responses for known services and to `Watch`
+responses for both known and unknown services — never on `Check`'s `NOT_FOUND`
+error (the Python servicers in `grpc_servicer` send no `smg-instance-id`).
 
 A request's adapter selector (`lora_id`) on the SGLang wire is held to the
 adapters the worker's server args state, by the two entries the engine reads
@@ -483,7 +527,19 @@ status, counts under `cut_total`, and sends one empty `Error` batch whose
 `finished_requests` follows `include_finished_set` (without the engine under
 `--prefill-engine false`, and after the engine's zero-token prefill under
 `--prefill-engine true`, where an internal `Engine::abort` stays `Abort` without
-counting `cut_total`). `POST /admin/zmq/zmq:<index>/engine-dead` (on either a realistic
+counting `cut_total`). Adding `error_code=C` (with optional `error_message=MSG`,
+default `"injected"`, and `error_retryable=true|false`, default `false`) attaches
+vLLM's `RequestError` map (`{"code", "message", "retryable"}`) to that `Error`
+terminal output alone (never to token outputs, `Stop`, `Length`, or `Abort`;
+omitting `error_code` leaves `error` unset as before): a pre-engine status fault
+produces the pre-scheduler shape (`finished_requests` always set, no events or
+stats, matching vLLM's `validation_error` and `engine_paused` pre-scheduler
+refusals), while `finish=error`, and `after_tokens=K` on regular and decode
+ranks, produce the scheduler-step shape (`finished_requests` under
+`include_finished_set`, with the known difference from vLLM's async
+grammar-compile refusal that, except under `--prefill-engine false`, the mock's
+request was scheduled on the engine — carrying a `Scheduled` event and running
+`K + 1` tokens on regular/decode ranks — rather than failing before scheduling). `POST /admin/zmq/zmq:<index>/engine-dead` (on either a realistic
 or a canned rank; a single rank name, not `all`) stops that rank from taking
 new requests, aborts its in-flight work with no per-request output, sends one
 raw 16-byte `ENGINE_CORE_DEAD` frame on its output socket after any batches
@@ -554,8 +610,9 @@ plain vLLM queues `AllBlocksCleared` until its next step), and answers `true`.
 In-flight utility replies flush before a graceful exit (the writer waits until
 every output sender closes), and no utility reply follows `ENGINE_CORE_DEAD` on
 `engine-dead` (the writer stops reading outputs at the dead frame).
-Known limits: structured `RequestError` causes (`validation_error`, `engine_paused`) are
-not emitted, canned ZMQ ranks have no prefix cache and always answer `true` to
+Known limits: `POST /admin/fault/{worker}/pause` queues new requests (vLLM's
+`keep` mode) and never refuses them with `engine_paused` (use `fail` with
+`status=503&error_code=engine_paused&error_retryable=true` to emit that cause), canned ZMQ ranks have no prefix cache and always answer `true` to
 valid `reset_prefix_cache` calls, utility calls arriving during graceful drain
 are still answered rather than rejected with `"Server shutting down"` (matching
 vLLM's `_reject_utility_in_shutdown` is deferred), `reset_connector` is
@@ -723,19 +780,19 @@ experiments against it transfer to engines:
 |------|---------|---------|
 | `--timing` | polynomial | `polynomial`, `linear`, or `fit:<path>` (a hardware calibration JSON, below) |
 | `--output-seed` | request-id | `prompt` selects output from normalized input tokens for cross-router/retry comparisons |
-| `--prefill-poly a,b,c` | AISimulate | prefill ms = a + b·T + c·T² |
-| `--decode-poly a,b,c` | AISimulate | decode ms = max(1, a + b·u + c·u²) |
-| `--request-overhead-ms` | 0 | fixed per-request latency added to every event of a stream (TTFT and e2e grow by it, ITL does not) |
-| `--prefill-tps` | 8000 | linear model: prefill tokens/s (selects `linear`) |
-| `--decode-base-ms` | 6.0 | linear model: fixed decode-pass ms |
-| `--decode-per-req-ms` | 0.35 | linear model: decode ms per running request |
+| `--prefill-poly a,b,c` | AISimulate | prefill ms = a + b·T + c·T² (finite, within ±86400000) |
+| `--decode-poly a,b,c` | AISimulate | decode ms = max(1, a + b·u + c·u²) (finite, within ±86400000) |
+| `--request-overhead-ms` | 0 | fixed per-request latency added to every event of a stream (TTFT and e2e grow by it, ITL does not; 0 to 86400000) |
+| `--prefill-tps` | 8000 | linear model: prefill tokens/s (selects `linear`; finite, at least 1) |
+| `--decode-base-ms` | 6.0 | linear model: fixed decode-pass ms (0 to 86400000) |
+| `--decode-per-req-ms` | 0.35 | linear model: decode ms per running request (0 to 86400000) |
 | `--max-batched-tokens` | 8192 | token budget per pass (must be at least `1` with `--engine realistic`) |
 | `--max-running` | 256 | sequences per pass (must be at least `1` with `--engine realistic`) |
 | `--kv-tokens` / `--kv-blocks` | 524288 tokens | KV pool capacity |
 | `--worker-kv-tokens` | none | `worker=tokens,...`: the named workers' pool capacity instead, at most the fleet's or a calibration's pool, whichever is larger (any size under `--timing linear` or a calibration with `decode_table_vs_batch_ms`, whose decode reads no utilisation; workers named `grpc:<port>`, `http:<port>` or `zmq:<index>`; a data-parallel worker is named once and every rank takes the override). The pool's size is room, not speed: the worker's decode keeps the fleet's pool as its utilisation reference (a calibration's reference when one gave it), so it steps as fast as its peers on the same context. Generating workers only: a prefill or encode worker answers without running its engine, but a gRPC prefill worker or ZMQ prefill rank under `--prefill-engine true` takes it |
 | `--worker-pass-time-scale` | none | `worker=factor,...`: every pass of the named workers takes `factor` times the timing model's duration (0.001 to 1000; above 1 a slower engine, below 1 a faster one); the rates the worker reports follow, as a servicer measures them. Named and limited as `--worker-kv-tokens` |
 | `--global-l3-blocks` | 0 (off) | capacity of the process-wide shared KV tier, in blocks (above) |
-| `--global-l3-ms-per-token` | 0 | pass time per token restored from the shared tier |
+| `--global-l3-ms-per-token` | 0 | pass time per token restored from the shared tier (0 to 86400000) |
 | `--block-size` | 16 | cache block/page size (tokens); must match the worker's `kv_block_size` |
 | `--prefix-cache` | true | prefix caching + KV events |
 | `--prefix-hit-step` | off (block size) | models an engine that reuses a cached prefix in multiples of `<tokens>` (a positive multiple of `--block-size`), coarser than its KV page. With it set, each request's reused prefix (local match plus any shared-tier restore, after the last-block rule) is rounded down to a multiple of the step, governing `cached_tokens` (responses and `/admin/requests`), the prefilled tokens and prefill time, `num_waiting_uncached_tokens`, and `POST /admin/truth/{worker}`; the arrival-time oracle rounds down to the same step. The KV pool's page size, the KV events' `block_size`, and the block size reported by workers and `/admin/fleet` stay `--block-size` |
@@ -774,8 +831,9 @@ value of its largest request; or, without a table, from the polynomial
 point table that repeats a token count fails the load. Decode comes
 either from an optional point table over the number of requests decoding
 together (`decode_table_vs_batch_ms: [[batch, ms], ...]`, at least two
-two-number pairs with distinct `batch >= 1` and `ms >= 0`, paired with a
-prefill point table; malformed entries fail loudly instead of being ignored),
+two-number pairs with distinct `batch >= 1` and `ms` from `0` to `86400000`,
+paired with a prefill point table; malformed entries fail loudly instead of
+being ignored),
 interpolated linearly by the same rule as prefill (the first value below the
 first point, linear between points, and the last segment's slope clamped to at
 least zero beyond the last point) — when present it replaces the utilisation
@@ -795,7 +853,18 @@ against the file's `kv_capacity_tokens` so a smaller pool changes how much
 fits, not how long a decode step takes, while a file with
 `decode_table_vs_batch_ms` does not read utilisation at all (`--worker-pass-time-scale`
 still multiplies every pass). The defaults stay AISimulate's uncalibrated
-baseline.
+baseline. Calibration timing bounds enforced at load (exit 2): polynomial
+coefficients (`prefill_fit_ms`/`prefill_ms`/`prefill`,
+`decode_fit_vs_utilisation_ms`/`decode_ms`/`decode`) and
+`prefill_pass_ms`/`batched_prefill_ms` `intercept_ms` must be finite and within
+±86400000; prefill table times (`prefill_table_ms`/`prefill_points`/`prefill_points_ms`),
+`decode_table_vs_batch_ms` times, `prefill_pass_ms`/`batched_prefill_ms`
+`ms_per_token`, and `request_overhead_ms`/`per_request_overhead_ms` must be
+finite from `0` to `86400000` (non-numeric `request_overhead_ms` or
+`prefill_pass_ms` fields are refused rather than defaulted). Startup likewise
+refuses float timing flags outside their stated bounds (exit 2), and the engine
+caps computed pass durations and request overheads at 24 hours (`86400000` ms)
+rather than panicking its task on extreme combinations.
 
 Example calibration file with a decode batch table (illustrative round numbers):
 
@@ -925,7 +994,11 @@ engines do not expose:
   and, on an HTTP or gRPC worker, `requests`: the generation requests that
   reached it since the process started, one it refused for its rendezvous or
   failed by a fault hook included, one its server could not read (a message
-  the wire refuses, a body over the size limit) left out (a realistic
+  the wire refuses, a body over the size limit) or a vLLM gRPC entry refusal
+  of the transfer fields (`kv_transfer_params_json` that is empty, not JSON,
+  or JSON other than an object, or a legacy `kv_transfer_params` pair with
+  an empty `remote_host` or a `remote_port` outside 1–65535, in every role)
+  left out (a realistic
   process lists its engines alone, since a listener
   registers before its engine spawns; a listener joins the fleet once its
   bootstrap port, when it has one, is bound, so a worker that stopped at
@@ -947,7 +1020,10 @@ engines do not expose:
   record) and the streams it cut;
 - `GET /admin/received/{worker}?since=<seq>&limit=<n>` — one receipt for each
   generation request that reached the worker (`all`: every worker), filed
-  as the request arrives, by the counting rule of `requests` below. The two
+  as the request arrives, by the counting rule of `requests` above (so vLLM
+  gRPC entry refusals of `kv_transfer_params_json` or legacy
+  `kv_transfer_params` leave no receipt in any role, while a decode worker's
+  missing-rendezvous refusal files one). The two
   agree but for one case: on the TokenSpeed wire a prefill request waits for
   its encode side ahead of its count, so a request that the wait ends has a
   receipt and no count. `records` holds the receipts with `seq` greater than
@@ -1039,7 +1115,8 @@ transport of the worker (gRPC `SubscribeKvEvents` and the ZMQ publisher alike)
 and answers with the worker's hook state (`drop_pending`, `dropped_total`,
 `delay_ms`, `admit_delay_ms`, `admit_per_sec`, `cold_shape_ms`, `load_lag_ms`, `load_frozen`, `paused`, `generation`,
 `restarts`, and the request fault's `fail_status`, `fail_pending`,
-`fail_secs_left`, `fail_after_tokens`, `fail_finish_error`, `fail_stall_ms`, `failed_total`,
+`fail_secs_left`, `fail_after_tokens`, `fail_finish_error`, `fail_error_code`,
+`fail_error_message`, `fail_error_retryable`, `fail_stall_ms`, `failed_total`,
 `cut_total`, `stalled_total`, `load_fail_status`, `load_muted`). The hooks need `--engine realistic`: the canned
 path has no engine to hook.
 
@@ -1055,7 +1132,7 @@ path has no engine to hook.
 | `POST /admin/fault/{worker}/restart-publisher` | the publisher restarts: gRPC sequence numbers start over at 1 and the ZMQ sequence at 0, the replay buffers are emptied, the cache is kept (no `AllBlocksCleared`); `generation` increments; until the rank publishes again, a new gRPC subscription first gets an empty batch at sequence 0 with the rank's new `publisher_incarnation`; a resume carrying the old one is refused with `OUT_OF_RANGE` |
 | `POST /admin/fault/{worker}/pause` | the engine freezes after its current pass: no passes, no tokens, no events other than an aborted request's on-free Mamba store; requests queue (and count as waiting); health and `GetLoads` keep answering. On a gRPC worker that runs an engine a scripted answer waits too: it is taken from the queue when it arrives and sent at the resume, and a pause of any one rank holds every scripted answer of the worker. An HTTP or ZMQ worker sends its scripted answer as before |
 | `POST /admin/fault/{worker}/resume` | the engine runs again |
-| `POST /admin/fault/{worker}/fail?status=S[&count=N\|&secs=T][&after_tokens=K][&stall_ms=M][&finish=error]` | the worker answers status S (400-599) instead of serving: the next N requests, every request for T seconds, or every request until cleared; an HTTP worker answers the status with `{"error": {"message": "injected", "type": "fault"}}`, a gRPC worker the status code the gateway maps back to it (429 `resource_exhausted`, 500 `internal`, 502/503 `unavailable`, 504 `deadline_exceeded`), and a realistic ZMQ rank sends one token-less `Error` batch with no error cause and `finished_requests` naming the request (the ZMQ wire carries no status number; the gateway maps a bare `Error` finish to HTTP 500 `worker_stream_failed` or an SSE `stream_error` followed by `[DONE]`). Before admission, so the request never counts as served and leaves no record. With `after_tokens=K` the request is admitted and served for K tokens, then the stream is cut with S (the gRPC trailer; an HTTP body that ends without its finish frame; on regular or decode ZMQ ranks, the rank lowers the request's engine token limit to `K + 1` when it asks for more, so the engine runs it for `K + 1` tokens and ends it as a request that reached its limit, while the wire sends `K` tokens and one token-less `Error` batch whose `finished_requests` follows `include_finished_set`, identical to `finish=error`; on a ZMQ prefill rank, `after_tokens=K` with a status refuses before the engine with `finished_requests`, while `finish=error` wins over a status and follows `include_finished_set` — see [Prefill/decode roles](#prefilldecode-roles)): the non-retryable case, for a duplication check (a non-streaming HTTP request is answered with S after K tokens instead, which the gateway may retry: the duplicated-work case). On the gRPC worker 408 reads back at the gateway as 504 and 502 as 503 (both retryable), 499 as 502 (`cancelled`, retryable), any other 4xx as 400. `finish=error` ends the stream the way an engine that failed the request does, with no status needed: a gRPC worker sends a `Complete` whose finish reason is `error` after K tokens (0 when `after_tokens` is unset), a ZMQ rank sends the same token-less `Error` terminal as `after_tokens=K` (on a prefill rank, one empty `Error` batch whose `finished_requests` follows `include_finished_set`), the shape the gateway turns into a stream error for the client; on a streamed `/v1/chat/completions` or `/v1/completions` request a realistic HTTP worker sends one in-band SSE frame carrying vLLM's error object (`{"error": {"message": "Internal server error", "type": "InternalServerError", "param": null, "code": 500}}`) followed by `data: [DONE]` on the open HTTP 200 (with no trailing usage chunk) after K tokens and frees the request on the engine, while non-streamed HTTP answers, `/generate`, and `/v1/messages` still answer or cut with 500. `stall_ms=M` holds the request M ms first (on ZMQ, without blocking other requests, and a frontend `Abort` cancels it silently before admission); `status=0&stall_ms=M` stalls and then serves. `status=0` alone clears. Known ZMQ limit: structured `RequestError` causes (`validation_error`, `engine_paused`) are not emitted |
+| `POST /admin/fault/{worker}/fail?status=S[&count=N\|&secs=T][&after_tokens=K][&stall_ms=M][&finish=error][&error_code=C[&error_message=MSG][&error_retryable=true\|false]]` | the worker answers status S (400-599) instead of serving: the next N requests, every request for T seconds, or every request until cleared; an HTTP worker answers the status with `{"error": {"message": "injected", "type": "fault", "param": null, "code": S}}`, a gRPC worker the status code the gateway maps back to it (429 `resource_exhausted`, 500 `internal`, 502/503 `unavailable`, 504 `deadline_exceeded`), and a realistic ZMQ rank sends one token-less `Error` batch with `finished_requests` naming the request and `error` unset unless `error_code` is given (the ZMQ wire carries no status number; the gateway maps a bare `Error` finish to HTTP 500 `worker_stream_failed` or an SSE `stream_error` followed by `[DONE]`). Before admission, so the request never counts as served and leaves no record. With `after_tokens=K` the request is admitted and served for K tokens, then the stream is cut with S (the gRPC trailer; an HTTP body that ends without its finish frame; on regular or decode ZMQ ranks, the rank lowers the request's engine token limit to `K + 1` when it asks for more, so the engine runs it for `K + 1` tokens and ends it as a request that reached its limit, while the wire sends `K` tokens and one token-less `Error` batch whose `finished_requests` follows `include_finished_set`, identical to `finish=error`; on a ZMQ prefill rank, `after_tokens=K` with a status refuses before the engine with `finished_requests`, while `finish=error` wins over a status and follows `include_finished_set` — see [Prefill/decode roles](#prefilldecode-roles)): the non-retryable case, for a duplication check (a non-streaming HTTP request is answered with S after K tokens instead, which the gateway may retry: the duplicated-work case). On the gRPC worker 408 reads back at the gateway as 504 and 502 as 503 (both retryable), 499 as 502 (`cancelled`, retryable), any other 4xx as 400. `finish=error` ends the stream the way an engine that failed the request does, with no status needed: a gRPC worker sends a `Complete` whose finish reason is `error` after K tokens (0 when `after_tokens` is unset), a ZMQ rank sends the same token-less `Error` terminal as `after_tokens=K` (on a prefill rank, one empty `Error` batch whose `finished_requests` follows `include_finished_set`), the shape the gateway turns into a stream error for the client; on a streamed `/v1/chat/completions` or `/v1/completions` request a realistic HTTP worker sends one in-band SSE frame carrying vLLM's error object (`{"error": {"message": "Internal server error", "type": "InternalServerError", "param": null, "code": 500}}`) followed by `data: [DONE]` on the open HTTP 200 (with no trailing usage chunk) after K tokens and frees the request on the engine, while non-streamed HTTP answers, `/generate`, and `/v1/messages` still answer or cut with 500. `error_code=C` (any non-empty string; requires a non-zero `status` or `finish=error`) attaches vLLM's `RequestError` (`code`, `message` defaulting to `"injected"`, `retryable` defaulting to `false`; `error_message` and `error_retryable` require `error_code`) to a realistic ZMQ rank's `Error` output alone (never to token outputs, `Stop`, `Length`, or `Abort`; regular, decode, and prefill ranks alike; HTTP and gRPC workers accept, store, and report these fields in `GET /admin/fault/{worker}` and ignore them on their wires). On ZMQ, `error_code=validation_error` reaches the adapter as `InvalidArgument` (and `"Invalid structured outputs: ..."` as `unsupported_constraint`), while other codes (including `engine_paused`) fall back to `Internal`; note that unlike real vLLM's unscheduled grammar-compile refusal, a ZMQ `finish=error` (except under `--prefill-engine false`, which short-circuits before the engine) or regular/decode `after_tokens=K` request was scheduled on the mock engine (carrying a `Scheduled` event and running `K + 1` tokens on regular/decode ranks, while a prefill rank's status + `after_tokens=K` is refused before the engine with `finished_requests` set). `stall_ms=M` holds the request M ms first (on ZMQ, without blocking other requests, and a frontend `Abort` cancels it silently before admission); `status=0&stall_ms=M` stalls and then serves. `status=0` alone clears. Known ZMQ limit: `pause` itself queues new requests and never refuses with `engine_paused` |
 | `POST /admin/fault/{worker}/load-fail?status=S` | every load poll of the worker is answered with status S (400-599) instead of a report, until `status=0`: `/v1/loads` answers S with the `fail` hook's body, `GetLoads` the status code the `fail` hook maps S to (501 `unimplemented`, a worker that does not implement the call; 502/503 `unavailable`; 422 the code alone, with no constraint trailer). A data-parallel rank under the hook has no row in the worker's answer, and a poll the hook leaves with no row is answered with S. The requests are served, and what the worker pushes (the load record, a ZMQ rank's scheduler stats) is no poll and keeps flowing: a worker whose load call fails or is missing, and once cleared one that reports again. A gateway's load monitor takes a `/v1/loads` answered 404, 405 or 501 as a route the worker does not have and asks it no more until the worker leaves the ready state, is replaced or is removed: 503 is the status for a poll that is to come back |
 | `POST /admin/fault/{worker}/load-mute?on=true\|false` | while `on=true` the worker pushes no load report: a batch of its KV events goes out without a load record (its sequence still counts as the rank's last), no `load_only` batch of it is sent on an event stream or on a `loads_only` subscription, and a ZMQ rank's request outputs carry no scheduler stats (a rank that sends in steps, `--zmq-step-ms`, may still send the stats it took before the hook was set with the step under way). Its load polls (`/v1/loads`, `GetLoads`) are answered and its requests are served: a worker whose pushed reports stop, so that the last one a gateway holds ages. An HTTP worker pushes none and the hook changes nothing there. `on=false` and the worker reports as before, on the batches that carry a report: its next batch of events, its next `load_only` batch once the record moved from the last one sent or the rank's heartbeat is due, and a ZMQ rank's next request output that carries stats |
 | `GET /admin/fault/{worker}` | the hooks' current state (pending drops, delay, restarts, paused, generation, the request fault and its counts) |
@@ -1154,9 +1231,9 @@ rendezvous, so there is none to read. The encode role stays the gRPC wire's.
   neither field still answers 400, where real vLLM would compute the prompt
   locally, and an HTTP decode worker does not validate peer keys), on the gRPC
   wires `InvalidArgument` for a missing `kv_bootstrap_info` (TokenSpeed),
-  `disaggregated_params` (SGLang) or `kv_transfer_params_json` (vLLM, the typed
-  `kv_transfer_params` also taken, and refused under its own name when it names
-  no host or port), or for a named rendezvous without a host or a port (a room
+  `disaggregated_params` (SGLang) or `kv_transfer_params_json` (vLLM; a valid
+  legacy `kv_transfer_params` pair is also taken), or for a named rendezvous
+  without a host or a port (a room
   of 0 is one the gateway can mint, and is taken). On the
   vLLM wire the decode side alone refuses: the gateway names the pair to it,
   and the prefill request carries the connector's parameters only when a
@@ -1210,10 +1287,13 @@ rendezvous, so there is none to read. The encode role stays the gRPC wire's.
   and does not yet emit `kv_transfer_params` on ZMQ prefill ranks. As SMG's
   vLLM servicers do, a vLLM gRPC worker of any role (prefill, decode, encode,
   or regular) answers `InvalidArgument` to a set `kv_transfer_params_json`
-  that is empty, not JSON, or JSON other than an object, before the encode
-  branch, rendezvous checks, fault hooks, or engine see the request, and
-  does not fall back to the legacy `kv_transfer_params` field; it does not
-  check the types of the fields inside an object.
+  that is empty, not JSON, or JSON other than an object, or (when
+  `kv_transfer_params_json` is unset) to a legacy `kv_transfer_params` pair
+  with an empty `remote_host` or a `remote_port` outside 1–65535, before the
+  encode branch, rendezvous checks, fault hooks, or engine see the request;
+  a set `kv_transfer_params_json` takes precedence over the legacy field
+  without falling back, and field types inside a valid JSON object are not
+  checked.
 
 No KV moves between the two: the decode side has the prompt. One process
 gives the role to its HTTP workers alone or to its gRPC workers and ZMQ ranks
@@ -1356,8 +1436,10 @@ frame, the prompt's prefill stats on the first (none on an answer of no tokens
 that finishes with `abort` or `error`), the finish reason and `stop_reason` on
 the last; an HTTP worker
 answers `/v1/chat/completions`, `/v1/completions`, `/generate` and `/v1/messages` with the
-`output_text` pieces (on chat and text completions: one SSE frame per
-`chunk_tokens` pieces, the finish frame with `matched_stop`, under
+`output_text` pieces (on chat and text completions: on chat, one leading role
+chunk per choice `0..n` carrying `delta: {"role": "assistant", "content": ""}`,
+`logprobs: null`, and `finish_reason: null`, then one SSE frame per
+`chunk_tokens` pieces without `role`, the finish frame with `matched_stop`, under
 `stream_options.include_usage` a usage chunk of its own, then `[DONE]`, or one
 JSON body; on `/generate`: the native shape — `text`, `output_ids`,
 `meta_info`, one object or a JSON array for several choices, streamed as one
@@ -1537,10 +1619,13 @@ what the engine says; the file replays later with no engine behind it.
   one, a further field that shapes the answer: `min_p`, the frequency,
   presence and repetition penalties, `min_new_tokens`, `ignore_eos`,
   `no_stop_trim`, `logit_bias` and the token ids it asks a score for, and on
-  the vLLM wire `grammar_from_first_token` (with a constraint) and
+  the vLLM wire `grammar_from_first_token` (with a constraint),
   `chat_template_kwargs_json` (as `chat_template_kwargs`, the value it
   parses to, so its spelling moves no key; text that does not parse keys as
-  itself, under its own name), on the SGLang wire `require_reasoning` (with
+  itself, under its own name), and `kv_transfer_params_refused` (set to `true`
+  when entry validation refuses `kv_transfer_params_json` or legacy
+  `kv_transfer_params`, so a recorded refusal does not share a replay key with
+  a valid call), on the SGLang wire `require_reasoning` (with
   a constraint). A request that states none of these keeps the key it has
   on every wire. The
   lines of one key are served in turn, in file order, and from the first

@@ -75,10 +75,13 @@ pub fn apply_event<I: BlockIndex>(
                 stored.locality,
                 stored.ownership.as_deref(),
             ) {
+                Placement::Main => {
+                    apply_stored_as(stored, true, worker_id, indexer, worker_blocks);
+                }
                 // A kind-less store of a group that is the main signal
                 // is the index's, as its tokenful stores are.
-                Placement::Main | Placement::MainAndGroup(_) => {
-                    apply_stored(stored, worker_id, indexer, worker_blocks);
+                Placement::MainSignal | Placement::MainAndGroup(_) => {
+                    apply_stored_as(stored, false, worker_id, indexer, worker_blocks);
                 }
                 Placement::Group(mask) => {
                     apply_group_stored(stored, mask, worker_id, indexer, worker_blocks);
@@ -94,7 +97,7 @@ pub fn apply_event<I: BlockIndex>(
                 removed.locality,
                 removed.ownership.as_deref(),
             ) {
-                Placement::Main => {
+                Placement::Main | Placement::MainSignal => {
                     if removed
                         .group_idx
                         .is_some_and(|group| worker_blocks.shown.is_main_signal(group))
@@ -259,8 +262,19 @@ fn batch_lag(published_at: f64) -> Option<f64> {
     (lag.is_finite() && lag >= 0.0).then_some(lag)
 }
 
+#[cfg(test)]
 fn apply_stored<I: BlockIndex>(
     stored: &KvBlocksStored,
+    worker_id: u32,
+    indexer: &I,
+    worker_blocks: &mut WorkerIndexState<I::Held>,
+) {
+    apply_stored_as(stored, true, worker_id, indexer, worker_blocks);
+}
+
+fn apply_stored_as<I: BlockIndex>(
+    stored: &KvBlocksStored,
+    confirmed_main: bool,
     worker_id: u32,
     indexer: &I,
     worker_blocks: &mut WorkerIndexState<I::Held>,
@@ -269,14 +283,14 @@ fn apply_stored<I: BlockIndex>(
         worker_blocks.counters.untracked_tier += 1;
         return;
     };
-    if worker_blocks.sub_block(worker_id, &stored.blocks) {
-        return;
-    }
     if stored.blocks.is_empty() {
         return;
     }
     if stored.blocks.iter().any(|block| block.token_ids.is_empty()) {
         worker_blocks.counters.tokenless_stores += 1;
+        return;
+    }
+    if worker_blocks.sub_block(worker_id, &stored.blocks, confirmed_main) {
         return;
     }
 
@@ -497,6 +511,7 @@ fn main_group_shown<I: BlockIndex>(
     let signal = worker_blocks.blocks.hashes();
     indexer.apply_cleared(worker_id, &mut worker_blocks.blocks);
     worker_blocks.copies.clear();
+    worker_blocks.reset_records();
     worker_blocks.counters.main_signal_dropped += signal.len() as u64;
     let view = worker_blocks.view(indexer, worker_id);
     view.restarted();
@@ -649,6 +664,7 @@ pub enum Admission {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Placement {
     Main,
+    MainSignal,
     Group(u16),
     MainAndGroup(u16),
     Skip,
@@ -968,6 +984,7 @@ pub struct WorkerIndexState<H: HeldBlocks> {
     shown: GroupsShown,
     /// 0 until a store names a width.
     block_of_record: i32,
+    main_block_of_record: i32,
     /// A narrower width after a clear is logged, since the model-level size that chunks requests
     /// keeps the old width.
     record_before_clear: i32,
@@ -989,6 +1006,12 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
         self.copies.clear();
         self.record_before_clear = self.block_of_record;
         self.block_of_record = 0;
+        self.main_block_of_record = 0;
+    }
+
+    fn reset_records(&mut self) {
+        self.block_of_record = 0;
+        self.main_block_of_record = 0;
     }
 
     /// Runs [`Self::index_emptied`] and takes the worker's group view anew from `indexer`, which
@@ -1029,6 +1052,15 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
             .filter(|&width| width > 0)
     }
 
+    /// Tokens per block of the widest confirmed main-group tokenful store since the worker's last
+    /// clear; `None` while only provisional window/state-only (`MainSignal`) or non-main stores
+    /// have been seen.
+    pub fn main_block_of_record(&self) -> Option<u32> {
+        u32::try_from(self.main_block_of_record)
+            .ok()
+            .filter(|&width| width > 0)
+    }
+
     fn admit(
         &mut self,
         kind: Option<&str>,
@@ -1041,10 +1073,16 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
             .shown
             .admit(kind, group_idx, tokenful, locality, ownership)
         {
-            Admission::Main => Placement::Main,
+            Admission::Main => {
+                if kind.is_none() && group_idx.is_some_and(|g| self.shown.is_main_signal(g)) {
+                    Placement::MainSignal
+                } else {
+                    Placement::Main
+                }
+            }
             Admission::MainSignal => {
                 self.counters.window_only_stores += 1;
-                Placement::Main
+                Placement::MainSignal
             }
             Admission::Group(group) => Placement::Group(group_mask(group)),
             Admission::MainAndGroup(group) => Placement::MainAndGroup(group_mask(group)),
@@ -1067,7 +1105,7 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
         Arc::clone(self.groups.get_or_insert_with(|| indexer.groups(worker_id)))
     }
 
-    fn sub_block(&mut self, worker_id: u32, blocks: &[KvBlock]) -> bool {
+    fn sub_block(&mut self, worker_id: u32, blocks: &[KvBlock], confirmed_main: bool) -> bool {
         let Some(width) = blocks
             .first()
             .map(|block| block.block_size)
@@ -1094,6 +1132,9 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
             self.counters.sub_block_stores += 1;
             self.counters.sub_block_blocks += blocks.len() as u64;
             return true;
+        }
+        if confirmed_main {
+            self.main_block_of_record = self.main_block_of_record.max(width);
         }
         false
     }

@@ -671,6 +671,38 @@ fn valgrind_gate_excludes_unsteady_cells_and_fails_a_steady_two_percent_regressi
 }
 
 #[test]
+fn valgrind_gate_judges_both_text_cells_at_three_percent_for_eight_workers_and_one_percent_for_sixty_four(
+) {
+    for cell in ["cache-aware-text", "cache-aware-text-shared"] {
+        let id8 = format!("{cell}/8/valgrind_instructions_per_decision");
+        let pass_two = results(
+            &[(&id8, &[10_000.0, 10_000.0])],
+            &[(&id8, &[10_200.0, 10_200.0])],
+        );
+        let (page, code) = gate_page(&pass_two, None).unwrap();
+        assert_eq!(code, 0, "{id8} at +2% must pass 3% gate:\n{page}");
+        assert!(page.contains("| 3.0% |"), "{page}");
+
+        let fail_four = results(
+            &[(&id8, &[10_000.0, 10_000.0])],
+            &[(&id8, &[10_400.0, 10_400.0])],
+        );
+        let (page, code) = gate_page(&fail_four, None).unwrap();
+        assert_eq!(code, 1, "{id8} at +4% must fail 3% gate:\n{page}");
+        assert!(page.contains("| 3.0% |"), "{page}");
+
+        let id64 = format!("{cell}/64/valgrind_instructions_per_decision");
+        let fail_two = results(
+            &[(&id64, &[10_000.0, 10_000.0])],
+            &[(&id64, &[10_200.0, 10_200.0])],
+        );
+        let (page, code) = gate_page(&fail_two, None).unwrap();
+        assert_eq!(code, 1, "{id64} at +2% must fail 1% gate:\n{page}");
+        assert!(page.contains("| 1.0% |"), "{page}");
+    }
+}
+
+#[test]
 fn growth_gate_fails_a_flat_cell_that_grows_past_1_02_from_64_to_512() {
     let dir = tempfile::tempdir().unwrap();
     let no_growth = dir.path().join("no-growth.toml");

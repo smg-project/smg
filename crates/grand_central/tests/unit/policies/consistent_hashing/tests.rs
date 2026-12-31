@@ -469,6 +469,29 @@ fn the_fence_lapses_after_its_window_and_a_reused_id_joins_from_the_view() {
 }
 
 #[test]
+fn lapsed_fence_relearns_through_score_without_admission_event() {
+    let scorer = ConsistentHash::new(None);
+    let pool: Vec<Candidate> = (0..4).map(|i| candidate(i, 0)).collect();
+    let kept: Vec<u32> = (0..4).collect();
+    let mut out = vec![0.0; kept.len()];
+    scorer.score(&keyed(13), &pool, &kept, &mut out);
+    let gone = WorkerId(1_002);
+    let expired_at = Instant::now()
+        .checked_sub(RETIRED_WORKER_TTL + std::time::Duration::from_millis(1))
+        .expect("monotonic clock past RETIRED_WORKER_TTL");
+    assert!(scorer.ring.write().remove(gone, expired_at));
+    assert!(!scorer.ring().contains(gone));
+
+    // Without Membership::Added, score() sees the lapsed TTL and takes the write lock to re-learn.
+    scorer.score(&keyed(13), &pool, &kept, &mut out);
+    assert!(
+        scorer.ring().contains(gone),
+        "worker whose retirement fence has lapsed must rejoin through score()"
+    );
+    assert_eq!(scorer.ring().len(), 4);
+}
+
+#[test]
 fn an_id_retired_twice_stays_fenced_until_its_last_retirement_lapses() {
     let mut ring = ring_of(4);
     let t0 = Instant::now();

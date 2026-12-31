@@ -74,6 +74,13 @@ impl WorkerStreamState {
             .map_or(primary_url, |target| target.worker_url.as_str())
     }
 
+    pub(super) fn index_for(&self, rank: i32) -> Option<&WorkerIndexState<WorkerBlocks>> {
+        match &self.targets {
+            Some(targets) => targets.get(&rank).map(|target| &target.index),
+            None => Some(&self.index),
+        }
+    }
+
     fn degraded_for(&self, rank: i32) -> usize {
         if self.targets.is_some() {
             usize::from(self.ranks.get(&rank).is_some_and(RankState::is_degraded))

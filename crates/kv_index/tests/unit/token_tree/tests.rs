@@ -15,6 +15,9 @@ mod internal_invariants;
 mod hit_state_tests;
 pub(super) use hit_state_tests::on_hit_gap;
 
+#[path = "inline_path_tests.rs"]
+mod inline_path_tests;
+
 fn on_threads(tree: &TokenTree, num_threads: usize, body: impl Fn(&TokenTree, usize) + Sync) {
     let body = &body;
     thread::scope(|scope| {

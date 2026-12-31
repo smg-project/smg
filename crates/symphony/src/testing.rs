@@ -662,6 +662,9 @@ fn call_tags<'a>(format: &Format, one_call: bool, calls: &'a Value) -> &'a [Valu
         .layout()
         .is_some_and(|layout| layout.between_calls.is_some());
     let tags = if says && !one_call {
+        assert_eq!(calls["type"], "sequence", "{calls}");
+        assert_eq!(calls["elements"][1]["type"], "optional", "{calls}");
+        let calls = &calls["elements"][0];
         assert_eq!(calls["type"], "plus", "{calls}");
         &calls["content"]["elements"][0]["elements"]
     } else {

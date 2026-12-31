@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::Context as _;
@@ -668,6 +668,12 @@ async fn http_delivers_the_scripted_text_as_frames_and_as_one_body() {
         })
     };
 
+    let now_secs = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+    };
+    let before_stream = now_secs();
     let streamed = http
         .post(format!("{base}/v1/chat/completions"))
         .json(&chat(true))
@@ -680,33 +686,46 @@ async fn http_delivers_the_scripted_text_as_frames_and_as_one_body() {
         .get("content-type")
         .is_some_and(|v| v.to_str().unwrap_or("").starts_with("text/event-stream")));
     let frames = sse_data(&streamed.text().await.expect("body")).expect("the data frames");
-    let chunk = |choice: Value| json!({"id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 0, "model": MODEL, "choices": [choice]});
+    let after_stream = now_secs();
+    assert_eq!(frames.len(), 6, "{frames:?}");
+    let first_frame: Value = serde_json::from_str(&frames[0]).expect("a JSON frame");
+    let stream_created = first_frame["created"]
+        .as_u64()
+        .expect("stream created timestamp");
+    assert!(
+        (before_stream..=after_stream).contains(&stream_created),
+        "stream created {stream_created} outside [{before_stream}, {after_stream}]"
+    );
+    let chunk = |choice: Value| json!({"id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": stream_created, "model": MODEL, "choices": [choice]});
     let logprob = |token: &str, value: f64| json!({"content": [{"token": token, "logprob": value, "bytes": null, "top_logprobs": []}]});
     let usage = json!({"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5, "prompt_tokens_details": {"cached_tokens": 1}});
     let finish =
         chunk(json!({"index": 0, "delta": {}, "finish_reason": "stop", "matched_stop": "\n"}));
     let expected = [
         chunk(
-            json!({"index": 0, "delta": {"role": "assistant", "content": "Hello"}, "finish_reason": null, "logprobs": logprob("Hello", -0.5)}),
+            json!({"index": 0, "delta": {"role": "assistant", "content": ""}, "logprobs": null, "finish_reason": null}),
+        ),
+        chunk(
+            json!({"index": 0, "delta": {"content": "Hello"}, "finish_reason": null, "logprobs": logprob("Hello", -0.5)}),
         ),
         chunk(
             json!({"index": 0, "delta": {"content": " world"}, "finish_reason": null, "logprobs": logprob(" world", -1.0)}),
         ),
         finish,
     ];
-    assert_eq!(frames.len(), 5, "{frames:?}");
     for (frame, expected) in frames.iter().zip(&expected) {
         let frame: Value = serde_json::from_str(frame).expect("a JSON frame");
         assert_eq!(&frame, expected);
     }
-    let usage_chunk: Value = serde_json::from_str(&frames[3]).expect("a JSON frame");
+    let usage_chunk: Value = serde_json::from_str(&frames[4]).expect("a JSON frame");
     assert_eq!(
         usage_chunk,
-        json!({"id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 0, "model": MODEL, "choices": [], "usage": usage}),
+        json!({"id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": stream_created, "model": MODEL, "choices": [], "usage": usage}),
         "the usage rides in a chunk of its own after the finish frame"
     );
-    assert_eq!(frames[4], "[DONE]");
+    assert_eq!(frames[5], "[DONE]");
 
+    let before_whole = now_secs();
     let whole: Value = http
         .post(format!("{base}/v1/chat/completions"))
         .json(&chat(false))
@@ -716,10 +735,16 @@ async fn http_delivers_the_scripted_text_as_frames_and_as_one_body() {
         .json()
         .await
         .expect("body json");
+    let after_whole = now_secs();
+    let whole_created = whole["created"].as_u64().expect("whole created timestamp");
+    assert!(
+        (before_whole..=after_whole).contains(&whole_created),
+        "whole created {whole_created} outside [{before_whole}, {after_whole}]"
+    );
     assert_eq!(
         whole,
         json!({
-            "id": "chatcmpl-mock", "object": "chat.completion", "created": 0, "model": MODEL,
+            "id": "chatcmpl-mock", "object": "chat.completion", "created": whole_created, "model": MODEL,
             "choices": [{
                 "index": 0,
                 "message": {"role": "assistant", "content": "Hello world"},
@@ -1189,8 +1214,13 @@ async fn http_refuses_cutting_unmatched_text_above_zero_and_cuts_at_zero() {
         .await
         .expect("body");
     let frames = sse_data(&body).expect("SSE data");
-    assert_eq!(frames.len(), 3, "finish, usage, [DONE]: {frames:?}");
-    let finish: Value = serde_json::from_str(&frames[0]).expect("finish");
+    assert_eq!(frames.len(), 4, "role, finish, usage, [DONE]: {frames:?}");
+    let role: Value = serde_json::from_str(&frames[0]).expect("role");
+    assert_eq!(
+        role["choices"][0],
+        json!({"index": 0, "delta": {"role": "assistant", "content": ""}, "logprobs": null, "finish_reason": null})
+    );
+    let finish: Value = serde_json::from_str(&frames[1]).expect("finish");
     assert_eq!(
         (
             &finish["choices"][0]["delta"],
@@ -1198,9 +1228,9 @@ async fn http_refuses_cutting_unmatched_text_above_zero_and_cuts_at_zero() {
         ),
         (&json!({}), &json!("length"))
     );
-    let usage: Value = serde_json::from_str(&frames[1]).expect("usage");
+    let usage: Value = serde_json::from_str(&frames[2]).expect("usage");
     assert_eq!(usage["usage"]["completion_tokens"], 0, "{usage}");
-    assert_eq!(frames[2], "[DONE]");
+    assert_eq!(frames[3], "[DONE]");
 
     for (limit, stream, with_lp) in [
         (1, false, true),
@@ -1899,7 +1929,7 @@ async fn http_reports_top_alternatives_from_the_answers_own_pieces() {
         .await
         .expect("stream");
     let frames = sse_data(&streamed.text().await.expect("body")).expect("the data frames");
-    let second: Value = serde_json::from_str(&frames[1]).expect("a JSON frame");
+    let second: Value = serde_json::from_str(&frames[2]).expect("a JSON frame");
     assert_eq!(
         second["choices"][0]["logprobs"]["content"][0]["top_logprobs"],
         json!([
@@ -2315,6 +2345,8 @@ async fn http_plays_one_scripted_answer_per_choice() {
     assert_eq!(
         choice_frames,
         vec![
+            (0, String::new(), None),
+            (1, String::new(), None),
             (0, "one".to_string(), None),
             (0, String::new(), Some("stop".to_string())),
             (1, "two".to_string(), None),
@@ -2323,6 +2355,14 @@ async fn http_plays_one_scripted_answer_per_choice() {
         ],
         "{body}"
     );
+    assert_eq!(frames[0]["choices"][0]["delta"]["role"], "assistant");
+    assert_eq!(frames[1]["choices"][0]["delta"]["role"], "assistant");
+    assert!(frames[2..].iter().all(|frame| {
+        frame["choices"]
+            .get(0)
+            .and_then(|c| c["delta"].get("role"))
+            .is_none()
+    }));
     let usage = frames
         .iter()
         .find(|frame| !frame["usage"].is_null())

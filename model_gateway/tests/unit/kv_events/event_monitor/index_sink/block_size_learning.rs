@@ -167,7 +167,7 @@ fn non_main_wider_store_before_main_keeps_main_prompt_hitting() {
     let prompt: Vec<u32> = (1..=32).collect();
     let cold_prompt: Vec<u32> = (101..=132).collect();
 
-    // Separate batches: hashes-only non-main before main on a registration seed.
+    // Hashes-only non-main before main on a registration seed leaves the seed untouched.
     let Harness {
         monitor,
         policy,
@@ -207,9 +207,15 @@ fn non_main_wider_store_before_main_keeps_main_prompt_hitting() {
         "uncached prompt goes to unloaded w2"
     );
 
-    // Tokenful named non-main before main on a registration seed (no provisional learning).
+    // Tokenful non-main before main provisionally learns its signal width (32), then the first
+    // confirmed main store (16) supersedes the signal width and keeps main prompts hitting.
     let Harness {
-        monitor, feed, id, ..
+        monitor,
+        policy,
+        workers,
+        feed,
+        id,
+        ..
     } = setup();
     monitor.set_block_size(UNKNOWN_MODEL_ID, 64);
     admit(
@@ -224,11 +230,116 @@ fn non_main_wider_store_before_main_keeps_main_prompt_hitting() {
             Some(&prompt),
         )],
     );
+    assert_eq!(monitor.block_size(UNKNOWN_MODEL_ID), Some(WIDE_WIDTH));
+    assert_eq!(route(&policy, &workers, &prompt), 0);
+
+    admit(&feed, id, 2, vec![main_store(&prompt, 200)]);
     assert_eq!(
         monitor.block_size(UNKNOWN_MODEL_ID),
-        Some(64),
-        "tokenful named non-main store must leave registration seed untouched"
+        Some(MAIN_WIDTH),
+        "confirmed main store must supersede provisional signal width"
     );
+    assert_eq!(route(&policy, &workers, &prompt), 0);
+    assert_eq!(route(&policy, &workers, &cold_prompt), 1);
+}
+
+#[test]
+fn unseeded_window_only_and_state_only_models_learn_signal_width_and_hit() {
+    let prompt_16: Vec<u32> = (1..=32).collect();
+    let cold_16: Vec<u32> = (101..=132).collect();
+
+    for (kind, window, width) in [
+        ("sliding_window", Some(64), MAIN_WIDTH),
+        ("sliding_window", Some(64), WIDE_WIDTH),
+        ("mamba", None, MAIN_WIDTH),
+    ] {
+        let Harness {
+            monitor,
+            policy,
+            workers,
+            feed,
+            id,
+            ..
+        } = setup();
+        let hashes: Vec<i64> = (0..prompt_16.len() / width)
+            .map(|i| 300 + i as i64)
+            .collect();
+        admit(
+            &feed,
+            id,
+            1,
+            vec![store_event(
+                Some(0),
+                Some(kind),
+                window,
+                width,
+                &hashes,
+                Some(&prompt_16),
+            )],
+        );
+        assert_eq!(
+            monitor.block_size(UNKNOWN_MODEL_ID),
+            Some(width),
+            "unseeded {kind} (width={width}) must learn its signal block size"
+        );
+        assert_eq!(
+            route(&policy, &workers, &prompt_16),
+            0,
+            "unseeded {kind} (width={width}) prompt must hit w1"
+        );
+        assert_eq!(
+            route(&policy, &workers, &cold_16),
+            1,
+            "unseeded {kind} (width={width}) cold prompt must fall to w2"
+        );
+    }
+}
+
+#[test]
+fn unnormalized_kindless_store_on_known_non_main_group_keeps_main_block_size() {
+    let Harness {
+        monitor,
+        policy,
+        workers,
+        feed,
+        id,
+        ..
+    } = setup();
+    let prompt: Vec<u32> = (1..=32).collect();
+
+    admit(&feed, id, 1, vec![main_store(&prompt, 100)]);
+    admit(
+        &feed,
+        id,
+        2,
+        vec![wide_group_store(
+            1,
+            "sliding_window",
+            Some(64),
+            &[101],
+            None,
+        )],
+    );
+    // Raw unnormalized tokenful store omitting `kv_cache_spec_kind` on declared non-main group 1.
+    admit(
+        &feed,
+        id,
+        3,
+        vec![store_event(
+            Some(1),
+            None,
+            None,
+            WIDE_WIDTH,
+            &[102],
+            Some(&prompt),
+        )],
+    );
+    assert_eq!(
+        monitor.block_size(UNKNOWN_MODEL_ID),
+        Some(MAIN_WIDTH),
+        "kind-less tokenful store on declared non-main group must not overwrite main block size"
+    );
+    assert_eq!(route(&policy, &workers, &prompt), 0);
 }
 
 #[test]
@@ -522,6 +633,7 @@ fn non_indexed_wider_stores_do_not_override_main_block_size() {
                 ("disk", disk.clone()),
                 ("remote", remote.clone()),
                 ("foreign", foreign.clone()),
+                ("tokenless", tokenless.clone()),
                 ("nameless", nameless.clone()),
             ],
             [
@@ -626,4 +738,116 @@ fn main_store_forms_all_learn_block_size() {
             "{name}: prompt hits w1"
         );
     }
+}
+
+#[test]
+fn unindexed_other_rank_batch_respects_source_precedence_and_skips_non_indexed() {
+    let same = KvBlockSize {
+        tokens: MAIN_WIDTH,
+        source: BlockSizeSource::Main,
+    };
+    assert!(!index_sink::supersedes(same, same));
+    assert!(index_sink::supersedes(
+        same,
+        KvBlockSize {
+            tokens: WIDE_WIDTH,
+            source: BlockSizeSource::Signal,
+        }
+    ));
+
+    let prompt: Vec<u32> = (1..=32).collect();
+    let (index, sink, _row, id) = {
+        let index = Arc::new(KvIndex::chain());
+        let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+        let row = sink
+            .open(Arc::clone(&index), "m", W1_URL, Some(1), None)
+            .expect("intern rank 1");
+        let id = row.id;
+        (index, sink, row, id)
+    };
+
+    let mut disk = store_event(
+        Some(0),
+        Some("full_attention"),
+        None,
+        WIDE_WIDTH,
+        &[1],
+        Some(&prompt),
+    );
+    if let Some(kv_cache_event::Data::Stored(s)) = &mut disk.data {
+        s.tier = Some(KvCacheTier::Disk as i32);
+    }
+    let tokenless = store_event(
+        Some(0),
+        Some("full_attention"),
+        None,
+        WIDE_WIDTH,
+        &[2],
+        None,
+    );
+    let nameless = store_event(
+        None,
+        Some("sliding_window"),
+        Some(64),
+        WIDE_WIDTH,
+        &[3],
+        Some(&prompt),
+    );
+    let other_skip = KvEventBatch {
+        sequence_number: 1,
+        dp_rank: Some(0),
+        events: vec![disk, tokenless, nameless],
+        ..Default::default()
+    };
+    assert_eq!(
+        sink.admit(
+            id,
+            batch_rank(&other_skip).unwrap(),
+            batch_facts(&other_skip),
+            &other_skip
+        ),
+        BatchOutcome::Applied
+    );
+    assert_eq!(index.current_size(), 0);
+    assert_eq!(sink.block_size("m"), None);
+
+    let other_signal = KvEventBatch {
+        sequence_number: 2,
+        dp_rank: Some(0),
+        events: vec![wide_group_store(
+            1,
+            "sliding_window",
+            Some(64),
+            &[4],
+            Some(&prompt),
+        )],
+        ..Default::default()
+    };
+    assert_eq!(
+        sink.admit(
+            id,
+            batch_rank(&other_signal).unwrap(),
+            batch_facts(&other_signal),
+            &other_signal
+        ),
+        BatchOutcome::Applied
+    );
+    assert_eq!(sink.block_size("m"), Some(WIDE_WIDTH as u32));
+
+    let other_main = KvEventBatch {
+        sequence_number: 3,
+        dp_rank: Some(0),
+        events: vec![main_store(&prompt, 10)],
+        ..Default::default()
+    };
+    assert_eq!(
+        sink.admit(
+            id,
+            batch_rank(&other_main).unwrap(),
+            batch_facts(&other_main),
+            &other_main
+        ),
+        BatchOutcome::Applied
+    );
+    assert_eq!(sink.block_size("m"), Some(MAIN_WIDTH as u32));
 }

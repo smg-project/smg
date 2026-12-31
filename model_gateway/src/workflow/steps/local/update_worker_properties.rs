@@ -20,7 +20,7 @@ use crate::{
     routers::grpc::backend_client::BasicWorkerBuilder,
     workflow::{
         data::{require_app_context, WorkerUpdateWorkflowData},
-        steps::shared::retire_unstarted_stalls,
+        steps::shared::{between_batches, retire_unstarted_stalls},
     },
 };
 
@@ -290,11 +290,13 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
             // replaced or removed meanwhile fails the guard; a refresh is dropped, an update fails.
             match snapshot.as_ref().and_then(|entries| entries.get(index)) {
                 Some((id, expected))
-                    if app_context.worker_registry.replace_claiming_local(
-                        id,
-                        new_worker.clone(),
-                        *expected,
-                    ) => {}
+                    if between_batches(|| {
+                        app_context.worker_registry.replace_claiming_local(
+                            id,
+                            new_worker.clone(),
+                            *expected,
+                        )
+                    }) => {}
                 _ if refresh => {
                     debug!(
                         worker_url = %worker.redacted_url(),

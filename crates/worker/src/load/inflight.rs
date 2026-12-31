@@ -11,20 +11,29 @@ use std::{
 };
 
 use dashmap::mapref::entry::Entry;
+use parking_lot::Mutex;
 
 use crate::{
     identity::{basic::Worker, endpoint::Endpoint},
     metrics::writers::{Metrics, WorkerHandles},
 };
 
+#[derive(Default)]
+struct MetricsState {
+    retired: bool,
+    published: bool,
+}
+
 pub struct WorkerRoutingKeyLoad {
     metrics: WorkerHandles,
     /// Built by the first keyed request: the map takes four shards a CPU up
     /// front, and a worker that serves no sticky session never reads it.
     active_routing_keys: OnceLock<dashmap::DashMap<String, usize>>,
-    /// How many keys the map holds. The map's own length locks every shard
-    /// (four a CPU), and every keyed request reads the count twice.
+    /// How many keys the map holds. The map's own length locks every shard (four a CPU).
     active_keys: AtomicUsize,
+    /// Serializes gauge writes so the last write carries the final count; tracks retirement on
+    /// removal (cleared on re-registration) and whether this runtime published the gauge.
+    metrics_lock: Mutex<MetricsState>,
 }
 
 impl WorkerRoutingKeyLoad {
@@ -33,6 +42,29 @@ impl WorkerRoutingKeyLoad {
             metrics: WorkerHandles::new(url),
             active_routing_keys: OnceLock::new(),
             active_keys: AtomicUsize::new(0),
+            metrics_lock: Mutex::new(MetricsState::default()),
+        }
+    }
+
+    pub(crate) fn retire_metrics(&self, reset_plain: bool) {
+        let mut state = self.metrics_lock.lock();
+        state.retired = true;
+        if reset_plain && state.published {
+            Metrics::reset_worker_routing_keys_active_plain(self.metrics.url());
+            state.published = false;
+        }
+    }
+
+    pub(crate) fn reactivate_metrics(&self) {
+        let mut state = self.metrics_lock.lock();
+        if !state.retired {
+            return;
+        }
+        state.retired = false;
+        let count = self.active_keys.load(Ordering::Relaxed);
+        if count > 0 {
+            Metrics::set_worker_routing_keys_active(&self.metrics, count);
+            state.published = true;
         }
     }
 
@@ -52,36 +84,52 @@ impl WorkerRoutingKeyLoad {
         // A key already in flight is bumped in place; the map's copy of the key is built only for
         // its first request, after the lookup has let its shard go.
         let keys = self.active_routing_keys.get_or_init(dashmap::DashMap::new);
+        let mut added = false;
+        // Both `fetch_add`s below run under the key's shard lock, so removal cannot be counted first.
+        let mut bump = |count: &mut usize| {
+            if *count == 0 {
+                self.active_keys.fetch_add(1, Ordering::Relaxed);
+                added = true;
+            }
+            *count += 1;
+        };
         match keys.get_mut(routing_key) {
-            Some(mut count) => *count += 1,
+            Some(mut count) => bump(&mut count),
             None => match keys.entry(routing_key.to_string()) {
-                Entry::Occupied(mut count) => *count.get_mut() += 1,
+                Entry::Occupied(mut count) => bump(count.get_mut()),
                 Entry::Vacant(slot) => {
-                    // Counted under the key's shard lock, so the key's
-                    // removal can never be counted first.
                     self.active_keys.fetch_add(1, Ordering::Relaxed);
                     slot.insert(1);
+                    added = true;
                 }
             },
         }
-        self.update_metrics();
+        if added {
+            self.update_metrics();
+        }
     }
 
     pub fn decrement(&self, routing_key: &str) {
         let mut before = None;
-        let removed = self.active_routing_keys.get().and_then(|keys| {
+        if let Some(keys) = self.active_routing_keys.get() {
             keys.remove_if_mut(routing_key, |_, count| {
                 let was = *count;
                 before = Some(was);
-                *count = was.saturating_sub(1);
-                was == 1
-            })
-        });
-        if removed.is_some() {
-            self.active_keys.fetch_sub(1, Ordering::Relaxed);
+                if was <= 1 {
+                    if was == 1 {
+                        // Decremented under the key's shard lock before any concurrent Vacant add.
+                        self.active_keys.fetch_sub(1, Ordering::Relaxed);
+                    }
+                    true
+                } else {
+                    *count = was - 1;
+                    false
+                }
+            });
         }
         match before {
-            Some(1..) => {}
+            Some(1) => self.update_metrics(),
+            Some(2..) => {}
             Some(0) => {
                 tracing::warn!(
                     worker_url = %Endpoint::redacted_str(self.metrics.url()),
@@ -97,11 +145,18 @@ impl WorkerRoutingKeyLoad {
                 );
             }
         }
-        self.update_metrics();
     }
 
     fn update_metrics(&self) {
-        Metrics::set_worker_routing_keys_active(&self.metrics, self.value());
+        let mut state = self.metrics_lock.lock();
+        if state.retired {
+            return;
+        }
+        Metrics::set_worker_routing_keys_active(
+            &self.metrics,
+            self.active_keys.load(Ordering::Relaxed),
+        );
+        state.published = true;
     }
 }
 
@@ -454,6 +509,9 @@ impl Drop for WorkerLoadGuard {
         }
     }
 }
+
+#[cfg(test)]
+mod concurrency_tests;
 
 #[cfg(test)]
 mod tests {
