@@ -112,6 +112,8 @@ impl SentTrees {
         self.generation.fetch_add(1, Ordering::Release);
     }
 
+    /// Read `still_in_force` while holding `standing`: `token_tree` takes the same lock, so a
+    /// newer world's copy decisions cannot add a tree between the check and the retire.
     fn retire_if_unused(&self, still_in_force: impl FnOnce() -> bool) -> Option<Pass> {
         let mut s = self.standing.lock();
         if !still_in_force() {

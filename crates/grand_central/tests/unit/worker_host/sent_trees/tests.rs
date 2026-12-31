@@ -219,6 +219,7 @@ fn copies_trees_stay_isolated_propagate_lifecycle_and_drain_when_shadow_leaves()
     filled(&copy_m);
     trees.forget_workers(&[A], Some("m"));
     assert_eq!((held(&live_m, A), held(&copy_m, A)), (0, 0));
+    assert_eq!((held(&live_m, B), held(&copy_m, B)), (4, 4));
     trees.forget_all(Some("m"));
     assert_eq!(
         (live_m.total_token_size(), copy_m.total_token_size()),

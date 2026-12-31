@@ -1514,9 +1514,12 @@ async fn election_loss_without_retake_clears_copies_affinity() {
 
     use crate::{
         document::spec::{AppliedSpec, CopySpec, IndexKind, PolicySpec},
-        service::controller::{
-            decision_slots::{DecisionCall, Part},
-            frame_decision::{self, FrameBuffers},
+        service::{
+            controller::{
+                decision_slots::{DecisionCall, Part},
+                frame_decision::{self, FrameBuffers},
+            },
+            elector::TickOutcome,
         },
     };
 
@@ -1531,6 +1534,7 @@ async fn election_loss_without_retake_clears_copies_affinity() {
     let mut rival =
         Elector::new(Box::new(lease.clone()), "other@host:9999", settings).expect("rival elector");
     let (standing, stood) = watch::channel(ElectionObservation::default());
+    let mut observed = stood.clone();
     let (store, log, feed) = journaled_at(&LeasePlace::Process, 0, 2);
     let shared = Arc::new(
         Shared::new(
@@ -1645,16 +1649,22 @@ async fn election_loss_without_retake_clears_copies_affinity() {
     assert_eq!(copies_held(), vec![id_a]);
 
     // A rival claims the lease for 60s so this replica loses term 1 via election::lead_left
-    // without retaking leadership.
+    // without retaking leadership. Wait on `standing` (`election.rs:726`), published strictly
+    // after `lead_left` (`election.rs:639`), rather than the fence (which closes inside the tick).
     lease.lose();
-    let _ = rival
-        .tick(Instant::now() + Duration::from_secs(120))
-        .expect("rival claims lease");
-    let lost = Instant::now();
-    while shared.leading(Instant::now()).is_some() {
-        assert!(lost.elapsed() < wait, "replica did not step down");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    assert!(matches!(
+        rival.tick(Instant::now() + Duration::from_secs(120)),
+        Ok(TickOutcome::Acquired { .. })
+    ));
+    tokio::time::timeout(
+        wait,
+        observed.wait_for(|obs| obs.holder == "other@host:9999"),
+    )
+    .await
+    .expect("election thread published rival holder after lead_left cleanup")
+    .expect("observation channel open");
+    assert!(shared.leading(Instant::now()).is_none());
+    assert_eq!(store.term(), 1, "replica must not have retaken leadership");
     assert!(
         copies_held().is_empty(),
         "election::lead_left on leadership loss without retake must clear copies engine Affinity"
