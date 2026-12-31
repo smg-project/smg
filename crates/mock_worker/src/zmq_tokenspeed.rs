@@ -1561,6 +1561,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn paused_wire_shared_passes_count_messages_and_rows_exactly() {
+        let idx = 314u32;
+        let name = format!("zmq:{idx}");
+        let mut r = WireTestRank::start(idx, wire_test_cfg(idx, 2, 64, false)).await;
+        r.engine.pause();
+        r.add("cnt-a", (1..=14).collect(), 2).await;
+        r.add("cnt-b", (101..=114).collect(), 2).await;
+        r.wait_in_flight(2).await;
+        let pre = r.engine.load();
+        assert_eq!(
+            (
+                r.engine.in_flight(),
+                pre.num_running_reqs,
+                pre.num_waiting_reqs,
+            ),
+            (2, 0, 2),
+            "both requests must be queued in the paused engine before resume"
+        );
+        let counts = crate::zmq::rank_output_counts(&name).expect("rank output counts");
+        r.engine.resume();
+
+        let (mut a_done, mut b_done) = (false, false);
+        tokio::time::timeout(WIRE_BOUND, async {
+            while !(a_done && b_done) {
+                let (rows, _) = r.recv_raw_batch().await;
+                for (rid, _, _, reason) in rows {
+                    if reason == "length" {
+                        match rid.as_str() {
+                            "cnt-a" => a_done = true,
+                            "cnt-b" => b_done = true,
+                            other => panic!("unexpected rid {other}"),
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("both requests must finish within WIRE_BOUND");
+
+        r.stop().await;
+        assert_eq!(
+            counts.read(),
+            (2, 4),
+            "two shared passes of two rows each must record 2 batch messages and 4 output rows"
+        );
+    }
+
+    #[tokio::test]
     async fn paused_wire_finish_with_queued_waiter_reports_waiting_then_zero() {
         let mut r = WireTestRank::start(301, wire_test_cfg(301, 1, 64, false)).await;
         r.engine.pause();
@@ -1975,11 +2023,11 @@ mod tests {
             let (_dir, client, eid, engine, stop_tx, rank) = start_client_rank(idx, 50.0).await;
             engine.pause();
             let mut sa = client
-                .submit(ts_test_req("c3-abort", vec![1, 2, 3, 4], 20))
+                .submit(ts_test_req("c3-abort", vec![1, 2, 3, 4], 200))
                 .await
                 .expect("sa");
             let mut sb = client
-                .submit(ts_test_req("c3-finish", vec![5, 6, 7, 8], 3))
+                .submit(ts_test_req("c3-finish", vec![5, 6, 7, 8], 6))
                 .await
                 .expect("sb");
             fence_in_flight(&engine, 2).await;
@@ -1989,8 +2037,11 @@ mod tests {
                 .expect("sa tok")
                 .expect("sa item")
                 .expect("sa ok");
+            engine.pause();
             client.abort(&eid, "c3-abort").await.expect("abort a");
             drop(sa);
+            fence_in_flight(&engine, 1).await;
+            engine.resume();
             while let Some(item) = timeout(WIRE_BOUND, sb.next()).await.expect("sb next") {
                 item.expect("sb ok");
             }
@@ -2222,7 +2273,7 @@ mod tests {
         );
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn premature_engine_eof_when_idle_sends_engine_core_dead_sentinel() {
         let idx = 312u32;
         let name = format!("zmq:{idx}");
@@ -2255,7 +2306,7 @@ mod tests {
                             engine.stop_for_test();
                             break;
                         }
-                        tokio::task::yield_now().await;
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
                     }
                 }
             );
@@ -2274,7 +2325,7 @@ mod tests {
         );
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn premature_engine_eof_when_stopped_and_drained_sends_engine_core_dead_sentinel() {
         let idx = 313u32;
         let name = format!("zmq:{idx}");
@@ -2297,7 +2348,7 @@ mod tests {
                 {
                     break e;
                 }
-                tokio::task::yield_now().await;
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             };
             engine.stop_for_test();
             // FIFO behind `StopForTest`: returns `false` once `Engine::run` exits and drops `pass_tx`.
