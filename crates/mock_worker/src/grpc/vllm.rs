@@ -161,6 +161,7 @@ impl VllmEngine for MockScheduler {
             req.kv_transfer_params_json.as_deref(),
             req.kv_transfer_params.as_ref(),
         )?;
+        validate_max_tokens(req.sampling_params.as_ref())?;
         let asked = script::recorded().then(|| asked(&req));
         if self.cfg.role == Some(Role::Encode) {
             let in_flight = InFlight::enter_on(&self.in_flight);
@@ -513,6 +514,15 @@ fn parse_kv_transfer_params(
         return Ok(KvTransferInput::Legacy);
     }
     Ok(KvTransferInput::None)
+}
+
+fn validate_max_tokens(params: Option<&vllm::SamplingParams>) -> Result<(), Status> {
+    if params.is_some_and(|params| params.max_tokens == Some(0)) {
+        return Err(Status::invalid_argument(
+            "max_tokens must be at least 1, got 0",
+        ));
+    }
+    Ok(())
 }
 
 struct PrefillTransfer {
@@ -1614,6 +1624,320 @@ mod tests {
         let asked = script::asked(&scripted.name).expect("a registered worker");
         assert_eq!(asked.len(), 1, "{asked:?}");
         assert_eq!(asked[0]["request_id"], "vw-legacy-good-script");
+    }
+
+    #[tokio::test]
+    async fn zero_max_tokens_is_refused_across_call_shapes_and_roles_while_one_and_unset_pass() {
+        const EXPECTED_MSG: &str = "max_tokens must be at least 1, got 0";
+        for (role, port) in [
+            (None, 65_280),
+            (Some(Role::Prefill), 65_281),
+            (Some(Role::Decode), 65_282),
+            (Some(Role::Encode), 65_283),
+        ] {
+            let (worker, _stop) = MockScheduler::for_tests(
+                Config {
+                    role,
+                    grpc_wire: SchedulerWire::Vllm,
+                    realistic: true,
+                    ..Config::default()
+                },
+                port,
+            );
+            for (stream, n) in [(false, 1u32), (true, 1), (false, 3), (true, 3)] {
+                let mut req = request("vw-zero-max", &[1, 2, 3], stream);
+                req.sampling_params = Some(vllm::SamplingParams {
+                    max_tokens: Some(0),
+                    n,
+                    ..Default::default()
+                });
+                let err = worker
+                    .generate(Request::new(req))
+                    .await
+                    .err()
+                    .unwrap_or_else(|| {
+                        panic!("role={role:?} stream={stream} n={n} must refuse max_tokens=0")
+                    });
+                assert_eq!(err.code(), Code::InvalidArgument, "{err:?}");
+                assert_eq!(err.message(), EXPECTED_MSG);
+            }
+            assert_eq!(worker.ops.status()["requests"], 0, "role={role:?}");
+            assert_eq!(worker.ops.status()["encodes"], 0, "role={role:?}");
+            assert_eq!(worker.in_flight.get(), 0, "role={role:?}");
+            let load = worker.ranks[0].engine.load();
+            assert_eq!(worker.ranks[0].engine.in_flight(), 0, "role={role:?}");
+            assert_eq!(
+                (load.num_running_reqs, load.num_waiting_reqs),
+                (0, 0),
+                "role={role:?}"
+            );
+            assert!(
+                crate::admin_ops::AdminOps::received(&worker.name, 0, 10).is_empty(),
+                "role={role:?}: refused call must leave no receipt"
+            );
+        }
+
+        let (regular, _stop) = MockScheduler::for_tests(
+            Config {
+                grpc_wire: SchedulerWire::Vllm,
+                realistic: true,
+                output_tokens: 2,
+                ..Config::default()
+            },
+            65_284,
+        );
+        for (label, limit, want_tokens) in [("one", Some(1u32), 1usize), ("unset", None, 2usize)] {
+            let mut req = request(&format!("vw-ok-{label}"), &[1, 2, 3], false);
+            req.sampling_params = Some(vllm::SamplingParams {
+                max_tokens: limit,
+                n: 1,
+                ..Default::default()
+            });
+            let frames = read_frames(&regular, req).await;
+            assert_eq!(frames.len(), 1, "{label}: {frames:?}");
+            let GenResp::Complete(done) = &frames[0] else {
+                panic!("{label}: expected Complete, got {:?}", frames[0]);
+            };
+            assert_eq!(done.output_ids.len(), want_tokens, "{label}");
+        }
+        let mut no_params = request("vw-ok-no-params", &[1, 2, 3], false);
+        no_params.sampling_params = None;
+        let frames = read_frames(&regular, no_params).await;
+        assert_eq!(frames.len(), 1, "sampling_params=None must succeed");
+
+        let mut bad_json_and_zero = request("vw-bad-json-and-zero", &[1, 2, 3], false);
+        bad_json_and_zero.kv_transfer_params_json = Some("[1]".to_string());
+        bad_json_and_zero.sampling_params = Some(vllm::SamplingParams {
+            max_tokens: Some(0),
+            n: 1,
+            ..Default::default()
+        });
+        let err = regular
+            .generate(Request::new(bad_json_and_zero))
+            .await
+            .err()
+            .expect("bad kv_transfer_params_json refused ahead of max_tokens=0");
+        assert_eq!(err.code(), Code::InvalidArgument, "{err:?}");
+        assert_eq!(
+            err.message(),
+            "kv_transfer_params_json must be a JSON object"
+        );
+
+        let mut bad_legacy_and_zero = request("vw-bad-legacy-and-zero", &[1, 2, 3], false);
+        bad_legacy_and_zero.kv_transfer_params = Some(vllm::KvTransferParams {
+            remote_host: String::new(),
+            remote_port: 5600,
+        });
+        bad_legacy_and_zero.sampling_params = Some(vllm::SamplingParams {
+            max_tokens: Some(0),
+            n: 1,
+            ..Default::default()
+        });
+        let err = regular
+            .generate(Request::new(bad_legacy_and_zero))
+            .await
+            .err()
+            .expect("bad legacy kv_transfer_params refused ahead of max_tokens=0");
+        assert_eq!(err.code(), Code::InvalidArgument, "{err:?}");
+        assert_eq!(
+            err.message(),
+            "Invalid kv_transfer_params: remote_host must be set and remote_port must be in [1, 65535]."
+        );
+    }
+
+    #[tokio::test]
+    async fn zero_max_tokens_refusal_spends_no_scripted_answer_or_armed_fault() {
+        const EXPECTED_MSG: &str = "max_tokens must be at least 1, got 0";
+        let (scripted, _stop) = MockScheduler::for_tests(
+            Config {
+                grpc_wire: SchedulerWire::Vllm,
+                ..Config::default()
+            },
+            65_285,
+        );
+        script::enqueue(
+            &scripted.name,
+            vec![Answer::parse(&json!({"output_ids": [11]})).expect("an answer")],
+        )
+        .expect("a registered worker");
+        let mut bad = request("vw-zero-script", &[7, 8], false);
+        bad.sampling_params = Some(vllm::SamplingParams {
+            max_tokens: Some(0),
+            n: 1,
+            ..Default::default()
+        });
+        let refused = scripted
+            .generate(Request::new(bad))
+            .await
+            .err()
+            .expect("max_tokens=0 refused before script take");
+        assert_eq!(refused.code(), Code::InvalidArgument, "{refused:?}");
+        assert_eq!(refused.message(), EXPECTED_MSG);
+        assert_eq!(script::status(&scripted.name).expect("worker")["hits"], 0);
+        assert_eq!(script::asked(&scripted.name), Some(vec![]));
+        assert_eq!(scripted.ops.status()["requests"], 0);
+
+        let frames = read_frames(&scripted, request("vw-good-script", &[7, 8], false)).await;
+        assert_eq!(frames.len(), 1);
+        assert_eq!(script::status(&scripted.name).expect("worker")["hits"], 1);
+        let asked = script::asked(&scripted.name).expect("worker");
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!(asked[0]["request_id"], "vw-good-script");
+
+        let (faulty, _stop) = MockScheduler::for_tests(
+            Config {
+                grpc_wire: SchedulerWire::Vllm,
+                realistic: true,
+                ..Config::default()
+            },
+            65_286,
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("ephemeral admin port");
+        let addr = listener.local_addr().expect("local addr");
+        let fail_url = format!(
+            "http://{addr}/admin/fault/{}/fail?status=503&count=1",
+            faulty.name
+        );
+        crate::tls::install_crypto_provider();
+        #[expect(clippy::disallowed_methods, reason = "crypto provider installed above")]
+        let http = reqwest::Client::builder().no_proxy().build().expect("http");
+        let armed_resp = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                () = crate::admin::serve_with_listener_until(
+                    Arc::clone(&faulty.cfg),
+                    listener,
+                    std::future::pending(),
+                ) => panic!("admin server exited early"),
+                resp = http.post(&fail_url).send() => resp,
+            }
+        })
+        .await
+        .expect("timed out arming fail hook via admin")
+        .expect("admin fail request");
+        assert_eq!(armed_resp.status(), reqwest::StatusCode::OK);
+
+        let mut bad_fault = request("vw-zero-before-fault", &[1, 2, 3], false);
+        bad_fault.sampling_params = Some(vllm::SamplingParams {
+            max_tokens: Some(0),
+            n: 1,
+            ..Default::default()
+        });
+        let refused = faulty
+            .generate(Request::new(bad_fault))
+            .await
+            .err()
+            .expect("max_tokens=0 refused before fault hook");
+        assert_eq!(refused.code(), Code::InvalidArgument, "{refused:?}");
+        assert_eq!(refused.message(), EXPECTED_MSG);
+        assert_eq!(faulty.ranks[0].engine.fault_status().failed_total, 0);
+        assert_eq!(faulty.ops.status()["requests"], 0);
+
+        let armed = faulty
+            .generate(Request::new(request("vw-hits-fault", &[1, 2, 3], false)))
+            .await
+            .err()
+            .expect("armed 503 fault must still trigger on next valid request");
+        assert_eq!(armed.code(), Code::Unavailable, "{armed:?}");
+        assert_eq!(faulty.ranks[0].engine.fault_status().failed_total, 1);
+    }
+
+    #[tokio::test]
+    async fn other_grpc_dialects_still_accept_zero_max_new_tokens() {
+        use smg_grpc_client::{
+            sglang_proto::{self as sglang, sglang_scheduler_server::SglangScheduler},
+            tokenspeed_scheduler::tokenspeed_proto::{
+                self as tokenspeed, token_speed_scheduler_server::TokenSpeedScheduler,
+            },
+        };
+
+        let (sg, _stop) = MockScheduler::for_tests(
+            Config {
+                grpc_wire: SchedulerWire::Sglang,
+                realistic: true,
+                output_tokens: 4,
+                ..Config::default()
+            },
+            65_287,
+        );
+        let sg_req = sglang::GenerateRequest {
+            request_id: "sg-zero-max".to_string(),
+            tokenized: Some(sglang::TokenizedInput {
+                original_text: String::new(),
+                input_ids: vec![1, 2, 3],
+            }),
+            sampling_params: Some(sglang::SamplingParams {
+                max_new_tokens: Some(0),
+                n: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut sg_stream = SglangScheduler::generate(&sg, Request::new(sg_req))
+            .await
+            .expect("SGLang dialect accepts max_new_tokens=0")
+            .into_inner();
+        let sg_items: Vec<sglang::GenerateResponse> =
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let mut out = Vec::new();
+                while let Some(item) = sg_stream.next().await {
+                    out.push(item.expect("ok frame"));
+                }
+                out
+            })
+            .await
+            .expect("timed out draining SGLang zero-limit stream");
+        assert_eq!(sg_items.len(), 1);
+        let Some(sglang::generate_response::Response::Complete(done)) = &sg_items[0].response
+        else {
+            panic!("expected SGLang Complete, got {:?}", sg_items[0]);
+        };
+        assert!(done.output_ids.is_empty());
+        assert_eq!(done.matched_stop, None);
+
+        let (ts, _stop) = MockScheduler::for_tests(
+            Config {
+                grpc_wire: SchedulerWire::TokenSpeed,
+                realistic: true,
+                output_tokens: 4,
+                ..Config::default()
+            },
+            65_288,
+        );
+        let ts_req = tokenspeed::GenerateRequest {
+            request_id: "ts-zero-max".to_string(),
+            tokenized: Some(tokenspeed::TokenizedInput {
+                original_text: String::new(),
+                input_ids: vec![1, 2, 3],
+            }),
+            sampling_params: Some(tokenspeed::SamplingParams {
+                max_new_tokens: Some(0),
+                n: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut ts_stream = TokenSpeedScheduler::generate(&ts, Request::new(ts_req))
+            .await
+            .expect("TokenSpeed dialect accepts max_new_tokens=0")
+            .into_inner();
+        let ts_items: Vec<tokenspeed::GenerateResponse> =
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let mut out = Vec::new();
+                while let Some(item) = ts_stream.next().await {
+                    out.push(item.expect("ok frame"));
+                }
+                out
+            })
+            .await
+            .expect("timed out draining TokenSpeed zero-limit stream");
+        assert_eq!(ts_items.len(), 1);
+        let Some(tokenspeed::generate_response::Response::Complete(done)) = &ts_items[0].response
+        else {
+            panic!("expected TokenSpeed Complete, got {:?}", ts_items[0]);
+        };
+        assert!(done.output_ids.is_empty());
     }
 
     #[tokio::test]

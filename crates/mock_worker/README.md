@@ -944,10 +944,10 @@ engines do not expose:
   reached it since the process started, one it refused for its rendezvous or
   failed by a fault hook included, one its server could not read (a message
   the wire refuses, a body over the size limit) or a vLLM gRPC entry refusal
-  of the transfer fields (`kv_transfer_params_json` that is empty, not JSON,
-  or JSON other than an object, or a legacy `kv_transfer_params` pair with
-  an empty `remote_host` or a `remote_port` outside 1–65535, in every role)
-  left out (a realistic
+  (`sampling_params.max_tokens = 0`, or the transfer fields:
+  `kv_transfer_params_json` that is empty, not JSON, or JSON other than an
+  object, or a legacy `kv_transfer_params` pair with an empty `remote_host` or
+  a `remote_port` outside 1–65535, in every role) left out (a realistic
   process lists its engines alone, since a listener
   registers before its engine spawns; a listener joins the fleet once its
   bootstrap port, when it has one, is bound, so a worker that stopped at
@@ -970,8 +970,9 @@ engines do not expose:
 - `GET /admin/received/{worker}?since=<seq>&limit=<n>` — one receipt for each
   generation request that reached the worker (`all`: every worker), filed
   as the request arrives, by the counting rule of `requests` above (so vLLM
-  gRPC entry refusals of `kv_transfer_params_json` or legacy
-  `kv_transfer_params` leave no receipt in any role, while a decode worker's
+  gRPC entry refusals of `sampling_params.max_tokens = 0`,
+  `kv_transfer_params_json`, or legacy `kv_transfer_params` leave no receipt
+  in any role, while a decode worker's
   missing-rendezvous refusal files one). The two
   agree but for one case: on the TokenSpeed wire a prefill request waits for
   its encode side ahead of its count, so a request that the wait ends has a
@@ -1241,7 +1242,14 @@ rendezvous, so there is none to read. The encode role stays the gRPC wire's.
   encode branch, rendezvous checks, fault hooks, or engine see the request;
   a set `kv_transfer_params_json` takes precedence over the legacy field
   without falling back, and field types inside a valid JSON object are not
-  checked.
+  checked. Likewise, a vLLM gRPC worker of any role refuses
+  `sampling_params.max_tokens = 0` at entry with `InvalidArgument`
+  (`"max_tokens must be at least 1, got 0"`, matching SMG's Rust vLLM servicer
+  `crates/engine_zmq_adapter/src/vllm.rs`; the Python vLLM servicer forwards
+  vLLM's `"max_tokens must be at least 1, got 0."` with a trailing period)
+  before the encode branch, rendezvous checks, script capture, fault hooks, or
+  engine see the request; SGLang and TokenSpeed gRPC dialects continue to
+  accept `max_new_tokens = 0`.
 
 No KV moves between the two: the decode side has the prompt. One process
 gives the role to its HTTP workers alone or to its gRPC workers and ZMQ ranks
