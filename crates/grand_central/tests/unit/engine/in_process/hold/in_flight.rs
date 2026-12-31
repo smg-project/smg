@@ -13039,11 +13039,17 @@ async fn unobservable_overflow_wake_recovers_deferred_eviction_cleared_before_st
     let anchor = "overflow-anchor";
     let w_anchor = without_runtime_state(ready_worker("http://127.0.0.1:9971", anchor));
     let members_anchor = PublishedList::new(Arc::from([Arc::clone(&w_anchor)]));
-    let spec = putting_out(random_spec(
-        1,
-        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }] }),
-        2,
-    ));
+    let spec = queued(
+        random_spec(
+            1,
+            json!({ "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }] }),
+            2,
+        ),
+        json!([
+            { "priority": -1, "size": 2, "timeout_ms": 30_000, "can_preempt": true },
+            { "priority": -11, "size": 2, "timeout_ms": 30_000, "preemptible": "before_first_byte" },
+        ]),
+    );
     let engine = counting_hosted(&spec);
     let mut noop_cx = Context::from_waker(Waker::noop());
     let place_model = |model: &str,
