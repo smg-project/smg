@@ -2027,9 +2027,9 @@ pub struct SchedulerLoadSnapshot {
     #[serde(skip)]
     #[schemars(skip)]
     pub verdict_excluded: bool,
-    /// Prompt tokens without a first output yet on a single-rank sender (`prefill_pending_tokens`),
-    /// copied only when `dp_rank_mask` has one bit and `dp_rank_count` is `0` or `1`. `None` for
-    /// multi-rank senders, polled answers, and records that omit it. Never serialized.
+    /// Prompt tokens without a first output yet (`prefill_pending_tokens`), copied from a pushed
+    /// `EngineLoad`. `WorkerMonitor` keeps it only when the record states that rank alone;
+    /// `None` on polled answers, multi-rank pushes, and records that omit it. Never serialized.
     #[serde(skip)]
     #[schemars(skip)]
     pub prefill_pending_tokens: Option<u32>,

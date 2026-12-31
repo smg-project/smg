@@ -1409,7 +1409,7 @@ impl LoadSnapshot {
         self.placeholder_waiting > 0
     }
 
-    /// Whether any scored report in this snapshot carries `prefill_pending_tokens`.
+    /// Whether a current rank of any scored report carries `prefill_pending_tokens`.
     #[inline]
     pub fn has_prefill_pending(&self) -> bool {
         self.prefill_pending > 0

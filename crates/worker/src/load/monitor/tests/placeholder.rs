@@ -1602,6 +1602,51 @@ async fn pinned_rank_of_multi_rank_sender_does_not_inherit_servicer_wide_prefill
         Some((LoadReportSource::Events, 1, vec![(1, 0, None)]))
     );
     assert!(!snap.has_prefill_pending());
+
+    let mismatched_mask = common::EngineLoad {
+        dp_rank_count: Some(1),
+        dp_rank_mask: Some(0b01),
+        waiting_uncached_tokens: Some(0),
+        prefill_pending_tokens: Some(6_000),
+        ..Default::default()
+    };
+    assert_eq!(mismatched_mask.prefill_pending(), Some(6_000));
+    monitor.apply_pushed_load(&pinned, 1, &mismatched_mask, t0 + Duration::from_millis(1));
+    monitor.flush_pushed();
+    assert_eq!(
+        pushed_figures(&monitor, &pinned),
+        Some((LoadReportSource::Events, 1, vec![(1, 0, None)])),
+        "rank 1 with a one-bit mask naming rank 0 must not carry prefill_pending_tokens"
+    );
+    assert!(!monitor.load_snapshot().has_prefill_pending());
+
+    let maskless = common::EngineLoad {
+        waiting_uncached_tokens: Some(0),
+        prefill_pending_tokens: Some(6_000),
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&pinned, 1, &maskless, t0 + Duration::from_millis(2));
+    monitor.flush_pushed();
+    assert_eq!(
+        pushed_figures(&monitor, &pinned),
+        Some((LoadReportSource::Events, 1, vec![(1, 0, None)]))
+    );
+    assert!(!monitor.load_snapshot().has_prefill_pending());
+
+    let unpinned = worker_with_mode("grpc://pp-2rank.invalid:50051", "m", ConnectionMode::Grpc);
+    registry.register(Arc::clone(&unpinned)).expect("register");
+    monitor.apply_pushed_load(&unpinned, 0, &two_rank_push, t0);
+    monitor.apply_pushed_load(&unpinned, 1, &two_rank_push, t0);
+    monitor.flush_pushed();
+    assert_eq!(
+        pushed_figures(&monitor, &unpinned),
+        Some((
+            LoadReportSource::Events,
+            2,
+            vec![(0, 0, None), (1, 0, None)]
+        ))
+    );
+    assert!(!monitor.load_snapshot().has_prefill_pending());
 }
 
 #[tokio::test]

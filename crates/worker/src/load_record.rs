@@ -40,8 +40,6 @@ impl From<&common::EngineLoad> for SchedulerLoadSnapshot {
         let values = read_values(&record.values);
         let signed = |value: u32| i32::try_from(value).unwrap_or(i32::MAX);
         let disagg = record.disaggregation.as_ref();
-        let one_rank = record.dp_rank_mask.is_some_and(|m| m.count_ones() == 1)
-            && matches!(record.dp_rank_count, Some(0 | 1));
         Self {
             is_placeholder: record.dp_rank_count == Some(0),
             active_token_usage: record.active_token_usage,
@@ -51,7 +49,7 @@ impl From<&common::EngineLoad> for SchedulerLoadSnapshot {
             num_running_reqs: signed(record.running_requests),
             num_waiting_reqs: signed(record.waiting_requests),
             num_waiting_uncached_tokens: record.waiting_uncached_tokens.map_or(0, signed),
-            prefill_pending_tokens: record.prefill_pending_tokens.filter(|_| one_rank),
+            prefill_pending_tokens: record.prefill_pending_tokens,
             num_total_reqs: signed(
                 record
                     .running_requests
@@ -255,29 +253,14 @@ mod tests {
     }
 
     #[test]
-    fn prefill_pending_tokens_is_copied_only_for_one_rank_senders() {
-        let with_ranks = |dp_rank_count, dp_rank_mask| common::EngineLoad {
-            dp_rank_count,
-            dp_rank_mask,
-            prefill_pending_tokens: Some(6_000),
-            ..Default::default()
-        };
-        for (count, mask, expected) in [
-            (Some(1), Some(0b1), Some(6_000)),
-            (Some(1), Some(0b10), Some(6_000)),
-            (Some(0), Some(0b1), Some(6_000)),
-            (Some(2), Some(0b11), None),
-            (Some(0), Some(0b11), None),
-            (Some(1), None, None),
-            (None, None, None),
-        ] {
-            let rec = with_ranks(count, mask);
-            assert_eq!(rec.prefill_pending(), Some(6_000));
-            assert_eq!(
-                rec.snapshot().prefill_pending_tokens,
-                expected,
-                "count={count:?} mask={mask:?}"
-            );
+    fn prefill_pending_tokens_copies_directly_from_engine_load() {
+        for tokens in [None, Some(0), Some(6_000), Some(u32::MAX)] {
+            let rec = common::EngineLoad {
+                prefill_pending_tokens: tokens,
+                ..Default::default()
+            };
+            assert_eq!(rec.prefill_pending(), tokens.map(u64::from));
+            assert_eq!(rec.snapshot().prefill_pending_tokens, tokens);
         }
     }
 
