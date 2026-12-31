@@ -1,5 +1,7 @@
 use std::{
     cell::RefCell,
+    panic::{catch_unwind, AssertUnwindSafe},
+    ptr,
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
@@ -8,8 +10,8 @@ use std::{
 use smg_worker::load::state::LoadSnapshot;
 
 use super::{
-    at_call, at_prefill, decide, frame_for, leased_pair, member, pairs_of, preset, served,
-    served_call, served_pair, shed_of, side_member, stock_pair_plan, taken_at, Checked,
+    super::taken_of, at_call, at_prefill, decide, frame_for, leased_pair, member, pairs_of, preset,
+    served, served_call, served_pair, shed_of, side_member, stock_pair_plan, taken_at, Checked,
     FrameBuffers, Part, BOOKED, GATEWAY,
 };
 use crate::{
@@ -17,7 +19,11 @@ use crate::{
         decision::{Decision, ShedReason},
         view::{Role, WireModes, WorkerId},
     },
-    store::{MembershipChange, MemoryStore, Registrant, WorkerFacts},
+    service::controller::gateway_places::{Asking, GatewayPlaces, Joins, Taken},
+    store::{
+        snapshot::LISTS_LOOKUPS, MembershipChange, MemoryStore, Registrant, RestoredSpec,
+        WorkerFacts,
+    },
     tracking::lease::{Dispatch, Side},
     worker_host::{
         tests::{on_let_go, JournaledReplica},
@@ -243,4 +249,820 @@ fn a_decode_calls_decision_inside_a_removal_names_the_leaving_decode_on_no_targe
         let whole = pairs.iter().all(|&pair| pair == (prefill, stays));
         assert!(whole, "the leaving decode is named: {pairs:?}");
     }
+}
+
+fn take_lists_lookups() -> usize {
+    LISTS_LOOKUPS.with(|n| n.replace(0))
+}
+
+#[test]
+fn a_decision_inside_a_removal_excludes_leaving_worker_with_zero_lists_lookups_regardless_of_pool_size(
+) {
+    for n in [8usize, 64] {
+        let replica = Rc::new(JournaledReplica::new());
+        let (store, objects) = (&replica.store, &replica.objects);
+        store
+            .apply(preset("random", 1))
+            .expect("above the unbound start");
+        let ids: Vec<WorkerId> = (0..n).map(|i| member(store, objects, i)).collect();
+        let leaves = ids[n / 2];
+        let now = Instant::now();
+        let (picks, lookups) = inside_removal(&replica, leaves, move |store, objects| {
+            let _ = take_lists_lookups();
+            let picks: Vec<Vec<WorkerId>> = (1..=16)
+                .map(|seed| {
+                    let frame = frame_for(BOOKED, seed, u64::from(seed));
+                    named(&served(store, objects, frame, GATEWAY, (now, now), None))
+                })
+                .collect();
+            let lookups = take_lists_lookups();
+            (picks, lookups)
+        });
+        assert!(
+            picks.iter().all(|p| !p.is_empty() && !p.contains(&leaves)),
+            "n={n}: leaving worker must never be picked"
+        );
+        assert_eq!(
+            lookups, 0,
+            "n={n}: departure decision must not probe world/store.lists per worker"
+        );
+    }
+}
+
+#[test]
+fn a_replacement_inside_a_departure_excludes_old_worker_in_o1() {
+    let replica = Rc::new(JournaledReplica::new());
+    let (store, objects) = (&replica.store, &replica.objects);
+    store
+        .apply(preset("random", 1))
+        .expect("above the unbound start");
+    let ids: Vec<WorkerId> = (0..8).map(|i| member(store, objects, i)).collect();
+    let old = ids[0];
+    let now = Instant::now();
+    let result = Rc::new(RefCell::new(None));
+    let (within, out) = (Rc::clone(&replica), Rc::clone(&result));
+    on_let_go(move || {
+        let (store, objects) = (&within.store, &within.objects);
+        assert!(objects.leaving(), "replacement raises leaving");
+        let _ = take_lists_lookups();
+        let picks: Vec<Vec<WorkerId>> = (1..=16)
+            .map(|seed| {
+                let frame = frame_for(BOOKED, seed, u64::from(seed));
+                named(&served(store, objects, frame, GATEWAY, (now, now), None))
+            })
+            .collect();
+        let lookups = take_lists_lookups();
+        *out.borrow_mut() = Some((picks, lookups));
+    });
+    let mut next_facts = objects.read_row(old).expect("old row").facts;
+    next_facts.incarnation += 1;
+    let change = objects
+        .upsert(store, next_facts, Registrant::Control)
+        .expect("replacement succeeds");
+    let MembershipChange::Replaced {
+        old: replaced_old,
+        new: replaced_new,
+    } = change
+    else {
+        panic!("expected Replaced, got {change:?}");
+    };
+    assert_eq!(replaced_old, old);
+    assert!(!objects.leaving(), "leaving clears after replacement");
+    let (picks, lookups) = result.borrow_mut().take().expect("on_let_go ran");
+    assert!(
+        picks.iter().all(|p| !p.is_empty() && !p.contains(&old)),
+        "old worker excluded during replacement"
+    );
+    assert_eq!(
+        lookups, 0,
+        "replacement departure must not scan world/store.lists"
+    );
+    let new_row = objects.read_row(replaced_new).expect("new row");
+    objects.connect_row(store, replaced_new, new_row.revision);
+    let after: Vec<WorkerId> = (1..=64)
+        .flat_map(|seed| {
+            let frame = frame_for(BOOKED, seed, u64::from(seed));
+            named(&served(store, objects, frame, GATEWAY, (now, now), None))
+        })
+        .collect();
+    assert!(
+        after.contains(&replaced_new) && !after.contains(&old),
+        "new worker routes after replacement"
+    );
+}
+
+#[test]
+fn a_worker_that_leaves_and_rejoins_routes_again_after_departure_clears() {
+    let replica = Rc::new(JournaledReplica::new());
+    let (store, objects) = (&replica.store, &replica.objects);
+    store
+        .apply(preset("random", 1))
+        .expect("above the unbound start");
+    let first = member(store, objects, 0);
+    let facts = objects.read_row(first).expect("row").facts;
+    let now = Instant::now();
+    let (shed_inside, lookups) = inside_removal(&replica, first, move |store, objects| {
+        let _ = take_lists_lookups();
+        let shed = shed_of(&served(
+            store,
+            objects,
+            frame_for(BOOKED, 1, 1),
+            GATEWAY,
+            (now, now),
+            None,
+        ));
+        (shed, take_lists_lookups())
+    });
+    assert_eq!(shed_inside, Some((ShedReason::NoEndpoints, "healthy")));
+    assert_eq!(lookups, 0);
+    assert_eq!(
+        shed_of(&served(
+            store,
+            objects,
+            frame_for(BOOKED, 2, 2),
+            GATEWAY,
+            (now, now),
+            None,
+        )),
+        Some((ShedReason::NoEndpoints, "none"))
+    );
+    let rejoined = objects
+        .upsert(store, facts, Registrant::Control)
+        .expect("rejoin")
+        .id();
+    let row = objects.read_row(rejoined).expect("rejoined row");
+    objects.connect_row(store, rejoined, row.revision);
+    let _ = take_lists_lookups();
+    let picked = named(&served(
+        store,
+        objects,
+        frame_for(BOOKED, 3, 3),
+        GATEWAY,
+        (now, now),
+        None,
+    ));
+    assert_eq!(picked, vec![rejoined]);
+    assert_eq!(take_lists_lookups(), 0);
+}
+
+#[test]
+fn a_multi_model_worker_departure_excludes_it_on_every_served_model_in_o1() {
+    let replica = Rc::new(JournaledReplica::new());
+    let (store, objects) = (&replica.store, &replica.objects);
+    store
+        .apply(preset("random", 1))
+        .expect("above the unbound start");
+    let add = |name: &str, models: Vec<String>| {
+        let key = format!("http://{name}:8000");
+        let facts = WorkerFacts {
+            key: key.clone(),
+            engine: key,
+            incarnation: 1,
+            role: Role::Single,
+            wire_modes: WireModes::HTTP,
+            models,
+            dp_size: 1,
+            max_running: Some(4),
+            ..WorkerFacts::default()
+        };
+        let id = objects
+            .upsert(store, facts, Registrant::Control)
+            .expect("upsert")
+            .id();
+        let row = objects.read_row(id).expect("row");
+        objects.connect_row(store, id, row.revision);
+        id
+    };
+    let stay_a = add("a0", vec!["model-a".to_owned()]);
+    let stay_b = add("b0", vec!["model-b".to_owned()]);
+    let leaves = add("shared", vec!["model-a".to_owned(), "model-b".to_owned()]);
+    let now = Instant::now();
+    let (picks_a, picks_b, lookups) = inside_removal(&replica, leaves, move |store, objects| {
+        let _ = take_lists_lookups();
+        let a: Vec<Vec<WorkerId>> = (1..=8)
+            .map(|n| {
+                named(&served(
+                    store,
+                    objects,
+                    frame_for("model-a", n, u64::from(n)),
+                    GATEWAY,
+                    (now, now),
+                    None,
+                ))
+            })
+            .collect();
+        let b: Vec<Vec<WorkerId>> = (1..=8)
+            .map(|n| {
+                named(&served(
+                    store,
+                    objects,
+                    frame_for("model-b", n, u64::from(n)),
+                    GATEWAY,
+                    (now, now),
+                    None,
+                ))
+            })
+            .collect();
+        (a, b, take_lists_lookups())
+    });
+    assert_eq!(picks_a, vec![vec![stay_a]; 8]);
+    assert_eq!(picks_b, vec![vec![stay_b]; 8]);
+    assert_eq!(lookups, 0);
+}
+
+#[test]
+fn a_pairs_decision_inside_a_removal_scans_zero_ids_across_roles() {
+    let replica = Rc::new(JournaledReplica::new());
+    let (store, objects) = (&replica.store, &replica.objects);
+    store
+        .apply(stock_pair_plan())
+        .expect("above the unbound start");
+    let prefills: Vec<WorkerId> = (0..8)
+        .map(|i| side_member(store, objects, &format!("p{i}"), Role::Prefill, None))
+        .collect();
+    let _decodes: Vec<WorkerId> = (0..8)
+        .map(|i| side_member(store, objects, &format!("d{i}"), Role::Decode, None))
+        .collect();
+    let leaves = prefills[3];
+    let now = Instant::now();
+    let (pairs, lookups) = inside_removal(&replica, leaves, move |store, objects| {
+        let _ = take_lists_lookups();
+        let pairs: Vec<Vec<(WorkerId, WorkerId)>> = (1..=16)
+            .map(|n| {
+                pairs_of(&served_pair(
+                    store,
+                    objects,
+                    at_prefill(n, WireModes::NONE, None),
+                    GATEWAY,
+                    now,
+                ))
+            })
+            .collect();
+        (pairs, take_lists_lookups())
+    });
+    assert!(
+        pairs
+            .iter()
+            .all(|ps| !ps.is_empty() && ps.iter().all(|&(p, _)| p != leaves)),
+        "leaving prefill excluded"
+    );
+    assert_eq!(
+        lookups, 0,
+        "PD departure must not scan prefill or decode IDs"
+    );
+}
+
+#[test]
+fn a_restore_dropping_many_workers_excludes_all_gone_in_o1_with_zero_lists_lookups() {
+    use std::collections::BTreeSet;
+
+    let leader = JournaledReplica::new();
+    let standby = Rc::new(JournaledReplica::new());
+    for replica in [&leader, &*standby] {
+        replica
+            .store
+            .apply(preset("random", 1))
+            .expect("above the unbound start");
+    }
+    let kept: BTreeSet<WorkerId> = (0..4)
+        .map(|i| {
+            let id = member(&leader.store, &leader.objects, i);
+            let row = leader.objects.read_row(id).expect("row");
+            let id2 = standby
+                .objects
+                .upsert(&standby.store, row.facts, Registrant::Control)
+                .expect("standby upsert")
+                .id();
+            assert_eq!(id, id2);
+            let row2 = standby.objects.read_row(id2).expect("row2");
+            standby
+                .objects
+                .connect_row(&standby.store, id2, row2.revision);
+            id
+        })
+        .collect();
+    let gone: BTreeSet<WorkerId> = (4..12)
+        .map(|i| member(&standby.store, &standby.objects, i))
+        .collect();
+    let add_other = |i: usize| {
+        let key = format!("http://other{i}:8000");
+        let facts = WorkerFacts {
+            key: key.clone(),
+            engine: key,
+            incarnation: 1,
+            role: Role::Single,
+            wire_modes: WireModes::HTTP,
+            models: vec!["model-other".to_owned()],
+            dp_size: 1,
+            max_running: Some(4),
+            ..WorkerFacts::default()
+        };
+        let id = standby
+            .objects
+            .upsert(&standby.store, facts, Registrant::Control)
+            .expect("upsert")
+            .id();
+        let row = standby.objects.read_row(id).expect("row");
+        standby
+            .objects
+            .connect_row(&standby.store, id, row.revision);
+    };
+    for i in 0..4 {
+        add_other(i);
+    }
+    let mut cut = leader.objects.checkpoint(&leader.store);
+    cut.at.term = 1;
+    cut.at.seq = 100;
+    cut.epoch = 100;
+    let now = Instant::now();
+    let seen = Rc::new(RefCell::new(None));
+    let (within, out) = (Rc::clone(&standby), Rc::clone(&seen));
+    on_let_go(move || {
+        let (store, objects) = (&within.store, &within.objects);
+        assert!(objects.leaving(), "restore raises leaving");
+        let _ = take_lists_lookups();
+        let picks: Vec<Vec<WorkerId>> = (1..=16)
+            .map(|n| {
+                named(&served(
+                    store,
+                    objects,
+                    frame_for(BOOKED, n, u64::from(n)),
+                    GATEWAY,
+                    (now, now),
+                    None,
+                ))
+            })
+            .collect();
+        let emptied = shed_of(&served(
+            store,
+            objects,
+            frame_for("model-other", 1, 1),
+            GATEWAY,
+            (now, now),
+            None,
+        ));
+        let lookups = take_lists_lookups();
+        *out.borrow_mut() = Some((picks, emptied, lookups));
+    });
+    assert!(standby.objects.restore_from(&standby.store, cut));
+    assert!(!standby.objects.leaving());
+    let (picks, emptied, lookups) = seen.borrow_mut().take().expect("on_let_go ran");
+    assert!(
+        picks
+            .iter()
+            .all(|p| !p.is_empty() && p.iter().all(|id| kept.contains(id) && !gone.contains(id))),
+        "restore excluded all gone workers"
+    );
+    assert_eq!(
+        emptied,
+        Some((ShedReason::NoEndpoints, "healthy")),
+        "emptied model sheds healthy during restore"
+    );
+    assert_eq!(lookups, 0, "batch restore must perform zero lists lookups");
+    assert_eq!(
+        shed_of(&served(
+            &standby.store,
+            &standby.objects,
+            frame_for("model-other", 2, 2),
+            GATEWAY,
+            (now, now),
+            None,
+        )),
+        Some((ShedReason::NoEndpoints, "none"))
+    );
+}
+
+#[test]
+fn a_stale_world_excludes_a_worker_that_joined_and_left_after_it_in_o1() {
+    let replica = Rc::new(JournaledReplica::new());
+    let (store, objects) = (&replica.store, &replica.objects);
+    store
+        .apply(preset("random", 1))
+        .expect("above the unbound start");
+    for i in 0..16 {
+        member(store, objects, i);
+    }
+    let older = store.snapshot();
+    let late = member(store, objects, 99);
+    assert!(!older.lists(late));
+    let now = Instant::now();
+    let (picks, lookups) = inside_removal(&replica, late, move |store, objects| {
+        let _ = take_lists_lookups();
+        let request = Checked::new(frame_for(BOOKED, 1, 1)).expect("frame");
+        let taken = taken_at(&request, GATEWAY, (now, now), None);
+        let (mut frames, own) = (FrameBuffers::default(), Part::default());
+        let loads = Arc::new(LoadSnapshot::default());
+        let decided = decide(store, &older, objects, &taken, &mut frames, &loads, &own)
+            .expect("decides")
+            .0;
+        (named(&decided), take_lists_lookups())
+    });
+    assert!(!picks.is_empty() && !picks.contains(&late));
+    assert!(
+        lookups <= 2,
+        "stale world must probe only departing worker, not all 17 members: got {lookups}"
+    );
+}
+
+#[test]
+fn an_uncut_fleet_and_refreshed_generation_exclude_leaving_worker_without_full_scan() {
+    use smg_worker::UNKNOWN_MODEL_ID;
+
+    let replica = Rc::new(JournaledReplica::new());
+    let (store, objects) = (&replica.store, &replica.objects);
+    store
+        .apply(preset("random", 1))
+        .expect("above the unbound start");
+    let ids: Vec<WorkerId> = (0..16).map(|i| member(store, objects, i)).collect();
+    let leaves = ids[4];
+    let stays = ids[0];
+    let now = Instant::now();
+    // Prime BOOKED so its model generation is cut while the global generation stays uncut.
+    let _ = served(
+        store,
+        objects,
+        frame_for(BOOKED, 1, 1),
+        GATEWAY,
+        (now, now),
+        None,
+    );
+    let (wild_picks, refreshed_picks, lookups) = inside_removal(
+        &replica,
+        leaves,
+        move |store, objects| {
+            let _ = take_lists_lookups();
+            let global_gen = objects.registry().global_generation();
+            assert!(
+                !global_gen.is_cut(),
+                "entering leaving must not force-cut an uncut global generation"
+            );
+            let snap_guard = objects.leaving_snapshot().expect("leaving snapshot");
+            let snap = snap_guard.as_deref().expect("leaving snapshot");
+            assert!(
+                matches!(snap.places(&global_gen, Role::Single), Some(Err(ids)) if ids == [leaves])
+            );
+            let booked_gen = objects
+                .registry()
+                .model_generation(BOOKED)
+                .expect("booked generation");
+            assert!(matches!(snap.places(&booked_gen, Role::Single), Some(Ok(s)) if s.len() == 1));
+            // Wildcard generation was uncut at departure start; resolves via O(1) place_of.
+            let wild: Vec<Vec<WorkerId>> = (1..=8)
+                .map(|n| {
+                    named(&served(
+                        store,
+                        objects,
+                        frame_for(UNKNOWN_MODEL_ID, n, u64::from(n)),
+                        GATEWAY,
+                        (now, now),
+                        None,
+                    ))
+                })
+                .collect();
+            // Concurrent refresh_models publishes a brand-new Arc<Members> mid-departure.
+            let obj_id = objects.object(stays).expect("stays object");
+            let worker = objects.registry().get(&obj_id).expect("worker");
+            let card = openai_protocol::model_card::ModelCard::new;
+            assert!(objects
+                .registry()
+                .refresh_models(&worker, vec![card(BOOKED), card("extra-card")]));
+            let refreshed_gen = objects
+                .registry()
+                .model_generation(BOOKED)
+                .expect("refreshed generation");
+            assert!(
+                matches!(snap.places(&refreshed_gen, Role::Single), Some(Err(ids)) if ids == [leaves])
+            );
+            let refreshed: Vec<Vec<WorkerId>> = (1..=8)
+                .map(|n| {
+                    named(&served(
+                        store,
+                        objects,
+                        frame_for(BOOKED, n, u64::from(n)),
+                        GATEWAY,
+                        (now, now),
+                        None,
+                    ))
+                })
+                .collect();
+            (wild, refreshed, take_lists_lookups())
+        },
+    );
+    assert!(wild_picks
+        .iter()
+        .all(|p| !p.is_empty() && !p.contains(&leaves)));
+    assert!(refreshed_picks
+        .iter()
+        .all(|p| !p.is_empty() && !p.contains(&leaves)));
+    assert_eq!(lookups, 0);
+}
+
+#[test]
+fn a_pre_store_unwind_does_not_exclude_live_workers_and_a_post_store_unwind_distrusts_epoch() {
+    let leader = JournaledReplica::new();
+    let standby = JournaledReplica::new();
+    standby
+        .store
+        .apply(preset("random", 1))
+        .expect("above the unbound start");
+    let stays = member(&standby.store, &standby.objects, 0);
+    let now = Instant::now();
+    // Prime BOOKED so its generation is cut before the unwind.
+    assert_eq!(
+        named(&served(
+            &standby.store,
+            &standby.objects,
+            frame_for(BOOKED, 1, 1),
+            GATEWAY,
+            (now, now),
+            None,
+        )),
+        vec![stays]
+    );
+    let mut empty_cut = leader.objects.checkpoint(&leader.store);
+    empty_cut.at.term = 1;
+    empty_cut.at.seq = 10;
+    empty_cut.epoch = 10;
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        let _ = standby.objects.restore_from_with(
+            &standby.store,
+            empty_cut,
+            |_, _, _| -> Result<bool, ()> {
+                panic!("pre-store panic");
+            },
+        );
+    }));
+    assert!(unwound.is_err());
+    assert!(
+        !standby.objects.leaving(),
+        "pre-store unwind must release leaving count"
+    );
+    assert!(
+        standby.objects.leaving_snapshot().is_none(),
+        "pre-store unwind must clear leaving snapshot"
+    );
+    // An unrelated join advances members_epoch; live worker on BOOKED must stay routable.
+    let other_facts = WorkerFacts {
+        key: "http://unrelated:8000".to_owned(),
+        engine: "http://unrelated:8000".to_owned(),
+        incarnation: 1,
+        role: Role::Single,
+        wire_modes: WireModes::HTTP,
+        models: vec!["model-other".to_owned()],
+        dp_size: 1,
+        max_running: Some(4),
+        ..WorkerFacts::default()
+    };
+    let _ = standby
+        .objects
+        .upsert(&standby.store, other_facts, Registrant::Control)
+        .expect("unrelated join");
+    assert_eq!(
+        named(&served(
+            &standby.store,
+            &standby.objects,
+            frame_for(BOOKED, 2, 2),
+            GATEWAY,
+            (now, now),
+            None,
+        )),
+        vec![stays],
+        "pre-store unwind must never exclude a still-live worker after a later join"
+    );
+
+    // Post-store unwind: store removes `leaves` while keeping `stays`, then panics before reconcile.
+    let stays_l = member(&leader.store, &leader.objects, 0);
+    let stays2 = member(&standby.store, &standby.objects, 1);
+    assert_eq!(stays_l, stays);
+    let mut keep_stays = leader.objects.checkpoint(&leader.store);
+    keep_stays.at.term = 1;
+    keep_stays.at.seq = 20;
+    keep_stays.epoch = 20;
+    let unwound2 = catch_unwind(AssertUnwindSafe(|| {
+        let _ = standby.objects.restore_from_with(
+            &standby.store,
+            keep_stays,
+            |s, c, d| -> Result<bool, ()> {
+                assert!(s
+                    .restore_handed(c, d, RestoredSpec::None, || {})
+                    .expect("restore_handed"));
+                panic!("post-store panic");
+            },
+        );
+    }));
+    assert!(unwound2.is_err());
+    assert!(
+        standby.objects.leaving(),
+        "post-store unwind keeps leaving armed"
+    );
+    let snap_guard = standby
+        .objects
+        .leaving_snapshot()
+        .expect("post-store unwind retains snapshot");
+    let snap = snap_guard.as_deref().expect("snapshot");
+    assert!(
+        !snap.trust_epoch(),
+        "post-store unwind must distrust epoch so live workers are verified"
+    );
+    for n in 3..=10 {
+        assert_eq!(
+            named(&served(
+                &standby.store,
+                &standby.objects,
+                frame_for(BOOKED, n, u64::from(n)),
+                GATEWAY,
+                (now, now),
+                None,
+            )),
+            vec![stays],
+            "post-store unwind still excludes departed worker {stays2:?} and routes live {stays:?}"
+        );
+    }
+}
+
+#[test]
+fn an_unaffected_model_gets_empty_precomputed_places_during_batch_restore() {
+    let leader = JournaledReplica::new();
+    let standby = Rc::new(JournaledReplica::new());
+    standby
+        .store
+        .apply(preset("random", 1))
+        .expect("above the unbound start");
+    let kept: Vec<WorkerId> = (0..2)
+        .map(|i| {
+            let id = member(&leader.store, &leader.objects, i);
+            let id2 = member(&standby.store, &standby.objects, i);
+            assert_eq!(id, id2);
+            id
+        })
+        .collect();
+    for i in 0..12 {
+        let key = format!("http://other{i}:8000");
+        let facts = WorkerFacts {
+            key: key.clone(),
+            engine: key,
+            incarnation: 1,
+            role: Role::Single,
+            wire_modes: WireModes::HTTP,
+            models: vec!["model-other".to_owned()],
+            dp_size: 1,
+            max_running: Some(4),
+            ..WorkerFacts::default()
+        };
+        let id = standby
+            .objects
+            .upsert(&standby.store, facts, Registrant::Control)
+            .expect("upsert")
+            .id();
+        let row = standby.objects.read_row(id).expect("row");
+        standby
+            .objects
+            .connect_row(&standby.store, id, row.revision);
+    }
+    let now = Instant::now();
+    // Prime both models so both generations are cut before restore_from.
+    assert!(!named(&served(
+        &standby.store,
+        &standby.objects,
+        frame_for(BOOKED, 1, 1),
+        GATEWAY,
+        (now, now),
+        None,
+    ))
+    .is_empty());
+    assert!(!named(&served(
+        &standby.store,
+        &standby.objects,
+        frame_for("model-other", 1, 1),
+        GATEWAY,
+        (now, now),
+        None,
+    ))
+    .is_empty());
+    let mut cut = leader.objects.checkpoint(&leader.store);
+    cut.at.term = 1;
+    cut.at.seq = 100;
+    cut.epoch = 100;
+    let seen = Rc::new(RefCell::new(None));
+    let (within, out) = (Rc::clone(&standby), Rc::clone(&seen));
+    on_let_go(move || {
+        let (store, objects) = (&within.store, &within.objects);
+        let booked_gen = objects
+            .registry()
+            .model_generation(BOOKED)
+            .expect("booked generation");
+        let other_gen = objects
+            .registry()
+            .model_generation("model-other")
+            .expect("other generation");
+        let snap_guard = objects.leaving_snapshot().expect("leaving snapshot");
+        let snap = snap_guard.as_deref().expect("leaving snapshot");
+        let booked_places = snap
+            .places(&booked_gen, Role::Single)
+            .map(|r| r.map(<[u32]>::len).map_err(<[WorkerId]>::len));
+        let other_places = snap
+            .places(&other_gen, Role::Single)
+            .map(|r| r.map(<[u32]>::len).map_err(<[WorkerId]>::len));
+        let _ = take_lists_lookups();
+        let picks: Vec<Vec<WorkerId>> = (1..=8)
+            .map(|n| {
+                named(&served(
+                    store,
+                    objects,
+                    frame_for(BOOKED, n, u64::from(n)),
+                    GATEWAY,
+                    (now, now),
+                    None,
+                ))
+            })
+            .collect();
+        *out.borrow_mut() = Some((booked_places, other_places, picks, take_lists_lookups()));
+    });
+    assert!(standby.objects.restore_from(&standby.store, cut));
+    let (booked_places, other_places, picks, lookups) =
+        seen.borrow_mut().take().expect("on_let_go ran");
+    assert_eq!(
+        booked_places, None,
+        "unaffected cut model must hit empty precomputed entry (None), not Err fallback"
+    );
+    assert_eq!(
+        other_places,
+        Some(Ok(12)),
+        "affected cut model must have all 12 departing places precomputed"
+    );
+    assert!(picks
+        .iter()
+        .all(|p| !p.is_empty() && p.iter().all(|id| kept.contains(id))));
+    assert_eq!(lookups, 0);
+}
+
+#[test]
+fn taken_of_borrows_precomputed_leaving_slice_directly_via_taken_whole() {
+    let replica = Rc::new(JournaledReplica::new());
+    let (store, objects) = (&replica.store, &replica.objects);
+    store
+        .apply(preset("random", 1))
+        .expect("above the unbound start");
+    let ids: Vec<WorkerId> = (0..8).map(|i| member(store, objects, i)).collect();
+    let leaves = ids[3];
+    let now = Instant::now();
+    // Prime BOOKED so its generation is cut before departure.
+    assert!(!named(&served(
+        store,
+        objects,
+        frame_for(BOOKED, 1, 1),
+        GATEWAY,
+        (now, now),
+        None,
+    ))
+    .is_empty());
+    let borrowed = inside_removal(&replica, leaves, move |store, objects| {
+        let world = store.snapshot();
+        let snap = objects.leaving_snapshot().expect("leaving snapshot");
+        let gen = objects
+            .registry()
+            .model_generation(BOOKED)
+            .expect("booked generation");
+        let precomputed_ptr: *const [u32] = match snap
+            .as_deref()
+            .expect("snapshot")
+            .places(&gen, Role::Single)
+        {
+            Some(Ok(slice)) => {
+                assert_eq!(slice.len(), 1);
+                slice
+            }
+            other => panic!("expected precomputed Ok slice for affected cut model, got {other:?}"),
+        };
+        let reach = objects.reach(&gen, Role::Single);
+        let lent = objects.lent(&gen, Role::Single);
+        let front = world.front();
+        let records = front.members_of(lent).records(world.spec(), front.clock());
+        let mut places = GatewayPlaces::default();
+        let mut joins = Joins::default();
+        let leaving = (store, world.as_ref(), snap);
+        let asking = Asking {
+            gateway: GATEWAY,
+            wires: Some(WireModes::HTTP),
+            subset: None,
+        };
+        let taken = taken_of(
+            &mut places,
+            &mut joins,
+            Some(&leaving),
+            (reach, records),
+            asking,
+            (world.gateway_vetoes(GATEWAY), &gen, now),
+        );
+        match taken {
+            Taken::Held(held) => {
+                ptr::eq(held.stalled, precomputed_ptr) && ptr::eq(held.held, precomputed_ptr)
+            }
+            other => panic!("expected Taken::Held borrowing precomputed slice, got {other:?}"),
+        }
+    });
+    assert!(
+        borrowed,
+        "taken_of must borrow precomputed LeavingSnapshot slice directly via taken_whole"
+    );
 }
