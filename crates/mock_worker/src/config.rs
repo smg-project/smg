@@ -1039,9 +1039,9 @@ impl Config {
             }
         }
         if let Some(tps) = timing.prefill_tps {
-            if !(tps.is_finite() && tps > 0.0) {
+            if !(tps.is_finite() && tps >= 1.0) {
                 return Err(format!(
-                    "--prefill-tps must be a finite number above 0, got {tps}"
+                    "--prefill-tps must be a finite number of at least 1, got {tps}"
                 ));
             }
         }
@@ -1416,7 +1416,7 @@ pub fn usage() -> String {
                                 (default 16.50142,1.518344e-2,4.209989e-7; finite, within +-86400000)\n\
        --decode-poly <a,b,c>    decode ms = max(1, a + b*u + c*u^2) over KV utilisation u\n\
                                 (default 5.74,54.01,-25.74; finite, within +-86400000)\n\
-       --prefill-tps <f>        linear model: prefill tokens/sec (default 8000; finite, above 0; selects linear)\n\
+       --prefill-tps <f>        linear model: prefill tokens/sec (default 8000; finite, at least 1; selects linear)\n\
        --decode-base-ms <f>     linear model: fixed decode-step ms (default 6.0; 0 to 86400000)\n\
        --decode-per-req-ms <f>  linear model: decode ms per running request (default 0.35; 0 to 86400000)\n\
        --max-batched-tokens <n> token budget per pass (default 8192)\n\
@@ -2097,15 +2097,15 @@ mod tests {
             }
         }
 
-        for ok in ["0.001", "8000", "1e9"] {
+        for ok in ["1", "8000", "1e9"] {
             with(&["--prefill-tps", ok])
                 .unwrap_or_else(|e| panic!("--prefill-tps {ok} rejected: {e}"));
         }
-        for bad in ["NaN", "inf", "-inf", "0", "-1"] {
+        for bad in ["NaN", "inf", "-inf", "0", "-1", "0.001", "0.999"] {
             let err =
                 with(&["--prefill-tps", bad]).expect_err(&format!("--prefill-tps {bad} refused"));
             assert!(
-                err.contains("--prefill-tps") && err.contains("above 0"),
+                err.contains("--prefill-tps") && err.contains("at least 1"),
                 "{bad}: {err}"
             );
         }

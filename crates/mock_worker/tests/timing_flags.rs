@@ -32,7 +32,7 @@ fn the_binary_refuses_bad_timing_flags_before_binding_any_port() {
             "--decode-per-req-ms",
         ),
         (
-            &["--timing", "linear", "--prefill-tps", "0"],
+            &["--timing", "linear", "--prefill-tps", "0.5"],
             "--prefill-tps",
         ),
         (&["--request-overhead-ms", "NaN"], "--request-overhead-ms"),

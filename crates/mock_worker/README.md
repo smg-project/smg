@@ -714,7 +714,7 @@ experiments against it transfer to engines:
 | `--prefill-poly a,b,c` | AISimulate | prefill ms = a + b·T + c·T² (finite, within ±86400000) |
 | `--decode-poly a,b,c` | AISimulate | decode ms = max(1, a + b·u + c·u²) (finite, within ±86400000) |
 | `--request-overhead-ms` | 0 | fixed per-request latency added to every event of a stream (TTFT and e2e grow by it, ITL does not; 0 to 86400000) |
-| `--prefill-tps` | 8000 | linear model: prefill tokens/s (selects `linear`; finite, above 0) |
+| `--prefill-tps` | 8000 | linear model: prefill tokens/s (selects `linear`; finite, at least 1) |
 | `--decode-base-ms` | 6.0 | linear model: fixed decode-pass ms (0 to 86400000) |
 | `--decode-per-req-ms` | 0.35 | linear model: decode ms per running request (0 to 86400000) |
 | `--max-batched-tokens` | 8192 | token budget per pass (must be at least `1` with `--engine realistic`) |
@@ -784,10 +784,18 @@ against the file's `kv_capacity_tokens` so a smaller pool changes how much
 fits, not how long a decode step takes, while a file with
 `decode_table_vs_batch_ms` does not read utilisation at all (`--worker-pass-time-scale`
 still multiplies every pass). The defaults stay AISimulate's uncalibrated
-baseline. Startup refuses float timing flags and calibration times outside
-these bounds (exit 2), and the engine caps computed pass durations and request
-overheads at 24 hours (`86400000` ms) rather than panicking its task on extreme
-combinations.
+baseline. Calibration timing bounds enforced at load (exit 2): polynomial
+coefficients (`prefill_fit_ms`/`prefill_ms`/`prefill`,
+`decode_fit_vs_utilisation_ms`/`decode_ms`/`decode`) and
+`prefill_pass_ms`/`batched_prefill_ms` `intercept_ms` must be finite and within
+±86400000; prefill table times (`prefill_table_ms`/`prefill_points`/`prefill_points_ms`),
+`decode_table_vs_batch_ms` times, `prefill_pass_ms`/`batched_prefill_ms`
+`ms_per_token`, and `request_overhead_ms`/`per_request_overhead_ms` must be
+finite from `0` to `86400000` (non-numeric `request_overhead_ms` or
+`prefill_pass_ms` fields are refused rather than defaulted). Startup likewise
+refuses float timing flags outside their stated bounds (exit 2), and the engine
+caps computed pass durations and request overheads at 24 hours (`86400000` ms)
+rather than panicking its task on extreme combinations.
 
 Example calibration file with a decode batch table (illustrative round numbers):
 

@@ -280,10 +280,12 @@ impl Calibration {
                 node.get("ms_per_token").and_then(serde_json::Value::as_f64),
             ) {
                 (Some(intercept), Some(per_token)) => Some((
-                    check_nonneg_timing_ms(&format!("{key}.intercept_ms"), intercept)?,
+                    check_signed_timing_ms(&format!("{key}.intercept_ms"), intercept)?,
                     check_nonneg_timing_ms(&format!("{key}.ms_per_token"), per_token)?,
                 )),
-                _ => None,
+                _ => {
+                    return Err(format!("{key} needs numeric intercept_ms and ms_per_token"));
+                }
             },
         };
         let (prefill_key, prefill) = poly(
@@ -3314,7 +3316,7 @@ impl SchedulerState {
         };
         self.gen_tp_ewma = ewma(self.gen_tp_ewma, throughput_sample, 0.3);
         let prefill_sample = (prefill_tokens > 0 && prefill_ms > 0.0)
-            .then(|| f64::from(prefill_tokens) / (prefill_ms / 1000.0));
+            .then(|| f64::from(prefill_tokens) / (prefill_ms.min(MAX_TIMING_MS) / 1000.0));
 
         let batch = self.build_kv_batch(kv, p);
         // Reconcile against the post-pass pool so a key inserted and evicted in
@@ -7799,90 +7801,151 @@ mod tests {
         for raw in [
             r#"{"prefill":[-86400000,0,86400000],"decode":[-86400000,0,86400000],"request_overhead_ms":0}"#,
             r#"{"prefill":[0,0,0],"decode":[0,0,0],"request_overhead_ms":86400000}"#,
-            r#"{"prefill_table_ms":[[1,0],[16,86400000]],"prefill_pass_ms":{"intercept_ms":0,"ms_per_token":86400000},"decode_table_vs_batch_ms":[[1,0],[8,86400000]],"per_request_overhead_ms":86400000}"#,
+            r#"{"prefill_table_ms":[[1,0],[16,86400000]],"prefill_pass_ms":{"intercept_ms":-86400000,"ms_per_token":86400000},"decode_table_vs_batch_ms":[[1,0],[8,86400000]],"per_request_overhead_ms":86400000}"#,
             r#"{"prefill_points":[{"tokens":1,"ms":0},{"tokens":16,"ms":86400000}],"batched_prefill_ms":{"intercept_ms":86400000,"ms_per_token":0},"decode":[1,0,0]}"#,
             r#"{"prefill_points_ms":{"1":0,"16":{"median_ms":86400000}},"decode":[1,0,0]}"#,
         ] {
             load(raw).unwrap_or_else(|e| panic!("edge {raw} rejected: {e}"));
         }
-        let refuse = |key: &str, raw: &str| {
+        let fit = crate::calibrate::fit_calibration(&crate::calibrate::Measurements {
+            prefill: vec![(128.0, 20.0), (1024.0, 60.0)],
+            batched_prefill: vec![(2048.0, 75.0), (4096.0, 175.0)],
+            ..Default::default()
+        })
+        .expect("fit calibration with convex batched prefill");
+        let round_trip =
+            Calibration::from_value(&fit.json).expect("loader accepts negative fitted intercept");
+        let (intercept, per_token) = round_trip.prefill_pass.expect("fitted pass form loaded");
+        assert!(
+            (intercept + 25.0).abs() < 1e-9 && (per_token - 100.0 / 2048.0).abs() < 1e-12,
+            "got ({intercept}, {per_token})"
+        );
+        let refuse = |key: &str, reason: &str, raw: &str| {
             let err = load(raw).expect_err(raw);
-            assert!(err.contains(key), "{raw}: {err}");
+            assert!(
+                err.contains(key) && err.contains(reason),
+                "{raw}: want {key:?} and {reason:?}, got {err}"
+            );
         };
+        let signed = "from -86400000 to 86400000";
+        let nonneg = "from 0 to 86400000";
+        let pass_need = "needs numeric intercept_ms and ms_per_token";
         let p_ok = r#""prefill":[1,0,0]"#;
         let d_ok = r#""decode":[1,0,0]"#;
         let t_ok = r#""prefill_table_ms":[[1,10],[16,20]]"#;
         refuse(
             "prefill",
+            signed,
             &format!(r#"{{"prefill":[86400001,0,0],{d_ok}}}"#),
         );
         refuse(
             "prefill",
+            signed,
             &format!(r#"{{"prefill":[0,-86400001,0],{d_ok}}}"#),
         );
         refuse(
             "prefill_ms",
+            signed,
             &format!(r#"{{{t_ok},"prefill_ms":[1e30,0,0],{d_ok}}}"#),
         );
-        refuse("decode", &format!(r#"{{{p_ok},"decode":[0,0,86400001]}}"#));
+        refuse(
+            "decode",
+            signed,
+            &format!(r#"{{{p_ok},"decode":[0,0,86400001]}}"#),
+        );
         refuse(
             "decode_fit_vs_utilisation_ms",
+            signed,
             &format!(
                 r#"{{{p_ok},"decode_fit_vs_utilisation_ms":{{"d_ms":-86400001,"e_ms_per_u":0,"f_ms_per_u2":0}}}}"#
             ),
         );
         refuse(
             "prefill_table_ms",
+            nonneg,
             &format!(r#"{{"prefill_table_ms":[[1,-1],[16,20]],{d_ok}}}"#),
         );
         refuse(
             "prefill_table_ms",
+            nonneg,
             &format!(r#"{{"prefill_table_ms":[[1,10],[16,86400001]],{d_ok}}}"#),
         );
         refuse(
             "prefill_points",
+            nonneg,
             &format!(
                 r#"{{"prefill_points":[{{"tokens":1,"ms":86400001}},{{"tokens":16,"ms":20}}],{d_ok}}}"#
             ),
         );
         refuse(
             "prefill_points_ms",
+            nonneg,
             &format!(r#"{{"prefill_points_ms":{{"1":-0.5,"16":20}},{d_ok}}}"#),
         );
         refuse(
-            "prefill_pass_ms",
+            "prefill_pass_ms.intercept_ms",
+            signed,
             &format!(
-                r#"{{{t_ok},"prefill_pass_ms":{{"intercept_ms":-1,"ms_per_token":0.01}},{d_ok}}}"#
+                r#"{{{t_ok},"prefill_pass_ms":{{"intercept_ms":-86400001,"ms_per_token":0.01}},{d_ok}}}"#
             ),
         );
         refuse(
-            "prefill_pass_ms",
+            "prefill_pass_ms.ms_per_token",
+            nonneg,
+            &format!(
+                r#"{{{t_ok},"prefill_pass_ms":{{"intercept_ms":10,"ms_per_token":-0.01}},{d_ok}}}"#
+            ),
+        );
+        refuse(
+            "prefill_pass_ms.ms_per_token",
+            nonneg,
             &format!(
                 r#"{{{t_ok},"prefill_pass_ms":{{"intercept_ms":10,"ms_per_token":86400001}},{d_ok}}}"#
             ),
         );
         refuse(
-            "batched_prefill_ms",
+            "batched_prefill_ms.intercept_ms",
+            signed,
             &format!(
                 r#"{{{t_ok},"batched_prefill_ms":{{"intercept_ms":86400001,"ms_per_token":0.01}},{d_ok}}}"#
             ),
         );
+        for key in ["prefill_pass_ms", "batched_prefill_ms"] {
+            for malformed in [
+                r#"{"intercept_ms":10}"#,
+                r#"{"intercept_ms":10,"ms_per_tok":0.01}"#,
+                r#"{"intercept_ms":"10","ms_per_token":0.01}"#,
+                r#"{"intercept_ms":10,"ms_per_token":"0.01"}"#,
+                r#"{"intercept_ms":null,"ms_per_token":0.01}"#,
+                r#"{"intercept_ms":86400001,"ms_per_token":null}"#,
+            ] {
+                refuse(
+                    key,
+                    pass_need,
+                    &format!(r#"{{{t_ok},"{key}":{malformed},{d_ok}}}"#),
+                );
+            }
+        }
         refuse(
             "decode_table_vs_batch_ms",
+            nonneg,
             &format!(r#"{{{t_ok},"decode_table_vs_batch_ms":[[1,6],[8,86400001]]}}"#),
         );
         refuse(
             "decode_table_vs_batch_ms",
+            nonneg,
             &format!(r#"{{{t_ok},"decode_table_vs_batch_ms":[[1,1e30],[8,7]]}}"#),
         );
         for bad in ["-1", "86400001", "1e30", r#""fast""#, "null"] {
             refuse(
                 "request_overhead_ms",
+                nonneg,
                 &format!(r#"{{{p_ok},{d_ok},"request_overhead_ms":{bad}}}"#),
             );
         }
         refuse(
             "per_request_overhead_ms",
+            nonneg,
             &format!(r#"{{{p_ok},{d_ok},"per_request_overhead_ms":"fast"}}"#),
         );
     }
@@ -8242,13 +8305,43 @@ mod tests {
                 ..Default::default()
             });
             // 11 tokens = 10 non-idle passes (1 ms floor each) + 1 final idle pass.
-            let (nt, nd) = serve_one(&floor_engine, "floor", 11).await;
-            assert_eq!(nt, 11);
+            let (tokens, elapsed) = serve_one(&floor_engine, "floor", 11).await;
+            assert_eq!(tokens, 11);
             assert!(
-                nd >= Duration::from_millis(10) && nd < Duration::from_secs(1),
-                "{floor_ms} pass keeps 1 ms floor and overhead adds no wait: got {nd:?}"
+                elapsed >= Duration::from_millis(10) && elapsed < Duration::from_secs(1),
+                "{floor_ms} pass keeps 1 ms floor and overhead adds no wait: got {elapsed:?}"
             );
         }
+
+        let capped_prefill = Engine::spawn(EngineParams {
+            timing: TimingModel::Polynomial {
+                prefill: [0.0, 86_400_000.0, 0.0],
+                decode: [0.0, 0.0, 0.0],
+            },
+            prefix_cache: false,
+            ..Default::default()
+        });
+        let (r, mut rx) = req("prefill-cap", vec![1, 2], 1);
+        let t0 = Instant::now();
+        capped_prefill.submit(r);
+        while let Some(ev) = rx.recv().await {
+            if matches!(ev, GenEvent::Done { .. }) {
+                break;
+            }
+        }
+        let prefill_elapsed = t0.elapsed();
+        assert!(
+            prefill_elapsed >= CAP && prefill_elapsed <= CAP + Duration::from_secs(1),
+            "48 h prefill pass capped to 24 h: got {prefill_elapsed:?}"
+        );
+        let rate = capped_prefill
+            .load_truth()
+            .prefill_throughput
+            .expect("prefill throughput sample reported");
+        assert!(
+            (rate - 2.0 / 86_400.0).abs() < 1e-12,
+            "capped prefill sample should match scheduled 24 h duration: got {rate}"
+        );
     }
 
     #[test]
