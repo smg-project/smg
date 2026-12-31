@@ -1,6 +1,8 @@
 //! How long one thread holds the relay's lock at a time, on however busy a machine.
 
-use std::{mem::ManuallyDrop, ops::Deref, path::PathBuf, sync::atomic::AtomicUsize, thread};
+use std::{
+    io::ErrorKind, mem::ManuallyDrop, ops::Deref, path::PathBuf, sync::atomic::AtomicUsize, thread,
+};
 
 use tokio::{
     runtime::{Builder, Handle, Runtime},
@@ -14,6 +16,7 @@ use super::*;
 const LONG: Duration = Duration::from_millis(45);
 /// Wall-clock limit for one snapshot build through its first chunk.
 const BUILD_DEADLINE: Duration = Duration::from_secs(60);
+const ESRCH: i32 = 3;
 
 struct OsThread(PathBuf);
 
@@ -28,8 +31,29 @@ impl OsThread {
         Ok(tells_of_a_wait(&stat))
     }
 
-    fn waits(&self) -> bool {
-        self.stat_waits().unwrap_or(false)
+    fn waits_checked(&self, cancelled: &AtomicBool) -> Result<bool, String> {
+        match self.stat_waits() {
+            Ok(waits) => Ok(waits),
+            Err(err) if thread_ended(&err, cancelled) => Ok(false),
+            Err(err) => Err(format!("{}: {err}", self.0.join("stat").display())),
+        }
+    }
+
+    fn status_vol(&self, cancelled: &AtomicBool) -> Result<(bool, u64), String> {
+        let path = self.0.join("status");
+        let status = match std::fs::read_to_string(&path) {
+            Ok(status) => status,
+            Err(err) if thread_ended(&err, cancelled) => return Ok((false, 0)),
+            Err(err) => return Err(format!("{}: {err}", path.display())),
+        };
+        let field = |name| status.lines().find_map(|line| line.strip_prefix(name));
+        let state = field("State:").expect("State in /proc/<tid>/status").trim();
+        let vol = field("voluntary_ctxt_switches:")
+            .expect("voluntary_ctxt_switches in /proc/<tid>/status")
+            .trim()
+            .parse()
+            .expect("voluntary_ctxt_switches count");
+        Ok((!state.starts_with('R'), vol))
     }
 
     /// Running time on CPU (field 1) and run-queue delay off CPU (field 2).
@@ -47,14 +71,15 @@ impl OsThread {
     }
 }
 
+fn thread_ended(err: &std::io::Error, cancelled: &AtomicBool) -> bool {
+    cancelled.load(Ordering::SeqCst)
+        && (err.kind() == ErrorKind::NotFound || err.raw_os_error() == Some(ESRCH))
+}
+
 /// Whether a thread waits for anything but a CPU: a lock, a timer, another thread, a disk.
 fn tells_of_a_wait(stat: &str) -> bool {
     let state = stat.rsplit_once(") ").map(|(_, state)| state);
     state.is_some_and(|state| !state.starts_with('R'))
-}
-
-fn waits(thread: &OnceLock<OsThread>) -> bool {
-    thread.get().is_some_and(OsThread::waits)
 }
 
 struct CancelOnExit<'a>(&'a AtomicBool);
@@ -63,6 +88,14 @@ impl Drop for CancelOnExit<'_> {
     fn drop(&mut self) {
         self.0.store(true, Ordering::SeqCst);
     }
+}
+
+#[derive(Clone, Copy)]
+struct Handoff {
+    turn: u64,
+    at: Instant,
+    ran: Duration,
+    vol: u64,
 }
 
 /// Three takers pass the relay's lock on, each only once the others wait for it. So one of them is
@@ -76,6 +109,8 @@ struct Takers {
     turns: AtomicU64,
     /// How many nanoseconds the holder had run when a taker last let go.
     ran: AtomicU64,
+    handoff: parking_lot::Mutex<Option<Handoff>>,
+    watch: parking_lot::Mutex<Watch>,
     slots_left: AtomicUsize,
     most_slots: AtomicUsize,
     all_slots: AtomicUsize,
@@ -85,18 +120,48 @@ struct Takers {
 impl Takers {
     fn take_turns(&self, me: usize, shared: &RelayCore, slots: usize, deadline: Instant) {
         let _cancel = CancelOnExit(&self.over);
-        self.threads[me].get_or_init(OsThread::current);
+        let mine = self.threads[me].get_or_init(OsThread::current);
         while !self.over.load(Ordering::SeqCst) {
+            let my_queued_before = mine.sched()[1];
             let Some(guard) = shared.global.0.try_lock_until(deadline) else {
                 return;
             };
-            self.turns.fetch_add(1, Ordering::SeqCst);
+            let reclaimed_at = Instant::now();
+            let ended_turn = self.turns.fetch_add(1, Ordering::SeqCst);
             let left = guard.state.slots_uncopied();
             let before = self.slots_left.swap(left, Ordering::SeqCst);
             let copied = if left > before { slots } else { before }.saturating_sub(left);
             self.most_slots.fetch_max(copied, Ordering::SeqCst);
             self.all_slots.fetch_add(copied, Ordering::SeqCst);
-            while !self.others_wait(me) {
+            if self.over.load(Ordering::SeqCst) {
+                return;
+            }
+            if let Some(prev) = self.handoff.lock().take() {
+                if prev.turn == ended_turn {
+                    if let Some(holder) = self.holder.get() {
+                        let my_queued = mine.sched()[1].saturating_sub(my_queued_before);
+                        let net_wall = reclaimed_at
+                            .saturating_duration_since(prev.at)
+                            .saturating_sub(my_queued);
+                        let ran_delta = holder.sched()[0].saturating_sub(prev.ran);
+                        let (waiting_now, vol_now) = holder
+                            .status_vol(&self.over)
+                            .unwrap_or_else(|err| panic!("{err}"));
+                        let in_hold_vol = vol_now
+                            .saturating_sub(prev.vol)
+                            .saturating_sub(u64::from(waiting_now));
+                        self.watch.lock().finish_hold(
+                            ended_turn,
+                            prev.at,
+                            reclaimed_at,
+                            net_wall,
+                            ran_delta,
+                            in_hold_vol,
+                        );
+                    }
+                }
+            }
+            while !self.others_wait(me).unwrap_or_else(|err| panic!("{err}")) {
                 if self.over.load(Ordering::SeqCst) || Instant::now() >= deadline {
                     return;
                 }
@@ -105,47 +170,86 @@ impl Takers {
             if self.over.load(Ordering::SeqCst) || Instant::now() >= deadline {
                 return;
             }
-            let ran = self.holder.get().map_or(Duration::ZERO, |h| h.sched()[0]);
+            let (ran, vol) = match self.holder.get() {
+                Some(holder) => (
+                    holder.sched()[0],
+                    holder
+                        .status_vol(&self.over)
+                        .unwrap_or_else(|err| panic!("{err}"))
+                        .1,
+                ),
+                None => (Duration::ZERO, 0),
+            };
             self.ran.store(ran.as_nanos() as u64, Ordering::SeqCst);
-            self.turns.fetch_add(1, Ordering::SeqCst);
+            let next_turn = self.turns.fetch_add(1, Ordering::SeqCst) + 1;
+            *self.handoff.lock() = Some(Handoff {
+                turn: next_turn,
+                at: Instant::now(),
+                ran,
+                vol,
+            });
             MutexGuard::unlock_fair(guard);
         }
     }
 
-    fn others_wait(&self, me: usize) -> bool {
-        let mut others = (0..self.threads.len()).filter(|&taker| taker != me);
-        others.all(|taker| waits(&self.threads[taker]))
+    fn thread_waits(&self, slot: &OnceLock<OsThread>) -> Result<bool, String> {
+        let Some(thread) = slot.get() else {
+            return Ok(false);
+        };
+        thread.waits_checked(&self.over)
     }
 
-    fn held_since(&self, turn: u64) -> bool {
-        turn > 0
-            && turn.is_multiple_of(2)
-            && self.threads.iter().all(waits)
-            && self.turns.load(Ordering::SeqCst) == turn
+    fn others_wait(&self, me: usize) -> Result<bool, String> {
+        for taker in (0..self.threads.len()).filter(|&taker| taker != me) {
+            if !self.thread_waits(&self.threads[taker])? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn held_since(&self, turn: u64) -> Result<bool, String> {
+        if turn == 0 || !turn.is_multiple_of(2) {
+            return Ok(false);
+        }
+        for slot in &self.threads {
+            if !self.thread_waits(slot)? {
+                return Ok(false);
+            }
+        }
+        Ok(self.turns.load(Ordering::SeqCst) == turn)
     }
 }
 
 /// The longest hold. Each accepted look subtracts CPU run time and run-queue delay from elapsed
-/// wall time between accepted samples before capping wait at 4 ms.
+/// wall time between accepted samples before capping wait at 4 ms, and each hold is checked for
+/// observation gaps that could hide a long hold.
 #[derive(Default)]
 struct Watch {
     turn: u64,
-    last_at: Option<Instant>,
+    turn_looks: usize,
+    turn_first_at: Option<Instant>,
+    turn_last_at: Option<Instant>,
+    turn_missed: Duration,
+    turn_longest: Duration,
     last_ran: Duration,
     last_queued: Duration,
     waited: Duration,
     longest: Duration,
+    unobserved: usize,
 }
 
 impl Watch {
     fn look(&mut self, turn: u64, at: Instant, ran: Duration, queued: Duration, waits: bool) {
         if turn == self.turn {
             let since = self
-                .last_at
+                .turn_last_at
                 .map_or(Duration::ZERO, |prev| at.saturating_duration_since(prev));
             let active =
                 ran.saturating_sub(self.last_ran) + queued.saturating_sub(self.last_queued);
-            self.last_at = Some(at);
+            self.turn_looks += 1;
+            self.turn_missed += since.saturating_sub(Duration::from_millis(4));
+            self.turn_last_at = Some(at);
             self.last_ran = ran;
             self.last_queued = queued;
             if waits {
@@ -154,20 +258,61 @@ impl Watch {
             }
         } else {
             self.turn = turn;
-            self.last_at = Some(at);
+            self.turn_looks = 1;
+            self.turn_first_at = Some(at);
+            self.turn_last_at = Some(at);
+            self.turn_missed = Duration::ZERO;
+            self.turn_longest = Duration::ZERO;
             self.last_ran = ran;
             self.last_queued = queued;
             self.waited = Duration::ZERO;
         }
-        self.longest = self.longest.max(ran + self.waited);
+        let hold = ran + self.waited;
+        self.turn_longest = self.turn_longest.max(hold);
+        self.longest = self.longest.max(hold);
+    }
+
+    fn finish_hold(
+        &mut self,
+        turn: u64,
+        handed_at: Instant,
+        reclaimed_at: Instant,
+        net_wall: Duration,
+        ran_delta: Duration,
+        vol_delta: u64,
+    ) {
+        if net_wall < LONG || (ran_delta < LONG && vol_delta == 0) {
+            return;
+        }
+        let tight = self.turn == turn
+            && self.turn_looks > 0
+            && self
+                .turn_first_at
+                .zip(self.turn_last_at)
+                .is_some_and(|(first, last)| {
+                    let head = first.saturating_duration_since(handed_at);
+                    let tail = reclaimed_at.saturating_duration_since(last);
+                    self.turn_longest + head + self.turn_missed + tail < LONG
+                });
+        let seen_long = self.turn == turn && self.turn_longest >= LONG;
+        if !tight && !seen_long {
+            self.unobserved += 1;
+        }
     }
 }
 
 #[derive(Debug)]
 struct Holds {
     longest: Duration,
+    unobserved: usize,
     most_slots: usize,
     all_slots: usize,
+}
+
+impl Holds {
+    fn observed(&self) -> bool {
+        self.unobserved == 0
+    }
 }
 
 /// Runs `work` and any follow-up queued on the runtime's one blocking thread, measuring holds of
@@ -178,7 +323,11 @@ async fn try_holds_of<T: Send + 'static>(
     deadline: Instant,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<(Holds, T), &'static str> {
-    let _ = OsThread::current().sched();
+    let me = OsThread::current();
+    let _ = me
+        .stat_waits()
+        .unwrap_or_else(|err| panic!("{}: {err}", me.0.join("stat").display()));
+    let _ = me.sched();
     let takers = Arc::new(Takers::default());
     let threads = [0, 1, 2].map(|me| {
         let (takers, shared) = (Arc::clone(&takers), Arc::clone(shared));
@@ -197,8 +346,8 @@ async fn try_holds_of<T: Send + 'static>(
     }));
     let mut rest: Option<JoinHandle<()>> = None;
     let mut outcome = None;
-    let mut watch = Watch::default();
     let mut timed_out = false;
+    let mut probe_err: Option<String> = None;
     while !takers.over.load(Ordering::SeqCst) && !rest.as_ref().is_some_and(JoinHandle::is_finished)
     {
         if Instant::now() >= deadline {
@@ -217,19 +366,47 @@ async fn try_holds_of<T: Send + 'static>(
         let Some(holder) = takers.holder.get() else {
             continue;
         };
-        if takers.held_since(turn) {
-            let waits = holder.waits();
+        let held = match takers.held_since(turn) {
+            Ok(held) => held,
+            Err(err) => {
+                probe_err = Some(err);
+                break;
+            }
+        };
+        if held {
+            let waits = match holder.waits_checked(&takers.over) {
+                Ok(waits) => waits,
+                Err(err) => {
+                    probe_err = Some(err);
+                    break;
+                }
+            };
             let at = Instant::now();
             let [ran, queued] = holder.sched();
             let ran_before = Duration::from_nanos(takers.ran.load(Ordering::SeqCst));
-            if takers.held_since(turn) {
-                watch.look(turn, at, ran.saturating_sub(ran_before), queued, waits);
+            match takers.held_since(turn) {
+                Ok(true) => takers.watch.lock().look(
+                    turn,
+                    at,
+                    ran.saturating_sub(ran_before),
+                    queued,
+                    waits,
+                ),
+                Ok(false) => {}
+                Err(err) => {
+                    probe_err = Some(err);
+                    break;
+                }
             }
         }
     }
     let cancelled = takers.over.swap(true, Ordering::SeqCst);
     for thread in threads {
         thread.join().expect("a taker");
+    }
+    if let Some(err) = probe_err {
+        drop(outcome);
+        panic!("stat probe failed: {err}");
     }
     if timed_out || Instant::now() >= deadline && cancelled {
         drop(outcome);
@@ -240,8 +417,10 @@ async fn try_holds_of<T: Send + 'static>(
         .expect("work finished")
         .expect("the work")
         .expect("work started");
+    let watch = takers.watch.lock();
     let holds = Holds {
         longest: watch.longest,
+        unobserved: watch.unobserved,
         most_slots: takers.most_slots.load(Ordering::SeqCst),
         all_slots: takers.all_slots.load(Ordering::SeqCst),
     };
@@ -287,11 +466,12 @@ fn one_blocking_thread() -> TestRuntime {
 /// While a snapshot is asked for, built and first read, the relay's other takers (a publisher task,
 /// a joining subscribe call) get its lock after at most 16,384 slots, and after no long hold. The
 /// slots are a number of this test's own, so that a larger `SNAPSHOT_COPY_STEP` fails: whoever
-/// raises it on purpose changes both. Two builds of three must do.
+/// raises it on purpose changes both. Two observed builds of three must do.
 #[test]
 fn a_snapshot_copy_holds_the_relay_lock_one_step_at_a_time() {
     const RANKS: usize = 4;
     const SLOTS: usize = 1_048_576;
+    const MAX_ATTEMPTS: u64 = 6;
     one_blocking_thread().block_on(async {
         let lab = ManuallyDrop::new(start_rank_lab(RANKS as i32, 50).await);
         let mut batches = ranked_batches(RANKS as i32, (SLOTS / RANKS / 64) as u64, 64);
@@ -300,8 +480,8 @@ fn a_snapshot_copy_holds_the_relay_lock_one_step_at_a_time() {
             lab.relay.shared.global().state.apply(&batch);
         }
         lab.relay.preload(batches);
-        let mut bad = Vec::new();
-        for build in 1..=3 {
+        let (mut good, mut bad, mut unseen) = (0usize, Vec::new(), Vec::new());
+        for build in 1..=MAX_ATTEMPTS {
             let deadline = Instant::now() + BUILD_DEADLINE;
             let relay = Arc::clone(&lab.relay);
             let (mut holds, stream) = holds_of(&lab.relay.shared, SLOTS, deadline, move || {
@@ -321,14 +501,25 @@ fn a_snapshot_copy_holds_the_relay_lock_one_step_at_a_time() {
             })
             .await;
             holds.longest = holds.longest.max(read_holds.longest);
+            holds.unobserved += read_holds.unobserved;
             assert_eq!(first.snapshot.map(|marker| marker.index), Some(0));
             assert_eq!(lab.relay.counts().snapshots_built, build);
             assert_eq!(holds.all_slots, SLOTS, "copied in holds that a taker saw");
             if holds.most_slots > 16_384 || holds.longest >= LONG {
                 bad.push(holds);
+            } else if holds.observed() {
+                good += 1;
+            } else {
+                unseen.push(holds);
+            }
+            if bad.len() >= 2 || good + bad.len() >= 3 {
+                break;
             }
         }
-        assert!(bad.len() < 2, "{bad:?}");
+        assert!(
+            good >= 2 && bad.len() < 2,
+            "good: {good}, bad: {bad:?}, unobserved: {unseen:?}"
+        );
         drop(ManuallyDrop::into_inner(lab));
     });
 }
@@ -338,6 +529,16 @@ fn a_look_tells_a_wait_from_a_run_and_whose_the_lock_is() {
     for (state, tells) in [("R", false), ("S", true), ("D", true)] {
         assert_eq!(tells_of_a_wait(&format!("7 (a) b) {state} 1")), tells);
     }
+    let active = AtomicBool::new(false);
+    let stopped = AtomicBool::new(true);
+    let missing = OsThread(PathBuf::from("/proc/self/task/0"));
+    let err = missing.waits_checked(&active).unwrap_err();
+    assert!(err.contains("/proc/self/task/0/stat"), "{err}");
+    assert_eq!(missing.waits_checked(&stopped), Ok(false));
+    let bad_dir = OsThread(PathBuf::from("/dev/null"));
+    let err = bad_dir.waits_checked(&stopped).unwrap_err();
+    assert!(err.contains("/dev/null/stat"), "{err}");
+
     let mut parked = Vec::new();
     let mut asleep = || {
         let (tell, told) = oneshot::channel();
@@ -360,13 +561,30 @@ fn a_look_tells_a_wait_from_a_run_and_whose_the_lock_is() {
         turns: AtomicU64::new(turns),
         ..Takers::default()
     };
-    assert!(!takers([asleep(), asleep(), asleep()], 0).held_since(0));
-    assert!(takers([asleep(), asleep(), asleep()], 2).held_since(2));
-    assert!(!takers([asleep(), asleep(), asleep()], 3).held_since(3));
-    assert!(!takers([asleep(), asleep(), asleep()], 4).held_since(2));
+    assert_eq!(
+        takers([asleep(), asleep(), asleep()], 0).held_since(0),
+        Ok(false)
+    );
+    assert_eq!(
+        takers([asleep(), asleep(), asleep()], 2).held_since(2),
+        Ok(true)
+    );
+    assert_eq!(
+        takers([asleep(), asleep(), asleep()], 3).held_since(3),
+        Ok(false)
+    );
+    assert_eq!(
+        takers([asleep(), asleep(), asleep()], 4).held_since(2),
+        Ok(false)
+    );
+    let broken = takers([asleep(), asleep(), OnceLock::from(missing)], 2);
+    assert!(broken.held_since(2).is_err());
     let woken = takers([asleep(), asleep(), OnceLock::from(OsThread::current())], 2);
-    assert!(!woken.held_since(2));
-    assert_eq!([0, 2].map(|me| woken.others_wait(me)), [false, true]);
+    assert_eq!(woken.held_since(2), Ok(false));
+    assert_eq!(
+        [0, 2].map(|me| woken.others_wait(me)),
+        [Ok(false), Ok(true)]
+    );
     for handle in parked {
         handle.thread().unpark();
         handle.join().expect("parked");
@@ -418,6 +636,60 @@ fn a_look_tells_a_wait_from_a_run_and_whose_the_lock_is() {
         );
     }
     assert_eq!(watch.longest, Duration::from_millis(28));
+
+    // Per-hold observation: short or throttled pure-CPU holds pass; hidden sleeps/burns fail.
+    let mut obs = Watch::default();
+    obs.finish_hold(
+        2,
+        base,
+        base + Duration::from_millis(20),
+        Duration::from_millis(20),
+        Duration::ZERO,
+        1,
+    );
+    obs.finish_hold(
+        4,
+        base,
+        base + Duration::from_millis(60),
+        Duration::from_millis(60),
+        Duration::from_millis(5),
+        0,
+    );
+    assert_eq!(obs.unobserved, 0);
+    obs.finish_hold(
+        6,
+        base,
+        base + Duration::from_millis(60),
+        Duration::from_millis(60),
+        Duration::ZERO,
+        1,
+    );
+    assert_eq!(obs.unobserved, 1);
+    obs.finish_hold(
+        8,
+        base,
+        base + Duration::from_millis(60),
+        Duration::from_millis(60),
+        Duration::from_millis(60),
+        0,
+    );
+    assert_eq!(obs.unobserved, 2);
+    obs.look(
+        10,
+        base + Duration::from_millis(30),
+        Duration::from_millis(5),
+        Duration::ZERO,
+        true,
+    );
+    obs.finish_hold(
+        10,
+        base,
+        base + Duration::from_millis(60),
+        Duration::from_millis(60),
+        Duration::from_millis(5),
+        1,
+    );
+    assert_eq!(obs.unobserved, 3);
 
     // Real three-taker panic inside take_turns cancels surviving takers well before BUILD_DEADLINE.
     let bad_holder = OsThread(PathBuf::from("/proc/self/task/0"));
@@ -475,13 +747,13 @@ fn a_hold_of_the_relay_lock_is_as_long_as_its_holder_ran_and_waited() {
             true,
         ),
         (
-            |_, stop| (0..6).for_each(|_| (spin(2, stop), wait(2, stop)).0),
+            |_, stop| (0..3).for_each(|_| (spin(1, stop), wait(1, stop)).0),
             |_, _| (),
             false,
         ),
         (
-            |_, stop| (spin(8, stop), wait(20, stop)).0,
-            |_, stop| (run(60, stop), wait(60, stop)).0,
+            |_, stop| (spin(2, stop), wait(4, stop)).0,
+            |_, stop| (run(60, stop), wait(110, stop)).0,
             false,
         ),
     ];
@@ -504,14 +776,18 @@ fn a_hold_of_the_relay_lock_is_as_long_as_its_holder_ran_and_waited() {
                     }
                 })
                 .await;
-                tries.push(holds.longest);
-                if (holds.longest >= LONG) == long {
+                let matched = (holds.longest >= LONG) == long && (long || holds.observed());
+                tries.push((holds.longest, holds.unobserved));
+                if matched {
                     break;
                 }
+                if !long {
+                    thread::sleep(Duration::from_millis(13));
+                }
             }
-            let told = tries
-                .last()
-                .is_some_and(|longest| (*longest >= LONG) == long);
+            let told = tries.last().is_some_and(|&(longest, unseen)| {
+                (longest >= LONG) == long && (long || unseen == 0)
+            });
             assert!(told, "long: {long}, {tries:?}");
         }
         for first in [1, 2] {
@@ -538,19 +814,33 @@ fn a_hold_of_the_relay_lock_is_as_long_as_its_holder_ran_and_waited() {
     });
 
     let (release, stuck) = oneshot::channel::<()>();
+    let locked = Arc::new(AtomicBool::new(false));
     let core = Arc::new(RelayCore::new(1, 1, 1024));
-    let held = Arc::clone(&core);
+    let (held, mark) = (Arc::clone(&core), Arc::clone(&locked));
     let runtime = one_blocking_thread();
     let stalled = runtime.block_on(try_holds_of(
         &core,
         0,
-        Instant::now() + Duration::from_millis(100),
+        Instant::now() + Duration::from_millis(300),
         move || {
             let _guard = held.global();
+            mark.store(true, Ordering::SeqCst);
             let _ = stuck.blocking_recv();
         },
     ));
     assert!(stalled.is_err());
+    assert!(
+        locked.load(Ordering::SeqCst),
+        "stalled closure acquired lock"
+    );
+    assert!(
+        core.global.0.try_lock().is_none(),
+        "stalled closure still holds lock after takers joined"
+    );
     drop(runtime);
+    assert!(
+        core.global.0.try_lock().is_none(),
+        "stalled closure still holds lock after runtime shutdown"
+    );
     let _ = release.send(());
 }

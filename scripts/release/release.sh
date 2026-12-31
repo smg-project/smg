@@ -1203,14 +1203,14 @@ inherited_run() { # <repository slug> <head>: the run that stands for <head>'s c
   checks=$("$GH" api --paginate "repos/$1/commits/$parent/check-runs?per_page=100" --jq '.check_runs[] | "\(.conclusion // .status) \(.name)"' 2>/dev/null) || return 1
   [ -n "$checks" ] || return 1
   ! grep -qvE '^(success|skipped|neutral) ' <<< "$checks" || return 1
-  runs=$("$GH" api "repos/$1/actions/workflows/pr-test-rust.yml/runs?head_sha=$parent&per_page=20" --jq '.workflow_runs[] | select(.event != "pull_request") | "\(.conclusion // .status) \(.html_url)"' 2>/dev/null) || return 1
+  runs=$("$GH" api "repos/$1/actions/workflows/pr-test-rust.yml/runs?head_sha=$parent&per_page=20" --jq '.workflow_runs[] | select(.event != "pull_request" and (.event != "push" or .head_branch != "main")) | "\(.conclusion // .status) \(.html_url)"' 2>/dev/null) || return 1
   url=$(grep -m1 '^success ' <<< "$runs" | cut -d' ' -f2)
   [ -n "$url" ] && printf '%s %s\n' "$(git rev-parse --short "$parent")" "$url"
 }
 
-ci_rows() { # <head> <branch>: the gate's CI rows for <head>: its check runs, and the test matrix on this very commit (a
-  # documentation-only merge runs none, the push trigger's paths-ignore, and the pull request's run was for the merge ref,
-  # not the branch head, so a run is required by head sha). 0 when green; 1 when a row is red (a failed or cancelled run,
+ci_rows() { # <head> <branch>: the gate's CI rows for <head>: its check runs, and a full-matrix run on this very commit
+  # (pull-request runs are path-filtered and main pushes are CPU-only, so both are excluded; a push touching only root *.md
+  # files starts no push run at all, so a qualifying run is required by head sha). 0 when green; 1 when a row is red (a failed or cancelled run,
   # no run of the matrix at all, a read that failed); 2 when a row is pending or the head is not on the repository gh reads.
   # inherited: "<parent> <run url>" once read (inherited_run), for a head that changes nothing but version strings and whose
   # parent is green on every check and whose run passed; read only where a pending or missing run of the head would otherwise fail the row.
@@ -1252,14 +1252,14 @@ ci_rows() { # <head> <branch>: the gate's CI rows for <head>: its check runs, an
     fi
     # A head the remote lacks has no run, and a read that failed above fails here the same way: one line says so.
     if [ "$read_rc" -eq 0 ]; then
-      runs=$("$GH" api "repos/$slug/actions/workflows/pr-test-rust.yml/runs?head_sha=$head&per_page=20" --jq '.workflow_runs[] | "\(.conclusion // .status) \(.html_url)"' 2>/dev/null) || read_rc=$?
+      runs=$("$GH" api "repos/$slug/actions/workflows/pr-test-rust.yml/runs?head_sha=$head&per_page=20" --jq '.workflow_runs[] | select(.event != "pull_request" and (.event != "push" or .head_branch != "main")) | "\(.conclusion // .status) \(.html_url)"' 2>/dev/null) || read_rc=$?
       if [ "$read_rc" -ne 0 ]; then
         error=$(api_message "$runs")
         say "[FAIL] PR Test (SMG): the workflow-runs read failed (${error:-gh exited $read_rc}); the runs of $(git rev-parse --short "$head") are at https://github.com/$slug/actions/workflows/pr-test-rust.yml"
         state=1
       elif [ -z "$runs" ] && ! { [ -n "$inherited" ] || inherited=$(inherited_run "$slug" "$head"); }; then
         # an absent matrix is not a queued one: nothing arrives by waiting
-        say "[FAIL] PR Test (SMG): no run on $(git rev-parse --short "$head") (a documentation-only merge runs none): gh workflow run pr-test-rust.yml --ref $branch"
+        say "[FAIL] PR Test (SMG): no run on $(git rev-parse --short "$head") (pull-request runs and main pushes are excluded; a push touching only root *.md files starts no push run): gh workflow run pr-test-rust.yml --ref $branch"
         state=1
       elif grep -q '^success ' <<< "$runs"; then
         say "[ok]   PR Test (SMG): a successful run on $(git rev-parse --short "$head") ($(grep -m1 '^success ' <<< "$runs" | cut -d' ' -f2))"

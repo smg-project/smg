@@ -18,8 +18,9 @@
 // (DecideRequest.named_profile, DecideRequest.ticket) and a ticket's turn
 // (ControllerFrame.turns). The fourth, the pages of a Hello
 // (GatewayFrame.hello_page), is sent ahead of the Welcome, to a controller
-// whose Leader answer offers version 3. The comment on each says whether a
-// build states, tells or reads it.
+// whose Leader answer offers version 3. Version 4 is the first whose frames
+// ask a worker for a request's copy (DecideRequest.mirror). The comment on
+// each says whether a build states, tells or reads it.
 //
 // Scopes and principals: design 5.2. Three credentialed scopes, each
 // mountable on its own listener; the verified principal is transport
@@ -990,6 +991,17 @@ message DecideRequest {
   // `demands.native_realtime` set and without `decode_later`, `decode_of`, or
   // `encode`. Sent only when `Welcome.supports_tried_engines` is true.
   repeated fixed64 tried_engines = 15 [packed = true];
+  // Choose a worker for this request's copy, from its binding's `shadow`,
+  // under the copies' own pins, turns and sent-prefix record, with no
+  // admission or rate limit. Valid on a single-phase frame that states no
+  // `decode_later`, `decode_of`, `encode`, `named_profile` or `ticket`:
+  // any other frame is out of range, by this field. A frame's `again`
+  // reaches no live lease. A host states it only on a session whose Welcome
+  // chose protocol 4 or later, and never decides a copy itself: a controller
+  // older than protocol 4 ignores the field and would place the copy on the
+  // live side. A controller that speaks protocol 4 reads it on a session of
+  // either version.
+  bool mirror = 16;
 }
 
 // The controller checks the request against each worker's registration.

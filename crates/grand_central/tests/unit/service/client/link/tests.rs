@@ -962,6 +962,128 @@ async fn an_ask_states_its_named_profile_to_a_session_that_reads_one() {
     }
 }
 
+#[tokio::test]
+async fn a_mirror_ask_is_refused_unsent_below_protocol_four_and_out_of_range() {
+    let mirror = |id: u8| DecideRequest {
+        mirror: true,
+        ..request(id)
+    };
+    for protocol in [3, 2, 1, 0] {
+        let mut peer = Peer::speaking(1, protocol);
+        let refused = peer.link.ask(mirror(1), WAIT).await;
+        assert!(
+            matches!(
+                refused,
+                Err(DecisionUnavailable::Unsent(Error::OutOfRange("mirror")))
+            ),
+            "protocol {protocol}: {refused:?}"
+        );
+        assert!(poll(Box::pin(peer.requests.next()).as_mut()).is_pending());
+        assert!(peer.link.stands() && peer.link.ended().is_none());
+    }
+
+    let mut peer = Peer::speaking(1, 4);
+    let invalid = [
+        DecideRequest {
+            decode_later: true,
+            ..mirror(2)
+        },
+        DecideRequest {
+            decode_of: Some(7),
+            ..mirror(3)
+        },
+        DecideRequest {
+            ticket: Some(9),
+            ..mirror(4)
+        },
+        DecideRequest {
+            named_profile: b"next".to_vec(),
+            ..mirror(5)
+        },
+        DecideRequest {
+            facts: Some(RequestFacts {
+                phase: FramePhase::Prefill.into(),
+                ..RequestFacts::default()
+            }),
+            ..mirror(6)
+        },
+    ];
+    for frame in invalid {
+        let refused = peer.link.ask(frame, WAIT).await;
+        assert!(
+            matches!(
+                refused,
+                Err(DecisionUnavailable::Unsent(Error::OutOfRange("mirror")))
+            ),
+            "{refused:?}"
+        );
+    }
+    assert!(poll(Box::pin(peer.requests.next()).as_mut()).is_pending());
+
+    let valid = mirror(7);
+    let mut asked = Box::pin(peer.link.ask(valid.clone(), WAIT));
+    assert!(poll(asked.as_mut()).is_pending());
+    assert_eq!(within(peer.requests.next()).await, Some(valid));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mirror_ask_after_reconnect_does_not_consume_a_live_retry_marker() {
+    let mut peer = Peer::speaking(4, 4);
+    peer.read_hello().await;
+    let mirror = |id: u8| DecideRequest {
+        mirror: true,
+        ..request(id)
+    };
+
+    // Unanswered live ask (id 20) and unanswered mirror ask (id 21) when the stream drops.
+    let mut live_dropped = Box::pin(peer.link.ask(request(20), WAIT));
+    assert!(poll(live_dropped.as_mut()).is_pending());
+    let _ = within(peer.requests.next()).await;
+    let mut mirror_dropped = Box::pin(peer.link.ask(mirror(21), WAIT));
+    assert!(poll(mirror_dropped.as_mut()).is_pending());
+    let _ = within(peer.requests.next()).await;
+    peer.decide.take();
+    assert!(matches!(
+        within(live_dropped).await,
+        Err(DecisionUnavailable::Ended)
+    ));
+    assert!(matches!(
+        within(mirror_dropped).await,
+        Err(DecisionUnavailable::Ended)
+    ));
+
+    // Reconnect on protocol 4: a mirror ask reusing id 20 must not consume the live retry marker.
+    let _prev = peer.redial_speaking(4, 4);
+    peer.read_hello().await;
+    let mut mirror_first = Box::pin(peer.link.ask(mirror(20), WAIT));
+    assert!(poll(mirror_first.as_mut()).is_pending());
+    let sent_mirror = within(peer.requests.next()).await.expect("mirror sent");
+    assert!(sent_mirror.mirror && !sent_mirror.again);
+    peer.answer(
+        20,
+        WELCOME_TERM,
+        decide_answer::Answer::Decision(Decision::default()),
+    );
+    let _ = within(mirror_first).await;
+
+    let mut live_retry = Box::pin(peer.link.ask(request(20), WAIT));
+    assert!(poll(live_retry.as_mut()).is_pending());
+    let sent_live = within(peer.requests.next()).await.expect("live retry sent");
+    assert!(
+        sent_live.again,
+        "live retry after mirror must still carry again"
+    );
+
+    // A live ask reusing id 21 from the dropped mirror ask must not get a spurious again.
+    let mut live_fresh = Box::pin(peer.link.ask(request(21), WAIT));
+    assert!(poll(live_fresh.as_mut()).is_pending());
+    let sent_fresh = within(peer.requests.next()).await.expect("fresh live sent");
+    assert!(
+        !sent_fresh.again,
+        "dropped mirror ask must not leave a retry marker for live requests"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_ask_hands_where_an_encode_requests_items_go() {
     let mut peer = Peer::new(3);

@@ -393,7 +393,7 @@ fn own_mark_id(job: &Job, registry: &WorkerRegistry) -> Option<WorkerId> {
 async fn queue_removal(
     context: &Arc<AppContext>,
     url: &str,
-    entries: HashMap<String, u64>,
+    entries: HashMap<String, Option<u64>>,
     asker: WorkerJobAsker,
 ) -> Result<CleanupRemoval, String> {
     let queue = context
@@ -402,12 +402,7 @@ async fn queue_removal(
         .ok_or_else(|| "Worker job queue not initialized".to_string())?;
     let job = Job::RemoveWorker {
         url: url.to_string(),
-        expected_revisions: Some(
-            entries
-                .into_iter()
-                .map(|(id, revision)| (id, Some(revision)))
-                .collect(),
-        ),
+        expected_revisions: Some(entries),
         asker,
     };
     if queue.claim_if_idle(&job) {
@@ -680,8 +675,9 @@ impl JobHost for AppContext {
                         if state.status == WorkflowStatus::Cancelled {
                             run.ended_by_delete.store(true, Ordering::Relaxed);
                         }
-                        // A worker registered or replaced since is not this job's to remove, and
-                        // the step record alone can be read before the step's end.
+                        // A POST's acquired ids are pinned at no revision; a discovery run pins
+                        // each matching worker's revision. A worker claimed under a fresh id
+                        // stays, and the step record alone can be read before its end.
                         let entries = registered_entries(&context.worker_registry, &state);
                         Err(if entries.is_empty() {
                             if registered_in(&state) {

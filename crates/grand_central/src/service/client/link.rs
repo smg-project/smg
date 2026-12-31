@@ -529,27 +529,20 @@ fn in_range(request: &DecideRequest) -> Result<(), Error> {
             Some(facts) => frame_ranges::ranges(facts)?.0,
             None => Phase::Single,
         };
-        frame_ranges::asked_ticket(request.ticket, decode_of)?;
+        let phase = if decode_of == 0 { phase } else { Phase::Decode };
+        let later = request.decode_later && decode_of == 0;
+        let ticket = frame_ranges::asked_ticket(request.ticket, decode_of)?;
         frame_ranges::stated_items(request.encode.as_ref(), phase, decode_of)?;
         if let Some(stated) = &request.demands {
             frame_ranges::stated_demands(stated)?;
         }
         frame_ranges::named_profile(&request.named_profile)?;
         frame_ranges::canary_ring_positions(&request.canary_ring_positions)?;
-        let effective_phase = if decode_of != 0 {
-            Phase::Decode
-        } else if request.encode.is_some() {
-            Phase::Prefill
-        } else {
-            phase
-        };
+        if request.mirror {
+            frame_ranges::asked_mirror(phase, decode_of, ticket, later, &request.named_profile)?;
+        }
         let native_realtime = request.demands.as_ref().is_some_and(|d| d.native_realtime);
-        frame_ranges::tried_engines(
-            &request.tried_engines,
-            effective_phase,
-            native_realtime,
-            request.decode_later && decode_of == 0,
-        )
+        frame_ranges::tried_engines(&request.tried_engines, phase, native_realtime, later)
     });
     match checked {
         Ok(()) => Ok(()),
@@ -897,7 +890,7 @@ impl State {
         self.refused(&why);
         self.ended = Some(Arc::new(why));
         for (id, waiting) in &open.pending {
-            if !waiting.answered {
+            if !waiting.answered && !waiting.mirror {
                 self.unanswered.keep(id);
             }
         }
@@ -1276,6 +1269,7 @@ struct Waiting {
     deadline: Option<Instant>,
     answer: Option<oneshot::Sender<Delivered>>,
     answered: bool,
+    mirror: bool,
 }
 
 impl Waiting {

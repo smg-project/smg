@@ -21,12 +21,12 @@ use tokio::{
 use crate::{
     common_proto::KvEventBatch,
     connection::engine::{
-        AdminAnswer, ConnectorDefault, EngineConnection, EngineConnectionCache, EngineConnector,
-        HealthAnswer, LoadRecordStream, ZmqLink, NO_ENGINE_CONNECTOR,
+        AdminAnswer, ConnectorDefault, EngineConnectError, EngineConnection, EngineConnectionCache,
+        EngineConnector, HealthAnswer, LoadRecordStream, ZmqLink, NO_ENGINE_CONNECTOR,
     },
     health::{
         circuit_breaker::CircuitState,
-        manager::{WorkerManager, WorkerManagerConfig},
+        manager::{read_kv_engine_id_for_test, WorkerManager, WorkerManagerConfig},
         resilience::ResolvedResilience,
     },
     identity::{
@@ -163,7 +163,7 @@ async fn a_grpc_worker_built_without_a_connector_refuses_its_connect() {
     assert!(
         matches!(
             &refusal,
-            WorkerError::ConnectionFailed { reason, .. } if reason.contains(NO_ENGINE_CONNECTOR)
+            WorkerError::ConnectRefused { reason, .. } if reason.contains(NO_ENGINE_CONNECTOR)
         ),
         "{refusal}"
     );
@@ -181,10 +181,10 @@ impl EngineConnector for Unanswered {
         &self,
         _: &str,
         _: RuntimeType,
-    ) -> Result<Arc<dyn EngineConnection>, String> {
+    ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
         self.connects.fetch_add(1, Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(300)).await;
-        Err("no answer within the bound".to_string())
+        Err(EngineConnectError::failed("no answer within the bound"))
     }
 
     async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
@@ -207,7 +207,7 @@ async fn the_acquisitions_queued_behind_a_failed_connect_take_its_failure() {
         assert!(
             matches!(
                 &refusal,
-                WorkerError::ConnectionFailed { reason, .. } if reason.contains("no answer within")
+                WorkerError::NetworkError { error, .. } if error.contains("no answer within")
             ),
             "{refusal}"
         );
@@ -226,6 +226,128 @@ async fn the_acquisitions_queued_behind_a_failed_connect_take_its_failure() {
     refused(worker.engine_connection().await.err());
     assert_eq!(connector.connects.load(Ordering::SeqCst), 2);
     assert!(worker.engine_connection_if_initialized().is_none());
+}
+
+#[derive(Debug, Default)]
+struct RefusesFirst(AtomicUsize);
+
+#[async_trait]
+impl EngineConnector for RefusesFirst {
+    async fn connect_grpc(
+        &self,
+        _: &str,
+        _: RuntimeType,
+    ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
+        Err(EngineConnectError::not_dialed("the worker hands its dial"))
+    }
+
+    async fn connect_grpc_with(
+        &self,
+        _: &str,
+        _: RuntimeType,
+        _: &EngineDial,
+    ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
+        if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(EngineConnectError::not_dialed("no TLS settings"));
+        }
+        Err(EngineConnectError::failed("connection refused"))
+    }
+
+    async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+        Err("a gRPC connector".to_string())
+    }
+
+    async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_connect_refused_without_a_dial_is_told_from_one_that_failed() {
+    let worker = grpc_worker()
+        .engine_connector(Arc::new(RefusesFirst::default()) as Arc<dyn EngineConnector>)
+        .build();
+
+    let refused = worker.engine_connection().await.err().expect("no engine");
+    assert!(
+        matches!(
+            &refused,
+            WorkerError::ConnectRefused { reason, .. }
+                if *reason == format!("{GRPC_CONNECT_FAILED}no TLS settings")
+        ),
+        "{refused:?}"
+    );
+    let failed = worker.engine_connection().await.err().expect("no engine");
+    assert!(
+        matches!(
+            &failed,
+            WorkerError::NetworkError { error, .. }
+                if *error == format!("{GRPC_CONNECT_FAILED}connection refused")
+        ),
+        "{failed:?}"
+    );
+
+    let probed = grpc_worker()
+        .engine_connector(Arc::new(RefusesFirst::default()) as Arc<dyn EngineConnector>)
+        .build();
+    assert!(read_kv_engine_id_for_test(&probed).await.is_err());
+    let after_probe = probed.engine_connection().await.err().expect("no engine");
+    assert!(
+        matches!(
+            &after_probe,
+            WorkerError::NetworkError { error, .. }
+                if *error == format!("{GRPC_CONNECT_FAILED}connection refused")
+        ),
+        "a refused probe must not mask a later dial failure: {after_probe:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_refused_connects_do_not_poison_queued_callers() {
+    #[derive(Debug, Default)]
+    struct SlowRefusal(AtomicUsize);
+
+    #[async_trait]
+    impl EngineConnector for SlowRefusal {
+        async fn connect_grpc(
+            &self,
+            _: &str,
+            _: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Err(EngineConnectError::not_dialed("no TLS settings"))
+        }
+
+        async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            Err("a gRPC connector".to_string())
+        }
+
+        async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let connector = Arc::new(SlowRefusal::default());
+    let worker = grpc_worker()
+        .engine_connector(Arc::clone(&connector) as Arc<dyn EngineConnector>)
+        .build();
+    let (first, second, third) = tokio::join!(
+        worker.engine_connection(),
+        worker.engine_connection(),
+        worker.engine_connection(),
+    );
+    for result in [first, second, third] {
+        let err = result.err().expect("refused");
+        assert!(
+            matches!(
+                &err,
+                WorkerError::ConnectRefused { reason, .. } if reason.contains("no TLS settings")
+            ),
+            "queued callers behind a NotDialed error must stay ConnectRefused: {err:?}"
+        );
+    }
+    assert_eq!(connector.0.load(Ordering::SeqCst), 3);
 }
 
 #[tokio::test]
@@ -372,7 +494,7 @@ async fn grpc_engine_connection_fails_closed_when_pool_tls_guard_turns_stale_dur
             &self,
             _: &str,
             _: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
             self.connects.fetch_add(1, Ordering::SeqCst);
             // Simulate pool policy revoking plaintext mid-dial before connect returns Ok.
             self.registry
@@ -410,7 +532,7 @@ async fn grpc_engine_connection_fails_closed_when_pool_tls_guard_turns_stale_dur
     assert!(
         matches!(
             &first_err,
-            WorkerError::ConnectionFailed { reason, .. } if reason == STALE_POOL_TLS_POLICY
+            WorkerError::ConnectRefused { reason, .. } if reason == STALE_POOL_TLS_POLICY
         ),
         "expected STALE_POOL_TLS_POLICY, got {first_err:?}"
     );
@@ -428,7 +550,7 @@ async fn grpc_engine_connection_fails_closed_when_pool_tls_guard_turns_stale_dur
     assert!(
         matches!(
             &second_err,
-            WorkerError::ConnectionFailed { reason, .. } if reason == STALE_POOL_TLS_POLICY
+            WorkerError::ConnectRefused { reason, .. } if reason == STALE_POOL_TLS_POLICY
         ),
         "expected STALE_POOL_TLS_POLICY, got {second_err:?}"
     );
@@ -1034,7 +1156,7 @@ impl EngineConnector for TimedHealthConnector {
         &self,
         _: &str,
         _: RuntimeType,
-    ) -> Result<Arc<dyn EngineConnection>, String> {
+    ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
         self.connects.fetch_add(1, Ordering::SeqCst);
         self.in_flight.fetch_add(1, Ordering::SeqCst);
         let _guard = InFlightGuard(&self.in_flight);
@@ -1048,7 +1170,9 @@ impl EngineConnector for TimedHealthConnector {
             notify.notify_one();
         }
         match step {
-            DialStep::Hang => pending::<Result<Arc<dyn EngineConnection>, String>>().await,
+            DialStep::Hang => {
+                pending::<Result<Arc<dyn EngineConnection>, EngineConnectError>>().await
+            }
             DialStep::Delay { dial, rpc } => {
                 if !dial.is_zero() {
                     tokio::time::sleep(dial).await;
@@ -1063,7 +1187,7 @@ impl EngineConnector for TimedHealthConnector {
                 if !after.is_zero() {
                     tokio::time::sleep(after).await;
                 }
-                Err(reason.to_string())
+                Err(EngineConnectError::failed(reason))
             }
             DialStep::RpcError { dial, rpc, status } => {
                 if !dial.is_zero() {
@@ -1411,9 +1535,9 @@ async fn grpc_health_check_surfaces_dial_failure_and_rpc_status_within_budget() 
     assert!(
         matches!(
             &err,
-            WorkerError::ConnectionFailed { url, reason }
+            WorkerError::NetworkError { url, error }
                 if url == "grpc://engine:50051"
-                    && *reason == format!("{GRPC_CONNECT_FAILED}connection refused")
+                    && *error == format!("{GRPC_CONNECT_FAILED}connection refused")
         ),
         "{err:?}"
     );

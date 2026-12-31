@@ -197,7 +197,7 @@ impl EngineConnector for FedEngine {
         &self,
         _: &str,
         _: RuntimeType,
-    ) -> Result<Arc<dyn EngineConnection>, String> {
+    ) -> Result<Arc<dyn EngineConnection>, crate::worker::EngineConnectError> {
         Ok(Arc::new(self.clone()))
     }
 
@@ -1383,7 +1383,7 @@ async fn rank_joining_panicking_shared_stream_starts_a_new_stream_and_retires_st
             &self,
             _: &str,
             _: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
+        ) -> Result<Arc<dyn EngineConnection>, crate::worker::EngineConnectError> {
             self.connects.fetch_add(1, Ordering::SeqCst);
             assert!(
                 !self.panic_next.swap(false, Ordering::SeqCst),
@@ -1504,7 +1504,7 @@ async fn panicking_shared_stream_retires_every_joined_rank() {
             &self,
             _: &str,
             _: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
+        ) -> Result<Arc<dyn EngineConnection>, crate::worker::EngineConnectError> {
             self.entered.store(true, Ordering::Release);
             self.panic_now.notified().await;
             panic!("simulated multi-rank shared load stream panic");
@@ -1604,7 +1604,7 @@ async fn mid_join_panic_reservation_retires_stalls_before_respawning() {
             &self,
             _: &str,
             _: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
+        ) -> Result<Arc<dyn EngineConnection>, crate::worker::EngineConnectError> {
             self.connects.fetch_add(1, Ordering::SeqCst);
             if self.panic_next.swap(false, Ordering::SeqCst) {
                 self.entered.store(true, Ordering::Release);
@@ -3763,7 +3763,7 @@ impl EngineConnector for GatedLoadsEngine {
         &self,
         _: &str,
         _: RuntimeType,
-    ) -> Result<Arc<dyn EngineConnection>, String> {
+    ) -> Result<Arc<dyn EngineConnection>, crate::worker::EngineConnectError> {
         Ok(Arc::new(self.clone()))
     }
 
@@ -4042,7 +4042,7 @@ impl EngineConnector for BlockingConnectEngine {
         &self,
         _: &str,
         _: RuntimeType,
-    ) -> Result<Arc<dyn EngineConnection>, String> {
+    ) -> Result<Arc<dyn EngineConnection>, crate::worker::EngineConnectError> {
         self.entered.notify_waiters();
         std::future::pending().await
     }
@@ -4069,7 +4069,7 @@ impl EngineConnector for PanicOnceThenFed {
         &self,
         url: &str,
         rt: RuntimeType,
-    ) -> Result<Arc<dyn EngineConnection>, String> {
+    ) -> Result<Arc<dyn EngineConnection>, crate::worker::EngineConnectError> {
         assert!(
             self.panicked.swap(true, Ordering::AcqRel),
             "simulated engine_connection panic before Subscribed::Stream"
@@ -4812,7 +4812,7 @@ impl EngineConnector for LiveEventsEngine {
         &self,
         _: &str,
         _: RuntimeType,
-    ) -> Result<Arc<dyn EngineConnection>, String> {
+    ) -> Result<Arc<dyn EngineConnection>, crate::worker::EngineConnectError> {
         Ok(Arc::new(self.clone()))
     }
 

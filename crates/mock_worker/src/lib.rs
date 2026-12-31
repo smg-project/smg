@@ -11,6 +11,7 @@ pub mod engine;
 pub mod fidelity;
 pub mod grpc;
 pub mod http;
+mod kv_transfer;
 pub mod kv_zmq;
 pub mod overrides;
 pub mod realtime;
