@@ -1199,9 +1199,9 @@ impl GrandCentral for Service {
             let m = (!model.is_empty()).then_some(model.as_str());
             let (target_urls, ids) = shared.objects.flush_targets(&urls, m);
             if !ids.is_empty() {
-                shared
-                    .store
-                    .with_snapshot(|w| w.front().affinity().forget_prefixes_for_model(m, &ids));
+                shared.store.with_snapshot(|w| {
+                    w.each_world(|w| w.front().affinity().forget_prefixes_for_model(m, &ids));
+                });
             }
             if let Some(trees) = shared.objects.sent_trees() {
                 if urls.is_empty() {
