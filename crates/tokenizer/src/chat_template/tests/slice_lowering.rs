@@ -1083,16 +1083,23 @@ fn compile_failure_fallback_uses_original_and_omits_emit_split_filter() {
     let valid_is_filter = "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ '__smg_cat' is filter }}";
     assert_parses("fallback_valid_is_filter", valid_is_filter);
 
-    // Positive control: when a lowered source with emit_split=true compiles, __smg_cat IS registered.
+    // Positive control: when a lowered source with emit_split=true compiles, that lowered source
+    // is what gets compiled and __smg_cat IS registered.
+    let lowered_is_filter = valid_is_filter.replace("messages[1:]", "(messages[1:] | list)");
+    assert_ne!(lowered_is_filter, valid_is_filter);
     let compiled_env = build_environment_with_lowered(
         valid_is_filter.to_owned(),
-        Some((valid_is_filter.to_owned(), true)),
+        Some((lowered_is_filter.clone(), true)),
     )
     .expect("valid lowered template with emit_split=true must compile");
+    let compiled_tmpl = compiled_env.get_template("chat").unwrap();
     assert_eq!(
-        compiled_env
-            .get_template("chat")
-            .unwrap()
+        compiled_tmpl.source(),
+        lowered_is_filter,
+        "positive control must compile the lowered source, not fall back to original"
+    );
+    assert_eq!(
+        compiled_tmpl
             .render(minijinja::context!(messages => ctx_msgs.clone()))
             .unwrap(),
         "userassistant|True"

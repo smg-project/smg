@@ -768,6 +768,22 @@ mod tests {
         PARSE_CALLS.with(|c| c.set(0));
         PREFILTER_SCANNED.with(|c| c.set(0));
         let state = ChatTemplateState::new(Some(slice_only.to_owned())).unwrap();
+        let compiled_slice = state
+            .env
+            .as_ref()
+            .unwrap()
+            .get_template("chat")
+            .unwrap()
+            .source()
+            .to_owned();
+        assert!(
+            compiled_slice.contains("(messages[1:] | list)"),
+            "slice-only load-once state must compile lowered source, not fall back: {compiled_slice}"
+        );
+        assert_ne!(
+            compiled_slice, slice_only,
+            "slice-only load-once state must differ from original template"
+        );
         assert_eq!(
             AST_WALKS.with(Cell::get),
             1,
@@ -808,6 +824,22 @@ mod tests {
         PARSE_CALLS.with(|c| c.set(0));
         PREFILTER_SCANNED.with(|c| c.set(0));
         let state_both = ChatTemplateState::new(Some(both.to_owned())).unwrap();
+        let compiled_both = state_both
+            .env
+            .as_ref()
+            .unwrap()
+            .get_template("chat")
+            .unwrap()
+            .source()
+            .to_owned();
+        assert!(
+            compiled_both.contains("(messages[1:] | list)") && compiled_both.contains("__smg_cat"),
+            "combined load-once state must compile emit_split + slice rewrite, not fall back: {compiled_both}"
+        );
+        assert_ne!(
+            compiled_both, both,
+            "combined load-once state must differ from original template"
+        );
         assert_eq!(
             AST_WALKS.with(Cell::get),
             1,
