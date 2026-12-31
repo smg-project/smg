@@ -239,6 +239,7 @@ pub(super) mod replay_stall {
 #[cfg(test)]
 mod port_leases {
     use std::{
+        io,
         net::{TcpListener, UdpSocket},
         sync::{
             atomic::{AtomicU32, Ordering},
@@ -250,11 +251,28 @@ mod port_leases {
     const WIDTH: u16 = 10_000;
 
     pub(super) fn probe_tcp_free(port: u16, probe_ipv6: bool) -> bool {
+        // Linux refuses a wildcard bind over a listener at any address, BSD and macOS only an
+        // exact address match: probe loopback and wildcard for each family.
+        let loopback_in_use = |ip: &str| {
+            matches!(
+                TcpListener::bind((ip, port)),
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse
+            )
+        };
+        if loopback_in_use("127.0.0.1") {
+            return false;
+        }
         let Ok(v4) = TcpListener::bind(("0.0.0.0", port)) else {
             return false;
         };
         drop(v4);
-        !probe_ipv6 || TcpListener::bind(("::", port)).is_ok()
+        if !probe_ipv6 {
+            return true;
+        }
+        if loopback_in_use("::1") {
+            return false;
+        }
+        TcpListener::bind(("::", port)).is_ok()
     }
 
     fn has_ipv6() -> bool {
@@ -783,7 +801,7 @@ mod tests {
         }
         assert_eq!(global_seen.len(), 24);
 
-        if TcpListener::bind(("127.0.0.2", 0)).is_ok() {
+        if cfg!(target_os = "linux") && TcpListener::bind(("127.0.0.2", 0)).is_ok() {
             let v4_leases = Mutex::new(Vec::new());
             let probe_cursor = AtomicU32::new(0);
             let probe_leases = Mutex::new(Vec::new());
