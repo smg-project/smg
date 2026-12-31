@@ -2273,3 +2273,280 @@ async fn an_estimate_of_no_waiting_tokens_does_not_say_when_it_was_observed() {
     let margin = PUSHED_ONE_WAY_MARGIN.as_millis() as u8;
     assert_eq!(leads, [margin, 0, margin, 0]);
 }
+
+#[tokio::test]
+async fn unread_table_reads_by_slot_without_url_lookups_and_isolates_models() {
+    use std::cell::Cell;
+
+    use crate::load::state::URL_LOOKUPS;
+
+    let (registry, monitor) = build_monitor();
+    let g1 = worker_with_mode(
+        "grpc://unread-g1.invalid:50051",
+        "m-grpc",
+        ConnectionMode::Grpc,
+    );
+    let g2 = worker_with_mode(
+        "grpc://unread-g2.invalid:50051",
+        "m-grpc",
+        ConnectionMode::Grpc,
+    );
+    let zmq = worker_with_mode("tcp://unread-z.invalid:5555", "m-zmq", ConnectionMode::Zmq);
+    let http = worker_with_mode(
+        "http://unread-h.invalid:8000",
+        "m-http",
+        ConnectionMode::Http,
+    );
+    let decode: Arc<dyn Worker> = {
+        let w = BasicWorkerBuilder::new("grpc://unread-dec.invalid:50051")
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("m-decode"))
+            .health_config(no_health_check())
+            .build();
+        w.set_status(WorkerStatus::Ready);
+        Arc::new(w)
+    };
+    for w in [&g1, &g2, &zmq, &http, &decode] {
+        registry.register(Arc::clone(w)).expect("register");
+    }
+
+    let before = monitor.load_snapshot();
+    assert!(!before.has_unread());
+    assert!(!before.has_unread_for_model("m-grpc"));
+    assert!(!before.has_unread_for_model("m-http"));
+
+    let t0 = Instant::now();
+    let margin = PUSHED_ONE_WAY_MARGIN.as_millis() as u8;
+    monitor.apply_pushed_load(&g1, 0, &push_with_both(Some(0), Some(0), false), t0);
+    monitor.apply_pushed_load(
+        &g2,
+        0,
+        &push_with_both(Some(u32::MAX), Some(100), false),
+        t0,
+    );
+    monitor.apply_pushed_load(&zmq, 0, &push_with_both(Some(12_345), Some(10), false), t0);
+    monitor.apply_pushed_load(
+        &decode,
+        0,
+        &push_with_both(Some(9_999), Some(10), false),
+        t0,
+    );
+    monitor.flush_pushed();
+    publish_poll_at(
+        &monitor,
+        &http,
+        t0,
+        WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                prefill_pending_tokens: Some(777),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+
+    let snap = monitor.load_snapshot();
+    let table = snap.unread_table();
+    let keys = [&g1, &g2, &zmq, &http, &decode]
+        .map(|w| w.runtime_state().expect("runtime").load_key().clone());
+    let lookups_before = URL_LOOKUPS.with(Cell::get);
+    assert!(snap.has_unread());
+    assert!(snap.has_unread_for_model("m-grpc"));
+    assert!(snap.has_unread_for_model("m-zmq"));
+    assert!(!snap.has_unread_for_model("m-http"));
+    assert!(!snap.has_unread_for_model("m-decode"));
+    assert_eq!(table.get(&keys[0], g1.as_ref()), Some((0, margin)));
+    assert_eq!(table.get(&keys[1], g2.as_ref()), Some((u32::MAX, margin)));
+    assert_eq!(table.get(&keys[2], zmq.as_ref()), Some((12_345, 0)));
+    assert_eq!(table.get(&keys[3], http.as_ref()), None);
+    assert_eq!(table.get(&keys[4], decode.as_ref()), None);
+    assert_eq!(
+        URL_LOOKUPS.with(Cell::get) - lookups_before,
+        0,
+        "slot unread lookups and model checks must not touch the URL map"
+    );
+    assert_eq!(snap.unread_for(g1.as_ref()), Some((0, margin)));
+    assert_eq!(snap.unread_for(g2.as_ref()), Some((u32::MAX, margin)));
+    assert_eq!(snap.unread_for(zmq.as_ref()), Some((12_345, 0)));
+    assert_eq!(snap.unread_for(http.as_ref()), None);
+    assert_eq!(snap.unread_for(decode.as_ref()), None);
+
+    monitor.apply_pushed_load(
+        &g1,
+        0,
+        &push_with_both(None, Some(0), false),
+        t0 + Duration::from_millis(1),
+    );
+    monitor.flush_pushed();
+    let after_one = monitor.load_snapshot();
+    assert!(after_one.has_unread_for_model("m-grpc"));
+    assert_eq!(after_one.unread_table().get(&keys[0], g1.as_ref()), None);
+    assert_eq!(
+        after_one.unread_table().get(&keys[1], g2.as_ref()),
+        Some((u32::MAX, margin))
+    );
+
+    monitor.apply_pushed_load(
+        &g2,
+        0,
+        &push_with_both(None, Some(0), false),
+        t0 + Duration::from_millis(2),
+    );
+    monitor.flush_pushed();
+    let after_both = monitor.load_snapshot();
+    assert!(!after_both.has_unread_for_model("m-grpc"));
+    assert!(after_both.has_unread_for_model("m-zmq"));
+}
+
+#[tokio::test]
+async fn unread_column_tracks_replacement_demotion_eviction_recovery_and_clear() {
+    use std::collections::HashMap;
+
+    use crate::load::state::{LoadSnapshot, TestFeed};
+
+    let (registry, monitor) = build_monitor();
+    let url = "grpc://unread-life.invalid:50051";
+    let w1 = worker_with_mode(url, "m1", ConnectionMode::Grpc);
+    registry.register(Arc::clone(&w1)).expect("register w1");
+    let t0 = Instant::now();
+    let margin = PUSHED_ONE_WAY_MARGIN.as_millis() as u8;
+    monitor.apply_pushed_load(&w1, 0, &push_with_both(Some(9_000), Some(0), false), t0);
+    monitor.flush_pushed();
+    let key1 = w1.runtime_state().expect("runtime").load_key().clone();
+    assert_eq!(
+        monitor
+            .load_snapshot()
+            .unread_table()
+            .get(&key1, w1.as_ref()),
+        Some((9_000, margin))
+    );
+
+    let w2 = worker_with_mode(url, "m2", ConnectionMode::Grpc);
+    registry.register_or_replace(Arc::clone(&w2));
+    let snap = monitor.load_snapshot();
+    assert_eq!(snap.unread_table().get(&key1, w2.as_ref()), None);
+    assert_eq!(snap.unread_for(w2.as_ref()), None);
+
+    monitor
+        .load_state
+        .publish(vec![(Arc::clone(&w2), LoadOutcome::Failed)]);
+    let snap = monitor.load_snapshot();
+    assert!(!snap.has_unread());
+    assert!(!snap.has_unread_for_model("m1"));
+
+    let mut busy = push_with_both(Some(4_000), Some(0), false);
+    busy.running_requests = 1;
+    monitor.apply_pushed_load(&w2, 0, &busy, t0 + Duration::from_millis(1));
+    monitor.flush_pushed();
+    let key2 = w2.runtime_state().expect("runtime").load_key().clone();
+    assert!(monitor.load_snapshot().has_unread_for_model("m2"));
+    monitor
+        .load_state
+        .publish(vec![(Arc::clone(&w2), LoadOutcome::Failed)]);
+    assert_eq!(
+        monitor
+            .load_snapshot()
+            .unread_table()
+            .get(&key2, w2.as_ref()),
+        Some((4_000, margin))
+    );
+    monitor
+        .load_state
+        .backdate_sample_for_test(url, KEPT_REPORT_LIFE + Duration::from_secs(1));
+    monitor
+        .load_state
+        .publish(vec![(Arc::clone(&w2), LoadOutcome::Failed)]);
+    let demoted = monitor.load_snapshot();
+    assert!(!demoted.has_unread());
+    assert!(!demoted.has_unread_for_model("m2"));
+    assert_eq!(demoted.unread_table().get(&key2, w2.as_ref()), None);
+
+    monitor.apply_pushed_load(
+        &w2,
+        0,
+        &push_with_both(Some(7_000), Some(0), false),
+        t0 + Duration::from_millis(2),
+    );
+    monitor.flush_pushed();
+    assert!(monitor.load_snapshot().has_unread_for_model("m2"));
+    w2.set_status(WorkerStatus::NotReady);
+    monitor.load_state.enqueue_eviction(Arc::clone(&w2));
+    monitor.load_state.apply_pending_evictions();
+    let evicted = monitor.load_snapshot();
+    assert!(!evicted.has_unread());
+    assert!(!evicted.has_unread_for_model("m2"));
+
+    let w3 = worker_with_mode(
+        "grpc://unread-rec.invalid:50051",
+        "m3",
+        ConnectionMode::Grpc,
+    );
+    registry.register(Arc::clone(&w3)).expect("register w3");
+    monitor.apply_pushed_load(
+        &w3,
+        0,
+        &push_with_both(Some(3_000), Some(0), false),
+        t0 + Duration::from_millis(3),
+    );
+    monitor.flush_pushed();
+    assert!(monitor.load_snapshot().has_unread_for_model("m3"));
+    registry.remove_by_url(w3.url());
+    monitor.load_state.recover(Vec::new());
+    assert!(!monitor.load_snapshot().has_unread());
+    assert!(!monitor.load_snapshot().has_unread_for_model("m3"));
+
+    let w4 = worker_with_mode(
+        "grpc://unread-clr.invalid:50051",
+        "m4",
+        ConnectionMode::Grpc,
+    );
+    registry.register(Arc::clone(&w4)).expect("register w4");
+    monitor.apply_pushed_load(
+        &w4,
+        0,
+        &push_with_both(Some(2_000), Some(0), false),
+        t0 + Duration::from_millis(4),
+    );
+    monitor.flush_pushed();
+    assert!(monitor.load_snapshot().has_unread_for_model("m4"));
+    monitor.load_state.clear();
+    assert!(!monitor.load_snapshot().has_unread());
+    assert!(!monitor.load_snapshot().has_unread_for_model("m4"));
+
+    let pushed = WorkerLoadResponse {
+        dp_rank_count: 1,
+        source: LoadReportSource::Events,
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 0,
+            prefill_pending_tokens: Some(5_555),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut loads = HashMap::new();
+    loads.insert(w4.url().to_string(), pushed.clone());
+    let snap = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![(w4.url().to_string(), pushed.clone())],
+        |u| (u == w4.url()).then(|| Arc::clone(&w4)),
+    );
+    assert!(snap.has_unread());
+    assert!(snap.has_unread_for_model("m4"));
+    assert!(!snap.has_unread_for_model("other"));
+    assert_eq!(snap.unread_for(w4.as_ref()), Some((5_555, margin)));
+
+    let mut feed_rx = None;
+    let feed = TestFeed::attached_to(|rx| feed_rx = rx);
+    feed.publish_with_workers(&[Arc::clone(&w4)], &loads);
+    let snap = feed_rx.as_ref().expect("rx").borrow().clone();
+    assert!(snap.has_unread());
+    assert!(snap.has_unread_for_model("m4"));
+    assert!(!snap.has_unread_for_model("other"));
+    assert_eq!(snap.unread_for(w4.as_ref()), Some((5_555, margin)));
+    feed.publish(&loads);
+    let snap = feed_rx.as_ref().expect("rx").borrow().clone();
+    assert!(snap.has_unread());
+    assert!(snap.has_unread_for_model("any-model"));
+}
