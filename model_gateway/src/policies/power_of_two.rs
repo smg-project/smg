@@ -1,13 +1,56 @@
-use std::{cmp::Ordering, sync::Arc};
+use std::{
+    cell::{RefCell, RefMut},
+    cmp::Ordering,
+    sync::Arc,
+};
 
 use rand::RngExt;
 use smg_worker::{identity::basic::Worker, load::state::LoadReceiver};
 
 use super::{
-    draw_eligible, get_healthy_worker_indices, LeastLoadPolicy, LoadBalancingPolicy,
-    SelectWorkerInfo,
+    draw_eligible, is_pre_admitted, LeastLoadPolicy, LoadBalancingPolicy, SelectWorkerInfo,
 };
 use crate::config::PowerOfTwoLoadMetric;
+
+const SCRATCH_CAP: usize = 4_096;
+
+thread_local! {
+    /// Per-thread scratch for eligible/tied worker indices; never held across user callbacks.
+    static SCRATCH: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+fn with_scratch<T>(f: impl FnOnce(&mut Vec<usize>) -> T) -> T {
+    struct Reset<'a>(RefMut<'a, Vec<usize>>);
+    impl Drop for Reset<'_> {
+        fn drop(&mut self) {
+            self.0.clear();
+            self.0.shrink_to(SCRATCH_CAP);
+        }
+    }
+    SCRATCH.with(|cell| {
+        let mut guard = Reset(cell.borrow_mut());
+        debug_assert!(guard.0.is_empty());
+        f(&mut guard.0)
+    })
+}
+
+fn fill_healthy_indices(
+    workers: &[Arc<dyn Worker>],
+    info: &SelectWorkerInfo,
+    out: &mut Vec<usize>,
+) {
+    if is_pre_admitted() {
+        out.extend(0..workers.len());
+        return;
+    }
+    out.extend(
+        workers
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| info.admits(w.routing_state()))
+            .map(|(idx, _)| idx),
+    );
+}
 
 /// Power-of-two choices: sample two distinct healthy workers uniformly and score them like
 /// [`LeastLoadPolicy`]; `LeastRequests` and `ResidentTokens` walk every eligible worker on every
@@ -39,13 +82,23 @@ fn fewest_of_pair<'a>(workers: &[Arc<dyn Worker>], pair: &'a [usize; 2]) -> &'a 
     }
 }
 
-/// Each count is read once (a lower one starts the list over, an equal one joins it), so
-/// concurrent dispatches cannot empty the result.
-fn fewest_in_flight(workers: &[Arc<dyn Worker>], candidates: &[usize]) -> Vec<usize> {
+/// Walks eligible workers once, keeping indices tied at the fewest in-flight requests and returning
+/// how many eligible workers were seen. Each count is read once so concurrent dispatches cannot
+/// empty the result.
+fn fewest_in_flight_into(
+    workers: &[Arc<dyn Worker>],
+    info: &SelectWorkerInfo,
+    ties: &mut Vec<usize>,
+) -> usize {
+    let pre_admitted = is_pre_admitted();
+    let mut eligible = 0usize;
     let mut fewest = usize::MAX;
-    let mut ties = Vec::new();
-    for &i in candidates {
-        let load = workers[i].load();
+    for (i, worker) in workers.iter().enumerate() {
+        if !pre_admitted && !info.admits(worker.routing_state()) {
+            continue;
+        }
+        eligible += 1;
+        let load = worker.load();
         if load < fewest {
             fewest = load;
             ties.clear();
@@ -54,36 +107,41 @@ fn fewest_in_flight(workers: &[Arc<dyn Worker>], candidates: &[usize]) -> Vec<us
             ties.push(i);
         }
     }
-    ties
+    eligible
 }
 
 impl LoadBalancingPolicy for PowerOfTwoPolicy {
     fn select_worker(&self, workers: &[Arc<dyn Worker>], info: &SelectWorkerInfo) -> Option<usize> {
         if let PowerOfTwoLoadMetric::ResidentTokens { request_tokens } = self.load_metric {
-            let healthy = get_healthy_worker_indices(workers, info);
-            return match healthy.as_slice() {
-                [] => None,
-                [only] => Some(*only),
-                _ => self.scorer.select_min_resident_work(
+            return with_scratch(|healthy| {
+                fill_healthy_indices(workers, info, healthy);
+                if healthy.is_empty() {
+                    return None;
+                }
+                if let [only] = healthy.as_slice() {
+                    return Some(*only);
+                }
+                self.scorer.select_min_resident_work(
                     workers,
-                    &healthy,
+                    healthy,
                     info,
                     self.name(),
                     request_tokens,
-                ),
-            };
+                )
+            });
         }
         if self.load_metric == PowerOfTwoLoadMetric::LeastRequests {
-            let healthy = get_healthy_worker_indices(workers, info);
-            return match healthy.as_slice() {
-                [] => None,
-                [only] => Some(*only),
-                _ => {
-                    let fewest = fewest_in_flight(workers, &healthy);
-                    self.scorer
-                        .select_min_expected_wait(workers, &fewest, info, self.name())
+            return with_scratch(|ties| {
+                let eligible = fewest_in_flight_into(workers, info, ties);
+                if ties.is_empty() {
+                    return None;
                 }
-            };
+                if eligible == 1 {
+                    return Some(ties[0]);
+                }
+                self.scorer
+                    .select_min_expected_wait(workers, ties, info, self.name())
+            });
         }
 
         let drawn = draw_eligible(workers, info, None).and_then(|first| {
@@ -92,17 +150,23 @@ impl LoadBalancingPolicy for PowerOfTwoPolicy {
         let pair = match drawn {
             Some(pair) => pair,
             None => {
-                let healthy = get_healthy_worker_indices(workers, info);
-                match healthy.as_slice() {
-                    [] => return None,
-                    [only] => return Some(*only),
-                    _ => {
-                        let mut rng = rand::rng();
-                        let idx1 = rng.random_range(0..healthy.len());
-                        let idx2 =
-                            (idx1 + 1 + rng.random_range(0..healthy.len() - 1)) % healthy.len();
-                        [healthy[idx1], healthy[idx2]]
+                let fallback = with_scratch(|healthy| {
+                    fill_healthy_indices(workers, info, healthy);
+                    match healthy.as_slice() {
+                        [] => Err(None),
+                        [only] => Err(Some(*only)),
+                        _ => {
+                            let mut rng = rand::rng();
+                            let idx1 = rng.random_range(0..healthy.len());
+                            let idx2 =
+                                (idx1 + 1 + rng.random_range(0..healthy.len() - 1)) % healthy.len();
+                            Ok([healthy[idx1], healthy[idx2]])
+                        }
                     }
+                });
+                match fallback {
+                    Ok(pair) => pair,
+                    Err(early) => return early,
                 }
             }
         };
@@ -146,6 +210,10 @@ impl Default for PowerOfTwoPolicy {
         Self::new()
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/policies/power_of_two/scratch_tests.rs"]
+mod scratch_tests;
 
 #[cfg(test)]
 mod tests {
