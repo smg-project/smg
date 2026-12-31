@@ -1,5 +1,6 @@
 use std::{
     collections::{hash_map::Entry, HashMap},
+    num::NonZeroU8,
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -124,15 +125,142 @@ pub fn apply_event<I: BlockIndex>(
     }
 }
 
-/// Stores of cache groups other than main attention come last: the engines publish them ahead of
-/// the main group's store of the same blocks.
+fn promoting_group(stored: &KvBlocksStored) -> Option<u32> {
+    let kind = stored.kv_cache_spec_kind.as_deref()?;
+    (!foreign(stored) && MAIN_ATTENTION_KINDS.contains(&kind)).then_some(stored.group_idx?)
+}
+
+fn segment_promotions(segment: &[KvCacheEvent], shown: &GroupsShown) -> HashMap<u32, usize> {
+    use kv_cache_event::Data;
+    let mut pending = HashMap::new();
+    if !segment.iter().any(|e| {
+        matches!(&e.data, Some(Data::Stored(s)) if promoting_group(s).is_some_and(|g| shown.knows_group(g)))
+    }) {
+        return pending;
+    }
+    let mut sim = shown.clone();
+    for event in segment {
+        let Some(Data::Stored(s)) = &event.data else {
+            continue;
+        };
+        if let Some(g) = promoting_group(s) {
+            if sim.knows_group(g) {
+                sim.unshow_group(g);
+                *pending.entry(g).or_insert(0) += 1;
+            }
+        } else if let (false, Some(_), Some(g)) = (foreign(s), &s.kv_cache_spec_kind, s.group_idx) {
+            sim.show_group(g);
+        }
+    }
+    pending
+}
+
+/// Runs a segment that promotes a known group to main attention: preceding kind-less stores for
+/// that group and their intervening removals hit the main index in input order.
+fn apply_promoted_segment<I: BlockIndex>(
+    segment: &[KvCacheEvent],
+    worker_id: u32,
+    indexer: &I,
+    wb: &mut WorkerIndexState<I::Held>,
+    mut pending: HashMap<u32, usize>,
+) {
+    use kv_cache_event::Data;
+    let mut copies: HashMap<(u32, SequenceHash), Copies> = HashMap::new();
+    for event in segment {
+        if wb.blocks.len() == 0 {
+            copies.clear();
+        }
+        match &event.data {
+            Some(Data::Stored(s)) if !foreign(s) && s.kv_cache_spec_kind.is_none() => {
+                if let Some(g) = s
+                    .group_idx
+                    .filter(|&g| wb.shown.knows_group(g) && pending.get(&g).is_some_and(|&n| n > 0))
+                {
+                    let Some(t) = stored_tier(s) else {
+                        apply_stored(s, worker_id, indexer, wb);
+                        continue;
+                    };
+                    let mut before = HashMap::new();
+                    for b in &s.blocks {
+                        let h = SequenceHash::from(b.block_hash);
+                        before.insert(h, wb.copy_count(h, t));
+                    }
+                    apply_stored(s, worker_id, indexer, wb);
+                    for (h, was) in before {
+                        let after = wb.copy_count(h, t);
+                        if let Some(n) = NonZeroU8::new(after.saturating_sub(was)) {
+                            let c = copies.entry((g, h)).or_default().on(t);
+                            *c = (*c + n.get()).min(after);
+                        }
+                    }
+                    continue;
+                }
+            }
+            Some(Data::Stored(s)) => {
+                if let Some(g) = promoting_group(s).filter(|&g| wb.shown.knows_group(g)) {
+                    if let Some(n) = pending.get_mut(&g) {
+                        *n -= 1;
+                    }
+                    copies.retain(|&(group, _), _| group != g);
+                }
+            }
+            Some(Data::Removed(r))
+                if !copies.is_empty()
+                    && !foreign_owner(r.ownership.as_deref())
+                    && !remote(r.locality) =>
+            {
+                if let (Some(g), Some(t)) = (
+                    r.group_idx.filter(|&g| wb.shown.knows_group(g)),
+                    indexed_tier(r.tier, r.cache_level),
+                ) {
+                    let (main, group): (Vec<_>, Vec<_>) =
+                        r.block_hashes.iter().copied().partition(|&hash| {
+                            copies
+                                .get_mut(&(g, SequenceHash::from(hash)))
+                                .is_some_and(|c| (*c.on(t) > 0).then(|| *c.on(t) -= 1).is_some())
+                        });
+                    if !main.is_empty() {
+                        let mut rm = r.clone();
+                        rm.block_hashes = main;
+                        apply_removed(&rm, worker_id, indexer, wb);
+                        if !group.is_empty() {
+                            rm.block_hashes = group;
+                            apply_group_removed(&rm, group_mask(g), wb);
+                        }
+                        continue;
+                    }
+                }
+            }
+            _ => {}
+        }
+        apply_event(event, worker_id, indexer, wb);
+    }
+}
+
+/// Applies a batch's events in order, scoping group discovery to each owned-clear segment.
 pub fn apply_events<I: BlockIndex>(
     events: &[KvCacheEvent],
     worker_id: u32,
     indexer: &I,
     worker_blocks: &mut WorkerIndexState<I::Held>,
 ) {
-    let (restarted, hybrid) = worker_blocks.shown.show_batch(events);
+    for segment in events.split_inclusive(|e| {
+        matches!(
+            &e.data,
+            Some(kv_cache_event::Data::Cleared(c)) if !foreign_owner(c.ownership.as_deref())
+        )
+    }) {
+        apply_segment(segment, worker_id, indexer, worker_blocks);
+    }
+}
+
+fn apply_segment<I: BlockIndex>(
+    segment: &[KvCacheEvent],
+    worker_id: u32,
+    indexer: &I,
+    worker_blocks: &mut WorkerIndexState<I::Held>,
+) {
+    let (restarted, hybrid) = worker_blocks.shown.show_batch(segment);
     if let Some((group, group_count)) = restarted {
         main_group_shown(worker_id, indexer, worker_blocks, group, group_count);
     }
@@ -148,17 +276,12 @@ pub fn apply_events<I: BlockIndex>(
         }
         worker_blocks.view(indexer, worker_id).created_over(indexed);
     }
-    let mut deferred = Vec::new();
-    for event in events {
-        if let Some(kv_cache_event::Data::Stored(stored)) = &event.data {
-            if worker_blocks.shown.is_group_store(stored) {
-                deferred.push(event);
-                continue;
-            }
-        }
-        apply_event(event, worker_id, indexer, worker_blocks);
+    let promos = segment_promotions(segment, &worker_blocks.shown);
+    if !promos.is_empty() {
+        apply_promoted_segment(segment, worker_id, indexer, worker_blocks, promos);
+        return;
     }
-    for event in deferred {
+    for event in segment {
         apply_event(event, worker_id, indexer, worker_blocks);
     }
 }
@@ -873,8 +996,7 @@ impl GroupsShown {
         }
     }
 
-    /// Whether a store belongs to a cache group other than main attention
-    /// and should be applied last.
+    /// Whether a store belongs to a cache group other than main attention.
     #[inline]
     pub fn is_group_store(&self, stored: &KvBlocksStored) -> bool {
         match (stored.kv_cache_spec_kind.as_deref(), stored.group_idx) {
@@ -1096,6 +1218,13 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
             return true;
         }
         false
+    }
+
+    fn copy_count(&self, seq_hash: SequenceHash, tier: IndexedTier) -> u8 {
+        self.copies.get(&seq_hash).copied().map_or_else(
+            || u8::from(tier == IndexedTier::Device && self.blocks.contains_key(seq_hash)),
+            |mut copies| *copies.on(tier),
+        )
     }
 
     fn note_held_copies(&mut self, hashes: impl Iterator<Item = SequenceHash>, tier: IndexedTier) {
