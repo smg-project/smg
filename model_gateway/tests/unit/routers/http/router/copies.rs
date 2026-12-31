@@ -1333,7 +1333,7 @@ fn an_unsent_copy_cancelled_before_send_records_no_worker_request() {
 fn copy_for(model: &str) -> RequestCopy {
     RequestCopy {
         model: model.to_owned(),
-        names_model: true,
+        edit: 0,
         route: "/v1/chat/completions",
         headers: HeaderMap::new(),
         body: Bytes::from_static(b"{}"),
@@ -1523,8 +1523,8 @@ fn a_model_less_generate_is_copied_when_one_model_is_served() {
         })
         .await;
         assert_eq!((live.seen(), trial.seen()), (1, 1));
-        let by_labels = "a copy by `labels` keeps the live body";
-        assert_eq!(*trial.bodies.lock(), *live.bodies.lock(), "{by_labels}");
+        let copied: Value = serde_json::from_slice(&trial.bodies.lock()[0]).expect("a JSON body");
+        assert_eq!(copied["model"], "m", "a copy by `labels` names it too");
     });
     assert!(dropped(&page).is_empty(), "{page}");
     assert_eq!(
@@ -1596,6 +1596,53 @@ fn a_copy_to_a_set_by_name_names_the_model_that_its_request_leaves_out() {
         }
     });
     assert!(dropped(&page).is_empty(), "{page}");
+}
+
+#[test]
+fn a_copy_takes_the_room_to_add_a_model_at_once_and_then_gives_it_back() {
+    let page = page_of(async {
+        let (live, new) = (stub(Does::Answers).await, stub(Does::NeverAnswers).await);
+        let router = named_sets(&live, &[("new", &new)]);
+        let copies = copies_of(&router);
+        let send = || async {
+            let request = serde_json::from_value(json!({ "text": "hello" }));
+            let request: GenerateRequest = request.expect("a generate request");
+            let sent =
+                router.route_typed_request(None, None, request, "/generate", UNKNOWN_MODEL_ID);
+            let answer = sent.await;
+            assert_eq!(answer.status(), StatusCode::OK);
+            let _ = answer.into_body().collect().await.expect("live body");
+        };
+        let leave = |bytes: usize| {
+            let others = u32::try_from(free_of(copies, "new").1 - bytes).expect("bytes");
+            hold_in(copies, "new", 0, others)
+        };
+        send().await;
+        until("the copy is sent", || new.seen() == 1).await;
+        let body = live.bodies.lock()[0].len();
+        let named = new.bodies.lock()[0].len();
+        assert_eq!(
+            free_of(copies, "new").1,
+            (64 << 20) - named,
+            "a sent copy holds the body that it sent, and no other"
+        );
+        let others = leave(body + named);
+        send().await;
+        until("a copy with just enough room is sent", || new.seen() == 2).await;
+        drop(others);
+        let _others = leave(body + named - 1);
+        let mut last = std::pin::pin!(send());
+        assert!(futures::poll!(&mut last).is_pending());
+        assert_eq!(
+            free_of(copies, "new"),
+            (1022, body + named - 1),
+            "a copy with a byte too little is dropped before its task starts"
+        );
+        last.await;
+        assert_eq!((live.seen(), new.seen()), (3, 2));
+    });
+    let row = r#"smg_mirror_dropped_total{binding="0",set="new",reason="too_many_bytes"} 1"#;
+    assert_eq!(dropped(&page), [row], "{page}");
 }
 
 #[test]

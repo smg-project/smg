@@ -1144,7 +1144,7 @@ These calls belong to a host's own code, not to a spec.
   An engine of that set's own places it, over the set's own list, which alone keeps live workers out.
   It sends none where `InProcess::names_a_worker` says that a live worker is named.
 
-- Where the request names no model, the host names it in the copy to a set, because a worker of the set can serve several.
+- Where the request names no model, the host names it in the copy, because the copy's worker can serve several.
 
 - The second engine places the copy with `InProcess::place`, and the host sends it.
   The host keeps the live request from waiting for the copy, bounds the copies in flight, and counts the ones it drops.

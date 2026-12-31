@@ -131,8 +131,8 @@ pub(crate) struct Copies {
 
 pub(crate) struct RequestCopy {
     pub(crate) model: String,
-    /// Whether the client named it. If not, a worker of several models would choose one.
-    pub(crate) names_model: bool,
+    /// The bytes held for a second body, which names the model for a client that did not, or 0.
+    pub(crate) edit: usize,
     pub(crate) route: &'static str,
     pub(crate) headers: HeaderMap,
     pub(crate) body: Bytes,
@@ -248,7 +248,7 @@ impl Copies {
         }
     }
 
-    /// `held` is what one copy keeps, in bytes. Behind a set's bounds `copy` judges the request.
+    /// `held` is the most bytes one copy holds. Behind a set's bounds `copy` judges the request.
     pub(crate) fn send(
         &'static self,
         sets: Vec<&'static CopySet>,
@@ -325,7 +325,7 @@ impl RequestCopy {
         mut self,
         copies: &'static Copies,
         policies: &PolicyRegistry,
-        bytes: SemaphorePermit<'static>,
+        mut bytes: SemaphorePermit<'static>,
         pair: Arc<MirrorPair>,
         mut cut_rx: watch::Receiver<bool>,
     ) -> Result<(), &'static str> {
@@ -354,9 +354,12 @@ impl RequestCopy {
         // no copy.
         let list = copies.list(pair.set, &self.model).ok_or("no_worker")?;
         let of_a_name = !pair.set.name.is_empty();
-        if of_a_name && !self.names_model {
+        // A worker of several models would choose one for a request that names none.
+        if self.edit > 0 {
             let named = with_model(&self.body, &self.model).ok_or("unjudged")?;
+            let added = named.len().saturating_sub(self.body.len());
             self.body = named.into();
+            drop(bytes.split(self.edit.saturating_sub(added)));
         }
         if of_a_name && engine.needs_ring(&[Phase::Single]) {
             list.fill_hash_ring(None);

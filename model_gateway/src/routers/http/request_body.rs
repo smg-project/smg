@@ -174,6 +174,12 @@ fn append_last_field(
     Ok(true)
 }
 
+/// The most bytes that `with_model` returns.
+pub(crate) fn with_model_len(body: &[u8], model: &str) -> usize {
+    let name = to_raw_value(model).map_or(0, |name| name.get().len());
+    body.len() + r#","model":"#.len() + name
+}
+
 /// `None` where `body` is no JSON object.
 pub(crate) fn with_model(body: &[u8], model: &str) -> Option<Vec<u8>> {
     let mut fields = RawBody::parse(body).ok()?;
