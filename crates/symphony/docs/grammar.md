@@ -129,17 +129,17 @@ and the call's end carries the terminal that ends the turn wherever the model st
 table has one (Kimi K3's message close), since nothing may follow; a turn a stop token ends has
 nothing after the call.
 
-Where a call is required and several are allowed, free text after a call would be read as content
-beside the calls. A table whose layout says what its template writes between two calls
-(`Layout::between_calls`) therefore gets a tag of one or more calls and no free text. In the tag
-built from the table's markers that text may follow each call, once or twice (between two calls
-and before the turn ends), nothing else may, and the terminal that ends the turn comes last where
-the table has one; in the tag written from the layout that text stands between two calls and the
-layout's `after_calls` follows the last. A table that says no such text keeps the tag that opens
-in free text, unless it writes its calls as a JSON list, Python's calls or MiniMax M3's XML
-block: then it takes that block once, the tag stops after it (`stop_after_first`), and several
-calls go inside it. In a block syntax the text between two calls is written inside the block, and none
-stands between two blocks.
+Where a call is required and several are allowed, a table whose layout says what its template
+writes between two calls (`Layout::between_calls`) takes one or more calls with that text after
+each (once or twice in the tag built from the table's markers, between two calls and before the
+turn ends). On the closed one-call-a-block tables, optional words that hold none of the triggers
+(nor the turn's end) may follow the calls, so no call follows them and the turn's end comes last
+where the table writes one. Block syntaxes (`block_of`), markerless `mistral_v13`, and tags written
+from the layout (`beam`, `muse_spark`, where `layout.after_calls` follows the last) take no free
+text after the calls. A table that says no such text keeps the tag that opens in free text, unless
+it writes its calls as a JSON list, Python's calls or MiniMax M3's XML block: then it takes that
+block once, the tag stops after it (`stop_after_first`), and several calls go inside it. In a block
+syntax the text between two calls is written inside the block, and none stands between two blocks.
 
 `Format::answer_grammar` is the tag for an answer that is JSON a schema accepts, the
 `response_format` of a request, from the same table: the rows into the state the answer is written
@@ -254,17 +254,20 @@ the model cannot spell it in ordinary tokens there; a tag's begin and end and it
 text, as the engines' `triggered_tags` takes them.
 
 A tag can be spelled in the older structural-tag vocabulary (`Grammar::in_older_vocabulary`) for an
-engine whose grammar compiler predates `optional`, `plus` and `star`, which xgrammar reads from
-0.1.33 on: they are spelled with the nodes every version reads and the same language: an optional
+engine whose grammar compiler predates xgrammar 0.1.34 (0.1.33 added `optional`, `plus` and `star`,
+and 0.1.34 is the first release that also accepts an unlimited element before a sequence's end):
+they are spelled with the nodes every version reads: an optional
 content as the choice with the empty text, a repetition as a `tags_with_separator` of the repeated
 tags (or of a tag with an empty begin and end around the repeated item, which then carries the
 enclosing tag's end among its texts' excluded strings, since that end stopped them before), a
 separated list as one such list with its separator; a list that does not end its sequence takes the
-constant text after it as the end of a tag around it, as the older analyzer asks, and a text that is
+constant text after it as the end of a tag around it, as the older analyzer asks, words that may
+follow an unlimited element are left out, and a text that is
 the last thing before its tag's end leaves out the excludes that end makes redundant (the older
 matcher cannot build the text otherwise). On the newer xgrammar the spelling compiles to the same
-token masks at every step; an engine whose grammar compiler predates the nodes no longer refuses the
-request at compile time. The gateway spells the tags it sends so where a worker's engine needs it.
+token masks at every step (apart from words after an unlimited element); an engine whose grammar
+compiler predates 0.1.34 no longer refuses the request at compile time. The gateway spells the tags
+it sends so where a worker's engine needs it.
 
 A grammar becomes the text a request carries in one place, `Grammar::spelled`, by the grammar
 backend the worker's engine runs (`GrammarBackend`): for xgrammar the structural tag above, byte

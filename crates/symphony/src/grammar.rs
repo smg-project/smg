@@ -533,10 +533,10 @@ fn block_of(ways_in: &[WayIn<'_>], content: Grammar, close: &str, count: Count<'
             };
             Grammar::Sequence(vec![
                 Grammar::Optional(Box::new(close)),
-                count.triggered(triggers, vec![tag(way)]),
+                count.triggered_calls(triggers, vec![tag(way)], false),
             ])
         }
-        _ => count.triggered(triggers, ways_in.iter().map(tag).collect()),
+        _ => count.triggered_calls(triggers, ways_in.iter().map(tag).collect(), false),
     }
 }
 
@@ -605,9 +605,18 @@ impl Count<'_> {
     }
 
     fn triggered(&self, triggers: Vec<String>, tags: Vec<Tag>) -> Grammar {
-        // Free text after a required call is read as content beside it, so several required
-        // calls take none: a table that says what its template writes between calls here, and
-        // one whose calls all go in one block in `one_block`, which ends the tag after it.
+        self.triggered_calls(triggers, tags, true)
+    }
+
+    fn triggered_calls(
+        &self,
+        triggers: Vec<String>,
+        tags: Vec<Tag>,
+        may_end_in_words: bool,
+    ) -> Grammar {
+        // Closed one-call-a-block tables may end in trigger-free words (curbing repeat loops);
+        // one-block tables (here via `block_of`, or via `one_block` which sets `self.one`) and
+        // markerless `mistral_v13` (which flags text after `}` malformed) take no trailing words.
         if let (true, false, Some(between)) = (self.at_least_one, self.one, self.between) {
             let calls = if between.is_empty() {
                 self.separated(tags)
@@ -622,11 +631,21 @@ impl Count<'_> {
                     spacing,
                 ])))
             };
-            return if self.last.is_empty() {
-                calls
-            } else {
-                Grammar::Sequence(vec![calls, Grammar::ConstString(self.last.to_string())])
-            };
+            if !may_end_in_words && self.last.is_empty() {
+                return calls;
+            }
+            let mut elements = vec![calls];
+            if may_end_in_words {
+                let mut excludes = triggers;
+                if !self.last.is_empty() {
+                    excludes.push(self.last.to_string());
+                }
+                elements.push(Grammar::Optional(Box::new(Grammar::AnyText { excludes })));
+            }
+            if !self.last.is_empty() {
+                elements.push(Grammar::ConstString(self.last.to_string()));
+            }
+            return Grammar::Sequence(elements);
         }
         let tags = tags
             .into_iter()
@@ -1922,16 +1941,19 @@ mod tests {
         };
         assert_eq!(
             grammar.payload(),
-            value!({"format": {
-                "type": "tags_with_separator",
-                "tags": [
-                    per_tool("get_weather", &schema),
-                    per_tool("lookup", &schema),
-                    per_tool("ping", &value!({})),
-                ],
-                "separator": "",
-                "at_least_one": true,
-            }})
+            value!({"format": {"type": "sequence", "elements": [
+                {
+                    "type": "tags_with_separator",
+                    "tags": [
+                        per_tool("get_weather", &schema),
+                        per_tool("lookup", &schema),
+                        per_tool("ping", &value!({})),
+                    ],
+                    "separator": "",
+                    "at_least_one": true,
+                },
+                {"type": "optional", "content": {"type": "any_text", "excludes": ["<tool_call>"]}},
+            ]}})
         );
         let optional = formats::glm()
             .grammar(&weather_tools(), false, false)
@@ -1964,7 +1986,7 @@ mod tests {
             elements[1],
             value!({"type": "optional", "content": {"type": "const_string", "value": "</think>"}})
         );
-        assert_eq!(elements[2]["type"], "tags_with_separator");
+        assert_eq!(elements[2]["elements"][0]["type"], "tags_with_separator");
     }
 
     #[test]
@@ -1974,14 +1996,12 @@ mod tests {
             .grammar(&tools, true, false)
             .expect("a grammar")
             .payload();
-        assert_eq!(payload["format"]["type"], "tags_with_separator");
-        assert_eq!(payload["format"]["separator"], "");
-        assert_eq!(
-            payload["format"]["tags"][0]["begin"],
-            "<iquest_tool_call>get_weather"
-        );
-        assert_eq!(payload["format"]["tags"][0]["content"]["style"], "glm_xml");
-        assert_eq!(payload["format"]["tags"][0]["end"], "</iquest_tool_call>");
+        let calls = &payload["format"]["elements"][0];
+        assert_eq!(calls["type"], "tags_with_separator");
+        assert_eq!(calls["separator"], "");
+        assert_eq!(calls["tags"][0]["begin"], "<iquest_tool_call>get_weather");
+        assert_eq!(calls["tags"][0]["content"]["style"], "glm_xml");
+        assert_eq!(calls["tags"][0]["end"], "</iquest_tool_call>");
         assert_eq!(KeyedTags::LING.newlines.after_name, "\n");
     }
 
@@ -2634,8 +2654,9 @@ mod tests {
         for format in [formats::qwen3(CallSyntax::Json), formats::qwen2_5()] {
             let grammar = format.grammar(&tools, true, false).expect("a grammar");
             let payload = grammar.payload();
-            assert_eq!(payload["format"]["type"], "plus");
-            let tags = &payload["format"]["content"]["elements"][0]["elements"];
+            let calls = &payload["format"]["elements"][0];
+            assert_eq!(calls["type"], "plus");
+            let tags = &calls["content"]["elements"][0]["elements"];
             let tags = tags.as_array().expect("tags");
             assert_eq!(tags.len(), 3, "a nameless tool has no tag");
             assert_eq!(
@@ -4223,7 +4244,7 @@ mod tests {
         assert_eq!(unknown["format"]["elements"][2], newline);
         assert_eq!(unknown["format"]["elements"][3], *calls);
         for (at_least_one, one_call, calls) in [
-            (true, false, "plus"),
+            (true, false, "sequence"),
             (false, false, "triggered_tags"),
             (false, true, "triggered_tags"),
         ] {
@@ -4396,7 +4417,10 @@ mod tests {
             required["format"]["elements"][1],
             value!({"type": "optional", "content": {"type": "const_string", "value": "\n"}})
         );
-        assert_eq!(required["format"]["elements"][2]["type"], "plus");
+        assert_eq!(
+            required["format"]["elements"][2]["elements"][0]["type"],
+            "plus"
+        );
         assert_eq!(
             tag(&format, true, true)["format"],
             required["format"]["elements"][2]
@@ -4466,7 +4490,7 @@ mod tests {
             .grammar(&tools, true, false)
             .expect("a grammar")
             .payload();
-        assert_eq!(glm["format"]["type"], "tags_with_separator");
+        assert_eq!(glm["format"]["elements"][0]["type"], "tags_with_separator");
     }
 
     const STARTS: [GrammarStart; 4] = [
@@ -5394,6 +5418,7 @@ mod tests {
             } else {
                 &payload["format"]
             };
+            let tags = if one_call { tags } else { &tags["elements"][0] };
             assert_eq!(tags["triggers"], triggers);
             assert_eq!(tags["tags"][0]["begin"], "<|tool_call>call:get_weather{");
         }
@@ -5703,6 +5728,39 @@ mod tests {
         let text = grammar.payload_text();
         assert_eq!(text, grammar.payload().to_string());
         assert_eq!(grammar.payload_len(), text.len());
+    }
+
+    #[test]
+    fn several_required_calls_take_words_after_them_and_then_the_turns_end() {
+        let tag = Tag::new("<c>", Grammar::ConstString("1".to_string()), "</c>");
+        let count = Count {
+            at_least_one: true,
+            one: false,
+            between: Some(""),
+            last: "<end>",
+        };
+        assert_eq!(
+            count.triggered(vec!["<c>".to_string()], vec![tag.clone()]),
+            Grammar::Sequence(vec![
+                count.separated(vec![tag.clone()]),
+                Grammar::Optional(Box::new(Grammar::AnyText {
+                    excludes: vec!["<c>".to_string(), "<end>".to_string()],
+                })),
+                Grammar::ConstString("<end>".to_string()),
+            ])
+        );
+        assert_eq!(
+            count.triggered_calls(vec!["<c>".to_string()], vec![tag.clone()], false),
+            Grammar::Sequence(vec![
+                count.separated(vec![tag.clone()]),
+                Grammar::ConstString("<end>".to_string()),
+            ])
+        );
+        let open = Count { last: "", ..count };
+        assert_eq!(
+            open.triggered_calls(vec!["<c>".to_string()], vec![tag.clone()], false),
+            open.separated(vec![tag])
+        );
     }
 
     #[test]
