@@ -151,9 +151,19 @@ pub struct LeastLoadPolicy {
     tie_rng: Option<Mutex<StdRng>>,
 }
 
+struct Scratch {
+    candidates: Vec<Candidate>,
+    scores: Vec<f64>,
+}
+
 thread_local! {
     /// Per thread rather than under the tally's guard, so a decision scores with no guard held.
-    static CANDIDATES: RefCell<Vec<Candidate>> = const { RefCell::new(Vec::new()) };
+    static CANDIDATES: RefCell<Scratch> = const {
+        RefCell::new(Scratch {
+            candidates: Vec::new(),
+            scores: Vec::new(),
+        })
+    };
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -181,12 +191,12 @@ fn credit_released(
     tally: &mut FxHashMap<String, SincePollDispatch>,
     url: &str,
     sampled_at: Option<Instant>,
-) -> (u64, u64, bool) {
-    tally.get_mut(url).map_or((0, 0, false), |dispatch| {
+) -> (u64, u64) {
+    tally.get_mut(url).map_or((0, 0), |dispatch| {
         if let Some(sampled_at) = sampled_at {
             dispatch.release_through(sampled_at);
         }
-        (dispatch.tokens, dispatch.requests, false)
+        (dispatch.tokens, dispatch.requests)
     })
 }
 
@@ -233,6 +243,12 @@ struct ResidentInputs {
     request_tokens: f64,
     fleet_has_resident: bool,
     peer_baseline: f64,
+}
+
+#[derive(Clone, Copy)]
+enum ScoredInputs {
+    ExpectedWait(ScoreInputs),
+    ResidentWork(ResidentInputs),
 }
 
 /// An engine never clears `gen_throughput`, so an idle rank reports a residual or nothing; a rank
@@ -310,37 +326,36 @@ impl LeastLoadPolicy {
         feed.as_ref().map(|rx| rx.borrow().clone())
     }
 
-    fn resolve(
+    /// Inlined into `Self::decide` so the 128-byte `Candidate` initializes in place without a
+    /// stack-to-vector store-forwarding stall.
+    #[inline(always)]
+    fn resolve_report(
         &self,
         idx: usize,
         worker: &Arc<dyn Worker>,
         snapshot: Option<&LoadSnapshot>,
-        read_credit: &mut impl FnMut(&str, Option<Instant>) -> (u64, u64, bool),
         expected_wait: bool,
+        now: &mut Option<Instant>,
     ) -> Candidate {
-        let url = worker.url();
         let report = snapshot.and_then(|snapshot| snapshot.live_report_with_decode_slot(worker));
         let sampled_at = report.map(|(_, sampled_at, _)| sampled_at);
         let decode_slot = report.and_then(|(_, _, slot)| slot);
-        let (since_poll_tokens, since_poll_requests, release) = read_credit(url, sampled_at);
         Candidate {
             idx,
             // A report without a reading keeps its sample instant: the dispatches made at or before
             // it are the engine's by then.
             report: report.and_then(|(load, sampled_at, _)| {
-                self.report_facts(worker, load, expected_wait, sampled_at)
+                self.report_facts_at(worker, load, expected_wait, sampled_at, now)
             }),
             decode_slot,
-            since_poll_tokens,
-            since_poll_requests,
+            since_poll_tokens: 0,
+            since_poll_requests: 0,
             sampled_at,
-            release,
+            release: false,
         }
     }
 
-    /// Inlined into `Self::resolve` explicitly: left to the inliner it stays a call and the copy of
-    /// its result stalls on store forwarding.
-    #[inline(always)]
+    #[cfg(test)]
     fn report_facts(
         &self,
         worker: &Arc<dyn Worker>,
@@ -348,13 +363,27 @@ impl LeastLoadPolicy {
         expected_wait: bool,
         sampled_at: Instant,
     ) -> Option<ReportFacts> {
+        self.report_facts_at(worker, load, expected_wait, sampled_at, &mut None)
+    }
+
+    /// Inlined into `Self::resolve_report` explicitly: left to the inliner it stays a call and the
+    /// copy of its result stalls on store forwarding.
+    #[inline(always)]
+    fn report_facts_at(
+        &self,
+        worker: &Arc<dyn Worker>,
+        load: &WorkerLoadResponse,
+        expected_wait: bool,
+        sampled_at: Instant,
+        now: &mut Option<Instant>,
+    ) -> Option<ReportFacts> {
         let role = worker.worker_type();
         let facts = ReportFacts {
             queued_tokens: self.queued_tokens(load),
             running_estimated_tokens: if !expected_wait {
                 0.0
             } else if role == &WorkerType::Prefill {
-                self.running_estimated_tokens(load, sampled_at, Instant::now())?
+                self.running_estimated_tokens_at(load, sampled_at, now)?
             } else {
                 load.loads
                     .iter()
@@ -384,15 +413,23 @@ impl LeastLoadPolicy {
     fn resolve_for_test(&self, workers: &[Arc<dyn Worker>], indices: &[usize]) -> Vec<Candidate> {
         let snapshot = self.snapshot();
         let snapshot = snapshot.as_deref();
+        let mut now = None;
+        let mut resolved: Vec<Candidate> = indices
+            .iter()
+            .map(|&idx| self.resolve_report(idx, &workers[idx], snapshot, true, &mut now))
+            .collect();
         let tally = self
             .tally
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut read_credit = |url: &str, sampled_at| credit_read(&tally, url, sampled_at);
-        indices
-            .iter()
-            .map(|&idx| self.resolve(idx, &workers[idx], snapshot, &mut read_credit, true))
-            .collect()
+        for candidate in &mut resolved {
+            let (tokens, requests, release) =
+                credit_read(&tally, workers[candidate.idx].url(), candidate.sampled_at);
+            candidate.since_poll_tokens = tokens;
+            candidate.since_poll_requests = requests;
+            candidate.release = release;
+        }
+        resolved
     }
 
     #[cfg(test)]
@@ -512,7 +549,18 @@ impl LeastLoadPolicy {
         }
     }
 
+    #[cfg(test)]
     fn score_inputs(&self, workers: &[Arc<dyn Worker>], candidates: &[Candidate]) -> ScoreInputs {
+        let mut scores = Vec::new();
+        self.score_inputs_caching(workers, candidates, &mut scores)
+    }
+
+    fn score_inputs_caching(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        candidates: &[Candidate],
+        scores: &mut Vec<f64>,
+    ) -> ScoreInputs {
         let (mut tp_sum, mut tp_count) = (0.0, 0u32);
         let mut reporting = 0;
         let mut use_kv = true;
@@ -551,11 +599,19 @@ impl LeastLoadPolicy {
             peer_baseline: 0.0,
         };
         if reporting < candidates.len() {
-            let best_known = candidates
-                .iter()
-                .filter(|candidate| candidate.report.is_some())
-                .map(|candidate| self.score(&workers[candidate.idx], candidate, &inputs))
-                .fold(f64::INFINITY, f64::min);
+            let mut best_known = f64::INFINITY;
+            if reporting > 0 {
+                scores.reserve(candidates.len());
+                for candidate in candidates {
+                    if candidate.report.is_some() {
+                        let s = self.score(&workers[candidate.idx], candidate, &inputs);
+                        scores.push(s);
+                        best_known = best_known.min(s);
+                    } else {
+                        scores.push(f64::NAN);
+                    }
+                }
+            }
             // Nobody reports: the dark-fleet arm scores by live in-flight and
             // never reads the baseline; keep it neutral rather than infinite.
             if best_known.is_finite() {
@@ -607,21 +663,27 @@ impl LeastLoadPolicy {
         workers: &[Arc<dyn Worker>],
         candidates: &[Candidate],
         request_tokens: u64,
+        scores: &mut Vec<f64>,
     ) -> ResidentInputs {
         let mut inputs = ResidentInputs {
             request_tokens: request_tokens as f64,
             fleet_has_resident: false,
             peer_baseline: 0.0,
         };
-        let best_known = candidates
-            .iter()
-            .filter(|candidate| {
-                candidate
-                    .report
-                    .is_some_and(|report| report.resident_tokens.is_some())
-            })
-            .map(|candidate| self.resident_score(&workers[candidate.idx], candidate, &inputs))
-            .fold(f64::INFINITY, f64::min);
+        let mut best_known = f64::INFINITY;
+        scores.reserve(candidates.len());
+        for candidate in candidates {
+            if candidate
+                .report
+                .is_some_and(|report| report.resident_tokens.is_some())
+            {
+                let s = self.resident_score(&workers[candidate.idx], candidate, &inputs);
+                scores.push(s);
+                best_known = best_known.min(s);
+            } else {
+                scores.push(f64::NAN);
+            }
+        }
         if best_known.is_finite() {
             inputs.fleet_has_resident = true;
             inputs.peer_baseline = best_known;
@@ -639,12 +701,22 @@ impl LeastLoadPolicy {
         load.total_waiting_reqs().max(0) as f64 * self.mean_prefill_tokens as f64
     }
 
-    /// A partial or invalid estimate makes the report unreadable.
+    #[cfg(test)]
     fn running_estimated_tokens(
         &self,
         load: &WorkerLoadResponse,
         sampled_at: Instant,
         now: Instant,
+    ) -> Option<f64> {
+        self.running_estimated_tokens_at(load, sampled_at, &mut Some(now))
+    }
+
+    /// A partial or invalid estimate makes the report unreadable.
+    fn running_estimated_tokens_at(
+        &self,
+        load: &WorkerLoadResponse,
+        sampled_at: Instant,
+        now: &mut Option<Instant>,
     ) -> Option<f64> {
         load.loads.iter().try_fold(0., |sum, rank| {
             let work = match (
@@ -661,6 +733,7 @@ impl LeastLoadPolicy {
                         && rate >= 0.
                         && (work == 0. || rate > 0.) =>
                 {
+                    let now = *now.get_or_insert_with(Instant::now);
                     let age = now.saturating_duration_since(rank.sampled_at.unwrap_or(sampled_at));
                     (work - rate * age.as_secs_f64()).max(0.)
                 }
@@ -751,62 +824,77 @@ impl LeastLoadPolicy {
         policy: &'static str,
         objective: Objective,
         credit: Option<&dyn Fn(usize) -> u64>,
-        resolved: &mut Vec<Candidate>,
+        scratch: &mut Scratch,
     ) -> Option<usize> {
+        if candidates.is_empty() {
+            return None;
+        }
+        let Scratch {
+            candidates: resolved,
+            scores,
+        } = scratch;
         let snapshot = self.snapshot();
         let snapshot = snapshot.as_deref();
+        let expected_wait = matches!(objective, Objective::ExpectedWait);
+        let mut now = None;
+        resolved.clear();
+        resolved.extend(candidates.iter().map(|&idx| {
+            self.resolve_report(idx, &workers[idx], snapshot, expected_wait, &mut now)
+        }));
 
-        let mut held = (candidates.len() <= HELD_GUARD_CANDIDATES).then(|| {
+        let mut held = (resolved.len() <= HELD_GUARD_CANDIDATES).then(|| {
             self.tally
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
         });
-        let expected_wait = matches!(objective, Objective::ExpectedWait);
-        resolved.clear();
         match held.as_deref_mut() {
             Some(tally) => {
-                let mut read_credit =
-                    |url: &str, sampled_at| credit_released(tally, url, sampled_at);
-                resolved.extend(candidates.iter().map(|&idx| {
-                    self.resolve(
-                        idx,
-                        &workers[idx],
-                        snapshot,
-                        &mut read_credit,
-                        expected_wait,
-                    )
-                }));
+                for (candidate, &idx) in resolved.iter_mut().zip(candidates) {
+                    let (tokens, requests) =
+                        credit_released(tally, workers[idx].url(), candidate.sampled_at);
+                    candidate.since_poll_tokens = tokens;
+                    candidate.since_poll_requests = requests;
+                }
             }
             None => {
                 let tally = self
                     .tally
                     .read()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let mut read_credit = |url: &str, sampled_at| credit_read(&tally, url, sampled_at);
-                resolved.extend(candidates.iter().map(|&idx| {
-                    self.resolve(
-                        idx,
-                        &workers[idx],
-                        snapshot,
-                        &mut read_credit,
-                        expected_wait,
-                    )
-                }));
+                for (candidate, &idx) in resolved.iter_mut().zip(candidates) {
+                    let (tokens, requests, release) =
+                        credit_read(&tally, workers[idx].url(), candidate.sampled_at);
+                    candidate.since_poll_tokens = tokens;
+                    candidate.since_poll_requests = requests;
+                    candidate.release = release;
+                }
             }
         }
 
-        let (first, rest) = resolved.split_first()?;
-
-        let inputs = self.score_inputs(workers, resolved);
-        let resident = match objective {
-            Objective::ExpectedWait => None,
-            Objective::ResidentWork { request_tokens } => {
-                Some(self.resident_inputs(workers, resolved, request_tokens))
+        scores.clear();
+        let scored = match objective {
+            Objective::ExpectedWait => {
+                ScoredInputs::ExpectedWait(self.score_inputs_caching(workers, resolved, scores))
             }
+            Objective::ResidentWork { request_tokens } => ScoredInputs::ResidentWork(
+                self.resident_inputs(workers, resolved, request_tokens, scores),
+            ),
         };
-        let score_of = |candidate: &Candidate| match &resident {
-            Some(resident) => self.resident_score(&workers[candidate.idx], candidate, resident),
-            None => self.score(&workers[candidate.idx], candidate, &inputs),
+        let (first, rest) = resolved.split_first()?;
+        let score_of = |pos: usize, candidate: &Candidate| {
+            if let Some(&s) = scores.get(pos) {
+                if !s.is_nan() {
+                    return s;
+                }
+            }
+            match &scored {
+                ScoredInputs::ResidentWork(resident) => {
+                    self.resident_score(&workers[candidate.idx], candidate, resident)
+                }
+                ScoredInputs::ExpectedWait(inputs) => {
+                    self.score(&workers[candidate.idx], candidate, inputs)
+                }
+            }
         };
 
         // Every score here must be a number: a comparison with a NaN is false both ways, so a NaN
@@ -815,7 +903,7 @@ impl LeastLoadPolicy {
             if cache_trace::enabled() {
                 let worker = &workers[candidate.idx];
                 let report = candidate.report;
-                if let Some(resident) = &resident {
+                if let ScoredInputs::ResidentWork(resident) = &scored {
                     cache_trace::score(serde_json::json!({
                         "source": "resident_work", "worker": worker.redacted_url(), "score": score,
                         "score_unit": if resident.fleet_has_resident { "tokens" } else { "requests" },
@@ -834,6 +922,9 @@ impl LeastLoadPolicy {
                     }));
                     return;
                 }
+                let ScoredInputs::ExpectedWait(inputs) = &scored else {
+                    return;
+                };
                 cache_trace::score(serde_json::json!({
                     "source": "expected_wait", "worker": worker.redacted_url(), "score": score,
                     "score_unit": if inputs.fleet_has_loads { "seconds" } else { "requests" },
@@ -858,11 +949,11 @@ impl LeastLoadPolicy {
             }
         };
         let mut best = first;
-        let mut best_score = score_of(best);
+        let mut best_score = score_of(0, best);
         observe_score(best, best_score);
         let mut tied = 1u32;
-        for candidate in rest {
-            let s = score_of(candidate);
+        for (offset, candidate) in rest.iter().enumerate() {
+            let s = score_of(offset + 1, candidate);
             observe_score(candidate, s);
             if s < best_score - TIE_EPSILON_SECS {
                 best = candidate;
@@ -978,6 +1069,8 @@ impl Default for LeastLoadPolicy {
 
 #[cfg(test)]
 mod tests {
+    mod fast_path;
+
     use std::{collections::HashMap, time::Duration};
 
     use openai_protocol::worker::SchedulerLoadSnapshot;
