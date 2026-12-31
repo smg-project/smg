@@ -1,4 +1,4 @@
-use std::{borrow::Cow, future::Future, sync::Arc};
+use std::{borrow::Cow, fmt, future::Future, sync::Arc};
 
 use axum::response::Response;
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
@@ -10,6 +10,7 @@ use openai_protocol::{
         ResponseStatus, ResponseTool, ResponseUsage, ResponsesRequest, ResponsesResponse,
     },
 };
+use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{json, to_value, Value};
 use smg_data_connector::{
     ConversationItemStorage, ConversationStorage, RequestContext as StorageRequestContext,
@@ -43,12 +44,101 @@ pub(crate) fn generation_failure_error(finish_reason: Option<&str>) -> Option<Va
     })
 }
 
+const RAW_VALUE_SENTINEL: &str = "$serde_json::private::RawValue";
+
+struct KeyCheck(bool);
+
+impl<'de> Deserialize<'de> for KeyCheck {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct KeyVisitor;
+
+        impl Visitor<'_> for KeyVisitor {
+            type Value = KeyCheck;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON object key")
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<KeyCheck, E> {
+                Ok(KeyCheck(v == RAW_VALUE_SENTINEL))
+            }
+        }
+
+        deserializer.deserialize_identifier(KeyVisitor)
+    }
+}
+
+struct ValidJson;
+
+impl<'de> Deserialize<'de> for ValidJson {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct JsonValidator;
+
+        impl<'de> Visitor<'de> for JsonValidator {
+            type Value = ValidJson;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("any valid JSON value")
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<ValidJson, E> {
+                Ok(ValidJson)
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<ValidJson, E> {
+                Ok(ValidJson)
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<ValidJson, E> {
+                Ok(ValidJson)
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<ValidJson, E> {
+                Ok(ValidJson)
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<ValidJson, E> {
+                Ok(ValidJson)
+            }
+
+            fn visit_unit<E>(self) -> Result<ValidJson, E> {
+                Ok(ValidJson)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<ValidJson, A::Error> {
+                while seq.next_element::<ValidJson>()?.is_some() {}
+                Ok(ValidJson)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<ValidJson, A::Error> {
+                let mut first = true;
+                while let Some(KeyCheck(is_raw_sentinel)) = map.next_key()? {
+                    if first && is_raw_sentinel {
+                        let raw: String = map.next_value()?;
+                        return serde_json::from_str::<ValidJson>(&raw).map_err(de::Error::custom);
+                    }
+                    first = false;
+                    map.next_value::<ValidJson>()?;
+                }
+                Ok(ValidJson)
+            }
+        }
+
+        deserializer.deserialize_any(JsonValidator)
+    }
+}
+
+/// Validates JSON with exact `serde_json::Value` acceptance semantics without materializing a DOM.
+pub(crate) fn is_valid_json(input: &str) -> bool {
+    serde_json::from_str::<ValidJson>(input).is_ok()
+}
+
 /// A call whose arguments are no JSON value is `incomplete` whatever the finish, since a client
 /// must not run it as a whole call; a failed or cancelled generation stays `in_progress`.
 pub(crate) fn function_call_status(finish_reason: Option<&str>, arguments: &str) -> &'static str {
     match finish_reason {
         Some("failed" | "error" | "cancelled") => "in_progress",
-        _ if serde_json::from_str::<Value>(arguments).is_err() => "incomplete",
+        _ if !is_valid_json(arguments) => "incomplete",
         _ => "completed",
     }
 }
@@ -426,7 +516,7 @@ pub(crate) struct NotStored {
 }
 
 impl NotStored {
-    fn new(retryable: bool, error: impl std::fmt::Display) -> Self {
+    fn new(retryable: bool, error: impl fmt::Display) -> Self {
         Self {
             retryable,
             message: format!("The response was not stored: {error}"),
@@ -722,3 +812,7 @@ pub(crate) fn exact_sampling_numbers(raw: &mut Value, response: &ResponsesRespon
 #[cfg(test)]
 #[path = "../../../../../tests/unit/routers/grpc/common/responses/utils/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/common/responses/utils/json_validation_tests.rs"]
+mod json_validation_tests;
