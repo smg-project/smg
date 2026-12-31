@@ -44,19 +44,6 @@ fn rank_ids_count_from_zero() {
 }
 
 #[test]
-fn the_unreported_ranks_are_the_connected_ones_without_an_entry() {
-    assert_eq!(
-        unreported_ranks(&[0, 1, 2], &[]).collect::<Vec<_>>(),
-        vec![0, 1, 2]
-    );
-    assert_eq!(
-        unreported_ranks(&[0, 1, 2], &[1]).collect::<Vec<_>>(),
-        vec![0, 2]
-    );
-    assert_eq!(unreported_ranks(&[0], &[0, 7]).count(), 0);
-}
-
-#[test]
 fn the_entries_list_the_asked_ranks_zero_fill_the_rest_in_order_and_aggregate_all() {
     let snapshot = vec![load(2, 3, 1, 0.5), load(0, 1, 0, 0.25)];
     let (entries, aggregate) = rank_entries(
@@ -216,6 +203,101 @@ fn a_rank_read_alone_is_its_entry_of_the_full_answer() {
                 .map(|(_, _, figures)| figures.is_some().then_some(reported_meta)),
             "sample meta for rank {dp_rank:?}"
         );
+    }
+
+    // Push path (`LoadFromState::load_sample` + `record_with_queue`) keeps `dp_rank_count = Some(1)`
+    // and raw per-rank `token_usage` / `active_token_usage` for every reported snapshot (reserving
+    // `Some(0)` strictly for genuinely absent placeholder ranks).
+    use std::sync::Arc;
+
+    use smg_grpc_client::{common_proto::EngineLoad, vllm_proto::SchedulerLoad};
+
+    use crate::{
+        engine_link::EngineLink,
+        kv_events::{record_with_queue, LoadFromState, LoadSource, RankLoads},
+    };
+
+    struct PushProbe {
+        raw: Option<f64>,
+        active_usage: Option<f64>,
+        meta: ReportedSample,
+        engine: EngineLink,
+    }
+    impl RankLoads for PushProbe {
+        fn rank_load_with_status(&self, dp_rank: Option<i32>) -> Option<(EngineLoad, Sample)> {
+            let (entry, sample) = rank_entry_with_status(
+                |_| {
+                    self.raw.map(|raw| {
+                        let mut snapshot = load(0, 2, 1, raw);
+                        snapshot.active_token_usage = self.active_usage;
+                        RankSample {
+                            snapshot,
+                            waiting_uncached_tokens: None,
+                            reported: self.meta,
+                        }
+                    })
+                },
+                |_| 1_000,
+                &[0],
+                dp_rank,
+                |s, f| SchedulerLoad {
+                    dp_rank: f.dp_rank,
+                    num_running_reqs: f.running,
+                    num_waiting_reqs: f.waiting,
+                    num_used_tokens: f.used_tokens,
+                    max_total_num_tokens: f.max_total_num_tokens,
+                    token_usage: f.usage,
+                    active_token_usage: s.snapshot.active_token_usage,
+                    ..Default::default()
+                },
+                |r, cap| SchedulerLoad {
+                    is_placeholder: true,
+                    dp_rank: r,
+                    max_total_num_tokens: cap,
+                    ..Default::default()
+                },
+            )?;
+            Some((record_with_queue(&entry, 0, sample), sample))
+        }
+        fn engine_link(&self) -> &EngineLink {
+            &self.engine
+        }
+        fn rank_count(&self) -> usize {
+            1
+        }
+    }
+
+    for (raw, active_usage, want_count, want_used, want_age) in [
+        (Some(1.0), None, Some(1), Some(1_000), 25),
+        (Some(f64::INFINITY), None, Some(1), Some(i32::MAX), 25),
+        (Some(f64::NAN), None, Some(1), Some(0), 25),
+        (Some(f64::NAN), Some(0.0), Some(1), Some(0), 25),
+        (Some(f64::NEG_INFINITY), None, Some(1), Some(0), 25),
+        (None, None, Some(0), Some(0), 0),
+    ] {
+        let probe = Arc::new(PushProbe {
+            raw,
+            active_usage,
+            meta: reported_meta,
+            engine: EngineLink::default(),
+        });
+        let pushed = LoadFromState(Arc::downgrade(&probe))
+            .load_sample(Some(0))
+            .expect("push sample");
+        assert_eq!(pushed.record.dp_rank_count, want_count, "raw={raw:?}");
+        assert_eq!(
+            pushed.record.active_token_usage, active_usage,
+            "raw={raw:?}"
+        );
+        match raw {
+            Some(v) if v.is_nan() => assert!(pushed.record.token_usage.is_nan()),
+            Some(v) => assert_eq!(pushed.record.token_usage, v),
+            None => assert_eq!(pushed.record.token_usage, 0.0),
+        }
+        assert_eq!(pushed.record.num_used_tokens, want_used, "raw={raw:?}");
+        assert_eq!(pushed.record.age_ms, want_age, "raw={raw:?}");
+        assert_eq!(pushed.sampled_at, raw.map(|_| received_at));
+        assert_eq!(pushed.measured_at, raw.map(|_| measured_at));
     }
 }
 

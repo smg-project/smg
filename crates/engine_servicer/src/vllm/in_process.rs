@@ -467,7 +467,7 @@ impl VllmInProcessServicer {
     /// to the drain grace, or until `incoming` ends (stopping at once with no grace). Stop drops
     /// `incoming` first, cuts open connections after grace, awaits state and IPC release (5 s cap
     /// before `StopTimeout`), and re-raises a connect-task panic. Refuses a supplied relay that is
-    /// already started or already has a load source (such as one served before).
+    /// already started or already has a load source (for example via `bind_load_source`).
     pub async fn serve_with_incoming_shutdown<I, IO, IE, F>(
         self,
         incoming: I,

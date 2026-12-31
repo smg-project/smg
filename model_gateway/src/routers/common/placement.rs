@@ -986,20 +986,28 @@ fn single_over_by_engine<'k, const COUNTED: bool>(
 }
 
 /// Asks `engine` for a request's copy: it writes none of the series of the live placements.
+/// `None` routes over `RoutingPool::HttpRegular`; `Some(wire)` routes over
+/// `RoutingPool::GrpcPipelineRegular` and filters only on `(wire.runtime, wire.connection)`: a
+/// caller whose wire sets `requires_media_refs` must pass the media-ref filter in
+/// `inputs.candidate_filter`.
 pub(crate) fn with_copy_request<R>(
     engine: &'static InProcess,
     list: &ModelWorkerSnapshot,
     policies: &PolicyRegistry,
-    model_id: &str,
+    (model_id, wire): (&str, Option<WireConstraint>),
     inputs: &PlacementInputs<'_>,
     stated: Stated,
     ask: impl FnOnce(&PlaceRequest<'_>) -> R,
 ) -> R {
-    let pool = RoutingPool::HttpRegular;
+    let pool = if wire.is_some() {
+        RoutingPool::GrpcPipelineRegular
+    } else {
+        RoutingPool::HttpRegular
+    };
     let ring = ModelRing::of(engine, policies, model_id, list, &[Phase::Single]);
     let (ring, ask) = (ring.lent(), |request: &mut PlaceRequest<'_>| ask(request));
     with_single_request::<false, _>(
-        engine, model_id, list, pool, ring, None, inputs, stated, ask, no_id,
+        engine, model_id, list, pool, ring, wire, inputs, stated, ask, no_id,
     )
 }
 

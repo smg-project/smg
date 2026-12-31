@@ -13,7 +13,7 @@ use std::{
     ops::{Deref, DerefMut, RangeInclusive},
     pin::{pin, Pin},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock, PoisonError, Weak,
     },
     task::Poll,
@@ -40,7 +40,7 @@ pub(crate) use crate::load_report::Sample;
 use crate::{
     engine_link::EngineLink,
     kv_history::{EncodedBatch, History, Window},
-    kv_state::{LiveState, RankCut, SnapshotChunks, SnapshotCopy},
+    kv_state::{LiveState, RankCut, SnapshotChunks, SnapshotCopy, StateCounts},
     kv_wire::{
         is_owned_clear, is_residency_agent_event, is_unowned_clear, low64_big_endian,
         Counts as WireCounts, Normalizer, WireBatch,
@@ -1179,6 +1179,7 @@ struct CachePadded<T>(T);
 
 struct RankRecord {
     history: History,
+    state: LiveState,
     cursor: Option<u64>,
     /// The first sequence relayed in this incarnation: the relay holds
     /// nothing from before it, which is how a relay that started (or
@@ -1263,7 +1264,6 @@ fn next_incarnation(previous: u64) -> u64 {
 
 #[derive(Default)]
 struct GlobalState {
-    state: LiveState,
     /// Counts the publishers' restarts; a rank's sequences compare within one.
     generation: u64,
     /// Non-zero publisher incarnation stamped on batches; changes on relay start or restart.
@@ -1279,6 +1279,7 @@ struct RelayCore {
     global: CachePadded<parking_lot::Mutex<GlobalState>>,
     ranks: Box<[CachePadded<parking_lot::Mutex<RankRecord>>]>,
     event_id: CachePadded<AtomicU64>,
+    active_subscribers: CachePadded<AtomicUsize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1318,6 +1319,7 @@ impl RankRecord {
     fn new(history_batches: usize, history_bytes: usize) -> Self {
         Self {
             history: History::new(history_batches, history_bytes),
+            state: LiveState::new(),
             cursor: None,
             started_at: None,
             unknown_before: 0,
@@ -1407,7 +1409,28 @@ impl RelayCore {
             })),
             ranks: (0..ranks).map(make).collect(),
             event_id: CachePadded(AtomicU64::new(0)),
+            active_subscribers: CachePadded(AtomicUsize::new(0)),
         }
+    }
+
+    fn has_subscribers(&self) -> bool {
+        self.active_subscribers.0.load(Ordering::Acquire) > 0
+    }
+
+    fn add_subscriber(&self) {
+        self.active_subscribers.0.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn remove_subscriber(&self) {
+        self.active_subscribers.0.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    #[cfg(test)]
+    fn copies_in_flight(&self) -> usize {
+        self.ranks
+            .iter()
+            .map(|rank| rank.0.lock().state.copies_in_flight())
+            .sum()
     }
 
     fn global(&self) -> MutexGuard<'_, GlobalState> {
@@ -1446,7 +1469,7 @@ impl RelayCore {
         record.started_at = None;
         record.unknown_before = 0;
         record.replayed_ahead = None;
-        global.state.clear_rank(dp_rank);
+        record.state.clear_rank(dp_rank);
         record.counts.publisher_restarts += 1;
         generation
     }
@@ -1482,10 +1505,12 @@ impl RelayCore {
         if !tracing::enabled!(tracing::Level::INFO) {
             return;
         }
-        let (live_blocks, live_entries) = {
-            let g = self.global();
-            (g.state.blocks(), g.state.entries())
-        };
+        let (mut live_blocks, mut live_entries) = (0u64, 0usize);
+        for rank in &self.ranks {
+            let record = rank.0.lock();
+            live_blocks += record.state.blocks();
+            live_entries += record.state.entries();
+        }
         info!(
             endpoint = %label,
             counts = ?self.counts(),
@@ -1494,6 +1519,24 @@ impl RelayCore {
             live_entries,
             "KV event relay summary"
         );
+    }
+}
+
+/// Counts live subscribers so publishers can skip live fan-out while nobody subscribes. Acquired
+/// under [`RelayCore::lock_all`] alongside `live.subscribe()`, so the rank mutex handoff orders
+/// the increment ahead of every later publish on that rank.
+struct SubscriberGuard(Arc<RelayCore>);
+
+impl SubscriberGuard {
+    fn acquire(shared: Arc<RelayCore>) -> Self {
+        shared.add_subscriber();
+        Self(shared)
+    }
+}
+
+impl Drop for SubscriberGuard {
+    fn drop(&mut self) {
+        self.0.remove_subscriber();
     }
 }
 
@@ -1515,7 +1558,7 @@ impl GlobalState {
         record.counts.gap_batches_lost = record.counts.gap_batches_lost.saturating_add(lost);
         let cleared = lost > GAP_CLEAR_THRESHOLD;
         if cleared {
-            self.state.clear_rank(dp_rank);
+            record.state.clear_rank(dp_rank);
         }
         self.snapshot_build = Weak::new();
         cleared
@@ -1542,6 +1585,32 @@ impl DerefMut for AllRanks<'_> {
 }
 
 impl AllRanks<'_> {
+    fn begin_snapshots(&mut self) -> Vec<(usize, SnapshotCopy)> {
+        self.ranks
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(index, record)| {
+                (record.state.entries() > 0).then(|| (index, record.state.begin_snapshot()))
+            })
+            .collect()
+    }
+
+    fn live_blocks(&self) -> u64 {
+        self.ranks.iter().map(|record| record.state.blocks()).sum()
+    }
+
+    fn live_entries(&self) -> usize {
+        self.ranks.iter().map(|record| record.state.entries()).sum()
+    }
+
+    fn state_counts(&self) -> StateCounts {
+        let mut total = StateCounts::default();
+        for record in &self.ranks {
+            record.state.add_counts(&mut total);
+        }
+        total
+    }
+
     fn total_counts(&self) -> RelayCounts {
         let mut total = self.global.counts.clone();
         for record in &self.ranks {
@@ -1667,7 +1736,9 @@ impl LoadSourceSlot {
     }
 
     fn installed_at(&self) -> Option<tokio::time::Instant> {
-        self.source.get().map(|(_, at)| *at)
+        self.source
+            .get()
+            .map(|(_, at)| (*at).min(tokio::time::Instant::now()))
     }
 
     fn subscribe(&self) -> watch::Receiver<()> {
@@ -1758,6 +1829,13 @@ struct RelayTasks {
     ever_claimed: bool,
 }
 
+#[cfg(test)]
+impl RelayTasks {
+    pub(super) fn push(&mut self, handle: tokio::task::JoinHandle<()>) {
+        self.handles.push(handle);
+    }
+}
+
 #[cfg(any(test, feature = "test-util"))]
 fn spawn_reader<F>(rt: Option<&tokio::runtime::Handle>, fut: F) -> tokio::task::JoinHandle<()>
 where
@@ -1810,9 +1888,9 @@ impl Drop for KvEventRelay {
             window = shared.window(),
             holes = shared.holes(),
             bytes = shared.bytes(),
-            live_blocks = shared.state.blocks(),
-            live_entries = shared.state.entries(),
-            state = ?shared.state.counts(),
+            live_blocks = shared.live_blocks(),
+            live_entries = shared.live_entries(),
+            state = ?shared.state_counts(),
             "KV event relay closed"
         );
     }
@@ -1961,12 +2039,15 @@ impl KvEventRelay {
 
     #[cfg(test)]
     pub(crate) fn live_ranks(&self) -> usize {
-        self.shared.global().state.ranks()
+        self.shared
+            .ranks
+            .iter()
+            .map(|rank| rank.0.lock().state.ranks())
+            .sum()
     }
 
     #[cfg(test)]
     fn preload(&self, batches: impl IntoIterator<Item = common::KvEventBatch>) {
-        let mut global = self.shared.global();
         for batch in batches {
             let sequence = batch.sequence_number;
             let index = self
@@ -1984,7 +2065,7 @@ impl KvEventRelay {
             if clears_rank(&batch) {
                 record.unknown_before = 0;
             }
-            global.state.apply(&batch);
+            record.state.apply(&batch);
             record.counts.relayed += 1;
         }
     }
@@ -2063,6 +2144,7 @@ impl KvEventRelay {
             if global.failed.is_some() {
                 return;
             }
+            // Before the spawns below: a reader on another worker can count itself mid-loop.
             global.subscribed = 0;
         }
         tasks.handles.clear();
@@ -2140,7 +2222,7 @@ impl KvEventRelay {
         let label = self.config.label();
         // Declared before the lock's guard, so dropped after it.
         let mut rejected_build = None;
-        let (rx, generation, incarnation, serve) = {
+        let (rx, subscriber_guard, generation, incarnation, serve) = {
             let mut shared = self.shared.lock_all();
             if let Some(error) = &shared.failed {
                 return Err(relay_down(label, error));
@@ -2203,7 +2285,7 @@ impl KvEventRelay {
                                 })
                                 .collect();
                             // Only the cut here: the copy runs in steps on the blocking pool.
-                            let copy = shared.state.begin_snapshot();
+                            let copies = shared.begin_snapshots();
                             shared.counts.snapshots_built += 1;
                             let (done, built) = watch::channel(None);
                             let build = Arc::new(SnapshotBuild {
@@ -2215,7 +2297,7 @@ impl KvEventRelay {
                             shared.snapshot_build = Arc::downgrade(&build);
                             let pending = PendingCopy {
                                 shared: Arc::clone(&self.shared),
-                                copy: Some(copy),
+                                copies,
                                 build: Arc::downgrade(&build),
                                 done,
                                 endpoint: label.to_string(),
@@ -2304,7 +2386,8 @@ impl KvEventRelay {
                     }
                 }
             };
-            (rx, generation, incarnation, serve)
+            let subscriber_guard = SubscriberGuard::acquire(Arc::clone(&self.shared));
+            (rx, subscriber_guard, generation, incarnation, serve)
         };
         let (replay, sent, snapshot) = match serve {
             Serve::History { batches, last_sent } => {
@@ -2381,9 +2464,16 @@ impl KvEventRelay {
             yield_before_next: false,
             has_unstamped_buffered: false,
         };
+        // Tuple order drops `subscriber` (and its `rx`) before `subscriber_guard` decrements
+        // `active_subscribers`.
         Ok(Box::pin(stream::unfold(
-            subscriber,
-            |mut subscriber| async move { subscriber.next().await.map(|item| (item, subscriber)) },
+            (subscriber, subscriber_guard),
+            |(mut subscriber, guard)| async move {
+                subscriber
+                    .next()
+                    .await
+                    .map(|item| (item, (subscriber, guard)))
+            },
         )))
     }
 
@@ -2441,7 +2531,7 @@ type Built = Result<Arc<SnapshotChunks>, String>;
 
 struct PendingCopy {
     shared: Arc<RelayCore>,
-    copy: Option<SnapshotCopy>,
+    copies: Vec<(usize, SnapshotCopy)>,
     build: Weak<SnapshotBuild>,
     done: watch::Sender<Option<Built>>,
     endpoint: String,
@@ -2452,9 +2542,9 @@ struct PendingCopy {
 
 impl Drop for PendingCopy {
     fn drop(&mut self) {
-        if let Some(copy) = self.copy.take() {
+        for (index, copy) in self.copies.drain(..) {
             // Dropped after the lock is released.
-            let retired = self.shared.global().state.abandon_snapshot(&copy);
+            let retired = self.shared.rank(index).state.abandon_snapshot(&copy);
             drop(retired);
         }
     }
@@ -2493,15 +2583,10 @@ impl PendingCopy {
         }
         let started = Instant::now();
         let (mut steps, mut longest_hold) = (0u64, Duration::ZERO);
-        loop {
-            let copy = self.copy.as_mut()?;
-            let mut shared = self.shared.global();
+        let mut snapshot = LiveState::new().snapshot();
+        while let Some(&(rank_index, _)) = self.copies.first() {
             if self.build.strong_count() == 0 {
-                let retired = shared.state.abandon_snapshot(copy);
-                shared.counts.snapshots_abandoned += 1;
-                drop(shared);
-                drop(retired);
-                self.copy = None;
+                self.shared.global().counts.snapshots_abandoned += 1;
                 info!(
                     endpoint = %self.endpoint,
                     steps,
@@ -2510,19 +2595,27 @@ impl PendingCopy {
                 );
                 return None;
             }
+            let copy = &mut self.copies[0].1;
+            let mut record = self.shared.rank(rank_index);
             let hold = Instant::now();
-            let (complete, retired) = shared.state.copy_snapshot(copy, SNAPSHOT_COPY_STEP);
+            let (complete, retired) = record.state.copy_snapshot(copy, SNAPSHOT_COPY_STEP);
             longest_hold = longest_hold.max(hold.elapsed());
             // A waiting publisher task or subscribe call takes the lock
             // before the next step; what the step retired is dropped after.
-            MutexGuard::unlock_fair(shared);
+            MutexGuard::unlock_fair(record);
             drop(retired);
             steps += 1;
             if complete {
-                break;
+                let partial = self.copies.remove(0).1.finish();
+                snapshot.blocks += partial.blocks;
+                snapshot.ranks.extend(partial.ranks);
+                snapshot.hybrid_non_main.extend(partial.hybrid_non_main);
+                snapshot.window_signals.extend(partial.window_signals);
             }
         }
-        let snapshot = self.copy.take()?.finish();
+        snapshot.ranks.sort_by_key(|(rank, _)| *rank);
+        snapshot.hybrid_non_main.sort_by_key(|(rank, _)| *rank);
+        snapshot.window_signals.sort_by_key(|(rank, _)| *rank);
         let collected = started.elapsed();
         #[cfg(test)]
         if let Some(copied) = SNAPSHOT_COPIED_FOR_TEST.with(std::cell::RefCell::take) {
@@ -3481,9 +3574,8 @@ impl Relaying<'_> {
         // Encoded off the lock, so the hold is only the push, the state's apply and the send.
         let encoded = EncodedBatch::new(&batch);
         let log_summary = {
-            let mut global = self.shared.global();
             let mut record = self.rank();
-            let live = encoded.clone();
+            let live = self.shared.has_subscribers().then(|| encoded.clone());
             record.history.push(sequence, encoded);
             if record.started_at.is_none() {
                 record.started_at = Some(sequence);
@@ -3500,15 +3592,18 @@ impl Relaying<'_> {
             if clears_rank(&batch) {
                 record.unknown_before = 0;
             }
-            global.state.apply(&batch);
+            record.state.apply(&batch);
             record.counts.relayed += 1;
             if undecodable {
                 record.counts.undecodable_batches += 1;
             }
             record.wire = self.normalizer.counts().clone();
-            // Sent under the lock in which subscribers join, so streams added before this batch
-            // see it in sequence after their history.
-            let _ = self.live.send(Live::Batch(live));
+            // Sent under this rank's lock, which `subscribe_wire` acquires via `lock_all()` when
+            // subscribing and incrementing `active_subscribers`, so streams added before this batch
+            // see it in sequence after their history or snapshot cut.
+            if let Some(live) = live {
+                let _ = self.live.send(Live::Batch(live));
+            }
             record.counts.relayed.is_multiple_of(SUMMARY_EVERY_BATCHES)
         };
         if log_summary {
@@ -4332,3 +4427,7 @@ mod sequence_overflow_tests;
 #[cfg(test)]
 #[path = "../tests/unit/kv_events/rank_panic_tests.rs"]
 mod rank_panic_tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/kv_events/per_rank_live_state.rs"]
+mod per_rank_live_state;
