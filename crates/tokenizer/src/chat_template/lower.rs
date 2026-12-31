@@ -22,11 +22,15 @@ use minijinja::{
 
 /// Whole-template binding and usage facts for verifying slice materialization.
 /// Any unsupported construct sets `abort` so the template is left untouched.
+/// Intentional limits: a name rebound after a reading loop, or a default slice
+/// reset in a later `if`/`else` arm, is disqualified and left alone.
 #[derive(Default)]
 struct TemplateFacts<'a> {
     abort: bool,
     messages_rebound: bool,
     slice_index: HashMap<&'a str, usize>,
+    /// Single `(lo, hi)` candidate range of the active enclosing `if`'s true
+    /// arm; nested `if`s with an intervening slice do not stack outer ranges.
     false_arm_slices: (usize, usize),
     disqualified_slice_vars: HashSet<&'a str>,
     loop_indexed_vars: HashSet<&'a str>,
@@ -211,6 +215,9 @@ impl<'a> TemplateFacts<'a> {
                 } = &**n;
                 if ctx.0 && !matches!(subscript_expr, Expr::Const(_)) {
                     if let Expr::Var(var) = expr {
+                        // Direct reads check `slice_index` without excluding a sibling
+                        // `false` arm; a true-arm-only slice indexed only in `else` still
+                        // materializes with identical output.
                         if ctx.1 || self.slice_index.contains_key(var.id) {
                             self.loop_indexed_vars.insert(var.id);
                         }
