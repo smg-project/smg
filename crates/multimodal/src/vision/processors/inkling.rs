@@ -1793,7 +1793,7 @@ mod tests {
                 }
             }
 
-            // Pooled wire (320x296 has 320 % 40 == 0 so trailing column hits `columns.is_empty()`):
+            // Pooled wire (320x296 has 320 % 40 == 0 so the trailing column is all padding):
             // live pointer equals seeded buffer, two distinct images overwrite every byte in
             // release builds across bf16/f32/temporal=3, plus `preprocess()`, restoring held cap.
             let _ = POOL.trim_if_quiet() + POOL.trim_if_quiet();
@@ -2210,7 +2210,7 @@ mod tests {
             }
         }
         // Zero-height image with large temporal_patch_size must match preprocess without overflow.
-        let huge_t = 384_307_168_202_282_325usize;
+        let huge_t = (isize::MAX as usize) / 24;
         let zero_h_proc = InklingImageProcessor {
             patch_size: 1,
             temporal_patch_size: huge_t,
@@ -2256,6 +2256,7 @@ mod tests {
             let row_len = layout.patch_size * 3 * C::CHANNEL;
             let patch_len = layout.temporal_patch_size * layout.patch_size * row_len;
             let nph = layout.height.div_ceil(layout.patch_size);
+            assert_eq!(nph, 1, "assert_direct compares band 0 only");
             let mut out = vec![0xA5u8; nph * layout.npw * patch_len];
             write_rgb_patches(layout, raw, cells, &mut out);
             let pad_row = cells.padding(layout.patch_size);
