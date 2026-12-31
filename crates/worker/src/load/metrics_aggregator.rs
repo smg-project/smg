@@ -22,8 +22,10 @@ pub fn aggregate_metrics(metric_packs: Vec<MetricPack>) -> anyhow::Result<String
             Ok(x) => x,
             Err(err) => {
                 warn!(
-                    "aggregate_metrics error when parsing text: pack={:?} err={:?}",
-                    metric_pack, err
+                    labels = ?metric_pack.labels,
+                    bytes = metric_pack.metrics_text.len(),
+                    err = ?err,
+                    "aggregate_metrics error when parsing text"
                 );
                 continue;
             }
@@ -129,3 +131,6 @@ where
 
     Ok(Some(it.try_fold(first, f)?))
 }
+
+#[cfg(test)]
+mod tests;

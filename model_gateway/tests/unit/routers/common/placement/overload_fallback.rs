@@ -454,7 +454,7 @@ fn classic_overload_shed_retries_on_pass_1_recovery_and_keeps_pass_2_shed() {
             2,
         ),
         (PolicyConfig::RoundRobin, 2, 1),
-        (PolicyConfig::ConsistentHashing, 1, 3),
+        (PolicyConfig::ConsistentHashing, 1, 2),
     ] {
         let mut recover_seq = Vec::with_capacity(overloaded_reads + 1);
         recover_seq.extend(std::iter::repeat_n(true, overloaded_reads));
@@ -1249,7 +1249,7 @@ fn classic_prefiltered_hash_transient_overload_retries_instead_of_declining() {
             text: None,
             headers: None,
             seq: &[false, true, false],
-            expected_reads: 6,
+            expected_reads: 5,
         },
         SingleCase {
             label: "ch_no_key_shed_on",
@@ -1258,16 +1258,16 @@ fn classic_prefiltered_hash_transient_overload_retries_instead_of_declining() {
             text: None,
             headers: None,
             seq: &[false, true, false],
-            expected_reads: 6,
+            expected_reads: 5,
         },
         SingleCase {
-            label: "ch_no_key_mid_draw_flip",
+            label: "ch_no_key_single_pass_draw",
             config: PolicyConfig::ConsistentHashing,
             shedding: true,
             text: None,
             headers: None,
             seq: &[false, false, true, false],
-            expected_reads: 7,
+            expected_reads: 2,
         },
         SingleCase {
             label: "ch_no_key_pass2_oscillation",

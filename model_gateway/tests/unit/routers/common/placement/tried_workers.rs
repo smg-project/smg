@@ -10,7 +10,7 @@ use super::{
     *,
 };
 use crate::{
-    app_context::testing::app_context_for_tests,
+    app_context::testing::app_context_without_engine,
     config::types::{PolicyConfig, RouterConfig},
     routers::{common::test_support::fast_retry_config, router::Router, RouterTrait},
     tenant::{RouteRequestMeta, TenantKey},
@@ -132,7 +132,7 @@ async fn the_routes_retry_tries_each_worker_before_either_again() {
         ..RouterConfig::default()
     };
     let registry = http_registry(&[first.as_str(), second.as_str()]);
-    let app = app_context_for_tests(config, Arc::new(registry));
+    let app = app_context_without_engine(config, Arc::new(registry));
     let document: PolicySpec = serde_json::from_value(serde_json::json!({
         "apiVersion": "smg.policy/v1",
         "generation": 1,

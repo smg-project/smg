@@ -2,7 +2,10 @@
 //! misses. Implicit routing keys must identify a client or session, not a shared credential like
 //! `authorization`.
 
-use std::{cell::Cell, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    sync::Arc,
+};
 
 use rand::RngExt as _;
 use smg_worker::identity::basic::Worker;
@@ -38,6 +41,10 @@ impl Branch {
     }
 }
 
+thread_local! {
+    static ELIGIBLE_SCRATCH: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
 #[derive(Debug, Default)]
 pub struct ConsistentHashingPolicy;
 
@@ -58,10 +65,27 @@ impl ConsistentHashingPolicy {
     }
 
     #[inline]
-    fn worker_bounded_cap(worker: &Arc<dyn Worker>, global_cap: usize) -> usize {
-        worker
-            .max_running_requests()
-            .map_or(global_cap, |limit| global_cap.min(usize::from(limit)))
+    fn bounded_cap(max_running: Option<usize>, global_cap: usize) -> usize {
+        max_running.map_or(global_cap, |limit| global_cap.min(limit))
+    }
+
+    fn with_eligible_indices<R>(
+        workers: &[Arc<dyn Worker>],
+        overload_lifted: bool,
+        f: impl FnOnce(&[usize]) -> R,
+    ) -> R {
+        ELIGIBLE_SCRATCH.with(|cell| {
+            let mut eligible = cell.borrow_mut();
+            eligible.clear();
+            for (idx, worker) in workers.iter().enumerate() {
+                if Self::is_worker_eligible(worker, overload_lifted) {
+                    eligible.push(idx);
+                }
+            }
+            let out = f(&eligible);
+            eligible.clear();
+            out
+        })
     }
 
     /// Ring indices can differ from a filtered pool's; with no ring or no eligible match, use the
@@ -100,24 +124,13 @@ impl ConsistentHashingPolicy {
             }
         }
 
-        let healthy_count = workers.iter().filter(|worker| eligible(worker)).count();
-        if healthy_count == 0 {
-            return None;
-        }
-
-        let target = (HashRing::hash_position(key) as usize) % healthy_count;
-        let mut seen = 0usize;
-        let mut fallback = None;
-        for (idx, worker) in workers.iter().enumerate() {
-            if eligible(worker) {
-                if seen == target {
-                    return Some(idx);
-                }
-                fallback = Some(idx);
-                seen += 1;
+        Self::with_eligible_indices(workers, info.overload_lifted, |eligible| {
+            if eligible.is_empty() {
+                return None;
             }
-        }
-        fallback
+            let slot = (HashRing::hash_position(key) as usize) % eligible.len();
+            Some(eligible[slot])
+        })
     }
 
     /// Spills clockwise at `cap` or the worker's advertised `max_running_requests` if lower; if
@@ -130,7 +143,8 @@ impl ConsistentHashingPolicy {
     ) -> Option<usize> {
         let admits = |worker: &Arc<dyn Worker>| {
             Self::is_worker_eligible(worker, info.overload_lifted)
-                && worker.load() < Self::worker_bounded_cap(worker, cap)
+                && worker.load()
+                    < Self::bounded_cap(worker.max_running_requests().map(usize::from), cap)
         };
 
         if let Some(ref ring) = info.hash_ring {
@@ -148,52 +162,26 @@ impl ConsistentHashingPolicy {
             }
         }
 
-        let healthy_count = workers
-            .iter()
-            .filter(|worker| Self::is_worker_eligible(worker, info.overload_lifted))
-            .count();
-        if healthy_count == 0 {
-            return None;
-        }
-
-        let start = (HashRing::hash_position(key) as usize) % healthy_count;
-        let mut seen = 0usize;
-        let mut head_admitted = None;
-        let mut head_best: Option<((bool, usize), usize)> = None;
-        let mut tail_best: Option<((bool, usize), usize)> = None;
-
-        for (idx, worker) in workers.iter().enumerate() {
-            if !Self::is_worker_eligible(worker, info.overload_lifted) {
-                continue;
+        Self::with_eligible_indices(workers, info.overload_lifted, |eligible| {
+            if eligible.is_empty() {
+                return None;
             }
-            let load = worker.load();
-            let max_running = worker.max_running_requests().map(usize::from);
-            let bounded_cap = max_running.map_or(cap, |limit| cap.min(limit));
-            if load < bounded_cap {
-                if seen >= start {
+            let start = (HashRing::hash_position(key) as usize) % eligible.len();
+            let (head, tail) = eligible.split_at(start);
+            let mut best: Option<((bool, usize), usize)> = None;
+            for &idx in tail.iter().chain(head.iter()) {
+                let worker = &workers[idx];
+                let load = worker.load();
+                let max_running = worker.max_running_requests().map(usize::from);
+                if load < Self::bounded_cap(max_running, cap) {
                     return Some(idx);
                 }
-                head_admitted.get_or_insert(idx);
-            } else {
                 let rank = (max_running.is_some_and(|limit| load >= limit), load);
-                let best = if seen >= start {
-                    &mut tail_best
-                } else {
-                    &mut head_best
-                };
                 if best.is_none_or(|(best_rank, _)| rank < best_rank) {
-                    *best = Some((rank, idx));
+                    best = Some((rank, idx));
                 }
             }
-            seen += 1;
-        }
-
-        head_admitted.or_else(|| match (tail_best, head_best) {
-            (Some((tail_rank, _)), Some((head_rank, head_idx))) if head_rank < tail_rank => {
-                Some(head_idx)
-            }
-            (Some((_, idx)), _) | (None, Some((_, idx))) => Some(idx),
-            (None, None) => None,
+            best.map(|(_, idx)| idx)
         })
     }
 
@@ -203,8 +191,8 @@ impl ConsistentHashingPolicy {
         let (n, total_load) = workers
             .iter()
             .filter(|worker| Self::is_worker_eligible(worker, overload_lifted))
-            .fold((0usize, 0usize), |(count, load), worker| {
-                (count + 1, load.saturating_add(worker.load()))
+            .fold((0u128, 0u128), |(count, load), worker| {
+                (count + 1, load + worker.load() as u128)
             });
         if n == 0 {
             return None;
@@ -212,10 +200,8 @@ impl ConsistentHashingPolicy {
         Some(if total_load < n {
             1
         } else {
-            total_load
-                .saturating_add(1)
-                .saturating_mul(5)
-                .div_ceil(n.saturating_mul(4))
+            let cap = ((total_load + 1) * 5).div_ceil(n * 4);
+            usize::try_from(cap).unwrap_or(usize::MAX)
         })
     }
 

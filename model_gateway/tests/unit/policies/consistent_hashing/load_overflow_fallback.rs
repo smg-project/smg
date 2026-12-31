@@ -1,5 +1,6 @@
 use std::{
     any::Any,
+    collections::HashSet,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -19,7 +20,7 @@ use smg_worker::{
 };
 
 use super::*;
-use crate::policies::test_support::make_worker;
+use crate::{policies::test_support::make_worker, routers::grpc::testing::bytes_allocated_during};
 
 #[derive(Debug)]
 struct ScriptedWorker {
@@ -188,10 +189,12 @@ impl Worker for ScriptedWorker {
 
     fn routing_state(&self) -> RoutingState {
         let healthy = self.next_eligible();
+        let step = self.load_cursor.load(Ordering::SeqCst);
+        let load = self.loads[step.min(self.loads.len() - 1)];
         RoutingState {
             healthy,
             can_execute: true,
-            load: 0,
+            load,
             processed: 0,
             overloaded: self.overloaded,
             stalled: false,
@@ -265,7 +268,7 @@ fn reference_bounded_hash(
 }
 
 #[test]
-fn bounded_load_cap_saturates_at_usize_max_total_load() {
+fn bounded_load_cap_uses_exact_u128_mean_and_clamps_final_quotient() {
     let single: Vec<Arc<dyn Worker>> = vec![ScriptedWorker::new(
         "http://w0:8000",
         vec![usize::MAX],
@@ -273,30 +276,50 @@ fn bounded_load_cap_saturates_at_usize_max_total_load() {
     )];
     assert_eq!(
         ConsistentHashingPolicy::bounded_load_cap(&single, false),
-        Some(usize::MAX.div_ceil(4))
+        Some(usize::MAX)
     );
 
     let pair: Vec<Arc<dyn Worker>> = vec![
         ScriptedWorker::new("http://w0:8000", vec![usize::MAX], None),
         ScriptedWorker::new("http://w1:8000", vec![5], None),
     ];
+    let expected_pair =
+        usize::try_from(((usize::MAX as u128 + 6) * 5).div_ceil(8)).expect("fits in usize");
     assert_eq!(
         ConsistentHashingPolicy::bounded_load_cap(&pair, false),
-        Some(usize::MAX.div_ceil(8))
+        Some(expected_pair)
     );
 
+    // Balanced high loads `[M / 2 + 1, M / 2]` sum to `M = usize::MAX`; evaluating in `u128`
+    // yields `5 * M.div_ceil(8)` instead of prematurely clamping the numerator before division,
+    // so slot-0 worker 0 stays admitted instead of spilling to worker 1.
+    let half = usize::MAX / 2;
+    let high_balanced: Vec<Arc<dyn Worker>> = vec![
+        ScriptedWorker::new("http://w0:8000", vec![half + 1], None),
+        ScriptedWorker::new("http://w1:8000", vec![half], None),
+    ];
+    assert_eq!(
+        ConsistentHashingPolicy::bounded_load_cap(&high_balanced, false),
+        Some(5 * usize::MAX.div_ceil(8))
+    );
     let policy = ConsistentHashingPolicy::new();
+    let slot0_key = key_for_slot(2, 0);
+    let slot0_info = SelectWorkerInfo {
+        routing_key: Some(&slot0_key),
+        ..Default::default()
+    };
+    assert_eq!(
+        policy.select_worker_bounded(&high_balanced, &slot0_info),
+        Some(0),
+        "balanced high-load worker 0 must remain under its 1.25x mean cap"
+    );
+
     let saturated_with_idle: Vec<Arc<dyn Worker>> = vec![
         ScriptedWorker::new("http://w0:8000", vec![usize::MAX], None),
         ScriptedWorker::new("http://w1:8000", vec![0], None),
     ];
-    let key = key_for_slot(2, 0);
-    let info = SelectWorkerInfo {
-        routing_key: Some(&key),
-        ..Default::default()
-    };
     assert_eq!(
-        policy.select_worker_bounded(&saturated_with_idle, &info),
+        policy.select_worker_bounded(&saturated_with_idle, &slot0_info),
         Some(1),
         "saturated total_load must not wrap cap to 0 or panic"
     );
@@ -308,6 +331,14 @@ fn bounded_load_cap_saturates_at_usize_max_total_load() {
     assert_eq!(
         ConsistentHashingPolicy::bounded_load_cap(&below_mean, false),
         Some(1)
+    );
+    let at_mean_one: Vec<Arc<dyn Worker>> = vec![
+        ScriptedWorker::new("http://w0:8000", vec![1], None),
+        ScriptedWorker::new("http://w1:8000", vec![1], None),
+    ];
+    assert_eq!(
+        ConsistentHashingPolicy::bounded_load_cap(&at_mean_one, false),
+        Some(2)
     );
     let balanced: Vec<Arc<dyn Worker>> = vec![
         ScriptedWorker::new("http://w0:8000", vec![2], None),
@@ -321,8 +352,8 @@ fn bounded_load_cap_saturates_at_usize_max_total_load() {
 
 #[test]
 fn find_by_bounded_hash_snapshots_worker_load_once_per_candidate() {
-    // On main, worker 0 is read three times: 8 (fails < cap=5), then 10 (at_capacity=true), then
-    // 8 -> key (true, 8), which loses to heavier worker 1's (false, 9).
+    // Worker 0's scripted load is 8, then 10, then 8. One snapshot (8, below its limit of 10)
+    // must outrank worker 1's 9; re-reading 10 would mark it at capacity and lose.
     let w0 = ScriptedWorker::new("http://w0:8000", vec![8, 10, 8], Some(10));
     let w1 = ScriptedWorker::new("http://w1:8000", vec![9], Some(10));
     let workers: Vec<Arc<dyn Worker>> = vec![
@@ -442,26 +473,81 @@ fn random_fallback_never_returns_none_when_health_flips_mid_call() {
 }
 
 #[test]
-fn consistent_and_bounded_hash_fall_back_if_eligibility_shrinks_mid_call() {
-    let key = key_for_slot(2, 1);
+fn keyed_fallbacks_read_eligibility_once_and_never_shift_to_unowned_worker() {
+    // For `hash % 6 == 4`, both `[A, B, C]` (`4 % 3 == 1`) and `[B, C]` (`4 % 2 == 0`) map to B.
+    // If A flips ineligible after its first eligibility read, single-snapshot modulo must still
+    // select B and never shift to C.
+    let key = key_for_slot(6, 4);
     let info = SelectWorkerInfo::default();
 
-    let w0 = ScriptedWorker::with_eligibility("http://w0:8000", vec![true], false);
-    let w1 = ScriptedWorker::with_eligibility("http://w1:8000", vec![true, false], false);
-    let workers: Vec<Arc<dyn Worker>> = vec![w0, w1];
+    let a = ScriptedWorker::with_eligibility("http://a:8000", vec![true, false], false);
+    let b = ScriptedWorker::with_eligibility("http://b:8000", vec![true], false);
+    let c = ScriptedWorker::with_eligibility("http://c:8000", vec![true], false);
+    let workers: Vec<Arc<dyn Worker>> = vec![
+        Arc::clone(&a) as Arc<dyn Worker>,
+        Arc::clone(&b) as Arc<dyn Worker>,
+        Arc::clone(&c) as Arc<dyn Worker>,
+    ];
     assert_eq!(
         ConsistentHashingPolicy::find_by_consistent_hash(&workers, &info, &key),
-        Some(0),
-        "find_by_consistent_hash must fall back to a surviving eligible worker"
+        Some(1),
+        "find_by_consistent_hash must compute slot from one eligibility snapshot (B, never C)"
     );
+    assert_eq!(a.eligible_reads(), 1);
+    assert_eq!(b.eligible_reads(), 1);
+    assert_eq!(c.eligible_reads(), 1);
 
-    let b0 = ScriptedWorker::with_eligibility("http://b0:8000", vec![true], false);
-    let b1 = ScriptedWorker::with_eligibility("http://b1:8000", vec![true, false], false);
-    let bounded_workers: Vec<Arc<dyn Worker>> = vec![b0, b1];
+    let ba = ScriptedWorker::with_eligibility("http://ba:8000", vec![true, false], false);
+    let bb = ScriptedWorker::with_eligibility("http://bb:8000", vec![true], false);
+    let bc = ScriptedWorker::with_eligibility("http://bc:8000", vec![true], false);
+    let bounded_workers: Vec<Arc<dyn Worker>> = vec![
+        Arc::clone(&ba) as Arc<dyn Worker>,
+        Arc::clone(&bb) as Arc<dyn Worker>,
+        Arc::clone(&bc) as Arc<dyn Worker>,
+    ];
     assert_eq!(
-        ConsistentHashingPolicy::find_by_bounded_hash(&bounded_workers, &info, &key, 1),
-        Some(0),
-        "find_by_bounded_hash must fall back to a surviving eligible worker"
+        ConsistentHashingPolicy::find_by_bounded_hash(&bounded_workers, &info, &key, 4),
+        Some(1),
+        "find_by_bounded_hash must compute start from one eligibility snapshot (B, never C)"
+    );
+    assert_eq!(ba.eligible_reads(), 1);
+    assert_eq!(bb.eligible_reads(), 1);
+    assert_eq!(bc.eligible_reads(), 1);
+
+    // Steady-state modulo lookups reuse thread-local scratch with zero heap allocations.
+    let alloc_pool: Vec<Arc<dyn Worker>> = (0..8)
+        .map(|i| {
+            ScriptedWorker::new(&format!("http://z{i}:8000"), vec![1], Some(4)) as Arc<dyn Worker>
+        })
+        .collect();
+    let _ = ConsistentHashingPolicy::find_by_consistent_hash(&alloc_pool, &info, &key);
+    let _ = ConsistentHashingPolicy::find_by_bounded_hash(&alloc_pool, &info, &key, 4);
+    let probe_bytes = bytes_allocated_during(|| {
+        std::hint::black_box(Vec::<usize>::with_capacity(8));
+    });
+    assert!(
+        probe_bytes >= 64,
+        "allocator counter did not record Vec alloc"
+    );
+    assert_eq!(
+        bytes_allocated_during(|| {
+            assert!(
+                ConsistentHashingPolicy::find_by_consistent_hash(&alloc_pool, &info, &key)
+                    .is_some()
+            );
+        }),
+        0,
+        "find_by_consistent_hash must not heap-allocate in steady state"
+    );
+    assert_eq!(
+        bytes_allocated_during(|| {
+            assert!(
+                ConsistentHashingPolicy::find_by_bounded_hash(&alloc_pool, &info, &key, 4)
+                    .is_some()
+            );
+        }),
+        0,
+        "find_by_bounded_hash must not heap-allocate in steady state"
     );
 }
 
@@ -517,6 +603,33 @@ fn consistent_and_bounded_hash_match_reference_parity_and_tie_breaking() {
                 "bounded hash mismatch on {key} cap={cap}"
             );
         }
+    }
+
+    // Gapped pool whose bounded pick varies across rotated starts for both all-tied over-cap
+    // (cap=1) and all-admitted (cap=4), verifying ineligible indices do not shift rotation.
+    let mut even: Vec<Arc<dyn Worker>> = (0..7)
+        .map(|i| {
+            ScriptedWorker::new(&format!("http://e{i}:8000"), vec![1], None) as Arc<dyn Worker>
+        })
+        .collect();
+    even[1] = ScriptedWorker::with_eligibility("http://e1:8000", vec![false], false);
+    even[4] = ScriptedWorker::with_eligibility("http://e4:8000", vec![false], false);
+    for cap in [1, 4] {
+        let mut picks = HashSet::new();
+        for k in 0..32u32 {
+            let key = format!("parity-key-{k}");
+            let got = ConsistentHashingPolicy::find_by_bounded_hash(&even, &info, &key, cap);
+            assert_eq!(
+                got,
+                reference_bounded_hash(&even, false, &key, cap),
+                "gapped bounded hash mismatch on {key} cap={cap}"
+            );
+            picks.extend(got);
+        }
+        assert!(
+            picks.len() > 1,
+            "gapped bounded parity keys must cover more than one rotated start (cap={cap})"
+        );
     }
 
     // Explicit tie-breaking between tail (seen >= start) and head (seen < start) when all exceed cap:
