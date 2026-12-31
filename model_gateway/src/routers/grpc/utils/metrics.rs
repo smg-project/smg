@@ -138,6 +138,7 @@ pub(crate) fn error_reason_for_response(response: &Response) -> &'static str {
             REASON_NO_CAPABLE_WORKER
         }
         REQUEST_TIMEOUT_CODE => REASON_DEADLINE,
+        "get_backend_client_failed" if status == 503 => REASON_ENGINE_UNAVAILABLE,
         // The HTTP router's codes for a worker connection that failed before
         // the call (a connect fault), under it (a reset or a close before the
         // head, filed by the client as a request fault) or under the body

@@ -20,7 +20,11 @@ use crate::common::{
 
 #[path = "hit_state_tests.rs"]
 mod hit_state_tests;
-pub(super) use hit_state_tests::{on_fallback_step, on_hit_gap, on_missing_child_check};
+#[path = "quiesce_hit_tests.rs"]
+mod quiesce_hit_tests;
+pub(super) use hit_state_tests::{
+    force_sample, on_fallback_step, on_hit_gap, on_missing_child_check,
+};
 
 fn get_maintained_counts(tree: &Tree) -> HashMap<String, usize> {
     tree.tenant_char_count
@@ -2040,6 +2044,7 @@ fn iter_entries_skips_detached_and_replaced_queued_children() {
         last_tenant: RwLock::new(Some(intern_tenant("w2"))),
         leaf_state: AtomicU32::new(0),
         path_hash: AtomicU64::new(0),
+        children_epoch: AtomicU64::new(0),
     });
     replacement
         .tenant_last_access_time
@@ -3786,6 +3791,7 @@ fn path_from_root_status_distinguishes_live_detached_replaced_and_retry_exhauste
         last_tenant: RwLock::new(None),
         leaf_state: AtomicU32::new(0),
         path_hash: AtomicU64::new(0),
+        children_epoch: AtomicU64::new(0),
     });
     tree.root.children.insert('a', replacement);
     assert_eq!(
@@ -3838,6 +3844,7 @@ fn path_from_root_status_does_not_confirm_detach_while_merge_is_active() {
         last_tenant: RwLock::new(None),
         leaf_state: AtomicU32::new(0),
         path_hash: AtomicU64::new(0),
+        children_epoch: AtomicU64::new(0),
     });
     *leaf.parent.write() = Some(Arc::downgrade(&split_node));
     leaf.parent_ptr
@@ -4022,6 +4029,7 @@ fn node_parent_is_and_stale_parent_ptr_retries_probe() {
         last_tenant: RwLock::new(Some(fresh_key.clone())),
         leaf_state: AtomicU32::new(0),
         path_hash: AtomicU64::new(0),
+        children_epoch: AtomicU64::new(0),
     });
     split_node.tenant_last_access_time.insert(fresh_key, 1);
 
@@ -6246,17 +6254,12 @@ fn merge_tree_concurrent_lookup_after_eviction_does_not_recreate_membership() {
         let r_a = Arc::clone(remote.root.children.get(&'a').unwrap().value());
         let r_b = Arc::clone(r_a.children.get(&'b').unwrap().value());
 
-        let (resolved, slow) = remote.resolve_tenant_readonly(&r_b, 2);
+        let (resolved, slow) = remote.resolve_tenant_readonly(&r_b);
         assert_eq!(resolved.as_ref(), "T");
         let ts_before = r_b.tenant_last_access_time.get("T").unwrap();
         let mut updated = false;
-        let tail = MatchTail {
-            matched_chars: 2,
-            input_char_count: 2,
-            ends_inside: false,
-        };
         for _ in 0..1_024 {
-            let _ = remote.finish_match("ab", &r_b, (resolved.clone(), slow), tail);
+            let _ = remote.finish_match(&r_b, TenantKey::clone(&resolved), slow, 2, 2, false);
             if r_b.tenant_last_access_time.get("T").unwrap() > ts_before {
                 updated = true;
                 break;
@@ -6269,7 +6272,7 @@ fn merge_tree_concurrent_lookup_after_eviction_does_not_recreate_membership() {
         assert!(!r_b.tenant_last_access_time.contains_key("T"));
 
         for _ in 0..256 {
-            let _ = remote.finish_matched(&r_b, (resolved.clone(), Vec::new(), slow), 2, 2, false);
+            let _ = remote.finish_match(&r_b, TenantKey::clone(&resolved), slow, 2, 2, false);
         }
         assert!(!r_a.tenant_last_access_time.contains_key("T"));
         assert!(

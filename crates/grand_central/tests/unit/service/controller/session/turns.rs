@@ -90,11 +90,7 @@ async fn a_session_of_an_older_version_is_told_no_turn() {
         (hello.protocol_min, hello.protocol_max) = (2, 2);
     }
     session.send(offered).await;
-    let welcome = session.frame().await;
-    let welcomed = matches!(welcome.frame, Some(controller_frame::Frame::Welcome(_)));
-    assert!(welcomed, "{welcome:?}");
-    let silent = timeout(Duration::from_millis(100), session.answers.message()).await;
-    assert!(silent.is_err(), "no frame behind the Welcome: {silent:?}");
+    assert_eq!(session.status().await.0, Code::FailedPrecondition);
     assert_eq!(turns.take(), [7], "it stays listed");
 }
 

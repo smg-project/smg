@@ -25,7 +25,7 @@ use crate::{
 };
 
 #[derive(Clone, Copy, Debug)]
-enum Path {
+pub(super) enum Path {
     Typed,
     Streamed,
     Transcription,
@@ -35,7 +35,7 @@ enum Path {
     clippy::disallowed_methods,
     reason = "the worker serves for the length of the test"
 )]
-async fn answering_worker() -> String {
+pub(super) async fn answering_worker() -> String {
     let app =
         axum::Router::new().fallback(|| async { ([(CONTENT_TYPE, "application/json")], "{}") });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -71,7 +71,7 @@ fn counted(router: &Router) -> u64 {
     count.map_or(0, |count| count.parse().expect("a count"))
 }
 
-async fn send(router: &Router, path: Path, content_type: &str) -> StatusCode {
+pub(super) async fn send(router: &Router, path: Path, content_type: &str) -> StatusCode {
     match path {
         Path::Typed => {
             let tenant = TenantRequestMeta::new(TenantKey::new("tenant"));
