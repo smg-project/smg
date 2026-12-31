@@ -1870,6 +1870,110 @@ fn oversized_collected_threshold_survives_live_too_large_and_shadow_reset() {
 }
 
 #[test]
+fn oversized_shadow_replaced_mid_flight_skips_comparison_and_counts_worker_changed() {
+    // Small live 200 paired with a shadow stalled after crossing 64 KiB, then replaced mid-flight:
+    // the pair is never compared and counts only `worker_changed`.
+    let page = page_of(async {
+        let live = stub(Does::AnswersJson).await;
+        let mut server =
+            GatedCollectedServer::start_chunked(vec![b'a'; 70 << 10], b"tail".to_vec());
+        let trial_url = server.url.clone();
+        let router = router_under(
+            &document(),
+            vec![worker(&live.url, "live"), worker(&trial_url, "trial")],
+        );
+        assert_eq!(collected_chat(&router).await.status(), StatusCode::OK);
+        until("shadow server wrote >64 KiB and paused", || {
+            server.paused.load(Ordering::SeqCst)
+        })
+        .await;
+        router
+            .worker_registry
+            .register_or_replace(Arc::new(built(&trial_url, "live").build()));
+        until("copy freed after worker replacement", || {
+            free(copies_of(&router)) == (1024, 64 << 20)
+        })
+        .await;
+        server.release();
+        drop(server);
+    });
+    assert_eq!(dropped(&page), [dropped_as("worker_changed", 1)]);
+    assert!(mirror_rows(&page, "smg_mirror_answers_total{").is_empty());
+}
+
+#[test]
+fn chunked_live_response_over_64_kib_skips_comparison_on_ok_and_too_large() {
+    let over = sized_json((64 << 10) + 1);
+
+    // Chunked live 200 (no Content-Length) of 65,537 B on the Ok path skips comparison.
+    let mut live_ok = GatedCollectedServer::start_chunked(over.as_bytes().to_vec(), vec![]);
+    live_ok.release();
+    let page = page_of(async {
+        let trial = stub(Does::AnswersJson).await;
+        let router = router_under(
+            &document(),
+            vec![worker(&live_ok.url, "live"), worker(&trial.url, "trial")],
+        );
+        assert_eq!(collected_chat(&router).await.status(), StatusCode::OK);
+        until("copy freed", || {
+            free(copies_of(&router)) == (1024, 64 << 20)
+        })
+        .await;
+    });
+    drop(live_ok);
+    assert_eq!(dropped(&page), [dropped_as("answer_too_large", 1)]);
+    assert!(mirror_rows(&page, "smg_mirror_answers_total{").is_empty());
+
+    // Chunked live 200 (no Content-Length) of 65,537 B with 64 KiB payload cap and retries off:
+    // client still gets 502 and only `answer_too_large` is recorded.
+    let mut live_cap = GatedCollectedServer::start_chunked(over.into_bytes(), vec![]);
+    live_cap.release();
+    let page = page_of(async {
+        let trial = stub(Does::AnswersJson).await;
+        let mut router = streaming_router(
+            PolicyConfig::RoundRobin,
+            64 << 10,
+            vec![worker(&live_cap.url, "live"), worker(&trial.url, "trial")],
+        );
+        router.retry_config.max_retries = 1;
+        let config = RouterConfig::default();
+        let stages = config.stage_table(None);
+        let doc = document();
+        let spec_of = move |d: &PolicySpec| config.hosted_policy(d, &stages).expect("spec");
+        let members = Arc::clone(&router.worker_registry);
+        let (engine, task) = InProcess::start(spec_of(&doc), WorkerData::of(members, None, None));
+        #[expect(clippy::disallowed_methods, reason = "test engine task")]
+        tokio::spawn(task);
+        router.policy_registry.set_engine(engine);
+        let copied = doc.for_copies().expect("copies doc");
+        let specs = Box::new(move |own: &PolicySpec| Some(spec_of(own)));
+        let copies = Copies::of(
+            copied,
+            specs,
+            Arc::clone(&router.worker_registry),
+            None,
+            None,
+        );
+        router
+            .policy_registry
+            .copies
+            .get_or_init(|| Box::leak(Box::new(copies)));
+
+        assert_eq!(
+            collected_chat(&router).await.status(),
+            StatusCode::BAD_GATEWAY
+        );
+        until("copy freed", || {
+            free(copies_of(&router)) == (1024, 64 << 20)
+        })
+        .await;
+    });
+    drop(live_cap);
+    assert_eq!(dropped(&page), [dropped_as("answer_too_large", 1)]);
+    assert!(mirror_rows(&page, "smg_mirror_answers_total{").is_empty());
+}
+
+#[test]
 fn in_bound_marked_batch_shadow_answer_is_judged_with_bounded_allocation() {
     let mut marked = String::with_capacity(61_000);
     marked.push_str(r#"[{"error":"x"}"#);

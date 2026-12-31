@@ -643,8 +643,8 @@ That holds even where the copy finished first.
 A copy cut by a worker change counts `cut` on `shadow` and `worker_changed` in `smg_mirror_dropped_total`.
 
 A collected (non-streamed) copy pre-charges 64 KiB from the set's 64 MiB bound for error inspection.
-If either side's collected 2xx body exceeds 64 KiB, neither side is recorded above and `answer_too_large` counts once below, unless the shadow already dropped.
-If the live client left first, both sides count `cut` instead.
+If either side's collected 2xx body exceeds 64 KiB, neither side is recorded above and `answer_too_large` counts once below, unless the copy has another drop reason.
+If the live client left, both sides count `cut` instead.
 
 `smg_mirror_dropped_total{binding,reason}` counts copies the gateway did not send, ended early from a worker error or replacement, or skipped as oversized.
 Client disconnects are not counted here: one after a copy was sent counts `cut` above, and one before send is not counted.

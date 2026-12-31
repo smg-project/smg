@@ -2821,7 +2821,7 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
 - The body of a copy always names the model, also where the client's request does not, because the copy's worker can serve several.
 
 - Both sides of a compared copy count in [`smg_mirror_answers_total`](metrics.md#copies-of-a-shadow), and clean answers record their times.
-  A collected pair with a 2xx body over 64 KiB skips comparison and counts `answer_too_large` once, unless the live client left (`cut`) or the shadow dropped first.
+  A collected pair with a 2xx body over 64 KiB skips comparison and counts `answer_too_large` once, unless the live client left (`cut`) or the copy has another drop reason.
 
 **Which requests get a copy.**
 

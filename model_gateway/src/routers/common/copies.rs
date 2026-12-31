@@ -446,7 +446,6 @@ impl RequestCopy {
             apply_forwarded_request_headers(request, Some(&self.headers), worker.api_key());
         drop(self.headers);
         let mut _load = None;
-        let mut exceeded = false;
         let answered = async {
             {
                 let mut s = pair.state.lock();
@@ -467,8 +466,11 @@ impl RequestCopy {
                 .and_then(|v| v.to_str().ok());
             let sse = ok && self.is_stream && ct.is_none_or(names_event_stream);
             let (total, collected) = (answer.content_length(), ok && !self.is_stream);
-            exceeded = collected && total.is_some_and(exceeds_collected);
-            let (mut body, mut keep) = (Vec::new(), collected && !exceeded);
+            let len_over = collected && total.is_some_and(exceeds_collected);
+            if len_over {
+                pair.state.lock().oversized = true;
+            }
+            let (mut body, mut keep) = (Vec::new(), collected && !len_over);
             while let Some(chunk) = answer.chunk().await? {
                 if let Some(t) = times.as_mut().filter(|_| sse) {
                     t.read(&chunk);
@@ -484,10 +486,11 @@ impl RequestCopy {
                     }
                     body.extend_from_slice(&chunk);
                 } else if keep {
-                    (body, keep, exceeded) = (Vec::new(), false, true);
+                    (body, keep) = (Vec::new(), false);
+                    pair.state.lock().oversized = true;
                 }
             }
-            let ok = ok && (self.is_stream || exceeded || !states_failure(&body));
+            let ok = ok && (self.is_stream || !keep || !states_failure(&body));
             drop(body);
             let end = match (ok, self.is_stream, sse) {
                 (false, _, _) => ("error", None),
@@ -522,11 +525,7 @@ impl RequestCopy {
         let current = copies.workers.with_current_worker(worker, record);
         current.ok_or("worker_changed")?;
         placed.ended(status.as_u16(), || answered.is_ok());
-        let mut s = pair.state.lock();
-        s.oversized |= exceeded;
-        if !exceeded || answered.is_err() {
-            s.shadow = Some(answered.as_ref().map_or(("error", None), |&(_, e)| e));
-        }
+        pair.state.lock().shadow = Some(answered.as_ref().map_or(("error", None), |&(_, e)| e));
         answered.map(drop).map_err(|_| "send_failed")
     }
 }
