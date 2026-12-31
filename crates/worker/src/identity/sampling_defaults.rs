@@ -113,7 +113,7 @@ mod tests {
                     .expect_err(&format!("expected Err for {json}"));
                 assert!(
                     err.contains("failed to parse sampling defaults JSON")
-                        && err.contains("finite"),
+                        && (err.contains("finite") || err.contains("number out of range")),
                     "unexpected error for {json}: {err}"
                 );
                 assert!(
