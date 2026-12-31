@@ -4822,31 +4822,51 @@ fn pd_preemption_aborts_decode_eviction_when_pick_consumes_prefill_room_between_
         .expect("decode victim listed");
 
     // Between `serves` and `holds`, fill p1 (leaving only p0 at 7/10 with 1 turn out: free == 1).
+    let look_ran = Arc::new(AtomicBool::new(false));
+    let look_booked = Arc::new(AtomicBool::new(false));
+    let look_ran_cb = Arc::clone(&look_ran);
+    let look_booked_cb = Arc::clone(&look_booked);
     let adm_look = Arc::clone(&admitted);
     let lim_look = Arc::clone(&limits);
     look::on_the_look_step(move || {
-        assert!(adm_look.record(Key::Seed(3), &lim_look, part(10), FIRST, &p1_target));
+        look_ran_cb.store(true, SeqCst);
+        let booked = adm_look.record(Key::Seed(3), &lim_look, part(10), FIRST, &p1_target);
+        look_booked_cb.store(booked, SeqCst);
     });
     // If `holds` ran `untaken()` before `lacking_checked`, the outstanding pick lands 2 tokens
     // on p0 (7/10 -> 9/10, still free) and drops its turn between the two reads.
     let p0_url = p0.url().to_owned();
     let p0_reads = Arc::new(AtomicUsize::new(0));
     let p0_cb = Arc::clone(&p0_reads);
+    let pick_booked = Arc::new(AtomicBool::new(false));
+    let pick_booked_cb = Arc::clone(&pick_booked);
     let adm_pick = Arc::clone(&admitted);
     let lim_pick = Arc::clone(&limits);
     let _hook = on_worker_load(move |w| {
         if w.url() == p0_url && p0_cb.fetch_add(1, SeqCst) == 1 {
-            assert!(adm_pick.record(Key::Seed(4), &lim_pick, part(2), FIRST, &p0_target));
+            let booked = adm_pick.record(Key::Seed(4), &lim_pick, part(2), FIRST, &p0_target);
+            pick_booked_cb.store(booked, SeqCst);
             lim_pick.unbook(FIRST);
         }
     });
 
     let outcome = limits.put_out_checked((-10, false), Some((part(3), FIRST | DECODES)), true);
+    drop(_hook);
+    assert!(look_ran.load(SeqCst), "between-look callback must run");
+    assert!(
+        look_booked.load(SeqCst),
+        "between-look booking of p1 must succeed"
+    );
+    assert_eq!(
+        p0_reads.load(SeqCst),
+        1,
+        "before-scan lacking_checked must prevent the second untaken() scan on p0"
+    );
+    assert!(!pick_booked.load(SeqCst));
     assert!(
         matches!(outcome, PutOut::None),
         "PD preemption must not evict decode when pick consumes prefill room between reads: {outcome:?}"
     );
-    drop(_hook);
 
     // Healthy case: once p1 opens and no turn is out, a 3-token PD arrival evicts the decode victim.
     admitted.unbook(Key::Seed(3), FIRST);

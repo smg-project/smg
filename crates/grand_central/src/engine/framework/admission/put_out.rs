@@ -1068,6 +1068,7 @@ impl LoadLimits {
             if now_lacking != lacking {
                 return false;
             }
+            // Turns before members, as in `fits`, and again after: a scan panic may close one.
             let now_untaken = untaken();
             let (after, unbook) = self.lacking_checked(level);
             unbook.then(|| deferred.set(true));
