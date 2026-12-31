@@ -2176,6 +2176,7 @@ fn copy_for(model: &str) -> RequestCopy {
         route: "/v1/chat/completions",
         headers: HeaderMap::new(),
         body: Bytes::from_static(b"{}"),
+        grpc: None,
         routing: Arc::default(),
         rid: None,
         stated: placement::Stated::nothing(),

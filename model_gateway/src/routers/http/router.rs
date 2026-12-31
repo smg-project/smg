@@ -1427,6 +1427,7 @@ impl Router {
                             route: attempt.route,
                             headers: inputs.headers.cloned().unwrap_or_default(),
                             body: body.clone(),
+                            grpc: None,
                             routing: Arc::clone(&routing),
                             rid: inputs.rid.map(str::to_owned),
                             stated,

@@ -787,7 +787,7 @@ impl ChoiceTokens {
 }
 
 #[derive(Default)]
-struct CountedEnd {
+pub(crate) struct CountedEnd {
     handle: RequestEnd,
     tokens_in: u32,
     tokens_cached: u32,
@@ -877,6 +877,27 @@ impl CountedEnd {
         self.extra_choices
             .iter()
             .fold(first, |m, c| m.max(c.cached))
+    }
+
+    pub(crate) fn note(&mut self, r: &ProtoGenerateResponse) -> bool {
+        if let Some(f) = r.frame_counts() {
+            self.record_frame(f, r.engine_error());
+        }
+        !r.engine_error()
+    }
+
+    pub(crate) fn commit(&self, end: RequestEnd, err: Option<Option<&tonic::Status>>) {
+        let (inp, out) = (self.tokens_in, self.tokens_out());
+        if inp != 0 || out != 0 {
+            end.add_tokens(inp, out);
+            let cached = self.tokens_cached().min(inp);
+            (cached != 0).then(|| end.add_cached_tokens(cached));
+        }
+        match err {
+            None => end.report(200, || true),
+            Some(Some(s)) => end.report_with(|| s.end_status()),
+            Some(None) => end.report(504, || false),
+        }
     }
 }
 
