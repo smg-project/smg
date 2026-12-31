@@ -57,6 +57,8 @@ use tokio_stream::wrappers::ReceiverStream;
 use tower::{Layer, Service};
 use tracing::{debug, error, warn};
 
+#[cfg(test)]
+use crate::routers::common::copies::tests::before_copy_attempt;
 use crate::{
     app_context::AppContext,
     config::types::RetryConfig,
@@ -90,7 +92,7 @@ use crate::{
                 REASON_NO_AVAILABLE_WORKER, REASON_POLICY_NEEDS_TEXT, REASON_WORKER_MUTATES_BODY,
             },
             cache_namespace::CacheNamespace,
-            copies::{exceeds_collected, Copies, RequestCopy},
+            copies::{exceeds_collected, Copies, LiveGuard, RequestCopy},
             decisions::{SglangDecisionAdapter, UPSTREAM_ROUTE},
             header_utils,
             kv_transfer::DATA_PARALLEL_RANK_HEADER,
@@ -511,6 +513,7 @@ impl Router {
         let pool = RoutingPool::HttpRegular;
         let callers = policies.callers();
         let stated = || callers.states_by(placement::Stated::nothing(), &caller);
+        let live = policies.copies.get().map(|c| c.enter_live());
         let selected = match own.decider(policies) {
             placement::Decider::Here(own) => {
                 own.select_single_uncounted(workers, policies, model_id, pool, inputs, stated, None)
@@ -530,7 +533,7 @@ impl Router {
         }
         let site = "Router::select_realtime_worker";
         let placed = self.selected_or_refusal(site, model_id, model_id, None, selected);
-        Some(placed.map(|placed| GatewayWorker::placed(&placed, headers)))
+        Some(placed.map(|placed| GatewayWorker::placed(&placed, headers, live)))
     }
 
     async fn route_realtime_rest<T: RealtimeRestRequest + Sync>(
@@ -908,6 +911,7 @@ impl Router {
         let mut served = route_id;
         let named_by;
         let mut carried_placed = None;
+        let mut live_guard = None;
         let mut reselect = false;
         let mut paid_admission = None;
         if own.0.is_some() {
@@ -918,7 +922,7 @@ impl Router {
             }
             match self.carried_handback(attempt, served) {
                 Some(Carried::Answer(answer)) => return answer,
-                Some(Carried::Placed(placed)) => carried_placed = Some(placed),
+                Some(Carried::Placed(p, g)) => (carried_placed, live_guard) = (Some(p), g),
                 Some(Carried::Reselect) => reselect = true,
                 Some(Carried::Paid(paid)) => paid_admission = Some(paid),
                 None => {}
@@ -939,6 +943,7 @@ impl Router {
             let decider = own.decider(&self.policy_registry);
             let mut hold = placement::RequestHold::default();
             loop {
+                live_guard = self.policy_registry.copies.get().map(|c| c.enter_live());
                 let selected = match &decider {
                     placement::Decider::Here(own) => {
                         self.select_worker_for_attempt(attempt, *own, served, Some(&hold), reask)
@@ -953,6 +958,7 @@ impl Router {
                     break selected;
                 };
                 drop(selected);
+                drop(live_guard.take());
                 hold = match turn.await {
                     Ok(hold) => hold,
                     Err(refusal) => return refusal,
@@ -985,8 +991,9 @@ impl Router {
 
         // The guard drops behind the breaker's charge: the place it gives back wakes a held request.
         let mut g = None;
+        let picked = (&placed, live_guard);
         let response = self
-            .dispatch_attempt(attempt, served, &placed, &mut decision_adapter, &mut g)
+            .dispatch_attempt(attempt, served, picked, &mut decision_adapter, &mut g)
             .await;
 
         let head_success_recorded = head_success_recorded(&response);
@@ -1094,7 +1101,7 @@ impl Router {
 
     fn carried_handback<T>(&self, attempt: &TypedAttempt<'_, T>, served: &str) -> Option<Carried> {
         let carried = attempt.caller?.extension::<HandedBack>()?;
-        let (outcome, preemptible, paid) = carried.take_all();
+        let (outcome, preemptible, paid, guard) = carried.take_all();
         let Some(outcome) = outcome else {
             return paid.map(Carried::Paid);
         };
@@ -1124,7 +1131,7 @@ impl Router {
                     {
                         carried.state.lock().preemptible = Some(wait);
                     }
-                    return Some(Carried::Placed(placed));
+                    return Some(Carried::Placed(placed, guard));
                 }
                 HandedBackOutcome::PutOut(answer) => {
                     drop(preemptible);
@@ -1140,7 +1147,7 @@ impl Router {
                 }
             }
         } else {
-            drop((outcome, preemptible));
+            drop((outcome, preemptible, guard));
             if self.has_selection_candidates(served, attempt.scope) {
                 return paid.map(Carried::Paid);
             }
@@ -1295,7 +1302,7 @@ impl Router {
         &self,
         attempt: &TypedAttempt<'_, T>,
         served: &str,
-        placed: &placement::Placed,
+        (placed, live_guard): (&placement::Placed, Option<LiveGuard>),
         decision_adapter: &mut Option<SglangDecisionAdapter>,
         load_guard: &mut Option<WorkerLoadGuard>,
     ) -> Response {
@@ -1333,12 +1340,18 @@ impl Router {
             Ok(body) => {
                 let outbound = self.outbound_for(worker.as_ref(), upstream_route, attempt.scope);
                 let mut source = RelaySource::new(attempt.model_id, route, Arc::clone(worker));
+                source.live = live_guard;
                 if logs_generations() {
                     source.logged_id = middleware_request_id(attempt.caller).map(str::to_owned);
                 }
                 if let (Some(copies), Ok(_)) = (self.policy_registry.copies.get(), &outbound) {
-                    let worker = worker.as_ref();
-                    self.copy_attempt(copies, attempt, served, worker, &body, &mut source);
+                    let live = source.live.as_ref();
+                    if live.is_some_and(|g| copies.is_active_at(g.epoch)) {
+                        #[cfg(test)]
+                        before_copy_attempt(copies).await;
+                        let worker = worker.as_ref();
+                        self.copy_attempt(copies, attempt, served, worker, &body, &mut source);
+                    }
                 }
                 lease.release_dispatch();
                 if let Some(adapter) = decision_adapter.as_mut() {
@@ -1383,7 +1396,8 @@ impl Router {
                 let followed = |count| list.routing().is_among_the_first(worker, count);
                 copied.live_workers.is_none_or(followed).then_some(copied)
             });
-            let Some(copied) = under else {
+            let at = source.live.as_ref().map(|g| g.epoch);
+            let Some((copied, at)) = under.zip(at).filter(|(_, a)| copies.is_active_at(*a)) else {
                 return;
             };
             let (binding, sets) = (
@@ -1422,7 +1436,7 @@ impl Router {
                     });
                     let held = (held + edit, attempt.is_stream);
                     let (slot, logged_id) = (&mut source.mirror, &source.logged_id);
-                    return copies.send(sets, binding, held, policies, slot, || {
+                    return copies.send(sets, (binding, at), held, policies, slot, || {
                         harmless.then(|| RequestCopy {
                             model: served.to_owned(),
                             edit,
@@ -1788,12 +1802,14 @@ impl Router {
     ) -> Response {
         let outcome = attempt.outcome;
         let own = placement::OwnPlacer(self.policy_registry.engine());
+        let mut live_guard = None;
         let selected = if own.0.is_none() {
             self.select_transcription_worker_for_attempt(attempt, own, None)
         } else {
             let decider = own.decider(&self.policy_registry);
             let mut hold = placement::RequestHold::default();
             loop {
+                live_guard = self.policy_registry.copies.get().map(|c| c.enter_live());
                 let selected = match &decider {
                     placement::Decider::Here(own) => {
                         self.select_transcription_worker_for_attempt(attempt, *own, Some(&hold))
@@ -1807,6 +1823,7 @@ impl Router {
                     break selected;
                 };
                 drop(selected);
+                drop(live_guard.take());
                 hold = match turn.await {
                     Ok(hold) => hold,
                     Err(refusal) => break Err(refusal),
@@ -1902,7 +1919,7 @@ impl Router {
                 status,
                 worker,
                 placement::RequestEnd::of(&load_guard),
-                load_guard,
+                (load_guard, live_guard),
                 outcome.clone(),
                 attempt.ledger.charges().clone(),
                 attempt.start,
@@ -2928,7 +2945,7 @@ enum HandedBackOutcome {
 }
 
 enum Carried {
-    Placed(placement::Placed),
+    Placed(placement::Placed, Option<LiveGuard>),
     Answer(Response),
     Reselect,
     Paid(Arc<str>),
@@ -2945,6 +2962,7 @@ struct HandedBackState {
     outcome: Option<HandedBackOutcome>,
     preemptible: Option<placement::Preemptible>,
     paid_admission: Option<Arc<str>>,
+    live: Option<LiveGuard>,
 }
 
 #[derive(Clone)]
@@ -2968,6 +2986,7 @@ impl HandedBack {
                 outcome: Some(outcome),
                 preemptible: wait,
                 paid_admission,
+                live: None,
             };
             caller.insert_extension(Self {
                 model: model.into(),
@@ -3003,17 +3022,20 @@ impl HandedBack {
         Option<HandedBackOutcome>,
         Option<placement::Preemptible>,
         Option<Arc<str>>,
+        Option<LiveGuard>,
     ) {
         let mut state = self.state.lock();
         (
             state.outcome.take(),
             state.preemptible.take(),
             state.paid_admission.take(),
+            state.live.take(),
         )
     }
 
     fn take_outcome(&self) -> (Option<HandedBackOutcome>, Option<placement::Preemptible>) {
         let mut state = self.state.lock();
+        state.live = None;
         (state.outcome.take(), state.preemptible.take())
     }
 
@@ -3207,7 +3229,7 @@ fn relay_transcription_stream(
     status: StatusCode,
     worker: &Arc<dyn Worker>,
     end: placement::RequestEnd,
-    load_guard: WorkerLoadGuard,
+    (load_guard, live_guard): (WorkerLoadGuard, Option<LiveGuard>),
     outcome: RouteOutcome<'_>,
     charges: Charges,
     start: Instant,
@@ -3226,6 +3248,7 @@ fn relay_transcription_stream(
         reason = "fire-and-forget stream relay; gateway shutdown need not wait for individual stream forwarding"
     )]
     tokio::spawn(placement::scope_relay_outcome(async move {
+        let _live = live_guard;
         let mut stream = stream;
         let mut stream_failed = false;
         let mut client_disconnected = false;
@@ -3435,6 +3458,11 @@ impl Router {
         let (generation, held_back_edit) = self.worker_registry.fleet_and_held_back_body_edit();
         let kept = generation.body_facts(kept_body_facts);
         let live = || generation.pool(RoutingPool::HttpRegular);
+        let copying = self
+            .policy_registry
+            .copies
+            .get()
+            .is_some_and(|c| c.is_active());
         decide_body_path(&BodyPathInputs {
             routing_key_override: self.policy_registry.routing_key_override_enabled(),
             policy_needs_text: self
@@ -3453,7 +3481,7 @@ impl Router {
             // The model sits inside the unread body, so any per-model retry override that still
             // allows retries counts as retries-enabled.
             // A `shadow`'s copy needs the whole body, as a retry does.
-            retries_enabled: self.policy_registry.copies.get().is_some()
+            retries_enabled: copying
                 || self.retry_config.max_retries > 1
                 || self
                     .worker_registry
@@ -3529,6 +3557,7 @@ impl Router {
         let own = placement::OwnPlacer(self.policy_registry.engine());
         let mut served = model_id;
         let mut waited = false;
+        let mut live_guard = None;
         let named_by;
         let paid_admission = OnceLock::new();
         let selected = if own.0.is_none() {
@@ -3552,6 +3581,7 @@ impl Router {
             let mut hold = placement::RequestHold::default();
             let mut stated = stated;
             loop {
+                live_guard = self.policy_registry.copies.get().map(|c| c.enter_live());
                 let inputs = PlacementInputs {
                     hold: Some(&hold),
                     paid_admission_kept: Some(&paid_admission),
@@ -3578,6 +3608,7 @@ impl Router {
                     });
                 };
                 drop(selected);
+                drop(live_guard.take());
                 hold = match turn.await {
                     Ok(hold) => hold,
                     Err(refusal) => break Err(Some(SelectionRefusal::Ready(refusal))),
@@ -3602,6 +3633,7 @@ impl Router {
             match selected {
                 Ok(placed) if self.can_carry_placement(own, &placed) => {
                     HandedBack::carry(&mut req, served, HandedBackOutcome::Placed(placed), paid);
+                    let _ = HandedBack::state_of(&req).map(|s| s.lock().live = live_guard);
                 }
                 Err(Some(refusal)) => {
                     HandedBack::carry(&mut req, served, HandedBackOutcome::Refusal(refusal), paid);
@@ -3633,6 +3665,7 @@ impl Router {
             Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_WORKER_MUTATES_BODY);
             if self.can_carry_placement(own, &placed) {
                 HandedBack::carry(&mut req, served, HandedBackOutcome::Placed(placed), paid);
+                let _ = HandedBack::state_of(&req).map(|s| s.lock().live = live_guard);
             } else {
                 HandedBack::carry_paid(&mut req, served, paid);
             }
@@ -3676,13 +3709,15 @@ impl Router {
         let mut headers_with_trace = parts.headers;
         inject_trace_context_http(&mut headers_with_trace);
 
+        let mut source = RelaySource::new(model_id, route, Arc::clone(worker));
+        source.live = live_guard;
         let mut response = self
             .send_streamed_request(
                 &headers_with_trace,
                 body,
                 route,
                 usage_target,
-                RelaySource::new(model_id, route, Arc::clone(worker)),
+                source,
                 (&mut g, placed.take_count()),
                 scope,
             )

@@ -1,4 +1,53 @@
+use std::{
+    collections::HashMap,
+    sync::{LazyLock, Mutex, PoisonError},
+};
+
+use tokio::sync::Notify;
+
 use super::{Arc, Copies, LiveMirror};
+
+type CopyGate = (Arc<Notify>, Arc<Notify>);
+
+static BEFORE_COPY_ATTEMPT: LazyLock<Mutex<HashMap<usize, CopyGate>>> =
+    LazyLock::new(Mutex::default);
+
+/// Holds the next `dispatch_attempt` for `copies` right before `copy_attempt`.
+pub(crate) fn pause_before_copy_attempt(
+    copies: &Copies,
+) -> (Arc<Notify>, Arc<Notify>, CopyGateGuard) {
+    let key = std::ptr::from_ref(copies) as usize;
+    let (arrived, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    BEFORE_COPY_ATTEMPT
+        .lock()
+        .expect("gate lock")
+        .insert(key, (Arc::clone(&arrived), Arc::clone(&release)));
+    (arrived, Arc::clone(&release), CopyGateGuard(key, release))
+}
+
+pub(crate) struct CopyGateGuard(usize, Arc<Notify>);
+
+impl Drop for CopyGateGuard {
+    fn drop(&mut self) {
+        let _ = BEFORE_COPY_ATTEMPT
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.0);
+        self.1.notify_one();
+    }
+}
+
+pub(crate) async fn before_copy_attempt(copies: &Copies) {
+    let key = std::ptr::from_ref(copies) as usize;
+    let gate = BEFORE_COPY_ATTEMPT.lock().expect("gate lock").remove(&key);
+    if let Some((arrived, release)) = gate {
+        let wait = release.notified();
+        tokio::pin!(wait);
+        wait.as_mut().enable();
+        arrived.notify_one();
+        wait.await;
+    }
+}
 
 /// The places and the bytes that no copy to the set that a `shadow` names by `labels` holds.
 pub(crate) fn free(copies: &Copies) -> (usize, usize) {

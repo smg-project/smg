@@ -1394,21 +1394,23 @@ impl AppContextBuilder {
             return self;
         };
         let pairing = config.pd_pairing_in_force();
-        let for_copies = |spec: &PolicySpec| spec.for_copies().map(|copies| copies.digest().ok());
-        let copied = config.policy_spec.as_ref().and_then(for_copies);
+        let own = || config.stage_table(None).into();
+        let st = stages.clone().unwrap_or_else(own);
+        let check_st = Arc::clone(&st);
         let mut edited = config.clone();
         let check = move |document: PolicySpec| {
             let asks =
                 document.explain.sample != 0 || document.issued_session_headers().next().is_some();
             edited.policy_spec = Some(document);
             let checked = Self::policy_in_force(&edited, stages.as_deref(), caps.as_ref())?;
-            if edited.policy_spec.as_ref().and_then(for_copies) != copied {
-                return Err("Grand Central: the edit changes the workers of a `shadow`, or what its copies are placed by: this gateway reads both at its start alone: restart it".to_owned());
-            }
             if edited.pd_pairing_in_force() != pairing
                 || asks && !engine.keeps_sample() && !engine.issues_session_ids()
             {
                 return Err("Grand Central: the edit turns `plans.pd-pair.pairing`, or turns on `explain.sample` or `issue_session_id` under a spec with neither: this gateway reads each at its start alone: restart it".to_owned());
+            }
+            if let Some(doc) = checked.as_ref().and_then(|(d, _)| d.for_copies()) {
+                let err = |e| format!("Grand Central: {e}");
+                edited.hosted_policy(&doc, &check_st).map_err(err)?;
             }
             Ok(checked)
         };
@@ -1416,11 +1418,27 @@ impl AppContextBuilder {
             .kv_event_monitor
             .clone()
             .zip(self.worker_monitor.clone());
+        let copies = st.sends_copies().then(|| {
+            *policies.copies.get_or_init(|| {
+                let cfg = config.clone();
+                let warn = |e: &_| warn!("A set of shadow workers gets no copies: {e}");
+                let specs: CopySpecs =
+                    Box::new(move |o| cfg.hosted_policy(o, &st).inspect_err(warn).ok());
+                let (e, l) = streams.clone().map(|(e, l)| (e, l.subscribe())).unzip();
+                let c = Copies::of(None, specs, Arc::clone(&workers), l, e);
+                Box::leak(Box::new(c))
+            })
+        });
         let runtime = tokio::runtime::Handle::current();
         let bound = self.auto_bound.as_ref().map(Arc::downgrade);
         let put = move |document, spec| {
             let holds = spec_holds_requests(&document);
-            policies.put_pushed(engine, &workers, document, spec)?;
+            let next = document.for_copies();
+            let live = || policies.put_pushed(engine, &workers, document, spec);
+            match copies {
+                Some(c) => runtime.block_on(c.swap(next, live))?,
+                None => live()?,
+            }
             if let Some(bound) = bound.as_ref().and_then(std::sync::Weak::upgrade) {
                 bound.set_spec_holds(holds);
             }

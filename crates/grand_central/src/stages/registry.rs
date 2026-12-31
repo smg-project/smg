@@ -566,7 +566,8 @@ impl StageRegistry {
         self
     }
 
-    pub(crate) fn sends_copies(&self) -> bool {
+    /// Whether this registry sends the copies of a binding's `shadow`.
+    pub fn sends_copies(&self) -> bool {
         self.sends_copies
     }
 

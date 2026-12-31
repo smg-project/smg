@@ -3919,6 +3919,7 @@ impl<G: Generation> WorkerRegistry<G> {
         if update.changed || update.cards_changed || update.has_pending_index_work() {
             return self.publish_global(update);
         }
+        let previous_sets = self.publish_shadow_sets_again();
         let next = {
             let current = self.global_routing_snapshot.load();
             current
@@ -3931,7 +3932,7 @@ impl<G: Generation> WorkerRegistry<G> {
             update.builds += 1;
         }
         drop(update);
-        drop(previous);
+        drop((previous, previous_sets));
     }
 
     fn publish_global_snapshot(&self, update: &mut FleetUpdate) -> Arc<G> {
@@ -3996,6 +3997,22 @@ impl<G: Generation> WorkerRegistry<G> {
         let published = published.into_iter();
         let published = published.map(|(model, sets)| (model, Arc::new(sets)));
         self.shadow_sets.store(Arc::new(published.collect()));
+    }
+
+    fn publish_shadow_sets_again(&self) -> Option<Arc<FxHashMap<String, Arc<ShadowSets<G>>>>> {
+        let current = self.shadow_sets.load();
+        if current.is_empty() {
+            return None;
+        }
+        let mut published = FxHashMap::default();
+        for (model, sets) in current.iter() {
+            let next = sets.iter().map(|(name, set)| {
+                let g = set.again_model(model).unwrap_or_else(|| set.again());
+                (Arc::clone(name), Arc::new(g))
+            });
+            published.insert(model.clone(), Arc::new(next.collect()));
+        }
+        Some(self.shadow_sets.swap(Arc::new(published)))
     }
 
     /// The sets of shadow workers that serve `model_id`, or `None` where it has none.

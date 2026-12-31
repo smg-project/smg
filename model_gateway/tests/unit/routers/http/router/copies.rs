@@ -16,6 +16,7 @@ use smg_grand_central::{
     document::PolicySpec,
     engine::{Candidate, Constraints, Filter, InProcess, RequestFacts, WorkerData},
     stages::StageRegistry,
+    store::StaleGeneration,
 };
 use smg_worker::{
     connection::backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
@@ -41,7 +42,10 @@ use crate::{
         common::{
             bench_support::thread_allocated_bytes,
             copies::{
-                tests::{copy_tree_chars, free, free_of, hold, hold_in, is_oversized},
+                tests::{
+                    before_copy_attempt, copy_tree_chars, free, free_of, hold, hold_in,
+                    is_oversized, pause_before_copy_attempt,
+                },
                 MAX_SETS,
             },
             placement::tests::engine_registry,
@@ -69,6 +73,8 @@ enum Does {
     FailsLate,
     /// Streams a clean SSE answer once `Stub::gate` is notified.
     AnswersWhenReleased,
+    /// Sends one SSE chunk immediately, then holds the stream open until `Stub::gate` is notified.
+    StreamsUntilReleased,
     /// Streams one piece, then its usage.
     StatesItsUsage,
     /// Streams an error under a 200.
@@ -87,6 +93,8 @@ struct Stub {
     finished: Arc<AtomicUsize>,
     closed: Arc<AtomicUsize>,
     gate: Arc<Notify>,
+    arrived: Arc<Notify>,
+    closed_notify: Arc<Notify>,
 }
 
 impl Stub {
@@ -95,11 +103,12 @@ impl Stub {
     }
 }
 
-struct OnClose(Arc<AtomicUsize>);
+struct OnClose(Arc<AtomicUsize>, Arc<Notify>);
 
 impl Drop for OnClose {
     fn drop(&mut self) {
         self.0.fetch_add(1, Ordering::SeqCst);
+        self.1.notify_waiters();
     }
 }
 
@@ -108,21 +117,32 @@ async fn stub(does: Does) -> Stub {
     let bodies = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let read = Arc::clone(&bodies);
     let (finished, closed) = (Arc::<AtomicUsize>::default(), Arc::<AtomicUsize>::default());
-    let gate = Arc::new(Notify::new());
-    let (sent, ends, leaves, release) = (
+    let (gate, arrived, closed_notify) = (
+        Arc::new(Notify::new()),
+        Arc::new(Notify::new()),
+        Arc::new(Notify::new()),
+    );
+    let (sent, ends, leaves, release, arrived_tx, closed_tx) = (
         Arc::clone(&seen),
         Arc::clone(&finished),
         Arc::clone(&closed),
         Arc::clone(&gate),
+        Arc::clone(&arrived),
+        Arc::clone(&closed_notify),
     );
     let app = axum::Router::new().fallback(axum::routing::any(
         move |headers: HeaderMap, body: Bytes| {
             read.lock().push(body);
             sent.lock().push(headers);
-            let (ends, leaves, release) =
-                (Arc::clone(&ends), Arc::clone(&leaves), Arc::clone(&release));
+            arrived_tx.notify_waiters();
+            let (ends, leaves, release, closed_tx) = (
+                Arc::clone(&ends),
+                Arc::clone(&leaves),
+                Arc::clone(&release),
+                Arc::clone(&closed_tx),
+            );
             async move {
-                let gone = OnClose(leaves);
+                let gone = OnClose(leaves, closed_tx);
                 let head = [(CONTENT_TYPE, "text/event-stream")];
                 let pieces = |count: usize| {
                     stream::iter(0..count).then(|_| async {
@@ -143,6 +163,18 @@ async fn stub(does: Does) -> Stub {
                             Ok(Bytes::from_static(b"data: [DONE]\n\n"))
                         });
                         Body::from_stream(pieces(2).chain(end))
+                    }
+                    Does::StreamsUntilReleased => {
+                        let first = stream::once(async {
+                            Ok::<_, std::io::Error>(Bytes::from_static(PIECE.as_bytes()))
+                        });
+                        let tail = stream::once(async move {
+                            let _gone = gone;
+                            release.notified().await;
+                            ends.fetch_add(1, Ordering::SeqCst);
+                            Ok::<_, std::io::Error>(Bytes::from_static(b"data: [DONE]\n\n"))
+                        });
+                        Body::from_stream(first.chain(tail))
                     }
                     Does::StatesItsUsage => {
                         let usage = stream::iter([Ok(Bytes::from_static(USAGE.as_bytes()))]);
@@ -214,6 +246,8 @@ async fn stub(does: Does) -> Stub {
         finished,
         closed,
         gate,
+        arrived,
+        closed_notify,
     }
 }
 
@@ -1053,6 +1087,8 @@ async fn json_stub(body: String) -> Stub {
         finished,
         closed,
         gate,
+        arrived: Arc::new(Notify::new()),
+        closed_notify: Arc::new(Notify::new()),
     }
 }
 
@@ -1565,7 +1601,7 @@ fn collected_permits_return_on_every_exit_path() {
         let mut live_guard = None;
         copies.send(
             copies.sets((0, true), "m"),
-            0,
+            (0, 0),
             (2, false),
             policies,
             &mut live_guard,
@@ -2075,7 +2111,7 @@ fn oversized_shadow_replaced_mid_flight_skips_comparison_and_counts_worker_chang
         let mut slot = None;
         copies.send(
             sets,
-            0,
+            (0, 0),
             (body.len(), false),
             &router.policy_registry,
             &mut slot,
@@ -2284,7 +2320,7 @@ fn an_unsent_copy_cancelled_before_send_records_no_worker_request() {
         let mut live_guard = None;
         copies.send(
             copies.sets((0, true), "m"),
-            0,
+            (0, 0),
             (2, true),
             policies,
             &mut live_guard,
@@ -2340,7 +2376,7 @@ fn no_copy_goes_to_a_worker_that_has_moved_to_the_live_side() {
         let mut first = None;
         copies.send(
             copies.sets((0, true), "m"),
-            0,
+            (0, 0),
             (2, true),
             policies,
             &mut first,
@@ -2356,7 +2392,7 @@ fn no_copy_goes_to_a_worker_that_has_moved_to_the_live_side() {
         let mut second = None;
         copies.send(
             copies.sets((0, true), "m"),
-            0,
+            (0, 0),
             (2, true),
             policies,
             &mut second,
@@ -2961,7 +2997,7 @@ fn a_body_counts_as_held_until_its_connection_lets_go_of_it() {
             let mut slot = None;
             copies.send(
                 copies.sets((0, true), "m"),
-                0,
+                (0, 0),
                 (EACH, true),
                 policies,
                 &mut slot,
@@ -3136,6 +3172,462 @@ fn an_answer_after_its_worker_turned_live_moves_no_breaker() {
     let lines = written.read();
     let of_the_copy = |line: &Value| line["message"] == "copy finished";
     assert!(!lines.iter().any(of_the_copy), "{lines:?}");
+}
+
+fn shadow_doc(
+    generation: u64,
+    live_lane: &str,
+    trial_lane: Option<&str>,
+    lanes: &[&str],
+) -> PolicySpec {
+    let view_labels: Vec<String> = lanes.iter().map(|l| format!("lane={l}")).collect();
+    let mut binding = json!({
+        "labels": [format!("lane={live_lane}")],
+        "profile": "current",
+    });
+    if let Some(trial) = trial_lane {
+        binding["shadow"] = json!({ "labels": [format!("lane={trial}")] });
+    }
+    let written = json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": generation,
+        "view": {
+            "labels": view_labels,
+            "headers": [SESSION],
+            "routing_key": { "sources": [{ "header": SESSION }] },
+        },
+        "profiles": {
+            "current": {
+                "filter": ["healthy", "not-tried"],
+                "score": ["consistent-hash"],
+                "pick": "best",
+            },
+        },
+        "bindings": [binding],
+    });
+    serde_json::from_value(written).expect("a policy document")
+}
+
+async fn wait_seen(stub: &Stub, target: usize) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let notified = stub.arrived.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if stub.seen() >= target {
+                return;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .expect("stub saw expected request count");
+}
+
+async fn wait_yield(what: &str, holds: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !holds() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("it never came to hold: {what}"));
+}
+
+async fn swap_spec(router: &Router, next: PolicySpec, before_live: impl FnOnce()) {
+    let config = RouterConfig::default();
+    let stages = config.stage_table(None);
+    let applied = config
+        .hosted_policy(&next, &stages)
+        .expect("next live spec validates");
+    let engine = router.policy_registry.engine().expect("live engine");
+    let next_copies = next.for_copies();
+    let copies = copies_of(router);
+    copies
+        .swap(next_copies, || {
+            before_live();
+            router
+                .policy_registry
+                .put_pushed(engine, &router.worker_registry, next, applied)
+        })
+        .await
+        .expect("swap succeeds");
+}
+
+#[tokio::test]
+async fn moment_1_request_picked_before_shadow_swap_never_copies_onto_its_live_worker() {
+    let (a, b) = (stub(Does::Answers).await, stub(Does::Answers).await);
+    let spec1 = shadow_doc(1, "live", Some("trial"), &["live", "trial"]);
+    let spec2 = shadow_doc(2, "trial", Some("live"), &["live", "trial"]);
+    let router = Arc::new(router_under(
+        &spec1,
+        vec![worker(&a.url, "live"), worker(&b.url, "trial")],
+    ));
+
+    let (arrived, release, _gate) = pause_before_copy_attempt(copies_of(&router));
+    let r1 = {
+        let router = Arc::clone(&router);
+        #[expect(clippy::disallowed_methods, reason = "bounded test request task")]
+        tokio::spawn(async move { answered(&router, &HeaderMap::new()).await })
+    };
+    tokio::time::timeout(Duration::from_secs(10), arrived.notified())
+        .await
+        .expect("r1 reached before_copy_attempt");
+
+    tokio::time::timeout(Duration::from_secs(10), swap_spec(&router, spec2, || {}))
+        .await
+        .expect("swap finishes without stalling on r1");
+    assert_eq!(
+        router.policy_registry.engine().unwrap().spec().generation(),
+        2
+    );
+
+    release.notify_one();
+    let (status, _) = tokio::time::timeout(Duration::from_secs(10), r1)
+        .await
+        .expect("r1 finishes")
+        .expect("r1 joins");
+    assert_eq!(status, StatusCode::OK);
+    wait_yield("copies resume after r1 ends", || {
+        copies_of(&router).is_active()
+    })
+    .await;
+    assert_eq!(free(copies_of(&router)).0, 1024);
+    assert_eq!(
+        (a.seen(), b.seen()),
+        (1, 0),
+        "r1 picked under old spec must never send a copy onto its own live worker A"
+    );
+}
+
+#[test]
+fn moment_2_shadow_swap_cancels_and_drains_running_copies_before_new_live_spec() {
+    let page = page_of(async {
+        let (a, b) = (stub(Does::Answers).await, stub(Does::NeverEnds).await);
+        let b_worker = built(&b.url, "trial")
+            .circuit_breaker_config(one_failure_opens())
+            .build();
+        let spec1 = shadow_doc(1, "live", Some("trial"), &["live", "trial"]);
+        let spec2 = shadow_doc(2, "trial", Some("live"), &["live", "trial"]);
+        let router = router_under(&spec1, vec![worker(&a.url, "live"), b_worker]);
+
+        assert_eq!(answered(&router, &HeaderMap::new()).await.0, StatusCode::OK);
+        wait_seen(&b, 1).await;
+        let b_reg = router.worker_registry.get_by_url(&b.url).expect("b worker");
+        assert_eq!((b_reg.load(), free(copies_of(&router)).0), (1, 1023));
+
+        let checked = Arc::new(AtomicBool::new(false));
+        let checked_in = Arc::clone(&checked);
+        let b_check = Arc::clone(&b_reg);
+        let copies = copies_of(&router);
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            swap_spec(&router, spec2, move || {
+                assert_eq!(
+                    b_check.load(),
+                    0,
+                    "running copy on B must end before new live spec is put in force"
+                );
+                assert_eq!(
+                    free(copies).0,
+                    1024,
+                    "all copy places must be drained before new live spec is put in force"
+                );
+                checked_in.store(true, Ordering::SeqCst);
+            }),
+        )
+        .await
+        .expect("swap drains copy and finishes");
+
+        assert!(checked.load(Ordering::SeqCst));
+        assert!(
+            b_reg.is_available(),
+            "cancelled copy must not charge B's breaker"
+        );
+        assert!(
+            copies.is_active(),
+            "no old live streams remain so copies resume immediately"
+        );
+    });
+    assert_eq!(dropped(&page), [dropped_as("worker_changed", 1)]);
+}
+
+#[tokio::test]
+async fn moment_3_copies_stay_paused_while_old_live_stream_runs_without_stalling_reload() {
+    let (a, b) = (
+        stub(Does::StreamsUntilReleased).await,
+        stub(Does::Answers).await,
+    );
+    let spec1 = shadow_doc(1, "live", Some("trial"), &["live", "trial"]);
+    let spec2 = shadow_doc(2, "trial", Some("live"), &["live", "trial"]);
+    let router = router_under(
+        &spec1,
+        vec![worker(&a.url, "live"), worker(&b.url, "trial")],
+    );
+
+    let r1 = chat(&router, &HeaderMap::new()).await;
+    assert_eq!(r1.status(), StatusCode::OK);
+    let mut r1_body = r1.into_body();
+    let first = tokio::time::timeout(Duration::from_secs(10), r1_body.frame())
+        .await
+        .expect("first chunk arrives")
+        .expect("stream has frame")
+        .expect("frame ok");
+    assert!(first.into_data().is_ok());
+    wait_seen(&b, 1).await;
+
+    tokio::time::timeout(Duration::from_secs(10), swap_spec(&router, spec2, || {}))
+        .await
+        .expect("swap completes while r1 is still streaming");
+    assert_eq!(
+        router.policy_registry.engine().unwrap().spec().generation(),
+        2
+    );
+    assert!(
+        !copies_of(&router).is_active(),
+        "copies must stay paused while old live stream r1 runs on A"
+    );
+
+    assert_eq!(answered(&router, &HeaderMap::new()).await.0, StatusCode::OK);
+    assert_eq!(b.seen(), 2, "r2 is served live by B under new spec");
+    assert_eq!(
+        a.seen(),
+        1,
+        "A must receive zero shadow copies while r1 still streams from A"
+    );
+
+    a.gate.notify_one();
+    let rest = tokio::time::timeout(Duration::from_secs(10), r1_body.collect())
+        .await
+        .expect("r1 finishes after release")
+        .expect("r1 body ok");
+    assert!(!rest.to_bytes().is_empty());
+    wait_yield("copies resume after r1 ends", || {
+        copies_of(&router).is_active()
+    })
+    .await;
+
+    assert_eq!(answered(&router, &HeaderMap::new()).await.0, StatusCode::OK);
+    wait_seen(&a, 2).await;
+    assert_eq!((b.seen(), a.seen()), (3, 2));
+}
+
+#[tokio::test]
+async fn concurrent_second_reload_keeps_copies_paused_until_both_old_epochs_end() {
+    let (a, b, c) = (
+        stub(Does::StreamsUntilReleased).await,
+        stub(Does::StreamsUntilReleased).await,
+        stub(Does::Answers).await,
+    );
+    let lanes = &["a", "b", "c"];
+    let spec1 = shadow_doc(1, "a", Some("b"), lanes);
+    let spec2 = shadow_doc(2, "b", Some("a"), lanes);
+    let spec3 = shadow_doc(3, "c", Some("b"), lanes);
+    let router = router_under(
+        &spec1,
+        vec![
+            worker(&a.url, "a"),
+            worker(&b.url, "b"),
+            worker(&c.url, "c"),
+        ],
+    );
+
+    let l0 = chat(&router, &HeaderMap::new()).await;
+    let mut l0_body = l0.into_body();
+    let _ = tokio::time::timeout(Duration::from_secs(10), l0_body.frame())
+        .await
+        .expect("l0 first chunk");
+
+    swap_spec(&router, spec2, || {}).await;
+    assert!(!copies_of(&router).is_active());
+
+    let l1 = chat(&router, &HeaderMap::new()).await;
+    let mut l1_body = l1.into_body();
+    let _ = tokio::time::timeout(Duration::from_secs(10), l1_body.frame())
+        .await
+        .expect("l1 first chunk");
+
+    swap_spec(&router, spec3, || {}).await;
+    assert!(!copies_of(&router).is_active());
+    let b_before = b.seen();
+
+    a.gate.notify_one();
+    let _ = tokio::time::timeout(Duration::from_secs(10), l0_body.collect())
+        .await
+        .expect("l0 finishes");
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !copies_of(&router).is_active(),
+        "ending epoch 0 alone must not unpause copies while epoch 1 live stream l1 runs on B"
+    );
+    assert_eq!(answered(&router, &HeaderMap::new()).await.0, StatusCode::OK);
+    assert_eq!(b.seen(), b_before, "no copy may land on B while l1 runs");
+
+    b.gate.notify_one();
+    let _ = tokio::time::timeout(Duration::from_secs(10), l1_body.collect())
+        .await
+        .expect("l1 finishes");
+    wait_yield("copies resume once both old epochs end", || {
+        copies_of(&router).is_active()
+    })
+    .await;
+
+    assert_eq!(answered(&router, &HeaderMap::new()).await.0, StatusCode::OK);
+    wait_seen(&b, b_before + 1).await;
+    assert_eq!(c.seen(), 2);
+}
+
+#[tokio::test]
+async fn dropped_live_stream_resumes_paused_copies_and_shadow_removal_stops_copies() {
+    let (a, b) = (stub(Does::NeverEnds).await, stub(Does::Answers).await);
+    let spec1 = shadow_doc(1, "live", Some("trial"), &["live", "trial"]);
+    let spec2 = shadow_doc(2, "trial", Some("live"), &["live", "trial"]);
+    let spec3 = shadow_doc(3, "trial", None, &["live", "trial"]);
+    let router = router_under(
+        &spec1,
+        vec![worker(&a.url, "live"), worker(&b.url, "trial")],
+    );
+
+    let r1 = chat(&router, &HeaderMap::new()).await;
+    let mut r1_body = r1.into_body();
+    let _ = tokio::time::timeout(Duration::from_secs(10), r1_body.frame())
+        .await
+        .expect("r1 first chunk");
+
+    swap_spec(&router, spec2, || {}).await;
+    assert!(!copies_of(&router).is_active());
+
+    let closed = a.closed_notify.notified();
+    tokio::pin!(closed);
+    closed.as_mut().enable();
+    drop(r1_body);
+    tokio::time::timeout(Duration::from_secs(10), closed)
+        .await
+        .expect("upstream stream on A closed on client drop");
+    wait_yield("copies resume after client disconnect", || {
+        copies_of(&router).is_active()
+    })
+    .await;
+
+    assert_eq!(answered(&router, &HeaderMap::new()).await.0, StatusCode::OK);
+    wait_seen(&a, 2).await;
+
+    swap_spec(&router, spec3, || {}).await;
+    assert!(
+        !copies_of(&router).is_active(),
+        "removing shadow keeps copies inactive"
+    );
+    assert_eq!(answered(&router, &HeaderMap::new()).await.0, StatusCode::OK);
+    assert_eq!(a.seen(), 2, "no copies sent after shadow removal");
+}
+
+#[tokio::test]
+async fn copy_attempt_gate_is_scoped_per_copies_instance_and_unblocks_on_drop() {
+    let (a, b) = (stub(Does::Answers).await, stub(Does::Answers).await);
+    let spec = shadow_doc(1, "live", Some("trial"), &["live", "trial"]);
+    let r1 = router_under(&spec, vec![worker(&a.url, "live"), worker(&b.url, "trial")]);
+    let r2 = router_under(&spec, vec![worker(&a.url, "live"), worker(&b.url, "trial")]);
+    let (c1, c2) = (copies_of(&r1), copies_of(&r2));
+
+    let (arrived, _release, gate) = pause_before_copy_attempt(c1);
+    tokio::time::timeout(Duration::from_secs(2), before_copy_attempt(c2))
+        .await
+        .expect("a second Copies instance must never steal or block on c1's gate");
+
+    #[expect(clippy::disallowed_methods, reason = "bounded test task")]
+    let blocked = tokio::spawn(async move {
+        before_copy_attempt(c1).await;
+    });
+    tokio::time::timeout(Duration::from_secs(2), arrived.notified())
+        .await
+        .expect("c1's own hook still fires after c2 ran");
+
+    drop(gate);
+    tokio::time::timeout(Duration::from_secs(2), blocked)
+        .await
+        .expect("dropping CopyGateGuard must unblock an already-taken gate")
+        .expect("task joined");
+}
+
+#[tokio::test]
+async fn stale_swap_retains_prior_live_epoch_drain_for_subsequent_swap() {
+    let (a, b) = (
+        stub(Does::StreamsUntilReleased).await,
+        stub(Does::Answers).await,
+    );
+    let spec1 = shadow_doc(1, "live", Some("trial"), &["live", "trial"]);
+    let spec2 = shadow_doc(2, "trial", Some("live"), &["live", "trial"]);
+    let router = router_under(
+        &spec1,
+        vec![worker(&a.url, "live"), worker(&b.url, "trial")],
+    );
+
+    let l0 = chat(&router, &HeaderMap::new()).await;
+    let mut l0_body = l0.into_body();
+    let _ = tokio::time::timeout(Duration::from_secs(10), l0_body.frame())
+        .await
+        .expect("l0 first chunk");
+    wait_seen(&b, 1).await;
+
+    let stale = copies_of(&router)
+        .swap(spec2.for_copies(), || {
+            Err(StaleGeneration {
+                standing: 1,
+                offered: 1,
+            })
+        })
+        .await;
+    assert!(stale.is_err(), "stale swap returns Err(StaleGeneration)");
+
+    swap_spec(&router, spec2, || {}).await;
+    assert!(
+        !copies_of(&router).is_active(),
+        "copies must stay paused while epoch-0 live stream l0 still runs on A after a prior stale swap"
+    );
+
+    assert_eq!(answered(&router, &HeaderMap::new()).await.0, StatusCode::OK);
+    assert_eq!(a.seen(), 1, "no copy may land on A while l0 streams");
+
+    a.gate.notify_one();
+    let _ = tokio::time::timeout(Duration::from_secs(10), l0_body.collect())
+        .await
+        .expect("l0 finishes");
+    wait_yield("copies resume once l0 ends", || {
+        copies_of(&router).is_active()
+    })
+    .await;
+
+    assert_eq!(answered(&router, &HeaderMap::new()).await.0, StatusCode::OK);
+    wait_seen(&a, 2).await;
+}
+
+#[tokio::test]
+async fn realtime_session_holds_live_guard_across_shadow_swap() {
+    let (a, b) = (stub(Does::Answers).await, stub(Does::Answers).await);
+    let rt = |url: &str, lane: &str| built(url, lane).label("realtime", "true").build();
+    let spec1 = shadow_doc(1, "live", Some("trial"), &["live", "trial"]);
+    let spec2 = shadow_doc(2, "trial", Some("live"), &["live", "trial"]);
+    let router = router_under(&spec1, vec![rt(&a.url, "live"), rt(&b.url, "trial")]);
+
+    let session = router
+        .select_realtime_worker("m", None, || None)
+        .await
+        .expect("realtime worker selected");
+    assert_eq!(session.url(), a.url);
+
+    swap_spec(&router, spec2, || {}).await;
+    assert!(
+        !copies_of(&router).is_active(),
+        "copies must stay paused while a live realtime session on A holds PlacedWorker"
+    );
+
+    drop(session);
+    wait_yield("copies resume once realtime session drops", || {
+        copies_of(&router).is_active()
+    })
+    .await;
 }
 
 #[test]
