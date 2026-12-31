@@ -7,7 +7,10 @@ use std::{
 use smg_grpc_client::common_proto::NamedValue;
 
 use crate::{
-    engine::{Calibration, EngineParams, KvCacheGroup, LoadsLike, OutputSeed, TimingModel},
+    engine::{
+        check_nonneg_timing_ms, check_signed_timing_ms, Calibration, EngineParams, KvCacheGroup,
+        LoadsLike, OutputSeed, TimingModel,
+    },
     kv_zmq::{KvZmqConfig, Wire},
 };
 
@@ -243,7 +246,7 @@ struct TimingFlags {
 }
 
 impl TimingFlags {
-    fn resolve(self) -> Result<(TimingModel, Option<Calibration>), String> {
+    fn resolve(&self) -> Result<(TimingModel, Option<Calibration>), String> {
         if let Some(path) = self.kind.as_deref().and_then(|k| k.strip_prefix("fit:")) {
             let calibration = Calibration::load(path)?;
             return Ok((TimingModel::fitted(&calibration), Some(calibration)));
@@ -608,6 +611,7 @@ impl Config {
         if cfg.engine.block_size == 0 {
             return Err("--block-size must be at least 1".to_string());
         }
+        cfg.check_realistic_limits()?;
         if cfg.http_count == 0 && cfg.grpc_count == 0 && cfg.zmq_count == 0 {
             return Err(format!(
                 "nothing to do: pass --http-count, --grpc-count, and/or --zmq-count\n\n{}",
@@ -673,6 +677,7 @@ impl Config {
             return Err("--context-length must be at least 1 when --zmq-count > 0".to_string());
         }
         cfg.check_zmq_wire()?;
+        cfg.check_timing_flags(&timing)?;
         if cfg.zmq_lockstep && cfg.zmq_count < 2 {
             return Err(
                 "--zmq-lockstep needs --zmq-count of 2 or more: a lockstep group is several ranks"
@@ -834,7 +839,21 @@ impl Config {
             .unwrap_or_default()
     }
 
+    fn check_realistic_limits(&self) -> Result<(), String> {
+        if !self.realistic {
+            return Ok(());
+        }
+        if self.engine.max_running == 0 {
+            return Err("--max-running must be at least 1 with --engine realistic".into());
+        }
+        if self.engine.max_batched_tokens == 0 {
+            return Err("--max-batched-tokens must be at least 1 with --engine realistic".into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_tokenspeed_zmq_rank(&self) -> Result<(), String> {
+        self.check_realistic_limits()?;
         if self.zmq_lockstep {
             return Err(
                 "--zmq-lockstep is not served on --zmq-wire tokenspeed: TokenSpeed has no \
@@ -843,7 +862,6 @@ impl Config {
             );
         }
         for (bad, flag) in [
-            (self.realistic, "--engine realistic"),
             (self.zmq_step_ms > 0, "--zmq-step-ms"),
             (self.zmq_add_delay_ms > 0, "--zmq-add-delay-ms"),
             (self.replay.script.is_some(), "--script"),
@@ -861,6 +879,16 @@ impl Config {
                 "--worker-type {} is not served yet on --zmq-wire tokenspeed",
                 role.as_str()
             ));
+        }
+        if self.realistic
+            && (self.engine.request_overhead_ms > 0.0
+                || !self.engine.request_overhead_ms.is_finite())
+        {
+            return Err(
+                "--request-overhead-ms above 0 is not served yet on --zmq-wire tokenspeed \
+                 --engine realistic"
+                    .into(),
+            );
         }
         Ok(())
     }
@@ -999,6 +1027,34 @@ impl Config {
         (is_rank && whole.starts_with("grpc:") && self.serves(whole)).then_some(whole)
     }
 
+    fn check_timing_flags(&self, timing: &TimingFlags) -> Result<(), String> {
+        if let Some(poly) = timing.prefill_poly {
+            for c in poly {
+                check_signed_timing_ms("--prefill-poly", c)?;
+            }
+        }
+        if let Some(poly) = timing.decode_poly {
+            for c in poly {
+                check_signed_timing_ms("--decode-poly", c)?;
+            }
+        }
+        if let Some(tps) = timing.prefill_tps {
+            if !(tps.is_finite() && tps >= 1.0) {
+                return Err(format!(
+                    "--prefill-tps must be a finite number of at least 1, got {tps}"
+                ));
+            }
+        }
+        if let Some(ms) = timing.decode_base_ms {
+            check_nonneg_timing_ms("--decode-base-ms", ms)?;
+        }
+        if let Some(ms) = timing.decode_per_req_ms {
+            check_nonneg_timing_ms("--decode-per-req-ms", ms)?;
+        }
+        check_nonneg_timing_ms("--request-overhead-ms", self.engine.request_overhead_ms)?;
+        Ok(())
+    }
+
     fn check_global_l3(&self) -> Result<(), String> {
         let (blocks, ms) = (
             self.engine.global_l3_blocks,
@@ -1034,11 +1090,7 @@ impl Config {
                     .to_string(),
             );
         }
-        if !(ms.is_finite() && ms >= 0.0) {
-            return Err(format!(
-                "--global-l3-ms-per-token must be a finite number of at least 0, got {ms}"
-            ));
-        }
+        check_nonneg_timing_ms("--global-l3-ms-per-token", ms)?;
         if ms > 0.0 && blocks == 0 {
             return Err(
                 "--global-l3-ms-per-token prices restores from the shared tier: it needs \
@@ -1361,12 +1413,12 @@ pub fn usage() -> String {
                                 fit:<path> reads a hardware calibration JSON (point tables or polynomials,\n\
                                 KV capacity, block size, per-request overhead; flags given explicitly win)\n\
        --prefill-poly <a,b,c>   prefill ms = a + b*T + c*T^2 over uncached tokens T in the pass\n\
-                                (default 16.50142,1.518344e-2,4.209989e-7)\n\
+                                (default 16.50142,1.518344e-2,4.209989e-7; finite, within +-86400000)\n\
        --decode-poly <a,b,c>    decode ms = max(1, a + b*u + c*u^2) over KV utilisation u\n\
-                                (default 5.74,54.01,-25.74)\n\
-       --prefill-tps <f>        linear model: prefill tokens/sec (default 8000; selects linear)\n\
-       --decode-base-ms <f>     linear model: fixed decode-step ms (default 6.0)\n\
-       --decode-per-req-ms <f>  linear model: decode ms per running request (default 0.35)\n\
+                                (default 5.74,54.01,-25.74; finite, within +-86400000)\n\
+       --prefill-tps <f>        linear model: prefill tokens/sec (default 8000; finite, at least 1; selects linear)\n\
+       --decode-base-ms <f>     linear model: fixed decode-step ms (default 6.0; 0 to 86400000)\n\
+       --decode-per-req-ms <f>  linear model: decode ms per running request (default 0.35; 0 to 86400000)\n\
        --max-batched-tokens <n> token budget per pass (default 8192)\n\
        --max-running <n>        max sequences per pass (default 256)\n\
        --kv-tokens <n>          KV cache capacity in tokens (default 524288)\n\
@@ -1388,8 +1440,9 @@ pub fn usage() -> String {
                                 --prefill-engine true, --prefix-cache true and one main-attention\n\
                                 cache group only)\n\
        --global-l3-ms-per-token <f>  pass time per token restored from the shared tier (default 0;\n\
-                                needs --global-l3-blocks)\n\
-       --request-overhead-ms <f>  fixed per-request latency added to every event of a stream (default 0)\n\
+                                0 to 86400000; needs --global-l3-blocks)\n\
+       --request-overhead-ms <f>  fixed per-request latency added to every event of a stream\n\
+                                (default 0; 0 to 86400000)\n\
        --block-size <n>         cache block/page size in tokens (default 16)\n\
        --prefix-cache <bool>    enable prefix caching + KV events (default true)\n\
        --prefix-hit-step <n>    round reused prefix hits down to a multiple of n tokens, a\n\
@@ -1968,7 +2021,7 @@ mod tests {
             &["--global-l3-ms-per-token", "0.002"],
             "needs --global-l3-blocks",
         );
-        for price in ["-1", "inf", "NaN"] {
+        for price in ["-1", "inf", "NaN", "86400001"] {
             refused(
                 &[
                     "--global-l3-blocks",
@@ -1976,7 +2029,7 @@ mod tests {
                     "--global-l3-ms-per-token",
                     price,
                 ],
-                "a finite number of at least 0",
+                "a finite number from 0 to 86400000",
             );
         }
         let canned = parse(&[
@@ -1989,6 +2042,73 @@ mod tests {
         ])
         .expect_err("a canned engine has no tier");
         assert!(canned.contains("needs --engine realistic"), "{canned}");
+    }
+
+    #[test]
+    fn timing_flags_refuse_non_finite_negative_and_oversized_values() {
+        let base = ["--engine", "realistic", "--http-count", "1"];
+        let with = |flags: &[&str]| parse(&[&base[..], flags].concat());
+        let ms_bad = ["NaN", "inf", "-inf", "-1", "86400001", "1e22", "1e30"];
+
+        with(&[]).expect("defaults parse");
+        with(&["--timing", "linear"]).expect("linear defaults parse");
+
+        for (prefix, flag) in [
+            (&[][..], "--decode-base-ms"),
+            (&[][..], "--decode-per-req-ms"),
+            (&[][..], "--request-overhead-ms"),
+            (
+                &["--global-l3-blocks", "16"][..],
+                "--global-l3-ms-per-token",
+            ),
+        ] {
+            for ok in ["0", "86400000"] {
+                with(&[prefix, &[flag, ok]].concat())
+                    .unwrap_or_else(|e| panic!("{flag} {ok} rejected: {e}"));
+            }
+            for bad in ms_bad {
+                let err = with(&[prefix, &[flag, bad]].concat())
+                    .expect_err(&format!("{flag} {bad} refused"));
+                assert!(
+                    err.contains(flag) && err.contains("from 0 to 86400000"),
+                    "{flag} {bad}: {err}"
+                );
+            }
+        }
+
+        for flag in ["--prefill-poly", "--decode-poly"] {
+            for ok in ["0,0,0", "-86400000,0,86400000", "5.74,54.01,-25.74"] {
+                with(&[flag, ok]).unwrap_or_else(|e| panic!("{flag} {ok} rejected: {e}"));
+            }
+            for bad in [
+                "NaN,0,0",
+                "0,inf,0",
+                "0,0,-inf",
+                "86400001,0,0",
+                "0,-86400001,0",
+                "0,0,1e22",
+                "1e30,0,0",
+            ] {
+                let err = with(&[flag, bad]).expect_err(&format!("{flag} {bad} refused"));
+                assert!(
+                    err.contains(flag) && err.contains("from -86400000 to 86400000"),
+                    "{flag} {bad}: {err}"
+                );
+            }
+        }
+
+        for ok in ["1", "8000", "1e9"] {
+            with(&["--prefill-tps", ok])
+                .unwrap_or_else(|e| panic!("--prefill-tps {ok} rejected: {e}"));
+        }
+        for bad in ["NaN", "inf", "-inf", "0", "-1", "0.001", "0.999"] {
+            let err =
+                with(&["--prefill-tps", bad]).expect_err(&format!("--prefill-tps {bad} refused"));
+            assert!(
+                err.contains("--prefill-tps") && err.contains("at least 1"),
+                "{bad}: {err}"
+            );
+        }
     }
 
     #[test]
@@ -3883,13 +4003,16 @@ mod tests {
             parse(&ts).expect("canned tokenspeed").zmq_wire,
             ZmqWire::TokenSpeed
         );
+        let ts_real =
+            parse(&[&ts[..], &["--engine", "realistic"]].concat()).expect("realistic tokenspeed");
+        assert_eq!(ts_real.zmq_wire, ZmqWire::TokenSpeed);
+        assert!(ts_real.realistic);
         let unknown = parse(&[&base[..], &["--zmq-wire", "sglang"]].concat())
             .expect_err("unknown wire is refused");
         assert!(unknown.contains("--zmq-wire"), "{unknown}");
 
         let refused_cases: &[(&[&str], &str)] = &[
             (&["--zmq-lockstep"], "no lockstep waves"),
-            (&["--engine", "realistic"], "--engine realistic"),
             (&["--zmq-step-ms", "5"], "--zmq-step-ms"),
             (&["--zmq-add-delay-ms", "10"], "--zmq-add-delay-ms"),
             (
@@ -3904,12 +4027,130 @@ mod tests {
                 "--kv-events-zmq-base-port",
             ),
         ];
-        for (extra, needle) in refused_cases {
-            let args = [&ts[..], extra].concat();
-            let err = parse(&args).expect_err(&format!("must refuse {extra:?}"));
+        let ts_realistic = [&ts[..], &["--engine", "realistic"]].concat();
+        for mode in [&ts[..], &ts_realistic[..]] {
+            for (extra, needle) in refused_cases {
+                let args = [mode, extra].concat();
+                let err = parse(&args).expect_err(&format!("must refuse {extra:?}"));
+                assert!(
+                    err.contains(needle) && err.contains("--zmq-wire tokenspeed"),
+                    "expected {needle:?} and --zmq-wire tokenspeed in {err:?}"
+                );
+            }
+        }
+        for overhead in ["5", "NaN", "inf"] {
+            let overhead_err =
+                parse(&[&ts_realistic[..], &["--request-overhead-ms", overhead]].concat())
+                    .expect_err(&format!(
+                        "must refuse --request-overhead-ms {overhead} in realistic mode"
+                    ));
             assert!(
-                err.contains(needle) && err.contains("--zmq-wire tokenspeed"),
-                "expected {needle:?} and --zmq-wire tokenspeed in {err:?}"
+                overhead_err.contains("--request-overhead-ms")
+                    && overhead_err.contains("--zmq-wire tokenspeed"),
+                "{overhead_err}"
+            );
+        }
+        let canned_overhead = parse(&[&ts[..], &["--request-overhead-ms", "5"]].concat())
+            .expect("canned tokenspeed still accepts --request-overhead-ms");
+        assert!(!canned_overhead.realistic);
+        assert_eq!(canned_overhead.engine.request_overhead_ms, 5.0);
+        let dir = tempfile::tempdir().expect("tempdir for timing file");
+        let fit = dir.path().join("overhead.json");
+        std::fs::write(
+            &fit,
+            r#"{"prefill": [16.5, 0.015, 4e-7], "decode": [5.7, 54.0, -25.7], "request_overhead_ms": 5.0}"#,
+        )
+        .expect("write timing file");
+        let timing = format!("fit:{}", fit.display());
+        let from_fit = parse(&[&ts_realistic[..], &["--timing", &timing]].concat())
+            .expect_err("must refuse timing file request_overhead_ms > 0 in realistic mode");
+        assert!(
+            from_fit.contains("--request-overhead-ms")
+                && from_fit.contains("--zmq-wire tokenspeed"),
+            "{from_fit}"
+        );
+        let overridden = parse(
+            &[
+                &ts_realistic[..],
+                &["--timing", &timing, "--request-overhead-ms", "0"],
+            ]
+            .concat(),
+        )
+        .expect("explicit --request-overhead-ms 0 overrides timing file");
+        assert_eq!(overridden.engine.request_overhead_ms, 0.0);
+    }
+
+    #[test]
+    fn realistic_mode_refuses_zero_scheduling_limits_across_wires() {
+        let realistic_wires: &[&[&str]] = &[
+            &["--http-count", "1", "--engine", "realistic"],
+            &[
+                "--grpc-count",
+                "1",
+                "--grpc-base-port",
+                "19000",
+                "--engine",
+                "realistic",
+            ],
+            &[
+                "--zmq-handshake",
+                "ipc://unused",
+                "--zmq-count",
+                "1",
+                "--engine",
+                "realistic",
+            ],
+            &[
+                "--zmq-handshake",
+                "ipc://unused",
+                "--zmq-count",
+                "1",
+                "--zmq-wire",
+                "tokenspeed",
+                "--engine",
+                "realistic",
+            ],
+        ];
+        for wire in realistic_wires {
+            for (flag, needle) in [
+                (&["--max-running", "0"][..], "--max-running"),
+                (&["--max-batched-tokens", "0"][..], "--max-batched-tokens"),
+            ] {
+                let args = [*wire, flag].concat();
+                let err = parse(&args).expect_err(&format!("must refuse {args:?}"));
+                assert!(
+                    err.contains(needle) && err.contains("--engine realistic"),
+                    "expected {needle:?} and --engine realistic in {err:?}"
+                );
+            }
+        }
+        // Canned workers ignore Engine scheduling limits and remain unaffected.
+        for canned in [
+            &[
+                "--http-count",
+                "1",
+                "--max-running",
+                "0",
+                "--max-batched-tokens",
+                "0",
+            ][..],
+            &[
+                "--zmq-handshake",
+                "ipc://unused",
+                "--zmq-count",
+                "1",
+                "--zmq-wire",
+                "tokenspeed",
+                "--max-running",
+                "0",
+                "--max-batched-tokens",
+                "0",
+            ][..],
+        ] {
+            assert!(
+                !parse(canned)
+                    .expect("canned zero limits stay accepted")
+                    .realistic
             );
         }
     }

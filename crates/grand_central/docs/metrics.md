@@ -251,7 +251,7 @@ Its `document_awaited` counts the requests of a controller that holds no spec.
 **`smg_policy_faults_total`.**
 This is the family an embedded gateway publishes.
 
-- It is read from the store at each scrape and counted over every engine the store built.
+- It is read from the store at each scrape and counted over the live engine across policy specs.
   So it never starts again at a new policy spec.
 
 - `decision` is a decision that panicked, a compare profile's beside a live decision among them.
@@ -391,7 +391,7 @@ The HTTP route records no time that its stream does not show:
 - No first token on `/v1/messages`, or where the request sets `include_reasoning` or `stream_reasoning` to `false`.
 - No first token where a completion asks for its prompt back (`echo`): the stream can open with the prompt.
 - No time per token without a first token, or where the gateway does not read the answer's usage.
-  It reads the usage for the tenants' token metrics, and under a spec that limits tokens.
+  It reads the usage for the tenants' token metrics, under a spec that limits tokens, and while the log target `smg::generation` is at `debug`.
 - No time at all on `/v1/responses`, or where the request's body is passed on unread.
 - No time at all where the answer to a request for a stream is no event stream.
 - No time at all for an answer that says it failed: an error, or a finish reason of `error`, `abort` or `failed`.
@@ -629,6 +629,8 @@ It is read from the engine at each scrape.
 Three series compare both sides of a binding's [`shadow`](policy-spec.md#a-shadow), by `model`, `binding` and `side` (`live` or `shadow`).
 Both sides are recorded only for requests whose copy was sent and compared.
 `binding` is the binding's position in the policy spec from 0, and `15` stands for every binding from the sixteenth on.
+A copy to a named set of shadow workers has the label `set` too, on both sides and in `smg_mirror_dropped_total`.
+A gateway keeps the first 1,024 names apart, and a later one, or one over 256 bytes, counts as `other`.
 
 | Series | What it holds |
 |---|---|
@@ -648,15 +650,16 @@ A copy that was sent counts in `smg_worker_requests_total` of the worker that go
 
 | `reason` | What happened |
 |---|---|
-| `too_many` | 1,024 copies were in flight. |
-| `too_many_bytes` | The bodies, prompts, headers, request ids and collected inspection charges that the copies hold would pass 64 MiB. |
+| `too_many` | 1,024 copies to the set were in flight. |
+| `too_many_bytes` | The bodies, prompts, headers, request ids and collected inspection charges that the copies to the set hold would pass 64 MiB. |
+| `too_many_sets` | The gateway has copied to 64 sets since it started, and this is another one. |
 | `answer_too_large` | A collected 2xx answer on either side exceeded 64 KiB, so the pair was not compared. |
 | `no_worker` | No worker of the `shadow` can take a request. |
 | `refused` | The profile refused the copy, or the request names a live worker. |
 | `stale_tls` | The worker's client was built under an `InferencePool`'s `BackendTLSPolicy` that has since been rotated or removed. |
 | `send_failed` | The worker did not answer, or its answer broke off or passed the time limit. |
 | `worker_changed` | The worker left while the copy ran, or was registered again. |
-| `unjudged` | The request holds more than [what is copied](policy-spec.md#a-shadow), names no model or resolves to `unknown` (#14988), or its route has no copies. |
+| `unjudged` | The request holds more than [what is copied](policy-spec.md#a-shadow), stays `unknown` before placement, or its route has no copies. |
 | `inference_pool` | The request belongs to an `InferencePool`. |
 | `worker_edit` | The gateway edits the body for one worker's rank. |
 

@@ -31,8 +31,9 @@ use smg_grpc_client::{
 use smg_worker::{
     connection::engine::{
         AdminAnswer, ConnectorDefault, EngineConnectError, EngineConnection, EngineConnector,
-        FailedConnects, HealthAnswer, LoadRecordStream, LoadSource, ZmqLink,
+        HealthAnswer, LoadRecordStream, LoadSource, ZmqLink,
     },
+    health::liveness,
     identity::{
         basic::{ConnectionMode, ConnectionModeExt, RuntimeType, Worker, WorkerTypeExt},
         builder,
@@ -637,6 +638,34 @@ pub struct Fronted {
     back: Back,
 }
 
+/// The back's failed connects: a count that moved by a caller's turn hands it the failure ahead
+/// of it (reason and whether the transport was lost), with no dial of its own.
+#[derive(Default)]
+struct BackFailed(parking_lot::Mutex<(u64, bool, String)>);
+
+impl BackFailed {
+    fn count(&self) -> u64 {
+        self.0.lock().0
+    }
+
+    fn since(&self, count: u64) -> Option<BackError> {
+        let failed = self.0.lock();
+        (failed.0 != count).then(|| BackError::Failed(failed.1, failed.2.clone()))
+    }
+
+    fn record(&self, transport: bool, reason: String) -> BackError {
+        let mut failed = self.0.lock();
+        *failed = (failed.0 + 1, transport, reason.clone());
+        BackError::Failed(transport, reason)
+    }
+}
+
+enum BackError {
+    NotDialed(String),
+    /// `(transport, reason)`: `true` when the dial or transport was lost, `false` for non-transport no-answer.
+    Failed(bool, String),
+}
+
 /// The gateway's client behind a front.
 enum Back {
     Handed(Arc<BackendClient>),
@@ -645,7 +674,7 @@ enum Back {
         runtime: RuntimeType,
         dial: EngineDial,
         client: OnceCell<Option<Arc<BackendClient>>>,
-        failed: FailedConnects,
+        failed: BackFailed,
     },
 }
 
@@ -674,7 +703,7 @@ impl Fronted {
             runtime,
             dial: dial.clone(),
             client: OnceCell::new(),
-            failed: FailedConnects::default(),
+            failed: BackFailed::default(),
         };
         Self { front, back }
     }
@@ -699,9 +728,8 @@ impl Fronted {
     /// kept too, as `None`, and is not dialed again: so is a runtime the
     /// client has no wire for, which is known ahead of any dial. A connect
     /// that fails, or an ask the channel itself ends, is the error, also of
-    /// the calls queued behind it ([`FailedConnects`]): nothing is kept, and
-    /// the next call tries again.
-    async fn make(&self) -> Result<Option<Arc<BackendClient>>, EngineConnectError> {
+    /// the calls queued behind it: nothing is kept, and the next call tries again.
+    async fn make(&self) -> Result<Option<Arc<BackendClient>>, BackError> {
         let Back::Made {
             base_url,
             runtime,
@@ -715,10 +743,10 @@ impl Fronted {
         let failed_before = failed.count();
         let made = client.get_or_try_init(|| async {
             if let Some(Err(reason)) = dial.policy_guard().map(|guard| guard.check()) {
-                return Err(EngineConnectError::not_dialed(reason));
+                return Err(BackError::NotDialed(reason.to_string()));
             }
-            if let Some(reason) = failed.since(failed_before) {
-                return Err(EngineConnectError::Failed(reason));
+            if let Some(err) = failed.since(failed_before) {
+                return Err(err);
             }
             let url = Endpoint::redacted_str(base_url);
             if !GrpcClient::has_wire(*runtime) {
@@ -727,9 +755,11 @@ impl Fronted {
             }
             let stock = match connect_stock_grpc(base_url, *runtime, dial).await {
                 Ok(stock) => stock,
-                Err(err @ EngineConnectError::NotDialed(_)) => return Err(err),
+                Err(EngineConnectError::NotDialed(reason)) => {
+                    return Err(BackError::NotDialed(reason));
+                }
                 Err(EngineConnectError::Failed(reason)) => {
-                    return Err(EngineConnectError::Failed(failed.record(reason)));
+                    return Err(failed.record(true, reason));
                 }
             };
             match asked(stock.health_check()).await {
@@ -741,8 +771,8 @@ impl Fronted {
                     tracing::warn!(worker_url = %url, %runtime, "The engine behind a host's connection does not speak the gateway's wire");
                     Ok(None)
                 }
-                Asked::PolicyRefused(reason) => Err(EngineConnectError::not_dialed(reason)),
-                Asked::Lost(reason) => Err(EngineConnectError::Failed(failed.record(reason))),
+                Asked::PolicyRefused(reason) => Err(BackError::NotDialed(reason.to_string())),
+                Asked::Lost { reason, transport } => Err(failed.record(transport, reason)),
             }
         });
         made.await.cloned()
@@ -762,7 +792,7 @@ enum Asked {
     Speaks,
     NoWire,
     PolicyRefused(&'static str),
-    Lost(String),
+    Lost { reason: String, transport: bool },
 }
 
 /// A server answers `Unimplemented` at once, from its router; a health call can be a deep probe, so
@@ -774,7 +804,10 @@ async fn asked<T>(ask: impl Future<Output = Result<T, tonic::Status>>) -> Asked 
         }
         Ok(Err(status)) if status.is_no_answer() => {
             let reason = status.client_message();
-            Asked::Lost(format!("the engine's health call got no answer: {reason}"))
+            Asked::Lost {
+                reason: format!("the engine's health call got no answer: {reason}"),
+                transport: status.connection_failure().is_some(),
+            }
         }
         Ok(Err(status)) if status.code() == tonic::Code::Unimplemented => Asked::NoWire,
         Ok(_) | Err(_) => Asked::Speaks,
@@ -967,11 +1000,15 @@ async fn made(worker: &dyn Worker, fronted: &Fronted) -> WorkerResult<Arc<Backen
     match Box::pin(fronted.make()).await {
         Ok(Some(client)) => Ok(client),
         Ok(None) => Err(not_the_gateways(worker)),
-        Err(EngineConnectError::NotDialed(reason)) => Err(WorkerError::refused_connect(
+        Err(BackError::NotDialed(reason)) => Err(WorkerError::refused_connect(
             worker.url(),
             format!("the gateway's client behind the host's connection: {reason}"),
         )),
-        Err(EngineConnectError::Failed(reason)) => Err(WorkerError::ConnectionFailed {
+        Err(BackError::Failed(true, reason)) => Err(WorkerError::NetworkError {
+            url: worker.url().to_string(),
+            error: format!("the gateway's client behind the host's connection: {reason}"),
+        }),
+        Err(BackError::Failed(false, reason)) => Err(WorkerError::ConnectionFailed {
             url: worker.url().to_string(),
             reason: format!("the gateway's client behind the host's connection: {reason}"),
         }),
@@ -1086,6 +1123,7 @@ pub(crate) enum EncodeDispatchFailure {
     Quoting {
         message: String,
         logged: String,
+        lost: Option<&'static str>,
     },
 }
 
@@ -1126,6 +1164,17 @@ impl EncodeDispatchFailure {
         Self::Quoting {
             message: format!("{failed}: {words}"),
             logged: format!("{failed}: {}", LogStatus(status)),
+            lost: status.connection_failure(),
+        }
+    }
+
+    pub(crate) fn cool_down_if_disconnected(&self, worker: &Arc<dyn Worker>) {
+        if let Some(cause) = match self {
+            Self::Status(status) => status.connection_failure(),
+            Self::Quoting { lost, .. } => *lost,
+            Self::Transport(_) | Self::LocalRefusal(_) | Self::Refused { .. } => None,
+        } {
+            liveness::on_request_transport_failure(worker, cause);
         }
     }
 
@@ -1187,8 +1236,8 @@ pub(crate) fn record_sglang_encode_outcome(
 /// Dispatch one SGLang `Encode` RPC to `worker` and record its circuit-breaker outcome (through
 /// `charges`) and worker error metric once the call resolves.
 ///
-/// Only failed gRPC dials ([`WorkerError::ConnectionFailed`]) charge the breaker or error counter;
-/// refused connects, non-gRPC workers, wrong backend types, and dropped futures stay uncharged.
+/// Only failed gRPC connects ([`WorkerError::NetworkError`] / [`WorkerError::ConnectionFailed`])
+/// charge the breaker or error counter; refusals, non-gRPC workers, wrong backends, and drops do not.
 pub(crate) async fn send_sglang_encode_rpc(
     worker: &dyn Worker,
     request: sglang_encoder::EncodeRequest,
@@ -1205,7 +1254,10 @@ pub(crate) async fn send_sglang_encode_rpc(
         }
         Err(err) => {
             if *worker.connection_mode() != ConnectionMode::Grpc
-                || !matches!(err, WorkerError::ConnectionFailed { .. })
+                || !matches!(
+                    err,
+                    WorkerError::ConnectionFailed { .. } | WorkerError::NetworkError { .. }
+                )
             {
                 return Err(EncodeDispatchFailure::LocalRefusal(err.to_string()));
             }
@@ -1970,14 +2022,20 @@ pub(crate) mod tests {
                     .await
                     .err()
                     .expect("nothing listens");
-                let expected = if refused {
-                    matches!(error, WorkerError::ConnectRefused { .. })
+                let (expected, prefix) = if refused {
+                    (
+                        matches!(error, WorkerError::ConnectRefused { .. }),
+                        "Connection failed for worker",
+                    )
                 } else {
-                    matches!(error, WorkerError::ConnectionFailed { .. })
+                    (
+                        matches!(error, WorkerError::NetworkError { .. }),
+                        "Network error for worker",
+                    )
                 };
                 assert!(expected, "{case}, ask {ask}: {error:?}");
                 let text = error.to_string();
-                let shown = format!("Connection failed for worker {}: ", worker.url());
+                let shown = format!("{prefix} {}: ", worker.url());
                 assert!(text.starts_with(&shown), "{case}: {text}");
             }
         }
@@ -2231,6 +2289,7 @@ pub(crate) mod tests {
                 );
                 assert!(send_encode(worker.as_ref(), "second").await.is_err());
                 assert_eq!(inner.circuit_breaker_state(), breaker, "{label} #2");
+                assert_eq!(inner.stall_reason(), None, "{label}: no encode cooldown");
                 inner.abort_background_tasks();
             });
             if errors.is_none() {
@@ -2279,19 +2338,28 @@ pub(crate) mod tests {
             Asked::PolicyRefused(STALE_POOL_TLS_POLICY)
         );
 
+        use crate::routers::grpc::testing::{call_ended, PeerEnd};
+
         let Err(refused) = smg_grpc_client::connect_channel("grpc://127.0.0.1:1").await else {
             panic!("nothing listens on port 1");
         };
         let reset = h2::Error::from(h2::Reason::PROTOCOL_ERROR);
-        for no_answer in [
-            tonic::Status::from_error(Box::new(reset)),
-            tonic::Status::from_error(refused),
-            smg_grpc_client::keep_alive_timeout_status(),
-            tonic::Status::cancelled("operation was canceled"),
+        for (no_answer, expected_transport) in [
+            (tonic::Status::from_error(Box::new(reset)), false),
+            (call_ended(PeerEnd::Dies).await, true),
+            (call_ended(PeerEnd::ResetsTheStream).await, false),
+            (call_ended(PeerEnd::RefusesByGoaway).await, false),
+            (tonic::Status::from_error(refused), true),
+            (smg_grpc_client::keep_alive_timeout_status(), true),
+            (tonic::Status::cancelled("operation was canceled"), false),
         ] {
             let lost = answer(no_answer).await;
             assert!(
-                matches!(&lost, Asked::Lost(reason) if reason.contains("no answer")),
+                matches!(
+                    &lost,
+                    Asked::Lost { reason, transport }
+                        if reason.contains("no answer") && *transport == expected_transport
+                ),
                 "{lost:?}"
             );
         }

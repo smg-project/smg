@@ -766,6 +766,9 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
             and server_args_dict.get("kv_events_config") != resolved_kv_events
         ):
             server_args_dict["kv_events_config"] = resolved_kv_events
+        from smg_grpc_servicer.sglang.start_defaults import copy_resolved
+
+        copy_resolved(server_args_dict, self.server_args)
         server_args_struct = Struct()
 
         def make_serializable(obj):
