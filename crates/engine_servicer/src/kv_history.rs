@@ -22,7 +22,14 @@ const ENTRY_OVERHEAD: usize = 96;
 
 /// A relayed batch as the window keeps it: encoded once, shared by history and live subscribers.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EncodedBatch(Bytes, Option<i32>, u64, bool, usize);
+pub struct EncodedBatch {
+    pub(crate) bytes: Bytes,
+    pub(crate) dp_rank: Option<i32>,
+    pub(crate) sequence: u64,
+    pub(crate) replayed: bool,
+    /// Length of fields 1..=7; both encoders write fields 8..=10 last.
+    prefix_len: usize,
+}
 
 impl EncodedBatch {
     /// Encodes `batch` into the bytes the window keeps; call it outside any lock.
@@ -32,34 +39,25 @@ impl EncodedBatch {
         } else {
             batch.encode_to_vec()
         };
-        let tail = tail_encoded_len(
-            batch.load.as_ref(),
-            batch.publisher_incarnation,
-            batch.replayed,
-        )
-        .1;
-        let body_len = bytes.len() - tail;
-        Self(
-            Bytes::from(bytes),
-            batch.dp_rank,
-            batch.sequence_number,
-            batch.replayed,
-            body_len,
-        )
+        let b = batch;
+        let tail = tail_len(b.load.as_ref(), b.publisher_incarnation, b.replayed).1;
+        Self {
+            prefix_len: bytes.len() - tail,
+            bytes: Bytes::from(bytes),
+            dp_rank: b.dp_rank,
+            sequence: b.sequence_number,
+            replayed: b.replayed,
+        }
     }
 
     fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    pub(crate) fn meta(&self) -> (Option<i32>, u64, bool) {
-        (self.1, self.2, self.3)
+        self.bytes.len()
     }
 
     /// Shared encoded fields 1..=7 without per-stream tail fields (8..=10).
     pub(crate) fn wire_bytes(self) -> Bytes {
-        let mut bytes = self.0;
-        bytes.truncate(self.4);
+        let mut bytes = self.bytes;
+        bytes.truncate(self.prefix_len);
         bytes
     }
 
@@ -80,19 +78,15 @@ impl EncodedBatch {
 
     #[cfg(test)]
     pub(crate) fn decode(&self) -> Option<KvEventBatch> {
-        Self::decode_bytes(self.0.as_ref())
+        Self::decode_bytes(self.bytes.as_ref())
     }
 }
 
-pub(crate) fn tail_encoded_len(
-    load: Option<&EngineLoad>,
-    inc: u64,
-    replayed: bool,
-) -> (Option<usize>, usize) {
+pub(crate) fn tail_len(load: Option<&EngineLoad>, inc: u64, rep: bool) -> (Option<usize>, usize) {
     let load_len = load.map(Message::encoded_len);
     let total = load_len.map_or(0, |n| key_len(8) + encoded_len_varint(n as u64) + n)
         + usize::from(inc != 0) * (key_len(9) + encoded_len_varint(inc))
-        + usize::from(replayed) * (key_len(10) + encoded_len_varint(1));
+        + usize::from(rep) * (key_len(10) + encoded_len_varint(1));
     (load_len, total)
 }
 

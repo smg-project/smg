@@ -7,7 +7,10 @@ use std::{
 use smg_grpc_client::common_proto::NamedValue;
 
 use crate::{
-    engine::{Calibration, EngineParams, KvCacheGroup, LoadsLike, OutputSeed, TimingModel},
+    engine::{
+        check_nonneg_timing_ms, check_signed_timing_ms, Calibration, EngineParams, KvCacheGroup,
+        LoadsLike, OutputSeed, TimingModel,
+    },
     kv_zmq::{KvZmqConfig, Wire},
 };
 
@@ -243,7 +246,7 @@ struct TimingFlags {
 }
 
 impl TimingFlags {
-    fn resolve(self) -> Result<(TimingModel, Option<Calibration>), String> {
+    fn resolve(&self) -> Result<(TimingModel, Option<Calibration>), String> {
         if let Some(path) = self.kind.as_deref().and_then(|k| k.strip_prefix("fit:")) {
             let calibration = Calibration::load(path)?;
             return Ok((TimingModel::fitted(&calibration), Some(calibration)));
@@ -674,6 +677,7 @@ impl Config {
             return Err("--context-length must be at least 1 when --zmq-count > 0".to_string());
         }
         cfg.check_zmq_wire()?;
+        cfg.check_timing_flags(&timing)?;
         if cfg.zmq_lockstep && cfg.zmq_count < 2 {
             return Err(
                 "--zmq-lockstep needs --zmq-count of 2 or more: a lockstep group is several ranks"
@@ -1023,6 +1027,34 @@ impl Config {
         (is_rank && whole.starts_with("grpc:") && self.serves(whole)).then_some(whole)
     }
 
+    fn check_timing_flags(&self, timing: &TimingFlags) -> Result<(), String> {
+        if let Some(poly) = timing.prefill_poly {
+            for c in poly {
+                check_signed_timing_ms("--prefill-poly", c)?;
+            }
+        }
+        if let Some(poly) = timing.decode_poly {
+            for c in poly {
+                check_signed_timing_ms("--decode-poly", c)?;
+            }
+        }
+        if let Some(tps) = timing.prefill_tps {
+            if !(tps.is_finite() && tps >= 1.0) {
+                return Err(format!(
+                    "--prefill-tps must be a finite number of at least 1, got {tps}"
+                ));
+            }
+        }
+        if let Some(ms) = timing.decode_base_ms {
+            check_nonneg_timing_ms("--decode-base-ms", ms)?;
+        }
+        if let Some(ms) = timing.decode_per_req_ms {
+            check_nonneg_timing_ms("--decode-per-req-ms", ms)?;
+        }
+        check_nonneg_timing_ms("--request-overhead-ms", self.engine.request_overhead_ms)?;
+        Ok(())
+    }
+
     fn check_global_l3(&self) -> Result<(), String> {
         let (blocks, ms) = (
             self.engine.global_l3_blocks,
@@ -1058,11 +1090,7 @@ impl Config {
                     .to_string(),
             );
         }
-        if !(ms.is_finite() && ms >= 0.0) {
-            return Err(format!(
-                "--global-l3-ms-per-token must be a finite number of at least 0, got {ms}"
-            ));
-        }
+        check_nonneg_timing_ms("--global-l3-ms-per-token", ms)?;
         if ms > 0.0 && blocks == 0 {
             return Err(
                 "--global-l3-ms-per-token prices restores from the shared tier: it needs \
@@ -1385,12 +1413,12 @@ pub fn usage() -> String {
                                 fit:<path> reads a hardware calibration JSON (point tables or polynomials,\n\
                                 KV capacity, block size, per-request overhead; flags given explicitly win)\n\
        --prefill-poly <a,b,c>   prefill ms = a + b*T + c*T^2 over uncached tokens T in the pass\n\
-                                (default 16.50142,1.518344e-2,4.209989e-7)\n\
+                                (default 16.50142,1.518344e-2,4.209989e-7; finite, within +-86400000)\n\
        --decode-poly <a,b,c>    decode ms = max(1, a + b*u + c*u^2) over KV utilisation u\n\
-                                (default 5.74,54.01,-25.74)\n\
-       --prefill-tps <f>        linear model: prefill tokens/sec (default 8000; selects linear)\n\
-       --decode-base-ms <f>     linear model: fixed decode-step ms (default 6.0)\n\
-       --decode-per-req-ms <f>  linear model: decode ms per running request (default 0.35)\n\
+                                (default 5.74,54.01,-25.74; finite, within +-86400000)\n\
+       --prefill-tps <f>        linear model: prefill tokens/sec (default 8000; finite, at least 1; selects linear)\n\
+       --decode-base-ms <f>     linear model: fixed decode-step ms (default 6.0; 0 to 86400000)\n\
+       --decode-per-req-ms <f>  linear model: decode ms per running request (default 0.35; 0 to 86400000)\n\
        --max-batched-tokens <n> token budget per pass (default 8192)\n\
        --max-running <n>        max sequences per pass (default 256)\n\
        --kv-tokens <n>          KV cache capacity in tokens (default 524288)\n\
@@ -1412,8 +1440,9 @@ pub fn usage() -> String {
                                 --prefill-engine true, --prefix-cache true and one main-attention\n\
                                 cache group only)\n\
        --global-l3-ms-per-token <f>  pass time per token restored from the shared tier (default 0;\n\
-                                needs --global-l3-blocks)\n\
-       --request-overhead-ms <f>  fixed per-request latency added to every event of a stream (default 0)\n\
+                                0 to 86400000; needs --global-l3-blocks)\n\
+       --request-overhead-ms <f>  fixed per-request latency added to every event of a stream\n\
+                                (default 0; 0 to 86400000)\n\
        --block-size <n>         cache block/page size in tokens (default 16)\n\
        --prefix-cache <bool>    enable prefix caching + KV events (default true)\n\
        --prefix-hit-step <n>    round reused prefix hits down to a multiple of n tokens, a\n\
@@ -1992,7 +2021,7 @@ mod tests {
             &["--global-l3-ms-per-token", "0.002"],
             "needs --global-l3-blocks",
         );
-        for price in ["-1", "inf", "NaN"] {
+        for price in ["-1", "inf", "NaN", "86400001"] {
             refused(
                 &[
                     "--global-l3-blocks",
@@ -2000,7 +2029,7 @@ mod tests {
                     "--global-l3-ms-per-token",
                     price,
                 ],
-                "a finite number of at least 0",
+                "a finite number from 0 to 86400000",
             );
         }
         let canned = parse(&[
@@ -2013,6 +2042,73 @@ mod tests {
         ])
         .expect_err("a canned engine has no tier");
         assert!(canned.contains("needs --engine realistic"), "{canned}");
+    }
+
+    #[test]
+    fn timing_flags_refuse_non_finite_negative_and_oversized_values() {
+        let base = ["--engine", "realistic", "--http-count", "1"];
+        let with = |flags: &[&str]| parse(&[&base[..], flags].concat());
+        let ms_bad = ["NaN", "inf", "-inf", "-1", "86400001", "1e22", "1e30"];
+
+        with(&[]).expect("defaults parse");
+        with(&["--timing", "linear"]).expect("linear defaults parse");
+
+        for (prefix, flag) in [
+            (&[][..], "--decode-base-ms"),
+            (&[][..], "--decode-per-req-ms"),
+            (&[][..], "--request-overhead-ms"),
+            (
+                &["--global-l3-blocks", "16"][..],
+                "--global-l3-ms-per-token",
+            ),
+        ] {
+            for ok in ["0", "86400000"] {
+                with(&[prefix, &[flag, ok]].concat())
+                    .unwrap_or_else(|e| panic!("{flag} {ok} rejected: {e}"));
+            }
+            for bad in ms_bad {
+                let err = with(&[prefix, &[flag, bad]].concat())
+                    .expect_err(&format!("{flag} {bad} refused"));
+                assert!(
+                    err.contains(flag) && err.contains("from 0 to 86400000"),
+                    "{flag} {bad}: {err}"
+                );
+            }
+        }
+
+        for flag in ["--prefill-poly", "--decode-poly"] {
+            for ok in ["0,0,0", "-86400000,0,86400000", "5.74,54.01,-25.74"] {
+                with(&[flag, ok]).unwrap_or_else(|e| panic!("{flag} {ok} rejected: {e}"));
+            }
+            for bad in [
+                "NaN,0,0",
+                "0,inf,0",
+                "0,0,-inf",
+                "86400001,0,0",
+                "0,-86400001,0",
+                "0,0,1e22",
+                "1e30,0,0",
+            ] {
+                let err = with(&[flag, bad]).expect_err(&format!("{flag} {bad} refused"));
+                assert!(
+                    err.contains(flag) && err.contains("from -86400000 to 86400000"),
+                    "{flag} {bad}: {err}"
+                );
+            }
+        }
+
+        for ok in ["1", "8000", "1e9"] {
+            with(&["--prefill-tps", ok])
+                .unwrap_or_else(|e| panic!("--prefill-tps {ok} rejected: {e}"));
+        }
+        for bad in ["NaN", "inf", "-inf", "0", "-1", "0.001", "0.999"] {
+            let err =
+                with(&["--prefill-tps", bad]).expect_err(&format!("--prefill-tps {bad} refused"));
+            assert!(
+                err.contains("--prefill-tps") && err.contains("at least 1"),
+                "{bad}: {err}"
+            );
+        }
     }
 
     #[test]

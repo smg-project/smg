@@ -720,18 +720,18 @@ impl ConstrainedDecoding {
 
 /// The vocabulary of structural-tag nodes a worker's grammar compiler
 /// takes, from its `structural_tag_vocabulary` label: the current one unless
-/// the label says `older`, for a compiler that predates the `optional`,
-/// `plus` and `star` nodes and refuses a tag that carries one. The tables'
-/// tags go to such a worker spelled without them, the same language, which
-/// every compiler takes; a worker without the label gets the tag as the
-/// table built it.
+/// the label says `older`, for an xgrammar before 0.1.34 (0.1.33 added
+/// `optional`, `plus`, `star` and `token`; 0.1.34 allows an unlimited element
+/// before a sequence's end). Tags go to such a worker spelled without
+/// `optional`, `plus`, `star` or words after an unlimited element (a `token`
+/// node stays as derived); a worker without the label gets the tag as built.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TagVocabulary {
     /// Every node the tables use.
     #[default]
     Current,
-    /// Without the `optional`, `plus` and `star` nodes; a `token` node stays
-    /// as derived.
+    /// Without `optional`, `plus`, `star` or words after an unlimited element;
+    /// a `token` node stays as derived.
     Older,
 }
 
@@ -2062,6 +2062,14 @@ pub struct SchedulerLoadSnapshot {
     #[serde(skip)]
     #[schemars(skip)]
     pub verdict_excluded: bool,
+    /// Prompt tokens without a first output across all clients (`prefill_pending_tokens`), copied
+    /// from a pushed `EngineLoad`. `WorkerMonitor` keeps it only when `alone` holds (`Some(0)` is
+    /// zero backlog; `None` is polled, omitted, multi-rank, or unattributable); excluded rows keep
+    /// their value on file while `LoadSnapshot::has_prefill_pending` skips them, and a newer poll
+    /// replaces the row with `None`. Never serialized.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub prefill_pending_tokens: Option<u32>,
 }
 
 impl SchedulerLoadSnapshot {
@@ -3246,7 +3254,7 @@ mod load_snapshot_tests {
     #[test]
     fn a_load_entry_takes_the_pinned_bytes() {
         assert_eq!(size_of::<Option<std::time::Instant>>(), 16);
-        assert_eq!(size_of::<SchedulerLoadSnapshot>(), 384);
+        assert_eq!(size_of::<SchedulerLoadSnapshot>(), 392);
     }
 
     /// A count the entry keeps from an older record is offered where the

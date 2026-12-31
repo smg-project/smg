@@ -258,8 +258,8 @@ impl WireState for State {
         &self.shared
     }
 
-    fn kv_events_service(&self) -> Option<&'static str> {
-        Some(SERVICE_NAME)
+    fn kv_events_override(&self) -> (Option<&'static str>, Option<&str>) {
+        (Some(SERVICE_NAME), Some(&self.kv_events_disabled))
     }
 }
 

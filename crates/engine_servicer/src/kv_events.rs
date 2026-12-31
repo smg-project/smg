@@ -1582,7 +1582,12 @@ impl AllRanks<'_> {
 /// fields (`load`, `publisher_incarnation`, `replayed`), or a full batch for snapshots/heartbeats.
 #[derive(Clone)]
 pub(crate) enum WireKvEventBatch {
-    PreEncoded(bytes::Bytes, Option<common::EngineLoad>, u64, bool),
+    PreEncoded {
+        prefix: bytes::Bytes,
+        load: Option<common::EngineLoad>,
+        publisher_incarnation: u64,
+        replayed: bool,
+    },
     Batch(common::KvEventBatch),
 }
 
@@ -1959,18 +1964,18 @@ impl KvEventRelay {
         &self,
         request: common::SubscribeKvEventsRequest,
     ) -> Result<BoxStream<common::KvEventBatch>, Status> {
-        let stream = self.subscribe_wire(request)?;
-        Ok(Box::pin(stream.filter_map(|item| {
+        Ok(Box::pin(self.subscribe_wire(request)?.filter_map(|item| {
             std::future::ready(match item {
                 Ok(WireKvEventBatch::Batch(batch)) => Some(Ok(batch)),
-                Ok(WireKvEventBatch::PreEncoded(bytes, load, inc, replayed)) => {
-                    EncodedBatch::decode_bytes(&bytes).map(|mut batch| {
-                        batch.load = load;
-                        batch.publisher_incarnation = inc;
-                        batch.replayed = replayed;
-                        Ok(batch)
-                    })
-                }
+                Ok(WireKvEventBatch::PreEncoded {
+                    prefix,
+                    load,
+                    publisher_incarnation: inc,
+                    replayed,
+                }) => EncodedBatch::decode_bytes(&prefix).map(|mut b| {
+                    (b.load, b.publisher_incarnation, b.replayed) = (load, inc, replayed);
+                    Ok(b)
+                }),
                 Err(status) => Some(Err(status)),
             })
         })))
@@ -2501,10 +2506,7 @@ enum RefillRefused {
     Behind,
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "transient stack return; avoids boxing EngineLoad"
-)]
+#[expect(clippy::large_enum_variant, reason = "stack return")]
 enum Stamped {
     Ready(Option<common::EngineLoad>),
     Deferred,
@@ -2740,7 +2742,7 @@ impl Subscriber {
         }
         if matches!(
             &item,
-            WireKvEventBatch::PreEncoded(_, None, _, _)
+            WireKvEventBatch::PreEncoded { load: None, .. }
                 | WireKvEventBatch::Batch(common::KvEventBatch { load: None, .. })
         ) {
             self.has_unstamped_buffered = true;
@@ -2748,21 +2750,20 @@ impl Subscriber {
         Ok(item)
     }
 
-    fn emit_encoded(
+    fn emit_wire(
         &mut self,
-        encoded: EncodedBatch,
+        enc: EncodedBatch,
         load: Option<common::EngineLoad>,
-        force_replayed: bool,
+        rep: bool,
     ) -> Item {
-        let (rank, sequence, replayed) = encoded.meta();
-        self.sent.insert(rank, sequence);
+        self.sent.insert(enc.dp_rank, enc.sequence);
         self.prefer_live = false;
-        self.emit(WireKvEventBatch::PreEncoded(
-            encoded.wire_bytes(),
+        self.emit(WireKvEventBatch::PreEncoded {
+            replayed: enc.replayed || rep,
+            prefix: enc.wire_bytes(),
             load,
-            self.incarnation,
-            replayed || force_replayed,
-        ))
+            publisher_incarnation: self.incarnation,
+        })
     }
 
     async fn next(&mut self) -> Option<Item> {
@@ -2854,25 +2855,23 @@ impl Subscriber {
                 SnapshotPhase::None => {}
             }
             if let Some(encoded) = self.replay.pop_front() {
-                let rank = encoded.meta().0;
-                if self.queue_overdue_refreshes(rank).await {
+                if self.queue_overdue_refreshes(encoded.dp_rank).await {
                     self.replay.push_front(encoded);
                     continue;
                 }
-                let Stamped::Ready(load) = self.stamp_rank(rank).await else {
+                let Stamped::Ready(load) = self.stamp_rank(encoded.dp_rank).await else {
                     self.replay.push_front(encoded);
                     continue;
                 };
-                return Some(self.emit_encoded(encoded, load, !self.refilled));
+                return Some(self.emit_wire(encoded, load, !self.refilled));
             }
             if let Some(batch) = self.pending_live.take() {
-                let rank = batch.meta().0;
-                if self.queue_overdue_refreshes(rank).await {
+                if self.queue_overdue_refreshes(batch.dp_rank).await {
                     self.pending_live = Some(batch);
                     continue;
                 }
-                match self.stamp_rank(rank).await {
-                    Stamped::Ready(load) => return Some(self.emit_encoded(batch, load, false)),
+                match self.stamp_rank(batch.dp_rank).await {
+                    Stamped::Ready(load) => return Some(self.emit_wire(batch, load, false)),
                     Stamped::Deferred => {
                         self.pending_live = Some(batch);
                         continue;
@@ -2947,8 +2946,11 @@ impl Subscriber {
             };
             match received {
                 Ok(Live::Batch(batch)) => {
-                    let (rank, sequence, _) = batch.meta();
-                    if self.sent.get(&rank).is_some_and(|&last| sequence <= last) {
+                    if self
+                        .sent
+                        .get(&batch.dp_rank)
+                        .is_some_and(|&last| batch.sequence <= last)
+                    {
                         continue;
                     }
                     self.pending_live = Some(batch);

@@ -852,10 +852,15 @@ fn load_slot(source: Option<Arc<dyn LoadSource>>) -> (Arc<LoadSourceSlot>, watch
 fn wire_to_batch(wire: WireKvEventBatch) -> common::KvEventBatch {
     match wire {
         WireKvEventBatch::Batch(batch) => batch,
-        WireKvEventBatch::PreEncoded(bytes, load, inc, replayed) => {
-            let mut batch = EncodedBatch::decode_bytes(&bytes).expect("decodes");
+        WireKvEventBatch::PreEncoded {
+            prefix,
+            load,
+            publisher_incarnation,
+            replayed,
+        } => {
+            let mut batch = EncodedBatch::decode_bytes(&prefix).expect("decodes");
             batch.load = load;
-            batch.publisher_incarnation = inc;
+            batch.publisher_incarnation = publisher_incarnation;
             batch.replayed = replayed;
             batch
         }
@@ -11601,12 +11606,12 @@ fn wire_codec_matches_prost_encoding_byte_for_byte() {
                             ..base.clone()
                         };
                         let expected_bytes = expected_batch.encode_to_vec();
-                        let wire_bytes = encode_wire(WireKvEventBatch::PreEncoded(
-                            EncodedBatch::new(encoded_source).wire_bytes(),
-                            load.clone(),
-                            incarnation,
+                        let wire_bytes = encode_wire(WireKvEventBatch::PreEncoded {
+                            prefix: EncodedBatch::new(encoded_source).wire_bytes(),
+                            load: load.clone(),
+                            publisher_incarnation: incarnation,
                             replayed,
-                        ));
+                        });
                         assert_eq!(wire_bytes, expected_bytes);
                         assert_eq!(
                             common::KvEventBatch::decode(wire_bytes.as_slice()).expect("decodes"),
@@ -11654,8 +11659,12 @@ async fn wire_stream_shares_one_buffer_and_releases_when_last_subscriber_drops()
     for expected_seq in 0..=1u64 {
         let mut ptr_and_len = None;
         for (sub_idx, stream) in streams.iter_mut().enumerate() {
-            let WireKvEventBatch::PreEncoded(bytes, _, publisher_incarnation, replayed) =
-                read_wire(stream).await
+            let WireKvEventBatch::PreEncoded {
+                prefix: bytes,
+                publisher_incarnation,
+                replayed,
+                ..
+            } = read_wire(stream).await
             else {
                 panic!("expected pre-encoded history batch");
             };
@@ -11693,8 +11702,12 @@ async fn wire_stream_shares_one_buffer_and_releases_when_last_subscriber_drops()
         .await;
         let mut ptr_and_len = None;
         for (sub_idx, stream) in streams.iter_mut().enumerate() {
-            let WireKvEventBatch::PreEncoded(bytes, _, publisher_incarnation, replayed) =
-                read_wire(stream).await
+            let WireKvEventBatch::PreEncoded {
+                prefix: bytes,
+                publisher_incarnation,
+                replayed,
+                ..
+            } = read_wire(stream).await
             else {
                 panic!("expected pre-encoded live batch");
             };
@@ -11864,10 +11877,15 @@ async fn wire_streams_match_prost_for_1_2_and_8_subscribers_slow_lagged_and_leav
                                        sample_counter: &mut u64,
                                        must_carry_load: bool|
          -> *const u8 {
-            let WireKvEventBatch::PreEncoded(ref bytes, ref load, _, _) = wire else {
+            let WireKvEventBatch::PreEncoded {
+                ref prefix,
+                ref load,
+                ..
+            } = wire
+            else {
                 panic!("expected PreEncoded event batch for seq {seq}");
             };
-            let ptr = bytes.as_ptr();
+            let ptr = prefix.as_ptr();
             let expected_load = if let Some(actual_load) = load {
                 assert!(actual_load.age_ms <= 5_000, "unexpected queue age");
                 *sample_counter += 1;
@@ -12378,4 +12396,632 @@ async fn wire_tokenspeed_encode_role_mounts_kv_events_only_on_scheduler() {
 
     drop(stream);
     server.stop(Duration::from_secs(5)).expect("stop");
+}
+
+#[tokio::test(start_paused = true)]
+async fn wire_mounted_route_flushes_loads_only_per_rank_under_backpressure() {
+    use std::{future::poll_fn, pin::Pin};
+
+    use bytes::Buf as _;
+    use engine_zmq_adapter::EosTokenIds;
+    use engine_zmq_client::{
+        mock_engine::{connect_to_frontend, default_ready_response},
+        protocol::handshake::EngineCoreReadyResponse,
+        EngineId,
+    };
+    use openai_protocol::worker::RuntimeType;
+    use prost::Message as _;
+    use tonic::{
+        body::Body,
+        codegen::{Body as _, Service as _},
+        server::{Grpc, ServerStreamingService},
+        service::Routes,
+    };
+
+    use crate::{
+        load_report::ReportedSample,
+        metrics::{Identity, ServicerMetrics},
+    };
+
+    struct TwoRankState {
+        shared: ServicerShared,
+        records: [common::EngineLoad; 2],
+        measured_at: tokio::time::Instant,
+    }
+
+    impl crate::servicer::WireState for TwoRankState {
+        fn shared(&self) -> &ServicerShared {
+            &self.shared
+        }
+    }
+
+    impl RankLoads for TwoRankState {
+        fn rank_load_with_status(
+            &self,
+            dp_rank: Option<i32>,
+        ) -> Option<(common::EngineLoad, Sample)> {
+            let idx = usize::try_from(dp_rank?).ok()?;
+            let record = self.records.get(idx)?.clone();
+            Some((
+                record,
+                Some(ReportedSample {
+                    received_at: self.shared.started,
+                    age: Duration::from_millis(self.records[idx].age_ms.into()),
+                    measured_at: self.measured_at,
+                }),
+            ))
+        }
+
+        fn engine_link(&self) -> &EngineLink {
+            &self.shared.engine
+        }
+
+        fn rank_count(&self) -> usize {
+            2
+        }
+    }
+
+    struct FallbackMethod(Arc<TwoRankState>);
+
+    impl ServerStreamingService<common::SubscribeKvEventsRequest> for FallbackMethod {
+        type Response = common::KvEventBatch;
+        type ResponseStream = BoxStream<common::KvEventBatch>;
+        type Future = std::future::Ready<Result<tonic::Response<Self::ResponseStream>, Status>>;
+
+        fn call(&mut self, req: tonic::Request<common::SubscribeKvEventsRequest>) -> Self::Future {
+            std::future::ready(crate::rpc::subscribe_kv_events(
+                &self.0,
+                req,
+                "custom-disabled-msg",
+            ))
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+    let (hs, inp, out) = (ep("hs"), ep("in"), ep("out"));
+    let ready_rank = |dp_rank: u32| EngineCoreReadyResponse {
+        data_parallel_rank: dp_rank,
+        data_parallel_size: 2,
+        ..default_ready_response()
+    };
+    let (client, e0, e1) = tokio::join!(
+        ZmqEngineClient::connect(
+            &hs,
+            &inp,
+            &out,
+            2,
+            "test-model".into(),
+            EosTokenIds::default(),
+            RuntimeType::Vllm,
+            Duration::from_secs(10),
+        ),
+        connect_to_frontend(&hs, EngineId::from_engine_index(0), ready_rank(0)),
+        connect_to_frontend(&hs, EngineId::from_engine_index(1), ready_rank(1)),
+    );
+    let client = client.expect("client");
+    let (_e0, _e1) = (e0.expect("e0"), e1.expect("e1"));
+
+    let transport = Arc::new(MpscZmqTransport::default());
+    let _tx = transport.add_live_channel("inproc://loads-only-flush");
+    let relay = KvEventRelay::with_transport(
+        RelayConfig::from_sources(
+            vec![RankSource {
+                rank: 0,
+                endpoint: "inproc://loads-only-flush".into(),
+                replay_endpoint: None,
+                topic: None,
+            }],
+            "kv",
+        ),
+        None,
+        transport,
+    );
+    let metrics = ServicerMetrics::new(
+        &Identity {
+            model: "m".to_string(),
+            wire: "test",
+            ranks: 2,
+            max_model_len: 8,
+            matches_string_stops: false,
+            processes_media: false,
+            reports_cache_hits: false,
+            serves_realtime: false,
+        },
+        false,
+    )
+    .expect("metrics");
+    let shared = ServicerShared::new(Some(Arc::clone(&relay)), metrics, None, None);
+    assert!(shared.engine.client.set(client).is_ok());
+    shared.set_serving(true);
+    let state = Arc::new(TwoRankState {
+        shared,
+        records: [
+            common::EngineLoad {
+                running_requests: 1,
+                age_ms: 10,
+                ..Default::default()
+            },
+            common::EngineLoad {
+                running_requests: 2,
+                age_ms: 25,
+                ..Default::default()
+            },
+        ],
+        measured_at: tokio::time::Instant::now(),
+    });
+
+    let fallback_state = Arc::clone(&state);
+    let base_routes = Routes::from(axum::Router::new().route(
+        "/test.Svc/{*rest}",
+        axum::routing::any(move |req: axum::extract::Request| {
+            let state = Arc::clone(&fallback_state);
+            async move {
+                use axum::response::IntoResponse as _;
+                Grpc::new(smg_grpc_client::codec::SizedProstCodec::default())
+                    .server_streaming(FallbackMethod(state), req.map(Body::new))
+                    .await
+                    .into_response()
+            }
+        }),
+    ));
+    let mut mounted = crate::servicer::mount_subscribe_kv_events(
+        base_routes,
+        "test.Svc",
+        Arc::clone(&state),
+        "vLLM",
+    )
+    .into_axum_router();
+
+    let req_payload = common::SubscribeKvEventsRequest {
+        loads_only: true,
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let mut frame = Vec::with_capacity(5 + req_payload.len());
+    frame.push(0);
+    frame.extend_from_slice(&(req_payload.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&req_payload);
+    let http_req = axum::extract::Request::builder()
+        .method("POST")
+        .uri("/test.Svc/SubscribeKvEvents")
+        .header("content-type", "application/grpc")
+        .body(axum::body::Body::from(frame))
+        .expect("http req");
+
+    let Ok(()) = poll_fn(|cx| {
+        <axum::Router as tonic::codegen::Service<axum::extract::Request>>::poll_ready(
+            &mut mounted,
+            cx,
+        )
+    })
+    .await;
+    let Ok(resp) = mounted.call(http_req).await;
+    let mut body = Box::pin(resp.into_body());
+
+    fn decode_grpc_frames(mut raw: bytes::Bytes) -> Vec<common::KvEventBatch> {
+        let mut out = Vec::new();
+        while raw.has_remaining() {
+            assert_eq!(raw.get_u8(), 0);
+            let len = usize::try_from(raw.get_u32()).expect("len");
+            out.push(common::KvEventBatch::decode(raw.split_to(len)).expect("valid batch"));
+        }
+        out
+    }
+
+    let f0 = timeout(
+        Duration::from_secs(5),
+        poll_fn(|cx| Pin::as_mut(&mut body).poll_frame(cx)),
+    )
+    .await
+    .expect("f0 in time")
+    .expect("open")
+    .expect("f0")
+    .into_data()
+    .expect("f0 data");
+    let first = decode_grpc_frames(f0);
+    assert_eq!(
+        first.len(),
+        1,
+        "mounted route must flush rank 0 alone before rank 1 under backpressure"
+    );
+    assert_eq!(first[0].dp_rank, Some(0));
+    assert_eq!(first[0].load.as_ref().expect("r0 load").age_ms, 10);
+
+    tokio::time::advance(Duration::from_millis(200)).await;
+    let f1 = timeout(
+        Duration::from_secs(5),
+        poll_fn(|cx| Pin::as_mut(&mut body).poll_frame(cx)),
+    )
+    .await
+    .expect("f1 in time")
+    .expect("open")
+    .expect("f1")
+    .into_data()
+    .expect("f1 data");
+    let second = decode_grpc_frames(f1);
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].dp_rank, Some(1));
+    assert_eq!(
+        second[0].load.as_ref().expect("r1 load").age_ms,
+        225,
+        "rank 1 must be sampled after the 200ms backpressure wait"
+    );
+}
+
+#[tokio::test]
+async fn wire_mounted_route_resolves_relay_after_admission_across_replacement_and_disable() {
+    use std::{future::poll_fn, pin::Pin, sync::atomic::AtomicUsize};
+
+    use bytes::Buf as _;
+    use engine_zmq_adapter::EosTokenIds;
+    use engine_zmq_client::{
+        mock_engine::{connect_to_frontend, default_ready_response},
+        EngineId,
+    };
+    use openai_protocol::worker::RuntimeType;
+    use prost::Message as _;
+    use tonic::{
+        body::Body,
+        codegen::{Body as _, Service as _},
+        server::{Grpc, ServerStreamingService},
+        service::Routes,
+    };
+
+    use crate::metrics::{Identity, ServicerMetrics};
+
+    struct TestState(ServicerShared, Option<&'static str>);
+    impl crate::servicer::WireState for TestState {
+        fn shared(&self) -> &ServicerShared {
+            &self.0
+        }
+
+        fn kv_events_override(&self) -> (Option<&'static str>, Option<&str>) {
+            (None, self.1)
+        }
+    }
+    impl RankLoads for TestState {
+        fn rank_load_with_status(&self, _: Option<i32>) -> Option<(common::EngineLoad, Sample)> {
+            None
+        }
+
+        fn engine_link(&self) -> &EngineLink {
+            &self.0.engine
+        }
+
+        fn rank_count(&self) -> usize {
+            1
+        }
+    }
+
+    struct FallbackMethod(Arc<TestState>, Arc<AtomicUsize>);
+    impl ServerStreamingService<common::SubscribeKvEventsRequest> for FallbackMethod {
+        type Response = common::KvEventBatch;
+        type ResponseStream = BoxStream<common::KvEventBatch>;
+        type Future = std::future::Ready<Result<tonic::Response<Self::ResponseStream>, Status>>;
+
+        fn call(&mut self, req: tonic::Request<common::SubscribeKvEventsRequest>) -> Self::Future {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            std::future::ready(crate::rpc::subscribe_kv_events(
+                &self.0,
+                req,
+                "custom-disabled-msg",
+            ))
+        }
+    }
+
+    let fallback_calls = Arc::new(AtomicUsize::new(0));
+    let make_mounted = |state: Arc<TestState>, engine: &'static str| {
+        let fb = Arc::clone(&state);
+        let calls = Arc::clone(&fallback_calls);
+        let base = Routes::from(axum::Router::new().route(
+            "/test.Svc/{*rest}",
+            axum::routing::any(move |req: axum::extract::Request| {
+                let s = Arc::clone(&fb);
+                let c = Arc::clone(&calls);
+                async move {
+                    use axum::response::IntoResponse as _;
+                    Grpc::new(smg_grpc_client::codec::SizedProstCodec::default())
+                        .server_streaming(FallbackMethod(s, c), req.map(Body::new))
+                        .await
+                        .into_response()
+                }
+            }),
+        ));
+        crate::servicer::mount_subscribe_kv_events(base, "test.Svc", state, engine)
+            .into_axum_router()
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+    let (hs, inp, out) = (ep("hs"), ep("in"), ep("out"));
+    let (client, engine) = tokio::join!(
+        ZmqEngineClient::connect(
+            &hs,
+            &inp,
+            &out,
+            1,
+            "test-model".into(),
+            EosTokenIds::default(),
+            RuntimeType::Vllm,
+            Duration::from_secs(10),
+        ),
+        connect_to_frontend(
+            &hs,
+            EngineId::from_engine_index(0),
+            default_ready_response()
+        ),
+    );
+    let client = client.expect("client");
+    let _engine = engine.expect("engine");
+
+    // Case A: request enters while boot_relay is active & engine not yet ready; handshake replaces
+    // boot_relay with handshake_relay and sets engine client before the request frame finishes.
+    let transport = Arc::new(MpscZmqTransport::default());
+    let boot_tx = transport.add_live_channel("inproc://boot-relay");
+    let hs_tx = transport.add_live_channel("inproc://hs-relay");
+    let boot_relay = KvEventRelay::with_transport(
+        RelayConfig::from_sources(
+            vec![RankSource {
+                rank: 0,
+                endpoint: "inproc://boot-relay".into(),
+                replay_endpoint: None,
+                topic: None,
+            }],
+            "kv",
+        ),
+        None,
+        Arc::clone(&transport) as Arc<dyn ZmqFrameTransport>,
+    );
+    let hs_relay = KvEventRelay::with_transport(
+        RelayConfig::from_sources(
+            vec![RankSource {
+                rank: 0,
+                endpoint: "inproc://hs-relay".into(),
+                replay_endpoint: None,
+                topic: None,
+            }],
+            "kv",
+        ),
+        None,
+        Arc::clone(&transport) as Arc<dyn ZmqFrameTransport>,
+    );
+    boot_relay.start();
+    hs_relay.start();
+    yield_until("boot subscribed", || boot_relay.subscribed()).await;
+    yield_until("hs subscribed", || hs_relay.subscribed()).await;
+
+    let metrics = ServicerMetrics::new(
+        &Identity {
+            model: "m".to_string(),
+            wire: "test",
+            ranks: 1,
+            max_model_len: 8,
+            matches_string_stops: false,
+            processes_media: false,
+            reports_cache_hits: false,
+            serves_realtime: false,
+        },
+        false,
+    )
+    .expect("metrics");
+    let state = Arc::new(TestState(
+        ServicerShared::new(Some(Arc::clone(&boot_relay)), metrics, None, None),
+        Some("custom-disabled-msg"),
+    ));
+    let mut mounted = make_mounted(Arc::clone(&state), "vLLM");
+    let (body_tx, body_rx) = mpsc::unbounded_channel::<Result<bytes::Bytes, axum::Error>>();
+    let req = axum::extract::Request::builder()
+        .method("POST")
+        .uri("/test.Svc/SubscribeKvEvents")
+        .header("content-type", "application/grpc")
+        .body(axum::body::Body::from_stream(
+            tokio_stream::wrappers::UnboundedReceiverStream::new(body_rx),
+        ))
+        .expect("req");
+    let Ok(()) = poll_fn(|cx| {
+        <axum::Router as tonic::codegen::Service<axum::extract::Request>>::poll_ready(
+            &mut mounted,
+            cx,
+        )
+    })
+    .await;
+    let mut call_fut = Box::pin(mounted.call(req));
+    assert!(futures::poll!(&mut call_fut).is_pending());
+
+    // Simulate handshake replacing boot_relay with hs_relay before admission completes.
+    let _ = state.0.store_kv_relay(Arc::clone(&hs_relay));
+    assert!(state.0.engine.client.set(client).is_ok());
+    state.0.set_serving(true);
+    body_tx
+        .send(Ok(bytes::Bytes::from_static(&[0, 0, 0, 0, 0])))
+        .expect("send frame");
+    drop(body_tx);
+
+    let Ok(resp) = call_fut.await;
+    boot_tx
+        .send(Ok(live_frame(b"kv", 0, &store_payload(1.0, &[111], None))))
+        .expect("boot pub");
+    hs_tx
+        .send(Ok(live_frame(b"kv", 0, &store_payload(1.0, &[222], None))))
+        .expect("hs pub");
+    let mut resp_body = Box::pin(resp.into_body());
+    let mut raw = timeout(
+        Duration::from_secs(5),
+        poll_fn(|cx| Pin::as_mut(&mut resp_body).poll_frame(cx)),
+    )
+    .await
+    .expect("batch arrived")
+    .expect("open")
+    .expect("frame ok")
+    .into_data()
+    .expect("data");
+    assert_eq!(raw.get_u8(), 0);
+    let len = usize::try_from(raw.get_u32()).expect("len");
+    let batch = common::KvEventBatch::decode(raw.split_to(len)).expect("decodes");
+    assert_eq!(
+        stored_hashes(&batch),
+        vec![(None, vec![222])],
+        "subscription spanning handshake must attach to handshake_relay, never revoked boot_relay"
+    );
+    assert_eq!(
+        fallback_calls.load(Ordering::Relaxed),
+        0,
+        "ready event subscription must use KvEventCodec rather than falling back"
+    );
+
+    // Case B: request enters while relay is active; handshake disables the relay before frame lands.
+    let (body_tx2, body_rx2) = mpsc::unbounded_channel::<Result<bytes::Bytes, axum::Error>>();
+    let req2 = axum::extract::Request::builder()
+        .method("POST")
+        .uri("/test.Svc/SubscribeKvEvents")
+        .header("content-type", "application/grpc")
+        .body(axum::body::Body::from_stream(
+            tokio_stream::wrappers::UnboundedReceiverStream::new(body_rx2),
+        ))
+        .expect("req2");
+    let Ok(()) = poll_fn(|cx| {
+        <axum::Router as tonic::codegen::Service<axum::extract::Request>>::poll_ready(
+            &mut mounted,
+            cx,
+        )
+    })
+    .await;
+    let mut call_fut2 = Box::pin(mounted.call(req2));
+    assert!(futures::poll!(&mut call_fut2).is_pending());
+
+    state.0.disable_kv_relay();
+    body_tx2
+        .send(Ok(bytes::Bytes::from_static(&[0, 0, 0, 0, 0])))
+        .expect("send frame 2");
+    drop(body_tx2);
+
+    let Ok(resp2) = call_fut2.await;
+    let status = Status::from_header_map(resp2.headers()).expect("grpc status header");
+    assert_eq!(status.code(), tonic::Code::Unimplemented);
+    assert_eq!(status.message(), "custom-disabled-msg");
+    assert_eq!(
+        fallback_calls.load(Ordering::Relaxed),
+        0,
+        "Disabled refusal must be served directly by SubscribeKvEventsMethod::call"
+    );
+
+    // Case C: engine-specific default disabled messages across all 4 engine names and Pending.
+    for (engine_name, expected_msg) in [
+        ("vLLM", VLLM_DISABLED_MESSAGE),
+        ("SGLang", SGLANG_DISABLED_MESSAGE),
+        ("TensorRT-LLM", TRTLLM_DISABLED_MESSAGE),
+        ("TokenSpeed", TOKENSPEED_DISABLED_MESSAGE),
+    ] {
+        let dir_c = tempfile::tempdir().expect("tempdir");
+        let ep_c = |name: &str| format!("ipc://{}", dir_c.path().join(name).display());
+        let (hs_c, inp_c, out_c) = (ep_c("hs"), ep_c("in"), ep_c("out"));
+        let (client_c, engine_c) = tokio::join!(
+            ZmqEngineClient::connect(
+                &hs_c,
+                &inp_c,
+                &out_c,
+                1,
+                "test-model".into(),
+                EosTokenIds::default(),
+                RuntimeType::Vllm,
+                Duration::from_secs(10),
+            ),
+            connect_to_frontend(
+                &hs_c,
+                EngineId::from_engine_index(0),
+                default_ready_response()
+            ),
+        );
+        let client_c = client_c.expect("client_c");
+        let _engine_c = engine_c.expect("engine_c");
+        let metrics_c = ServicerMetrics::new(
+            &Identity {
+                model: "m".to_string(),
+                wire: "test",
+                ranks: 1,
+                max_model_len: 8,
+                matches_string_stops: false,
+                processes_media: false,
+                reports_cache_hits: false,
+                serves_realtime: false,
+            },
+            false,
+        )
+        .expect("metrics");
+        let shared_c = ServicerShared::new(KvRelayState::Pending, metrics_c, None, None);
+        assert!(shared_c.engine.client.set(client_c).is_ok());
+        shared_c.set_serving(true);
+        let state_c = Arc::new(TestState(shared_c, None));
+        let mut mounted_c = make_mounted(Arc::clone(&state_c), engine_name);
+
+        let send_empty = |router: &mut axum::Router| {
+            let req = axum::extract::Request::builder()
+                .method("POST")
+                .uri("/test.Svc/SubscribeKvEvents")
+                .header("content-type", "application/grpc")
+                .body(axum::body::Body::from(bytes::Bytes::from_static(&[0; 5])))
+                .expect("req");
+            let mut router = router.clone();
+            async move {
+                let Ok(()) = poll_fn(|cx| {
+                    <axum::Router as tonic::codegen::Service<axum::extract::Request>>::poll_ready(
+                        &mut router,
+                        cx,
+                    )
+                })
+                .await;
+                let Ok(resp) = router.call(req).await;
+                Status::from_header_map(resp.headers()).expect("grpc status")
+            }
+        };
+
+        let pending_status = send_empty(&mut mounted_c).await;
+        assert_eq!(pending_status.code(), tonic::Code::Unavailable);
+        assert_eq!(
+            pending_status.message(),
+            "engine is still connecting; KV-event publishers are not yet known"
+        );
+
+        state_c.0.disable_kv_relay();
+        let disabled_status = send_empty(&mut mounted_c).await;
+        assert_eq!(disabled_status.code(), tonic::Code::Unimplemented);
+        assert_eq!(disabled_status.message(), expected_msg, "{engine_name}");
+    }
+    assert_eq!(fallback_calls.load(Ordering::Relaxed), 0);
+
+    // Case D: requests with grpc-encoding header or compressed flag bypass peek and hit fallback.
+    for (with_header, body_bytes, expected_code) in [
+        (true, &[0u8; 5][..], tonic::Code::Unimplemented),
+        (false, &[1, 0, 0, 0, 0][..], tonic::Code::Internal),
+    ] {
+        let mut builder = axum::extract::Request::builder()
+            .method("POST")
+            .uri("/test.Svc/SubscribeKvEvents")
+            .header("content-type", "application/grpc");
+        if with_header {
+            builder = builder.header("grpc-encoding", "gzip");
+        }
+        let req_d = builder
+            .body(axum::body::Body::from(bytes::Bytes::copy_from_slice(
+                body_bytes,
+            )))
+            .expect("req_d");
+        let Ok(()) = poll_fn(|cx| {
+            <axum::Router as tonic::codegen::Service<axum::extract::Request>>::poll_ready(
+                &mut mounted,
+                cx,
+            )
+        })
+        .await;
+        let Ok(resp_d) = mounted.call(req_d).await;
+        let status_d = Status::from_header_map(resp_d.headers()).expect("grpc status");
+        assert_eq!(status_d.code(), expected_code);
+        assert_ne!(status_d.message(), "custom-disabled-msg");
+        assert!(
+            status_d.message().to_ascii_lowercase().contains("compress"),
+            "unexpected compression status message: {}",
+            status_d.message()
+        );
+    }
 }

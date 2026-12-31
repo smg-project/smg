@@ -278,7 +278,11 @@ impl GrpcBed {
     }
 }
 
-async fn until_raw(stream: &mut Streaming<bytes::Bytes>, seq: u64) -> bytes::Bytes {
+async fn until_raw_counting_loads(
+    stream: &mut Streaming<bytes::Bytes>,
+    seq: u64,
+    sample_counter: &mut u64,
+) -> bytes::Bytes {
     let wait = async {
         loop {
             let bytes = stream
@@ -289,11 +293,21 @@ async fn until_raw(stream: &mut Streaming<bytes::Bytes>, seq: u64) -> bytes::Byt
             if bytes.len() > 200 && encoded_sequence_number(&bytes) == Some(seq) {
                 return bytes;
             }
+            if let Ok(skipped) = common_proto::KvEventBatch::decode(bytes.as_ref()) {
+                if skipped.load.is_some() {
+                    *sample_counter += 1;
+                }
+            }
         }
     };
     tokio::time::timeout(UNTIL_DEADLINE, wait)
         .await
         .unwrap_or_else(|_| panic!("batch {seq} did not arrive within {UNTIL_DEADLINE:?}"))
+}
+
+async fn until_raw(stream: &mut Streaming<bytes::Bytes>, seq: u64) -> bytes::Bytes {
+    let mut ignored = 0;
+    until_raw_counting_loads(stream, seq, &mut ignored).await
 }
 
 async fn grpc_window(bed: &mut GrpcBed, streams: &mut [Streaming<bytes::Bytes>]) -> (usize, usize) {
@@ -594,22 +608,29 @@ fn grpc_wire_bytes_match_prost_for_1_2_and_8_subscribers_and_mid_batch_drop() {
             // Every subscriber receives seq 0 from initial history catch-up with field 8 (load)
             // guaranteed present (sample 1) and `replayed = true`.
             for (idx, stream) in fast.iter_mut().enumerate() {
-                let frame = until_raw(stream, 0).await;
+                let frame = until_raw_counting_loads(stream, 0, &mut fast_samples[idx]).await;
                 check_frame(&frame, 0, 1, true, &mut fast_samples[idx], true);
             }
-            let frame0_slow = until_raw(&mut slow, 0).await;
+            let frame0_slow = until_raw_counting_loads(&mut slow, 0, &mut slow_samples).await;
             check_frame(&frame0_slow, 0, 1, true, &mut slow_samples, true);
-            let frame0_leaving = until_raw(leaving.as_mut().expect("open"), 0).await;
+            let frame0_leaving =
+                until_raw_counting_loads(leaving.as_mut().expect("open"), 0, &mut leaving_samples)
+                    .await;
             check_frame(&frame0_leaving, 0, 1, true, &mut leaving_samples, true);
 
             let sync = bed.publish().await;
             for (idx, stream) in fast.iter_mut().enumerate() {
-                let frame = until_raw(stream, sync).await;
+                let frame = until_raw_counting_loads(stream, sync, &mut fast_samples[idx]).await;
                 check_frame(&frame, sync, sync + 1, false, &mut fast_samples[idx], false);
             }
-            let sync_slow = until_raw(&mut slow, sync).await;
+            let sync_slow = until_raw_counting_loads(&mut slow, sync, &mut slow_samples).await;
             check_frame(&sync_slow, sync, sync + 1, false, &mut slow_samples, false);
-            let sync_leaving = until_raw(leaving.as_mut().expect("open"), sync).await;
+            let sync_leaving = until_raw_counting_loads(
+                leaving.as_mut().expect("open"),
+                sync,
+                &mut leaving_samples,
+            )
+            .await;
             check_frame(
                 &sync_leaving,
                 sync,
@@ -624,20 +645,25 @@ fn grpc_wire_bytes_match_prost_for_1_2_and_8_subscribers_and_mid_batch_drop() {
                 let seq = bed.publish().await;
                 published.push(seq);
                 for (idx, stream) in fast.iter_mut().enumerate() {
-                    let frame = until_raw(stream, seq).await;
+                    let frame = until_raw_counting_loads(stream, seq, &mut fast_samples[idx]).await;
                     check_frame(&frame, seq, seq + 1, false, &mut fast_samples[idx], false);
                     if step == 4 && idx == subscribers / 2 {
                         drop(leaving.take());
                     }
                 }
                 if step < 4 {
-                    let frame = until_raw(leaving.as_mut().expect("open"), seq).await;
+                    let frame = until_raw_counting_loads(
+                        leaving.as_mut().expect("open"),
+                        seq,
+                        &mut leaving_samples,
+                    )
+                    .await;
                     check_frame(&frame, seq, seq + 1, false, &mut leaving_samples, false);
                 }
             }
 
             for &seq in &published {
-                let frame = until_raw(&mut slow, seq).await;
+                let frame = until_raw_counting_loads(&mut slow, seq, &mut slow_samples).await;
                 check_frame(&frame, seq, seq + 1, false, &mut slow_samples, false);
             }
             assert!(fast_samples.iter().all(|&n| n >= 1));
@@ -885,5 +911,77 @@ fn slow_subscriber_memory_stays_within_history_and_channel_bound() {
             "7 extra slow subscribers added {extra_for_7_more} B (must share channel/history \
              buffers rather than holding per-subscriber copies)"
         );
+    });
+}
+
+#[test]
+fn large_8mib_subscribe_request_does_not_multiply_allocations() {
+    let _one_at_a_time = ONE_PIN_AT_A_TIME
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        struct RawVecCodec;
+        struct RawVecEncoder;
+        impl Encoder for RawVecEncoder {
+            type Item = Vec<u8>;
+            type Error = Status;
+            fn encode(&mut self, item: Self::Item, buf: &mut EncodeBuf<'_>) -> Result<(), Status> {
+                use bytes::BufMut as _;
+                buf.reserve(item.len());
+                buf.put_slice(&item);
+                Ok(())
+            }
+        }
+        impl Codec for RawVecCodec {
+            type Encode = Vec<u8>;
+            type Decode = bytes::Bytes;
+            type Encoder = RawVecEncoder;
+            type Decoder = RawBytesDecoder;
+            fn encoder(&mut self) -> Self::Encoder {
+                RawVecEncoder
+            }
+            fn decoder(&mut self) -> Self::Decoder {
+                RawBytesDecoder
+            }
+        }
+
+        let bed = GrpcBed::start().await;
+        let channel = Channel::from_shared(format!("http://{}", bed.server.address()))
+            .expect("uri")
+            .connect()
+            .await
+            .expect("connect");
+
+        let pad_len: usize = 8 * 1024 * 1024;
+        let mut payload = Vec::with_capacity(pad_len + 16);
+        prost::encoding::encode_key(99, prost::encoding::WireType::LengthDelimited, &mut payload);
+        prost::encoding::encode_varint(pad_len as u64, &mut payload);
+        payload.resize(payload.len() + pad_len, 0);
+
+        let before = counting_alloc::BYTES_TOTAL.load(Ordering::Relaxed);
+        let mut grpc = tonic::client::Grpc::new(channel);
+        grpc.ready().await.expect("ready");
+        let path = PathAndQuery::from_static("/vllm.grpc.engine.VllmEngine/SubscribeKvEvents");
+        let mut stream = grpc
+            .server_streaming(Request::new(payload), path, RawVecCodec)
+            .await
+            .expect("8 MiB subscribe ok")
+            .into_inner();
+        let first = until_raw(&mut stream, 0).await;
+        let allocated = counting_alloc::BYTES_TOTAL.load(Ordering::Relaxed) - before;
+        eprintln!("8 MiB SubscribeKvEvents request total allocated: {allocated} B");
+        assert!(!first.is_empty());
+        // Client + server together must stay near 2-3x of the 8 MiB request (no geometric growth +
+        // double decode copy that blew up to 66 MiB).
+        assert!(
+            allocated < 36 * 1024 * 1024,
+            "8 MiB SubscribeKvEvents request allocated {allocated} B (expected < 36 MiB)"
+        );
+        drop(stream);
+        bed.server.stop(Duration::from_secs(5)).expect("stop");
     });
 }
