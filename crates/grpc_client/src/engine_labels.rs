@@ -213,6 +213,8 @@ fn listed_strings(s: &prost_types::Struct, key: &str) -> Option<String> {
     Some(serde_json::json!(texts).to_string())
 }
 
+const I64_UPPER_BOUND: f64 = -(i64::MIN as f64);
+
 fn pick_prost_fields(labels: &mut HashMap<String, String>, s: &prost_types::Struct, keys: &[&str]) {
     for key in keys {
         if let Some(val) = s.fields.get(*key) {
@@ -221,12 +223,13 @@ fn pick_prost_fields(labels: &mut HashMap<String, String>, s: &prost_types::Stru
                     prost_types::value::Kind::StringValue(s) if !s.is_empty() && s != "null" => {
                         labels.insert((*key).to_string(), s.clone());
                     }
-                    prost_types::value::Kind::NumberValue(n) if *n != 0.0 => {
-                        let formatted = if *n == (*n as i64) as f64 {
-                            (*n as i64).to_string()
-                        } else {
-                            n.to_string()
-                        };
+                    prost_types::value::Kind::NumberValue(n) if n.is_finite() && *n != 0.0 => {
+                        let formatted =
+                            if *n >= i64::MIN as f64 && *n < I64_UPPER_BOUND && n.fract() == 0.0 {
+                                (*n as i64).to_string()
+                            } else {
+                                n.to_string()
+                            };
                         labels.insert((*key).to_string(), formatted);
                     }
                     prost_types::value::Kind::BoolValue(b) => {
@@ -951,3 +954,6 @@ mod tests {
         assert_eq!(labels.get("part").map(String::as_str), Some("0.5"));
     }
 }
+
+#[cfg(test)]
+mod number_guard_tests;
