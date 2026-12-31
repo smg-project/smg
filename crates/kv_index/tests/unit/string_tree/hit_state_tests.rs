@@ -7,10 +7,12 @@ use super::*;
 
 thread_local! {
     /// In which gap of a hit to run what, counted from 0.
-    static HIT_GAPS: RefCell<(usize, Option<TestHook>)> = const { RefCell::new((0, None)) };
+    pub(super) static HIT_GAPS: RefCell<(usize, Option<TestHook>)> =
+        const { RefCell::new((0, None)) };
     pub(super) static FALLBACK_STEPS: RefCell<(usize, Option<TestHook>)> =
         const { RefCell::new((0, None)) };
-    static MISSING_CHILD_HOOK: RefCell<Option<TestHook>> = const { RefCell::new(None) };
+    pub(super) static MISSING_CHILD_HOOK: RefCell<Option<TestHook>> =
+        const { RefCell::new(None) };
     static FORCE_SAMPLE: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -45,6 +47,25 @@ pub(in crate::string_tree) fn force_sample() -> bool {
     FORCE_SAMPLE.with(Cell::get)
 }
 
+pub(super) fn forbid_fallback(f: impl FnOnce()) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FALLBACK_STEPS.with(|cell| *cell.borrow_mut() = (0, None));
+        }
+    }
+    FALLBACK_STEPS.with(|cell| {
+        *cell.borrow_mut() = (
+            0,
+            Some(Box::new(|| {
+                panic!("re-entrant match_and_insert fell back while holding parent edge guard")
+            })),
+        );
+    });
+    let _reset = Reset;
+    f();
+}
+
 pub(super) fn with_forced_sample<R>(f: impl FnOnce() -> R) -> R {
     struct Reset;
     impl Drop for Reset {
@@ -59,7 +80,7 @@ pub(super) fn with_forced_sample<R>(f: impl FnOnce() -> R) -> R {
 
 /// The changes that make the tree, the prompt, and the changes inside the lookup. `+` inserts for a
 /// tenant, `-` removes one, `<` evicts what was used least down to one entry less.
-const CASES: [(&str, &str, &str); 6] = [
+pub(super) const CASES: [(&str, &str, &str); 6] = [
     ("+t0:abcd +t0:abcdefgh", "abcdefgh", "+t1:abcdefxy -t0"),
     ("+t0:abcdefgh", "abc", "+t0:abcxy <"),
     ("+t0:abcdefgh +t1:abcd", "abcdefgh", "-t0"),
@@ -68,7 +89,7 @@ const CASES: [(&str, &str, &str); 6] = [
     ("+t0:abcdefgh", "abcdefghij", "-t0"),
 ];
 
-fn apply(tree: &Tree, change: &str) {
+pub(super) fn apply(tree: &Tree, change: &str) {
     let (op, rest) = change.split_at(1);
     let (id, path) = rest.split_once(':').unwrap_or((rest, ""));
     match op {
@@ -78,11 +99,11 @@ fn apply(tree: &Tree, change: &str) {
     }
 }
 
-type CharsHeld = BTreeMap<String, usize>;
+pub(super) type CharsHeld = BTreeMap<String, usize>;
 
 /// Preserves empty edges via `snapshot()` and credits a node's tenants only when the overlap with
 /// `prompt` extends strictly past its parent path, matching `exactness_trees::Reference::matched`.
-fn state(tree: &Tree, prompt: &str) -> CharsHeld {
+pub(super) fn state(tree: &Tree, prompt: &str) -> CharsHeld {
     let snap = tree.snapshot();
     let mut stack: Vec<(String, usize, u32)> = Vec::new();
     let mut held = CharsHeld::new();
@@ -120,7 +141,7 @@ fn state(tree: &Tree, prompt: &str) -> CharsHeld {
     held
 }
 
-fn is_answer(hit: &PrefixMatchResult, states: &[CharsHeld]) -> bool {
+pub(super) fn is_answer(hit: &PrefixMatchResult, states: &[CharsHeld]) -> bool {
     let len = hit.matched_char_count;
     let is_longest = |state: &CharsHeld| state.values().copied().max().unwrap_or(0) == len;
     let holds = |state: &CharsHeld| {
@@ -192,7 +213,7 @@ fn a_lookup_answers_from_states_the_tree_was_in_while_it_ran() {
 }
 
 #[test]
-fn a_lookup_goes_no_further_than_somebody_holds_while_fused_stays_as_main() {
+fn a_hit_goes_no_further_than_somebody_holds() {
     let tree = Tree::new();
     tree.insert_text("abcd", "t0");
     tree.insert_text("abcdefgh", "t1");
@@ -207,16 +228,22 @@ fn a_lookup_goes_no_further_than_somebody_holds_while_fused_stays_as_main() {
         (tenant("t0"), vec![tenant("t0")])
     );
 
-    // Fused match_and_insert is intentionally unchanged from main in this part.
+    // Fused match_and_insert now obeys the same held-prefix guarantee.
     let fused = tree.match_and_insert_with("abcdefghijkl", |_| None);
-    assert_eq!((fused.matched_char_count, fused.input_char_count), (12, 12));
-    assert_eq!(fused.tenant, tenant("empty"));
-    assert!(fused.matched_tenants.is_empty());
+    assert_eq!((fused.matched_char_count, fused.input_char_count), (4, 12));
+    assert_eq!(
+        (fused.tenant, fused.matched_tenants),
+        (tenant("t0"), vec![tenant("t0")])
+    );
 
     tree.evict_by_tenant(&tenant("t0"), 0);
-    let miss = tree.match_prefix_with_counts("abcdefghijkl");
-    assert_eq!((miss.matched_char_count, miss.input_char_count), (0, 12));
-    assert!(miss.matched_tenants.is_empty());
+    for miss in [
+        tree.match_prefix_with_counts("abcdefghijkl"),
+        tree.match_and_insert_with("abcdefghijkl", |_| None),
+    ] {
+        assert_eq!((miss.matched_char_count, miss.input_char_count), (0, 12));
+        assert!(miss.matched_tenants.is_empty());
+    }
 }
 
 #[test]

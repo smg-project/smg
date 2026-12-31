@@ -18,6 +18,8 @@ use crate::common::{
     LEAF_EVICTING,
 };
 
+#[path = "fused_hit_state_tests.rs"]
+mod fused_hit_state_tests;
 #[path = "hit_state_tests.rs"]
 mod hit_state_tests;
 #[path = "quiesce_hit_tests.rs"]
@@ -6254,25 +6256,33 @@ fn merge_tree_concurrent_lookup_after_eviction_does_not_recreate_membership() {
         let r_a = Arc::clone(remote.root.children.get(&'a').unwrap().value());
         let r_b = Arc::clone(r_a.children.get(&'b').unwrap().value());
 
-        let (resolved, slow) = remote.resolve_tenant_readonly(&r_b);
+        let (resolved, slow) = remote.resolve_lookup(&r_b, 2);
         assert_eq!(resolved.as_ref(), "T");
         let ts_before = r_b.tenant_last_access_time.get("T").unwrap();
         let mut updated = false;
         for _ in 0..1_024 {
-            let _ = remote.finish_match(&r_b, TenantKey::clone(&resolved), slow, 2, 2, false);
+            let mut named = TenantKey::clone(&resolved);
+            let holders = r_b.tenants_of_hit(&mut named);
+            let _ = remote.finish_lookup_matched(&r_b, (named, holders, slow), 2, 2, false);
             if r_b.tenant_last_access_time.get("T").unwrap() > ts_before {
                 updated = true;
                 break;
             }
         }
-        assert!(updated, "live finish_match must advance timestamp");
+        assert!(updated, "live finish_lookup_matched must advance timestamp");
 
         remote.evict_by_tenant(&t, 0);
         assert!(!r_a.tenant_last_access_time.contains_key("T"));
         assert!(!r_b.tenant_last_access_time.contains_key("T"));
 
         for _ in 0..256 {
-            let _ = remote.finish_match(&r_b, TenantKey::clone(&resolved), slow, 2, 2, false);
+            let _ = remote.finish_lookup_matched(
+                &r_b,
+                (TenantKey::clone(&resolved), Vec::new(), slow),
+                2,
+                2,
+                false,
+            );
         }
         assert!(!r_a.tenant_last_access_time.contains_key("T"));
         assert!(
@@ -7006,14 +7016,16 @@ fn a_fused_insert_finds_and_stamps_its_worker_in_one_step() {
     for path in [&["prompt"][..], &["p", "pro", "prompt"]] {
         let (tree, cutoff) = tree_and_cutoff(path, true);
         let beside = Arc::clone(&tree);
-        tree.match_and_insert_with("prompt", |_| {
-            AFTER_TOUCH_DRAW_HOOK.with(|cell| {
-                *cell.borrow_mut() = Some(Box::new(move || {
-                    beside.evict_idle(cutoff);
-                    assert_eq!(stamp_at(&beside, "prompt", "w2"), None);
-                }));
+        hit_state_tests::forbid_fallback(|| {
+            tree.match_and_insert_with("prompt", |_| {
+                AFTER_TOUCH_DRAW_HOOK.with(|cell| {
+                    *cell.borrow_mut() = Some(Box::new(move || {
+                        beside.evict_idle(cutoff);
+                        assert_eq!(stamp_at(&beside, "prompt", "w2"), None);
+                    }));
+                });
+                Some("w2")
             });
-            Some("w2")
         });
         assert!(AFTER_TOUCH_DRAW_HOOK.with(|cell| cell.borrow().is_none()));
         assert!(stamp_at(&tree, "prompt", "w2") > Some(cutoff), "{path:?}");
@@ -7037,7 +7049,9 @@ fn attach_end_finds_and_stamps_a_holder_in_one_step() {
                     pass();
                 }));
             });
-            tree.match_and_insert("prompt", "w2");
+            hit_state_tests::forbid_fallback(|| {
+                tree.match_and_insert("prompt", "w2");
+            });
         } else {
             pass();
             tree.insert_text("prompt", "w2");
@@ -7056,7 +7070,9 @@ fn attach_end_attaches_and_stamps_in_one_step() {
             let pass = idle_pass_at_next_touch(&tree, cutoff);
             BEFORE_END_ATTACH_HOOK.with(|cell| *cell.borrow_mut() = Some(Box::new(pass)));
             if fused {
-                tree.match_and_insert("prompt", "w2");
+                hit_state_tests::forbid_fallback(|| {
+                    tree.match_and_insert("prompt", "w2");
+                });
             } else {
                 tree.insert_text("prompt", "w2");
             }
@@ -7108,7 +7124,9 @@ fn a_fused_insert_renews_what_an_older_insert_of_its_worker_attached_beside_it()
                     assert!(attached < cutoff, "{name}");
                 }));
             });
-            tree.match_and_insert("prompt", "w2");
+            hit_state_tests::forbid_fallback(|| {
+                tree.match_and_insert("prompt", "w2");
+            });
             assert!(BEFORE_EXTEND_PUBLISH_HOOK.with(|cell| cell.borrow().is_none()));
             if stamp_at(&tree, "prompt", "w2") < Some(cutoff) {
                 aged.push((name, path.len()));
@@ -7130,7 +7148,9 @@ fn a_fused_insert_stamps_the_node_that_another_attaches_on_the_way_past_it() {
             assert_eq!(stamp_at(&beside, "prompt", "w2"), Some(0));
         }));
     });
-    tree.match_and_insert("prompt", "w2");
+    hit_state_tests::forbid_fallback(|| {
+        tree.match_and_insert("prompt", "w2");
+    });
     assert!(BEFORE_END_ATTACH_HOOK.with(|cell| cell.borrow().is_none()));
     assert!(stamp_at(&tree, "prompt", "w2") > Some(start));
     assert_tenant_counts_match(&tree);
@@ -7215,7 +7235,9 @@ fn an_insert_stamps_the_node_it_ends_at_and_none_on_the_way() {
             *cell.borrow_mut() = Some(Box::new(move || beside.insert_text("prom", "w3")));
         });
         tree.keep_ends(8);
-        tree.match_and_insert(text, "w2");
+        hit_state_tests::forbid_fallback(|| {
+            tree.match_and_insert(text, "w2");
+        });
         assert_eq!(taken(&tree), (vec![end(text, "w2")], 0));
         let stamped = nodes_of_w2(&tree, start);
         let paths: Vec<&str> = stamped.iter().map(|(path, _)| path.as_str()).collect();
@@ -7337,9 +7359,11 @@ fn a_purge_between_the_two_looks_of_an_end_stamp_is_not_undone() {
             };
             if fused {
                 // The match before it stamps too, now and then.
-                tree.match_and_insert_with("prompt", |_| {
-                    hold();
-                    Some("w2")
+                hit_state_tests::forbid_fallback(|| {
+                    tree.match_and_insert_with("prompt", |_| {
+                        hold();
+                        Some("w2")
+                    });
                 });
             } else {
                 hold();
