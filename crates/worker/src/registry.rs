@@ -3225,6 +3225,9 @@ impl<G: Generation> WorkerRegistry<G> {
         // Before the worker is visible: a reader that takes it from a snapshot keeps the handles it
         // builds then, and a still-retired address hands out no-op ones.
         Metrics::worker_registered(worker.url());
+        if let Some(state) = worker.runtime_state() {
+            state.reactivate_routing_key_metrics();
+        }
         let left = self.workers.insert(worker_id.clone(), Arc::clone(&worker));
         drop(edge);
         self.forget_emptied_overload_counts(empty);
