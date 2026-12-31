@@ -73,6 +73,13 @@ fn sweep_orphans_in_dir(
     now: SystemTime,
     label: &str,
 ) -> bool {
+    // Each writer sweeps before it names its segment, so no segment of this process is older.
+    static FIRST_SWEEP_NANOS: OnceLock<u128> = OnceLock::new();
+    let first_sweep_nanos = *FIRST_SWEEP_NANOS.get_or_init(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos())
+    });
     let now_secs = now
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
@@ -102,10 +109,21 @@ fn sweep_orphans_in_dir(
         let Some(rest) = name.strip_prefix(prefix) else {
             continue;
         };
-        let Some(pid) = rest.split('-').next().and_then(|p| p.parse::<u32>().ok()) else {
+        let mut fields = rest.split('-');
+        let Some(pid) = fields.next().and_then(|p| p.parse::<u32>().ok()) else {
             continue;
         };
-        if pid == my_pid || Path::new(&format!("/proc/{pid}")).exists() {
+        // A container starts its gateway under the same PID each time, so a segment with this
+        // process's PID can be from the gateway before it.
+        let producer_lives = if pid == my_pid {
+            fields
+                .next()
+                .and_then(|nanos| nanos.parse::<u128>().ok())
+                .is_none_or(|nanos| nanos >= first_sweep_nanos)
+        } else {
+            Path::new(&format!("/proc/{pid}")).exists()
+        };
+        if producer_lives {
             continue;
         }
         let stale = entry
@@ -566,6 +584,34 @@ mod tests {
             "epd",
         ));
         assert!(!orphan.exists());
+    }
+
+    #[test]
+    fn orphan_shm_sweep_reclaims_a_former_process_with_the_same_pid() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = SystemTime::now();
+        let sweep = |now| {
+            sweep_orphans_in_dir(
+                dir.path(),
+                TOKENSPEED_SHM_NAME_PREFIX,
+                &AtomicU64::new(0),
+                now,
+                "tokenspeed",
+            )
+        };
+        assert!(sweep(t0));
+
+        let former = dir
+            .path()
+            .join(format!("{TOKENSPEED_SHM_NAME_PREFIX}{}-1-0", process::id()));
+        let own = dir.path().join(next_tokenspeed_shm_name());
+        for path in [&former, &own] {
+            std::fs::write(path, b"pixels").unwrap();
+        }
+
+        assert!(sweep(t0 + ORPHAN_SHM_MIN_AGE + Duration::from_secs(5)));
+        assert!(!former.exists());
+        assert!(own.exists(), "this process may still need it");
     }
 
     #[test]
