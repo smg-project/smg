@@ -560,7 +560,7 @@ impl LoadLimits {
     #[inline(never)]
     pub(crate) fn fits(&self, part: impl Booked, pools: u8) -> bool {
         let on = pools & self.enforced_queue_pools();
-        // Read before any member is: a pick adds its part to one, then ends its turn.
+        // Read before (a pick adds its part then ends its turn) and after (a scan panic may close one).
         let usable = |pool| self.usable_beyond_turns(pool, part.level());
         let asked = (part.level(), part.whole());
         self.candidate(part)

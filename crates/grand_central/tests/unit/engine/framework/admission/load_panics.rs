@@ -44,10 +44,38 @@ use crate::{
 const STUCK: Duration = Duration::from_secs(60);
 
 type WorkerLoadStep = Rc<dyn Fn(&dyn Worker)>;
+type MarkLoadStep = Rc<dyn Fn(&super::super::WorkerLoad, u64)>;
 
 thread_local! {
     static WORKER_LOAD_STEP: RefCell<Option<WorkerLoadStep>> = const { RefCell::new(None) };
     static LIVENESS_STEP: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static MARK_STEP: RefCell<Option<MarkLoadStep>> = const { RefCell::new(None) };
+}
+
+struct MarkHookGuard;
+
+impl Drop for MarkHookGuard {
+    fn drop(&mut self) {
+        MARK_STEP.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+fn on_mark_load(step: impl Fn(&super::super::WorkerLoad, u64) + 'static) -> MarkHookGuard {
+    MARK_STEP.with(|slot| *slot.borrow_mut() = Some(Rc::new(step)));
+    MarkHookGuard
+}
+
+pub(in crate::engine::framework::admission) fn run_the_mark_step(
+    load: &super::super::WorkerLoad,
+    marks: u64,
+) {
+    let step = MARK_STEP
+        .try_with(|slot| slot.borrow().clone())
+        .ok()
+        .flatten();
+    if let Some(step) = step {
+        step(load, marks);
+    }
 }
 
 struct LivenessHookGuard;
@@ -4682,4 +4710,206 @@ fn pd_preemption_aborts_decode_eviction_when_prefill_load_panic_exhausts_prefill
     drop(listed);
     admitted.unbook(Key::Seed(1), DECODES);
     limits.unbook(FIRST);
+}
+
+#[test]
+fn pd_preemption_aborts_decode_eviction_when_pick_consumes_prefill_room_between_reads() {
+    use super::super::{
+        booked::DECODES,
+        put_out::{Carried, PutOut},
+    };
+    use crate::{document::spec::QueuePreemptible, engine::decision::Pair};
+
+    let entries = BandEntries::of([
+        BandTerms {
+            bands: (-10, -1),
+            queue_order: QueueOrder::FirstFit,
+            ..BandTerms::default()
+        },
+        BandTerms {
+            bands: (-100, -11),
+            queue_order: QueueOrder::FirstFit,
+            ..BandTerms::default()
+        },
+    ])
+    .putting_out([
+        (true, QueuePreemptible::Never),
+        (false, QueuePreemptible::BeforeFirstByte),
+    ]);
+    let hold = Hold {
+        entries,
+        ..COUNT_ONLY
+    };
+    let mut prefill_tokens = load_limit(&[(CostTerm::SentTokens, 1.0)], 10.0, None);
+    prefill_tokens.index = 0;
+    prefill_tokens.role = "prefill";
+    let mut prefill_if = live(1, 100.0);
+    prefill_if.role = "prefill";
+    let decode_rule = LoadLimitRule {
+        index: 2,
+        role: "decode",
+        pool: 1,
+        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, None)
+    };
+    let mut admitted = Admitted::new(1);
+    admitted.admit(
+        "batch",
+        (-100, -1),
+        vec![prefill_tokens, prefill_if, decode_rule],
+        hold,
+        [0],
+    );
+    let admitted = Arc::new(admitted);
+    let limits = admitted.load_limits(0, MODEL).expect("admission on");
+    let clock = DecisionClock::new();
+    let start = Instant::now();
+    let p0 = ready_worker("http://prefill-0:8000", MODEL);
+    let p1 = ready_worker("http://prefill-1:8000", MODEL);
+    let d0 = ready_worker("http://decode-0:8000", MODEL);
+    let p_workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&p0), Arc::clone(&p1)]);
+    let p_ids = vec![worker_id(&*p0), worker_id(&*p1)];
+    let d_workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&d0)]);
+    let d_ids = vec![worker_id(&*d0)];
+    let loads = Arc::new(LoadSnapshot::default());
+    admitted.staffed(
+        &limits,
+        0,
+        (&p_workers, &p_ids, None),
+        Some(&loads),
+        &clock,
+        start,
+    );
+    admitted.staffed(
+        &limits,
+        1,
+        (&d_workers, &d_ids, None),
+        Some(&loads),
+        &clock,
+        start,
+    );
+
+    let part = |tokens| Part {
+        tokens,
+        uncached: 0,
+        output: 0,
+    };
+    let p0_target = Target {
+        id: p_ids[0],
+        ..Target::default()
+    };
+    let p1_target = Target {
+        id: p_ids[1],
+        ..Target::default()
+    };
+    let d0_target = Target {
+        pair: Some(Pair {
+            decode_id: d_ids[0],
+            ..Pair::default()
+        }),
+        ..Target::default()
+    };
+    // Prefill: p0 sits at 7/10, p1 sits at 0/10, 1 turn out (free == 2 > 1). Decode: d0 full.
+    assert!(admitted.record(Key::Seed(1), &limits, part(7), FIRST, &p0_target));
+    assert!(limits.book(part(2), FIRST));
+    assert!(admitted.record(Key::Seed(2), &limits, part(1), DECODES, &d0_target));
+    let listed = admitted
+        .list_placed(
+            &limits,
+            (part(1), DECODES, -100),
+            &d0_target,
+            Carried::default(),
+        )
+        .expect("decode victim listed");
+
+    // Between `serves` and `holds`, fill p1 (leaving only p0 at 7/10 with 1 turn out: free == 1).
+    let adm_look = Arc::clone(&admitted);
+    let lim_look = Arc::clone(&limits);
+    look::on_the_look_step(move || {
+        assert!(adm_look.record(Key::Seed(3), &lim_look, part(10), FIRST, &p1_target));
+    });
+    // If `holds` ran `untaken()` before `lacking_checked`, the outstanding pick lands 2 tokens
+    // on p0 (7/10 -> 9/10, still free) and drops its turn between the two reads.
+    let p0_url = p0.url().to_owned();
+    let p0_reads = Arc::new(AtomicUsize::new(0));
+    let p0_cb = Arc::clone(&p0_reads);
+    let adm_pick = Arc::clone(&admitted);
+    let lim_pick = Arc::clone(&limits);
+    let _hook = on_worker_load(move |w| {
+        if w.url() == p0_url && p0_cb.fetch_add(1, SeqCst) == 1 {
+            assert!(adm_pick.record(Key::Seed(4), &lim_pick, part(2), FIRST, &p0_target));
+            lim_pick.unbook(FIRST);
+        }
+    });
+
+    let outcome = limits.put_out_checked((-10, false), Some((part(3), FIRST | DECODES)), true);
+    assert!(
+        matches!(outcome, PutOut::None),
+        "PD preemption must not evict decode when pick consumes prefill room between reads: {outcome:?}"
+    );
+    drop(_hook);
+
+    // Healthy case: once p1 opens and no turn is out, a 3-token PD arrival evicts the decode victim.
+    admitted.unbook(Key::Seed(3), FIRST);
+    limits.unbook(FIRST);
+    let healthy = limits.put_out_checked((-10, false), Some((part(3), FIRST | DECODES)), true);
+    assert!(
+        matches!(healthy, PutOut::Evicted(-100)),
+        "healthy PD preemption must evict decode victim when prefill has room: {healthy:?}"
+    );
+    drop(listed);
+    admitted.unbook(Key::Seed(1), FIRST);
+    admitted.unbook(Key::Seed(2), DECODES);
+}
+
+#[test]
+fn gone_brackets_retirement_marks_with_odd_then_even_restating_generation() {
+    use super::super::{RETIRED, UNCOUNTED};
+
+    let (room, member, _start) = single(measure::sizing(COUNT_ONLY), vec![live(0, 2.0)], 0);
+    let before = member.load.restating.load(SeqCst);
+    assert_eq!(before & 1, 0, "restating starts even");
+
+    let observed_odd = Arc::new(AtomicBool::new(false));
+    let reader_rejected = Arc::new(AtomicBool::new(false));
+    let odd_cb = Arc::clone(&observed_odd);
+    let rej_cb = Arc::clone(&reader_rejected);
+    let limits_cb = Arc::clone(&room.load_limits);
+    let target_ptr = Arc::as_ptr(&member.load).addr();
+    let _hook = on_mark_load(move |load, marks| {
+        if std::ptr::from_ref(load).addr() == target_ptr && marks & RETIRED != 0 {
+            let over = load.over.load(SeqCst);
+            assert_eq!(
+                over & (UNCOUNTED | RETIRED),
+                UNCOUNTED | RETIRED,
+                "retirement bits must already be published at the mark checkpoint"
+            );
+            let during = load.restating.load(SeqCst);
+            assert_eq!(
+                during,
+                before.wrapping_add(1),
+                "restating must be odd while retirement marks are published (before={before}, during={during})"
+            );
+            odd_cb.store(true, SeqCst);
+            let accepted = limits_cb.takes_for_test(load, 0, (0, Part::default()), false, None);
+            assert!(
+                !accepted,
+                "reader sampling during retirement turn must reject"
+            );
+            rej_cb.store(true, SeqCst);
+        }
+    });
+
+    member.gone();
+
+    assert!(
+        observed_odd.load(SeqCst),
+        "mark checkpoint must have run during gone()"
+    );
+    assert!(reader_rejected.load(SeqCst));
+    let after = member.load.restating.load(SeqCst);
+    assert_eq!(
+        after,
+        before.wrapping_add(2),
+        "restating must finish even at before + 2 after gone()"
+    );
 }

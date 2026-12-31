@@ -1060,13 +1060,20 @@ impl LoadLimits {
             if self.waiting_for_count() {
                 return false;
             }
-            let now_untaken = untaken();
             let (now_lacking, now_unbooking) = self.lacking_checked(level);
             if now_unbooking {
                 deferred.set(true);
                 return false;
             }
-            now_lacking == lacking && self.gives(listed, (lacking, now_untaken), level, arrival)
+            if now_lacking != lacking {
+                return false;
+            }
+            let now_untaken = untaken();
+            let (after, unbook) = self.lacking_checked(level);
+            unbook.then(|| deferred.set(true));
+            !unbook
+                && after == lacking
+                && self.gives(listed, (lacking, now_untaken), level, arrival)
         };
         let Some(out) = list.put_out_held(floor, band, serves, holds) else {
             return if deferred.get() {

@@ -456,42 +456,43 @@ impl LoadLimits {
     #[inline]
     fn mark_load(&self, load: &WorkerLoad, pool: usize, marks: u64) -> u64 {
         let was = load.over.fetch_or(marks, SeqCst);
+        #[cfg(test)]
+        super::tests::load_panics::run_the_mark_step(load, marks);
         self.moved_over(pool, was, was | marks);
         was
     }
 
-    /// Marks for every finite `candidate.in_flight` rule on `pool` when `load_panicked` is latched
-    /// on a live worker. Match `read_in_flight` on expired `Weak` without dropping the worker `Arc`.
+    /// Marks for finite `candidate.in_flight` rules on `pool` (skipping bits in `skip`) when
+    /// `load_panicked` is latched on a live worker; `clear` also sets mixed request rooms to `-inf`.
     fn panicked_marks(&self, load: &WorkerLoad, pool: usize, skip: u64, clear: bool) -> u64 {
-        let live = load
-            .live_worker
-            .as_ref()
-            .is_some_and(|w| w.strong_count() != 0);
+        let w = &load.live_worker;
+        let live = w.as_ref().is_some_and(|w| w.strong_count() != 0);
         if !load.load_panicked.load(SeqCst) || !observe_liveness(live) {
             return 0;
         }
-        let entries = &self.hold.entries;
-        let mut marks = 0;
+        let (every, mut marks) = (self.hold.entries.every_level(), 0);
         for (at, (rule, stated)) in self.readings(load).enumerate() {
             if skip & uncounted_bit(at) == 0
                 && rule.pool == pool
                 && rule.terms.in_flight != 0.0
                 && stated.read().1.is_finite()
             {
-                marks |= entries.every_level() * over_bit(at, 0);
-                if clear {
-                    if let Some(room) = stated.room.as_deref() {
-                        room.iter()
-                            .for_each(|s| s.store(f64::NEG_INFINITY.to_bits(), Release));
-                    }
+                marks |= every * over_bit(at, 0);
+                for slot in stated
+                    .room
+                    .as_deref()
+                    .filter(|_| clear)
+                    .into_iter()
+                    .flatten()
+                {
+                    slot.store(f64::NEG_INFINITY.to_bits(), Release);
                 }
             }
         }
         marks
     }
 
-    /// Closes counted finite `candidate.in_flight` rules on `pool` after a panic; returns true to
-    /// refuse the worker.
+    /// Closes counted finite `candidate.in_flight` rules on `pool` after a panic; true refuses.
     #[cold]
     #[inline(never)]
     pub(super) fn close_panicked_in_flight(&self, load: &WorkerLoad, pool: usize) -> bool {
@@ -506,9 +507,7 @@ impl LoadLimits {
         }
         if over & marks != marks {
             let was = self.mark_load(load, pool, marks);
-            if marks & !was != 0 {
-                self.moved(pool, was, was | marks);
-            }
+            (marks & !was != 0).then(|| self.moved(pool, was, was | marks));
             fence(SeqCst);
         }
         true
@@ -1260,10 +1259,9 @@ impl Since {
         }
         // A pick that finds these bits set moves no count, so it must find the count moved too.
         let _judging = self.load.judging.lock();
-        let was = {
-            let _turn = Turn::begin(&self.load.restating);
-            self.mark(UNCOUNTED | RETIRED)
-        };
+        let _turn = Turn::begin(&self.load.restating);
+        let was = self.mark(UNCOUNTED | RETIRED);
+        drop(_turn);
         self.load_limits.moved(self.pool, was, was | UNCOUNTED);
     }
 }
