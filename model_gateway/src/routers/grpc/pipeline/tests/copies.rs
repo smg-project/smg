@@ -253,6 +253,7 @@ fn start_copy(
                 grpc: Some(Box::new(GrpcCopy(
                     req.clone(),
                     wire_of(RuntimeType::TokenSpeed),
+                    false,
                     timeout,
                 ))),
                 routing: Arc::new(RoutingDerivatives::default()),
@@ -1419,6 +1420,7 @@ fn grpc_copy_transport_handles_overlapping_mid_stream_failures_stalled_dial_toke
                 GrpcCopy(
                     grpc_req("req-stalled-dial", true),
                     wire_of(RuntimeType::TokenSpeed),
+                    false,
                     Some(Duration::from_secs(10)),
                 ),
                 None,
@@ -1556,6 +1558,7 @@ fn grpc_copy_transport_handles_overlapping_mid_stream_failures_stalled_dial_toke
                 GrpcCopy(
                     grpc_req("req-fb-buffered", true),
                     wire_of(RuntimeType::TokenSpeed),
+                    false,
                     None,
                 ),
                 None,
@@ -1644,7 +1647,7 @@ fn grpc_copy_transport_handles_overlapping_mid_stream_failures_stalled_dial_toke
 fn grpc_copy_transport_counts_error_complete_and_cut_tokens_guards_media_and_partition_and_skips_http_inspect(
 ) {
     use smg_grpc_client::vllm_proto as vllm;
-    use smg_worker::labels::CACHE_PARTITION_FIELDS_LABEL;
+    use smg_worker::labels::{CACHE_PARTITION_FIELDS_LABEL, SUPPORTS_VISION_LABEL};
 
     use crate::routers::common::copies::tests::hold;
 
@@ -1702,6 +1705,7 @@ fn grpc_copy_transport_counts_error_complete_and_cut_tokens_guards_media_and_par
                     grpc: Some(Box::new(GrpcCopy(
                         grpc_req("req-media-refs", true),
                         wire,
+                        false,
                         Some(Duration::from_secs(10)),
                     ))),
                     routing: Arc::new(RoutingDerivatives::default()),
@@ -1753,6 +1757,7 @@ fn grpc_copy_transport_counts_error_complete_and_cut_tokens_guards_media_and_par
                     grpc: Some(Box::new(GrpcCopy(
                         salted.clone(),
                         wire_of(RuntimeType::Vllm),
+                        false,
                         Some(Duration::from_secs(10)),
                     ))),
                     routing: Arc::new(RoutingDerivatives::default()),
@@ -1789,6 +1794,7 @@ fn grpc_copy_transport_counts_error_complete_and_cut_tokens_guards_media_and_par
                     grpc: Some(Box::new(GrpcCopy(
                         salted.clone(),
                         wire_of(RuntimeType::Vllm),
+                        false,
                         Some(Duration::from_secs(10)),
                     ))),
                     routing: Arc::new(RoutingDerivatives::default()),
@@ -1870,4 +1876,64 @@ fn grpc_copy_transport_counts_error_complete_and_cut_tokens_guards_media_and_par
         .await;
     });
     assert!(dropped(&page).is_empty(), "{page}");
+
+    // 6. Pixel-media gRPC copy (needs_vision = true) is rejected by a supports_vision=false trial
+    //    worker as no_worker and admitted once a vision-capable worker is registered.
+    let page = page_of(async {
+        let trial = GatedScheduler::default();
+        let h = setup_transport(trial.clone(), None).await;
+        let lm_only = worker_builder(h.trial_port, RuntimeType::TokenSpeed, "trial")
+            .label(SUPPORTS_VISION_LABEL, "false")
+            .build();
+        h.registry.register_or_replace(Arc::new(lm_only));
+        let send_vision = |req_id: &str| {
+            let sets = h.copies.sets((0, true), MODEL);
+            let mut slot = None;
+            h.copies
+                .send(sets, 0, (64, None), &h.policies, &mut slot, || {
+                    Some(RequestCopy {
+                        model: MODEL.to_owned(),
+                        edit: 0,
+                        route: "",
+                        headers: http::HeaderMap::new(),
+                        body: Bytes::new(),
+                        grpc: Some(Box::new(GrpcCopy(
+                            grpc_req(req_id, true),
+                            wire_of(RuntimeType::TokenSpeed),
+                            true,
+                            Some(Duration::from_secs(10)),
+                        ))),
+                        routing: Arc::new(RoutingDerivatives::default()),
+                        rid: None,
+                        stated: Stated::nothing(),
+                        is_stream: true,
+                        hides_first_token: false,
+                    })
+                });
+            if let Some(m) = slot {
+                m.finish(("ok", None));
+            }
+        };
+        send_vision("req-vision-rejected");
+        until("vision copy shed on lm-only worker", || {
+            free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+        assert_eq!(
+            trial.started.load(Ordering::SeqCst),
+            0,
+            "supports_vision=false worker must not receive pixel-media gRPC copy"
+        );
+
+        let capable = worker_builder(h.trial_port, RuntimeType::TokenSpeed, "trial")
+            .label(SUPPORTS_VISION_LABEL, "true")
+            .build();
+        h.registry.register_or_replace(Arc::new(capable));
+        send_vision("req-vision-accepted");
+        until("vision copy accepted by vision-capable worker", || {
+            trial.started.load(Ordering::SeqCst) == 1 && free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+    });
+    assert_eq!(dropped(&page), [dropped_as("no_worker", 1)]);
 }

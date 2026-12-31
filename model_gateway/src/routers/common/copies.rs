@@ -54,9 +54,11 @@ const RT: &str = UnmetDemand::Runtime.stage();
 /// Sets by name in the life of the process, because each keeps its engine.
 pub(crate) const MAX_SETS: usize = 64;
 
+/// `(request, wire, needs_vision, timeout)` for a gRPC shadow copy.
 pub(crate) struct GrpcCopy(
     pub(crate) grpc::proto_wrapper::ProtoGenerateRequest,
     pub(crate) WireConstraint,
+    pub(crate) bool,
     pub(crate) Option<Duration>,
 );
 
@@ -350,7 +352,7 @@ impl Copies {
     async fn send_grpc(
         &self,
         placed: &Placed,
-        GrpcCopy(mut req, _, timeout): GrpcCopy,
+        GrpcCopy(mut req, _, _, timeout): GrpcCopy,
         sticky: Option<String>,
         bytes: SemaphorePermit<'static>,
         mut cut_rx: watch::Receiver<bool>,
@@ -492,7 +494,7 @@ impl RequestCopy {
         let &(engine, _) = started.ok_or("refused")?;
         use grpc::common::stages::{helpers::suffixed_id, worker_selection::copy_filter};
         let (wire, of_a_name) = (self.grpc.as_ref().map(|g| g.1), !pair.set.name.is_empty());
-        let filter = self.grpc.as_ref().and_then(|g| copy_filter(&g.0, g.1));
+        let filter = self.grpc.as_ref().and_then(|g| copy_filter(&g.0, g.1, g.2));
         let headers = Some(&self.headers);
         let inputs = PlacementInputs {
             text: self.routing.text.as_deref(),

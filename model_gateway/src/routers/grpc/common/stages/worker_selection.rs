@@ -2470,11 +2470,12 @@ impl MediaDemands {
     }
 }
 
-/// Returns a candidate filter enforcing cache-partition support and wire media/pipeline checks
-/// for a gRPC copy, or `None` when the copy carries neither demand.
+/// Returns a candidate filter enforcing cache-partition, vision, and wire media/pipeline checks
+/// for a gRPC copy, or `None` when the copy carries none of those demands.
 pub(crate) fn copy_filter(
     req: &ProtoGenerateRequest,
     wire: WireConstraint,
+    vision: bool,
 ) -> Option<impl Fn(&dyn Worker) -> bool> {
     let (s, k) = match req {
         ProtoGenerateRequest::Vllm(r) => (r.cache_salt.as_deref(), None),
@@ -2488,9 +2489,13 @@ pub(crate) fn copy_filter(
         extra_key: k,
         lora_path: None,
     });
-    let media = MediaDemands::NONE.with_wire(Some(wire));
+    let media = MediaDemands {
+        vision,
+        ..MediaDemands::NONE
+    }
+    .with_wire(Some(wire));
     (part.any() || media != MediaDemands::NONE)
-        .then_some(move |w: &dyn Worker| part.met_by(w) && media.accepts_refs(w))
+        .then_some(move |w: &dyn Worker| part.met_by(w) && media.accepts(w))
 }
 
 const fn role_entry(role: WorkerType) -> (&'static str, RoutingPool) {
