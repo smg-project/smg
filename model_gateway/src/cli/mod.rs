@@ -479,7 +479,7 @@ struct RoutingArgs {
 
     /// Worker overload protection is on by default. Steer away from workers at or above
     /// --worker-overload-waiting-requests or --worker-overload-token-usage.
-    /// Under --grand-central each threshold becomes a load limit for every role.
+    /// Under --grand-central on, plain workers omit both limits unless this or a threshold flag is set.
     /// Local registration drops worker overrides. A worker that reaches a limit stays
     /// overloaded until its load falls to 90% of it. If all workers are overloaded, the profile
     /// picks one unless --worker-overload-shed asks for a 503.
@@ -487,7 +487,7 @@ struct RoutingArgs {
     /// per-signal WorkerSpec overrides. Without shedding it falls back to the
     /// least-loaded worker. The cache-aware prefill spill gate still balances
     /// HTTP and gRPC pairs, and consistent_hashing keeps a keyed request on its owner
-    #[arg(long, default_value_t = true, help_heading = "Routing Policy")]
+    #[arg(long, help_heading = "Routing Policy")]
     worker_overload_protection: bool,
 
     /// Disable the gateway thresholds. Classic routing still applies worker
@@ -498,19 +498,19 @@ struct RoutingArgs {
 
     /// Queued (waiting) requests, summed across DP ranks, at or above which a
     /// worker counts as overloaded. Must be >= 1: the comparison is inclusive,
-    /// so 0 would veto every worker unconditionally
-    #[arg(long, default_value_t = 8, value_parser = parse_positive_usize, help_heading = "Routing Policy")]
-    worker_overload_waiting_requests: usize,
+    /// so 0 would veto every worker unconditionally. Default 8 (unset on --grand-central on plain workers)
+    #[arg(long, value_parser = parse_positive_usize, help_heading = "Routing Policy")]
+    worker_overload_waiting_requests: Option<usize>,
 
     /// Mean KV-cache token usage across DP ranks at or above which a worker
     /// counts as overloaded: the same signal --balance-token-usage-threshold
     /// reads, applied as an absolute per-worker ceiling rather than a
     /// fleet-relative spread. Backend must report token_usage. Must be in
     /// (0.0, 1.0]: the comparison is inclusive, so 0.0 would veto every worker
-    /// unconditionally. Distinct from --overload-token-usage-threshold, which
-    /// only de-ranks the hottest backend within cache-aware affinity
-    #[arg(long, default_value_t = 0.8, value_parser = parse_unit_fraction, help_heading = "Routing Policy")]
-    worker_overload_token_usage: f64,
+    /// unconditionally. Default 0.8 (unset on --grand-central on plain workers).
+    /// Distinct from --overload-token-usage-threshold (cache-aware affinity only)
+    #[arg(long, value_parser = parse_unit_fraction, help_heading = "Routing Policy")]
+    worker_overload_token_usage: Option<f64>,
 
     /// Return 503 (worker_overload_protection_shed) when all usable workers
     /// are overloaded. Retry-After uses the configured load monitor interval.
@@ -710,7 +710,8 @@ struct RoutingArgs {
     /// Warm-up slice for cache-aware routing: for this many seconds after a
     /// worker becomes routable, until its index has grown by
     /// --worker-warmup-blocks blocks, one cache miss in 1/--worker-warmup-share
-    /// is routed to it so it builds a cache instead of idling. 0 disables.
+    /// is routed to it. 0 disables. Under --grand-central on it is off unless a
+    /// --worker-warmup-* flag is set to a positive value other than its default.
     #[arg(long, default_value_t = 60, help_heading = "Routing Policy")]
     worker_warmup_secs: u64,
 
@@ -728,8 +729,8 @@ struct RoutingArgs {
     /// (or nothing) is thin and receives the warm-up slice until it has grown
     /// by --worker-warmup-blocks, whatever emptied it (a resync after a
     /// publisher restart, an out-of-range or data-loss resubscription, an
-    /// engine that came back empty). A finite value from 0.0 to 1.0; 0 keeps
-    /// the age rule alone.
+    /// engine that came back empty). A finite 0.0..=1.0; 0 disables thin-cache warming
+    /// and keeps the age rule; under --grand-central on, 0 by itself does not turn warm-up on.
     #[arg(long, default_value_t = 0.5, help_heading = "Routing Policy")]
     worker_warmup_thin_ratio: f32,
 
@@ -1538,11 +1539,11 @@ struct ServingArgs {
     #[arg(long, num_args = 0.., help_heading = "Request Handling")]
     cors_allowed_origins: Vec<String>,
 
-    /// Maximum standing concurrent requests. Each admission permit is held
-    /// for the full response, including streaming bodies. -1 (default)
-    /// derives the bound from the host (1024 per available core, at least
-    /// 4096) so an overloaded router sheds with 429/503 instead of queueing
-    /// without bound; 0 disables the bound.
+    /// Standing concurrent requests; permits last through streaming responses.
+    /// -1 (default) bounds single-model standalone fleets to 90% of healthy
+    /// servers' max_running_requests per gateway (unstated peers take the
+    /// reporting mean; fallback 1024/core, min 4096, when none reports,
+    /// multi-model, holding spec, or controller); 0 = off.
     #[arg(long, default_value_t = -1, allow_negative_numbers = true, help_heading = "Rate Limiting")]
     max_concurrent_requests: i32,
 
@@ -2219,6 +2220,9 @@ pub(super) fn print_policy_spec(answer: &PolicySpecPrint) -> bool {
         );
         return false;
     }
+    for warning in answer.warnings() {
+        let _ = writeln!(io::stderr().lock(), "WARNING: Grand Central: {warning}");
+    }
     if let Some(refusal) = answer.refusal() {
         let _ = writeln!(io::stderr().lock(), "error: {refusal}");
         return false;
@@ -2292,7 +2296,7 @@ fn warning_rows(out: BoxMakeWriter) -> impl tracing::Subscriber + Send + Sync {
 }
 
 /// `spec` skips gateway setup. `--print-policy-spec` reads no secrets and
-/// writes only the document to stdout or its refusal to stderr.
+/// writes only the document to stdout, and any warning or its refusal to stderr.
 ///
 /// `--check-policy-spec` builds the startup configuration, including secrets and the file,
 /// before capturing warnings. It returns startup errors before the banner.

@@ -18,6 +18,14 @@ use crate::common::{
     LEAF_EVICTING,
 };
 
+#[path = "hit_state_tests.rs"]
+mod hit_state_tests;
+#[path = "quiesce_hit_tests.rs"]
+mod quiesce_hit_tests;
+pub(super) use hit_state_tests::{
+    force_sample, on_fallback_step, on_hit_gap, on_missing_child_check,
+};
+
 fn get_maintained_counts(tree: &Tree) -> HashMap<String, usize> {
     tree.tenant_char_count
         .iter()
@@ -2036,6 +2044,7 @@ fn iter_entries_skips_detached_and_replaced_queued_children() {
         last_tenant: RwLock::new(Some(intern_tenant("w2"))),
         leaf_state: AtomicU32::new(0),
         path_hash: AtomicU64::new(0),
+        children_epoch: AtomicU64::new(0),
     });
     replacement
         .tenant_last_access_time
@@ -3782,6 +3791,7 @@ fn path_from_root_status_distinguishes_live_detached_replaced_and_retry_exhauste
         last_tenant: RwLock::new(None),
         leaf_state: AtomicU32::new(0),
         path_hash: AtomicU64::new(0),
+        children_epoch: AtomicU64::new(0),
     });
     tree.root.children.insert('a', replacement);
     assert_eq!(
@@ -3834,6 +3844,7 @@ fn path_from_root_status_does_not_confirm_detach_while_merge_is_active() {
         last_tenant: RwLock::new(None),
         leaf_state: AtomicU32::new(0),
         path_hash: AtomicU64::new(0),
+        children_epoch: AtomicU64::new(0),
     });
     *leaf.parent.write() = Some(Arc::downgrade(&split_node));
     leaf.parent_ptr
@@ -4018,6 +4029,7 @@ fn node_parent_is_and_stale_parent_ptr_retries_probe() {
         last_tenant: RwLock::new(Some(fresh_key.clone())),
         leaf_state: AtomicU32::new(0),
         path_hash: AtomicU64::new(0),
+        children_epoch: AtomicU64::new(0),
     });
     split_node.tenant_last_access_time.insert(fresh_key, 1);
 

@@ -264,16 +264,21 @@ impl<W: Send, E: Send> LanePool<W, E> {
         if target.serving.load(Ordering::Relaxed) {
             self.mark_stealable(lane, true);
         }
-        if target.parked.swap(false, Ordering::SeqCst) {
+        if Self::take_parked(target) {
             Self::unpark(target);
         } else {
             for (index, other) in self.lanes.iter().enumerate() {
-                if index != lane && other.parked.swap(false, Ordering::SeqCst) {
+                if index != lane && Self::take_parked(other) {
                     Self::unpark(other);
                     break;
                 }
             }
         }
+    }
+
+    // Read SeqCst before swapping so unparked lanes stay shared instead of taking RFO invalidations.
+    fn take_parked(lane: &Lane) -> bool {
+        lane.parked.load(Ordering::SeqCst) && lane.parked.swap(false, Ordering::SeqCst)
     }
 
     fn unpark(lane: &Lane) {

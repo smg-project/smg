@@ -1,6 +1,8 @@
 use super::*;
 use crate::kv_events::golden::bytes as hex;
 
+mod parse_and_batch_tests;
+
 fn digest(hex_text: &str) -> Digest32 {
     hex(hex_text).try_into().expect("32 bytes")
 }

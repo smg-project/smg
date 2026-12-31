@@ -1,8 +1,7 @@
 use super::*;
 use crate::document::spec::PolicySpec;
 
-#[path = "arcswap_tests.rs"]
-mod arcswap_tests;
+mod snapshot_reads;
 
 const A: &str = "http://a:8000";
 const B: &str = "http://b:8000";

@@ -2,6 +2,7 @@
 //! and drains the stream so the worker can close it without a reset.
 
 use std::{
+    any::Any,
     future::Future,
     marker::PhantomData,
     pin::Pin,
@@ -10,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use tokio::time::Sleep;
+use tokio::{runtime::Handle, time::Sleep};
 use tonic::{Response, Streaming};
 use tracing::{debug, warn};
 
@@ -52,6 +53,7 @@ struct StreamState<T: Send + 'static, C: AbortOnDropClient> {
     ranked_output_logprobs: bool,
     release_drain_bound: Duration,
     deadline: Option<(RequestDeadline, Pin<Box<Sleep>>)>,
+    held: Option<Box<dyn Any + Send + Sync>>,
     _marker: PhantomData<fn() -> T>,
 }
 
@@ -77,9 +79,19 @@ impl<T: Send + 'static, C: AbortOnDropClient> AbortOnDropStream<T, C> {
                 ranked_output_logprobs,
                 release_drain_bound: RELEASE_DRAIN_MAX_WAIT,
                 deadline: None,
+                held: None,
                 _marker: PhantomData,
             }),
         }
+    }
+
+    /// Keep `value` alive until the stream ends and any detached abort-cleanup task finishes.
+    /// Calling `hold` more than once retains every previously held value alongside the new one.
+    pub fn hold(&mut self, value: Box<dyn Any + Send + Sync>) {
+        self.state.held = Some(match self.state.held.take() {
+            None => value,
+            Some(prev) => Box::new((prev, value)),
+        });
     }
 
     /// Whether the servicer explicitly marks its candidate rows as rank-only.
@@ -148,19 +160,25 @@ impl<T: Send + 'static, C: AbortOnDropClient> StreamState<T, C> {
             return;
         }
 
+        let stream = self.inner.take();
+        let Ok(handle) = Handle::try_current() else {
+            warn!(
+                request_id = %self.request_id,
+                "AbortOnDropStream released without a Tokio runtime; skipping detached abort"
+            );
+            return;
+        };
+
         let request_id = self.request_id.clone();
         let client = self.client.clone();
         let defer = self.defer_abort_until_first_item && !self.saw_item;
         let defer_bound = self.deferred_abort_bound;
         let release_bound = self.release_drain_bound;
-        // Dropping an open stream here would reset it before the worker could finish.
-        let stream = self.inner.take();
+        let held = self.held.take();
 
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "fire-and-forget abort on Drop is intentional"
-        )]
-        tokio::spawn(async move {
+        // Hand the open stream to the drain task so dropping here does not reset it early.
+        handle.spawn(async move {
+            let _held = held;
             let mut stream = stream;
             if defer {
                 if let Some(stream) = stream.as_mut() {
@@ -321,5 +339,105 @@ mod tests {
             "req-1".to_string(),
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn hold_drops_on_completed_drop_and_survives_until_abort_cleanup_finishes() {
+        use std::sync::Arc;
+
+        use tokio::sync::Notify;
+
+        #[derive(Clone)]
+        struct GatedClient {
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+
+        impl AbortOnDropClient for GatedClient {
+            fn abort_for_drop(
+                self,
+                _request_id: String,
+            ) -> Pin<Box<dyn Future<Output = Result<(), tonic::Status>> + Send>> {
+                Box::pin(async move {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                    Ok(())
+                })
+            }
+        }
+
+        struct DropSignal(Arc<AtomicBool>, Arc<Notify>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+                self.1.notify_one();
+            }
+        }
+
+        let make = |client: GatedClient| AbortOnDropStream::<(), GatedClient> {
+            state: Box::new(StreamState {
+                inner: None,
+                request_id: "req-hold".to_string(),
+                client,
+                aborted: AtomicBool::new(false),
+                defer_abort_until_first_item: false,
+                deferred_abort_bound: DEFERRED_ABORT_MAX_WAIT,
+                saw_item: false,
+                ranked_output_logprobs: false,
+                release_drain_bound: RELEASE_DRAIN_MAX_WAIT,
+                deadline: None,
+                held: None,
+                _marker: PhantomData,
+            }),
+        };
+
+        // Completed drop releases held immediately.
+        let (dropped, notify) = (Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+        let mut s = make(GatedClient {
+            entered: Arc::new(Notify::new()),
+            release: Arc::new(Notify::new()),
+        });
+        s.hold(Box::new(DropSignal(
+            Arc::clone(&dropped),
+            Arc::clone(&notify),
+        )));
+        s.mark_completed();
+        assert!(!dropped.load(Ordering::SeqCst));
+        drop(s);
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "completed stream must release held value on drop"
+        );
+
+        // Early drop keeps multiple held values alive until detached abort cleanup completes.
+        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let (d1, n1) = (Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+        let (d2, n2) = (Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+        let mut s = make(GatedClient {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+        s.hold(Box::new(DropSignal(Arc::clone(&d1), Arc::clone(&n1))));
+        s.hold(Box::new(DropSignal(Arc::clone(&d2), Arc::clone(&n2))));
+        assert!(
+            !d1.load(Ordering::SeqCst) && !d2.load(Ordering::SeqCst),
+            "second hold must not drop first held value"
+        );
+        drop(s);
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("abort task started");
+        assert!(
+            !d1.load(Ordering::SeqCst) && !d2.load(Ordering::SeqCst),
+            "all held values must survive while detached abort cleanup is running"
+        );
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            n1.notified().await;
+            n2.notified().await;
+        })
+        .await
+        .expect("all held values dropped after abort finished");
+        assert!(d1.load(Ordering::SeqCst) && d2.load(Ordering::SeqCst));
     }
 }

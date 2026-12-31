@@ -217,7 +217,7 @@ fn build_http_pd_paired(
 
 /// A request that names no model is placed under the primary model even where its cards leave that
 /// model out.
-pub(super) fn any_model_shown(worker: &dyn Worker, pick: &mut dyn FnMut(&str) -> bool) -> bool {
+pub(crate) fn any_model_shown(worker: &dyn Worker, pick: &mut dyn FnMut(&str) -> bool) -> bool {
     worker.any_model(&mut |card| pick(&card.id)) || pick(worker.model_id())
 }
 
@@ -489,6 +489,7 @@ pub struct RoutingSnapshot {
     http_pd_paired: [bool; PdPairingMode::COUNT],
     on_wire: FxHashMap<(RoutingPool, Wire), WirePool>,
     ranks: [RanksByUrl; RoutingPool::COUNT],
+    http_places: FxHashMap<Box<str>, u32>,
     empty: Workers,
     sglang_grpc: [usize; RoutingPool::COUNT],
     scoped: FxHashMap<InferencePoolKey, InferencePoolCounts>,
@@ -612,6 +613,11 @@ impl Generation for RoutingSnapshot {
                 ((pool, wire), (list, summary))
             })
             .collect();
+        let http_urls = ranks[RoutingPool::HttpRegular.index()].keys();
+        let mut http_urls: Vec<&str> = http_urls.copied().collect();
+        http_urls.sort_by_cached_key(|url| (url_fingerprint(url), *url));
+        let http_urls = http_urls.into_iter().map(Into::into);
+        let http_places = http_urls.zip(0..).collect();
         let ranks = ranks.map(|engines| {
             engines
                 .into_iter()
@@ -633,6 +639,7 @@ impl Generation for RoutingSnapshot {
             http_pd_paired,
             on_wire,
             ranks,
+            http_places,
             empty,
             sglang_grpc,
             scoped,
@@ -812,6 +819,13 @@ impl RoutingSnapshot {
             .map_or(&[][..], |ranks| &**ranks)
     }
 
+    /// Whether `worker` is one of the first `count` HTTP workers in the order that a hash of their
+    /// addresses gives. The ranks of one address are one worker.
+    pub fn is_among_the_first(&self, worker: &dyn Worker, count: u32) -> bool {
+        let place = self.http_places.get(worker.base_url());
+        place.is_some_and(|place| *place < count)
+    }
+
     pub fn sglang_grpc_count(&self, pool: RoutingPool) -> usize {
         self.sglang_grpc[pool.index()]
     }
@@ -983,6 +997,48 @@ mod tests {
         assert_eq!(member_index.strong_count(), 0, "pool member index");
         for (pool, list) in pools {
             assert_eq!(list.strong_count(), 0, "{pool:?}");
+        }
+    }
+
+    #[test]
+    fn the_first_http_workers_are_the_same_in_any_order_and_ranks_are_one_worker() {
+        let worker = |url: &str| BasicWorkerBuilder::new(url).status(WorkerStatus::Ready);
+        let rank = |rank| worker("http://a:8000").dp_config(rank, 2).build();
+        let mut workers: Vec<Arc<dyn Worker>> = vec![
+            Arc::new(rank(0)),
+            Arc::new(rank(1)),
+            Arc::new(worker("http://b:8000").build()),
+            Arc::new(worker("http://c:8000").build()),
+        ];
+        let list = RoutingSnapshot::of(workers.clone().into());
+        workers.reverse();
+        workers[1].set_status(WorkerStatus::NotReady);
+        let turned = RoutingSnapshot::of(workers.clone().into());
+        for count in 0..=4 {
+            let first = |list: &RoutingSnapshot| -> Vec<bool> {
+                let first = workers.iter();
+                first
+                    .map(|worker| list.is_among_the_first(worker.as_ref(), count))
+                    .collect()
+            };
+            assert_eq!(first(&list), first(&turned));
+            let [c, b, second, one] = first(&list)[..] else {
+                panic!("four workers");
+            };
+            assert_eq!(one, second, "both ranks or none");
+            let order = "gateways of two versions follow the same workers";
+            assert_eq!([b, one, c], [count > 0, count > 1, count > 2], "{order}");
+        }
+
+        let one_hash = ["blb-0328q2f5c3p1a1aa", "u-o98606nzij-19ulq2i"];
+        let mut two = one_hash.map(|host| -> Arc<dyn Worker> {
+            Arc::new(worker(&format!("http://{host}.test:8000")).build())
+        });
+        for followed in [[true, false], [false, true]] {
+            let list = RoutingSnapshot::of(two.to_vec().into());
+            let first = |worker: &Arc<dyn Worker>| list.is_among_the_first(worker.as_ref(), 1);
+            assert_eq!(two.each_ref().map(first), followed, "one of one hash");
+            two.reverse();
         }
     }
 

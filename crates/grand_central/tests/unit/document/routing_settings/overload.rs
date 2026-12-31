@@ -5,6 +5,7 @@ fn protected(waiting: Option<usize>, usage: Option<f64>) -> RoutingSettings {
         worker_overload_protection: true,
         worker_overload_waiting_requests: waiting,
         worker_overload_token_usage: usage,
+        worker_overload_stated: (waiting.is_some(), usage.is_some()),
         ..defaults()
     }
 }
@@ -23,34 +24,117 @@ fn limit(name: &str, limit: u32) -> Value {
 }
 
 #[test]
-fn the_default_thresholds_are_two_single_load_limits() {
+fn a_plain_worker_drops_both_limits_while_keeping_pairs() {
     let expected = edited(
         PolicySpec::preset("random").expect("a preset"),
-        |document| {
-            document["admissions"] = json!({
-                "worker_load_single": { "load_limits": { "single": [
-                    limit("load.queued", 8),
-                    limit("load.active_kv_permille", 800),
-                ] } }
-            });
-            document["bindings"][0]["admission"] = json!("worker_load_single");
-        },
+        |document| document["bindings"][0]["overload"] = json!({ "enabled": false }),
     );
-    let said = RoutingSettings::default().policy_document();
-    assert_eq!(said, Ok(expected));
-    let document = said.expect("the document");
-    let percents: Vec<f64> = document.admissions["worker_load_single"].load_limits["single"]
-        .iter()
-        .map(|entry| entry.reopen_at_percent)
-        .collect();
-    assert_eq!(percents, [90.0, 90.0]);
+    let document = RoutingSettings::default()
+        .policy_document()
+        .expect("default single");
+    assert_eq!(document, expected);
+    assert!(document.admissions.is_empty());
     assert_eq!(validated(&document).err(), None);
+
+    let both = [
+        limit("load.queued", 8),
+        limit("load.active_kv_permille", 800),
+    ];
+    let mixed = many_routers(RoutingSettings::default())
+        .policy_document()
+        .expect("many routers");
+    if cfg!(feature = "in-process") {
+        assert_eq!(
+            limits_of(&mixed, "epd"),
+            json!({ "load_limits": { "encode": both, "prefill": both, "decode": both } })
+        );
+    } else {
+        assert_eq!(
+            limits_of(&mixed, "pd_pair"),
+            json!({ "load_limits": { "prefill": both, "decode": both } })
+        );
+    }
+    assert_eq!(mixed.admissions.len(), 1);
+    for binding in &mixed.bindings {
+        let is_single = binding.plan.unwrap_or_default() == PlanName::Single;
+        assert_eq!(binding.admission.is_none(), is_single);
+        assert_eq!(binding.overload, None);
+    }
+    assert_eq!(validated(&mixed).err(), None);
+}
+
+#[test]
+fn each_overload_flag_turns_on_only_what_it_states() {
+    let single_limits = |edit: fn(&mut RoutingSettings)| {
+        let mut settings = RoutingSettings::default();
+        edit(&mut settings);
+        let doc = settings.policy_document().expect("the document");
+        assert_eq!(validated(&doc).err(), None);
+        limits_of(&doc, "single")
+    };
+    let queued = |n| limit("load.queued", n);
+    let kv = |n| limit("load.active_kv_permille", n);
+    assert_eq!(
+        single_limits(|s| s.worker_overload_stated = (true, false)),
+        json!({ "load_limits": { "single": [queued(8)] } })
+    );
+    assert_eq!(
+        single_limits(|s| s.worker_overload_stated = (false, true)),
+        json!({ "load_limits": { "single": [kv(800)] } })
+    );
+    assert_eq!(
+        single_limits(|s| s.worker_overload_stated = (true, true)),
+        json!({ "load_limits": { "single": [queued(8), kv(800)] } })
+    );
+    assert_eq!(
+        single_limits(|s| {
+            s.worker_overload_waiting_requests = Some(32);
+            s.worker_overload_stated = (true, false);
+        }),
+        json!({ "load_limits": { "single": [queued(32)] } })
+    );
+    let shed_only = RoutingSettings {
+        worker_overload_shed: true,
+        ..RoutingSettings::default()
+    }
+    .policy_document()
+    .expect("shed only");
+    assert!(shed_only.admissions.is_empty());
+    assert_eq!(
+        shed_only.bindings[0].overload,
+        Some(OverloadSpec {
+            enabled: false,
+            shed_when_all_vetoed: true,
+            ..OverloadSpec::default()
+        })
+    );
+    let mixed_shed = RoutingSettings {
+        mode: pair_mode(None, None),
+        worker_overload_shed: true,
+        ..RoutingSettings::default()
+    }
+    .policy_document()
+    .expect("mixed HTTP PD shed");
+    assert_eq!(mixed_shed.bindings.len(), 2);
+    assert_eq!(mixed_shed.admissions.len(), 2);
+    assert!(mixed_shed.admissions.contains_key("worker_load_pd_pair"));
+    assert!(mixed_shed.admissions.contains_key("worker_load_single"));
+    for binding in &mixed_shed.bindings {
+        assert_eq!(
+            binding.overload,
+            Some(OverloadSpec {
+                enabled: true,
+                shed_when_all_vetoed: true,
+                ..OverloadSpec::default()
+            })
+        );
+    }
 }
 
 #[cfg(feature = "in-process")]
 #[test]
-fn the_default_thresholds_keep_no_priority_table() {
-    let said = RoutingSettings::default().policy_document();
+fn stated_default_thresholds_keep_no_priority_table() {
+    let said = protected(Some(8), Some(0.8)).policy_document();
     let applied = validated(&said.expect("the document")).expect("the document validates");
     assert!(!applied.engine().cuts_bands());
 }
@@ -256,6 +340,20 @@ fn an_overload_threshold_off_its_default_beside_a_given_document_is_refused() {
         ..own.clone()
     };
     assert_eq!(taken_back.policy_document_in_force(&own), Ok(printed));
+    for (stated, expected_setting) in [
+        ((true, false), "worker_overload_waiting_requests"),
+        ((false, true), "worker_overload_token_usage"),
+    ] {
+        let stated_default = beside(RoutingSettings {
+            worker_overload_stated: stated,
+            ..own.clone()
+        });
+        assert!(matches!(
+            stated_default.policy_document_in_force(&own),
+            Err(RoutingSettingsError::UnsupportedSetting { setting, .. })
+                if setting == expected_setting
+        ));
+    }
     for (waiting, usage) in [(Some(32), Some(0.8)), (Some(8), Some(0.9)), (None, None)] {
         let raised = beside(RoutingSettings {
             worker_overload_waiting_requests: waiting,

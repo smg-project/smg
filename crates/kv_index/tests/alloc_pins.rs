@@ -478,6 +478,86 @@ fn a_token_tree_fused_hit_allocates_no_map_shard_guards() {
 }
 
 #[test]
+fn a_token_tree_fused_hit_uses_inline_path_without_path_heap_alloc() {
+    let _alone = alone();
+
+    // 0-hop miss with no insert allocates nothing on the heap once `"empty"` is interned.
+    let empty = TokenTree::new();
+    let miss_prompt: Vec<u32> = (1..=32).collect();
+    let _ = empty.match_and_insert_with(&miss_prompt, |_| None);
+    let (miss_calls, miss_bytes) = counted_bytes(|| {
+        let res = empty.match_and_insert_with(&miss_prompt, |_| None);
+        assert_eq!(res.matched_token_count, 0);
+    });
+    assert_eq!(
+        (miss_calls, miss_bytes),
+        (0, 0),
+        "0-hop miss allocated {miss_calls} times ({miss_bytes} bytes), expected 0"
+    );
+
+    // Build an 8-hop chain (inline ceiling) and a 12-hop chain (overflow).
+    let make_chain = |hops: usize, branch_base: u32| -> (TokenTree, Vec<u32>) {
+        let tree = TokenTree::new();
+        let mut prompt = Vec::with_capacity(hops * 16);
+        for hop in 0..hops {
+            let base = (hop as u32) * 16 + 1;
+            prompt.extend(base..base + 16);
+            if hop > 0 {
+                let mut fork = prompt[..hop * 16].to_vec();
+                let fbase = (branch_base + hop as u32) * 16 + 1;
+                fork.extend(fbase..fbase + 16);
+                tree.insert_tokens(&fork, "http://inline-0:8000");
+            }
+        }
+        tree.insert_tokens(&prompt, "http://inline-0:8000");
+        (tree, prompt)
+    };
+
+    let owner = "http://inline-0:8000";
+    for hops in [1usize, 2] {
+        let (tree, prompt) = make_chain(hops, 1000);
+        let _ = tree.match_and_insert_with(&prompt, |_| Some(owner));
+        let (calls, bytes) = counted_bytes(|| {
+            let res = tree.match_and_insert_with(&prompt, |_| Some(owner));
+            assert_eq!(res.matched_token_count, hops * 16);
+            assert_eq!(res.matched_tenants.len(), 1);
+        });
+        assert!(
+            calls <= 1 && bytes < 256,
+            "{hops}-hop warm hit allocated {calls} times ({bytes} bytes), expected <= 1 call and < 256 B (no path Vec)"
+        );
+    }
+
+    // 2-hop warm hit with > MATCHED_TENANTS_CAP owners also allocates only matched_tenants.
+    let (multi_tree, multi_prompt) = make_chain(2, 2000);
+    for i in 1..(MATCHED_TENANTS_CAP + 4) {
+        multi_tree.insert_tokens(&multi_prompt, &format!("http://inline-{i}:8000"));
+    }
+    let _ = multi_tree.match_and_insert_with(&multi_prompt, |_| Some(owner));
+    let (multi_calls, multi_bytes) = counted_bytes(|| {
+        let res = multi_tree.match_and_insert_with(&multi_prompt, |_| Some(owner));
+        assert_eq!(res.matched_token_count, 2 * 16);
+        assert_eq!(res.matched_tenants.len(), MATCHED_TENANTS_CAP);
+    });
+    assert!(
+        multi_calls <= 1 && multi_bytes < 256,
+        "2-hop multi-owner warm hit allocated {multi_calls} times ({multi_bytes} bytes), expected <= 1 call and < 256 B"
+    );
+
+    // 17-hop warm hit spills once at cap 16 (2 allocs total: matched_tenants + single overflow Vec).
+    let (deep_tree, deep_prompt) = make_chain(17, 3000);
+    let _ = deep_tree.match_and_insert_with(&deep_prompt, |_| Some(owner));
+    let (deep_calls, _) = counted_bytes(|| {
+        let deep = deep_tree.match_and_insert_with(&deep_prompt, |_| Some(owner));
+        assert_eq!(deep.matched_token_count, 17 * 16);
+    });
+    assert!(
+        deep_calls <= 2,
+        "17-hop warm hit allocated {deep_calls} times, expected <= 2 (single overflow Vec + matched_tenants)"
+    );
+}
+
+#[test]
 fn a_token_tree_multi_owner_internal_eviction_allocates_one_holder_buffer() {
     let _alone = alone();
     let owners = 128usize;
