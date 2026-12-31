@@ -213,8 +213,12 @@ impl Bed {
         }
         for entry in self.policy.buckets.iter() {
             let mut bucket = entry.value().write();
-            for request in &mut bucket.request_list {
-                request.timestamp -= Duration::from_millis(ms);
+            let delta = Duration::from_millis(ms);
+            for recorded in &mut bucket.request_list {
+                recorded.request.timestamp -= delta;
+                if let Some(earlier) = recorded.recorded_at.checked_sub(delta) {
+                    recorded.recorded_at = earlier;
+                }
             }
         }
     }

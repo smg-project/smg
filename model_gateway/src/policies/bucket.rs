@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fmt,
     sync::Arc,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use dashmap::DashMap;
@@ -44,11 +44,7 @@ impl BucketPolicy {
                 config.bucket_adjust_interval_secs as u64,
                 "BucketAdjustment",
                 move || {
-                    for bucket_ref in buckets_clone.iter() {
-                        let bucket = bucket_ref.value();
-                        let mut bucket_guard = bucket.write();
-                        bucket_guard.adjust_boundary();
-                    }
+                    adjust_all_boundaries(&buckets_clone);
                 },
             ))
         };
@@ -224,6 +220,25 @@ impl LoadBalancingPolicy for BucketPolicy {
 }
 
 const L_MAX: usize = 4096;
+const MAX_REQUEST_LIST_LEN: usize = 65_536;
+
+/// Snapshot bucket handles before taking `RwLock::write`, so no DashMap shard read guard is held
+/// across a bucket write lock.
+fn adjust_all_boundaries(buckets: &DashMap<String, Arc<RwLock<Bucket>>>) {
+    let snapshot: Vec<Arc<RwLock<Bucket>>> = buckets
+        .iter()
+        .map(|entry| Arc::clone(entry.value()))
+        .collect();
+    for bucket in snapshot {
+        bucket.write().adjust_boundary();
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RecordedRequest {
+    request: SequencerRequest,
+    recorded_at: Instant,
+}
 
 #[derive(Debug, Clone)]
 pub struct Bucket {
@@ -233,13 +248,20 @@ pub struct Bucket {
     pub period: usize,
     bucket_load: usize,
     boundary: Vec<Boundary>,
-    request_list: VecDeque<SequencerRequest>,
+    request_list: VecDeque<RecordedRequest>,
     pub chars_per_url: Arc<Mutex<HashMap<String, usize>>>,
 }
 
 #[derive(Debug, Clone)]
 pub struct SequencerRequest {
     pub char_cnt: usize,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wall-clock timestamp retained on SequencerRequest while expiry uses monotonic Instant"
+        )
+    )]
     pub timestamp: SystemTime,
     pub prefill_worker_url: String,
 }
@@ -344,47 +366,55 @@ impl Bucket {
     }
 
     pub fn post_process_request(&mut self, char_cnt: usize, prefill_url: String) {
-        {
-            // Only a worker the bucket counts takes the load: a selection that overlapped the
-            // worker's removal must not put its counter back.
-            let mut map = self.chars_per_url.lock();
-            if let Some(count) = map.get_mut(&prefill_url) {
-                *count += char_cnt;
-            }
-        }
+        self.post_process_request_at(char_cnt, prefill_url, Instant::now(), SystemTime::now());
+    }
 
-        let now = SystemTime::now();
+    fn post_process_request_at(
+        &mut self,
+        char_cnt: usize,
+        prefill_url: String,
+        now_mono: Instant,
+        now_wall: SystemTime,
+    ) {
         let time_window_duration = Duration::from_millis(self.period as u64);
-        let mut removed_load = 0;
+        let mut map = self.chars_per_url.lock();
+        let mut removed_load = 0usize;
+        let keep_limit = if map.contains_key(&prefill_url) {
+            MAX_REQUEST_LIST_LEN - 1
+        } else {
+            MAX_REQUEST_LIST_LEN
+        };
 
-        while let Some(req) = self.request_list.front() {
-            let expired = match now.duration_since(req.timestamp) {
-                Ok(duration) => duration > time_window_duration,
-                Err(_) => true,
-            };
-
-            if !expired {
+        while let Some(front) = self.request_list.front() {
+            let expired =
+                now_mono.saturating_duration_since(front.recorded_at) > time_window_duration;
+            if !expired && self.request_list.len() <= keep_limit {
                 break;
             }
-
-            if let Some(removed_req) = self.request_list.pop_front() {
-                removed_load += removed_req.char_cnt;
-
-                let mut map = self.chars_per_url.lock();
-                if let Some(count) = map.get_mut(&removed_req.prefill_worker_url) {
-                    *count = count.saturating_sub(removed_req.char_cnt);
+            if let Some(removed) = self.request_list.pop_front() {
+                removed_load = removed_load.saturating_add(removed.request.char_cnt);
+                if let Some(count) = map.get_mut(&removed.request.prefill_worker_url) {
+                    *count = count.saturating_sub(removed.request.char_cnt);
                 }
             }
         }
 
         self.load_total = self.load_total.saturating_sub(removed_load);
 
-        self.request_list.push_back(SequencerRequest {
-            char_cnt,
-            timestamp: now,
-            prefill_worker_url: prefill_url,
+        // Only a worker the bucket counts takes the load: a selection that overlapped the
+        // worker's removal must not resurrect its counter or drift `load_total`.
+        let Some(count) = map.get_mut(&prefill_url) else {
+            return;
+        };
+        *count = count.saturating_add(char_cnt);
+        self.request_list.push_back(RecordedRequest {
+            request: SequencerRequest {
+                char_cnt,
+                timestamp: now_wall,
+                prefill_worker_url: prefill_url,
+            },
+            recorded_at: now_mono,
         });
-
         self.load_total = self.load_total.saturating_add(char_cnt);
     }
 
@@ -520,8 +550,8 @@ impl Bucket {
         info!("Before adjusting boundary | {:?}", self.boundary);
         self.bucket_load = new_single_bucket_load;
         let mut histogram: BTreeMap<usize, usize> = BTreeMap::new();
-        for req in &self.request_list {
-            *histogram.entry(req.char_cnt).or_default() += req.char_cnt;
+        for entry in &self.request_list {
+            *histogram.entry(entry.request.char_cnt).or_default() += entry.request.char_cnt;
         }
         let worker_urls = self.prefill_worker_urls.lock().clone();
         let mut classes = histogram.iter();
@@ -580,6 +610,9 @@ impl Bucket {
 #[cfg(test)]
 #[expect(clippy::print_stdout, reason = "a recorder says where its sheet went")]
 mod classic_bucket_rows;
+
+#[cfg(test)]
+mod monotonic_and_guard_tests;
 
 #[cfg(test)]
 mod tests {
