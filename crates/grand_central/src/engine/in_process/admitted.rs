@@ -58,62 +58,75 @@ const SHARED_FOR: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Default)]
 pub(super) struct FoundShare {
-    window: Option<(Instant, u64, u64, u64)>,
+    window: Option<(Instant, u64, u64, u64, Duration, Duration)>,
+    prev_at: Option<Instant>,
     last: Option<f64>,
-    idle: Option<(Instant, Instant, Duration)>,
-    low: Option<(Instant, Instant, Duration)>,
+    idle: Option<(Instant, Duration)>,
+    low: Option<(Instant, Duration)>,
     said: bool,
 }
 
 impl FoundShare {
     pub(super) fn read(&mut self, own: u64, reported: u64, now: Instant) -> Option<f64> {
-        let (from, reads, own, reported) = match self.window.take() {
-            Some((from, r, o, n)) => (
+        let gap = self
+            .prev_at
+            .replace(now)
+            .map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
+        let (from, reads, own, reported, enter_gap, inner_gap) = match self.window.take() {
+            Some((from, r, o, n, eg, ig)) => (
                 from,
                 r + 1,
                 o.saturating_add(own),
                 n.saturating_add(reported),
+                eg,
+                ig.max(gap),
             ),
-            None => (now, 1, own, reported),
+            None => (now, 1, own, reported, gap, Duration::ZERO),
         };
-        let span = now.saturating_duration_since(from);
-        if reads < 2 || span < FOUND_WINDOW {
-            self.window = Some((from, reads, own, reported));
+        if reads < 2 || now.saturating_duration_since(from) < FOUND_WINDOW {
+            self.window = Some((from, reads, own, reported, enter_gap, inner_gap));
             return None;
         }
+        let ratio = || (own as f64 / reported as f64).clamp(1.0 / 64.0, 1.0);
         if reported < FOUND_LEAST_REPORTED.saturating_mul(reads) {
             (self.idle, self.low) = (None, None);
+            if own > 0 && reported > 0 {
+                let share = ratio();
+                if share > self.last.unwrap_or(1.0) {
+                    self.last = Some(share);
+                    self.said &= share < SHARED_UNDER;
+                    return Some(share);
+                }
+            }
             return None;
         }
-        let step = |prev: Option<(Instant, Instant, Duration)>| match prev {
-            Some((s, e, p))
-                if from.saturating_duration_since(e) <= p.max(FOUND_WINDOW).saturating_mul(2) =>
-            {
-                (s, true)
-            }
+        let max_gap = enter_gap.max(inner_gap);
+        let step = |prev: Option<(Instant, Duration)>, min_for: Duration| match prev {
+            Some((s, p)) if max_gap <= p.max(FOUND_WINDOW).saturating_mul(2) => (s, true),
+            Some((_, p)) if inner_gap > p.max(FOUND_WINDOW).saturating_mul(2) => (now, false),
+            None if inner_gap >= min_for => (now, false),
             _ => (from, false),
         };
         if own == 0 {
             self.low = None;
-            let (since, ran) = step(self.idle);
-            self.idle = Some((since, now, span));
-            if ran
+            let (since, ran) = step(self.idle, FOUND_IDLE_FOR);
+            self.idle = Some((since, inner_gap));
+            let cap = ran
                 && now.saturating_duration_since(since) >= FOUND_IDLE_FOR
-                && self.last.unwrap_or(1.0) > FOUND_IDLE_CAP
-            {
+                && self.last.unwrap_or(1.0) > FOUND_IDLE_CAP;
+            return cap.then(|| {
                 self.last = Some(FOUND_IDLE_CAP);
-                return Some(FOUND_IDLE_CAP);
-            }
-            return None;
+                FOUND_IDLE_CAP
+            });
         }
         self.idle = None;
-        let share = (own as f64 / reported as f64).clamp(1.0 / 64.0, 1.0);
+        let share = ratio();
         self.last = Some(share);
         if share >= SHARED_UNDER {
             (self.low, self.said) = (None, false);
         } else {
-            let (since, ran) = step(self.low);
-            self.low = Some((since, now, span));
+            let (since, ran) = step(self.low, SHARED_FOR);
+            self.low = Some((since, inner_gap));
             if !self.said && ran && now.saturating_duration_since(since) >= SHARED_FOR {
                 self.said = true;
                 let gateways = (1.0 / share).round() as u32;
@@ -1288,7 +1301,7 @@ impl InProcess {
         if self.found_seen.swap(seen, Relaxed) == seen {
             return;
         }
-        let (mut own, mut reported) = (0_u64, 0_u64);
+        let (mut own, mut reported, mut any) = (0_u64, 0_u64, false);
         for (id, worker) in registry.standing() {
             let src = registry.load_source(&id, &worker);
             let src = src.as_ref().map_or(Some(&worker), Option::as_ref);
@@ -1297,12 +1310,16 @@ impl InProcess {
                 if ranks.peek().is_none() {
                     continue;
                 }
+                any = true;
                 own = own.saturating_add(local.unwrap_or_else(|| worker.load()) as u64);
                 let in_flight: u64 = ranks
                     .map(|r| r.num_running_reqs.max(0) as u64 + r.num_waiting_reqs.max(0) as u64)
                     .sum();
                 reported = reported.saturating_add(in_flight);
             }
+        }
+        if !any {
+            return;
         }
         if let Some(share) = self.found.lock().read(own, reported, now) {
             self.found_share.store(share.to_bits(), Release);

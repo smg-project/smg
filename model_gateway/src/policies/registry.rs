@@ -1532,6 +1532,7 @@ impl EngineHost {
     pub(crate) fn needs_backend_loads(&self) -> bool {
         self.document_needs()
             .is_some_and(|needs| needs.loads || needs.signal_cells)
+            || self.engine().is_some_and(|e| e.spec().finds_share())
     }
 
     pub(crate) fn pair_needs_request_text(&self) -> bool {

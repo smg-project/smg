@@ -581,6 +581,15 @@ impl AppliedSpec {
         self.engine.needs()
     }
 
+    /// Whether a `share: auto` admission infers its share from background worker load reports.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub fn finds_share(&self) -> bool {
+        self.engine
+            .admitted()
+            .is_some_and(|admitted| admitted.finds)
+    }
+
     /// Returns sources only if identical across matching bindings through the first unconditional
     /// match; no match or no source yields `None`.
     #[must_use]

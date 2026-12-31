@@ -273,6 +273,11 @@ fn a_standalone_rate_limit_under_auto_requests_backend_loads_under_conditional_p
         let server = ServerConfig::minimal(config.clone());
         let stages = config.stage_table(stages_of_the_count(&server, None));
         let spec = config.hosted_policy(document, &stages).expect("valid spec");
+        assert!(
+            !spec.needs().loads,
+            "rate-limit-only round-robin must not turn on decision-time reads_loads"
+        );
+        assert_eq!(spec.finds_share(), wants_loads);
         let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
         let policies = Arc::new(PolicyRegistry::of_config(&config));
         policies.set_engine(engine);

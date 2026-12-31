@@ -635,6 +635,7 @@ A request that asks more than the limit states keeps the hint zero.
 
 A host that says neither `stating_hosts` nor `finding_share` is one host alone, and its budget is the whole amount.
 An SMG gateway states its count under `--router-selector` or a mesh, else finds its share from workers' load once averaging 16 in flight.
+One under a controller's address is one host alone under its own spec.
 
 **Under a controller, the controller keeps one counter for every gateway.**
 It charges a request at the ask that it decides, and a limit in `enforce` refuses the request there.

@@ -496,7 +496,7 @@ One under a controller's address is one host alone under its own spec.
 A host that finds its share takes the whole until a window's reported running and waiting average 16 or more.
 Each window spans at least 5 s across two or more snapshots and sets the share to own in-flight over reported total, clamped to 1/64 through 1.
 A window with no own traffic keeps the current share, and caps shares above 0.5 to 0.5 after 30 s beside busy peers.
-A window under 16 keeps the share, and no single load snapshot moves it.
+A window under 16 keeps the share unless own traffic shows a higher ratio, and no single load snapshot moves it.
 
 A gateway joining saturated peers under long requests ramps its own count slowly, so it temporarily refuses more than its peers while settling.
 During that ramp, the gateways' shares stay near one, and scale-down settles faster once a peer leaves.
