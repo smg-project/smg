@@ -2824,12 +2824,22 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
   A dropped copy is counted by its reason in [`smg_mirror_dropped_total`](metrics.md#copies-of-a-shadow).
 
 - To compare one request with its copies, set the log target `smg::generation` to `debug`, as with `RUST_LOG=info,smg::generation=debug`.
-  An answer that ended well then writes `generation finished`, and each copy that was not cut writes `copy finished`, under one `request_id`: the id that the client got back under `x-request-id`.
-  Both have the [times](metrics.md#the-times-of-an-answer) and the input, cached and output tokens, as far as the worker's answer states them.
-  The copy's line has its `set`, `worker`, `status` and `outcome` (`ok` or `error`) too, and no times where it failed.
-  Its `model` is the served one, where the live line has `unknown` for a request that named none.
+  An answer that ended well then writes `generation finished`, and each sent copy writes `copy finished` as it ends.
+
+- Both lines have the `request_id` that the client got back under `x-request-id`, the [times](metrics.md#the-times-of-an-answer), and the input, cached and output tokens that the gateway reads.
+  The copy's line has its `worker`, `status` and `outcome` too, and its `set` where that has a name.
+
+- A copy whose client left before it ended writes no line, and neither does one whose worker left or was registered again.
+  A copy that ended first has its line, though on a stream both sides count `cut`.
+
+- `outcome` is `ok` or `error`, as in `smg_mirror_answers_total`, and a copy that failed has no times.
   A copy is sent only once, so an idle connection that its worker closed shows as a 502.
-  The body of a non-streamed copy is not kept, so its line has no tokens and does not show an error in a 200.
+
+- The body of a non-streamed copy is not kept, so its line has no tokens and does not show an error in a 200.
+  A `/generate` has no cached tokens on either side.
+
+- The copy's `model` is the served one, where the live line has `unknown` for a request that named none.
+  While the log is on, a streamed copy also holds the event it reads, up to about 2 MiB outside the 64 MiB.
 
 **Which requests get a copy.**
 

@@ -1075,10 +1075,10 @@ fn a_copy_that_ends_writes_its_figures_under_the_live_requests_id() {
                 ("worker", json!(worker)),
                 ("status", json!(status)),
                 ("outcome", json!(outcome)),
+                ("set", json!(Some(set).filter(|set| !set.is_empty()))),
             ] {
                 assert_eq!(copy[field], value, "{does:?}: {field}");
             }
-            assert_eq!(copy["set"].as_str().unwrap_or(""), set);
             let times = ["ttft_us", "duration_us"].map(|field| copy[field].is_u64());
             assert_eq!(times, timed, "{copy}");
             let counts = ["input_tokens", "cached_tokens", "output_tokens"];

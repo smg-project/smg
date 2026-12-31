@@ -1395,7 +1395,8 @@ impl Router {
                     let head = inputs.headers.into_iter().flatten();
                     let head = head.map(|(name, value)| name.as_str().len() + value.len());
                     let text = inputs.text.map_or(0, str::len) + inputs.rid.map_or(0, str::len);
-                    let held = body.len() + head.sum::<usize>() + text;
+                    let logged = source.logged_id.as_deref().map_or(0, str::len);
+                    let held = body.len() + head.sum::<usize>() + text + logged;
                     let held = held + inputs.tokens.map_or(0, size_of_val);
                     let named = request.get_model().is_some_and(|m| m != UNKNOWN_MODEL_ID);
                     let edit = if named {
