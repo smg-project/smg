@@ -54,7 +54,7 @@ warning otherwise.
 
 - Logic errors and bugs that would break production
 - Security vulnerabilities (injection, auth bypass, data leaks)
-- Request content in a log line above DEBUG, or a credential in one at any level ([the rule](CONTRIBUTING.md#logs)). On a request's path, error text from an engine, a provider or a library counts as content, because it can quote the request. The gateway's own words, a `LogStatus`, and errors of start-up or configuration do not
+- Prompts, answers or other request content in a log line above DEBUG, or a credential in a log line at any level
 - Missing error handling (silent failures, swallowed errors)
 - Broken cross-references to other code or docs
 - Incorrect defaults or config values
