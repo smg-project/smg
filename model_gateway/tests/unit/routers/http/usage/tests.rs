@@ -1569,10 +1569,9 @@ const NULL_STREAM: [&str; 4] = [
 ];
 
 fn keeping(route: &'static str) -> StreamUsageObserver {
-    let unlimited = placing("round_robin");
     let empty = RequestEnd::default();
-    let (callers, cached) = (unlimited.callers(), CachedPart::Stated);
-    StreamUsageObserver::for_stream(None, route, &empty, callers, cached, true)
+    let callers = Callers::default();
+    StreamUsageObserver::for_stream(None, route, &empty, &callers, CachedPart::Stated, true)
         .expect("an asked stream is scanned whoever reads")
 }
 

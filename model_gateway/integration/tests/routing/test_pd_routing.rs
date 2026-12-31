@@ -1,9 +1,7 @@
 #[cfg(test)]
 mod pd_routing_unit_tests {
-    use llm_tokenizer::registry::TokenizerRegistry;
     use serde_json::json;
     use smg::{
-        app_context::AppContext,
         config::{PolicyConfig, RouterConfig, RoutingMode},
         routers::{
             grpc::backend_client::BasicWorkerBuilder, http::pd_types::PDSelectionPolicy,
@@ -203,69 +201,7 @@ mod pd_routing_unit_tests {
                 _ => panic!("Expected PrefillDecode mode"),
             };
 
-            let app_context = {
-                use std::sync::{Arc, OnceLock};
-
-                use smg::{
-                    middleware::TokenBucket,
-                    policies::PolicyRegistry,
-                    routers::common::snapshot::{WorkerMonitor, WorkerRegistry},
-                };
-                use smg_data_connector::{
-                    MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage,
-                };
-
-                let client = smg::server::http_client();
-
-                let rate_limiter = Some(Arc::new(TokenBucket::new(64, 64)));
-
-                let worker_registry = Arc::new(WorkerRegistry::new());
-                let policy_registry = Arc::new(PolicyRegistry::for_engine(
-                    config.policy.clone(),
-                    config.routing_key_override.clone(),
-                ));
-
-                let response_storage = Arc::new(MemoryResponseStorage::new());
-                let conversation_storage = Arc::new(MemoryConversationStorage::new());
-                let conversation_item_storage = Arc::new(MemoryConversationItemStorage::new());
-
-                let worker_monitor = Some(Arc::new(WorkerMonitor::new(
-                    worker_registry.clone(),
-                    policy_registry.clone(),
-                    config.load_monitor_interval_secs,
-                    config.engine_metrics,
-                    config.disable_load_monitoring,
-                )));
-
-                let worker_job_queue = Arc::new(OnceLock::new());
-                let workflow_engines = Arc::default();
-                let mcp_orchestrator = Arc::new(OnceLock::new());
-
-                let app_context = Arc::new(
-                    AppContext::builder()
-                        .router_config(config)
-                        .client(client)
-                        .rate_limiter(rate_limiter)
-                        .tokenizer_registry(Arc::new(TokenizerRegistry::new())) // tokenizer
-                        .worker_registry(worker_registry)
-                        .policy_registry(policy_registry)
-                        .response_storage(response_storage)
-                        .conversation_storage(conversation_storage)
-                        .conversation_item_storage(conversation_item_storage)
-                        .worker_monitor(worker_monitor)
-                        .worker_job_queue(worker_job_queue)
-                        .workflow_engines(workflow_engines)
-                        .mcp_orchestrator(mcp_orchestrator)
-                        .build()
-                        .unwrap(),
-                );
-
-                if let Some(monitor) = &app_context.worker_monitor {
-                    monitor.start_event_loop();
-                }
-
-                app_context
-            };
+            let app_context = crate::common::create_test_context(config).await;
             let result = RouterFactory::create_router(&app_context).await;
             assert!(
                 result.is_ok(),

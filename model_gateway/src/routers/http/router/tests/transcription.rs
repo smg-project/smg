@@ -12,7 +12,7 @@ use crate::{
     app_context::testing::app_context_for_tests,
     config::{types::PolicyConfig, RouterConfig},
     routers::{
-        common::placement::tests::{engine_on, Refusing},
+        common::placement::tests::{engine_on, engine_registry, Refusing},
         grpc::backend_client::BasicWorkerBuilder,
     },
     tenant::TenantKey,
@@ -146,10 +146,11 @@ impl Bed {
                 router.policy_registry = Arc::new(policies);
             }
             Placer::Engine => {
+                router.policy_registry = Arc::new(engine_registry());
                 let spec = AppliedSpec::validate(&document).expect("a valid document");
                 engine_on(&router.policy_registry, spec);
             }
-            Placer::Own => {}
+            Placer::Own => router.policy_registry = Arc::new(engine_registry()),
         }
         Self { router, workers }
     }
