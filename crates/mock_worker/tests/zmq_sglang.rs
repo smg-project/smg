@@ -88,6 +88,16 @@ fn sg_request(
     }
 }
 
+fn sg_mm_request(
+    rid: &str,
+    input_ids: Vec<u32>,
+    max_new_tokens: Option<u32>,
+) -> TokenizedGenerateReqInput {
+    let mut req = sg_request(rid, input_ids, max_new_tokens);
+    req.need_wait_for_mm_inputs = Some(true);
+    req
+}
+
 #[tokio::test]
 async fn sglang_handshake_layouts_pass_client_check_and_single_request_streams_with_no_load() {
     let dir = TempDir::new().expect("tempdir");
@@ -1743,10 +1753,10 @@ async fn sglang_encoder_dispatch_error_aborts_live_request_and_ignores_inactive(
     let b0 = SglangProtocol::decode_batch(&m0, &layout).expect("decode probe0");
     assert_eq!(b0.outputs[0].request_id.as_str(), "probe-unknown");
 
-    // 2. Live rid is cancelled and answered with one terminal abort row carrying notice msg, code,
-    //    and the live request's original prompt_tokens (with completion_tokens = 0).
+    // 2. Live waiting-for-mm rid is cancelled and answered with one terminal abort row carrying
+    //    notice msg, code, and the live request's original prompt_tokens (with completion_tokens = 0).
     for req in [
-        sg_request("enc-live", vec![10, 20, 30, 40], Some(5)),
+        sg_mm_request("enc-live", vec![10, 20, 30, 40], Some(5)),
         sg_request("sync-live", vec![1], Some(0)),
     ] {
         let (p, a) =
@@ -1824,7 +1834,7 @@ async fn sglang_encoder_dispatch_error_aborts_live_request_and_ignores_inactive(
 
     // 3. Empty error_msg falls back to "Aborted" (matching schedule_batch.py::FINISH_ABORT).
     for req in [
-        sg_request("enc-empty-msg", vec![7, 8], Some(5)),
+        sg_mm_request("enc-empty-msg", vec![7, 8], Some(5)),
         sg_request("sync-empty", vec![1], Some(0)),
     ] {
         let (p, a) =
@@ -2331,10 +2341,19 @@ async fn sglang_flush_cache_honors_positive_timeout_concurrency_abort_shutdown_a
 
         let c_wait = Arc::clone(&client);
         let waiting = spawn_rank(async move {
-            let _ = c_wait
+            let err = c_wait
                 .flush_cache_control(30.0, TIMEOUT)
                 .await
                 .expect_err("waiting flush_cache must fail when engine-dead fires");
+            assert_eq!(
+                err.code(),
+                tonic::Code::Unavailable,
+                "expected Unavailable on engine-dead, got: {err}"
+            );
+            assert!(
+                engine_zmq_adapter::is_engine_lost_status(&err),
+                "expected engine-lost status on engine-dead, got: {err}"
+            );
         });
         // Poll with 0-timeout flush until the 30s flush is observed as in progress.
         timeout(TIMEOUT, async {
@@ -2694,6 +2713,7 @@ async fn assert_waiting_flush_completes_when_cleared(
     idx: u32,
     rid: &str,
     prompt_ids: Vec<u32>,
+    waiting_for_mm_inputs: bool,
     expected_abort_prompt_tokens: u32,
     expected_abort_status: Option<u16>,
     clear_payload: impl FnOnce(&SglangLayout) -> (Bytes, Vec<Bytes>),
@@ -2720,10 +2740,12 @@ async fn assert_waiting_flush_completes_when_cleared(
     let eid = t.engines[0].engine_id.clone();
     let layout = SglangProtocol::read_layout(&t.engines[0].ready_response);
 
-    for req in [
-        sg_request(rid, prompt_ids, Some(5)),
-        sg_request("sync-live", vec![1], Some(0)),
-    ] {
+    let live_req = if waiting_for_mm_inputs {
+        sg_mm_request(rid, prompt_ids, Some(5))
+    } else {
+        sg_request(rid, prompt_ids, Some(5))
+    };
+    for req in [live_req, sg_request("sync-live", vec![1], Some(0))] {
         let (p, a) =
             SglangProtocol::encode_add(&SglangRequest::Generate(req), &layout).expect("enc");
         send_message(
@@ -2835,6 +2857,7 @@ async fn sglang_waiting_flush_cache_completes_on_encoder_dispatch_error() {
         338,
         "r-wait-dispatch-err",
         vec![1, 2, 3, 4],
+        true,
         4,
         Some(503),
         |_| {
@@ -2856,6 +2879,7 @@ async fn sglang_waiting_flush_cache_completes_on_refused_add_for_live_id() {
         339,
         "r-wait-refused-add",
         vec![1, 2, 3],
+        false,
         0,
         Some(400),
         |layout| {
@@ -2875,6 +2899,7 @@ async fn sglang_waiting_flush_cache_completes_on_rejected_unparsed_add_for_live_
         340,
         "r-wait-reject",
         vec![1, 2, 3],
+        false,
         0,
         Some(400),
         |layout| {
@@ -2891,4 +2916,282 @@ async fn sglang_waiting_flush_cache_completes_on_rejected_unparsed_add_for_live_
         },
     )
     .await;
+}
+
+#[tokio::test]
+async fn sglang_encoder_dispatch_error_ignores_text_only_and_reused_rid() {
+    let dir = TempDir::new().expect("tempdir");
+    let (hs, inp, out) = ipc_endpoints(&dir);
+    let idx = 341u32;
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    // 5 tokens x 40ms leaves >= 3 tokens remaining even if two 900ms process freezes hit before
+    // the notice arrives, while still completing quickly.
+    let rank = spawn_rank(zmq::serve_until(
+        sg_config(idx, 5, Duration::from_millis(40)),
+        hs.clone(),
+        idx,
+        async move {
+            let _ = stop_rx.await;
+        },
+    ));
+
+    let mut t = timeout(TIMEOUT, connect_handshake(&hs, 1, &inp, &out, TIMEOUT))
+        .await
+        .expect("hs")
+        .expect("hs ok");
+    let eid = t.engines[0].engine_id.clone();
+    let layout = SglangProtocol::read_layout(&t.engines[0].ready_response);
+
+    // 1. Live text-only requests (need_wait_for_mm_inputs None and Some(false)) ignore the notice
+    //    and finish normally.
+    let mut text_false = sg_request("text-false", vec![5, 6], Some(5));
+    text_false.need_wait_for_mm_inputs = Some(false);
+    for req in [
+        sg_request("text-none", vec![1, 2, 3], Some(5)),
+        text_false,
+        sg_request("sync-text", vec![9], Some(0)),
+    ] {
+        let (p, a) =
+            SglangProtocol::encode_add(&SglangRequest::Generate(req), &layout).expect("enc");
+        send_message(
+            &mut t.input_send,
+            &eid,
+            SglangProtocol::add_frame(),
+            Bytes::from(p),
+            a,
+        )
+        .await
+        .expect("send");
+    }
+    let mut counts = HashMap::<String, u32>::new();
+    let mut finished = HashSet::<String>::new();
+    let mut saw_sync = false;
+    timeout(TIMEOUT, async {
+        while !saw_sync {
+            let m = t.output_socket.recv().await.expect("recv").into_vec();
+            let b = SglangProtocol::decode_batch(&m, &layout).expect("dec");
+            let o = &b.outputs[0];
+            if o.request_id.as_str() == "sync-text" {
+                saw_sync = true;
+            } else {
+                assert_ne!(o.finish_reason.as_deref(), Some("abort"));
+                *counts.entry(o.request_id.as_str().to_string()).or_default() +=
+                    o.output_ids.len() as u32;
+                if o.finish_reason.is_some() {
+                    finished.insert(o.request_id.as_str().to_string());
+                }
+            }
+        }
+    })
+    .await
+    .expect("sync-text timeout");
+
+    for rid in ["text-none", "text-false"] {
+        let notice = encode_msgpack(&EncoderDispatchErrorReq {
+            rid: rid.into(),
+            error_msg: "stale encode error".into(),
+            error_code: 502,
+        })
+        .expect("enc notice");
+        send_message(
+            &mut t.input_send,
+            &eid,
+            SglangProtocol::add_frame(),
+            Bytes::from(notice),
+            Vec::new(),
+        )
+        .await
+        .expect("send notice");
+    }
+    let (ff, fp) = SglangProtocol::encode_utility(70, "flush_cache", &[OpaqueValue::F64(0.0)])
+        .expect("enc flush")
+        .expect("ctrl");
+    send_message(&mut t.input_send, &eid, ff, Bytes::from(fp), Vec::new())
+        .await
+        .expect("send flush");
+
+    let mut saw_busy_flush = false;
+    timeout(TIMEOUT, async {
+        while !(saw_busy_flush && finished.len() == 2) {
+            let m = t.output_socket.recv().await.expect("recv").into_vec();
+            let b = SglangProtocol::decode_batch(&m, &layout).expect("dec");
+            if b.utility.is_some() {
+                let (cid, ok, _) = utility_outcome(b);
+                assert_eq!((cid, ok), (70, false), "text-only requests must stay live");
+                saw_busy_flush = true;
+            } else {
+                let o = &b.outputs[0];
+                let rid = o.request_id.as_str().to_string();
+                assert_ne!(
+                    o.finish_reason.as_deref(),
+                    Some("abort"),
+                    "{rid} must not be aborted by EncoderDispatchErrorReq"
+                );
+                *counts.entry(rid.clone()).or_default() += o.output_ids.len() as u32;
+                if let Some(reason) = o.finish_reason.as_deref() {
+                    assert_eq!(reason, "length");
+                    assert_eq!(counts[&rid], 5);
+                    finished.insert(rid);
+                }
+            }
+        }
+    })
+    .await
+    .expect("text-only completion timeout");
+    assert_eq!(
+        finished,
+        HashSet::from(["text-none".to_string(), "text-false".to_string()])
+    );
+
+    // 2. Cancelled MM request whose rid is reused by a text-only request: a delayed notice for
+    //    that rid must not touch the replacement text-only request.
+    for req in [
+        sg_mm_request("reuse-rid", vec![10, 20], Some(5)),
+        sg_request("sync-mm", vec![1], Some(0)),
+    ] {
+        let (p, a) =
+            SglangProtocol::encode_add(&SglangRequest::Generate(req), &layout).expect("enc");
+        send_message(
+            &mut t.input_send,
+            &eid,
+            SglangProtocol::add_frame(),
+            Bytes::from(p),
+            a,
+        )
+        .await
+        .expect("send");
+    }
+    timeout(TIMEOUT, async {
+        loop {
+            let m = t.output_socket.recv().await.expect("recv").into_vec();
+            let b = SglangProtocol::decode_batch(&m, &layout).expect("dec");
+            if b.outputs[0].request_id.as_str() == "sync-mm" {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("sync-mm timeout");
+
+    let abort_p = SglangProtocol::encode_abort("reuse-rid").expect("enc abort");
+    send_message(
+        &mut t.input_send,
+        &eid,
+        SglangProtocol::abort_frame(),
+        Bytes::from(abort_p),
+        Vec::new(),
+    )
+    .await
+    .expect("send abort");
+    timeout(TIMEOUT, async {
+        loop {
+            let m = t.output_socket.recv().await.expect("recv").into_vec();
+            let b = SglangProtocol::decode_batch(&m, &layout).expect("dec");
+            let o = &b.outputs[0];
+            if o.request_id.as_str() == "reuse-rid" && o.finish_reason.as_deref() == Some("abort") {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("abort reuse-rid timeout");
+
+    for req in [
+        sg_request("reuse-rid", vec![1, 2, 3], Some(5)),
+        sg_request("sync-reuse", vec![1], Some(0)),
+    ] {
+        let (p, a) =
+            SglangProtocol::encode_add(&SglangRequest::Generate(req), &layout).expect("enc");
+        send_message(
+            &mut t.input_send,
+            &eid,
+            SglangProtocol::add_frame(),
+            Bytes::from(p),
+            a,
+        )
+        .await
+        .expect("send");
+    }
+    let mut reuse_tokens = 0u32;
+    let mut reuse_done = false;
+    let mut saw_sync_reuse = false;
+    timeout(TIMEOUT, async {
+        while !saw_sync_reuse {
+            let m = t.output_socket.recv().await.expect("recv").into_vec();
+            let b = SglangProtocol::decode_batch(&m, &layout).expect("dec");
+            let o = &b.outputs[0];
+            if o.request_id.as_str() == "sync-reuse" {
+                saw_sync_reuse = true;
+            } else if o.request_id.as_str() == "reuse-rid" {
+                assert_ne!(o.finish_reason.as_deref(), Some("abort"));
+                reuse_tokens += o.output_ids.len() as u32;
+                if o.finish_reason.is_some() {
+                    reuse_done = true;
+                }
+            }
+        }
+    })
+    .await
+    .expect("sync-reuse timeout");
+
+    let delayed_notice = encode_msgpack(&EncoderDispatchErrorReq {
+        rid: "reuse-rid".into(),
+        error_msg: "delayed encoder failure".into(),
+        error_code: 503,
+    })
+    .expect("enc delayed");
+    send_message(
+        &mut t.input_send,
+        &eid,
+        SglangProtocol::add_frame(),
+        Bytes::from(delayed_notice),
+        Vec::new(),
+    )
+    .await
+    .expect("send delayed");
+    let (ff2, fp2) = SglangProtocol::encode_utility(71, "flush_cache", &[OpaqueValue::F64(0.0)])
+        .expect("enc flush2")
+        .expect("ctrl2");
+    send_message(&mut t.input_send, &eid, ff2, Bytes::from(fp2), Vec::new())
+        .await
+        .expect("send flush2");
+
+    let mut saw_busy_flush2 = false;
+    timeout(TIMEOUT, async {
+        while !(saw_busy_flush2 && reuse_done) {
+            let m = t.output_socket.recv().await.expect("recv").into_vec();
+            let b = SglangProtocol::decode_batch(&m, &layout).expect("dec");
+            if b.utility.is_some() {
+                let (cid, ok, _) = utility_outcome(b);
+                assert_eq!(
+                    (cid, ok),
+                    (71, false),
+                    "replacement text-only request must stay live after delayed notice"
+                );
+                saw_busy_flush2 = true;
+            } else {
+                let o = &b.outputs[0];
+                assert_eq!(o.request_id.as_str(), "reuse-rid");
+                assert_ne!(
+                    o.finish_reason.as_deref(),
+                    Some("abort"),
+                    "replacement text-only request must not be aborted by delayed notice"
+                );
+                reuse_tokens += o.output_ids.len() as u32;
+                if let Some(reason) = o.finish_reason.as_deref() {
+                    assert_eq!(reason, "length");
+                    reuse_done = true;
+                }
+            }
+        }
+    })
+    .await
+    .expect("replacement completion timeout");
+    assert_eq!(reuse_tokens, 5);
+
+    let _ = stop_tx.send(());
+    timeout(TIMEOUT, rank)
+        .await
+        .expect("rank stop")
+        .expect("rank join");
 }

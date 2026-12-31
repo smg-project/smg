@@ -112,6 +112,7 @@ enum Inbound {
 struct LiveEntry {
     seq: u64,
     prompt: u32,
+    waiting_for_mm_inputs: bool,
 }
 
 enum Work {
@@ -546,8 +547,16 @@ impl RankState<'_> {
             Some(limit) => (limit, "length"),
             None => (self.cfg.output_tokens, "stop"),
         };
+        let waiting_for_mm_inputs = req.need_wait_for_mm_inputs == Some(true);
         cancel_live(&rid, &mut self.live, &mut self.inflight);
-        self.live.insert(rid.clone(), LiveEntry { seq, prompt });
+        self.live.insert(
+            rid.clone(),
+            LiveEntry {
+                seq,
+                prompt,
+                waiting_for_mm_inputs,
+            },
+        );
         let job = Job {
             idx: self.idx,
             seq,
@@ -575,13 +584,20 @@ impl RankState<'_> {
         match inbound {
             Inbound::Add(req) => self.handle_add(*req, stopped, forwarders).await,
             Inbound::DispatchError(err) => {
-                // Mirrors receiver.py:2315-2326, request_receiver.py:240-249, schedule_batch.py:318-331.
-                let Some(entry) = cancel_live(&err.rid, &mut self.live, &mut self.inflight) else {
+                // Mirrors receiver.py:2315-2331, 2358, request_receiver.py:240-249, schedule_batch.py:318-331.
+                if !self
+                    .live
+                    .get(&err.rid)
+                    .is_some_and(|e| e.waiting_for_mm_inputs)
+                {
                     tracing::debug!(
                         "zmq sglang {}: ignoring {ENCODER_DISPATCH_ERROR_REQ_TAG} for inactive {}",
                         self.idx,
                         err.rid
                     );
+                    return true;
+                }
+                let Some(entry) = cancel_live(&err.rid, &mut self.live, &mut self.inflight) else {
                     return true;
                 };
                 let message = if err.error_msg.is_empty() {
@@ -763,12 +779,42 @@ async fn serve_connected(
         pending_flush: None,
     };
 
+    const SHUTDOWN_INPUT_DRAIN_LIMIT: usize = 64;
+
     loop {
         if *die_rx.borrow() {
             dead = true;
             break;
         }
-        let can_join = (stopped && out_rx.is_empty()) || !forwarders.is_empty();
+        if stopped && out_rx.is_empty() && forwarders.is_empty() {
+            // Bounded drain of already-ready inbound frames (e.g. a buffered late Add) so the
+            // randomized work select cannot exit before sending its shutdown abort row.
+            for _ in 0..SHUTDOWN_INPUT_DRAIN_LIMIT {
+                let received = tokio::select! {
+                    biased;
+                    () = wait_dead(&mut die_rx) => { dead = true; break; }
+                    r = input.recv_frames() => r,
+                    () = tokio::task::yield_now() => break,
+                };
+                match received {
+                    Err(Error::HandshakeTimeout { .. }) => {}
+                    Err(error) => {
+                        tracing::info!("zmq sglang {idx}: input closed: {error}");
+                        closed = true;
+                        break;
+                    }
+                    Ok(frames) => {
+                        if let Some(inbound) = decode_inbound(idx, &frames) {
+                            if !state.handle_inbound(inbound, true, &mut forwarders).await {
+                                closed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            break;
+        }
         let flush_deadline = state.pending_flush.map(|(_, at)| at);
         let flush_due = async {
             match flush_deadline {
@@ -791,7 +837,7 @@ async fn serve_connected(
                 tokio::select! {
                     received = input.recv_frames() => Work::Input(received),
                     Some((seq, batch)) = out_rx.recv() => Work::Output(seq, Box::new(batch)),
-                    joined = forwarders.join_next(), if can_join => Work::Joined(joined),
+                    joined = forwarders.join_next(), if !forwarders.is_empty() => Work::Joined(joined),
                 }
             } => work,
         };
@@ -839,7 +885,7 @@ async fn serve_connected(
         }
         tokio::time::sleep(OUTPUT_LINGER).await;
     } else if !closed {
-        // `join_next()` can only return `None` when `stopped && out_rx.is_empty()` and
+        // The clean exit path only runs once `stopped && out_rx.is_empty()` and
         // `forwarders` is empty, so every queued row was already flushed before exiting.
         drop(state);
         tokio::time::sleep(OUTPUT_LINGER).await;
@@ -848,4 +894,129 @@ async fn serve_connected(
         drop(state);
     }
     drop(output);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use engine_zmq_client::{
+        connect_handshake,
+        protocol::{
+            sglang::{request::SglangRequest, sampling::SamplingParams, SglangProtocol},
+            EngineProtocol,
+        },
+        transport::send_message,
+    };
+    use tempfile::TempDir;
+    use tokio::time::timeout;
+    use zeromq::SocketRecv;
+
+    use super::*;
+    use crate::{config::ZmqWire, engine::EngineParams};
+
+    #[tokio::test]
+    async fn serve_connected_drains_buffered_late_adds_on_idle_shutdown() {
+        const LATE_ADDS: usize = 16;
+        const TIMEOUT: Duration = Duration::from_secs(5);
+
+        let dir = TempDir::new().expect("tempdir");
+        let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+        let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+        let idx = 342u32;
+        let name = format!("zmq:{idx}");
+        let cfg = Arc::new(Config {
+            zmq_wire: ZmqWire::Sglang,
+            zmq_count: 1,
+            zmq_start_index: idx,
+            context_length: 4096,
+            output_tokens: 5,
+            model_id: "mock-sglang".into(),
+            engine: EngineParams {
+                block_size: 16,
+                kv_capacity_tokens: 16 * 128,
+                ..EngineParams::default()
+            },
+            ..Config::default()
+        });
+
+        let (die_tx, die_rx) = watch::channel(false);
+        register_live_rank(&name, die_tx);
+
+        let hs_rank = hs.clone();
+        let ready = ready_response(&cfg, idx, &name);
+        let (mut t, mock) = timeout(TIMEOUT, async {
+            let client = connect_handshake(&hs, 1, &inp, &out, TIMEOUT);
+            let server = async {
+                let id = EngineId::from_engine_index(idx);
+                hello_in_group(&hs_rank, id, Some(1))
+                    .await
+                    .expect("hello")
+                    .ready(ready)
+                    .await
+                    .expect("ready")
+            };
+            let (t, mock) = tokio::join!(client, server);
+            (t.expect("connect_handshake"), mock)
+        })
+        .await
+        .expect("handshake timeout");
+
+        let eid = t.engines[0].engine_id.clone();
+        let layout = SglangProtocol::read_layout(&t.engines[0].ready_response);
+
+        // Buffer LATE_ADDS Add frames in the rank's DEALER receive queue before `serve_connected`
+        // starts with an already-ready shutdown future.
+        for i in 0..LATE_ADDS {
+            let req = TokenizedGenerateReqInput {
+                rid: format!("late-{i:02}"),
+                input_ids: vec![7, 8],
+                sampling_params: SamplingParams {
+                    max_new_tokens: Some(2),
+                    ..SamplingParams::default()
+                },
+                stream: true,
+                ..TokenizedGenerateReqInput::default()
+            };
+            let (p, a) =
+                SglangProtocol::encode_add(&SglangRequest::Generate(req), &layout).expect("enc");
+            send_message(
+                &mut t.input_send,
+                &eid,
+                SglangProtocol::add_frame(),
+                Bytes::from(p),
+                a,
+            )
+            .await
+            .expect("send late");
+        }
+        // Multiple short sleeps + yields ensure IPC delivery into the DEALER queue even if two
+        // whole-process SIGSTOP freezes elapse part of the sleeps.
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::task::yield_now().await;
+        }
+
+        let shutdown = pin!(std::future::ready(()));
+        serve_connected(cfg, idx, &name, mock, die_rx, shutdown).await;
+
+        let mut aborted = HashSet::new();
+        timeout(TIMEOUT, async {
+            while aborted.len() < LATE_ADDS {
+                let m = t.output_socket.recv().await.expect("recv").into_vec();
+                let b = SglangProtocol::decode_batch(&m, &layout).expect("dec");
+                let o = &b.outputs[0];
+                assert!(o.output_ids.is_empty());
+                assert_eq!(o.prompt_tokens, 0);
+                assert_eq!(o.completion_tokens, 0);
+                assert_eq!(o.finish_reason.as_deref(), Some("abort"));
+                assert_eq!(o.finish_status, None);
+                assert_eq!(o.finish_message.as_deref(), Some("rank is shutting down"));
+                assert!(aborted.insert(o.request_id.as_str().to_string()));
+            }
+        })
+        .await
+        .expect("all buffered late Adds must receive shutdown aborts before rank exits");
+        assert_eq!(aborted.len(), LATE_ADDS);
+    }
 }

@@ -470,18 +470,24 @@ with `vllm_version = "sglang-0.5.21"`, `dtype = bfloat16`,
 requests, or readable-rid malformed `Add` frames with a terminal `"abort"` row
 carrying `finished_status = [400]` and `prompt_tokens = [0]` matching
 `zmq_msgpack.py::MsgpackSendSocket.send_terminal_abort`; an
-`EncoderDispatchErrorReq` cancels a matching live request and emits one
-terminal `"abort"` row carrying its `error_msg` (`"Aborted"` if empty),
+`EncoderDispatchErrorReq` fails only a matching live request sent with
+`need_wait_for_mm_inputs == Some(true)` and emits one terminal `"abort"` row
+carrying its `error_msg` (`"Aborted"` if empty),
 `finished_status = [Some(error_code)]`, the live request's `prompt_tokens`, and
-`completion_tokens = [0]` while ignoring inactive ids, matching SGLang
-`receiver.py` / `request_receiver.py`), `0x01` `Abort` (`list[str]`, matched by
-prefix `rid.starts_with(prefix)` as SGLang's scheduler does, cancelling every
-matched live request and pushing a terminal `"abort"` row with
-`finished_status = [None]`), and `0x02` `Control` (`[call_id, method, args]`:
-`flush_cache` follows `SchedulerFlushWrapper`, answering
-`ControlReplySlim(success = true)` when idle, failing immediately with the
-scheduler's pending-request message when `timeout_s <= 0` and requests are live,
-waiting until idle or `timeout_s` expiry when `timeout_s > 0`, and refusing a
+`completion_tokens = [0]` while ignoring inactive or non-waiting ids, matching
+SGLang `receiver.py:2315-2331, 2358` / `request_receiver.py:240-249` — unlike
+the real engine, which removes a request from `waiting_by_rid` once its encoder
+inputs arrive, the canned mock has no embedding-arrival moment so a flagged
+request stays eligible to be failed for as long as it is live), `0x01` `Abort`
+(`list[str]`, matched by prefix `rid.starts_with(prefix)` as SGLang's scheduler
+does, cancelling every matched live request and pushing a terminal `"abort"` row
+with `finished_status = [None]`), and `0x02` `Control` (`[call_id, method,
+args]`: `flush_cache` follows `SchedulerFlushWrapper` (`flush_wrapper.py:41-65`),
+answering `ControlReplySlim(success = true)` when idle, failing immediately with
+the scheduler's pending-request message when `timeout_s <= 0` and requests are
+live, waiting until idle or `timeout_s` expiry when `timeout_s > 0` (idle is
+checked first, so a flush that is already idle at check time succeeds even if
+the deadline passed, matching `flush_wrapper.py:47-55`), and refusing a
 concurrent second flush while one is waiting; profiler calls and unknown methods
 answer `success = false`). Each
 generated token emits one 24-slot `BatchTokenIDSlimOutput` row, with the final
@@ -496,8 +502,8 @@ reports no load (`None`). `GET /admin/zmq/zmq:<index>` tracks pushed
 request-batch message and output counts (control replies are not counted, as on
 vLLM), and `POST /admin/zmq/zmq:<index>/engine-dead` sends
 `ENGINE_CORE_DEAD` and stops the rank (dropping any pending `flush_cache`).
-Parse-time validation refuses `--zmq-start-index` + `--zmq-count` exceeding
-`u16::MAX`, `--zmq-lockstep` (SGLang has no lockstep waves), `--engine realistic`,
+Parse-time validation refuses a last rank index (`--zmq-start-index` +
+`--zmq-count` - 1) above `u16::MAX`, `--zmq-lockstep` (SGLang has no lockstep waves), `--engine realistic`,
 `--zmq-step-ms`, `--zmq-add-delay-ms`, `--worker-type` (`prefill`, `decode`,
 `encode`), `--script`, and `--kv-events-zmq-base-port` on `--zmq-wire sglang`.
 
