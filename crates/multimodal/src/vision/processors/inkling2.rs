@@ -209,6 +209,7 @@ impl Inkling2ImageProcessor {
         }
     }
 
+    /// `take` returns exactly the `elements` values it is asked for; every one is overwritten.
     fn batch<E: Copy, const N: usize>(
         images: &[&DynamicImage],
         take: impl FnOnce(usize) -> Result<Vec<E>, TransformError>,
@@ -956,23 +957,11 @@ mod tests {
                 .is_none());
         }
 
-        // Verify poisoned-pool overwrite (0..capacity including len..capacity tail) across
-        // every wire (bf16, f16, f32, uint8 fallback), four RGB shapes + RGBA keep-alpha,
-        // and that the consumer payload slice never exposes the poisoned tail.
-        static POISONED: BufferPool = BufferPool::new();
-        static POISONED_F32: scratch::Shelf<f32> = scratch::Shelf::new();
-        let poison_shapes = [
-            ("one_patch", pixels(40, 40, false)),
-            ("lt_8_across", pixels(123, 41, false)),
-            ("partial_last_tile", pixels(tile_w + 3, 41, false)),
-            ("large_640x480", pixels(640, 480, false)),
-            ("rgba_keep_alpha", pixels(41, 41, true)),
-        ];
-        // Also verify RGBA checkerboard channel order explicitly against pixel arithmetic.
-        let rgba_img = &poison_shapes[4].1;
-        let rgba_raw = rgba_img.as_rgba8().unwrap();
+        // Explicit RGBA checkerboard channel-order check on the 41x41 fixture (hard-coded cols).
+        let rgba_41 = pixels(41, 41, true);
+        let rgba_raw = rgba_41.as_rgba8().unwrap();
         let rgba_out = processor
-            .preprocess(&[rgba_img])
+            .preprocess(&[&rgba_41])
             .expect("rgba preprocess")
             .encoder_input;
         let rgba_flat = rgba_out.flat_f32();
@@ -1007,113 +996,218 @@ mod tests {
             }
         }
 
-        with_pool(&POISONED, || {
-            scratch::with_f32_shelf(&POISONED_F32, || {
-                let _ = POISONED.trim_if_quiet() + POISONED.trim_if_quiet();
-                for (label, img) in &poison_shapes {
-                    let ref_input = processor.preprocess(&[img]).expect("ref").encoder_input;
-                    for dtype in [
-                        EncoderDtype::BFloat16,
-                        EncoderDtype::Float16,
-                        EncoderDtype::Float32,
-                    ] {
-                        let want = ref_input.write_as(dtype);
-                        let cap = allocation_capacity(want.len());
-                        for marker in [0xA5_u8, 0x5A_u8] {
-                            let _ = POISONED.trim_if_quiet() + POISONED.trim_if_quiet();
-                            let mut seed = Vec::with_capacity(cap);
-                            // Poison the whole capacity including len..capacity tail.
-                            seed.resize(cap, marker);
-                            seed.truncate(want.len());
-                            let ptr = seed.as_ptr();
-                            let pooled = cap >= SMALLEST;
-                            POISONED.recycle(seed);
-                            let out = processor
-                                .preprocess_wire(&[img], dtype)
-                                .expect("float wire supported")
-                                .expect("wire ok");
-                            let wire_bytes = out
-                                .encoder_input
-                                .into_wire_bytes_as(dtype)
-                                .expect("wire bytes");
-                            if pooled {
-                                assert_eq!(
-                                    wire_bytes.as_slice().as_ptr(),
-                                    ptr,
-                                    "{label} {dtype}: must reuse poisoned buffer"
-                                );
-                            }
+        // Shapes below `SMALLEST` or the f32 shelf floor: plain equality runs (no silent skip).
+        let lt_8_across = pixels(123, 41, false);
+        for (label, img, plain_dtypes) in [
+            (
+                "one_patch",
+                pixels(40, 40, false),
+                &[
+                    EncoderDtype::BFloat16,
+                    EncoderDtype::Float16,
+                    EncoderDtype::Float32,
+                ][..],
+            ),
+            (
+                "rgba_41x41",
+                rgba_41,
+                &[
+                    EncoderDtype::BFloat16,
+                    EncoderDtype::Float16,
+                    EncoderDtype::Float32,
+                ][..],
+            ),
+            (
+                "lt_8_across",
+                lt_8_across.clone(),
+                &[EncoderDtype::BFloat16, EncoderDtype::Float16][..],
+            ),
+        ] {
+            let ref_input = processor.preprocess(&[&img]).expect("ref").encoder_input;
+            for &dtype in plain_dtypes {
+                let want = ref_input.write_as(dtype);
+                assert!(
+                    allocation_capacity(want.len()) < SMALLEST,
+                    "{label} {dtype} should be below SMALLEST to stay a plain run"
+                );
+                let wire = processor
+                    .preprocess_wire(&[&img], dtype)
+                    .expect("wire supported")
+                    .expect("wire ok")
+                    .encoder_input
+                    .into_bytes_as(dtype)
+                    .expect("wire bytes");
+                assert_eq!(wire, want, "{label} {dtype} plain mismatch");
+            }
+            assert!(processor
+                .preprocess_wire(&[&img], EncoderDtype::Uint8)
+                .is_none());
+            assert_eq!(
+                ref_input.write_as(EncoderDtype::Uint8),
+                processor
+                    .preprocess(&[&img])
+                    .expect("u8 fallback")
+                    .encoder_input
+                    .write_as(EncoderDtype::Uint8),
+                "{label} u8 plain mismatch"
+            );
+        }
+
+        // Run dirty-buffer reuse checks on a fresh thread with private pool & shelf so no
+        // parallel test or prior thread-local f32 cache can race or intercept the seeded buffer.
+        std::thread::spawn(move || {
+            static POISONED: BufferPool = BufferPool::new();
+            static POISONED_F32: scratch::Shelf<f32> = scratch::Shelf::new();
+            let processor = Inkling2ImageProcessor::new();
+            let poison_full = [
+                ("partial_last_tile", pixels(tile_w + 3, 121, false)),
+                ("large_640x480", pixels(640, 480, false)),
+                ("rgba_keep_alpha_pooled", pixels(tile_w + 3, 121, true)),
+            ];
+            let check_wire_poison =
+                |label: &str, img: &DynamicImage, dtype: EncoderDtype, want: &[u8]| {
+                    let cap = allocation_capacity(want.len());
+                    assert!(
+                        cap >= SMALLEST,
+                        "{label} {dtype}: must meet buffer_pool::SMALLEST"
+                    );
+                    for marker in [0xA5_u8, 0x5A_u8] {
+                        let _ = POISONED.trim_if_quiet() + POISONED.trim_if_quiet();
+                        let mut seed = Vec::with_capacity(cap);
+                        seed.resize(cap, marker);
+                        seed.truncate(want.len());
+                        let ptr = seed.as_ptr();
+                        POISONED.recycle(seed);
+                        let out = processor
+                            .preprocess_wire(&[img], dtype)
+                            .expect("float wire supported")
+                            .expect("wire ok");
+                        let wire_bytes = out
+                            .encoder_input
+                            .into_wire_bytes_as(dtype)
+                            .expect("wire bytes");
+                        assert_eq!(
+                            wire_bytes.as_slice().as_ptr(),
+                            ptr,
+                            "{label} {dtype}: must reuse poisoned buffer"
+                        );
+                        assert_eq!(
+                            wire_bytes.as_slice(),
+                            want,
+                            "{label} {dtype}: must overwrite every byte"
+                        );
+                        let payload = wire_bytes.into_payload();
+                        assert_eq!(payload.len(), want.len(), "{label} {dtype}: payload len");
+                        assert_eq!(payload.as_ref(), want);
+                        drop(payload);
+                    }
+                };
+
+            with_pool(&POISONED, || {
+                scratch::with_f32_shelf(&POISONED_F32, || {
+                    let _ = POISONED.trim_if_quiet() + POISONED.trim_if_quiet();
+                    let _ = scratch::trim_shelf_if_quiet() + scratch::trim_shelf_if_quiet();
+
+                    // `lt_8_across` meets SMALLEST on Float32 wire only (307,200 B).
+                    let lt8_ref = processor
+                        .preprocess(&[&lt_8_across])
+                        .expect("lt8 ref")
+                        .encoder_input
+                        .write_as(EncoderDtype::Float32);
+                    check_wire_poison("lt_8_across", &lt_8_across, EncoderDtype::Float32, &lt8_ref);
+
+                    for (label, img) in &poison_full {
+                        let ref_input = processor.preprocess(&[img]).expect("ref").encoder_input;
+                        for dtype in [
+                            EncoderDtype::BFloat16,
+                            EncoderDtype::Float16,
+                            EncoderDtype::Float32,
+                        ] {
+                            let want = ref_input.write_as(dtype);
+                            check_wire_poison(label, img, dtype, &want);
+                        }
+                        assert!(processor
+                            .preprocess_wire(&[img], EncoderDtype::Uint8)
+                            .is_none());
+                        let want_f32 = ref_input.flat_f32();
+                        let want_u8 = ref_input.write_as(EncoderDtype::Uint8);
+                        let f32_cap = want_f32.len() + 1024;
+                        for marker in [f32::NAN, -999.0_f32] {
+                            let _ = scratch::trim_shelf_if_quiet() + scratch::trim_shelf_if_quiet();
+                            let _ = scratch::take_f32_shelf_counts();
+                            let mut seed = Vec::with_capacity(f32_cap);
+                            seed.resize(f32_cap, marker);
+                            let seed_bytes = seed.capacity() * size_of::<f32>();
+                            let seed_ptr = seed.as_ptr();
+                            scratch::give_f32_to_shelf(seed);
                             assert_eq!(
-                                wire_bytes.as_slice(),
-                                want.as_slice(),
-                                "{label} {dtype}: must overwrite every byte"
+                                POISONED_F32.held(),
+                                seed_bytes,
+                                "{label}: f32 seed must meet shelf floor"
                             );
-                            // Consumer payload exposes strictly 0..want.len(), hiding len..cap.
-                            let payload = wire_bytes.into_payload();
-                            assert_eq!(payload.len(), want.len(), "{label} {dtype}: payload len");
-                            assert_eq!(payload.as_ref(), want.as_slice());
-                            drop(payload);
+                            let got = processor
+                                .preprocess(&[img])
+                                .expect("preprocess")
+                                .encoder_input;
+                            let (takes, _) = scratch::take_f32_shelf_counts();
+                            assert_eq!(
+                                takes, 1,
+                                "{label}: f32 fallback must take seeded shelf buffer"
+                            );
+                            let got_f32 = got.flat_f32();
+                            assert_eq!(
+                                got_f32.as_ptr(),
+                                seed_ptr,
+                                "{label}: f32 fallback must reuse poisoned shelf buffer"
+                            );
+                            assert_eq!(got_f32.len(), want_f32.len(), "{label} f32 len");
+                            assert!(
+                                got_f32
+                                    .iter()
+                                    .zip(want_f32.iter())
+                                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                                "{label} f32 poisoned shelf mismatch"
+                            );
+                            assert_eq!(got.write_as(EncoderDtype::Uint8), want_u8, "{label} u8");
                         }
                     }
-                    // Uint8 wire returns None -> gateway falls back to non-wire `preprocess` (f32).
-                    assert!(processor
-                        .preprocess_wire(&[img], EncoderDtype::Uint8)
-                        .is_none());
-                    let want_f32 = ref_input.flat_f32();
-                    let want_u8 = ref_input.write_as(EncoderDtype::Uint8);
-                    let f32_cap = want_f32.len() + 1024;
-                    for marker in [f32::NAN, -999.0_f32] {
-                        let mut seed = Vec::with_capacity(f32_cap);
-                        seed.resize(f32_cap, marker);
-                        scratch::give_f32_to_shelf(seed);
-                        let got = processor
-                            .preprocess(&[img])
-                            .expect("preprocess")
-                            .encoder_input;
-                        let got_f32 = got.flat_f32();
-                        assert_eq!(got_f32.len(), want_f32.len(), "{label} f32 len");
-                        assert!(
-                            got_f32
-                                .iter()
-                                .zip(want_f32.iter())
-                                .all(|(a, b)| a.to_bits() == b.to_bits()),
-                            "{label} f32 poisoned shelf mismatch"
-                        );
-                        assert_eq!(got.write_as(EncoderDtype::Uint8), want_u8, "{label} u8");
-                    }
-                }
-                // Multi-image RGB + RGBA batch matches reference on wire too.
-                let batch_ref = processor
-                    .preprocess(&[&poison_shapes[2].1, &poison_shapes[4].1])
-                    .expect("batch ref")
-                    .encoder_input
-                    .write_as(EncoderDtype::BFloat16);
-                let batch_wire = processor
-                    .preprocess_wire(
-                        &[&poison_shapes[2].1, &poison_shapes[4].1],
-                        EncoderDtype::BFloat16,
-                    )
-                    .unwrap()
-                    .unwrap()
-                    .encoder_input
-                    .into_bytes_as(EncoderDtype::BFloat16)
-                    .unwrap();
-                assert_eq!(batch_wire, batch_ref);
 
-                // Validation refusal must leave a poisoned pooled buffer untouched.
-                let _ = POISONED.trim_if_quiet() + POISONED.trim_if_quiet();
-                let cap = SMALLEST;
-                let seed = vec![0xA5_u8; cap];
-                POISONED.recycle(seed);
-                let bad = DynamicImage::ImageRgb8(RgbImage::new(0, 40));
-                assert!(processor
-                    .preprocess_wire(&[&bad], EncoderDtype::BFloat16)
-                    .unwrap()
-                    .is_err());
-                assert_eq!(POISONED.held(), cap);
-                let _ = POISONED.trim_if_quiet() + POISONED.trim_if_quiet();
+                    // Multi-image RGB + RGBA batch matches reference on wire too.
+                    let batch_ref = processor
+                        .preprocess(&[&poison_full[0].1, &poison_full[2].1])
+                        .expect("batch ref")
+                        .encoder_input
+                        .write_as(EncoderDtype::BFloat16);
+                    let batch_wire = processor
+                        .preprocess_wire(
+                            &[&poison_full[0].1, &poison_full[2].1],
+                            EncoderDtype::BFloat16,
+                        )
+                        .unwrap()
+                        .unwrap()
+                        .encoder_input
+                        .into_bytes_as(EncoderDtype::BFloat16)
+                        .unwrap();
+                    assert_eq!(batch_wire, batch_ref);
+
+                    // Validation refusal must leave a poisoned pooled buffer untouched.
+                    let _ = POISONED.trim_if_quiet() + POISONED.trim_if_quiet();
+                    let cap = SMALLEST;
+                    let seed = vec![0xA5_u8; cap];
+                    POISONED.recycle(seed);
+                    let bad = DynamicImage::ImageRgb8(RgbImage::new(0, 40));
+                    assert!(processor
+                        .preprocess_wire(&[&bad], EncoderDtype::BFloat16)
+                        .unwrap()
+                        .is_err());
+                    assert_eq!(POISONED.held(), cap);
+                    let _ = POISONED.trim_if_quiet() + POISONED.trim_if_quiet();
+                    let _ = scratch::trim_shelf_if_quiet() + scratch::trim_shelf_if_quiet();
+                });
             });
-        });
+        })
+        .join()
+        .expect("poison thread must not panic");
     }
 
     #[test]
