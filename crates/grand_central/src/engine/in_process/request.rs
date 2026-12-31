@@ -9,7 +9,9 @@ use std::{
 use smg_worker::identity::basic::Worker;
 
 use self::issued::IssuedSession;
-use super::{refusal::RefusalBlock, short_eq, InProcess, WorkerLists};
+use super::{
+    place::target::numbered_under, refusal::RefusalBlock, short_eq, InProcess, WorkerLists,
+};
 use crate::{
     document::spec::{
         routing_key::{issued_under, KeptName, SourceRead},
@@ -85,16 +87,20 @@ impl<'a> ByKeptName<'a> {
 }
 
 impl InProcess {
-    /// The binding whose `shadow` gets a copy of `request`, by its place in the document. Ask at
-    /// the first send, with the request as it was placed: one over a pair's lists and a retry get
-    /// none. A request with no routing key is drawn anew at each call.
+    /// The binding whose `shadow` gets a copy of `request`, by its place in the document, and
+    /// whether that names its workers by `labels`: one copy is asked for, and else one for each set
+    /// of workers with the label `smg.ai/shadow`. Ask at the first send, with the request as it was
+    /// placed: one over a pair's lists and a retry get none. A request with no routing key is drawn
+    /// anew at each call.
     #[must_use]
-    pub fn copied_under(&self, request: &PlaceRequest<'_>) -> Option<u32> {
+    pub fn copied_under(&self, request: &PlaceRequest<'_>) -> Option<(u32, bool)> {
         if !matches!(request.lists, WorkerLists::Single(_)) || request.is_retry() {
             return None;
         }
         let spec = &self.in_force().spec;
-        let (at, percent) = spec.copied_under(request.model)?;
+        let (at, shadow) = spec.copied_under(request.model)?;
+        let asked = (at, !shadow.labels.is_empty());
+        let percent = shadow.percent.unwrap_or(100);
         if percent < 100 {
             let sources = spec.key_sources_at(at);
             let read = ByKeptName::of(request);
@@ -102,9 +108,21 @@ impl InProcess {
             let key = key.map_or(0, |(found, _)| found.key.hash);
             let opened = if key == 0 { fresh_seed() } else { key };
             let drawn = Draw::for_stage(opened, "shadow").next_u64() % 100;
-            return (drawn < u64::from(percent)).then_some(at);
+            return (drawn < u64::from(percent)).then_some(asked);
         }
-        Some(at)
+        Some(asked)
+    }
+
+    /// Whether a target entry holds `request` to one worker by its number. That counts the live
+    /// workers, so a set of shadow workers has no place for its copy.
+    #[must_use]
+    pub fn names_a_worker(&self, request: &PlaceRequest<'_>) -> bool {
+        let spec = &self.in_force().spec;
+        let at = spec
+            .engine()
+            .binding_position(request.model, request.phase());
+        // A binding with a `shadow` has no canary to ask.
+        spec.names_target() && at.is_some_and(|at| numbered_under(spec, at, request, |_| false))
     }
 }
 

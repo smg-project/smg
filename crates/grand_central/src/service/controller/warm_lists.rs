@@ -89,6 +89,11 @@ fn warm_generation(
         };
         if !lent.workers.is_empty() {
             let _ = front.members_of(lent);
+            if role == Role::Single {
+                if let Some(copies) = world.copies_world() {
+                    let _ = copies.front().members_of(lent);
+                }
+            }
         }
     }
 }

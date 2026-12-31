@@ -1127,15 +1127,21 @@ These calls belong to a host's own code, not to a spec.
   Over any other catalog the validator refuses the field.
 
 - The host runs a second engine under `PolicySpec::for_copies`, over the same worker data.
-  That document holds only the bindings with a `shadow`, so it can pick no live worker.
+  That document holds only the bindings with a `shadow`.
   Validate it as the call returns it: read back from text, it no longer says that it is for copies.
 
 - The document holds only the profiles and sessions rules that its bindings name, and the plugins of those profiles.
   Where a new spec gives an equal one (`PolicySpec::digest`), the second engine needs no change.
 
 - At a request's first send it asks the live engine: `InProcess::copied_under`, with the `PlaceRequest` that placed the request.
-  The answer is the place of the binding whose `shadow` gets a copy, or `None`.
+  The answer is `None`, or the binding whose `shadow` gets a copy and whether that `shadow` has `labels`.
   A request over a pair's lists and a retry get none.
+
+- Where the `shadow` has no `labels`, the host sends one copy to each set of `WorkerRegistry::shadow_sets`.
+  An engine of that set's own places it, over the set's own list, which alone keeps live workers out.
+  It sends none where `InProcess::names_a_worker` says that a live worker is named.
+
+- Where the request names no model, the host names it in the copy, because the copy's worker can serve several.
 
 - The second engine places the copy with `InProcess::place`, and the host sends it.
   The host keeps the live request from waiting for the copy, bounds the copies in flight, and counts the ones it drops.
