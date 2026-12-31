@@ -6,9 +6,8 @@ use smg_external_router::spec_for_provider;
 
 use super::*;
 use crate::{
-    config::PolicyConfig,
     middleware::{RouteRequestMeta, TenantKey},
-    routers::grpc::backend_client::BasicWorkerBuilder,
+    routers::{common::placement::tests::placing, grpc::backend_client::BasicWorkerBuilder},
 };
 
 mod spec_rate_limits;
@@ -51,7 +50,7 @@ async fn a_provider_gets_no_rid() {
         inner: provider.clone(),
         rate_limit_manager: None,
         worker_registry: Arc::new(WorkerRegistry::new()),
-        policy_registry: Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+        policy_registry: Arc::new(placing("round_robin")),
     };
     let request: CreateMessageRequest = serde_json::from_value(json!({
         "model": "m",
@@ -1158,7 +1157,7 @@ async fn external_router_fails_closed_when_inference_pool_scope_is_present() {
         inner: provider.clone(),
         rate_limit_manager: None,
         worker_registry: Arc::new(WorkerRegistry::new()),
-        policy_registry: Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+        policy_registry: Arc::new(placing("round_robin")),
     };
     let scope = Arc::new(InferencePoolScope::new(
         InferencePoolKey::new("ml", "llama-a").unwrap(),
