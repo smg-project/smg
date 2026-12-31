@@ -1377,9 +1377,9 @@ impl Router {
             let under = live.and_then(|live| {
                 let ask = |request: &PlaceRequest<'_>| live.copied_under(request);
                 let list = self.worker_registry.get_routing_snapshot(served);
-                let copied = placement::with_copy_request(
-                    live, &list, policies, served, &inputs, stated, ask,
-                )?;
+                let to = (served, None);
+                let copied =
+                    placement::with_copy_request(live, &list, policies, to, &inputs, stated, ask)?;
                 let followed = |count| list.routing().is_among_the_first(worker, count);
                 copied.live_workers.is_none_or(followed).then_some(copied)
             });

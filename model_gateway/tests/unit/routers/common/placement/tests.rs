@@ -9494,3 +9494,83 @@ fn with_pair_request_forwards_the_snapshots_prepared_input_bit() {
         assert_eq!(seen, prepared, "prepared={prepared}");
     }
 }
+
+#[tokio::test]
+async fn with_copy_request_wire_selects_grpc_regular_pool_over_canonical_snapshot() {
+    use openai_protocol::worker::HealthCheckConfig;
+    use smg_grand_central::{
+        document::{AppliedSpec, PolicySpec},
+        engine::{InProcess, Members, WorkerData},
+        stages::StageRegistry,
+    };
+    use smg_worker::identity::basic::{ConnectionMode, RuntimeType};
+
+    let no_hc = HealthCheckConfig {
+        disable_health_check: true,
+        ..Default::default()
+    };
+    let registry = Arc::new(WorkerRegistry::new());
+    let http_w = BasicWorkerBuilder::new("http://h:8000")
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Http)
+        .model(ModelCard::new(MODEL))
+        .health_config(no_hc.clone())
+        .build();
+    let grpc_w = BasicWorkerBuilder::new("grpc://g:50051")
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::Vllm)
+        .model(ModelCard::new(MODEL))
+        .health_config(no_hc)
+        .build();
+    registry.register_or_replace(Arc::new(http_w));
+    registry.register_or_replace(Arc::new(grpc_w));
+
+    let doc: PolicySpec = serde_json::from_value(serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "bindings": [{ "profile": "p" }]
+    }))
+    .expect("spec");
+    let stages = StageRegistry::builtin();
+    let spec = AppliedSpec::validate_in(&doc, &stages, &[]).expect("valid");
+    let members = Arc::clone(&registry) as Arc<dyn Members>;
+    let (engine, task) = InProcess::start(spec, WorkerData::of(members, None, None));
+    #[expect(clippy::disallowed_methods, reason = "test engine ends with test")]
+    let handle = tokio::spawn(task);
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+
+    let wire = WireConstraint {
+        runtime: RuntimeType::Vllm,
+        connection: ConnectionMode::Grpc,
+        requires_media_refs: false,
+        pipeline: PipelinePin::Any,
+        hints: false,
+        detail: false,
+    };
+    let grpc_list = registry.get_canonical_routing_snapshot(MODEL);
+    let grpc_pick = with_copy_request(
+        engine,
+        &grpc_list,
+        &policies,
+        (MODEL, Some(wire)),
+        &PlacementInputs::default(),
+        Stated::nothing(),
+        |request| Placed::try_from(engine.place(request).expect("grpc copy pick")).expect("placed"),
+    );
+    assert_eq!(grpc_pick.worker().url(), "grpc://g:50051");
+
+    let http_list = registry.get_routing_snapshot(MODEL);
+    let http_pick = with_copy_request(
+        engine,
+        &http_list,
+        &policies,
+        (MODEL, None),
+        &PlacementInputs::default(),
+        Stated::nothing(),
+        |request| Placed::try_from(engine.place(request).expect("http copy pick")).expect("placed"),
+    );
+    assert_eq!(http_pick.worker().url(), "http://h:8000");
+
+    handle.abort();
+}

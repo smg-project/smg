@@ -423,3 +423,266 @@ async fn a_client_that_stays_reads_the_stream_as_it_is() {
     assert!(matches!(stream.next().await, Some(Ok(_))));
     assert!(stream.next().await.is_none(), "the end is the end");
 }
+
+#[tokio::test]
+async fn hold_keeps_guard_alive_through_every_layered_variant_until_end_or_abort_cleanup() {
+    use std::sync::{atomic::AtomicBool, Mutex};
+
+    use smg_grpc_client::{
+        common_proto as common,
+        vllm_engine::VllmEngineClient,
+        vllm_proto::vllm_engine_server::{VllmEngine, VllmEngineServer},
+    };
+    use tokio::sync::{mpsc, watch, Notify};
+    use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
+    use tonic::{Request as TonicRequest, Response as TonicResponse, Status};
+
+    use crate::routers::common::{placement::RequestEnd, sse::SseSender};
+
+    #[derive(Clone)]
+    struct GatedAbortEngine {
+        entered: Arc<Notify>,
+        release: Arc<Mutex<watch::Receiver<bool>>>,
+    }
+
+    #[tonic::async_trait]
+    impl VllmEngine for GatedAbortEngine {
+        type GenerateStream = ReceiverStream<Result<vllm::GenerateResponse, Status>>;
+        type GetTokenizerStream = ReceiverStream<Result<common::GetTokenizerChunk, Status>>;
+        type SubscribeKvEventsStream = ReceiverStream<Result<common::KvEventBatch, Status>>;
+
+        async fn generate(
+            &self,
+            request: TonicRequest<vllm::GenerateRequest>,
+        ) -> Result<TonicResponse<Self::GenerateStream>, Status> {
+            let hold = request.into_inner().request_id.starts_with("req-abort-");
+            let (tx, rx) = mpsc::channel(4);
+            let _ = tx.send(Ok(chunk(0, "a"))).await;
+            if hold {
+                let mut wait = self.release.lock().expect("release rx").clone();
+                #[expect(clippy::disallowed_methods, reason = "test stream ends on release")]
+                tokio::spawn(async move {
+                    let _ = wait.wait_for(|&released| released).await;
+                    drop(tx);
+                });
+            }
+            Ok(TonicResponse::new(ReceiverStream::new(rx)))
+        }
+        async fn embed(
+            &self,
+            _: TonicRequest<vllm::EmbedRequest>,
+        ) -> Result<TonicResponse<vllm::EmbedResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn health_check(
+            &self,
+            _: TonicRequest<vllm::HealthCheckRequest>,
+        ) -> Result<TonicResponse<vllm::HealthCheckResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn flush_cache(
+            &self,
+            _: TonicRequest<common::FlushCacheRequest>,
+        ) -> Result<TonicResponse<common::FlushCacheResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn start_profile(
+            &self,
+            _: TonicRequest<common::StartProfileRequest>,
+        ) -> Result<TonicResponse<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn stop_profile(
+            &self,
+            _: TonicRequest<common::StopProfileRequest>,
+        ) -> Result<TonicResponse<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn abort(
+            &self,
+            _: TonicRequest<vllm::AbortRequest>,
+        ) -> Result<TonicResponse<vllm::AbortResponse>, Status> {
+            let mut wait = self.release.lock().expect("release rx").clone();
+            self.entered.notify_one();
+            let _ = wait.wait_for(|&released| released).await;
+            Ok(TonicResponse::new(vllm::AbortResponse::default()))
+        }
+        async fn get_model_info(
+            &self,
+            _: TonicRequest<vllm::GetModelInfoRequest>,
+        ) -> Result<TonicResponse<vllm::GetModelInfoResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn get_server_info(
+            &self,
+            _: TonicRequest<vllm::GetServerInfoRequest>,
+        ) -> Result<TonicResponse<vllm::GetServerInfoResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn get_loads(
+            &self,
+            _: TonicRequest<vllm::GetLoadsRequest>,
+        ) -> Result<TonicResponse<vllm::GetLoadsResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn get_tokenizer(
+            &self,
+            _: TonicRequest<common::GetTokenizerRequest>,
+        ) -> Result<TonicResponse<Self::GetTokenizerStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        async fn subscribe_kv_events(
+            &self,
+            _: TonicRequest<common::SubscribeKvEventsRequest>,
+        ) -> Result<TonicResponse<Self::SubscribeKvEventsStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+    }
+
+    struct DropFlag(Arc<AtomicBool>, Arc<Notify>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+            self.1.notify_one();
+        }
+    }
+
+    let entered = Arc::new(Notify::new());
+    let (_init_tx, init_rx) = watch::channel(false);
+    let release_slot = Arc::new(Mutex::new(init_rx));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let stub = GatedAbortEngine {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release_slot),
+    };
+    #[expect(clippy::disallowed_methods, reason = "test server aborted at end")]
+    let server = tokio::spawn(async move {
+        let _ = tonic::transport::Server::builder()
+            .add_service(VllmEngineServer::new(stub))
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await;
+    });
+    let client = VllmEngineClient::connect(&format!("http://{addr}"))
+        .await
+        .expect("connect");
+    let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://w1:8000").build());
+
+    let wrap = |kind: &str, base: ProtoStream, sse: &SseSender| match kind {
+        "tracked" => {
+            let s = base.tracked(Arc::clone(&worker), 0, true);
+            assert!(matches!(s, ProtoStream::Tracked(_)));
+            s
+        }
+        "decode_side" => {
+            let mut prefill = PrefillCachedTokens::default();
+            prefill.note(&ProtoGenerateComplete::Vllm(Box::new(
+                vllm::GenerateComplete {
+                    cached_tokens: 2,
+                    ..Default::default()
+                },
+            )));
+            let s = base.decode_side(prefill);
+            assert!(matches!(s, ProtoStream::DecodeSide(_)));
+            s
+        }
+        "watched" => {
+            let s = base.until_client_gone(sse, "req-hold");
+            assert!(matches!(s, ProtoStream::Watched(_)));
+            s
+        }
+        "reported" => {
+            let mut s = base;
+            s.put_report_layer(RequestEnd::default(), None);
+            assert!(matches!(s, ProtoStream::Reported(_)));
+            s
+        }
+        "cooled" => {
+            let s = base.cool_on_disconnect(Arc::clone(&worker));
+            assert!(matches!(s, ProtoStream::Cooled(_)));
+            s
+        }
+        other => panic!("unexpected variant {other}"),
+    };
+
+    for kind in [
+        "tracked",
+        "decode_side",
+        "ahead",
+        "watched",
+        "reported",
+        "cooled",
+    ] {
+        // Completed stream keeps held alive until mark_completed() + drop.
+        let (sse, _rx) = sse_channel();
+        let req = vllm::GenerateRequest {
+            request_id: format!("req-ok-{kind}"),
+            ..Default::default()
+        };
+        let mut base = ProtoStream::Vllm(client.generate(req).await.expect("generate ok"));
+        let mut stream = if kind == "ahead" {
+            assert!(base.first_item_ahead().await.is_some());
+            assert!(matches!(base, ProtoStream::Ahead(_)));
+            base
+        } else {
+            wrap(kind, base, &sse)
+        };
+        let (dropped, done) = (Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+        stream.hold(Box::new(DropFlag(Arc::clone(&dropped), Arc::clone(&done))));
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "{kind}: hold must not drop guard immediately"
+        );
+        assert!(matches!(stream.next().await, Some(Ok(_))), "{kind}: chunk");
+        assert!(stream.next().await.is_none(), "{kind}: eof");
+        stream.mark_completed();
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "{kind}: guard must stay alive until stream drops"
+        );
+        drop(stream);
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "{kind}: guard must drop once completed stream drops"
+        );
+
+        // Aborted stream keeps held alive until detached abort RPC cleanup completes.
+        let (rel_tx, rel_rx) = watch::channel(false);
+        *release_slot.lock().expect("release rx") = rel_rx;
+        let (sse, _rx) = sse_channel();
+        let req = vllm::GenerateRequest {
+            request_id: format!("req-abort-{kind}"),
+            ..Default::default()
+        };
+        let mut base = ProtoStream::Vllm(client.generate(req).await.expect("generate abort"));
+        let mut stream = if kind == "ahead" {
+            assert!(base.first_item_ahead().await.is_some());
+            assert!(matches!(base, ProtoStream::Ahead(_)));
+            base
+        } else {
+            wrap(kind, base, &sse)
+        };
+        let (dropped, done) = (Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+        stream.hold(Box::new(DropFlag(Arc::clone(&dropped), Arc::clone(&done))));
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "{kind}: hold must not drop guard immediately before abort"
+        );
+        drop(stream);
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap_or_else(|_| panic!("{kind}: abort RPC started"));
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "{kind}: guard must survive while detached abort cleanup is running"
+        );
+        let _ = rel_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(5), done.notified())
+            .await
+            .unwrap_or_else(|_| panic!("{kind}: guard dropped after abort finished"));
+        assert!(dropped.load(Ordering::SeqCst), "{kind}: released");
+    }
+    server.abort();
+}
