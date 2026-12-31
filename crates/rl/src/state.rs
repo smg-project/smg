@@ -1,10 +1,14 @@
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use futures::{future::BoxFuture, FutureExt};
 use tokio::{runtime::Handle, task::JoinHandle};
 use tracing::warn;
 
-use crate::{config::RlConfig, metrics::record_cache_cleanup_failure, view::RlWorkerView};
+use crate::{
+    config::RlConfig,
+    metrics::record_cache_cleanup_failure,
+    view::{RlWorkerInfo, RlWorkerView},
+};
 
 pub type CacheFlushHook =
     Arc<dyn Fn(Vec<String>) -> BoxFuture<'static, Result<(), String>> + Send + Sync>;
@@ -66,14 +70,58 @@ impl RlState {
             warn!(target: "smg_rl", error = %err, workers = ?worker_ids, "rl.cache_cleanup_failed");
         }))
     }
+}
 
-    pub(crate) async fn finish_flush(&self, keys: Vec<FlushKey>) {
-        let Some(task) = self.spawn_flush(keys, None) else {
+/// Collects flush keys from dispatched calls and spawns cleanup on drop if cancelled mid-flight.
+pub(crate) struct FlushCollector<'a>(&'a RlState, Mutex<Vec<FlushKey>>, Option<Handle>);
+
+pub(crate) struct FlushGuard<'a, 's>(Option<(&'a FlushCollector<'s>, FlushKey)>);
+
+impl<'a> FlushCollector<'a> {
+    pub(crate) fn new(state: &'a RlState) -> Self {
+        Self(state, Mutex::new(Vec::new()), Handle::try_current().ok())
+    }
+
+    fn take_keys(&mut self) -> Vec<FlushKey> {
+        std::mem::take(self.1.get_mut().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    pub(crate) async fn finish(mut self) {
+        let keys = self.take_keys();
+        let Some(task) = self.0.spawn_flush(keys, self.2.as_ref()) else {
             return;
         };
         if let Err(error) = task.await {
             record_cache_cleanup_failure();
             warn!(target: "smg_rl", %error, "rl.cache_cleanup_task_failed");
+        }
+    }
+}
+
+impl Drop for FlushCollector<'_> {
+    fn drop(&mut self) {
+        let keys = self.take_keys();
+        let _ = self.0.spawn_flush(keys, self.2.as_ref());
+    }
+}
+
+impl<'a, 's> FlushGuard<'a, 's> {
+    pub(crate) fn arm(collector: Option<&'a FlushCollector<'s>>, w: &RlWorkerInfo) -> Self {
+        Self(collector.map(|c| {
+            let dp = w.is_dp_aware.then(|| w.base_url.clone());
+            (c, (w.id.clone(), w.url.clone(), dp))
+        }))
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for FlushGuard<'_, '_> {
+    fn drop(&mut self) {
+        if let Some((c, key)) = self.0.take() {
+            c.1.lock().unwrap_or_else(PoisonError::into_inner).push(key);
         }
     }
 }
