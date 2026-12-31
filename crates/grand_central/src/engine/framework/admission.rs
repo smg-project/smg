@@ -4469,8 +4469,7 @@ impl Admitted {
                 continue;
             }
             if defer_staffed && entry.load_limits.was_staffed() {
-                // Kept for the sweep: take its ended listings now, or a request reusing the room
-                // before then drops their host wakers in `List::list_as` under `shard.listed`.
+                // Kept for the sweep: drain ended listings into deferred drops now.
                 entry.load_limits.sweep_put_out(deferred_listings, false);
             } else {
                 candidates.push(idx);
