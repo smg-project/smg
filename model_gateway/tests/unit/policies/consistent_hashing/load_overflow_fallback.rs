@@ -20,7 +20,7 @@ use smg_worker::{
 };
 
 use super::*;
-use crate::{policies::test_support::make_worker, routers::grpc::testing::bytes_allocated_during};
+use crate::policies::test_support::make_worker;
 
 #[derive(Debug)]
 struct ScriptedWorker {
@@ -513,7 +513,19 @@ fn keyed_fallbacks_read_eligibility_once_and_never_shift_to_unowned_worker() {
     assert_eq!(ba.eligible_reads(), 1);
     assert_eq!(bb.eligible_reads(), 1);
     assert_eq!(bc.eligible_reads(), 1);
+}
 
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn keyed_fallbacks_reuse_the_eligible_scratch_without_allocating() {
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    let key = key_for_slot(6, 4);
+    let info = SelectWorkerInfo::default();
     // Steady-state modulo lookups reuse thread-local scratch with zero heap allocations.
     let alloc_pool: Vec<Arc<dyn Worker>> = (0..8)
         .map(|i| {
