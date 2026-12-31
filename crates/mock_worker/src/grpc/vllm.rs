@@ -1617,6 +1617,131 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn kv_transfer_entry_refusals_leave_requests_and_received_unchanged() {
+        let received_ids = |worker: &str| -> Vec<String> {
+            serde_json::to_value(crate::admin_ops::AdminOps::received(worker, 0, usize::MAX))
+                .expect("receipts serialize")
+                .as_array()
+                .expect("receipt array")
+                .iter()
+                .map(|r| {
+                    r["request_id"]
+                        .as_str()
+                        .expect("receipt request_id")
+                        .to_string()
+                })
+                .collect()
+        };
+        for (role, port) in [
+            (Some(Role::Prefill), 65_270),
+            (Some(Role::Decode), 65_271),
+            (Some(Role::Encode), 65_272),
+            (None, 65_273),
+        ] {
+            let (worker, _stop) = MockScheduler::for_tests(
+                Config {
+                    role,
+                    grpc_wire: SchedulerWire::Vllm,
+                    ..Config::default()
+                },
+                port,
+            );
+            assert_eq!(worker.ops.requests(), 0, "{role:?}: starts at zero");
+            assert!(
+                received_ids(&worker.name).is_empty(),
+                "{role:?}: starts empty"
+            );
+
+            let mut bad_legacy = request("vw-cnt-legacy", &[1, 2, 3], false);
+            bad_legacy.kv_transfer_params = Some(vllm::KvTransferParams {
+                remote_host: "10.0.0.9".to_string(),
+                remote_port: 0,
+            });
+            let err = worker
+                .generate(Request::new(bad_legacy))
+                .await
+                .err()
+                .expect("invalid legacy pair refused");
+            assert_eq!(err.code(), Code::InvalidArgument, "{role:?}: {err:?}");
+            assert_eq!(
+                worker.ops.requests(),
+                0,
+                "{role:?}: legacy refusal uncounted"
+            );
+            assert!(
+                received_ids(&worker.name).is_empty(),
+                "{role:?}: legacy refusal files no receipt"
+            );
+
+            let mut bad_json = request("vw-cnt-json", &[1, 2, 3], false);
+            bad_json.kv_transfer_params_json = Some("[1]".to_string());
+            let err = worker
+                .generate(Request::new(bad_json))
+                .await
+                .err()
+                .expect("non-object JSON refused");
+            assert_eq!(err.code(), Code::InvalidArgument, "{role:?}: {err:?}");
+            assert_eq!(worker.ops.requests(), 0, "{role:?}: JSON refusal uncounted");
+            assert!(
+                received_ids(&worker.name).is_empty(),
+                "{role:?}: JSON refusal files no receipt"
+            );
+
+            if role == Some(Role::Decode) {
+                let missing = request("vw-cnt-missing", &[1, 2, 3], false);
+                let err = worker
+                    .generate(Request::new(missing))
+                    .await
+                    .err()
+                    .expect("decode missing rendezvous refused by check_rendezvous");
+                assert_eq!(err.code(), Code::InvalidArgument, "{err:?}");
+                assert!(err.message().contains("kv_transfer_params_json"), "{err:?}");
+                assert_eq!(
+                    worker.ops.requests(),
+                    1,
+                    "missing-rendezvous refusal is counted"
+                );
+                assert_eq!(
+                    received_ids(&worker.name),
+                    vec!["vw-cnt-missing".to_string()],
+                    "missing-rendezvous refusal files a receipt"
+                );
+            }
+
+            let mut valid = request("vw-cnt-valid", &[1, 2, 3], false);
+            if role == Some(Role::Encode) {
+                valid.ec_transfer_params_json = Some("{}".to_string());
+                valid.mm_inputs = Some(vllm::MultimodalInputs {
+                    mm_hashes: vec!["h1".to_string()],
+                    ..Default::default()
+                });
+            } else {
+                valid.kv_transfer_params_json = Some("{}".to_string());
+            }
+            let frames = read_frames(&worker, valid).await;
+            assert!(!frames.is_empty(), "{role:?}: valid request completes");
+
+            match role {
+                Some(Role::Decode) => {
+                    assert_eq!(worker.ops.requests(), 2);
+                    assert_eq!(
+                        received_ids(&worker.name),
+                        vec!["vw-cnt-missing".to_string(), "vw-cnt-valid".to_string()]
+                    );
+                }
+                Some(Role::Encode) => {
+                    assert_eq!(worker.ops.requests(), 0);
+                    assert!(received_ids(&worker.name).is_empty());
+                }
+                Some(Role::Prefill) | None => {
+                    assert_eq!(worker.ops.requests(), 1);
+                    assert_eq!(received_ids(&worker.name), vec!["vw-cnt-valid".to_string()]);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn the_roles_are_advertised_as_kv_role_behind_the_connector() {
         let (prefill, _stop) = MockScheduler::for_tests(
             Config {

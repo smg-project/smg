@@ -925,7 +925,11 @@ engines do not expose:
   and, on an HTTP or gRPC worker, `requests`: the generation requests that
   reached it since the process started, one it refused for its rendezvous or
   failed by a fault hook included, one its server could not read (a message
-  the wire refuses, a body over the size limit) left out (a realistic
+  the wire refuses, a body over the size limit) or a vLLM gRPC entry refusal
+  of the transfer fields (`kv_transfer_params_json` that is empty, not JSON,
+  or JSON other than an object, or a legacy `kv_transfer_params` pair with
+  an empty `remote_host` or a `remote_port` outside 1–65535, in every role)
+  left out (a realistic
   process lists its engines alone, since a listener
   registers before its engine spawns; a listener joins the fleet once its
   bootstrap port, when it has one, is bound, so a worker that stopped at
@@ -947,7 +951,10 @@ engines do not expose:
   record) and the streams it cut;
 - `GET /admin/received/{worker}?since=<seq>&limit=<n>` — one receipt for each
   generation request that reached the worker (`all`: every worker), filed
-  as the request arrives, by the counting rule of `requests` below. The two
+  as the request arrives, by the counting rule of `requests` above (so vLLM
+  gRPC entry refusals of `kv_transfer_params_json` or legacy
+  `kv_transfer_params` leave no receipt in any role, while a decode worker's
+  missing-rendezvous refusal files one). The two
   agree but for one case: on the TokenSpeed wire a prefill request waits for
   its encode side ahead of its count, so a request that the wait ends has a
   receipt and no count. `records` holds the receipts with `seq` greater than
