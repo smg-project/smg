@@ -1221,7 +1221,7 @@ impl TenantBands {
             let own = entry.priority.or(every_other.priority);
             Band {
                 own: own.unwrap_or(priority.default),
-                cap: entry.cap(&every_other, priority.default),
+                cap: entry.cap(&every_other).unwrap_or(i32::MAX),
             }
         };
         // An entry that states no priority only lists its tenant: it reads `"*"`'s words.
