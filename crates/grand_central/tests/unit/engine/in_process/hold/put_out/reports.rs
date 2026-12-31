@@ -210,3 +210,87 @@ fn an_arrival_that_lacks_room_under_a_time_limit_puts_nobody_out() {
     }
     drop((listed, unlisted));
 }
+
+#[tokio::test]
+async fn delayed_report_reopens_evicted_worker_below_ceiling_at_default_reopen() {
+    let load_limits = json!({
+        "single": [{
+            "limit": 60,
+            "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }],
+        }],
+    });
+    let queues = json!([
+        { "priority": 100, "size": 8, "timeout_ms": 30_000, "can_preempt": true },
+        { "priority": -100, "size": 8, "timeout_ms": 30_000, "preemptible": "before_first_byte" },
+    ]);
+    let engine = hosted(&queued(
+        holding(stock("round_robin"), 1, load_limits, 16),
+        queues,
+    ));
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let report = |queued: i32| {
+        let loads = LoadSnapshot::from_loads_for_test(
+            [(url(0), one_rank_load_reqs_only(queued, 0.0, 0.0))].into(),
+        );
+        engine.reported(&loads, Instant::now());
+    };
+    let single = |priority: i32, ticket: Option<Ticket>| {
+        request(priority, 0, ticket, WorkerLists::Single(members.lent()))
+    };
+
+    report(59);
+    let (victim, wait) = engine.preemptible(|| engine.place(&single(-100, None)));
+    let mut victim = victim.expect("60th request places");
+    victim.sent(Side::Single);
+    let wait = wait.expect("victim listed");
+    // Report absorbs the victim into load.queued = 60, clearing sent.requests.
+    report(60);
+
+    let Err(Unplaced::Held(high_ticket)) = engine.place(&single(100, None)).map(|_| ()) else {
+        panic!("worker at reported 60/60 must hold high-priority arrival");
+    };
+    assert!(
+        put_out(&wait).is_some(),
+        "single victim must be evicted against ceiling 60 despite default reopen_at_percent: 90"
+    );
+    drop((victim, wait));
+
+    let mut turn = pin!(engine.turn(high_ticket));
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert!(
+        turn.as_mut().poll(&mut noop_cx).is_pending(),
+        "report still reads 60/60 before the next engine report"
+    );
+
+    // Delayed engine report drops 60 -> 59 (< 60, > 54): must reopen and wake high_ticket.
+    report(59);
+    assert_eq!(
+        turn.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "delayed report 59/60 must reopen evicted worker below ceiling"
+    );
+    let mut high = engine
+        .place(&single(100, Some(high_ticket)))
+        .expect("woken high-priority ticket places on reopened worker");
+    high.sent(Side::Single);
+    report(60);
+
+    // Subsequent non-preempted report drop 60 -> 59 must honor reopen_at_percent: 90.
+    let Err(Unplaced::Held(waiter)) = engine.place(&single(100, None)).map(|_| ()) else {
+        panic!("worker back at 60/60");
+    };
+    let mut waiter_turn = pin!(engine.turn(waiter));
+    report(59);
+    assert!(
+        waiter_turn.as_mut().poll(&mut noop_cx).is_pending(),
+        "non-preempted report 59/60 must stay closed above reopen mark 54"
+    );
+    report(54);
+    assert_eq!(
+        waiter_turn.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "report 54/60 reopens under reopen_at_percent: 90"
+    );
+    drop(high);
+}

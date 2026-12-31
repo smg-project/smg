@@ -129,7 +129,7 @@ fn the_look_credits_a_sent_request_what_its_send_counts() {
             output: 0,
         };
         assert!(room.pick(2, 0, other), "the rest");
-        assert_eq!(room.first().0, 8192.0, "full");
+        assert_eq!(room.first().0, f64::from(4096 - held + rest), "full");
         let list = load_limits.put_out_list().expect("a right is stated");
         let out = load_limits.put_out(0, None);
         if out.is_some() {
@@ -150,9 +150,9 @@ fn the_look_credits_a_sent_request_what_its_send_counts() {
     assert_eq!(
         out(1024, 0, 4096),
         Some(-50),
-        "the send's 4,096 bring the worker back"
+        "the send's 4,096 bring the worker below ceiling"
     );
-    assert_eq!(out(4096, 1024, 5120), None, "the send's 3,072 do not");
+    assert_eq!(out(4096, 1024, 8192), None, "the send's 3,072 do not");
 }
 
 #[test]
@@ -163,7 +163,7 @@ fn a_look_inside_a_restate_reads_the_send_it_moves() {
     let start = Instant::now();
     room.staffed(&room.loads(&[(0, 0)], start), start);
     let sent = start + Duration::from_secs(1);
-    room.send(&tally, 0, 8, sent);
+    room.send(&tally, 0, 10, sent);
     let victim = Part {
         tokens: 2,
         uncached: 0,
@@ -186,11 +186,11 @@ fn a_look_inside_a_restate_reads_the_send_it_moves() {
     inside.set(None);
     room.admitted.swept(&room.clock, sent);
     assert_eq!(inside.get(), Some(None), "the look inside the restate");
-    assert_eq!(room.first().0, 10.0, "the send, restated, and the victim");
+    assert_eq!(room.first().0, 12.0, "the send, restated, and the victim");
     assert_eq!(
         room.load_limits.put_out(0, None),
         None,
-        "and behind it: 8 over 5"
+        "and behind it: 10 reaches ceiling 10"
     );
 }
 
@@ -265,19 +265,19 @@ fn the_second_look_reads_the_decodes_credit_after_its_send() {
         .expect("listed");
     let sent = start + Duration::from_secs(1);
     room.send(&tally, 0, 6, sent);
-    room.send(&tally, 0, 4, sent);
+    room.send(&tally, 0, 5, sent);
     // The dispatch has moved the count. Its listing still credits the estimate.
     let (room, victim) = (Arc::clone(limits), Arc::clone(&listed));
-    let dispatch = move || room.sent_listed(&victim, Side::Decode, Some((4, 0)));
+    let dispatch = move || room.sent_listed(&victim, Side::Decode, Some((1, 0)));
     AT_THE_LOOK.with(|step| *step.borrow_mut() = Some(Box::new(dispatch)));
     assert_eq!(
         limits.put_out(0, None),
         None,
-        "six remain above the reopen mark of five"
+        "ten remain at the ceiling of ten"
     );
     assert_eq!(
         limits.frees(&listed, 1),
-        [1, 4, 0],
+        [1, 1, 0],
         "the first look chose it"
     );
 }

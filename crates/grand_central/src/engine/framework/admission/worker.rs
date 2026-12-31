@@ -389,6 +389,16 @@ impl LoadLimits {
         fits(load, mark, beside) && (under(at, bound, beside) || covered)
     }
 
+    pub(super) fn clear_preempt_reopen(&self, load: &WorkerLoad, preempt: u16, over: u64) {
+        let word = over & self.queue_rules;
+        let done = (0..self.hold.entries.levels())
+            .filter(|&level| preempt & (1 << level) != 0 && has_room(word, level))
+            .fold(0_u16, |bits, level| bits | (1 << level));
+        if done != 0 {
+            load.preempt_reopen.fetch_and(!done, SeqCst);
+        }
+    }
+
     /// Apply the transition that actually won the exchange, even if another writer followed.
     /// Closes the latch where an enforced queue level lost room (which [`Since::crossed_in`]
     /// relies on), and returns whether an enforced queue pool gained free room past its turns out.
@@ -1094,6 +1104,7 @@ impl Since {
             }
             let panicked_before = self.load.load_panicked.load(SeqCst);
             let was = self.load.over.load(SeqCst);
+            let preempt = self.load.preempt_reopen.load(SeqCst);
             let mut next = was;
             let mut rooms = [[f64::INFINITY; BandEntries::LEVELS]; super::put_out::RULES];
             let mut reads_full = false;
@@ -1122,6 +1133,11 @@ impl Since {
                         continue;
                     }
                     let bit = over_bit(at, level);
+                    let back = if preempt & (1 << level) != 0 {
+                        over
+                    } else {
+                        back
+                    };
                     let overloaded = if was & bit != 0 {
                         !load_limits.is_back((over, back), held, added, 0.0)
                     } else {
@@ -1155,6 +1171,9 @@ impl Since {
                 {
                     continue;
                 }
+                if preempt != 0 {
+                    load_limits.clear_preempt_reopen(&self.load, preempt, was);
+                }
                 // A smaller part can let a ticket fit without clearing a mark.
                 self.mark_sizing_dirty();
                 if notify_resized && !reads_full {
@@ -1171,6 +1190,9 @@ impl Since {
             super::tests::run_the_rejudge_step();
             match self.remark(was, next) {
                 Ok(_) => {
+                    if preempt != 0 {
+                        load_limits.clear_preempt_reopen(&self.load, preempt, next);
+                    }
                     self.mark_sizing_dirty();
                     let added = next & !was;
                     let cleared = was & !next;
@@ -1243,9 +1265,22 @@ impl Since {
         }
         self.load.report_at.store(0, SeqCst);
         self.load.load_panicked.store(false, SeqCst);
+        self.load.preempt_reopen.store(0, SeqCst);
         self.last_unobservable_in_flight.store(0, SeqCst);
         self.load.over.store(UNCOUNTED | UNREPORTED, SeqCst);
         self.memberships.store(2, SeqCst);
+    }
+
+    pub(super) fn set_preempt_reopen(&self, level: usize) -> bool {
+        let _judging = self.load.judging.lock();
+        let over = self.load.over.load(SeqCst);
+        if over & (NOT_READY | RETIRED) == 0
+            && !has_room(over & self.load_limits.queue_rules, level)
+        {
+            self.load.preempt_reopen.fetch_or(1_u16 << level, SeqCst);
+            return true;
+        }
+        false
     }
 
     /// A booking can outlive the worker. A retired member does not count unless reactivated.
@@ -1259,6 +1294,7 @@ impl Since {
         }
         // A pick that finds these bits set moves no count, so it must find the count moved too.
         let _judging = self.load.judging.lock();
+        self.load.preempt_reopen.store(0, SeqCst);
         let _turn = Turn::begin(&self.load.restating);
         let was = self.mark(UNCOUNTED | RETIRED);
         drop(_turn);

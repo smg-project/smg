@@ -1089,7 +1089,7 @@ pub(crate) type TurnCharge = (u64, u32, bool, Charged);
 /// [`File`] immediately before executing outside the file lock.
 pub(super) struct DeferredSeek<R>(u64, u64, R);
 
-type Seeker = (Part, u8, (i32, bool));
+type Seeker = (Arc<str>, Arc<str>, Part, u8, (i32, bool));
 
 #[derive(Debug)]
 struct Ticket {
@@ -1738,7 +1738,7 @@ impl File {
         if let Some(ticket) = self.tickets.get_mut(&id) {
             ticket.seek = Seek::Claimed;
         }
-        Some((self.under, (part, pools, stated)))
+        Some((self.under, (admission, model, part, pools, stated)))
     }
 
     /// Leaves out the order's first ticket: it is the one that seeks, and starved it takes the room.
@@ -1817,7 +1817,7 @@ impl File {
         if let Some(ticket) = self.tickets.get_mut(&id) {
             ticket.seek = Seek::Claimed;
         }
-        Some((part, pools, stated))
+        Some((admission, model, part, pools, stated))
     }
 
     /// Does not mutate [`Ticket::seek`], so an unwind during a multi-order pass never consumes
@@ -3414,7 +3414,7 @@ impl Tickets {
     #[inline(never)]
     fn seek_with(
         &self,
-        id: u64,
+        mut id: u64,
         lent: u64,
         room: &dyn Room,
         mut seeker: Seeker,
@@ -3422,13 +3422,32 @@ impl Tickets {
         scan_open: bool,
     ) {
         loop {
-            let (part, pools, band) = seeker;
-            let notify_upkeep = match room.put_out_checked(part, pools, band, scan_open) {
-                PutOut::Evicted(_) => {
+            let (adm, model, part, pools, band) = seeker;
+            let outcome = room.put_out_checked(part, pools, band, scan_open);
+            let notify_upkeep = match outcome {
+                PutOut::Evicted(_) | PutOut::Reopened(_) => {
                     #[cfg(feature = "controller")]
                     if let Some((gateway, lease)) = put_out::take_named() {
                         if !self.file.lock().name_out(gateway, lease) {
                             self.tries.untold();
+                        }
+                    }
+                    if matches!(outcome, PutOut::Reopened(_)) {
+                        let next = {
+                            let mut file = self.file.lock();
+                            let prev = file.head_of(&adm, &model);
+                            file.wake(&adm, &model, room, room.entries().passes(), lent, now);
+                            file.arm_promoted_for(&adm, &model, prev, lent);
+                            file.deferred_for(&adm, &model, room, lent, now)
+                                .and_then(|next_id| {
+                                    file.claim_deferred_seek(next_id, lent, room, now)
+                                        .map(|s| (next_id, s))
+                                })
+                        };
+                        if let Some((next_id, next_seeker)) = next {
+                            id = next_id;
+                            seeker = next_seeker;
+                            continue;
                         }
                     }
                     return;

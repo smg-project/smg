@@ -688,7 +688,8 @@ No part of a load is under zero: every multiplier is above zero, and a signal's 
 So no two sizes cancel in a load.
 A gateway's part under `share` is such a bound too.
 A pool that counted no worker opens with its first counted worker that stands under its ceiling.
-After an eviction, a ticket still needs a worker with capacity in each required pool to book a turn.
+After an eviction, the victim's worker reopens for the evicting band's level once load falls under that band's ceiling, without waiting for `reopen_at_percent`.
+A ticket still needs a worker with capacity in each required pool to book a turn.
 
 A lower mark needs no clock.
 A window of seconds would read one sample under a ten-second poll and a hundred under a stream.
@@ -1018,7 +1019,8 @@ Decision 57 gave the block these three parts.
 - **A victim** is a placed request of the same admission and model in a lower queue whose `preemptible` permits eviction.
   A request with no queue or with `preemptible: never` stays.
 
-- In each pool where no worker has capacity for the arrival's band, ending the victim must reopen its own worker for that band.
+- In each pool where no worker has capacity for the arrival's band, ending the victim must bring its worker strictly below that band's ceiling.
+  The eviction lets that worker reopen for that band's level below the ceiling instead of waiting for `reopen_at_percent`, then restores `reopen_at_percent` once reopened.
 
 - **With `share` under 1** the test is the same, on the worker's load as that gateway reads it.
   That load counts the gateway's own sends and picks divided by the share, and the victim is one of them.

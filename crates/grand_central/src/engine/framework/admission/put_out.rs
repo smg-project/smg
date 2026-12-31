@@ -20,7 +20,7 @@ use parking_lot::{Mutex, MutexGuard};
 use super::{
     booked::{Booked, Left, DECODES, FIRST},
     fits, has_room, over_bit, Admitted, BandEntries, DeferredPayloads, LoadDefer, LoadLimitRule,
-    LoadLimits, Part, WorkerLoad, WAITS,
+    LoadLimits, Part, Since, WorkerLoad, WAITS,
 };
 use crate::{
     document::spec::QueuePreemptible,
@@ -186,7 +186,7 @@ pub(crate) enum Handoff {
 
 #[derive(Debug)]
 struct DecodeState {
-    on: Option<Weak<WorkerLoad>>,
+    on: Option<Weak<Since>>,
     tokens: Option<u32>,
 }
 
@@ -204,7 +204,7 @@ pub(crate) struct Listed {
     live_guards: AtomicU32,
     handoff: Mutex<Handoff>,
     /// Pool 0 membership; `Weak` avoids keeping a departed worker alive.
-    on: Option<Weak<WorkerLoad>>,
+    on: Option<Weak<Since>>,
     /// Active decode membership and token credit (`None` when not holding) under one lock.
     decode: Mutex<DecodeState>,
     class: u8,
@@ -216,9 +216,13 @@ pub(crate) struct Listed {
     /// filed.
     back: OnceLock<Option<(u64, u32)>>,
     charge: AtomicU8,
+    evicted: AtomicU8,
     estimated: AtomicU32,
     named: Option<AtomicI32>,
 }
+
+const _: () = assert!(BandEntries::LEVELS <= 16);
+const EVICTED_BIT: u8 = 0x80;
 
 const UNNAMED: i32 = i32::MIN;
 
@@ -340,7 +344,7 @@ impl Listed {
         }
     }
 
-    fn decode_frees(&self) -> ([i64; 3], Option<Arc<WorkerLoad>>) {
+    fn decode_frees(&self) -> ([i64; 3], Option<Arc<Since>>) {
         let decode = self.decode.lock();
         let Some(tokens) = decode.tokens else {
             return ([0; 3], None);
@@ -349,6 +353,34 @@ impl Listed {
             [1, tokens.into(), 0],
             decode.on.as_ref().and_then(Weak::upgrade),
         )
+    }
+
+    fn arm_workers(&self, pools: u8, level: usize, rejudge: bool) -> bool {
+        let run = |since: Option<Arc<Since>>| {
+            since.is_some_and(|s| s.set_preempt_reopen(level) && (!rejudge || s.rejudged()))
+        };
+        let first = pools & FIRST != 0 && run(self.on.as_ref().and_then(Weak::upgrade));
+        let decode = (pools & DECODES != 0)
+            .then(|| self.decode.lock().on.as_ref().and_then(Weak::upgrade))
+            .flatten();
+        first | run(decode)
+    }
+
+    fn arm_preempt_reopen(&self, level: usize, pools: u8) -> bool {
+        let word = EVICTED_BIT | ((pools & (FIRST | DECODES)) << 4) | (level as u8 & 0x0f);
+        self.evicted.store(word, SeqCst);
+        self.arm_workers(pools, level, true)
+    }
+
+    pub(crate) fn rearm_preempt_reopen(&self) {
+        let word = self.evicted.load(Acquire);
+        if word & EVICTED_BIT != 0 {
+            let _ = self.arm_workers(
+                (word >> 4) & (FIRST | DECODES),
+                usize::from(word & 0x0f),
+                false,
+            );
+        }
     }
 
     fn clear_holding(&self) {
@@ -487,7 +519,7 @@ impl List {
     fn list_as(
         &self,
         (part, pools, band): (Part, u8, i32),
-        on: [Option<Weak<WorkerLoad>>; 2],
+        on: [Option<Weak<Since>>; 2],
         mark: Mark,
         carried: Option<Carried>,
         sent: impl FnOnce(&Listed),
@@ -526,6 +558,7 @@ impl List {
             carried: carried.unwrap_or_default(),
             back: OnceLock::new(),
             charge: AtomicU8::new(UNASKED),
+            evicted: AtomicU8::new(0),
             estimated: AtomicU32::new(0),
             named: carried.is_none().then(|| AtomicI32::new(UNNAMED)),
         });
@@ -608,18 +641,19 @@ impl List {
         by: i32,
         serves: impl Fn(&Listed) -> bool,
     ) -> Option<Arc<Listed>> {
-        self.put_out_held(floor, by, serves, |_| true)
+        self.put_out_with(floor, by, serves, |_| true, |_| {})
     }
 
     /// The walk holds no lock where it ends, so two arrivals may choose one request; a
     /// controller-listed lease takes `by` from [`UNNAMED`] before its mark, and only that arrival
     /// tries the mark.
-    pub(crate) fn put_out_held(
+    fn put_out_with(
         &self,
         floor: i32,
         by: i32,
         serves: impl Fn(&Listed) -> bool,
         holds: impl FnOnce(&Listed) -> bool,
+        on_evict: impl FnOnce(&Listed),
     ) -> Option<Arc<Listed>> {
         if !self.any_under(floor) {
             return None;
@@ -673,6 +707,7 @@ impl List {
             return None;
         }
         self.left(&out);
+        on_evict(&out);
         out.wake();
         Some(out)
     }
@@ -729,6 +764,7 @@ impl List {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PutOut {
     Evicted(i32),
+    Reopened(i32),
     None,
     Deferred,
     /// Only upkeep may walk the open pool to check a sized arrival.
@@ -888,7 +924,7 @@ impl LoadLimits {
                 held = (rep, 0.0);
             }
             let back_credit = credit * self.report_weight(held, added);
-            let back = self.is_back(marks, held, added, back_credit);
+            let back = self.is_back((marks.0, marks.0), held, added, back_credit);
             let takes = sized.is_none_or(|part| {
                 let req = rule.request_terms.load_of(part.tokens, part.output);
                 if req > 0.0 && !self.counts_nothing(rule) {
@@ -957,7 +993,7 @@ impl LoadLimits {
         listed.holding.fetch_or(pool, AcqRel);
     }
 
-    fn frees_on(&self, listed: &Listed, pool: usize) -> ([i64; 3], Option<Arc<WorkerLoad>>) {
+    fn frees_on(&self, listed: &Listed, pool: usize) -> ([i64; 3], Option<Arc<Since>>) {
         if pool != 0 {
             return listed.decode_frees();
         }
@@ -996,7 +1032,7 @@ impl LoadLimits {
             let books = |&(_, pools): &(Part, u8)| pools & (1 << pool) != 0;
             let asked = (pool, arrival.filter(books).map(|(part, _)| part), lacks);
             let off = (requests, tokens, left);
-            requests != 0 && on.is_some_and(|on| self.reopens(&on, level, listed, off, asked))
+            requests != 0 && on.is_some_and(|on| self.reopens(&on.load, level, listed, off, asked))
         })
     }
 
@@ -1054,6 +1090,7 @@ impl LoadLimits {
         let first = untaken();
         let serves = |listed: &Listed| self.gives(listed, (lacking, first), level, arrival);
         let deferred = Cell::new(false);
+        let armed_pools = Cell::new(0_u8);
         let holds = |listed: &Listed| {
             #[cfg(test)]
             super::tests::look::run_the_look_step();
@@ -1072,11 +1109,19 @@ impl LoadLimits {
             let now_untaken = untaken();
             let (after, unbook) = self.lacking_checked(level);
             unbook.then(|| deferred.set(true));
-            !unbook
+            let ok = !unbook
                 && after == lacking
-                && self.gives(listed, (lacking, now_untaken), level, arrival)
+                && self.gives(listed, (lacking, now_untaken), level, arrival);
+            if ok {
+                armed_pools.set((lacking | now_untaken) & (FIRST | DECODES));
+            }
+            ok
         };
-        let Some(out) = list.put_out_held(floor, band, serves, holds) else {
+        let reopened = Cell::new(false);
+        let on_evict = |out: &Listed| {
+            reopened.set(out.arm_preempt_reopen(level, armed_pools.get()));
+        };
+        let Some(out) = list.put_out_with(floor, band, serves, holds, on_evict) else {
             return if deferred.get() {
                 PutOut::Deferred
             } else {
@@ -1086,13 +1131,17 @@ impl LoadLimits {
         if out.named.is_none() {
             self.counts.put_out(out.band, band);
         }
-        PutOut::Evicted(out.band)
+        if reopened.get() {
+            PutOut::Reopened(out.band)
+        } else {
+            PutOut::Evicted(out.band)
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn put_out(&self, band: i32, arrival: Option<(Part, u8)>) -> Option<i32> {
         match self.put_out_checked((band, false), arrival, true) {
-            PutOut::Evicted(band) => Some(band),
+            PutOut::Evicted(band) | PutOut::Reopened(band) => Some(band),
             PutOut::None | PutOut::Deferred | PutOut::OffPath => None,
         }
     }

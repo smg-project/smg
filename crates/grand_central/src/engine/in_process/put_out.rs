@@ -449,6 +449,7 @@ impl Loaded<'_, '_> {
                 }
                 // The request's own workers are restated first: their loads then read its
                 // ended sends no more.
+                listed.rearm_preempt_reopen();
                 let now = Instant::now();
                 let (reopened, faults) = admitted.restated_of(&went(), &self.object.clock, now);
                 self.object.note_upkeep(faults);
@@ -815,6 +816,7 @@ impl InProcess {
         let (rooms, now) = (self.in_force(), Instant::now());
         // Every guard drop and end restates the worker, whatever became of the room's one turn: its
         // stated load includes the send until restated.
+        listed.rearm_preempt_reopen();
         let (reopened, faults) = match (went, rooms.spec.engine().admitted()) {
             (Some(went), Some(admitted)) => admitted.restated_of(went, &self.clock, now),
             _ => (false, 0),

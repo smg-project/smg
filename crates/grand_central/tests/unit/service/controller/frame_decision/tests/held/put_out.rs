@@ -740,7 +740,7 @@ fn a_single_fallback_dispatch_lists_against_its_dispatched_worker() {
 
 #[test]
 fn a_single_fallback_dispatch_uses_fallback_token_credit_for_preemption() {
-    for (moved_tokens, filler_tokens, expect_evict) in [(60, 40, true), (40, 60, false)] {
+    for (moved_tokens, filler_tokens, expect_evict) in [(60, 60, true), (20, 100, false)] {
         let document = PolicySpec::preset("round_robin").expect("a preset of this build");
         let load_limit = serde_json::json!({
             "limit": 100,
@@ -779,7 +779,7 @@ fn a_single_fallback_dispatch_uses_fallback_token_credit_for_preemption() {
             assert_eq!(
                 named,
                 [moved.id.0],
-                "{moved_tokens}-token fallback lease on w1 reopens w1 to 40 <= 50"
+                "{moved_tokens}-token fallback lease on w1 drops w1 to 60 < 100"
             );
             let ended = proto::Completed {
                 served: w1.0,
@@ -795,7 +795,7 @@ fn a_single_fallback_dispatch_uses_fallback_token_credit_for_preemption() {
         } else {
             assert!(
                 named.is_empty(),
-                "{moved_tokens}-token fallback lease on w1 leaves 60 > 50 and must not evict"
+                "{moved_tokens}-token fallback lease on w1 leaves 100 >= 100 and must not evict"
             );
         }
     }
@@ -1023,4 +1023,82 @@ fn burst_names_each_victim(document: AppliedSpec) {
     let placed_second = answered(&bed, arrival(4, Some(second)), OTHER, false);
     assert!(placed_second.pick().is_some(), "second turn taken up");
     assert!(session.take_named().is_empty());
+}
+
+#[test]
+fn controller_single_victim_preemption_reopens_below_ceiling_at_default_reopen() {
+    let queues = serde_json::json!([
+        { "priority": 100, "size": 8, "timeout_ms": 30_000, "can_preempt": true },
+        { "priority": -100, "size": 8, "timeout_ms": 30_000, "preemptible": "before_first_byte" },
+    ]);
+    let limits = serde_json::json!({
+        "single": [{ "limit": 60, "metrics": [{ "name": "sent.requests" }] }],
+    });
+    let document = PolicySpec::preset("round_robin").expect("a preset of this build");
+    let bed = ranked_bed(queued_at(document, limits, queues, 1));
+    let (store, objects) = &bed;
+    let hand = open(store, GATEWAY);
+    let session = session_of(store, GATEWAY);
+
+    // Park one of the two workers so the single remaining worker hits 60/60.
+    let first_lease = leased_in(&bed, 1, 100);
+    let sides = store.sides(GATEWAY, first_lease.id).expect("lease on file");
+    let (w0, _) = sides.record.target_at(0).expect("first target");
+    let (w1, _) = sides.record.target_at(1).expect("fallback target");
+    assert_ne!(w0, w1);
+    send(&bed, &hand, &first_lease);
+    stand(objects, store, w1, WorkerStatus::NotReady);
+    pass(store);
+
+    let mut fillers = vec![first_lease];
+    for id in 2..=59_u8 {
+        let lease = leased_in(&bed, id, 100);
+        send(&bed, &hand, &lease);
+        fillers.push(lease);
+    }
+    let victim = leased_in(&bed, 60, -100);
+    send(&bed, &hand, &victim);
+    pass(store);
+
+    let mut high = frame_of(61, None);
+    high.facts.as_mut().expect("facts").priority = 100;
+    let high_ticket = ticket_of(&answered(&bed, high, GATEWAY, false));
+    assert_eq!(
+        session.take_named(),
+        [victim.id.0],
+        "controller must name the single victim at 60/60 despite default reopen_at_percent: 90"
+    );
+
+    completed(store, &hand, &ended_with_no_byte(&victim)).expect("the frame reads");
+    assert_eq!(
+        turned(store, GATEWAY),
+        [high_ticket],
+        "ending the evicted victim at 59/60 must reopen and turn the high-priority ticket"
+    );
+    let mut take_turn = frame_of(61, Some(high_ticket));
+    take_turn.facts.as_mut().expect("facts").priority = 100;
+    let placed_high = leased_frame(&bed, take_turn);
+    send(&bed, &hand, &placed_high);
+    pass(store);
+
+    // Non-preempted completions from 60 -> 55 must stay closed under default reopen_at_percent: 90.
+    let mut waiter_req = frame_of(62, None);
+    waiter_req.facts.as_mut().expect("facts").priority = 100;
+    let waiter_ticket = ticket_of(&answered(&bed, waiter_req, GATEWAY, false));
+    for dropped in 1..=5 {
+        let lease = fillers.pop().expect("filler lease");
+        completed(store, &hand, &a_completed(lease.id.0, lease.booked)).expect("the frame reads");
+        assert!(
+            turned(store, GATEWAY).is_empty(),
+            "non-preempted completion #{dropped} at {}/60 must honor reopen_at_percent: 90",
+            60 - dropped
+        );
+    }
+    let lease = fillers.pop().expect("6th filler lease");
+    completed(store, &hand, &a_completed(lease.id.0, lease.booked)).expect("the frame reads");
+    assert_eq!(
+        turned(store, GATEWAY),
+        [waiter_ticket],
+        "6th non-preempted completion reaches 54/60 (90%) and turns waiter"
+    );
 }

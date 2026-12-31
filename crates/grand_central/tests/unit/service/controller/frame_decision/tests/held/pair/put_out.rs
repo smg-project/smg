@@ -984,7 +984,7 @@ fn a_moved_controller_decode_updates_worker_and_token_credit_together() {
         stand(objects, store, d0, WorkerStatus::NotReady);
         pass(store);
         let mut fill = arrival(2);
-        fill.facts.as_mut().expect("facts").prompt_tokens = 105 - moved_tokens;
+        fill.facts.as_mut().expect("facts").prompt_tokens = 120 - moved_tokens;
         let (filler, filler_decode) = filed_pair_frame(&bed, fill);
         assert_eq!(filler_decode.expect("issued decode").booked, d1);
         send(&bed, &hand, &filler, proto::Side::Prefill);
@@ -997,12 +997,12 @@ fn a_moved_controller_decode_updates_worker_and_token_credit_together() {
             assert_eq!(
                 named,
                 [moved.id.0],
-                "moved {moved_tokens}-token decode on d1 reopens d1 to 50"
+                "moved {moved_tokens}-token decode on d1 drops d1 to 60 < 100"
             );
         } else {
             assert!(
                 named.is_empty(),
-                "moved {moved_tokens}-token decode on d1 cannot reopen d1 using old {initial_tokens}-token credit"
+                "moved {moved_tokens}-token decode on d1 leaves 100 >= 100 and cannot reopen using old {initial_tokens}-token credit"
             );
         }
     }

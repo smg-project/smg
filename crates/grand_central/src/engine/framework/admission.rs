@@ -8,7 +8,8 @@ use std::{
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     sync::{
         atomic::{
-            fence, AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize,
+            fence, AtomicBool, AtomicI32, AtomicI64, AtomicU16, AtomicU32, AtomicU64, AtomicU8,
+            AtomicUsize,
             Ordering::{Acquire, Relaxed, Release, SeqCst},
         },
         Arc, OnceLock, Weak,
@@ -107,6 +108,7 @@ const OVER_MASK: u64 = (1 << (put_out::RULES * BandEntries::LEVELS)) - 1;
 const RETIRED: u64 = 1 << 63;
 
 const _: () = assert!(put_out::RULES * (BandEntries::LEVELS + 1) + 1 < 63);
+const _: () = assert!(BandEntries::LEVELS <= u16::BITS as usize);
 
 const fn has_room(word: u64, level: usize) -> bool {
     word & (UNCOUNTED | OVER << level) == 0
@@ -1226,6 +1228,8 @@ struct WorkerLoad {
     tx_epoch: AtomicU64,
     /// Set when a recheck or sized fit meets a restate under way; rechecked at its end.
     rejudge: AtomicBool,
+    /// Bit `1 << level` lets an evicted worker reopen strictly below `level`'s ceiling.
+    preempt_reopen: AtomicU16,
     worker: (WorkerId, u16, u16),
     report_at: AtomicU64,
     /// Set when an admission or restate read of `worker.load()` panics; a usage scrape's panic
@@ -2179,6 +2183,14 @@ impl Held {
                 }
             }
             let judging = load.judging.lock();
+            if !ready {
+                load.preempt_reopen.store(0, SeqCst);
+            }
+            let preempt = if ready {
+                load.preempt_reopen.load(SeqCst)
+            } else {
+                0
+            };
             for ((rule, stated), part) in load_limits.readings(load).zip(&member.parts) {
                 if rule.pool != pool {
                     continue;
@@ -2264,6 +2276,11 @@ impl Held {
                     if track && at < rooms.len() {
                         rooms[at][level] = load_limits.room_of(over, held, added);
                     }
+                    let back = if rule.reads_sends() && preempt & (1 << level) != 0 {
+                        over
+                    } else {
+                        back
+                    };
                     let overloaded = if was & bit != 0 {
                         !load_limits.is_back((over, back), held, added, 0.0)
                     } else {
@@ -2311,6 +2328,9 @@ impl Held {
                 member.parts.fill(None);
             }
             let (mut cleared, mut gained) = since.restated(was, is);
+            if preempt != 0 {
+                load_limits.clear_preempt_reopen(load, preempt, load.over.load(SeqCst));
+            }
             drop(judging);
             drop(turn);
             let recheck = load.rejudge.swap(false, SeqCst);
@@ -2370,7 +2390,11 @@ impl Held {
     fn mark_not_ready(&mut self) {
         for m in &mut self.of {
             m.parts.fill(None);
-            let was = m.since.mark(NOT_READY);
+            let was = {
+                let _judging = m.since.load.judging.lock();
+                m.since.load.preempt_reopen.store(0, SeqCst);
+                m.since.mark(NOT_READY)
+            };
             if was & NOT_READY == 0 {
                 m.since.load_limits.moved(m.pool, was, was | NOT_READY);
             }
@@ -2471,6 +2495,7 @@ impl Held {
                         tx_active: AtomicU32::new(0),
                         tx_epoch: AtomicU64::new(0),
                         rejudge: AtomicBool::new(false),
+                        preempt_reopen: AtomicU16::new(0),
                         worker: (id, first, self.ranks),
                         report_at: AtomicU64::new(0),
                         load_panicked: AtomicBool::new(false),

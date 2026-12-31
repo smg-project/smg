@@ -48,6 +48,16 @@ impl List {
             |_| {},
         )
     }
+
+    fn put_out_held(
+        &self,
+        floor: i32,
+        by: i32,
+        serves: impl Fn(&Listed) -> bool,
+        holds: impl FnOnce(&Listed) -> bool,
+    ) -> Option<Arc<Listed>> {
+        self.put_out_with(floor, by, serves, holds, |_| {})
+    }
 }
 
 #[derive(Default)]
@@ -541,7 +551,7 @@ fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
     let sent = start + Duration::from_secs(1);
     let lease = Lease {
         issued_micros: clock.micros(sent),
-        tokens: 105,
+        tokens: 120,
         ..Lease::default()
     };
     let b_target = Target {
@@ -553,7 +563,7 @@ fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
         ids[1],
         0,
         Part {
-            tokens: 105,
+            tokens: 120,
             uncached: 0,
             output: 0,
         },
@@ -587,7 +597,7 @@ fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
     let [_, on_b] = admitted.members_of(&limits, DECODES, &target_b);
     let worker_a = on_a.as_ref().and_then(Weak::upgrade).expect("worker A");
     let worker_b = on_b.as_ref().and_then(Weak::upgrade).expect("worker B");
-    let assert_decode = |item: &Listed, expected: &Arc<WorkerLoad>, tokens: i64, msg: &str| {
+    let assert_decode = |item: &Listed, expected: &Arc<Since>, tokens: i64, msg: &str| {
         let (frees, on) = limits.frees_on(item, 1);
         assert_eq!(frees, [1, tokens, 0], "{msg}");
         assert!(
@@ -601,7 +611,7 @@ fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
     };
     assert!(
         limits.gives(&listed, (DECODES, 0), level, None),
-        "mismatched (B, 90) state must reopen B at the 50-token mark"
+        "mismatched (B, 90) state leaves 30 < 100 and reopens B"
     );
     listed.set_decode(Some(&admitted), &limits, &target_a, 90);
     assert!(!limits.gives(&listed, (DECODES, 0), level, None));
@@ -616,7 +626,7 @@ fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
     );
     assert!(
         !limits.gives(&listed, (DECODES, 0), level, None),
-        "consistent (B, 20) leaves 85 > 50 tokens on B"
+        "consistent (B, 20) leaves 100 >= 100 tokens on B"
     );
     listed.set_decode(Some(&admitted), &limits, &target_a, 90);
     assert_decode(&listed, &worker_a, 90, "set_decode restores (A, 90)");

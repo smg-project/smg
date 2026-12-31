@@ -3679,7 +3679,7 @@ fn moving_a_decode_listing_updates_worker_and_token_credit_atomically() {
     });
     let engine = engine_of_pairs_with_limits(load_limits, true);
     let sides = Sides::two();
-    let ids = [1_u32; 105];
+    let ids = [1_u32; 120];
     let sized = |tokens: usize| Prompt {
         tokens: Some(&ids[..tokens]),
         ..Prompt::NONE
@@ -3713,7 +3713,7 @@ fn moving_a_decode_listing_updates_worker_and_token_credit_atomically() {
     fill.sent(Side::Prefill);
     assert_eq!(
         fill.decode_again(&PlaceRequest {
-            prompt: sized(105),
+            prompt: sized(120),
             ..sides.request(true)
         }),
         Ok(())
@@ -5088,4 +5088,296 @@ async fn handed_room_taking_behind_head_does_not_arm_unchanged_head() {
     assert!(put_out(&w_bystander).is_none());
     assert_eq!(counted_out(engine), Some(2));
     drop((stays0, v_bystander, w_bystander));
+}
+
+#[tokio::test]
+async fn single_victim_preemption_reopens_below_ceiling_at_default_reopen_and_restores_hysteresis()
+{
+    let load_limits = json!({
+        "single": [{ "limit": 60, "metrics": [{ "name": "sent.requests" }] }],
+    });
+    let queues = json!([
+        { "priority": 100, "size": 8, "timeout_ms": 30_000, "can_preempt": true },
+        { "priority": -100, "size": 8, "timeout_ms": 30_000, "preemptible": "before_first_byte" },
+    ]);
+    let engine = hosted(&queued(
+        holding(stock("round_robin"), 1, load_limits, 16),
+        queues,
+    ));
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |priority: i32, ticket: Option<Ticket>, consent: bool| {
+        let req = request(priority, 0, ticket, WorkerLists::Single(members.lent()));
+        if consent {
+            engine.preemptible(|| engine.place(&req))
+        } else {
+            (engine.place(&req), None)
+        }
+    };
+
+    let mut fillers: Vec<_> = (0..59)
+        .map(|_| {
+            let mut p = place(-100, None, false).0.expect("room");
+            p.sent(Side::Single);
+            p
+        })
+        .collect();
+    let (victim, wait) = place(-100, None, true);
+    let mut victim = victim.expect("60th request fills worker");
+    victim.sent(Side::Single);
+    let wait = wait.expect("preemptible victim listed");
+
+    let Err(Unplaced::Held(high_ticket)) = place(100, None, false).0.map(|_| ()) else {
+        panic!("worker at 60/60 must hold high-priority arrival");
+    };
+    assert!(
+        put_out(&wait).is_some(),
+        "single victim drops 60 -> 59 (< 60) and must be evicted at default reopen_at_percent: 90"
+    );
+
+    drop((victim, wait));
+    assert_eq!(
+        engine.turn(high_ticket).await,
+        Turn::Now,
+        "evicted victim ending must reopen worker at 59/60 and wake high-priority ticket"
+    );
+    let mut high = place(100, Some(high_ticket), false)
+        .0
+        .expect("woken high-priority ticket must place on reopened worker at 59/60");
+    high.sent(Side::Single);
+
+    // Non-preempted drops from 60 -> 59..55 must stay closed under default reopen_at_percent: 90.
+    let Err(Unplaced::Held(waiter)) = place(100, None, false).0.map(|_| ()) else {
+        panic!("worker back at 60/60 must hold next arrival");
+    };
+    let mut waiter_turn = pin!(engine.turn(waiter));
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    for dropped in 1..=5 {
+        drop(fillers.pop());
+        assert!(
+            waiter_turn.as_mut().poll(&mut noop_cx).is_pending(),
+            "non-preempted drop #{dropped} leaves {}/60 (> 54) and must keep hysteresis",
+            60 - dropped
+        );
+    }
+    drop(fillers.pop());
+    assert_eq!(
+        waiter_turn.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "6th non-preempted drop reaches 54/60 (90%) and reopens normally"
+    );
+    engine.give_up(waiter, ReleaseReason::ClientGone);
+    drop((high, fillers));
+
+    // Worker going NotReady after eviction must clear preempt_reopen so returning Ready at 59/60
+    // honors reopen_at_percent: 90.
+    let mut kept: Vec<_> = (0..59)
+        .map(|_| {
+            let mut p = place(-100, None, false).0.expect("room");
+            p.sent(Side::Single);
+            p
+        })
+        .collect();
+    let (v2, w2) = place(-100, None, true);
+    let mut v2 = v2.expect("60th request fills worker");
+    v2.sent(Side::Single);
+    let w2 = w2.expect("listed");
+    let Err(Unplaced::Held(t_nr)) = place(100, None, false).0.map(|_| ()) else {
+        panic!("worker full");
+    };
+    assert!(put_out(&w2).is_some(), "v2 evicted");
+    list[0].set_status(WorkerStatus::NotReady);
+    engine.sweep(Instant::now());
+    drop((v2, w2));
+    list[0].set_status(WorkerStatus::Ready);
+    engine.sweep(Instant::now());
+    let mut nr_turn = pin!(engine.turn(t_nr));
+    assert!(
+        nr_turn.as_mut().poll(&mut noop_cx).is_pending(),
+        "returning Ready at 59/60 after NotReady must honor reopen_at_percent: 90"
+    );
+    drop(kept.drain(..5));
+    assert_eq!(
+        nr_turn.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "dropping to 54/60 reopens after NotReady recovery"
+    );
+    drop(kept);
+}
+
+#[tokio::test]
+async fn preemption_reopen_stays_isolated_to_the_evicting_band_level() {
+    let load_limits = json!({
+        "single": [{ "limit": 60, "metrics": [{ "name": "sent.requests" }] }],
+    });
+    let queues = json!([
+        { "priority": 200, "size": 8, "timeout_ms": 30_000, "limit_percent": 100, "can_preempt": true },
+        { "priority": 100, "size": 8, "timeout_ms": 30_000, "limit_percent": 80, "can_preempt": true },
+        { "priority": -100, "size": 8, "timeout_ms": 30_000, "limit_percent": 60, "preemptible": "before_first_byte" },
+    ]);
+    let engine = hosted(&queued(
+        holding(stock("round_robin"), 1, load_limits, 24),
+        queues,
+    ));
+    let members = PublishedList::new(pool(1));
+    let place = |priority: i32, ticket: Option<Ticket>, consent: bool| {
+        let req = request(priority, 0, ticket, WorkerLists::Single(members.lent()));
+        if consent {
+            engine.preemptible(|| engine.place(&req))
+        } else {
+            (engine.place(&req), None)
+        }
+    };
+
+    // 35 non-preemptible low + 1 preemptible low (36/60 = 60%), then 12 mid -> 48/60 (80%).
+    let mut held_reqs: Vec<_> = (0..35)
+        .map(|_| {
+            let mut p = place(-100, None, false).0.expect("below 36");
+            p.sent(Side::Single);
+            p
+        })
+        .collect();
+    let (v_low, w_low) = place(-100, None, true);
+    let mut v_low = v_low.expect("36th crosses low ceiling");
+    v_low.sent(Side::Single);
+    let w_low = w_low.expect("low victim listed");
+    for _ in 0..12 {
+        let mut p = place(100, None, false).0.expect("below 48");
+        p.sent(Side::Single);
+        held_reqs.push(p);
+    }
+
+    // Mid band (level 1, ceiling 48, reopen 43.2) arrives at 48/60 and evicts v_low.
+    let Err(Unplaced::Held(t_mid)) = place(100, None, false).0.map(|_| ()) else {
+        panic!("mid band full at 48/60");
+    };
+    let Err(Unplaced::Held(t_low)) = place(-100, None, false).0.map(|_| ()) else {
+        panic!("low band full at 48/60");
+    };
+    assert!(
+        put_out(&w_low).is_some(),
+        "mid band evicts low victim at 48/60"
+    );
+    drop((v_low, w_low));
+    assert_eq!(
+        engine.turn(t_mid).await,
+        Turn::Now,
+        "level 1 reopens at 47/60 (< 48)"
+    );
+    let mut low_turn = pin!(engine.turn(t_low));
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert!(
+        low_turn.as_mut().poll(&mut noop_cx).is_pending(),
+        "level 2 (ceiling 36) stays closed at 47/60"
+    );
+    let mut p_mid = place(100, Some(t_mid), false)
+        .0
+        .expect("mid ticket places at 47/60");
+    p_mid.sent(Side::Single);
+    held_reqs.push(p_mid);
+    engine.give_up(t_low, ReleaseReason::ClientGone);
+    drop(held_reqs);
+}
+
+#[tokio::test]
+async fn preemption_reopen_handles_mid_eviction_completion_rearm_and_inline_reopen() {
+    let load_limits = json!({
+        "single": [{ "limit": 60, "metrics": [{ "name": "sent.requests" }] }],
+    });
+    let queues = json!([
+        { "priority": 100, "size": 8, "timeout_ms": 30_000, "can_preempt": true },
+        { "priority": -100, "size": 8, "timeout_ms": 30_000, "preemptible": "before_first_byte" },
+    ]);
+    let engine = hosted(&queued(
+        holding(stock("round_robin"), 1, load_limits, 16),
+        queues,
+    ));
+    let members = PublishedList::new(pool(1));
+    let place = |priority: i32, ticket: Option<Ticket>, consent: bool| {
+        let req = request(priority, 0, ticket, WorkerLists::Single(members.lent()));
+        if consent {
+            engine.preemptible(|| engine.place(&req))
+        } else {
+            (engine.place(&req), None)
+        }
+    };
+    let mut noop_cx = Context::from_waker(Waker::noop());
+
+    // 59 non-preemptible fillers + 1 preemptible victim fill worker to 60/60.
+    let mut fillers: Vec<_> = (0..59)
+        .map(|_| {
+            let mut p = place(-100, None, false).0.expect("room");
+            p.sent(Side::Single);
+            p
+        })
+        .collect();
+    let (victim, wait) = place(-100, None, true);
+    let mut victim = victim.expect("60th request fills worker");
+    victim.sent(Side::Single);
+    let wait = wait.expect("victim listed");
+
+    let Err(Unplaced::Held(t1)) = place(100, None, false).0.map(|_| ()) else {
+        panic!("worker at 60/60 must hold t1");
+    };
+    assert!(put_out(&wait).is_some(), "victim evicted");
+
+    // Non-preemptible filler ends BEFORE victim: only Since::rejudged_step runs (no restated_of).
+    let mut t1_turn = pin!(engine.turn(t1));
+    drop(fillers.pop());
+    assert_eq!(
+        t1_turn.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "Since::rejudged_step must reopen at 59/60 using armed preempt_reopen before victim ends"
+    );
+    let mut p1 = place(100, Some(t1), false)
+        .0
+        .expect("t1 places back to 60/60");
+    p1.sent(Side::Single);
+
+    // Worker is back at 60/60 with preempt_reopen cleared; t2 waits while evicted victim still winds down.
+    let Err(Unplaced::Held(t2)) = place(100, None, false).0.map(|_| ()) else {
+        panic!("worker back at 60/60 must hold t2");
+    };
+    let mut t2_turn = pin!(engine.turn(t2));
+    drop((victim, wait));
+    assert_eq!(
+        t2_turn.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "rearm_preempt_reopen at victim end must reopen 59/60 and wake t2"
+    );
+    let mut p2 = place(100, Some(t2), false)
+        .0
+        .expect("t2 places back to 60/60");
+    p2.sent(Side::Single);
+
+    // Inline PutOut::Reopened on a worker sitting in the hysteresis band (59/60, > 54).
+    let (v_hyst, w_hyst) = {
+        drop(fillers.drain(..6));
+        let mut extra: Vec<_> = (0..5)
+            .map(|_| {
+                let mut p = place(-100, None, false).0.expect("room");
+                p.sent(Side::Single);
+                p
+            })
+            .collect();
+        fillers.append(&mut extra);
+        let (v, w) = place(-100, None, true);
+        let mut v = v.expect("fills back to 60/60");
+        v.sent(Side::Single);
+        (v, w.expect("listed"))
+    };
+    // Drop one non-preemptible filler: worker stays closed in hysteresis band at 59/60 (> 54).
+    drop(fillers.pop());
+    let Err(Unplaced::Held(t3)) = place(100, None, false).0.map(|_| ()) else {
+        panic!("worker closed in hysteresis band 59/60 must hold t3");
+    };
+    let mut t3_turn = pin!(engine.turn(t3));
+    assert_eq!(
+        t3_turn.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "PutOut::Reopened must wake t3 immediately before victim ends or puts back"
+    );
+    assert!(put_out(&w_hyst).is_some(), "v_hyst evicted");
+    engine.give_up(t3, ReleaseReason::ClientGone);
+    drop((v_hyst, w_hyst, p1, p2, fillers));
 }

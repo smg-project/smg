@@ -430,8 +430,8 @@ fn listed(room: &Room, part: Part) -> Arc<Listed> {
 }
 
 #[test]
-fn an_end_must_bring_the_host_back_to_its_share_of_the_reopen_mark() {
-    for (other, out) in [(26, None), (25, Some(-50))] {
+fn an_end_must_bring_the_host_under_its_share_of_the_ceiling() {
+    for (other, out) in [(50, None), (49, Some(-50))] {
         let start = Instant::now();
         let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
         let hold = Hold {
@@ -451,7 +451,7 @@ fn an_end_must_bring_the_host_back_to_its_share_of_the_reopen_mark() {
         assert_eq!(
             room.load_limits.put_out(0, None),
             out,
-            "200 and {other} of 225"
+            "200 and {other} of 250"
         );
         assert_eq!(victim.sent_none(), out.is_some());
     }
@@ -493,14 +493,14 @@ fn an_arrival_puts_out_a_request_whose_size_dwarfs_the_ceiling() {
     assert_eq!(list.held(), (1, 0));
 }
 
-/// A victim's size cannot change whether the remaining report reaches the reopen mark.
+/// A victim's size cannot change whether the remaining report reaches the ceiling.
 #[test]
 fn an_arrival_puts_nobody_out_whose_end_leaves_it_no_room() {
     let cases = [
-        (99.000_000_01, 40_960, None),
-        (99.0, 40_960, Some(-50)),
-        (99.000_000_01, 1 << 27, None),
-        (99.0, 1 << 27, Some(-50)),
+        (100.000_000_01, 40_960, None),
+        (99.999_999_99, 40_960, Some(-50)),
+        (100.000_000_01, 1 << 27, None),
+        (99.999_999_99, 1 << 27, Some(-50)),
     ];
     for (weight, tokens, out) in cases {
         for sent in [false, true] {

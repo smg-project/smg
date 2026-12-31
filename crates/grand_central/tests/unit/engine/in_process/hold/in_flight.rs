@@ -595,24 +595,25 @@ async fn candidate_in_flight_preemption_caps_cleared_send_credit_at_reported() {
     let (v2, p2) = engine.preemptible(|| place(-100).map(Placement::kept));
     let _g2 = placed_guard(v2.expect("second victim places"));
     let p2 = p2.expect("second victim listed");
+    let _extra = WorkerLoadGuard::with_key(Arc::clone(&list[0]), None);
     engine.reported(&zero_load_snapshot(&list), Instant::now());
-    assert_eq!(stood(engine).0, [[4.0]]);
+    assert_eq!(stood(engine).0, [[6.0]]);
 
     assert!(matches!(place(-5), Err(Unplaced::Held(_))));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(
         pin!(p1.preempted()).poll(&mut cx).is_pending(),
-        "first victim must not be preempted when remaining load exceeds reopen"
+        "first victim must not be preempted when remaining load reaches ceiling"
     );
     assert!(
         pin!(p2.preempted()).poll(&mut cx).is_pending(),
-        "second victim must not be preempted when remaining load exceeds reopen"
+        "second victim must not be preempted when remaining load reaches ceiling"
     );
 }
 
 #[tokio::test]
 async fn candidate_in_flight_preemption_reopens_mixed_rule_under_finite_sent_ttl() {
-    let build = |reopen: u8| {
+    let build = |limit: u32| {
         let doc: PolicySpec = serde_json::from_value(json!({
             "apiVersion": "smg.policy/v1",
             "generation": 1,
@@ -632,8 +633,8 @@ async fn candidate_in_flight_preemption_reopens_mixed_rule_under_finite_sent_ttl
             1,
             json!({
                 "single": [{
-                    "limit": 2,
-                    "reopen_at_percent": reopen,
+                    "limit": limit,
+                    "reopen_at_percent": 50,
                     "metrics": [
                         { "name": "sent.requests", "multiplier": 1.0 },
                         { "name": "candidate.in_flight", "multiplier": 1.0 }
@@ -647,7 +648,7 @@ async fn candidate_in_flight_preemption_reopens_mixed_rule_under_finite_sent_ttl
 
     let mut cx = Context::from_waker(Waker::noop());
 
-    let engine = build(50);
+    let engine = build(2);
     let list = pool(1);
     let members = PublishedList::new(Arc::clone(&list));
     let place = |priority: i32| {
@@ -669,7 +670,7 @@ async fn candidate_in_flight_preemption_reopens_mixed_rule_under_finite_sent_ttl
     };
     assert!(
         pin!(p.preempted()).poll(&mut cx).is_ready(),
-        "victim must be preempted when dropping candidate.in_flight reaches reopen"
+        "victim must be preempted when dropping candidate.in_flight drops below ceiling"
     );
     let mut turn = pin!(engine.turn(ticket));
     drop(g);
@@ -679,7 +680,7 @@ async fn candidate_in_flight_preemption_reopens_mixed_rule_under_finite_sent_ttl
         "high-priority ticket wakes immediately once victim guard drops"
     );
 
-    let engine_tight = build(25);
+    let engine_tight = build(1);
     let list_tight = pool(1);
     let members_tight = PublishedList::new(Arc::clone(&list_tight));
     let place_tight = |priority: i32| {
@@ -697,10 +698,10 @@ async fn candidate_in_flight_preemption_reopens_mixed_rule_under_finite_sent_ttl
     assert!(matches!(place_tight(-5), Err(Unplaced::Held(_))));
     assert!(
         pin!(p2.preempted()).poll(&mut cx).is_pending(),
-        "victim must not be preempted when retained TTL credit stays above reopen"
+        "victim must not be preempted when retained TTL credit reaches ceiling"
     );
 
-    let engine_live = build(50);
+    let engine_live = build(2);
     let list_live = pool(1);
     let members_live = PublishedList::new(Arc::clone(&list_live));
     let place_live = |priority: i32| {
@@ -725,7 +726,7 @@ async fn candidate_in_flight_preemption_reopens_mixed_rule_under_finite_sent_ttl
     drop(g3);
     assert_eq!(turn3.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
 
-    let engine_live_tight = build(25);
+    let engine_live_tight = build(1);
     let list_live_tight = pool(1);
     let members_live_tight = PublishedList::new(Arc::clone(&list_live_tight));
     let place_live_tight = |priority: i32| {
@@ -742,7 +743,7 @@ async fn candidate_in_flight_preemption_reopens_mixed_rule_under_finite_sent_ttl
     assert!(matches!(place_live_tight(-5), Err(Unplaced::Held(_))));
     assert!(
         pin!(p4.preempted()).poll(&mut cx).is_pending(),
-        "victim still in load.on must not be preempted when TTL credit stays above reopen"
+        "victim still in load.on must not be preempted when TTL credit reaches ceiling"
     );
 }
 
@@ -777,6 +778,7 @@ async fn candidate_in_flight_preemption_evicts_two_item_batch_under_tight_reopen
             ))
         };
 
+        let filler = placed_guard(place(-100).map(Placement::kept).expect("filler places"));
         let (victim, preempted) = engine.preemptible(|| place(-100).map(Placement::kept));
         let victim = victim.expect("batch victim places");
         let placed = Placed::by_engine(
@@ -787,11 +789,11 @@ async fn candidate_in_flight_preemption_evicts_two_item_batch_under_tight_reopen
         let g1 = placed.guard(None);
         let g2 = placed.guard(None);
         let preempted = preempted.expect("batch victim is listed");
-        assert_eq!(list[0].load(), 2);
+        assert_eq!(list[0].load(), 3);
 
         if after_restate {
             engine.reported(&zero_load_snapshot(&list), Instant::now());
-            assert_eq!(stood(engine).0, [[2.0]]);
+            assert_eq!(stood(engine).0, [[3.0]]);
         }
 
         let Err(Unplaced::Held(ticket)) = place(-5) else {
@@ -810,7 +812,7 @@ async fn candidate_in_flight_preemption_evicts_two_item_batch_under_tight_reopen
         drop(g1);
         assert!(
             turn.as_mut().poll(&mut turn_cx).is_pending(),
-            "worker still has 1 live guard (> 0.5) before g2 drops"
+            "worker still has 2 live guards (>= ceiling 2) before g2 drops"
         );
         assert!(!woke.0.load(Ordering::SeqCst));
         drop(g2);
@@ -823,19 +825,20 @@ async fn candidate_in_flight_preemption_evicts_two_item_batch_under_tight_reopen
             Poll::Ready(Turn::Now),
             "ticket wakes immediately once g2 drops (after_restate={after_restate})"
         );
+        drop(filler);
     }
 }
 
 #[tokio::test]
 async fn candidate_in_flight_preemption_caps_report_credit_by_fractional_share() {
-    let build = |reopen: u8| {
+    let build = |limit: u32| {
         let mut spec = holding(
             stock("round_robin"),
             1,
             json!({
                 "single": [{
-                    "limit": 5,
-                    "reopen_at_percent": reopen,
+                    "limit": limit,
+                    "reopen_at_percent": 20,
                     "metrics": [
                         { "name": "load.queued", "multiplier": 1.0 },
                         { "name": "sent.requests", "multiplier": 1.0 },
@@ -851,11 +854,11 @@ async fn candidate_in_flight_preemption_caps_report_credit_by_fractional_share()
             .share = serde_json::from_value(json!(0.5)).expect("fractional share");
         counting_hosted(&putting_out(spec))
     };
-    let queued_one_snapshot = |workers: &[Arc<dyn Worker>]| {
+    let queued_four_snapshot = |workers: &[Arc<dyn Worker>]| {
         let entries = workers
             .iter()
             .map(|worker| {
-                let mut load = one_rank_load_reqs_only(1, 0.0, 0.0);
+                let mut load = one_rank_load_reqs_only(4, 0.0, 0.0);
                 load.loads[0].num_running_reqs = 0;
                 (worker.url().to_owned(), load)
             })
@@ -864,7 +867,7 @@ async fn candidate_in_flight_preemption_caps_report_credit_by_fractional_share()
     };
     let mut cx = Context::from_waker(Waker::noop());
 
-    let engine = build(20);
+    let engine = build(5);
     let list = pool(1);
     let members = PublishedList::new(Arc::clone(&list));
     let place = |priority: i32, ticket: Option<Ticket>| {
@@ -883,19 +886,19 @@ async fn candidate_in_flight_preemption_caps_report_credit_by_fractional_share()
     let (v2, p2) = engine.preemptible(|| place(-100, None).map(Placement::kept));
     let _g2 = placed_guard(v2.expect("second victim places"));
     let p2 = p2.expect("second victim listed");
-    engine.reported(&queued_one_snapshot(&list), Instant::now());
+    engine.reported(&queued_four_snapshot(&list), Instant::now());
 
     assert!(matches!(place(-5, None), Err(Unplaced::Held(_))));
     assert!(
         pin!(p1.preempted()).poll(&mut cx).is_pending(),
-        "first victim must not be preempted when remaining guard exceeds fractional reopen"
+        "first victim must not be preempted when remaining load reaches fractional ceiling"
     );
     assert!(
         pin!(p2.preempted()).poll(&mut cx).is_pending(),
-        "second victim must not be preempted when remaining guard exceeds fractional reopen"
+        "second victim must not be preempted when remaining load reaches fractional ceiling"
     );
 
-    let engine_ok = build(40);
+    let engine_ok = build(6);
     let list_ok = pool(1);
     let members_ok = PublishedList::new(Arc::clone(&list_ok));
     let place_ok = |priority: i32, ticket: Option<Ticket>| {
@@ -914,13 +917,13 @@ async fn candidate_in_flight_preemption_caps_report_credit_by_fractional_share()
     let (v4, p4) = engine_ok.preemptible(|| place_ok(-100, None).map(Placement::kept));
     let _g4 = placed_guard(v4.expect("second victim places"));
     let p4 = p4.expect("second victim listed");
-    engine_ok.reported(&queued_one_snapshot(&list_ok), Instant::now());
+    engine_ok.reported(&queued_four_snapshot(&list_ok), Instant::now());
 
     assert!(matches!(place_ok(-5, None), Err(Unplaced::Held(_))));
     assert!(
         pin!(p3.preempted()).poll(&mut cx).is_ready()
             ^ pin!(p4.preempted()).poll(&mut cx).is_ready(),
-        "exactly one victim should be preempted when remaining guard fits fractional reopen"
+        "exactly one victim should be preempted when remaining load drops under fractional ceiling"
     );
 }
 
@@ -1031,10 +1034,11 @@ async fn candidate_in_flight_preemption_tracks_primary_guard_when_request_end_re
     assert!(!_end.is_empty(), "RequestEnd must keep the placement alive");
 
     drop(g1);
-    let _other = WorkerLoadGuard::with_key(Arc::clone(&list[0]), None);
-    assert_eq!(list[0].load(), 2);
+    let _other1 = WorkerLoadGuard::with_key(Arc::clone(&list[0]), None);
+    let _other2 = WorkerLoadGuard::with_key(Arc::clone(&list[0]), None);
+    assert_eq!(list[0].load(), 3);
     engine.reported(&zero_load_snapshot(&list), Instant::now());
-    assert_eq!(stood(engine).0, [[2.0]]);
+    assert_eq!(stood(engine).0, [[3.0]]);
 
     assert!(matches!(place(-5), Err(Unplaced::Held(_))));
     assert!(
@@ -1103,6 +1107,11 @@ async fn candidate_in_flight_evicted_batch_with_retained_request_end_hands_room_
         ))
     };
 
+    let _filler = placed_guard(
+        place(-100, None)
+            .map(Placement::kept)
+            .expect("filler places"),
+    );
     let (victim, preempted) = engine.preemptible(|| place(-100, None).map(Placement::kept));
     let victim = victim.expect("batch victim places");
     let placed = Placed::by_engine(
@@ -1142,8 +1151,6 @@ async fn candidate_in_flight_evicted_batch_with_retained_request_end_hands_room_
     assert!(!woke2.0.load(Ordering::SeqCst), "only one turn is handed");
     assert!(!room_is_owed(engine), "handed turn leaves nothing owed");
 
-    let _g_hi2 = WorkerLoadGuard::with_key(Arc::clone(&list[0]), None);
-    engine.reported(&zero_load_snapshot(&list), Instant::now());
     let _g_hi1 = placed_guard(place(-5, Some(ticket1)).expect("ticket1 places"));
     engine.reported(&zero_load_snapshot(&list), Instant::now());
     assert!(
@@ -1223,22 +1230,22 @@ async fn auto_share_preemption_weights_reported_credit_by_one() {
     let _victim_guard = placed_guard(victim.expect("victim places"));
     let preempted = preempted.expect("victim is listed");
 
-    engine.reported(&running_snapshot(&list, 4), Instant::now());
+    engine.reported(&running_snapshot(&list, 5), Instant::now());
     let Err(Unplaced::Held(refused_ticket)) = place(-5, None) else {
         panic!("expected high-priority arrival to wait");
     };
     let mut cx = Context::from_waker(Waker::noop());
     assert!(
         pin!(preempted.preempted()).poll(&mut cx).is_pending(),
-        "victim must not be preempted under share: auto when reported=4 exceeds reopen(2)+1"
+        "victim must not be preempted under share: auto when reported=5 reaches ceiling(4)+1"
     );
     engine.give_up(refused_ticket, ReleaseReason::ClientGone);
 
-    engine.reported(&running_snapshot(&list, 3), Instant::now());
+    engine.reported(&running_snapshot(&list, 4), Instant::now());
     assert!(matches!(place(-5, None), Err(Unplaced::Held(_))));
     assert!(
         pin!(preempted.preempted()).poll(&mut cx).is_ready(),
-        "victim should be preempted once reported=3 fits reopen(2)+1"
+        "victim should be preempted once reported=4 drops under ceiling(4)+1"
     );
 }
 
@@ -1335,6 +1342,7 @@ async fn candidate_in_flight_preemption_refreshes_load_on_partial_batch_guard_dr
         ))
     };
 
+    let _filler = placed_guard(place(-100).map(Placement::kept).expect("filler places"));
     let (victim, preempted) = engine.preemptible(|| place(-100).map(Placement::kept));
     let victim = victim.expect("batch victim places");
     let placed = Placed::by_engine(
@@ -1347,14 +1355,14 @@ async fn candidate_in_flight_preemption_refreshes_load_on_partial_batch_guard_dr
     let _end = RequestEnd::of(&g1);
     let preempted = preempted.expect("batch victim is listed");
     engine.reported(&zero_load_snapshot(&list), Instant::now());
-    assert_eq!(stood(engine).0, [[2.0]]);
+    assert_eq!(stood(engine).0, [[3.0]]);
 
     drop(g1);
-    assert_eq!(list[0].load(), 1);
-    assert_eq!(stood(engine).0, [[1.0]]);
+    assert_eq!(list[0].load(), 2);
+    assert_eq!(stood(engine).0, [[2.0]]);
 
     let Err(Unplaced::Held(ticket)) = place(-5) else {
-        panic!("expected high-priority arrival to wait while g2 holds load 1 > 0.5");
+        panic!("expected high-priority arrival to wait while g2 holds load at ceiling 2");
     };
     let mut noop_cx = Context::from_waker(Waker::noop());
     assert!(
@@ -1591,10 +1599,11 @@ async fn candidate_in_flight_guard_composition_and_placement_guard_ahead() {
     let preempted2 = preempted2.expect("victim2 is listed");
     let _guard2 = victim2.guard_ahead(None);
     victim2.sent(Side::Single);
-    let _unrelated = WorkerLoadGuard::with_key(Arc::clone(&list2[0]), None);
-    assert_eq!(list2[0].load(), 2);
+    let _unrelated1 = WorkerLoadGuard::with_key(Arc::clone(&list2[0]), None);
+    let _unrelated2 = WorkerLoadGuard::with_key(Arc::clone(&list2[0]), None);
+    assert_eq!(list2[0].load(), 3);
     engine2.reported(&zero_load_snapshot(&list2), Instant::now());
-    assert_eq!(stood(engine2).0, [[2.0]]);
+    assert_eq!(stood(engine2).0, [[3.0]]);
 
     assert!(matches!(place2(-5), Err(Unplaced::Held(_))));
     assert!(
@@ -1728,17 +1737,18 @@ async fn candidate_in_flight_placement_guard_tracks_two_distinct_batch_guards() 
             ))
         };
 
+        let _filler = placed_guard(place(-100).map(Placement::kept).expect("filler places"));
         let (victim, preempted) = engine.preemptible(|| place(-100).map(Placement::kept));
         let mut victim = victim.expect("batch victim places");
         let preempted = preempted.expect("batch victim is listed");
 
         let g1 = victim.guard(None);
         let g2 = victim.guard(None);
-        assert_eq!(list[0].load(), 2);
+        assert_eq!(list[0].load(), 3);
 
         if after_restate {
             engine.reported(&zero_load_snapshot(&list), Instant::now());
-            assert_eq!(stood(engine).0, [[2.0]]);
+            assert_eq!(stood(engine).0, [[3.0]]);
         }
 
         let Err(Unplaced::Held(ticket)) = place(-5) else {
@@ -1757,7 +1767,7 @@ async fn candidate_in_flight_placement_guard_tracks_two_distinct_batch_guards() 
         drop(g1);
         assert!(
             turn.as_mut().poll(&mut cx).is_pending(),
-            "1 live guard remains (> 0.5) before g2 drops (after_restate={after_restate})"
+            "2 live guards remain (>= ceiling 2) before g2 drops (after_restate={after_restate})"
         );
         assert!(!woke.0.load(Ordering::SeqCst));
         drop(g2);
@@ -2342,15 +2352,16 @@ async fn candidate_in_flight_reconciles_ahead_primary_guard_with_booking_and_cro
     va.sent(Side::Single);
     let gb = vb.guard_ahead(None);
     vb.sent(Side::Single);
-    assert_eq!(list3[0].load(), 2);
+    let _unrelated = WorkerLoadGuard::with_key(Arc::clone(&list3[0]), None);
+    assert_eq!(list3[0].load(), 3);
     engine3.reported(&zero_load_snapshot(&list3), Instant::now());
-    assert_eq!(stood(engine3).0, [[2.0]]);
+    assert_eq!(stood(engine3).0, [[3.0]]);
 
     assert!(matches!(place3(-5), Err(Unplaced::Held(_))));
     assert!(
         pin!(pa.preempted()).poll(&mut noop_cx).is_pending()
             && pin!(pb.preempted()).poll(&mut noop_cx).is_pending(),
-        "neither single-guard victim alone can drop load from 2 to <= 0.5 (would fail if mis-credited with 2 guards)"
+        "neither single-guard victim alone can drop load from 3 below ceiling 2 (would fail if mis-credited with 2 guards)"
     );
     drop((gb, ga, vb, va));
 
@@ -3937,21 +3948,26 @@ async fn candidate_in_flight_unleased_sibling_and_unsent_multi_ahead_preemption(
                 WorkerLists::Single(members.lent()),
             ))
         };
+        let _filler = placed_guard(
+            place(-100, None)
+                .map(Placement::kept)
+                .expect("filler places"),
+        );
         let (v, p) = engine.preemptible(|| place(-100, None).map(Placement::kept));
         let v = v.expect("victim places");
         let p = p.expect("victim listed");
         let g1 = v.guard_ahead(None);
         let g2 = v.guard_ahead(None);
-        assert_eq!(list[0].load(), 2);
+        assert_eq!(list[0].load(), 3);
         engine.reported(&zero_load_snapshot(&list), Instant::now());
-        assert_eq!(stood(engine).0, [[2.0]]);
+        assert_eq!(stood(engine).0, [[3.0]]);
 
         let Err(Unplaced::Held(t)) = place(-5, None) else {
-            panic!("high-priority arrival must wait at 2/2");
+            panic!("high-priority arrival must wait at 3/2");
         };
         assert!(
             pin!(p.preempted()).poll(&mut noop_cx).is_ready(),
-            "placement_first={placement_first}: unsent 2-guard ahead victim must be evicted to drop load 2 -> 0 (<= 0.5)"
+            "placement_first={placement_first}: unsent 2-guard ahead victim must be evicted to drop load 3 -> 1 (< 2)"
         );
         let mut turn = pin!(engine.turn(t));
         let (woke, waker) = recording_waker();
@@ -3962,12 +3978,12 @@ async fn candidate_in_flight_unleased_sibling_and_unsent_multi_ahead_preemption(
             drop(v);
             assert!(
                 turn.as_mut().poll(&mut cx).is_pending(),
-                "two live guards still hold worker at 2/2"
+                "three live guards still hold worker at 3/2"
             );
             drop(g1);
             assert!(
                 turn.as_mut().poll(&mut cx).is_pending(),
-                "one live guard still holds worker at 1/2 (> 0.5)"
+                "two live guards still hold worker at ceiling 2/2"
             );
             woke.0.store(false, Ordering::SeqCst);
             drop(g2);
@@ -3975,12 +3991,12 @@ async fn candidate_in_flight_unleased_sibling_and_unsent_multi_ahead_preemption(
             drop(g1);
             assert!(
                 turn.as_mut().poll(&mut cx).is_pending(),
-                "one live guard still holds worker at 1/2 (> 0.5)"
+                "two live guards still hold worker at ceiling 2/2"
             );
             drop(g2);
             assert!(
                 turn.as_mut().poll(&mut cx).is_pending(),
-                "last unsent ahead guard restored unsent_in_flight=1 (> 0.5) until placement drops"
+                "last unsent ahead guard restored unsent_in_flight=1 (total 2/2) until placement drops"
             );
             woke.0.store(false, Ordering::SeqCst);
             drop(v);
@@ -4012,14 +4028,15 @@ async fn candidate_in_flight_unleased_sibling_and_unsent_multi_ahead_preemption(
     let pb = pb.expect("B listed");
     let ga = va.guard_ahead(None);
     let gb = vb.guard_ahead(None);
-    assert_eq!(list2c[0].load(), 2);
+    let _unrelated = WorkerLoadGuard::with_key(Arc::clone(&list2c[0]), None);
+    assert_eq!(list2c[0].load(), 3);
     engine2c.reported(&zero_load_snapshot(&list2c), Instant::now());
-    assert_eq!(stood(engine2c).0, [[2.0]]);
+    assert_eq!(stood(engine2c).0, [[3.0]]);
     assert!(matches!(place2c(-5), Err(Unplaced::Held(_))));
     assert!(
         pin!(pa.preempted()).poll(&mut noop_cx).is_pending()
             && pin!(pb.preempted()).poll(&mut noop_cx).is_pending(),
-        "neither unsent 1-guard victim alone drops load from 2 to <= 0.5"
+        "neither unsent 1-guard victim alone drops load from 3 below ceiling 2"
     );
     drop((gb, ga, vb, va));
 }
@@ -13212,4 +13229,83 @@ async fn unobservable_overflow_wake_recovers_deferred_eviction_cleared_before_st
     engine.give_up(t_put_back, ReleaseReason::ClientGone);
     let _ = target_w;
     drop(entries);
+}
+
+#[tokio::test]
+async fn candidate_in_flight_single_victim_preemption_reopens_at_default_reopen() {
+    let spec = queued(
+        random_spec(
+            1,
+            json!({
+                "single": [{ "limit": 60, "metrics": [{ "name": "candidate.in_flight" }] }],
+            }),
+            16,
+        ),
+        json!([
+            { "priority": 100, "size": 8, "timeout_ms": 30_000, "can_preempt": true },
+            { "priority": -100, "size": 8, "timeout_ms": 30_000, "preemptible": "before_first_byte" },
+        ]),
+    );
+    let engine = counting_hosted(&spec);
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |priority: i32, ticket: Option<Ticket>| {
+        engine.place(&request(
+            priority,
+            0,
+            ticket,
+            WorkerLists::Single(members.lent()),
+        ))
+    };
+
+    let mut guards: Vec<_> = (0..59)
+        .map(|_| placed_guard(place(-100, None).map(Placement::kept).expect("room")))
+        .collect();
+    let (victim, wait) = engine.preemptible(|| place(-100, None).map(Placement::kept));
+    let victim_guard = placed_guard(victim.expect("60th fills worker"));
+    let wait = wait.expect("victim listed");
+    assert_eq!(list[0].load(), 60);
+
+    let Err(Unplaced::Held(high_ticket)) = place(100, None) else {
+        panic!("worker at 60/60 must hold high-priority arrival");
+    };
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert!(
+        pin!(wait.preempted()).poll(&mut noop_cx).is_ready(),
+        "single victim at 60/60 must be evicted despite default reopen_at_percent: 90"
+    );
+
+    let mut high_turn = pin!(engine.turn(high_ticket));
+    drop((victim_guard, wait));
+    assert_eq!(
+        high_turn.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "GuardHold drop at 59/60 must reopen worker and wake high-priority ticket"
+    );
+    let high_guard = placed_guard(
+        place(100, Some(high_ticket))
+            .map(Placement::kept)
+            .expect("woken high-priority ticket places"),
+    );
+    assert_eq!(list[0].load(), 60);
+
+    let Err(Unplaced::Held(waiter)) = place(100, None) else {
+        panic!("worker back at 60/60");
+    };
+    let mut waiter_turn = pin!(engine.turn(waiter));
+    for dropped in 1..=5 {
+        drop(guards.pop());
+        assert!(
+            waiter_turn.as_mut().poll(&mut noop_cx).is_pending(),
+            "non-preempted guard drop #{dropped} at {}/60 must honor reopen_at_percent: 90",
+            60 - dropped
+        );
+    }
+    drop(guards.pop());
+    assert_eq!(
+        waiter_turn.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "dropping to 54/60 reopens normally"
+    );
+    drop((high_guard, guards));
 }

@@ -1372,3 +1372,164 @@ fn stale_turn_requeue_runs_deferred_preemption_seek() {
         "requeuing stale low-band turn must run deferred preemption seek for waiting head"
     );
 }
+
+#[test]
+fn reopened_eviction_wakes_next_waiter_even_when_seeker_leaves_and_promotes_behind() {
+    struct ReopenOnSeek<'a> {
+        pool: &'a Pool,
+        tickets: &'a Tickets,
+        spec: &'a Spec,
+        now: Instant,
+        cancel_first: Option<u64>,
+        calls: &'a Cell<usize>,
+    }
+
+    impl Room for ReopenOnSeek<'_> {
+        fn holds(&self, band: i32) -> bool {
+            self.pool.holds(band)
+        }
+        fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.arrives(part, pools, band)
+        }
+        fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+            self.pool.book(part, pools, band)
+        }
+        fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.candidate(part, pools, band)
+        }
+        fn turn_stands(&self, pools: u8, band: Option<i32>) -> bool {
+            self.pool.turn_stands(pools, band)
+        }
+        fn measure(&self, band: i32) -> Measure {
+            self.pool.measure(band)
+        }
+        fn unbook(&self, part: Part, pools: u8) {
+            self.pool.unbook(part, pools);
+        }
+        fn unbooking_closed(&self) -> bool {
+            self.pool.unbooking_closed()
+        }
+        fn unstaffed(&self) -> bool {
+            self.pool.unstaffed()
+        }
+        fn unlisted(&self) -> bool {
+            self.pool.unlisted()
+        }
+        fn number(&self) -> u64 {
+            self.pool.number()
+        }
+        fn waits(&self, any: bool) {
+            self.pool.waits(any);
+        }
+        fn terms(&self) -> Terms {
+            self.pool.terms()
+        }
+        fn entries(&self) -> &BandEntries {
+            self.pool.entries()
+        }
+        fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
+            self.pool.ended(band, end, waited);
+        }
+        fn put_out_checked(&self, _: Part, _: u8, _: (i32, bool), _: bool) -> PutOut {
+            let n = self.calls.get() + 1;
+            self.calls.set(n);
+            if n == 1 {
+                if let Some(cancel_id) = self.cancel_first {
+                    assert!(self.tickets.give_up(cancel_id, self.spec, self.now));
+                }
+                self.pool.free.set(1);
+                return PutOut::Reopened(-100);
+            }
+            PutOut::Evicted(-100)
+        }
+        fn sought(&self, band: i32) -> (bool, bool) {
+            self.pool.sought(band)
+        }
+        fn took_turn(&self, part: Part, pools: u8, band: i32, carried: Carried) {
+            self.pool.took_turn(part, pools, band, carried);
+        }
+        fn owing(&self) -> Option<&LoadLimits> {
+            self.pool.owing()
+        }
+    }
+
+    let entries = || {
+        BandEntries::of([
+            BandTerms {
+                bands: (-10, -1),
+                queue_timeout_ms: 30_000,
+                starvation_threshold_ms: 0,
+                queue_size: 8,
+                queue_order: QueueOrder::Fifo,
+                limit_percent: 100,
+            },
+            BandTerms {
+                bands: (-100, -11),
+                queue_timeout_ms: 30_000,
+                starvation_threshold_ms: 0,
+                queue_size: 8,
+                queue_order: QueueOrder::Fifo,
+                limit_percent: 100,
+            },
+        ])
+        .putting_out([
+            (true, QueuePreemptible::Never),
+            (false, QueuePreemptible::BeforeFirstByte),
+        ])
+    };
+
+    // Case 1: seeker t1 cancels concurrently during PutOut::Reopened; t2 wakes and t3 seeks.
+    let spec = full(entries());
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    spec.pool().unbooking.set(true);
+    let t1 = held(tickets.admit(&asked(-5, 1), spec.pool(), &spec, now));
+    let t2 = held(tickets.admit(&asked(-5, 2), spec.pool(), &spec, now));
+    let t3 = held(tickets.admit(&asked(-5, 3), spec.pool(), &spec, now));
+    spec.pool().unbooking.set(false);
+    let calls = Cell::new(0);
+    let hook = ReopenOnSeek {
+        pool: spec.pool(),
+        tickets: &tickets,
+        spec: &spec,
+        now,
+        cancel_first: Some(t1),
+        calls: &calls,
+    };
+    tickets.seek_deferred_on(t1, spec.number(), &hook, now);
+    assert_eq!(
+        stands(&tickets, t2),
+        Some(Wait::Now),
+        "PutOut::Reopened must wake next waiter t2 even when seeker t1 cancelled"
+    );
+    assert_eq!(
+        calls.get(),
+        2,
+        "promoted head t3 behind woken t2 must immediately seek a second victim"
+    );
+    assert_eq!(stands(&tickets, t3), None);
+
+    // Case 2: seeker t1 stays and wakes on PutOut::Reopened; t2 behind it is promoted and seeks.
+    let spec2 = full(entries());
+    let tickets2 = Tickets::default();
+    spec2.pool().unbooking.set(true);
+    let a1 = held(tickets2.admit(&asked(-5, 11), spec2.pool(), &spec2, now));
+    let a2 = held(tickets2.admit(&asked(-5, 12), spec2.pool(), &spec2, now));
+    spec2.pool().unbooking.set(false);
+    let calls2 = Cell::new(0);
+    let hook2 = ReopenOnSeek {
+        pool: spec2.pool(),
+        tickets: &tickets2,
+        spec: &spec2,
+        now,
+        cancel_first: None,
+        calls: &calls2,
+    };
+    tickets2.seek_deferred_on(a1, spec2.number(), &hook2, now);
+    assert_eq!(stands(&tickets2, a1), Some(Wait::Now));
+    assert_eq!(
+        calls2.get(),
+        2,
+        "promoted head a2 behind woken seeker a1 must seek a second victim"
+    );
+    assert_eq!(stands(&tickets2, a2), None);
+}

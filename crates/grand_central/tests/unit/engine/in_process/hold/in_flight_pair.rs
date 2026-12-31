@@ -293,8 +293,9 @@ async fn a_replicated_prefill_batch_guard_counts_every_replica_for_preemption() 
     let ahead = unsent.ahead(Arc::clone(&worker), None);
     let primary = unsent.sent(ahead);
     let replica = RequestEnd::kept_by_replica_of(&primary);
+    let _filler = WorkerLoadGuard::with_key(Arc::clone(&prefill), None);
     assert!(!RequestEnd::of(&replica).is_empty());
-    assert_eq!((read(engine), prefill.load()), (2.0, 2));
+    assert_eq!((read(engine), prefill.load()), (3.0, 3));
 
     let high = PlaceRequest {
         priority: -5,
@@ -314,11 +315,11 @@ async fn a_replicated_prefill_batch_guard_counts_every_replica_for_preemption() 
     let mut cx = Context::from_waker(&waker);
     assert!(turn.as_mut().poll(&mut cx).is_pending());
     drop(primary);
-    assert_eq!(prefill.load(), 1);
+    assert_eq!(prefill.load(), 2);
     assert!(turn.as_mut().poll(&mut cx).is_pending());
     assert!(!woke.0.load(Ordering::SeqCst));
     drop(replica);
-    assert_eq!(prefill.load(), 0);
+    assert_eq!(prefill.load(), 1);
     assert!(
         woke.0.load(Ordering::SeqCst),
         "dropping the last batch replica wakes the evicted turn"
@@ -329,7 +330,7 @@ async fn a_replicated_prefill_batch_guard_counts_every_replica_for_preemption() 
         ..high
     });
     assert!(placed.is_ok(), "high-priority pair places at its turn");
-    drop(pair.decode);
+    drop((pair.decode, _filler));
 }
 
 #[tokio::test]
