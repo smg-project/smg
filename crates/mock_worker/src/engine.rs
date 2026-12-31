@@ -19358,19 +19358,23 @@ mod tests {
         let mut batches = Vec::new();
         let mut received_at = Vec::new();
         let mut done_seqs = 0usize;
-        while let Some(batch) = pass_rx.recv().await {
-            received_at.push(resumed_at.elapsed());
-            let seqs: Vec<(u64, bool)> = batch
-                .events
-                .iter()
-                .map(|(seq, ev)| (*seq, matches!(ev, GenEvent::Done { .. })))
-                .collect();
-            done_seqs += seqs.iter().filter(|(_, d)| *d).count();
-            batches.push((seqs, batch.pass_load));
-            if done_seqs == 2 {
-                break;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(batch) = pass_rx.recv().await {
+                received_at.push(resumed_at.elapsed());
+                let seqs: Vec<(u64, bool)> = batch
+                    .events
+                    .iter()
+                    .map(|(seq, ev)| (*seq, matches!(ev, GenEvent::Done { .. })))
+                    .collect();
+                done_seqs += seqs.iter().filter(|(_, d)| *d).count();
+                batches.push((seqs, batch.pass_load));
+                if done_seqs == 2 {
+                    break;
+                }
             }
-        }
+        })
+        .await
+        .expect("all delayed pass batches must arrive within 10s");
         assert!(
             received_at[0] >= overhead,
             "pass 1 arrived at {:?}, before request overhead {overhead:?}",
@@ -19465,22 +19469,29 @@ mod tests {
             Engine::spawn_named_for_pass(p, "test-pass-load-reap-paused".into(), false);
 
         let lease_run = engine.submit_for_pass("run-p".into(), vec![1; 8], 4096, 1, &pass_rx);
-        let first = pass_rx.recv().await.expect("first pass");
+        let first = tokio::time::timeout(Duration::from_secs(10), pass_rx.recv())
+            .await
+            .expect("first pass must arrive within 10s")
+            .expect("first pass");
         assert!(matches!(
             first.events.as_slice(),
             [(1, GenEvent::Token { .. })]
         ));
 
         let lease_wait = engine.submit_for_pass("wait-p".into(), vec![2; 8], 4096, 2, &pass_rx);
-        while let Some(batch) = pass_rx.recv().await {
-            assert!(matches!(
-                batch.events.as_slice(),
-                [(1, GenEvent::Token { .. })]
-            ));
-            if batch.pass_load.num_waiting == 1 {
-                break;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(batch) = pass_rx.recv().await {
+                assert!(matches!(
+                    batch.events.as_slice(),
+                    [(1, GenEvent::Token { .. })]
+                ));
+                if batch.pass_load.num_waiting == 1 {
+                    break;
+                }
             }
-        }
+        })
+        .await
+        .expect("waiting request must appear in pass_load within 10s");
 
         engine.pause();
         fence(&engine).await;
@@ -19563,22 +19574,29 @@ mod tests {
             Engine::spawn_named_for_pass(p, "test-pass-load-reap-step".into(), false);
 
         let lease_run = engine.submit_for_pass("run-s".into(), vec![1; 8], 4096, 1, &pass_rx);
-        let first = pass_rx.recv().await.expect("first pass");
+        let first = tokio::time::timeout(Duration::from_secs(10), pass_rx.recv())
+            .await
+            .expect("first pass must arrive within 10s")
+            .expect("first pass");
         assert!(matches!(
             first.events.as_slice(),
             [(1, GenEvent::Token { .. })]
         ));
 
         let lease_wait = engine.submit_for_pass("wait-s".into(), vec![2; 8], 4096, 2, &pass_rx);
-        while let Some(batch) = pass_rx.recv().await {
-            assert!(matches!(
-                batch.events.as_slice(),
-                [(1, GenEvent::Token { .. })]
-            ));
-            if batch.pass_load.num_waiting == 1 {
-                break;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(batch) = pass_rx.recv().await {
+                assert!(matches!(
+                    batch.events.as_slice(),
+                    [(1, GenEvent::Token { .. })]
+                ));
+                if batch.pass_load.num_waiting == 1 {
+                    break;
+                }
             }
-        }
+        })
+        .await
+        .expect("waiting request must appear in pass_load within 10s");
 
         // Pause so both leases drop while `run-s` is in `running` and `wait-s` is in `waiting`,
         // then resume without `reap_closed` so `step_pass` must retire both itself.
@@ -19592,16 +19610,20 @@ mod tests {
         engine.resume();
 
         let mut done_load = None;
-        while let Some(batch) = pass_rx.recv().await {
-            if batch
-                .events
-                .iter()
-                .any(|(seq, ev)| *seq == 3 && matches!(ev, GenEvent::Done { .. }))
-            {
-                done_load = Some(batch.pass_load);
-                break;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(batch) = pass_rx.recv().await {
+                if batch
+                    .events
+                    .iter()
+                    .any(|(seq, ev)| *seq == 3 && matches!(ev, GenEvent::Done { .. }))
+                {
+                    done_load = Some(batch.pass_load);
+                    break;
+                }
             }
-        }
+        })
+        .await
+        .expect("survivor must finish within 10s after dropped leases retire");
         let elapsed = t0.elapsed();
         assert!(
             elapsed < Duration::from_secs(1),

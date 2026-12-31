@@ -2500,14 +2500,18 @@ async fn tokenspeed_realistic_request_overhead_delivers_monotonic_per_pass_load(
     let (p, a) =
         TokenSpeedProtocol::encode_add(&ts_request("oh-1", (1..=14).collect(), Some(4)), &layout)
             .expect("encode oh-1");
-    send_message(
-        &mut transport.input_send,
-        &eid,
-        TokenSpeedProtocol::add_frame(),
-        Bytes::from(p),
-        a,
+    timeout(
+        TIMEOUT,
+        send_message(
+            &mut transport.input_send,
+            &eid,
+            TokenSpeedProtocol::add_frame(),
+            Bytes::from(p),
+            a,
+        ),
     )
     .await
+    .expect("send oh-1 timeout")
     .expect("send oh-1");
 
     let mut pages = Vec::new();

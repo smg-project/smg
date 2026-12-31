@@ -1417,17 +1417,22 @@ mod tests {
                 protocol::{tokenspeed::TokenSpeedProtocol, EngineProtocol},
                 transport::send_message,
             };
+            use tokio::time::timeout;
             let (p, a) =
                 TokenSpeedProtocol::encode_add(&ts_test_req(rid, ids, max_new), &self.layout)
                     .expect("encode add");
-            send_message(
-                &mut self.t.input_send,
-                &self.eid,
-                TokenSpeedProtocol::add_frame(),
-                Bytes::from(p),
-                a,
+            timeout(
+                WIRE_BOUND,
+                send_message(
+                    &mut self.t.input_send,
+                    &self.eid,
+                    TokenSpeedProtocol::add_frame(),
+                    Bytes::from(p),
+                    a,
+                ),
             )
             .await
+            .expect("send add timeout")
             .expect("send add");
         }
 
@@ -1436,15 +1441,20 @@ mod tests {
                 protocol::{tokenspeed::TokenSpeedProtocol, EngineProtocol},
                 transport::send_message,
             };
+            use tokio::time::timeout;
             let p = TokenSpeedProtocol::encode_abort(rid).expect("encode abort");
-            send_message(
-                &mut self.t.input_send,
-                &self.eid,
-                TokenSpeedProtocol::abort_frame(),
-                Bytes::from(p),
-                Vec::new(),
+            timeout(
+                WIRE_BOUND,
+                send_message(
+                    &mut self.t.input_send,
+                    &self.eid,
+                    TokenSpeedProtocol::abort_frame(),
+                    Bytes::from(p),
+                    Vec::new(),
+                ),
             )
             .await
+            .expect("send abort timeout")
             .expect("send abort");
         }
 
@@ -1638,12 +1648,18 @@ mod tests {
         r.engine.resume();
 
         let mut rows_b = Vec::new();
-        while rows_b.len() < 2 {
-            let (rows, tail) = r.recv_raw_batch().await;
-            if let Some((_, toks, comp, reason)) = rows.into_iter().find(|(id, ..)| id == "ab-b") {
-                rows_b.push((toks, comp, reason, tail));
+        tokio::time::timeout(WIRE_BOUND, async {
+            while rows_b.len() < 2 {
+                let (rows, tail) = r.recv_raw_batch().await;
+                if let Some((_, toks, comp, reason)) =
+                    rows.into_iter().find(|(id, ..)| id == "ab-b")
+                {
+                    rows_b.push((toks, comp, reason, tail));
+                }
             }
-        }
+        })
+        .await
+        .expect("ab-b must produce two rows within WIRE_BOUND");
         assert_eq!(
             rows_b,
             vec![
@@ -1660,18 +1676,22 @@ mod tests {
         r.engine.resume();
 
         let mut rows_c = Vec::new();
-        while rows_c.len() < 2 {
-            let (rows, tail) = r.recv_raw_batch().await;
-            for (rid, toks, comp, reason) in rows {
-                assert_ne!(
-                    reason, "abort",
-                    "client Abort on TokenSpeed must emit no abort row (got rid={rid})"
-                );
-                if rid == "ab-c" {
-                    rows_c.push((toks, comp, reason, tail));
+        tokio::time::timeout(WIRE_BOUND, async {
+            while rows_c.len() < 2 {
+                let (rows, tail) = r.recv_raw_batch().await;
+                for (rid, toks, comp, reason) in rows {
+                    assert_ne!(
+                        reason, "abort",
+                        "client Abort on TokenSpeed must emit no abort row (got rid={rid})"
+                    );
+                    if rid == "ab-c" {
+                        rows_c.push((toks, comp, reason, tail));
+                    }
                 }
             }
-        }
+        })
+        .await
+        .expect("ab-c must produce two rows within WIRE_BOUND");
         assert_eq!(
             rows_c,
             vec![
@@ -2068,16 +2088,20 @@ mod tests {
             .send(encode_add_frames("idle-late", vec![10, 20, 30, 40, 50], 2))
             .expect("queue add");
 
-        serve_connected(
-            cfg,
-            idx,
-            &name,
-            TestInput(in_rx),
-            TestOutput::new(out_tx),
-            die_rx,
-            pin!(std::future::ready(())),
+        tokio::time::timeout(
+            WIRE_BOUND,
+            serve_connected(
+                cfg,
+                idx,
+                &name,
+                TestInput(in_rx),
+                TestOutput::new(out_tx),
+                die_rx,
+                pin!(std::future::ready(())),
+            ),
         )
-        .await;
+        .await
+        .expect("stopped idle rank must exit within WIRE_BOUND");
         drop(in_tx);
 
         let mut msgs = Vec::new();
@@ -2139,18 +2163,22 @@ mod tests {
             }
         });
 
-        serve_connected(
-            cfg,
-            idx,
-            &name,
-            TestInput(in_rx),
-            output,
-            die_rx,
-            pin!(async move {
-                let _ = stop_rx.await;
-            }),
+        tokio::time::timeout(
+            WIRE_BOUND,
+            serve_connected(
+                cfg,
+                idx,
+                &name,
+                TestInput(in_rx),
+                output,
+                die_rx,
+                pin!(async move {
+                    let _ = stop_rx.await;
+                }),
+            ),
         )
-        .await;
+        .await
+        .expect("stopped rank must finish last live request and exit within WIRE_BOUND");
         drop(in_tx);
 
         let layout = SlimOutputLayout::default();
@@ -2207,29 +2235,33 @@ mod tests {
         let shutdown = pin!(std::future::pending::<()>());
 
         let kill_name = name.clone();
-        tokio::join!(
-            serve_connected(
-                cfg,
-                idx,
-                &name,
-                TestInput(in_rx),
-                TestOutput::new(out_tx),
-                die_rx,
-                shutdown,
-            ),
-            async move {
-                loop {
-                    if let Some(engine) = crate::engine::oracle_only_engines()
-                        .into_iter()
-                        .find(|e| e.name() == kill_name)
-                    {
-                        engine.stop_for_test();
-                        break;
+        tokio::time::timeout(WIRE_BOUND, async {
+            tokio::join!(
+                serve_connected(
+                    cfg,
+                    idx,
+                    &name,
+                    TestInput(in_rx),
+                    TestOutput::new(out_tx),
+                    die_rx,
+                    shutdown,
+                ),
+                async move {
+                    loop {
+                        if let Some(engine) = crate::engine::oracle_only_engines()
+                            .into_iter()
+                            .find(|e| e.name() == kill_name)
+                        {
+                            engine.stop_for_test();
+                            break;
+                        }
+                        tokio::task::yield_now().await;
                     }
-                    tokio::task::yield_now().await;
                 }
-            }
-        );
+            );
+        })
+        .await
+        .expect("idle rank must exit on premature engine EOF within WIRE_BOUND");
 
         let mut msgs = Vec::new();
         while let Some(frames) = out_rx.recv().await {
@@ -2272,16 +2304,20 @@ mod tests {
             assert!(!engine.reset_prefix_cache(false).await);
         });
 
-        serve_connected(
-            cfg,
-            idx,
-            &name,
-            TestInput(in_rx),
-            TestOutput::new(out_tx),
-            die_rx,
-            shutdown,
+        tokio::time::timeout(
+            WIRE_BOUND,
+            serve_connected(
+                cfg,
+                idx,
+                &name,
+                TestInput(in_rx),
+                TestOutput::new(out_tx),
+                die_rx,
+                shutdown,
+            ),
         )
-        .await;
+        .await
+        .expect("stopped drained rank must exit on premature engine EOF within WIRE_BOUND");
 
         let mut msgs = Vec::new();
         while let Some(frames) = out_rx.recv().await {
