@@ -445,7 +445,8 @@ impl<H: TreeHost> LentTrees<H> {
     }
 
     /// Hands `each` each sent prompt since the last call, hashed on this thread, and returns
-    /// how many full end logs left out.
+    /// how many full end logs left out. Every log is taken before the first `each`, so `each`
+    /// may follow, retire or send, and a prompt it sends goes out at the next call.
     pub fn take_sent(&self, mut each: impl FnMut(&str, u64, &TenantId)) -> u64 {
         let unnamed = self.host.unnamed_key();
         let stores: Vec<_> = {
@@ -478,9 +479,9 @@ impl<H: TreeHost> LentTrees<H> {
                 }
             }
         }
-        for (key, ends) in &drained {
+        for (key, ends) in drained {
             for (h, w) in ends {
-                each(key, *h, w);
+                each(&key, h, &w);
             }
         }
         out
