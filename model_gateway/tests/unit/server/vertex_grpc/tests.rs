@@ -6,7 +6,10 @@ use std::{
     task::Context,
 };
 
-use axum::Json;
+use axum::{
+    routing::{get, post},
+    Json,
+};
 use chrono::{DateTime, Utc};
 use http::{uri::PathAndQuery, HeaderName};
 use openai_protocol::model_card::ModelCard;
@@ -60,9 +63,17 @@ async fn answer(
     client: &mut Grpc<Router>,
     call: Call<ChatCompletionsRequest>,
 ) -> (HeaderMap, Vec<HttpBody>, Status) {
+    answer_at(client, call, METHOD).await
+}
+
+async fn answer_at(
+    client: &mut Grpc<Router>,
+    call: Call<ChatCompletionsRequest>,
+    method: &'static str,
+) -> (HeaderMap, Vec<HttpBody>, Status) {
     client.ready().await.expect("the app is ready");
     let codec = ProstCodec::<_, HttpBody>::default();
-    let path = PathAndQuery::from_static(METHOD);
+    let path = PathAndQuery::from_static(method);
     let response = match client.server_streaming(call, path, codec).await {
         Ok(response) => response,
         Err(status) => return (HeaderMap::new(), Vec::new(), status),
@@ -740,5 +751,67 @@ async fn only_the_chat_method_is_served_and_only_over_grpc() {
     for other in ["application/json", "application/grpc-web+proto"] {
         let Ok(response) = ask(METHOD.to_owned(), other).await;
         assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+}
+
+#[tokio::test]
+async fn every_version_of_the_service_serves_the_method() {
+    let v1 = "/google.cloud.aiplatform.v1.PredictionService/ChatCompletions";
+    for method in [METHOD, v1] {
+        let mut client = client(post(|| async { Json(json!({"id": "chatcmpl-1"})) }), &[]);
+        let (_, messages, status) = answer_at(&mut client, chat("{}"), method).await;
+        assert_eq!(status.code(), Code::Ok, "{method}: {status:?}");
+        assert_eq!(messages.len(), 1, "{method}");
+        assert_eq!(&messages[0].data[..], br#"{"id":"chatcmpl-1"}"#, "{method}");
+    }
+}
+
+#[tokio::test]
+async fn a_path_that_names_no_service_of_the_api_is_answered_by_the_app() {
+    let fallback = |request: Request| async move {
+        let matched = request.extensions().get::<MatchedPath>();
+        let matched = matched.map(|path| path.as_str().to_owned());
+        (StatusCode::NOT_FOUND, format!("{matched:?}"))
+    };
+    let app = Router::new()
+        .route("/v1/models", get(|| async { "models" }))
+        .fallback(fallback);
+    let mounted = mount(app.clone(), Arc::new(WorkerRegistry::new()), LIMIT);
+    for (method, path) in [
+        (Method::POST, "/foo/bar"),
+        (
+            Method::POST,
+            "/google.cloud.aiplatform.v1.Other/ChatCompletions",
+        ),
+        (
+            Method::POST,
+            "/google.cloud.aiplatform..PredictionService/ChatCompletions",
+        ),
+        (
+            Method::POST,
+            "/google.cloud.aiplatform.V1.PredictionService/ChatCompletions",
+        ),
+        (
+            Method::GET,
+            "/google.cloud.aiplatform.v1.PredictionService/ChatCompletions",
+        ),
+        (Method::POST, "/v1/models"),
+        (Method::GET, "/v1/models"),
+    ] {
+        let ask = || {
+            let request = http::Request::builder().method(method.clone()).uri(path);
+            let request = request.header(header::CONTENT_TYPE, GRPC);
+            request.body(Body::empty()).expect("a request")
+        };
+        let Ok(alone) = app.clone().oneshot(ask()).await;
+        let Ok(behind) = mounted.clone().oneshot(ask()).await;
+        assert_eq!(behind.status(), alone.status(), "{method} {path}");
+        let body = |response: Response| to_bytes(response.into_body(), LIMIT);
+        let (behind, alone) = (body(behind).await, body(alone).await);
+        assert_eq!(
+            behind.expect("a body"),
+            alone.expect("a body"),
+            "{method} {path}"
+        );
     }
 }
