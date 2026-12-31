@@ -2312,6 +2312,64 @@ fn remote_non_main_stores_do_not_suppress_local_removals() {
 }
 
 #[test]
+fn rejected_truncated_window_cannot_backfill_an_advertised_size() {
+    let initial = with(
+        window(&[1], None, &[1, 2, 3, 4]),
+        "kv_cache_spec_sliding_window",
+        json!(0),
+    );
+    let (batches, normalizer) = normalize_all(vec![
+        one(vec![initial]),
+        one(vec![kindless_window_root(2), truncated_window(99)]),
+        one(vec![kindless_window_root(5)]),
+    ]);
+    assert_eq!(normalizer.counts().dropped(DropReason::WideToken), 1);
+    assert_eq!(normalizer.ranks[&0].advertised_specs[&1].1, Some(0));
+    for batch in &batches {
+        assert_eq!(batch.events.len(), 1);
+        assert_eq!(
+            stored(&batch.events[0]).kv_cache_spec_sliding_window,
+            Some(0)
+        );
+    }
+}
+
+fn kindless_window_root(hash: i64) -> Value {
+    let root = with(store(&[hash], None, &[1, 2, 3, 4]), "group_idx", json!(1));
+    with(root, "kv_cache_spec_kind", Value::Null)
+}
+
+fn truncated_window(parent: i64) -> Value {
+    with(
+        window(&[3, 4], Some(parent), &[]),
+        "token_ids",
+        json!([1, 2, 3, 4, 1_u64 << 61, 6, 7, 8]),
+    )
+}
+
+#[test]
+fn truncated_window_classifies_earlier_parents_but_only_advertises_after_acceptance() {
+    for (parent, expected) in [(99, None), (2, Some(128))] {
+        let (batches, normalizer) = normalize_all(vec![
+            one(vec![kindless_window_root(2), truncated_window(parent)]),
+            one(vec![kindless_window_root(5)]),
+        ]);
+        let first = stored(&batches[0].events[0]);
+        assert_eq!(first.kv_cache_spec_kind.as_deref(), Some("sliding_window"));
+        assert_eq!(first.kv_cache_spec_sliding_window, None);
+        assert_eq!(
+            normalizer.counts().dropped(DropReason::WideToken),
+            u64::from(parent != 2)
+        );
+        assert_eq!(normalizer.ranks[&0].advertised_specs[&1].1, expected);
+        assert_eq!(
+            stored(&batches[1].events[0]).kv_cache_spec_sliding_window,
+            expected
+        );
+    }
+}
+
+#[test]
 fn later_kinded_window_store_in_batch_propagates_kind_to_earlier_kindless_parent() {
     use crate::kv_state::LiveState;
 

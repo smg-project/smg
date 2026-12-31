@@ -2036,12 +2036,17 @@ impl Normalizer {
             let main_seen = state.main_seen();
             let mut backfilled: FxHashSet<u32> = FxHashSet::default();
             for event in batch.events.iter_mut().rev() {
-                let (WireEvent::BlockStored(s) | WireEvent::Truncated(s)) = event else {
-                    continue;
+                let (s, truncated) = match event {
+                    WireEvent::BlockStored(s) => (s, false),
+                    WireEvent::Truncated(s) => (s, true),
+                    _ => continue,
                 };
                 let Some(g) = s.tail.group_idx.filter(|&g| g != u32::MAX) else {
                     continue;
                 };
+                // Earlier kindless parents need the group kind, but a window-only child
+                // cannot supply its size until its parent is live at the time of the store.
+                let defer_window = truncated && !main_seen && s.parent_block_hash.is_some();
                 if state.suppressed_groups.contains(&g) {
                     if let Some((kind, win)) = valid_non_main_store(&mut self.seen, s, main_seen) {
                         let prev = prefer_positive_window(
@@ -2061,7 +2066,12 @@ impl Normalizer {
                         {
                             s.tail.kv_cache_spec_sliding_window = prefer_positive_window(win, prev);
                         }
-                        kinds.insert(g, (kind, prefer_positive_window(win, prev)));
+                        let window = if defer_window {
+                            prev
+                        } else {
+                            prefer_positive_window(win, prev)
+                        };
+                        kinds.insert(g, (kind, window));
                     } else if s.tail.kv_cache_spec_kind.is_none() {
                         if let Some((kind, win)) = kinds.get(&g) {
                             s.tail.kv_cache_spec_kind = Some(kind.clone());
@@ -2069,7 +2079,8 @@ impl Normalizer {
                                 prefer_positive_window(*win, s.tail.kv_cache_spec_sliding_window);
                         }
                     }
-                } else if state.groups.get(&g) == Some(&false)
+                } else if !defer_window
+                    && state.groups.get(&g) == Some(&false)
                     && s.tail
                         .kv_cache_spec_sliding_window
                         .is_some_and(|size| size > 0)
