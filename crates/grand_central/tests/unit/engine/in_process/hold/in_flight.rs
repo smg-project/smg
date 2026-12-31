@@ -12909,7 +12909,6 @@ async fn unobservable_stale_clear_in_full_preempting_room_wakes_deferred_evictio
     else {
         panic!("high-priority arrival must queue behind stale-closed latch");
     };
-    engine.tickets.sought(high_id, &*room, -5, Instant::now());
     assert!(
         vic_wait.as_mut().poll(&mut noop_cx).is_pending(),
         "deferred eviction must wait while stale hold is active"
@@ -12991,9 +12990,6 @@ async fn unobservable_stale_clear_in_full_preempting_room_wakes_deferred_evictio
     else {
         panic!("second high-priority arrival must queue behind deferred-unbook hold");
     };
-    engine2
-        .tickets
-        .sought(high2_id, &*room2, -5, Instant::now());
     assert!(vic2_wait.as_mut().poll(&mut noop_cx).is_pending());
 
     // Intervening low-priority arrival clears the ordinary deferred hold quietly (no reported()),
@@ -13022,4 +13018,188 @@ async fn unobservable_stale_clear_in_full_preempting_room_wakes_deferred_evictio
     );
     engine2.give_up(t_low3, ReleaseReason::ClientGone);
     engine2.give_up(t_put_back2, ReleaseReason::ClientGone);
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn unobservable_overflow_wake_recovers_deferred_eviction_cleared_before_stale_snapshot() {
+    use std::sync::atomic::AtomicU64;
+
+    use smg_worker::test_support::without_runtime_state;
+
+    use crate::{
+        engine::{
+            framework::admission::Part,
+            in_process::tickets::{Admitted as TicketAdmitted, Asked},
+        },
+        store::GatewayId,
+        tracking::lease::LeaseId,
+    };
+
+    const OVERFLOW_MODELS: usize = 66;
+    let anchor = "overflow-anchor";
+    let w_anchor = without_runtime_state(ready_worker("http://127.0.0.1:9971", anchor));
+    let members_anchor = PublishedList::new(Arc::from([Arc::clone(&w_anchor)]));
+    let spec = putting_out(random_spec(
+        1,
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }] }),
+        2,
+    ));
+    let engine = counting_hosted(&spec);
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    let place_model = |model: &str,
+                       members: &PublishedList,
+                       priority: i32,
+                       ticket: Option<Ticket>|
+     -> Result<(), Unplaced> {
+        engine
+            .place(&PlaceRequest {
+                priority,
+                attempt: 0,
+                ticket,
+                ..PlaceRequest::of(model, WorkerLists::Single(members.lent()))
+            })
+            .map(drop)
+    };
+    place_model(anchor, &members_anchor, -100, None).expect("staffs anchor");
+
+    let mut entries = Vec::with_capacity(OVERFLOW_MODELS);
+    for idx in 0..OVERFLOW_MODELS {
+        let model: &'static str = Box::leak(format!("overflow-evict-{idx}").into_boxed_str());
+        let url = format!("http://127.0.0.1:{}", 10300 + idx);
+        let w = without_runtime_state(ready_worker(&url, model));
+        let members = PublishedList::new(Arc::from([Arc::clone(&w)]));
+        place_model(model, &members, -100, None).expect("staffs overflow model");
+        entries.push((model, w, members));
+    }
+
+    // Place a listed low-priority victim on the last overflow model (1/2).
+    let (target_model, target_w, target_members) = entries.last().expect("target entry");
+    let (vic_res, vic_preempted) = engine.preemptible(|| {
+        engine.place(&PlaceRequest {
+            priority: -100,
+            attempt: 0,
+            ticket: None,
+            ..PlaceRequest::of(target_model, WorkerLists::Single(target_members.lent()))
+        })
+    });
+    let vic_p = vic_res.expect("victim places on target at 0/2 -> 1/2");
+    let vic_guard = placed_guard(vic_p);
+    let vic_preempted = vic_preempted.expect("victim is listed for preemption");
+    let mut vic_wait = pin!(vic_preempted.preempted());
+    assert!(vic_wait.as_mut().poll(&mut noop_cx).is_pending());
+
+    // Grant one turn on each of the 66 models while target's victim remains listed at 1/2.
+    let mut turns = Vec::with_capacity(OVERFLOW_MODELS);
+    for (idx, (model, w, members)) in entries.iter().enumerate() {
+        let g1 = Placed::from(Arc::clone(w)).guard(None);
+        let g2 = (idx + 1 < OVERFLOW_MODELS).then(|| Placed::from(Arc::clone(w)).guard(None));
+        let Err(Unplaced::Held(t)) = place_model(model, members, -100, None) else {
+            panic!("overflow turn ticket must queue at 2/2");
+        };
+        drop((g1, g2));
+        engine.sweep(Instant::now());
+        let mut turn = pin!(engine.turn(t));
+        assert_eq!(turn.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
+        turns.push(t);
+    }
+
+    // Fill shared queue_size=2 with two anchor waiters so all 66 returning turns shed Full and
+    // overflow stale_rooms (>64 -> stale_all = true).
+    let ga1 = Placed::from(Arc::clone(&w_anchor)).guard(None);
+    let ga2 = Placed::from(Arc::clone(&w_anchor)).guard(None);
+    let Err(Unplaced::Held(t_anchor1)) = place_model(anchor, &members_anchor, -100, None) else {
+        panic!("t_anchor1 must queue");
+    };
+    let Err(Unplaced::Held(t_anchor2)) = place_model(anchor, &members_anchor, -100, None) else {
+        panic!("t_anchor2 must queue to fill queue_size=2");
+    };
+    let mut late_guards = Vec::with_capacity(OVERFLOW_MODELS * 2);
+    for (idx, ((model, w, members), t)) in entries.iter().zip(turns).enumerate() {
+        late_guards.push(Placed::from(Arc::clone(w)).guard(None));
+        if idx + 1 < OVERFLOW_MODELS {
+            late_guards.push(Placed::from(Arc::clone(w)).guard(None));
+        }
+        let Err(Unplaced::Shed { .. }) = place_model(model, members, -100, Some(t)) else {
+            panic!("overflow turn return must shed Full and defer stale refresh");
+        };
+    }
+
+    // Free one queue slot while keeping t_anchor1 waiting so wake_all refreshes anchor first
+    // before refresh_stale_unobservable snapshots kept.known.
+    engine.give_up(t_anchor2, ReleaseReason::ClientGone);
+
+    let doc = engine.in_force();
+    let admitted = doc.spec.engine().admitted().expect("admitted exists");
+    let target_room = Rooms::room(&*doc, "batch", target_model, FIRST).expect("target room");
+    assert!(!target_room.open() && target_room.unbooking_closed());
+
+    // During anchor's unlocked refresh (strictly before refresh_stale_unobservable snapshots
+    // kept.known), a high-priority arrival enters Seek::Deferred on target_model and a second
+    // arrival clears target_room's ordinary stale mark while target remains full (2/2).
+    let high_id = Arc::new(AtomicU64::new(0));
+    let high_id_cb = Arc::clone(&high_id);
+    let cleared_quietly = Arc::new(AtomicBool::new(false));
+    let cleared_quietly_cb = Arc::clone(&cleared_quietly);
+    let target_room_hook = Arc::clone(&target_room);
+    let target_model_cb = *target_model;
+    at_the_unobservable_recheck(move |_| {
+        let doc = engine.in_force();
+        let ask_high = Asked {
+            admission: "batch",
+            model: target_model_cb,
+            band: -5,
+            part: Part::default(),
+            pools: FIRST,
+            seed: 88,
+            tenant: 0,
+            ticket: None,
+            wait_left: None,
+            minted_under: LeaseId::OWN,
+            holds: true,
+            gateway: GatewayId::LOCAL,
+            held_tokens: 0,
+        };
+        if let TicketAdmitted::Held { id, .. } =
+            engine
+                .tickets
+                .admit(&ask_high, &*target_room_hook, &*doc, Instant::now())
+        {
+            high_id_cb.store(id, Ordering::SeqCst);
+        }
+        let adm = doc.spec.engine().admitted().expect("admitted exists");
+        let reopened = adm.recheck_unobservable_in_flight(&target_room_hook);
+        cleared_quietly_cb.store(
+            !reopened && !target_room_hook.unbooking_closed(),
+            Ordering::SeqCst,
+        );
+    });
+
+    engine.wake_tickets(Instant::now());
+
+    let id = high_id.load(Ordering::SeqCst);
+    assert_ne!(
+        id, 0,
+        "high-priority arrival must queue during overflow unlock"
+    );
+    assert!(
+        cleared_quietly.load(Ordering::SeqCst),
+        "target room ordinary stale mark must clear quietly before refresh_stale_unobservable runs"
+    );
+    assert!(!admitted.takes_owed());
+    let Poll::Ready(Unplaced::Held(t_put_back)) = vic_wait.as_mut().poll(&mut noop_cx) else {
+        panic!("stale_all overflow relock must recover newly deferred eviction cleared before snapshot");
+    };
+
+    drop((vic_guard, ga1, ga2, late_guards));
+    engine.give_up(t_anchor1, ReleaseReason::ClientGone);
+    engine.give_up(
+        Ticket {
+            id,
+            max_wait_micros: 60_000_000,
+        },
+        ReleaseReason::ClientGone,
+    );
+    engine.give_up(t_put_back, ReleaseReason::ClientGone);
+    let _ = target_w;
+    drop(entries);
 }

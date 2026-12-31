@@ -2564,32 +2564,38 @@ impl File {
             }
         }
         if !to_refresh.is_empty() || stale_all {
+            let mut scheduled = FxHashSet::default();
             let mut extra_seen = FxHashSet::default();
             locked.unlocked(|| {
-                let mut seen = FxHashSet::default();
                 for (_, _, r) in &to_refresh {
-                    if seen.insert(r.number()) {
+                    if scheduled.insert(r.number()) {
                         rooms.refresh_unobservable(r);
                     }
                 }
                 if stale_all {
-                    rooms.refresh_stale_unobservable(&mut seen);
-                    for (_, _, r) in &to_refresh {
-                        seen.remove(&r.number());
+                    extra_seen.clone_from(&scheduled);
+                    rooms.refresh_stale_unobservable(&mut extra_seen);
+                    for num in &scheduled {
+                        extra_seen.remove(num);
                     }
-                    extra_seen = seen;
                 }
             });
             if rooms.number() != locked.under {
                 return Vec::new();
             }
-            if !extra_seen.is_empty() {
+            if stale_all {
                 locked.each_order((rooms, None), |tickets, _, (order, _), room| {
-                    let head = order.first().and_then(|(_, id)| tickets.get(id));
-                    if let Some((room, t)) =
-                        room.filter(|r| extra_seen.remove(&r.number())).zip(head)
-                    {
-                        to_refresh.push((Arc::clone(&t.admission), Arc::clone(&t.model), room));
+                    let Some(room) = room else { return };
+                    if extra_seen.remove(&room.number()) {
+                        if let Some(t) = order.first().and_then(|(_, id)| tickets.get(id)) {
+                            to_refresh.push((Arc::clone(&t.admission), Arc::clone(&t.model), room));
+                        }
+                    } else if !scheduled.contains(&room.number()) {
+                        if let Some(id) =
+                            Self::deferred_from_order(tickets, order, &room, under, now)
+                        {
+                            deferred.push(DeferredSeek(id, under, room));
+                        }
                     }
                 });
             }
