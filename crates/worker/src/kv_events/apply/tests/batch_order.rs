@@ -475,6 +475,25 @@ fn rejected_tokenless_kindless_store_does_not_raise_block_of_record() {
     assert_eq!(wb.counters.sub_block_stores, 0);
     assert_eq!(wb.block_of_record(), Some(4));
     assert!(wb.blocks.contains_key(SequenceHash(9)));
+
+    // Non-redirected wide tokenless main-attention store must not raise block_of_record either
+    // (guards apply_stored ordering even without apply_promoted_segment's record save/restore).
+    let idx2 = KvIndex::chain();
+    let w2 = idx2.intern_worker("http://w2:8000").unwrap();
+    let mut wb2 = WorkerIndexState::default();
+    apply_events(
+        &[
+            with_width(group_store(0, Some("full_attention"), None, &[8]), 8),
+            with_width(main_store_in(0, 9, &SECOND), 4),
+        ],
+        w2,
+        &idx2,
+        &mut wb2,
+    );
+    assert_eq!(wb2.counters.tokenless_stores, 1);
+    assert_eq!(wb2.counters.sub_block_stores, 0);
+    assert_eq!(wb2.block_of_record(), Some(4));
+    assert!(wb2.blocks.contains_key(SequenceHash(9)));
 }
 
 #[test]
@@ -1093,62 +1112,53 @@ fn redirected_copies_prune_empty_entries_on_promotion_clamp_and_removal() {
     let mut copies: RedirectedCopies = HashMap::new();
     let h1 = SequenceHash(10);
     let h2 = SequenceHash(20);
-    *copies
-        .entry(h1)
-        .or_default()
-        .entry(1)
-        .or_default()
-        .on(IndexedTier::Device) = 2;
-    *copies
-        .entry(h1)
-        .or_default()
-        .entry(1)
-        .or_default()
-        .on(IndexedTier::Host) = 1;
-    *copies
-        .entry(h1)
-        .or_default()
-        .entry(2)
-        .or_default()
-        .on(IndexedTier::Device) = 1;
-    *copies
-        .entry(h2)
-        .or_default()
-        .entry(1)
-        .or_default()
-        .on(IndexedTier::Device) = 1;
+    let h3 = SequenceHash(30);
+    let e1 = copies.entry(h1).or_default();
+    e1.budget = Copies { device: 3, host: 1 };
+    e1.groups.insert(1, Copies { device: 2, host: 1 });
+    e1.groups.insert(2, Copies { device: 1, host: 0 });
+    let e2 = copies.entry(h2).or_default();
+    e2.budget = Copies { device: 1, host: 0 };
+    e2.groups.insert(1, Copies { device: 1, host: 0 });
 
-    // take_redirected decrements without dropping while another copy/tier remains, then prunes.
+    // take_redirected decrements both group and shared budget without dropping while another
+    // copy/tier remains, then prunes zeroed inner and outer entries.
     assert!(take_redirected(&mut copies, 10, 1, IndexedTier::Device));
     assert!(take_redirected(&mut copies, 10, 1, IndexedTier::Device));
     assert!(!take_redirected(&mut copies, 10, 1, IndexedTier::Device));
-    assert!(copies[&h1].contains_key(&1), "Host copy still alive");
+    assert!(copies[&h1].groups.contains_key(&1), "Host copy still alive");
     assert!(take_redirected(&mut copies, 10, 1, IndexedTier::Host));
-    assert!(!copies[&h1].contains_key(&1), "zeroed inner entry pruned");
-    assert!(copies[&h1].contains_key(&2), "other group untouched");
+    assert!(
+        !copies[&h1].groups.contains_key(&1),
+        "zeroed inner entry pruned"
+    );
+    assert!(copies[&h1].groups.contains_key(&2), "other group untouched");
     assert!(take_redirected(&mut copies, 10, 2, IndexedTier::Device));
     assert!(!copies.contains_key(&h1), "empty outer map pruned");
 
-    // drop_redirected_group removes the group and prunes empty outer entries.
-    assert!(!copies.is_empty());
-    drop_redirected_group(&mut copies, 2);
-    assert!(copies.contains_key(&h2));
+    // drop_redirected_group removes the group, subtracts its budget per tier, clamps survivors,
+    // leaves untouched hashes intact, and prunes empty entries.
+    let e3 = copies.entry(h3).or_default();
+    e3.budget = Copies { device: 1, host: 1 };
+    e3.groups.insert(1, Copies { device: 1, host: 0 });
+    e3.groups.insert(2, Copies { device: 1, host: 1 });
+    let h4 = SequenceHash(40);
+    let e4 = copies.entry(h4).or_default();
+    e4.budget = Copies { device: 1, host: 0 };
+    e4.groups.insert(2, Copies { device: 1, host: 0 });
     drop_redirected_group(&mut copies, 1);
+    assert!(!copies.contains_key(&h2), "sole group 1 pruned");
+    assert!(copies.contains_key(&h3), "group 2 Host copy survives");
+    assert!(copies.contains_key(&h4), "untouched hash survives");
+    assert_eq!(copies[&h3].budget, Copies { device: 0, host: 1 });
+    assert_eq!(copies[&h3].groups[&2], Copies { device: 0, host: 1 });
+    drop_redirected_group(&mut copies, 2);
     assert!(copies.is_empty());
 
     // clamp_redirected retains entries with live copies on another tier and prunes zeroed ones.
-    *copies
-        .entry(h1)
-        .or_default()
-        .entry(1)
-        .or_default()
-        .on(IndexedTier::Device) = 2;
-    *copies
-        .entry(h1)
-        .or_default()
-        .entry(1)
-        .or_default()
-        .on(IndexedTier::Host) = 1;
+    let e1 = copies.entry(h1).or_default();
+    e1.budget = Copies { device: 2, host: 1 };
+    e1.groups.insert(1, Copies { device: 2, host: 1 });
     let empty_wb: WorkerIndexState<<KvIndex as BlockIndex>::Held> = WorkerIndexState::default();
     clamp_redirected(&mut copies, &[10], IndexedTier::Device, &empty_wb);
     assert!(copies.contains_key(&h1), "Host copy keeps entry alive");
@@ -1331,4 +1341,432 @@ fn wider_redirected_kindless_store_does_not_block_narrower_promotion() {
     assert!(!wb_sub.blocks.contains_key(SequenceHash(95)));
     assert!(wb_sub.blocks.contains_key(SequenceHash(96)));
     assert_eq!(wb_sub.block_of_record(), Some(4));
+}
+
+#[test]
+fn rejected_first_main_store_leaves_window_only_worker_intact() {
+    let empty_main = |group: Option<u32>, kind: Option<&str>| {
+        store_event(KvBlocksStored {
+            blocks: Vec::new(),
+            group_idx: group,
+            kv_cache_spec_kind: kind.map(str::to_string),
+            ..Default::default()
+        })
+    };
+    let nameless_store = |hash: i64, tokens: &[u32]| {
+        let mut s = stored_event(hash, tokens);
+        s.group_idx = None;
+        s.kv_cache_spec_kind = None;
+        store_event(s)
+    };
+    let rejected_cases = [
+        ("empty_main", empty_main(Some(1), Some("full_attention"))),
+        (
+            "tokenless_main",
+            group_store(1, Some("full_attention"), None, &[99]),
+        ),
+        (
+            "disk_main",
+            with_tier(main_store_in(1, 99, &THIRD), KvCacheTier::Disk),
+        ),
+        (
+            "sub_block_main",
+            with_width(main_store_in(1, 99, &THIRD), 2),
+        ),
+        ("empty_nameless", empty_main(None, None)),
+        (
+            "disk_nameless",
+            with_tier(nameless_store(99, &THIRD), KvCacheTier::Disk),
+        ),
+        (
+            "sub_block_nameless",
+            with_width(nameless_store(99, &THIRD), 2),
+        ),
+    ];
+
+    for (label, rejected) in &rejected_cases {
+        // 1. Batch path on a seeded window-only worker: [rejected, kindless(1, 2)] must keep
+        // signal group 1 intact and index block 2 into the prefix index.
+        let idx = KvIndex::chain();
+        let w = idx.intern_worker("http://w:8000").unwrap();
+        let mut wb = WorkerIndexState::default();
+        apply_events(
+            &[with_width(window_only_store(1, 1, None, &TOKENS), 4)],
+            w,
+            &idx,
+            &mut wb,
+        );
+        apply_events(
+            &[
+                rejected.clone(),
+                with_width(kindless_store(1, 2, &SECOND), 4),
+            ],
+            w,
+            &idx,
+            &mut wb,
+        );
+        assert!(
+            !wb.shown.main_shown,
+            "{label}: batch must keep main_shown false"
+        );
+        assert!(
+            !wb.shown.knows_group(1) && wb.shown.is_main_signal(1),
+            "{label}: batch must keep group 1 as main signal"
+        );
+        assert!(
+            wb.groups.is_none(),
+            "{label}: batch must not create group view"
+        );
+        assert_eq!(
+            wb.counters.main_signal_dropped, 0,
+            "{label}: no signal drop"
+        );
+        assert!(
+            wb.blocks.contains_key(SequenceHash(1)) && wb.blocks.contains_key(SequenceHash(2)),
+            "{label}: block 1 and subsequent kindless block 2 must stay indexed"
+        );
+
+        // 2. Single-event path on a seeded window-only worker: rejected first main store must not
+        // flip main_shown or strand later kindless/window-only stores.
+        let idx_s = KvIndex::chain();
+        let w_s = idx_s.intern_worker("http://ws:8000").unwrap();
+        let mut wb_s = WorkerIndexState::default();
+        apply_event(
+            &with_width(window_only_store(1, 1, None, &TOKENS), 4),
+            w_s,
+            &idx_s,
+            &mut wb_s,
+        );
+        apply_event(rejected, w_s, &idx_s, &mut wb_s);
+        assert!(
+            !wb_s.shown.main_shown,
+            "{label}: single-event must keep main_shown false"
+        );
+        apply_event(
+            &with_width(kindless_store(1, 2, &SECOND), 4),
+            w_s,
+            &idx_s,
+            &mut wb_s,
+        );
+        apply_event(
+            &with_width(window_only_store(2, 3, None, &THIRD), 4),
+            w_s,
+            &idx_s,
+            &mut wb_s,
+        );
+        assert!(
+            wb_s.blocks.contains_key(SequenceHash(2)) && wb_s.blocks.contains_key(SequenceHash(3)),
+            "{label}: single-event later kindless and window-only blocks must index"
+        );
+        assert_eq!(wb_s.counters.group_stores, 0, "{label}: no group store");
+    }
+
+    // Same-batch kindless store for a non-signal group raises block_of_record before a narrower
+    // main store, preventing a false restart; signal-group, known-group, and Disk kindless stores
+    // must not suppress a valid restart.
+    let idx_r = KvIndex::chain();
+    let w_r = idx_r.intern_worker("http://wr:8000").unwrap();
+    let mut wb_r = WorkerIndexState::default();
+    apply_events(
+        &[window_only_store(1, 1, None, &TOKENS)],
+        w_r,
+        &idx_r,
+        &mut wb_r,
+    );
+    apply_events(
+        &[
+            with_width(kindless_store(0, 2, &SECOND), 8),
+            with_width(main_store_in(1, 3, &THIRD), 4),
+            with_width(kindless_store(1, 4, &TOKENS), 8),
+        ],
+        w_r,
+        &idx_r,
+        &mut wb_r,
+    );
+    assert!(!wb_r.shown.main_shown);
+    assert_eq!(wb_r.counters.sub_block_stores, 1);
+    assert_eq!(wb_r.counters.main_signal_dropped, 0);
+    assert!(wb_r.blocks.contains_key(SequenceHash(4)));
+
+    let restart_cases = [
+        ("signal_group", with_width(kindless_store(1, 2, &SECOND), 8)),
+        ("known_group", with_width(kindless_store(2, 2, &SECOND), 8)),
+        (
+            "disk_kindless",
+            with_tier(
+                with_width(kindless_store(0, 2, &SECOND), 8),
+                KvCacheTier::Disk,
+            ),
+        ),
+    ];
+    for (label, lead) in restart_cases {
+        let idx_ok = KvIndex::chain();
+        let w_ok = idx_ok.intern_worker("http://wok:8000").unwrap();
+        let mut wb_ok = WorkerIndexState::default();
+        apply_events(
+            &[
+                window_only_store(1, 1, None, &TOKENS),
+                group_store(2, Some("mamba"), None, &[1]),
+            ],
+            w_ok,
+            &idx_ok,
+            &mut wb_ok,
+        );
+        apply_events(
+            &[lead, with_width(main_store_in(0, 3, &THIRD), 4)],
+            w_ok,
+            &idx_ok,
+            &mut wb_ok,
+        );
+        assert!(wb_ok.shown.main_shown, "{label}: valid main store restarts");
+        assert_eq!(
+            wb_ok.counters.main_signal_dropped, 1,
+            "{label}: signal dropped on restart"
+        );
+        assert!(
+            wb_ok.blocks.contains_key(SequenceHash(3)),
+            "{label}: main block 3 indexed"
+        );
+    }
+
+    // Direct GroupsShown::show_batch rejects invalid main stores and restarts on valid ones.
+    let mut shown = GroupsShown::default();
+    assert_eq!(
+        shown.show_batch(&[window_only_store(1, 1, None, &TOKENS)]),
+        (None, false)
+    );
+    assert_eq!(
+        shown.show_batch(&[empty_main(Some(1), Some("full_attention"))]),
+        (None, false)
+    );
+    assert!(!shown.main_shown);
+    assert_eq!(
+        shown.show_batch(&[main_store_in(0, 2, &SECOND)]),
+        (Some((1, 1)), true)
+    );
+    assert!(shown.main_shown);
+}
+
+#[test]
+fn two_redirected_groups_share_surviving_copy_budget_without_evicting_replacement() {
+    // Swapped sequence from K29vy: group 0 lowers copies 2 -> 1, then stores replacement 1 -> 2;
+    // group 1 consumes the 1 surviving redirected copy, so group 2 must not evict group 0's copy.
+    let idx = KvIndex::chain();
+    let w = idx.intern_worker("http://w:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+    apply_events(
+        &[
+            main_store_in(0, 1, &TOKENS),
+            group_store(1, Some("mamba"), None, &[1]),
+            group_store(2, Some("mamba"), None, &[1]),
+        ],
+        w,
+        &idx,
+        &mut wb,
+    );
+    apply_events(
+        &[
+            kindless_store(1, 8, &SECOND),
+            kindless_store(2, 8, &SECOND),
+            removal_in(0, 8),
+            main_store_in(0, 8, &SECOND),
+            removal_in(1, 8),
+            removal_in(2, 8),
+            main_store_in(1, 9, &THIRD),
+            main_store_in(2, 10, &TOKENS),
+        ],
+        w,
+        &idx,
+        &mut wb,
+    );
+    assert!(
+        wb.blocks.contains_key(SequenceHash(8)),
+        "shared redirected budget must keep group 0's replacement block 8 alive"
+    );
+
+    // Promoting group 1 after removal_in(0, 8) drops group 1's share of the budget so group 1
+    // (now main) and group 2 (still redirected) cannot together evict group 0's replacement.
+    let idx2 = KvIndex::chain();
+    let w2 = idx2.intern_worker("http://w2:8000").unwrap();
+    let mut wb2 = WorkerIndexState::default();
+    apply_events(
+        &[
+            main_store_in(0, 1, &TOKENS),
+            group_store(1, Some("mamba"), None, &[1]),
+            group_store(2, Some("mamba"), None, &[1]),
+        ],
+        w2,
+        &idx2,
+        &mut wb2,
+    );
+    apply_events(
+        &[
+            kindless_store(1, 8, &SECOND),
+            kindless_store(2, 8, &SECOND),
+            removal_in(0, 8),
+            main_store_in(1, 9, &THIRD),
+            main_store_in(0, 8, &SECOND),
+            removal_in(1, 8),
+            removal_in(2, 8),
+            main_store_in(2, 10, &TOKENS),
+        ],
+        w2,
+        &idx2,
+        &mut wb2,
+    );
+    assert!(
+        wb2.blocks.contains_key(SequenceHash(8)),
+        "dropping promoted group 1's budget must keep group 0's replacement block 8 alive"
+    );
+}
+
+#[test]
+fn kindless_store_for_same_batch_non_main_group_does_not_suppress_first_main_restart() {
+    let wide_second = [11u32, 12, 13, 14, 15, 16, 17, 18];
+
+    // 1. Seeded window-only worker (width 4): tokenless mamba(2) placed before, between, or after
+    //    wide kindless(2, width=8) and main(0, width=4) must still restart cleanly.
+    for order in 0..3 {
+        let idx = KvIndex::chain();
+        let w = idx.intern_worker("http://w:8000").unwrap();
+        let mut wb = WorkerIndexState::default();
+        apply_events(&[window_only_store(1, 1, None, &TOKENS)], w, &idx, &mut wb);
+        assert_eq!(wb.block_of_record, 4);
+
+        let mamba = group_store(2, Some("mamba"), None, &[10]);
+        let wide_kindless = with_width(kindless_store(2, 11, &wide_second), 8);
+        let main = main_store_in(0, 12, &THIRD);
+        let batch = match order {
+            0 => [mamba, wide_kindless, main],
+            1 => [wide_kindless, mamba, main],
+            _ => [wide_kindless, main, mamba],
+        };
+        apply_events(&batch, w, &idx, &mut wb);
+
+        assert!(wb.shown.main_shown, "order={order}: main_shown");
+        assert!(!wb.shown.is_main_signal(1), "order={order}: signal dropped");
+        assert!(wb.shown.knows_group(1), "order={order}: group 1 non-main");
+        assert!(wb.shown.knows_group(2), "order={order}: group 2 non-main");
+        assert_eq!(wb.counters.main_signal_dropped, 1, "order={order}");
+        assert_eq!(wb.counters.group_view_late, 0, "order={order}");
+        assert!(
+            !wb.blocks.contains_key(SequenceHash(1)),
+            "order={order}: stale window block 1 removed"
+        );
+        assert!(
+            wb.blocks.contains_key(SequenceHash(12)),
+            "order={order}: main block 12 indexed"
+        );
+
+        // Follow-up kind-less store for old signal group 1 routes to Group(1), not main.
+        apply_events(&[kindless_store(1, 13, &TOKENS)], w, &idx, &mut wb);
+        assert!(
+            !wb.blocks.contains_key(SequenceHash(13)),
+            "order={order}: follow-up kindless(1) must not enter main blocks"
+        );
+    }
+
+    // 2. Same-group promotion: [kindless(2, w=8), mamba(2), main(2, w=4)] on seeded window-only.
+    {
+        let idx = KvIndex::chain();
+        let w = idx.intern_worker("http://w:8000").unwrap();
+        let mut wb = WorkerIndexState::default();
+        apply_events(&[window_only_store(1, 1, None, &TOKENS)], w, &idx, &mut wb);
+        apply_events(
+            &[
+                with_width(kindless_store(2, 11, &wide_second), 8),
+                group_store(2, Some("mamba"), None, &[10]),
+                main_store_in(2, 12, &THIRD),
+            ],
+            w,
+            &idx,
+            &mut wb,
+        );
+        assert!(wb.shown.main_shown);
+        assert!(!wb.shown.is_main_signal(1));
+        assert!(wb.shown.knows_group(1));
+        assert_eq!(wb.counters.main_signal_dropped, 1);
+        assert_eq!(wb.counters.group_view_late, 0);
+        assert!(!wb.blocks.contains_key(SequenceHash(1)));
+        assert!(wb.blocks.contains_key(SequenceHash(12)));
+    }
+
+    // 3. Fresh worker: [mamba(2), kindless(2, w=8), window_only(1, w=4), main(0, w=4)].
+    {
+        let idx = KvIndex::chain();
+        let w = idx.intern_worker("http://w:8000").unwrap();
+        let mut wb = WorkerIndexState::default();
+        apply_events(
+            &[
+                group_store(2, Some("mamba"), None, &[10]),
+                with_width(kindless_store(2, 11, &wide_second), 8),
+                window_only_store(1, 1, None, &TOKENS),
+                main_store_in(0, 12, &THIRD),
+            ],
+            w,
+            &idx,
+            &mut wb,
+        );
+        assert!(wb.shown.main_shown);
+        assert!(!wb.shown.is_main_signal(1));
+        assert!(wb.shown.knows_group(1));
+        assert!(wb.shown.knows_group(2));
+        assert_eq!(wb.counters.window_only_stores, 0);
+        assert!(!wb.blocks.contains_key(SequenceHash(1)));
+        assert!(wb.blocks.contains_key(SequenceHash(12)));
+    }
+
+    // 4. Tokenful non-main store: [kindless(2, w=8), window_only(2, w=4), main(0, w=4)].
+    {
+        let idx = KvIndex::chain();
+        let w = idx.intern_worker("http://w:8000").unwrap();
+        let mut wb = WorkerIndexState::default();
+        apply_events(&[window_only_store(1, 1, None, &TOKENS)], w, &idx, &mut wb);
+        apply_events(
+            &[
+                with_width(kindless_store(2, 11, &wide_second), 8),
+                window_only_store(2, 10, None, &TOKENS),
+                main_store_in(0, 12, &THIRD),
+            ],
+            w,
+            &idx,
+            &mut wb,
+        );
+        assert!(wb.shown.main_shown);
+        assert!(!wb.shown.is_main_signal(1));
+        assert!(wb.shown.knows_group(1));
+        assert!(wb.shown.knows_group(2));
+        assert_eq!(wb.counters.main_signal_dropped, 1);
+        assert_eq!(wb.counters.group_view_late, 0);
+        assert!(!wb.blocks.contains_key(SequenceHash(1)));
+        assert!(wb.blocks.contains_key(SequenceHash(12)));
+    }
+
+    // 5. Control: a FOREIGN mamba(2) must NOT suppress kindless(2, w=8) width tracking, so
+    //    kindless(2, w=8) raises block_of_record to 8 and blocks the width-4 sub-block main store.
+    {
+        let idx = KvIndex::chain();
+        let w = idx.intern_worker("http://w:8000").unwrap();
+        let mut wb = WorkerIndexState::default();
+        apply_events(&[window_only_store(1, 1, None, &TOKENS)], w, &idx, &mut wb);
+        apply_events(
+            &[
+                with_owner(group_store(2, Some("mamba"), None, &[10]), "kvcr"),
+                with_width(kindless_store(2, 11, &wide_second), 8),
+                main_store_in(0, 12, &THIRD),
+            ],
+            w,
+            &idx,
+            &mut wb,
+        );
+        assert!(
+            !wb.shown.main_shown,
+            "foreign non-main must not enable restart"
+        );
+        assert!(wb.shown.is_main_signal(1));
+        assert_eq!(wb.counters.main_signal_dropped, 0);
+        assert_eq!(wb.block_of_record, 8);
+        assert!(wb.blocks.contains_key(SequenceHash(11)));
+        assert!(!wb.blocks.contains_key(SequenceHash(12)));
+    }
 }

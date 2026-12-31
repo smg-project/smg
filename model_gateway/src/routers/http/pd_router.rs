@@ -7909,7 +7909,7 @@ mod tests {
         use smg_worker::test_support::no_health_check;
 
         use crate::{
-            app_context::testing::app_context_for_tests,
+            app_context::testing::app_context_without_engine,
             config::{RouterConfig, RoutingMode},
             routers::{common::placement::hold::engine_under, http::router::take_handback},
         };
@@ -7962,7 +7962,7 @@ mod tests {
         external.set_status(openai_protocol::worker::WorkerStatus::Ready);
         registry.register_or_replace(Arc::new(external));
 
-        let ctx = app_context_for_tests(router_config, Arc::clone(&registry));
+        let ctx = app_context_without_engine(router_config, Arc::clone(&registry));
         let http_router = Router::new(&ctx).await.expect("http router");
         ctx.policy_registry
             .set_engine(engine_under(&registry, &spec));

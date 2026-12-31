@@ -171,7 +171,9 @@ impl ScoredSummary {
         let mut queued: i64 = 0;
         let mut uncached: i64 = 0;
         let mut kv_usage = 0.0f64;
+        let mut kv_usage_valid: usize = 0;
         let mut active_kv = 0.0f64;
+        let mut active_kv_valid: usize = 0;
         let mut gen_rate = 0.0f64;
         let mut prefill_rate: Option<f64> = Some(0.0);
         let mut resident: Option<i128> = Some(0);
@@ -206,20 +208,27 @@ impl ScoredSummary {
                     queue_distinct = false;
                 }
             }
-            running += i64::from(rank.num_running_reqs);
-            queued += i64::from(rank.num_waiting_reqs);
-            uncached += i64::from(rank.num_waiting_uncached_tokens);
+            running += i64::from(rank.num_running_reqs.max(0));
+            queued += i64::from(rank.num_waiting_reqs.max(0));
+            uncached += i64::from(rank.num_waiting_uncached_tokens.max(0));
             window.push(rank.max_running_requests);
-            kv_usage += rank.token_usage;
-            active_kv += rank.active_token_usage.unwrap_or(rank.token_usage);
+            if rank.token_usage.is_finite() {
+                kv_usage += rank.token_usage.clamp(0.0, 1.0);
+                kv_usage_valid += 1;
+            }
+            let active = rank.active_token_usage.unwrap_or(rank.token_usage);
+            if active.is_finite() {
+                active_kv += active.clamp(0.0, 1.0);
+                active_kv_valid += 1;
+            }
             prefill_rate = prefill_rate
                 .zip(
                     rank.prefill_throughput
                         .filter(|rate| rate.is_finite() && *rate > 0.0),
                 )
                 .map(|(sum, rate)| sum + rate);
-            if rank.num_running_reqs > 0 {
-                gen_rate += rank.gen_throughput;
+            if rank.num_running_reqs > 0 && rank.gen_throughput.is_finite() {
+                gen_rate += rank.gen_throughput.clamp(0.0, f64::from(u32::MAX));
             }
             resident = resident
                 .zip(rank.num_resident_tokens)
@@ -247,7 +256,6 @@ impl ScoredSummary {
         } else {
             0
         };
-        let ranks = counted.max(1) as f64;
         let summary = Self {
             running: narrow(running),
             queued: narrow(queued),
@@ -256,8 +264,8 @@ impl ScoredSummary {
             resident_tokens: resident.map_or(0, narrow),
             max_running,
             prefill_rate,
-            kv_usage_permille: permille(kv_usage / ranks),
-            active_kv_permille: permille(active_kv / ranks),
+            kv_usage_permille: permille(kv_usage, kv_usage_valid, counted),
+            active_kv_permille: permille(active_kv, active_kv_valid, counted),
             queue_complete,
             // Counted when the report is complete and every rank it lists sends it.
             resident_counted: resident.is_some(),
@@ -274,8 +282,15 @@ fn narrow(count: impl Into<i128>) -> u32 {
 }
 
 #[inline]
-fn permille(ratio: f64) -> u16 {
-    (ratio * 1000.0).round().clamp(0.0, 1000.0) as u16
+fn permille(sum: f64, valid: usize, counted: usize) -> u16 {
+    if valid > 0 {
+        ((sum / valid as f64) * 1000.0).round().clamp(0.0, 1000.0) as u16
+    } else if counted > 0 {
+        // Every reported rank carried a non-finite KV ratio: fail closed at max pressure.
+        1_000
+    } else {
+        0
+    }
 }
 
 #[inline]
@@ -340,6 +355,7 @@ const fn row_pos(slot: NonZeroU32) -> (usize, usize) {
 
 type ScoredRowPage = [Option<ScoredRowCell>; SCORED_ROW_PAGE];
 type OverlapRowPage = [Option<Arc<[OverlapRank]>>; SCORED_ROW_PAGE];
+type UnreadRowPage = [Option<(usize, NonZeroU64)>; SCORED_ROW_PAGE];
 type SparseColumn<T> = Arc<Vec<Option<Arc<[Option<T>; SCORED_ROW_PAGE]>>>>;
 
 fn set_cell<T: Clone>(column: &mut SparseColumn<T>, page_idx: usize, offset: usize, value: T) {
@@ -379,6 +395,8 @@ pub(super) struct ScoredRows {
     overlaps: SparseColumn<Arc<[OverlapRank]>>,
     /// Kept running windows that no scored row states. Address 0, a test's, is any worker's.
     windows: SparseColumn<(usize, NonZeroU32)>,
+    /// Eligible single-rank pushed `(tokens, observe_lead_ms)` packed with `1 << 40` per slot.
+    unread: SparseColumn<(usize, NonZeroU64)>,
 }
 
 impl ScoredRows {
@@ -398,6 +416,13 @@ impl ScoredRows {
         }
     }
 
+    #[inline(always)]
+    pub(super) fn unread_table(&self) -> UnreadTable<'_> {
+        UnreadTable {
+            pages: &self.unread,
+        }
+    }
+
     #[inline]
     pub(super) fn get_by_slot(&self, slot: Option<NonZeroU32>) -> Option<&ScoredRow> {
         let (page_idx, offset) = row_pos(slot?);
@@ -410,16 +435,24 @@ impl ScoredRows {
         slot: Option<NonZeroU32>,
         cell: ScoredRowCell,
         overlap: Option<Arc<[OverlapRank]>>,
+        unread: Option<(u32, u8)>,
     ) {
         let Some(slot) = slot else {
             return;
         };
         let (page_idx, offset) = row_pos(slot);
+        let source = cell.source_addr;
         set_cell(&mut self.pages, page_idx, offset, cell);
         clear_cell(&mut self.windows, page_idx, offset);
         match overlap {
             Some(ranks) => set_cell(&mut self.overlaps, page_idx, offset, ranks),
             None => clear_cell(&mut self.overlaps, page_idx, offset),
+        }
+        match unread
+            .and_then(|(t, l)| NonZeroU64::new((1u64 << 40) | (u64::from(l) << 32) | u64::from(t)))
+        {
+            Some(packed) => set_cell(&mut self.unread, page_idx, offset, (source, packed)),
+            None => clear_cell(&mut self.unread, page_idx, offset),
         }
     }
 
@@ -431,6 +464,7 @@ impl ScoredRows {
         clear_cell(&mut self.overlaps, page_idx, offset);
         clear_cell(&mut self.pages, page_idx, offset);
         clear_cell(&mut self.windows, page_idx, offset);
+        clear_cell(&mut self.unread, page_idx, offset);
     }
 
     pub(super) fn keep_window(&mut self, slot: NonZeroU32, kept: (usize, NonZeroU32)) {
@@ -466,6 +500,26 @@ impl<'a> OverlapTable<'a> {
     }
 }
 
+/// Borrowed view of [`super::state::LoadSnapshot`]'s eligible single-rank unread prompt column.
+#[derive(Clone, Copy, Debug)]
+pub struct UnreadTable<'a> {
+    pages: &'a [Option<Arc<UnreadRowPage>>],
+}
+
+impl<'a> UnreadTable<'a> {
+    /// `(prefill_pending_tokens, observe_lead_ms)` for `key`, verified against `worker`:
+    /// `observe_lead_ms` is how long after the row's sample instant the count may have been
+    /// read (the pushed one-way margin; 0 for ZMQ).
+    #[inline(always)]
+    pub fn get(self, key: &LoadKey, worker: &dyn Worker) -> Option<(u32, u8)> {
+        let (page_idx, offset) = row_pos(key.slot()?);
+        let (source, packed) = self.pages.get(page_idx)?.as_deref()?[offset]?;
+        let own = worker as *const dyn Worker as *const () as usize;
+        let v = packed.get();
+        (source == own || source == 0).then_some((v as u32, ((v >> 32) & 0xFF) as u8))
+    }
+}
+
 /// Borrowed view of [`super::state::LoadSnapshot`]'s precomputed scored-load column.
 #[derive(Clone, Copy)]
 pub struct ScoredRowTable<'a> {
@@ -495,6 +549,8 @@ impl<'a> ScoredRowTable<'a> {
 
 #[cfg(test)]
 mod tests {
+    mod summary_sanitization;
+
     use std::thread;
 
     use super::*;
@@ -617,6 +673,7 @@ mod tests {
                 },
             },
             Some(Arc::clone(&ov1)),
+            None,
         );
         let mut s2 = s1.clone();
         s2.set(
@@ -634,6 +691,7 @@ mod tests {
                 },
             },
             Some(Arc::clone(&ov2)),
+            None,
         );
         assert_eq!(
             s1.get_by_slot(k1.slot()).map(|r| r.summary.running),
@@ -697,9 +755,9 @@ mod tests {
         let s40 = NonZeroU32::new(40).expect("slot 40");
 
         let mut rows = ScoredRows::default();
-        rows.set(Some(s40), cell(40), Some(overlap(4_000)));
-        rows.set(Some(s1), cell(1), Some(overlap(1_000)));
-        rows.set(Some(s2), cell(2), Some(overlap(2_000)));
+        rows.set(Some(s40), cell(40), Some(overlap(4_000)), None);
+        rows.set(Some(s1), cell(1), Some(overlap(1_000)), None);
+        rows.set(Some(s2), cell(2), Some(overlap(2_000)), None);
 
         assert_eq!(
             rows.get_by_slot(Some(s40)).map(|r| r.summary.running),

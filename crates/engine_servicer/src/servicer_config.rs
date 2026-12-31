@@ -4,6 +4,8 @@
 //! configurations embed it next to the model facts they advertise, and the
 //! per-engine servers validate it the same way before they bind.
 
+#[cfg(unix)]
+use std::os::unix::net::SocketAddr;
 use std::time::Duration;
 
 use engine_zmq_adapter::{zmq_handshake_address, ZmqEngineClient};
@@ -94,6 +96,10 @@ impl ServicerConfig {
             return Err(invalid(
                 "handshake_address must be tcp://host:port or ipc://<path>",
             ));
+        } else if is_invalid_ipc(&self.handshake_address) {
+            return Err(invalid("handshake_address has an invalid ipc:// path"));
+        } else if let Err(err) = zmq_handshake_address(&self.ipc_base_url, None) {
+            return Err(ServicerError::InvalidConfig(err));
         }
         if self.engine_count == 0 {
             return Err(invalid("engine_count must be positive"));
@@ -145,6 +151,19 @@ impl SilenceBounds {
         client.set_silence_death_timeout(self.window);
         client.set_prefill_tokens_per_sec(self.prefill_tokens_per_sec);
     }
+}
+
+fn is_invalid_ipc(addr: &str) -> bool {
+    addr.strip_prefix("ipc://").is_some_and(|s| {
+        let p = std::path::Path::new(s);
+        let n = p.file_name();
+        let bad = n.is_none_or(|n| n.as_encoded_bytes().starts_with(b".smg-"));
+        #[cfg(unix)]
+        let fit = |q: &std::path::Path| SocketAddr::from_pathname(q).is_err();
+        #[cfg(unix)]
+        let bad = bad || fit(p) || fit(&p.with_file_name(".smg-0"));
+        bad
+    })
 }
 
 #[cfg(test)]

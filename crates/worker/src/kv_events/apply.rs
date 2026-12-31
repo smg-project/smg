@@ -69,9 +69,7 @@ pub fn apply_event<I: BlockIndex>(
 
     match data {
         kv_cache_event::Data::Stored(stored) => {
-            let was_group = stored
-                .group_idx
-                .is_some_and(|group| worker_blocks.shown.knows_group(group));
+            let before = worker_blocks.shown.before_store(stored.group_idx);
             match worker_blocks.admit(
                 stored.kv_cache_spec_kind.as_deref(),
                 stored.group_idx,
@@ -83,20 +81,15 @@ pub fn apply_event<I: BlockIndex>(
                 // is the index's, as its tokenful stores are.
                 Placement::Main | Placement::MainAndGroup(_) => {
                     if apply_stored(stored, worker_id, indexer, worker_blocks) {
-                        if was_group {
-                            if let Some(group) = stored
-                                .group_idx
-                                .filter(|&g| !worker_blocks.shown.knows_group(g))
-                            {
-                                if let Some(view) = &worker_blocks.groups {
-                                    view.learn(group, Some(GroupKind::Main), 0);
-                                }
+                        if let Some(group) =
+                            before.1.filter(|&g| !worker_blocks.shown.knows_group(g))
+                        {
+                            if let Some(view) = &worker_blocks.groups {
+                                view.learn(group, Some(GroupKind::Main), 0);
                             }
                         }
-                    } else if was_group {
-                        if let Some(group) = stored.group_idx {
-                            worker_blocks.shown.show_group(group);
-                        }
+                    } else {
+                        worker_blocks.shown.rollback_store(before);
                     }
                 }
                 Placement::Group(mask) => {
@@ -143,6 +136,8 @@ pub fn apply_event<I: BlockIndex>(
     }
 }
 
+/// Must mirror every rejection in `apply_stored`: `segment_promotions` counts `pending`
+/// promotions with this predicate, and `apply_promoted_segment` decrements those counts.
 #[inline]
 fn valid_main_store(stored: &KvBlocksStored, block_of_record: i32) -> bool {
     if stored_tier(stored).is_none() || !tokenful(stored) {
@@ -162,7 +157,27 @@ fn promoting_group(stored: &KvBlocksStored, block_of_record: i32) -> Option<u32>
     .then_some(group)
 }
 
-type RedirectedCopies = HashMap<SequenceHash, HashMap<u32, Copies>>;
+#[derive(Default)]
+struct RedirectedEntry {
+    budget: Copies,
+    groups: HashMap<u32, Copies>,
+}
+
+impl RedirectedEntry {
+    fn clamp_tier(&mut self, tier: IndexedTier, cap: u8) -> bool {
+        let b = self.budget.on(tier);
+        *b = (*b).min(cap);
+        let cap = *b;
+        self.groups.retain(|_, c| {
+            let n = c.on(tier);
+            *n = (*n).min(cap);
+            !c.none()
+        });
+        !self.groups.is_empty()
+    }
+}
+
+type RedirectedCopies = HashMap<SequenceHash, RedirectedEntry>;
 
 #[inline]
 fn flush_deferred<I: BlockIndex>(
@@ -201,28 +216,24 @@ fn clamp_redirected<H: HeldBlocks>(
 ) {
     for &hash in hashes {
         let h = SequenceHash::from(hash);
-        let empty = match copies.get_mut(&h) {
-            Some(groups) => {
-                let left = wb.copy_count(h, tier);
-                groups.retain(|_, c| {
-                    let n = c.on(tier);
-                    *n = (*n).min(left);
-                    !c.none()
-                });
-                groups.is_empty()
+        if let Entry::Occupied(mut e) = copies.entry(h) {
+            let left = wb.copy_count(h, tier);
+            if !e.get_mut().clamp_tier(tier, left) {
+                e.remove();
             }
-            None => false,
-        };
-        if empty {
-            copies.remove(&h);
         }
     }
 }
 
 fn drop_redirected_group(copies: &mut RedirectedCopies, group: u32) {
-    copies.retain(|_, groups| {
-        groups.remove(&group);
-        !groups.is_empty()
+    copies.retain(|_, entry| {
+        if let Some(dropped) = entry.groups.remove(&group) {
+            let dev = entry.budget.device.saturating_sub(dropped.device);
+            let host = entry.budget.host.saturating_sub(dropped.host);
+            entry.clamp_tier(IndexedTier::Device, dev);
+            return entry.clamp_tier(IndexedTier::Host, host);
+        }
+        true
     });
 }
 
@@ -232,11 +243,11 @@ fn take_redirected(
     group: u32,
     tier: IndexedTier,
 ) -> bool {
-    let h = SequenceHash::from(hash);
-    let Some(groups) = copies.get_mut(&h) else {
+    let Entry::Occupied(mut e) = copies.entry(SequenceHash::from(hash)) else {
         return false;
     };
-    let Some(c) = groups.get_mut(&group) else {
+    let entry = e.get_mut();
+    let Some(c) = entry.groups.get_mut(&group) else {
         return false;
     };
     let left = c.on(tier);
@@ -244,11 +255,9 @@ fn take_redirected(
         return false;
     }
     *left -= 1;
-    if c.none() {
-        groups.remove(&group);
-        if groups.is_empty() {
-            copies.remove(&h);
-        }
+    let cap = *entry.budget.on(tier) - 1;
+    if !entry.clamp_tier(tier, cap) {
+        e.remove();
     }
     true
 }
@@ -293,8 +302,12 @@ fn apply_promoted_segment<I: BlockIndex>(
                     for (h, was) in before {
                         let after = wb.copy_count(h, t);
                         if let Some(n) = NonZeroU8::new(after.saturating_sub(was)) {
-                            let c = copies.entry(h).or_default().entry(g).or_default().on(t);
-                            *c = (*c + n.get()).min(after);
+                            let entry = copies.entry(h).or_default();
+                            let b = entry.budget.on(t);
+                            *b = (*b + n.get()).min(after);
+                            let cap = *b;
+                            let c = entry.groups.entry(g).or_default().on(t);
+                            *c = (*c + n.get()).min(cap);
                         }
                     }
                     continue;
@@ -309,7 +322,7 @@ fn apply_promoted_segment<I: BlockIndex>(
                 {
                     flush_deferred(&mut deferred, worker_id, indexer, wb);
                     if let Some(n) = pending.get_mut(&g) {
-                        *n -= 1;
+                        *n = n.saturating_sub(1);
                     }
                     drop_redirected_group(&mut copies, g);
                 } else if defer_group_store(event, s, wb, &mut deferred) {
@@ -360,8 +373,9 @@ fn apply_promoted_segment<I: BlockIndex>(
     flush_deferred(&mut deferred, worker_id, indexer, wb);
 }
 
-/// Applies a batch's events within each owned-clear segment, deferring non-main group stores only
-/// across contiguous non-promoting stores.
+/// Applies a batch's events within each owned-clear segment. Stores of cache groups other than
+/// main attention defer across contiguous non-promoting stores: engines publish them ahead of
+/// the main group's store of the same blocks.
 pub fn apply_events<I: BlockIndex>(
     events: &[KvCacheEvent],
     worker_id: u32,
@@ -384,7 +398,9 @@ fn apply_segment<I: BlockIndex>(
     indexer: &I,
     worker_blocks: &mut WorkerIndexState<I::Held>,
 ) {
-    let (restarted, hybrid) = worker_blocks.shown.show_batch(segment);
+    let (restarted, hybrid) = worker_blocks
+        .shown
+        .show_batch_at(segment, worker_blocks.block_of_record);
     if let Some((group, group_count)) = restarted {
         main_group_shown(worker_id, indexer, worker_blocks, group, group_count);
     }
@@ -1067,6 +1083,19 @@ impl GroupsShown {
         }
     }
 
+    #[inline]
+    fn before_store(&self, group: Option<u32>) -> (bool, Option<u32>) {
+        (self.main_shown, group.filter(|&g| self.knows_group(g)))
+    }
+
+    #[inline]
+    fn rollback_store(&mut self, (was_main, group): (bool, Option<u32>)) {
+        self.main_shown = was_main;
+        if let Some(group) = group {
+            self.show_group(group);
+        }
+    }
+
     fn knows_group(&self, group: u32) -> bool {
         let bit = shown_bit(group);
         if bit != 0 {
@@ -1221,25 +1250,56 @@ impl GroupsShown {
     /// whether the worker needs a group view.
     #[inline]
     pub fn show_batch(&mut self, events: &[KvCacheEvent]) -> (Option<(u32, usize)>, bool) {
+        self.show_batch_at(events, 0)
+    }
+
+    fn show_batch_at(
+        &mut self,
+        events: &[KvCacheEvent],
+        mut record: i32,
+    ) -> (Option<(u32, usize)>, bool) {
         // The main group first, so a window group's store ahead of it in the batch reads as a
         // group's, not as the worker's main signal.
         let mut restarted = None;
         let mut hybrid = false;
-        for event in events {
-            if let Some(kv_cache_event::Data::Stored(stored)) = &event.data {
+        if !self.main_shown {
+            let mut non_main = GroupsShown::default();
+            for event in events {
+                if let Some(kv_cache_event::Data::Stored(s)) = &event.data {
+                    if let (Some(k), Some(g)) = (s.kv_cache_spec_kind.as_deref(), s.group_idx) {
+                        if !foreign(s) && !MAIN_ATTENTION_KINDS.contains(&k) {
+                            non_main.show_group(g);
+                        }
+                    }
+                }
+            }
+            for event in events {
+                let Some(kv_cache_event::Data::Stored(stored)) = &event.data else {
+                    continue;
+                };
                 if foreign(stored) {
                     continue;
                 }
                 let main = match (stored.kv_cache_spec_kind.as_deref(), stored.group_idx) {
                     (Some(kind), _) => MAIN_ATTENTION_KINDS.contains(&kind),
                     (None, None) => true,
-                    (None, Some(_)) => false,
+                    (None, Some(g)) => {
+                        if !self.is_main_signal(g)
+                            && !self.knows_group(g)
+                            && !non_main.knows_group(g)
+                            && valid_main_store(stored, record)
+                        {
+                            record = record.max(stored.blocks[0].block_size);
+                        }
+                        false
+                    }
                 };
-                if main && !self.main_shown {
+                if main && valid_main_store(stored, record) {
                     if let Some(signal) = self.main_group_shown() {
                         restarted = Some(signal);
                         hybrid = true;
                     }
+                    break;
                 }
             }
         }

@@ -1671,6 +1671,12 @@ impl ModelLists for SingleLists {
     // Cell warm-up is not wired here; first use (or upkeep for models with load limits) fills the cell.
     fn lists_of(&self, _: &str, _: &mut dyn FnMut(LentList<'_>)) {}
 
+    fn hands_pools(&self) -> bool {
+        let mounted = self.1.load(Ordering::Acquire);
+        let has = |family: usize| mounted & (1 << family) != 0;
+        !has(HTTP_PD_FAMILY) && (has(HTTP_REGULAR_FAMILY) || has(GRPC_REGULAR_FAMILY))
+    }
+
     fn pools_of(&self, model: &str, hand: &mut dyn FnMut(Phase, &[LentList<'_>])) {
         let mounted = self.1.load(Ordering::Acquire);
         let has = |family: usize| mounted & (1 << family) != 0;

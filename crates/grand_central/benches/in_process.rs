@@ -71,6 +71,8 @@ mod short_compare;
 mod signals;
 #[path = "../tests/common/spans.rs"]
 mod spans;
+#[path = "in_process/cache/texts.rs"]
+mod texts;
 #[path = "in_process/runs/threads.rs"]
 mod threads;
 #[path = "in_process/admission/waited.rs"]
@@ -269,6 +271,24 @@ const CELLS: &[Cell] = &[
         caller: Some(conversations::caller),
         fits: conversations::fits,
         words: conversations::words,
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "cache_aware_text",
+        document: || preset("cache_aware"),
+        behind: texts::lends,
+        caller: Some(texts::caller),
+        fits: texts::fits,
+        words: texts::words,
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "cache_aware_text_shared",
+        document: || preset("cache_aware"),
+        behind: texts::lends_shared,
+        caller: Some(texts::caller),
+        fits: texts::fits_shared,
+        words: texts::words,
         ..Cell::PLAIN
     },
     Cell {
