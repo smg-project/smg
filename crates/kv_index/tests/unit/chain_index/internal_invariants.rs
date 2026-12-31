@@ -120,16 +120,16 @@ fn resolving_an_offset_past_a_runs_length_returns_none() {
 }
 
 #[test]
-fn a_capped_four_slot_child_table_compacts_its_tombstone_on_refusal() {
+fn a_capped_four_slot_child_table_compacts_its_tombstone_and_accepts_the_fourth_child() {
     let mut index = ChainIndex::with_max_workers(8);
     // 10 words cap child tables at 4 slots (table_claim only applies the 3/4 load cap from 8 slots up),
-    // so three live children plus one tombstone occupy all 4 slots and refuse the next child.
+    // so compacting three live children plus one tombstone frees the fourth slot for the next child.
     index.lower_arena_cap(10);
     assert_eq!(index.arena.largest_table_slots(), 4);
     let w = index.intern_worker("w").expect("id");
     let mut map = ChainBlockMap::default();
     let parent = content(505, 0);
-    let chains: Vec<[ContentHash; 2]> = (0..6).map(|i| [parent, content(506, i)]).collect();
+    let chains: Vec<[ContentHash; 2]> = (0..7).map(|i| [parent, content(506, i)]).collect();
     for chain in &chains[..4] {
         index
             .apply_stored(w, &blocks_of(chain), None, &mut map)
@@ -145,8 +145,26 @@ fn a_capped_four_slot_child_table_compacts_its_tombstone_on_refusal() {
         (index.stats().child_entries, index.stats().child_tombstones),
         (3, 1)
     );
+    let parent_run = index.head_entry(parent.0).expect("parent").0;
+    let version_before = index.slab.run(parent_run).version.load(Ordering::Relaxed);
+    index
+        .apply_stored(w, &blocks_of(&chains[5]), None, &mut map)
+        .expect("compaction frees the fourth slot on first call");
+    let stats = index.stats();
+    assert_eq!(
+        (
+            stats.child_entries,
+            stats.child_tombstones,
+            stats.cap_refusals
+        ),
+        (4, 0, 0)
+    );
+    assert_eq!(
+        index.slab.run(parent_run).version.load(Ordering::Relaxed),
+        version_before + 2
+    );
     assert!(matches!(
-        index.apply_stored(w, &blocks_of(&chains[5]), None, &mut map),
+        index.apply_stored(w, &blocks_of(&chains[6]), None, &mut map),
         Err(ApplyError::ArenaCapReached { placed: 1 })
     ));
     let stats = index.stats();
@@ -156,11 +174,13 @@ fn a_capped_four_slot_child_table_compacts_its_tombstone_on_refusal() {
             stats.child_tombstones,
             stats.cap_refusals
         ),
-        (3, 0, 1)
+        (4, 0, 1)
     );
-    for idx in [0, 2, 3, 4] {
+    for idx in [0, 2, 3, 4, 5] {
         assert_eq!(scores(&index, &chains[idx]), vec![(w, 2)]);
     }
+    assert_eq!(scores(&index, &chains[1]), vec![(w, 1)]);
+    assert_eq!(scores(&index, &chains[6]), vec![(w, 1)]);
 }
 
 #[test]
@@ -222,7 +242,9 @@ fn unnested_partial_table_publication_advances_run_version_by_two() {
     let index = ChainIndex::with_max_workers(8);
     let w0 = index.intern_worker("w0").expect("id");
     let w1 = index.intern_worker("w1").expect("id");
+    let w2 = index.intern_worker("w2").expect("id");
     let (mut map0, mut map1) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let mut map2 = ChainBlockMap::default();
     let chain: Vec<ContentHash> = (0..4).map(|p| content(511, p)).collect();
     let blocks = blocks_of(&chain);
     index
@@ -236,6 +258,12 @@ fn unnested_partial_table_publication_advances_run_version_by_two() {
         .expect("store prefix");
     assert_eq!(run.version.load(Ordering::Relaxed), 2);
     assert_eq!(scores(&index, &chain), vec![(w0, 4), (w1, 2)]);
+    index
+        .apply_stored(w2, &blocks[..3], None, &mut map2)
+        .expect("store second prefix");
+    assert!(!is_inline_partial(run.partials.load(Ordering::Relaxed)));
+    assert_eq!(run.version.load(Ordering::Relaxed), 4);
+    assert_eq!(scores(&index, &chain), vec![(w0, 4), (w1, 2), (w2, 3)]);
 }
 
 #[test]
@@ -263,12 +291,12 @@ fn nested_partial_table_growth_keeps_one_seqlock_version_step() {
     let run = index.slab.run(run_id);
     index
         .apply_stored(w2, &blocks[..2], None, &mut maps[2])
-        .expect("w2 fills slot 1");
+        .expect("w2 stored inline");
     index
         .apply_stored(w3, &blocks[..2], None, &mut maps[3])
-        .expect("w3 fills slot 2");
+        .expect("w3 promotes to 2-slot table");
     let before = run.version.load(Ordering::Relaxed);
-    assert_eq!(before, 2);
+    assert_eq!(before, 4);
     let tail = [blocks[2].seq_hash, blocks[3].seq_hash];
     index.apply_removed(w1, &tail, &mut maps[1]);
     assert_eq!(

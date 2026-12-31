@@ -17,6 +17,7 @@ impl ProtoStream {
             Self::Tracked(stream) => stream.inner.has_unverified_vllm_ranks(),
             Self::DecodeSide(stream) => stream.inner.has_unverified_vllm_ranks(),
             Self::Ahead(stream) => stream.inner.has_unverified_vllm_ranks(),
+            Self::Cooled(c) => c.0.has_unverified_vllm_ranks(),
             Self::Watched(stream) => stream
                 .inner
                 .as_ref()

@@ -75,7 +75,7 @@ use crate::{
     rate_limit::{RateLimitManager, UsageSettlement},
     routers::{
         common::{
-            json_response, placement,
+            attempt_ledger, json_response, placement,
             placement::{Candidates, IssuedHeader, WireConstraint},
             prefill_admission::PrefillAdmission,
             retry::{is_retryable_response, BackoffCalculator},
@@ -690,6 +690,7 @@ impl RequestPipeline {
             let build = match self.run_ingress(&mut ctx).await {
                 Ok(build) => build,
                 Err(response) => {
+                    attempt_ledger::charge_pending(&response);
                     self.record_error(metrics_endpoint, &ctx.input.model_id, &response);
                     return Err(response);
                 }
@@ -713,10 +714,10 @@ impl RequestPipeline {
             // Skip retries that cannot safely replay an encoder's replica-bound handoff (the
             // selected runtime's encode handoff decides).
             let encode_handoff = PdProtocol::encode_handoff(dctx.wire.runtime);
+            let prepared = matches!(dctx.encode_outputs, Some(EncodeOutputs::PreparedInput(_)));
             let retry_config = retry_config.filter(|_| {
-                // Only this request's prepared operation is not replayable;
-                // installing the adapter must not change ordinary text retries.
-                !matches!(dctx.encode_outputs, Some(EncodeOutputs::PreparedInput(_)))
+                (!prepared
+                    || request_execution::plan_sub_requests(&plan, dctx.workers.as_ref()) == 1)
                     && !plan.replays_replica_bound_handoff(encode_handoff)
             });
             let max_attempts = retry_config.map_or(1, |config| config.max_retries.max(1));
@@ -797,7 +798,12 @@ impl RequestPipeline {
                 // follows: counted once, here, under its class and reason, as
                 // the HTTP routers count the answer of a route; the attempts
                 // are the retry families' count.
-                let retryable = retry_config.filter(|_| is_retryable_response(&failure));
+                let refused = failure
+                    .extensions()
+                    .get::<request_execution::FailedEncode>();
+                let retryable = retry_config.filter(|_| {
+                    (!prepared || refused.is_some()) && is_retryable_response(&failure)
+                });
                 let Some(config) = retryable.filter(|_| !last_attempt) else {
                     self.record_error(metrics_endpoint, &dctx.model_id, &failure);
                     if retryable.is_some() {
@@ -808,15 +814,26 @@ impl RequestPipeline {
                     return Err(failure);
                 };
 
-                for engine in dctx.workers.iter().flat_map(WorkerSelection::engines) {
+                if let Some(request_execution::FailedEncode(engine)) = refused {
                     placement::note_tried(&mut dctx.tried, engine);
-                }
-                if let Some(stated) = dctx
-                    .workers
-                    .take()
-                    .and_then(|workers| workers.decode().map(Placed::stated))
-                {
-                    dctx.pd_stated = stated;
+                    if let Some(WorkerSelection::Disaggregated {
+                        decode,
+                        encode_assignments,
+                        ..
+                    }) = &mut dctx.workers
+                    {
+                        dctx.pd_stated = decode.stated();
+                        // Keep the pair's identity, releasing its placement lease before backoff.
+                        *decode = Placed::from(Arc::clone(decode.worker()));
+                        *encode_assignments = None;
+                    }
+                } else if let Some(workers) = dctx.workers.take() {
+                    for engine in workers.engines() {
+                        placement::note_tried(&mut dctx.tried, engine);
+                    }
+                    if let Some(decode) = workers.decode() {
+                        dctx.pd_stated = decode.stated();
+                    }
                 }
 
                 let next_attempt = attempt + 1;
@@ -1162,9 +1179,7 @@ impl RequestPipeline {
             .unwrap_or(1);
         const ENDPOINT: &str = metrics_labels::ENDPOINT_GENERATE;
         let run = {
-            let mut ctx = Box::new(RequestContext::for_generate(
-                request, headers, model_id, components,
-            ));
+            let mut ctx = RequestType::Generate(request).resolved(headers, model_id, components);
             ctx.input.tenant_request_meta = tenant_request_meta;
             ctx.input.rate_limit_cell = rate_limit_cell;
             self.run(ctx, Some(ENDPOINT), retry_config)
@@ -1209,9 +1224,7 @@ impl RequestPipeline {
     ) -> Response {
         const ENDPOINT: &str = metrics_labels::ENDPOINT_COMPLETIONS;
         let run = {
-            let mut ctx = Box::new(RequestContext::for_completion(
-                request, headers, model_id, components,
-            ));
+            let mut ctx = RequestType::Completion(request).resolved(headers, model_id, components);
             ctx.input.tenant_request_meta = tenant_request_meta;
             ctx.input.rate_limit_cell = rate_limit_cell;
             self.run(ctx, Some(ENDPOINT), retry_config)
@@ -1256,9 +1269,8 @@ impl RequestPipeline {
     ) -> Response {
         const ENDPOINT: &str = metrics_labels::ENDPOINT_MESSAGES;
         let run = {
-            let mut ctx = Box::new(RequestContext::for_messages(
-                request, tools, headers, model_id, components,
-            ));
+            let mut ctx = RequestType::Messages(request).resolved(headers, model_id, components);
+            ctx.state.messages_tools = Some(tools);
             ctx.input.tenant_request_meta = tenant_request_meta;
             ctx.input.rate_limit_cell = rate_limit_cell;
             self.run(ctx, Some(ENDPOINT), retry_config)
@@ -1305,9 +1317,7 @@ impl RequestPipeline {
     ) -> Response {
         const ENDPOINT: &str = metrics_labels::ENDPOINT_DECISIONS;
         let run = {
-            let mut ctx = Box::new(RequestContext::for_decisions(
-                request, headers, model_id, components,
-            ));
+            let mut ctx = RequestType::Decisions(request).resolved(headers, model_id, components);
             ctx.input.tenant_request_meta = tenant_request_meta;
             ctx.input.rate_limit_cell = rate_limit_cell;
             self.run(ctx, Some(ENDPOINT), retry_config)
@@ -1401,9 +1411,8 @@ impl RequestPipeline {
         // the endpoint's metrics don't split across backends.
         const ENDPOINT: &str = metrics_labels::ENDPOINT_AUDIO_TRANSCRIPTIONS;
         let run = {
-            let mut ctx = Box::new(RequestContext::for_transcription(
-                request, audio, headers, model_id, components,
-            ));
+            let req = RequestType::Transcription { request, audio };
+            let mut ctx = req.resolved(headers, model_id, components);
             ctx.input.tenant_request_meta = tenant_request_meta;
             ctx.input.rate_limit_cell = rate_limit_cell;
             self.run(ctx, Some(ENDPOINT), retry_config)

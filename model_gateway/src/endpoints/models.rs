@@ -499,7 +499,8 @@ async fn fetch_upstream_models(
     page: Option<&messages::ListModelsQuery>,
 ) -> Option<UpstreamModels> {
     let custom = router.may_take_custom_provider();
-    let scope = ExternalReadinessScope::new(None, None, false, |p| router.takes(p), custom);
+    let scope = ExternalReadinessScope::new(None, None, false, |p| router.takes(p), custom)
+        .by_registered_provider();
     let mut auth = None;
     let mut pending = Vec::new();
     for urls in registry.healthy_external_urls(scope) {

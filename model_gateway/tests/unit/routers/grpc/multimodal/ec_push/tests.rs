@@ -41,6 +41,53 @@ fn the_encoders_copy_of_the_prompt_mints_one_transfer_id_per_media_hash() {
     assert_eq!(request.ec_transfer_params_json.as_deref(), Some("{}"));
 }
 
+#[tokio::test]
+async fn a_dead_ec_push_encoder_cools_down_and_a_reset_leaves_it_in() {
+    use smg_grpc_client::VllmEngineClient;
+    use smg_worker::{
+        identity::basic::{ConnectionMode, WorkerType},
+        runtime::StallReason,
+        test_support::no_health_check,
+        worker::RuntimeType,
+    };
+
+    use crate::routers::grpc::{
+        backend_client::{BackendClient, BasicWorkerBuilder},
+        client::GrpcClient,
+        testing::{peer_ending, PeerEnd},
+    };
+
+    for (end, should_cool) in [(PeerEnd::Dies, true), (PeerEnd::ResetsTheStream, false)] {
+        let url = peer_ending(end).await;
+        let client = VllmEngineClient::connect(&url).await.expect("connect");
+        let encoder: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(&url)
+                .worker_type(WorkerType::Encode)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .health_config(no_health_check())
+                .engine_connection(BackendClient::Grpc(GrpcClient::Vllm(client)))
+                .build(),
+        );
+        let plan = PushEncodePlan {
+            encoder: Arc::clone(&encoder),
+            destination: None,
+            fanout: None,
+        };
+        let mut req = ProtoGenerateRequest::Vllm(Box::default());
+        let result = plan
+            .encode_on(&encoder, &mut req, CountAtSend::default())
+            .await;
+        assert!(result.is_err(), "{end:?}");
+        assert_eq!(encoder.is_available(), !should_cool, "{end:?}");
+        assert_eq!(
+            encoder.stall_reason(),
+            should_cool.then_some(StallReason::Unreachable),
+            "{end:?}"
+        );
+    }
+}
+
 fn completion(handles: &str) -> vllm::GenerateComplete {
     vllm::GenerateComplete {
         media_identity: Some(vllm::MediaIdentity {

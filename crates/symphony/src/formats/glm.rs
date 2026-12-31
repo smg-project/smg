@@ -284,7 +284,10 @@ mod tests {
             .grammar(&tools, true, false)
             .expect("a grammar")
             .payload();
-        for tag in payload["format"]["tags"].as_array().expect("the tags") {
+        for tag in payload["format"]["elements"][0]["tags"]
+            .as_array()
+            .expect("the tags")
+        {
             assert_eq!(
                 tag["content"]["excludes"],
                 value!(["</tool_call>", "<tool_call>"])

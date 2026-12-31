@@ -47,7 +47,7 @@ use crate::{
     middleware::ReportedRefusal,
     observability::log_throttle::KeyedLogThrottle,
     routers::{
-        common::sse,
+        common::{snapshot::ModelWorkerSnapshot, sse},
         error,
         grpc::{
             context::RequestContext,
@@ -150,17 +150,8 @@ pub(crate) fn resolve_tokenizer(
     ctx: &mut RequestContext,
     stage_name: &str,
 ) -> Result<Arc<dyn Tokenizer>, Box<Response>> {
+    canonical_model(ctx, stage_name).map_err(Box::new)?;
     let model_id = ctx.input.model_id.as_str();
-    if ctx.input.model_resolved
-        && model_id != UNKNOWN_MODEL_ID
-        && !ctx
-            .components
-            .worker_registry
-            .contains_canonical_model(model_id)
-    {
-        debug!(function = %stage_name, model = %model_id, "Unknown model");
-        return Err(Box::new(error::model_not_found(model_id)));
-    }
 
     let tokenizer = ctx
         .components
@@ -185,6 +176,19 @@ pub(crate) fn resolve_tokenizer(
     ctx.state.tokenizer = Some(tokenizer.clone());
 
     Ok(tokenizer)
+}
+
+pub(crate) type ModelGen = Option<Arc<ModelWorkerSnapshot>>;
+/// Live canonical generation, if any; `Err(model_not_found)` when resolved, non-wildcard, and
+/// unserved, or `Ok(None)` for `UNKNOWN_MODEL_ID` with no wildcard workers or an unresolved ctx.
+pub(crate) fn canonical_model(ctx: &RequestContext, stage: &str) -> Result<ModelGen, Response> {
+    let (id, reg) = (ctx.input.model_id.as_str(), &ctx.components.worker_registry);
+    let live = reg.canonical_model_generation(id).filter(|g| !g.is_empty());
+    if ctx.input.model_resolved && id != UNKNOWN_MODEL_ID && live.is_none() {
+        debug!(function = %stage, model = %id, "Unknown model");
+        return Err(error::model_not_found(id));
+    }
+    Ok(live)
 }
 
 /// Lines per second the tokenizer-window WARN admits per model, and the
@@ -978,7 +982,7 @@ fn clamped_effort(effort: &str) -> Option<&'static str> {
     Some(tier.as_str())
 }
 
-/// The thinking preference the prompt is rendered with: the typed toggle,
+/// The thinking preference when no native off effort words apply: the typed toggle,
 /// else the effective effort as the request's provider profile reads it
 /// (`ChatCompletionRequest::template_thinking_for`, with the profile the
 /// preparation stage derived once for the request).
@@ -2735,7 +2739,12 @@ fn prepare_chat_template(
         tools,
         forced_calls: forced_calls.flatten(),
         kwargs,
-        thinking: resolve_template_thinking(request, provider),
+        // Render-side twin of `native_effort_thinking`: native off words own the effort switch.
+        thinking: if tokenizer.native_reasoning_effort_off_values().is_empty() {
+            resolve_template_thinking(request, provider)
+        } else {
+            request.thinking_toggle()
+        },
         add_generation_prompt: if continues {
             !native_continuation
         } else {
@@ -2945,6 +2954,8 @@ pub(crate) fn parse_finish_reason(
     }
 }
 
+#[cfg(test)]
+pub(crate) use tests::QWEN4_TEMPLATE;
 #[cfg(test)]
 pub(crate) use tests::{prompt_ids, tekken_with_string_template, ONE_CALL_TEMPLATE, PERMIT_CASES};
 

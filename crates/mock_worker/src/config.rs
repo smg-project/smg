@@ -65,6 +65,7 @@ pub struct Config {
     pub step_reports: bool,
     pub supports_vision: Option<bool>,
     pub role: Option<Role>,
+    pub kv_connector: KvConnector,
     pub encode_ms_per_item: u64,
     pub bootstrap_base_port: Option<u16>,
     pub prefill_engine: bool,
@@ -120,6 +121,39 @@ impl std::str::FromStr for Role {
             "encode" => Ok(Self::Encode),
             other => Err(format!(
                 "--worker-type must be prefill|decode|encode, got {other}"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KvConnector {
+    #[default]
+    Mooncake,
+    Nixl,
+    MoriIo,
+}
+
+impl KvConnector {
+    pub fn vllm_name(self) -> &'static str {
+        match self {
+            Self::Mooncake => "MooncakeConnector",
+            Self::Nixl => "NixlConnector",
+            Self::MoriIo => "MoRIIOConnector",
+        }
+    }
+}
+
+impl std::str::FromStr for KvConnector {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
+            "mooncake" | "MooncakeConnector" => Ok(Self::Mooncake),
+            "nixl" | "NixlConnector" => Ok(Self::Nixl),
+            "moriio" | "MoRIIOConnector" => Ok(Self::MoriIo),
+            other => Err(format!(
+                "--kv-connector must be mooncake|nixl|moriio, got {other}"
             )),
         }
     }
@@ -304,6 +338,7 @@ impl Default for Config {
             step_reports: false,
             supports_vision: None,
             role: None,
+            kv_connector: KvConnector::Mooncake,
             encode_ms_per_item: 0,
             bootstrap_base_port: None,
             prefill_engine: false,
@@ -314,6 +349,19 @@ impl Default for Config {
 }
 
 impl Config {
+    pub fn effective_kv_connector(
+        &self,
+        info: &BTreeMap<String, serde_json::Value>,
+    ) -> Option<KvConnector> {
+        if let Some(raw) = info.get("kv_connector") {
+            return raw.as_str().and_then(|s| s.parse().ok());
+        }
+        if let Some(raw) = self.server_args.get("kv_connector") {
+            return raw.parse().ok();
+        }
+        Some(self.kv_connector)
+    }
+
     pub fn advertised_tokenizer_path(&self) -> &str {
         self.advertised_tokenizer_path
             .as_deref()
@@ -505,6 +553,7 @@ impl Config {
                 }
                 "--admin-port" => cfg.admin_port = Some(parse(value(&mut args, &flag)?, &flag)?),
                 "--worker-type" => cfg.role = Some(value(&mut args, &flag)?.parse()?),
+                "--kv-connector" => cfg.kv_connector = value(&mut args, &flag)?.parse()?,
                 "--encode-ms-per-item" => {
                     cfg.encode_ms_per_item = parse(value(&mut args, &flag)?, &flag)?;
                 }
@@ -559,6 +608,7 @@ impl Config {
         if cfg.engine.block_size == 0 {
             return Err("--block-size must be at least 1".to_string());
         }
+        cfg.check_realistic_limits()?;
         if cfg.http_count == 0 && cfg.grpc_count == 0 && cfg.zmq_count == 0 {
             return Err(format!(
                 "nothing to do: pass --http-count, --grpc-count, and/or --zmq-count\n\n{}",
@@ -718,6 +768,24 @@ impl Config {
                     .to_string(),
             );
         }
+        if cfg.kv_connector != KvConnector::Mooncake
+            && !matches!(cfg.role, Some(Role::Prefill | Role::Decode))
+        {
+            return Err(
+                "--kv-connector names the KV hand-off of a prefill or decode worker: it needs \
+                 --worker-type prefill or decode"
+                    .to_string(),
+            );
+        }
+        for key in ["moriio_handshake_port", "moriio_notify_port"] {
+            if let Some(text) = cfg.server_args.get(key) {
+                if parse_port(text).is_none() {
+                    return Err(format!(
+                        "--server-arg {key} must be a port in 1-65535, got {text}"
+                    ));
+                }
+            }
+        }
         if cfg.role == Some(Role::Prefill) && cfg.zmq_count > 0 && cfg.bootstrap_base_port.is_none()
         {
             return Err(
@@ -767,7 +835,21 @@ impl Config {
             .unwrap_or_default()
     }
 
+    fn check_realistic_limits(&self) -> Result<(), String> {
+        if !self.realistic {
+            return Ok(());
+        }
+        if self.engine.max_running == 0 {
+            return Err("--max-running must be at least 1 with --engine realistic".into());
+        }
+        if self.engine.max_batched_tokens == 0 {
+            return Err("--max-batched-tokens must be at least 1 with --engine realistic".into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_tokenspeed_zmq_rank(&self) -> Result<(), String> {
+        self.check_realistic_limits()?;
         if self.zmq_lockstep {
             return Err(
                 "--zmq-lockstep is not served on --zmq-wire tokenspeed: TokenSpeed has no \
@@ -776,7 +858,6 @@ impl Config {
             );
         }
         for (bad, flag) in [
-            (self.realistic, "--engine realistic"),
             (self.zmq_step_ms > 0, "--zmq-step-ms"),
             (self.zmq_add_delay_ms > 0, "--zmq-add-delay-ms"),
             (self.replay.script.is_some(), "--script"),
@@ -794,6 +875,16 @@ impl Config {
                 "--worker-type {} is not served yet on --zmq-wire tokenspeed",
                 role.as_str()
             ));
+        }
+        if self.realistic
+            && (self.engine.request_overhead_ms > 0.0
+                || !self.engine.request_overhead_ms.is_finite())
+        {
+            return Err(
+                "--request-overhead-ms above 0 is not served yet on --zmq-wire tokenspeed \
+                 --engine realistic"
+                    .into(),
+            );
         }
         Ok(())
     }
@@ -1127,6 +1218,10 @@ fn parse_ids(raw: String, flag: &str) -> Result<Vec<u32>, String> {
         .collect()
 }
 
+pub(crate) fn parse_port(raw: &str) -> Option<u16> {
+    raw.trim().parse::<u16>().ok().filter(|&port| port != 0)
+}
+
 fn parse_per_worker<T: std::str::FromStr>(
     raw: String,
     flag: &str,
@@ -1373,6 +1468,12 @@ pub fn usage() -> String {
                                 completion, the tokenspeed and sglang wires' encoder service); each\n\
                                 advertises the role in its server info (disaggregation_mode; kv_role and\n\
                                 ec_role behind their connectors on the vllm wire)\n\
+       --kv-connector <mooncake|nixl|moriio>  KV transfer connector for disaggregated HTTP\n\
+                                and vLLM gRPC prefill hand-off and vLLM gRPC server info (default\n\
+                                mooncake; also takes MooncakeConnector|NixlConnector|MoRIIOConnector;\n\
+                                needs --worker-type prefill or decode; ZMQ prefill does not emit\n\
+                                kv_transfer_params yet; overridden by --server-arg\n\
+                                kv_connector=... and POST /admin/info/{port})\n\
        --encode-ms-per-item <ms>  how long an encode worker takes for each media reference it\n\
                                 encodes (default 0): an admitted request's answer waits that\n\
                                 long for each reference it takes, and a prefill worker on the\n\
@@ -3524,6 +3625,104 @@ mod tests {
         assert!(parse(&[&grpc[..], &["--worker-type", "embed"]].concat())
             .expect_err("no such role")
             .contains("--worker-type must be prefill|decode|encode"));
+
+        assert_eq!(Config::default().kv_connector, KvConnector::Mooncake);
+        for (raw, want) in [
+            ("mooncake", KvConnector::Mooncake),
+            ("MooncakeConnector", KvConnector::Mooncake),
+            ("nixl", KvConnector::Nixl),
+            ("NixlConnector", KvConnector::Nixl),
+            ("moriio", KvConnector::MoriIo),
+            ("MoRIIOConnector", KvConnector::MoriIo),
+        ] {
+            let parsed = parse(&[
+                "--http-count",
+                "1",
+                "--worker-type",
+                "prefill",
+                "--kv-connector",
+                raw,
+            ])
+            .expect(raw);
+            assert_eq!(parsed.kv_connector, want, "{raw}");
+        }
+        assert!(parse(&[
+            "--http-count",
+            "1",
+            "--worker-type",
+            "prefill",
+            "--kv-connector",
+            "other",
+        ])
+        .expect_err("unknown connector")
+        .contains("--kv-connector must be mooncake|nixl|moriio"));
+        assert!(parse(&["--http-count", "1", "--kv-connector", "nixl"])
+            .expect_err("connector without role")
+            .contains("needs --worker-type prefill or decode"));
+        assert!(parse(&[
+            "--grpc-base-port",
+            "19000",
+            "--grpc-count",
+            "1",
+            "--worker-type",
+            "encode",
+            "--kv-connector",
+            "nixl",
+        ])
+        .expect_err("connector on encode role")
+        .contains("needs --worker-type prefill or decode"));
+        let mut cfg = parse(&[
+            "--http-count",
+            "1",
+            "--worker-type",
+            "prefill",
+            "--kv-connector",
+            "nixl",
+            "--server-arg",
+            "kv_connector=MoRIIOConnector",
+        ])
+        .expect("connector with server-arg");
+        let mut patch = BTreeMap::new();
+        assert_eq!(
+            cfg.effective_kv_connector(&patch),
+            Some(KvConnector::MoriIo)
+        );
+        patch.insert("kv_connector".to_string(), serde_json::json!("mooncake"));
+        assert_eq!(
+            cfg.effective_kv_connector(&patch),
+            Some(KvConnector::Mooncake)
+        );
+        patch.insert(
+            "kv_connector".to_string(),
+            serde_json::json!("LMCacheConnectorV1"),
+        );
+        assert_eq!(cfg.effective_kv_connector(&patch), None);
+        patch.clear();
+        cfg.server_args
+            .insert("kv_connector".to_string(), "LMCacheConnectorV1".to_string());
+        assert_eq!(cfg.effective_kv_connector(&patch), None);
+        cfg.server_args.clear();
+        assert_eq!(cfg.effective_kv_connector(&patch), Some(KvConnector::Nixl));
+
+        for key in ["moriio_handshake_port", "moriio_notify_port"] {
+            for valid in ["7301", " 7301 "] {
+                let arg = format!("{key}={valid}");
+                assert!(
+                    parse(&["--http-count", "1", "--server-arg", &arg]).is_ok(),
+                    "{arg}"
+                );
+            }
+            for invalid in ["0", "70000", "", "abc"] {
+                let arg = format!("{key}={invalid}");
+                let err = parse(&["--http-count", "1", "--server-arg", &arg]).expect_err(&arg);
+                assert!(
+                    err.contains(&format!(
+                        "--server-arg {key} must be a port in 1-65535, got {invalid}"
+                    )),
+                    "{arg}: {err}"
+                );
+            }
+        }
         let http = ["--http-base-port", "18000", "--http-count", "2"];
         let http_prefill = parse(
             &[
@@ -3708,13 +3907,16 @@ mod tests {
             parse(&ts).expect("canned tokenspeed").zmq_wire,
             ZmqWire::TokenSpeed
         );
+        let ts_real =
+            parse(&[&ts[..], &["--engine", "realistic"]].concat()).expect("realistic tokenspeed");
+        assert_eq!(ts_real.zmq_wire, ZmqWire::TokenSpeed);
+        assert!(ts_real.realistic);
         let unknown = parse(&[&base[..], &["--zmq-wire", "sglang"]].concat())
             .expect_err("unknown wire is refused");
         assert!(unknown.contains("--zmq-wire"), "{unknown}");
 
         let refused_cases: &[(&[&str], &str)] = &[
             (&["--zmq-lockstep"], "no lockstep waves"),
-            (&["--engine", "realistic"], "--engine realistic"),
             (&["--zmq-step-ms", "5"], "--zmq-step-ms"),
             (&["--zmq-add-delay-ms", "10"], "--zmq-add-delay-ms"),
             (
@@ -3729,12 +3931,130 @@ mod tests {
                 "--kv-events-zmq-base-port",
             ),
         ];
-        for (extra, needle) in refused_cases {
-            let args = [&ts[..], extra].concat();
-            let err = parse(&args).expect_err(&format!("must refuse {extra:?}"));
+        let ts_realistic = [&ts[..], &["--engine", "realistic"]].concat();
+        for mode in [&ts[..], &ts_realistic[..]] {
+            for (extra, needle) in refused_cases {
+                let args = [mode, extra].concat();
+                let err = parse(&args).expect_err(&format!("must refuse {extra:?}"));
+                assert!(
+                    err.contains(needle) && err.contains("--zmq-wire tokenspeed"),
+                    "expected {needle:?} and --zmq-wire tokenspeed in {err:?}"
+                );
+            }
+        }
+        for overhead in ["5", "NaN", "inf"] {
+            let overhead_err =
+                parse(&[&ts_realistic[..], &["--request-overhead-ms", overhead]].concat())
+                    .expect_err(&format!(
+                        "must refuse --request-overhead-ms {overhead} in realistic mode"
+                    ));
             assert!(
-                err.contains(needle) && err.contains("--zmq-wire tokenspeed"),
-                "expected {needle:?} and --zmq-wire tokenspeed in {err:?}"
+                overhead_err.contains("--request-overhead-ms")
+                    && overhead_err.contains("--zmq-wire tokenspeed"),
+                "{overhead_err}"
+            );
+        }
+        let canned_overhead = parse(&[&ts[..], &["--request-overhead-ms", "5"]].concat())
+            .expect("canned tokenspeed still accepts --request-overhead-ms");
+        assert!(!canned_overhead.realistic);
+        assert_eq!(canned_overhead.engine.request_overhead_ms, 5.0);
+        let dir = tempfile::tempdir().expect("tempdir for timing file");
+        let fit = dir.path().join("overhead.json");
+        std::fs::write(
+            &fit,
+            r#"{"prefill": [16.5, 0.015, 4e-7], "decode": [5.7, 54.0, -25.7], "request_overhead_ms": 5.0}"#,
+        )
+        .expect("write timing file");
+        let timing = format!("fit:{}", fit.display());
+        let from_fit = parse(&[&ts_realistic[..], &["--timing", &timing]].concat())
+            .expect_err("must refuse timing file request_overhead_ms > 0 in realistic mode");
+        assert!(
+            from_fit.contains("--request-overhead-ms")
+                && from_fit.contains("--zmq-wire tokenspeed"),
+            "{from_fit}"
+        );
+        let overridden = parse(
+            &[
+                &ts_realistic[..],
+                &["--timing", &timing, "--request-overhead-ms", "0"],
+            ]
+            .concat(),
+        )
+        .expect("explicit --request-overhead-ms 0 overrides timing file");
+        assert_eq!(overridden.engine.request_overhead_ms, 0.0);
+    }
+
+    #[test]
+    fn realistic_mode_refuses_zero_scheduling_limits_across_wires() {
+        let realistic_wires: &[&[&str]] = &[
+            &["--http-count", "1", "--engine", "realistic"],
+            &[
+                "--grpc-count",
+                "1",
+                "--grpc-base-port",
+                "19000",
+                "--engine",
+                "realistic",
+            ],
+            &[
+                "--zmq-handshake",
+                "ipc://unused",
+                "--zmq-count",
+                "1",
+                "--engine",
+                "realistic",
+            ],
+            &[
+                "--zmq-handshake",
+                "ipc://unused",
+                "--zmq-count",
+                "1",
+                "--zmq-wire",
+                "tokenspeed",
+                "--engine",
+                "realistic",
+            ],
+        ];
+        for wire in realistic_wires {
+            for (flag, needle) in [
+                (&["--max-running", "0"][..], "--max-running"),
+                (&["--max-batched-tokens", "0"][..], "--max-batched-tokens"),
+            ] {
+                let args = [*wire, flag].concat();
+                let err = parse(&args).expect_err(&format!("must refuse {args:?}"));
+                assert!(
+                    err.contains(needle) && err.contains("--engine realistic"),
+                    "expected {needle:?} and --engine realistic in {err:?}"
+                );
+            }
+        }
+        // Canned workers ignore Engine scheduling limits and remain unaffected.
+        for canned in [
+            &[
+                "--http-count",
+                "1",
+                "--max-running",
+                "0",
+                "--max-batched-tokens",
+                "0",
+            ][..],
+            &[
+                "--zmq-handshake",
+                "ipc://unused",
+                "--zmq-count",
+                "1",
+                "--zmq-wire",
+                "tokenspeed",
+                "--max-running",
+                "0",
+                "--max-batched-tokens",
+                "0",
+            ][..],
+        ] {
+            assert!(
+                !parse(canned)
+                    .expect("canned zero limits stay accepted")
+                    .realistic
             );
         }
     }

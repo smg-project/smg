@@ -35,7 +35,10 @@ use std::{
 };
 
 use llm_tokenizer::{
-    factory::{create_tokenizer_with_chat_template_blocking, is_likely_openai_model, names_a_path},
+    factory::{
+        create_tokenizer_with_chat_template_blocking, is_likely_openai_model, names_a_path,
+        TOKENIZER_COMPAT_CHAT_TEMPLATE,
+    },
     hub::{download_tokenizer_from_hf, is_tokenizer_file},
     traits::Tokenizer as TokenizerTrait,
     Encoding, HuggingFaceTokenizer, PromptEncoding, TiktokenTokenizer,
@@ -630,9 +633,9 @@ fn read_card(path: &Path) -> (Vec<String>, Option<String>) {
 /// model id requests render under, the chat template file, the file a file
 /// source names, and, by name and content, the checkpoint's files the
 /// gateway's own Hub download fetches (its tokenizer files, `config.json`,
-/// `generation_config.json`) with `encoding/encoding.py`, which DeepSeek
-/// V4.1's renderer reads. Two tokenizers with one fingerprint render and
-/// encode alike; a file edited in place changes it.
+/// `generation_config.json`, `tokenizer-compat/chat_template.jinja`) with
+/// `encoding/encoding.py`, which DeepSeek V4.1's renderer reads. Two tokenizers
+/// with one fingerprint render and encode alike; a file edited in place changes it.
 fn fingerprint(
     location: &str,
     chat_template: Option<&str>,
@@ -687,6 +690,10 @@ fn fingerprint(
     let encoding = dir.join("encoding").join("encoding.py");
     if encoding.is_file() {
         files.push(("encoding/encoding.py".to_string(), encoding));
+    }
+    let compat_template = dir.join(TOKENIZER_COMPAT_CHAT_TEMPLATE);
+    if compat_template.is_file() {
+        files.push((TOKENIZER_COMPAT_CHAT_TEMPLATE.to_string(), compat_template));
     }
     files.sort();
     for (name, path) in files {
@@ -1364,7 +1371,17 @@ mod tests {
         assert_ne!(edited, first);
         fs::create_dir(dir.path().join("encoding")).expect("encoding dir");
         fs::write(dir.path().join("encoding").join("encoding.py"), "x").expect("encoding");
-        assert_ne!(digest(Some("m")), edited);
+        let with_encoding = digest(Some("m"));
+        assert_ne!(with_encoding, edited);
+        let compat = dir.path().join("tokenizer-compat");
+        fs::create_dir(&compat).expect("compat dir");
+        fs::write(compat.join("chat_template.jinja"), "v1").expect("compat template");
+        let with_compat = digest(Some("m"));
+        assert_ne!(with_compat, with_encoding);
+        fs::write(compat.join("tokenizer.json"), "{}").expect("nested copy");
+        assert_eq!(digest(Some("m")), with_compat);
+        fs::write(compat.join("chat_template.jinja"), "v2").expect("compat template edit");
+        assert_ne!(digest(Some("m")), with_compat);
         let file = |name: &str| {
             let path = dir.path().join(name);
             fingerprint(path.to_str().expect("utf-8"), None, Some("m"))
