@@ -2,11 +2,12 @@
 //! streaming back canned token ids to a gateway that sends token ids.
 
 use std::{
-    collections::VecDeque,
+    collections::{hash_map::RandomState, VecDeque},
     convert::Infallible,
     fmt::Write as _,
     fs::{self, File},
     future::{pending, ready, Future},
+    hash::BuildHasher,
     io::{self, Cursor},
     path::{Path, PathBuf},
     pin::{pin, Pin},
@@ -25,7 +26,7 @@ use bytes::Buf;
 use futures::{stream, Stream, StreamExt};
 use llm_tokenizer::factory::TOKENIZER_COMPAT_CHAT_TEMPLATE;
 use sha2::{Digest, Sha256};
-use smg_grpc_client::{common_proto as common, constraint_failed_status};
+use smg_grpc_client::{common_proto as common, constraint_failed_status, INSTANCE_ID_METADATA_KEY};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{mpsc, watch},
@@ -33,7 +34,8 @@ use tokio::{
 };
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{
-    server::NamedService, service::InterceptorLayer, transport::Server, Request, Response, Status,
+    metadata::AsciiMetadataValue, server::NamedService, service::InterceptorLayer,
+    transport::Server, Request, Response, Status,
 };
 use tonic_health::pb::{
     health_check_response::ServingStatus,
@@ -369,11 +371,11 @@ async fn serve_on(
         ops: Arc::clone(&ops),
         scheduler: service_name(wire),
     };
-    let health = MockHealth {
-        overrides: Arc::clone(&overrides),
-        stopped: stopped.clone(),
-        service: health_service_name(wire, cfg.role),
-    };
+    let health = MockHealth::new(
+        Arc::clone(&overrides),
+        stopped.clone(),
+        health_service_names(wire, cfg.role),
+    );
     let encode_rooms = (cfg.role == Some(Role::Encode) && wire == SchedulerWire::TokenSpeed)
         .then(|| Arc::new(EncodeRooms::new()));
     let bootstrap = bootstrap.map(|listener| {
@@ -978,12 +980,27 @@ pub(crate) fn service_name(wire: SchedulerWire) -> &'static str {
     }
 }
 
-pub(crate) fn health_service_name(wire: SchedulerWire, role: Option<Role>) -> &'static str {
+pub(crate) fn health_service_names(
+    wire: SchedulerWire,
+    role: Option<Role>,
+) -> &'static [&'static str] {
+    const TOKEN_SPEED: &[&str] = &["", <tokenspeed::Server as NamedService>::NAME];
+    const TOKEN_SPEED_ENCODE: &[&str] = &["", <tokenspeed::EncoderServer as NamedService>::NAME];
+    const VLLM: &[&str] = &["", <vllm::Server as NamedService>::NAME];
+    const SGLANG: &[&str] = &["", <sglang::Server as NamedService>::NAME];
+    const SGLANG_ENCODE: &[&str] = &[
+        "",
+        <sglang::Server as NamedService>::NAME,
+        <sglang::EncoderServer as NamedService>::NAME,
+    ];
+    const TRTLLM: &[&str] = &["", <trtllm::Server as NamedService>::NAME];
     match (wire, role) {
-        (SchedulerWire::TokenSpeed, Some(Role::Encode)) => {
-            <tokenspeed::EncoderServer as NamedService>::NAME
-        }
-        _ => service_name(wire),
+        (SchedulerWire::TokenSpeed, Some(Role::Encode)) => TOKEN_SPEED_ENCODE,
+        (SchedulerWire::TokenSpeed, _) => TOKEN_SPEED,
+        (SchedulerWire::Vllm, _) => VLLM,
+        (SchedulerWire::Sglang, Some(Role::Encode)) => SGLANG_ENCODE,
+        (SchedulerWire::Sglang, _) => SGLANG,
+        (SchedulerWire::Trtllm, _) => TRTLLM,
     }
 }
 
@@ -1244,7 +1261,7 @@ impl MockScheduler {
             let rank = &self.ranks[rank];
             let engine = &rank.engine;
             let injected = engine.inject();
-            if let Some(fault) = injected {
+            if let Some(fault) = &injected {
                 if !fault.stall.is_zero() {
                     tokio::time::sleep(fault.stall).await;
                 }
@@ -1608,17 +1625,41 @@ type HealthWatchStream = Pin<Box<dyn Stream<Item = Result<HealthCheckResponse, S
 struct MockHealth {
     overrides: Arc<WorkerOverrides>,
     stopped: watch::Receiver<bool>,
-    service: &'static str,
+    services: &'static [&'static str],
+    instance_id: Option<AsciiMetadataValue>,
 }
 
 impl MockHealth {
+    fn new(
+        overrides: Arc<WorkerOverrides>,
+        stopped: watch::Receiver<bool>,
+        services: &'static [&'static str],
+    ) -> Self {
+        let hash = RandomState::new();
+        let id = format!("{:016x}{:016x}", hash.hash_one(0u64), hash.hash_one(1u64));
+        Self {
+            overrides,
+            stopped,
+            services,
+            instance_id: AsciiMetadataValue::try_from(id).ok(),
+        }
+    }
+
     fn status(&self, service: &str) -> ServingStatus {
-        if !service.is_empty() && service != self.service {
+        if !self.services.contains(&service) {
             ServingStatus::ServiceUnknown
         } else if self.overrides.serving() {
             ServingStatus::Serving
         } else {
             ServingStatus::NotServing
+        }
+    }
+
+    fn attach_instance_id<T>(&self, response: &mut Response<T>) {
+        if let Some(instance_id) = &self.instance_id {
+            response
+                .metadata_mut()
+                .insert(INSTANCE_ID_METADATA_KEY, instance_id.clone());
         }
     }
 }
@@ -1636,9 +1677,13 @@ impl Health for MockHealth {
             ServingStatus::ServiceUnknown => {
                 Err(Status::not_found(format!("unknown service {service:?}")))
             }
-            status => Ok(Response::new(HealthCheckResponse {
-                status: status as i32,
-            })),
+            status => {
+                let mut response = Response::new(HealthCheckResponse {
+                    status: status as i32,
+                });
+                self.attach_instance_id(&mut response);
+                Ok(response)
+            }
         }
     }
 
@@ -1681,7 +1726,9 @@ impl Health for MockHealth {
                 }
             },
         );
-        Ok(Response::new(Box::pin(stream)))
+        let mut response = Response::new(Box::pin(stream) as Self::WatchStream);
+        self.attach_instance_id(&mut response);
+        Ok(response)
     }
 }
 
@@ -3547,6 +3594,391 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn health_service_names_match_every_wire_and_role_on_check_and_watch() {
+        let ts_sched = service_name(SchedulerWire::TokenSpeed);
+        let ts_enc = <tokenspeed::EncoderServer as NamedService>::NAME;
+        let vllm_svc = service_name(SchedulerWire::Vllm);
+        let sg_sched = service_name(SchedulerWire::Sglang);
+        let sg_enc = <sglang::EncoderServer as NamedService>::NAME;
+        let trt_svc = service_name(SchedulerWire::Trtllm);
+
+        let table: &[(SchedulerWire, Option<Role>, &[&str])] = &[
+            (SchedulerWire::TokenSpeed, None, &["", ts_sched]),
+            (
+                SchedulerWire::TokenSpeed,
+                Some(Role::Prefill),
+                &["", ts_sched],
+            ),
+            (
+                SchedulerWire::TokenSpeed,
+                Some(Role::Decode),
+                &["", ts_sched],
+            ),
+            (SchedulerWire::TokenSpeed, Some(Role::Encode), &["", ts_enc]),
+            (SchedulerWire::Vllm, None, &["", vllm_svc]),
+            (SchedulerWire::Vllm, Some(Role::Prefill), &["", vllm_svc]),
+            (SchedulerWire::Vllm, Some(Role::Decode), &["", vllm_svc]),
+            (SchedulerWire::Vllm, Some(Role::Encode), &["", vllm_svc]),
+            (SchedulerWire::Sglang, None, &["", sg_sched]),
+            (SchedulerWire::Sglang, Some(Role::Prefill), &["", sg_sched]),
+            (SchedulerWire::Sglang, Some(Role::Decode), &["", sg_sched]),
+            (
+                SchedulerWire::Sglang,
+                Some(Role::Encode),
+                &["", sg_sched, sg_enc],
+            ),
+            (SchedulerWire::Trtllm, None, &["", trt_svc]),
+            (SchedulerWire::Trtllm, Some(Role::Prefill), &["", trt_svc]),
+            (SchedulerWire::Trtllm, Some(Role::Decode), &["", trt_svc]),
+            (SchedulerWire::Trtllm, Some(Role::Encode), &["", trt_svc]),
+        ];
+        for &(wire, role, expected) in table {
+            assert_eq!(
+                health_service_names(wire, role),
+                expected,
+                "wire={wire:?} role={role:?}"
+            );
+        }
+
+        let start = |role: Option<Role>| async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("local addr");
+            let (stop, stopped) = oneshot::channel::<()>();
+            let cfg = Config {
+                grpc_wire: SchedulerWire::Sglang,
+                role,
+                ..Config::default()
+            };
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the test stops and joins each server before returning"
+            )]
+            let task = tokio::spawn(serve_with_listener_until(
+                Arc::new(cfg),
+                listener,
+                async move {
+                    let _ = stopped.await;
+                },
+            ));
+            (addr, stop, task)
+        };
+
+        let (encode_addr, stop_encode, encode_task) = start(Some(Role::Encode)).await;
+        {
+            let channel = Channel::from_shared(format!("http://{encode_addr}"))
+                .expect("endpoint")
+                .connect()
+                .await
+                .expect("connect");
+            let mut health = HealthClient::new(channel);
+            for known in ["", sg_sched, sg_enc] {
+                let checked = health
+                    .check(HealthCheckRequest {
+                        service: known.to_string(),
+                    })
+                    .await
+                    .expect("known check")
+                    .into_inner();
+                assert_eq!(checked.status(), ServingStatus::Serving, "check {known:?}");
+                let mut watched = health
+                    .watch(HealthCheckRequest {
+                        service: known.to_string(),
+                    })
+                    .await
+                    .expect("known watch")
+                    .into_inner();
+                assert_eq!(
+                    next(&mut watched).await,
+                    ServingStatus::Serving,
+                    "watch {known:?}"
+                );
+            }
+            let unknown_check = health
+                .check(HealthCheckRequest {
+                    service: vllm_svc.to_string(),
+                })
+                .await
+                .expect_err("unknown check");
+            assert_eq!(unknown_check.code(), Code::NotFound);
+            let mut unknown_watch = health
+                .watch(HealthCheckRequest {
+                    service: vllm_svc.to_string(),
+                })
+                .await
+                .expect("unknown watch")
+                .into_inner();
+            assert_eq!(
+                next(&mut unknown_watch).await,
+                ServingStatus::ServiceUnknown
+            );
+        }
+        let _ = stop_encode.send(());
+        tokio::time::timeout(Duration::from_secs(10), encode_task)
+            .await
+            .expect("encode server stops")
+            .expect("encode task ok");
+
+        for role in [None, Some(Role::Prefill), Some(Role::Decode)] {
+            let (addr, stop, task) = start(role).await;
+            {
+                let channel = Channel::from_shared(format!("http://{addr}"))
+                    .expect("endpoint")
+                    .connect()
+                    .await
+                    .expect("connect");
+                let mut health = HealthClient::new(channel);
+                for known in ["", sg_sched] {
+                    let checked = health
+                        .check(HealthCheckRequest {
+                            service: known.to_string(),
+                        })
+                        .await
+                        .expect("known check")
+                        .into_inner();
+                    assert_eq!(checked.status(), ServingStatus::Serving);
+                    let mut watched = health
+                        .watch(HealthCheckRequest {
+                            service: known.to_string(),
+                        })
+                        .await
+                        .expect("known watch")
+                        .into_inner();
+                    assert_eq!(next(&mut watched).await, ServingStatus::Serving);
+                }
+                let err = health
+                    .check(HealthCheckRequest {
+                        service: sg_enc.to_string(),
+                    })
+                    .await
+                    .expect_err("non-encode sglang must reject SglangEncoder");
+                assert_eq!(err.code(), Code::NotFound, "role={role:?}");
+                let mut unknown_watch = health
+                    .watch(HealthCheckRequest {
+                        service: sg_enc.to_string(),
+                    })
+                    .await
+                    .expect("unknown watch")
+                    .into_inner();
+                assert_eq!(
+                    next(&mut unknown_watch).await,
+                    ServingStatus::ServiceUnknown,
+                    "role={role:?}"
+                );
+            }
+            let _ = stop.send(());
+            tokio::time::timeout(Duration::from_secs(10), task)
+                .await
+                .expect("sglang server stops")
+                .expect("sglang task ok");
+        }
+    }
+
+    #[tokio::test]
+    async fn health_reports_per_port_32_hex_instance_id_and_rotates_on_restart() {
+        fn assert_32_hex(id: &str) {
+            assert_eq!(id.len(), 32, "instance id must be 32 hex chars: {id:?}");
+            assert!(
+                id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                "instance id must be lowercase hex: {id:?}"
+            );
+        }
+
+        let start_on = |listener: TcpListener| {
+            let addr = listener.local_addr().expect("local addr");
+            let (stop, stopped) = oneshot::channel::<()>();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the test stops and joins each server before returning"
+            )]
+            let task = tokio::spawn(serve_with_listener_until(
+                Arc::new(Config::default()),
+                listener,
+                async move {
+                    let _ = stopped.await;
+                },
+            ));
+            (addr, stop, task)
+        };
+
+        let socket_a = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a")
+            .into_std()
+            .expect("std listener a");
+        let first_listener_a =
+            TcpListener::from_std(socket_a.try_clone().expect("clone listener a"))
+                .expect("first listener a");
+        let (addr_a, stop_a, task_a) = start_on(first_listener_a);
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind b");
+        let (addr_b, stop_b, task_b) = start_on(listener_b);
+
+        let id_a = {
+            let probe_a = smg_grpc_client::connect_channel(&format!("http://{addr_a}"))
+                .await
+                .expect("gateway channel a");
+            let first = probe_a
+                .probe_instance_id()
+                .await
+                .expect("probe a")
+                .expect("mock must report smg-instance-id");
+            assert_32_hex(&first);
+            assert_eq!(
+                probe_a
+                    .probe_instance_id()
+                    .await
+                    .expect("repeat probe a")
+                    .as_deref(),
+                Some(first.as_str())
+            );
+            {
+                struct Restore(Arc<WorkerOverrides>);
+                impl Drop for Restore {
+                    fn drop(&mut self) {
+                        self.0.set_serving(true);
+                    }
+                }
+                let restore = Restore(for_port(addr_a.port()));
+                restore.0.set_serving(false);
+                assert_eq!(
+                    probe_a
+                        .probe_instance_id()
+                        .await
+                        .expect("probe a while not serving")
+                        .as_deref(),
+                    Some(first.as_str())
+                );
+            }
+
+            let channel = Channel::from_shared(format!("http://{addr_a}"))
+                .expect("endpoint a")
+                .connect()
+                .await
+                .expect("connect a");
+            let mut health = HealthClient::new(channel);
+            for known in ["", service_name(Config::default().grpc_wire)] {
+                let checked = health
+                    .check(HealthCheckRequest {
+                        service: known.to_string(),
+                    })
+                    .await
+                    .expect("known check");
+                assert_eq!(
+                    checked
+                        .metadata()
+                        .get(INSTANCE_ID_METADATA_KEY)
+                        .and_then(|v| v.to_str().ok()),
+                    Some(first.as_str()),
+                    "check {known:?}"
+                );
+            }
+            let unknown_err = health
+                .check(HealthCheckRequest {
+                    service: "not.a.Service".to_string(),
+                })
+                .await
+                .expect_err("unknown check");
+            assert_eq!(unknown_err.code(), Code::NotFound);
+            assert!(
+                unknown_err
+                    .metadata()
+                    .get(INSTANCE_ID_METADATA_KEY)
+                    .is_none(),
+                "Check NOT_FOUND must not carry smg-instance-id"
+            );
+
+            let watch_known = health
+                .watch(HealthCheckRequest {
+                    service: String::new(),
+                })
+                .await
+                .expect("watch known");
+            assert_eq!(
+                watch_known
+                    .metadata()
+                    .get(INSTANCE_ID_METADATA_KEY)
+                    .and_then(|v| v.to_str().ok()),
+                Some(first.as_str())
+            );
+            let mut known_stream = watch_known.into_inner();
+            assert_eq!(next(&mut known_stream).await, ServingStatus::Serving);
+
+            let watch_unknown = health
+                .watch(HealthCheckRequest {
+                    service: "not.a.Service".to_string(),
+                })
+                .await
+                .expect("watch unknown");
+            assert_eq!(
+                watch_unknown
+                    .metadata()
+                    .get(INSTANCE_ID_METADATA_KEY)
+                    .and_then(|v| v.to_str().ok()),
+                Some(first.as_str())
+            );
+            let mut unknown_stream = watch_unknown.into_inner();
+            assert_eq!(
+                next(&mut unknown_stream).await,
+                ServingStatus::ServiceUnknown
+            );
+            first
+        };
+
+        let id_b = {
+            let probe_b = smg_grpc_client::connect_channel(&format!("http://{addr_b}"))
+                .await
+                .expect("gateway channel b");
+            let id = probe_b
+                .probe_instance_id()
+                .await
+                .expect("probe b")
+                .expect("second port must report smg-instance-id");
+            assert_32_hex(&id);
+            id
+        };
+        assert_ne!(
+            id_a, id_b,
+            "two ports in one process must report distinct ids"
+        );
+
+        let _ = stop_a.send(());
+        tokio::time::timeout(Duration::from_secs(10), task_a)
+            .await
+            .expect("port a stops before restart")
+            .expect("port a task ok");
+
+        let restarted_listener = TcpListener::from_std(socket_a).expect("restarted listener a");
+        let (restarted_addr, stop_a2, task_a2) = start_on(restarted_listener);
+        assert_eq!(restarted_addr, addr_a);
+        let id_a2 = {
+            let probe_a2 = smg_grpc_client::connect_channel(&format!("http://{restarted_addr}"))
+                .await
+                .expect("gateway channel a2");
+            let id = probe_a2
+                .probe_instance_id()
+                .await
+                .expect("probe restarted a")
+                .expect("restarted port must report smg-instance-id");
+            assert_32_hex(&id);
+            id
+        };
+        assert_ne!(
+            id_a2, id_a,
+            "restarting a mock on the same port must report a new smg-instance-id"
+        );
+
+        let _ = stop_a2.send(());
+        let _ = stop_b.send(());
+        tokio::time::timeout(Duration::from_secs(10), task_a2)
+            .await
+            .expect("restarted port a stops")
+            .expect("restarted port a task ok");
+        tokio::time::timeout(Duration::from_secs(10), task_b)
+            .await
+            .expect("port b stops")
+            .expect("port b task ok");
+    }
+
+    #[tokio::test]
     async fn served_connections_have_nodelay_set() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local addr");
@@ -4030,6 +4462,7 @@ mod tests {
             stall: Duration::ZERO,
             after_tokens: Some(1),
             finish_error: true,
+            error: None,
             scope: FaultScope::Requests(1),
         }));
         let mut request = generate_request("two-choices-cut", None, 4);
@@ -4087,6 +4520,7 @@ mod tests {
             stall: Duration::ZERO,
             after_tokens: Some(1),
             finish_error: true,
+            error: None,
             scope: FaultScope::Requests(1),
         }));
         let mut request = generate_request("aborted-prompt-side", None, 4);
@@ -4350,6 +4784,7 @@ mod tests {
                 stall: Duration::ZERO,
                 after_tokens: Some(0),
                 finish_error,
+                error: None,
                 scope: FaultScope::Requests(1),
             }));
             let mut cut = open_ts(&svc, "cut-req", 4096, n, true).await;
@@ -6235,6 +6670,7 @@ mod tests {
             stall: Duration::ZERO,
             after_tokens: None,
             finish_error: false,
+            error: None,
             scope: FaultScope::Requests(1),
         }));
         let mut request = generate_request("too-many-choices", None, 2);

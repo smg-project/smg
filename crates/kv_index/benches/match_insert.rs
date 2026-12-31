@@ -132,6 +132,34 @@ fn bench_token_tree(c: &mut Criterion) {
         });
     });
 
+    for (label, hops, branch_base) in [
+        ("hit_9_hops", 9usize, 20_000u32),
+        ("hit_17_hops", 17, 30_000),
+    ] {
+        let deep_tree = Arc::new(TokenTree::new());
+        let owner = tenant(0);
+        let mut deep_prompt = Vec::with_capacity(hops * 16);
+        for hop in 0..hops {
+            let base = (hop as u32) * 16 + 1;
+            deep_prompt.extend(base..base + 16);
+            if hop > 0 {
+                let mut fork = deep_prompt[..hop * 16].to_vec();
+                let fbase = (branch_base + hop as u32) * 16 + 1;
+                fork.extend(fbase..fbase + 16);
+                deep_tree.insert_tokens(&fork, &owner);
+            }
+        }
+        deep_tree.insert_tokens(&deep_prompt, &owner);
+        group.bench_function(label, |b| {
+            b.iter(|| {
+                let result =
+                    deep_tree.match_and_insert_with(&deep_prompt, |_| Some(owner.as_str()));
+                assert_eq!(result.matched_token_count, hops * 16);
+                result.matched_token_count
+            });
+        });
+    }
+
     let miss_tree = RefCell::new(warm_token_tree().0);
     let mut turn = 1_000_000u64;
     group.bench_function("miss", |b| {

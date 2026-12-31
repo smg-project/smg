@@ -553,6 +553,7 @@ fn a_labels_binding_is_the_one_its_policy_gets_as_the_main_policy() {
     let limited = |settings: &mut RoutingSettings| {
         settings.worker_overload_waiting_requests = Some(8);
         settings.worker_overload_token_usage = Some(0.8);
+        settings.worker_overload_stated = (true, true);
     };
     let unprotected = |settings: &mut RoutingSettings| settings.worker_overload_protection = false;
     let ways: [Way<'_>; 7] = [

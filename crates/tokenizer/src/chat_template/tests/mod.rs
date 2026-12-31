@@ -5,6 +5,7 @@ mod qwen4;
 mod random_filter;
 mod render_context;
 mod render_copies;
+mod slice_lowering;
 
 use super::*;
 

@@ -850,7 +850,7 @@ async fn submit_realistic(
     request: &mut RequestGuard,
 ) -> Result<Submitted, Response> {
     let injected = engine.inject();
-    if let Some(fault) = injected {
+    if let Some(fault) = &injected {
         if !fault.stall.is_zero() {
             tokio::time::sleep(fault.stall).await;
         }
@@ -3002,6 +3002,7 @@ mod tests {
                     stall: Duration::ZERO,
                     after_tokens: Some(k as u32),
                     finish_error: true,
+                    error: None,
                     scope: engine::FaultScope::Requests(1),
                 }));
                 let response = handle(
@@ -3101,6 +3102,7 @@ mod tests {
             stall: Duration::ZERO,
             after_tokens: Some(0),
             finish_error: true,
+            error: None,
             scope: engine::FaultScope::Requests(1),
         }));
         let body = json!({
@@ -3199,6 +3201,7 @@ mod tests {
                 stall: Duration::ZERO,
                 after_tokens: Some(2),
                 finish_error: false,
+                error: None,
                 scope: engine::FaultScope::Requests(1),
             }));
             let response = handle(route, Arc::clone(&state), Bytes::from(body.to_string())).await;
@@ -3294,6 +3297,7 @@ mod tests {
                 stall: Duration::ZERO,
                 after_tokens: Some(0),
                 finish_error: true,
+                error: None,
                 scope: engine::FaultScope::Requests(1),
             }));
             let bytes = Bytes::from(body.to_string());
@@ -3358,6 +3362,7 @@ mod tests {
                     stall: Duration::ZERO,
                     after_tokens: Some(after),
                     finish_error: true,
+                    error: None,
                     scope: engine::FaultScope::Requests(1),
                 }));
                 let mut body = base.clone();
@@ -3643,6 +3648,7 @@ mod tests {
                 stall: Duration::ZERO,
                 after_tokens: None,
                 finish_error: false,
+                error: None,
                 scope: engine::FaultScope::Requests(1),
             }));
             let resp = handle(Route::Chat, Arc::clone(&realistic), req.clone()).await;
@@ -6086,6 +6092,7 @@ mod tests {
             stall: Duration::from_millis(30),
             after_tokens: Some(0),
             finish_error: true,
+            error: None,
             scope: engine::FaultScope::Requests(2),
         }));
 
@@ -6574,6 +6581,7 @@ mod tests {
             stall: Duration::ZERO,
             after_tokens: Some(0),
             finish_error: true,
+            error: None,
             scope: engine::FaultScope::Requests(1),
         }));
         let chunks =
@@ -6594,6 +6602,7 @@ mod tests {
             stall: Duration::ZERO,
             after_tokens: Some(0),
             finish_error: false,
+            error: None,
             scope: engine::FaultScope::Requests(1),
         }));
         let mut cut_stream = handle(Route::Chat, Arc::clone(&state), req.clone())
@@ -6626,6 +6635,7 @@ mod tests {
             stall: Duration::ZERO,
             after_tokens: Some(2),
             finish_error: true,
+            error: None,
             scope: engine::FaultScope::Requests(1),
         }));
         let chunks = sse_chunks(&text_of(handle(Route::Chat, state, req).await).await);
@@ -6764,6 +6774,7 @@ mod tests {
                 stall: Duration::ZERO,
                 after_tokens: Some(0),
                 finish_error: true,
+                error: None,
                 scope: engine::FaultScope::Requests(2),
             }));
             let err_chat = post_sse(&st, Route::Chat, &chat_body).await;
@@ -7479,6 +7490,7 @@ mod tests {
             stall: Duration::ZERO,
             after_tokens: Some(0),
             finish_error: true,
+            error: None,
             scope: engine::FaultScope::Requests(1),
         }));
         let body = json!({

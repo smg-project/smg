@@ -1,6 +1,9 @@
 use std::{
     cell::Cell,
-    sync::{mpsc, Barrier},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Barrier,
+    },
     thread,
     time::Duration,
 };
@@ -73,14 +76,157 @@ fn uncached_expected_wait_pick(
 
 #[test]
 fn empty_candidates_returns_none_without_acquiring_tally_write_lock() {
-    let policy = LeastLoadPolicy::new();
+    let policy = Arc::new(LeastLoadPolicy::new());
     let workers = vec![make_worker("http://a:8000"), make_worker("http://b:8000")];
-    let info = SelectWorkerInfo::default();
-    let _read_guard = policy.tally.read().expect("tally read guard");
-    assert_eq!(
-        policy.select_min_expected_wait(&workers, &[], &info, "test"),
-        None
+    let held_read = policy.tally.read().expect("tally read guard");
+    let (done_tx, done_rx) = mpsc::channel();
+    let policy_bg = Arc::clone(&policy);
+    let worker_thread = thread::spawn(move || {
+        let info = SelectWorkerInfo::default();
+        let outcome = policy_bg.select_min_expected_wait(&workers, &[], &info, "test");
+        let _ = done_tx.send(outcome);
+    });
+    let received = done_rx.recv_timeout(Duration::from_secs(5));
+    drop(held_read);
+    if let Err(payload) = worker_thread.join() {
+        std::panic::resume_unwind(payload);
+    }
+    match received {
+        Ok(picked) => assert_eq!(picked, None),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            panic!("empty candidate list blocked on tally write guard");
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            panic!("selection thread exited without returning a result");
+        }
+    }
+}
+
+#[test]
+fn newer_snapshot_tracks_unchanged_replaced_and_detached_feeds() {
+    let policy = LeastLoadPolicy::new();
+    assert!(policy.newer_snapshot(None).is_none());
+
+    let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
+    let mut loads = HashMap::new();
+    loads.insert(
+        "http://snap-0:8000".to_string(),
+        one_rank_load(0, 0.1, 100.0),
     );
+    feed.publish(&loads);
+
+    let first = policy.snapshot().expect("initial snapshot");
+    assert!(policy.newer_snapshot(None).is_some());
+    assert!(policy.newer_snapshot(Some(&first)).is_none());
+
+    loads.insert(
+        "http://snap-0:8000".to_string(),
+        one_rank_load(4_096, 0.2, 100.0),
+    );
+    feed.publish(&loads);
+    let second = policy
+        .newer_snapshot(Some(&first))
+        .expect("published snapshot must be detected")
+        .expect("feed still attached");
+    assert!(!Arc::ptr_eq(&first, &second));
+    assert!(policy.newer_snapshot(Some(&second)).is_none());
+
+    policy.set_load_receiver(None);
+    assert!(matches!(policy.newer_snapshot(Some(&second)), Some(None)));
+    assert!(policy.newer_snapshot(None).is_none());
+}
+
+#[test]
+fn snapshot_published_before_tally_lock_refreshes_reports_before_reading_credit() {
+    for pool_size in [2usize, 8] {
+        let policy = Arc::new(LeastLoadPolicy::new().with_tie_break_seed(17));
+        let feed = Arc::new(TestFeed::attached_to(|rx| {
+            policy.as_ref().set_load_receiver(rx);
+        }));
+        let workers: Arc<Vec<Arc<dyn Worker>>> = Arc::new(
+            (0..pool_size)
+                .map(|i| make_worker(&format!("http://reval-{pool_size}-{i}:8000")))
+                .collect(),
+        );
+        let indices: Vec<usize> = (0..pool_size).collect();
+        let info = SelectWorkerInfo::default();
+
+        let make_loads = |w0_waiting: i32| -> HashMap<String, WorkerLoadResponse> {
+            workers
+                .iter()
+                .enumerate()
+                .map(|(i, w)| {
+                    let waiting = match i {
+                        0 => w0_waiting,
+                        1 => 2_000,
+                        _ => 100_000,
+                    };
+                    (w.url().to_string(), one_rank_load(waiting, 0.1, 100.0))
+                })
+                .collect()
+        };
+
+        // Initial snapshot: w0 is idle (0 waiting), w1 has 2_000 waiting tokens.
+        feed.publish(&make_loads(0));
+        let large_credit = |_: usize| 20_000u64;
+        assert_eq!(
+            policy.select_min_expected_wait_credited(
+                &workers,
+                &indices,
+                &info,
+                "test",
+                Some(&large_credit),
+            ),
+            Some(0)
+        );
+        assert_eq!(policy.load_state_for_test(workers[0].url()).1, 20_000);
+
+        // Publish a newer snapshot carrying w0's 20_000 tokens and retire its tally credit on a
+        // helper thread before tally acquisition; stale pre-lock resolution would wrongly pick w0.
+        let hook_ran = Arc::new(AtomicBool::new(false));
+        let (p_bg, f_bg, ws_bg, ran_bg) = (
+            Arc::clone(&policy),
+            Arc::clone(&feed),
+            Arc::clone(&workers),
+            Arc::clone(&hook_ran),
+        );
+        let newer_loads = make_loads(20_000);
+        BEFORE_TALLY_LOCK_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                let (tx, rx) = mpsc::channel();
+                let helper = thread::spawn(move || {
+                    f_bg.publish(&newer_loads);
+                    let helper_pick = p_bg.select_min_expected_wait(
+                        &ws_bg,
+                        &[0, 1],
+                        &SelectWorkerInfo::default(),
+                        "test",
+                    );
+                    ran_bg.store(true, Ordering::Release);
+                    let _ = tx.send(helper_pick);
+                });
+                let helper_res = rx.recv_timeout(Duration::from_secs(5));
+                if let Err(payload) = helper.join() {
+                    std::panic::resume_unwind(payload);
+                }
+                assert_eq!(
+                    helper_res.expect("helper decision must complete within timeout"),
+                    Some(1)
+                );
+            }));
+        });
+
+        let picked = policy.select_min_expected_wait(&workers, &indices, &info, "test");
+        assert!(
+            hook_ran.load(Ordering::Acquire),
+            "interleaving hook must have executed before tally acquisition"
+        );
+        assert_eq!(
+            picked,
+            Some(1),
+            "pool_size={pool_size}: stale pre-lock report must refresh instead of dropping w0's 20_000-token work"
+        );
+    }
 }
 
 #[test]
@@ -436,19 +582,26 @@ fn concurrent_burst_select_worker_spreads_credit_across_small_and_large_pools() 
                 thread::spawn(move || {
                     b.wait();
                     let info = SelectWorkerInfo::default();
+                    let mut local_picks = vec![0u64; ws.len()];
                     for _ in 0..per_thread {
                         let pick = p.select_worker(&ws, &info).expect("healthy pool picks");
                         assert!(pick < ws.len());
+                        local_picks[pick] += 1;
                     }
-                    let _ = tx.send(());
+                    let _ = tx.send(local_picks);
                 })
             })
             .collect();
         drop(tx);
 
+        let mut expected_picks = vec![0u64; pool_size];
         for _ in 0..threads {
             match rx.recv_timeout(Duration::from_secs(5)) {
-                Ok(()) => {}
+                Ok(local_picks) => {
+                    for (total, count) in expected_picks.iter_mut().zip(local_picks) {
+                        *total += count;
+                    }
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     panic!("concurrent least-load decisions timed out for pool_size={pool_size}");
@@ -461,10 +614,14 @@ fn concurrent_burst_select_worker_spreads_credit_across_small_and_large_pools() 
             }
         }
 
-        let total_requests: u64 = workers
-            .iter()
-            .map(|w| policy.load_state_for_test(w.url()).2)
-            .sum();
-        assert_eq!(total_requests, (threads * per_thread) as u64);
+        let total_expected: u64 = expected_picks.iter().sum();
+        assert_eq!(total_expected, (threads * per_thread) as u64);
+        for (i, w) in workers.iter().enumerate() {
+            assert_eq!(
+                policy.load_state_for_test(w.url()).2,
+                expected_picks[i],
+                "pool_size={pool_size} worker={i} tally count must match its exact picks"
+            );
+        }
     }
 }

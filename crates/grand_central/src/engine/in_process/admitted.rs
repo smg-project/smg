@@ -381,11 +381,12 @@ impl<'d> Loaded<'_, 'd> {
             if ahead.is_some() {
                 return None;
             }
+            let defer = self.lists.get().is_some_and(|l| l.hands_pools());
             admitted.staffed_into_pools(
                 &load_limits,
                 &joins,
                 loads,
-                (&self.clock, now),
+                (&self.clock, now, defer),
                 &mut wake.2,
                 (check, commit),
             );

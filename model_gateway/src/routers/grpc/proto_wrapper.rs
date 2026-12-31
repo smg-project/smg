@@ -2143,6 +2143,29 @@ impl ProtoStream {
         }
     }
 
+    /// Keeps `held` alive until the stream ends and any abort-on-drop cleanup task finishes.
+    /// `Zmq`, `Fanout`, and an already-closed `Watched` stream drop `held` immediately.
+    pub fn hold(&mut self, held: Box<dyn std::any::Any + Send + Sync>) {
+        match self {
+            Self::Sglang(s) => s.hold(held),
+            Self::Vllm(s) => s.hold(held),
+            Self::Trtllm(s) => s.hold(held),
+            Self::Mlx(s) => s.hold(held),
+            Self::TokenSpeed(s) => s.hold(held),
+            Self::Tracked(s) => s.inner.hold(held),
+            Self::DecodeSide(s) => s.inner.hold(held),
+            Self::Ahead(s) => s.inner.hold(held),
+            Self::Reported(s) => s.inner.hold(held),
+            Self::Cooled(c) => c.0.hold(held),
+            Self::Watched(w) => {
+                if let Some(inner) = w.inner.as_mut() {
+                    inner.hold(held);
+                }
+            }
+            Self::Zmq(_) | Self::Fanout(_) => {}
+        }
+    }
+
     /// Aborting a decode request while it still receives the KV handoff can tear down the transfer
     /// mid-write; the first response proves the handoff completed.
     #[must_use]

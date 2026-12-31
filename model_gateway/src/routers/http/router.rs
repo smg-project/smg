@@ -90,7 +90,7 @@ use crate::{
                 REASON_NO_AVAILABLE_WORKER, REASON_POLICY_NEEDS_TEXT, REASON_WORKER_MUTATES_BODY,
             },
             cache_namespace::CacheNamespace,
-            copies::{Copies, LiveMirror, RequestCopy},
+            copies::{exceeds_collected, Copies, RequestCopy},
             decisions::{SglangDecisionAdapter, UPSTREAM_ROUTE},
             header_utils,
             kv_transfer::DATA_PARALLEL_RANK_HEADER,
@@ -1337,8 +1337,8 @@ impl Router {
                     source.logged_id = middleware_request_id(attempt.caller).map(str::to_owned);
                 }
                 if let (Some(copies), Ok(_)) = (self.policy_registry.copies.get(), &outbound) {
-                    let (worker, slot) = (worker.as_ref(), &mut source.mirror);
-                    self.copy_attempt(copies, attempt, served, worker, &body, slot);
+                    let worker = worker.as_ref();
+                    self.copy_attempt(copies, attempt, served, worker, &body, &mut source);
                 }
                 lease.release_dispatch();
                 if let Some(adapter) = decision_adapter.as_mut() {
@@ -1368,7 +1368,7 @@ impl Router {
         served: &str,
         worker: &dyn Worker,
         body: &Bytes,
-        slot: &mut Option<LiveMirror>,
+        source: &mut RelaySource,
     ) {
         let policies = &self.policy_registry;
         Self::with_attempt_inputs(attempt, Reask::Fresh, |inputs, request| {
@@ -1377,9 +1377,9 @@ impl Router {
             let under = live.and_then(|live| {
                 let ask = |request: &PlaceRequest<'_>| live.copied_under(request);
                 let list = self.worker_registry.get_routing_snapshot(served);
-                let copied = placement::with_copy_request(
-                    live, &list, policies, served, &inputs, stated, ask,
-                )?;
+                let to = (served, None);
+                let copied =
+                    placement::with_copy_request(live, &list, policies, to, &inputs, stated, ask)?;
                 let followed = |count| list.routing().is_among_the_first(worker, count);
                 copied.live_workers.is_none_or(followed).then_some(copied)
             });
@@ -1402,7 +1402,8 @@ impl Router {
                     let head = inputs.headers.into_iter().flatten();
                     let head = head.map(|(name, value)| name.as_str().len() + value.len());
                     let text = inputs.text.map_or(0, str::len) + inputs.rid.map_or(0, str::len);
-                    let held = body.len() + head.sum::<usize>() + text;
+                    let logged = source.logged_id.as_deref().map_or(0, str::len);
+                    let held = body.len() + head.sum::<usize>() + text + logged;
                     let held = held + inputs.tokens.map_or(0, size_of_val);
                     let named = request.get_model().is_some_and(|m| m != UNKNOWN_MODEL_ID);
                     let edit = if named {
@@ -1419,7 +1420,9 @@ impl Router {
                             cache_namespace: inputs.cache_namespace,
                         })
                     });
-                    return copies.send(sets, binding, held + edit, policies, slot, || {
+                    let held = (held + edit, attempt.is_stream);
+                    let (slot, logged_id) = (&mut source.mirror, &source.logged_id);
+                    return copies.send(sets, binding, held, policies, slot, || {
                         harmless.then(|| RequestCopy {
                             model: served.to_owned(),
                             edit,
@@ -1431,6 +1434,8 @@ impl Router {
                             stated,
                             is_stream: attempt.is_stream,
                             hides_first_token: request.hides_first_token(),
+                            samples: attempt.samples,
+                            logged_id: logged_id.clone(),
                         })
                     });
                 }
@@ -2416,9 +2421,18 @@ impl Router {
         } else {
             let response_headers = header_utils::preserve_response_headers(res.headers());
 
+            let mut seen = 0u64;
+            let mut oversized =
+                status.is_success() && res.content_length().is_some_and(exceeds_collected);
             let stream = res.bytes_stream().inspect(|item| {
                 if let Err(e) = item {
                     source.cool_down_if_disconnected(e);
+                }
+            });
+            let stream = stream.inspect(|item| {
+                if let Some(chunk) = item.as_ref().ok().filter(|_| status.is_success()) {
+                    seen = seen.saturating_add(chunk.len() as u64);
+                    oversized |= exceeds_collected(seen);
                 }
             });
             let mut response = match Self::read_worker_body_capped(
@@ -2430,6 +2444,9 @@ impl Router {
             {
                 Ok(body) => {
                     if status.is_success() {
+                        if oversized {
+                            source.skip_mirror_oversized();
+                        }
                         source.times.take_if(|_| states_failure(&body));
                         let route = source.route();
                         source.record_times(|| {
@@ -2460,7 +2477,11 @@ impl Router {
                     response
                 }
                 Err(mut error_response) => {
-                    source.end_mirror("error");
+                    if oversized {
+                        source.skip_mirror_oversized();
+                    } else {
+                        source.end_mirror("error");
+                    }
                     if status.is_success() {
                         if let Some(target) = usage {
                             InterruptedUsage::mark(&mut error_response, target);

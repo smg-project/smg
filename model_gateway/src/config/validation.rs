@@ -2104,7 +2104,14 @@ impl ConfigValidator {
             worker_overload_protection worker_overload_waiting_requests worker_overload_token_usage
             worker_overload_shed client_identity
         );
-        let stated: Vec<&str> = stated.into_iter().flatten().collect();
+        let mut stated: Vec<&str> = stated.into_iter().flatten().collect();
+        let (ws, us) = config.worker_overload_stated;
+        if ws && config.worker_overload_waiting_requests == stock.worker_overload_waiting_requests {
+            stated.push("worker_overload_waiting_requests");
+        }
+        if us && config.worker_overload_token_usage == stock.worker_overload_token_usage {
+            stated.push("worker_overload_token_usage");
+        }
         (!stated.is_empty()).then(|| {
             format!(
                 "under grand_central_address (--grand-central-address) these settings reach no \

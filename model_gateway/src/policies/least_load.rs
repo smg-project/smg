@@ -164,6 +164,8 @@ thread_local! {
             scores: Vec::new(),
         })
     };
+    #[cfg(test)]
+    static BEFORE_TALLY_LOCK_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -326,7 +328,70 @@ impl LeastLoadPolicy {
         feed.as_ref().map(|rx| rx.borrow().clone())
     }
 
-    /// Inlined into `Self::decide` so the 128-byte `Candidate` initializes in place without a
+    /// Returns `Some(current)` only when the feed's snapshot changed since `seen`, avoiding an
+    /// `Arc` clone on the steady-state unchanged path.
+    fn newer_snapshot(
+        &self,
+        seen: Option<&Arc<LoadSnapshot>>,
+    ) -> Option<Option<Arc<LoadSnapshot>>> {
+        let feed = self
+            .loads
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let current = feed.as_ref().map(|rx| rx.borrow());
+        let unchanged = match (seen, current.as_deref()) {
+            (Some(prev), Some(now)) => Arc::ptr_eq(prev, now),
+            (None, None) => true,
+            _ => false,
+        };
+        if unchanged {
+            None
+        } else {
+            Some(current.map(|guard| Arc::clone(&guard)))
+        }
+    }
+
+    #[inline(always)]
+    fn resolve_reports(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        candidates: &[usize],
+        snapshot: Option<&LoadSnapshot>,
+        expected_wait: bool,
+        now: &mut Option<Instant>,
+        resolved: &mut Vec<Candidate>,
+    ) {
+        resolved.clear();
+        resolved.extend(
+            candidates
+                .iter()
+                .map(|&idx| self.resolve_report(idx, &workers[idx], snapshot, expected_wait, now)),
+        );
+    }
+
+    #[inline]
+    fn revalidate_snapshot(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        candidates: &[usize],
+        seen: Option<&Arc<LoadSnapshot>>,
+        expected_wait: bool,
+        resolved: &mut Vec<Candidate>,
+    ) {
+        if let Some(latest) = self.newer_snapshot(seen) {
+            let mut now = None;
+            self.resolve_reports(
+                workers,
+                candidates,
+                latest.as_deref(),
+                expected_wait,
+                &mut now,
+                resolved,
+            );
+        }
+    }
+
+    /// Inlined into `Self::resolve_reports` so each `Candidate` initializes in place without a
     /// stack-to-vector store-forwarding stall.
     #[inline(always)]
     fn resolve_report(
@@ -834,13 +899,20 @@ impl LeastLoadPolicy {
             scores,
         } = scratch;
         let snapshot = self.snapshot();
-        let snapshot = snapshot.as_deref();
         let expected_wait = matches!(objective, Objective::ExpectedWait);
         let mut now = None;
-        resolved.clear();
-        resolved.extend(candidates.iter().map(|&idx| {
-            self.resolve_report(idx, &workers[idx], snapshot, expected_wait, &mut now)
-        }));
+        self.resolve_reports(
+            workers,
+            candidates,
+            snapshot.as_deref(),
+            expected_wait,
+            &mut now,
+            resolved,
+        );
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_TALLY_LOCK_HOOK.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
 
         let mut held = (resolved.len() <= HELD_GUARD_CANDIDATES).then(|| {
             self.tally
@@ -849,6 +921,13 @@ impl LeastLoadPolicy {
         });
         match held.as_deref_mut() {
             Some(tally) => {
+                self.revalidate_snapshot(
+                    workers,
+                    candidates,
+                    snapshot.as_ref(),
+                    expected_wait,
+                    resolved,
+                );
                 for (candidate, &idx) in resolved.iter_mut().zip(candidates) {
                     let (tokens, requests) =
                         credit_released(tally, workers[idx].url(), candidate.sampled_at);
@@ -861,6 +940,13 @@ impl LeastLoadPolicy {
                     .tally
                     .read()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                self.revalidate_snapshot(
+                    workers,
+                    candidates,
+                    snapshot.as_ref(),
+                    expected_wait,
+                    resolved,
+                );
                 for (candidate, &idx) in resolved.iter_mut().zip(candidates) {
                     let (tokens, requests, release) =
                         credit_read(&tally, workers[idx].url(), candidate.sampled_at);
@@ -903,49 +989,49 @@ impl LeastLoadPolicy {
             if cache_trace::enabled() {
                 let worker = &workers[candidate.idx];
                 let report = candidate.report;
-                if let ScoredInputs::ResidentWork(resident) = &scored {
-                    cache_trace::score(serde_json::json!({
-                        "source": "resident_work", "worker": worker.redacted_url(), "score": score,
-                        "score_unit": if resident.fleet_has_resident { "tokens" } else { "requests" },
-                        "resident_tokens": report.and_then(|report| report.resident_tokens),
-                        "reported_requests": report.map(|report| report.reported_requests),
-                        "since_poll_tokens": candidate.since_poll_tokens,
-                        "since_poll_requests": candidate.since_poll_requests,
-                        "unaccounted_requests": report.map(|report| {
-                            Self::unaccounted_requests(
-                                worker,
-                                report.reported_requests,
-                                candidate.since_poll_requests,
-                            )
-                        }),
-                        "fresh_load": report.is_some(),
-                    }));
-                    return;
+                match &scored {
+                    ScoredInputs::ResidentWork(resident) => {
+                        cache_trace::score(serde_json::json!({
+                            "source": "resident_work", "worker": worker.redacted_url(), "score": score,
+                            "score_unit": if resident.fleet_has_resident { "tokens" } else { "requests" },
+                            "resident_tokens": report.and_then(|report| report.resident_tokens),
+                            "reported_requests": report.map(|report| report.reported_requests),
+                            "since_poll_tokens": candidate.since_poll_tokens,
+                            "since_poll_requests": candidate.since_poll_requests,
+                            "unaccounted_requests": report.map(|report| {
+                                Self::unaccounted_requests(
+                                    worker,
+                                    report.reported_requests,
+                                    candidate.since_poll_requests,
+                                )
+                            }),
+                            "fresh_load": report.is_some(),
+                        }));
+                    }
+                    ScoredInputs::ExpectedWait(inputs) => {
+                        cache_trace::score(serde_json::json!({
+                            "source": "expected_wait", "worker": worker.redacted_url(), "score": score,
+                            "score_unit": if inputs.fleet_has_loads { "seconds" } else { "requests" },
+                            "queued_tokens": report.map(|report| report.queued_tokens),
+                            "running_estimated_tokens": report.map(|report| report.running_tokens(inputs.use_kv)),
+                            "kv_pressure": report.map(|report| report.kv_pressure),
+                            "resident_token_usage": report.map(|report| report.token_usage),
+                            "drain_rate": report.map(|report| {
+                                self.drain_rate_for(worker, report.live_rate, inputs.nominal_throughput)
+                            }),
+                            "since_poll_tokens": candidate.since_poll_tokens,
+                            "unaccounted_requests": report.map(|report| {
+                                Self::unaccounted_requests(
+                                    worker,
+                                    report.reported_requests,
+                                    candidate.since_poll_requests,
+                                )
+                            }),
+                            "fresh_load": candidate.sampled_at.is_some(),
+                            "load_read": report.is_some(),
+                        }));
+                    }
                 }
-                let ScoredInputs::ExpectedWait(inputs) = &scored else {
-                    return;
-                };
-                cache_trace::score(serde_json::json!({
-                    "source": "expected_wait", "worker": worker.redacted_url(), "score": score,
-                    "score_unit": if inputs.fleet_has_loads { "seconds" } else { "requests" },
-                    "queued_tokens": report.map(|report| report.queued_tokens),
-                    "running_estimated_tokens": report.map(|report| report.running_tokens(inputs.use_kv)),
-                    "kv_pressure": report.map(|report| report.kv_pressure),
-                    "resident_token_usage": report.map(|report| report.token_usage),
-                    "drain_rate": report.map(|report| {
-                        self.drain_rate_for(worker, report.live_rate, inputs.nominal_throughput)
-                    }),
-                    "since_poll_tokens": candidate.since_poll_tokens,
-                    "unaccounted_requests": report.map(|report| {
-                        Self::unaccounted_requests(
-                            worker,
-                            report.reported_requests,
-                            candidate.since_poll_requests,
-                        )
-                    }),
-                    "fresh_load": candidate.sampled_at.is_some(),
-                    "load_read": report.is_some(),
-                }));
             }
         };
         let mut best = first;
