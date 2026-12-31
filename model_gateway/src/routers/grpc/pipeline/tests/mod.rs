@@ -135,7 +135,10 @@ struct GatedScheduler {
     fail_receive_limit: bool,
     empty_stream: bool,
     hold_after_first: bool,
+    abort_closes_stream: bool,
+    abort_notify: Arc<tokio::sync::Notify>,
     gate_after_first: Option<Arc<AtomicBool>>,
+    abort_gate: Option<Arc<AtomicBool>>,
     answer_after: Option<Duration>,
     frame_gap: Option<Duration>,
     /// Each call's frames state that this many of its prompt's tokens came
@@ -345,6 +348,8 @@ impl TokenSpeedScheduler for GatedScheduler {
         let fail_late = self.fail_late == Some(place);
         let fail_mid_stream = self.fail_mid_stream || fail_late;
         let hold_after_first = self.hold_after_first;
+        let abort_closes_stream = self.abort_closes_stream;
+        let abort_notify = Arc::clone(&self.abort_notify);
         let gate_after_first = self.gate_after_first.clone();
         let cached = self.cached;
         tokio::spawn(async move {
@@ -371,7 +376,14 @@ impl TokenSpeedScheduler for GatedScheduler {
                 }
                 if hold_after_first && index == 0 {
                     // Longer than any wait of a test: the stream's end brings no abort in time.
-                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    if abort_closes_stream {
+                        tokio::select! {
+                            () = tokio::time::sleep(Duration::from_secs(30)) => {}
+                            () = abort_notify.notified() => {}
+                        }
+                    } else {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    }
                     return;
                 }
                 if let Some(gate) = gate_after_first.as_ref().filter(|_| index == 0) {
@@ -407,6 +419,14 @@ impl TokenSpeedScheduler for GatedScheduler {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(request.into_inner().request_id);
+        if let Some(gate) = &self.abort_gate {
+            while !gate.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        if self.abort_closes_stream {
+            self.abort_notify.notify_waiters();
+        }
         Ok(TonicResponse::new(ts::AbortResponse {
             success: true,
             message: String::new(),

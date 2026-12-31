@@ -69,6 +69,14 @@ pub(crate) async fn acquire_clients(
     }
 }
 
+pub(crate) fn dial_failure_charges_worker(worker: &dyn Worker, err: &WorkerError) -> bool {
+    *worker.connection_mode() == ConnectionMode::Grpc
+        && matches!(
+            err,
+            WorkerError::ConnectionFailed { .. } | WorkerError::NetworkError { .. }
+        )
+}
+
 async fn get_backend_client_from_worker(
     worker: &Arc<dyn Worker>,
 ) -> Result<BackendClient, Response> {
@@ -83,12 +91,7 @@ async fn get_backend_client_from_worker(
                 "Failed to get backend client from worker"
             );
             let code = "get_backend_client_failed";
-            if *worker.connection_mode() != ConnectionMode::Grpc
-                || !matches!(
-                    e,
-                    WorkerError::ConnectionFailed { .. } | WorkerError::NetworkError { .. }
-                )
-            {
+            if !dial_failure_charges_worker(worker.as_ref(), &e) {
                 return error::internal_error(code, format!("Failed to get backend client: {e}"));
             }
             if matches!(e, WorkerError::NetworkError { .. })

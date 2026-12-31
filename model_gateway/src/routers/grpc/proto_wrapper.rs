@@ -2117,6 +2117,18 @@ impl ProtoStream {
         }
     }
 
+    /// Keeps `held` alive until the stream ends and any abort-on-drop cleanup task finishes.
+    pub(crate) fn hold(&mut self, held: Box<dyn std::any::Any + Send + Sync>) {
+        match self {
+            Self::Sglang(s) => s.hold(held),
+            Self::Vllm(s) => s.hold(held),
+            Self::Trtllm(s) => s.hold(held),
+            Self::Mlx(s) => s.hold(held),
+            Self::TokenSpeed(s) => s.hold(held),
+            _ => {}
+        }
+    }
+
     /// Aborting a decode request while it still receives the KV handoff can tear down the transfer
     /// mid-write; the first response proves the handoff completed.
     #[must_use]

@@ -2,6 +2,7 @@
 //! and drains the stream so the worker can close it without a reset.
 
 use std::{
+    any::Any,
     future::Future,
     marker::PhantomData,
     pin::Pin,
@@ -52,6 +53,7 @@ struct StreamState<T: Send + 'static, C: AbortOnDropClient> {
     ranked_output_logprobs: bool,
     release_drain_bound: Duration,
     deadline: Option<(RequestDeadline, Pin<Box<Sleep>>)>,
+    held: Option<Box<dyn Any + Send + Sync>>,
     _marker: PhantomData<fn() -> T>,
 }
 
@@ -77,9 +79,15 @@ impl<T: Send + 'static, C: AbortOnDropClient> AbortOnDropStream<T, C> {
                 ranked_output_logprobs,
                 release_drain_bound: RELEASE_DRAIN_MAX_WAIT,
                 deadline: None,
+                held: None,
                 _marker: PhantomData,
             }),
         }
+    }
+
+    /// Keep `value` alive until the stream ends and any detached abort-cleanup task finishes.
+    pub fn hold(&mut self, value: Box<dyn Any + Send + Sync>) {
+        self.state.held = Some(value);
     }
 
     /// Whether the servicer explicitly marks its candidate rows as rank-only.
@@ -155,12 +163,14 @@ impl<T: Send + 'static, C: AbortOnDropClient> StreamState<T, C> {
         let release_bound = self.release_drain_bound;
         // Dropping an open stream here would reset it before the worker could finish.
         let stream = self.inner.take();
+        let held = self.held.take();
 
         #[expect(
             clippy::disallowed_methods,
             reason = "fire-and-forget abort on Drop is intentional"
         )]
         tokio::spawn(async move {
+            let _held = held;
             let mut stream = stream;
             if defer {
                 if let Some(stream) = stream.as_mut() {
