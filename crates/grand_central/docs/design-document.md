@@ -291,7 +291,6 @@ profiles:
   cache_aware:
     filter: [healthy, not-overloaded, not-tried]
     score:
-      - warmup-slice: { weight: 8 }
       - prefix-affinity: { weight: 4 }
       - kv-pressure
       - least-load

@@ -1713,6 +1713,12 @@ impl Metrics {
     /// Drops the series labelled `worker_url`, whose registration was removed, and its later
     /// writes until the address registers again or no handle holds `worker`.
     pub fn remove_worker_metrics(worker_url: &str, worker: Weak<dyn Worker>) {
+        #[cfg(feature = "runtime")]
+        if let Some(live) = worker.upgrade() {
+            if let Some(state) = live.runtime_state() {
+                state.retire_routing_key_metrics();
+            }
+        }
         if let Some(store) = series::installed() {
             store.retire(worker_url, worker);
         }

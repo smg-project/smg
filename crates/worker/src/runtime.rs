@@ -3212,6 +3212,10 @@ impl WorkerRuntime {
         self.worker_routing_key_load.decrement(routing_key);
     }
 
+    pub(crate) fn retire_routing_key_metrics(&self) {
+        self.worker_routing_key_load.retire_metrics();
+    }
+
     pub fn processed_requests(&self) -> usize {
         self.processed_counter.load(Ordering::Relaxed)
     }

@@ -5,12 +5,13 @@ use std::{
     any::{Any, TypeId},
     fmt,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, OnceLock,
     },
 };
 
 use dashmap::mapref::entry::Entry;
+use parking_lot::Mutex;
 
 use crate::{
     identity::{basic::Worker, endpoint::Endpoint},
@@ -22,12 +23,10 @@ pub struct WorkerRoutingKeyLoad {
     /// Built by the first keyed request: the map takes four shards a CPU up
     /// front, and a worker that serves no sticky session never reads it.
     active_routing_keys: OnceLock<dashmap::DashMap<String, usize>>,
-    /// How many keys the map holds. The map's own length locks every shard
-    /// (four a CPU), and every keyed request reads the count twice.
+    /// How many keys the map holds. The map's own length locks every shard (four a CPU).
     active_keys: AtomicUsize,
-    /// Serializes `update_metrics()` outside all DashMap shard locks so concurrent `0 <-> 1`
-    /// transitions cannot overwrite the gauge out of order.
-    metrics_lock: std::sync::Mutex<()>,
+    metrics_lock: Mutex<()>,
+    retired: AtomicBool,
 }
 
 impl WorkerRoutingKeyLoad {
@@ -36,8 +35,14 @@ impl WorkerRoutingKeyLoad {
             metrics: WorkerHandles::new(url),
             active_routing_keys: OnceLock::new(),
             active_keys: AtomicUsize::new(0),
-            metrics_lock: std::sync::Mutex::new(()),
+            metrics_lock: Mutex::new(()),
+            retired: AtomicBool::new(false),
         }
+    }
+
+    pub(crate) fn retire_metrics(&self) {
+        let _guard = self.metrics_lock.lock();
+        self.retired.store(true, Ordering::Relaxed);
     }
 
     pub fn value(&self) -> usize {
@@ -57,10 +62,10 @@ impl WorkerRoutingKeyLoad {
         // its first request, after the lookup has let its shard go.
         let keys = self.active_routing_keys.get_or_init(dashmap::DashMap::new);
         let mut added = false;
+        // Both `fetch_add`s below run under the key's shard lock, so removal cannot be counted first.
         let mut bump = |count: &mut usize| {
-            // Counted under the key's shard lock, so the key's removal can never be counted first.
             if *count == 0 {
-                self.active_keys.fetch_add(1, Ordering::Release);
+                self.active_keys.fetch_add(1, Ordering::Relaxed);
                 added = true;
             }
             *count += 1;
@@ -70,7 +75,7 @@ impl WorkerRoutingKeyLoad {
             None => match keys.entry(routing_key.to_string()) {
                 Entry::Occupied(mut count) => bump(count.get_mut()),
                 Entry::Vacant(slot) => {
-                    self.active_keys.fetch_add(1, Ordering::Release);
+                    self.active_keys.fetch_add(1, Ordering::Relaxed);
                     slot.insert(1);
                     added = true;
                 }
@@ -89,9 +94,8 @@ impl WorkerRoutingKeyLoad {
                 before = Some(was);
                 if was <= 1 {
                     if was == 1 {
-                        // Decremented under the key's shard lock, so a concurrent increment cannot
-                        // observe a vacant slot before this removal is counted.
-                        self.active_keys.fetch_sub(1, Ordering::Release);
+                        // Decremented under the key's shard lock before any concurrent Vacant add.
+                        self.active_keys.fetch_sub(1, Ordering::Relaxed);
                     }
                     true
                 } else {
@@ -121,13 +125,13 @@ impl WorkerRoutingKeyLoad {
     }
 
     fn update_metrics(&self) {
-        let _guard = self
-            .metrics_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = self.metrics_lock.lock();
+        if self.retired.load(Ordering::Relaxed) {
+            return;
+        }
         Metrics::set_worker_routing_keys_active(
             &self.metrics,
-            self.active_keys.load(Ordering::Acquire),
+            self.active_keys.load(Ordering::Relaxed),
         );
     }
 }

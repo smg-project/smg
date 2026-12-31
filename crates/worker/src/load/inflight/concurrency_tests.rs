@@ -1,15 +1,17 @@
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Barrier, Mutex,
+        mpsc as sync_mpsc, Arc, Barrier,
     },
     thread,
+    time::Duration,
 };
 
 use dashmap::DashMap;
 use metrics::{
     Counter, Gauge, GaugeFn, Histogram, Key, KeyName, Metadata, Recorder, SharedString, Unit,
 };
+use parking_lot::Mutex;
 
 use super::*;
 
@@ -20,7 +22,7 @@ struct RecordingGauge {
 
 impl RecordingGauge {
     fn snapshot(&self) -> Vec<f64> {
-        self.values.lock().unwrap().clone()
+        self.values.lock().clone()
     }
 }
 
@@ -28,16 +30,19 @@ impl GaugeFn for RecordingGauge {
     fn increment(&self, _value: f64) {}
     fn decrement(&self, _value: f64) {}
     fn set(&self, value: f64) {
-        self.values.lock().unwrap().push(value);
+        self.values.lock().push(value);
     }
 }
 
-#[derive(Default)]
-struct GaugeWriteRecorder {
-    routing_keys_gauge: Arc<RecordingGauge>,
+struct OneGauge<G>(Arc<G>);
+
+impl<G: Default> Default for OneGauge<G> {
+    fn default() -> Self {
+        Self(Arc::new(G::default()))
+    }
 }
 
-impl Recorder for GaugeWriteRecorder {
+impl<G: GaugeFn + Send + Sync + 'static> Recorder for OneGauge<G> {
     fn describe_counter(&self, _key: KeyName, _unit: Option<Unit>, _description: SharedString) {}
     fn describe_gauge(&self, _key: KeyName, _unit: Option<Unit>, _description: SharedString) {}
     fn describe_histogram(&self, _key: KeyName, _unit: Option<Unit>, _description: SharedString) {}
@@ -46,7 +51,7 @@ impl Recorder for GaugeWriteRecorder {
     }
     fn register_gauge(&self, key: &Key, _metadata: &Metadata<'_>) -> Gauge {
         if key.name() == "smg_worker_routing_keys_active" {
-            Gauge::from_arc(Arc::clone(&self.routing_keys_gauge))
+            Gauge::from_arc(Arc::clone(&self.0))
         } else {
             Gauge::noop()
         }
@@ -87,20 +92,20 @@ fn decrement_clears_zombie_zero_entry_and_increment_heals_it_without_underflow()
 
 #[test]
 fn warm_key_increment_and_decrement_skip_unchanged_gauge_writes() {
-    let recorder = GaugeWriteRecorder::default();
+    let recorder = OneGauge::<RecordingGauge>::default();
     metrics::with_local_recorder(&recorder, || {
         let load = WorkerRoutingKeyLoad::new("http://gauge-skip-test:8000");
 
         // Missing-key decrements (both before and after map init) do not write the gauge.
         load.decrement("missing-uninit");
-        assert_eq!(recorder.routing_keys_gauge.snapshot(), Vec::<f64>::new());
+        assert_eq!(recorder.0.snapshot(), Vec::<f64>::new());
 
         // First request on "k1" (0 -> 1): writes 1.0 once.
         load.increment("k1");
-        assert_eq!(recorder.routing_keys_gauge.snapshot(), vec![1.0]);
+        assert_eq!(recorder.0.snapshot(), vec![1.0]);
 
         load.decrement("missing-after-init");
-        assert_eq!(recorder.routing_keys_gauge.snapshot(), vec![1.0]);
+        assert_eq!(recorder.0.snapshot(), vec![1.0]);
 
         // Warm sticky hits on "k1" (1 -> 2 -> 3 -> 2 -> 1): zero gauge writes.
         load.increment("k1");
@@ -109,42 +114,30 @@ fn warm_key_increment_and_decrement_skip_unchanged_gauge_writes() {
         load.decrement("k1");
         assert_eq!(load.value(), 1);
         assert_eq!(load.key_inflight("k1"), 1);
-        assert_eq!(recorder.routing_keys_gauge.snapshot(), vec![1.0]);
+        assert_eq!(recorder.0.snapshot(), vec![1.0]);
 
         // Second distinct key "k2" (active_keys 1 -> 2): writes 2.0 once.
         load.increment("k2");
         load.increment("k2");
         load.decrement("k2");
-        assert_eq!(recorder.routing_keys_gauge.snapshot(), vec![1.0, 2.0]);
+        assert_eq!(recorder.0.snapshot(), vec![1.0, 2.0]);
 
         // Final decrements remove each key (2 -> 1 -> 0): write 1.0 and 0.0.
         load.decrement("k2");
-        assert_eq!(recorder.routing_keys_gauge.snapshot(), vec![1.0, 2.0, 1.0]);
+        assert_eq!(recorder.0.snapshot(), vec![1.0, 2.0, 1.0]);
         load.decrement("k1");
-        assert_eq!(
-            recorder.routing_keys_gauge.snapshot(),
-            vec![1.0, 2.0, 1.0, 0.0]
-        );
+        assert_eq!(recorder.0.snapshot(), vec![1.0, 2.0, 1.0, 0.0]);
 
         // Zombie-0 decrement does not write the gauge; zombie-0 increment heals and writes 1.0.
         let map = load.active_routing_keys.get().unwrap();
         map.insert("z1".to_string(), 0);
         load.decrement("z1");
-        assert_eq!(
-            recorder.routing_keys_gauge.snapshot(),
-            vec![1.0, 2.0, 1.0, 0.0]
-        );
+        assert_eq!(recorder.0.snapshot(), vec![1.0, 2.0, 1.0, 0.0]);
         map.insert("z2".to_string(), 0);
         load.increment("z2");
-        assert_eq!(
-            recorder.routing_keys_gauge.snapshot(),
-            vec![1.0, 2.0, 1.0, 0.0, 1.0]
-        );
+        assert_eq!(recorder.0.snapshot(), vec![1.0, 2.0, 1.0, 0.0, 1.0]);
         load.decrement("z2");
-        assert_eq!(
-            recorder.routing_keys_gauge.snapshot(),
-            vec![1.0, 2.0, 1.0, 0.0, 1.0, 0.0]
-        );
+        assert_eq!(recorder.0.snapshot(), vec![1.0, 2.0, 1.0, 0.0, 1.0, 0.0]);
     });
 }
 
@@ -265,47 +258,50 @@ fn concurrent_multi_key_churn_keeps_active_keys_bounded_and_clean() {
 
 #[test]
 fn concurrent_churn_converges_routing_keys_gauge_to_zero() {
-    struct YieldingGauge {
+    struct HandoffGauge {
+        load: Arc<WorkerRoutingKeyLoad>,
         values: Mutex<Vec<f64>>,
+        signal_on_positive: Mutex<Option<sync_mpsc::Sender<()>>>,
     }
-    impl GaugeFn for YieldingGauge {
+
+    impl GaugeFn for HandoffGauge {
         fn increment(&self, _value: f64) {}
         fn decrement(&self, _value: f64) {}
         fn set(&self, value: f64) {
             if value > 0.0 {
-                for _ in 0..64 {
-                    thread::yield_now();
+                if let Some(tx) = self.signal_on_positive.lock().take() {
+                    let _ = tx.send(());
+                    for _ in 0..1_000_000 {
+                        if self.load.value() == 0 {
+                            break;
+                        }
+                        thread::yield_now();
+                    }
+                    assert_eq!(
+                        self.load.value(),
+                        0,
+                        "peer decrement did not clear active_keys during positive gauge write"
+                    );
+                    // Give an unserialized peer write time to overtake before recording `1.0`.
+                    for _ in 0..16 {
+                        thread::yield_now();
+                    }
                 }
             }
-            self.values.lock().unwrap().push(value);
-        }
-    }
-    struct YieldingRecorder(Arc<YieldingGauge>);
-    impl Recorder for YieldingRecorder {
-        fn describe_counter(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
-        fn describe_gauge(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
-        fn describe_histogram(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
-        fn register_counter(&self, _: &Key, _: &Metadata<'_>) -> Counter {
-            Counter::noop()
-        }
-        fn register_gauge(&self, key: &Key, _: &Metadata<'_>) -> Gauge {
-            if key.name() == "smg_worker_routing_keys_active" {
-                Gauge::from_arc(Arc::clone(&self.0))
-            } else {
-                Gauge::noop()
-            }
-        }
-        fn register_histogram(&self, _: &Key, _: &Metadata<'_>) -> Histogram {
-            Histogram::noop()
+            self.values.lock().push(value);
         }
     }
 
     const KEYS: [&str; 4] = ["g0", "g1", "g2", "g3"];
-    let gauge = Arc::new(YieldingGauge {
+    let load = Arc::new(WorkerRoutingKeyLoad::new(
+        "http://gauge-convergence-race:8000",
+    ));
+    let gauge = Arc::new(HandoffGauge {
+        load: Arc::clone(&load),
         values: Mutex::new(Vec::new()),
+        signal_on_positive: Mutex::new(None),
     });
-    let recorder = YieldingRecorder(Arc::clone(&gauge));
-    let load = WorkerRoutingKeyLoad::new("http://gauge-convergence-race:8000");
+    let recorder = OneGauge(Arc::clone(&gauge));
     let workers = 8;
     let rounds = 400;
     let barrier = Barrier::new(workers);
@@ -328,56 +324,108 @@ fn concurrent_churn_converges_routing_keys_gauge_to_zero() {
         }
     });
 
-    let writes = gauge.values.lock().unwrap();
-    assert!(
-        !writes.is_empty(),
-        "concurrent 0 <-> 1 churn must emit gauge writes"
-    );
-    assert_eq!(load.value(), 0);
-    assert_eq!(
-        writes.last().copied(),
-        Some(0.0),
-        "final gauge value must converge to 0.0 after concurrent churn"
-    );
-    assert!(
-        writes.iter().all(|&v| v <= KEYS.len() as f64),
-        "gauge value must stay within key universe"
-    );
-    drop(writes);
+    {
+        let writes = gauge.values.lock();
+        assert!(
+            !writes.is_empty(),
+            "concurrent 0 <-> 1 churn must emit gauge writes"
+        );
+        assert_eq!(load.value(), 0);
+        assert_eq!(
+            writes.last().copied(),
+            Some(0.0),
+            "final gauge value must converge to 0.0 after concurrent churn"
+        );
+        assert!(
+            writes.iter().all(|&v| v <= KEYS.len() as f64),
+            "gauge value must stay within key universe"
+        );
+    }
 
-    // Cross-thread increment/decrement handoff: thread A increments and yields inside `set(1.0)`
-    // while thread B decrements to 0 and writes `0.0`. Without serialized `update_metrics()`,
-    // thread A resumes and leaves the gauge stuck at stale `1.0`.
-    for round in 0..64 {
+    // Deterministic handoff: thread A signals inside `set(1.0)` and waits until thread B's
+    // `decrement()` drops `active_keys` to 0. `metrics_lock` must keep writes ordered `[1.0, 0.0]`.
+    for round in 0..16 {
         let key = format!("handoff-{round}");
-        gauge.values.lock().unwrap().clear();
-        let start = Barrier::new(2);
+        gauge.values.lock().clear();
+        let (entered_tx, entered_rx) = sync_mpsc::channel();
+        *gauge.signal_on_positive.lock() = Some(entered_tx);
         thread::scope(|scope| {
             let load = &load;
             let recorder = &recorder;
-            let start = &start;
             let key = key.as_str();
             scope.spawn(move || {
                 metrics::with_local_recorder(recorder, || {
-                    start.wait();
                     load.increment(key);
                 });
             });
             scope.spawn(move || {
                 metrics::with_local_recorder(recorder, || {
-                    start.wait();
-                    while load.key_inflight(key) == 0 {
-                        std::hint::spin_loop();
-                    }
+                    entered_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("increment must enter positive gauge write");
                     load.decrement(key);
                 });
             });
         });
         assert_eq!(load.value(), 0);
         assert_eq!(
-            gauge.values.lock().unwrap().last().copied(),
-            Some(0.0),
-            "round {round}: final gauge must converge to 0.0, not stale 1.0"
+            gauge.values.lock().as_slice(),
+            &[1.0, 0.0],
+            "round {round}: serialized handoff must write [1.0, 0.0] in order"
         );
     }
+}
+
+#[test]
+fn retired_worker_guard_drop_does_not_overwrite_reregistered_workers_gauge() {
+    use crate::{
+        test_support::{BasicWorkerBuilder, WorkerRegistry},
+        worker::WorkerType,
+    };
+
+    const URL: &str = "http://reregister-gauge-test:8000";
+    let recorder = OneGauge::<RecordingGauge>::default();
+    metrics::with_local_recorder(&recorder, || {
+        let registry = WorkerRegistry::new();
+        let worker_a: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(URL)
+                .worker_type(WorkerType::Regular)
+                .build(),
+        );
+        let id_a = registry
+            .register(Arc::clone(&worker_a))
+            .expect("register A");
+        let guard_a = WorkerLoadGuard::with_key(Arc::clone(&worker_a), Some("key-a"));
+        assert_eq!(recorder.0.snapshot().last().copied(), Some(1.0));
+
+        // Remove A and register a fresh worker B at the same URL while A's guard is still held.
+        assert!(registry.remove(&id_a).is_some());
+        let worker_b: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(URL)
+                .worker_type(WorkerType::Regular)
+                .build(),
+        );
+        assert!(registry.register(Arc::clone(&worker_b)).is_some());
+        let guard_b1 = WorkerLoadGuard::with_key(Arc::clone(&worker_b), Some("key-b"));
+        assert_eq!(recorder.0.snapshot().last().copied(), Some(1.0));
+
+        // Dropping retired A's in-flight guard must not overwrite B's active gauge with 0.0.
+        drop(guard_a);
+        assert_eq!(worker_a.routing_key_load(), 0);
+        assert_eq!(
+            recorder.0.snapshot().last().copied(),
+            Some(1.0),
+            "retired worker guard drop must not overwrite re-registered worker gauge"
+        );
+
+        // Warm keyed traffic (1 -> 2 -> 1) on B keeps the gauge at 1.0, then final drop writes 0.0.
+        let guard_b2 = WorkerLoadGuard::with_key(Arc::clone(&worker_b), Some("key-b"));
+        drop(guard_b2);
+        assert_eq!(worker_b.routing_key_load(), 1);
+        assert_eq!(recorder.0.snapshot().last().copied(), Some(1.0));
+
+        drop(guard_b1);
+        assert_eq!(worker_b.routing_key_load(), 0);
+        assert_eq!(recorder.0.snapshot().last().copied(), Some(0.0));
+    });
 }
