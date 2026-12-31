@@ -762,21 +762,26 @@ fn restage(
     Ok(())
 }
 
-pub(super) fn refuse_non_finite(c: &RoutingSettings) -> Result<(), RoutingSettingsError> {
-    let (m, p) = (&c.mode, &c.policy);
-    let (pf, dc, en) = (m.prefill_policy(p), m.decode_policy(p), m.encode_policy(p));
-    let fin = |s, v: f32| v.is_finite().then_some(()).ok_or((s, v));
-    fin("worker_warmup_share", c.worker_warmup_share)
-        .and_then(|()| fin("worker_warmup_thin_ratio", c.worker_warmup_thin_ratio))
+pub(super) fn refuse_non_finite(config: &RoutingSettings) -> Result<(), RoutingSettingsError> {
+    let (mode, main) = (&config.mode, &config.policy);
+    let policies = [
+        main,
+        mode.prefill_policy(main),
+        mode.decode_policy(main),
+        mode.encode_policy(main),
+    ];
+    let fin = |name, value: f32| value.is_finite().then_some(()).ok_or((name, value));
+    fin("worker_warmup_share", config.worker_warmup_share)
+        .and_then(|()| fin("worker_warmup_thin_ratio", config.worker_warmup_thin_ratio))
         .and_then(|()| {
-            [p, pf, dc, en].into_iter().try_for_each(|q| match q {
+            policies.into_iter().try_for_each(|policy| match policy {
                 PolicySettings::CacheAware {
                     cache_threshold, ..
                 } => fin("cache_threshold", *cache_threshold),
                 _ => Ok(()),
             })
         })
-        .map_err(|(s, v)| unsupported(s, v, "a finite number"))
+        .map_err(|(name, value)| unsupported(name, value, "must be a finite number"))
 }
 
 /// `silent` is the value implied by omitting the field.

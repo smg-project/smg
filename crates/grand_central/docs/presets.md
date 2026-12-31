@@ -316,7 +316,7 @@ bindings:
 
 ### `cache_aware`
 
-Four scorers blend cache warm-up, prefix reuse and least load.
+Three scorers blend prefix reuse, KV pressure and least load.
 The picker is `best` with a sample of 16.
 
 - The bare `kv-pressure` leaves its gate off: [`kv-pressure`](stages.md#kv-pressure) has the two limits.

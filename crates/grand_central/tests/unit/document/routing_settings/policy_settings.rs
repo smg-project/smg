@@ -328,12 +328,60 @@ fn non_finite_warmup_and_cache_fractions_are_refused_before_planning() {
                 assert!(
                     matches!(
                         &result,
-                        Err(RoutingSettingsError::UnsupportedSetting { setting: named, .. })
-                            if *named == setting
+                        Err(RoutingSettingsError::UnsupportedSetting {
+                            setting: named,
+                            reason: "must be a finite number",
+                            ..
+                        }) if *named == setting
                     ),
                     "{kind} {setting} = {bad}: got {result:?}"
                 );
             }
+        }
+        let mut bad_cache = at_flag_defaults("cache_aware");
+        if let PolicySettings::CacheAware {
+            cache_threshold, ..
+        } = &mut bad_cache
+        {
+            *cache_threshold = bad;
+        }
+        let rr = at_flag_defaults("round_robin");
+        let overrides = [
+            (
+                "prefill_policy",
+                pair_mode(Some(bad_cache.clone()), Some(rr.clone())),
+            ),
+            (
+                "decode_policy",
+                pair_mode(Some(rr.clone()), Some(bad_cache.clone())),
+            ),
+            (
+                "encode_policy",
+                ModeSettings::EncodePrefillDecode {
+                    encode_policy: Some(bad_cache),
+                    prefill_policy: Some(rr.clone()),
+                    decode_policy: Some(rr.clone()),
+                },
+            ),
+        ];
+        for (side, mode) in overrides {
+            let settings = RoutingSettings {
+                mode,
+                policy: rr.clone(),
+                ..defaults()
+            };
+            let result = settings.policy_document();
+            assert!(
+                matches!(
+                    &result,
+                    Err(RoutingSettingsError::UnsupportedSetting {
+                        setting: "cache_threshold",
+                        reason: "must be a finite number",
+                        ..
+                    })
+                ),
+                "{side} cache_threshold = {bad}: got {result:?}"
+            );
         }
     }
 }
