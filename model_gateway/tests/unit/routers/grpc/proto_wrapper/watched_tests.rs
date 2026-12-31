@@ -432,6 +432,7 @@ async fn hold_keeps_guard_alive_through_every_layered_variant_until_end_or_abort
         common_proto as common,
         vllm_engine::VllmEngineClient,
         vllm_proto::vllm_engine_server::{VllmEngine, VllmEngineServer},
+        RequestDeadline,
     };
     use tokio::sync::{mpsc, watch, Notify};
     use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
@@ -442,7 +443,9 @@ async fn hold_keeps_guard_alive_through_every_layered_variant_until_end_or_abort
     #[derive(Clone)]
     struct GatedAbortEngine {
         entered: Arc<Notify>,
-        release: Arc<Mutex<watch::Receiver<bool>>>,
+        abort_done: Arc<Notify>,
+        abort_release: Arc<Mutex<watch::Receiver<bool>>>,
+        eof_release: Arc<Mutex<watch::Receiver<bool>>>,
     }
 
     #[tonic::async_trait]
@@ -459,7 +462,7 @@ async fn hold_keeps_guard_alive_through_every_layered_variant_until_end_or_abort
             let (tx, rx) = mpsc::channel(4);
             let _ = tx.send(Ok(chunk(0, "a"))).await;
             if hold {
-                let mut wait = self.release.lock().expect("release rx").clone();
+                let mut wait = self.eof_release.lock().expect("eof rx").clone();
                 #[expect(clippy::disallowed_methods, reason = "test stream ends on release")]
                 tokio::spawn(async move {
                     let _ = wait.wait_for(|&released| released).await;
@@ -502,9 +505,10 @@ async fn hold_keeps_guard_alive_through_every_layered_variant_until_end_or_abort
             &self,
             _: TonicRequest<vllm::AbortRequest>,
         ) -> Result<TonicResponse<vllm::AbortResponse>, Status> {
-            let mut wait = self.release.lock().expect("release rx").clone();
+            let mut wait = self.abort_release.lock().expect("abort rx").clone();
             self.entered.notify_one();
             let _ = wait.wait_for(|&released| released).await;
+            self.abort_done.notify_one();
             Ok(TonicResponse::new(vllm::AbortResponse::default()))
         }
         async fn get_model_info(
@@ -548,15 +552,20 @@ async fn hold_keeps_guard_alive_through_every_layered_variant_until_end_or_abort
     }
 
     let entered = Arc::new(Notify::new());
-    let (_init_tx, init_rx) = watch::channel(false);
-    let release_slot = Arc::new(Mutex::new(init_rx));
+    let abort_done = Arc::new(Notify::new());
+    let (_init_ab_tx, init_ab_rx) = watch::channel(false);
+    let (_init_eof_tx, init_eof_rx) = watch::channel(false);
+    let abort_slot = Arc::new(Mutex::new(init_ab_rx));
+    let eof_slot = Arc::new(Mutex::new(init_eof_rx));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
     let addr = listener.local_addr().expect("addr");
     let stub = GatedAbortEngine {
         entered: Arc::clone(&entered),
-        release: Arc::clone(&release_slot),
+        abort_done: Arc::clone(&abort_done),
+        abort_release: Arc::clone(&abort_slot),
+        eof_release: Arc::clone(&eof_slot),
     };
     #[expect(clippy::disallowed_methods, reason = "test server aborted at end")]
     let server = tokio::spawn(async move {
@@ -648,9 +657,11 @@ async fn hold_keeps_guard_alive_through_every_layered_variant_until_end_or_abort
             "{kind}: guard must drop once completed stream drops"
         );
 
-        // Aborted stream keeps held alive until detached abort RPC cleanup completes.
-        let (rel_tx, rel_rx) = watch::channel(false);
-        *release_slot.lock().expect("release rx") = rel_rx;
+        // Aborted stream keeps held alive through BOTH abort RPC AND stream drain completion.
+        let (ab_tx, ab_rx) = watch::channel(false);
+        let (eof_tx, eof_rx) = watch::channel(false);
+        *abort_slot.lock().expect("abort rx") = ab_rx;
+        *eof_slot.lock().expect("eof rx") = eof_rx;
         let (sse, _rx) = sse_channel();
         let req = vllm::GenerateRequest {
             request_id: format!("req-abort-{kind}"),
@@ -676,13 +687,66 @@ async fn hold_keeps_guard_alive_through_every_layered_variant_until_end_or_abort
             .unwrap_or_else(|_| panic!("{kind}: abort RPC started"));
         assert!(
             !dropped.load(Ordering::SeqCst),
-            "{kind}: guard must survive while detached abort cleanup is running"
+            "{kind}: guard must survive while detached abort RPC is running"
         );
-        let _ = rel_tx.send(true);
+        let _ = ab_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(5), abort_done.notified())
+            .await
+            .unwrap_or_else(|_| panic!("{kind}: abort RPC finished"));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "{kind}: guard must survive after abort RPC finishes until response stream drain ends"
+        );
+        let _ = eof_tx.send(true);
         tokio::time::timeout(Duration::from_secs(5), done.notified())
             .await
-            .unwrap_or_else(|_| panic!("{kind}: guard dropped after abort finished"));
+            .unwrap_or_else(|_| panic!("{kind}: guard dropped after drain finished"));
         assert!(dropped.load(Ordering::SeqCst), "{kind}: released");
     }
+
+    // Deadline expiry in poll_next triggers release() while the stream is still alive, transferring
+    // the held guard into the detached cleanup task through both abort RPC and drain completion.
+    let (ab_tx, ab_rx) = watch::channel(false);
+    let (eof_tx, eof_rx) = watch::channel(false);
+    *abort_slot.lock().expect("abort rx") = ab_rx;
+    *eof_slot.lock().expect("eof rx") = eof_rx;
+    let req = vllm::GenerateRequest {
+        request_id: "req-abort-deadline".to_owned(),
+        ..Default::default()
+    };
+    let mut stream = ProtoStream::Vllm(client.generate(req).await.expect("generate deadline"));
+    let (dropped, done) = (Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+    stream.hold(Box::new(DropFlag(Arc::clone(&dropped), Arc::clone(&done))));
+    stream.apply_deadline(RequestDeadline::after(Duration::from_millis(1)));
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let item = stream.next().await;
+    assert!(
+        matches!(item, Some(Err(ref s)) if s.code() == tonic::Code::DeadlineExceeded),
+        "expired deadline in poll_next must yield DeadlineExceeded"
+    );
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("deadline-triggered abort RPC started while stream still alive");
+    assert!(
+        !dropped.load(Ordering::SeqCst),
+        "guard must move into deadline cleanup task while stream is alive"
+    );
+    drop(stream);
+    let _ = ab_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), abort_done.notified())
+        .await
+        .expect("deadline abort RPC finished");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        !dropped.load(Ordering::SeqCst),
+        "guard must survive past stream drop and abort RPC until drain closes"
+    );
+    let _ = eof_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), done.notified())
+        .await
+        .expect("guard dropped after deadline cleanup drain finished");
+    assert!(dropped.load(Ordering::SeqCst));
+
     server.abort();
 }

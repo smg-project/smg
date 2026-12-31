@@ -86,8 +86,12 @@ impl<T: Send + 'static, C: AbortOnDropClient> AbortOnDropStream<T, C> {
     }
 
     /// Keep `value` alive until the stream ends and any detached abort-cleanup task finishes.
+    /// Calling `hold` more than once retains every previously held value alongside the new one.
     pub fn hold(&mut self, value: Box<dyn Any + Send + Sync>) {
-        self.state.held = Some(value);
+        self.state.held = Some(match self.state.held.take() {
+            None => value,
+            Some(prev) => Box::new((prev, value)),
+        });
     }
 
     /// Whether the servicer explicitly marks its candidate rows as rank-only.
@@ -405,29 +409,35 @@ mod tests {
             "completed stream must release held value on drop"
         );
 
-        // Early drop keeps held alive until detached abort cleanup completes.
+        // Early drop keeps multiple held values alive until detached abort cleanup completes.
         let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-        let (dropped, notify) = (Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+        let (d1, n1) = (Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+        let (d2, n2) = (Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
         let mut s = make(GatedClient {
             entered: Arc::clone(&entered),
             release: Arc::clone(&release),
         });
-        s.hold(Box::new(DropSignal(
-            Arc::clone(&dropped),
-            Arc::clone(&notify),
-        )));
+        s.hold(Box::new(DropSignal(Arc::clone(&d1), Arc::clone(&n1))));
+        s.hold(Box::new(DropSignal(Arc::clone(&d2), Arc::clone(&n2))));
+        assert!(
+            !d1.load(Ordering::SeqCst) && !d2.load(Ordering::SeqCst),
+            "second hold must not drop first held value"
+        );
         drop(s);
         tokio::time::timeout(Duration::from_secs(5), entered.notified())
             .await
             .expect("abort task started");
         assert!(
-            !dropped.load(Ordering::SeqCst),
-            "held value must survive while detached abort cleanup is running"
+            !d1.load(Ordering::SeqCst) && !d2.load(Ordering::SeqCst),
+            "all held values must survive while detached abort cleanup is running"
         );
         release.notify_one();
-        tokio::time::timeout(Duration::from_secs(5), notify.notified())
-            .await
-            .expect("held value dropped after abort finished");
-        assert!(dropped.load(Ordering::SeqCst));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            n1.notified().await;
+            n2.notified().await;
+        })
+        .await
+        .expect("all held values dropped after abort finished");
+        assert!(d1.load(Ordering::SeqCst) && d2.load(Ordering::SeqCst));
     }
 }

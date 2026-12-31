@@ -986,7 +986,10 @@ fn single_over_by_engine<'k, const COUNTED: bool>(
 }
 
 /// Asks `engine` for a request's copy: it writes none of the series of the live placements.
-/// When `wire` is `Some`, routes over the gRPC regular pool; otherwise routes over HTTP regular.
+/// `None` routes over `RoutingPool::HttpRegular`; `Some(wire)` routes over
+/// `RoutingPool::GrpcPipelineRegular` and filters only on `(wire.runtime, wire.connection)` (not
+/// media refs, since media requests are excluded from copying; callers needing media filtering
+/// must supply it in `inputs.candidate_filter`).
 pub(crate) fn with_copy_request<R>(
     engine: &'static InProcess,
     list: &ModelWorkerSnapshot,

@@ -9497,31 +9497,25 @@ fn with_pair_request_forwards_the_snapshots_prepared_input_bit() {
 
 #[tokio::test]
 async fn with_copy_request_wire_selects_grpc_regular_pool_over_canonical_snapshot() {
-    use openai_protocol::worker::HealthCheckConfig;
     use smg_grand_central::{
-        document::{AppliedSpec, PolicySpec},
-        engine::{InProcess, Members, WorkerData},
-        stages::StageRegistry,
+        document::PolicySpec,
+        engine::{ShedReason, Unplaced},
     };
     use smg_worker::identity::basic::{ConnectionMode, RuntimeType};
 
-    let no_hc = HealthCheckConfig {
-        disable_health_check: true,
-        ..Default::default()
-    };
     let registry = Arc::new(WorkerRegistry::new());
     let http_w = BasicWorkerBuilder::new("http://h:8000")
         .worker_type(WorkerType::Regular)
         .connection_mode(ConnectionMode::Http)
         .model(ModelCard::new(MODEL))
-        .health_config(no_hc.clone())
+        .health_config(no_health_check())
         .build();
     let grpc_w = BasicWorkerBuilder::new("grpc://g:50051")
         .worker_type(WorkerType::Regular)
         .connection_mode(ConnectionMode::Grpc)
         .runtime_type(RuntimeType::Vllm)
         .model(ModelCard::new(MODEL))
-        .health_config(no_hc)
+        .health_config(no_health_check())
         .build();
     registry.register_or_replace(Arc::new(http_w));
     registry.register_or_replace(Arc::new(grpc_w));
@@ -9532,16 +9526,11 @@ async fn with_copy_request_wire_selects_grpc_regular_pool_over_canonical_snapsho
         "bindings": [{ "profile": "p" }]
     }))
     .expect("spec");
-    let stages = StageRegistry::builtin();
-    let spec = AppliedSpec::validate_in(&doc, &stages, &[]).expect("valid");
-    let members = Arc::clone(&registry) as Arc<dyn Members>;
-    let (engine, task) = InProcess::start(spec, WorkerData::of(members, None, None));
-    #[expect(clippy::disallowed_methods, reason = "test engine ends with test")]
-    let handle = tokio::spawn(task);
+    let engine = hold::engine_under(&registry, &doc);
     let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
 
-    let wire = WireConstraint {
-        runtime: RuntimeType::Vllm,
+    let wire = |runtime| WireConstraint {
+        runtime,
         connection: ConnectionMode::Grpc,
         requires_media_refs: false,
         pipeline: PipelinePin::Any,
@@ -9553,12 +9542,33 @@ async fn with_copy_request_wire_selects_grpc_regular_pool_over_canonical_snapsho
         engine,
         &grpc_list,
         &policies,
-        (MODEL, Some(wire)),
+        (MODEL, Some(wire(RuntimeType::Vllm))),
         &PlacementInputs::default(),
         Stated::nothing(),
         |request| Placed::try_from(engine.place(request).expect("grpc copy pick")).expect("placed"),
     );
     assert_eq!(grpc_pick.worker().url(), "grpc://g:50051");
+
+    // Forwarded WireConstraint must reject a mismatched runtime on the same gRPC snapshot.
+    let mismatched = with_copy_request(
+        engine,
+        &grpc_list,
+        &policies,
+        (MODEL, Some(wire(RuntimeType::Sglang))),
+        &PlacementInputs::default(),
+        Stated::nothing(),
+        |request| engine.place(request).map(|_| ()),
+    );
+    assert!(
+        matches!(
+            mismatched,
+            Err(Unplaced::Shed {
+                reason: ShedReason::NoEndpoints,
+                ..
+            })
+        ),
+        "mismatched runtime wire must shed rather than select vLLM worker: {mismatched:?}"
+    );
 
     let http_list = registry.get_routing_snapshot(MODEL);
     let http_pick = with_copy_request(
@@ -9571,6 +9581,4 @@ async fn with_copy_request_wire_selects_grpc_regular_pool_over_canonical_snapsho
         |request| Placed::try_from(engine.place(request).expect("http copy pick")).expect("placed"),
     );
     assert_eq!(http_pick.worker().url(), "http://h:8000");
-
-    handle.abort();
 }
