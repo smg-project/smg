@@ -356,7 +356,7 @@ async fn serve_on(
         .zip(kv_bounds)
         .map(|(r, kv)| (r.engine.clone(), kv));
     let kv_guard = kv_zmq::KvPublisherGuard::spawn(kv_pairs);
-    let retire = Vec::from_iter(ranks.iter().map(|r| engine::Retire(r.engine.clone(), true)));
+    let retire = Vec::from_iter(ranks.iter().map(|r| engine::Retire(Some(r.engine.clone()))));
     let max_message_bytes = cfg.grpc_max_message_bytes;
     // The stop must reach the streams with no end of their own (a KV-event subscription) before
     // graceful shutdown begins, which waits for every open stream.
@@ -1265,7 +1265,7 @@ impl MockScheduler {
             let rank = &self.ranks[rank];
             let engine = &rank.engine;
             let injected = engine.inject();
-            if let Some(fault) = injected {
+            if let Some(fault) = &injected {
                 if !fault.stall.is_zero() {
                     tokio::time::sleep(fault.stall).await;
                 }
@@ -3877,10 +3877,35 @@ mod tests {
         use std::{
             collections::BTreeMap,
             sync::{
-                atomic::{AtomicBool, Ordering},
+                atomic::{AtomicBool, AtomicU64, Ordering},
                 mpsc as std_mpsc,
             },
         };
+
+        const MAX_STALLED_SCANS: usize = 50_000;
+        type ReaderOutcome = (Option<(u64, usize, usize)>, usize);
+        struct ReaderGuard {
+            done: Arc<AtomicBool>,
+            handle: Option<std::thread::JoinHandle<ReaderOutcome>>,
+        }
+        impl ReaderGuard {
+            fn finish(mut self) -> ReaderOutcome {
+                self.done.store(true, Ordering::Release);
+                self.handle
+                    .take()
+                    .expect("reader running")
+                    .join()
+                    .expect("reader thread")
+            }
+        }
+        impl Drop for ReaderGuard {
+            fn drop(&mut self) {
+                self.done.store(true, Ordering::Release);
+                if let Some(handle) = self.handle.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
 
         let cfg = Config {
             realistic: true,
@@ -3910,50 +3935,82 @@ mod tests {
         assert_eq!(group_of(&initial[1]), initial_group);
 
         let done = Arc::new(AtomicBool::new(false));
-        let (seen_tx, seen_rx) = std_mpsc::channel::<u64>();
-        let (t_done, t_r0, t_r1) = (Arc::clone(&done), r0.clone(), r1.clone());
-        let reader = std::thread::spawn(move || {
-            let mut partial = None;
-            let mut last_sent = 0u64;
-            let mut replacement_scans = 0usize;
-            while !t_done.load(Ordering::Acquire) {
-                let mut groups: BTreeMap<u64, (usize, usize)> = BTreeMap::new();
-                for e in engine::fleet_engines() {
-                    let name = e.name();
-                    if name == t_r0 || name == t_r1 {
-                        let g = engine::locked(e.controls()).group;
-                        let counts = groups.entry(g).or_default();
-                        if name == t_r0 {
-                            counts.0 += 1;
-                        } else {
-                            counts.1 += 1;
+        let want = Arc::new(AtomicU64::new(0));
+        let (seen_tx, seen_rx) = std_mpsc::channel::<Result<u64, u64>>();
+        let (t_done, t_want, t_r0, t_r1) =
+            (Arc::clone(&done), Arc::clone(&want), r0.clone(), r1.clone());
+        let reader = ReaderGuard {
+            done: Arc::clone(&done),
+            handle: Some(std::thread::spawn(move || {
+                let mut partial = None;
+                let mut last_sent = 0u64;
+                let mut replacement_scans = 0usize;
+                let mut stalled = 0usize;
+                while !t_done.load(Ordering::Acquire) {
+                    let mut groups: BTreeMap<u64, (usize, usize)> = BTreeMap::new();
+                    for e in engine::fleet_engines() {
+                        let name = e.name();
+                        if name == t_r0 || name == t_r1 {
+                            let g = engine::locked(e.controls()).group;
+                            let counts = groups.entry(g).or_default();
+                            if name == t_r0 {
+                                counts.0 += 1;
+                            } else {
+                                counts.1 += 1;
+                            }
                         }
                     }
-                }
-                let newest = *groups.keys().next_back().expect("group present");
-                for (&g, &(c0, c1)) in &groups {
-                    if (c0, c1) != (1, 1) && partial.is_none() {
-                        partial = Some((g, c0, c1));
+                    let newest = groups.keys().next_back().copied().unwrap_or(0);
+                    for (&g, &(c0, c1)) in &groups {
+                        if (c0, c1) != (1, 1) && partial.is_none() {
+                            partial = Some((g, c0, c1));
+                        }
+                    }
+                    if newest > initial_group {
+                        replacement_scans += 1;
+                    }
+                    if newest > last_sent {
+                        last_sent = newest;
+                        let _ = seen_tx.send(Ok(newest));
+                    }
+                    let wanted = t_want.load(Ordering::Acquire);
+                    if wanted > 0 && newest < wanted {
+                        stalled += 1;
+                        if stalled >= MAX_STALLED_SCANS {
+                            let _ = seen_tx.send(Err(newest));
+                            break;
+                        }
+                    } else {
+                        stalled = 0;
                     }
                 }
-                if newest > initial_group {
-                    replacement_scans += 1;
-                }
-                if newest > last_sent {
-                    last_sent = newest;
-                    let _ = seen_tx.send(newest);
-                }
-            }
-            (partial, replacement_scans)
-        });
+                (partial, replacement_scans)
+            })),
+        };
 
-        let wait_seen = |target: u64| -> u64 {
+        let mut last_obs = 0u64;
+        let mut wait_seen = |target: u64| -> u64 {
+            if last_obs >= target {
+                return last_obs;
+            }
+            want.store(target, Ordering::Release);
             loop {
-                let seen = seen_rx
-                    .recv()
-                    .expect("reader thread observed target group without panicking");
-                if seen >= target {
-                    return seen;
+                match seen_rx.recv() {
+                    Ok(Ok(seen)) => {
+                        last_obs = seen;
+                        if seen >= target {
+                            want.store(0, Ordering::Release);
+                            return seen;
+                        }
+                    }
+                    Ok(Err(newest)) => {
+                        panic!(
+                            "reader did not observe target group {target} in fleet after {MAX_STALLED_SCANS} scans (newest={newest})"
+                        );
+                    }
+                    Err(_) => {
+                        panic!("reader thread exited before observing target group {target}");
+                    }
                 }
             }
         };
@@ -3975,8 +4032,7 @@ mod tests {
         }
         let final_group = group_of(&prev[0]);
         let final_seen = wait_seen(final_group);
-        done.store(true, Ordering::Release);
-        let (partial, replacement_scans) = reader.join().expect("reader thread");
+        let (partial, replacement_scans) = reader.finish();
         assert_eq!(partial, None, "partial DP group observed in fleet snapshot");
         assert_eq!(final_seen, final_group);
         assert!(final_seen > initial_group);
@@ -5121,6 +5177,7 @@ mod tests {
                 stall: Duration::ZERO,
                 after_tokens: Some(1),
                 finish_error: true,
+                error: None,
                 scope: FaultScope::Requests(1),
             }))
             .expect("armed");
@@ -5166,6 +5223,7 @@ mod tests {
             stall: Duration::ZERO,
             after_tokens: None,
             finish_error: true,
+            error: None,
             scope: FaultScope::Requests(1),
         };
         engine.fault_fail(Some(fault)).expect("armed");
@@ -5208,6 +5266,7 @@ mod tests {
                 stall: Duration::ZERO,
                 after_tokens: Some(1),
                 finish_error: true,
+                error: None,
                 scope: FaultScope::Requests(1),
             }))
             .expect("armed");
@@ -5472,6 +5531,7 @@ mod tests {
                 stall: Duration::ZERO,
                 after_tokens: Some(0),
                 finish_error,
+                error: None,
                 scope: FaultScope::Requests(1),
             }))
             .expect("arm cut fault");
@@ -7360,6 +7420,7 @@ mod tests {
                 stall: Duration::ZERO,
                 after_tokens: None,
                 finish_error: false,
+                error: None,
                 scope: FaultScope::Requests(1),
             }))
             .expect("armed");

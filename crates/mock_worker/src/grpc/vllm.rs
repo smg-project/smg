@@ -1458,6 +1458,7 @@ mod tests {
                 stall: std::time::Duration::ZERO,
                 after_tokens: None,
                 finish_error: false,
+                error: None,
                 scope: engine::FaultScope::Requests(1),
             }))
             .expect("armed");
@@ -1547,6 +1548,7 @@ mod tests {
                 stall: std::time::Duration::ZERO,
                 after_tokens: None,
                 finish_error: false,
+                error: None,
                 scope: engine::FaultScope::Requests(1),
             }))
             .expect("arm 503 fault");
@@ -2258,6 +2260,7 @@ mod tests {
                 stall: std::time::Duration::ZERO,
                 after_tokens: Some(0),
                 finish_error: true,
+                error: None,
                 scope: engine::FaultScope::Requests(1),
             }))
             .expect("armed");

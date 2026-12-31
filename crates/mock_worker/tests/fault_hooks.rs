@@ -5,8 +5,8 @@ use engine_servicer::kv_events::{KvEventRelay, RankSource, RelayConfig};
 use futures::StreamExt;
 use mock_worker::{
     engine::{
-        fleet_engines, CacheTruth, Engine, EngineParams, FaultScope, FaultStatus, GenEvent,
-        NewRequest, RequestFault, TimingModel,
+        fleet_engines, CacheTruth, Engine, EngineParams, ErrorCause, FaultScope, FaultStatus,
+        GenEvent, NewRequest, RequestFault, TimingModel,
     },
     kv_zmq::{bind_ephemeral, run_until, KvZmqConfig},
 };
@@ -235,9 +235,14 @@ async fn public_fault_controls_and_fleet_lookup_are_callable_externally() {
         stall: Duration::from_millis(10),
         after_tokens: Some(1),
         finish_error: false,
+        error: Some(ErrorCause {
+            code: "validation_error".into(),
+            message: "injected".into(),
+            retryable: false,
+        }),
         scope: FaultScope::Requests(2),
     };
-    engine.fault_fail(Some(fault)).expect("armed");
+    engine.fault_fail(Some(fault.clone())).expect("armed");
 
     let status: FaultStatus = engine.fault_status();
     assert_eq!(status.drop_pending, 1);

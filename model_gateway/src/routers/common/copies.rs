@@ -36,7 +36,14 @@ use crate::{
     middleware::sse_keepalive::names_event_stream,
     observability::metrics::Metrics,
     policies::{CopyTrees, PolicyRegistry},
-    routers::{http::router::untraced, inference_pool::Outbound},
+    routers::{
+        grpc::utils::route_to_endpoint,
+        http::{
+            router::untraced,
+            usage::{usage_of_whole, StreamUsageObserver},
+        },
+        inference_pool::Outbound,
+    },
 };
 
 const MAX_COPIES: usize = 1024;
@@ -165,6 +172,9 @@ pub(crate) struct RequestCopy {
     pub(crate) stated: Stated,
     pub(crate) is_stream: bool,
     pub(crate) hides_first_token: bool,
+    pub(crate) samples: u32,
+    /// The live request's ID, where the copy writes its log line.
+    pub(crate) logged_id: Option<String>,
 }
 
 impl Copies {
@@ -465,6 +475,9 @@ impl RequestCopy {
                 .get(CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok());
             let sse = ok && self.is_stream && ct.is_none_or(names_event_stream);
+            let logs = self.logged_id.is_some();
+            let mut usage =
+                (sse && logs).then(|| StreamUsageObserver::reading(None, self.route, None));
             let (total, collected) = (answer.content_length(), ok && !self.is_stream);
             let len_over = collected && total.is_some_and(exceeds_collected);
             if len_over {
@@ -489,9 +502,11 @@ impl RequestCopy {
                     (body, keep) = (Vec::new(), false);
                     pair.state.lock().oversized = true;
                 }
+                if let Some(usage) = &mut usage {
+                    usage.feed(&chunk);
+                }
             }
             let ok = ok && (self.is_stream || !keep || !states_failure(&body));
-            drop(body);
             let end = match (ok, self.is_stream, sse) {
                 (false, _, _) => ("error", None),
                 (true, true, false) => ("ok", None),
@@ -500,7 +515,12 @@ impl RequestCopy {
                     None => ("error", None),
                 },
             };
-            Ok::<_, reqwest::Error>(Some((status, end)))
+            let usage = match usage {
+                Some(usage) => usage.reported(),
+                None if keep && logs => usage_of_whole(self.route, &body, Some(self.samples)),
+                None => None,
+            };
+            Ok::<_, reqwest::Error>(Some((status, end, usage)))
         };
         // Other labels stand on another worker object under the same URL.
         let replaced = async {
@@ -519,13 +539,33 @@ impl RequestCopy {
                 Err(error) => Err(UpstreamCut::of(&error).status()),
             },
         };
-        let status = answered.as_ref().map_or_else(|&s| s, |&(s, _)| s);
+        let (status, end, usage) =
+            answered.unwrap_or_else(|status| (status, ("error", None), None));
         // The worker registered anew at its URL may share the breaker: it takes no copy's outcome.
         let record = || worker.record_outcome(status.as_u16());
         let current = copies.workers.with_current_worker(worker, record);
         current.ok_or("worker_changed")?;
         placed.ended(status.as_u16(), || answered.is_ok());
-        pair.state.lock().shadow = Some(answered.as_ref().map_or(("error", None), |&(_, e)| e));
+        pair.state.lock().shadow = Some(end);
+        if let Some(request_id) = &self.logged_id {
+            let ((outcome, times), micros) = (end, |time: Duration| time.as_micros() as u64);
+            tracing::debug!(
+                target: "smg::generation",
+                request_id,
+                model = self.model,
+                endpoint = route_to_endpoint(self.route),
+                set = (!pair.set.name.is_empty()).then_some(&*pair.set.name),
+                worker = worker.redacted_url(),
+                status = status.as_u16(),
+                outcome,
+                ttft_us = times.and_then(|(first_token, _)| first_token).map(micros),
+                duration_us = times.map(|(_, whole)| micros(whole)),
+                input_tokens = usage.and_then(|usage| usage.known_input(self.route)),
+                cached_tokens = usage.and_then(|usage| usage.cached_tokens),
+                output_tokens = usage.map(|usage| usage.output_tokens),
+                "copy finished"
+            );
+        }
         answered.map(drop).map_err(|_| "send_failed")
     }
 }

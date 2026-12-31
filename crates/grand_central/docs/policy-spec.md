@@ -1824,7 +1824,7 @@ A spec that names a number under `waiting_requests` or `token_usage` is refused 
 **Where a worker's thresholds come from.**
 
 - A gateway warns and drops a worker's own thresholds on local registration and update.
-  With protection on, it writes each configured threshold as a load limit for every role.
+  From flags it writes [load limits](run-in-the-gateway.md#turn-it-on-with-your-own-spec): both by default on pairs (and non-IGW HTTP PD token counts), and only stated thresholds on plain workers.
 
 - At a standalone controller, a worker's registration states its thresholds.
 
@@ -2841,6 +2841,30 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
 
 - Both sides of a compared copy count in [`smg_mirror_answers_total`](metrics.md#copies-of-a-shadow), and clean answers record their times.
   A collected pair with a 2xx body over 64 KiB skips comparison and counts `answer_too_large` once, unless the live client left (`cut`) or the copy has another drop reason.
+
+- To compare one request with its copies, set the log target `smg::generation` to `debug`, as with `RUST_LOG=info,smg::generation=debug`.
+  An answer that ended well then writes `generation finished`, and each sent copy writes `copy finished` as it ends.
+
+- Both lines have the `request_id` that the client got back under `x-request-id`, the [times](metrics.md#the-times-of-an-answer), and the input, cached and output tokens that the gateway reads.
+  The copy's line has its `worker`, `status` and `outcome` too, and its `set` where that has a name.
+
+- A cut copy writes no line, and neither does one whose worker left or was registered again.
+  A copy that ended before the cut has its line, though both sides count `cut`.
+
+- `outcome` is `ok` or `error`, as in `smg_mirror_answers_total`, and a copy that failed has no times.
+  Where no whole answer came, `status` is 502, or 504 at the time limit.
+  A copy is sent only once, so a connection that its worker closed can cause that.
+
+- When the live request is sent again, its line is of the send that answered, while its copies went out with the first.
+
+- Where a non-streamed answer of a copy is over 64 KiB, its line has no tokens and does not show an error in a 200.
+  The line is written also where the pair counts `answer_too_large`.
+  A `/generate` has no cached tokens on either side.
+
+- The copy's `model` is the served one, where the live line has `unknown` for a request that named none.
+
+- While the log is on, up to 128 KiB of a set's request ids stay outside the 64 MiB.
+  So does the event that each streamed copy reads, up to about 2 MiB a copy.
 
 **Which requests get a copy.**
 

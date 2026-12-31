@@ -904,11 +904,9 @@ pub(crate) fn locked(controls: &Mutex<ControlState>) -> MutexGuard<'_, ControlSt
 
 /// Uses up one armed drop, if one is left.
 pub(crate) fn take_armed(a: &mut Armed) -> bool {
-    if a.pending == 0 {
-        return false;
-    }
-    (a.pending, a.taken) = (a.pending - 1, a.taken + 1);
-    true
+    let take = a.pending > 0;
+    (a.pending, a.taken) = (a.pending.saturating_sub(1), a.taken + u64::from(take));
+    take
 }
 
 #[derive(Default)]
@@ -939,13 +937,21 @@ struct Faults {
     load_standing: Mutex<Option<LoadSnapshot>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ErrorCause {
+    pub code: String,
+    pub message: String,
+    pub retryable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestFault {
     /// 0 serves the request after the stall.
     pub status: u16,
     pub stall: Duration,
     pub after_tokens: Option<u32>,
     pub finish_error: bool,
+    pub error: Option<ErrorCause>,
     pub scope: FaultScope,
 }
 
@@ -953,9 +959,11 @@ pub struct RequestFault {
 fn check_fault(mut f: RequestFault) -> Result<Option<RequestFault>, String> {
     check_status(f.status)?;
     f.after_tokens = f.after_tokens.or_else(|| f.finish_error.then_some(0));
-    match (f.finish_error, f.status, f.after_tokens, f.scope) {
-        (false, 0, Some(_), _) => Err("after_tokens needs a status to cut the stream with".into()),
-        (false, 0, None, _) if f.stall.is_zero() => Ok(None),
+    match (f.finish_error, f.status, f.after_tokens, &f.error, f.scope) {
+        (false, 0, Some(_), ..) => Err("after_tokens needs a status to cut the stream with".into()),
+        (.., Some(e), _) if e.code.is_empty() => Err("error_code must not be empty".into()),
+        (false, 0, _, Some(_), _) => Err("error_code needs a status or finish=error".into()),
+        (false, 0, None, None, _) if f.stall.is_zero() => Ok(None),
         (.., FaultScope::Requests(0)) => Err("count must be at least 1".into()),
         _ => Ok(Some(f)),
     }
@@ -977,12 +985,13 @@ pub enum FaultScope {
     Until(Instant),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Injected {
     pub status: u16,
     pub stall: Duration,
     pub after_tokens: Option<u32>,
     pub finish_error: bool,
+    pub error: Option<ErrorCause>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1318,24 +1327,40 @@ pub struct Engine {
     shared: Arc<EngineShared>,
 }
 
-/// Retires an engine on drop and optionally resumes it so cancelled or detached work drains.
-pub(crate) struct Retire(pub(crate) Engine, pub(crate) bool);
+/// Retires and resumes an engine on drop so cancelled or detached work drains.
+pub(crate) struct Retire(pub(crate) Option<Engine>);
 
 impl Drop for Retire {
     fn drop(&mut self) {
-        self.0.retire_from_oracle();
-        if self.1 {
+        if let Some(e) = self.0.take() {
+            e.retire_from_oracle();
             // Held across the resume, so a `pause` cannot land between the flag and the wake.
-            let mut c = locked(self.0.controls());
+            let mut c = locked(e.controls());
             c.no_pause = true;
-            self.0.resume();
+            e.resume();
         }
     }
+}
+
+static NEXT_GROUP: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn owner(name: &str) -> &str {
+    let ok = |(_, r): &(&str, &str)| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit());
+    name.rsplit_once(":r").filter(ok).map_or(name, |(w, _)| w)
 }
 
 pub type KvEventStream = Pin<Box<dyn Stream<Item = Result<common::KvEventBatch, Status>> + Send>>;
 
 impl Engine {
+    fn sibling_group(list: &[Self], name: &str) -> Option<u64> {
+        let w = owner(name);
+        let same = (name != w).then(|| list.iter().rev().filter(|x| owner(x.name()) == w))?;
+        let top = locked(same.clone().next()?.controls()).group;
+        let mut group = same.take_while(|x| locked(x.controls()).group == top);
+        let live = group.clone().any(Self::is_live);
+        (live && !group.any(|x| x.name() == name || x.name() == w)).then_some(top)
+    }
+
     pub fn spawn(params: EngineParams) -> Engine {
         Self::spawn_named(params, String::new(), false)
     }
@@ -1362,23 +1387,19 @@ impl Engine {
         let engine = Engine { tx, shared };
         if register {
             let mut list = fleet().lock().unwrap_or_else(|p| p.into_inner());
+            locked(engine.controls()).group = Self::sibling_group(&list, engine.name())
+                .unwrap_or_else(|| NEXT_GROUP.fetch_add(1, Ordering::Relaxed));
             Arc::make_mut(&mut list).push(engine.clone());
         }
         engine
     }
 
     pub(crate) fn register_group<'a>(engines: impl IntoIterator<Item = &'a Engine>) {
-        static NEXT_GROUP: AtomicU64 = AtomicU64::new(1);
-        let mut iter = engines.into_iter();
-        if let Some(first) = iter.next() {
-            let mut list = fleet().lock().unwrap_or_else(|p| p.into_inner());
-            let g = NEXT_GROUP.fetch_add(1, Ordering::Relaxed);
-            for e in std::iter::once(first).chain(iter) {
-                locked(e.controls()).group = g;
-                if !list.iter().any(|x| Arc::ptr_eq(&x.shared, &e.shared)) {
-                    Arc::make_mut(&mut list).push(e.clone());
-                }
-            }
+        let mut list = fleet().lock().unwrap_or_else(|p| p.into_inner());
+        let g = NEXT_GROUP.fetch_add(1, Ordering::Relaxed);
+        for e in engines {
+            locked(e.controls()).group = g;
+            Arc::make_mut(&mut list).push(e.clone());
         }
     }
 
@@ -1732,19 +1753,22 @@ impl Engine {
     pub(crate) fn inject(&self) -> Option<Injected> {
         let faults = &self.shared.faults;
         let mut armed = faults.fail.lock().unwrap_or_else(|p| p.into_inner());
-        let fault = (*armed)?;
+        let fault = armed.take()?;
         let next_scope = match fault.scope {
-            FaultScope::Until(at) if Instant::now() >= at => {
-                *armed = None;
-                return None;
-            }
+            FaultScope::Until(at) if Instant::now() >= at => return None,
             FaultScope::Requests(n) => n
                 .checked_sub(1)
                 .filter(|left| *left > 0)
                 .map(FaultScope::Requests),
             scope => Some(scope),
         };
-        *armed = next_scope.map(|scope| RequestFault { scope, ..fault });
+        let error = if let Some(scope) = next_scope {
+            let error = fault.error.clone();
+            *armed = Some(RequestFault { scope, ..fault });
+            error
+        } else {
+            fault.error
+        };
         drop(armed);
         if !fault.stall.is_zero() {
             faults.stalled_total.fetch_add(1, Ordering::Relaxed);
@@ -1754,6 +1778,7 @@ impl Engine {
             stall: fault.stall,
             after_tokens: fault.after_tokens,
             finish_error: fault.finish_error,
+            error,
         })
     }
 
@@ -1775,13 +1800,13 @@ impl Engine {
             if let Some(RequestFault {
                 scope: FaultScope::Until(at),
                 ..
-            }) = *armed
+            }) = armed.as_ref()
             {
-                if Instant::now() >= at {
+                if Instant::now() >= *at {
                     *armed = None;
                 }
             }
-            *armed
+            armed.clone()
         };
         let controls = *locked(&f.controls);
         FaultStatus {
@@ -13483,6 +13508,7 @@ mod tests {
                 stall: Duration::ZERO,
                 after_tokens: None,
                 finish_error: false,
+                error: None,
                 scope: FaultScope::Requests(2),
             }))
             .expect("armed");
@@ -13491,8 +13517,9 @@ mod tests {
             stall: Duration::ZERO,
             after_tokens: None,
             finish_error: false,
+            error: None,
         };
-        assert_eq!(engine.inject(), Some(injected));
+        assert_eq!(engine.inject(), Some(injected.clone()));
         assert_eq!(
             engine.fault_status().fail.map(|f| f.scope),
             Some(FaultScope::Requests(1)),
@@ -13520,40 +13547,73 @@ mod tests {
             stall: Duration::ZERO,
             after_tokens: None,
             finish_error: false,
+            error: None,
             scope: FaultScope::Requests(1),
         };
-        engine.fault_fail(Some(fault)).expect("armed");
+        engine.fault_fail(Some(fault.clone())).expect("armed");
         for bad in [
             RequestFault {
                 scope: FaultScope::Requests(0),
-                ..fault
+                ..fault.clone()
             },
             RequestFault {
                 status: 200,
-                ..fault
+                ..fault.clone()
             },
             RequestFault {
                 status: 0,
                 after_tokens: Some(2),
-                ..fault
+                ..fault.clone()
+            },
+            RequestFault {
+                error: Some(ErrorCause {
+                    code: String::new(),
+                    message: "empty".into(),
+                    retryable: false,
+                }),
+                ..fault.clone()
+            },
+            RequestFault {
+                status: 0,
+                error: Some(ErrorCause {
+                    code: "validation_error".into(),
+                    message: "no status".into(),
+                    retryable: false,
+                }),
+                ..fault.clone()
             },
         ] {
-            let refused = engine.fault_fail(Some(bad)).expect_err("refused");
+            let refused = engine.fault_fail(Some(bad.clone())).expect_err("refused");
             assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
-            assert_eq!(engine.fault_status().fail, Some(fault), "still armed");
+            assert_eq!(
+                engine.fault_status().fail,
+                Some(fault.clone()),
+                "still armed"
+            );
         }
 
-        for (status, after_tokens, cut_after) in [(0, None, 0), (500, None, 0), (0, Some(3), 3)] {
+        let cause = ErrorCause {
+            code: "engine_paused".into(),
+            message: "paused".into(),
+            retryable: true,
+        };
+        for (status, after_tokens, cut_after, error) in [
+            (0, None, 0, None),
+            (500, None, 0, Some(cause.clone())),
+            (0, Some(3), 3, Some(cause)),
+        ] {
             let finish = RequestFault {
                 status,
                 after_tokens,
                 finish_error: true,
-                ..fault
+                error: error.clone(),
+                ..fault.clone()
             };
             engine.fault_fail(Some(finish)).expect("armed");
             let injected = engine.inject().expect("armed");
             assert_eq!(injected.after_tokens, Some(cut_after));
             assert!(injected.finish_error);
+            assert_eq!(injected.error, error);
         }
     }
 
@@ -13565,6 +13625,7 @@ mod tests {
             stall: Duration::ZERO,
             after_tokens: None,
             finish_error: false,
+            error: None,
             scope: FaultScope::Open,
         };
         for scope in [
@@ -13573,12 +13634,12 @@ mod tests {
             FaultScope::Requests(3),
             FaultScope::Until(Instant::now() + Duration::from_secs(60)),
         ] {
-            engine.fault_fail(Some(fault)).expect("armed");
-            assert_eq!(engine.fault_status().fail, Some(fault));
+            engine.fault_fail(Some(fault.clone())).expect("armed");
+            assert_eq!(engine.fault_status().fail, Some(fault.clone()));
             let no_op = RequestFault {
                 status: 0,
                 scope,
-                ..fault
+                ..fault.clone()
             };
             engine.fault_fail(Some(no_op)).expect("cleared");
             assert_eq!(engine.fault_status().fail, None, "{scope:?}");
@@ -13610,6 +13671,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn spawn_named_assigns_fresh_and_sibling_groups() {
+        assert_eq!(owner("grpc:8000:r0"), "grpc:8000");
+        assert_eq!(owner("grpc:8000:r12"), "grpc:8000");
+        assert_eq!(owner("grpc:8000:r"), "grpc:8000:r");
+        assert_eq!(owner("grpc:restart-stopped"), "grpc:restart-stopped");
+        assert_eq!(owner("grpc:8000"), "grpc:8000");
+
+        let group_of = |e: &Engine| locked(e.controls()).group;
+        let dp = "grpc:eng-sibling-dp";
+        let old =
+            [0, 1].map(|r| Engine::spawn_named(Default::default(), format!("{dp}:r{r}"), false));
+        Engine::register_group(&old);
+        let old_g = group_of(&old[0]);
+        for e in &old {
+            e.retire_from_oracle();
+        }
+        let r0 = Engine::spawn_named(Default::default(), format!("{dp}:r0"), true);
+        let r1 = Engine::spawn_named(Default::default(), format!("{dp}:r1"), true);
+        let r2 = Engine::spawn_named(Default::default(), format!("{dp}:r2"), true);
+        let g = group_of(&r0);
+        assert!(g > old_g && group_of(&r1) == g && group_of(&r2) == g);
+
+        let r0_rep = Engine::spawn_named(Default::default(), format!("{dp}:r0"), true);
+        assert!(group_of(&r0_rep) > g);
+        let single = Engine::spawn_named(Default::default(), dp.into(), true);
+        assert!(group_of(&single) > group_of(&r0_rep));
+        let dp_again = Engine::spawn_named(Default::default(), format!("{dp}:r0"), true);
+        assert!(group_of(&dp_again) > group_of(&single));
+
+        let drain = "grpc:eng-drain-retired-dp";
+        let d0 = Engine::spawn_named(Default::default(), format!("{drain}:r0"), true);
+        let d_rep = Engine::spawn_named(Default::default(), format!("{drain}:r0"), true);
+        let d_rep_g = group_of(&d_rep);
+        assert!(d_rep_g > group_of(&d0));
+        d_rep.retire_from_oracle();
+        let d1 = Engine::spawn_named(Default::default(), format!("{drain}:r1"), true);
+        assert!(group_of(&d1) > d_rep_g);
+
+        let http_w = "http:eng-standalone-atomic";
+        let h1 = Engine::spawn_named(Default::default(), http_w.into(), true);
+        let h2 = Engine::spawn_named(Default::default(), http_w.into(), true);
+        assert!(group_of(&h2) > group_of(&h1));
+
+        for e in [r0, r1, r2, r0_rep, single, dp_again, d0, d1, h1, h2] {
+            e.retire_from_oracle();
+        }
+    }
+
+    #[tokio::test]
     async fn fail_hook_timed_scope_elapses_and_cuts_count_apart() {
         let engine = live();
         engine
@@ -13618,6 +13728,7 @@ mod tests {
                 stall: Duration::from_millis(5),
                 after_tokens: Some(3),
                 finish_error: false,
+                error: None,
                 scope: FaultScope::Until(Instant::now() + Duration::from_millis(100)),
             }))
             .expect("armed");
@@ -13649,6 +13760,7 @@ mod tests {
                 stall: Duration::ZERO,
                 after_tokens: None,
                 finish_error: false,
+                error: None,
                 scope: FaultScope::Open,
             }))
             .expect("armed");
@@ -18302,6 +18414,7 @@ mod tests {
                 stall: Duration::ZERO,
                 after_tokens: None,
                 finish_error: false,
+                error: None,
                 scope: FaultScope::Until(Instant::now() + Duration::from_secs(30)),
             }))
             .expect("armed");

@@ -2950,7 +2950,7 @@ async fn retain_retry_replaces_same_publication_snapshot_to_release_obsolete_fle
                 &limits_c,
                 &[Some((0, (list, None, ids, None, 0)))],
                 Some(snap),
-                (&clock, at),
+                (&clock, at, false),
                 &mut deferred,
                 (|_| true, |_| {}),
             );
@@ -3088,7 +3088,7 @@ async fn retain_retry_keeps_newer_same_stream_snapshot_on_reverse_order_joins() 
                 &limits_c,
                 &[Some((0, (list, None, ids, None, 0)))],
                 Some(snap),
-                (&clock, at),
+                (&clock, at, false),
                 &mut deferred,
                 (|_| true, |_| {}),
             );
@@ -3208,7 +3208,7 @@ fn retained_report_retry_readiness_panic_keeps_zero_counted_utilization_at_one()
         &other_limits,
         &[Some((0, (&others, None, &[other_id], None, 0)))],
         Some(&snap),
-        (&clock, t1),
+        (&clock, t1, false),
         &mut deferred,
         (|_| true, |_| {}),
     );

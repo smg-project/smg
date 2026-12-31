@@ -419,11 +419,12 @@ impl Publisher {
         if replay && crate::engine::take_armed(&mut c.replay) {
             return None;
         }
-        if c.generation.0 > *gen {
-            (*gen, self.seq, self.last.1) = (c.generation.0, c.generation.1, None);
-            self.ahead = None;
-            self.buffer.clear();
+        if c.generation.0 <= *gen {
+            return Some(c.cap);
         }
+        (*gen, self.seq, self.last.1) = (c.generation.0, c.generation.1, None);
+        self.ahead = None;
+        self.buffer.clear();
         Some(c.cap)
     }
 

@@ -99,6 +99,11 @@ impl SendSize {
 
     /// Of `tokens`, as sized and as early as this one.
     pub(crate) const fn cut_to(self, tokens: u32) -> Self {
+        let tokens = if tokens & !Self::MOST != 0 {
+            Self::MOST
+        } else {
+            tokens
+        };
         Self(self.0 & !Self::MOST | tokens)
     }
 
@@ -1252,3 +1257,7 @@ type RankKey = (WorkerId, u16);
 #[cfg(test)]
 #[path = "../../tests/unit/tracking/rank_credit/tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/tracking/rank_credit/send_size_tests.rs"]
+mod send_size_tests;
