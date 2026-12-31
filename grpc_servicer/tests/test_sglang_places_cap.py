@@ -1,0 +1,346 @@
+"""Tests for SGLang decode fast-path places cap in ``start_defaults``."""
+
+from __future__ import annotations
+
+import json
+import pickle
+import sys
+from types import ModuleType, SimpleNamespace
+
+import pytest
+from smg_grpc_servicer.sglang import rust, start_defaults
+
+
+class _SealedArgs:
+    """Stand-in for SGLang's sealed ``ServerArgs``."""
+
+    def __init__(self, *, resolved: dict, **raw):
+        self._resolved_overrides = [("sglang.resolve_once", dict(resolved))]
+        self._resolution_finished = False
+        for key, value in raw.items():
+            object.__setattr__(self, key, value)
+
+    def resolve_once(self) -> None:
+        self._resolution_finished = True
+
+    def check_server_args(self) -> None:
+        pass
+
+    def __setattr__(self, name: str, value) -> None:
+        if not name.startswith("_") and getattr(self, "_resolution_finished", False):
+            raise AttributeError(f"server_args.{name} assigned after resolution")
+        object.__setattr__(self, name, value)
+
+
+def _view(args):
+    vals = {k: v for k, v in vars(args).items() if not k.startswith("_")}
+    for _, declared in getattr(args, "_resolved_overrides", ()):
+        vals.update(declared)
+    return SimpleNamespace(**vals)
+
+
+def _mod(name: str, **attrs) -> ModuleType:
+    m = ModuleType(name)
+    for k, v in attrs.items():
+        setattr(m, k, v)
+    return m
+
+
+def _graph(backend: str = "full", max_bs: int | None = 256):
+    return SimpleNamespace(decode=SimpleNamespace(backend=backend, max_bs=max_bs))
+
+
+def _setup(monkeypatch, *, resolved_overrides=None, **raw_overrides):
+    def declare(args, source, **fields):
+        args._resolved_overrides.append((source, dict(fields)))
+
+    for name, attrs in (
+        ("sglang", {}),
+        ("sglang.srt", {}),
+        ("sglang.srt.arg_groups", {}),
+        ("sglang.srt.arg_groups.model_override_base", {"resolved_view": _view}),
+        ("sglang.srt.arg_groups.overrides", {"declare_resolution": declare}),
+    ):
+        monkeypatch.setitem(sys.modules, name, _mod(name, **attrs))
+
+    cfg = SimpleNamespace(
+        dtype="torch.bfloat16",
+        context_len=4096,
+        vocab_size=1024,
+        is_generation=True,
+        is_multimodal=False,
+        hf_eos_token_id={2},
+        hf_config=SimpleNamespace(
+            model_type="qwen4",
+            architectures=["Qwen4ExpForConditionalGeneration"],
+            pad_token_id=0,
+            bos_token_id=1,
+            id2label=None,
+            num_labels=0,
+        ),
+        get_default_sampling_params=lambda: {},
+    )
+    monkeypatch.setattr(rust, "_model_config", lambda _a: cfg)
+    monkeypatch.setattr(rust, "resolve_auto_parsers", lambda _a: None)
+
+    raw = {
+        "model_path": "org/model",
+        "tokenizer_path": None,
+        "served_model_name": "model",
+        "weight_version": None,
+        "preferred_sampling_params": None,
+        "max_running_requests": None,
+        "dp_size": 1,
+        "attn_dp_size": 1,
+        "enable_dp_attention": False,
+        "pp_size": 1,
+        "host": "127.0.0.1",
+        "port": 30011,
+        "revision": None,
+        "device": "cuda",
+        "disaggregation_mode": "null",
+        "disaggregation_decode_enable_radix_cache": False,
+        "encoder_only": False,
+        "is_embedding": False,
+        "disable_radix_cache": False,
+        "disable_overlap_schedule": False,
+        "prefill_decode_interval": None,
+        "mamba_radix_cache_strategy": "auto",
+        "kv_events_config": None,
+        "enable_metrics": False,
+        **raw_overrides,
+    }
+    resolved = {
+        "prefill_decode_interval": (
+            0 if raw["prefill_decode_interval"] is None else raw["prefill_decode_interval"]
+        ),
+        "uses_mamba_radix_cache": True,
+        "mamba_radix_cache_strategy": (
+            "extra_buffer"
+            if raw["mamba_radix_cache_strategy"] == "auto"
+            else raw["mamba_radix_cache_strategy"]
+        ),
+        "max_running_requests": raw["max_running_requests"],
+        "cuda_graph_config": _graph("full", 256),
+        "decode_state_free_radix_default": False,
+        "dp_size": raw["dp_size"],
+        "attn_dp_size": raw["attn_dp_size"],
+        "enable_dp_attention": raw["enable_dp_attention"],
+        "pp_size": raw["pp_size"],
+        "device": raw["device"],
+        "disable_radix_cache": raw["disable_radix_cache"],
+        "disable_overlap_schedule": raw["disable_overlap_schedule"],
+        "disaggregation_mode": raw["disaggregation_mode"],
+        "disaggregation_decode_enable_radix_cache": raw["disaggregation_decode_enable_radix_cache"],
+        "encoder_only": raw["encoder_only"],
+        "is_embedding": raw["is_embedding"],
+        **(resolved_overrides or {}),
+    }
+    return _SealedArgs(resolved=resolved, **raw)
+
+
+@pytest.mark.parametrize(
+    ("raw", "res", "want_cap", "want_interval", "want_strategy"),
+    [
+        # Aggregated launch (1 GPU or --tp 2): caps at decode.max_bs=256.
+        ({}, {}, 256, 2, "extra_buffer_lazy"),
+        # Disaggregated decode: caps at decode.max_bs=256; leaves aggregated defaults off.
+        ({"disaggregation_mode": "decode"}, {}, 256, 0, "extra_buffer"),
+        # Operator stated --cuda-graph-max-bs-decode 384: follows resolved 384.
+        ({}, {"cuda_graph_config": _graph("full", 384)}, 384, 2, "extra_buffer_lazy"),
+        # Attention DP (SGLang 1.0+ attn_dp_size=4): global cap = 256 * 4.
+        ({"attn_dp_size": 4}, {}, 1024, 2, "extra_buffer_lazy"),
+        # Attention DP (SGLang 0.5.21 dp_size=4 + enable_dp_attention): global cap = 256 * 4.
+        (
+            {"dp_size": 4, "attn_dp_size": None, "enable_dp_attention": True},
+            {},
+            1024,
+            2,
+            "extra_buffer_lazy",
+        ),
+        # Plain DP replicas (dp_size=4, attention_dp_width=1): per-replica cap = 256.
+        ({"dp_size": 4}, {}, 256, 2, "extra_buffer_lazy"),
+    ],
+)
+def test_decode_fast_path_caps_unstated_max_running_requests(
+    monkeypatch, caplog, raw, res, want_cap, want_interval, want_strategy
+):
+    args = _setup(monkeypatch, resolved_overrides=res, **raw)
+    launcher = rust.SglangLauncher()
+    with caplog.at_level("INFO"):
+        facts = launcher.facts(args)
+        launcher.facts(args)  # decide-once: second call logs nothing new
+
+    view = _view(args)
+    assert view.max_running_requests == want_cap
+    assert (view.prefill_decode_interval, view.mamba_radix_cache_strategy) == (
+        want_interval,
+        want_strategy,
+    )
+    # Raw arg and server_args_json stay None so a 1-GPU server whose KV/Mamba bound
+    # is lower than decode.max_bs still advertises the scheduler's computed window.
+    assert getattr(args, "max_running_requests") is None
+    advertised = json.loads(facts["server_args_json"])
+    assert advertised["max_running_requests"] is None
+
+    cap_logs = [
+        r.message
+        for r in caplog.records
+        if f"Start default: --max-running-requests {want_cap}" in r.message
+    ]
+    assert len(cap_logs) == 1
+    assert "ceiling" in cap_logs[0] and "clamp lower" in cap_logs[0]
+    assert "SMG_SGLANG_SERVICER_DEFAULTS=off" in cap_logs[0]
+
+
+@pytest.mark.parametrize(
+    ("raw", "res", "env", "want"),
+    [
+        ({"max_running_requests": 512}, {}, {}, 512),
+        ({"disaggregation_mode": "prefill"}, {}, {}, None),
+        ({}, {"cuda_graph_config": _graph("disabled", 256)}, {}, None),
+        ({}, {"cuda_graph_config": None}, {}, None),
+        ({}, {"cuda_graph_config": _graph("full", None)}, {}, None),
+        ({}, {"cuda_graph_config": _graph("full", 0)}, {}, None),
+        ({"encoder_only": True}, {}, {}, None),
+        ({"is_embedding": True}, {}, {}, None),
+        ({"pp_size": 2}, {}, {}, None),
+        ({"disable_radix_cache": True}, {}, {}, None),
+        (
+            {"disaggregation_mode": "decode", "disaggregation_decode_enable_radix_cache": True},
+            {"decode_state_free_radix_default": True},
+            {},
+            None,
+        ),
+        (
+            {"disaggregation_mode": "decode", "disaggregation_decode_enable_radix_cache": True},
+            {},
+            {"SGLANG_DECODE_STATE_FREE_RADIX": "1"},
+            None,
+        ),
+        ({"device": "cpu"}, {}, {}, None),
+        ({"device": "mps"}, {}, {}, None),
+        ({}, {"max_running_requests": 48}, {}, 48),
+    ],
+)
+def test_stated_or_ineligible_launches_leave_max_running_requests_alone(
+    monkeypatch, caplog, raw, res, env, want
+):
+    args = _setup(monkeypatch, resolved_overrides=res, **raw)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    with caplog.at_level("INFO"):
+        rust.SglangLauncher().facts(args)
+    assert _view(args).max_running_requests == want
+    assert not any("--max-running-requests" in r.message for r in caplog.records)
+
+
+def test_server_args_without_max_running_requests_field_is_untouched(monkeypatch):
+    args = _setup(monkeypatch)
+    delattr(args, "max_running_requests")
+    assert "max_running_requests" not in start_defaults.apply_start_defaults(args)
+    assert not hasattr(args, "max_running_requests")
+
+
+@pytest.mark.parametrize("off", ["off", "0", "engine"])
+def test_opt_out_env_disables_places_cap(monkeypatch, caplog, off):
+    args = _setup(monkeypatch)
+    monkeypatch.setenv("SMG_SGLANG_SERVICER_DEFAULTS", off)
+    with caplog.at_level("INFO"):
+        rust.SglangLauncher().facts(args)
+    assert _view(args).max_running_requests is None
+    assert not any("--max-running-requests" in r.message for r in caplog.records)
+
+
+def test_already_published_refusal_warns_and_persists_across_headless_pickle(monkeypatch, caplog):
+    pytest.importorskip("msgspec")
+    pytest.importorskip("zmq")
+    from smg_grpc_servicer.sglang import headless
+
+    args = _setup(monkeypatch, disaggregation_mode="decode")
+    args.resolve_once()
+
+    def refuse_parent(target, source, **fields):
+        if target is args:
+            raise ValueError("already published")
+        target._resolved_overrides.append((source, dict(fields)))
+
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.arg_groups.overrides",
+        _mod("sglang.srt.arg_groups.overrides", declare_resolution=refuse_parent),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.runtime_context",
+        _mod("sglang.srt.runtime_context", get_context=lambda: SimpleNamespace(server_args=args)),
+    )
+
+    with caplog.at_level("WARNING"):
+        assert start_defaults.apply_start_defaults(args) == {}
+    warnings = [r.message for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+    assert "--max-running-requests 256" in warnings[0] and "keeping None" in warnings[0]
+
+    child_args = pickle.loads(pickle.dumps(args))
+    published = []
+
+    class _Stop(Exception):
+        pass
+
+    def fake_publish(a, *, role):
+        published.append(_view(a))
+        raise _Stop
+
+    def child_ctx():
+        raise ValueError("config not published")
+
+    for name, attrs in (
+        ("sglang.srt.entrypoints", {}),
+        (
+            "sglang.srt.entrypoints.engine",
+            {"Engine": object, "_set_envs_and_config": lambda _a: None},
+        ),
+        ("sglang.srt.managers", {}),
+        ("sglang.srt.managers.scheduler", {"run_scheduler_process": lambda *_a: None}),
+        ("sglang.srt.plugins", {"load_plugins": lambda: None}),
+        ("sglang.srt.runtime_context", {"publish": fake_publish, "get_context": child_ctx}),
+        ("sglang.srt.server_args", {"PortArgs": object}),
+        (
+            "sglang.srt.utils",
+            {"configure_logger": lambda _a: None, "kill_process_tree": lambda *_a, **_k: None},
+        ),
+        (
+            "smg_grpc_servicer.sglang.scheduler_launcher",
+            {"terminate_scheduler_processes": lambda _p: None},
+        ),
+    ):
+        monkeypatch.setitem(sys.modules, name, _mod(name, **attrs))
+    monkeypatch.setattr(
+        "smg_grpc_servicer.rust_lifecycle.ensure_spawn_start_method", lambda _w: None
+    )
+    monkeypatch.setattr("smg_grpc_servicer.sglang.compat.resolve_auto_parsers", lambda _a: None)
+
+    with pytest.raises(_Stop):
+        headless.run(child_args, "tcp://127.0.0.1:9999")
+    assert published[0].max_running_requests is None
+
+
+def test_native_server_args_places_cap_with_sglang_installed():
+    ServerArgs = pytest.importorskip("sglang.srt.server_args").ServerArgs
+    overrides_mod = pytest.importorskip("sglang.srt.arg_groups.overrides")
+    cg_mod = pytest.importorskip("sglang.srt.model_executor.cuda_graph_config")
+
+    args = ServerArgs(model_path="dummy")
+    args.resolve_once()
+    cfg = cg_mod.default_cuda_graph_config()
+    cfg.decode.backend = cg_mod.Backend.FULL
+    cfg.decode.max_bs = 256
+    overrides_mod.declare_resolution(args, "test", cuda_graph_config=cfg)
+
+    applied = start_defaults.apply_start_defaults(args)
+    assert applied["max_running_requests"] == 256
+    assert args.resolved_dict()["max_running_requests"] == 256
+    assert args.max_running_requests is None
+    advertised = json.loads(rust.server_facts(args)["server_args_json"])
+    assert advertised["max_running_requests"] is None
