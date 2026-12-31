@@ -519,7 +519,7 @@ pub struct RouterConfig {
     /// bounds single-model standalone fleets to 90% of healthy servers'
     /// `max_running_requests` per gateway (unstated peers take the reporting
     /// mean; fallback 1024/core, min 4096, when none reports, multi-model,
-    /// holding spec, or controller); 0 = off.
+    /// or controller; disabled beside a policy spec scheduler); 0 = off.
     pub max_concurrent_requests: i32,
     pub queue_size: usize,
     /// Longest a request may wait inside the gateway: in the admission queue,
@@ -541,7 +541,7 @@ pub struct RouterConfig {
     #[serde(default)]
     pub prefill_queue_timeout_secs: Option<u64>,
     /// Sustained admission rate (requests per second), bursting up to
-    /// `max_concurrent_requests`, which keeps bounding standing concurrency.
+    /// `max_concurrent_requests` (standing concurrency is bypassed under -1 beside a scheduler).
     /// Unset or 0 = no rate limit.
     pub rate_limit_tokens_per_second: Option<i32>,
     /// Most Responses API requests with `background: true` in flight at

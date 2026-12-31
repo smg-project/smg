@@ -468,14 +468,14 @@ class Router:
             single-model standalone fleets to 90% of healthy servers'
             max_running_requests per gateway (unstated peers take the reporting
             mean; fallback 1024/core, min 4096, when none reports, multi-model,
-            holding spec, or controller); 0 = off. Default: -1
+            or controller; disabled beside a policy spec scheduler); 0 = off. Default: -1
         queue_size: Queue size for pending requests when max concurrent limit reached
             (0 = no queue, return 429 immediately). Default: 100
         queue_timeout_secs: Maximum time (in seconds) a request can wait in queue
             before timing out. Default: 60
         rate_limit_tokens_per_second: Sustained admission rate (requests per
             second), bursting up to max_concurrent_requests, which keeps bounding
-            standing concurrency. Unset or 0 = no rate limit. Default: None
+            standing concurrency unless bypassed under -1 beside a scheduler. Default: None
         cors_allowed_origins: Exact origins a browser may call the gateway from, or
             ['*'] alone for any origin. An empty list sends no CORS headers (no
             cross-origin allowance). Default: []

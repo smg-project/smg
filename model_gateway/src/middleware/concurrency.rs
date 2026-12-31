@@ -58,14 +58,15 @@ pub(crate) struct AutoAdmissionBound {
 
 impl AutoAdmissionBound {
     pub(crate) fn new(bucket: Arc<TokenBucket>, fallback: usize) -> Arc<Self> {
+        let spec_holds = bucket.is_bypassed();
         Arc::new(Self {
             bucket,
             fallback,
             state: Mutex::new(BoundInputs {
                 window_sum: None,
                 gateways: NonZeroU32::MIN,
-                spec_holds: false,
-                applied: fallback,
+                spec_holds,
+                applied: if spec_holds { 0 } else { fallback },
             }),
             capacity: OnceLock::new(),
         })
@@ -94,7 +95,8 @@ impl AutoAdmissionBound {
             let mut s = self.state.lock();
             mutate(&mut s);
             let next = match s.window_sum {
-                Some(sum) if !s.spec_holds && sum > 0 => usize::try_from(
+                _ if s.spec_holds => 0,
+                Some(sum) if sum > 0 => usize::try_from(
                     ((u128::from(sum) * 9) / (10 * u128::from(s.gateways.get()))).max(1),
                 )
                 .unwrap_or(usize::MAX),
@@ -104,7 +106,9 @@ impl AutoAdmissionBound {
                 return;
             }
             let old = std::mem::replace(&mut s.applied, next);
-            self.bucket.set_capacity(next);
+            let _ = self
+                .bucket
+                .set_bound(if next == 0 { self.fallback } else { next }, next == 0);
             Metrics::set_admission_inflight_limit(next);
             (old, next, s.window_sum, s.gateways.get())
         };
@@ -203,7 +207,7 @@ impl AdmissionQueue {
 }
 
 /// Takes a token from the rate-limit bucket for each request, queueing or shedding the request when
-/// the bucket is empty; with no bucket configured, requests pass through.
+/// the bucket is empty; with no bucket configured or when bypassed beside a scheduler, requests pass through.
 #[derive(Clone)]
 pub struct ConcurrencyLimitLayer {
     app_state: Arc<AppState>,
@@ -251,6 +255,11 @@ where
                 inner: self.inner.call(request),
             };
         };
+        if token_bucket.is_fully_bypassed() {
+            return ConcurrencyLimitFuture::Through {
+                inner: self.inner.call(request),
+            };
+        }
         if let Ok(permit) = TokenPermit::try_acquire(Arc::clone(token_bucket), 1.0) {
             debug!("Acquired token immediately");
             Metrics::record_http_rate_limit(metrics_labels::RATE_LIMIT_ALLOWED);

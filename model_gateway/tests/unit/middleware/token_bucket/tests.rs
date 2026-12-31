@@ -680,3 +680,57 @@ async fn with_refill_the_front_behind_a_grant_is_woken_once_unlocked() {
     assert!(first.as_mut().poll(&mut first_cx).is_ready());
     assert!(front.as_mut().poll(&mut front_cx).is_pending());
 }
+
+#[tokio::test(start_paused = true)]
+async fn set_bound_bypasses_concurrency_wakes_waiters_and_preserves_rate_limit() {
+    use std::{
+        future::Future,
+        task::{Context, Waker},
+    };
+
+    let bucket = Arc::new(TokenBucket::new(1, 0));
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+
+    assert!(bucket.try_acquire(1.0).is_ok());
+    let mut w1 = Box::pin(bucket.acquire(1.0));
+    let mut w2 = Box::pin(bucket.acquire(1.0));
+    assert!(w1.as_mut().poll(&mut cx).is_pending());
+    assert!(w2.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(bucket.waiter_count(), 2);
+
+    assert!(bucket.set_bound(1, true));
+    assert!(bucket.is_bypassed());
+    assert!(bucket.is_fully_bypassed());
+    assert!(!bucket.set_bound(1, true));
+    assert!(w1.as_mut().poll(&mut cx).is_ready());
+    assert!(w2.as_mut().poll(&mut cx).is_ready());
+    assert_eq!(bucket.waiter_count(), 0);
+
+    bucket.return_tokens_sync(1.0);
+    bucket.return_tokens_sync(1.0);
+    bucket.return_tokens_sync(1.0);
+    assert!(bucket.set_bound(1, false));
+    assert!(!bucket.is_bypassed());
+    assert_eq!(bucket.available_tokens(), 1.0);
+
+    let refilling = Arc::new(TokenBucket::new(1, 10));
+    assert!(refilling.try_acquire(1.0).is_ok());
+    let mut queued = Box::pin(refilling.acquire(1.0));
+    assert!(queued.as_mut().poll(&mut cx).is_pending());
+    assert!(refilling.set_bound(1, true));
+    assert!(refilling.is_bypassed());
+    assert!(!refilling.is_fully_bypassed());
+    tokio::time::advance(Duration::from_millis(100)).await;
+    assert!(
+        queued.as_mut().poll(&mut cx).is_ready(),
+        "rate-limited bucket must still admit on refill while concurrency is bypassed"
+    );
+    assert!(
+        refilling.try_acquire(1.0).is_err(),
+        "explicit rate budget must still bind before the next refill"
+    );
+    assert!(refilling.set_bound(1, false));
+    refilling.return_tokens_sync(1.0);
+    refilling.return_tokens_sync(1.0);
+}

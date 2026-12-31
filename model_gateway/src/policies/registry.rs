@@ -234,7 +234,7 @@ impl TextNeeds {
 /// Registry for managing model-to-policy mappings.
 #[derive(Clone)]
 pub struct PolicyRegistry {
-    host: EngineHost,
+    pub(crate) host: EngineHost,
 
     model_policies: Arc<DashMap<String, Arc<dyn LoadBalancingPolicy>, FxBuildHasher>>,
 
@@ -305,8 +305,9 @@ pub struct EngineHost {
     /// controller's address ([`Self::wait_place`]): fewer than its bound
     /// on requests in flight (`RouterConfig::hold_room`). `None` where
     /// nothing bounds them here: with that bound off, and with no
-    /// controller, where the spec's own check holds its caps under it.
+    /// controller; bypassed in `wait_place()` while `outer_limiter.is_bypassed()`.
     hold_room: Option<Arc<Semaphore>>,
+    pub(crate) outer_limiter: Option<Arc<crate::middleware::TokenBucket>>,
 }
 
 /// A sticky key with this many of its own requests already in flight on its
@@ -521,6 +522,7 @@ impl EngineHost {
             labels: Arc::default(),
             callers: Arc::default(),
             hold_room: None,
+            outer_limiter: None,
         }
     }
 
@@ -893,6 +895,9 @@ impl EngineHost {
     /// `Ok(None)` where nothing bounds the held requests; `Err` where one more would reach the
     /// gateway's bound on requests in flight, and that request does not wait.
     pub(crate) fn wait_place(&self) -> Result<Option<OwnedSemaphorePermit>, TryAcquireError> {
+        if self.outer_limiter.as_ref().is_some_and(|b| b.is_bypassed()) {
+            return Ok(None);
+        }
         let room = self.hold_room.clone();
         room.map(Semaphore::try_acquire_owned).transpose()
     }
