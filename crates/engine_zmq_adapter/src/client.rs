@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap},
+    error::Error as StdError,
     hash::{BuildHasher, RandomState},
     num::NonZeroUsize,
     path::Path,
@@ -2645,6 +2646,27 @@ impl ZmqEngineClient {
     }
 }
 
+/// Source attached to a `tonic::Status` when a ZMQ engine or its link is lost (not pushback).
+#[derive(Debug, Default)]
+pub struct EngineLost;
+
+impl std::fmt::Display for EngineLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ZMQ engine connection lost")
+    }
+}
+
+impl StdError for EngineLost {}
+
+/// Whether `status` carries a lost ZMQ engine or link error.
+pub fn is_engine_lost_status(status: &tonic::Status) -> bool {
+    std::iter::successors(status.source(), |&e| e.source()).any(|e| {
+        e.is::<EngineLost>()
+            || e.downcast_ref::<engine_zmq_client::Error>()
+                .is_some_and(is_engine_lost)
+    })
+}
+
 pub(crate) fn zmq_status(error: engine_zmq_client::Error) -> tonic::Status {
     zmq_status_of(&error)
 }
@@ -2656,9 +2678,22 @@ fn zmq_status_of(error: &engine_zmq_client::Error) -> tonic::Status {
     // A terminal `Shared(Decode)` is INTERNAL while a later submit on the same dead client is
     // UNAVAILABLE, on purpose: a protocol mismatch is not cured by replaying on another worker.
     if is_served_elsewhere(error) {
-        own_report(tonic::Status::unavailable(error.to_string()))
+        let mut status = own_report(tonic::Status::unavailable(error.to_string()));
+        if is_engine_lost(error) {
+            status.set_source(Arc::new(EngineLost));
+        }
+        status
     } else {
         tonic::Status::internal(error.to_string())
+    }
+}
+
+fn is_engine_lost(error: &engine_zmq_client::Error) -> bool {
+    use engine_zmq_client::Error as E;
+    match error {
+        E::EngineCoreDead | E::Io(_) | E::Transport(_) | E::ClientClosed { .. } => true,
+        E::Shared(inner) => is_engine_lost(inner),
+        _ => false,
     }
 }
 
@@ -3623,6 +3658,81 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_closed_managed_sglang_client_keeps_direct_source_and_marks_engine_lost() {
+        use engine_zmq_client::{
+            mock_engine::{connect_to_frontend, sglang_ready_response},
+            protocol::handshake::ManagedSglangHandshake,
+            EngineId, Error,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+        let (handshake, input, output) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+        let mut ready = sglang_ready_response();
+        ready.sglang_managed = Some(ManagedSglangHandshake {
+            version: 1,
+            role: "prefill".into(),
+            layout: smg_grpc_client::sglang_managed::LAYOUT.into(),
+            layouts: Vec::new(),
+            envelope: Some("b64".into()),
+        });
+        let (client, engine) = tokio::join!(
+            ZmqEngineClient::connect(
+                &handshake,
+                &input,
+                &output,
+                1,
+                "model".to_string(),
+                crate::eos::EosTokenIds::default(),
+                RuntimeType::Sglang,
+                Duration::from_secs(10),
+            ),
+            connect_to_frontend(&handshake, EngineId::from_engine_index(0), ready),
+        );
+        let client = client.unwrap();
+        let engine = engine.unwrap();
+        // Dropping the mock engine closes the IPC peer; wait on `closed()` so `submit_owned`
+        // returns pre-enqueue `ClientClosed`.
+        let mut closed = client.closed();
+        drop(engine);
+        tokio::time::timeout(Duration::from_secs(5), closed.wait_for(|&c| c))
+            .await
+            .expect("client closes when engine drops")
+            .expect("closed watch stays live");
+
+        let binding = managed::InputBinding {
+            prefill_rid: "prefill-closed".into(),
+            decode_rid: "decode-closed".into(),
+            bootstrap: Some(managed::Bootstrap {
+                host: "prefill".into(),
+                port: 8998,
+                room: 12,
+            }),
+            layout_contract: smg_grpc_client::sglang_managed::LAYOUT.into(),
+            processor_contract: "qwen3".into(),
+            model_revision: "weights".into(),
+        };
+        let ext = ManagedExternalEncode::single("http://enc:30000", 1, 0);
+        let mut req = managed_decode_request();
+        req.request_id = "closed-req".into();
+        req.tokenized.as_mut().unwrap().original_text = "media prompt".into();
+        let status = match client
+            .generate_sglang_managed_with_trace(req, &binding, Some(&ext), None, None)
+            .await
+        {
+            Ok(_) => panic!("closed managed client must fail"),
+            Err(status) => status,
+        };
+        assert_eq!(status.code(), Code::Unavailable);
+        let direct = StdError::source(&status).and_then(|s| s.downcast_ref::<Error>());
+        assert!(
+            matches!(direct, Some(Error::ClientClosed { .. })),
+            "managed cleanup relies on direct ClientClosed source: {status:?}"
+        );
+        assert!(is_engine_lost_status(&status));
+    }
+
     #[test]
     fn a_json_body_becomes_a_msgpack_argument_field_by_field() {
         let value = json_to_msgpack(serde_json::json!({
@@ -3770,6 +3880,92 @@ mod tests {
         assert_eq!(zmq_status(decode()).code(), Code::Internal);
         let shared_decode = Error::Shared(Arc::new(decode()));
         assert_eq!(zmq_status(shared_decode).code(), Code::Internal);
+    }
+
+    #[test]
+    fn only_dead_or_disconnected_zmq_errors_attach_engine_lost() {
+        use engine_zmq_client::Error;
+
+        let has_engine_lost = |status: &tonic::Status| {
+            std::iter::successors(status.source(), |&e| e.source())
+                .any(|e| e.downcast_ref::<EngineLost>().is_some())
+        };
+        type Case = (&'static str, fn() -> Error, bool);
+        let cases: [Case; 11] = [
+            ("dead", || Error::EngineCoreDead, true),
+            (
+                "io",
+                || Error::Io(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
+                true,
+            ),
+            (
+                "transport",
+                || Error::Transport(zeromq::ZmqError::NoMessage),
+                true,
+            ),
+            (
+                "closed",
+                || Error::ClientClosed {
+                    message: "reader exited".into(),
+                },
+                true,
+            ),
+            (
+                "input full",
+                || Error::EngineInputFull {
+                    frames: 10,
+                    bytes: 10,
+                    request_bytes: 1,
+                    limit_frames: 10,
+                    limit_bytes: 10,
+                },
+                false,
+            ),
+            (
+                "input bytes full",
+                || Error::EngineInputBytesFull {
+                    retained_bytes: 10,
+                    request_bytes: 1,
+                    limit_bytes: 10,
+                },
+                false,
+            ),
+            ("cancel capacity", || Error::CancellationCapacity, false),
+            (
+                "cancel pending",
+                || Error::CancellationPending {
+                    request_id: "r".into(),
+                },
+                false,
+            ),
+            (
+                "input blocked",
+                || Error::EngineInputBlocked {
+                    timeout: Duration::from_secs(1),
+                },
+                false,
+            ),
+            (
+                "stream closed",
+                || Error::RequestStreamClosed {
+                    request_id: "r".into(),
+                },
+                false,
+            ),
+            (
+                "decode",
+                || Error::Decode {
+                    target_type: "EngineCoreOutputs",
+                    message: "bad frame".into(),
+                },
+                false,
+            ),
+        ];
+        for (name, make, lost) in cases {
+            assert_eq!(has_engine_lost(&zmq_status(make())), lost, "bare {name}");
+            let shared = Error::Shared(Arc::new(make()));
+            assert_eq!(has_engine_lost(&zmq_status(shared)), lost, "shared {name}");
+        }
     }
 
     async fn connected_client(dir: &Path, prefix: &str, eos: EosTokenIds) -> ZmqEngineClient {
