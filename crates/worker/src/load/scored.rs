@@ -171,7 +171,9 @@ impl ScoredSummary {
         let mut queued: i64 = 0;
         let mut uncached: i64 = 0;
         let mut kv_usage = 0.0f64;
+        let mut kv_usage_valid: usize = 0;
         let mut active_kv = 0.0f64;
+        let mut active_kv_valid: usize = 0;
         let mut gen_rate = 0.0f64;
         let mut prefill_rate: Option<f64> = Some(0.0);
         let mut resident: Option<i128> = Some(0);
@@ -206,20 +208,27 @@ impl ScoredSummary {
                     queue_distinct = false;
                 }
             }
-            running += i64::from(rank.num_running_reqs);
-            queued += i64::from(rank.num_waiting_reqs);
-            uncached += i64::from(rank.num_waiting_uncached_tokens);
+            running += i64::from(rank.num_running_reqs.max(0));
+            queued += i64::from(rank.num_waiting_reqs.max(0));
+            uncached += i64::from(rank.num_waiting_uncached_tokens.max(0));
             window.push(rank.max_running_requests);
-            kv_usage += rank.token_usage;
-            active_kv += rank.active_token_usage.unwrap_or(rank.token_usage);
+            if rank.token_usage.is_finite() {
+                kv_usage += rank.token_usage.clamp(0.0, 1.0);
+                kv_usage_valid += 1;
+            }
+            let active = rank.active_token_usage.unwrap_or(rank.token_usage);
+            if active.is_finite() {
+                active_kv += active.clamp(0.0, 1.0);
+                active_kv_valid += 1;
+            }
             prefill_rate = prefill_rate
                 .zip(
                     rank.prefill_throughput
                         .filter(|rate| rate.is_finite() && *rate > 0.0),
                 )
                 .map(|(sum, rate)| sum + rate);
-            if rank.num_running_reqs > 0 {
-                gen_rate += rank.gen_throughput;
+            if rank.num_running_reqs > 0 && rank.gen_throughput.is_finite() {
+                gen_rate += rank.gen_throughput.clamp(0.0, f64::from(u32::MAX));
             }
             resident = resident
                 .zip(rank.num_resident_tokens)
@@ -247,7 +256,6 @@ impl ScoredSummary {
         } else {
             0
         };
-        let ranks = counted.max(1) as f64;
         let summary = Self {
             running: narrow(running),
             queued: narrow(queued),
@@ -256,8 +264,8 @@ impl ScoredSummary {
             resident_tokens: resident.map_or(0, narrow),
             max_running,
             prefill_rate,
-            kv_usage_permille: permille(kv_usage / ranks),
-            active_kv_permille: permille(active_kv / ranks),
+            kv_usage_permille: permille(kv_usage, kv_usage_valid, counted),
+            active_kv_permille: permille(active_kv, active_kv_valid, counted),
             queue_complete,
             // Counted when the report is complete and every rank it lists sends it.
             resident_counted: resident.is_some(),
@@ -274,8 +282,15 @@ fn narrow(count: impl Into<i128>) -> u32 {
 }
 
 #[inline]
-fn permille(ratio: f64) -> u16 {
-    (ratio * 1000.0).round().clamp(0.0, 1000.0) as u16
+fn permille(sum: f64, valid: usize, counted: usize) -> u16 {
+    if valid > 0 {
+        ((sum / valid as f64) * 1000.0).round().clamp(0.0, 1000.0) as u16
+    } else if counted > 0 {
+        // Every reported rank carried a non-finite KV ratio: fail closed at max pressure.
+        1_000
+    } else {
+        0
+    }
 }
 
 #[inline]
@@ -495,6 +510,8 @@ impl<'a> ScoredRowTable<'a> {
 
 #[cfg(test)]
 mod tests {
+    mod summary_sanitization;
+
     use std::thread;
 
     use super::*;
