@@ -357,3 +357,83 @@ async fn a_retired_pair_retries_on_a_live_interior_generation() {
     );
     drop((gen1, gen4));
 }
+
+#[tokio::test]
+async fn an_unpolled_feed_keeps_a_covered_interior_match_when_sources_are_full() {
+    let bed = Bed::under_pool(&overflowing("round_robin", |_| {}), 1, 33);
+    bed.host.engine.set_loads(bed.monitor.subscribe());
+    let now = Instant::now();
+    for worker in bed.host.decodes.iter() {
+        bed.monitor.apply_pushed_load(worker, 0, &load(800, 0), now);
+    }
+    bed.monitor
+        .apply_pushed_load(&bed.host.prefills[0], 0, &load(100, 0), now);
+    bed.monitor.flush_pushed_for_test();
+    let mut pinned = vec![bed.monitor.load_snapshot()];
+    for step in 1..15u16 {
+        bed.monitor
+            .apply_pushed_load(&bed.host.prefills[0], 0, &load(100 + step, 0), now);
+        bed.monitor.flush_pushed_for_test();
+        pinned.push(bed.monitor.load_snapshot());
+    }
+    let gen16 = {
+        bed.monitor
+            .apply_pushed_load(&bed.host.prefills[0], 0, &load(120, 0), now);
+        bed.monitor.flush_pushed_for_test();
+        bed.monitor.load_snapshot()
+    };
+    let gen17 = {
+        bed.monitor
+            .apply_pushed_load(&bed.host.prefills[0], 0, &load(121, 0), now);
+        bed.monitor.flush_pushed_for_test();
+        bed.monitor.load_snapshot()
+    };
+    let decodes = bed.index(PairSide::Decode);
+    for g in pinned.iter().chain(std::iter::once(&gen17)) {
+        assert!(decodes.snapshot_for(&bed.host.decodes, Some(g)).is_some());
+    }
+
+    let decision = bed.decide(&gen16, None, now);
+    assert_eq!(
+        taken(&decision),
+        (Some(PairSide::Prefill), 0),
+        "covered interior gen16 must match instead of retiring when the feed cannot retry"
+    );
+    drop((pinned, gen16, gen17));
+}
+
+#[tokio::test]
+async fn a_retired_pair_retries_on_the_newest_mutually_usable_generation() {
+    let bed = Bed::under_pool(&overflowing("round_robin", |_| {}), 1, 33);
+    let now = Instant::now();
+    for worker in bed.host.decodes.iter() {
+        bed.monitor.apply_pushed_load(worker, 0, &load(800, 0), now);
+    }
+    bed.monitor
+        .apply_pushed_load(&bed.host.prefills[0], 0, &load(100, 0), now);
+    bed.monitor.flush_pushed_for_test();
+    let gen1 = bed.monitor.load_snapshot();
+
+    let gen2 = bed.publish(800, &[load(120, 0)]);
+    let gen3 = bed.publish(900, &[load(140, 0)]);
+    let gen4 = bed.publish(800, &[load(160, 0)]);
+
+    let prefills = bed.index(PairSide::Prefill);
+    let decodes = bed.index(PairSide::Decode);
+    for g in [&gen2, &gen3, &gen4] {
+        assert!(prefills.snapshot_for(&bed.host.prefills, Some(g)).is_some());
+    }
+    for g in [&gen2, &gen4] {
+        assert!(decodes.snapshot_for(&bed.host.decodes, Some(g)).is_some());
+    }
+    let _gen5 = bed.publish(800, &[load(180, 0)]);
+    drop(gen4);
+
+    let decision = bed.decide(&gen1, None, now);
+    assert_eq!(
+        taken(&decision),
+        (Some(PairSide::Prefill), 0),
+        "retry must pick mutually usable gen2 instead of decode-skipped gen3"
+    );
+    drop((gen1, gen2, gen3));
+}

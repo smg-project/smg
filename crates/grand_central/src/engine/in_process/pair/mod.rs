@@ -280,18 +280,16 @@ fn next_overflow_loads(
     current: Option<&Arc<LoadSnapshot>>,
 ) -> Option<Arc<LoadSnapshot>> {
     let is_newer = PoolOverflowIndex::is_newer_loads;
-    let advances = |next: &Arc<LoadSnapshot>| current.is_none_or(|current| is_newer(next, current));
     if loaded.has_load_feed() {
-        return loaded.latest_loads().filter(advances);
+        return loaded
+            .latest_loads()
+            .filter(|next| current.is_none_or(|cur| is_newer(next, cur)));
     }
-    let indexed = |records: &PoolRecords| {
-        let newest = records.overflow_index()?.current_loads();
-        newest.filter(advances)
-    };
-    match (indexed(prefill_records), indexed(decode_records)) {
-        (Some(prefill), Some(decode)) if is_newer(&decode, &prefill) => Some(decode),
-        (prefill, decode) => prefill.or(decode),
-    }
+    PoolOverflowIndex::next_pair_loads(
+        prefill_records.overflow_index().map(Arc::as_ref),
+        decode_records.overflow_index().map(Arc::as_ref),
+        current.map(Arc::as_ref),
+    )
 }
 
 struct OverflowRetryContext<'a, 'l> {
