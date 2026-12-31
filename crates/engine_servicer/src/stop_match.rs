@@ -15,13 +15,13 @@ pub(crate) struct RequestStops {
 }
 
 impl RequestStops {
-    /// `None` when the request carries no string stops.
+    /// `None` when the request carries no non-empty string stops.
     pub(crate) fn new(
         tokenizer: Option<&Arc<dyn Tokenizer>>,
         stops: &[String],
         skip_special_tokens: bool,
     ) -> Result<Option<Self>, Status> {
-        if stops.is_empty() {
+        if stops.iter().all(String::is_empty) {
             return Ok(None);
         }
         let Some(tokenizer) = tokenizer else {
@@ -31,7 +31,7 @@ impl RequestStops {
             ));
         };
         let mut config = StopSequenceConfig::default();
-        for stop in stops {
+        for stop in stops.iter().filter(|stop| !stop.is_empty()) {
             config = config.with_stop_sequence(stop.clone());
         }
         #[cfg(test)]
