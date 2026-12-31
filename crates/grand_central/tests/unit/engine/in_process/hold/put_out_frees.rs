@@ -198,3 +198,184 @@ async fn a_resized_ticket_frees_the_tokens_of_its_dispatch_when_put_out() {
     assert_eq!(engine.turn(next).await, Turn::Now);
     assert_eq!(held(engine).0, [0.0]);
 }
+
+#[tokio::test]
+async fn panicking_waker_on_lease_end_still_settles_token_charge_and_wakes_waiter() {
+    use std::{
+        future::Future,
+        pin::pin,
+        sync::atomic::{AtomicBool, Ordering::SeqCst},
+        task::{Context, Wake, Waker},
+        time::Duration,
+    };
+
+    use crate::{
+        engine::framework::admission::booked::tests::charged as kept_charged,
+        tracking::{Outcome, TransportClass},
+    };
+
+    struct PanicOnDrop(Arc<AtomicBool>);
+
+    #[expect(
+        clippy::manual_noop_waker,
+        reason = "custom Drop panics during normal lease completion"
+    )]
+    impl Wake for PanicOnDrop {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, SeqCst);
+            panic!("host waker drop on lease end");
+        }
+    }
+
+    let load_limits = json!({ "single": [{
+        "limit": 100,
+        "metrics": [{ "name": "sent.tokens" }],
+        "reopen_at_percent": 100,
+    }] });
+    let mut document = putting_out(holding(stock("round_robin"), 1, load_limits, 8));
+    let rate_limits = json!([{ "by": "admission", "tokens_per_minute": 1000, "mode": "enforce" }]);
+    for admission in document.admissions.values_mut() {
+        admission.rate_limits =
+            serde_json::from_value(rate_limits.clone()).expect("well-formed rate limits");
+    }
+    let engine = hosted(&document);
+    let members = PublishedList::new(pool(1));
+    let ids = [1_u32; 100];
+    let place = |priority, tokens: usize, ticket| {
+        let ask = PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&ids[..tokens]),
+                ..Prompt::NONE
+            },
+            ..request(priority, 0, ticket, WorkerLists::Single(members.lent()))
+        };
+        engine.preemptible(|| engine.place(&ask))
+    };
+
+    let (first, wait) = place(-100, 100, None);
+    let mut first = first.expect("room for first request");
+    let wait = wait.expect("listed preemptible request");
+    let dropped = Arc::new(AtomicBool::new(false));
+    let waker = Waker::from(Arc::new(PanicOnDrop(Arc::clone(&dropped))));
+    assert!(pin!(wait.preempted())
+        .poll(&mut Context::from_waker(&waker))
+        .is_pending());
+    drop(waker);
+
+    first.sent(Side::Single);
+    assert_eq!(held(engine).0, [100.0]);
+    let in_force = engine.in_force();
+    let admitted = in_force.spec.engine().admitted().expect("admission active");
+    assert!(kept_charged(admitted) > 0);
+    let Err(Unplaced::Held(ticket)) = place(-100, 10, None).0 else {
+        panic!("second request must wait behind full token limit");
+    };
+
+    let before_unheard = engine.unheard();
+    first.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    assert!(dropped.load(SeqCst), "host waker dropped at lease end");
+    assert_eq!(
+        engine.unheard(),
+        before_unheard + 1,
+        "waker panic contained in event faults"
+    );
+    assert_eq!(
+        kept_charged(admitted),
+        0,
+        "token charge settled despite panicking waker"
+    );
+    drop(first);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), engine.turn(ticket))
+            .await
+            .expect("waiting ticket woken despite panicking waker"),
+        Turn::Now
+    );
+    let (second, second_wait) = place(-100, 10, Some(ticket));
+    drop((
+        second.expect("second request placed on woken turn"),
+        second_wait,
+        wait,
+    ));
+    assert_eq!(kept_charged(admitted), 0);
+}
+
+#[test]
+fn ending_split_pd_placement_drops_host_waker_outside_pair_mutex() {
+    use std::{
+        future::Future,
+        pin::pin,
+        sync::{
+            atomic::{AtomicBool, Ordering::SeqCst},
+            mpsc, Mutex,
+        },
+        task::{Context, Wake, Waker},
+        thread,
+        time::Duration,
+    };
+
+    use crate::tracking::{Outcome, PlacementSide, TransportClass};
+
+    struct TouchSiblingOnDrop {
+        sibling: Mutex<Option<PlacementSide>>,
+        reentered: Arc<AtomicBool>,
+    }
+
+    #[expect(
+        clippy::manual_noop_waker,
+        reason = "custom Drop calls decode_chosen on and drops the sibling PlacementSide"
+    )]
+    impl Wake for TouchSiblingOnDrop {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    impl Drop for TouchSiblingOnDrop {
+        fn drop(&mut self) {
+            if let Some(sibling) = self.sibling.lock().expect("sibling slot").take() {
+                let _chosen = sibling.decode_chosen();
+                drop(sibling);
+                self.reentered.store(true, SeqCst);
+            }
+        }
+    }
+
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let limits = json!({
+        "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+    });
+    let document = putting_out(holding(presets, 1, limits, 8));
+    let engine = hosted(&document);
+    let sides: &'static Sides = Box::leak(Box::new(Sides::two()));
+    let (pair, wait) = engine.preemptible(|| engine.place(&sides.request(false)));
+    let pair = pair.expect("pair placed");
+    let wait = wait.expect("pair listed");
+    let (mut prefill, decode) = pair.sides();
+    let decode = decode.expect("split decode side");
+
+    let reentered = Arc::new(AtomicBool::new(false));
+    let waker = Waker::from(Arc::new(TouchSiblingOnDrop {
+        sibling: Mutex::new(Some(decode)),
+        reentered: Arc::clone(&reentered),
+    }));
+    assert!(pin!(wait.preempted())
+        .poll(&mut Context::from_waker(&waker))
+        .is_pending());
+    drop(waker);
+
+    let (tx, rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        let end = prefill.side_end();
+        prefill.sent();
+        end.reported(Outcome::reported(200, TransportClass::Ok));
+        drop((end, prefill, wait));
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("ending split PD placement must not deadlock waker drop on Pair mutex");
+    handle.join().expect("thread finished");
+    assert!(reentered.load(SeqCst));
+}

@@ -17,7 +17,7 @@ use super::{
 use crate::engine::{
     decision_engine::{DecisionRefused, DecodeRefused},
     fingerprint,
-    framework::admission::booked,
+    framework::admission::{booked, put_out::WakerDefer},
     in_process::{GuardHold, InFlightDrop, InProcess},
     view::WorkerId,
     PlaceRequest, Unplaced,
@@ -119,6 +119,7 @@ impl Of {
         match self {
             Self::Whole(placement) => placement.sent(side),
             Self::Shared(pair) => {
+                let _wakers = WakerDefer::enter();
                 let mut pair = pair.lock();
                 pair.placement.sent(side);
                 if side == Side::Decode {
@@ -137,6 +138,7 @@ impl Of {
             let refused = DecisionRefused::Decode(DecodeRefused::NotChosen);
             return Err(Unplaced::Refused(refused));
         };
+        let _wakers = WakerDefer::enter();
         let mut pair = pair.lock();
         let counted = pair.counted;
         let (decode, key) = pair.placement.decode_taken(request, counted)?;
@@ -224,6 +226,7 @@ impl Of {
     }
 
     fn ended(&mut self, side: Side, end: End) {
+        let _wakers = WakerDefer::enter();
         match self {
             Self::Whole(placement) => say(placement, side, end),
             Self::Shared(pair) => pair.lock().ended(side, end),
@@ -613,6 +616,7 @@ impl Drop for PlacementSide {
                 }
             }
             Kept::Own(Of::Shared(pair)) => {
+                let _wakers = WakerDefer::enter();
                 let target = {
                     let mut pair = pair.lock();
                     let owes = pair.placement.owes_events();

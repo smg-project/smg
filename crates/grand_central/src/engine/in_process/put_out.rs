@@ -39,7 +39,7 @@ use crate::{
         decision::{ShedReason, Target, ADMISSION_PREEMPTED},
         decision_engine::{DecideOutcome, HeldDecision},
         framework::admission::{
-            put_out::{drop_waker, Carried, Handoff, List, Listed},
+            put_out::{Carried, Handoff, List, Listed, WakerDefer},
             suppress_in_flight_decrement, Admitted, DeferredPayloads, LoadDefer, LoadLimits, Part,
             DECODES, FIRST,
         },
@@ -568,11 +568,10 @@ impl Drop for Preemptible {
                 let Some(list) = room.put_out_list() else {
                     return;
                 };
-                let (keep, waker) = list.let_go_taking(listed);
-                if !keep {
+                let _wakers = WakerDefer::enter();
+                if !list.let_go(listed) {
                     drop(engine.listings.take(*lease));
                 }
-                drop_waker(waker);
             }
             #[cfg(feature = "follower")]
             Held::Named(mark) => {
@@ -798,7 +797,7 @@ impl InProcess {
         if listing.owes {
             return self.hand_evicted_room(&listing.room, listed, went, true);
         }
-        if !list.ended(listed) {
+        if !list.ended_for(listed, Some(&self.held.words)) {
             return false;
         }
         self.hand_evicted_room(&listing.room, listed, went, listed.live_guards() == 0)

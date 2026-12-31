@@ -5929,7 +5929,7 @@ fn retiring_rooms_across_multiple_admissions_preserves_each_admissions_published
 }
 
 #[test]
-fn retiring_a_room_on_join_defers_host_waker_drop_until_after_kept_unlocks() {
+fn ending_a_listing_drops_its_host_waker_outside_kept() {
     use std::{
         sync::atomic::{AtomicBool, Ordering::SeqCst},
         task::{Context, Wake, Waker},
@@ -6048,30 +6048,129 @@ fn retiring_a_room_on_join_defers_host_waker_drop_until_after_kept_unlocks() {
         "host waker drop must re-enter kept without deadlocking"
     );
     drop((listed, list_a, lim_a));
+}
 
-    let worker_b = ready_worker("http://waker-join-b:8000", "join-waker-b");
-    let id_b = worker_id(&*worker_b);
-    let list_b: Arc<[Arc<dyn Worker>]> = Arc::from([worker_b]);
-    let lim_b = admitted
-        .load_limits(0, "join-waker-b")
-        .expect("room b created");
-    let mut deferred = super::DeferredDrops::default();
-    admitted.staffed_into(
-        &lim_b,
-        0,
-        (&list_b, &[id_b], None),
-        None,
-        (&clock, now + Duration::from_secs(1)),
-        &mut deferred,
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "custom RawWakerVTable exercises a re-entrant clone callback"
+)]
+fn waker_clone_callback_committing_listing_does_not_deadlock_on_waker_mutex() {
+    use std::{
+        sync::{
+            atomic::{AtomicBool, Ordering::SeqCst},
+            mpsc,
+        },
+        task::{Context, RawWaker, RawWakerVTable, Waker},
+        thread,
+    };
+
+    use crate::{
+        document::spec::QueuePreemptible,
+        engine::framework::admission::{put_out::Carried, BandTerms},
+    };
+
+    struct CommitOnClone {
+        lim: Arc<LoadLimits>,
+        listed: Arc<super::put_out::Listed>,
+        committed: Arc<AtomicBool>,
+    }
+
+    static VTABLE: RawWakerVTable = RawWakerVTable::new(
+        |ptr| {
+            // SAFETY: `ptr` comes from `Arc::into_raw` and remains live across clone.
+            let arc = unsafe {
+                Arc::increment_strong_count(ptr.cast::<CommitOnClone>());
+                Arc::from_raw(ptr.cast::<CommitOnClone>())
+            };
+            if !arc.committed.swap(true, SeqCst) {
+                assert!(arc
+                    .lim
+                    .put_out_list()
+                    .expect("put_out list")
+                    .commit(&arc.listed));
+            }
+            RawWaker::new(Arc::into_raw(arc).cast(), &VTABLE)
+        },
+        |ptr| {
+            // SAFETY: balances `Arc::into_raw` for `wake`.
+            drop(unsafe { Arc::from_raw(ptr.cast::<CommitOnClone>()) });
+        },
+        |_| {},
+        |ptr| {
+            // SAFETY: balances `Arc::into_raw` for `drop`.
+            drop(unsafe { Arc::from_raw(ptr.cast::<CommitOnClone>()) });
+        },
     );
-    assert_eq!(admitted.retained_rooms(), (1, 1, 1));
-    assert!(admitted.published_room(0, "retire-waker-a").is_none());
 
-    deferred.panic = Some(Box::new("list"));
-    let raised = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(deferred)));
-    let panic = raised.expect_err("the first panic is raised");
-    assert_eq!(panic.downcast_ref::<&str>(), Some(&"list"));
-    drop((list_b, lim_b));
+    let entries = BandEntries::of([
+        BandTerms {
+            bands: (100, i32::MAX),
+            ..BandTerms::default()
+        },
+        BandTerms {
+            bands: (-100, -1),
+            ..BandTerms::default()
+        },
+    ])
+    .putting_out([
+        (true, QueuePreemptible::Never),
+        (false, QueuePreemptible::BeforeFirstByte),
+    ]);
+    let hold = Hold {
+        enforce: true,
+        share: 1.0,
+        queue_timeout_ms: 1000,
+        queue_size: 4,
+        retry_after_s: (1, 2),
+        entries,
+    };
+    let mut admitted = Admitted::new(1);
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 2.0, Some(&tally));
+    admitted.admit("preempt", (-100, 100), vec![rule], hold, [0]);
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    let worker = ready_worker("http://waker-clone:8000", "clone-waker");
+    let id = worker_id(&*worker);
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([worker]);
+    let lim = admitted.load_limits(0, "clone-waker").expect("room");
+    admitted.staffed(&lim, 0, (&list, &[id], None), None, &clock, now);
+    let listed = admitted
+        .list_placed(
+            &lim,
+            (Part::default(), FIRST, -100),
+            &Target {
+                id,
+                ..Target::default()
+            },
+            Carried::default(),
+        )
+        .expect("listed");
+    let committed = Arc::new(AtomicBool::new(false));
+    let state = Arc::new(CommitOnClone {
+        lim: Arc::clone(&lim),
+        listed: Arc::clone(&listed),
+        committed: Arc::clone(&committed),
+    });
+    // SAFETY: `VTABLE` manages the `Arc<CommitOnClone>` reference count.
+    let waker = unsafe { Waker::from_raw(RawWaker::new(Arc::into_raw(state).cast(), &VTABLE)) };
+
+    let (tx, rx) = mpsc::channel();
+    let listed_bg = Arc::clone(&listed);
+    let handle = thread::spawn(move || {
+        let poll = listed_bg.poll_put_out(&mut Context::from_waker(&waker));
+        drop(waker);
+        let _ = tx.send(poll);
+    });
+    let poll = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("re-entrant waker clone calling commit must not deadlock on Mark::waker");
+    handle.join().expect("thread finished");
+    assert!(poll.is_pending());
+    assert!(committed.load(SeqCst));
+    assert_eq!(lim.put_out_list().expect("put_out list").held().1, 0);
+    drop((listed, list, lim));
 }
 
 #[test]

@@ -2,8 +2,9 @@
 //! model, under queues whose scheduler states `can_preempt`.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     cmp::Reverse,
+    panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     sync::{
         atomic::{
             AtomicI32, AtomicU32, AtomicU64, AtomicU8,
@@ -69,20 +70,8 @@ impl Mark {
         }
     }
 
-    fn is_put_out(word: u8) -> bool {
-        matches!(word, PUT_OUT | HANDED | CUT | CUT_HANDED)
-    }
-
     fn was_put_out(&self) -> bool {
-        Self::is_put_out(self.word.load(Acquire))
-    }
-
-    fn take_waker(&self) -> Option<Waker> {
-        self.waker.lock().take()
-    }
-
-    fn clear_waker(&self) {
-        drop_waker(self.take_waker());
+        matches!(self.word.load(Acquire), PUT_OUT | HANDED | CUT | CUT_HANDED)
     }
 
     fn sent_none(&self) -> bool {
@@ -127,33 +116,32 @@ impl Mark {
 
     /// The mark is read again under the waker's lock: a put-out that took the mark before that read
     /// is seen there, and one after it finds the waker. Once the mark no longer stands, no waker
-    /// is kept so later prunes drop no host code under shard or admission locks.
+    /// is kept; cloning and dropping happen with no lock held.
     pub(crate) fn poll_put_out(&self, cx: &mut Context<'_>) -> Poll<()> {
-        let word = self.word.load(Acquire);
-        if Self::is_put_out(word) {
+        if self.was_put_out() {
             return Poll::Ready(());
-        }
-        if word > SENT {
-            return Poll::Pending;
         }
         let mut waker = self.waker.lock();
-        let word = self.word.load(Acquire);
-        if Self::is_put_out(word) {
+        if self.was_put_out() {
             return Poll::Ready(());
         }
-        if word > SENT {
-            return Poll::Pending;
-        }
-        let replaced = if waker
-            .as_ref()
-            .is_some_and(|kept| kept.will_wake(cx.waker()))
+        if self.word.load(Acquire) <= SENT
+            && !waker
+                .as_ref()
+                .is_some_and(|kept| kept.will_wake(cx.waker()))
         {
-            None
-        } else {
-            waker.replace(cx.waker().clone())
-        };
-        drop(waker);
-        drop_waker(replaced);
+            drop(waker);
+            let mut fresh = Some(cx.waker().clone());
+            waker = self.waker.lock();
+            if self.word.load(Acquire) <= SENT {
+                std::mem::swap(&mut *waker, &mut fresh);
+            }
+            drop(waker);
+            WakerDefer::defer(fresh, None);
+            if self.was_put_out() {
+                return Poll::Ready(());
+            }
+        }
         Poll::Pending
     }
 
@@ -191,13 +179,59 @@ impl Mark {
     }
 }
 
-pub(crate) fn drop_waker(waker: Option<Waker>) {
-    if let Some(waker) = waker {
-        if std::thread::panicking() {
-            super::contained(|| drop(waker));
-        } else {
-            drop(waker);
+type DeferredWaker = (Waker, Option<Arc<AtomicU64>>);
+
+thread_local! {
+    static WAKERS: RefCell<(usize, Vec<DeferredWaker>)> = const { RefCell::new((0, Vec::new())) };
+}
+
+/// Defers host `Waker` drops past the outermost pair lock, lease removal, or settlement.
+pub(crate) struct WakerDefer;
+
+impl WakerDefer {
+    pub(crate) fn enter() -> Self {
+        let _ = WAKERS.try_with(|s| s.borrow_mut().0 += 1);
+        Self
+    }
+
+    fn defer(waker: Option<Waker>, words: Option<&Arc<AtomicU64>>) {
+        let Some(waker) = waker else { return };
+        let mut item = Some((waker, words.map(Arc::clone)));
+        let _ = WAKERS.try_with(|s| {
+            let mut g = s.borrow_mut();
+            if g.0 > 0 {
+                g.1.extend(item.take());
+            }
+        });
+        Self::drop_all(item);
+    }
+
+    fn drop_all(wakers: impl IntoIterator<Item = DeferredWaker>) {
+        let mut first = None;
+        for (waker, words) in wakers {
+            if let Some(w) = words {
+                if let Err(p) = catch_unwind(AssertUnwindSafe(|| drop(waker))) {
+                    super::release(p);
+                    w.fetch_add(1, Relaxed);
+                }
+            } else {
+                super::keep_first(&mut first, || drop(waker));
+            }
         }
+        if let Some(panic) = first {
+            resume_unwind(panic);
+        }
+    }
+}
+
+impl Drop for WakerDefer {
+    fn drop(&mut self) {
+        let batch = WAKERS.try_with(|s| {
+            let mut g = s.borrow_mut();
+            g.0 = g.0.saturating_sub(1);
+            (g.0 == 0).then(|| std::mem::take(&mut g.1))
+        });
+        batch.into_iter().flatten().for_each(Self::drop_all);
     }
 }
 
@@ -593,10 +627,11 @@ impl List {
     }
 
     /// Commit without exposing a `SENT` mark that an arrival could take.
+    /// Drops any registered host waker outside locks.
     pub(crate) fn commit(&self, listed: &Listed) -> bool {
         if listed.take(COMMITTED) || (listed.always && listed.mark.turn(SENT, COMMITTED)) {
             self.left(listed);
-            listed.mark.clear_waker();
+            WakerDefer::defer(listed.mark.waker.lock().take(), None);
             return true;
         }
         !listed.mark.was_put_out()
@@ -604,12 +639,17 @@ impl List {
 
     /// Whether the request was put out and its room is to hand on now; a second call reads `false`,
     /// so one request put out hands one room on.
+    /// Drops or defers any registered host waker outside locks.
     pub(crate) fn ended(&self, listed: &Listed) -> bool {
+        self.ended_for(listed, None)
+    }
+
+    pub(crate) fn ended_for(&self, listed: &Listed, words: Option<&Arc<AtomicU64>>) -> bool {
         let ended = listed.mark.end();
         listed.clear_holding();
         if ended {
             self.left(listed);
-            listed.mark.clear_waker();
+            WakerDefer::defer(listed.mark.waker.lock().take(), words);
             return false;
         }
         listed.mark.hands()
@@ -617,20 +657,14 @@ impl List {
 
     /// Whether the request stands put out with its placement still to end; the engine then keeps
     /// its listing for that end, which hands its room on.
-    pub(crate) fn let_go_taking(&self, listed: &Listed) -> (bool, Option<Waker>) {
+    pub(crate) fn let_go(&self, listed: &Listed) -> bool {
         if listed.mark.end() {
             listed.clear_holding();
             self.left(listed);
-            return (false, listed.mark.take_waker());
+            WakerDefer::defer(listed.mark.waker.lock().take(), None);
+            return false;
         }
-        (listed.mark.unhanded(), None)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn let_go(&self, listed: &Listed) -> bool {
-        let (keep, waker) = self.let_go_taking(listed);
-        drop_waker(waker);
-        keep
+        listed.mark.unhanded()
     }
 
     fn any_under(&self, floor: i32) -> bool {
