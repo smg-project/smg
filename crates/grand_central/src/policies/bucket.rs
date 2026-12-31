@@ -119,6 +119,7 @@ struct Pool {
     since: u64,
     fenced: Vec<(u32, WorkerId)>,
     sizes: Vec<u32>,
+    classes: Vec<(u32, u64)>,
 }
 
 #[derive(Debug)]
@@ -169,7 +170,10 @@ impl Bucket {
     pub fn new(params: &BucketParams) -> Self {
         Self {
             abs_threshold: u64::from(params.abs_threshold.unwrap_or(DEFAULT_ABS_THRESHOLD)),
-            rel_threshold: params.rel_threshold.unwrap_or(DEFAULT_REL_THRESHOLD),
+            rel_threshold: params
+                .rel_threshold
+                .filter(|&rel| rel.is_finite() && rel >= 1.0)
+                .unwrap_or(DEFAULT_REL_THRESHOLD),
             interval_micros: u64::from(
                 params
                     .adjust_interval_s
@@ -302,6 +306,7 @@ impl Pool {
             since: 0,
             fenced: Vec::new(),
             sizes: Vec::new(),
+            classes: Vec::new(),
             away: Vec::new(),
         }
     }
@@ -849,13 +854,15 @@ impl Pool {
         self.sizes
             .extend(self.window.iter().map(|booking| booking.tokens));
         self.sizes.sort_unstable();
-        let mut classes_left = self.sizes.chunk_by(|a, b| a == b).count();
-        let mut classes = self.sizes.chunk_by(|a, b| a == b).filter_map(|class| {
-            Some((
-                *class.first()?,
-                class.iter().map(|&size| u64::from(size)).sum::<u64>(),
-            ))
-        });
+        self.classes.clear();
+        for class in self.sizes.chunk_by(|a, b| a == b) {
+            if let Some(&size) = class.first() {
+                self.classes
+                    .push((size, u64::from(size).saturating_mul(class.len() as u64)));
+            }
+        }
+        let mut classes_left = self.classes.len();
+        let mut classes = self.classes.iter().copied();
         self.ranges.clear();
         let mut lower = 0u32;
         let order = Self::in_order(&self.away, workers);
