@@ -1221,6 +1221,79 @@ async fn a_mirror_lease_is_not_restored_in_hello_and_leaves_live_pins_intact() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_mirror_completion_queued_before_reconnect_is_replayed_and_hello_still_omits_mirror() {
+    use crate::service::proto::{Dispatched, Pick};
+
+    let mut peer = Peer::speaking(4, 4);
+    peer.read_hello().await;
+    let link = peer.link.clone();
+    let session = link.session().expect("open session");
+
+    let mirror_req = DecideRequest {
+        mirror: true,
+        ..request(40)
+    };
+    let mut ask = Box::pin(link.ask(mirror_req.clone(), WAIT));
+    assert!(poll(ask.as_mut()).is_pending());
+    assert_eq!(within(peer.requests.next()).await, Some(mirror_req));
+    let decision = Decision {
+        leases: vec![Lease {
+            id: 21,
+            side: Side::Single.into(),
+            session_key: 77,
+            ..Lease::default()
+        }],
+        outcome: Some(decision::Outcome::Pick(Pick {
+            targets: vec![Target {
+                id: 602,
+                dp_rank: 0,
+                ..Target::default()
+            }],
+        })),
+        ..Decision::default()
+    };
+    peer.answer(40, WELCOME_TERM, decide_answer::Answer::Decision(decision));
+    let _ = within(ask).await.expect("mirror decision");
+
+    let disp = gateway_frame::Frame::Dispatched(Dispatched {
+        lease_id: 21,
+        target_index: 0,
+        side: Side::Single.into(),
+        since_decision_micros: 10,
+    });
+    assert_eq!(link.queue_dispatched_on_session(session, disp), Ok(()));
+    let _ = within(peer.reports.next()).await.expect("dispatch sent");
+
+    // Queue Completed (with `single = false`, as `Link`'s public report path sends) while the peer
+    // stops reading, then drop the session and reconnect.
+    link.shared.report(completed(21), false);
+    let old = peer.redial_speaking(4, 4);
+    drop(old);
+    let hello_frame = within(peer.reports.next()).await.expect("reconnect Hello");
+    assert!(
+        matches!(
+            hello_frame.frame,
+            Some(gateway_frame::Frame::Hello(ref h)) if h.lease_count == 0 && h.pin_count == 0
+        ),
+        "Hello must omit mirror leases and pins, got {hello_frame:?}"
+    );
+
+    // The unread mirror Completed report must replay on the new session (converted to
+    // Released(Expired) when late) so the controller does not strand the shadow worker.
+    let replayed = within(peer.reports.next())
+        .await
+        .expect("unread mirror completion must replay after reconnect");
+    assert!(
+        matches!(
+            replayed.frame,
+            Some(gateway_frame::Frame::Released(ref r))
+                if matches!(r.what, Some(released::What::LeaseId(21)))
+        ),
+        "expected replayed Released(21), got {replayed:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_ask_hands_where_an_encode_requests_items_go() {
     let mut peer = Peer::new(3);
     peer.read_hello().await;

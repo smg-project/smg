@@ -176,6 +176,7 @@ pub(super) struct Held {
     // anew as its prefill leaves ([`Held::dated_anew`]); a dispatched side keeps its date.
     pub(super) made: Instant,
     chosen: bool,
+    pub(super) mirror: bool,
     wait: Option<Arc<Mark>>,
 }
 
@@ -430,6 +431,7 @@ impl Held {
                 sent: None,
                 made,
                 chosen: false,
+                mirror: false,
                 wait: None,
             };
             held.target(0).map(|_| held)

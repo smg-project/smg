@@ -467,7 +467,7 @@ pub(crate) fn release_unlisted(
     replaced: impl Fn() -> bool,
 ) {
     let pairs = states_all || pages.lists_pairs();
-    for (lease, side) in store.dispatched_sides(hand.gateway(), pairs) {
+    for (lease, side) in store.dispatched_sides(hand.gateway(), pairs, false) {
         if pages.lists(lease, side) {
             continue;
         }
@@ -486,7 +486,7 @@ pub(crate) const fn holds_nothing(hello: &proto::Hello, protocol: u32) -> bool {
 /// process's tickets on file that room would stand booked for nobody.
 pub(crate) fn release_held(store: &MemoryStore, hand: &Hand, replaced: impl Fn() -> bool) {
     store.with_snapshot(|world| world.front().let_go_unless(hand.gateway(), &replaced));
-    for (lease, side) in store.dispatched_sides(hand.gateway(), true) {
+    for (lease, side) in store.dispatched_sides(hand.gateway(), true, true) {
         if replaced() {
             return;
         }

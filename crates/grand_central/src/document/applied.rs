@@ -152,37 +152,28 @@ impl AppliedSpec {
             .then(|| document.for_copies())
             .flatten()
         {
-            if let Some(at) = document
-                .bindings
-                .iter()
-                .position(|b| b.shadow.as_ref().is_some_and(|s| s.labels.is_empty()))
-            {
-                return Err(SpecError::NotInBuild {
-                    path: format!("bindings[{at}].shadow"),
-                    what: "a `shadow` with no `labels`",
-                });
-            }
             let built = Self::validate_in(&copies, catalog, denied_headers)?;
-            if built.engine().keeper_profile_names().next().is_some() {
-                let is_keeper =
-                    |name: &str| built.engine().keeper_profile_names().any(|k| k == name);
-                let at = document
-                    .bindings
-                    .iter()
-                    .position(|b| {
-                        b.shadow.is_some()
-                            && b.profile.as_ref().is_some_and(|p| p.names().any(is_keeper))
-                    })
-                    .unwrap_or(0);
+            for (at, b) in document.bindings.iter().enumerate() {
+                let Some(shadow) = &b.shadow else {
+                    continue;
+                };
+                let what = if shadow.labels.is_empty() {
+                    "a `shadow` with no `labels`"
+                } else if b.profile.as_ref().is_some_and(|p| {
+                    p.names()
+                        .any(|n| built.engine().keeper_profile_names().any(|k| k == n))
+                }) {
+                    "a `shadow` whose profile has a stage that keeps worker load reports"
+                } else {
+                    continue;
+                };
                 return Err(SpecError::NotInBuild {
                     path: format!("bindings[{at}].shadow"),
-                    what: "a `shadow` whose profile has a stage that keeps worker load reports",
+                    what,
                 });
             }
-            Self {
-                copies: Some(Box::new(built)),
-                ..spec
-            }
+            let copies = Some(Box::new(built));
+            Self { copies, ..spec }
         } else {
             spec
         };

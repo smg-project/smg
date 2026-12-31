@@ -884,7 +884,7 @@ impl Shared {
             _ => state
                 .leases
                 .get_mut(&lease_id)
-                .and_then(|held| held.dispatched(target_index)),
+                .and_then(|held| held.dispatched(target_index).filter(|_| !held.mirror)),
         };
         if let Some((key, target)) = named.filter(|(key, _)| *key != 0) {
             state.pins.sent(key, target, Instant::now());
@@ -1291,11 +1291,13 @@ impl Shared {
         };
         let id = frame.request_id.as_slice();
         let held = match &answer {
-            Answer::Decision(decision, _) => open
-                .pending
-                .get_key_value(id)
-                .filter(|(_, waiting)| !waiting.mirror)
-                .and_then(|(request, _)| Held::of(decision, request)),
+            Answer::Decision(decision, _) => open.pending.get_key_value(id).and_then(|(req, w)| {
+                let mut held = Held::of(decision, req)?;
+                if let Some(own) = &mut held.1 {
+                    own.mirror = w.mirror;
+                }
+                Some(held)
+            }),
             Answer::Busy(_) => None,
         };
         let queued = match &answer {

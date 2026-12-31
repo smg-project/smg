@@ -408,13 +408,9 @@ pub(crate) fn completed(
         }
     };
     let mirror = picked.is_mirror();
-    let dispatch = |standing: &StoreSnapshot| {
-        if mirror {
-            if let Some(copies) = standing.copies_world() {
-                record(copies);
-            }
-        } else {
-            record(standing);
+    let dispatch = |s: &StoreSnapshot| {
+        if let Some(w) = if mirror { s.copies_world() } else { Some(s) } {
+            record(w);
         }
     };
     if world.front().still_in_force() {

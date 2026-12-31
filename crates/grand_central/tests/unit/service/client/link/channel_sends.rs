@@ -1543,7 +1543,7 @@ async fn raced_decode_of_ended_prefill_redial_with_ticket_frees_controller_pair(
             .expect("issue decode");
         assert_eq!(MemoryStore::live(&store, gateway), 1);
         assert_eq!(
-            store.dispatched_sides(gateway, true),
+            store.dispatched_sides(gateway, true, true),
             vec![(LeaseId(lease_id), Some(TrackedSide::Prefill))]
         );
 
@@ -1662,7 +1662,7 @@ async fn raced_decode_of_ended_prefill_redial_with_ticket_frees_controller_pair(
             Some(controller_frame::Frame::Welcome(_))
         ));
         assert!(
-            store.dispatched_sides(gateway, true).is_empty(),
+            store.dispatched_sides(gateway, true, true).is_empty(),
             "completed prefill must be released across redial even with ticket held"
         );
 
@@ -1689,7 +1689,7 @@ async fn raced_decode_of_ended_prefill_redial_with_ticket_frees_controller_pair(
             0,
             "pair must not stay booked after redial within grace"
         );
-        assert!(store.dispatched_sides(gateway, true).is_empty());
+        assert!(store.dispatched_sides(gateway, true, true).is_empty());
         assert!(link.shared.state().leases.is_empty());
         assert!(link.shared.state().decodes.is_empty());
         assert!(link.shared.state().line.is_empty());
@@ -2480,7 +2480,7 @@ bindings:
             .await
             .expect("send orig prefill dispatch");
         let wait_dispatched = Instant::now() + WAIT;
-        while store.dispatched_sides(orig_gw, true).is_empty() {
+        while store.dispatched_sides(orig_gw, true, true).is_empty() {
             assert!(
                 Instant::now() < wait_dispatched,
                 "original controller never recorded prefill dispatch"
@@ -2897,7 +2897,7 @@ bindings:
         // Wait until OTHER_GW's dispatch is recorded, then sweep the load limit.
         let other_gw_id = GatewayId(fingerprint(OTHER_GW.as_bytes()));
         let deadline = StdInstant::now() + WAIT;
-        while store.dispatched_sides(other_gw_id, false).is_empty() {
+        while store.dispatched_sides(other_gw_id, false, true).is_empty() {
             assert!(StdInstant::now() < deadline, "other dispatch never filed");
             tokio::task::yield_now().await;
         }
@@ -3134,7 +3134,7 @@ bindings:
             Some(controller_frame::Frame::Welcome(_))
         ));
         assert!(
-            store.dispatched_sides(gateway, true).is_empty(),
+            store.dispatched_sides(gateway, true, true).is_empty(),
             "completed prefill must be released on redial"
         );
 
@@ -3156,7 +3156,7 @@ bindings:
             .await
             .expect("other completed");
         let deadline = StdInstant::now() + WAIT;
-        while !store.dispatched_sides(other_gw_id, false).is_empty() {
+        while !store.dispatched_sides(other_gw_id, false, true).is_empty() {
             assert!(StdInstant::now() < deadline, "other completion never filed");
             tokio::task::yield_now().await;
         }
@@ -4667,7 +4667,7 @@ async fn session_cancelled_provisional_decode_after_ended_prefill_frees_controll
             .expect("issue decode");
         assert_eq!(MemoryStore::live(&store, gateway), 1);
         assert_eq!(
-            store.dispatched_sides(gateway, true),
+            store.dispatched_sides(gateway, true, true),
             vec![(LeaseId(lease_id), Some(TrackedSide::Prefill))]
         );
 
@@ -4812,7 +4812,7 @@ async fn session_cancelled_provisional_decode_after_ended_prefill_frees_controll
         wait_applied(&store).await;
 
         assert!(
-            store.dispatched_sides(gateway, true).is_empty(),
+            store.dispatched_sides(gateway, true, true).is_empty(),
             "completed prefill must not remain booked on original controller after session cancel"
         );
         assert_eq!(

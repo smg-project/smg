@@ -238,6 +238,44 @@ bindings:
     })
     .await;
 
+    // Seed a live credit row for `(freed_worker, 0)` before publishing the report so the live
+    // assertion below verifies an existing row receives zero credit rather than masking a missing
+    // row with `map_or(0)`.
+    bed.store.deciding(|world| {
+        use crate::{
+            engine::{decision::Target, sticky_sessions::SessionVerdict, view::Session},
+            tracking::lease::{Lease, LeaseKind, Side as LeaseSide},
+        };
+
+        let (count, _) = world
+            .spec()
+            .engine()
+            .counting_ended()
+            .next()
+            .expect("live count");
+        let seed_lease = Lease {
+            id: LeaseId(9_999),
+            kind: LeaseKind::Credit,
+            side: LeaseSide::Single,
+            target_index: 0,
+            booked: freed_worker,
+            generation: 1,
+            session: Session::NONE,
+            session_verdict: SessionVerdict::None,
+            issued_micros: world.micros(t0),
+            tokens: 0,
+            bytes: 0,
+            chars: 0,
+        };
+        let target = Target {
+            position: 0,
+            id: freed_worker,
+            dp_rank: 0,
+            pair: None,
+        };
+        count.dispatched(&seed_lease, &target, LeaseSide::Single, 100u32, || true);
+    });
+
     // Publish stale load reports showing running=1 on all 3 shadow workers. Keep scripted times
     // seconds ahead of wall-clock setup so `published_at < ended` holds under heavy parallel load.
     let sample_at = t0 + Duration::from_secs(5);
@@ -314,7 +352,7 @@ bindings:
     })
     .await;
 
-    // Live engine's counting_ended must have received zero completion credit for freed_worker.
+    // Live engine's seeded row for freed_worker must exist and have zero completion credit.
     let live_credit = bed.store.deciding(|world| {
         let (count, _) = world
             .spec()
@@ -322,14 +360,14 @@ bindings:
             .counting_ended()
             .next()
             .expect("live count");
-        count
+        let row = count
             .credits()
             .tally
             .load()
             .get(&(freed_worker, 0))
-            .map_or(0, |row| {
-                row.release_counting(world.micros(sample_at), freed_pub, 0)
-            })
+            .expect("seeded live credit row must exist")
+            .clone();
+        row.release_counting(world.micros(sample_at), freed_pub, 0)
     });
     assert_eq!(
         live_credit, 0,

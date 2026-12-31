@@ -35,13 +35,9 @@ pub(crate) fn told(
     // Read the generation off a world, never the engine's cell: the store's writer keeps a
     // replaced world a reader holds, so no telling frees a replaced generation's stages here.
     let word = || {
-        let dispatch = |standing: &StoreSnapshot| {
-            if mirror {
-                if let Some(copies) = standing.copies_world() {
-                    tell(copies, found, said, &listed);
-                }
-            } else {
-                tell(standing, found, said, &listed);
+        let dispatch = |s: &StoreSnapshot| {
+            if let Some(w) = if mirror { s.copies_world() } else { Some(s) } {
+                tell(w, found, said, &listed);
             }
         };
         if world.front().still_in_force() {
@@ -52,14 +48,12 @@ pub(crate) fn told(
     };
     let told = catch_unwind(AssertUnwindSafe(word));
     let Err(payload) = told else {
-        if !mirror {
-            store.call_returned();
-        }
+        store.call_returned_side(mirror);
         return false;
     };
     // A payload's own drop can panic: the engine's helper frees it under a catch of its own.
     release(payload);
-    !mirror && store.call_faulted()
+    store.call_faulted_side(mirror)
 }
 
 /// `None` for a lease of a generation above the world's.

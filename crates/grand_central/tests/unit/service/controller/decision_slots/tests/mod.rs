@@ -554,6 +554,7 @@ fn deciding(bed: &Bed) -> Deciding {
         backlog: Arc::default(),
         service_ns: None,
         mirror_part: Part::default(),
+        mirror_faulted: false,
     }
 }
 

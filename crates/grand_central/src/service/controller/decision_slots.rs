@@ -691,6 +691,7 @@ impl DecisionSlots {
                     backlog: Arc::clone(&backlog),
                     service_ns: None,
                     mirror_part: Part::default(),
+                    mirror_faulted: false,
                 };
                 watched(index, &told, move || decider.run(&jobs))
                     .map(|_running| Shard::new(queue, backlog))
@@ -790,6 +791,7 @@ struct Deciding {
     backlog: Arc<ShardBacklog>,
     service_ns: Option<u64>,
     mirror_part: Part,
+    mirror_faulted: bool,
 }
 
 impl Drop for Deciding {
@@ -1013,6 +1015,7 @@ impl Deciding {
             }
         };
         if mirror {
+            self.mirror_faulted = faulted;
             return answer;
         }
         self.faulted = faulted;
@@ -1033,13 +1036,17 @@ impl Deciding {
     }
 
     fn fault_said(&self, mirror: bool) {
-        if !mirror {
+        let streaked = if mirror {
+            self.mirror_faulted
+        } else {
             self.reads.counts.record_fault();
-        }
+            self.faulted
+        };
         filing::faulted();
-        if !self.faulted {
+        if !streaked {
             error!(
                 decider = thread::current().name().unwrap_or_default(),
+                mirror,
                 "a decision panicked: its request is answered Busy with no reason, and so is each one that panics after it until one does not"
             );
         }
@@ -1339,16 +1346,16 @@ impl Deciding {
                     Err(Reason::Unspecified)
                 }
                 Ok(None) => Ok((term, decision, None)),
-                Ok(Some(lease)) => {
-                    let beside = wire::Beside::Alone;
-                    let leased = wire::Leased {
+                Ok(Some(lease)) => Ok((
+                    term,
+                    decision,
+                    Some(wire::Leased {
                         lease,
-                        beside,
+                        beside: wire::Beside::Alone,
                         left,
                         due: taken.due(),
-                    };
-                    Ok((term, decision, Some(leased)))
-                }
+                    }),
+                )),
                 Err(LeaseRefused::Unminted { lease, store }) if lease == store => {
                     Err(Reason::Unspecified)
                 }
