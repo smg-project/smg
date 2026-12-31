@@ -101,9 +101,21 @@ realistic worker across all four wires, dropping a `Generate` stream early (or
 cutting it via `after_tokens`/`finish=error`) closes its event channels and
 frees only that stream's engine submissions at once — including while paused,
 without affecting another live stream with the same `request_id` or counting in
-`GET /admin/ops/{worker}` `aborts` (explicit `Abort` RPCs alone). Known limits:
-engines that finish one more step on an aborted running request (SGLang's
-`Scheduler.abort_request`, TokenSpeed's next forward op) are not modeled.
+`GET /admin/ops/{worker}` `aborts` (explicit `Abort` RPCs alone). If the
+simulated engine task exits before every choice finishes, `Generate` flushes
+any choice that already completed and ends the stream with a single
+`UNAVAILABLE` status carrying the Rust servicer's `"engine core reported fatal
+failure"` message (`crates/engine_zmq_client/src/error.rs` `Error::EngineCoreDead`,
+`crates/engine_zmq_adapter/src/client.rs` `zmq_status_of`), with no `Complete`
+for any interrupted choice (the binary's graceful `SIGTERM` drains live streams
+to completion rather than stopping the engine task). Known limits: engines that
+finish one more step on an aborted running request (SGLang's
+`Scheduler.abort_request`, TokenSpeed's next forward op) are not modeled, and
+the Python vLLM servicer's `INTERNAL` status with vLLM `v0.35.0`'s
+`EngineDeadError` message (`vllm/v1/engine/exceptions.py`, mapped by
+`VllmEngineServicer.Generate` in `grpc_servicer/smg_grpc_servicer/vllm/servicer.py`
+through `grpc_code_for` in `grpc_servicer/smg_grpc_servicer/vllm/errors.py`) is
+not sent.
 
 Only TokenSpeed reports resident tokens (`num_resident_tokens`) and active
 KV usage (`active_token_usage`) through `GetLoads` and pushed records.

@@ -1811,6 +1811,9 @@ impl<S> EngineStream<S> {
     }
 }
 
+/// Matches `engine_zmq_client::Error::EngineCoreDead` as surfaced by SMG's Rust gRPC servicer.
+const ENGINE_DEAD_MESSAGE: &str = "engine core reported fatal failure";
+
 impl<S: Stream<Item = Result<Frame, Status>> + Unpin> Stream for EngineStream<S> {
     type Item = Result<Frame, Status>;
 
@@ -1823,7 +1826,11 @@ impl<S: Stream<Item = Result<Frame, Status>> + Unpin> Stream for EngineStream<S>
             Poll::Pending => Poll::Pending,
             Poll::Ready(None) => {
                 this.live = None;
-                Poll::Ready(None)
+                if this.choices_left > 0 {
+                    Poll::Ready(Some(Err(Status::unavailable(ENGINE_DEAD_MESSAGE))))
+                } else {
+                    Poll::Ready(None)
+                }
             }
             Poll::Ready(Some(item)) => {
                 match &item {
@@ -4503,11 +4510,345 @@ mod tests {
         assert_eq!(triple(&r.engine), (0, 0, 0));
         drop(s);
 
-        let mut fused = EngineStream::new(PanicAfterEof(false), svc.hold(0), r.engine.clone(), 1);
+        let mut clean = EngineStream::new(PanicAfterEof(false), svc.hold(0), r.engine.clone(), 0);
         assert_eq!(r.in_flight.load(Ordering::Relaxed), 1);
-        assert!(fused.next().await.is_none());
+        assert!(clean.next().await.is_none());
         assert_eq!(r.in_flight.load(Ordering::Relaxed), 0);
-        assert!(fused.next().await.is_none());
+        assert!(clean.next().await.is_none());
+
+        let mut cut = EngineStream::new(PanicAfterEof(false), svc.hold(0), r.engine.clone(), 1);
+        assert_eq!(r.in_flight.load(Ordering::Relaxed), 1);
+        let status = cut.next().await.unwrap().unwrap_err();
+        assert_eq!(status.code(), Code::Unavailable);
+        assert_eq!(status.message(), "engine core reported fatal failure");
+        assert_eq!(
+            status.message(),
+            engine_zmq_client::Error::EngineCoreDead.to_string()
+        );
+        assert_eq!(r.in_flight.load(Ordering::Relaxed), 0);
+        assert!(cut.next().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn engine_stop_fails_live_and_subsequent_streams_across_dialects_and_shapes() {
+        use smg_grpc_client::{
+            sglang_proto::{self as sg, sglang_scheduler_server::SglangScheduler},
+            trtllm_proto::{self as trt, trtllm_service_server::TrtllmService},
+            vllm_proto::{self as vllm, vllm_engine_server::VllmEngine},
+        };
+
+        macro_rules! check_dialect_stop {
+            ($wire:ident, $port:expr, $trait:ident, $req:expr, $is_complete:expr) => {{
+                let mut cfg = Config {
+                    realistic: true,
+                    grpc_wire: SchedulerWire::$wire,
+                    output_tokens: 4096,
+                    ..Default::default()
+                };
+                cfg.engine.timing = engine::TimingModel::linear();
+                let (svc, _stop) = MockScheduler::for_tests(cfg, $port);
+                let r = &svc.ranks[0];
+                let mut s = $trait::generate(&svc, Request::new($req))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert!(s.next().await.unwrap().is_ok());
+                pause(&r.engine).await;
+                r.engine.stop_for_test();
+                let mut completes = 0usize;
+                let mut errors = Vec::new();
+                while let Some(item) = s.next().await {
+                    match item {
+                        Ok(resp) => {
+                            if $is_complete(&resp) {
+                                completes += 1;
+                            }
+                        }
+                        Err(status) => {
+                            errors.push(status);
+                            if errors.len() > 4 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                assert_eq!(
+                    completes,
+                    0,
+                    "{:?}: no Complete on dead engine",
+                    SchedulerWire::$wire
+                );
+                assert_eq!(
+                    errors.len(),
+                    1,
+                    "{:?}: exactly one error",
+                    SchedulerWire::$wire
+                );
+                assert_eq!(errors[0].code(), Code::Unavailable);
+                assert_eq!(errors[0].message(), "engine core reported fatal failure");
+                assert_eq!(r.in_flight.load(Ordering::Relaxed), 0);
+                assert_eq!(r.prefill_pending.load(Ordering::Relaxed), 0);
+                assert!(s.next().await.is_none());
+                (svc, _stop)
+            }};
+        }
+
+        check_dialect_stop!(
+            Vllm,
+            65_446,
+            VllmEngine,
+            vllm::GenerateRequest {
+                request_id: "dead-vllm".into(),
+                stream: true,
+                ..Default::default()
+            },
+            |resp: &vllm::GenerateResponse| matches!(
+                resp.response,
+                Some(vllm::generate_response::Response::Complete(_))
+            )
+        );
+        check_dialect_stop!(
+            Sglang,
+            65_447,
+            SglangScheduler,
+            sg::GenerateRequest {
+                request_id: "dead-sg".into(),
+                stream: true,
+                ..Default::default()
+            },
+            |resp: &sg::GenerateResponse| matches!(
+                resp.response,
+                Some(sg::generate_response::Response::Complete(_))
+            )
+        );
+        let (ts_svc, _ts_stop) = check_dialect_stop!(
+            TokenSpeed,
+            65_448,
+            TokenSpeedScheduler,
+            generate_request("dead-ts", None, 4096),
+            |resp: &ts::GenerateResponse| matches!(
+                resp.response,
+                Some(ts::generate_response::Response::Complete(_))
+            )
+        );
+        check_dialect_stop!(
+            Trtllm,
+            65_449,
+            TrtllmService,
+            trt::GenerateRequest {
+                request_id: "dead-trt".into(),
+                max_tokens: 4096,
+                streaming: true,
+                ..Default::default()
+            },
+            |resp: &trt::GenerateResponse| matches!(
+                resp.response,
+                Some(trt::generate_response::Response::Complete(_))
+            )
+        );
+
+        let mut after_stop = open_ts(&ts_svc, "after-stop", 8, 1, true).await;
+        let status = after_stop.next().await.unwrap().unwrap_err();
+        assert_eq!(status.code(), Code::Unavailable);
+        assert_eq!(status.message(), "engine core reported fatal failure");
+        assert!(after_stop.next().await.is_none());
+        assert_eq!(ts_svc.ranks[0].in_flight.load(Ordering::Relaxed), 0);
+        assert_eq!(ts_svc.ranks[0].prefill_pending.load(Ordering::Relaxed), 0);
+
+        let (ns_svc, _ns_stop) = scheduler_with_ranks(1, 65_450);
+        let ns_r = &ns_svc.ranks[0];
+        pause(&ns_r.engine).await;
+        let mut ns = open_ts(&ns_svc, "dead-nonstream", 8, 1, false).await;
+        fence(&ns_r.engine).await;
+        ns_r.engine.stop_for_test();
+        let status = ns.next().await.unwrap().unwrap_err();
+        assert_eq!(status.code(), Code::Unavailable);
+        assert_eq!(status.message(), "engine core reported fatal failure");
+        assert!(ns.next().await.is_none());
+        assert_eq!(ns_r.in_flight.load(Ordering::Relaxed), 0);
+        assert_eq!(ns_r.prefill_pending.load(Ordering::Relaxed), 0);
+
+        let mut pcfg = Config {
+            realistic: true,
+            role: Some(Role::Prefill),
+            prefill_engine: true,
+            ..Default::default()
+        };
+        pcfg.engine.timing = engine::TimingModel::linear();
+        let (psvc, _ps_stop) = MockScheduler::for_tests(pcfg, 65_451);
+        let pr = &psvc.ranks[0];
+        pause(&pr.engine).await;
+        let mut preq = generate_request("dead-prefill", None, 4);
+        preq.kv_bootstrap_info = Some(ts::KvBootstrapInfo {
+            bootstrap_host: "127.0.0.1".into(),
+            bootstrap_port: 8998,
+            bootstrap_room: 1,
+        });
+        let mut ps = TokenSpeedScheduler::generate(&psvc, Request::new(preq))
+            .await
+            .unwrap()
+            .into_inner();
+        fence(&pr.engine).await;
+        pr.engine.stop_for_test();
+        let status = ps.next().await.unwrap().unwrap_err();
+        assert_eq!(status.code(), Code::Unavailable);
+        assert_eq!(status.message(), "engine core reported fatal failure");
+        assert!(ps.next().await.is_none());
+        assert_eq!(pr.in_flight.load(Ordering::Relaxed), 0);
+        assert_eq!(pr.prefill_pending.load(Ordering::Relaxed), 0);
+
+        let (ok_svc, _ok_stop) = scheduler_with_ranks(1, 65_452);
+        let mut normal = open_ts(&ok_svc, "normal-ok", 2, 1, false).await;
+        assert!(matches!(
+            normal.next().await.unwrap().unwrap().response,
+            Some(ts::generate_response::Response::Complete(c)) if c.finish_reason == "length"
+        ));
+        assert!(normal.next().await.is_none());
+        let mut ab_s = open_ts(&ok_svc, "abort-ok", 4096, 1, true).await;
+        assert!(ab_s.next().await.unwrap().is_ok());
+        abort_ts(&ok_svc, "abort-ok").await;
+        let mut saw_abort = false;
+        while let Some(item) = ab_s.next().await {
+            if matches!(
+                item.unwrap().response,
+                Some(ts::generate_response::Response::Complete(c)) if c.finish_reason == "abort"
+            ) {
+                saw_abort = true;
+            }
+        }
+        assert!(saw_abort);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn engine_stop_with_two_choices_flushes_complete_first_and_emits_one_status() {
+        let mut cfg1 = Config {
+            realistic: true,
+            ..Default::default()
+        };
+        cfg1.engine.max_running = 1;
+        cfg1.engine.timing = engine::TimingModel::linear();
+        let (svc1, _s1) = MockScheduler::for_tests(cfg1, 65_453);
+        let r1 = &svc1.ranks[0];
+        let mut s = open_ts(&svc1, "c0-done-c1-cut", 8, 2, true).await;
+        let mut saw_c0_complete = false;
+        while let Some(item) = s.next().await {
+            if matches!(
+                item.unwrap().response,
+                Some(ts::generate_response::Response::Complete(c)) if c.index == 0
+            ) {
+                saw_c0_complete = true;
+                break;
+            }
+        }
+        assert!(saw_c0_complete);
+        pause(&r1.engine).await;
+        assert_eq!(r1.engine.in_flight(), 1);
+        r1.engine.stop_for_test();
+        let rest: Vec<_> = s.take(16).collect().await;
+        assert!(
+            rest.iter().all(|item| !matches!(
+                item,
+                Ok(resp) if matches!(resp.response, Some(ts::generate_response::Response::Complete(_)))
+            )),
+            "interrupted choice 1 must not send Complete"
+        );
+        let errors: Vec<_> = rest.into_iter().filter_map(Result::err).collect();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].code(), Code::Unavailable);
+        assert_eq!(errors[0].message(), "engine core reported fatal failure");
+        assert_eq!(r1.in_flight.load(Ordering::Relaxed), 0);
+        assert_eq!(r1.prefill_pending.load(Ordering::Relaxed), 0);
+
+        let (svc2, _s2) = scheduler_with_ranks(1, 65_454);
+        let r2 = &svc2.ranks[0];
+        let (tx0, rx0) = mpsc::unbounded_channel();
+        let (tx1, rx1) = mpsc::unbounded_channel();
+        tx0.send(engine::GenEvent::Token {
+            token_id: 10,
+            prompt_tokens: 4,
+            cached_tokens: 0,
+            scheduling: Vec::new(),
+        })
+        .unwrap();
+        drop(tx0);
+        tx1.send(engine::GenEvent::Token {
+            token_id: 20,
+            prompt_tokens: 4,
+            cached_tokens: 0,
+            scheduling: Vec::new(),
+        })
+        .unwrap();
+        tx1.send(engine::GenEvent::Done {
+            finish_reason: "length",
+            prompt_tokens: 4,
+            completion_tokens: 1,
+            cached_tokens: 0,
+            scheduling: Vec::new(),
+        })
+        .unwrap();
+        drop(tx1);
+        let mut relays = Vec::new();
+        let mut streams = VecDeque::new();
+        streams.push_back(choice_stream(
+            rx0,
+            PrefillShare(None),
+            2,
+            &mut relays,
+            true,
+            None,
+            0,
+        ));
+        streams.push_back(choice_stream(
+            rx1,
+            PrefillShare(None),
+            2,
+            &mut relays,
+            true,
+            None,
+            1,
+        ));
+        let current = streams.pop_front();
+        let fan = EngineStream::new(
+            FanOut {
+                relays,
+                streams,
+                current,
+            },
+            svc2.hold(0),
+            r2.engine.clone(),
+            2,
+        );
+        let items: Vec<_> = fan.take(16).collect().await;
+        assert_eq!(items.len(), 4);
+        assert!(matches!(&items[0], Ok(Frame::Chunk(c)) if c.index == 0));
+        assert!(matches!(&items[1], Ok(Frame::Chunk(c)) if c.index == 1));
+        assert!(matches!(&items[2], Ok(Frame::Complete(c)) if c.index == 1));
+        let err = items[3].as_ref().unwrap_err();
+        assert_eq!(err.code(), Code::Unavailable);
+        assert_eq!(err.message(), "engine core reported fatal failure");
+        assert_eq!(r2.in_flight.load(Ordering::Relaxed), 0);
+
+        let (svc3, _s3) = scheduler_with_ranks(1, 65_455);
+        let r3 = &svc3.ranks[0];
+        let mut both = open_ts(&svc3, "both-cut", 4096, 2, true).await;
+        assert!(both.next().await.unwrap().is_ok());
+        pause(&r3.engine).await;
+        assert_eq!(r3.engine.load().num_running_reqs, 2);
+        r3.engine.stop_for_test();
+        let rest: Vec<_> = both.take(16).collect().await;
+        assert!(
+            rest.iter().all(|item| !matches!(
+                item,
+                Ok(resp) if matches!(resp.response, Some(ts::generate_response::Response::Complete(_)))
+            )),
+            "neither cut choice sends Complete"
+        );
+        let errors: Vec<_> = rest.into_iter().filter_map(Result::err).collect();
+        assert_eq!(errors.len(), 1, "both cut emits one status, not two");
+        assert_eq!(errors[0].code(), Code::Unavailable);
+        assert_eq!(errors[0].message(), "engine core reported fatal failure");
+        assert_eq!(r3.in_flight.load(Ordering::Relaxed), 0);
+        assert_eq!(r3.prefill_pending.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]
