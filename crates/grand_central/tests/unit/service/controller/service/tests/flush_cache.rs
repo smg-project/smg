@@ -916,7 +916,7 @@ async fn flush_worker_cache_purges_copies_sent_trees_and_prefix_records() {
     doc.bindings[0].labels = vec!["lane=live".into()];
     doc.bindings[0].shadow = Some(CopySpec {
         labels: vec!["lane=trial".into()],
-        percent: 100,
+        percent: Some(100),
     });
     let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid shadow spec");
     leader.shared.store.apply(spec).expect("applied");
@@ -1059,7 +1059,7 @@ async fn returning_leader_clears_copies_trees_and_affinity_on_new_term() {
     doc.bindings[0].labels = vec!["lane=live".into()];
     doc.bindings[0].shadow = Some(CopySpec {
         labels: vec!["lane=trial".into()],
-        percent: 100,
+        percent: Some(100),
     });
     let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid shadow spec");
     store.apply(spec).expect("applied");
@@ -1199,7 +1199,7 @@ async fn flush_worker_cache_purges_copies_tree_decisions_without_touching_live_t
     doc.bindings[0].labels = vec!["lane=live".into()];
     doc.bindings[0].shadow = Some(CopySpec {
         labels: vec!["lane=trial".into()],
-        percent: 100,
+        percent: Some(100),
     });
     let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid shadow tree spec");
     leader.shared.store.apply(spec).expect("applied");
@@ -1310,7 +1310,7 @@ async fn election_taken_without_prior_loss_clears_copies_affinity() {
     doc.bindings[0].labels = vec!["lane=live".into()];
     doc.bindings[0].shadow = Some(CopySpec {
         labels: vec!["lane=trial".into()],
-        percent: 100,
+        percent: Some(100),
     });
     let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid shadow spec");
     leader.shared.store.apply(spec).expect("applied");
@@ -1429,7 +1429,7 @@ async fn gateways_sweep_after_fence_close_clears_copies_affinity() {
     doc.bindings[0].labels = vec!["lane=live".into()];
     doc.bindings[0].shadow = Some(CopySpec {
         labels: vec!["lane=trial".into()],
-        percent: 100,
+        percent: Some(100),
     });
     let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid shadow spec");
     leader.shared.store.apply(spec).expect("applied");
@@ -1570,7 +1570,7 @@ async fn election_loss_without_retake_clears_copies_affinity() {
     doc.bindings[0].labels = vec!["lane=live".into()];
     doc.bindings[0].shadow = Some(CopySpec {
         labels: vec!["lane=trial".into()],
-        percent: 100,
+        percent: Some(100),
     });
     let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid shadow spec");
     store.apply(spec).expect("applied");

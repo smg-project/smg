@@ -87,7 +87,7 @@ fn copied_with(
         ..PlaceRequest::of("m", WorkerLists::Single(list.lent()))
     };
     let copied = engine.copied_under(&request);
-    assert!(copied.is_none_or(|at| at == 2), "{copied:?}");
+    assert!(copied.is_none_or(|at| at == (2, true)), "{copied:?}");
     copied.is_some()
 }
 
@@ -104,10 +104,15 @@ fn a_copy_is_asked_for_by_the_binding_that_takes_a_single_request() {
         })
     };
     let copied = |engine: &InProcess, model: &str, lists| sent(engine, model, lists, 0, &[]);
-    assert_eq!(copied(&every, "large-1", single), Some(2));
+    assert_eq!(copied(&every, "large-1", single), Some((2, true)));
     assert_eq!(copied(&every, "tiny-1", single), None);
     // The pair's binding passes a single request on.
-    assert_eq!(copied(&every, "small-1", single), Some(2));
+    assert_eq!(copied(&every, "small-1", single), Some((2, true)));
+    let mut unlabelled = copying(100);
+    let shadow = unlabelled.bindings[2].shadow.as_mut();
+    shadow.expect("a shadow").labels.clear();
+    let asked = copied(&engine(&unlabelled), "large-1", single);
+    assert_eq!(asked, Some((2, false)), "one for each set of workers");
 
     let classes = PartnerClasses::default();
     let pair = PairLists::of(list.lent(), list.lent(), &classes, &Open);
