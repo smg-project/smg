@@ -3849,6 +3849,11 @@ mod tests {
                 "opener ending inside lead must send 0 burst requests"
             );
             assert!(late_wave.opener_finished_before_burst);
+            assert!(
+                late_wave.opener_first_ms > 0.0,
+                "early opener must keep its measured first-token time, got {}",
+                late_wave.opener_first_ms
+            );
             assert!(late_wave.burst.is_empty());
             let late_ref_err = batched_prefill_ref_sample(&late_wave, 256)
                 .expect_err("reference path must refuse opener-finished-early wave");
@@ -4056,13 +4061,269 @@ mod tests {
         .expect_err("late opener 503 must return opener error");
         let _ = stop_c_tx.send(());
         let _ = srv_c.await;
-        assert!(err_c.to_string().contains("503"), "{err_c:#}");
+        assert_eq!(err_c.to_string(), "HTTP 503: late");
         assert_eq!(seen_c.load(AtomicOrdering::SeqCst), 3);
         assert_eq!(
             drained_c.load(AtomicOrdering::SeqCst),
             2,
             "dispatched burst must be drained before returning late opener error"
         );
+    }
+
+    #[tokio::test]
+    #[expect(clippy::disallowed_methods)]
+    async fn batched_prefill_wave_enforces_opener_send_stream_and_error_body_timeouts() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn drain_http_request(stream: &mut TcpStream) {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            let header_end = loop {
+                let n = stream.read(&mut chunk).await.expect("read req");
+                if n == 0 {
+                    return;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let header_str = String::from_utf8_lossy(&buf[..header_end]);
+            let content_len: usize = header_str
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while buf.len() < header_end + content_len {
+                let n = stream.read(&mut chunk).await.expect("read body");
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+        }
+
+        let client = http_client(Duration::from_secs(30)).expect("http client");
+        let outer = Duration::from_secs(10);
+
+        // 1) Opener send hangs (accepts request, never writes response) -> times out, 0 burst sent.
+        let l1 = TcpListener::bind("127.0.0.1:0").await.expect("bind 1");
+        let p1 = l1.local_addr().unwrap().port();
+        let seen1 = Arc::new(AtomicUsize::new(0));
+        let hold1 = Arc::new(tokio::sync::Notify::new());
+        let (stop1_tx, mut stop1_rx) = oneshot::channel::<()>();
+        let (seen1_s, hold1_s) = (Arc::clone(&seen1), Arc::clone(&hold1));
+        let srv1 = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut stop1_rx => break,
+                    Ok((mut s, _)) = l1.accept() => {
+                        let (seen, hold) = (Arc::clone(&seen1_s), Arc::clone(&hold1_s));
+                        tokio::spawn(async move {
+                            drain_http_request(&mut s).await;
+                            seen.fetch_add(1, AtomicOrdering::SeqCst);
+                            hold.notified().await;
+                        });
+                    }
+                }
+            }
+        });
+        let cfg1 = stub_cfg(p1, vec![32, 128], 1, 2);
+        let opener1 = chat_body(&cfg1, unique_prompt(41, 1, 32), 1);
+        let burst1: Vec<Value> = (0..2)
+            .map(|i| chat_body(&cfg1, unique_prompt(41, i + 2, 32), 2))
+            .collect();
+        let err1 = tokio::time::timeout(
+            outer,
+            stream_batched_prefill_wave(
+                &client,
+                &format!("http://127.0.0.1:{p1}/v1/chat/completions"),
+                &opener1,
+                &burst1,
+                Duration::from_secs(5),
+                Duration::from_millis(80),
+            ),
+        )
+        .await
+        .expect("opener send timeout must fire within outer limit")
+        .expect_err("stalled opener send must return Err");
+        hold1.notify_waiters();
+        let _ = stop1_tx.send(());
+        let _ = srv1.await;
+        assert!(err1.to_string().contains("timed out"), "{err1:#}");
+        assert_eq!(seen1.load(AtomicOrdering::SeqCst), 1);
+
+        // 2) Opener returns 200 SSE headers and stalls stream -> times out.
+        let l2 = TcpListener::bind("127.0.0.1:0").await.expect("bind 2");
+        let p2 = l2.local_addr().unwrap().port();
+        let hold2 = Arc::new(tokio::sync::Notify::new());
+        let (stop2_tx, mut stop2_rx) = oneshot::channel::<()>();
+        let hold2_s = Arc::clone(&hold2);
+        let srv2 = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut stop2_rx => break,
+                    Ok((mut s, _)) = l2.accept() => {
+                        let hold = Arc::clone(&hold2_s);
+                        tokio::spawn(async move {
+                            drain_http_request(&mut s).await;
+                            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").await;
+                            let _ = s.flush().await;
+                            hold.notified().await;
+                        });
+                    }
+                }
+            }
+        });
+        let cfg2 = stub_cfg(p2, vec![32, 128], 1, 2);
+        let opener2 = chat_body(&cfg2, unique_prompt(42, 1, 32), 1);
+        let burst2: Vec<Value> = (0..2)
+            .map(|i| chat_body(&cfg2, unique_prompt(42, i + 2, 32), 2))
+            .collect();
+        let err2 = tokio::time::timeout(
+            outer,
+            stream_batched_prefill_wave(
+                &client,
+                &format!("http://127.0.0.1:{p2}/v1/chat/completions"),
+                &opener2,
+                &burst2,
+                Duration::from_secs(5),
+                Duration::from_millis(80),
+            ),
+        )
+        .await
+        .expect("opener stream timeout must fire within outer limit")
+        .expect_err("stalled opener SSE stream must return Err");
+        hold2.notify_waiters();
+        let _ = stop2_tx.send(());
+        let _ = srv2.await;
+        assert!(err2.to_string().contains("timed out"), "{err2:#}");
+
+        // 3) Opener returns 503 status inside lead and stalls error body -> bounded by deadline, 1 request.
+        let l3 = TcpListener::bind("127.0.0.1:0").await.expect("bind 3");
+        let p3 = l3.local_addr().unwrap().port();
+        let seen3 = Arc::new(AtomicUsize::new(0));
+        let hold3 = Arc::new(tokio::sync::Notify::new());
+        let (stop3_tx, mut stop3_rx) = oneshot::channel::<()>();
+        let (seen3_s, hold3_s) = (Arc::clone(&seen3), Arc::clone(&hold3));
+        let srv3 = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut stop3_rx => break,
+                    Ok((mut s, _)) = l3.accept() => {
+                        let (seen, hold) = (Arc::clone(&seen3_s), Arc::clone(&hold3_s));
+                        tokio::spawn(async move {
+                            drain_http_request(&mut s).await;
+                            seen.fetch_add(1, AtomicOrdering::SeqCst);
+                            let _ = s.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 64\r\nConnection: close\r\n\r\npart").await;
+                            let _ = s.flush().await;
+                            hold.notified().await;
+                        });
+                    }
+                }
+            }
+        });
+        let cfg3 = stub_cfg(p3, vec![32, 128], 1, 2);
+        let opener3 = chat_body(&cfg3, unique_prompt(43, 1, 32), 1);
+        let burst3: Vec<Value> = (0..2)
+            .map(|i| chat_body(&cfg3, unique_prompt(43, i + 2, 32), 2))
+            .collect();
+        let err3 = tokio::time::timeout(
+            outer,
+            stream_batched_prefill_wave(
+                &client,
+                &format!("http://127.0.0.1:{p3}/v1/chat/completions"),
+                &opener3,
+                &burst3,
+                Duration::from_secs(5),
+                Duration::from_millis(2_200),
+            ),
+        )
+        .await
+        .expect("early 503 error body timeout must fire within outer limit")
+        .expect_err("early 503 with stalled body must return Err");
+        hold3.notify_waiters();
+        let _ = stop3_tx.send(());
+        let _ = srv3.await;
+        assert_eq!(err3.to_string(), "HTTP 503: ");
+        assert_eq!(seen3.load(AtomicOrdering::SeqCst), 1);
+
+        // 4) Opener returns 503 status AFTER burst is dispatched and stalls error body -> bounded, burst sent.
+        let l4 = TcpListener::bind("127.0.0.1:0").await.expect("bind 4");
+        let p4 = l4.local_addr().unwrap().port();
+        let seen4 = Arc::new(AtomicUsize::new(0));
+        let arrived4 = Arc::new(tokio::sync::Notify::new());
+        let hold4 = Arc::new(tokio::sync::Notify::new());
+        let (stop4_tx, mut stop4_rx) = oneshot::channel::<()>();
+        let (seen4_s, arrived4_s, hold4_s) = (
+            Arc::clone(&seen4),
+            Arc::clone(&arrived4),
+            Arc::clone(&hold4),
+        );
+        let srv4 = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut stop4_rx => break,
+                    Ok((mut s, _)) = l4.accept() => {
+                        let (seen, arrived, hold) = (
+                            Arc::clone(&seen4_s),
+                            Arc::clone(&arrived4_s),
+                            Arc::clone(&hold4_s),
+                        );
+                        tokio::spawn(async move {
+                            drain_http_request(&mut s).await;
+                            let idx = seen.fetch_add(1, AtomicOrdering::SeqCst);
+                            if idx == 0 {
+                                let _ = tokio::time::timeout(Duration::from_secs(10), async {
+                                    while seen.load(AtomicOrdering::SeqCst) < 3 {
+                                        arrived.notified().await;
+                                    }
+                                }).await;
+                                let _ = s.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 64\r\nConnection: close\r\n\r\nlate").await;
+                                let _ = s.flush().await;
+                                hold.notified().await;
+                            } else {
+                                if seen.load(AtomicOrdering::SeqCst) >= 3 {
+                                    arrived.notify_waiters();
+                                }
+                                let body = "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":32,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n";
+                                let hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                                let _ = s.write_all(hdr.as_bytes()).await;
+                                let _ = s.write_all(body.as_bytes()).await;
+                            }
+                        });
+                    }
+                }
+            }
+        });
+        let cfg4 = stub_cfg(p4, vec![32, 128], 1, 2);
+        let opener4 = chat_body(&cfg4, unique_prompt(44, 1, 32), 1);
+        let burst4: Vec<Value> = (0..2)
+            .map(|i| chat_body(&cfg4, unique_prompt(44, i + 2, 32), 2))
+            .collect();
+        let err4 = tokio::time::timeout(
+            outer,
+            stream_batched_prefill_wave(
+                &client,
+                &format!("http://127.0.0.1:{p4}/v1/chat/completions"),
+                &opener4,
+                &burst4,
+                Duration::from_millis(5),
+                Duration::from_millis(2_200),
+            ),
+        )
+        .await
+        .expect("late 503 error body timeout must fire within outer limit")
+        .expect_err("late 503 with stalled body must return Err");
+        hold4.notify_waiters();
+        let _ = stop4_tx.send(());
+        let _ = srv4.await;
+        assert_eq!(err4.to_string(), "HTTP 503: ");
+        assert_eq!(seen4.load(AtomicOrdering::SeqCst), 3);
     }
 
     #[tokio::test]
