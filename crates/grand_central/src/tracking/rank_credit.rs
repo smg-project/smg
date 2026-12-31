@@ -403,6 +403,8 @@ impl RankCredit {
         let at = lane_of_this_thread();
         let mut dispatches = self.lanes[at].dispatches.lock();
         dispatches.hold(at_micros, size);
+        let add = (i64::from(size.is_unsized()) << 48) | i64::from(size.tokens());
+        self.lanes[7].ended.sends[0].fetch_add(add, Ordering::Release);
         // `SeqCst`: a load limit reads this word behind its store of its table of senders, and a
         // send reads that table behind this add, so one side finds the other's write.
         let held = self
@@ -781,6 +783,31 @@ impl RankCredit {
             self.hold_lane(at, sends);
         }
         self.hold_ended(*ended);
+    }
+
+    pub(crate) fn unread_sends(&self, pub_id: u64, mean: u64, held: SentCredit) -> (u64, u64) {
+        let sends = held.tokens + u64::from(held.unsized_requests) * mean;
+        let w = self.lanes[7].ended.sends[0].load(Ordering::Acquire) as u64;
+        let total = (w & ((1 << 48) - 1)).wrapping_add((w >> 48).wrapping_mul(mean)) & 0xFF_FFFF;
+        let cur15 = (pub_id & 0x7FFF) as u16;
+        let mut out = (0, 0);
+        let _ = self.lanes[7]
+            .ended
+            .since
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |st| {
+                let (init, last15) = (st >> 63 != 0, ((st >> 48) & 0x7FFF) as u16);
+                let (prev, snap) = ((st >> 24) & 0xFF_FFFF, st & 0xFF_FFFF);
+                let delta = (total.wrapping_sub(snap) & 0xFF_FFFF).min(sends);
+                let step = cur15.wrapping_sub(last15) & 0x7FFF;
+                if init && (step == 0 || step >= 0x4000) {
+                    out = (prev.min(sends), delta);
+                    return None;
+                }
+                let next = if init { delta } else { sends }.min(0xFF_FFFF);
+                out = (next, 0);
+                Some((1u64 << 63) | u64::from(cur15) << 48 | next << 24 | total)
+            });
+        out
     }
 
     #[inline(always)]

@@ -144,6 +144,8 @@ fn unmeasured_decode_pool_still_credits_ended_requests_beside_another_models_dec
         mean_active_tokens: 0,
         pool_rows: 0,
         covered: false,
+        #[cfg(feature = "in-process")]
+        unread: None,
     };
     let facts = RequestFacts {
         decode_kv: Some(&foreign_kv),
@@ -213,6 +215,8 @@ fn unmeasured_decode_pool_still_credits_ended_requests_beside_another_models_dec
         mean_active_tokens: 0,
         pool_rows: 2,
         covered: true,
+        #[cfg(feature = "in-process")]
+        unread: None,
     };
     let measured_facts = RequestFacts {
         decode_kv: Some(&measured_kv),

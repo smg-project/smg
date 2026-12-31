@@ -224,6 +224,8 @@ fn decode_work_rounds_once_above_f32_integer_precision() {
             mean_active_tokens: 0,
             #[cfg(feature = "in-process")]
             pool_rows: 2,
+            #[cfg(feature = "in-process")]
+            unread: None,
         };
         let facts = RequestFacts {
             decode_kv: Some(&view),
@@ -329,6 +331,8 @@ fn decode_unaccounted_requests_price_at_pool_mean_and_absorb_pre_enqueue_transfe
         mean_active_tokens: 150_000,
         #[cfg(feature = "in-process")]
         pool_rows: 2,
+        #[cfg(feature = "in-process")]
+        unread: None,
     };
     let facts = RequestFacts {
         decode_kv: Some(&view),
@@ -422,6 +426,8 @@ fn decode_unaccounted_requests_price_at_pool_mean_and_absorb_pre_enqueue_transfe
             mean_active_tokens: 10_000,
             #[cfg(feature = "in-process")]
             pool_rows: 1,
+            #[cfg(feature = "in-process")]
+            unread: None,
         };
         let waiter_facts = RequestFacts {
             decode_kv: Some(&waiter_view),
@@ -571,6 +577,8 @@ fn decode_unaccounted_requests_fall_back_on_cold_start_short_context_mixed_cover
         mean_active_tokens: 0,
         #[cfg(feature = "in-process")]
         pool_rows: 2,
+        #[cfg(feature = "in-process")]
+        unread: None,
     };
     let cold_facts = RequestFacts {
         decode_kv: Some(&cold_view),
@@ -594,6 +602,8 @@ fn decode_unaccounted_requests_fall_back_on_cold_start_short_context_mixed_cover
         mean_active_tokens: 200,
         #[cfg(feature = "in-process")]
         pool_rows: 2,
+        #[cfg(feature = "in-process")]
+        unread: None,
     };
     let short_facts = RequestFacts {
         decode_kv: Some(&short_view),
@@ -616,6 +626,8 @@ fn decode_unaccounted_requests_fall_back_on_cold_start_short_context_mixed_cover
         mean_active_tokens: 150_000,
         #[cfg(feature = "in-process")]
         pool_rows: 3,
+        #[cfg(feature = "in-process")]
+        unread: None,
     };
     let mixed_coverage = [
         make_row(0, Role::Decode, 6, 3, Some(3)),
@@ -648,6 +660,8 @@ fn decode_unaccounted_requests_fall_back_on_cold_start_short_context_mixed_cover
         mean_active_tokens: 150_000,
         #[cfg(feature = "in-process")]
         pool_rows: 2,
+        #[cfg(feature = "in-process")]
+        unread: None,
     };
     let covered_facts = RequestFacts {
         decode_kv: Some(&covered),
@@ -2018,6 +2032,8 @@ fn pair_fast_path_matches_general_scoring_across_roles_and_reports() {
             mean_active_tokens: 40_000,
             #[cfg(feature = "in-process")]
             pool_rows: 2,
+            #[cfg(feature = "in-process")]
+            unread: None,
         };
         let req_facts = RequestFacts {
             decode_kv: Some(&view),
@@ -2447,6 +2463,8 @@ fn scoped_walk_reprices_unaccounted_decoders_including_past_listed_limit() {
         covered: true,
         mean_active_tokens: loads.decode_active_kv_mean("m"),
         pool_rows: 0,
+        #[cfg(feature = "in-process")]
+        unread: None,
     };
     let facts = RequestFacts {
         now_micros: 30_000,
@@ -2577,6 +2595,8 @@ fn score_front_matches_score_with_scoped_decode_denominators() {
         covered: true,
         mean_active_tokens: loads.decode_active_kv_mean("m"),
         pool_rows: 0,
+        #[cfg(feature = "in-process")]
+        unread: None,
     };
     let facts = RequestFacts {
         now_micros: 30_000,
@@ -2745,6 +2765,8 @@ fn scoped_walk_repricing_matches_owed_row_and_absorbs_transfer_excess() {
         covered: true,
         mean_active_tokens: loads.decode_active_kv_mean("m"),
         pool_rows: 0,
+        #[cfg(feature = "in-process")]
+        unread: None,
     };
     let facts = RequestFacts {
         now_micros: 30_000,
@@ -2849,4 +2871,424 @@ fn scoped_walk_repricing_matches_owed_row_and_absorbs_transfer_excess() {
         ll.wait_of(r1, owed, ll.default_throughput).to_bits(),
         "scoped pricing must include both sized and unsized sends exactly once"
     );
+}
+
+#[cfg(feature = "in-process")]
+mod unread_prompt_tests {
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    use smg_worker::{
+        common_proto::EngineLoad,
+        identity::basic::Worker,
+        load::state::LoadSnapshot,
+        model_card::ModelCard,
+        test_support::{BasicWorkerBuilder, LoadReaders, WorkerMonitor, WorkerRegistry},
+        worker::{
+            ConnectionMode, LoadReportSource, SchedulerLoadSnapshot, WorkerLoadResponse,
+            WorkerStatus, WorkerType,
+        },
+    };
+
+    use super::*;
+    use crate::engine::view::DecodeKv;
+
+    struct UnreadFixture {
+        monitor: Arc<WorkerMonitor>,
+        workers: Vec<Arc<dyn Worker>>,
+        tick: u64,
+    }
+
+    impl UnreadFixture {
+        fn new(stated: &[Option<u32>]) -> Self {
+            let registry = Arc::new(WorkerRegistry::new());
+            let monitor = Arc::new(WorkerMonitor::new(
+                Arc::clone(&registry),
+                Arc::new(LoadReaders::Blind),
+                60,
+                false,
+                true,
+            ));
+            let mut workers = Vec::with_capacity(stated.len());
+            for i in 0..stated.len() {
+                let worker: Arc<dyn Worker> = Arc::new(
+                    BasicWorkerBuilder::new(format!("grpc://u{i}:50051"))
+                        .worker_type(WorkerType::Regular)
+                        .connection_mode(ConnectionMode::Grpc)
+                        .model(ModelCard::new("m"))
+                        .build(),
+                );
+                worker.set_status(WorkerStatus::Ready);
+                registry.register(Arc::clone(&worker)).expect("register");
+                workers.push(worker);
+            }
+            let mut f = Self {
+                monitor,
+                workers,
+                tick: 1,
+            };
+            f.push_all(stated);
+            f
+        }
+
+        fn push_all(&mut self, stated: &[Option<u32>]) {
+            let at = Instant::now() + Duration::from_secs(self.tick);
+            self.tick += 1;
+            for (worker, &tokens) in self.workers.iter().zip(stated) {
+                let record = EngineLoad {
+                    dp_rank_count: Some(1),
+                    dp_rank_mask: Some(1),
+                    prefill_pending_tokens: tokens,
+                    ..Default::default()
+                };
+                self.monitor.apply_pushed_load(worker, 0, &record, at);
+            }
+            self.monitor.flush_pushed_for_test();
+        }
+
+        fn snap(&self) -> Arc<LoadSnapshot> {
+            self.monitor.load_snapshot()
+        }
+
+        fn view<'a>(&'a self, snap: &'a LoadSnapshot) -> DecodeKv<'a> {
+            DecodeKv {
+                pages: &[],
+                covered: false,
+                mean_active_tokens: 0,
+                pool_rows: 0,
+                unread: Some((snap, &self.workers)),
+            }
+        }
+    }
+
+    fn single_pool(running: &[u32]) -> Vec<Candidate> {
+        running
+            .iter()
+            .enumerate()
+            .map(|(i, &r)| {
+                let mut c = candidate(i as u32, 0);
+                c.load = Some(report(r, 0));
+                c.load_sampled_at_micros = 1_000;
+                c
+            })
+            .collect()
+    }
+
+    fn best_of(ll: &LeastLoad, facts: &RequestFacts<'_>, pool: &[Candidate]) -> usize {
+        let mut scores = vec![0.0f32; pool.len()];
+        let kept = kept(pool.len() as u32);
+        ll.score(facts, pool, &kept, &mut scores);
+        let best = scores.iter().copied().fold(f32::MIN, f32::max);
+        scores.iter().position(|s| *s == best).expect("a best")
+    }
+
+    #[tokio::test]
+    async fn reading_worker_is_passed_and_own_sends_count_once() {
+        let ll = LeastLoad::new(0.15, 1024, 2000.0);
+        let mut fx = UnreadFixture::new(&[Some(20_000), Some(0)]);
+        let pool = single_pool(&[3, 3]);
+        {
+            let snap = fx.snap();
+            let view = fx.view(&snap);
+            let facts = RequestFacts {
+                decode_kv: Some(&view),
+                ..RequestFacts::default()
+            };
+            assert_eq!(best_of(&ll, &facts, &pool), 1);
+            // Send 4,000 to worker 1; next report states 4,000 unread -> counted once (< 5,000).
+            send_to(&ll, &pool[1], 2_000, 4_000);
+        }
+        fx.push_all(&[Some(5_000), Some(4_000)]);
+        let snap = fx.snap();
+        let view = fx.view(&snap);
+        let facts = RequestFacts {
+            decode_kv: Some(&view),
+            ..RequestFacts::default()
+        };
+        assert_eq!(best_of(&ll, &facts, &pool), 1);
+    }
+
+    #[tokio::test]
+    async fn mixed_pool_prices_every_row_as_main_in_one_pass() {
+        let ll = LeastLoad::new(0.15, 1024, 2000.0);
+        let fx = UnreadFixture::new(&[Some(20_000), Some(0), None]);
+        let snap = fx.snap();
+        let view = fx.view(&snap);
+        let facts = RequestFacts {
+            decode_kv: Some(&view),
+            ..RequestFacts::default()
+        };
+        let pool = single_pool(&[1, 3, 2]);
+        let kept_all = kept(3);
+        let (mut mixed, mut plain) = ([0.0f32; 3], [0.0f32; 3]);
+        ll.score(&facts, &pool, &kept_all, &mut mixed);
+        ll.score(&RequestFacts::default(), &pool, &kept_all, &mut plain);
+        assert_eq!(mixed, plain);
+
+        // Pair draw with one silent row also matches main.
+        let mut mixed_pair = [0.0f32; 2];
+        let mut plain_pair = [0.0f32; 2];
+        let pair = [pool[0], pool[2]];
+        ll.score(&facts, &pair, &kept(2), &mut mixed_pair);
+        ll.score(&RequestFacts::default(), &pair, &kept(2), &mut plain_pair);
+        assert_eq!(mixed_pair, plain_pair);
+
+        // A narrowed front `[0, 1]` behind a silent row `2` asks for the whole pass.
+        let mut front = [0.0f32; 2];
+        let (_, said) = ll.score_front(&facts, &pool, &kept_all, &[0, 1], &mut front);
+        assert_eq!(said, ScoreFront::Whole);
+    }
+
+    #[tokio::test]
+    async fn queue_dominates_zero_unread() {
+        let ll = LeastLoad::new(0.15, 1024, 2000.0);
+        let fx = UnreadFixture::new(&[Some(0), Some(70_000)]);
+        let snap = fx.snap();
+        let view = fx.view(&snap);
+        let facts = RequestFacts {
+            decode_kv: Some(&view),
+            ..RequestFacts::default()
+        };
+        let mut pool = single_pool(&[1, 1]);
+        pool[0].load.as_mut().unwrap().waiting_uncached_tokens = 80_000;
+        assert_eq!(best_of(&ll, &facts, &pool), 1);
+    }
+
+    #[tokio::test]
+    async fn multi_rank_push_is_ignored_at_read_time() {
+        let ll = LeastLoad::new(0.15, 1024, 2000.0);
+        let fx = UnreadFixture::new(&[Some(20_000), Some(0)]);
+        // Overwrite worker 0 with a dp_rank_count=2 push carrying 20,000 unread tokens.
+        let multi = EngineLoad {
+            dp_rank_count: Some(2),
+            dp_rank_mask: Some(0b11),
+            prefill_pending_tokens: Some(20_000),
+            ..Default::default()
+        };
+        fx.monitor.apply_pushed_load(
+            &fx.workers[0],
+            0,
+            &multi,
+            Instant::now() + Duration::from_secs(10),
+        );
+        fx.monitor.flush_pushed_for_test();
+        let snap = fx.snap();
+        let view = fx.view(&snap);
+        let facts = RequestFacts {
+            decode_kv: Some(&view),
+            ..RequestFacts::default()
+        };
+        let pool = single_pool(&[1, 3]);
+        let (mut got, mut plain) = ([0.0f32; 2], [0.0f32; 2]);
+        ll.score(&facts, &pool, &kept(2), &mut got);
+        ll.score(&RequestFacts::default(), &pool, &kept(2), &mut plain);
+        assert_eq!(got, plain);
+    }
+
+    #[tokio::test]
+    async fn post_report_send_adds_on_top_and_next_report_counts_once() {
+        let ll = LeastLoad::new(0.15, 1024, 2000.0);
+        let mut fx = UnreadFixture::new(&[Some(20_000), Some(21_000)]);
+        let pool = single_pool(&[3, 3]);
+        send_to(&ll, &pool[0], 500, 100);
+        {
+            let snap = fx.snap();
+            let view = fx.view(&snap);
+            let facts = RequestFacts {
+                decode_kv: Some(&view),
+                ..RequestFacts::default()
+            };
+            assert_eq!(best_of(&ll, &facts, &pool), 0);
+            send_to(&ll, &pool[0], 2_000, 2_000);
+            assert_eq!(best_of(&ll, &facts, &pool), 1);
+        }
+        fx.push_all(&[Some(22_000), Some(22_500)]);
+        let snap = fx.snap();
+        let view = fx.view(&snap);
+        let facts = RequestFacts {
+            decode_kv: Some(&view),
+            ..RequestFacts::default()
+        };
+        assert_eq!(best_of(&ll, &facts, &pool), 0);
+    }
+
+    #[tokio::test]
+    async fn queue_never_hides_post_report_send_and_pre_first_report_send_counts_once() {
+        let ll = LeastLoad::new(0.15, 1024, 2000.0);
+        let fx = UnreadFixture::new(&[Some(0), Some(81_000)]);
+        let snap = fx.snap();
+        let view = fx.view(&snap);
+        let facts = RequestFacts {
+            decode_kv: Some(&view),
+            ..RequestFacts::default()
+        };
+        let mut pool = single_pool(&[1, 1]);
+        pool[0].load.as_mut().unwrap().waiting_uncached_tokens = 80_000;
+        send_to(&ll, &pool[0], 500, 100);
+        assert_eq!(best_of(&ll, &facts, &pool), 0);
+        send_to(&ll, &pool[0], 2_000, 2_000);
+        assert_eq!(best_of(&ll, &facts, &pool), 1);
+
+        let ll2 = LeastLoad::new(0.15, 1024, 2000.0);
+        let fx2 = UnreadFixture::new(&[Some(20_000), Some(21_000)]);
+        let snap2 = fx2.snap();
+        let view2 = fx2.view(&snap2);
+        let facts2 = RequestFacts {
+            decode_kv: Some(&view2),
+            ..RequestFacts::default()
+        };
+        let pool2 = single_pool(&[2, 2]);
+        send_to(&ll2, &pool2[0], 2_000, 2_000);
+        assert_eq!(best_of(&ll2, &facts2, &pool2), 0);
+    }
+
+    #[tokio::test]
+    async fn pending_worker_before_first_report_and_u32_max_count() {
+        let ll = LeastLoad::new(0.15, 1024, 2000.0);
+        let fx = UnreadFixture::new(&[Some(u32::MAX), Some(0), None]);
+        let snap = fx.snap();
+        let view = fx.view(&snap);
+        let facts = RequestFacts {
+            decode_kv: Some(&view),
+            ..RequestFacts::default()
+        };
+        let mut pool = single_pool(&[1, 3, 0]);
+        pool[2].load = None;
+        pool[2].in_flight = 5;
+        let mut scores = [0.0f32; 3];
+        ll.score(&facts, &pool, &kept(3), &mut scores);
+        assert!(scores.iter().all(|s| s.is_finite()));
+        assert!(
+            scores[1] > scores[0],
+            "u32::MAX stating worker must score worse than idle stating peer: {scores:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_snapshot_and_policy_reload_preserve_credit_invariants() {
+        let ll = LeastLoad::new(0.15, 1024, 2000.0);
+        let mut fx = UnreadFixture::new(&[Some(20_000), Some(21_000)]);
+        let pool = single_pool(&[3, 3]);
+        send_to(&ll, &pool[0], 500, 100);
+        let snap1 = fx.snap();
+        {
+            let view1 = fx.view(&snap1);
+            let facts1 = RequestFacts {
+                decode_kv: Some(&view1),
+                ..RequestFacts::default()
+            };
+            assert_eq!(best_of(&ll, &facts1, &pool), 0);
+        }
+
+        fx.push_all(&[Some(20_000), Some(21_000)]);
+        let snap2 = fx.snap();
+        let view1 = fx.view(&snap1);
+        let facts1 = RequestFacts {
+            decode_kv: Some(&view1),
+            ..RequestFacts::default()
+        };
+        let view2 = fx.view(&snap2);
+        let facts2 = RequestFacts {
+            decode_kv: Some(&view2),
+            ..RequestFacts::default()
+        };
+        assert_eq!(best_of(&ll, &facts2, &pool), 0);
+        send_to(&ll, &pool[0], 2_000, 2_000);
+
+        // Concurrent reader with stale snap1 must not roll credit backwards or erase curr.
+        assert_eq!(best_of(&ll, &facts1, &pool), 1);
+        assert_eq!(best_of(&ll, &facts2, &pool), 1);
+
+        // Policy reload with larger mean_prefill_tokens must not invent phantom curr tokens.
+        let reloaded = LeastLoad::new(0.15, 4096, 2000.0);
+        ll.sent.copy_told(&reloaded.sent, 1);
+        let mut unsized_pool = single_pool(&[3, 3]);
+        unsized_pool[0].in_flight = 1;
+        let _ = reloaded.score(&facts2, &unsized_pool, &kept(2), &mut [0.0; 2]);
+        assert_eq!(best_of(&reloaded, &facts2, &pool), 0);
+    }
+
+    #[tokio::test]
+    async fn polled_only_report_and_non_single_role_fall_back_to_main() {
+        let ll = LeastLoad::new(0.15, 1024, 2000.0);
+        let fx = UnreadFixture::new(&[Some(20_000), Some(0)]);
+        let snap = fx.snap();
+        let view = fx.view(&snap);
+        let facts = RequestFacts {
+            decode_kv: Some(&view),
+            ..RequestFacts::default()
+        };
+        let mut decode_pool = single_pool(&[1, 3]);
+        for c in &mut decode_pool {
+            c.role = Role::Decode;
+        }
+        let (mut got, mut plain) = ([0.0f32; 2], [0.0f32; 2]);
+        ll.score(&facts, &decode_pool, &kept(2), &mut got);
+        ll.score(&RequestFacts::default(), &decode_pool, &kept(2), &mut plain);
+        assert_eq!(got, plain);
+
+        let polled_snap = LoadSnapshot::from_loads_with_sources_for_test(
+            fx.workers
+                .iter()
+                .map(|w| {
+                    let resp = WorkerLoadResponse {
+                        dp_rank_count: 1,
+                        source: LoadReportSource::Poll,
+                        loads: vec![SchedulerLoadSnapshot {
+                            dp_rank: 0,
+                            prefill_pending_tokens: Some(20_000),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    };
+                    (w.url().to_owned(), resp)
+                })
+                .collect(),
+            |url| fx.workers.iter().find(|w| w.url() == url).cloned(),
+        );
+        let polled_view = fx.view(&polled_snap);
+        let polled_facts = RequestFacts {
+            decode_kv: Some(&polled_view),
+            ..RequestFacts::default()
+        };
+        let pool = single_pool(&[1, 3]);
+        ll.score(&polled_facts, &pool, &kept(2), &mut got);
+        ll.score(&RequestFacts::default(), &pool, &kept(2), &mut plain);
+        assert_eq!(got, plain);
+    }
+
+    #[tokio::test]
+    async fn records_decide_wires_least_load_power_of_two_and_cache_aware() {
+        use crate::{
+            document::{AppliedSpec, PolicySpec},
+            engine::{
+                records::{self, DecisionClock, Live, PoolRecords},
+                view::{Constraints, Phase},
+            },
+        };
+
+        let fx = UnreadFixture::new(&[Some(20_000), Some(0)]);
+        let snap = fx.snap();
+        let clock = DecisionClock::new();
+        let cx = Constraints::default();
+
+        for preset in ["least_load", "power_of_two", "cache_aware"] {
+            let mut doc = PolicySpec::preset(preset).expect("built-in preset");
+            doc.generation = 1;
+            let spec = AppliedSpec::validate(&doc).expect("valid preset");
+            let pool = PoolRecords::new(&fx.workers, &spec, &clock);
+            let live = Live::at(spec.engine(), &clock, Instant::now(), Some(&snap), None);
+            let mut facts = RequestFacts {
+                phase: Phase::Single,
+                seed: 7,
+                ..RequestFacts::default()
+            };
+            let decision =
+                records::decide(spec.engine(), &pool, &fx.workers, &live, &mut facts, &cx);
+            let picked = decision.pick().expect("a pick").targets.as_slice()[0].position;
+            assert_eq!(picked, 1, "preset {preset} must pick free worker 1");
+        }
+    }
 }

@@ -431,8 +431,20 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
     facts: &mut RequestFacts<'_>,
     cx: &Constraints<'_>,
 ) -> Decision {
-    live.date(facts);
-    let facts = &*facts;
+    live.with_unread(pool, workers, facts, |f| {
+        decide_body::<ASKED, RETRY, AGAIN>(engine, pool, workers, live, f, cx)
+    })
+}
+
+#[inline(always)]
+fn decide_body<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
+    engine: &Engine,
+    pool: &PoolRecords,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &RequestFacts<'_>,
+    cx: &Constraints<'_>,
+) -> Decision {
     // The closure takes its captures by value; a borrow of `cx` would be the address of this body's
     // own copy of it, one more write a decision.
     let decide = move |buffers: &mut Buffers| {
@@ -499,12 +511,13 @@ pub(crate) fn decide_by_canary(
     facts: &mut RequestFacts<'_>,
     cx: &Constraints<'_>,
 ) -> Decision {
-    live.date(facts);
-    if cx.stalled.is_empty() {
-        by_canary_as::<false>(engine, pool, workers, live, facts, cx)
-    } else {
-        by_canary_under_a_veto(engine, pool, workers, live, facts, cx)
-    }
+    live.with_unread(pool, workers, facts, |facts| {
+        if cx.stalled.is_empty() {
+            by_canary_as::<false>(engine, pool, workers, live, facts, cx)
+        } else {
+            by_canary_under_a_veto(engine, pool, workers, live, facts, cx)
+        }
+    })
 }
 
 #[cold]

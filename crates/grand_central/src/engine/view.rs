@@ -11,7 +11,10 @@ use std::sync::atomic::AtomicU64;
 
 use rustc_hash::FxHashMap;
 #[cfg(feature = "in-process")]
-use smg_worker::load::state::DecodeSlot;
+use smg_worker::{
+    identity::basic::Worker,
+    load::state::{DecodeSlot, LoadSnapshot},
+};
 
 use super::demands::DemandFacts;
 use crate::{load::signals, policies::consistent_hashing::LentRing};
@@ -1257,6 +1260,9 @@ impl SessionCountedUnder {
 /// The worker page type fixes the stride at the borrow site.
 pub(crate) const DECODE_PAGE: usize = 256;
 
+#[cfg(feature = "in-process")]
+pub(crate) type UnreadView<'a> = (&'a LoadSnapshot, &'a [std::sync::Arc<dyn Worker>]);
+
 /// Worker-owned pages borrowed once for the decision. The slot on each
 /// candidate is already joined to its report, including after narrowing.
 #[derive(Clone, Copy, Debug)]
@@ -1272,6 +1278,8 @@ pub(crate) struct DecodeKv<'a> {
     /// folding slot denominators.
     #[cfg(feature = "in-process")]
     pub pool_rows: u32,
+    #[cfg(feature = "in-process")]
+    pub unread: Option<UnreadView<'a>>,
 }
 
 impl DecodeKv<'_> {
@@ -1564,6 +1572,35 @@ pub struct RequestFacts<'a> {
     /// Whether the decision's load snapshot may hold a [`LoadRow::lone_estimate_lead_ms`]. A draw of
     /// two rows leaves it unsaid.
     pub(crate) estimates: bool,
+}
+
+impl<'a> RequestFacts<'a> {
+    #[inline(always)]
+    pub(crate) fn decode_kv(&self) -> Option<&'a DecodeKv<'a>> {
+        self.decode_kv.filter(|v| !v.pages.is_empty())
+    }
+
+    #[inline(always)]
+    pub(crate) fn unread_at(&self, c: &Candidate) -> Option<(u32, u64)> {
+        #[cfg(feature = "in-process")]
+        if c.role == Role::Single {
+            let (loads, workers) = self.decode_kv?.unread?;
+            let (sample, _) = loads.scored_for(workers.get(c.position as usize)?.as_ref())?;
+            let [row] = sample.load.loads.as_slice() else {
+                return None;
+            };
+            if SignalSource::from(sample.load.source) == SignalSource::Events
+                && sample.load.dp_rank_count == 1
+                && !row.verdict_excluded
+                && row.worker.is_none()
+            {
+                return row.prefill_pending_tokens.map(|t| (t, sample.publication));
+            }
+        }
+        #[cfg(not(feature = "in-process"))]
+        let _ = (self, c);
+        None
+    }
 }
 
 /// The multiplier that spreads a session's model and phase over its key.

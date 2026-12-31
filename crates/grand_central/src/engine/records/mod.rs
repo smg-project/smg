@@ -47,7 +47,8 @@ use super::{
     framework::{Engine, Scratch},
     view::{
         Candidate, DecodeKv, Engines, FixedFacts, Health, LoadRow, OverloadRegime, Phase,
-        PoolFacts, RequestFacts, Role, WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
+        PoolFacts, RequestFacts, Role, UnreadView, WireModes, WorkerId,
+        LOAD_REPORT_CLOCK_HISTORY_MS,
     },
 };
 use crate::{
@@ -209,6 +210,26 @@ thread_local! {
     static REPORTS_SUMMED: Cell<u32> = const { Cell::new(0) };
 }
 
+#[cold]
+#[inline(never)]
+fn with_unread_cold<R>(
+    unread: UnreadView<'_>,
+    facts: &RequestFacts<'_>,
+    run: impl FnOnce(&RequestFacts<'_>) -> R,
+) -> R {
+    let view = DecodeKv {
+        pages: &[],
+        covered: false,
+        mean_active_tokens: 0,
+        pool_rows: 0,
+        unread: Some(unread),
+    };
+    run(&RequestFacts {
+        decode_kv: Some(&view),
+        ..*facts
+    })
+}
+
 impl<'a> Live<'a> {
     pub(crate) fn decode_kv(
         &self,
@@ -237,7 +258,26 @@ impl<'a> Live<'a> {
             covered: loads.all_decodes_measured(),
             mean_active_tokens,
             pool_rows,
+            unread: None,
         })
+    }
+
+    #[inline(always)]
+    pub(crate) fn with_unread<R>(
+        &self,
+        pool: &PoolRecords,
+        workers: &[Arc<dyn Worker>],
+        facts: &mut RequestFacts<'_>,
+        run: impl FnOnce(&RequestFacts<'_>) -> R,
+    ) -> R {
+        self.date(facts);
+        if let Some(loads) = self
+            .loads
+            .filter(|l| pool.regular && l.has_prefill_pending())
+        {
+            return with_unread_cold((loads, workers), facts, run);
+        }
+        run(facts)
     }
 
     #[must_use]

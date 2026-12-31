@@ -232,6 +232,8 @@ fn an_estimate_elsewhere_leaves_a_half_measured_pair_of_decoders_as_it_was() {
         mean_active_tokens: 60_000,
         pool_rows: 2,
         covered: false,
+        #[cfg(feature = "in-process")]
+        unread: None,
     };
     let ll = LeastLoad::new(0.15, 1_024, 2_000.0);
     let mut measured = waiting(Role::Decode, 0, 1_000, 0);

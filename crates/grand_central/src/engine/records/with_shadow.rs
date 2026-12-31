@@ -31,12 +31,13 @@ pub(crate) fn decide(
     cx: &Constraints<'_>,
     shadow: (u32, ShadowRows, Lends<'_>),
 ) -> (Decision, Shadow) {
-    live.date(facts);
-    if cx.stalled.is_empty() && !shadow.1.shown() {
-        decide_as::<false, false>(engine, pool, workers, live, facts, cx, shadow)
-    } else {
-        decide_apart(engine, pool, workers, live, facts, cx, shadow)
-    }
+    live.with_unread(pool, workers, facts, |facts| {
+        if cx.stalled.is_empty() && !shadow.1.shown() {
+            decide_as::<false, false>(engine, pool, workers, live, facts, cx, shadow)
+        } else {
+            decide_apart(engine, pool, workers, live, facts, cx, shadow)
+        }
+    })
 }
 
 pub(crate) fn decide_by_request(
@@ -48,9 +49,10 @@ pub(crate) fn decide_by_request(
     cx: &Constraints<'_>,
     lends: Lends<'_>,
 ) -> (Decision, Shadow) {
-    live.date(facts);
     let unfound = (u32::MAX, ShadowRows::Apart, lends);
-    decide_as::<true, true>(engine, pool, workers, live, facts, cx, unfound)
+    live.with_unread(pool, workers, facts, |facts| {
+        decide_as::<true, true>(engine, pool, workers, live, facts, cx, unfound)
+    })
 }
 
 #[cold]
