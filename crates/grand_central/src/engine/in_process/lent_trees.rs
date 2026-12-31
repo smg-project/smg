@@ -1,11 +1,14 @@
 use std::{
     collections::BTreeSet,
-    sync::{Arc, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, OnceLock,
+    },
     time::{Duration, Instant},
 };
 
 use kv_index::{
-    ModelPlacements, ModelTrees, PlacementMap, TenantId, TokenTree, Tree as StringTree,
+    ModelPlacements, ModelTrees, PlacementMap, StampClock, TenantId, TokenTree, Tree as StringTree,
 };
 use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
 use smg_worker::{
@@ -85,6 +88,9 @@ pub enum TreeWord<'a> {
     },
 }
 
+/// Prompts kept per tree between takes ([`LentTrees::take_sent`]).
+const SENT_KEPT: usize = 1 << 14;
+
 /// The owner of the trees the engine is lent: for each model a token tree, a string tree, a token
 /// tree for each side of its pair, and its placement map under a hash index.
 #[derive(Debug)]
@@ -92,6 +98,7 @@ pub struct LentTrees<H> {
     in_force: Mutex<InForce>,
     stores: Mutex<Vec<SizedTrees>>,
     placements: Mutex<Vec<TimedPlacements>>,
+    keeps_sent: AtomicBool,
     host: Arc<H>,
 }
 
@@ -218,6 +225,7 @@ impl<H: TreeHost> LentTrees<H> {
             in_force: Mutex::new(InForce { document, page }),
             stores: Mutex::new(Vec::new()),
             placements: Mutex::new(Vec::new()),
+            keeps_sent: AtomicBool::new(false),
             host: Arc::new(host),
         }
     }
@@ -424,6 +432,45 @@ impl<H: TreeHost> LentTrees<H> {
         }
     }
 
+    /// Keeps the prompts requests send in every lent string tree, for [`Self::take_sent`].
+    pub fn keep_sent(&self) {
+        // Raised ahead of the copy: a tree made beside this call reads it, or is in the copy.
+        self.keeps_sent.store(true, Ordering::Release);
+        for (_, tree) in self.string_trees() {
+            tree.keep_ends(SENT_KEPT);
+        }
+    }
+
+    /// Hands `each` each sent prompt since the last call, hashed on this thread, and returns
+    /// how many full end logs left out.
+    pub fn take_sent(&self, mut each: impl FnMut(&str, u64, &TenantId)) -> u64 {
+        self.string_trees()
+            .into_iter()
+            .map(|(m, t)| t.take_ends(|h, w| each(&m, h, w)))
+            .sum()
+    }
+
+    fn string_trees(&self) -> Vec<(String, Arc<StringTree>)> {
+        let stores: Vec<_> = self.stores.lock().iter().map(SizedTrees::maps).collect();
+        stores
+            .iter()
+            .flat_map(|(trees, _)| trees.string_trees_by_model())
+            .collect()
+    }
+
+    /// The lent string tree of `model` and its clock, or `None` when its index is not a tree.
+    pub fn dated_text_tree(&self, model: &str) -> Option<(StampClock, Arc<StringTree>)> {
+        let mut stores = self.stores.lock();
+        let (page, entry) = self.sized_by(model);
+        if entry.kind != IndexKind::Tree {
+            return None;
+        }
+        let at = self.store_at(&mut stores, page, &entry);
+        let trees = Arc::clone(&stores[at].trees);
+        drop(stores);
+        Some((trees.stamp_clock(), self.lent_string_tree(&trees, model)))
+    }
+
     fn takes(&self, key: &str, stays: impl Fn(&IndexSpec) -> bool) -> bool {
         let unnamed = (key == self.host.unnamed_key()).then_some("");
         let mut names = [Some(key), unnamed].into_iter().flatten();
@@ -573,7 +620,15 @@ impl<H: TreeHost> LentTrees<H> {
 
     fn string_tree_of(&self, model: &str) -> Arc<StringTree> {
         let trees = Arc::clone(&self.store_of(model).trees);
-        trees.string_tree_or_new(self.key_of(model))
+        self.lent_string_tree(&trees, model)
+    }
+
+    fn lent_string_tree(&self, trees: &ModelTrees, model: &str) -> Arc<StringTree> {
+        let tree = trees.string_tree_or_new(self.key_of(model));
+        if self.keeps_sent.load(Ordering::Acquire) {
+            tree.keep_ends(SENT_KEPT);
+        }
+        tree
     }
 
     /// The entry and page are read under the stores' lock so an ask stands whole on one side of a
@@ -581,11 +636,16 @@ impl<H: TreeHost> LentTrees<H> {
     fn store_of(&self, model: &str) -> MappedMutexGuard<'_, SizedTrees> {
         let mut stores = self.stores.lock();
         let (page, entry) = self.sized_by(model);
+        let at = self.store_at(&mut stores, page, &entry);
+        MutexGuard::map(stores, |stores| &mut stores[at])
+    }
+
+    fn store_at(&self, stores: &mut Vec<SizedTrees>, page: usize, entry: &IndexSpec) -> usize {
         let numbers = (page, entry.max_size, entry.ttl_seconds(), entry.sweep_s);
         let found = stores
             .iter()
             .position(|store| (store.page, store.max_size, store.ttl_s, store.sweep_s) == numbers);
-        let at = found.unwrap_or_else(|| {
+        found.unwrap_or_else(|| {
             stores.push(SizedTrees::new(
                 &self.host,
                 page,
@@ -594,8 +654,7 @@ impl<H: TreeHost> LentTrees<H> {
                 entry.sweep_s,
             ));
             stores.len() - 1
-        });
-        MutexGuard::map(stores, |stores| &mut stores[at])
+        })
     }
 
     fn follow_removals<G: Generation>(

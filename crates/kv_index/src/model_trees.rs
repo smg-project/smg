@@ -150,6 +150,14 @@ impl ModelTrees {
             .collect()
     }
 
+    /// Every string tree with its model, copied out as [`Self::token_trees`] does.
+    pub fn string_trees_by_model(&self) -> Vec<(String, Arc<Tree>)> {
+        self.string_trees
+            .iter()
+            .map(|tree| (tree.key().clone(), Arc::clone(tree.value())))
+            .collect()
+    }
+
     /// Inserts the empty prompt for `tenant` in the two trees of `model_id`, making them if the
     /// model is new.
     pub fn add_tenant(&self, model_id: &str, tenant: &str) {
