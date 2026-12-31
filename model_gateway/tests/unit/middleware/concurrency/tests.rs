@@ -558,6 +558,19 @@ async fn auto_bound_keeps_host_fallback_on_multiple_models() {
 
     assert!(registry.refresh_models(&ext, vec![ModelCard::new("model-a")]));
     wait_for_tokens(&bucket, 180.0).await;
+
+    assert!(registry.batch_membership_atomic(2, || {
+        registry.refresh_models(
+            &ext,
+            vec![ModelCard::new("model-a"), ModelCard::new("model-b")],
+        )
+    }));
+    wait_for_tokens(&bucket, 4096.0).await;
+
+    assert!(registry.batch_membership_atomic(2, || {
+        registry.refresh_models(&ext, vec![ModelCard::new("model-a")])
+    }));
+    wait_for_tokens(&bucket, 180.0).await;
     registry.remove(&id_ext);
     wait_for_tokens(&bucket, 90.0).await;
 

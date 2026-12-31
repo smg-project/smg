@@ -841,6 +841,25 @@ mod tests {
             .await
             .expect("refresh back to model-a must restore estimate")
             .expect("watch open");
+
+        assert!(registry.batch_membership_atomic(2, || {
+            registry.refresh_models(
+                &unstated,
+                vec![ModelCard::new("model-a"), ModelCard::new("model-b")],
+            )
+        }));
+        timeout(Duration::from_secs(2), rx.wait_for(|v| v.is_none()))
+            .await
+            .expect("atomic-batch refresh adding model-b must wake tracker")
+            .expect("watch open");
+
+        assert!(registry.batch_membership_atomic(2, || {
+            registry.refresh_models(&unstated, vec![ModelCard::new("model-a")])
+        }));
+        timeout(Duration::from_secs(2), rx.wait_for(|v| *v == Some(200)))
+            .await
+            .expect("atomic-batch refresh removing model-b must restore estimate")
+            .expect("watch open");
     }
 
     #[test]

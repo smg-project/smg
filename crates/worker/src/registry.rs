@@ -830,7 +830,7 @@ pub struct WorkerRegistry<G> {
 
     monitor_event_tx: broadcast::Sender<MonitorEvent>,
 
-    model_refresh_tx: watch::Sender<u64>,
+    refreshes: watch::Sender<u64>,
 
     connect_signal_tx: mpsc::UnboundedSender<WorkerSignal>,
 
@@ -911,7 +911,7 @@ impl<G: Generation> WorkerRegistry<G> {
             // exceed realistic worker counts.
             event_tx: broadcast::Sender::new(1024),
             monitor_event_tx: broadcast::Sender::new(1024),
-            model_refresh_tx: watch::channel(0).0,
+            refreshes: watch::channel(0).0,
             connect_signal_tx,
             connect_signal_rx: parking_lot::Mutex::new(Some(connect_signal_rx)),
             connect_signal_home: Notify::new(),
@@ -965,7 +965,7 @@ impl<G: Generation> WorkerRegistry<G> {
     }
 
     pub(crate) fn subscribe_model_refreshes(&self) -> watch::Receiver<u64> {
-        self.model_refresh_tx.subscribe()
+        self.refreshes.subscribe()
     }
 
     /// A sender through which a worker signals the manager's loop, such as when its backend
@@ -3591,6 +3591,7 @@ impl<G: Generation> WorkerRegistry<G> {
     fn finish_atomic_batch(&self) {
         let mut update = self.global_routing_update.lock();
         update.atomic_batch = false;
+        let cards_refreshed = update.cards_changed;
         let will_publish_fleet = update.changed || update.cards_changed;
         let previous = self.flush_pending_model_indexes(&mut update, will_publish_fleet);
 
@@ -3616,6 +3617,7 @@ impl<G: Generation> WorkerRegistry<G> {
         } else {
             self.flush_promotions_and_events(update, previous_fleet, previous);
         }
+        self.notify_model_refresh(cards_refreshed);
 
         self.run_pending_sampling_checks(sampling_workers);
     }
@@ -4008,6 +4010,12 @@ impl<G: Generation> WorkerRegistry<G> {
         sets.any(|set| set.members().iter().any(|w| w.base_url() == base_url))
     }
 
+    fn notify_model_refresh(&self, refreshed: bool) {
+        if refreshed {
+            self.refreshes.send_modify(|n| *n = n.wrapping_add(1));
+        }
+    }
+
     fn publish_global(&self, mut update: MutexGuard<'_, FleetUpdate>) {
         let cards_refreshed = update.cards_changed;
         let previous_models = self.flush_pending_model_indexes(&mut update, true);
@@ -4017,7 +4025,11 @@ impl<G: Generation> WorkerRegistry<G> {
             drop(update);
             drop(previous);
             drop(previous_models);
-        } else if update.pending_ready_promotions.is_empty() {
+            self.notify_model_refresh(cards_refreshed);
+            self.run_pending_sampling_checks(sampling_workers);
+            return;
+        }
+        if update.pending_ready_promotions.is_empty() {
             for (event, indexed_models) in std::mem::take(&mut update.events) {
                 self.send_event(event, indexed_models);
             }
@@ -4028,10 +4040,7 @@ impl<G: Generation> WorkerRegistry<G> {
         } else {
             self.flush_promotions_and_events(update, Some(previous), previous_models);
         }
-        if cards_refreshed {
-            self.model_refresh_tx
-                .send_modify(|n| *n = n.wrapping_add(1));
-        }
+        self.notify_model_refresh(cards_refreshed);
         self.run_pending_sampling_checks(sampling_workers);
     }
 
