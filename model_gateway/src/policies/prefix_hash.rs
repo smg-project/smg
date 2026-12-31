@@ -1,6 +1,6 @@
 //! Prefix hashing groups requests for KV cache reuse without tracking exact radix-tree matches.
 
-use std::{cell::Cell, sync::Arc};
+use std::{cell::Cell, iter, sync::Arc};
 
 use smg_worker::identity::basic::Worker;
 use tracing::debug;
@@ -94,20 +94,24 @@ impl PrefixHashPolicy {
         &text.as_bytes()[..end]
     }
 
-    fn token_boundary_prefixes<'a>(&self, tokens: &'a [u32]) -> Vec<(usize, &'a [u8])> {
+    fn token_boundary_prefixes<'a>(
+        &'a self,
+        tokens: &'a [u32],
+    ) -> impl Iterator<Item = (usize, &'a [u8])> + 'a {
         self.config
             .cache_boundaries
             .iter()
             .rev()
             .filter(|&&boundary| boundary <= tokens.len())
             .map(|&boundary| (boundary, bytemuck::cast_slice(&tokens[..boundary])))
-            .collect()
     }
 
-    fn text_boundary_prefixes<'a>(&self, text: &'a str) -> Vec<(usize, &'a [u8])> {
-        let mut prefixes = Vec::new();
+    fn text_boundary_prefixes<'a>(
+        &'a self,
+        text: &'a str,
+    ) -> impl Iterator<Item = (usize, &'a [u8])> + 'a {
         let mut chars = text.char_indices();
-        let mut consumed = 0usize;
+        let (mut consumed, mut valid, mut cur_end, mut cur_consumed) = (0, 0, 0, 0);
         for &boundary in &self.config.cache_boundaries {
             let budget = boundary.saturating_mul(CHARS_PER_TOKEN);
             while consumed < budget && chars.next().is_some() {
@@ -116,21 +120,39 @@ impl PrefixHashPolicy {
             if consumed < budget {
                 break;
             }
-            let end = chars
+            cur_end = chars
                 .clone()
                 .next()
                 .map_or(text.len(), |(offset, _)| offset);
-            prefixes.push((boundary, &text.as_bytes()[..end]));
+            cur_consumed = consumed;
+            valid += 1;
         }
-        prefixes.reverse();
-        prefixes
+        let mut boundaries = &self.config.cache_boundaries[..valid];
+        iter::from_fn(move || {
+            let (&boundary, rest) = boundaries.split_last()?;
+            let target = rest
+                .iter()
+                .map(|&b| b.saturating_mul(CHARS_PER_TOKEN))
+                .fold(boundary.saturating_mul(CHARS_PER_TOKEN), usize::max);
+            let drop_chars = cur_consumed - target;
+            if drop_chars > 0 {
+                if let Some((offset, _)) = text[..cur_end].char_indices().rev().nth(drop_chars - 1)
+                {
+                    cur_end = offset;
+                }
+                cur_consumed = target;
+            }
+            boundaries = rest;
+            Some((boundary, &text.as_bytes()[..cur_end]))
+        })
     }
 
     fn least_loaded_healthy(workers: &[Arc<dyn Worker>]) -> Option<usize> {
+        let pre_admitted = super::is_pre_admitted();
         workers
             .iter()
             .enumerate()
-            .filter(|(_, w)| super::is_pre_admitted() || w.is_healthy_and_eligible())
+            .filter(|(_, w)| pre_admitted || w.is_healthy_and_eligible())
             .min_by_key(|(_, w)| w.load())
             .map(|(idx, _)| idx)
     }
@@ -152,54 +174,53 @@ impl PrefixHashPolicy {
     /// Supply `(level, key bytes)` deepest first; level 0 means fixed depth or a routing key.
     /// If all targets found are overloaded, take the least loaded acceptable worker, else the
     /// deepest target found.
-    fn find_worker_with_load_balance(
+    fn find_worker_with_load_balance<'a>(
         &self,
         workers: &[Arc<dyn Worker>],
         info: &SelectWorkerInfo,
-        candidates: &[(usize, &[u8])],
+        candidates: impl IntoIterator<Item = (usize, &'a [u8])>,
     ) -> (Option<usize>, Branch, usize) {
-        let healthy_workers: Vec<(usize, &Arc<dyn Worker>)> = workers
-            .iter()
-            .enumerate()
-            .filter(|(_, w)| super::is_pre_admitted() || w.is_healthy_and_eligible())
-            .collect();
-
-        if healthy_workers.is_empty() {
-            return (None, Branch::NoHealthyWorkers, 0);
-        }
-
-        let total_load: usize = healthy_workers.iter().map(|(_, w)| w.load()).sum();
-        let num_workers = healthy_workers.len();
+        let pre_admitted = super::is_pre_admitted();
+        let is_eligible = |w: &Arc<dyn Worker>| pre_admitted || w.is_healthy_and_eligible();
+        let mut pool_load = None;
+        let mut get_pool_load = || {
+            *pool_load.get_or_insert_with(|| {
+                workers
+                    .iter()
+                    .filter(|w| is_eligible(w))
+                    .fold((0, 0), |(total, count), w| (total + w.load(), count + 1))
+            })
+        };
 
         if let Some(ref ring) = info.hash_ring {
             // For a ring URL with multiple matches, use the last healthy, eligible worker.
             let healthy_at = |url: &str| {
-                healthy_workers
+                workers
                     .iter()
-                    .rfind(|(_, worker)| worker.url() == url)
+                    .rposition(|worker| worker.url() == url && is_eligible(worker))
             };
 
             let mut initial: Option<(usize, usize)> = None;
             let mut key_buf = [0u8; 16];
-            for &(level, key_bytes) in candidates {
+            for (level, key_bytes) in candidates {
                 let prefix_hash = xxhash_rust::xxh3::xxh3_64(key_bytes);
                 let key = ring_key(prefix_hash, &mut key_buf);
 
                 let found = Cell::new(None);
-                if ring
-                    .find_healthy_url(key, |url| {
-                        found.set(healthy_at(url));
-                        found.get().is_some()
-                    })
-                    .is_none()
-                {
-                    continue;
-                }
-                let Some(&(idx, worker)) = found.get() else {
-                    continue;
+                ring.find_healthy_url(key, |url| {
+                    found.set(healthy_at(url));
+                    found.get().is_some()
+                });
+                let Some(idx) = found.get() else {
+                    break;
                 };
 
-                if self.load_ok(worker.load(), total_load, num_workers) {
+                let worker_load = workers[idx].load();
+                if worker_load <= self.config.balance_abs_threshold {
+                    return (Some(idx), Branch::RingHit, level);
+                }
+                let (total_load, num_workers) = get_pool_load();
+                if self.load_ok(worker_load, total_load, num_workers) {
                     return (Some(idx), Branch::RingHit, level);
                 }
                 if initial.is_none() {
@@ -208,12 +229,16 @@ impl PrefixHashPolicy {
             }
 
             if let Some((initial_idx, initial_level)) = initial {
-                let least_loaded = healthy_workers
+                let (total_load, num_workers) = get_pool_load();
+                let least_loaded = workers
                     .iter()
-                    .filter(|(_, w)| self.load_ok(w.load(), total_load, num_workers))
-                    .min_by_key(|(_, w)| w.load());
+                    .enumerate()
+                    .filter(|(_, w)| is_eligible(w))
+                    .map(|(idx, w)| (idx, w.load()))
+                    .filter(|&(_, load)| self.load_ok(load, total_load, num_workers))
+                    .min_by_key(|&(_, load)| load);
 
-                if let Some(&(idx, _)) = least_loaded {
+                if let Some((idx, _)) = least_loaded {
                     return (Some(idx), Branch::LoadBalanceWalk, 0);
                 }
 
@@ -221,11 +246,10 @@ impl PrefixHashPolicy {
             }
         }
 
-        (
-            Self::least_loaded_healthy(workers),
-            Branch::FallbackLeastLoad,
-            0,
-        )
+        match Self::least_loaded_healthy(workers) {
+            Some(idx) => (Some(idx), Branch::FallbackLeastLoad, 0),
+            None => (None, Branch::NoHealthyWorkers, 0),
+        }
     }
 
     fn select_worker_impl(
@@ -238,30 +262,30 @@ impl PrefixHashPolicy {
         }
 
         if let Some(key) = info.routing_key {
-            return self.find_worker_with_load_balance(workers, info, &[(0, key.as_bytes())]);
+            return self.find_worker_with_load_balance(workers, info, [(0, key.as_bytes())]);
         }
         match (info.tokens, info.request_text) {
             (Some(tokens), _) if !tokens.is_empty() => {
-                let candidates = self.token_boundary_prefixes(tokens);
-                if candidates.is_empty() {
+                let mut candidates = self.token_boundary_prefixes(tokens).peekable();
+                if candidates.peek().is_none() {
                     return self.find_worker_with_load_balance(
                         workers,
                         info,
-                        &[(0, self.fixed_depth_token_prefix(tokens))],
+                        [(0, self.fixed_depth_token_prefix(tokens))],
                     );
                 }
-                self.find_worker_with_load_balance(workers, info, &candidates)
+                self.find_worker_with_load_balance(workers, info, candidates)
             }
             (_, Some(text)) if !text.is_empty() => {
-                let candidates = self.text_boundary_prefixes(text);
-                if candidates.is_empty() {
+                let mut candidates = self.text_boundary_prefixes(text).peekable();
+                if candidates.peek().is_none() {
                     return self.find_worker_with_load_balance(
                         workers,
                         info,
-                        &[(0, self.fixed_depth_text_prefix(text))],
+                        [(0, self.fixed_depth_text_prefix(text))],
                     );
                 }
-                self.find_worker_with_load_balance(workers, info, &candidates)
+                self.find_worker_with_load_balance(workers, info, candidates)
             }
             _ => (Self::least_loaded_healthy(workers), Branch::NoRoutingKey, 0),
         }
@@ -306,3 +330,7 @@ impl LoadBalancingPolicy for PrefixHashPolicy {
 #[cfg(test)]
 #[path = "../../tests/unit/policies/prefix_hash/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/policies/prefix_hash/zero_alloc_and_consistency.rs"]
+mod zero_alloc_and_consistency;
