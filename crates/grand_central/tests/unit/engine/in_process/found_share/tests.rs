@@ -936,6 +936,30 @@ fn a_reporting_stall_inside_or_between_windows_resets_idle_and_warning_timers() 
             "30 s stall starting a fresh idle run after 1 s cadence must not cap at {s} s"
         );
     }
+
+    // Pin the documented 25 s consecutive-gap limit for single-group steady polling.
+    let (start, mut at_limit) = (Instant::now(), FoundShare::default());
+    let capped_25 = (0_u64..=4)
+        .any(|k| at_limit.read(0, 64, false, start + Duration::from_secs(25 * k)) == Some(0.5));
+    assert!(capped_25, "steady 25 s single-group cadence must still cap");
+
+    let (start, mut over_limit_idle, mut over_limit_low) =
+        (Instant::now(), FoundShare::default(), FoundShare::default());
+    let said = logged(|| {
+        for k in 0_u64..=6 {
+            let at = start + Duration::from_secs(30 * k);
+            assert_eq!(
+                over_limit_idle.read(0, 64, false, at),
+                None,
+                "steady 30 s single-group cadence exceeds 25 s gap limit and must not cap"
+            );
+            let _ = over_limit_low.read(16, 64, false, at);
+        }
+    });
+    assert!(
+        !said.contains(" WARN "),
+        "steady 30 s single-group cadence exceeds 25 s gap limit and must not warn: {said}"
+    );
 }
 
 #[test]

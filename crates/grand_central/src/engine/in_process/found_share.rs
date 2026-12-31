@@ -10,6 +10,7 @@ use tracing::warn;
 use super::{document::InForce, InProcess};
 
 const WINDOW: Duration = Duration::from_secs(5);
+// Consecutive publication gaps over 25 s count as stalls and reset the 30 s idle/warning timers.
 const MAX_POLL_GAP: Duration = Duration::from_secs(25);
 const LEAST_REPORTED: u64 = 16;
 const IDLE_FOR: Duration = Duration::from_secs(30);
