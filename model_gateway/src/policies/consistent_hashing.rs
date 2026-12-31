@@ -100,18 +100,24 @@ impl ConsistentHashingPolicy {
             }
         }
 
-        let healthy_indices: Vec<usize> = workers
-            .iter()
-            .enumerate()
-            .filter(|(_, worker)| eligible(worker))
-            .map(|(idx, _)| idx)
-            .collect();
-        if healthy_indices.is_empty() {
+        let healthy_count = workers.iter().filter(|worker| eligible(worker)).count();
+        if healthy_count == 0 {
             return None;
         }
 
-        let idx = (HashRing::hash_position(key) as usize) % healthy_indices.len();
-        Some(healthy_indices[idx])
+        let target = (HashRing::hash_position(key) as usize) % healthy_count;
+        let mut seen = 0usize;
+        let mut fallback = None;
+        for (idx, worker) in workers.iter().enumerate() {
+            if eligible(worker) {
+                if seen == target {
+                    return Some(idx);
+                }
+                fallback = Some(idx);
+                seen += 1;
+            }
+        }
+        fallback
     }
 
     /// Spills clockwise at `cap` or the worker's advertised `max_running_requests` if lower; if
@@ -142,31 +148,53 @@ impl ConsistentHashingPolicy {
             }
         }
 
-        let healthy_indices: Vec<usize> = workers
+        let healthy_count = workers
             .iter()
-            .enumerate()
-            .filter(|(_, worker)| Self::is_worker_eligible(worker, info.overload_lifted))
-            .map(|(idx, _)| idx)
-            .collect();
-        if healthy_indices.is_empty() {
+            .filter(|worker| Self::is_worker_eligible(worker, info.overload_lifted))
+            .count();
+        if healthy_count == 0 {
             return None;
         }
 
-        let start = (HashRing::hash_position(key) as usize) % healthy_indices.len();
-        let rotated = (0..healthy_indices.len())
-            .map(|off| healthy_indices[(start + off) % healthy_indices.len()]);
-        rotated
-            .clone()
-            .find(|&idx| workers[idx].load() < Self::worker_bounded_cap(&workers[idx], cap))
-            .or_else(|| {
-                rotated.min_by_key(|&idx| {
-                    let worker = &workers[idx];
-                    let at_capacity = worker
-                        .max_running_requests()
-                        .is_some_and(|limit| worker.load() >= usize::from(limit));
-                    (at_capacity, worker.load())
-                })
-            })
+        let start = (HashRing::hash_position(key) as usize) % healthy_count;
+        let mut seen = 0usize;
+        let mut head_admitted = None;
+        let mut head_best: Option<((bool, usize), usize)> = None;
+        let mut tail_best: Option<((bool, usize), usize)> = None;
+
+        for (idx, worker) in workers.iter().enumerate() {
+            if !Self::is_worker_eligible(worker, info.overload_lifted) {
+                continue;
+            }
+            let load = worker.load();
+            let max_running = worker.max_running_requests().map(usize::from);
+            let bounded_cap = max_running.map_or(cap, |limit| cap.min(limit));
+            if load < bounded_cap {
+                if seen >= start {
+                    return Some(idx);
+                }
+                head_admitted.get_or_insert(idx);
+            } else {
+                let rank = (max_running.is_some_and(|limit| load >= limit), load);
+                let best = if seen >= start {
+                    &mut tail_best
+                } else {
+                    &mut head_best
+                };
+                if best.is_none_or(|(best_rank, _)| rank < best_rank) {
+                    *best = Some((rank, idx));
+                }
+            }
+            seen += 1;
+        }
+
+        head_admitted.or_else(|| match (tail_best, head_best) {
+            (Some((tail_rank, _)), Some((head_rank, head_idx))) if head_rank < tail_rank => {
+                Some(head_idx)
+            }
+            (Some((_, idx)), _) | (None, Some((_, idx))) => Some(idx),
+            (None, None) => None,
+        })
     }
 
     /// Return `None` for no eligible workers. Cap at 1 if their mean load is below 1,
@@ -184,10 +212,32 @@ impl ConsistentHashingPolicy {
         Some(if total_load < n {
             1
         } else {
-            (total_load + 1)
+            total_load
+                .saturating_add(1)
                 .saturating_mul(5)
                 .div_ceil(n.saturating_mul(4))
         })
+    }
+
+    fn select_random_eligible(
+        workers: &[Arc<dyn Worker>],
+        overload_lifted: bool,
+    ) -> (Option<usize>, Branch) {
+        let mut rng = rand::rng();
+        let mut chosen = None;
+        let mut seen = 0usize;
+        for (idx, worker) in workers.iter().enumerate() {
+            if Self::is_worker_eligible(worker, overload_lifted) {
+                seen += 1;
+                if rng.random_range(0..seen) == 0 {
+                    chosen = Some(idx);
+                }
+            }
+        }
+        match chosen {
+            Some(idx) => (Some(idx), Branch::RandomFallback),
+            None => (None, Branch::NoHealthyWorkers),
+        }
     }
 
     /// Read the target once per pick. `None` means no target was extracted. `Some(None)`
@@ -257,23 +307,7 @@ impl ConsistentHashingPolicy {
             };
         }
 
-        let healthy_count = workers
-            .iter()
-            .filter(|w| super::is_pre_admitted() || w.is_healthy_and_eligible())
-            .count();
-        if healthy_count == 0 {
-            return (None, Branch::NoHealthyWorkers);
-        }
-
-        let random_healthy_idx = rand::rng().random_range(0..healthy_count);
-        let idx = workers
-            .iter()
-            .enumerate()
-            .filter(|(_, w)| super::is_pre_admitted() || w.is_healthy_and_eligible())
-            .nth(random_healthy_idx)
-            .map(|(i, _)| i);
-
-        (idx, Branch::RandomFallback)
+        Self::select_random_eligible(workers, false)
     }
 
     /// Follow [`Self::select_worker_impl`] priorities with bounded hashing. With no key,
@@ -326,23 +360,7 @@ impl ConsistentHashingPolicy {
             };
         }
 
-        let healthy_count = workers
-            .iter()
-            .filter(|w| Self::is_worker_eligible(w, info.overload_lifted))
-            .count();
-        if healthy_count == 0 {
-            return (None, Branch::NoHealthyWorkers);
-        }
-
-        let random_healthy_idx = rand::rng().random_range(0..healthy_count);
-        let idx = workers
-            .iter()
-            .enumerate()
-            .filter(|(_, w)| Self::is_worker_eligible(w, info.overload_lifted))
-            .nth(random_healthy_idx)
-            .map(|(i, _)| i);
-
-        (idx, Branch::RandomFallback)
+        Self::select_random_eligible(workers, info.overload_lifted)
     }
 }
 
@@ -1163,3 +1181,7 @@ mod tests {
         assert_eq!(policy.select_worker(&workers, &info), None);
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/policies/consistent_hashing/load_overflow_fallback.rs"]
+mod load_overflow_fallback;
