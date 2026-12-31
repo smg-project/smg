@@ -402,28 +402,48 @@ const fn classify_overflow_routing(code: u8, published_ready: Option<bool>) -> O
 }
 
 const OVERFLOW_LOAD_WATCH_NONE: u64 = 0;
-/// Bit 0 marks any watched threshold `>= 64` (thresholds are always `>= 1`, so bits `1..=63`
-/// directly encode thresholds `1..=63`).
-const OVERFLOW_LOAD_WATCH_HIGH: u64 = 1;
+/// Bit 0 marks any watched threshold below `anchor - 30`; high 32 bits hold `anchor` (the max
+/// watched threshold `>= 1`) and bits `1..=31` mark exact thresholds `anchor - (bit - 1)`.
+const OVERFLOW_LOAD_WATCH_FALLBACK: u64 = 1;
+const OVERFLOW_LOAD_WATCH_WINDOW: u32 = 31;
 
-#[inline]
-pub(crate) const fn overflow_load_watch_bit(threshold: u32) -> u64 {
-    if threshold == 0 {
-        0
-    } else if threshold < 64 {
-        1u64 << threshold
-    } else {
-        OVERFLOW_LOAD_WATCH_HIGH
+pub(crate) fn encode_overflow_load_watch(thresholds: &[u32]) -> u64 {
+    let mut anchor = 0u32;
+    for &t in thresholds {
+        if t > anchor {
+            anchor = t;
+        }
     }
+    if anchor == 0 {
+        return OVERFLOW_LOAD_WATCH_NONE;
+    }
+    let mut low = 0u64;
+    for &t in thresholds {
+        if t == 0 {
+            continue;
+        }
+        let delta = anchor - t;
+        if delta < OVERFLOW_LOAD_WATCH_WINDOW {
+            low |= 1u64 << (1 + delta);
+        } else {
+            low |= OVERFLOW_LOAD_WATCH_FALLBACK;
+        }
+    }
+    (u64::from(anchor) << 32) | low
 }
 
 #[inline(always)]
-const fn overflow_load_mask_crossed(mask: u64, before: usize, after: usize) -> bool {
+const fn overflow_load_mask_crossed(watch: u64, before: usize, after: usize) -> bool {
     let step = if before > after { before } else { after };
-    if step < 64 {
-        (mask >> step) & 1 != 0
+    let anchor = (watch >> 32) as usize;
+    if step > anchor {
+        return false;
+    }
+    let delta = anchor - step;
+    if delta < OVERFLOW_LOAD_WATCH_WINDOW as usize {
+        ((watch >> (1 + delta)) & 1) != 0
     } else {
-        mask & OVERFLOW_LOAD_WATCH_HIGH != 0
+        (watch & OVERFLOW_LOAD_WATCH_FALLBACK) != 0
     }
 }
 
@@ -1135,9 +1155,11 @@ pub struct WorkerRuntime {
     consecutive_successes: AtomicUsize,
     total_pending_probes: AtomicUsize,
     load_counter: AtomicUsize,
-    /// Packed boundary thresholds for prefill overflow load watchers: `u64::MAX` = none,
-    /// `0` = >2 distinct thresholds, otherwise `(b << 32) | a` for 1–2 distinct nonzero `u32`
-    /// thresholds. Kept adjacent to `load_counter` on the same cache line.
+    /// Anchored boundary mask for prefill overflow load watchers (encoded by
+    /// [`encode_overflow_load_watch`]): `0` = none; otherwise high 32 bits hold the max watched
+    /// threshold (`anchor >= 1`), bits `1..=31` mark exact thresholds `anchor - (bit - 1)`, and
+    /// bit `0` marks any watched threshold below `anchor - 30`. Kept adjacent to `load_counter` on
+    /// the same cache line.
     overflow_load_watch: AtomicU64,
     load_key: LoadKey,
     load_timeline_enabled: AtomicBool,
@@ -2225,11 +2247,42 @@ impl WorkerRuntime {
     }
 
     fn store_overflow_load_watch(watch: &AtomicU64, watchers: &[OverflowLoadWatcher]) {
-        let mut combined = OVERFLOW_LOAD_WATCH_NONE;
+        let mut max_anchor = 0u32;
         for entry in watchers {
-            combined |= entry.mask;
+            let anchor = (entry.mask >> 32) as u32;
+            if anchor > max_anchor {
+                max_anchor = anchor;
+            }
         }
-        watch.store(combined, Ordering::SeqCst);
+        if max_anchor == 0 {
+            watch.store(OVERFLOW_LOAD_WATCH_NONE, Ordering::SeqCst);
+            return;
+        }
+        let mut low = 0u64;
+        for entry in watchers {
+            if entry.mask == OVERFLOW_LOAD_WATCH_NONE {
+                continue;
+            }
+            let anchor = (entry.mask >> 32) as u32;
+            let entry_low = entry.mask & u64::from(u32::MAX);
+            let window = entry_low & !OVERFLOW_LOAD_WATCH_FALLBACK;
+            let shift = max_anchor - anchor;
+            if entry_low & OVERFLOW_LOAD_WATCH_FALLBACK != 0 {
+                low |= OVERFLOW_LOAD_WATCH_FALLBACK;
+            }
+            if shift >= OVERFLOW_LOAD_WATCH_WINDOW {
+                if window != 0 {
+                    low |= OVERFLOW_LOAD_WATCH_FALLBACK;
+                }
+            } else {
+                let shifted = window << shift;
+                low |= shifted & u64::from(u32::MAX);
+                if (shifted >> 32) != 0 {
+                    low |= OVERFLOW_LOAD_WATCH_FALLBACK;
+                }
+            }
+        }
+        watch.store((u64::from(max_anchor) << 32) | low, Ordering::SeqCst);
     }
 
     #[inline(always)]

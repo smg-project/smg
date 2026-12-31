@@ -17,7 +17,7 @@ use crate::{
     identity::basic::{BasicWorker, Worker},
     labels::spec_supports_local_overflow,
     load::state::{LoadCursor, LoadSnapshot},
-    runtime::{overflow_load_watch_bit, OverflowRouting, WorkerRuntime},
+    runtime::{encode_overflow_load_watch, OverflowRouting, WorkerRuntime},
 };
 
 const MAX_TRACKED_WORKERS: usize = (1 << 16) - 1;
@@ -591,6 +591,51 @@ fn clip_coverage_from(template: &PoolOverflowSnapshot, start_seq: u64) -> Rolled
     }
 }
 
+fn normalized_intervals(
+    snap: &PoolOverflowSnapshot,
+) -> ([(u64, u64); 1 + MAX_EXTRA_COVERAGE_INTERVALS], usize) {
+    let primary = (
+        snap.source_sequence,
+        snap.verified_sequence.load(Ordering::Acquire),
+    );
+    let coverage = snap.coverage.load();
+    let mut raw = [(0u64, 0u64); 1 + MAX_EXTRA_COVERAGE_INTERVALS];
+    let mut raw_len = 0usize;
+    raw[raw_len] = primary;
+    raw_len += 1;
+    for &iv in &coverage.extra_intervals {
+        if raw_len < raw.len() {
+            raw[raw_len] = iv;
+            raw_len += 1;
+        }
+    }
+    raw[..raw_len].sort_unstable();
+    let mut merged = [(0u64, 0u64); 1 + MAX_EXTRA_COVERAGE_INTERVALS];
+    let mut merged_len = 0usize;
+    for &(s, e) in &raw[..raw_len] {
+        if merged_len > 0 && s <= merged[merged_len - 1].1.saturating_add(1) {
+            merged[merged_len - 1].1 = merged[merged_len - 1].1.max(e);
+        } else {
+            merged[merged_len] = (s, e);
+            merged_len += 1;
+        }
+    }
+    (merged, merged_len)
+}
+
+fn intervals_subsume(sup: &[(u64, u64)], sub: &[(u64, u64)]) -> bool {
+    let mut i = 0usize;
+    for &(bs, be) in sub {
+        while i < sup.len() && sup[i].1 < bs {
+            i += 1;
+        }
+        if i >= sup.len() || sup[i].0 > bs || sup[i].1 < be {
+            return false;
+        }
+    }
+    true
+}
+
 fn carry_live_sources(
     template: &PoolOverflowSnapshot,
     rolled: &RolledCoverage,
@@ -822,10 +867,20 @@ impl PoolOverflowSnapshot {
             return false;
         }
         let self_ver = self.verified_sequence.load(Ordering::Acquire);
-        let other_ver = other.verified_sequence.load(Ordering::Acquire);
-        other.source_sequence >= self.source_sequence
-            && other_ver <= self_ver
-            && other.latest_sequence() <= self_ver
+        let self_max = self_ver.max(self.latest_sequence());
+        let other_max = other
+            .verified_sequence
+            .load(Ordering::Acquire)
+            .max(other.latest_sequence());
+        if other.source_sequence >= self.source_sequence && other_max <= self_ver {
+            return true;
+        }
+        if other_max > self_max {
+            return false;
+        }
+        let (sup, sup_len) = normalized_intervals(self);
+        let (sub, sub_len) = normalized_intervals(other);
+        intervals_subsume(&sup[..sup_len], &sub[..sub_len])
     }
 
     #[cfg(test)]
@@ -1354,13 +1409,18 @@ impl PoolOverflowInner {
         let Some(existing) = cached else {
             return FastLookup::NeedBuild;
         };
+        let existing_live = !existing.retired.load(Ordering::Acquire);
         let mut full_match: Option<(Arc<PoolOverflowSnapshot>, bool)> = None;
-        match existing.match_covered(loads) {
-            CoverMatch::Matched => {
-                return FastLookup::Done(SnapshotLookup::Matched(Arc::clone(existing)));
+        if existing_live {
+            match existing.match_covered(loads) {
+                CoverMatch::Matched if !existing.retired.load(Ordering::Acquire) => {
+                    return FastLookup::Done(SnapshotLookup::Matched(Arc::clone(existing)));
+                }
+                CoverMatch::SourceCapReached if !existing.retired.load(Ordering::Acquire) => {
+                    full_match = Some((Arc::clone(existing), true));
+                }
+                CoverMatch::Matched | CoverMatch::SourceCapReached | CoverMatch::NotCovered => {}
             }
-            CoverMatch::SourceCapReached => full_match = Some((Arc::clone(existing), true)),
-            CoverMatch::NotCovered => {}
         }
         match self.find_retained(loads) {
             RetainedLookup::Matched(ret) => return FastLookup::Done(SnapshotLookup::Matched(ret)),
@@ -1377,32 +1437,66 @@ impl PoolOverflowInner {
                 start: seq,
             };
         }
+        if !existing_live || existing.retired.load(Ordering::Acquire) {
+            return if stream != 0
+                && existing.source_stream == stream
+                && seq <= existing.latest_sequence()
+            {
+                FastLookup::Done(SnapshotLookup::Retired)
+            } else {
+                FastLookup::NeedBuild
+            };
+        }
+        let fallback_retained = || match self.find_retained(loads) {
+            RetainedLookup::Matched(ret) => FastLookup::Done(SnapshotLookup::Matched(ret)),
+            RetainedLookup::SourceCapReached(ret) => FastLookup::RolloverCovered {
+                template: ret,
+                replace_current: false,
+                start: seq,
+            },
+            RetainedLookup::NotFound => FastLookup::NeedBuild,
+        };
         match self.try_skip_unrelated(existing, loads) {
             SkipUnrelated::Covered => {
-                return FastLookup::Done(SnapshotLookup::Matched(Arc::clone(existing)));
+                return if existing.retired.load(Ordering::Acquire) {
+                    fallback_retained()
+                } else {
+                    FastLookup::Done(SnapshotLookup::Matched(Arc::clone(existing)))
+                };
             }
             SkipUnrelated::CoveredCapReached { start } => {
-                return FastLookup::RolloverCovered {
-                    template: Arc::clone(existing),
-                    replace_current: true,
-                    start,
+                return if existing.retired.load(Ordering::Acquire) {
+                    fallback_retained()
+                } else {
+                    FastLookup::RolloverCovered {
+                        template: Arc::clone(existing),
+                        replace_current: true,
+                        start,
+                    }
                 };
             }
             SkipUnrelated::UnchangedFull => {
-                return FastLookup::RolloverUnchanged(Arc::clone(existing));
+                return if existing.retired.load(Ordering::Acquire) {
+                    fallback_retained()
+                } else {
+                    FastLookup::RolloverUnchanged(Arc::clone(existing))
+                };
             }
             SkipUnrelated::Changed => {}
         }
         if stream != 0 && existing.source_stream == stream && seq < existing.latest_sequence() {
             return match existing.match_covered(loads) {
-                CoverMatch::Matched => {
+                CoverMatch::Matched if !existing.retired.load(Ordering::Acquire) => {
                     FastLookup::Done(SnapshotLookup::Matched(Arc::clone(existing)))
                 }
-                CoverMatch::SourceCapReached => FastLookup::RolloverCovered {
-                    template: Arc::clone(existing),
-                    replace_current: true,
-                    start: seq,
-                },
+                CoverMatch::SourceCapReached if !existing.retired.load(Ordering::Acquire) => {
+                    FastLookup::RolloverCovered {
+                        template: Arc::clone(existing),
+                        replace_current: true,
+                        start: seq,
+                    }
+                }
+                CoverMatch::Matched | CoverMatch::SourceCapReached => fallback_retained(),
                 CoverMatch::NotCovered => FastLookup::Done(SnapshotLookup::Retired),
             };
         }
@@ -1444,14 +1538,19 @@ impl PoolOverflowInner {
         let Some(rt) = self.roster.runtimes.get(idx) else {
             return;
         };
-        let mut mask = 0u64;
+        let mut thresholds = [0u32; 2 + MAX_RETAINED_SNAPSHOTS];
+        let mut len = 0usize;
         for k in std::iter::once(cur_k).chain(extra_k).chain(
             retained
                 .iter()
                 .filter_map(|s| s.state.worker_param.get(idx).copied()),
         ) {
-            mask |= overflow_load_watch_bit(k);
+            if k != 0 && len < thresholds.len() {
+                thresholds[len] = k;
+                len += 1;
+            }
         }
+        let mask = encode_overflow_load_watch(&thresholds[..len]);
         if self.attached_load_thresholds[idx].load(Ordering::Relaxed) == mask {
             return;
         }
@@ -1523,18 +1622,57 @@ impl PoolOverflowInner {
         let mut keep = vec![false; candidates.len()];
         let mut kept = usize::from(front.is_some());
         // 1. Newest-first essential live views: active external readers or views adding at least
-        // one uncovered live source (so redundant clips sharing one copied report cannot crowd out
-        // views covering distinct live generations).
+        // one uncovered live source (preferring a same-state coverage superset over a narrower
+        // clip without external readers when the superset covers at least the same live sources).
         for (i, snap) in candidates.iter().enumerate() {
             if kept >= MAX_RETAINED_SNAPSHOTS {
                 break;
             }
-            let adds_live_source = live_sources[i].iter().any(|p| !covered_sources.contains(p));
-            if has_external_reader(snap) || adds_live_source {
+            if keep[i] {
+                continue;
+            }
+            if has_external_reader(snap) {
                 keep[i] = true;
                 kept += 1;
                 add_sources(&live_sources[i], &mut covered_sources);
+                continue;
             }
+            if !live_sources[i].iter().any(|p| !covered_sources.contains(p)) {
+                continue;
+            }
+            let mut chosen = i;
+            let mut chosen_new = live_sources[chosen]
+                .iter()
+                .filter(|p| !covered_sources.contains(p))
+                .count();
+            for j in 0..candidates.len() {
+                if keep[j] || j == chosen {
+                    continue;
+                }
+                if !candidates[j].subsumes_coverage(candidates[chosen]) {
+                    continue;
+                }
+                if !live_sources[chosen]
+                    .iter()
+                    .all(|p| covered_sources.contains(p) || live_sources[j].contains(p))
+                {
+                    continue;
+                }
+                let j_new = live_sources[j]
+                    .iter()
+                    .filter(|p| !covered_sources.contains(p))
+                    .count();
+                let strictly_wider = !candidates[chosen].subsumes_coverage(candidates[j]);
+                let upgrades_reader =
+                    !has_external_reader(candidates[chosen]) && has_external_reader(candidates[j]);
+                if strictly_wider || j_new > chosen_new || upgrades_reader {
+                    chosen = j;
+                    chosen_new = j_new;
+                }
+            }
+            keep[chosen] = true;
+            kept += 1;
+            add_sources(&live_sources[chosen], &mut covered_sources);
         }
         // 2. Spare slots preserve maximal non-subsumed verified spans.
         for (i, snap) in candidates.iter().enumerate() {
@@ -2213,17 +2351,23 @@ impl PoolOverflowIndex {
     /// arrives from the load monitor.
     pub fn sync_loads(&self, loads: &Arc<LoadSnapshot>) {
         self.inner.roster.run_deferred_refreshes();
-        let rollover_hint = {
+        let (template, rollover_hint) = {
             let cached = self.inner.snapshot.load_full();
             match self.inner.lookup_existing(cached.as_ref(), loads) {
                 FastLookup::Done(_) => return,
                 FastLookup::RolloverCovered {
                     template, start, ..
-                } => Some((Arc::as_ptr(&template), start)),
-                FastLookup::RolloverUnchanged(_) | FastLookup::NeedBuild => None,
+                } => {
+                    let ptr = Arc::as_ptr(&template);
+                    (Some(template), Some((ptr, start)))
+                }
+                FastLookup::RolloverUnchanged(_) | FastLookup::NeedBuild => (None, None),
             }
         };
         let _guard = self.inner.update_lock.lock();
+        // Keep `template` alive until `update_lock` is held so its address cannot be reused, then
+        // drop before `apply_under_lock` inspects `Arc::strong_count`.
+        drop(template);
         let _ = self.inner.apply_under_lock(None, loads, rollover_hint);
     }
 
@@ -2240,7 +2384,7 @@ impl PoolOverflowIndex {
         let Some(current) = self.inner.snapshot.load_full() else {
             return true;
         };
-        if current.covers_handle(loads) {
+        if !current.retired.load(Ordering::Acquire) && current.covers_handle(loads) {
             return true;
         }
         if self
@@ -4580,8 +4724,8 @@ mod tests {
         p0.decrement_load();
         assert_eq!(overflow_load_slow_calls_for_test(), 3);
 
-        // Threshold >= 64 uses `OVERFLOW_LOAD_WATCH_HIGH`: loads below 64 stay off the slow path
-        // and crossing 69->70 updates pressure accurately.
+        // Anchored 31-bit window handles arbitrary thresholds (e.g. 70): every non-crossing step
+        // 0->69 stays at 0 slow calls, only 69->70 crosses, and steps above 70 stay at 0 too.
         let p_hi = make_worker("grpc://ov-bitmask-p1:39987", WorkerType::Prefill);
         registry.register(Arc::clone(&p_hi)).unwrap();
         let hi_workers = vec![Arc::clone(&p_hi)];
@@ -4597,7 +4741,7 @@ mod tests {
         let g_hi = publish_worker_load(&state, &p_hi, load_resp(100, 0, 0));
         let hi_snap = hi_index.snapshot_for(&hi_workers, Some(&g_hi)).unwrap();
         reset_overflow_load_slow_calls_for_test();
-        for _ in 0..63 {
+        for _ in 0..69 {
             p_hi.increment_load();
         }
         assert_eq!(overflow_load_slow_calls_for_test(), 0);
@@ -4605,12 +4749,373 @@ mod tests {
             hi_snap.is_pressured(OverflowScope::All, &[], &[], PrefillVerdicts::None),
             Some(false)
         );
-        for _ in 63..70 {
-            p_hi.increment_load();
-        }
+        p_hi.increment_load();
+        assert_eq!(overflow_load_slow_calls_for_test(), 1);
         assert_eq!(
             hi_snap.is_pressured(OverflowScope::All, &[], &[], PrefillVerdicts::None),
             Some(true)
         );
+        p_hi.increment_load();
+        p_hi.increment_load();
+        p_hi.decrement_load();
+        p_hi.decrement_load();
+        assert_eq!(overflow_load_slow_calls_for_test(), 1);
+
+        // Two watchers with far-apart anchors (4 and 128) on the same worker: the upper window
+        // [98..=128] stays exact while the lower threshold still fires via fallback.
+        let p_dual = make_worker("grpc://ov-bitmask-p2:39988", WorkerType::Prefill);
+        registry.register(Arc::clone(&p_dual)).unwrap();
+        let dual_workers = vec![Arc::clone(&p_dual)];
+        let lo_idx = PoolOverflowIndex::new(
+            &dual_workers,
+            OverflowSideRule::Prefill {
+                load_threshold: 4,
+                target_ceiling_permille: 650,
+            },
+            &[],
+        )
+        .unwrap();
+        let hi_idx = PoolOverflowIndex::new(
+            &dual_workers,
+            OverflowSideRule::Prefill {
+                load_threshold: 128,
+                target_ceiling_permille: 650,
+            },
+            &[],
+        )
+        .unwrap();
+        let g_dual = publish_worker_load(&state, &p_dual, load_resp(100, 0, 0));
+        let lo_snap = lo_idx.snapshot_for(&dual_workers, Some(&g_dual)).unwrap();
+        let hi_snap2 = hi_idx.snapshot_for(&dual_workers, Some(&g_dual)).unwrap();
+        for _ in 0..4 {
+            p_dual.increment_load();
+        }
+        assert_eq!(
+            lo_snap.is_pressured(OverflowScope::All, &[], &[], PrefillVerdicts::None),
+            Some(true)
+        );
+        assert_eq!(
+            hi_snap2.is_pressured(OverflowScope::All, &[], &[], PrefillVerdicts::None),
+            Some(false)
+        );
+        for _ in 4..98 {
+            p_dual.increment_load();
+        }
+        reset_overflow_load_slow_calls_for_test();
+        for _ in 98..127 {
+            p_dual.increment_load();
+        }
+        assert_eq!(overflow_load_slow_calls_for_test(), 0);
+        p_dual.increment_load();
+        assert_eq!(overflow_load_slow_calls_for_test(), 1);
+        assert_eq!(
+            hi_snap2.is_pressured(OverflowScope::All, &[], &[], PrefillVerdicts::None),
+            Some(true)
+        );
+        p_dual.increment_load();
+        assert_eq!(overflow_load_slow_calls_for_test(), 1);
+    }
+
+    #[test]
+    fn disjoint_extra_interval_clips_do_not_evict_wider_original_view() {
+        let registry = Arc::new(WorkerRegistry::<RoutingSnapshot>::new());
+        let decodes: Vec<Arc<dyn Worker>> = (0..33)
+            .map(|i| {
+                make_worker(
+                    &format!("grpc://ov-disjoint-d{i}:{}", 40000 + i),
+                    WorkerType::Decode,
+                )
+            })
+            .collect();
+        let unrelated = make_worker("grpc://ov-disjoint-p0:40040", WorkerType::Prefill);
+        for w in &decodes {
+            registry.register(Arc::clone(w)).unwrap();
+        }
+        registry.register(Arc::clone(&unrelated)).unwrap();
+
+        let state = LoadState::new(Arc::clone(&registry));
+        let mut g1 = state.snapshot();
+        for w in &decodes {
+            g1 = publish_worker_load(&state, w, load_resp(800, 1, 0));
+        }
+        let mut gens = vec![g1];
+        // G2..=G29 (indices 1..=28): unrelated updates; G30 (29): decode KV 100; G31 (30): revert 800.
+        for step in 1..29 {
+            gens.push(publish_worker_load(
+                &state,
+                &unrelated,
+                load_resp(100 + step as u16, 0, 0),
+            ));
+        }
+        gens.push(publish_worker_load(
+            &state,
+            &decodes[0],
+            load_resp(100, 0, 0),
+        ));
+        gens.push(publish_worker_load(
+            &state,
+            &decodes[0],
+            load_resp(800, 1, 0),
+        ));
+
+        let index = PoolOverflowIndex::new(
+            &decodes,
+            OverflowSideRule::Decode {
+                surge_kv_threshold_permille: 680,
+                target_ceiling_permille: 450,
+            },
+            &[],
+        )
+        .unwrap();
+
+        // Index 15 odd generations G1..=G29 (indices 0, 2, ..., 28) plus reverted G31 (index 30),
+        // giving `original` primary [1..=29] + extra interval [(31, 31)] and 16 full sources.
+        let original = index.snapshot_for(&decodes, Some(&gens[0])).unwrap();
+        for idx in (2..=28).step_by(2) {
+            assert!(Arc::ptr_eq(
+                &index.snapshot_for(&decodes, Some(&gens[idx])).unwrap(),
+                &original
+            ));
+        }
+        assert!(Arc::ptr_eq(
+            &index.snapshot_for(&decodes, Some(&gens[30])).unwrap(),
+            &original
+        ));
+        assert_eq!(original.coverage.load().sources.len(), MAX_COVERED_SOURCES);
+
+        // Roll over even generations G28..=G14 descending (indices 27, 25, ..., 13), each carrying
+        // the disjoint extra interval [(31, 31)].
+        for idx in (13..=27).rev().step_by(2) {
+            let snap = index
+                .snapshot_for(&decodes, Some(&gens[idx]))
+                .expect("covered even generation must roll over");
+            assert!(Arc::ptr_eq(&snap.state, &original.state));
+        }
+        drop(original);
+
+        // Retain only G12 (index 11, covered only by `original`) and G27 (index 26), then sync G32.
+        let g12 = Arc::clone(&gens[11]);
+        let g27 = Arc::clone(&gens[26]);
+        drop(gens);
+        let g32 = publish_worker_load(&state, &decodes[0], load_resp(100, 0, 0));
+        index.sync_loads(&g32);
+
+        let s12 = match index.snapshot_for_status(&decodes, Some(&g12)) {
+            SnapshotLookup::Matched(snap) => snap,
+            other => {
+                panic!("wider original view with extra interval must cover G12, got {other:?}")
+            }
+        };
+        assert_eq!(
+            s12.pressure_status(OverflowScope::All, &[], &[], PrefillVerdicts::None),
+            PressureStatus::Pressured(true)
+        );
+        let s27 = match index.snapshot_for_status(&decodes, Some(&g27)) {
+            SnapshotLookup::Matched(snap) => snap,
+            other => panic!("G27 must also remain matched, got {other:?}"),
+        };
+        assert_eq!(
+            s27.pressure_status(OverflowScope::All, &[], &[], PrefillVerdicts::None),
+            PressureStatus::Pressured(true)
+        );
+        drop((g12, g27, g32, s12, s27));
+    }
+
+    #[test]
+    fn select_retained_prefers_same_state_superset_over_narrower_clip() {
+        let registry = Arc::new(WorkerRegistry::<RoutingSnapshot>::new());
+        let decodes: Vec<Arc<dyn Worker>> = (0..33)
+            .map(|i| {
+                make_worker(
+                    &format!("grpc://ov-superset-d{i}:{}", 40050 + i),
+                    WorkerType::Decode,
+                )
+            })
+            .collect();
+        let unrelated = make_worker("grpc://ov-superset-p0:40090", WorkerType::Prefill);
+        for w in &decodes {
+            registry.register(Arc::clone(w)).unwrap();
+        }
+        registry.register(Arc::clone(&unrelated)).unwrap();
+
+        let state = LoadState::new(Arc::clone(&registry));
+        let mut base = state.snapshot();
+        for w in &decodes {
+            base = publish_worker_load(&state, w, load_resp(800, 1, 0));
+        }
+        let index = PoolOverflowIndex::new(
+            &decodes,
+            OverflowSideRule::Decode {
+                surge_kv_threshold_permille: 680,
+                target_ceiling_permille: 450,
+            },
+            &[],
+        )
+        .unwrap();
+
+        // Create 7 older distinct live views (G1..G7).
+        let mut older_live = Vec::new();
+        for step in 0..7u16 {
+            let g = publish_worker_load(&state, &decodes[0], load_resp(100 + step * 10, 0, 0));
+            assert!(index.snapshot_for(&decodes, Some(&g)).is_some());
+            older_live.push(g);
+        }
+
+        // Fill one surging view across G8..=G22 (15 sources) plus G26 (16th source), skipping
+        // G23..G25.
+        let mut span = vec![publish_worker_load(
+            &state,
+            &decodes[0],
+            load_resp(800, 1, 0),
+        )];
+        for step in 1..19 {
+            span.push(publish_worker_load(
+                &state,
+                &unrelated,
+                load_resp(100 + step as u16, 0, 0),
+            ));
+        }
+        let wide_view = index.snapshot_for(&decodes, Some(&span[0])).unwrap();
+        for g in span.iter().take(MAX_COVERED_SOURCES - 1).skip(1) {
+            assert!(Arc::ptr_eq(
+                &index.snapshot_for(&decodes, Some(g)).unwrap(),
+                &wide_view
+            ));
+        }
+        // Index G26 (`span[18]`) as the 16th source.
+        assert!(Arc::ptr_eq(
+            &index.snapshot_for(&decodes, Some(&span[18])).unwrap(),
+            &wide_view
+        ));
+        assert_eq!(wide_view.coverage.load().sources.len(), MAX_COVERED_SOURCES);
+
+        // Look up G24 (`span[16]`) at the source cap -> creates narrower current clip [G24..=G26]
+        // carrying live G26.
+        let clip_view = index.snapshot_for(&decodes, Some(&span[16])).unwrap();
+        assert!(!Arc::ptr_eq(&clip_view, &wide_view));
+        assert!(Arc::ptr_eq(&clip_view.state, &wide_view.state));
+        drop((wide_view, clip_view));
+
+        // Release all reports from the span except unrecorded G23 (`span[15]`) and shared G26
+        // (`span[18]`), then synchronize a pool-changing G27.
+        let g23 = Arc::clone(&span[15]);
+        let g26 = Arc::clone(&span[18]);
+        drop(span);
+        let g27 = publish_worker_load(&state, &decodes[0], load_resp(100, 0, 0));
+        index.sync_loads(&g27);
+
+        // `wide_view` must beat the narrower clip for G26's slot so G23 remains matched, while
+        // all 7 older live views survive as well.
+        let s23 = match index.snapshot_for_status(&decodes, Some(&g23)) {
+            SnapshotLookup::Matched(snap) => snap,
+            other => panic!("superset view must survive to cover unrecorded G23, got {other:?}"),
+        };
+        assert_eq!(
+            s23.pressure_status(OverflowScope::All, &[], &[], PrefillVerdicts::None),
+            PressureStatus::Pressured(true)
+        );
+        for (i, g) in older_live.iter().enumerate() {
+            assert!(
+                matches!(
+                    index.snapshot_for_status(&decodes, Some(g)),
+                    SnapshotLookup::Matched(_)
+                ),
+                "older live view {i} must survive"
+            );
+        }
+        drop((base, older_live, g23, g26, g27, s23));
+    }
+
+    #[test]
+    fn retired_current_clip_falls_through_to_live_retained_view_during_publish() {
+        struct Case {
+            workers: Vec<Arc<dyn Worker>>,
+            index: PoolOverflowIndex,
+            g17: Arc<LoadSnapshot>,
+            wide_view: Arc<PoolOverflowSnapshot>,
+        }
+        std::thread_local! {
+            static CASE: std::cell::RefCell<Option<Case>> = const { std::cell::RefCell::new(None) };
+            static RAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        let registry = Arc::new(WorkerRegistry::<RoutingSnapshot>::new());
+        let decodes: Vec<Arc<dyn Worker>> = (0..33)
+            .map(|i| {
+                make_worker(
+                    &format!("grpc://ov-retcur-d{i}:{}", 40100 + i),
+                    WorkerType::Decode,
+                )
+            })
+            .collect();
+        let unrelated = make_worker("grpc://ov-retcur-p0:40140", WorkerType::Prefill);
+        for w in &decodes {
+            registry.register(Arc::clone(w)).unwrap();
+        }
+        registry.register(Arc::clone(&unrelated)).unwrap();
+
+        let state = LoadState::new(Arc::clone(&registry));
+        let mut g1 = state.snapshot();
+        for w in &decodes {
+            g1 = publish_worker_load(&state, w, load_resp(800, 1, 0));
+        }
+        let index = PoolOverflowIndex::new(
+            &decodes,
+            OverflowSideRule::Decode {
+                surge_kv_threshold_permille: 680,
+                target_ceiling_permille: 450,
+            },
+            &[],
+        )
+        .unwrap();
+        let wide_view = index.snapshot_for(&decodes, Some(&g1)).unwrap();
+        let mut pinned = vec![g1];
+        for step in 1..MAX_COVERED_SOURCES {
+            let g = publish_worker_load(&state, &unrelated, load_resp(100 + step as u16, 0, 0));
+            assert!(Arc::ptr_eq(
+                &index.snapshot_for(&decodes, Some(&g)).unwrap(),
+                &wide_view
+            ));
+            pinned.push(g);
+        }
+        let g17 = publish_worker_load(&state, &unrelated, load_resp(200, 0, 0));
+        let g18 = publish_worker_load(&state, &unrelated, load_resp(201, 0, 0));
+        let clip_17_18 = index.snapshot_for(&decodes, Some(&g18)).unwrap();
+        assert!(!Arc::ptr_eq(&clip_17_18, &wide_view));
+        let g19 = publish_worker_load(&state, &decodes[0], load_resp(100, 0, 0));
+        drop((g18, clip_17_18));
+
+        CASE.set(Some(Case {
+            workers: decodes.clone(),
+            index: PoolOverflowIndex {
+                inner: Arc::clone(&index.inner),
+            },
+            g17: Arc::clone(&g17),
+            wide_view: Arc::clone(&wide_view),
+        }));
+        PUBLISH_SWAP_HOOK.set(Some(|| {
+            let Some(case) = CASE.take() else { return };
+            // `publish_next` has already retired the subsumed old current clip [17..=18] while
+            // `self.snapshot` still points to it; lookup of G17 must skip it and return the live
+            // retained `wide_view` [1..=18] with `Pressured(true)`.
+            let matched = match case
+                .index
+                .snapshot_for_status(&case.workers, Some(&case.g17))
+            {
+                SnapshotLookup::Matched(snap) => snap,
+                other => {
+                    panic!("G17 lookup during publish must hit live retained view, got {other:?}")
+                }
+            };
+            assert!(Arc::ptr_eq(&matched, &case.wide_view));
+            assert_eq!(
+                matched.pressure_status(OverflowScope::All, &[], &[], PrefillVerdicts::None),
+                PressureStatus::Pressured(true)
+            );
+            RAN.set(true);
+        }));
+        index.sync_loads(&g19);
+        PUBLISH_SWAP_HOOK.set(None);
+        assert!(RAN.get(), "publish swap hook must run");
+        drop((pinned, g17, g19, wide_view));
     }
 }
