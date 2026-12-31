@@ -454,6 +454,8 @@ impl<H: TreeHost> LentTrees<H> {
                 let (p, e) = self.sized_by(m);
                 (e.kind == IndexKind::Tree).then_some((p, e.max_size, e.ttl_seconds(), e.sweep_s))
             };
+            // In a store the empty id sizes and the unnamed key does not, the unnamed key's tree
+            // was lent to `""`: it goes out as `""`, which `dated_text_tree` takes back there.
             let star = tree("").filter(|n| tree(unnamed).as_ref() != Some(n));
             let snap = |s: &SizedTrees| {
                 let key = (s.page, s.max_size, s.ttl_s, s.sweep_s);
@@ -461,15 +463,24 @@ impl<H: TreeHost> LentTrees<H> {
             };
             stores.iter().map(snap).collect()
         };
-        let mut out = 0;
+        let (mut out, mut drained) = (0, Vec::new());
         for (as_empty, trees) in stores {
             for (model, tree) in trees.string_trees_by_model() {
                 let key = if as_empty && model == unnamed {
-                    ""
+                    String::new()
                 } else {
-                    &model
+                    model
                 };
-                out += tree.take_ends(|h, w| each(key, h, w));
+                let mut ends = Vec::new();
+                out += tree.take_ends(|h, w| ends.push((h, Arc::clone(w))));
+                if !ends.is_empty() {
+                    drained.push((key, ends));
+                }
+            }
+        }
+        for (key, ends) in &drained {
+            for (h, w) in ends {
+                each(key, *h, w);
             }
         }
         out

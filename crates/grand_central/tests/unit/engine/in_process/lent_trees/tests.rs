@@ -1109,6 +1109,84 @@ fn take_sent_and_dated_text_tree_distinguish_empty_model_from_unnamed_key() {
 }
 
 #[test]
+fn a_reload_that_swaps_empty_and_unnamed_stores_inside_take_sent_keeps_new_sends_under_their_own_key(
+) {
+    let spec = |star_size: u64, named_size: u64| {
+        let mut doc = document(1_000, 0);
+        doc.index.insert("*".to_owned(), entry(star_size, u32::MAX));
+        doc.index
+            .insert(UNKNOWN_MODEL_ID.to_owned(), entry(named_size, u32::MAX));
+        doc
+    };
+
+    // Case 1: second store has only `"other"`; callback swaps sizes and creates `unknown` there.
+    let trees = owner(spec(128, 64));
+    trees.keep_sent();
+    sent_text(&trees, UNKNOWN_MODEL_ID, "before-named");
+    sent_text(&trees, "other", "before-other");
+    assert_eq!(trees.stores.lock().len(), 2);
+    let mut first = Vec::new();
+    let mut reloaded = false;
+    assert_eq!(
+        trees.take_sent(|model, hash, _| {
+            if !reloaded {
+                reloaded = true;
+                trees.follow(spec(64, 128));
+                sent_text(&trees, UNKNOWN_MODEL_ID, "after-named");
+            }
+            first.push((model.to_owned(), hash));
+        }),
+        0
+    );
+    assert_eq!(
+        trees.stores.lock().len(),
+        2,
+        "swapped send must reuse the second store rather than creating a third"
+    );
+    first.sort();
+    assert_eq!(
+        first,
+        named(&[
+            (UNKNOWN_MODEL_ID, "before-named"),
+            ("other", "before-other")
+        ])
+    );
+    let next = taken(&trees);
+    assert_eq!(next, named(&[(UNKNOWN_MODEL_ID, "after-named")]));
+    let (_, dated) = trees
+        .dated_text_tree(UNKNOWN_MODEL_ID)
+        .expect("swapped unnamed tree");
+    assert!(dated.insert_tenant_by_hash(next[0].1, "w-check"));
+
+    // Case 2: second store already has an `""` tree; callback swaps sizes and writes `unknown`.
+    let trees = owner(spec(128, 64));
+    trees.keep_sent();
+    sent_text(&trees, UNKNOWN_MODEL_ID, "p0");
+    sent_text(&trees, "", "p1");
+    let mut first = Vec::new();
+    let mut reloaded = false;
+    assert_eq!(
+        trees.take_sent(|model, hash, _| {
+            if !reloaded {
+                reloaded = true;
+                trees.follow(spec(64, 128));
+                sent_text(&trees, UNKNOWN_MODEL_ID, "p2");
+            }
+            first.push((model.to_owned(), hash));
+        }),
+        0
+    );
+    first.sort();
+    assert_eq!(first, named(&[("", "p1"), (UNKNOWN_MODEL_ID, "p0")]));
+    let next = taken(&trees);
+    assert_eq!(next, named(&[(UNKNOWN_MODEL_ID, "p2")]));
+    let (_, dated) = trees
+        .dated_text_tree(UNKNOWN_MODEL_ID)
+        .expect("swapped unnamed tree");
+    assert!(dated.insert_tenant_by_hash(next[0].1, "w-check"));
+}
+
+#[test]
 fn a_follow_of_the_block_size_in_force_keeps_every_tree() {
     let start = document(1_000_000, 3_600);
     assert_eq!(start.view.block_size, None, "the default, in no words");
