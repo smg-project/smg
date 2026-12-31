@@ -21,10 +21,13 @@ def log_failure(
     stack: bool = False,
 ) -> None:
     """Log ``line % args`` with the class of ``exc``, the classes it was raised
-    from and the length of its text, and from ERROR up or with `stack` their
-    stacks. The text itself is logged at DEBUG."""
+    from, the HTTP status one of them carries and the length of its text, and
+    from ERROR up or with `stack` their stacks. The text is logged at DEBUG."""
     chain = list(raised_from(exc))
     classes = " from ".join(type(raised).__name__ for raised in chain)
+    statuses = (getattr(raised, "status", None) for raised in chain)
+    if status := next((status for status in statuses if isinstance(status, int)), None):
+        classes += f" (HTTP status {status})"
     stacks = ""
     if stack or level >= logging.ERROR:
         stacks = "".join(

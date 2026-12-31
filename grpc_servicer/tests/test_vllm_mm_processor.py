@@ -973,6 +973,12 @@ class TestFetchErrorClassification:
                 run(p._fetch(3, _Item("image", "https://a/1.png")))
             assert type(raised.value) is mm_processor.MmProcessorUnavailable, repr(exc)
 
+    def test_a_failed_fetch_is_quoted_at_debug_alone(self, caplog):
+        with caplog.at_level(logging.INFO), pytest.raises(mm_processor.MmProcessorUnavailable):
+            run(self.processor(OSError("?sig=x"))._fetch(0, _Item("image", "https://a/1.png")))
+        assert "fetch failed for image: OSError, message of 6" in caplog.text
+        assert "sig=x" not in caplog.text
+
     def test_caller_errors_pass_through(self):
         p = self.processor(self._CallerError("415 Unsupported Media Type"))
         with pytest.raises(self._CallerError, match="^415 Unsupported Media Type$"):

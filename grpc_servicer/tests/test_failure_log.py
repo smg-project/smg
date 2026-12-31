@@ -3,7 +3,7 @@
 import asyncio
 import logging
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from smg_grpc_servicer.failure_log import log_failure
@@ -34,11 +34,12 @@ def test_an_error_line_keeps_the_stacks_of_the_exception_and_of_its_cause(caplog
         try:
             the_engine()
         except KeyError as cause:
+            cause.status = 404
             raise RuntimeError from cause
     except RuntimeError as failure:
         log_failure(logging.getLogger(), logging.ERROR, "Request %s failed", "r1", exc=failure)
     shown = lines_above_debug(caplog)
-    first = "Request r1 failed: RuntimeError from KeyError, message of 0 characters\n"
+    first = "Request r1 failed: RuntimeError from KeyError (HTTP status 404), message of 0 "
     assert shown.startswith(first)
     assert "in the_engine" in shown and shown.count("Traceback") == 2
 
@@ -53,7 +54,8 @@ def test_an_exception_whose_text_cannot_be_read_still_gets_its_line(caplog):
 
 @pytest.mark.parametrize("error", [ValueError, RuntimeError])
 def test_a_failed_sglang_request_is_quoted_at_debug_alone(servicer, caplog, error):  # noqa: F811
-    servicer._convert_generate_request = servicer._convert_embed_request = _raises(error)
+    failing = Mock(side_effect=error(QUOTE))
+    servicer._convert_generate_request = servicer._convert_embed_request = failing
     asyncio.run(_generate(servicer))
     asyncio.run(servicer.Embed(_request(), _context()))
     assert lines_above_debug(caplog).count(f"{error.__name__}, message of 21 characters") >= 2
@@ -87,13 +89,6 @@ def test_a_failed_vllm_request_is_quoted_at_debug_alone(monkeypatch, caplog, err
     asyncio.run(vllm._drive_to_the_end(failing, vllm._decode_request()))
     shown = lines_above_debug(caplog)
     assert f"{error.__name__}, message of 21 characters" in shown and "Traceback" in shown
-
-
-def _raises(error):
-    def raising(*args, **kwargs):
-        raise error(QUOTE)
-
-    return raising
 
 
 def _request():

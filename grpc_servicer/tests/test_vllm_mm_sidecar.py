@@ -565,7 +565,7 @@ class TestClassification:
 
 
 class TestWorkerLoop:
-    def test_a_failing_handle_answers_and_keeps_the_loop_alive(self, monkeypatch):
+    def test_a_failing_handle_answers_and_keeps_the_loop_alive(self, monkeypatch, caplog):
         client = FakeRedis(jobs=[job("j1"), job("j2")])
         s = sidecar(client)
         calls = []
@@ -580,6 +580,7 @@ class TestWorkerLoop:
         with pytest.raises(asyncio.CancelledError):
             run(s._worker(0))
         assert calls == ["j1", "j2"], "the second job was still served"
+        assert "job j1 failed: KeyError, message of" in caplog.text
         first, second = client.executed
         assert first[0][0] == "lpush" and first[0][1] == s._keys.result("j1")
         answered = proto.decode_result(first[0][2])
