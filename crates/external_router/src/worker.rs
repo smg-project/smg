@@ -9,8 +9,22 @@ use crate::{ExternalRouterSpec, RetryConfig};
 /// Dropping it releases the load.
 pub type LoadHold = Box<dyn Any + Send + Sync>;
 
+/// How a selected external worker matches the requested model name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternalWorkerModel {
+    /// Matched an explicit model card (direct or alias) with this canonical ID.
+    Card(String),
+    /// Accepts any model in wildcard mode (no explicit card for the model).
+    Wildcard,
+    /// Does not advertise the requested model (e.g. a concurrent card refresh dropped it).
+    Unsupported,
+}
+
 /// One worker as an external router may use it.
 pub trait ExternalWorker: Send + Sync + Debug {
+    fn as_any(&self) -> Option<&dyn Any> {
+        None
+    }
     fn url(&self) -> &str;
     /// The registered URL byte for byte when it has no userinfo, query or fragment, otherwise the
     /// gateway's masked rendering.
@@ -20,6 +34,14 @@ pub trait ExternalWorker: Send + Sync + Debug {
     /// Canonical model card ID for `model` on this worker, if advertised.
     fn canonical_model_id(&self, _model: &str) -> Option<String> {
         None
+    }
+    /// How this worker currently resolves `model`: an explicit card's canonical ID, wildcard
+    /// support, or unsupported after a concurrent card refresh.
+    fn resolve_model(&self, model: &str) -> ExternalWorkerModel {
+        match self.canonical_model_id(model) {
+            Some(id) => ExternalWorkerModel::Card(id),
+            None => ExternalWorkerModel::Wildcard,
+        }
     }
     fn is_healthy(&self) -> bool;
     /// Spec-only provider for `model_id`; see [`Self::effective_provider_for_model`].
@@ -75,6 +97,17 @@ pub trait WorkerSource: Send + Sync + Debug {
         &self,
         req: &SelectWorkerRequest<'_>,
     ) -> Result<Arc<dyn ExternalWorker>, Response>;
+    /// Whether `worker` is still registered, available (or eligible under overload fallback when
+    /// `require_available` is `false`), and eligible for `req`. Callers must also recheck
+    /// [`ExternalWorker::resolve_model`] before reusing a worker across an await.
+    fn is_still_eligible(
+        &self,
+        _worker: &dyn ExternalWorker,
+        _req: &SelectWorkerRequest<'_>,
+        require_available: bool,
+    ) -> bool {
+        !require_available
+    }
     /// A retry policy a worker registered for the model, if any.
     fn retry_config(&self, model_id: &str) -> Option<RetryConfig>;
     fn stats(&self) -> WorkerStats;

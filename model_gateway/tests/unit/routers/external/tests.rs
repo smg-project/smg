@@ -120,6 +120,14 @@ fn gateway_and_placed_external_workers_forward_effective_provider_overrides() {
 
     for adapter in [&gateway_worker, &placed_worker] {
         assert_eq!(
+            adapter.canonical_model_id("spec-alias").as_deref(),
+            Some("spec-model")
+        );
+        assert_eq!(
+            adapter.resolve_model("spec-alias"),
+            ExternalWorkerModel::Card("spec-model".to_owned())
+        );
+        assert_eq!(
             adapter.effective_provider_for_model("spec-model"),
             Some(ProviderType::XAI)
         );
@@ -1347,4 +1355,254 @@ async fn external_openai_chat_enforces_resolved_stop_limit() {
             StatusCode::NOT_IMPLEMENTED
         );
     }
+}
+
+#[cfg(feature = "provider-anthropic")]
+#[tokio::test]
+async fn external_anthropic_messages_temperature_respects_provider_profile() {
+    use axum::{routing::post, Json, Router as AxumRouter};
+    use openai_protocol::{
+        model_card::ModelCard,
+        worker::{WorkerSpec, WorkerStatus},
+    };
+    use smg_external_router::known::ANTHROPIC;
+    use smg_worker::test_support::no_health_check;
+
+    use crate::{app_context::AppContextBuilder, config::RouterConfig};
+
+    const ALIAS: &str = "older-glm/deepseek-v4-pro";
+    const GLM: &str = "older-glm/glm-5.2";
+    const DS: &str = "deepseek-v4-pro";
+    let temps: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let srv_temps = Arc::clone(&temps);
+    let app = AxumRouter::new().route(
+        "/v1/messages",
+        post(move |Json(b): Json<Value>| {
+            srv_temps.lock().unwrap().push(b["temperature"].clone());
+            std::future::ready(Json(json!({
+                "id":"m","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],
+                "model":GLM,"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}
+            })))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    #[expect(clippy::disallowed_methods, reason = "test stub aborted at test end")]
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = Arc::new(
+        crate::server::worker_client_builder()
+            .no_proxy()
+            .build()
+            .unwrap(),
+    );
+    let cfg = RouterConfig {
+        enable_igw: true,
+        ..RouterConfig::default()
+    };
+    let ctx = AppContextBuilder::from_config(cfg, 5, None, None)
+        .await
+        .unwrap()
+        .build()
+        .unwrap();
+    let glm_card = ModelCard::new(GLM).with_alias(ALIAS);
+    let ds_alias = ModelCard::new(DS).with_alias(ALIAS);
+    for (url, provider, cards) in [
+        ("http://127.0.0.1:1".into(), "openai", vec![ds_alias]),
+        (
+            format!("http://{addr}"),
+            "anthropic",
+            vec![glm_card, ModelCard::new(DS)],
+        ),
+    ] {
+        let spec = json!({"url": url, "runtime_type": "external", "provider": provider});
+        let ws: WorkerSpec = serde_json::from_value(spec).unwrap();
+        let w = Arc::new(
+            BasicWorkerBuilder::from_spec(ws)
+                .http_client(Arc::clone(&client))
+                .health_config(no_health_check())
+                .models(cards)
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        ctx.worker_registry.register(w).unwrap();
+    }
+
+    let adapter = ExternalRouterAdapter::mount(ANTHROPIC, &ctx).await.unwrap();
+    let tenant = RouteRequestMeta::new(TenantKey::from("t-ext"));
+    let req = |m, t: Option<f64>, thinking| {
+        Arc::new(
+            serde_json::from_value::<CreateMessageRequest>(json!({
+                "model": m, "max_tokens": 32, "temperature": t, "thinking": thinking,
+                "messages": [{"role": "user", "content": "hi"}],
+            }))
+            .unwrap(),
+        )
+    };
+
+    let over = req(ALIAS, Some(1.5), Value::Null);
+    let resp = adapter
+        .route_messages(None, &tenant, Arc::clone(&over), ALIAS)
+        .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(temps.lock().unwrap().is_empty());
+
+    #[cfg(feature = "provider-openai")]
+    {
+        let oai = ExternalRouterAdapter::mount(smg_external_router::known::OPENAI, &ctx)
+            .await
+            .unwrap();
+        let resp = oai.route_messages(None, &tenant, over, ALIAS).await;
+        assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+    }
+
+    let on = json!({"type": "enabled", "budget_tokens": 1024});
+    let off = json!({"type": "disabled"});
+    for (model, temp, thinking) in [
+        (ALIAS, Some(0.25), Value::Null),
+        (DS, Some(0.25), on),
+        (DS, Some(2.0), Value::Null),
+        (DS, Some(1.5), off.clone()),
+        (DS, None, off),
+    ] {
+        let resp = adapter
+            .route_messages(None, &tenant, req(model, temp, thinking), model)
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    server.abort();
+    assert_eq!(
+        *temps.lock().unwrap(),
+        vec![json!(0.25), json!(1.0), json!(1.0), json!(1.5), json!(1.0)]
+    );
+}
+
+#[test]
+fn gateway_worker_resolve_model_and_eligibility_recheck_handle_refreshes_and_replacements() {
+    use smg_external_router::{
+        known::ANTHROPIC,
+        worker::{ExternalWorkerModel, SelectWorkerRequest},
+    };
+    use smg_worker::{
+        model_card::ModelCard,
+        test_support::no_health_check,
+        worker::{WorkerSpec, WorkerStatus},
+    };
+
+    const ALIAS: &str = "older-glm/deepseek-v4-pro";
+    const GLM: &str = "older-glm/glm-5.2";
+
+    let build =
+        |url: &str, provider: Option<&str>, cards: Option<Vec<ModelCard>>| -> Arc<dyn Worker> {
+            let mut spec_val = json!({"url": url, "runtime_type": "external"});
+            if let Some(provider) = provider {
+                spec_val["provider"] = json!(provider);
+            }
+            let spec: WorkerSpec = serde_json::from_value(spec_val).unwrap();
+            let mut builder = BasicWorkerBuilder::from_spec(spec).health_config(no_health_check());
+            if let Some(cards) = cards {
+                builder = builder.models(cards);
+            }
+            let w: Arc<dyn Worker> = Arc::new(builder.build());
+            w.set_status(WorkerStatus::Ready);
+            w
+        };
+
+    let req = SelectWorkerRequest {
+        model_id: ALIAS,
+        router: Some(ANTHROPIC),
+        ..Default::default()
+    };
+
+    // Providerless fleet skips provider filtering, so an untagged proxy remains eligible.
+    let providerless_reg = Arc::new(WorkerRegistry::new());
+    let untagged = build(
+        "http://127.0.0.1:18000",
+        None,
+        Some(vec![ModelCard::new(GLM).with_alias(ALIAS)]),
+    );
+    providerless_reg.register(Arc::clone(&untagged)).unwrap();
+    let providerless_src = GatewayWorkers::source(Arc::clone(&providerless_reg));
+    let untagged_ext = GatewayWorker::handle(Arc::clone(&untagged));
+    assert!(providerless_src.is_still_eligible(untagged_ext.as_ref(), &req, true));
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let explicit = build(
+        "http://127.0.0.1:18001",
+        Some("anthropic"),
+        Some(vec![ModelCard::new(GLM).with_alias(ALIAS)]),
+    );
+    let wildcard = build("http://127.0.0.1:18002", Some("anthropic"), None);
+    registry.register(Arc::clone(&explicit)).unwrap();
+    registry.register(Arc::clone(&wildcard)).unwrap();
+
+    let source = GatewayWorkers::source(Arc::clone(&registry));
+    let explicit_ext = GatewayWorker::handle(Arc::clone(&explicit));
+    let wildcard_ext = GatewayWorker::handle(Arc::clone(&wildcard));
+
+    assert_eq!(
+        explicit_ext.resolve_model(ALIAS),
+        ExternalWorkerModel::Card(GLM.to_owned())
+    );
+    assert_eq!(
+        wildcard_ext.resolve_model(ALIAS),
+        ExternalWorkerModel::Wildcard
+    );
+
+    assert!(source.is_still_eligible(explicit_ext.as_ref(), &req, true));
+    assert!(source.is_still_eligible(wildcard_ext.as_ref(), &req, true));
+
+    // Dropping the alias in-place (before fleet republication) reports Unsupported, not Wildcard.
+    explicit.set_models(vec![ModelCard::new(GLM)]);
+    assert_eq!(
+        explicit_ext.resolve_model(ALIAS),
+        ExternalWorkerModel::Unsupported
+    );
+    wildcard.set_models(vec![ModelCard::new(GLM)]);
+    assert_eq!(
+        wildcard_ext.resolve_model(ALIAS),
+        ExternalWorkerModel::Unsupported
+    );
+
+    // Changing card provider to OpenAI fails Anthropic router eligibility in a mixed fleet.
+    let openai_peer = build(
+        "http://127.0.0.1:18003",
+        Some("openai"),
+        Some(vec![ModelCard::new(GLM).with_alias(ALIAS)]),
+    );
+    registry.register(openai_peer).unwrap();
+    explicit.set_models(vec![ModelCard::new(GLM)
+        .with_alias(ALIAS)
+        .with_provider(ProviderType::OpenAI)]);
+    assert!(!source.is_still_eligible(explicit_ext.as_ref(), &req, true));
+
+    // Restoring Anthropic card, then replacing the worker at the same URL with a new handle,
+    // must fail both reuse (`true`) and fresh-reselect (`false`) checks for the old handle.
+    explicit.set_models(vec![ModelCard::new(GLM).with_alias(ALIAS)]);
+    assert!(source.is_still_eligible(explicit_ext.as_ref(), &req, true));
+
+    let replacement = build(
+        "http://127.0.0.1:18001",
+        Some("openai"),
+        Some(vec![ModelCard::new(GLM).with_alias(ALIAS)]),
+    );
+    registry.register_or_replace(replacement);
+    assert!(!source.is_still_eligible(explicit_ext.as_ref(), &req, true));
+    assert!(!source.is_still_eligible(explicit_ext.as_ref(), &req, false));
+
+    // Overloaded worker fails reuse (`true`) but passes overload fallback (`false`) when shed is
+    // off; unhealthy worker fails both.
+    assert!(registry.set_worker_overloaded(&wildcard, true));
+    assert!(!source.is_still_eligible(wildcard_ext.as_ref(), &req, true));
+    assert!(source.is_still_eligible(wildcard_ext.as_ref(), &req, false));
+    registry.set_overload_shed(true);
+    assert!(!source.is_still_eligible(wildcard_ext.as_ref(), &req, false));
+    registry.set_overload_shed(false);
+    assert!(registry.set_worker_overloaded(&wildcard, false));
+    assert!(source.is_still_eligible(wildcard_ext.as_ref(), &req, true));
+    wildcard.set_status(WorkerStatus::Failed);
+    assert!(!source.is_still_eligible(wildcard_ext.as_ref(), &req, false));
 }

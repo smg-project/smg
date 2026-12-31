@@ -1048,6 +1048,7 @@ async fn messages_image_to_a_pool_whose_engine_takes_no_image_is_refused_before_
                 tools,
                 None,
                 MODEL.to_string(),
+                ProviderProfile::for_model(MODEL),
                 components,
                 None,
                 None,

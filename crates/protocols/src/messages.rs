@@ -67,7 +67,8 @@ pub struct CreateMessageRequest {
     /// System prompt for providing context and instructions.
     pub system: Option<SystemContent>,
 
-    /// Amount of randomness injected into the response (0.0 to 1.0).
+    /// Sampling temperature (`0` to `1`). DeepSeek V4 and V4.1 accept `0` to `2` and use `1`
+    /// by default and while thinking.
     pub temperature: Option<f64>,
 
     /// Configuration for extended thinking.
@@ -1375,7 +1376,7 @@ fn template_thinking_for(
     thinking: Option<bool>,
     effort: Option<&str>,
 ) -> Option<bool> {
-    thinking.or_else(|| provider.thinking_from_reasoning_effort(effort))
+    provider.messages_template_thinking(thinking, effort)
 }
 
 impl CreateMessageRequest {

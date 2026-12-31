@@ -62,9 +62,11 @@ impl<'a> From<&'a CreateMessageRequest> for MessagesPrompt<'a> {
     }
 }
 
-impl<'a> From<&'a CountMessageTokensRequest> for MessagesPrompt<'a> {
-    fn from(request: &'a CountMessageTokensRequest) -> Self {
-        let provider = ProviderProfile::for_model(&request.model);
+impl<'a> MessagesPrompt<'a> {
+    pub(crate) fn for_count(
+        request: &'a CountMessageTokensRequest,
+        provider: ProviderProfile,
+    ) -> Self {
         Self {
             messages: &request.messages,
             system: request.system.as_ref(),
@@ -76,6 +78,12 @@ impl<'a> From<&'a CountMessageTokensRequest> for MessagesPrompt<'a> {
             reasoning_effort: request.template_reasoning_effort_for(provider),
             tool_choice: request.tool_choice.as_ref(),
         }
+    }
+}
+
+impl<'a> From<&'a CountMessageTokensRequest> for MessagesPrompt<'a> {
+    fn from(request: &'a CountMessageTokensRequest) -> Self {
+        Self::for_count(request, ProviderProfile::for_model(&request.model))
     }
 }
 

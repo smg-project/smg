@@ -30,6 +30,7 @@ use openai_protocol::{
     embedding::EmbeddingRequest,
     generate::GenerateRequest,
     messages::{CountMessageTokensRequest, CreateMessageRequest},
+    profile::ProviderProfile,
     realtime_session::{
         RealtimeClientSecretCreateRequest, RealtimeSessionCreateRequest,
         RealtimeTranscriptionSessionCreateRequest,
@@ -88,8 +89,9 @@ use crate::{
             },
             body_policy::{
                 decide_body_path, BodyPath, BodyPathInputs, BODY_PATH_BUFFERED, BODY_PATH_STREAMED,
-                REASON_CONTENT_ENCODING, REASON_MODEL_AMBIGUOUS, REASON_MODEL_SELECTION,
-                REASON_NO_AVAILABLE_WORKER, REASON_POLICY_NEEDS_TEXT, REASON_WORKER_MUTATES_BODY,
+                REASON_CONTENT_ENCODING, REASON_MESSAGES_PROFILE, REASON_MODEL_AMBIGUOUS,
+                REASON_MODEL_SELECTION, REASON_NO_AVAILABLE_WORKER, REASON_POLICY_NEEDS_TEXT,
+                REASON_WORKER_MUTATES_BODY,
             },
             cache_namespace::CacheNamespace,
             copies::{exceeds_collected, Copies, LiveGuard, RequestCopy},
@@ -3503,6 +3505,40 @@ impl Router {
         several || fleet.aliased()
     }
 
+    /// Whether a single unaliased regular worker's `model_id` mutates `/v1/messages` under
+    /// either its configured or effective direct profile (covering startup aliases shadowed by a
+    /// directly served vendor model).
+    fn direct_model_mutates_messages(model_id: &str) -> bool {
+        let configured = ProviderProfile::for_model(model_id);
+        configured.mutates_messages()
+            || configured
+                .effective_dispatch_profile(model_id, None)
+                .mutates_messages()
+    }
+
+    /// O(1) `/v1/messages` check on a single-model, unaliased fleet: `several_models()` already
+    /// checks every worker's cards and `model_id`, so when `model_ambiguous` is false every
+    /// served model id matches the first regular worker's `model_id`.
+    fn single_model_mutates_messages(fleet: &ModelWorkerSnapshot) -> bool {
+        fleet
+            .pool(RoutingPool::HttpRegular)
+            .first()
+            .is_some_and(|w| Self::direct_model_mutates_messages(w.model_id()))
+    }
+
+    fn messages_buffer_reason(&self) -> Option<&'static str> {
+        let (fleet, held_back) = self.worker_registry.fleet_and_held_back_body_edit();
+        if held_back {
+            Some(REASON_WORKER_MUTATES_BODY)
+        } else if self.model_ambiguous(&fleet) {
+            Some(REASON_MODEL_AMBIGUOUS)
+        } else if Self::single_model_mutates_messages(&fleet) {
+            Some(REASON_MESSAGES_PROFILE)
+        } else {
+            None
+        }
+    }
+
     fn worker_of_the_served_model(&self) -> Result<Arc<dyn Worker>, &'static str> {
         let fleet = self.worker_registry.global_generation();
         if fleet.routing().several_models() {
@@ -3541,10 +3577,14 @@ impl Router {
             return Err(req);
         }
         // A streamed request reaches no handler or extractor, so the Messages version check is made
-        // here.
+        // here, and profile-mutating Messages routes go back to the buffered path.
         if route == "/v1/messages" {
             if let Err(refused) = MessagesHeaders::check_version(req.headers()) {
                 return Ok(refused);
+            }
+            if let Some(reason) = self.messages_buffer_reason() {
+                Metrics::record_request_body_path(BODY_PATH_BUFFERED, reason);
+                return Err(req);
             }
         }
         let model_id = UNKNOWN_MODEL_ID;
@@ -3623,9 +3663,13 @@ impl Router {
         };
         let paid = paid_admission.into_inner();
         let of_model = !waited && matches!(selected, Err(Some(SelectionRefusal::OfModel(_))));
-        let ambiguous = {
+        let (ambiguous, mutates_messages) = {
             let (fleet, held_back) = self.worker_registry.fleet_and_held_back_body_edit();
-            held_back || self.model_ambiguous(&fleet)
+            let ambiguous = held_back || self.model_ambiguous(&fleet);
+            let mutates = route == "/v1/messages"
+                && !ambiguous
+                && Self::single_model_mutates_messages(&fleet);
+            (ambiguous, mutates)
         };
         use HandedBackOutcome as Out;
         if of_model || ambiguous {
@@ -3665,8 +3709,17 @@ impl Router {
             return Err(req);
         }
         let worker = placed.worker();
-        if worker.mutates_request() {
-            Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_WORKER_MUTATES_BODY);
+        let buffer_reason = if worker.mutates_request() {
+            Some(REASON_WORKER_MUTATES_BODY)
+        } else if mutates_messages
+            || (route == "/v1/messages" && Self::direct_model_mutates_messages(worker.model_id()))
+        {
+            Some(REASON_MESSAGES_PROFILE)
+        } else {
+            None
+        };
+        if let Some(reason) = buffer_reason {
+            Metrics::record_request_body_path(BODY_PATH_BUFFERED, reason);
             if self.can_carry_placement(own, &placed) {
                 HandedBack::carry(&mut req, served, Out::Placed(placed, live_guard), paid);
             } else {
@@ -4065,12 +4118,31 @@ impl RouterTrait for Router {
         if let Some(refused) = super::refuse_max_tokens_zero(body.max_tokens) {
             return refused;
         }
-        self.route_typed_request(
+        let model = ResolvedModel::new(&self.worker_registry, model_id);
+        let mut body = Arc::unwrap_or_clone(body);
+        if let Err(validation) = model.prepare_messages(&self.worker_registry, &mut body) {
+            let served = model.id();
+            let scope = scope_of_meta(Some(tenant_meta));
+            let response = if self.has_selection_candidates(served, scope) {
+                validation
+            } else {
+                self.report_refusal(
+                    "Router::route_typed_request",
+                    served,
+                    placement_response(served, scope, PlacementFailure::NoCandidates),
+                )
+            };
+            self.begin_route("/v1/messages", served, body.is_stream())
+                .answered_typed(&response, Instant::now());
+            return response;
+        }
+        self.route_resolved_request(
             headers,
             Some(tenant_meta),
-            Arc::unwrap_or_clone(body),
+            Some(tenant_meta),
+            body,
             "/v1/messages",
-            model_id,
+            model,
         )
         .await
     }
@@ -4445,7 +4517,7 @@ mod tests {
     };
 
     use axum::http::header::{CONTENT_LENGTH, RETRY_AFTER};
-    use openai_protocol::{model_card::ModelCard, profile::ProviderProfile, rerank::RerankResult};
+    use openai_protocol::{model_card::ModelCard, rerank::RerankResult};
     use serde_json::{json, Value};
     use smg_worker::{
         connection::engine::EngineConnection,
@@ -9708,7 +9780,8 @@ mod tests {
         )
     }
 
-    fn sized_post(path: &str, body: &'static str) -> Request<Body> {
+    fn sized_post(path: &str, body: impl Into<Bytes>) -> Request<Body> {
+        let body = body.into();
         Request::builder()
             .method(Method::POST)
             .uri(path)
@@ -9716,6 +9789,119 @@ mod tests {
             .header(CONTENT_LENGTH, body.len())
             .body(Body::from(body))
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn messages_temperature_precedes_http_admission() {
+        use axum::extract::FromRequest;
+        use openai_protocol::validated::ValidatedJson;
+
+        const PATH: &str = "/v1/messages";
+        const MODEL: &str = "deepseek-v4-pro";
+        const GLM: &str = "older-glm/glm-5.2";
+        const SHADOWED_DS: &str = "toggle-projection/deepseek-v4-pro";
+        ProviderProfile::register_model_aliases([(SHADOWED_DS, "toggle-projection/MiniMax-M3")]);
+        let msg = |m, t: f64| json!({"model": m, "max_tokens": 32, "temperature": t, "messages": [{"role": "user", "content": "hi"}]});
+        let mk = |ws| without_engine(streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, ws));
+        let meta = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+
+        for (label, requested, served, lazy, invalid, valid, expected) in [
+            ("direct", MODEL, MODEL, false, 3.0, 2.0, 1.0),
+            ("lazy", MODEL, MODEL, true, 3.0, 2.0, 1.0),
+            (
+                "alias",
+                "older-glm/deepseek-v4-pro",
+                GLM,
+                false,
+                1.5,
+                0.25,
+                0.25,
+            ),
+            ("shadow-ds", SHADOWED_DS, SHADOWED_DS, false, 1.5, 0.25, 1.0),
+        ] {
+            let (url, captured) = spawn_capture_stub_on(PATH, "application/json", "{}").await;
+            let mut wb = BasicWorkerBuilder::new(&url).health_config(no_health_check());
+            if !lazy && requested == served {
+                wb = wb.label("model_id", served);
+            } else if !lazy {
+                wb = wb.model(ModelCard::new(served).with_alias(requested));
+            }
+            let worker = wb.build();
+            if lazy {
+                worker.set_models(vec![ModelCard::new(served)]);
+            }
+            let mut router = mk(vec![worker]);
+            router.retry_config.max_retries = 1;
+            holds::holding_rpm_on(&router, 1).await;
+            if lazy {
+                let reg = router.worker_registry.get_by_url(&url).unwrap();
+                assert_eq!(reg.model_id(), UNKNOWN_MODEL_ID);
+                assert_eq!(
+                    router.messages_buffer_reason(),
+                    Some(REASON_MODEL_AMBIGUOUS)
+                );
+            } else if requested == served {
+                assert_eq!(
+                    router.messages_buffer_reason(),
+                    Some(REASON_MESSAGES_PROFILE)
+                );
+            }
+            for (temp, status) in [
+                (invalid, StatusCode::BAD_REQUEST),
+                (valid, StatusCode::OK),
+                (valid, StatusCode::TOO_MANY_REQUESTS),
+            ] {
+                let mut req = sized_post(PATH, msg(requested, temp).to_string());
+                req.extensions_mut().insert(meta.clone());
+                let path = router.request_body_path(req.headers(), false);
+                assert_eq!(
+                    matches!(path, BodyPath::Stream(_)),
+                    !lazy && requested == served,
+                    "{label}"
+                );
+                let req = router
+                    .route_streaming_request(req, PATH, false)
+                    .await
+                    .unwrap_err();
+                let resp = match ValidatedJson::<CreateMessageRequest>::from_request(req, &()).await
+                {
+                    Ok(ValidatedJson(b)) => {
+                        router
+                            .route_messages(None, &meta, Arc::new(b), requested)
+                            .await
+                    }
+                    Err(resp) => resp,
+                };
+                assert_eq!(resp.status(), status, "{label} {temp}");
+            }
+            let body: Value =
+                serde_json::from_slice(&captured.lock().await.take().unwrap().1).unwrap();
+            assert_eq!(
+                (&body["model"], &body["temperature"]),
+                (&json!(served), &json!(expected))
+            );
+        }
+
+        let w = BasicWorkerBuilder::new("http://127.0.0.1:9")
+            .health_config(no_health_check())
+            .build();
+        let r = mk(vec![w]);
+        let reg = r.worker_registry.get_by_url("http://127.0.0.1:9").unwrap();
+        assert_eq!(r.messages_buffer_reason(), None);
+        assert!(r
+            .worker_registry
+            .refresh_models(&reg, vec![ModelCard::new(MODEL)]));
+        assert_eq!(r.messages_buffer_reason(), Some(REASON_MODEL_AMBIGUOUS));
+        let glm = BasicWorkerBuilder::new("http://127.0.0.1:10")
+            .health_config(no_health_check())
+            .label("model_id", GLM)
+            .build();
+        assert_eq!(mk(vec![glm]).messages_buffer_reason(), None);
+
+        let empty = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![]);
+        let req: CreateMessageRequest = serde_json::from_value(msg(GLM, 1.5)).unwrap();
+        let resp = empty.route_messages(None, &meta, Arc::new(req), GLM).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

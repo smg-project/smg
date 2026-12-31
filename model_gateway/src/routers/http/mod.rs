@@ -16,10 +16,15 @@ pub(crate) mod usage;
 use std::sync::Arc;
 
 use axum::response::Response;
-use openai_protocol::{chat::ChatCompletionRequest, profile::ProviderProfile};
+use openai_protocol::{
+    chat::ChatCompletionRequest, messages::CreateMessageRequest, profile::ProviderProfile,
+};
 use serde_json::Value;
 
-use crate::routers::{common::snapshot::WorkerRegistry, error};
+use crate::routers::{
+    common::snapshot::{WorkerRegistry, WorkerRegistryExt},
+    error,
+};
 
 /// Validation, policy selection and the outbound body must use the same live resolution.
 struct ResolvedModel<'a> {
@@ -54,6 +59,30 @@ impl<'a> ResolvedModel<'a> {
         }
         provider.normalize_chat_for_upstream(body);
         Ok(())
+    }
+
+    /// Validate and apply profile-specific Messages rules using the resolved model.
+    fn prepare_messages(
+        &self,
+        registry: &WorkerRegistry,
+        body: &mut CreateMessageRequest,
+    ) -> Result<(), Response> {
+        let pinned;
+        let canonical = match self.canonical.as_deref() {
+            Some(id) => Some(id),
+            None => {
+                pinned = registry.pinned_alias_canonical(self.requested);
+                pinned.as_deref()
+            }
+        };
+        let provider = if canonical.is_some() {
+            ProviderProfile::for_resolved_model(self.requested, canonical)
+        } else {
+            ProviderProfile::for_model(&body.model).effective_dispatch_profile(&body.model, None)
+        };
+        provider
+            .prepare_resolved_messages(body)
+            .map_err(|err| openai_protocol::validated::validation_error_response(&err))
     }
 }
 

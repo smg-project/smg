@@ -782,9 +782,24 @@ async fn a_refused_messages_effort_does_not_hide_a_missing_decode_worker() {
         .is_err());
     let ctx = grpc_ctx(pd_routing_mode()).await;
     let seen = Seen::default();
-    serve_role(&ctx, &seen, ModelCard::new(MODEL), WorkerType::Prefill).await;
+    const ALIAS: &str = "deepseek-v4-pro";
+    serve_role(
+        &ctx,
+        &seen,
+        ModelCard::new(MODEL).with_alias(ALIAS),
+        WorkerType::Prefill,
+    )
+    .await;
     let router = GrpcRouter::new(&ctx, Mode::PrefillDecode).expect("router");
     let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+
+    let mut over_temp: CreateMessageRequest = messages_body(ALIAS, "high");
+    over_temp.temperature = Some(1.5);
+    let response = router
+        .route_messages(None, &tenant, Arc::new(over_temp), ALIAS)
+        .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(response.headers().contains_key(RETRY_AFTER));
 
     let response = router
         .route_messages(None, &tenant, Arc::new(messages_body(MODEL, "none")), MODEL)
@@ -2795,6 +2810,147 @@ async fn a_direct_lora_base_checks_the_original_thinking_type() {
             .expect_err("adaptive is unsupported");
         assert_chat_error(refusal, "thinking_type_not_supported").await;
     }
+}
+
+#[tokio::test]
+async fn messages_temperature_checks_the_served_model_before_normalizing() {
+    use openai_protocol::messages::{CountMessageTokensRequest, ThinkingConfig};
+    use ProviderProfile::{DeepSeek, Kimi};
+
+    const SHADOW_ALIAS: &str = "older-glm/deepseek-v4-pro";
+    const SHADOWED: &str = "live-k2-override/kimi-k3";
+    const DS_ALIAS: &str = "gpt-4o";
+    const DS_MODEL: &str = "deepseek-v4-pro";
+    const OPAQUE_ALIAS: &str = "card-alias/deepseek-v4-pro";
+    const OPAQUE: &str = "test-model";
+    ProviderProfile::register_model_aliases([(SHADOWED, "live-k2-override/deepseek-v4-pro")]);
+
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    for card in [
+        ModelCard::new(SHADOWED).with_alias(SHADOW_ALIAS),
+        ModelCard::new(DS_MODEL).with_alias(DS_ALIAS),
+        ModelCard::new(OPAQUE).with_alias(OPAQUE_ALIAS),
+    ] {
+        serve(&ctx, &seen, card).await;
+    }
+    let router = GrpcRouter::new(&ctx, Mode::Regular).unwrap();
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+
+    for (alias, served, profile, off, input, expected) in [
+        (SHADOW_ALIAS, SHADOWED, Kimi, false, 0.25, 0.25),
+        (SHADOWED, SHADOWED, Kimi, false, 0.25, 0.25),
+        (DS_ALIAS, DS_MODEL, DeepSeek, false, 0.25, 1.0),
+        (OPAQUE_ALIAS, OPAQUE, DeepSeek, true, 1.5, 1.5),
+        (OPAQUE_ALIAS, OPAQUE, DeepSeek, false, 0.25, 1.0),
+    ] {
+        let mut req: CreateMessageRequest = messages_body(alias, "high");
+        req.temperature = Some(input);
+        req.thinking = off.then_some(ThinkingConfig::Disabled);
+        let (p, id, got, _) = router
+            .messages_request_for_pipeline(&tenant, Arc::new(req), alias)
+            .unwrap();
+        assert_eq!(
+            (id.as_str(), got, p.temperature),
+            (served, profile, Some(expected))
+        );
+    }
+
+    for requested in [SHADOW_ALIAS, SHADOWED] {
+        let mut over: CreateMessageRequest = messages_body(requested, "high");
+        over.temperature = Some(1.5);
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let resp = router
+            .route_messages(None, &tenant, Arc::new(over), requested)
+            .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{requested}");
+        assert_early_refusal(&recorder.handle().render(), SHADOWED, "messages");
+    }
+
+    let mut count: CountMessageTokensRequest = messages_body(OPAQUE_ALIAS, "high");
+    let count_p = router
+        .settle_count_request(&tenant, &mut count, OPAQUE_ALIAS)
+        .unwrap();
+    assert_eq!((count_p, count.model.as_str()), (DeepSeek, OPAQUE));
+}
+
+#[tokio::test]
+async fn messages_pinned_alias_resolves_profile_without_rewriting_placement_key() {
+    use openai_protocol::messages::{CountMessageTokensRequest, ThinkingConfig};
+    use ProviderProfile::DeepSeek;
+
+    const GLM_MODEL: &str = "messages-glm53/glm-5.3";
+    const GLM_ALIAS: &str = "older-glm/deepseek-v4-pro";
+    const DS_MODEL: &str = "deepseek-v4-pro";
+    const DS_ALIAS: &str = "gpt-4o";
+
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(&ctx, &seen, ModelCard::new(GLM_MODEL).with_alias(GLM_ALIAS)).await;
+    serve(&ctx, &seen, ModelCard::new(DS_MODEL).with_alias(DS_ALIAS)).await;
+    let ds_worker = Arc::clone(&ctx.worker_registry.get_by_model(DS_MODEL)[0]);
+    ctx.worker_registry.publish_again();
+    assert!(ctx.worker_registry.refresh_models(
+        &ds_worker,
+        vec![ModelCard::new(DS_MODEL)
+            .with_alias(DS_ALIAS)
+            .with_context_length(4_096)]
+    ));
+
+    let router = GrpcRouter::new(&ctx, Mode::Regular).unwrap();
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+
+    for (off, input, expected) in [(false, 0.25, 1.0), (true, 1.5, 1.5)] {
+        let mut req: CreateMessageRequest = messages_body(DS_ALIAS, "high");
+        req.temperature = Some(input);
+        req.thinking = off.then_some(ThinkingConfig::Disabled);
+        let (p, id, got, _) = router
+            .messages_request_for_resolved(&tenant, Arc::new(req), DS_ALIAS, None)
+            .unwrap();
+        assert_eq!(
+            (id.as_str(), p.model.as_str(), got, p.temperature),
+            (DS_ALIAS, DS_ALIAS, DeepSeek, Some(expected))
+        );
+    }
+
+    let mut over: CreateMessageRequest = messages_body(GLM_ALIAS, "high");
+    over.temperature = Some(1.5);
+    over.thinking = Some(ThinkingConfig::Disabled);
+    assert_eq!(
+        router
+            .messages_request_for_resolved(&tenant, Arc::new(over), GLM_ALIAS, None)
+            .err()
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let effort_none: CreateMessageRequest = messages_body(GLM_ALIAS, "none");
+    assert_eq!(
+        router
+            .messages_request_for_resolved(&tenant, Arc::new(effort_none), GLM_ALIAS, None)
+            .err()
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let mut ds_count: CountMessageTokensRequest = messages_body(DS_ALIAS, "high");
+    let ds_profile = router
+        .settle_count_request_for_resolved(&tenant, &mut ds_count, DS_ALIAS, None)
+        .unwrap();
+    assert_eq!((ds_profile, ds_count.model.as_str()), (DeepSeek, DS_ALIAS));
+
+    let mut glm_count: CountMessageTokensRequest = messages_body(GLM_ALIAS, "none");
+    assert_eq!(
+        router
+            .settle_count_request_for_resolved(&tenant, &mut glm_count, GLM_ALIAS, None)
+            .unwrap_err()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(glm_count.model, GLM_ALIAS);
 }
 
 #[tokio::test]

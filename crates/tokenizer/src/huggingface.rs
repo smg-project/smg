@@ -4715,7 +4715,10 @@ impl TokenizerTrait for HuggingFaceTokenizer {
     }
 
     fn messages_thinking_overrides_effort(&self) -> bool {
-        matches!(self.renderer, Renderer::DeepseekV41(_))
+        matches!(
+            self.renderer,
+            Renderer::DeepseekV4 | Renderer::DeepseekV41(_)
+        )
     }
 
     fn keeps_empty_tool_calls(&self) -> bool {

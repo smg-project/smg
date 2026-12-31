@@ -728,17 +728,41 @@ impl PDRouter {
         );
     }
 
-    fn early_chat_refusal(&self, model_id: &str, stream: bool, response: Response) -> Response {
+    fn early_refusal(
+        &self,
+        function: &'static str,
+        endpoint: &'static str,
+        model_id: &str,
+        stream: bool,
+        response: Response,
+    ) -> Response {
         let label = self.worker_registry.metric_model_label(model_id);
-        Self::record_request(label, metrics_labels::ENDPOINT_CHAT, stream);
-        Self::record_error(label, metrics_labels::ENDPOINT_CHAT, &response);
+        Self::record_request(label, endpoint, stream);
+        Self::record_error(label, endpoint, &response);
         placement::report_role_refusal(
             &self.worker_registry,
-            Self::refusal_site("PDRouter::route_chat", true),
+            Self::refusal_site(function, true),
             None,
             model_id,
             response,
         )
+    }
+
+    /// Prefers a missing prefill/decode pool 503 over a model-specific validation refusal.
+    fn missing_pd_pool_refusal(&self, model_id: &str, refusal: Response) -> Response {
+        let snapshot = self.worker_registry.get_routing_snapshot(model_id);
+        for (pool, role) in [
+            (RoutingPool::HttpPrefill, WorkerRole::Prefill),
+            (RoutingPool::HttpDecode, WorkerRole::Decode),
+        ] {
+            if snapshot.pool(pool).is_empty() {
+                return Self::handle_server_selection_error(Self::pair_failure(PairFailure {
+                    role,
+                    verdict: PlacementFailure::NoCandidates,
+                }));
+            }
+        }
+        refusal
     }
 
     fn unsupported_pool(caller: &TenantRequestMeta) -> Option<Response> {
@@ -3591,27 +3615,24 @@ impl RouterTrait for PDRouter {
     ) -> Response {
         let model = ResolvedModel::new(&self.worker_registry, model_id);
         if let Some(refusal) = Self::unsupported_pool(tenant_meta) {
-            return self.early_chat_refusal(model.id(), body.stream, refusal);
+            return self.early_refusal(
+                "PDRouter::route_chat",
+                metrics_labels::ENDPOINT_CHAT,
+                model.id(),
+                body.stream,
+                refusal,
+            );
         }
         let mut body = Arc::unwrap_or_clone(body);
-        if let Err(mut refusal) = model.prepare_chat(&mut body) {
-            let snapshot = self
-                .worker_registry
-                .get_canonical_routing_snapshot(model.id());
-            for (pool, role) in [
-                (RoutingPool::HttpPrefill, WorkerRole::Prefill),
-                (RoutingPool::HttpDecode, WorkerRole::Decode),
-            ] {
-                if snapshot.pool(pool).is_empty() {
-                    refusal =
-                        Self::handle_server_selection_error(Self::pair_failure(PairFailure {
-                            role,
-                            verdict: PlacementFailure::NoCandidates,
-                        }));
-                    break;
-                }
-            }
-            return self.early_chat_refusal(model.id(), body.stream, refusal);
+        if let Err(refusal) = model.prepare_chat(&mut body) {
+            let refusal = self.missing_pd_pool_refusal(model.id(), refusal);
+            return self.early_refusal(
+                "PDRouter::route_chat",
+                metrics_labels::ENDPOINT_CHAT,
+                model.id(),
+                body.stream,
+                refusal,
+            );
         }
         self.route_pd(headers, Some(tenant_meta), tenant_meta, body, &model)
             .await
@@ -3630,14 +3651,20 @@ impl RouterTrait for PDRouter {
         if let Some(refused) = super::refuse_max_tokens_zero(body.max_tokens) {
             return refused;
         }
-        self.route_pd(
-            headers,
-            Some(tenant_meta),
-            tenant_meta,
-            Arc::unwrap_or_clone(body),
-            &ResolvedModel::new(&self.worker_registry, model_id),
-        )
-        .await
+        let model = ResolvedModel::new(&self.worker_registry, model_id);
+        let mut body = Arc::unwrap_or_clone(body);
+        if let Err(refusal) = model.prepare_messages(&self.worker_registry, &mut body) {
+            let refusal = self.missing_pd_pool_refusal(model.id(), refusal);
+            return self.early_refusal(
+                "PDRouter::route_messages",
+                metrics_labels::ENDPOINT_MESSAGES,
+                model.id(),
+                body.is_stream(),
+                refusal,
+            );
+        }
+        self.route_pd(headers, Some(tenant_meta), tenant_meta, body, &model)
+            .await
     }
 
     async fn route_messages_count_tokens(
@@ -5748,6 +5775,92 @@ mod tests {
                 ))
             }
         });
+    }
+
+    #[tokio::test]
+    async fn messages_pd_applies_deepseek_temperature_and_missing_role_precedence() {
+        let router = create_test_pd_router();
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let reg = |url, role, card| {
+            let w = Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .worker_type(role)
+                    .model(card)
+                    .build(),
+            );
+            w.set_status(openai_protocol::worker::WorkerStatus::Ready);
+            router.worker_registry.register(w).unwrap();
+        };
+        let msg = |m, t: Option<f64>, off: bool| -> Arc<CreateMessageRequest> {
+            let thinking = if off {
+                json!({"type": "disabled"})
+            } else {
+                Value::Null
+            };
+            Arc::new(
+                serde_json::from_value(json!({
+                    "model": m, "max_tokens": 16, "temperature": t, "thinking": thinking,
+                    "messages": [{"role": "user", "content": "hi"}],
+                }))
+                .unwrap(),
+            )
+        };
+        type Recorded = Arc<std::sync::Mutex<Vec<(String, Value)>>>;
+        let check = |s: &[&Recorded], model: &str, temp: f64| {
+            for seen in s {
+                let c = taken(seen);
+                assert_eq!(
+                    (c.len(), &c[0].1["model"], &c[0].1["temperature"]),
+                    (1, &json!(model), &json!(temp))
+                );
+            }
+        };
+
+        let (ds_p, ds_p_seen) = spawn_recording_stub("{}").await;
+        let (ds_d, ds_d_seen) = spawn_recording_stub("{}").await;
+        reg(ds_p, WorkerType::Prefill, ModelCard::new("deepseek-v4-pro"));
+        reg(ds_d, WorkerType::Decode, ModelCard::new("deepseek-v4-pro"));
+        for (off, temp, expected) in [
+            (false, Some(2.0), 1.0),
+            (true, Some(1.5), 1.5),
+            (true, None, 1.0),
+        ] {
+            let body = msg("deepseek-v4-pro", temp, off);
+            let resp = router
+                .route_messages(None, &tenant, body, "deepseek-v4-pro")
+                .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            check(&[&ds_p_seen, &ds_d_seen], "deepseek-v4-pro", expected);
+        }
+
+        const ALIAS: &str = "older-glm/deepseek-v4-pro";
+        const GLM: &str = "older-glm/glm-5.2";
+        let glm = || ModelCard::new(GLM).with_alias(ALIAS);
+        let (glm_p, glm_p_seen) = spawn_recording_stub("{}").await;
+        reg(glm_p, WorkerType::Prefill, glm());
+        let over = msg(ALIAS, Some(1.5), false);
+        let missing = router
+            .route_messages(None, &tenant, Arc::clone(&over), ALIAS)
+            .await;
+        assert_eq!(
+            (
+                missing.status(),
+                missing.headers().contains_key("retry-after")
+            ),
+            (StatusCode::SERVICE_UNAVAILABLE, true)
+        );
+
+        let (glm_d, glm_d_seen) = spawn_recording_stub("{}").await;
+        reg(glm_d, WorkerType::Decode, glm());
+        let refused = router.route_messages(None, &tenant, over, ALIAS).await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        assert!(taken(&glm_p_seen).is_empty() && taken(&glm_d_seen).is_empty());
+
+        let ok = router
+            .route_messages(None, &tenant, msg(ALIAS, Some(0.25), false), ALIAS)
+            .await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        check(&[&glm_p_seen, &glm_d_seen], GLM, 0.25);
     }
 
     #[tokio::test]

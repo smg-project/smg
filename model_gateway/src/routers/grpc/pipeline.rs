@@ -79,7 +79,7 @@ use crate::{
             placement::{Candidates, IssuedHeader, WireConstraint},
             prefill_admission::PrefillAdmission,
             retry::{is_retryable_response, BackoffCalculator},
-            snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
+            snapshot::{ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
         error,
         inference_pool::{
@@ -385,13 +385,29 @@ impl RequestPipeline {
         tenant_meta: Option<&TenantRequestMeta>,
         canonical_model_id: &str,
     ) -> Result<(), Response> {
+        self.check_inference_pool_scope_on(tenant_meta, canonical_model_id, None)
+    }
+
+    pub(super) fn check_inference_pool_scope_on(
+        &self,
+        tenant_meta: Option<&TenantRequestMeta>,
+        canonical_model_id: &str,
+        snapshot: Option<&ModelWorkerSnapshot>,
+    ) -> Result<(), Response> {
         let Some(scope) = scope_of_meta(tenant_meta) else {
             return Ok(());
         };
         self.check_pool_support(scope)?;
-        let snapshot = self
-            .worker_registry
-            .get_canonical_routing_snapshot(canonical_model_id);
+        let owned;
+        let snapshot = match snapshot {
+            Some(snapshot) => snapshot,
+            None => {
+                owned = self
+                    .worker_registry
+                    .get_canonical_routing_snapshot(canonical_model_id);
+                owned.as_ref()
+            }
+        };
         let counts = snapshot.routing().inference_pool(scope.key());
         if counts.is_none_or(|pool| pool.grpc() == 0) {
             return Err(pool_unavailable(format!(
@@ -408,28 +424,51 @@ impl RequestPipeline {
         components: &SharedComponents,
         has_media: impl FnOnce() -> bool,
     ) -> Result<(), Response> {
+        self.check_validation_scope_on(tenant, model, None, components, has_media)
+    }
+
+    pub(super) fn check_validation_scope_on(
+        &self,
+        tenant: &TenantRequestMeta,
+        model: &str,
+        snapshot: Option<&ModelWorkerSnapshot>,
+        components: &SharedComponents,
+        has_media: impl FnOnce() -> bool,
+    ) -> Result<(), Response> {
         use llm_tokenizer::traits::MediaHandling;
 
         if scope_of_meta(Some(tenant)).is_some() {
-            return self.check_inference_pool_scope(Some(tenant), model);
+            return self.check_inference_pool_scope_on(Some(tenant), model, snapshot);
         }
-        self.stages.worker_selection.check_chat_roles(
-            model,
-            helpers::middleware_request_id(Some(tenant)),
-            || {
-                // Prepared input lists media before rendering. Until the tokenizer loads,
-                // media may still need an encoder. Only a known text renderer rules it out.
-                let processes_media = self.prepared_input
-                    || components
-                        .tokenizer_registry
-                        .get(model)
-                        .is_none_or(|tokenizer| {
-                            tokenizer.renderer_capabilities().media_handling
-                                == MediaHandling::Preprocess
-                        });
-                processes_media && has_media()
-            },
-        )
+        let tokenizer_model = snapshot
+            .and_then(|s| s.model_id().map(AsRef::as_ref))
+            .unwrap_or(model);
+        let needs_encode = || {
+            // Prepared input lists media before rendering. Until the tokenizer loads,
+            // media may still need an encoder. Only a known text renderer rules it out.
+            let processes_media = self.prepared_input
+                || components
+                    .tokenizer_registry
+                    .get(tokenizer_model)
+                    .is_none_or(|tokenizer| {
+                        tokenizer.renderer_capabilities().media_handling
+                            == MediaHandling::Preprocess
+                    });
+            processes_media && has_media()
+        };
+        match snapshot {
+            Some(snapshot) => self.stages.worker_selection.check_chat_roles_on(
+                snapshot,
+                model,
+                helpers::middleware_request_id(Some(tenant)),
+                needs_encode,
+            ),
+            None => self.stages.worker_selection.check_chat_roles(
+                model,
+                helpers::middleware_request_id(Some(tenant)),
+                needs_encode,
+            ),
+        }
     }
 
     fn stage_refusal(response: &Response) -> bool {
@@ -1318,6 +1357,7 @@ impl RequestPipeline {
         tools: MessagesTools,
         headers: Option<http::HeaderMap>,
         model_id: String,
+        provider: ProviderProfile,
         components: Arc<SharedComponents>,
         tenant_request_meta: Option<TenantRequestMeta>,
         rate_limit_cell: Option<Arc<RateLimitCell>>,
@@ -1326,6 +1366,7 @@ impl RequestPipeline {
         const ENDPOINT: &str = metrics_labels::ENDPOINT_MESSAGES;
         let run = {
             let mut ctx = RequestType::Messages(request).resolved(headers, model_id, components);
+            ctx.state.provider = Some(provider);
             ctx.state.messages_tools = Some(tools);
             ctx.input.tenant_request_meta = tenant_request_meta;
             ctx.input.rate_limit_cell = rate_limit_cell;

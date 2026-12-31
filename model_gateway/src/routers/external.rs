@@ -17,12 +17,15 @@ use openai_protocol::{
 use smg_external_router::{
     header_utils::extract_routing_key,
     usage::UsageSink,
-    worker::{ExternalWorker, LoadHold, SelectWorkerRequest, WorkerSource, WorkerStats},
+    worker::{
+        ExternalWorker, ExternalWorkerModel, LoadHold, SelectWorkerRequest, WorkerSource,
+        WorkerStats,
+    },
     ExternalContext, ExternalRouter, ExternalRouterSpec, RetryConfig,
 };
 use smg_grand_central::engine::TokenCharge;
 use smg_worker::{
-    identity::basic::{RuntimeType, Worker, WorkerLoadGuard},
+    identity::basic::{RuntimeType, Worker, WorkerLoadGuard, WorkerModelResolution},
     labels::shadow_set,
 };
 
@@ -43,7 +46,7 @@ use crate::{
     observability::metrics::{bool_to_static_str, metrics_labels, Metrics},
     policies::PolicyRegistry,
     rate_limit::RateLimitManager,
-    routers::common::snapshot::WorkerRegistry,
+    routers::common::snapshot::{RoutingPool, WorkerRegistry},
 };
 
 /// A gateway worker as an external router sees it.
@@ -78,6 +81,10 @@ impl fmt::Debug for GatewayWorker {
 }
 
 impl ExternalWorker for GatewayWorker {
+    fn as_any(&self) -> Option<&dyn Any> {
+        Some(self)
+    }
+
     fn url(&self) -> &str {
         self.0.url()
     }
@@ -96,6 +103,14 @@ impl ExternalWorker for GatewayWorker {
 
     fn canonical_model_id(&self, model: &str) -> Option<String> {
         self.0.canonical_model_id(model)
+    }
+
+    fn resolve_model(&self, model: &str) -> ExternalWorkerModel {
+        match self.0.resolve_model(model) {
+            WorkerModelResolution::Card(id) => ExternalWorkerModel::Card(id),
+            WorkerModelResolution::Wildcard => ExternalWorkerModel::Wildcard,
+            WorkerModelResolution::Unsupported => ExternalWorkerModel::Unsupported,
+        }
     }
 
     fn is_healthy(&self) -> bool {
@@ -142,6 +157,10 @@ impl fmt::Debug for PlacedWorker {
 }
 
 impl ExternalWorker for PlacedWorker {
+    fn as_any(&self) -> Option<&dyn Any> {
+        self.worker.as_any()
+    }
+
     fn url(&self) -> &str {
         self.worker.url()
     }
@@ -160,6 +179,10 @@ impl ExternalWorker for PlacedWorker {
 
     fn canonical_model_id(&self, model: &str) -> Option<String> {
         self.worker.canonical_model_id(model)
+    }
+
+    fn resolve_model(&self, model: &str) -> ExternalWorkerModel {
+        self.worker.resolve_model(model)
     }
 
     fn is_healthy(&self) -> bool {
@@ -221,6 +244,83 @@ impl WorkerSource for GatewayWorkers {
             .select_worker(req)
             .await
             .map(GatewayWorker::handle)
+    }
+
+    fn is_still_eligible(
+        &self,
+        worker: &dyn ExternalWorker,
+        req: &SelectWorkerRequest<'_>,
+        require_available: bool,
+    ) -> bool {
+        const ALL_POOLS: [RoutingPool; RoutingPool::COUNT] = [
+            RoutingPool::External,
+            RoutingPool::HttpRegular,
+            RoutingPool::GrpcPipelineRegular,
+            RoutingPool::HttpPrefill,
+            RoutingPool::HttpDecode,
+            RoutingPool::GrpcPrefill,
+            RoutingPool::GrpcDecode,
+            RoutingPool::GrpcEncode,
+        ];
+        let Some(gateway_worker) = worker
+            .as_any()
+            .and_then(|a| a.downcast_ref::<GatewayWorker>())
+        else {
+            return false;
+        };
+        let w = &gateway_worker.0;
+        let available = if require_available {
+            w.is_available()
+        } else {
+            w.is_available()
+                || (!self.registry.overload_shed_enabled()
+                    && w.is_healthy()
+                    && w.circuit_breaker_can_execute())
+        };
+        if !self.registry.is_current_handle(w) || !available {
+            return false;
+        }
+        if req.worker_type.is_some_and(|wt| *w.worker_type() != wt)
+            || req
+                .connection_mode
+                .is_some_and(|cm| *w.connection_mode() != cm)
+            || req
+                .runtime_type
+                .is_some_and(|rt| w.metadata().spec.runtime_type != rt)
+            || (req.require_realtime_capable && !w.is_realtime_capable())
+        {
+            return false;
+        }
+        let fleet = self.registry.global_generation();
+        let routing = fleet.routing();
+        let in_fleet = ALL_POOLS
+            .into_iter()
+            .find(|pool| pool.matches(w.as_ref()))
+            .is_some_and(|pool| {
+                routing
+                    .pool_member_index(pool)
+                    .is_some_and(|idx| idx.position_of(routing.pool(pool), w).is_some())
+            });
+        if !in_fleet {
+            return false;
+        }
+        let Some(filters_providers) =
+            routing.filters_providers((req.worker_type, req.connection_mode, req.runtime_type))
+        else {
+            return false;
+        };
+        if filters_providers {
+            if let Some(router) = req.router.as_ref() {
+                let eff = w.effective_provider_for_model(req.model_id);
+                let takes_eff = router.takes(eff.as_ref());
+                let takes_fallback =
+                    eff.is_some() && w.default_provider().is_none() && router.takes(None);
+                if !takes_eff && !takes_fallback {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     fn retry_config(&self, model_id: &str) -> Option<RetryConfig> {
