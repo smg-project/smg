@@ -1585,7 +1585,7 @@ fn reactivated_since_keeps_memberships_nonzero_before_sync_senders() {
             &limits_a,
             &pools,
             None,
-            (&clock, now + Duration::from_secs(2)),
+            (&clock, now + Duration::from_secs(2), false),
             &mut deferred,
             (|_| true, |_| {}),
         );

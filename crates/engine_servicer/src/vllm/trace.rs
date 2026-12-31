@@ -110,13 +110,24 @@ impl RequestTrace {
         prompt: u32,
         completion: u32,
     ) {
+        self.finish_at(timing, first_output, prompt, completion, SystemTime::now());
+    }
+
+    fn finish_at(
+        &self,
+        timing: &VllmEngineTiming,
+        first_output: Option<Instant>,
+        prompt: u32,
+        completion: u32,
+        end: SystemTime,
+    ) {
         let elapsed = self.arrival.elapsed();
-        let end = SystemTime::now();
+        let start = end.checked_sub(elapsed).unwrap_or(end);
         let mut span = self
             .tracer
             .span_builder("llm_request")
             .with_kind(SpanKind::Server)
-            .with_start_time(end - elapsed)
+            .with_start_time(start)
             .with_attributes([
                 KeyValue::new("gen_ai.request.id", Arc::clone(&self.request_id)),
                 KeyValue::new("gen_ai.usage.prompt_tokens", i64::from(prompt)),
@@ -124,7 +135,7 @@ impl RequestTrace {
                 KeyValue::new("gen_ai.latency.e2e", elapsed.as_secs_f64()),
             ])
             .start_with_context(&self.tracer, &self.parent);
-        let ttft = first_output.map(|at| (at - self.arrival).as_secs_f64());
+        let ttft = first_output.map(|at| at.saturating_duration_since(self.arrival).as_secs_f64());
         let [queue, prefill, decode, inference] = durations(timing);
         for (key, value) in [
             ("gen_ai.latency.time_to_first_token", ttft),
@@ -142,8 +153,12 @@ impl RequestTrace {
 }
 
 /// Queue, prefill, decode and total inference time in seconds.
+/// Non-finite or inverted timestamps yield `None`.
 fn durations(timing: &VllmEngineTiming) -> [Option<f64>; 4] {
-    let elapsed = |start: Option<f64>, end| start.zip(end).map(|(a, b)| b - a);
+    let elapsed = |start: Option<f64>, end: Option<f64>| {
+        let diff = end? - start?;
+        (diff.is_finite() && diff >= 0.0).then_some(diff)
+    };
     [
         elapsed(timing.queued, timing.scheduled),
         elapsed(timing.scheduled, timing.first_token),
