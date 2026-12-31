@@ -409,3 +409,705 @@ impl super::Applied {
         self.engine.keeper_revisions()
     }
 }
+
+#[cfg(feature = "controller")]
+mod shadow_plugin_membership {
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    };
+
+    use crate::{
+        document::{AppliedSpec, Needs, PolicySpec},
+        engine::{
+            decision::{shed, Decision, ShedReason, Target},
+            framework::{DecisionScope, Scorer, TieBand},
+            view::{Candidate, PoolFacts, RequestFacts, WorkerId},
+        },
+        plugins::shared::{BoundPlugin, Failure, Fallback, Loaded},
+        stages::{registry::StageRegistry, Lifecycle},
+        store::{MemoryStore, WorkerFacts},
+        tracking::lease::{
+            EventKind, EventSet, Lease, Membership, Outcome, ReleaseReason, Side, Signal,
+        },
+    };
+
+    #[derive(Debug)]
+    struct SharedPlugin {
+        name: &'static str,
+        observes: EventSet,
+        snapshots: AtomicUsize,
+        added: AtomicUsize,
+        removed: AtomicUsize,
+        issued: AtomicUsize,
+    }
+
+    impl SharedPlugin {
+        fn new(name: &'static str, observes: EventSet) -> Arc<Self> {
+            Arc::new(Self {
+                name,
+                observes,
+                snapshots: AtomicUsize::new(0),
+                added: AtomicUsize::new(0),
+                removed: AtomicUsize::new(0),
+                issued: AtomicUsize::new(0),
+            })
+        }
+
+        fn counts(&self) -> (usize, usize, usize) {
+            (
+                self.snapshots.load(Ordering::Relaxed),
+                self.added.load(Ordering::Relaxed),
+                self.removed.load(Ordering::Relaxed),
+            )
+        }
+    }
+
+    #[derive(Debug)]
+    struct PerBuildBound {
+        plugin: Arc<SharedPlugin>,
+        observer_taken: Arc<AtomicBool>,
+    }
+
+    impl DecisionScope for PerBuildBound {
+        fn open(&self, _: &RequestFacts<'_>, _: &[Candidate], _: &PoolFacts<'_>) {}
+        fn close(&self) {}
+    }
+
+    impl BoundPlugin for PerBuildBound {
+        fn name(&self) -> &'static str {
+            self.plugin.name
+        }
+
+        fn failure(&self) -> Failure {
+            Failure::Open
+        }
+
+        fn needs(&self) -> Needs {
+            Needs::default()
+        }
+
+        fn observes(&self) -> EventSet {
+            self.plugin.observes
+        }
+
+        fn plugin_id(&self) -> usize {
+            Arc::as_ptr(&self.plugin) as usize
+        }
+
+        fn take_observer(&self) -> bool {
+            !self.observer_taken.swap(true, Ordering::Relaxed)
+        }
+
+        fn retain(&self, _: &RequestFacts<'_>, _: &mut Vec<u32>) -> Result<(), Fallback> {
+            Ok(())
+        }
+
+        fn keep(&self, _: &RequestFacts<'_>, _: u32) -> Result<bool, Fallback> {
+            Ok(true)
+        }
+
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[u32],
+            out: &mut [f32],
+        ) -> Result<TieBand, Fallback> {
+            out.fill(0.5);
+            Ok(TieBand::NORMALIZED)
+        }
+
+        fn pick(&self, _: &RequestFacts<'_>, kept: &[u32], _: &[f32]) -> Result<u32, Fallback> {
+            kept.first().copied().ok_or(Fallback)
+        }
+
+        fn observe_issued(&self, _: &Lease, _: &Decision) {
+            self.plugin.issued.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn observe_dispatched(&self, _: &Lease, _: &Target, _: Side, _: u32) {}
+
+        fn observe_completed(&self, _: &Lease, _: &Outcome) {}
+
+        fn observe_released(&self, _: &Lease, _: ReleaseReason) {}
+
+        fn observe_membership(&self, change: &Membership<'_>) {
+            match change {
+                Membership::Snapshot(_) => {
+                    self.plugin.snapshots.fetch_add(1, Ordering::Relaxed);
+                }
+                Membership::Added(_) => {
+                    self.plugin.added.fetch_add(1, Ordering::Relaxed);
+                }
+                Membership::Removed(_) => {
+                    self.plugin.removed.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+        }
+
+        fn observe_signal(&self, _: &Signal<'_>) {}
+    }
+
+    impl Loaded for SharedPlugin {
+        type Bound = PerBuildBound;
+
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn observes(&self) -> EventSet {
+            self.observes
+        }
+
+        fn hold(self: &Arc<Self>) -> Box<dyn Fn() -> Arc<PerBuildBound>> {
+            let plugin = Arc::clone(self);
+            let observer_taken = Arc::new(AtomicBool::new(false));
+            Box::new(move || {
+                Arc::new(PerBuildBound {
+                    plugin: Arc::clone(&plugin),
+                    observer_taken: Arc::clone(&observer_taken),
+                })
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct ProbeScorer {
+        snapshots: Arc<AtomicUsize>,
+        added: Arc<AtomicUsize>,
+        removed: Arc<AtomicUsize>,
+    }
+
+    impl Lifecycle for ProbeScorer {
+        fn hears(&self) -> EventSet {
+            EventSet::of([EventKind::Membership])
+        }
+
+        fn on_membership(&self, change: &Membership<'_>) {
+            match change {
+                Membership::Snapshot(_) => {
+                    self.snapshots.fetch_add(1, Ordering::Relaxed);
+                }
+                Membership::Added(_) => {
+                    self.added.fetch_add(1, Ordering::Relaxed);
+                }
+                Membership::Removed(_) => {
+                    self.removed.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    impl Scorer for ProbeScorer {
+        fn name(&self) -> &'static str {
+            "probe-scorer"
+        }
+
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            out.fill(0.0);
+            TieBand::NORMALIZED
+        }
+
+        fn needs(&self) -> Needs {
+            Needs::default()
+        }
+    }
+
+    fn worker(key: &str) -> WorkerFacts {
+        WorkerFacts {
+            key: key.to_owned(),
+            engine: key.to_owned(),
+            incarnation: 1,
+            models: vec!["model-a".to_owned()],
+            dp_size: 1,
+            max_running: Some(4),
+            ..WorkerFacts::default()
+        }
+    }
+
+    fn controller_catalog() -> StageRegistry {
+        StageRegistry::builtin()
+            .holding_labels()
+            .sending_copies()
+            .stating_places_by_frames()
+    }
+
+    fn parse_spec(yaml: &str, generation: u64, catalog: &StageRegistry) -> AppliedSpec {
+        let mut doc: PolicySpec = serde_yaml::from_str(yaml).expect("valid policy yaml");
+        doc.generation = generation;
+        AppliedSpec::validate_in(&doc, catalog, &[]).expect("valid policy spec")
+    }
+
+    #[test]
+    fn shared_live_and_shadow_plugin_receives_each_membership_event_once_in_controller() {
+        let plugin = SharedPlugin::new("shared-p", EventSet::of([EventKind::Membership]));
+        let probe_snaps = Arc::new(AtomicUsize::new(0));
+        let probe_added = Arc::new(AtomicUsize::new(0));
+        let probe_removed = Arc::new(AtomicUsize::new(0));
+
+        let mut catalog = controller_catalog();
+        catalog.plugin(&plugin).expect("register plugin");
+        let (ps, pa, pr) = (
+            Arc::clone(&probe_snaps),
+            Arc::clone(&probe_added),
+            Arc::clone(&probe_removed),
+        );
+        catalog
+            .scorer("probe-scorer", move || {
+                Box::new(ProbeScorer {
+                    snapshots: Arc::clone(&ps),
+                    added: Arc::clone(&pa),
+                    removed: Arc::clone(&pr),
+                })
+            })
+            .expect("register probe scorer");
+
+        let spec = parse_spec(
+            "\
+apiVersion: smg.policy/v1
+plugins:
+  shared-p: {}
+view:
+  labels: [lane=live, lane=trial]
+profiles:
+  current:
+    score: [shared-p, probe-scorer]
+    pick: best
+bindings:
+  - match: { model: \"*\" }
+    labels: [lane=live]
+    profile: current
+    shadow: { labels: [lane=trial], percent: 100 }
+",
+            1,
+            &catalog,
+        );
+
+        let store = MemoryStore::new();
+        store.apply(spec).expect("apply gen 1");
+        assert_eq!(
+            probe_snaps.load(Ordering::Relaxed),
+            2,
+            "copy-local non-plugin stage must still receive its own snapshot"
+        );
+        assert_eq!(
+            plugin.counts(),
+            (1, 0, 0),
+            "shared plugin must receive snapshot once across live and copies"
+        );
+
+        let id = store.upsert(worker("http://w1:8000")).id();
+        assert_eq!(probe_added.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            plugin.counts(),
+            (1, 1, 0),
+            "shared plugin must receive Added once across live and copies"
+        );
+
+        let row = store.row(id).expect("worker row");
+        assert!(store.remove(id, row.revision).is_some());
+        assert_eq!(probe_removed.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            plugin.counts(),
+            (1, 1, 1),
+            "shared plugin must receive Removed once across live and copies"
+        );
+    }
+
+    #[test]
+    fn distinct_live_only_and_shared_plugins_and_reloads_keep_exact_membership_counts_in_controller(
+    ) {
+        let plugin_a = SharedPlugin::new("plugin-a", EventSet::of([EventKind::Membership]));
+        let plugin_b = SharedPlugin::new("plugin-b", EventSet::of([EventKind::Membership]));
+        let plugin_c = SharedPlugin::new("plugin-c", EventSet::of([EventKind::Membership]));
+
+        let mut catalog = controller_catalog();
+        catalog.plugin(&plugin_a).expect("register plugin-a");
+        catalog.plugin(&plugin_b).expect("register plugin-b");
+        catalog.plugin(&plugin_c).expect("register plugin-c");
+
+        let gen1 = parse_spec(
+            "\
+apiVersion: smg.policy/v1
+plugins:
+  plugin-a: {}
+  plugin-b: {}
+view:
+  labels: [lane=live, lane=trial]
+profiles:
+  live-only:
+    score: [plugin-a]
+    pick: best
+  shadowed:
+    score: [plugin-b]
+    pick: best
+bindings:
+  - match: { model: \"small-*\" }
+    labels: [lane=live]
+    profile: live-only
+  - match: { model: \"*\" }
+    labels: [lane=live]
+    profile: shadowed
+    shadow: { labels: [lane=trial], percent: 100 }
+",
+            1,
+            &catalog,
+        );
+
+        let store = MemoryStore::new();
+        store.apply(gen1).expect("apply gen 1");
+        assert_eq!(plugin_a.counts(), (1, 0, 0));
+        assert_eq!(plugin_b.counts(), (1, 0, 0));
+        assert_eq!(plugin_c.counts(), (0, 0, 0));
+
+        let w1 = store.upsert(worker("http://w1:8000")).id();
+        assert_eq!(plugin_a.counts(), (1, 1, 0));
+        assert_eq!(plugin_b.counts(), (1, 1, 0));
+
+        // Gen 2 swaps shadowed plugin-b -> plugin-c while keeping live-only plugin-a.
+        let gen2 = parse_spec(
+            "\
+apiVersion: smg.policy/v1
+plugins:
+  plugin-a: {}
+  plugin-c: {}
+view:
+  labels: [lane=live, lane=trial]
+profiles:
+  live-only:
+    score: [plugin-a]
+    pick: best
+  shadowed:
+    score: [plugin-c]
+    pick: best
+bindings:
+  - match: { model: \"small-*\" }
+    labels: [lane=live]
+    profile: live-only
+  - match: { model: \"*\" }
+    labels: [lane=live]
+    profile: shadowed
+    shadow: { labels: [lane=trial], percent: 100 }
+",
+            2,
+            &catalog,
+        );
+        store.apply(gen2).expect("apply gen 2");
+        assert_eq!(
+            plugin_a.counts(),
+            (1, 1, 0),
+            "kept live-only plugin-a gets no extra snapshot"
+        );
+        assert_eq!(
+            plugin_b.counts(),
+            (1, 1, 0),
+            "dropped plugin-b stops receiving snapshots"
+        );
+        assert_eq!(
+            plugin_c.counts(),
+            (1, 0, 0),
+            "new shared plugin-c receives one snapshot"
+        );
+
+        let _w2 = store.upsert(worker("http://w2:8000")).id();
+        assert_eq!(plugin_a.counts(), (1, 2, 0));
+        assert_eq!(plugin_b.counts(), (1, 1, 0));
+        assert_eq!(plugin_c.counts(), (1, 1, 0));
+
+        // Gen 3 removes shadow (plugin-c becomes live-only); Gen 4 re-adds shadow with plugin-c.
+        let gen3 = parse_spec(
+            "\
+apiVersion: smg.policy/v1
+plugins:
+  plugin-c: {}
+view:
+  labels: [lane=live, lane=trial]
+profiles:
+  shadowed:
+    score: [plugin-c]
+    pick: best
+bindings:
+  - match: { model: \"*\" }
+    labels: [lane=live]
+    profile: shadowed
+",
+            3,
+            &catalog,
+        );
+        store.apply(gen3).expect("apply gen 3");
+        let row = store.row(w1).expect("worker row");
+        assert!(store.remove(w1, row.revision).is_some());
+        assert_eq!(plugin_c.counts(), (1, 1, 1));
+
+        let gen4 = parse_spec(
+            "\
+apiVersion: smg.policy/v1
+plugins:
+  plugin-c: {}
+view:
+  labels: [lane=live, lane=trial]
+profiles:
+  shadowed:
+    score: [plugin-c]
+    pick: best
+bindings:
+  - match: { model: \"*\" }
+    labels: [lane=live]
+    profile: shadowed
+    shadow: { labels: [lane=trial], percent: 100 }
+",
+            4,
+            &catalog,
+        );
+        store.apply(gen4).expect("apply gen 4");
+        let _w3 = store.upsert(worker("http://w3:8000")).id();
+        assert_eq!(
+            plugin_c.counts(),
+            (1, 2, 1),
+            "re-adding shadow must not duplicate membership or emit an extra snapshot"
+        );
+    }
+
+    #[test]
+    fn shared_plugin_in_live_only_and_shadowed_profiles_notifies_once() {
+        let plugin = SharedPlugin::new("shared-p", EventSet::of([EventKind::Membership]));
+        let mut catalog = controller_catalog();
+        catalog.plugin(&plugin).expect("register plugin");
+
+        let spec = parse_spec(
+            "\
+apiVersion: smg.policy/v1
+plugins:
+  shared-p: {}
+view:
+  labels: [lane=live, lane=trial]
+profiles:
+  alpha:
+    score: [shared-p]
+    pick: best
+  beta:
+    score: [shared-p]
+    pick: best
+bindings:
+  - match: { model: \"small-*\" }
+    labels: [lane=live]
+    profile: alpha
+  - match: { model: \"*\" }
+    labels: [lane=live]
+    profile: beta
+    shadow: { labels: [lane=trial], percent: 100 }
+",
+            1,
+            &catalog,
+        );
+
+        let store = MemoryStore::new();
+        store.apply(spec).expect("apply gen 1");
+        let _ = store.upsert(worker("http://w1:8000"));
+        assert_eq!(plugin.counts(), (1, 1, 0));
+    }
+
+    #[test]
+    fn standalone_for_copies_build_preserves_shadow_plugin_membership_notifications() {
+        let plugin = SharedPlugin::new("shadow-only", EventSet::of([EventKind::Membership]));
+        let mut catalog = StageRegistry::builtin().holding_labels().sending_copies();
+        catalog.plugin(&plugin).expect("register plugin");
+
+        let doc: PolicySpec = serde_yaml::from_str(
+            "\
+apiVersion: smg.policy/v1
+plugins:
+  shadow-only: {}
+view:
+  labels: [lane=live, lane=trial]
+profiles:
+  current:
+    score: [shadow-only]
+    pick: best
+bindings:
+  - match: { model: \"*\" }
+    labels: [lane=live]
+    profile: current
+    shadow: { labels: [lane=trial], percent: 100 }
+",
+        )
+        .expect("valid policy");
+        let copies = doc.for_copies().expect("shadow binding yields copies spec");
+        let applied = AppliedSpec::validate_in(&copies, &catalog, &[]).expect("valid copies spec");
+        applied
+            .engine()
+            .on_membership(&Membership::Added(WorkerId(1)));
+        assert_eq!(plugin.counts(), (0, 1, 0));
+    }
+
+    #[test]
+    fn copies_validator_deduplicates_shared_preserves_distinct_shadow_only_and_rolls_back_errors() {
+        let live_only = SharedPlugin::new("live-a", EventSet::of([EventKind::Membership]));
+        let shadow_only = SharedPlugin::new("shadow-b", EventSet::of([EventKind::Membership]));
+        let shared_both = SharedPlugin::new(
+            "shared-c",
+            EventSet::of([EventKind::Membership, EventKind::Issued]),
+        );
+
+        let mut catalog = StageRegistry::builtin().holding_labels().sending_copies();
+        catalog.plugin(&live_only).expect("register live-a");
+        catalog.plugin(&shadow_only).expect("register shadow-b");
+        catalog.plugin(&shared_both).expect("register shared-c");
+
+        let live_doc: PolicySpec = serde_yaml::from_str(
+            "\
+apiVersion: smg.policy/v1
+plugins:
+  live-a: {}
+  shared-c: {}
+view:
+  labels: [lane=live, lane=trial]
+profiles:
+  live-p:
+    score: [live-a]
+    pick: best
+  shared-p:
+    score: [shared-c]
+    pick: best
+bindings:
+  - match: { model: \"small-*\" }
+    labels: [lane=live]
+    profile: live-p
+  - match: { model: \"*\" }
+    labels: [lane=live]
+    profile: shared-p
+    shadow: { labels: [lane=trial], percent: 100 }
+",
+        )
+        .expect("valid live policy");
+        let live_spec = AppliedSpec::validate_in(&live_doc, &catalog, &[]).expect("valid live");
+        let validate_copies = live_spec.copies_validator();
+
+        // A failed copies build rolls back any shadow-only claim it added before failing.
+        let broken_shadow_only: PolicySpec = serde_yaml::from_str(
+            "\
+apiVersion: smg.policy/v1
+plugins:
+  shadow-b: {}
+profiles:
+  shadow-p:
+    score: [shadow-b]
+    pick: best
+bindings:
+  - match: { model: \"*\" }
+    profile: nonexistent-profile
+",
+        )
+        .expect("parse broken shadow spec");
+        assert!(validate_copies(&broken_shadow_only, &catalog, &[]).is_err());
+
+        // First valid shadow-only build claims shadow-b; a second named-set build reuses the claim.
+        let shadow_only_doc: PolicySpec = serde_yaml::from_str(
+            "\
+apiVersion: smg.policy/v1
+plugins:
+  shadow-b: {}
+profiles:
+  shadow-p:
+    score: [shadow-b]
+    pick: best
+bindings:
+  - match: { model: \"*\" }
+    profile: shadow-p
+",
+        )
+        .expect("parse shadow-only spec");
+        let copy_set_1 = validate_copies(&shadow_only_doc, &catalog, &[]).expect("set 1 valid");
+        let copy_set_2 = validate_copies(&shadow_only_doc, &catalog, &[]).expect("set 2 valid");
+
+        let shared_copies_doc = live_doc.for_copies().expect("for_copies");
+        let shared_copies = validate_copies(&shared_copies_doc, &catalog, &[]).expect("copies ok");
+        assert!(live_spec.engine().hears().contains(EventKind::Membership));
+        assert!(live_spec.engine().hears().contains(EventKind::Issued));
+        assert!(!shared_copies
+            .engine()
+            .hears()
+            .contains(EventKind::Membership));
+        assert!(shared_copies.engine().hears().contains(EventKind::Issued));
+
+        let word = Membership::Added(WorkerId(7));
+        live_spec.engine().on_membership(&word);
+        shared_copies.engine().on_membership(&word);
+        copy_set_1.engine().on_membership(&word);
+        copy_set_2.engine().on_membership(&word);
+
+        assert_eq!(
+            live_only.counts(),
+            (0, 1, 0),
+            "live-only plugin notified once"
+        );
+        assert_eq!(
+            shadow_only.counts(),
+            (0, 1, 0),
+            "shadow-only plugin notified once across two sets"
+        );
+        assert_eq!(
+            shared_both.counts(),
+            (0, 1, 0),
+            "shared plugin notified once"
+        );
+        let lease = Lease::default();
+        let decision = shed(ShedReason::NoEndpoints, "test", 0, 1);
+        live_spec.engine().on_decision_issued(&lease, &decision);
+        shared_copies.engine().on_decision_issued(&lease, &decision);
+        assert_eq!(
+            shared_both.issued.load(Ordering::Relaxed),
+            2,
+            "non-membership lease events stay forwarded on both live and copy engines"
+        );
+    }
+
+    #[test]
+    fn two_distinct_shared_plugins_and_kept_reload_notify_each_once_in_controller() {
+        let scorer_p = SharedPlugin::new("scorer-p", EventSet::of([EventKind::Membership]));
+        let picker_p = SharedPlugin::new("picker-p", EventSet::of([EventKind::Membership]));
+        let mut catalog = controller_catalog();
+        catalog.plugin(&scorer_p).expect("register scorer-p");
+        catalog.plugin(&picker_p).expect("register picker-p");
+
+        let yaml = "\
+apiVersion: smg.policy/v1
+plugins:
+  scorer-p: {}
+  picker-p: {}
+view:
+  labels: [lane=live, lane=trial]
+profiles:
+  both:
+    score: [scorer-p]
+    pick: picker-p
+bindings:
+  - match: { model: \"*\" }
+    labels: [lane=live]
+    profile: both
+    shadow: { labels: [lane=trial], percent: 100 }
+";
+        let store = MemoryStore::new();
+        store
+            .apply(parse_spec(yaml, 1, &catalog))
+            .expect("apply gen 1");
+        let _ = store.upsert(worker("http://w1:8000"));
+        assert_eq!(scorer_p.counts(), (1, 1, 0));
+        assert_eq!(picker_p.counts(), (1, 1, 0));
+
+        store
+            .apply(parse_spec(yaml, 2, &catalog))
+            .expect("apply gen 2");
+        let _ = store.upsert(worker("http://w2:8000"));
+        assert_eq!(scorer_p.counts(), (1, 2, 0));
+        assert_eq!(picker_p.counts(), (1, 2, 0));
+    }
+}

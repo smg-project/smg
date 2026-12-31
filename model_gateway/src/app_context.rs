@@ -858,14 +858,19 @@ impl AppContextBuilder {
             .map_err(|refused| format!("Grand Central: {refused}"))?;
         let under_controller = router_config.grand_central_address.is_some();
         let mut copies = None;
-        if let Some(document) = policy.as_ref().and_then(|(spec, _)| spec.for_copies()) {
+        if let Some((document, validate_copies)) = policy
+            .as_ref()
+            .and_then(|(spec, applied)| Some((spec.for_copies()?, applied.copies_validator())))
+        {
             let stock = || Arc::new(router_config.stage_table(None));
             let stages = policy_stages.clone().unwrap_or_else(stock);
             let spec = router_config.hosted_policy(&document, &stages);
             spec.map_err(|refused| format!("Grand Central: {refused}"))?;
             let config = router_config.clone();
             let specs: CopySpecs = Box::new(move |own| {
-                let spec = config.hosted_policy(own, &stages);
+                let spec = own
+                    .writes_no_audit_profile()
+                    .and_then(|()| validate_copies(own, &stages, &config.denied_view_headers()));
                 spec.inspect_err(|error| warn!("A set of shadow workers gets no copies: {error}"))
                     .ok()
             });
@@ -3218,3 +3223,8 @@ mod pool_backend_tls_tests;
 #[cfg(test)]
 #[path = "../tests/unit/app_context/workflow_engines_slot.rs"]
 mod workflow_engines_slot;
+
+#[cfg(test)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "../tests/unit/app_context/shadow_plugin_membership.rs"]
+mod shadow_plugin_membership;

@@ -680,6 +680,70 @@ fn an_instance_that_hears_a_snapshot_for_what_it_missed_hears_no_left_word() {
 
 #[cfg(feature = "in-process")]
 #[test]
+fn a_shared_wasm_plugin_across_live_and_copies_keeps_its_full_feed_budget() {
+    use smg_grand_central::{
+        document::{AppliedSpec, PolicySpec},
+        stages::StageRegistry,
+        tracking::Membership,
+    };
+
+    let models = ["m-chat".to_owned(), "m-embed".to_owned()];
+    let runtime = runtime();
+    let plugin = load(
+        &runtime,
+        "shared-wasm",
+        guest::record_guest(),
+        mode::COUNT_LEFT,
+    );
+    let mut catalog = StageRegistry::builtin().holding_labels().sending_copies();
+    catalog.plugin(&plugin).expect("register wasm plugin");
+
+    let doc: PolicySpec = serde_json::from_str(
+        r#"{
+            "apiVersion": "smg.policy/v1",
+            "plugins": { "shared-wasm": {} },
+            "profiles": { "p": { "pick": "shared-wasm" } },
+            "bindings": [{
+                "match": { "model": "*" },
+                "profile": "p",
+                "shadow": { "percent": 100 }
+            }]
+        }"#,
+    )
+    .expect("valid shadow spec");
+    let live = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid live spec");
+    let copies_doc = doc.for_copies().expect("shadow binding yields copies spec");
+    let copies = live.copies_validator()(&copies_doc, &catalog, &[]).expect("valid copies spec");
+
+    let tell = |change: &Membership<'_>| {
+        live.engine().on_membership(change);
+        copies.engine().on_membership(change);
+    };
+    tell(&Membership::Snapshot(&[WorkerId(100), WorkerId(101)]));
+    plugin.warm().expect("it warms");
+    let warmed = plugin.stats().observed;
+
+    // 41 changes fit in FEED_CHANGES (64) when delivered once, but would overflow (82 > 64) if doubled.
+    tell(&Membership::left(WorkerId(100), &models));
+    for _ in 0..40 {
+        tell(&Membership::Resized(WorkerId(101)));
+    }
+    let picked = own_pick(&plugin, live.engine());
+    let stats = plugin.stats();
+    assert_eq!(
+        picked,
+        Some(102),
+        "left event must survive without snapshot fallback: {stats:?}"
+    );
+    assert_eq!(
+        stats.observed - warmed,
+        41,
+        "incremental delivery without duplication: {stats:?}"
+    );
+}
+
+#[cfg(feature = "in-process")]
+#[test]
 fn a_plugin_hears_a_lease_to_its_end_across_a_document_that_builds_its_stage_anew() {
     use std::time::Instant;
 

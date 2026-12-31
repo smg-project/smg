@@ -39,7 +39,7 @@ use crate::{
     load::signals::{column_named, SignalColumn},
     stages::{
         cost_terms::{signal_named, CostTerm},
-        registry::{Callers, PluginHold, StageKind, StageRegistry},
+        registry::{Callers, ClaimTrack, PluginHold, StageKind, StageRegistry},
     },
 };
 
@@ -533,6 +533,7 @@ fn check_plugins<'a>(
     plugins: &'a BTreeMap<String, NamedPlugin>,
     profiles: &BTreeMap<String, ProfileSpec>,
     catalog: &StageRegistry,
+    claims: Option<&Arc<ClaimTrack>>,
 ) -> Result<BTreeMap<&'a str, NamedHold>, SpecError> {
     let mut holds = BTreeMap::new();
     for (name, entry) in plugins {
@@ -541,7 +542,7 @@ fn check_plugins<'a>(
             field,
             reason,
         };
-        let Some(hold) = catalog.plugin_hold(name) else {
+        let Some(hold) = catalog.plugin_hold(name, claims) else {
             let reason = "no plugin of that name is loaded in this process";
             return Err(refused("", reason));
         };
@@ -1751,7 +1752,11 @@ impl PolicySpec {
         check_view(&self.view, denied_headers)?;
         check_index(&self.index, &self.view)?;
         check_signals(&self.signals)?;
-        let plugins = check_plugins(&self.plugins, &self.profiles, catalog)?;
+        let claims = match &purpose {
+            BuildFor::Application(_, claims) => *claims,
+            _ => None,
+        };
+        let plugins = check_plugins(&self.plugins, &self.profiles, catalog, claims)?;
         let signal_columns = resolve_signals(&self.signals);
         let mut deferred = Deferred::default();
         let reads = self.index.iter().find(|(_, at)| at.peer_reads.is_some());

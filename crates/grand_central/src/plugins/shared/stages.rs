@@ -16,7 +16,7 @@ use crate::{
     stages::{
         lifecycle::{EdgeRole, Forwarding, Lifecycle, PluginWalk},
         pickers::Best,
-        registry::{PluginHold, StageKind},
+        registry::{ClaimTrack, PluginHold, StageKind},
     },
     tracking::lease::{
         EventKind, EventSet, Lease, Membership, Outcome, ReleaseReason, Side, Signal,
@@ -128,6 +128,7 @@ pub(crate) struct BuildHold<B>(
     pub(crate) Box<dyn Fn() -> Arc<B>>,
     pub(crate) bool,
     pub(crate) Box<dyn Fn(StageKind) -> bool>,
+    pub(crate) Option<Arc<ClaimTrack>>,
 );
 
 impl<B: BoundPlugin> PluginHold for BuildHold<B> {
@@ -144,11 +145,15 @@ impl<B: BoundPlugin> PluginHold for BuildHold<B> {
     }
 
     fn scorer(&self) -> Box<dyn Scorer> {
-        Box::new(PluginScorer::new((self.0)(), None))
+        let mut stage = PluginScorer::new((self.0)(), None);
+        stage.forwards.deduplicate_membership(self.3.as_deref());
+        Box::new(stage)
     }
 
     fn picker(&self, failure: Failure) -> Box<dyn Picker> {
-        Box::new(PluginPicker::new((self.0)(), None).failing(failure))
+        let mut stage = PluginPicker::new((self.0)(), None).failing(failure);
+        stage.forwards.deduplicate_membership(self.3.as_deref());
+        Box::new(stage)
     }
 }
 
@@ -173,6 +178,14 @@ impl<B: BoundPlugin> Forwards<B> {
         Self {
             bound: Arc::clone(bound),
             observes,
+        }
+    }
+
+    fn deduplicate_membership(&mut self, claims: Option<&ClaimTrack>) {
+        if self.observes.contains(EventKind::Membership)
+            && claims.is_some_and(|c| !c.claim(self.bound.plugin_id()))
+        {
+            self.observes = self.observes.without(EventSet::of([EventKind::Membership]));
         }
     }
 }

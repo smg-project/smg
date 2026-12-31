@@ -1,6 +1,6 @@
 #[cfg(feature = "in-process")]
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 #[cfg(feature = "in-process")]
 use smg_worker::identity::basic::Worker;
@@ -27,7 +27,7 @@ use crate::{
     },
     load::signals::SignalColumn,
     policies::cache_aware::Gates,
-    stages::registry::StageRegistry,
+    stages::registry::{ClaimTrack, MembershipClaims, StageRegistry},
 };
 
 #[cfg(feature = "in-process")]
@@ -92,6 +92,7 @@ pub struct AppliedSpec {
     refusals: Arc<Refusals>,
     #[cfg(feature = "in-process")]
     copied: (Vec<(u32, CopySpec)>, Option<Digest>),
+    membership_claims: OnceLock<MembershipClaims>,
     #[cfg(feature = "controller")]
     copies: Option<Box<AppliedSpec>>,
 }
@@ -117,7 +118,7 @@ impl AppliedSpec {
         catalog: &StageRegistry,
         denied_headers: &[&str],
     ) -> Result<Self, SpecError> {
-        Self::build(document, catalog, denied_headers, || document.digest())
+        Self::build(document, catalog, denied_headers, None, None)
     }
 
     #[cfg(any(test, feature = "operator"))]
@@ -127,23 +128,32 @@ impl AppliedSpec {
         catalog: &StageRegistry,
         denied_headers: &[&str],
     ) -> Result<Self, SpecError> {
-        Self::build(document, catalog, denied_headers, || Ok(digest))
+        Self::build(document, catalog, denied_headers, Some(digest), None)
     }
 
     fn build(
         document: &PolicySpec,
         catalog: &StageRegistry,
         denied_headers: &[&str],
-        digest: impl FnOnce() -> Result<Digest, SpecError>,
+        digest: Option<Digest>,
+        shared: Option<&MembershipClaims>,
     ) -> Result<Self, SpecError> {
         let mut checked = NamedBuilds::new();
+        let owned =
+            (shared.is_none() && !document.plugins.is_empty()).then(MembershipClaims::default);
+        let active = shared.or(owned.as_ref());
+        let track = active.map(ClaimTrack::new);
         let purpose = if cfg!(feature = "in-process") {
-            BuildFor::Application(&mut checked)
+            BuildFor::Application(&mut checked, track.as_ref())
         } else {
             BuildFor::Validation
         };
         let built = document.build_for(catalog, denied_headers, purpose)?;
-        let spec = Self::of(document, digest()?, built);
+        let digest = digest.map_or_else(|| document.digest(), Ok)?;
+        let spec = Self::of(document, digest, built);
+        if let Some(claims) = active {
+            let _ = spec.membership_claims.set(Arc::clone(claims));
+        }
         #[cfg(feature = "in-process")]
         let spec = spec.naming(document, catalog, denied_headers, checked);
         #[cfg(feature = "controller")]
@@ -152,16 +162,32 @@ impl AppliedSpec {
             .then(|| document.for_copies())
             .flatten()
         {
-            let copies = Some(Box::new(Self::validate_in(
+            let claims = Arc::clone(spec.membership_claims.get_or_init(Arc::default));
+            let copies = Some(Box::new(Self::build(
                 &copies,
                 catalog,
                 denied_headers,
+                None,
+                Some(&claims),
             )?));
             Self { copies, ..spec }
         } else {
             spec
         };
+        if let Some(track) = track {
+            track.commit();
+        }
         Ok(spec)
+    }
+
+    /// Validator for [`PolicySpec::for_copies`] sharing this spec's plugin membership claims.
+    #[cfg(feature = "in-process")]
+    pub fn copies_validator(
+        &self,
+    ) -> impl Fn(&PolicySpec, &StageRegistry, &[&str]) -> Result<Self, SpecError> + Send + Sync + 'static
+    {
+        let claims = Arc::clone(self.membership_claims.get_or_init(Arc::default));
+        move |doc, catalog, denied| Self::build(doc, catalog, denied, None, Some(&claims))
     }
 
     fn of(
@@ -231,6 +257,7 @@ impl AppliedSpec {
             refusals: Arc::new(Refusals::of(document)),
             #[cfg(feature = "in-process")]
             copied: document.copied_bindings(),
+            membership_claims: OnceLock::new(),
             #[cfg(feature = "controller")]
             copies: None,
         }
@@ -322,6 +349,7 @@ impl AppliedSpec {
             refusals: Arc::default(),
             #[cfg(feature = "in-process")]
             copied: Default::default(),
+            membership_claims: OnceLock::new(),
             #[cfg(feature = "controller")]
             copies: None,
         }

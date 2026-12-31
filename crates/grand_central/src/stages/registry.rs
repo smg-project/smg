@@ -53,6 +53,42 @@ pub(crate) type PickerFactory =
     dyn Fn(&mut StageBuild<'_>) -> Result<Box<dyn Picker>, StageError> + Send + Sync;
 type PickerBuild = Build<dyn Picker, Box<PickerFactory>>;
 
+pub(crate) type MembershipClaims = Arc<parking_lot::Mutex<rustc_hash::FxHashSet<usize>>>;
+
+/// Tracks plugin membership claims made during one build and rolls them back unless committed.
+pub(crate) struct ClaimTrack(MembershipClaims, parking_lot::Mutex<Vec<usize>>);
+
+impl ClaimTrack {
+    pub(crate) fn new(shared: &MembershipClaims) -> Arc<Self> {
+        Arc::new(Self(Arc::clone(shared), Default::default()))
+    }
+
+    #[cfg(any(feature = "wasm", feature = "controller"))]
+    pub(crate) fn claim(&self, plugin_id: usize) -> bool {
+        let fresh = self.0.lock().insert(plugin_id);
+        if fresh {
+            self.1.lock().push(plugin_id);
+        }
+        fresh
+    }
+
+    pub(crate) fn commit(&self) {
+        self.1.lock().clear();
+    }
+}
+
+impl Drop for ClaimTrack {
+    fn drop(&mut self) {
+        let added = self.1.get_mut();
+        if !added.is_empty() {
+            let mut shared = self.0.lock();
+            for id in added.drain(..) {
+                shared.remove(&id);
+            }
+        }
+    }
+}
+
 pub(crate) trait PluginHold {
     fn listens(&self) -> bool;
     fn serves(&self, kind: StageKind) -> bool;
@@ -61,7 +97,7 @@ pub(crate) trait PluginHold {
     fn picker(&self, failure: PluginFailure) -> Box<dyn Picker>;
 }
 
-type PluginHolder = Box<dyn Fn() -> Box<dyn PluginHold> + Send + Sync>;
+type PluginHolder = Box<dyn Fn(Option<Arc<ClaimTrack>>) -> Box<dyn PluginHold> + Send + Sync>;
 
 enum Build<T: ?Sized, F = Infallible> {
     Typed,
@@ -821,13 +857,14 @@ impl StageRegistry {
         #[cfg(feature = "controller")]
         self.loaded.push((name, Arc::<P>::clone(plugin)));
         let plugin = Arc::clone(plugin);
-        let hold = move || -> Box<dyn PluginHold> {
+        let hold = move |claims| -> Box<dyn PluginHold> {
             let asked = Arc::clone(&plugin);
             let serves = Box::new(move |kind| asked.serves(kind));
             Box::new(BuildHold(
                 plugin.hold(),
                 !plugin.observes().is_empty(),
                 serves,
+                claims,
             ))
         };
         self.plugins.push((name, Box::new(hold)));
@@ -861,9 +898,13 @@ impl StageRegistry {
             .map(|(name, plugin)| (*name, crate::plugins::shown(&**plugin)))
     }
 
-    pub(crate) fn plugin_hold(&self, name: &str) -> Option<Box<dyn PluginHold>> {
+    pub(crate) fn plugin_hold(
+        &self,
+        name: &str,
+        claims: Option<&Arc<ClaimTrack>>,
+    ) -> Option<Box<dyn PluginHold>> {
         let (_, hold) = self.plugins.iter().find(|(held, _)| *held == name)?;
-        Some(hold())
+        Some(hold(claims.cloned()))
     }
 
     fn free(&self, name: &'static str) -> Result<(), StageRegistryError> {
