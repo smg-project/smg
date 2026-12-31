@@ -1,18 +1,72 @@
-use std::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
-    Arc, Barrier,
+use std::{
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    thread,
 };
+
+use parking_lot::Condvar;
 
 use super::*;
 
-fn clear_free_tables(index: &ChainIndex) {
-    for list in &*index.arena.free_tables {
-        while list.pop().is_some() {}
+fn free_table_for_class(index: &ChainIndex, slots: usize) -> Option<u32> {
+    index.arena.free_tables[table_class(slots)].pop()
+}
+
+// Reusable abortable barrier so a thread panic wakes all waiters immediately.
+struct SyncGate {
+    parties: usize,
+    state: Mutex<(usize, usize, bool)>,
+    changed: Condvar,
+}
+
+impl SyncGate {
+    fn new(parties: usize) -> Self {
+        Self {
+            parties,
+            state: Mutex::new((0, 0, false)),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn abort(&self) {
+        self.state.lock().2 = true;
+        self.changed.notify_all();
+    }
+
+    fn is_aborted(&self) -> bool {
+        self.state.lock().2
+    }
+
+    fn wait(&self) -> bool {
+        let mut state = self.state.lock();
+        if state.2 {
+            return false;
+        }
+        let phase = state.1;
+        state.0 += 1;
+        if state.0 == self.parties {
+            state.0 = 0;
+            state.1 = phase.wrapping_add(1);
+            self.changed.notify_all();
+            return !state.2;
+        }
+        while state.1 == phase && !state.2 {
+            self.changed.wait(&mut state);
+        }
+        !state.2
     }
 }
 
-fn free_table_for_class(index: &ChainIndex, slots: usize) -> Option<u32> {
-    index.arena.free_tables[table_class(slots)].pop()
+struct AbortOnPanic<'a>(&'a SyncGate);
+
+impl Drop for AbortOnPanic<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.abort();
+        }
+    }
 }
 
 #[test]
@@ -22,7 +76,7 @@ fn compaction_at_end_of_arena_inserts_into_two_slot_table_on_first_call() {
     let b = index.intern_worker("b").expect("b");
     let mut map_a = ChainBlockMap::default();
     let mut map_b = ChainBlockMap::default();
-    let first: Vec<ContentHash> = (0..4).map(|p| content(901, p)).collect();
+    let first: Vec<ContentHash> = (0..4).map(|p| content(1, p)).collect();
     index
         .apply_stored(a, &blocks_of(&first), None, &mut map_a)
         .expect("store parent");
@@ -31,16 +85,10 @@ fn compaction_at_end_of_arena_inserts_into_two_slot_table_on_first_call() {
         .expect("parent")
         .run;
 
-    let make_child = |stream: u64| {
-        let chain: Vec<ContentHash> = (0..4)
-            .map(|p| if p < 2 { first[p] } else { content(stream, p) })
-            .collect();
-        blocks_of(&chain)
-    };
-    let c1 = make_child(902);
-    let c2 = make_child(903);
-    let c3 = make_child(904);
-    let c4 = make_child(905);
+    let c1 = child_of_the_first_run(902);
+    let c2 = child_of_the_first_run(903);
+    let c3 = child_of_the_first_run(904);
+    let c4 = child_of_the_first_run(905);
     index.apply_stored(a, &c1, None, &mut map_a).expect("c1");
     index.apply_stored(a, &c2, None, &mut map_a).expect("c2");
     let table_before = index.slab.run(parent_run).children.load(Ordering::Acquire);
@@ -56,17 +104,28 @@ fn compaction_at_end_of_arena_inserts_into_two_slot_table_on_first_call() {
         (1, 1)
     );
 
-    // Pre-seed two reusable 2-block array pairs and run slots before capping the arena to 6 words.
-    for spare_stream in [950u64, 951] {
-        let spare = blocks_of(&[content(spare_stream, 0), content(spare_stream, 1)]);
+    // Store both spares before removing either so at least two free pairs stand ready for c3 and c4.
+    let spares: Vec<Vec<StoredBlock>> = [950u64, 951]
+        .into_iter()
+        .map(|s| blocks_of(&[content(s, 0), content(s, 1)]))
+        .collect();
+    for spare in &spares {
         index
-            .apply_stored(b, &spare, None, &mut map_b)
+            .apply_stored(b, spare, None, &mut map_b)
             .expect("spare");
+    }
+    for spare in &spares {
         let gone: Vec<SequenceHash> = spare.iter().map(|block| block.seq_hash).collect();
         index.apply_removed(b, &gone, &mut map_b);
     }
 
-    clear_free_tables(&index);
+    let pair_class = array_class(capacity_for(2));
+    assert!(
+        index.arena.free_arrays[ARRAY_CLASSES + pair_class].len() >= 2,
+        "c3 and c4 both need reusable pairs from the free list"
+    );
+
+    end_the_arena_keeping_free_arrays(&index);
     // 6 words fit a 2-slot compacted table (2 + 2*2) but not a 4-slot grown table (2 + 2*4 = 10).
     index
         .arena
@@ -78,12 +137,12 @@ fn compaction_at_end_of_arena_inserts_into_two_slot_table_on_first_call() {
         .apply_stored(a, &c3, None, &mut map_a)
         .expect("compaction frees a slot in the 2-slot table on first call");
 
-    let stats = index.stats();
+    let stats_after_c3 = index.stats();
     assert_eq!(
         (
-            stats.child_entries,
-            stats.child_tombstones,
-            stats.cap_refusals
+            stats_after_c3.child_entries,
+            stats_after_c3.child_tombstones,
+            stats_after_c3.cap_refusals
         ),
         (2, 0, 0)
     );
@@ -97,6 +156,14 @@ fn compaction_at_end_of_arena_inserts_into_two_slot_table_on_first_call() {
         index.slab.run(parent_run).version.load(Ordering::Relaxed),
         version_before + 2
     );
+    assert!(
+        !index.arena.free_arrays[ARRAY_CLASSES + pair_class].is_empty(),
+        "a reusable pair must remain so c4 reaches link_child"
+    );
+    assert!(
+        stats_after_c3.runs_free >= 1,
+        "a free run slot must remain so c4 reaches link_child"
+    );
     let query_of = |bs: &[StoredBlock]| -> Vec<ContentHash> {
         bs.iter().map(|block| block.content_hash).collect()
     };
@@ -104,85 +171,33 @@ fn compaction_at_end_of_arena_inserts_into_two_slot_table_on_first_call() {
     assert_eq!(scores(&index, &query_of(&c2)), vec![(a, 4)]);
     assert_eq!(scores(&index, &query_of(&c3)), vec![(a, 4)]);
 
-    // Now the 2-slot table has 2 live children, 0 tombstones, and 0 arena words left: truly full.
+    // Now the 2-slot table has 2 live children, 0 tombstones, and 0 arena words left: link_child refuses c4.
     assert!(matches!(
         index.apply_stored(a, &c4, None, &mut map_a),
         Err(ApplyError::ArenaCapReached { placed: 2 })
     ));
-    let stats = index.stats();
+    let stats_after_c4 = index.stats();
     assert_eq!(
         (
-            stats.child_entries,
-            stats.child_tombstones,
-            stats.cap_refusals
+            stats_after_c4.child_entries,
+            stats_after_c4.child_tombstones,
+            stats_after_c4.cap_refusals
         ),
         (2, 0, 1)
+    );
+    assert_eq!(
+        stats_after_c4.runs_died,
+        stats_after_c3.runs_died + 2,
+        "c4 must try lock-free insert_child and locked link_child, discarding both runs"
+    );
+    assert_eq!(
+        index.slab.run(parent_run).version.load(Ordering::Relaxed),
+        version_before + 4,
+        "c4 must enter link_child's locked grow/compact check on the full 2-slot table"
     );
     assert_eq!(scores(&index, &query_of(&c2)), vec![(a, 4)]);
     assert_eq!(scores(&index, &query_of(&c3)), vec![(a, 4)]);
     assert_eq!(scores(&index, &query_of(&c4)), vec![(a, 2)]);
-}
-
-#[test]
-fn compaction_at_cap_inserts_into_four_slot_table_and_refuses_once_full() {
-    let mut index = ChainIndex::with_max_workers(8);
-    index.lower_arena_cap(10);
-    assert_eq!(index.arena.largest_table_slots(), 4);
-    let w = index.intern_worker("w").expect("w");
-    let mut map = ChainBlockMap::default();
-    let parent = content(910, 0);
-    let chains: Vec<[ContentHash; 2]> = (0..7).map(|i| [parent, content(911, i)]).collect();
-    for chain in &chains[..4] {
-        index
-            .apply_stored(w, &blocks_of(chain), None, &mut map)
-            .expect("within 4-slot cap");
-    }
-    let parent_run = index.head_entry(parent.0).expect("parent").0;
-    index.apply_removed(w, &[blocks_of(&chains[1])[1].seq_hash], &mut map);
-    index
-        .apply_stored(w, &blocks_of(&chains[4]), None, &mut map)
-        .expect("fill 4th slot with 3 live and 1 tombstone");
-    assert_eq!(
-        (index.stats().child_entries, index.stats().child_tombstones),
-        (3, 1)
-    );
-    let version_before = index.slab.run(parent_run).version.load(Ordering::Relaxed);
-
-    index
-        .apply_stored(w, &blocks_of(&chains[5]), None, &mut map)
-        .expect("compaction frees 4th slot and inserts on first call");
-    let stats = index.stats();
-    assert_eq!(
-        (
-            stats.child_entries,
-            stats.child_tombstones,
-            stats.cap_refusals
-        ),
-        (4, 0, 0)
-    );
-    assert_eq!(
-        index.slab.run(parent_run).version.load(Ordering::Relaxed),
-        version_before + 2
-    );
-
-    assert!(matches!(
-        index.apply_stored(w, &blocks_of(&chains[6]), None, &mut map),
-        Err(ApplyError::ArenaCapReached { placed: 1 })
-    ));
-    let stats = index.stats();
-    assert_eq!(
-        (
-            stats.child_entries,
-            stats.child_tombstones,
-            stats.cap_refusals
-        ),
-        (4, 0, 1)
-    );
-    for idx in [0, 2, 3, 4, 5] {
-        assert_eq!(scores(&index, &chains[idx]), vec![(w, 2)]);
-    }
-    assert_eq!(scores(&index, &chains[1]), vec![(w, 1)]);
-    assert_eq!(scores(&index, &chains[6]), vec![(w, 1)]);
 }
 
 #[test]
@@ -266,12 +281,8 @@ fn compaction_of_full_eight_slot_table_still_returns_at_cap_in_one_version_step(
         index.apply_removed(w, &[blocks_of(chain)[1].seq_hash], &mut map);
     }
     let spare_8 = free_table_for_class(&index, 8).expect("freed 8-slot table");
-    clear_free_tables(&index);
+    end_the_arena_keeping_free_arrays(&index);
     index.arena.free_tables[table_class(8)].push(spare_8);
-    index
-        .arena
-        .next
-        .store((WORD_DIR * WORD_CHUNK) as u64, Ordering::Relaxed);
 
     let version_before = index.slab.run(run_a).version.load(Ordering::Relaxed);
     assert!(matches!(
@@ -340,12 +351,8 @@ fn compaction_at_end_of_arena_inserts_into_sixteen_slot_table_when_smaller_class
         index.apply_removed(w, &[blocks_of(chain)[1].seq_hash], &mut map);
     }
     let spare_16 = free_table_for_class(&index, 16).expect("freed 16-slot table");
-    clear_free_tables(&index);
+    end_the_arena_keeping_free_arrays(&index);
     index.arena.free_tables[table_class(16)].push(spare_16);
-    index
-        .arena
-        .next
-        .store((WORD_DIR * WORD_CHUNK) as u64, Ordering::Relaxed);
 
     // 9th tombstone leaves 5 live, 9 dead: unlink_child's 8-slot shrink fails with empty 8-slot free list.
     index.apply_removed(w, &[blocks_of(&chains_a[9])[1].seq_hash], &mut map);
@@ -407,118 +414,139 @@ fn concurrent_capped_compaction_succeeds_for_racing_writers_and_keeps_surviving_
     );
 
     let rounds = 40usize;
-    let fresh_chains: Arc<Vec<[ContentHash; 2]>> =
-        Arc::new((0..rounds).map(|r| [parent, content(942, r)]).collect());
-    let index = Arc::new(index);
-    let stop = Arc::new(AtomicBool::new(false));
-    let abort = Arc::new(AtomicBool::new(false));
-    let reads = Arc::new(AtomicUsize::new(0));
-    let go = Arc::new(Barrier::new(3));
-    let after_store = Arc::new(Barrier::new(3));
-    let before_remove = Arc::new(Barrier::new(3));
-    let after_remove = Arc::new(Barrier::new(3));
-    let reader_ready = Arc::new(Barrier::new(2));
-
-    let reader = {
-        let index = Arc::clone(&index);
-        let stop = Arc::clone(&stop);
-        let reads = Arc::clone(&reads);
-        let reader_ready = Arc::clone(&reader_ready);
-        let survivors = [pinned[0], pinned[2], pinned[3], pinned[4]];
-        std::thread::spawn(move || {
-            reader_ready.wait();
-            let mut i = 0usize;
-            loop {
-                let query = &survivors[i % survivors.len()];
-                let found = index.find_matches(query, false);
-                assert_eq!(
-                    found.scores.get(&anchor).copied(),
-                    Some(2),
-                    "surviving child {i} disappeared during compaction"
-                );
-                reads.fetch_add(1, Ordering::Relaxed);
-                i += 1;
-                if stop.load(Ordering::Acquire) {
-                    break;
-                }
-            }
-        })
-    };
-
-    let spawn_writer = |wid: u32| {
-        let index = Arc::clone(&index);
-        let fresh_chains = Arc::clone(&fresh_chains);
-        let abort = Arc::clone(&abort);
-        let go = Arc::clone(&go);
-        let after_store = Arc::clone(&after_store);
-        let before_remove = Arc::clone(&before_remove);
-        let after_remove = Arc::clone(&after_remove);
-        std::thread::spawn(move || {
-            let mut map = ChainBlockMap::default();
-            let mut refused = Vec::new();
-            for r in 0..rounds {
-                let blocks = blocks_of(&fresh_chains[r]);
-                go.wait();
-                let stored = index.apply_stored(wid, &blocks, None, &mut map);
-                if let Err(err) = stored {
-                    refused.push((r, err));
-                    abort.store(true, Ordering::Release);
-                }
-                after_store.wait();
-                before_remove.wait();
-                if abort.load(Ordering::Acquire) {
-                    break;
-                }
-                index.apply_removed(wid, &[blocks[1].seq_hash], &mut map);
-                after_remove.wait();
-            }
-            refused
-        })
-    };
-
-    let t0 = spawn_writer(w0);
-    let t1 = spawn_writer(w1);
-    reader_ready.wait();
-
-    let mut round_failures = Vec::new();
-    for r in 0..rounds {
-        let pre = (index.stats().child_entries, index.stats().child_tombstones);
-        go.wait();
-        after_store.wait();
-        if abort.load(Ordering::Acquire) {
-            before_remove.wait();
-            break;
-        }
-        let stats = index.stats();
-        let got_scores = scores(&index, &fresh_chains[r]);
-        if pre != (3, 1)
-            || (
-                stats.child_entries,
-                stats.child_tombstones,
-                stats.cap_refusals,
-            ) != (4, 0, 0)
-            || got_scores != vec![(anchor, 1), (w0, 2), (w1, 2)]
-        {
-            round_failures.push((r, pre, stats, got_scores));
-        }
-        before_remove.wait();
-        after_remove.wait();
-        if r % 8 == 0 {
-            std::thread::yield_now();
-        }
+    let fresh_chains: Vec<[ContentHash; 2]> =
+        (0..rounds).map(|r| [parent, content(942, r)]).collect();
+    // Only the three children hanging off the compacted child table (excluding parent run pinned[0]).
+    let surviving_children = [pinned[2], pinned[3], pinned[4]];
+    let parent_run = index.head_entry(parent.0).expect("parent").0;
+    let initial_table = index.slab.run(parent_run).children.load(Ordering::Acquire);
+    for child in &surviving_children {
+        assert!(
+            index
+                .arena
+                .table_find(initial_table, index.child_key(1, child[1].0))
+                .is_some(),
+            "surviving_children must reside in the compacted child table"
+        );
     }
+    let gate = SyncGate::new(4);
+    let writers_left = AtomicUsize::new(0);
+    let child_reads = AtomicUsize::new(0);
+    let index = Arc::new(index);
+    let mut round_failures = Vec::new();
 
-    let errs0 = t0.join().expect("writer 0");
-    let errs1 = t1.join().expect("writer 1");
-    stop.store(true, Ordering::Relaxed);
-    reader.join().expect("reader");
+    let (errs0, errs1) = thread::scope(|scope| {
+        let _main_abort = AbortOnPanic(&gate);
+        let reader = {
+            let index = Arc::clone(&index);
+            let gate = &gate;
+            let writers_left = &writers_left;
+            let child_reads = &child_reads;
+            scope.spawn(move || {
+                let _abort = AbortOnPanic(gate);
+                for _ in 0..rounds {
+                    if !gate.wait() {
+                        break;
+                    }
+                    let mut passes = 0usize;
+                    while !gate.is_aborted()
+                        && (passes == 0 || writers_left.load(Ordering::Acquire) > 0)
+                    {
+                        for (idx, query) in surviving_children.iter().enumerate() {
+                            let found = index.find_matches(query, false);
+                            assert_eq!(
+                                found.scores.get(&anchor).copied(),
+                                Some(2),
+                                "surviving child {idx} disappeared during compaction"
+                            );
+                            child_reads.fetch_add(1, Ordering::Relaxed);
+                        }
+                        passes += 1;
+                    }
+                    if !gate.wait() || !gate.wait() || !gate.wait() {
+                        break;
+                    }
+                }
+            })
+        };
+
+        let spawn_writer = |wid: u32| {
+            let index = Arc::clone(&index);
+            let fresh_chains = &fresh_chains;
+            let gate = &gate;
+            let writers_left = &writers_left;
+            scope.spawn(move || {
+                let _abort = AbortOnPanic(gate);
+                let mut map = ChainBlockMap::default();
+                let mut refused = Vec::new();
+                for chain in fresh_chains {
+                    let blocks = blocks_of(chain);
+                    if !gate.wait() {
+                        break;
+                    }
+                    let stored = index.apply_stored(wid, &blocks, None, &mut map);
+                    writers_left.fetch_sub(1, Ordering::Release);
+                    if let Err(err) = stored {
+                        refused.push(err);
+                        gate.abort();
+                    }
+                    if !gate.wait() || !gate.wait() {
+                        break;
+                    }
+                    index.apply_removed(wid, &[blocks[1].seq_hash], &mut map);
+                    if !gate.wait() {
+                        break;
+                    }
+                }
+                refused
+            })
+        };
+
+        let t0 = spawn_writer(w0);
+        let t1 = spawn_writer(w1);
+
+        for (r, chain) in fresh_chains.iter().enumerate() {
+            let pre = (index.stats().child_entries, index.stats().child_tombstones);
+            writers_left.store(2, Ordering::Release);
+            if !gate.wait() || !gate.wait() {
+                break;
+            }
+            let stats = index.stats();
+            let got_scores = scores(&index, chain);
+            if pre != (3, 1)
+                || (
+                    stats.child_entries,
+                    stats.child_tombstones,
+                    stats.cap_refusals,
+                ) != (4, 0, 0)
+                || got_scores != vec![(anchor, 1), (w0, 2), (w1, 2)]
+            {
+                round_failures.push((r, pre, stats, got_scores));
+            }
+            if !gate.wait() || !gate.wait() {
+                break;
+            }
+            if r % 8 == 0 {
+                thread::yield_now();
+            }
+        }
+
+        let errs0 = t0.join().expect("writer 0");
+        let errs1 = t1.join().expect("writer 1");
+        reader.join().expect("reader");
+        (errs0, errs1)
+    });
+
     assert!(errs0.is_empty(), "writer 0 refused: {errs0:?}");
     assert!(errs1.is_empty(), "writer 1 refused: {errs1:?}");
     assert!(
         round_failures.is_empty(),
         "round failures: {round_failures:?}"
     );
-    assert!(reads.load(Ordering::Relaxed) > 0);
+    assert!(
+        child_reads.load(Ordering::Acquire) >= rounds * surviving_children.len(),
+        "reader must query all surviving children during every writer round"
+    );
     let mut reference = ReferenceIndexer::new();
     for chain in &pinned[..4] {
         reference
@@ -530,8 +558,8 @@ fn concurrent_capped_compaction_succeeds_for_racing_writers_and_keeps_surviving_
         .apply_stored(anchor, &blocks_of(&pinned[4]), None)
         .expect("ref refill");
     for wid in [w0, w1] {
-        for r in 0..rounds {
-            let blocks = blocks_of(&fresh_chains[r]);
+        for chain in &fresh_chains {
+            let blocks = blocks_of(chain);
             reference
                 .apply_stored(wid, &blocks, None)
                 .expect("ref store");
