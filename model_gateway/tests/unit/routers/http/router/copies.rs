@@ -1478,8 +1478,8 @@ fn a_model_less_generate_is_copied_when_one_model_is_served() {
         })
         .await;
         assert_eq!((live.seen(), trial.seen()), (1, 1));
-        let by_labels = "a copy by `labels` keeps the live body";
-        assert_eq!(*trial.bodies.lock(), *live.bodies.lock(), "{by_labels}");
+        let copied: Value = serde_json::from_slice(&trial.bodies.lock()[0]).expect("a JSON body");
+        assert_eq!(copied["model"], "m", "a copy by `labels` names it too");
     });
     assert!(dropped(&page).is_empty(), "{page}");
     assert_eq!(
@@ -1551,6 +1551,44 @@ fn a_copy_to_a_set_by_name_names_the_model_that_its_request_leaves_out() {
         }
     });
     assert!(dropped(&page).is_empty(), "{page}");
+}
+
+#[test]
+fn a_model_that_a_copy_adds_counts_in_the_bytes_of_its_set() {
+    let added = r#","model":"m""#.len();
+    for (spare, copied) in [(added, 1), (added - 1, 0)] {
+        let page = page_of(async {
+            let (live, new) = (stub(Does::Answers).await, stub(Does::Answers).await);
+            let router = named_sets(&live, &[("new", &new)]);
+            let request: GenerateRequest =
+                serde_json::from_value(json!({ "text": "hello" })).expect("a generate request");
+            let sent =
+                router.route_typed_request(None, None, request, "/generate", UNKNOWN_MODEL_ID);
+            let mut sent = std::pin::pin!(sent);
+            assert!(futures::poll!(&mut sent).is_pending());
+            let copies = copies_of(&router);
+            let (places, bytes) = free_of(copies, "new");
+            assert_eq!(
+                places, 1023,
+                "the copy is taken on, and its task has not run"
+            );
+            let others = u32::try_from(bytes - spare).expect("bytes");
+            let others = hold_in(copies, "new", 0, others);
+            let answer = sent.await;
+            assert_eq!(answer.status(), StatusCode::OK);
+            let _ = answer.into_body().collect().await.expect("live body");
+            until("the copy has ended", || free_of(copies, "new").0 == 1024).await;
+            drop(others);
+            until("its bytes are free", || {
+                free_of(copies, "new").1 == 64 << 20
+            })
+            .await;
+            assert_eq!((live.seen(), new.seen()), (1, copied));
+        });
+        let row = r#"smg_mirror_dropped_total{binding="0",set="new",reason="too_many_bytes"} 1"#;
+        let rows = if copied == 0 { vec![row] } else { vec![] };
+        assert_eq!(dropped(&page), rows, "{page}");
+    }
 }
 
 #[test]

@@ -2804,6 +2804,7 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
 
 - At most 1,024 copies to a set are in flight, and they hold at most 64 MiB of bodies, prompts, headers and request ids.
   A copy past either bound is dropped at once, before its request is judged.
+  Only the bytes of a model that the gateway adds are counted later, before the copy is placed.
 
 - The copy runs to its end, also after the live answer ends.
   When the live client leaves before its first send ends, it is cut, and on a stream both sides count `cut`.
@@ -2817,7 +2818,7 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
   The copy carries the key that its worker is registered with, or none.
   `x-request-id` stays, so the two answers can be matched.
 
-- The body of a copy to a set by name always names the model, also where the client's request does not, because a shadow worker can serve several.
+- The body of a copy always names the model, also where the client's request does not, because the copy's worker can serve several.
 
 - Both sides of every sent streamed copy are counted in [`smg_mirror_answers_total`](metrics.md#copies-of-a-shadow), and its two time histograms take the times of clean answers (#15050).
   A dropped copy is counted by its reason in [`smg_mirror_dropped_total`](metrics.md#copies-of-a-shadow).

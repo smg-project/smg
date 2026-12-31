@@ -325,7 +325,7 @@ impl RequestCopy {
         mut self,
         copies: &'static Copies,
         policies: &PolicyRegistry,
-        bytes: SemaphorePermit<'static>,
+        mut bytes: SemaphorePermit<'static>,
         pair: Arc<MirrorPair>,
         mut cut_rx: watch::Receiver<bool>,
     ) -> Result<(), &'static str> {
@@ -354,8 +354,12 @@ impl RequestCopy {
         // no copy.
         let list = copies.list(pair.set, &self.model).ok_or("no_worker")?;
         let of_a_name = !pair.set.name.is_empty();
-        if of_a_name && !self.names_model {
+        if !self.names_model {
             let named = with_model(&self.body, &self.model).ok_or("unjudged")?;
+            let added = named.len().saturating_sub(self.body.len());
+            let added = u32::try_from(added).unwrap_or(u32::MAX);
+            let added = pair.set.bytes.try_acquire_many(added);
+            bytes.merge(added.map_err(|_| "too_many_bytes")?);
             self.body = named.into();
         }
         if of_a_name && engine.needs_ring(&[Phase::Single]) {
