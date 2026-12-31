@@ -20,8 +20,11 @@ use engine_zmq_client::{
     },
     protocol::{
         handshake::{EngineCoreReadyResponse, KvEventsConfig},
-        vllm::output::{
-            EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs,
+        vllm::{
+            output::{
+                EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs,
+            },
+            stats::SchedulerStats,
         },
     },
     EngineId,
@@ -52,7 +55,7 @@ use zeromq::{prelude::*, PubSocket};
 use super::*;
 use crate::{
     kv_events::{
-        golden, with_lazy_boot_for_test, RankSource, RelayConfig, ReplayFrameStream,
+        golden, with_lazy_boot_for_test, LoadSample, RankSource, RelayConfig, ReplayFrameStream,
         SubFrameStream, ZmqFrameTransport, DEFAULT_LOAD_TICK, RELAY_START_ENV,
     },
     requests::CancelReason,
@@ -349,11 +352,8 @@ async fn health(channel: &Channel, service: &str) -> ServingStatus {
     let req = HealthCheckRequest {
         service: service.to_string(),
     };
-    let resp = HealthClient::new(channel.clone())
-        .check(req)
-        .bounded()
-        .await
-        .expect("health");
+    let mut client = HealthClient::new(channel.clone());
+    let resp = client.check(req).bounded().await.expect("health");
     ServingStatus::try_from(resp.into_inner().status).expect("a status")
 }
 
@@ -399,14 +399,12 @@ async fn send_tokens(engine: &mut MockEngineOutput, id: &str, tokens: &[u32], la
         engine_index: 0,
         outputs: vec![output],
         finished_requests: last.then(|| BTreeSet::from([id.to_string()])),
+        scheduler_stats: last.then(SchedulerStats::default),
         ..Default::default()
     };
     let outputs = EngineCoreOutputs::RequestBatch(batch);
-    engine
-        .send_outputs(&outputs)
-        .bounded()
-        .await
-        .expect("send outputs");
+    let sent = engine.send_outputs(&outputs).bounded().await;
+    sent.expect("send outputs");
 }
 
 /// A `Generate` stream that has yielded its first chunk, and the engine's id for its request.
@@ -505,12 +503,8 @@ async fn open_kv(
 ) -> (VllmEngineClient<Channel>, Streaming<common::KvEventBatch>) {
     let mut client = VllmEngineClient::new(channel(address).await);
     let req = common::SubscribeKvEventsRequest::default();
-    let events = client
-        .subscribe_kv_events(req)
-        .bounded()
-        .await
-        .expect("sub");
-    (client, events.into_inner())
+    let events = client.subscribe_kv_events(req).bounded().await;
+    (client, events.expect("sub").into_inner())
 }
 
 async fn next_event_batch(stream: &mut Streaming<common::KvEventBatch>) -> common::KvEventBatch {
@@ -654,20 +648,16 @@ fn new_checks_its_config_and_starts_nothing() {
     tcp.servicer.handshake_address = tcp.servicer.ipc_base_url.clone();
     assert_refusal(tcp.clone(), Some(idle_relay(&[0])), "ipc://");
     let servicer = VllmInProcessServicer::new(tcp, None).expect("no relay to refuse");
-    assert!(matches!(
-        servicer.state.shared.kv_relay_state(),
-        KvRelayState::Pending
-    ));
+    let relay_state = servicer.state.shared.kv_relay_state();
+    assert!(matches!(relay_state, KvRelayState::Pending));
     let mut metrics = sockets.config();
     metrics.servicer.metrics_bind_address = Some("not-host-port".to_string());
     metrics.model.kv_events_endpoint = "ipc:///tmp/unbound-configured".to_string();
     let relay = idle_relay(&[0]);
     let servicer = VllmInProcessServicer::new(metrics, Some(Arc::clone(&relay))).expect("ignores");
     assert!(!servicer.state.shared.metrics.enabled());
-    assert!(Arc::ptr_eq(
-        &servicer.state.shared.kv_relay().expect("a relay"),
-        &relay
-    ));
+    let got = servicer.state.shared.kv_relay().expect("a relay");
+    assert!(Arc::ptr_eq(&got, &relay));
 }
 
 /// A subscriber takes the second publisher's batches for ones of the first that it has had.
@@ -765,10 +755,8 @@ async fn serves_health_generate_and_a_supplied_relay_and_releases_them_all() {
     assert_eq!(complete, Some(vec![9, 10]));
     drop((answer, client, channel));
     let (handle, state) = (served.handle.clone(), served.state.clone());
-    served
-        .stop(Duration::from_millis(50))
-        .await
-        .expect("a clean stop");
+    let stopped = served.stop(Duration::from_millis(50)).await;
+    stopped.expect("a clean stop");
     assert_eq!(state.strong_count(), 0);
     assert!(!handle.engine_ready() && handle.last_error().is_none());
     assert!(relay.load_for_test(None).is_none());
@@ -945,10 +933,8 @@ impl Drop for AheadRuntime {
 
 fn assert_unbound(relay: &KvEventRelay) {
     relay.set_load_source(Arc::new(ForeignLoads));
-    assert_eq!(
-        relay.load_for_test(None).map(|load| load.running_requests),
-        Some(99)
-    );
+    let running = relay.load_for_test(None).map(|load| load.running_requests);
+    assert_eq!(running, Some(99));
 }
 
 #[tokio::test]
@@ -1062,10 +1048,8 @@ async fn a_lazy_supplied_relay_spawns_readers_on_the_serving_runtime() {
             assert_eq!(relay.task_counts_for_test(), (1, 1));
             publish_seq_until_relayed(&mut publisher, &relay, first_seq, || {}).await;
             let (client, mut events) = open_kv(address).await;
-            assert_eq!(
-                next_event_batch(&mut events).await.sequence_number,
-                first_seq
-            );
+            let seq = next_event_batch(&mut events).await.sequence_number;
+            assert_eq!(seq, first_seq);
             (client, events)
         } else {
             let pair = open_kv(address).await;
@@ -1074,10 +1058,8 @@ async fn a_lazy_supplied_relay_spawns_readers_on_the_serving_runtime() {
             pair
         };
         publish_seq_until_relayed(&mut publisher, &relay, first_seq + 1, || {}).await;
-        assert_eq!(
-            next_event_batch(&mut events).await.sequence_number,
-            first_seq + 1
-        );
+        let seq = next_event_batch(&mut events).await.sequence_number;
+        assert_eq!(seq, first_seq + 1);
         drop((events, client, _engine));
         served.stop_clean().await;
         sockets.assert_released();
@@ -1118,16 +1100,26 @@ async fn a_relay_reads_the_clock_that_serves_it() {
 }
 
 async fn gen_throughput(client: &mut VllmEngineClient<Channel>) -> f64 {
-    let req = vllm::GetLoadsRequest::default();
-    let loads = client
-        .get_loads(req)
+    let resp = client
+        .get_loads(vllm::GetLoadsRequest::default())
         .bounded()
-        .await
-        .expect("get_loads")
-        .into_inner()
-        .loads;
+        .await;
+    let loads = resp.expect("get_loads").into_inner().loads;
     assert_eq!(loads.len(), 1, "{loads:?}");
     loads[0].gen_throughput
+}
+
+struct AgedLoads(Instant);
+impl LoadSource for AgedLoads {
+    fn load(&self, _: Option<i32>) -> Option<common::EngineLoad> {
+        Some(common::EngineLoad {
+            dp_rank_count: Some(1),
+            ..Default::default()
+        })
+    }
+    fn load_sample(&self, dp_rank: Option<i32>) -> Option<LoadSample> {
+        Some(LoadSample::new(self.load(dp_rank)?, None, Some(self.0)))
+    }
 }
 
 #[tokio::test]
@@ -1139,19 +1131,35 @@ async fn a_direct_subscriber_on_an_ahead_runtime_keeps_serving_throughput() {
     let (served, address) = serve_tcp(sockets.servicer_with(&relay)).await;
     let (mut engine_in, mut engine_out) = sockets.engine(&served).await.split();
     let mut client = VllmEngineClient::new(channel(address).await);
-    let (gen_stream, _id) = open_generate(address, &mut engine_in, &mut engine_out).await;
-    let before = gen_throughput(&mut client).await;
-    assert!(before > 0.0, "{before}");
+    let (mut gen_stream, id) = open_generate(address, &mut engine_in, &mut engine_out).await;
+    assert!(gen_throughput(&mut client).await > 0.0);
     tokio::time::pause();
     let heartbeat = ahead.first_heartbeat(&relay);
     tokio::time::resume();
-    let after = gen_throughput(&mut client).await;
-    assert!(after > 0.0, "{after}");
+    assert!(gen_throughput(&mut client).await > 0.0);
     assert!(
         heartbeat.load_only && heartbeat.gen_throughput > 0.0,
         "{heartbeat:?}"
     );
-    drop((gen_stream, client, engine_in, engine_out, ahead));
+    send_tokens(&mut engine_out, &id, &[8], true).await;
+    until_ended(&mut gen_stream).await;
+    let is_idle =
+        |l: &common::EngineLoad| (l.dp_rank_count, l.running_requests, l.age_ms) == (Some(1), 0, 0);
+    let idle_ready = || relay.load_for_test(Some(0)).is_some_and(|l| is_idle(&l));
+    until("confirmed idle load", idle_ready).await;
+    tokio::time::pause();
+    let idle = ahead.first_heartbeat(&relay);
+    let stamped = Instant::now();
+    tokio::time::advance(Duration::from_millis(50)).await;
+    let aged_relay = tick_relay(&endpoint, Duration::from_millis(50));
+    let aged_src = Arc::new(AgedLoads(stamped));
+    let claimed = aged_relay.claim_serving_runtime(Handle::current(), aged_src);
+    assert_eq!(claimed, Ok(()));
+    let aged = ahead.first_heartbeat(&aged_relay);
+    tokio::time::resume();
+    assert!(idle.load_only && is_idle(&idle), "{idle:?}");
+    assert_eq!(aged.age_ms, 50, "{aged:?}");
+    drop((aged_relay, gen_stream, client, engine_in, engine_out, ahead));
     served.stop_clean().await;
     sockets.assert_released();
 }
@@ -1163,28 +1171,36 @@ async fn a_revoked_claimed_relay_refuses_reuse_and_delivers_on_another_runtime()
         let (mut publisher, relay) = pub_relay(&pub_dir).await;
         let prebuilt = other.servicer_with(&relay);
         let relay_a = Arc::clone(&relay);
-        std::thread::spawn(move || {
+        let run_a = tokio::task::spawn_blocking(move || {
             current_thread_rt(false, None).block_on(async move {
                 let sockets = Sockets::new();
                 let incoming = stream::pending::<io::Result<DuplexStream>>();
                 let served = serve_on(sockets.servicer_with(&relay_a), incoming, lazy);
                 let _engine = sockets.engine(&served).await;
+                if !lazy {
+                    if is_lazy_env() {
+                        relay_a.start();
+                    }
+                    let ready = || relay_a.task_counts_for_test() == (1, 1) && relay_a.subscribed();
+                    until("runtime A subscribed", ready).await;
+                }
                 served.stop_clean().await;
                 sockets.assert_released();
             });
-        })
-        .join()
-        .expect("runtime A thread");
+        });
+        run_a.bounded().await.expect("runtime A thread");
+        assert_eq!(relay.task_counts_for_test(), (usize::from(!lazy), 0));
         assert!(relay.is_started());
         assert_new_refuses_started(&other, &relay);
         assert_serve_invalid(prebuilt, &other, "already started").await;
         let req = common::SubscribeKvEventsRequest::default();
         let mut stream = relay.subscribe(req).expect("standalone subscribe");
-        tokio::task::yield_now().await;
         assert_eq!(relay.task_counts_for_test(), (1, 1));
+        assert!(!relay.subscribed());
+        until("runtime B subscribed", || relay.subscribed()).await;
         publish_seq_until_relayed(&mut publisher, &relay, 0, || {}).await;
         let batch = stream.next().bounded().await.expect("open").expect("batch");
-        assert!(batch.sequence_number == 0 && batch.load.is_none());
+        assert!(batch.sequence_number == 0 && batch.load.is_none() && relay.subscribed());
         drop((stream, relay, publisher));
     }
 }
@@ -1200,10 +1216,8 @@ async fn a_drain_refuses_new_requests_and_ends_open_ones_before_its_grace() {
     let _ = served.stop.send(MOCK_DEADLINE * 4);
     until("the drain starts", || !state.shared.registry.is_accepting()).await;
     assert_eq!(state.shared.health_message("Health"), "Draining");
-    let refused = generate(&state, request("inproc-late"), None)
-        .await
-        .err()
-        .expect("a refusal");
+    let call = generate(&state, request("inproc-late"), None).await;
+    let refused = call.err().expect("a refusal");
     assert_eq!(refused.code(), tonic::Code::Unavailable);
     assert!(refused.message().contains("draining"), "{refused}");
     drop(state);
@@ -1228,10 +1242,8 @@ async fn a_drain_refuses_new_connections_while_an_open_watch_holds_it() {
     let _ = served.stop.send(MOCK_DEADLINE * 4);
     until("the drain starts", || !state.shared.registry.is_accepting()).await;
     drop(state);
-    let refused = TcpStream::connect(address)
-        .bounded()
-        .await
-        .expect_err("a closed listener");
+    let dial = TcpStream::connect(address).bounded().await;
+    let refused = dial.expect_err("a closed listener");
     assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused);
     assert_eq!(watched(&mut watch).await, ServingStatus::NotServing);
     assert!(!served.server.is_finished());
@@ -1551,13 +1563,8 @@ async fn an_incoming_eof_whose_drop_resolves_shutdown_stops_without_grace() {
             stop_rx.await.unwrap_or(Duration::ZERO)
         }));
         let mut client = HealthClient::new(accept_into(&incoming).await);
-        let req = HealthCheckRequest::default();
-        let mut watch = client
-            .watch(req)
-            .bounded()
-            .await
-            .expect("watch")
-            .into_inner();
+        let watched_resp = client.watch(HealthCheckRequest::default()).bounded().await;
+        let mut watch = watched_resp.expect("watch").into_inner();
         assert_eq!(watched(&mut watch).await, ServingStatus::NotServing);
         let (logs, _subscriber) = thread_logs(tracing::Level::INFO);
         tokio::time::pause();
@@ -1566,10 +1573,7 @@ async fn an_incoming_eof_whose_drop_resolves_shutdown_stops_without_grace() {
         join_clean(server).await;
         let waited = started.elapsed();
         tokio::time::resume();
-        assert!(
-            waited < Duration::from_secs(1),
-            "EOF waited grace: {waited:?}"
-        );
+        assert!(waited < Duration::from_secs(1), "EOF waited: {waited:?}");
         assert_eq!(logs.lines_containing("incoming stream ended").len(), 1);
         assert_eq!(state.strong_count(), 0);
         until_ended(&mut watch).await;
@@ -1618,18 +1622,12 @@ async fn a_panic_in_the_connect_task_is_raised_after_the_cleanup() {
     let _engine = sockets.engine(&served).await;
     let error = served.failed().await;
     assert!(error.contains("panicked"), "{error}");
-    assert_eq!(
-        served.held_state().shared.engine.error().as_ref(),
-        Some(&error)
-    );
+    let engine_err = served.held_state().shared.engine.error();
+    assert_eq!(engine_err.as_ref(), Some(&error));
     assert!(relay.load_for_test(None).is_some());
     let _ = served.stop.send(Duration::ZERO);
-    let payload = served
-        .server
-        .bounded()
-        .await
-        .expect_err("a panic")
-        .into_panic();
+    let err = served.server.bounded().await.expect_err("a panic");
+    let payload = err.into_panic();
     assert_eq!(payload.downcast_ref::<&str>(), Some(&"boom in connect"));
     assert_eq!(served.state.strong_count(), 0);
     assert_eq!(served.handle.last_error(), Some(error));
@@ -1757,10 +1755,8 @@ async fn files_that_the_servicer_did_not_bind_are_left_alone() {
     let serving = sockets
         .servicer()
         .serve_with_incoming_shutdown(pending, std::future::ready(Duration::ZERO));
-    serving
-        .bounded()
-        .await
-        .expect("nothing of the servicer's own to wait for");
+    let done = serving.bounded().await;
+    done.expect("nothing of the servicer's own to wait for");
     assert_eq!(sockets.all().map(|path| id_at(&path)), leftovers);
 }
 
@@ -1795,14 +1791,11 @@ async fn sockets_that_another_listener_took_over_do_not_time_the_stop_out() {
     let served = serve(sockets.servicer_giving_up_after(Duration::from_millis(30)));
     served.failed().await;
     let [data_in, data_out] = sockets.data();
-    let replacements = [
-        Replacement::bind(data_in).await,
-        Replacement::bind(data_out).await,
-    ];
+    let r0 = Replacement::bind(data_in).await;
+    let r1 = Replacement::bind(data_out).await;
     served.stop_clean().await;
-    for replacement in &replacements {
-        replacement.assert_untouched();
-    }
+    r0.assert_untouched();
+    r1.assert_untouched();
 }
 
 #[tokio::test]
@@ -1955,10 +1948,8 @@ fn an_aborted_stale_ipc_unlink_failure_is_logged_with_path_and_error() {
         let dir = tempfile::tempdir().expect("tempdir");
         let sockets_dir = dir.path().join("sockets");
         std::fs::create_dir(&sockets_dir).expect("sockets dir");
-        let (stale_in, probe) = (
-            sockets_dir.join("engine-in.sock"),
-            sockets_dir.join("probe"),
-        );
+        let stale_in = sockets_dir.join("engine-in.sock");
+        let probe = sockets_dir.join("probe");
         std::fs::write(&probe, b"").expect("probe file");
         drop(UnixListener::bind(&stale_in).expect("bind stale socket"));
         let servicer = VllmInProcessServicer::new(config_in(&sockets_dir), None).expect("servicer");
@@ -1982,11 +1973,8 @@ fn an_aborted_stale_ipc_unlink_failure_is_logged_with_path_and_error() {
         join_clean(server).await;
         let lines = logs.lines_containing(text(&stale_in));
         assert_eq!(lines.len(), 1, "{lines:?}");
-        assert!(
-            lines[0].contains("failed to remove stale ipc socket"),
-            "{}",
-            lines[0]
-        );
+        let line = &lines[0];
+        assert!(line.contains("failed to remove stale ipc socket"), "{line}");
         if let Some(expected) = &expected_err {
             assert!(lines[0].contains(expected), "{}", lines[0]);
             assert!(stale_in.exists());

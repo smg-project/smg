@@ -340,6 +340,7 @@ const fn row_pos(slot: NonZeroU32) -> (usize, usize) {
 
 type ScoredRowPage = [Option<ScoredRowCell>; SCORED_ROW_PAGE];
 type OverlapRowPage = [Option<Arc<[OverlapRank]>>; SCORED_ROW_PAGE];
+type UnreadRowPage = [Option<(usize, NonZeroU64)>; SCORED_ROW_PAGE];
 type SparseColumn<T> = Arc<Vec<Option<Arc<[Option<T>; SCORED_ROW_PAGE]>>>>;
 
 fn set_cell<T: Clone>(column: &mut SparseColumn<T>, page_idx: usize, offset: usize, value: T) {
@@ -379,6 +380,8 @@ pub(super) struct ScoredRows {
     overlaps: SparseColumn<Arc<[OverlapRank]>>,
     /// Kept running windows that no scored row states. Address 0, a test's, is any worker's.
     windows: SparseColumn<(usize, NonZeroU32)>,
+    /// Eligible single-rank pushed `(tokens, observe_lead_ms)` packed with `1 << 40` per slot.
+    unread: SparseColumn<(usize, NonZeroU64)>,
 }
 
 impl ScoredRows {
@@ -398,6 +401,13 @@ impl ScoredRows {
         }
     }
 
+    #[inline(always)]
+    pub(super) fn unread_table(&self) -> UnreadTable<'_> {
+        UnreadTable {
+            pages: &self.unread,
+        }
+    }
+
     #[inline]
     pub(super) fn get_by_slot(&self, slot: Option<NonZeroU32>) -> Option<&ScoredRow> {
         let (page_idx, offset) = row_pos(slot?);
@@ -410,16 +420,24 @@ impl ScoredRows {
         slot: Option<NonZeroU32>,
         cell: ScoredRowCell,
         overlap: Option<Arc<[OverlapRank]>>,
+        unread: Option<(u32, u8)>,
     ) {
         let Some(slot) = slot else {
             return;
         };
         let (page_idx, offset) = row_pos(slot);
+        let source = cell.source_addr;
         set_cell(&mut self.pages, page_idx, offset, cell);
         clear_cell(&mut self.windows, page_idx, offset);
         match overlap {
             Some(ranks) => set_cell(&mut self.overlaps, page_idx, offset, ranks),
             None => clear_cell(&mut self.overlaps, page_idx, offset),
+        }
+        match unread
+            .and_then(|(t, l)| NonZeroU64::new((1u64 << 40) | (u64::from(l) << 32) | u64::from(t)))
+        {
+            Some(packed) => set_cell(&mut self.unread, page_idx, offset, (source, packed)),
+            None => clear_cell(&mut self.unread, page_idx, offset),
         }
     }
 
@@ -431,6 +449,7 @@ impl ScoredRows {
         clear_cell(&mut self.overlaps, page_idx, offset);
         clear_cell(&mut self.pages, page_idx, offset);
         clear_cell(&mut self.windows, page_idx, offset);
+        clear_cell(&mut self.unread, page_idx, offset);
     }
 
     pub(super) fn keep_window(&mut self, slot: NonZeroU32, kept: (usize, NonZeroU32)) {
@@ -463,6 +482,26 @@ impl<'a> OverlapTable<'a> {
         let (page_idx, offset) = row_pos(slot);
         let page = self.pages.get(page_idx)?.as_deref()?;
         page[offset].as_deref()
+    }
+}
+
+/// Borrowed view of [`super::state::LoadSnapshot`]'s eligible single-rank unread prompt column.
+#[derive(Clone, Copy, Debug)]
+pub struct UnreadTable<'a> {
+    pages: &'a [Option<Arc<UnreadRowPage>>],
+}
+
+impl<'a> UnreadTable<'a> {
+    /// `(prefill_pending_tokens, observe_lead_ms)` for `key`, verified against `worker`:
+    /// `observe_lead_ms` is how long after the row's sample instant the count may have been
+    /// read (the pushed one-way margin; 0 for ZMQ).
+    #[inline(always)]
+    pub fn get(self, key: &LoadKey, worker: &dyn Worker) -> Option<(u32, u8)> {
+        let (page_idx, offset) = row_pos(key.slot()?);
+        let (source, packed) = self.pages.get(page_idx)?.as_deref()?[offset]?;
+        let own = worker as *const dyn Worker as *const () as usize;
+        let v = packed.get();
+        (source == own || source == 0).then_some((v as u32, ((v >> 32) & 0xFF) as u8))
     }
 }
 
@@ -617,6 +656,7 @@ mod tests {
                 },
             },
             Some(Arc::clone(&ov1)),
+            None,
         );
         let mut s2 = s1.clone();
         s2.set(
@@ -634,6 +674,7 @@ mod tests {
                 },
             },
             Some(Arc::clone(&ov2)),
+            None,
         );
         assert_eq!(
             s1.get_by_slot(k1.slot()).map(|r| r.summary.running),
@@ -697,9 +738,9 @@ mod tests {
         let s40 = NonZeroU32::new(40).expect("slot 40");
 
         let mut rows = ScoredRows::default();
-        rows.set(Some(s40), cell(40), Some(overlap(4_000)));
-        rows.set(Some(s1), cell(1), Some(overlap(1_000)));
-        rows.set(Some(s2), cell(2), Some(overlap(2_000)));
+        rows.set(Some(s40), cell(40), Some(overlap(4_000)), None);
+        rows.set(Some(s1), cell(1), Some(overlap(1_000)), None);
+        rows.set(Some(s2), cell(2), Some(overlap(2_000)), None);
 
         assert_eq!(
             rows.get_by_slot(Some(s40)).map(|r| r.summary.running),

@@ -1714,7 +1714,26 @@ impl LoadSource for RevocableLoadSource {
     }
 
     fn load_sample(&self, dp_rank: Option<i32>) -> Option<LoadSample> {
-        self.sample(|source| source.load_sample(dp_rank))
+        #[cfg(any(test, feature = "test-util"))]
+        {
+            let (mut sample, age) = self.sample(|source| {
+                let sample = source.load_sample(dp_rank)?;
+                let age = sample
+                    .measured_at
+                    .as_ref()
+                    .map(tokio::time::Instant::elapsed);
+                Some((sample, age))
+            })?;
+            if let Some(age) = age {
+                let now = tokio::time::Instant::now();
+                sample.measured_at = Some(now.checked_sub(age).unwrap_or(now));
+            }
+            Some(sample)
+        }
+        #[cfg(not(any(test, feature = "test-util")))]
+        {
+            self.sample(|source| source.load_sample(dp_rank))
+        }
     }
 
     fn engine_closed(&self) -> Option<watch::Receiver<bool>> {
@@ -1988,14 +2007,8 @@ impl KvEventRelay {
     /// The lifecycle owner holds its planned warm-up until this is true, so the warm-up's batches
     /// start the history instead of being published to nobody.
     pub fn subscribed(&self) -> bool {
-        let started = self
-            .tasks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .handles
-            .iter()
-            .any(|task| !task.is_finished());
-        if !started {
+        let tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
+        if !tasks.handles.iter().any(|task| !task.is_finished()) {
             return true;
         }
         let global = self.shared.global();
@@ -2042,10 +2055,15 @@ impl KvEventRelay {
     /// relay has failed.
     pub fn start(&self) {
         let mut tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
-        if tasks.handles.iter().any(|task| !task.is_finished())
-            || self.shared.global().failed.is_some()
-        {
+        if tasks.handles.iter().any(|task| !task.is_finished()) {
             return;
+        }
+        {
+            let mut global = self.shared.global();
+            if global.failed.is_some() {
+                return;
+            }
+            global.subscribed = 0;
         }
         tasks.handles.clear();
         #[cfg(any(test, feature = "test-util"))]
