@@ -33,8 +33,10 @@ use tokio::{
 use super::{tests::streaming_router, *};
 use crate::{
     config::{types::PolicyConfig, RouterConfig},
-    middleware::request_id::OWN_REQUEST_ID,
-    observability::metrics::test_support::render_with_recorder,
+    middleware::{request_id::OWN_REQUEST_ID, RequestId},
+    observability::{
+        logging::test_support::generation_lines, metrics::test_support::render_with_recorder,
+    },
     routers::{
         common::{
             bench_support::thread_allocated_bytes,
@@ -52,6 +54,8 @@ use crate::{
 const SESSION: &str = "x-session-id";
 const PIECE: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n";
 const PIECES: usize = 40;
+const USAGE: &str = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":9,\
+    \"prompt_tokens_details\":{\"cached_tokens\":4}}}\n\n";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Does {
@@ -64,6 +68,10 @@ enum Does {
     FailsLate,
     /// Streams a clean SSE answer once `Stub::gate` is notified.
     AnswersWhenReleased,
+    /// Streams one piece, then its usage.
+    StatesItsUsage,
+    /// Streams an error under a 200.
+    StatesAnError,
     /// Answers a non-streamed 200 JSON body.
     AnswersJson,
     /// Answers a non-streamed 200 JSON body with a top-level `error` object.
@@ -138,6 +146,13 @@ async fn stub(does: Does) -> Stub {
                             Ok(Bytes::from_static(b"data: [DONE]\n\n"))
                         });
                         Body::from_stream(pieces(2).chain(end))
+                    }
+                    Does::StatesItsUsage => {
+                        let usage = stream::iter([Ok(Bytes::from_static(USAGE.as_bytes()))]);
+                        Body::from_stream(pieces(1).chain(usage))
+                    }
+                    Does::StatesAnError => {
+                        Body::from("data: {\"error\":{\"message\":\"boom\"}}\n\n")
                     }
                     Does::AnswersJson => {
                         return (
@@ -1005,6 +1020,73 @@ fn a_collected_json_failure_does_not_bias_the_comparison() {
     }
 }
 
+#[test]
+fn a_copy_that_ends_writes_its_figures_under_the_live_requests_id() {
+    let (unknown, stated) = ([None; 3], [Some(7), Some(4), Some(9)]);
+    for (does, status, outcome, timed, tokens) in [
+        (Some(Does::StatesItsUsage), 200, "ok", [true, true], stated),
+        (Some(Does::Answers), 200, "ok", [true, true], unknown),
+        // A collected copy: nothing keeps its body, so none reads its usage.
+        (Some(Does::AnswersJson), 200, "ok", [false, true], unknown),
+        (
+            Some(Does::StatesAnError),
+            200,
+            "error",
+            [false, false],
+            unknown,
+        ),
+        (Some(Does::Refuses), 503, "error", [false, false], unknown),
+        // A set by `labels` has no name, and here no worker either.
+        (None, 502, "error", [false, false], unknown),
+    ] {
+        let written = generation_lines();
+        page_of(async {
+            let collected = does == Some(Does::AnswersJson);
+            let live = stub(does.filter(|_| collected).unwrap_or(Does::StatesItsUsage)).await;
+            let trial = stub(does.unwrap_or(Does::Answers)).await;
+            let dead = "http://127.0.0.1:1";
+            let (router, set, worker) = match does {
+                Some(_) => (named_sets(&live, &[("new", &trial)]), "new", &*trial.url),
+                None => (two_sets(&live, dead), "", dead),
+            };
+            let caller = tenant().with_extension(RequestId("request-1".to_owned()));
+            let asked = json!({
+                "model": "m",
+                "stream": !collected,
+                "messages": [{ "role": "user", "content": "hello" }],
+            });
+            let asked: ChatCompletionRequest = serde_json::from_value(asked).expect("a request");
+            let answer = router.route_chat(None, &caller, Arc::new(asked), "m").await;
+            answer.into_body().collect().await.expect("the live body");
+            let ended = || free_of(copies_of(&router), set).0 == 1024;
+            until("the copy has ended", ended).await;
+
+            let mut lines = written.read();
+            lines.sort_by_key(|line| line["message"] != "generation finished");
+            let [live, copy] = &lines[..] else {
+                panic!("{does:?}: one line for each side: {lines:?}");
+            };
+            assert_eq!(live["request_id"], "request-1");
+            assert_eq!(copy["message"], "copy finished");
+            for (field, value) in [
+                ("request_id", json!("request-1")),
+                ("model", json!("m")),
+                ("endpoint", json!("chat")),
+                ("worker", json!(worker)),
+                ("status", json!(status)),
+                ("outcome", json!(outcome)),
+            ] {
+                assert_eq!(copy[field], value, "{does:?}: {field}");
+            }
+            assert_eq!(copy["set"].as_str().unwrap_or(""), set);
+            let times = ["ttft_us", "duration_us"].map(|field| copy[field].is_u64());
+            assert_eq!(times, timed, "{copy}");
+            let counts = ["input_tokens", "cached_tokens", "output_tokens"];
+            assert_eq!(counts.map(|field| copy[field].as_u64()), tokens, "{copy}");
+        });
+    }
+}
+
 fn current_thread_retained() -> Option<u64> {
     let allocated = thread_allocated_bytes()?;
     #[cfg(all(
@@ -1297,6 +1379,7 @@ fn copy_for(model: &str) -> RequestCopy {
         stated: placement::Stated::nothing(),
         is_stream: true,
         hides_first_token: false,
+        logged_id: None,
     }
 }
 

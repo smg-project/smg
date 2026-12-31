@@ -2823,6 +2823,14 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
 - Both sides of every sent streamed copy are counted in [`smg_mirror_answers_total`](metrics.md#copies-of-a-shadow), and its two time histograms take the times of clean answers (#15050).
   A dropped copy is counted by its reason in [`smg_mirror_dropped_total`](metrics.md#copies-of-a-shadow).
 
+- To compare one request with its copies, set the log target `smg::generation` to `debug`, as with `RUST_LOG=info,smg::generation=debug`.
+  An answer that ended well then writes `generation finished`, and each copy that was not cut writes `copy finished`, under one `request_id`: the id that the client got back under `x-request-id`.
+  Both have the [times](metrics.md#the-times-of-an-answer) and the input, cached and output tokens, as far as the worker's answer states them.
+  The copy's line has its `set`, `worker`, `status` and `outcome` (`ok` or `error`) too, and no times where it failed.
+  Its `model` is the served one, where the live line has `unknown` for a request that named none.
+  A copy is sent only once, so an idle connection that its worker closed shows as a 502.
+  The body of a non-streamed copy is not kept, so its line has no tokens and does not show an error in a 200.
+
 **Which requests get a copy.**
 
 - **Text:** chat, `/v1/messages`, completions and `/generate` over HTTP, with text or token ids, sampling, and a response format.

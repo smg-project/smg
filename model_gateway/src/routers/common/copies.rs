@@ -36,7 +36,11 @@ use crate::{
     middleware::sse_keepalive::names_event_stream,
     observability::metrics::Metrics,
     policies::{CopyTrees, PolicyRegistry},
-    routers::{http::router::untraced, inference_pool::Outbound},
+    routers::{
+        grpc::utils::route_to_endpoint,
+        http::{router::untraced, usage::StreamUsageObserver},
+        inference_pool::Outbound,
+    },
 };
 
 const MAX_COPIES: usize = 1024;
@@ -141,6 +145,8 @@ pub(crate) struct RequestCopy {
     pub(crate) stated: Stated,
     pub(crate) is_stream: bool,
     pub(crate) hides_first_token: bool,
+    /// The live request's ID, where the copy writes its log line.
+    pub(crate) logged_id: Option<String>,
 }
 
 impl Copies {
@@ -432,9 +438,14 @@ impl RequestCopy {
                 .get(CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok());
             let sse = ok && self.is_stream && ct.is_none_or(names_event_stream);
+            let mut usage = (sse && self.logged_id.is_some())
+                .then(|| StreamUsageObserver::reading(None, self.route, None));
             while let Some(chunk) = answer.chunk().await? {
                 if let Some(t) = times.as_mut().filter(|_| sse) {
                     t.read(&chunk);
+                }
+                if let Some(usage) = &mut usage {
+                    usage.feed(&chunk);
                 }
             }
             let end = match (ok, self.is_stream, sse) {
@@ -445,7 +456,8 @@ impl RequestCopy {
                     None => ("error", None),
                 },
             };
-            Ok::<_, reqwest::Error>(Some((status, end)))
+            let usage = usage.and_then(|usage| usage.reported());
+            Ok::<_, reqwest::Error>(Some((status, end, usage)))
         };
         // Other labels stand on another worker object under the same URL.
         let replaced = async {
@@ -464,13 +476,33 @@ impl RequestCopy {
                 Err(error) => Err(UpstreamCut::of(&error).status()),
             },
         };
-        let status = answered.as_ref().map_or_else(|&s| s, |&(s, _)| s);
+        let (status, end, usage) =
+            answered.unwrap_or_else(|status| (status, ("error", None), None));
         // The worker registered anew at its URL may share the breaker: it takes no copy's outcome.
         let record = || worker.record_outcome(status.as_u16());
         let current = copies.workers.with_current_worker(worker, record);
         current.ok_or("worker_changed")?;
         placed.ended(status.as_u16(), || answered.is_ok());
-        pair.state.lock().shadow = Some(answered.as_ref().map_or(("error", None), |&(_, e)| e));
+        pair.state.lock().shadow = Some(end);
+        if let Some(request_id) = &self.logged_id {
+            let ((outcome, times), micros) = (end, |time: Duration| time.as_micros() as u64);
+            tracing::debug!(
+                target: "smg::generation",
+                request_id,
+                model = self.model,
+                endpoint = route_to_endpoint(self.route),
+                set = (!pair.set.name.is_empty()).then_some(&*pair.set.name),
+                worker = worker.redacted_url(),
+                status = status.as_u16(),
+                outcome,
+                ttft_us = times.and_then(|(first_token, _)| first_token).map(micros),
+                duration_us = times.map(|(_, whole)| micros(whole)),
+                input_tokens = usage.and_then(|usage| usage.known_input(self.route)),
+                cached_tokens = usage.and_then(|usage| usage.cached_tokens),
+                output_tokens = usage.map(|usage| usage.output_tokens),
+                "copy finished"
+            );
+        }
         answered.map(drop).map_err(|_| "send_failed")
     }
 }

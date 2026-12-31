@@ -90,7 +90,7 @@ use crate::{
                 REASON_NO_AVAILABLE_WORKER, REASON_POLICY_NEEDS_TEXT, REASON_WORKER_MUTATES_BODY,
             },
             cache_namespace::CacheNamespace,
-            copies::{Copies, LiveMirror, RequestCopy},
+            copies::{Copies, RequestCopy},
             decisions::{SglangDecisionAdapter, UPSTREAM_ROUTE},
             header_utils,
             kv_transfer::DATA_PARALLEL_RANK_HEADER,
@@ -1337,8 +1337,8 @@ impl Router {
                     source.logged_id = middleware_request_id(attempt.caller).map(str::to_owned);
                 }
                 if let (Some(copies), Ok(_)) = (self.policy_registry.copies.get(), &outbound) {
-                    let (worker, slot) = (worker.as_ref(), &mut source.mirror);
-                    self.copy_attempt(copies, attempt, served, worker, &body, slot);
+                    let worker = worker.as_ref();
+                    self.copy_attempt(copies, attempt, served, worker, &body, &mut source);
                 }
                 lease.release_dispatch();
                 if let Some(adapter) = decision_adapter.as_mut() {
@@ -1368,7 +1368,7 @@ impl Router {
         served: &str,
         worker: &dyn Worker,
         body: &Bytes,
-        slot: &mut Option<LiveMirror>,
+        source: &mut RelaySource,
     ) {
         let policies = &self.policy_registry;
         Self::with_attempt_inputs(attempt, Reask::Fresh, |inputs, request| {
@@ -1412,6 +1412,7 @@ impl Router {
                             cache_namespace: inputs.cache_namespace,
                         })
                     });
+                    let (slot, logged_id) = (&mut source.mirror, &source.logged_id);
                     return copies.send(sets, binding, held + edit, policies, slot, || {
                         harmless.then(|| RequestCopy {
                             model: served.to_owned(),
@@ -1424,6 +1425,7 @@ impl Router {
                             stated,
                             is_stream: attempt.is_stream,
                             hides_first_token: request.hides_first_token(),
+                            logged_id: logged_id.clone(),
                         })
                     });
                 }
