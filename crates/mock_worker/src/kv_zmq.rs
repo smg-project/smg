@@ -312,11 +312,11 @@ struct Publisher {
     topic: Vec<u8>,
     seq: u64,
     ctrl: std::sync::Arc<std::sync::Mutex<crate::engine::ControlState>>,
-    /// `(last engine batch, its seq since restart, held ahead batch)`.
-    at: (u64, Option<u64>, u64),
+    /// `(last engine batch, its seq since restart)`.
+    last: (u64, Option<u64>),
     /// The second of a swapped pair takes no sequence and no buffer place until the first follows,
     /// so no replay holds the second without the first.
-    ahead: Option<(Vec<u8>, (bool, bool))>,
+    ahead: Option<(u64, Vec<u8>, (bool, bool))>,
     buffer: VecDeque<(u64, Vec<u8>)>,
     buffer_steps: usize,
     dp_rank: Option<i32>,
@@ -329,7 +329,7 @@ impl Publisher {
             topic,
             seq: 0,
             ctrl: Default::default(),
-            at: (0, None, 0),
+            last: (0, None),
             ahead: None,
             buffer: VecDeque::new(),
             buffer_steps: buffer_steps.max(1),
@@ -353,7 +353,7 @@ impl Publisher {
     /// only [`END_SEQ`] is left.
     fn keep(&mut self, payload: Vec<u8>, unreplayable: bool) -> Option<ZmqMessage> {
         let seq = self.seq;
-        (self.seq, self.at.1) = (seq.checked_add(1)?, Some(seq));
+        (self.seq, self.last.1) = (seq.checked_add(1)?, Some(seq));
         if unreplayable {
             return Some(frame(&self.topic, seq, payload));
         }
@@ -387,10 +387,10 @@ impl Publisher {
         let mut live = Vec::with_capacity(2);
         // Read before a stray second of a pair takes a sequence of its own.
         let b = item.batch.sequence_number;
-        let original = self.at.1.filter(|_| self.at.0 == b);
-        (self.at.0, self.at.1) = (b, original);
+        let original = self.last.1.filter(|_| self.last.0 == b);
+        (self.last.0, self.last.1) = (b, original);
         match (item.place, self.ahead.take()) {
-            (Place::Behind, Some((second, second_lost))) if b.checked_add(1) == Some(self.at.2) => {
+            (Place::Behind, Some((n, second, second_lost))) if b.checked_add(1) == Some(n) => {
                 let first = self.keep(payload, item.unreplayable);
                 self.keep_into(second, second_lost, &mut live);
                 if !item.dropped {
@@ -398,12 +398,12 @@ impl Publisher {
                 }
             }
             (place, stray) => {
-                if let Some((second, second_lost)) = stray {
+                if let Some((_, second, second_lost)) = stray {
                     self.keep_into(second, second_lost, &mut live);
                 }
                 let f = (item.dropped, item.unreplayable);
                 match (place, original) {
-                    (Place::Ahead, _) => (self.at.2, self.ahead) = (b, Some((payload, f))),
+                    (Place::Ahead, _) => self.ahead = Some((b, payload, f)),
                     (Place::Again, Some(seq)) => live.push(frame(&self.topic, seq, payload)),
                     _ => self.keep_into(payload, f, &mut live),
                 }
@@ -412,16 +412,19 @@ impl Publisher {
         live
     }
 
+    /// Applies a restart recorded after `gen` and returns the replay page cap, or `None` when
+    /// `replay` and a replay-drop hook takes the request; all read under one lock.
     fn sync(&mut self, replay: bool, gen: &mut u64) -> Option<Option<usize>> {
         let mut c = crate::engine::locked(&self.ctrl);
-        let cap = (!(replay && crate::engine::take_armed(&mut c.replay))).then_some(c.cap)?;
-        if c.generation.0 <= *gen {
-            return Some(cap);
+        if replay && crate::engine::take_armed(&mut c.replay) {
+            return None;
         }
-        (*gen, self.seq, self.at.1) = (c.generation.0, c.generation.1, None);
-        self.ahead = None;
-        self.buffer.clear();
-        Some(cap)
+        if c.generation.0 > *gen {
+            (*gen, self.seq, self.last.1) = (c.generation.0, c.generation.1, None);
+            self.ahead = None;
+            self.buffer.clear();
+        }
+        Some(c.cap)
     }
 
     /// Replies to a replay request as vLLM frames them (see the module doc);

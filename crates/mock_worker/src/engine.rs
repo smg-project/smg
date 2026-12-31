@@ -950,7 +950,7 @@ pub struct RequestFault {
 }
 
 /// The fault as an engine arms it, `None` for one that would do nothing.
-pub(crate) fn check_fault(mut f: RequestFault) -> Result<Option<RequestFault>, String> {
+fn check_fault(mut f: RequestFault) -> Result<Option<RequestFault>, String> {
     check_status(f.status)?;
     f.after_tokens = f.after_tokens.or_else(|| f.finish_error.then_some(0));
     match (f.finish_error, f.status, f.after_tokens, f.scope) {
@@ -965,7 +965,7 @@ fn invalid(why: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, why.into())
 }
 
-pub(crate) fn check_status(status: u16) -> Result<(), String> {
+fn check_status(status: u16) -> Result<(), String> {
     let why = format!("status must be 0 or an error status (400-599), got {status}");
     matches!(status, 0 | 400..=599).then_some(()).ok_or(why)
 }
@@ -1361,17 +1361,25 @@ impl Engine {
         tokio::spawn(run(params, rx, shared.clone()));
         let engine = Engine { tx, shared };
         if register {
-            Self::register_group(std::slice::from_ref(&engine));
+            let mut list = fleet().lock().unwrap_or_else(|p| p.into_inner());
+            Arc::make_mut(&mut list).push(engine.clone());
         }
         engine
     }
 
-    pub(crate) fn register_group(engines: &[Engine]) {
+    pub(crate) fn register_group<'a>(engines: impl IntoIterator<Item = &'a Engine>) {
         static NEXT_GROUP: AtomicU64 = AtomicU64::new(1);
-        let mut list = fleet().lock().unwrap_or_else(|p| p.into_inner());
-        let g = NEXT_GROUP.fetch_add(1, Ordering::Relaxed);
-        engines.iter().for_each(|e| locked(e.controls()).group = g);
-        Arc::make_mut(&mut list).extend(engines.iter().cloned());
+        let mut iter = engines.into_iter();
+        if let Some(first) = iter.next() {
+            let mut list = fleet().lock().unwrap_or_else(|p| p.into_inner());
+            let g = NEXT_GROUP.fetch_add(1, Ordering::Relaxed);
+            for e in std::iter::once(first).chain(iter) {
+                locked(e.controls()).group = g;
+                if !list.iter().any(|x| Arc::ptr_eq(&x.shared, &e.shared)) {
+                    Arc::make_mut(&mut list).push(e.clone());
+                }
+            }
+        }
     }
 
     pub(crate) fn spawn_oracle_only(params: EngineParams, name: String) -> Engine {
@@ -1622,7 +1630,9 @@ impl Engine {
     /// `Ok` means the engine applied the restart; one that timed out may still apply later. A
     /// stopped engine or ended rank is `BrokenPipe`.
     pub async fn restart_publisher_at(&self, start_seq: u64) -> io::Result<()> {
-        start_seq.checked_add(1).ok_or_else(|| invalid("END_SEQ"))?;
+        if start_seq == u64::MAX {
+            return Err(invalid("start_seq u64::MAX is the end-of-replay marker"));
+        }
         let (ack, applied) = oneshot::channel();
         // An ended rank keeps its engine, not its publisher. Not sent, `ack` drops and ends the wait.
         if let Some(ack) = self.is_live().then_some(ack) {

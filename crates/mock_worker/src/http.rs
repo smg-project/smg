@@ -161,6 +161,7 @@ pub async fn serve_with_listener_until(
     let engine = cfg
         .realistic
         .then(|| ops.start_http_engine(cfg.engine_for(name)));
+    Engine::register_group(&engine);
     let _retire = engine.clone().map(|e| engine::Retire(e, true));
     let state = AppState {
         cfg,

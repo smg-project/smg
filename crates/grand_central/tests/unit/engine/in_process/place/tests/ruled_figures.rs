@@ -77,12 +77,15 @@ fn miss_sent_to(loads: [u32; 3], ruled: bool) -> usize {
     let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
     document.generation = 1;
     let profile = document.profiles.get_mut("cache_aware");
-    profile.expect("the preset's profile").score[0] = ScoreStage::WarmupSlice(WarmupSliceParams {
-        weight: 8.0,
-        blocks: Some(4),
-        ..WarmupSliceParams::default()
-    })
-    .into();
+    profile.expect("the preset's profile").score.insert(
+        0,
+        ScoreStage::WarmupSlice(WarmupSliceParams {
+            weight: 8.0,
+            blocks: Some(4),
+            ..WarmupSliceParams::default()
+        })
+        .into(),
+    );
     let index = Arc::new(ChainIndex::new());
     let engine = engine_of(&document);
     engine
@@ -275,12 +278,12 @@ fn a_stock_scorer_that_orders_by_its_rows_holds_a_ruled_request() {
         ("least-requests", json!(["least-requests"]), false),
         ("fewest-sessions", json!(["fewest-sessions"]), false),
         ("session-affinity", json!(["session-affinity"]), true),
+        ("warmup-slice", json!(["warmup-slice"]), true),
     ];
     for (name, score, holds) in scorers {
         assert_eq!(held(&scored(score)), holds.then_some(false), "{name}");
     }
     let stages = [
-        ("warmup-slice", true),
         ("prefix-affinity", true),
         ("kv-pressure", false),
         ("least-load", true),

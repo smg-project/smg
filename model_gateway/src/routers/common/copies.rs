@@ -41,6 +41,13 @@ use crate::{
 
 const MAX_COPIES: usize = 1024;
 const MAX_COPY_BYTES: usize = 64 << 20;
+/// Maximum collected 2xx body size compared on `smg_mirror_*`; pre-charged from the set's `bytes`.
+pub(crate) const MAX_COLLECTED_INSPECT: usize = 64 << 10;
+
+pub(crate) fn exceeds_collected(len: u64) -> bool {
+    len > MAX_COLLECTED_INSPECT as u64
+}
+
 /// Sets by name in the life of the process, because each keeps its engine.
 pub(crate) const MAX_SETS: usize = 64;
 
@@ -49,6 +56,9 @@ pub(crate) type AnswerEnd = (&'static str, Option<(Option<Duration>, Duration)>)
 #[derive(Default)]
 struct PairState {
     sent: bool,
+    oversized: bool,
+    live_oversized: bool,
+    dropped: bool,
     live: Option<AnswerEnd>,
     shadow: Option<AnswerEnd>,
 }
@@ -57,7 +67,6 @@ struct MirrorPair {
     binding: u32,
     set: &'static CopySet,
     model: String,
-    compare: bool,
     cut: watch::Sender<bool>,
     state: parking_lot::Mutex<PairState>,
 }
@@ -65,10 +74,17 @@ struct MirrorPair {
 impl Drop for MirrorPair {
     fn drop(&mut self) {
         let s = self.state.get_mut();
-        if !s.sent || !self.compare {
+        if !s.sent {
             return;
         }
-        let (live, cut) = (s.live.unwrap_or(("cut", None)), s.live.is_none());
+        let cut = s.live.is_none() && !s.live_oversized;
+        if !cut && s.oversized {
+            if !s.dropped {
+                self.set.dropped(self.binding, "answer_too_large");
+            }
+            return;
+        }
+        let live = s.live.unwrap_or(("cut", None));
         let shadow = if cut {
             ("cut", None)
         } else {
@@ -80,7 +96,8 @@ impl Drop for MirrorPair {
     }
 }
 
-/// Live side of a request's copies. Dropping without `finish` signals that its client left.
+/// Live side of a request's copies. Dropping without `finish` or `oversized` signals that its
+/// client left.
 #[must_use = "dropping LiveMirror cuts the copies as a client disconnect"]
 pub(crate) struct LiveMirror(Vec<Arc<MirrorPair>>);
 
@@ -88,6 +105,13 @@ impl LiveMirror {
     pub(crate) fn finish(mut self, end: AnswerEnd) {
         for pair in self.0.drain(..) {
             pair.state.lock().live = Some(end);
+        }
+    }
+
+    pub(crate) fn oversized(mut self) {
+        for pair in self.0.drain(..) {
+            let mut s = pair.state.lock();
+            (s.oversized, s.live_oversized) = (true, true);
         }
     }
 }
@@ -253,7 +277,7 @@ impl Copies {
         &'static self,
         sets: Vec<&'static CopySet>,
         binding: u32,
-        held: usize,
+        (held, is_stream): (usize, bool),
         policies: &Arc<PolicyRegistry>,
         slot: &mut Option<LiveMirror>,
         copy: impl Fn() -> Option<RequestCopy>,
@@ -261,7 +285,7 @@ impl Copies {
         let held = u32::try_from(held).unwrap_or(u32::MAX);
         let mut pairs = Vec::new();
         for set in sets {
-            match self.send_to(set, binding, held, policies, &copy) {
+            match self.send_to(set, binding, held, is_stream, policies, &copy) {
                 Ok(pair) => pairs.push(pair),
                 Err(reason) => set.dropped(binding, reason),
             }
@@ -274,21 +298,25 @@ impl Copies {
         set: &'static CopySet,
         binding: u32,
         held: u32,
+        is_stream: bool,
         policies: &Arc<PolicyRegistry>,
         copy: impl Fn() -> Option<RequestCopy>,
     ) -> Result<Arc<MirrorPair>, &'static str> {
         let place = set.places.try_acquire().map_err(|_| "too_many")?;
         let bytes = set.bytes.try_acquire_many(held);
         let bytes = bytes.map_err(|_| "too_many_bytes")?;
-        let (copy, policies) = (copy().ok_or("unjudged")?, Arc::clone(policies));
+        let inspect = (!is_stream)
+            .then(|| set.bytes.try_acquire_many(MAX_COLLECTED_INSPECT as u32))
+            .transpose()
+            .map_err(|_| "too_many_bytes")?;
+        let (mut copy, policies) = (copy().ok_or("unjudged")?, Arc::clone(policies));
+        copy.is_stream = is_stream;
         let (cut, cut_rx) = watch::channel(false);
-        let (model, compare) = (copy.model.clone(), copy.is_stream);
-        let state = PairState::default().into();
+        let (model, state) = (copy.model.clone(), PairState::default().into());
         let pair = Arc::new(MirrorPair {
             binding,
             set,
             model,
-            compare,
             cut,
             state,
         });
@@ -299,7 +327,9 @@ impl Copies {
         )]
         tokio::spawn(async move {
             let _place = place;
-            if let Err(reason) = copy.run(self, &policies, bytes, own, cut_rx).await {
+            let ran = copy.run(self, &policies, bytes, inspect, Arc::clone(&own), cut_rx);
+            if let Err(reason) = ran.await {
+                own.state.lock().dropped = true;
                 set.dropped(binding, reason);
             }
         });
@@ -326,11 +356,14 @@ impl RequestCopy {
         copies: &'static Copies,
         policies: &PolicyRegistry,
         mut bytes: SemaphorePermit<'static>,
+        _inspect: Option<SemaphorePermit<'static>>,
         pair: Arc<MirrorPair>,
         mut cut_rx: watch::Receiver<bool>,
     ) -> Result<(), &'static str> {
         use crate::routers::http::{
-            answer_times::AnswerTimes, request_body::with_model, stream_failure::UpstreamCut,
+            answer_times::{states_failure, AnswerTimes},
+            request_body::with_model,
+            stream_failure::UpstreamCut,
         };
         // The client's key may be the live worker's; keep other headers intact for placement so
         // the copies' engine sees the same view as the live engine (including `tracestate`).
@@ -368,7 +401,7 @@ impl RequestCopy {
             engine,
             &list,
             policies,
-            &self.model,
+            (&self.model, None),
             &inputs,
             self.stated,
             |request| {
@@ -432,11 +465,33 @@ impl RequestCopy {
                 .get(CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok());
             let sse = ok && self.is_stream && ct.is_none_or(names_event_stream);
+            let (total, collected) = (answer.content_length(), ok && !self.is_stream);
+            let len_over = collected && total.is_some_and(exceeds_collected);
+            if len_over {
+                pair.state.lock().oversized = true;
+            }
+            let (mut body, mut keep) = (Vec::new(), collected && !len_over);
             while let Some(chunk) = answer.chunk().await? {
                 if let Some(t) = times.as_mut().filter(|_| sse) {
                     t.read(&chunk);
+                } else if keep && !exceeds_collected(body.len().saturating_add(chunk.len()) as u64)
+                {
+                    if body.capacity() < body.len() + chunk.len() {
+                        let target = total
+                            .filter(|&n| {
+                                n >= (body.len() + chunk.len()) as u64 && !exceeds_collected(n)
+                            })
+                            .map_or(MAX_COLLECTED_INSPECT, |n| n as usize);
+                        body.reserve_exact(target - body.len());
+                    }
+                    body.extend_from_slice(&chunk);
+                } else if keep {
+                    (body, keep) = (Vec::new(), false);
+                    pair.state.lock().oversized = true;
                 }
             }
+            let ok = ok && (self.is_stream || !keep || !states_failure(&body));
+            drop(body);
             let end = match (ok, self.is_stream, sse) {
                 (false, _, _) => ("error", None),
                 (true, true, false) => ("ok", None),

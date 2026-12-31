@@ -1353,7 +1353,8 @@ async fn run_rank_until_with_kv(
     let (writer_dead_tx, mut writer_dead_rx) = watch::channel(false);
     let engine = cfg
         .realistic
-        .then(|| Engine::spawn_named(cfg.engine_for(&name), name.clone(), true));
+        .then(|| Engine::spawn_named(cfg.engine_for(&name), name.clone(), false));
+    Engine::register_group(&engine);
     let clock = engine.as_ref().map_or_else(Instant::now, Engine::clock);
     let kv_guard = kv_zmq::KvPublisherGuard::spawn(
         engine.as_ref().zip(kv_bound).map(|(e, kv)| (e.clone(), kv)),
@@ -1967,7 +1968,7 @@ async fn run_rank_until_with_kv(
                 entry.engine.abort(&request_id);
             }
             // EngineDead already aborted in-flight work while paused; keep the pause state.
-            retire.iter_mut().for_each(|r| r.1 = false);
+            retire.take().into_iter().for_each(|mut r| r.1 = false);
             admitter.send_engine_dead();
             let _ = writer_dead_tx.send(true);
             drop(admitter);
@@ -1979,6 +1980,7 @@ async fn run_rank_until_with_kv(
             forwarders.detach_all();
         }
     }
+    drop(retire);
     kv_guard.stop().await;
 }
 

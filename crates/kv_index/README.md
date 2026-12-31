@@ -513,7 +513,7 @@ at the keepalive timeout (pings every `30 s`, answered within `10 s`—faster pi
 
 ### Warm-up, overload protection, and selection layer
 
-- **Warm-up slice:** a worker that just became routable, or whose index is thin against the fleet's
+- **Warm-up slice (classic default; opt-in under `--grand-central on`):** a worker that just became routable, or whose index is thin against the fleet's
   (`--worker-warmup-thin-ratio`), receives a share of cache-miss traffic (plus one cache hit in
   `--worker-warmup-divert-every` while thin) until its index grows, keeping an empty index from
   starving while other workers hold prompts.
@@ -542,7 +542,7 @@ at the keepalive timeout (pings every `30 s`, answered within `10 s`—faster pi
 | `--worker-stall-secs` | `2` | Seconds without any contact (load poll, probe, KV event, response) after which a connection failure on the KV stream or load poll sets an `unreachable` veto |
 | `--worker-wedge-secs` | `3` | Duration holding requests with a growing queue and no tokens produced before a `wedged` veto |
 | `--worker-stale-secs` | `15` | Seconds without any contact from a worker whose KV stream pushes load records before an `unreachable` veto (`0` disables) |
-| `--worker-warmup-secs` | `60` | Warm-up window after a worker becomes routable |
+| `--worker-warmup-secs` | `60` (off under GC unless set to a positive off-default value) | Warm-up window after a worker becomes routable |
 | `--worker-warmup-share` | `0.25` | Share of cache-miss traffic directed to warming or thin workers |
 | `--worker-warmup-blocks` | `1024` | Block growth threshold to exit warm-up |
 | `--worker-warmup-thin-ratio` | `0.5` | Index size ratio vs. fleet below which a worker receives the warm-up slice |

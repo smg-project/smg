@@ -36,11 +36,6 @@ pub(crate) fn profile() -> ProfileSpec {
     ProfileSpec {
         filter: standard_filters(),
         score: vec![
-            ScoreStage::WarmupSlice(WarmupSliceParams {
-                weight: 8.0,
-                ..WarmupSliceParams::default()
-            })
-            .into(),
             ScoreStage::PrefixAffinity(PrefixAffinityParams {
                 weight: 4.0,
                 ..PrefixAffinityParams::default()

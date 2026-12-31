@@ -2,11 +2,12 @@
 //! streaming back canned token ids to a gateway that sends token ids.
 
 use std::{
-    collections::VecDeque,
+    collections::{hash_map::RandomState, VecDeque},
     convert::Infallible,
     fmt::Write as _,
     fs::{self, File},
     future::{pending, ready, Future},
+    hash::BuildHasher,
     io::{self, Cursor},
     path::{Path, PathBuf},
     pin::{pin, Pin},
@@ -25,7 +26,7 @@ use bytes::Buf;
 use futures::{stream, Stream, StreamExt};
 use llm_tokenizer::factory::TOKENIZER_COMPAT_CHAT_TEMPLATE;
 use sha2::{Digest, Sha256};
-use smg_grpc_client::{common_proto as common, constraint_failed_status};
+use smg_grpc_client::{common_proto as common, constraint_failed_status, INSTANCE_ID_METADATA_KEY};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{mpsc, watch},
@@ -33,7 +34,8 @@ use tokio::{
 };
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{
-    server::NamedService, service::InterceptorLayer, transport::Server, Request, Response, Status,
+    metadata::AsciiMetadataValue, server::NamedService, service::InterceptorLayer,
+    transport::Server, Request, Response, Status,
 };
 use tonic_health::pb::{
     health_check_response::ServingStatus,
@@ -354,7 +356,7 @@ async fn serve_on(
         .zip(kv_bounds)
         .map(|(r, kv)| (r.engine.clone(), kv));
     let kv_guard = kv_zmq::KvPublisherGuard::spawn(kv_pairs);
-    let _retire = Vec::from_iter(ranks.iter().map(|r| engine::Retire(r.engine.clone(), true)));
+    let retire = Vec::from_iter(ranks.iter().map(|r| engine::Retire(r.engine.clone(), true)));
     let max_message_bytes = cfg.grpc_max_message_bytes;
     // The stop must reach the streams with no end of their own (a KV-event subscription) before
     // graceful shutdown begins, which waits for every open stream.
@@ -370,11 +372,11 @@ async fn serve_on(
         ops: Arc::clone(&ops),
         scheduler: service_name(wire),
     };
-    let health = MockHealth {
-        overrides: Arc::clone(&overrides),
-        stopped: stopped.clone(),
-        service: health_service_name(wire, cfg.role),
-    };
+    let health = MockHealth::new(
+        Arc::clone(&overrides),
+        stopped.clone(),
+        health_service_names(wire, cfg.role),
+    );
     let encode_rooms = (cfg.role == Some(Role::Encode) && wire == SchedulerWire::TokenSpeed)
         .then(|| Arc::new(EncodeRooms::new()));
     let bootstrap = bootstrap.map(|listener| {
@@ -488,6 +490,7 @@ async fn serve_on(
         () = &mut server => {}
         () = sides => server.await,
     }
+    drop(retire);
     kv_guard.stop().await;
 }
 
@@ -559,7 +562,7 @@ impl Rank {
                 }
             })
             .collect();
-        Engine::register_group(&ranks.iter().map(|r| r.engine.clone()).collect::<Vec<_>>());
+        Engine::register_group(ranks.iter().map(|r| &r.engine));
         ranks
     }
 }
@@ -981,12 +984,27 @@ pub(crate) fn service_name(wire: SchedulerWire) -> &'static str {
     }
 }
 
-pub(crate) fn health_service_name(wire: SchedulerWire, role: Option<Role>) -> &'static str {
+pub(crate) fn health_service_names(
+    wire: SchedulerWire,
+    role: Option<Role>,
+) -> &'static [&'static str] {
+    const TOKEN_SPEED: &[&str] = &["", <tokenspeed::Server as NamedService>::NAME];
+    const TOKEN_SPEED_ENCODE: &[&str] = &["", <tokenspeed::EncoderServer as NamedService>::NAME];
+    const VLLM: &[&str] = &["", <vllm::Server as NamedService>::NAME];
+    const SGLANG: &[&str] = &["", <sglang::Server as NamedService>::NAME];
+    const SGLANG_ENCODE: &[&str] = &[
+        "",
+        <sglang::Server as NamedService>::NAME,
+        <sglang::EncoderServer as NamedService>::NAME,
+    ];
+    const TRTLLM: &[&str] = &["", <trtllm::Server as NamedService>::NAME];
     match (wire, role) {
-        (SchedulerWire::TokenSpeed, Some(Role::Encode)) => {
-            <tokenspeed::EncoderServer as NamedService>::NAME
-        }
-        _ => service_name(wire),
+        (SchedulerWire::TokenSpeed, Some(Role::Encode)) => TOKEN_SPEED_ENCODE,
+        (SchedulerWire::TokenSpeed, _) => TOKEN_SPEED,
+        (SchedulerWire::Vllm, _) => VLLM,
+        (SchedulerWire::Sglang, Some(Role::Encode)) => SGLANG_ENCODE,
+        (SchedulerWire::Sglang, _) => SGLANG,
+        (SchedulerWire::Trtllm, _) => TRTLLM,
     }
 }
 
@@ -1611,17 +1629,41 @@ type HealthWatchStream = Pin<Box<dyn Stream<Item = Result<HealthCheckResponse, S
 struct MockHealth {
     overrides: Arc<WorkerOverrides>,
     stopped: watch::Receiver<bool>,
-    service: &'static str,
+    services: &'static [&'static str],
+    instance_id: Option<AsciiMetadataValue>,
 }
 
 impl MockHealth {
+    fn new(
+        overrides: Arc<WorkerOverrides>,
+        stopped: watch::Receiver<bool>,
+        services: &'static [&'static str],
+    ) -> Self {
+        let hash = RandomState::new();
+        let id = format!("{:016x}{:016x}", hash.hash_one(0u64), hash.hash_one(1u64));
+        Self {
+            overrides,
+            stopped,
+            services,
+            instance_id: AsciiMetadataValue::try_from(id).ok(),
+        }
+    }
+
     fn status(&self, service: &str) -> ServingStatus {
-        if !service.is_empty() && service != self.service {
+        if !self.services.contains(&service) {
             ServingStatus::ServiceUnknown
         } else if self.overrides.serving() {
             ServingStatus::Serving
         } else {
             ServingStatus::NotServing
+        }
+    }
+
+    fn attach_instance_id<T>(&self, response: &mut Response<T>) {
+        if let Some(instance_id) = &self.instance_id {
+            response
+                .metadata_mut()
+                .insert(INSTANCE_ID_METADATA_KEY, instance_id.clone());
         }
     }
 }
@@ -1639,9 +1681,13 @@ impl Health for MockHealth {
             ServingStatus::ServiceUnknown => {
                 Err(Status::not_found(format!("unknown service {service:?}")))
             }
-            status => Ok(Response::new(HealthCheckResponse {
-                status: status as i32,
-            })),
+            status => {
+                let mut response = Response::new(HealthCheckResponse {
+                    status: status as i32,
+                });
+                self.attach_instance_id(&mut response);
+                Ok(response)
+            }
         }
     }
 
@@ -1684,7 +1730,9 @@ impl Health for MockHealth {
                 }
             },
         );
-        Ok(Response::new(Box::pin(stream)))
+        let mut response = Response::new(Box::pin(stream) as Self::WatchStream);
+        self.attach_instance_id(&mut response);
+        Ok(response)
     }
 }
 
@@ -1814,6 +1862,9 @@ impl<S> EngineStream<S> {
     }
 }
 
+/// Matches `engine_zmq_client::Error::EngineCoreDead` as surfaced by SMG's Rust gRPC servicer.
+const ENGINE_DEAD_MESSAGE: &str = "engine core reported fatal failure";
+
 impl<S: Stream<Item = Result<Frame, Status>> + Unpin> Stream for EngineStream<S> {
     type Item = Result<Frame, Status>;
 
@@ -1826,7 +1877,11 @@ impl<S: Stream<Item = Result<Frame, Status>> + Unpin> Stream for EngineStream<S>
             Poll::Pending => Poll::Pending,
             Poll::Ready(None) => {
                 this.live = None;
-                Poll::Ready(None)
+                if this.choices_left > 0 {
+                    Poll::Ready(Some(Err(Status::unavailable(ENGINE_DEAD_MESSAGE))))
+                } else {
+                    Poll::Ready(None)
+                }
             }
             Poll::Ready(Some(item)) => {
                 match &item {
@@ -3819,9 +3874,12 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn dp_group_registers_all_ranks_atomically_under_one_group() {
-        use std::sync::{
-            atomic::{AtomicBool, AtomicUsize, Ordering},
-            Barrier,
+        use std::{
+            collections::BTreeMap,
+            sync::{
+                atomic::{AtomicBool, Ordering},
+                mpsc as std_mpsc,
+            },
         };
 
         let cfg = Config {
@@ -3848,67 +3906,84 @@ mod tests {
         let r1 = format!("{race}:r1");
         let initial = Rank::spawn_all(&cfg, race);
         assert_eq!(initial.len(), 2);
+        let initial_group = group_of(&initial[0]);
+        assert_eq!(group_of(&initial[1]), initial_group);
 
-        let start = Arc::new(Barrier::new(2));
         let done = Arc::new(AtomicBool::new(false));
-        let scans = Arc::new(AtomicUsize::new(0));
-        let (t_start, t_done, t_scans, t_r0, t_r1) = (
-            Arc::clone(&start),
-            Arc::clone(&done),
-            Arc::clone(&scans),
-            r0.clone(),
-            r1.clone(),
-        );
+        let (seen_tx, seen_rx) = std_mpsc::channel::<u64>();
+        let (t_done, t_r0, t_r1) = (Arc::clone(&done), r0.clone(), r1.clone());
         let reader = std::thread::spawn(move || {
-            t_start.wait();
             let mut partial = None;
+            let mut last_sent = 0u64;
+            let mut replacement_scans = 0usize;
             while !t_done.load(Ordering::Acquire) {
-                let mine: Vec<(String, u64)> = engine::fleet_engines()
-                    .into_iter()
-                    .filter(|e| e.name() == t_r0 || e.name() == t_r1)
-                    .map(|e| {
+                let mut groups: BTreeMap<u64, (usize, usize)> = BTreeMap::new();
+                for e in engine::fleet_engines() {
+                    let name = e.name();
+                    if name == t_r0 || name == t_r1 {
                         let g = engine::locked(e.controls()).group;
-                        (e.name().to_string(), g)
-                    })
-                    .collect();
-                let newest = mine.iter().map(|&(_, g)| g).max().expect("group present");
-                let in_newest: Vec<&str> = mine
-                    .iter()
-                    .filter(|&&(_, g)| g == newest)
-                    .map(|(n, _)| n.as_str())
-                    .collect();
-                if in_newest.len() != 2 && partial.is_none() {
-                    partial = Some((
-                        newest,
-                        in_newest
-                            .into_iter()
-                            .map(str::to_string)
-                            .collect::<Vec<_>>(),
-                    ));
+                        let counts = groups.entry(g).or_default();
+                        if name == t_r0 {
+                            counts.0 += 1;
+                        } else {
+                            counts.1 += 1;
+                        }
+                    }
                 }
-                t_scans.fetch_add(1, Ordering::Release);
+                let newest = *groups.keys().next_back().expect("group present");
+                for (&g, &(c0, c1)) in &groups {
+                    if (c0, c1) != (1, 1) && partial.is_none() {
+                        partial = Some((g, c0, c1));
+                    }
+                }
+                if newest > initial_group {
+                    replacement_scans += 1;
+                }
+                if newest > last_sent {
+                    last_sent = newest;
+                    let _ = seen_tx.send(newest);
+                }
             }
-            partial
+            (partial, replacement_scans)
         });
 
-        start.wait();
-        while scans.load(Ordering::Acquire) == 0 {
-            std::hint::spin_loop();
-        }
+        let wait_seen = |target: u64| -> u64 {
+            loop {
+                let seen = seen_rx
+                    .recv()
+                    .expect("reader thread observed target group without panicking");
+                if seen >= target {
+                    return seen;
+                }
+            }
+        };
+
+        assert_eq!(wait_seen(initial_group), initial_group);
         let mut prev = initial;
-        for _ in 0..64 {
+        for i in 0..64 {
             let next = Rank::spawn_all(&cfg, race);
-            assert_eq!(group_of(&next[0]), group_of(&next[1]));
-            assert!(group_of(&next[0]) > group_of(&prev[0]));
+            let next_group = group_of(&next[0]);
+            assert_eq!(next_group, group_of(&next[1]));
+            assert!(next_group > group_of(&prev[0]));
+            if i == 0 {
+                assert!(wait_seen(next_group) >= next_group);
+            }
             for r in &prev {
                 r.engine.retire_from_oracle();
             }
             prev = next;
         }
+        let final_group = group_of(&prev[0]);
+        let final_seen = wait_seen(final_group);
         done.store(true, Ordering::Release);
-        let partial = reader.join().expect("reader thread");
+        let (partial, replacement_scans) = reader.join().expect("reader thread");
         assert_eq!(partial, None, "partial DP group observed in fleet snapshot");
-        assert!(scans.load(Ordering::Acquire) > 0);
+        assert_eq!(final_seen, final_group);
+        assert!(final_seen > initial_group);
+        assert!(
+            replacement_scans > 0,
+            "reader must observe replacement groups"
+        );
         for r in &prev {
             r.engine.retire_from_oracle();
         }
@@ -4173,6 +4248,391 @@ mod tests {
                 .code(),
             Code::NotFound
         );
+    }
+
+    #[tokio::test]
+    async fn health_service_names_match_every_wire_and_role_on_check_and_watch() {
+        let ts_sched = service_name(SchedulerWire::TokenSpeed);
+        let ts_enc = <tokenspeed::EncoderServer as NamedService>::NAME;
+        let vllm_svc = service_name(SchedulerWire::Vllm);
+        let sg_sched = service_name(SchedulerWire::Sglang);
+        let sg_enc = <sglang::EncoderServer as NamedService>::NAME;
+        let trt_svc = service_name(SchedulerWire::Trtllm);
+
+        let table: &[(SchedulerWire, Option<Role>, &[&str])] = &[
+            (SchedulerWire::TokenSpeed, None, &["", ts_sched]),
+            (
+                SchedulerWire::TokenSpeed,
+                Some(Role::Prefill),
+                &["", ts_sched],
+            ),
+            (
+                SchedulerWire::TokenSpeed,
+                Some(Role::Decode),
+                &["", ts_sched],
+            ),
+            (SchedulerWire::TokenSpeed, Some(Role::Encode), &["", ts_enc]),
+            (SchedulerWire::Vllm, None, &["", vllm_svc]),
+            (SchedulerWire::Vllm, Some(Role::Prefill), &["", vllm_svc]),
+            (SchedulerWire::Vllm, Some(Role::Decode), &["", vllm_svc]),
+            (SchedulerWire::Vllm, Some(Role::Encode), &["", vllm_svc]),
+            (SchedulerWire::Sglang, None, &["", sg_sched]),
+            (SchedulerWire::Sglang, Some(Role::Prefill), &["", sg_sched]),
+            (SchedulerWire::Sglang, Some(Role::Decode), &["", sg_sched]),
+            (
+                SchedulerWire::Sglang,
+                Some(Role::Encode),
+                &["", sg_sched, sg_enc],
+            ),
+            (SchedulerWire::Trtllm, None, &["", trt_svc]),
+            (SchedulerWire::Trtllm, Some(Role::Prefill), &["", trt_svc]),
+            (SchedulerWire::Trtllm, Some(Role::Decode), &["", trt_svc]),
+            (SchedulerWire::Trtllm, Some(Role::Encode), &["", trt_svc]),
+        ];
+        for &(wire, role, expected) in table {
+            assert_eq!(
+                health_service_names(wire, role),
+                expected,
+                "wire={wire:?} role={role:?}"
+            );
+        }
+
+        let start = |role: Option<Role>| async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("local addr");
+            let (stop, stopped) = oneshot::channel::<()>();
+            let cfg = Config {
+                grpc_wire: SchedulerWire::Sglang,
+                role,
+                ..Config::default()
+            };
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the test stops and joins each server before returning"
+            )]
+            let task = tokio::spawn(serve_with_listener_until(
+                Arc::new(cfg),
+                listener,
+                async move {
+                    let _ = stopped.await;
+                },
+            ));
+            (addr, stop, task)
+        };
+
+        let (encode_addr, stop_encode, encode_task) = start(Some(Role::Encode)).await;
+        {
+            let channel = Channel::from_shared(format!("http://{encode_addr}"))
+                .expect("endpoint")
+                .connect()
+                .await
+                .expect("connect");
+            let mut health = HealthClient::new(channel);
+            for known in ["", sg_sched, sg_enc] {
+                let checked = health
+                    .check(HealthCheckRequest {
+                        service: known.to_string(),
+                    })
+                    .await
+                    .expect("known check")
+                    .into_inner();
+                assert_eq!(checked.status(), ServingStatus::Serving, "check {known:?}");
+                let mut watched = health
+                    .watch(HealthCheckRequest {
+                        service: known.to_string(),
+                    })
+                    .await
+                    .expect("known watch")
+                    .into_inner();
+                assert_eq!(
+                    next(&mut watched).await,
+                    ServingStatus::Serving,
+                    "watch {known:?}"
+                );
+            }
+            let unknown_check = health
+                .check(HealthCheckRequest {
+                    service: vllm_svc.to_string(),
+                })
+                .await
+                .expect_err("unknown check");
+            assert_eq!(unknown_check.code(), Code::NotFound);
+            let mut unknown_watch = health
+                .watch(HealthCheckRequest {
+                    service: vllm_svc.to_string(),
+                })
+                .await
+                .expect("unknown watch")
+                .into_inner();
+            assert_eq!(
+                next(&mut unknown_watch).await,
+                ServingStatus::ServiceUnknown
+            );
+        }
+        let _ = stop_encode.send(());
+        tokio::time::timeout(Duration::from_secs(10), encode_task)
+            .await
+            .expect("encode server stops")
+            .expect("encode task ok");
+
+        for role in [None, Some(Role::Prefill), Some(Role::Decode)] {
+            let (addr, stop, task) = start(role).await;
+            {
+                let channel = Channel::from_shared(format!("http://{addr}"))
+                    .expect("endpoint")
+                    .connect()
+                    .await
+                    .expect("connect");
+                let mut health = HealthClient::new(channel);
+                for known in ["", sg_sched] {
+                    let checked = health
+                        .check(HealthCheckRequest {
+                            service: known.to_string(),
+                        })
+                        .await
+                        .expect("known check")
+                        .into_inner();
+                    assert_eq!(checked.status(), ServingStatus::Serving);
+                    let mut watched = health
+                        .watch(HealthCheckRequest {
+                            service: known.to_string(),
+                        })
+                        .await
+                        .expect("known watch")
+                        .into_inner();
+                    assert_eq!(next(&mut watched).await, ServingStatus::Serving);
+                }
+                let err = health
+                    .check(HealthCheckRequest {
+                        service: sg_enc.to_string(),
+                    })
+                    .await
+                    .expect_err("non-encode sglang must reject SglangEncoder");
+                assert_eq!(err.code(), Code::NotFound, "role={role:?}");
+                let mut unknown_watch = health
+                    .watch(HealthCheckRequest {
+                        service: sg_enc.to_string(),
+                    })
+                    .await
+                    .expect("unknown watch")
+                    .into_inner();
+                assert_eq!(
+                    next(&mut unknown_watch).await,
+                    ServingStatus::ServiceUnknown,
+                    "role={role:?}"
+                );
+            }
+            let _ = stop.send(());
+            tokio::time::timeout(Duration::from_secs(10), task)
+                .await
+                .expect("sglang server stops")
+                .expect("sglang task ok");
+        }
+    }
+
+    #[tokio::test]
+    async fn health_reports_per_port_32_hex_instance_id_and_rotates_on_restart() {
+        fn assert_32_hex(id: &str) {
+            assert_eq!(id.len(), 32, "instance id must be 32 hex chars: {id:?}");
+            assert!(
+                id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                "instance id must be lowercase hex: {id:?}"
+            );
+        }
+
+        let start_on = |listener: TcpListener| {
+            let addr = listener.local_addr().expect("local addr");
+            let (stop, stopped) = oneshot::channel::<()>();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the test stops and joins each server before returning"
+            )]
+            let task = tokio::spawn(serve_with_listener_until(
+                Arc::new(Config::default()),
+                listener,
+                async move {
+                    let _ = stopped.await;
+                },
+            ));
+            (addr, stop, task)
+        };
+
+        let socket_a = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a")
+            .into_std()
+            .expect("std listener a");
+        let first_listener_a =
+            TcpListener::from_std(socket_a.try_clone().expect("clone listener a"))
+                .expect("first listener a");
+        let (addr_a, stop_a, task_a) = start_on(first_listener_a);
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind b");
+        let (addr_b, stop_b, task_b) = start_on(listener_b);
+
+        let id_a = {
+            let probe_a = smg_grpc_client::connect_channel(&format!("http://{addr_a}"))
+                .await
+                .expect("gateway channel a");
+            let first = probe_a
+                .probe_instance_id()
+                .await
+                .expect("probe a")
+                .expect("mock must report smg-instance-id");
+            assert_32_hex(&first);
+            assert_eq!(
+                probe_a
+                    .probe_instance_id()
+                    .await
+                    .expect("repeat probe a")
+                    .as_deref(),
+                Some(first.as_str())
+            );
+            {
+                struct Restore(Arc<WorkerOverrides>);
+                impl Drop for Restore {
+                    fn drop(&mut self) {
+                        self.0.set_serving(true);
+                    }
+                }
+                let restore = Restore(for_port(addr_a.port()));
+                restore.0.set_serving(false);
+                assert_eq!(
+                    probe_a
+                        .probe_instance_id()
+                        .await
+                        .expect("probe a while not serving")
+                        .as_deref(),
+                    Some(first.as_str())
+                );
+            }
+
+            let channel = Channel::from_shared(format!("http://{addr_a}"))
+                .expect("endpoint a")
+                .connect()
+                .await
+                .expect("connect a");
+            let mut health = HealthClient::new(channel);
+            for known in ["", service_name(Config::default().grpc_wire)] {
+                let checked = health
+                    .check(HealthCheckRequest {
+                        service: known.to_string(),
+                    })
+                    .await
+                    .expect("known check");
+                assert_eq!(
+                    checked
+                        .metadata()
+                        .get(INSTANCE_ID_METADATA_KEY)
+                        .and_then(|v| v.to_str().ok()),
+                    Some(first.as_str()),
+                    "check {known:?}"
+                );
+            }
+            let unknown_err = health
+                .check(HealthCheckRequest {
+                    service: "not.a.Service".to_string(),
+                })
+                .await
+                .expect_err("unknown check");
+            assert_eq!(unknown_err.code(), Code::NotFound);
+            assert!(
+                unknown_err
+                    .metadata()
+                    .get(INSTANCE_ID_METADATA_KEY)
+                    .is_none(),
+                "Check NOT_FOUND must not carry smg-instance-id"
+            );
+
+            let watch_known = health
+                .watch(HealthCheckRequest {
+                    service: String::new(),
+                })
+                .await
+                .expect("watch known");
+            assert_eq!(
+                watch_known
+                    .metadata()
+                    .get(INSTANCE_ID_METADATA_KEY)
+                    .and_then(|v| v.to_str().ok()),
+                Some(first.as_str())
+            );
+            let mut known_stream = watch_known.into_inner();
+            assert_eq!(next(&mut known_stream).await, ServingStatus::Serving);
+
+            let watch_unknown = health
+                .watch(HealthCheckRequest {
+                    service: "not.a.Service".to_string(),
+                })
+                .await
+                .expect("watch unknown");
+            assert_eq!(
+                watch_unknown
+                    .metadata()
+                    .get(INSTANCE_ID_METADATA_KEY)
+                    .and_then(|v| v.to_str().ok()),
+                Some(first.as_str())
+            );
+            let mut unknown_stream = watch_unknown.into_inner();
+            assert_eq!(
+                next(&mut unknown_stream).await,
+                ServingStatus::ServiceUnknown
+            );
+            first
+        };
+
+        let id_b = {
+            let probe_b = smg_grpc_client::connect_channel(&format!("http://{addr_b}"))
+                .await
+                .expect("gateway channel b");
+            let id = probe_b
+                .probe_instance_id()
+                .await
+                .expect("probe b")
+                .expect("second port must report smg-instance-id");
+            assert_32_hex(&id);
+            id
+        };
+        assert_ne!(
+            id_a, id_b,
+            "two ports in one process must report distinct ids"
+        );
+
+        let _ = stop_a.send(());
+        tokio::time::timeout(Duration::from_secs(10), task_a)
+            .await
+            .expect("port a stops before restart")
+            .expect("port a task ok");
+
+        let restarted_listener = TcpListener::from_std(socket_a).expect("restarted listener a");
+        let (restarted_addr, stop_a2, task_a2) = start_on(restarted_listener);
+        assert_eq!(restarted_addr, addr_a);
+        let id_a2 = {
+            let probe_a2 = smg_grpc_client::connect_channel(&format!("http://{restarted_addr}"))
+                .await
+                .expect("gateway channel a2");
+            let id = probe_a2
+                .probe_instance_id()
+                .await
+                .expect("probe restarted a")
+                .expect("restarted port must report smg-instance-id");
+            assert_32_hex(&id);
+            id
+        };
+        assert_ne!(
+            id_a2, id_a,
+            "restarting a mock on the same port must report a new smg-instance-id"
+        );
+
+        let _ = stop_a2.send(());
+        let _ = stop_b.send(());
+        tokio::time::timeout(Duration::from_secs(10), task_a2)
+            .await
+            .expect("restarted port a stops")
+            .expect("restarted port a task ok");
+        tokio::time::timeout(Duration::from_secs(10), task_b)
+            .await
+            .expect("port b stops")
+            .expect("port b task ok");
     }
 
     #[tokio::test]
@@ -5173,11 +5633,345 @@ mod tests {
         assert_eq!(triple(&r.engine), (0, 0, 0));
         drop(s);
 
-        let mut fused = EngineStream::new(PanicAfterEof(false), svc.hold(0), r.engine.clone(), 1);
+        let mut clean = EngineStream::new(PanicAfterEof(false), svc.hold(0), r.engine.clone(), 0);
         assert_eq!(r.in_flight.load(Ordering::Relaxed), 1);
-        assert!(fused.next().await.is_none());
+        assert!(clean.next().await.is_none());
         assert_eq!(r.in_flight.load(Ordering::Relaxed), 0);
-        assert!(fused.next().await.is_none());
+        assert!(clean.next().await.is_none());
+
+        let mut cut = EngineStream::new(PanicAfterEof(false), svc.hold(0), r.engine.clone(), 1);
+        assert_eq!(r.in_flight.load(Ordering::Relaxed), 1);
+        let status = cut.next().await.unwrap().unwrap_err();
+        assert_eq!(status.code(), Code::Unavailable);
+        assert_eq!(status.message(), "engine core reported fatal failure");
+        assert_eq!(
+            status.message(),
+            engine_zmq_client::Error::EngineCoreDead.to_string()
+        );
+        assert_eq!(r.in_flight.load(Ordering::Relaxed), 0);
+        assert!(cut.next().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn engine_stop_fails_live_and_subsequent_streams_across_dialects_and_shapes() {
+        use smg_grpc_client::{
+            sglang_proto::{self as sg, sglang_scheduler_server::SglangScheduler},
+            trtllm_proto::{self as trt, trtllm_service_server::TrtllmService},
+            vllm_proto::{self as vllm, vllm_engine_server::VllmEngine},
+        };
+
+        macro_rules! check_dialect_stop {
+            ($wire:ident, $port:expr, $trait:ident, $req:expr, $is_complete:expr) => {{
+                let mut cfg = Config {
+                    realistic: true,
+                    grpc_wire: SchedulerWire::$wire,
+                    output_tokens: 4096,
+                    ..Default::default()
+                };
+                cfg.engine.timing = engine::TimingModel::linear();
+                let (svc, _stop) = MockScheduler::for_tests(cfg, $port);
+                let r = &svc.ranks[0];
+                let mut s = $trait::generate(&svc, Request::new($req))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert!(s.next().await.unwrap().is_ok());
+                pause(&r.engine).await;
+                r.engine.stop_for_test();
+                let mut completes = 0usize;
+                let mut errors = Vec::new();
+                while let Some(item) = s.next().await {
+                    match item {
+                        Ok(resp) => {
+                            if $is_complete(&resp) {
+                                completes += 1;
+                            }
+                        }
+                        Err(status) => {
+                            errors.push(status);
+                            if errors.len() > 4 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                assert_eq!(
+                    completes,
+                    0,
+                    "{:?}: no Complete on dead engine",
+                    SchedulerWire::$wire
+                );
+                assert_eq!(
+                    errors.len(),
+                    1,
+                    "{:?}: exactly one error",
+                    SchedulerWire::$wire
+                );
+                assert_eq!(errors[0].code(), Code::Unavailable);
+                assert_eq!(errors[0].message(), "engine core reported fatal failure");
+                assert_eq!(r.in_flight.load(Ordering::Relaxed), 0);
+                assert_eq!(r.prefill_pending.load(Ordering::Relaxed), 0);
+                assert!(s.next().await.is_none());
+                (svc, _stop)
+            }};
+        }
+
+        check_dialect_stop!(
+            Vllm,
+            65_446,
+            VllmEngine,
+            vllm::GenerateRequest {
+                request_id: "dead-vllm".into(),
+                stream: true,
+                ..Default::default()
+            },
+            |resp: &vllm::GenerateResponse| matches!(
+                resp.response,
+                Some(vllm::generate_response::Response::Complete(_))
+            )
+        );
+        check_dialect_stop!(
+            Sglang,
+            65_447,
+            SglangScheduler,
+            sg::GenerateRequest {
+                request_id: "dead-sg".into(),
+                stream: true,
+                ..Default::default()
+            },
+            |resp: &sg::GenerateResponse| matches!(
+                resp.response,
+                Some(sg::generate_response::Response::Complete(_))
+            )
+        );
+        let (ts_svc, _ts_stop) = check_dialect_stop!(
+            TokenSpeed,
+            65_448,
+            TokenSpeedScheduler,
+            generate_request("dead-ts", None, 4096),
+            |resp: &ts::GenerateResponse| matches!(
+                resp.response,
+                Some(ts::generate_response::Response::Complete(_))
+            )
+        );
+        check_dialect_stop!(
+            Trtllm,
+            65_449,
+            TrtllmService,
+            trt::GenerateRequest {
+                request_id: "dead-trt".into(),
+                max_tokens: 4096,
+                streaming: true,
+                ..Default::default()
+            },
+            |resp: &trt::GenerateResponse| matches!(
+                resp.response,
+                Some(trt::generate_response::Response::Complete(_))
+            )
+        );
+
+        let mut after_stop = open_ts(&ts_svc, "after-stop", 8, 1, true).await;
+        let status = after_stop.next().await.unwrap().unwrap_err();
+        assert_eq!(status.code(), Code::Unavailable);
+        assert_eq!(status.message(), "engine core reported fatal failure");
+        assert!(after_stop.next().await.is_none());
+        assert_eq!(ts_svc.ranks[0].in_flight.load(Ordering::Relaxed), 0);
+        assert_eq!(ts_svc.ranks[0].prefill_pending.load(Ordering::Relaxed), 0);
+
+        let (ns_svc, _ns_stop) = scheduler_with_ranks(1, 65_450);
+        let ns_r = &ns_svc.ranks[0];
+        pause(&ns_r.engine).await;
+        let mut ns = open_ts(&ns_svc, "dead-nonstream", 8, 1, false).await;
+        fence(&ns_r.engine).await;
+        ns_r.engine.stop_for_test();
+        let status = ns.next().await.unwrap().unwrap_err();
+        assert_eq!(status.code(), Code::Unavailable);
+        assert_eq!(status.message(), "engine core reported fatal failure");
+        assert!(ns.next().await.is_none());
+        assert_eq!(ns_r.in_flight.load(Ordering::Relaxed), 0);
+        assert_eq!(ns_r.prefill_pending.load(Ordering::Relaxed), 0);
+
+        let mut pcfg = Config {
+            realistic: true,
+            role: Some(Role::Prefill),
+            prefill_engine: true,
+            ..Default::default()
+        };
+        pcfg.engine.timing = engine::TimingModel::linear();
+        let (psvc, _ps_stop) = MockScheduler::for_tests(pcfg, 65_451);
+        let pr = &psvc.ranks[0];
+        pause(&pr.engine).await;
+        let mut preq = generate_request("dead-prefill", None, 4);
+        preq.kv_bootstrap_info = Some(ts::KvBootstrapInfo {
+            bootstrap_host: "127.0.0.1".into(),
+            bootstrap_port: 8998,
+            bootstrap_room: 1,
+        });
+        let mut ps = TokenSpeedScheduler::generate(&psvc, Request::new(preq))
+            .await
+            .unwrap()
+            .into_inner();
+        fence(&pr.engine).await;
+        pr.engine.stop_for_test();
+        let status = ps.next().await.unwrap().unwrap_err();
+        assert_eq!(status.code(), Code::Unavailable);
+        assert_eq!(status.message(), "engine core reported fatal failure");
+        assert!(ps.next().await.is_none());
+        assert_eq!(pr.in_flight.load(Ordering::Relaxed), 0);
+        assert_eq!(pr.prefill_pending.load(Ordering::Relaxed), 0);
+
+        let (ok_svc, _ok_stop) = scheduler_with_ranks(1, 65_452);
+        let mut normal = open_ts(&ok_svc, "normal-ok", 2, 1, false).await;
+        assert!(matches!(
+            normal.next().await.unwrap().unwrap().response,
+            Some(ts::generate_response::Response::Complete(c)) if c.finish_reason == "length"
+        ));
+        assert!(normal.next().await.is_none());
+        let mut ab_s = open_ts(&ok_svc, "abort-ok", 4096, 1, true).await;
+        assert!(ab_s.next().await.unwrap().is_ok());
+        abort_ts(&ok_svc, "abort-ok").await;
+        let mut saw_abort = false;
+        while let Some(item) = ab_s.next().await {
+            if matches!(
+                item.unwrap().response,
+                Some(ts::generate_response::Response::Complete(c)) if c.finish_reason == "abort"
+            ) {
+                saw_abort = true;
+            }
+        }
+        assert!(saw_abort);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn engine_stop_with_two_choices_flushes_complete_first_and_emits_one_status() {
+        let mut cfg1 = Config {
+            realistic: true,
+            ..Default::default()
+        };
+        cfg1.engine.max_running = 1;
+        cfg1.engine.timing = engine::TimingModel::linear();
+        let (svc1, _s1) = MockScheduler::for_tests(cfg1, 65_453);
+        let r1 = &svc1.ranks[0];
+        let mut s = open_ts(&svc1, "c0-done-c1-cut", 8, 2, true).await;
+        let mut saw_c0_complete = false;
+        while let Some(item) = s.next().await {
+            if matches!(
+                item.unwrap().response,
+                Some(ts::generate_response::Response::Complete(c)) if c.index == 0
+            ) {
+                saw_c0_complete = true;
+                break;
+            }
+        }
+        assert!(saw_c0_complete);
+        pause(&r1.engine).await;
+        assert_eq!(r1.engine.in_flight(), 1);
+        r1.engine.stop_for_test();
+        let rest: Vec<_> = s.take(16).collect().await;
+        assert!(
+            rest.iter().all(|item| !matches!(
+                item,
+                Ok(resp) if matches!(resp.response, Some(ts::generate_response::Response::Complete(_)))
+            )),
+            "interrupted choice 1 must not send Complete"
+        );
+        let errors: Vec<_> = rest.into_iter().filter_map(Result::err).collect();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].code(), Code::Unavailable);
+        assert_eq!(errors[0].message(), "engine core reported fatal failure");
+        assert_eq!(r1.in_flight.load(Ordering::Relaxed), 0);
+        assert_eq!(r1.prefill_pending.load(Ordering::Relaxed), 0);
+
+        let (svc2, _s2) = scheduler_with_ranks(1, 65_454);
+        let r2 = &svc2.ranks[0];
+        let (tx0, rx0) = mpsc::unbounded_channel();
+        let (tx1, rx1) = mpsc::unbounded_channel();
+        tx0.send(engine::GenEvent::Token {
+            token_id: 10,
+            prompt_tokens: 4,
+            cached_tokens: 0,
+            scheduling: Vec::new(),
+        })
+        .unwrap();
+        drop(tx0);
+        tx1.send(engine::GenEvent::Token {
+            token_id: 20,
+            prompt_tokens: 4,
+            cached_tokens: 0,
+            scheduling: Vec::new(),
+        })
+        .unwrap();
+        tx1.send(engine::GenEvent::Done {
+            finish_reason: "length",
+            prompt_tokens: 4,
+            completion_tokens: 1,
+            cached_tokens: 0,
+            scheduling: Vec::new(),
+        })
+        .unwrap();
+        drop(tx1);
+        let mut relays = Vec::new();
+        let mut streams = VecDeque::new();
+        streams.push_back(choice_stream(
+            rx0,
+            PrefillShare(None),
+            2,
+            &mut relays,
+            true,
+            None,
+            0,
+        ));
+        streams.push_back(choice_stream(
+            rx1,
+            PrefillShare(None),
+            2,
+            &mut relays,
+            true,
+            None,
+            1,
+        ));
+        let current = streams.pop_front();
+        let fan = EngineStream::new(
+            FanOut {
+                relays,
+                streams,
+                current,
+            },
+            svc2.hold(0),
+            r2.engine.clone(),
+            2,
+        );
+        let items: Vec<_> = fan.take(16).collect().await;
+        assert_eq!(items.len(), 4);
+        assert!(matches!(&items[0], Ok(Frame::Chunk(c)) if c.index == 0));
+        assert!(matches!(&items[1], Ok(Frame::Chunk(c)) if c.index == 1));
+        assert!(matches!(&items[2], Ok(Frame::Complete(c)) if c.index == 1));
+        let err = items[3].as_ref().unwrap_err();
+        assert_eq!(err.code(), Code::Unavailable);
+        assert_eq!(err.message(), "engine core reported fatal failure");
+        assert_eq!(r2.in_flight.load(Ordering::Relaxed), 0);
+
+        let (svc3, _s3) = scheduler_with_ranks(1, 65_455);
+        let r3 = &svc3.ranks[0];
+        let mut both = open_ts(&svc3, "both-cut", 4096, 2, true).await;
+        assert!(both.next().await.unwrap().is_ok());
+        pause(&r3.engine).await;
+        assert_eq!(r3.engine.load().num_running_reqs, 2);
+        r3.engine.stop_for_test();
+        let rest: Vec<_> = both.take(16).collect().await;
+        assert!(
+            rest.iter().all(|item| !matches!(
+                item,
+                Ok(resp) if matches!(resp.response, Some(ts::generate_response::Response::Complete(_)))
+            )),
+            "neither cut choice sends Complete"
+        );
+        let errors: Vec<_> = rest.into_iter().filter_map(Result::err).collect();
+        assert_eq!(errors.len(), 1, "both cut emits one status, not two");
+        assert_eq!(errors[0].code(), Code::Unavailable);
+        assert_eq!(errors[0].message(), "engine core reported fatal failure");
+        assert_eq!(r3.in_flight.load(Ordering::Relaxed), 0);
+        assert_eq!(r3.prefill_pending.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]

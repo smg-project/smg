@@ -5279,10 +5279,8 @@ async fn a_snapshot_nobody_waits_for_any_more_is_dropped() {
     drop(lab.subscribe(0).expect("a snapshot"));
     let mut released = false;
     for _ in 0..250 {
-        released = {
-            let shared = lab.relay.shared.global();
-            shared.state.copies_in_flight() == 0 && shared.snapshot_build.strong_count() == 0
-        };
+        released = lab.relay.shared.global().snapshot_build.strong_count() == 0
+            && lab.relay.shared.copies_in_flight() == 0;
         if released {
             break;
         }
@@ -5312,7 +5310,7 @@ async fn a_build_nobody_waits_for_stops_before_its_first_step() {
     let lab = start_rank_lab(2, 50).await;
     lab.relay.preload(ranked_batches(2, 100, 4));
     let pending = {
-        let mut shared = lab.relay.shared.global();
+        let mut shared = lab.relay.shared.lock_all();
         let (done, built) = watch::channel(None);
         let build = Arc::new(SnapshotBuild {
             cuts: BTreeMap::new(),
@@ -5322,7 +5320,7 @@ async fn a_build_nobody_waits_for_stops_before_its_first_step() {
         });
         PendingCopy {
             shared: Arc::clone(&lab.relay.shared),
-            copy: Some(shared.state.begin_snapshot()),
+            copies: shared.begin_snapshots(),
             build: Arc::downgrade(&build),
             done,
             endpoint: "test".to_string(),
@@ -5333,7 +5331,7 @@ async fn a_build_nobody_waits_for_stops_before_its_first_step() {
     };
     pending.run();
     assert_eq!(lab.relay.counts().snapshots_abandoned, 1);
-    assert_eq!(lab.relay.shared.global().state.copies_in_flight(), 0);
+    assert_eq!(lab.relay.shared.copies_in_flight(), 0);
 }
 
 #[tokio::test]
@@ -5341,7 +5339,7 @@ async fn a_build_whose_subscribers_leave_as_its_copy_completes_counts_as_abandon
     let lab = start_rank_lab(2, 50).await;
     lab.relay.preload(ranked_batches(2, 100, 4));
     let (build, pending) = {
-        let mut shared = lab.relay.shared.global();
+        let mut shared = lab.relay.shared.lock_all();
         let (done, built) = watch::channel(None);
         let build = Arc::new(SnapshotBuild {
             cuts: BTreeMap::new(),
@@ -5351,7 +5349,7 @@ async fn a_build_whose_subscribers_leave_as_its_copy_completes_counts_as_abandon
         });
         let pending = PendingCopy {
             shared: Arc::clone(&lab.relay.shared),
-            copy: Some(shared.state.begin_snapshot()),
+            copies: shared.begin_snapshots(),
             build: Arc::downgrade(&build),
             done,
             endpoint: "test".to_string(),
@@ -5366,7 +5364,7 @@ async fn a_build_whose_subscribers_leave_as_its_copy_completes_counts_as_abandon
     pending.run();
     let counts = lab.relay.counts();
     assert_eq!(counts.snapshots_abandoned, 1, "{counts:?}");
-    assert_eq!(lab.relay.shared.global().state.copies_in_flight(), 0);
+    assert_eq!(lab.relay.shared.copies_in_flight(), 0);
 }
 
 #[tokio::test]
@@ -5374,7 +5372,7 @@ async fn a_snapshot_build_that_panics_ends_its_subscribers_and_is_not_joined() {
     let lab = start_rank_lab(2, 50).await;
     lab.relay.preload(ranked_batches(2, 100, 4));
     let (build, pending) = {
-        let mut shared = lab.relay.shared.global();
+        let mut shared = lab.relay.shared.lock_all();
         let (done, built) = watch::channel(None);
         let cut = RankCut {
             through: 100,
@@ -5389,7 +5387,7 @@ async fn a_snapshot_build_that_panics_ends_its_subscribers_and_is_not_joined() {
         shared.snapshot_build = Arc::downgrade(&build);
         let pending = PendingCopy {
             shared: Arc::clone(&lab.relay.shared),
-            copy: Some(shared.state.begin_snapshot()),
+            copies: shared.begin_snapshots(),
             build: Arc::downgrade(&build),
             done,
             endpoint: "test".to_string(),
@@ -5415,7 +5413,7 @@ async fn a_snapshot_build_that_panics_ends_its_subscribers_and_is_not_joined() {
     assert!(status.message().contains("an injected panic"), "{status}");
     assert!(joined.next().await.is_none(), "the stream ends");
     assert_eq!(lab.relay.counts().snapshots_failed, 1);
-    assert_eq!(lab.relay.shared.global().state.copies_in_flight(), 0);
+    assert_eq!(lab.relay.shared.copies_in_flight(), 0);
 
     let mut next = lab.subscribe(0).expect("a snapshot of its own");
     assert_eq!(lab.relay.counts().snapshots_built, 1);
@@ -10348,7 +10346,7 @@ async fn concurrent_eight_rank_push_during_snapshot_cut_and_copy_is_atomic() {
     for r in 0..RANKS as i32 {
         assert_eq!(last_seen[&r], PRELOAD + LIVE);
     }
-    assert_eq!(lab.relay.shared.global().state.copies_in_flight(), 0);
+    assert_eq!(lab.relay.shared.copies_in_flight(), 0);
 }
 
 #[test]

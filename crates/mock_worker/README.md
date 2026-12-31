@@ -101,9 +101,21 @@ realistic worker across all four wires, dropping a `Generate` stream early (or
 cutting it via `after_tokens`/`finish=error`) closes its event channels and
 frees only that stream's engine submissions at once — including while paused,
 without affecting another live stream with the same `request_id` or counting in
-`GET /admin/ops/{worker}` `aborts` (explicit `Abort` RPCs alone). Known limits:
-engines that finish one more step on an aborted running request (SGLang's
-`Scheduler.abort_request`, TokenSpeed's next forward op) are not modeled.
+`GET /admin/ops/{worker}` `aborts` (explicit `Abort` RPCs alone). If the
+simulated engine task exits before every choice finishes, `Generate` flushes
+any choice that already completed and ends the stream with a single
+`UNAVAILABLE` status carrying the Rust servicer's `"engine core reported fatal
+failure"` message (`crates/engine_zmq_client/src/error.rs` `Error::EngineCoreDead`,
+`crates/engine_zmq_adapter/src/client.rs` `zmq_status_of`), with no `Complete`
+for any interrupted choice (the binary's graceful `SIGTERM` drains live streams
+to completion rather than stopping the engine task). Known limits: engines that
+finish one more step on an aborted running request (SGLang's
+`Scheduler.abort_request`, TokenSpeed's next forward op) are not modeled, and
+the Python vLLM servicer's `INTERNAL` status with vLLM `v0.35.0`'s
+`EngineDeadError` message (`vllm/v1/engine/exceptions.py`, mapped by
+`VllmEngineServicer.Generate` in `grpc_servicer/smg_grpc_servicer/vllm/servicer.py`
+through `grpc_code_for` in `grpc_servicer/smg_grpc_servicer/vllm/errors.py`) is
+not sent.
 
 Only TokenSpeed reports resident tokens (`num_resident_tokens`) and active
 KV usage (`active_token_usage`) through `GetLoads` and pushed records.
@@ -312,10 +324,26 @@ batch's alone, travels with no extra batch, and is accepted as it stands: the
 worker's processor or an encoder would resolve it, and the mock has neither.
 `--capture` records the TokenSpeed wire's requests only. Beside the scheduler
 service the server hosts the standard `grpc.health.v1` service (`Check`,
-`Watch`): the empty name and the served scheduler service are SERVING exactly
-when `HealthCheck` answers healthy (`POST /admin/serving/{port}` flips both),
-any other name is unknown; the gateway detects a worker's runtime by the
-scheduler service that answers its health check, so a worker serves one.
+`Watch`): the known service names are SERVING exactly when `HealthCheck`
+answers healthy (`POST /admin/serving/{port}` flips both), and any other name
+is unknown (`NOT_FOUND` on `Check`, `SERVICE_UNKNOWN` on an open `Watch`
+stream); the gateway detects a worker's runtime by the scheduler service that
+answers its health check, so a worker serves one. Known `grpc.health.v1`
+service names by wire and `--worker-type` role are: vLLM (all roles) `""` and
+`vllm.grpc.engine.VllmEngine`; SGLang (non-encode roles) `""` and
+`sglang.grpc.scheduler.SglangScheduler`, and SGLang `--worker-type encode`
+`""`, `sglang.grpc.scheduler.SglangScheduler`, and
+`sglang.grpc.encoder.SglangEncoder` (matching `engine_servicer`'s SGLang
+encoder); TokenSpeed (non-encode roles) `""` and
+`tokenspeed.grpc.scheduler.TokenSpeedScheduler`, and TokenSpeed
+`--worker-type encode` `""` and `tokenspeed.grpc.encoder.TokenSpeedEncoder`;
+TRT-LLM (all roles) `""` and `trtllm.TrtllmService`. Each listening worker port
+generates a fresh 32-hex-character `smg-instance-id` metadata value when its
+server starts (matching `engine_servicer`'s `HealthReporter::new`, so distinct
+ports in one process carry distinct ids and restarting a port reports a new id)
+and attaches it to `Check` responses for known services and to `Watch`
+responses for both known and unknown services — never on `Check`'s `NOT_FOUND`
+error (the Python servicers in `grpc_servicer` send no `smg-instance-id`).
 
 A request's adapter selector (`lora_id`) on the SGLang wire is held to the
 adapters the worker's server args state, by the two entries the engine reads
