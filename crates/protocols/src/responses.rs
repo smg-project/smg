@@ -6598,58 +6598,60 @@ impl GenerationRequest for ResponsesRequest {
     /// routing text leads with `tools` (when non-empty), then `instructions`,
     /// then `input` — matching the prefix layout of Chat and Messages requests.
     fn extract_text_for_routing(&self) -> String {
+        fn append_text(result: &mut String, has_parts: &mut bool, text: &str) {
+            if *has_parts {
+                result.push(' ');
+            }
+            *has_parts = true;
+            result.push_str(text);
+        }
+
         let mut result = String::new();
         let mut has_parts = append_tools_for_routing(&mut result, self.tools.as_deref());
         if !has_parts {
             result.reserve(256);
         }
 
-        let mut append_text = |text: &str| {
-            if text.is_empty() {
-                return;
-            }
-            if has_parts {
-                result.push(' ');
-            }
-            has_parts = true;
-            result.push_str(text);
-        };
-
         if let Some(instructions) = self.instructions.as_deref().filter(|s| !s.is_empty()) {
-            append_text(instructions);
+            append_text(&mut result, &mut has_parts, instructions);
         }
 
         match &self.input {
-            ResponseInput::Text(text) => append_text(text),
+            ResponseInput::Text(text) => append_text(&mut result, &mut has_parts, text),
             ResponseInput::Items(items) => {
                 for item in items {
                     match item {
-                        ResponseInputOutputItem::Message { content, .. } => content
-                            .iter()
-                            .filter_map(ResponseContentPart::text)
-                            .for_each(&mut append_text),
+                        ResponseInputOutputItem::Message { content, .. } => {
+                            for text in content.iter().filter_map(ResponseContentPart::text) {
+                                append_text(&mut result, &mut has_parts, text);
+                            }
+                        }
                         ResponseInputOutputItem::SimpleInputMessage { content, .. } => {
                             match content {
-                                StringOrContentParts::String(s) => append_text(s.as_str()),
-                                StringOrContentParts::Array(parts) => parts
-                                    .iter()
-                                    .filter_map(ResponseContentPart::text)
-                                    .for_each(&mut append_text),
+                                StringOrContentParts::String(s) => {
+                                    append_text(&mut result, &mut has_parts, s.as_str());
+                                }
+                                StringOrContentParts::Array(parts) => {
+                                    for text in parts.iter().filter_map(ResponseContentPart::text) {
+                                        append_text(&mut result, &mut has_parts, text);
+                                    }
+                                }
                             }
                         }
                         ResponseInputOutputItem::Reasoning { content, .. } => {
                             for part in content {
                                 match part {
                                     ResponseReasoningContent::ReasoningText { text } => {
-                                        append_text(text.as_str());
+                                        append_text(&mut result, &mut has_parts, text.as_str());
                                     }
                                 }
                             }
                         }
-                        ResponseInputOutputItem::AgentMessage { content, .. } => content
-                            .iter()
-                            .filter_map(AgentMessageContentPart::text)
-                            .for_each(&mut append_text),
+                        ResponseInputOutputItem::AgentMessage { content, .. } => {
+                            for text in content.iter().filter_map(AgentMessageContentPart::text) {
+                                append_text(&mut result, &mut has_parts, text);
+                            }
+                        }
                         ResponseInputOutputItem::AdditionalTools { tools, .. } => {
                             if append_tools_for_routing(&mut result, Some(tools)) {
                                 has_parts = true;
