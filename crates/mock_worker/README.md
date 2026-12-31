@@ -74,7 +74,25 @@ Two modes:
   from SGLang `v0.5.21`: SGLang's chat route reads `0` as unset at
   `python/sglang/srt/entrypoints/openai/protocol.py:862-871,1132`, and its
   completions route refuses `max_tokens <= 0` even when `echo` is `true` at
-  `protocol.py:416-421`; `/generate` and `/v1/messages` are unchanged), and scripted answers read
+  `protocol.py:416-421`; `/generate` and `/v1/messages` are unchanged; known
+  limit: like the mock's limit reader everywhere, this check reads a limit only
+  when it is a JSON integer, so any other JSON value is treated as unset and
+  served with the worker's default length, whereas vLLM `v0.35.0` uses Pydantic
+  v2 lax mode (`OpenAIBaseModel` in
+  `vllm/entrypoints/serve/engine/protocol.py:37-39`, `chat_completion/protocol.py:271-276`,
+  `completion/protocol.py:68`) and coerces integral floats, numeric strings,
+  and booleans to an integer first — refusing `0.0`, `"0"`, and `false` as a
+  zero limit at `vllm/sampling_params.py:726-731` — and refuses a non-integral
+  float such as `1.5` via `validation_exception_handler` at
+  `vllm/entrypoints/serve/exception_handling/handlers/validation.py:158-195`;
+  the gateway refuses all of those non-integer values before a worker sees
+  them; also, because the mock's limit reader checks `max_completion_tokens`
+  first on every route, a `/v1/completions` request carrying
+  `max_completion_tokens: 0` passes the `max_tokens`-only validation check and
+  is then answered with 0 tokens (`length`), whereas vLLM `v0.35.0`'s
+  `CompletionRequest` (`vllm/entrypoints/openai/completion/protocol.py:68`,
+  `completion/serving.py:243`) has no `max_completion_tokens` field and ignores
+  it as an extra field), and scripted answers read
   the count of choices from `n` on `/v1/chat/completions` and `/v1/completions`
   and from `sampling_params.n` on `/generate` (0 counts as 1; canned and
   realistic answers always return one choice)

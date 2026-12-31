@@ -3857,6 +3857,37 @@ mod tests {
         assert_eq!(echo_stream.len(), 1, "{echo_stream:?}");
         assert_eq!(echo_stream[0]["choices"][0]["finish_reason"], "length");
 
+        for body in [
+            json!({"model": "m", "prompt": "hi", "max_completion_tokens": 0, "max_tokens": 5, "stream": false}),
+            json!({"model": "m", "prompt": "hi", "max_completion_tokens": 0, "stream": false}),
+        ] {
+            let resp = handle(
+                Route::Completions,
+                Arc::clone(&state),
+                Bytes::from(body.to_string()),
+            )
+            .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "completions ignores max_completion_tokens in validation: {body}"
+            );
+            let served = json_of(resp).await;
+            assert_eq!(served["usage"]["completion_tokens"], 0, "{served}");
+            assert_eq!(served["choices"][0]["finish_reason"], "length", "{served}");
+        }
+        let cmpl_refused = handle(
+            Route::Completions,
+            Arc::clone(&state),
+            Bytes::from(
+                json!({"model": "m", "prompt": "hi", "max_completion_tokens": 5, "max_tokens": 0, "stream": false})
+                    .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(cmpl_refused.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(json_of(cmpl_refused).await, expected_err(0));
+
         let gen = post_json(
             &state,
             Route::Generate,
