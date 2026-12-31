@@ -6721,6 +6721,106 @@ mod native_loads_tests {
     }
 
     #[tokio::test]
+    async fn gateway_rollup_above_old_cap_survives_and_keeps_memo_active() {
+        async fn spawn_gateway_body(body: String) -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+            let body = Arc::new(body);
+            let gateway_probes = Arc::new(AtomicUsize::new(0));
+            let engine_probes = Arc::new(AtomicUsize::new(0));
+            let g_hits = Arc::clone(&gateway_probes);
+            let e_hits = Arc::clone(&engine_probes);
+            let app = axum::Router::new()
+                .route(
+                    "/loads",
+                    axum::routing::get(move || {
+                        g_hits.fetch_add(1, Ordering::SeqCst);
+                        let payload = (*body).clone();
+                        async move { (StatusCode::OK, payload) }
+                    }),
+                )
+                .route(
+                    "/v1/loads",
+                    axum::routing::get(move || {
+                        e_hits.fetch_add(1, Ordering::SeqCst);
+                        async { (StatusCode::NOT_FOUND, "") }
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind stub");
+            let url = format!("http://{}", listener.local_addr().expect("stub address"));
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test stub server lives for the duration of the test process"
+            )]
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.expect("stub serve");
+            });
+            (url, gateway_probes, engine_probes)
+        }
+
+        let rollup_json = |count: usize| {
+            use std::fmt::Write as _;
+
+            let mut s = String::with_capacity(64 + count * 48);
+            let _ = write!(s, r#"{{"dp_rank_count":{count},"loads":["#);
+            for i in 0..count {
+                if i > 0 {
+                    s.push(',');
+                }
+                let worker = i / value_bounds::MAX_RANKS;
+                let rank = i % value_bounds::MAX_RANKS;
+                let _ = write!(
+                    s,
+                    r#"{{"worker":"http://w{worker}:8000","dp_rank":{rank}}}"#
+                );
+            }
+            s.push_str("]}");
+            s
+        };
+
+        let (url, gateway_probes, engine_probes) = spawn_gateway_body(rollup_json(1_025)).await;
+        let worker = gauge_worker(&url);
+        let memo = DashMap::new();
+        for expected_probes in [1, 2] {
+            let (path, resp) = WorkerMonitor::fetch_native_loads(
+                &worker,
+                Some(&memo),
+                NativeLoadsFile::next_round(),
+            )
+            .await
+            .expect("1,025-row gateway rollup must succeed");
+            assert_eq!(path, NativeLoadsPath::Gateway);
+            assert_eq!(resp.loads.len(), 1_025);
+            assert!(resp.loads.iter().all(|row| row.worker.is_some()));
+            let hit = memo.get(worker.url()).expect("memo entry").memo;
+            assert_eq!(hit.answered(), Some(NativeLoadsPath::Gateway));
+            assert!(!hit.is_absent(NativeLoadsPath::Gateway));
+            assert_eq!(gateway_probes.load(Ordering::SeqCst), expected_probes);
+            assert_eq!(engine_probes.load(Ordering::SeqCst), 0);
+        }
+
+        let (over_url, over_gateway_probes, over_engine_probes) =
+            spawn_gateway_body(rollup_json(value_bounds::MAX_LOAD_ROWS + 2)).await;
+        let over_worker = gauge_worker(&over_url);
+        let over_memo = DashMap::new();
+        let (path, resp) = WorkerMonitor::fetch_native_loads(
+            &over_worker,
+            Some(&over_memo),
+            NativeLoadsFile::next_round(),
+        )
+        .await
+        .expect("over-cap gateway rollup drains excess without failing");
+        assert_eq!(path, NativeLoadsPath::Gateway);
+        assert_eq!(resp.loads.len(), value_bounds::MAX_LOAD_ROWS);
+        assert_eq!(resp.loads.capacity(), value_bounds::MAX_LOAD_ROWS);
+        let hit = over_memo.get(over_worker.url()).expect("memo entry").memo;
+        assert_eq!(hit.answered(), Some(NativeLoadsPath::Gateway));
+        assert!(!hit.is_absent(NativeLoadsPath::Gateway));
+        assert_eq!(over_gateway_probes.load(Ordering::SeqCst), 1);
+        assert_eq!(over_engine_probes.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn absent_native_endpoint_falls_back_and_is_probed_once() {
         let stub = spawn_engine(StatusCode::NOT_FOUND, "").await;
         let worker = gauge_worker(&stub.url);

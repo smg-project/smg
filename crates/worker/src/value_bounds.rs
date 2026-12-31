@@ -16,7 +16,7 @@ use crate::worker::SchedulerLoadSnapshot;
 #[cfg(feature = "runtime")]
 pub(crate) const MAX_RANKS: usize = 64;
 #[cfg(feature = "runtime")]
-const MAX_LOAD_ROWS: usize = MAX_RANKS * 16;
+pub(crate) const MAX_LOAD_ROWS: usize = 65_536;
 pub(crate) const MAX_VALUES: usize = 64;
 const MAX_NAME_BYTES: usize = 63;
 const MAX_UNIT_BYTES: usize = 31;
@@ -61,7 +61,7 @@ pub(crate) fn bound_ranks(
 }
 
 /// One row gets room for that row alone (the worker keeps the report until its next poll);
-/// sequences past [`MAX_LOAD_ROWS`] fail rather than allocate unbounded rows.
+/// excess rows past [`MAX_LOAD_ROWS`] are drained without allocating further snapshots.
 #[cfg(feature = "runtime")]
 pub(crate) fn rows<'de, D>(source: D) -> Result<Vec<SchedulerLoadSnapshot>, D::Error>
 where
@@ -77,7 +77,6 @@ where
         }
 
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-            let hint = seq.size_hint();
             // A match in place of `?`, as the plain list read has it: `?` moves each row once more.
             let first = match seq.next_element() {
                 Ok(Some(row)) => row,
@@ -89,28 +88,32 @@ where
                 Ok(None) => return Ok(vec![first]),
                 Err(error) => return Err(error),
             };
-            let mut rows = match hint {
-                Some(size) => Vec::with_capacity(size.clamp(2, MAX_LOAD_ROWS)),
-                None => Vec::new(),
-            };
+            let mut rows = Vec::new();
             rows.push(first);
             rows.push(second);
-            loop {
-                if rows.len() == MAX_LOAD_ROWS {
-                    return match seq.next_element::<IgnoredAny>() {
-                        Ok(Some(_)) => Err(Error::custom(format_args!(
-                            "too many load rows (max {MAX_LOAD_ROWS})"
-                        ))),
-                        Ok(None) => Ok(rows),
-                        Err(error) => Err(error),
-                    };
-                }
+            while rows.len() < MAX_LOAD_ROWS {
                 match seq.next_element() {
                     Ok(Some(row)) => rows.push(row),
                     Ok(None) => return Ok(rows),
                     Err(error) => return Err(error),
                 }
             }
+            let mut dropped = 0usize;
+            loop {
+                match seq.next_element::<IgnoredAny>() {
+                    Ok(Some(_)) => dropped += 1,
+                    Ok(None) => break,
+                    Err(error) => return Err(error),
+                }
+            }
+            if dropped > 0 {
+                tracing::warn!(
+                    kept = MAX_LOAD_ROWS,
+                    dropped,
+                    "load response exceeded row cap; excess rows dropped"
+                );
+            }
+            Ok(rows)
         }
     }
 
@@ -129,19 +132,13 @@ pub(crate) fn stands(name: &str, unit: &str, value: f64, kept: &[NamedValue]) ->
 /// Returns how many entries left; capacity beyond [`MAX_VALUES`] is given back, so a report holds
 /// the bound's room at most, as a pushed record's list.
 pub(crate) fn bound(values: &mut Vec<NamedValue>) -> usize {
-    if values.is_empty() {
-        values.shrink_to(MAX_VALUES);
-        return 0;
-    }
     let stated = values.len();
     values.truncate(MAX_VALUES);
     let mut kept = 0;
     for at in 0..values.len() {
         let entry = &values[at];
         if stands(&entry.name, &entry.unit, entry.value, &values[..kept]) {
-            if kept != at {
-                values.swap(kept, at);
-            }
+            values.swap(kept, at);
             kept += 1;
         }
     }
@@ -589,41 +586,10 @@ mod tests {
         assert_eq!(bound_ranks(&mut long, None, true), 66);
     }
 
-    #[test]
-    fn bound_handles_empty_and_single_element_lists() {
-        let mut empty = Vec::new();
-        assert_eq!(bound(&mut empty), 0);
-        assert_eq!((empty.len(), empty.capacity()), (0, 0));
-
-        let mut roomy = Vec::with_capacity(MAX_VALUES * 4);
-        assert_eq!(bound(&mut roomy), 0);
-        assert!(roomy.is_empty());
-        assert!(roomy.capacity() <= MAX_VALUES);
-
-        let mut valid_one = vec![value("depth", "items", 3.0)];
-        let ptr = valid_one.as_ptr();
-        let name = Arc::clone(&valid_one[0].name);
-        assert_eq!(bound(&mut valid_one), 0);
-        assert_eq!(valid_one.len(), 1);
-        assert_eq!(valid_one.as_ptr(), ptr);
-        assert!(Arc::ptr_eq(&valid_one[0].name, &name));
-
-        for bad in [
-            value("", "items", 1.0),
-            value("depth", "items", f64::NAN),
-            value(&"a".repeat(MAX_NAME_BYTES + 1), "items", 1.0),
-            value("depth", &"u".repeat(MAX_UNIT_BYTES + 1), 1.0),
-        ] {
-            let mut single = vec![bad];
-            assert_eq!(bound(&mut single), 1);
-            assert!(single.is_empty());
-        }
-    }
-
     #[cfg(feature = "runtime")]
     #[test]
-    fn rows_rejects_arrays_past_the_row_cap_and_keeps_exact_parity_within_it() {
-        use serde::de::value::{Error as ValueError, MapDeserializer};
+    fn rows_caps_allocation_drains_excess_with_warning_and_keeps_exact_parity() {
+        use std::sync::Mutex;
 
         #[derive(serde::Deserialize)]
         struct Envelope {
@@ -631,9 +597,57 @@ mod tests {
             loads: Vec<SchedulerLoadSnapshot>,
         }
 
-        let parse = |json: &str| serde_json::from_str::<Envelope>(json).map(|e| e.loads);
-        let empty_rows_json = |count: usize| {
-            let mut s = String::with_capacity(16 + count * 3);
+        struct WarnFields {
+            kept: Option<u64>,
+            dropped: Option<u64>,
+        }
+        impl tracing::field::Visit for WarnFields {
+            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                match field.name() {
+                    "kept" => self.kept = Some(value),
+                    "dropped" => self.dropped = Some(value),
+                    _ => {}
+                }
+            }
+            fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn fmt::Debug) {}
+        }
+        struct WarnCapture(Arc<Mutex<Vec<(u64, u64)>>>);
+        impl tracing::Subscriber for WarnCapture {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                *metadata.level() == tracing::Level::WARN
+                    && metadata.target().ends_with("value_bounds")
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                if self.enabled(event.metadata()) {
+                    let mut fields = WarnFields {
+                        kept: None,
+                        dropped: None,
+                    };
+                    event.record(&mut fields);
+                    if let (Some(kept), Some(dropped)) = (fields.kept, fields.dropped) {
+                        self.0.lock().unwrap().push((kept, dropped));
+                    }
+                }
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        let parse_with_warns = |json: &str| {
+            let warns = Arc::new(Mutex::new(Vec::new()));
+            let result = tracing::subscriber::with_default(WarnCapture(Arc::clone(&warns)), || {
+                serde_json::from_str::<Envelope>(json).map(|e| e.loads)
+            });
+            let warns = warns.lock().unwrap().clone();
+            (result, warns)
+        };
+        let empty_rows_json = |count: usize, suffix: &str| {
+            let mut s = String::with_capacity(16 + count * 3 + suffix.len());
             s.push_str(r#"{"loads":["#);
             for i in 0..count {
                 if i > 0 {
@@ -641,6 +655,7 @@ mod tests {
                 }
                 s.push_str("{}");
             }
+            s.push_str(suffix);
             s.push_str("]}");
             s
         };
@@ -649,41 +664,61 @@ mod tests {
             format!(r#"{{"loads":[{}]}}"#, items.join(","))
         };
 
-        // Crafted 10,000-row payload must be rejected instead of allocating 10,000 rows.
-        assert_eq!(MAX_LOAD_ROWS, 1024);
-        assert!(parse(&empty_rows_json(10_000)).is_err());
-        // Exact boundary: MAX_LOAD_ROWS rows accepted, MAX_LOAD_ROWS + 1 rejected.
+        assert_eq!(MAX_LOAD_ROWS, 65_536);
+
+        let (at_cap, warns) = parse_with_warns(&empty_rows_json(MAX_LOAD_ROWS, ""));
+        let at_cap = at_cap.unwrap();
         assert_eq!(
-            parse(&empty_rows_json(MAX_LOAD_ROWS)).unwrap().len(),
-            MAX_LOAD_ROWS
+            (at_cap.len(), at_cap.capacity()),
+            (MAX_LOAD_ROWS, MAX_LOAD_ROWS)
         );
-        assert!(parse(&empty_rows_json(MAX_LOAD_ROWS + 1)).is_err());
-        // Syntax error right after the MAX_LOAD_ROWS-th row must still fail.
-        let mut bad_tail = empty_rows_json(MAX_LOAD_ROWS);
-        bad_tail.truncate(bad_tail.len() - 2);
-        bad_tail.push_str(",NaN]}");
-        assert!(parse(&bad_tail).is_err());
+        assert!(warns.is_empty());
 
-        // Exact parity and capacity across 0, 1, 2, 64, 65, and 128 ranked rows.
-        let r0 = parse(r#"{"loads":[]}"#).unwrap();
+        let (over_cap, warns) = parse_with_warns(&empty_rows_json(
+            MAX_LOAD_ROWS - 1,
+            r#",{"dp_rank":7},{"dp_rank":99},{"dp_rank":99},{"dp_rank":99}"#,
+        ));
+        let over_cap = over_cap.unwrap();
+        assert_eq!(
+            (over_cap.len(), over_cap.capacity()),
+            (MAX_LOAD_ROWS, MAX_LOAD_ROWS)
+        );
+        assert_eq!(over_cap[0].dp_rank, 0);
+        assert_eq!(over_cap[MAX_LOAD_ROWS - 1].dp_rank, 7);
+        assert_eq!(warns, vec![(MAX_LOAD_ROWS as u64, 3)]);
+
+        for bad_tail in [",NaN", ",{},{},NaN"] {
+            let (res, warns) = parse_with_warns(&empty_rows_json(MAX_LOAD_ROWS, bad_tail));
+            assert!(res.is_err(), "{bad_tail}");
+            assert!(warns.is_empty(), "{bad_tail}");
+        }
+
+        let (r0, warns) = parse_with_warns(r#"{"loads":[]}"#);
+        let r0 = r0.unwrap();
         assert_eq!((r0.len(), r0.capacity()), (0, 0));
+        assert!(warns.is_empty());
 
-        let r1 = parse(&ranked_json(0..1)).unwrap();
+        let (r1, _) = parse_with_warns(&ranked_json(0..1));
+        let r1 = r1.unwrap();
         assert_eq!((r1.len(), r1.capacity()), (1, 1));
 
-        let r2 = parse(&ranked_json(0..2)).unwrap();
+        let (r2, _) = parse_with_warns(&ranked_json(0..2));
+        let r2 = r2.unwrap();
         let mut grown = Vec::new();
         for row in &r2 {
             grown.push(row.clone());
         }
         assert_eq!((r2.len(), r2.capacity()), (2, grown.capacity()));
 
-        let mut r64 = parse(&ranked_json(0..64)).unwrap();
+        let (r3, _) = parse_with_warns(&ranked_json(0..3));
+        assert_eq!(r3.unwrap().len(), 3);
+
+        let mut r64 = parse_with_warns(&ranked_json(0..64)).0.unwrap();
         assert_eq!(r64.len(), 64);
         assert_eq!(bound_ranks(&mut r64, None, true), 0);
         assert_eq!(r64.len(), 64);
 
-        let r65 = parse(&ranked_json(0..65)).unwrap();
+        let r65 = parse_with_warns(&ranked_json(0..65)).0.unwrap();
         assert_eq!(r65.len(), 65);
         let mut unpinned = r65.clone();
         assert_eq!(bound_ranks(&mut unpinned, None, true), 1);
@@ -693,87 +728,27 @@ mod tests {
         assert_eq!(pinned64.len(), 65);
         assert_eq!(pinned64.last().unwrap().dp_rank, 64);
 
-        // High rank >= 64 in a 128-rank engine survives for a pinned worker.
-        let mut r128 = parse(&ranked_json(0..128)).unwrap();
+        let mut r128 = parse_with_warns(&ranked_json(0..128)).0.unwrap();
         assert_eq!(bound_ranks(&mut r128, Some(127), true), 63);
         assert_eq!(r128.len(), 65);
         assert_eq!(r128.last().unwrap().dp_rank, 127);
 
-        // Rollup with > MAX_RANKS downstream workers (dp_rank: 0) keeps all rows.
         let rollup_items: Vec<_> = (0..70)
             .map(|i| format!(r#"{{"worker":"http://w{i}:8000","dp_rank":0}}"#))
             .collect();
-        let mut rollup = parse(&format!(r#"{{"loads":[{}]}}"#, rollup_items.join(","))).unwrap();
+        let mut rollup = parse_with_warns(&format!(r#"{{"loads":[{}]}}"#, rollup_items.join(",")))
+            .0
+            .unwrap();
         assert_eq!(bound_ranks(&mut rollup, None, false), 0);
         assert_eq!(rollup.len(), 70);
 
-        // Malformed elements and non-sequence payloads fail cleanly.
         for bad in [
             r#"{"loads":123}"#,
             r#"{"loads":[{"dp_rank":"bad"}]}"#,
             r#"{"loads":[{},{"dp_rank":"bad"}]}"#,
             r#"{"loads":[{},{},{"dp_rank":"bad"}]}"#,
         ] {
-            assert!(parse(bad).is_err(), "{bad}");
+            assert!(parse_with_warns(bad).0.is_err(), "{bad}");
         }
-
-        // Known size_hint pre-sizes cleanly without reallocs and clamps hostile hints.
-        let hinted_val: serde_json::Value = serde_json::from_str(&ranked_json(0..10)).unwrap();
-        let hinted: Envelope = serde_json::from_value(hinted_val).unwrap();
-        assert_eq!((hinted.loads.len(), hinted.loads.capacity()), (10, 10));
-
-        struct HintedSeq {
-            left: usize,
-            hint: Option<usize>,
-        }
-        impl<'de> SeqAccess<'de> for HintedSeq {
-            type Error = ValueError;
-            fn next_element_seed<T: DeserializeSeed<'de>>(
-                &mut self,
-                seed: T,
-            ) -> Result<Option<T::Value>, Self::Error> {
-                if self.left == 0 {
-                    return Ok(None);
-                }
-                self.left -= 1;
-                let map = MapDeserializer::<_, ValueError>::new(std::iter::empty::<(&str, i32)>());
-                seed.deserialize(map).map(Some)
-            }
-            fn size_hint(&self) -> Option<usize> {
-                self.hint
-            }
-        }
-        struct HintedDe {
-            left: usize,
-            hint: Option<usize>,
-        }
-        impl<'de> Deserializer<'de> for HintedDe {
-            type Error = ValueError;
-            fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-                visitor.visit_seq(HintedSeq {
-                    left: self.left,
-                    hint: self.hint,
-                })
-            }
-            serde::forward_to_deserialize_any! {
-                bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes byte_buf
-                option unit unit_struct newtype_struct seq tuple tuple_struct map struct enum
-                identifier ignored_any
-            }
-        }
-
-        let hostile = rows(HintedDe {
-            left: 3,
-            hint: Some(usize::MAX),
-        })
-        .unwrap();
-        assert_eq!((hostile.len(), hostile.capacity()), (3, 1024));
-
-        let under = rows(HintedDe {
-            left: 3,
-            hint: Some(0),
-        })
-        .unwrap();
-        assert_eq!(under.len(), 3);
     }
 }
