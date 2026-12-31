@@ -7,6 +7,8 @@ mod common;
 
 #[path = "allocation_pins/byte_bounds.rs"]
 mod byte_bounds;
+#[path = "allocation_pins/warmup_slice_over_cap.rs"]
+mod warmup_slice_over_cap;
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},

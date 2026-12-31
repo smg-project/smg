@@ -67,9 +67,6 @@ const DIVERT_SHALLOW_SHARE: f32 = 0.5;
 
 const DIVERT_WINDOW_MICROS: u64 = 2_000_000;
 
-/// Upper bound on retained thread-local scratch capacity in `WarmupSlice::fleet_level`.
-const MAX_FLEET_SCRATCH_CAP: usize = 4_096;
-
 thread_local! {
     static SIZES: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
 }
@@ -1337,12 +1334,9 @@ impl WarmupSlice {
     fn fleet_level(column: &[AffinityFacts]) -> u32 {
         SIZES.with_borrow_mut(|sizes| {
             sizes.clear();
+            sizes.reserve_exact(column.len());
             sizes.extend(column.iter().map(|held| held.indexed_blocks));
-            let level = WarmUpRule::level(sizes);
-            if sizes.capacity() > MAX_FLEET_SCRATCH_CAP {
-                *sizes = Vec::new();
-            }
-            level
+            WarmUpRule::level(sizes)
         })
     }
 
@@ -1570,8 +1564,7 @@ impl Lifecycle for WarmupSlice {
         match change {
             Membership::Removed(id)
             | Membership::Replaced { old: id, .. }
-            | Membership::Resized(id)
-            | Membership::Left { id, .. } => {
+            | Membership::Resized(id) => {
                 self.divert_until.lock().remove(id);
             }
             Membership::Snapshot(ids) => {
@@ -1587,7 +1580,7 @@ impl Lifecycle for WarmupSlice {
                     .lock()
                     .retain(|worker, _| live.contains(worker));
             }
-            Membership::Added(_) | Membership::Relabelled(_) => {}
+            Membership::Added(_) | Membership::Relabelled(_) | Membership::Left { .. } => {}
         }
     }
 }

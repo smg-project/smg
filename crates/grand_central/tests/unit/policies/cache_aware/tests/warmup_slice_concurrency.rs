@@ -5,11 +5,15 @@ use std::sync::{
 
 use super::*;
 
-fn thin_pool(n: usize, thin_count: usize) -> Vec<Held> {
+fn thin_pool(n: usize, thin_count: usize, thin_in_flight: u32) -> Vec<Held> {
     (0..n)
         .map(|i| {
             let thin = i < thin_count;
-            let mut held = candidate(i as u32, if thin { 0 } else { 2 }, if thin { 0 } else { 1 });
+            let mut held = candidate(
+                i as u32,
+                if thin { thin_in_flight } else { 2 },
+                if thin { 0 } else { 1 },
+            );
             held.1.indexed_blocks = if thin { 0 } else { 2_000 + (i as u32 % 500) };
             held
         })
@@ -17,7 +21,7 @@ fn thin_pool(n: usize, thin_count: usize) -> Vec<Held> {
 }
 
 #[test]
-fn membership_left_clears_divert_until_entry() {
+fn membership_left_preserves_divert_until_while_removed_evicts_it() {
     let slice = warmup(0.25, 1);
     let mut now = facts(16);
     now.now_micros = 1_000;
@@ -27,22 +31,22 @@ fn membership_left_clears_divert_until_entry() {
     assert_eq!(scores(&slice, &now, &shallow_idle), vec![0.0, 0.0, 1.0]);
     slice.divert_until.lock().insert(WorkerId(99), 9_000_000);
     assert!(slice.divert_until.lock().contains_key(&WorkerId(3)));
-
-    // Within the diversion window, a busy worker 3 is held back.
     assert_eq!(scores(&slice, &now, &shallow_busy), vec![1.0, 1.0, 1.0]);
 
-    let models = [String::from("m")];
+    let models = [String::from("m_b")];
     slice.on_membership(&Membership::Left {
         id: WorkerId(3),
         models: &models,
     });
+    assert!(slice.divert_until.lock().contains_key(&WorkerId(3)));
+    assert_eq!(scores(&slice, &now, &shallow_busy), vec![1.0, 1.0, 1.0]);
+
+    slice.on_membership(&Membership::Removed(WorkerId(3)));
     assert!(!slice.divert_until.lock().contains_key(&WorkerId(3)));
     assert_eq!(
         slice.divert_until.lock().get(&WorkerId(99)).copied(),
         Some(9_000_000)
     );
-
-    // Once Left cleared the window, a busy diversion can pick worker 3 again.
     assert_eq!(scores(&slice, &now, &shallow_busy), vec![0.0, 0.0, 1.0]);
 }
 
@@ -50,11 +54,9 @@ fn membership_left_clears_divert_until_entry() {
 fn membership_snapshot_retains_live_workers_and_drops_absent_ones() {
     let slice = warmup(0.25, 4);
 
-    // Empty map + non-empty snapshot stays empty.
     slice.on_membership(&Membership::Snapshot(&[WorkerId(1), WorkerId(2)]));
     assert!(slice.divert_until.lock().is_empty());
 
-    // Non-empty map + empty snapshot clears every entry.
     {
         let mut until = slice.divert_until.lock();
         for id in 1..=8u64 {
@@ -64,7 +66,6 @@ fn membership_snapshot_retains_live_workers_and_drops_absent_ones() {
     slice.on_membership(&Membership::Snapshot(&[]));
     assert!(slice.divert_until.lock().is_empty());
 
-    // Non-empty map + mixed snapshot (with duplicates and extra IDs) retains exact live set.
     {
         let mut until = slice.divert_until.lock();
         for id in 1..=64u64 {
@@ -86,9 +87,13 @@ fn membership_snapshot_retains_live_workers_and_drops_absent_ones() {
         }
     }
 
-    // Added / Relabelled keep entries; Replaced / Resized drop their target.
+    let models = [String::from("m")];
     slice.on_membership(&Membership::Added(WorkerId(2)));
     slice.on_membership(&Membership::Relabelled(WorkerId(2)));
+    slice.on_membership(&Membership::Left {
+        id: WorkerId(2),
+        models: &models,
+    });
     assert!(slice.divert_until.lock().contains_key(&WorkerId(2)));
     slice.on_membership(&Membership::Replaced {
         old: WorkerId(2),
@@ -100,10 +105,19 @@ fn membership_snapshot_retains_live_workers_and_drops_absent_ones() {
 }
 
 #[test]
-fn fleet_level_tls_scratch_reuses_up_to_cap_and_releases_oversized_buffer() {
+fn fleet_level_tls_scratch_reuses_buffer_across_sizes_and_above_4096() {
     let make_col = |vals: &[u32]| -> Vec<AffinityFacts> {
         vals.iter()
             .map(|&indexed_blocks| AffinityFacts {
+                indexed_blocks,
+                ..AffinityFacts::default()
+            })
+            .collect()
+    };
+    let make_rev = |n: u32| -> Vec<AffinityFacts> {
+        (0..n)
+            .rev()
+            .map(|indexed_blocks| AffinityFacts {
                 indexed_blocks,
                 ..AffinityFacts::default()
             })
@@ -118,51 +132,38 @@ fn fleet_level_tls_scratch_reuses_up_to_cap_and_releases_oversized_buffer() {
         30
     );
 
-    // Reset TLS buffer before checking exact cap boundary.
     SIZES.with_borrow_mut(|sizes| *sizes = Vec::new());
 
-    let at_cap: Vec<AffinityFacts> = (0..MAX_FLEET_SCRATCH_CAP as u32)
-        .rev()
-        .map(|indexed_blocks| AffinityFacts {
-            indexed_blocks,
-            ..AffinityFacts::default()
-        })
-        .collect();
-    assert_eq!(
-        WarmupSlice::fleet_level(&at_cap),
-        (MAX_FLEET_SCRATCH_CAP / 2) as u32
-    );
-    assert_eq!(SIZES.with_borrow(Vec::capacity), MAX_FLEET_SCRATCH_CAP);
+    let col_2100 = make_rev(2_100);
+    let col_4000 = make_rev(4_000);
+    assert_eq!(WarmupSlice::fleet_level(&col_2100), 1_050);
+    assert_eq!(SIZES.with_borrow(Vec::capacity), 2_100);
+    assert_eq!(WarmupSlice::fleet_level(&col_4000), 2_000);
+    assert_eq!(SIZES.with_borrow(Vec::capacity), 4_000);
+    let ptr_4000 = SIZES.with_borrow(|v| v.as_ptr() as usize);
+    assert_eq!(WarmupSlice::fleet_level(&col_2100), 1_050);
+    assert_eq!(SIZES.with_borrow(Vec::capacity), 4_000);
+    assert_eq!(SIZES.with_borrow(|v| v.as_ptr() as usize), ptr_4000);
+    assert_eq!(WarmupSlice::fleet_level(&col_4000), 2_000);
+    assert_eq!(SIZES.with_borrow(|v| v.as_ptr() as usize), ptr_4000);
 
-    let over_cap: Vec<AffinityFacts> = (0..=MAX_FLEET_SCRATCH_CAP as u32)
-        .rev()
-        .map(|indexed_blocks| AffinityFacts {
-            indexed_blocks,
-            ..AffinityFacts::default()
-        })
-        .collect();
-    assert_eq!(
-        WarmupSlice::fleet_level(&over_cap),
-        (MAX_FLEET_SCRATCH_CAP / 2) as u32
-    );
-    assert_eq!(SIZES.with_borrow(Vec::capacity), 0);
-
-    let small: Vec<AffinityFacts> = (0..64u32)
-        .rev()
-        .map(|indexed_blocks| AffinityFacts {
-            indexed_blocks,
-            ..AffinityFacts::default()
-        })
-        .collect();
-    assert_eq!(WarmupSlice::fleet_level(&small), 32);
-    let cap = SIZES.with_borrow(Vec::capacity);
-    assert!((64..=MAX_FLEET_SCRATCH_CAP).contains(&cap), "cap={cap}");
+    let col_4097 = make_rev(4_097);
+    assert_eq!(WarmupSlice::fleet_level(&col_4097), 2_048);
+    let cap_4097 = SIZES.with_borrow(Vec::capacity);
+    let ptr_4097 = SIZES.with_borrow(|v| v.as_ptr() as usize);
+    assert_eq!(cap_4097, 4_097);
+    assert_eq!(WarmupSlice::fleet_level(&col_4097), 2_048);
+    assert_eq!(SIZES.with_borrow(Vec::capacity), cap_4097);
+    assert_eq!(SIZES.with_borrow(|v| v.as_ptr() as usize), ptr_4097);
+    assert_eq!(WarmupSlice::fleet_level(&make_rev(64)), 32);
+    assert_eq!(SIZES.with_borrow(Vec::capacity), cap_4097);
+    assert_eq!(SIZES.with_borrow(|v| v.as_ptr() as usize), ptr_4097);
 }
 
 #[test]
 fn concurrent_eight_thread_warmup_slice_score_and_membership_stay_consistent() {
     let slice = warmup(0.25, 0);
-    let pool = thin_pool(64, 4);
+    let pool = thin_pool(64, 4, 0);
     let cands = rows(&pool);
     let aff = column(&pool);
     let kept: Vec<u32> = (0..cands.len() as u32).collect();
@@ -194,27 +195,82 @@ fn concurrent_eight_thread_warmup_slice_score_and_membership_stay_consistent() {
                         assert_eq!(ones.len(), kept.len(), "unexpected score vector: {out:?}");
                     }
                 }
-                let cap = SIZES.with_borrow(Vec::capacity);
-                assert!((64..=MAX_FLEET_SCRATCH_CAP).contains(&cap), "cap={cap}");
+                assert!(SIZES.with_borrow(Vec::capacity) >= 64);
             });
         }
     });
     assert_eq!(sliced.load(Ordering::Relaxed), 2_000);
 
-    // Concurrent hit diversion + Left/Snapshot membership mutations stay race-free.
+    let synced = warmup(0.25, 1);
+    let mut synced_pool = thin_pool(8, 2, 1);
+    synced_pool[2].1.overlap_blocks = 7;
+    let sync_cands = rows(&synced_pool);
+    let sync_aff = column(&synced_pool);
+    let sync_kept: Vec<u32> = (0..sync_cands.len() as u32).collect();
+    let run_round = |now_micros: u64| -> Vec<usize> {
+        let picks = std::sync::Mutex::new(Vec::new());
+        let gate = Barrier::new(6);
+        std::thread::scope(|scope| {
+            for tid in 0..6usize {
+                let (synced, sync_cands, sync_aff, sync_kept, picks, gate) =
+                    (&synced, &sync_cands, &sync_aff, &sync_kept, &picks, &gate);
+                scope.spawn(move || {
+                    let mut out = vec![0.0f32; sync_kept.len()];
+                    let mut req = facts(16);
+                    req.affinity = sync_aff;
+                    req.seed = 900 + tid as u64;
+                    req.now_micros = now_micros;
+                    gate.wait();
+                    synced.score(&req, sync_cands, sync_kept, &mut out);
+                    let ones: Vec<usize> = out
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, &v)| (v == 1.0).then_some(idx))
+                        .collect();
+                    if ones.len() == 1 {
+                        picks.lock().expect("picks").push(ones[0]);
+                    } else {
+                        assert_eq!(ones.len(), sync_kept.len());
+                    }
+                });
+            }
+        });
+        picks.into_inner().expect("picks")
+    };
+
+    let mut round1 = run_round(1_000);
+    round1.sort_unstable();
+    assert_eq!(round1, vec![0, 1], "each busy thin worker diverts once");
+
+    let models = [String::from("m_b")];
+    synced.on_membership(&Membership::Left {
+        id: WorkerId(1),
+        models: &models,
+    });
+    assert!(run_round(1_500).is_empty(), "Left must not drop cooldown");
+
+    let keep_without_1: Vec<WorkerId> = (2..=8u64).map(WorkerId).collect();
+    synced.on_membership(&Membership::Snapshot(&keep_without_1));
+    assert_eq!(
+        run_round(1_600),
+        vec![0],
+        "only Snapshot-evicted WorkerId(1) may divert again inside the window"
+    );
+
     let active = warmup(0.25, 1);
-    let mut divert_pool = thin_pool(16, 4);
+    let mut divert_pool = thin_pool(16, 4, 1);
     divert_pool[4].1.overlap_blocks = 7;
     let dcands = rows(&divert_pool);
     let daff = column(&divert_pool);
     let dkept: Vec<u32> = (0..dcands.len() as u32).collect();
-    let live_half: Vec<WorkerId> = (1..=8u64).map(WorkerId).collect();
-    let models = [String::from("m")];
+    let live_subset: Vec<WorkerId> = (3..=8u64).map(WorkerId).collect();
+    let diversions = AtomicUsize::new(0);
     let gate = Barrier::new(8);
 
     std::thread::scope(|scope| {
         for tid in 0..6usize {
-            let (active, dcands, daff, dkept, gate) = (&active, &dcands, &daff, &dkept, &gate);
+            let (active, dcands, daff, dkept, diversions, gate) =
+                (&active, &dcands, &daff, &dkept, &diversions, &gate);
             scope.spawn(move || {
                 let mut out = vec![0.0f32; dkept.len()];
                 let mut req = facts(16);
@@ -224,13 +280,22 @@ fn concurrent_eight_thread_warmup_slice_score_and_membership_stay_consistent() {
                     req.seed = (tid as u64) * 10_000 + step;
                     req.now_micros = 1_000 + step * 10_000;
                     active.score(&req, dcands, dkept, &mut out);
-                    let ones = out.iter().filter(|&&v| v == 1.0).count();
-                    assert!(ones == 1 || ones == dkept.len());
+                    let ones: Vec<usize> = out
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, &v)| (v == 1.0).then_some(idx))
+                        .collect();
+                    if ones.len() == 1 {
+                        assert!(ones[0] < 4, "diverted to warm worker {}", ones[0]);
+                        diversions.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        assert_eq!(ones.len(), dkept.len());
+                    }
                 }
             });
         }
         for mid in 0..2usize {
-            let (active, live_half, models, gate) = (&active, &live_half, &models, &gate);
+            let (active, live_subset, models, gate) = (&active, &live_subset, &models, &gate);
             scope.spawn(move || {
                 gate.wait();
                 for step in 0..500u64 {
@@ -238,12 +303,16 @@ fn concurrent_eight_thread_warmup_slice_score_and_membership_stay_consistent() {
                         let id = WorkerId((step % 4) + 1);
                         active.on_membership(&Membership::Left { id, models });
                     } else {
-                        active.on_membership(&Membership::Snapshot(live_half));
+                        active.on_membership(&Membership::Snapshot(live_subset));
                     }
                 }
             });
         }
     });
+    assert!(
+        diversions.load(Ordering::Relaxed) > 0,
+        "concurrent phase must perform busy diversions"
+    );
     active.on_membership(&Membership::Snapshot(&[]));
     assert!(active.divert_until.lock().is_empty());
 }
