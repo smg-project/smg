@@ -2034,9 +2034,54 @@ and the default decode polynomial so it loads with `--timing fit:`, then exits
 non-zero with a message naming the cause and stating that the file holds no
 `decode_table_vs_batch_ms`.
 
+With `--batched-prefill-batches <K1,K2,...>` (at least two distinct integers in
+`2..=4096`, requiring at least two distinct `--lengths`) and
+`--batched-prefill-length <L>` (default `512`, minimum `1`; requires
+`--batched-prefill-batches`), `calibrate` also measures batched prefill pass
+time against total uncached tokens and writes `prefill_pass_ms` (without
+`--batched-prefill-batches`, the sweep does not run and both the JSON and log
+output are unchanged). Because an idle continuous-batching engine starts a pass
+as soon as the first request arrives, each repeat sends one opener request first
+(prompt length equal to the largest `--lengths` entry up to `2048`, or the
+smallest entry if all exceed `2048`, with `max_tokens: 1` so it finishes at the
+end of pass 1 and leaves no decode step in pass 2 on either prefill-first or
+mixed-batch engines), waits a short lead-in (`20%` of the opener's measured
+TTFT, clamped to `2..=15` ms), and launches the `k` unique burst requests
+together so they queue and admit together on pass 2. Before running the listed
+burst sizes, `calibrate` measures a single-request reference (`k = 1` of
+`--batched-prefill-length` words under the same opener hold, `--repeats` times;
+never included in the fitted line or written to the file) to obtain
+`ref_pass_ms`, checking that more than half of its repeats are valid and that
+`ref_pass_ms >= 0.25 * T1` (where `T1` is the single-request TTFT interpolated
+piecewise-linearly from `prefill_table_ms`, clamped at the ends); if the
+reference fails, the batched sweep is abandoned, `prefill_pass_ms` is omitted,
+the valid fallback file is written, and `calibrate` exits non-zero advising to
+put `--batched-prefill-length` inside the range of `--lengths` or raise it. For
+each listed burst size `k`, the repeat's pass time is
+`median(burst_first_token) - opener_first_token` (so constant network and
+client delay cancels out) and its token count is the sum of the burst's
+uncached tokens. A repeat is refused rather than fitted if any burst request
+started at or after the opener completed (opener too short or client stall), if
+`min(burst_first_token) - opener_first_token < 0.5 * ref_pass_ms` (burst shared
+the opener's pass or raced ahead of it), if any request had zero uncached
+tokens, or if the burst's first-token spread `max - min` exceeds
+`0.5 * ref_pass_ms` (a split across passes — including a single straggler — due
+to `max_batched_tokens`, `max_running`, or queuing); a burst size is kept only
+when more than half of its repeats are valid, and a wave error drains the wave
+and skips remaining repeats for that `k` with a stderr note. If fewer than two
+distinct burst sizes survive (or fewer than two distinct uncached prefill
+lengths were measured), `calibrate` still writes the file without
+`prefill_pass_ms` so it loads with `--timing fit:`, then exits non-zero naming
+the cause. Limits: synchronous fair/round-robin chunking that finishes all `k`
+requests together on a later pass, a shared proxy stall, or a router splitting
+requests across multiple workers cannot be detected from client timestamps
+alone — point `--endpoint` directly at one idle engine and keep
+`max(K) * L <= max_batched_tokens`.
+
 ```bash
 target/release/calibrate --endpoint http://127.0.0.1:9000 --model mock-model \
   --lengths 128,512,1024,4096 --decode-batches 1,2,4,8 --decode-tokens 64 \
+  --batched-prefill-batches 2,4,8 --batched-prefill-length 512 \
   --repeats 3 --out /tmp/calibration.json
 target/release/mock-worker --engine realistic --http-base-port 9001 --http-count 1 \
   --timing fit:/tmp/calibration.json
