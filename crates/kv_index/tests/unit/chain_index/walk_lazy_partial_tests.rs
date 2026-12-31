@@ -424,7 +424,7 @@ fn walk_from_allows_reentrant_lookups_inside_hash_of_callback() {
 fn walk_from_concurrent_reader_and_partial_writer_stays_consistent() {
     use std::sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Barrier,
+        mpsc, Arc,
     };
 
     struct StopOnDrop(Arc<AtomicBool>);
@@ -445,39 +445,42 @@ fn walk_from_concurrent_reader_and_partial_writer_stays_consistent() {
         .apply_stored(0, &run, None, &mut base_map)
         .expect("seed base worker");
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let barrier = Arc::new(Barrier::new(2));
-    let populated_bar = Arc::new(Barrier::new(2));
-    let checked_bar = Arc::new(Barrier::new(2));
+    // Synchronized populated-table round on the main thread before spawning the writer: proves a
+    // partial table with all three holders is read, with no barrier that a writer panic could hang.
+    let workers = [1u32, 65, 79];
+    let mut seed_maps = [
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+    ];
+    for (i, w) in workers.into_iter().enumerate() {
+        index
+            .apply_stored(w, &run[..2 + i], None, &mut seed_maps[i])
+            .expect("seeded partial store");
+    }
+    let seeded = index.find_matches(&prompt, false).scores;
+    assert_eq!(seeded.get(&0).copied(), Some(12));
+    assert_eq!(seeded.get(&1).copied(), Some(2));
+    assert_eq!(seeded.get(&65).copied(), Some(3));
+    assert_eq!(seeded.get(&79).copied(), Some(4));
+    let seeded_early = index.find_matches(&prompt, true).scores;
+    for w in [0u32, 1, 65, 79] {
+        assert_eq!(seeded_early.get(&w).copied(), Some(1));
+    }
+    for (i, w) in workers.into_iter().enumerate() {
+        let seqs: Vec<SequenceHash> = run[..2 + i].iter().map(|b| b.seq_hash).collect();
+        index.apply_removed(w, &seqs, &mut seed_maps[i]);
+    }
 
+    let stop = Arc::new(AtomicBool::new(false));
+    let (ready_tx, ready_rx) = mpsc::channel();
     let idx_w = Arc::clone(&index);
     let stop_w = Arc::clone(&stop);
-    let bar_w = Arc::clone(&barrier);
-    let pop_w = Arc::clone(&populated_bar);
-    let chk_w = Arc::clone(&checked_bar);
     let run_w = run.clone();
     let writer = std::thread::spawn(move || {
         let _signal = StopOnDrop(stop_w);
-        let mut maps = [
-            ChainBlockMap::default(),
-            ChainBlockMap::default(),
-            ChainBlockMap::default(),
-        ];
-        let workers = [1u32, 65, 79];
-        // Synchronized populated-table round: prove a partial table with all three holders is read.
-        for (i, w) in workers.into_iter().enumerate() {
-            idx_w
-                .apply_stored(w, &run_w[..2 + i], None, &mut maps[i])
-                .expect("seeded partial store");
-        }
-        pop_w.wait();
-        chk_w.wait();
-        for (i, w) in workers.into_iter().enumerate() {
-            let seqs: Vec<SequenceHash> = run_w[..2 + i].iter().map(|b| b.seq_hash).collect();
-            idx_w.apply_removed(w, &seqs, &mut maps[i]);
-        }
-
-        bar_w.wait();
+        let mut maps = seed_maps;
+        let _ = ready_tx.send(());
         for round in 0..200 {
             let base_cut = 2 + (round % 6);
             // Store all three prefixes before removing any so 2-3 partials coexist in a table.
@@ -494,20 +497,9 @@ fn walk_from_concurrent_reader_and_partial_writer_stays_consistent() {
         }
     });
 
-    // Read while all three partial holders are live in the partial table.
-    populated_bar.wait();
-    let seeded = index.find_matches(&prompt, false).scores;
-    assert_eq!(seeded.get(&0).copied(), Some(12));
-    assert_eq!(seeded.get(&1).copied(), Some(2));
-    assert_eq!(seeded.get(&65).copied(), Some(3));
-    assert_eq!(seeded.get(&79).copied(), Some(4));
-    let seeded_early = index.find_matches(&prompt, true).scores;
-    for w in [0u32, 1, 65, 79] {
-        assert_eq!(seeded_early.get(&w).copied(), Some(1));
-    }
-    checked_bar.wait();
-
-    barrier.wait();
+    // Disconnect-aware handshake: if the writer panics before sending, recv returns Err and falls
+    // through to `writer.join()` instead of hanging.
+    let _ = ready_rx.recv();
     let mut reads = 0usize;
     while !stop.load(Ordering::Acquire) || reads < 32 {
         let scores = index.find_matches(&prompt, false).scores;
@@ -691,7 +683,6 @@ fn walk_from_first_hop_retry_redispatches_when_coverage_grows_past_two_words() {
     assert_eq!(got, vec![(64, 2)]);
 
     // 3. Retry at W == MAX_WORDS (1,024 workers, words == MAX_WORDS) stays in MAX_WORDS (not None).
-    #[cfg(not(miri))]
     {
         let index = ChainIndex::with_max_workers(1024);
         for w in 0..1024 {
@@ -723,5 +714,105 @@ fn walk_from_first_hop_retry_redispatches_when_coverage_grows_past_two_words() {
         assert_eq!(walked, 1);
         got.sort_unstable();
         assert_eq!(got, vec![(0, 4), (1023, 2)]);
+    }
+}
+
+#[cfg(not(miri))]
+#[test]
+fn walk_from_versionless_hop0_coverage_growth_reports_new_worker() {
+    use std::cell::{Cell, RefCell};
+
+    // 1. Existing partial table with spare slots (workers 1..=3 in 8 slots): putting (128, 2) and
+    // clearing 0..=3 leave `run.version` unchanged, so hop 0 must recheck `coverage_words()`.
+    for early_exit in [false, true] {
+        let index = ChainIndex::with_max_workers(256);
+        for w in 0..128 {
+            assert_eq!(index.intern_worker(&format!("w{w}")), Ok(w));
+        }
+        let run = blocks_for(73, 0, 4);
+        let prompt = hashes_of(&run);
+        let mut maps: Vec<ChainBlockMap> = (0..4).map(|_| ChainBlockMap::default()).collect();
+        index
+            .apply_stored(0, &run, None, &mut maps[0])
+            .expect("seed worker 0");
+        for w in 1..=3usize {
+            index
+                .apply_stored(w as u32, &run[..w], None, &mut maps[w])
+                .expect("seed partial table");
+        }
+        assert_eq!(index.coverage_words(), 2);
+
+        let triggered = Cell::new(false);
+        let maps_cell = RefCell::new(maps);
+        let mut got = Vec::new();
+        let walked = index.score_into(
+            &prompt,
+            |h| {
+                if *h == prompt[1] && !triggered.replace(true) {
+                    assert_eq!(index.intern_worker("w128"), Ok(128));
+                    let mut map128 = ChainBlockMap::default();
+                    index
+                        .apply_stored(128, &run[..2], None, &mut map128)
+                        .expect("put worker 128 into existing partial table");
+                    let mut maps = maps_cell.borrow_mut();
+                    for (w, map) in maps.iter_mut().enumerate() {
+                        index.apply_cleared(w as u32, map);
+                    }
+                }
+                h.0
+            },
+            early_exit,
+            |w, s| got.push((w, s)),
+        );
+        assert_eq!(walked, 1);
+        let expected = if early_exit { 1 } else { 2 };
+        assert_eq!(
+            got,
+            vec![(128, expected)],
+            "early_exit={early_exit}: versionless partial-table handoff dropped worker 128"
+        );
+    }
+
+    // 2. Versionless whole-run coverage growth (`partials == NONE`): interning worker 128, setting
+    // its whole-run coverage bit in word 2, and clearing worker 0 leaves `run.version` unchanged.
+    for early_exit in [false, true] {
+        let index = ChainIndex::with_max_workers(256);
+        for w in 0..128 {
+            assert_eq!(index.intern_worker(&format!("w{w}")), Ok(w));
+        }
+        let run = blocks_for(74, 0, 4);
+        let prompt = hashes_of(&run);
+        let mut map0 = ChainBlockMap::default();
+        index
+            .apply_stored(0, &run, None, &mut map0)
+            .expect("seed worker 0");
+        assert_eq!(index.coverage_words(), 2);
+
+        let triggered = Cell::new(false);
+        let map0_cell = RefCell::new(map0);
+        let mut got = Vec::new();
+        let walked = index.score_into(
+            &prompt,
+            |h| {
+                if *h == prompt[1] && !triggered.replace(true) {
+                    assert_eq!(index.intern_worker("w128"), Ok(128));
+                    let mut map128 = ChainBlockMap::default();
+                    index
+                        .apply_stored(128, &run, None, &mut map128)
+                        .expect("store worker 128 whole run");
+                    index.apply_cleared(0, &mut map0_cell.borrow_mut());
+                }
+                h.0
+            },
+            early_exit,
+            |w, s| got.push((w, s)),
+        );
+        assert_eq!(walked, 1);
+        let expected = if early_exit { 1 } else { 4 };
+        assert_eq!(
+            got,
+            vec![(128, expected)],
+            "early_exit={early_exit}: versionless whole-run coverage growth dropped worker 128"
+        );
     }
 }

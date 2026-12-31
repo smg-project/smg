@@ -130,8 +130,11 @@ impl ChainIndex {
             ) {
                 return walked;
             }
+            // `None` returns only from a first hop before any `holders` method runs, so
+            // restarting at `MAX_WORDS` never double-reports.
             words = self.coverage_words();
         }
+        // Never `None`: `coverage_words()` is capped at `MAX_WORDS` (`max_workers` is clamped).
         self.walk_from_sized::<MAX_WORDS, _, _>(
             entry,
             words,
@@ -201,7 +204,8 @@ impl ChainIndex {
             } else {
                 // Inline words change only inside a version step, after any bit they hand to
                 // coverage is set: the snapshot settles them, so coverage is not read again.
-                run.confirm(version).then_some(false)
+                self.hop_confirmed(run, version, position, words)
+                    .then_some(false)
             };
             let Some(early_done) = confirmed else {
                 if position == 0 {
@@ -366,6 +370,11 @@ impl ChainIndex {
         false
     }
 
+    #[inline(always)]
+    fn hop_confirmed(&self, run: &Run, version: u64, position: usize, words: usize) -> bool {
+        run.confirm(version) && (position != 0 || self.coverage_words() == words)
+    }
+
     #[inline(never)]
     fn finish_table_partial_hop<const W: usize, H: Holders>(
         &self,
@@ -383,7 +392,7 @@ impl ChainIndex {
         // A worker moving from a prefix to the whole run gains its bit before it loses its entry,
         // so coverage is read again after a partial table and a bit seen either time counts.
         hop.coverage.or_into(&mut held[..hop.words.min(W)]);
-        if !hop.run.confirm(hop.version) {
+        if !self.hop_confirmed(hop.run, hop.version, hop.position, hop.words) {
             return None;
         }
         Some(Self::apply_table_slice(
@@ -409,7 +418,7 @@ impl ChainIndex {
         let mut buf = [0u64; MAX_PARTIAL];
         let partials = self.arena.read_partial_table(hop.table, &mut buf);
         hop.coverage.or_into(&mut held[..hop.words.min(W)]);
-        if !hop.run.confirm(hop.version) {
+        if !self.hop_confirmed(hop.run, hop.version, hop.position, hop.words) {
             return None;
         }
         Some(Self::apply_table_slice(
