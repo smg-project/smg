@@ -6080,8 +6080,9 @@ fn retiring_a_room_on_join_defers_host_waker_drop_until_after_kept_unlocks() {
 }
 
 #[test]
-fn deferred_room_sweep_drops_host_waker_outside_kept_and_shard_lock() {
+fn active_room_sweep_drops_host_waker_outside_kept_and_shard_lock() {
     use std::{
+        panic::{catch_unwind, AssertUnwindSafe},
         sync::{
             atomic::{AtomicBool, Ordering::SeqCst},
             mpsc, Weak,
@@ -6189,29 +6190,7 @@ fn deferred_room_sweep_drops_host_waker_outside_kept_and_shard_lock() {
         .is_pending());
     drop(waker);
     assert!(!lim_a.put_out_list().expect("put_out list").ended(&listed));
-    drop((listed, list_a, lim_a));
-
-    let worker_b = ready_worker("http://waker-sweep-b:8000", "sweep-waker-b");
-    let id_b = worker_id(&*worker_b);
-    let list_b: Arc<[Arc<dyn Worker>]> = Arc::from([worker_b]);
-    let lim_b = admitted
-        .load_limits(0, "sweep-waker-b")
-        .expect("room b created");
-    let mut join_deferred = super::DeferredDrops::default();
-    let joins = [Some((0, (&list_b, None, &[id_b][..], None, 0))), None, None];
-    admitted.staffed_into_pools(
-        &lim_b,
-        &joins,
-        None,
-        (&clock, now + Duration::from_secs(1), true),
-        &mut join_deferred,
-        (|_| true, |_| {}),
-    );
-    drop(join_deferred);
-    assert!(
-        admitted.published_room(0, "sweep-waker-a").is_some(),
-        "deferred join must keep previously staffed room a until sweep"
-    );
+    drop(listed);
     assert!(!dropped.load(SeqCst));
 
     let (tx, rx) = mpsc::channel();
@@ -6221,7 +6200,7 @@ fn deferred_room_sweep_drops_host_waker_outside_kept_and_shard_lock() {
         let (mut swept, _) = admitted_sweep.swept(&clock, sweep_at);
         let dropped_before = dropped.load(SeqCst);
         swept.panic = Some(Box::new("earlier"));
-        let raised = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(swept)));
+        let raised = catch_unwind(AssertUnwindSafe(|| drop(swept)));
         let _ = tx.send((dropped_before, raised.err()));
     });
     let (dropped_before, err) = rx
@@ -6238,8 +6217,370 @@ fn deferred_room_sweep_drops_host_waker_outside_kept_and_shard_lock() {
     );
     assert!(reentered_kept.load(SeqCst));
     assert!(reentered_shard.load(SeqCst));
-    assert!(admitted.published_room(0, "sweep-waker-a").is_none());
-    drop((list_b, lim_b));
+    assert_eq!(lim_a.put_out_list().expect("put_out list").held(), (0, 0));
+    drop((list_a, lim_a));
+}
+
+#[test]
+fn reusing_a_deferred_room_after_join_drops_ended_wakers_outside_locks_without_deadlock() {
+    use std::{
+        panic::{catch_unwind, AssertUnwindSafe},
+        sync::{
+            atomic::{AtomicUsize, Ordering::SeqCst},
+            mpsc, Weak,
+        },
+        task::{Context, Wake, Waker},
+        thread,
+    };
+
+    use crate::{
+        document::spec::QueuePreemptible,
+        engine::framework::admission::{put_out::Carried, BandTerms},
+    };
+
+    struct SweepOnDrop {
+        admitted: Arc<Admitted>,
+        clock: DecisionClock,
+        at: Instant,
+        dropped: Arc<AtomicUsize>,
+        reentered_sweep: Arc<AtomicUsize>,
+    }
+
+    #[expect(
+        clippy::manual_noop_waker,
+        reason = "custom Drop calls swept() to re-enter kept and every shard lock"
+    )]
+    impl Wake for SweepOnDrop {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    impl Drop for SweepOnDrop {
+        fn drop(&mut self) {
+            self.dropped.fetch_add(1, SeqCst);
+            let _ = self.admitted.swept(&self.clock, self.at);
+            self.reentered_sweep.fetch_add(1, SeqCst);
+        }
+    }
+
+    struct ProbeLocksOnDrop {
+        admitted: Arc<Admitted>,
+        room: Weak<LoadLimits>,
+        dropped: Arc<AtomicUsize>,
+        reentered: Arc<AtomicUsize>,
+    }
+
+    #[expect(
+        clippy::manual_noop_waker,
+        reason = "custom Drop re-enters kept and shard.listed without retiring the room"
+    )]
+    impl Wake for ProbeLocksOnDrop {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    impl Drop for ProbeLocksOnDrop {
+        fn drop(&mut self) {
+            self.dropped.fetch_add(1, SeqCst);
+            self.admitted.uses_told(|_, _| {});
+            if let Some(room) = self.room.upgrade() {
+                let _held = room.put_out_list().expect("put_out list").held();
+                self.reentered.fetch_add(1, SeqCst);
+            }
+            panic!("waker drop");
+        }
+    }
+
+    let make_admitted = || {
+        let entries = BandEntries::of([
+            BandTerms {
+                bands: (100, i32::MAX),
+                ..BandTerms::default()
+            },
+            BandTerms {
+                bands: (-100, -1),
+                ..BandTerms::default()
+            },
+        ])
+        .putting_out([
+            (true, QueuePreemptible::Never),
+            (false, QueuePreemptible::BeforeFirstByte),
+        ]);
+        let hold = Hold {
+            enforce: true,
+            share: 1.0,
+            queue_timeout_ms: 1000,
+            queue_size: 4,
+            retry_after_s: (1, 2),
+            entries,
+        };
+        let mut admitted = Admitted::new(1);
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 32.0, Some(&tally));
+        admitted.admit("preempt", (-100, 100), vec![rule], hold, [0]);
+        Arc::new(admitted)
+    };
+
+    // Phase 1: Waker::drop calls `admitted.swept(...)` directly (DecisionEngine::sweep path).
+    // Without draining ended listings on B's deferred join, reusing room A across 16 same-band
+    // listings revisits shard 0 and deadlocks under `shard.listed`.
+    {
+        let admitted = make_admitted();
+        let clock = DecisionClock::new();
+        let now = Instant::now();
+        let worker_a = ready_worker("http://sweep-reuse-a:8000", "sweep-reuse-a");
+        let id_a = worker_id(&*worker_a);
+        let list_a: Arc<[Arc<dyn Worker>]> = Arc::from([worker_a]);
+        let lim_a = admitted
+            .load_limits(0, "sweep-reuse-a")
+            .expect("room a created");
+        admitted.staffed(&lim_a, 0, (&list_a, &[id_a], None), None, &clock, now);
+        let target_a = Target {
+            id: id_a,
+            ..Target::default()
+        };
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let reentered_sweep = Arc::new(AtomicUsize::new(0));
+        let ended = admitted
+            .list_placed(
+                &lim_a,
+                (Part::default(), FIRST, -100),
+                &target_a,
+                Carried::default(),
+            )
+            .expect("ended entry listed");
+        let w = Waker::from(Arc::new(SweepOnDrop {
+            admitted: Arc::clone(&admitted),
+            clock: DecisionClock::new(),
+            at: now + Duration::from_secs(3),
+            dropped: Arc::clone(&dropped),
+            reentered_sweep: Arc::clone(&reentered_sweep),
+        }));
+        assert!(ended
+            .poll_put_out(&mut Context::from_waker(&w))
+            .is_pending());
+        drop(w);
+        assert!(!lim_a.put_out_list().expect("put_out list").ended(&ended));
+        drop((ended, list_a, lim_a));
+
+        let (tx, rx) = mpsc::channel();
+        let admitted_bg = Arc::clone(&admitted);
+        let dropped_bg = Arc::clone(&dropped);
+        let handle = thread::spawn(move || {
+            let worker_b = ready_worker("http://sweep-reuse-b:8000", "sweep-reuse-b");
+            let id_b = worker_id(&*worker_b);
+            let list_b: Arc<[Arc<dyn Worker>]> = Arc::from([worker_b]);
+            let lim_b = admitted_bg
+                .load_limits(0, "sweep-reuse-b")
+                .expect("room b created");
+            let mut join_deferred = super::DeferredDrops::default();
+            let joins = [Some((0, (&list_b, None, &[id_b][..], None, 0))), None, None];
+            admitted_bg.staffed_into_pools(
+                &lim_b,
+                &joins,
+                None,
+                (&clock, now + Duration::from_secs(1), true),
+                &mut join_deferred,
+                (|_| true, |_| {}),
+            );
+            let dropped_before = dropped_bg.load(SeqCst);
+            drop(join_deferred);
+            let dropped_after_join = dropped_bg.load(SeqCst);
+
+            let lim_a_again = admitted_bg
+                .load_limits(0, "sweep-reuse-a")
+                .expect("room a available for reuse");
+            let worker_a2 = ready_worker("http://sweep-reuse-a2:8000", "sweep-reuse-a");
+            let id_a2 = worker_id(&*worker_a2);
+            let list_a2: Arc<[Arc<dyn Worker>]> = Arc::from([worker_a2]);
+            admitted_bg.staffed(
+                &lim_a_again,
+                0,
+                (&list_a2, &[id_a2], None),
+                None,
+                &clock,
+                now + Duration::from_secs(2),
+            );
+            let target_a2 = Target {
+                id: id_a2,
+                ..Target::default()
+            };
+            let mut reused = Vec::with_capacity(16);
+            for _ in 0..16 {
+                reused.push(
+                    admitted_bg
+                        .list_placed(
+                            &lim_a_again,
+                            (Part::default(), FIRST, -100),
+                            &target_a2,
+                            Carried::default(),
+                        )
+                        .expect("reused room lists cleanly"),
+                );
+            }
+            for entry in &reused {
+                let _ = lim_a_again
+                    .put_out_list()
+                    .expect("put_out list")
+                    .ended(entry);
+            }
+            drop((reused, list_a2, lim_a_again, list_b, lim_b));
+            let _ = tx.send((dropped_before, dropped_after_join));
+        });
+        let (dropped_before, dropped_after_join) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reusing a deferred room after join must not deadlock when waker calls sweep");
+        handle.join().expect("thread finished");
+        assert_eq!(dropped_before, 0);
+        assert_eq!(dropped_after_join, 1);
+        assert_eq!(reentered_sweep.load(SeqCst), 1);
+    }
+
+    // Phase 2: Room A stays published across B's join with both ended and committed listings
+    // drained to (0, 0) outside `kept` and `shard.listed`, preserving panic precedence and
+    // surviving 16 new same-band listings on the preserved room.
+    let admitted = make_admitted();
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    let worker_a = ready_worker("http://reuse-waker-a:8000", "reuse-waker-a");
+    let id_a = worker_id(&*worker_a);
+    let list_a: Arc<[Arc<dyn Worker>]> = Arc::from([worker_a]);
+    let lim_a = admitted
+        .load_limits(0, "reuse-waker-a")
+        .expect("room a created");
+    let weak_a = Arc::downgrade(&lim_a);
+    admitted.staffed(&lim_a, 0, (&list_a, &[id_a], None), None, &clock, now);
+    let target_a = Target {
+        id: id_a,
+        ..Target::default()
+    };
+
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let reentered = Arc::new(AtomicUsize::new(0));
+    let make_waker = || {
+        Waker::from(Arc::new(ProbeLocksOnDrop {
+            admitted: Arc::clone(&admitted),
+            room: Weak::clone(&weak_a),
+            dropped: Arc::clone(&dropped),
+            reentered: Arc::clone(&reentered),
+        }))
+    };
+
+    let ended = admitted
+        .list_placed(
+            &lim_a,
+            (Part::default(), FIRST, -100),
+            &target_a,
+            Carried::default(),
+        )
+        .expect("ended entry listed");
+    let w1 = make_waker();
+    assert!(ended
+        .poll_put_out(&mut Context::from_waker(&w1))
+        .is_pending());
+    drop(w1);
+    let committed = admitted
+        .list_placed(
+            &lim_a,
+            (Part::default(), FIRST, -100),
+            &target_a,
+            Carried::default(),
+        )
+        .expect("committed entry listed");
+    let w2 = make_waker();
+    assert!(committed
+        .poll_put_out(&mut Context::from_waker(&w2))
+        .is_pending());
+    drop(w2);
+    let list_out = lim_a.put_out_list().expect("put_out list");
+    assert!(!list_out.ended(&ended));
+    assert!(list_out.commit(&committed));
+    drop((ended, committed, list_a, lim_a));
+    assert_eq!(dropped.load(SeqCst), 0);
+
+    let (tx, rx) = mpsc::channel();
+    let admitted_bg = Arc::clone(&admitted);
+    let dropped_bg = Arc::clone(&dropped);
+    let handle = thread::spawn(move || {
+        let worker_b = ready_worker("http://reuse-waker-b:8000", "reuse-waker-b");
+        let id_b = worker_id(&*worker_b);
+        let list_b: Arc<[Arc<dyn Worker>]> = Arc::from([worker_b]);
+        let lim_b = admitted_bg
+            .load_limits(0, "reuse-waker-b")
+            .expect("room b created");
+        let mut join_deferred = super::DeferredDrops::default();
+        let joins = [Some((0, (&list_b, None, &[id_b][..], None, 0))), None, None];
+        admitted_bg.staffed_into_pools(
+            &lim_b,
+            &joins,
+            None,
+            (&clock, now + Duration::from_secs(1), true),
+            &mut join_deferred,
+            (|_| true, |_| {}),
+        );
+        let dropped_before = dropped_bg.load(SeqCst);
+        join_deferred.panic = Some(Box::new("earlier"));
+        let raised = catch_unwind(AssertUnwindSafe(|| drop(join_deferred)));
+
+        let lim_a_again = admitted_bg
+            .published_room(0, "reuse-waker-a")
+            .expect("deferred join keeps previously staffed room a");
+        let held_after_join = lim_a_again.put_out_list().expect("put_out list").held();
+        let dropped_after_join = dropped_bg.load(SeqCst);
+
+        let worker_a2 = ready_worker("http://reuse-waker-a2:8000", "reuse-waker-a");
+        let id_a2 = worker_id(&*worker_a2);
+        let list_a2: Arc<[Arc<dyn Worker>]> = Arc::from([worker_a2]);
+        admitted_bg.staffed(
+            &lim_a_again,
+            0,
+            (&list_a2, &[id_a2], None),
+            None,
+            &clock,
+            now + Duration::from_secs(2),
+        );
+        let target_a2 = Target {
+            id: id_a2,
+            ..Target::default()
+        };
+        let mut reused = Vec::with_capacity(16);
+        for _ in 0..16 {
+            reused.push(
+                admitted_bg
+                    .list_placed(
+                        &lim_a_again,
+                        (Part::default(), FIRST, -100),
+                        &target_a2,
+                        Carried::default(),
+                    )
+                    .expect("reused room lists cleanly"),
+            );
+        }
+        for entry in &reused {
+            let _ = lim_a_again
+                .put_out_list()
+                .expect("put_out list")
+                .ended(entry);
+        }
+        drop((reused, list_a2, lim_a_again, list_b, lim_b));
+        let _ = tx.send((
+            dropped_before,
+            dropped_after_join,
+            held_after_join,
+            raised.err(),
+        ));
+    });
+
+    let (dropped_before, dropped_after_join, held_after_join, err) = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("reusing a deferred room after join must not deadlock on a pre-join host waker");
+    handle.join().expect("thread finished");
+    assert_eq!(dropped_before, 0);
+    assert_eq!(dropped_after_join, 2);
+    assert_eq!(held_after_join, (0, 0));
+    assert_eq!(reentered.load(SeqCst), 2);
+    assert_eq!(
+        err.as_ref().and_then(|p| p.downcast_ref::<&str>()),
+        Some(&"earlier")
+    );
 }
 
 #[test]

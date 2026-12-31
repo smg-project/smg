@@ -1093,10 +1093,10 @@ impl LoadLimits {
         self.counts.put_out(band, by);
     }
 
-    pub(super) fn sweep_put_out(&self, out: &mut Vec<Arc<Listed>>) {
+    pub(super) fn sweep_put_out(&self, out: &mut Vec<Arc<Listed>>, forgive: bool) {
         if let Some(list) = self.outs.as_deref() {
             list.sweep(out);
-            if self.latch.load(Relaxed) & WAITS == 0 {
+            if forgive && self.latch.load(Relaxed) & WAITS == 0 {
                 list.forgive();
             }
         }

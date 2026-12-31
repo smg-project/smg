@@ -4384,7 +4384,7 @@ impl Admitted {
         }
         if let Some((_, _, (_, listings), _)) = deferred.as_mut().filter(|_| is_sweep) {
             for entry in &*known {
-                entry.load_limits.sweep_put_out(listings);
+                entry.load_limits.sweep_put_out(listings, true);
             }
         }
         if scoped_latch && !forced {
@@ -4399,8 +4399,8 @@ impl Admitted {
             self.latched(known, payloads);
         }
         *latch_all = false;
-        if let Some((_, _, (deferred_rooms, _), _)) = deferred.as_mut() {
-            self.retire_quiescent(known, known_by_number, deferred_rooms, defer_staffed);
+        if let Some((_, _, (rooms, listings), _)) = deferred.as_mut() {
+            self.retire_quiescent(known, known_by_number, rooms, listings, defer_staffed);
         }
         self.valid_through.store(through, Release);
         for key in cleared {
@@ -4422,14 +4422,17 @@ impl Admitted {
         known: &mut Vec<Known>,
         known_by_number: &mut FxHashMap<u64, usize>,
         deferred_rooms: &mut Vec<RetiredRoom>,
+        deferred_listings: &mut Vec<Arc<put_out::Listed>>,
         defer_staffed: bool,
     ) {
         let mut candidates = Vec::new();
         for (idx, entry) in known.iter().enumerate() {
-            if entry.lists.iter().all(Vec::is_empty)
-                && !(defer_staffed && entry.load_limits.was_staffed())
-                && Arc::strong_count(&entry.load_limits) == 2
-                && entry.load_limits.is_quiescent()
+            if !entry.lists.iter().all(Vec::is_empty) {
+                continue;
+            }
+            if defer_staffed && entry.load_limits.was_staffed() {
+                entry.load_limits.sweep_put_out(deferred_listings, false);
+            } else if Arc::strong_count(&entry.load_limits) == 2 && entry.load_limits.is_quiescent()
             {
                 candidates.push(idx);
             }
