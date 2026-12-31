@@ -29,13 +29,10 @@ impl RankLoads for FixedLoads {
         (dp_rank.is_none() || dp_rank == Some(self.rank)).then(|| {
             (
                 self.record.clone(),
-                Some(crate::load_report::SampleMeta {
-                    reported: crate::load_report::ReportedSample {
-                        received_at: self.sampled_at,
-                        age: Duration::ZERO,
-                        measured_at: tokio::time::Instant::now(),
-                    },
-                    usage_verified: true,
+                Some(crate::load_report::ReportedSample {
+                    received_at: self.sampled_at,
+                    age: Duration::ZERO,
+                    measured_at: tokio::time::Instant::now(),
                 }),
             )
         })
@@ -12447,13 +12444,10 @@ async fn wire_mounted_route_flushes_loads_only_per_rank_under_backpressure() {
             let record = self.records.get(idx)?.clone();
             Some((
                 record,
-                Some(crate::load_report::SampleMeta {
-                    reported: ReportedSample {
-                        received_at: self.shared.started,
-                        age: Duration::from_millis(self.records[idx].age_ms.into()),
-                        measured_at: self.measured_at,
-                    },
-                    usage_verified: true,
+                Some(ReportedSample {
+                    received_at: self.shared.started,
+                    age: Duration::from_millis(self.records[idx].age_ms.into()),
+                    measured_at: self.measured_at,
                 }),
             ))
         }

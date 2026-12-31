@@ -49,22 +49,23 @@ fn rank_windows_with_zero_width_does_not_divide_by_zero() {
 }
 
 #[test]
-fn rank_figures_and_mean_and_aggregate_handle_non_finite_values() {
-    for bad in [f64::NAN, -f64::NAN, f64::NEG_INFINITY] {
+fn mean_and_aggregate_filter_non_finite_while_preserving_per_rank_usage() {
+    for bad in [f64::NAN, -f64::NAN] {
         let figures = RankFigures::of(&snapshot_row(0, 2, 3, bad), 1_000);
-        assert_eq!(figures.usage, 0.0);
+        assert!(figures.usage.is_nan());
         assert_eq!(figures.used_tokens, 0);
         assert_eq!((figures.running, figures.waiting, figures.total), (2, 3, 5));
     }
+    let neg_inf = RankFigures::of(&snapshot_row(0, 2, 3, f64::NEG_INFINITY), 1_000);
+    assert_eq!(neg_inf.usage, f64::NEG_INFINITY);
+    assert_eq!(neg_inf.used_tokens, 0);
 
-    // Positive infinity represents saturation and must keep tripping overload thresholds and
-    // saturating `used_tokens` when capacity is positive, while staying 0 at zero capacity.
     let pos_inf = RankFigures::of(&snapshot_row(0, 2, 3, f64::INFINITY), 1_000);
-    assert_eq!(pos_inf.usage, 1.0);
+    assert_eq!(pos_inf.usage, f64::INFINITY);
     assert_eq!(pos_inf.used_tokens, i32::MAX);
     assert_eq!((pos_inf.running, pos_inf.waiting, pos_inf.total), (2, 3, 5));
     let pos_inf_zero_cap = RankFigures::of(&snapshot_row(0, 2, 3, f64::INFINITY), 0);
-    assert_eq!(pos_inf_zero_cap.usage, 1.0);
+    assert_eq!(pos_inf_zero_cap.usage, f64::INFINITY);
     assert_eq!(pos_inf_zero_cap.used_tokens, 0);
 
     assert_eq!(mean([1.0, f64::NAN, 3.0].into_iter()), 2.0);
@@ -96,11 +97,7 @@ fn rank_figures_and_mean_and_aggregate_handle_non_finite_values() {
         },
     ]);
     assert_eq!((mixed.running, mixed.waiting, mixed.total), (6, 5, 11));
-    assert!(
-        (mixed.avg_usage - (0.0 + 0.6 + 1.0) / 3.0).abs() < 1e-12,
-        "got {}",
-        mixed.avg_usage
-    );
+    assert_eq!(mixed.avg_usage, 0.6);
 
     let all_bad = Aggregate::of([
         RankLoad {
@@ -131,8 +128,8 @@ fn rank_figures_and_mean_and_aggregate_handle_non_finite_values() {
     ]);
     assert_eq!(overflow_sum.avg_usage, 0.0);
 
-    // `rank_entries` feeds sanitized `figures.usage` into the aggregate so `Aggregate.avg_usage`
-    // always equals `mean` over the emitted rows' `usage` (`avg_utilization`).
+    // `Aggregate.avg_usage` and `mean` over emitted row usages both filter non-finite values
+    // identically while keeping unreported idle ranks (`0.0`) in the denominator.
     let (rows, agg) = rank_entries(
         vec![
             snapshot_row(0, 2, 1, f64::NAN),
@@ -145,81 +142,23 @@ fn rank_figures_and_mean_and_aggregate_handle_non_finite_values() {
         |_, f| (f.dp_rank, f.usage, f.used_tokens, false),
         |r, _| (r, 0.0, 0, true),
     );
-    assert_eq!(
-        rows,
-        vec![
-            (0, 0.0, 0, false),
-            (1, 0.0, 0, true),
-            (2, 0.6, 600, false),
-            (3, 1.0, i32::MAX, false),
-        ]
-    );
+    assert_eq!(rows.len(), 4);
+    assert_eq!((rows[0].0, rows[0].2, rows[0].3), (0, 0, false));
+    assert!(rows[0].1.is_nan());
+    assert_eq!(rows[1], (1, 0.0, 0, true));
+    assert_eq!(rows[2], (2, 0.6, 600, false));
+    assert_eq!(rows[3], (3, f64::INFINITY, i32::MAX, false));
     assert_eq!((agg.running, agg.waiting, agg.total), (7, 2, 9));
     let row_mean = mean(rows.iter().map(|&(_, u, _, _)| u));
-    assert!((agg.avg_usage - 0.4).abs() < 1e-12, "got {}", agg.avg_usage);
+    assert!((agg.avg_usage - 0.3).abs() < 1e-12, "got {}", agg.avg_usage);
     assert!((agg.avg_usage - row_mean).abs() < 1e-12);
 }
 
 #[test]
-fn rank_entries_verified_marks_non_finite_usage_unverified_while_preserving_overload_saturation() {
-    // Genuine finite 1.0 occupancy stays verified (both unpinned and pinned).
-    let finite_full = WorkerLoadResponse {
-        dp_rank_count: 1,
-        dp_rank_count_unverified: false,
-        loads: vec![snapshot_row(0, 2, 0, 1.0)],
-        ..Default::default()
-    };
-    let (rows, _, verified) = rank_entries_verified(
-        finite_full.clone(),
-        |_| 1_000,
-        &[0],
-        None,
-        |_, f| (f.usage, f.used_tokens),
-        |_, _| (0.0, 0),
-    );
-    assert_eq!(rows, vec![(1.0, 1_000)]);
-    assert!(verified, "genuine finite 1.0 usage must remain verified");
-    let (_, _, pinned_verified) = rank_entries_verified(
-        finite_full,
-        |_| 1_000,
-        &[0],
-        Some(0),
-        |_, f| (f.usage, f.used_tokens),
-        |_, _| (0.0, 0),
-    );
-    assert!(pinned_verified);
-
-    // Non-finite raw usage (+Inf, NaN, -Inf) must mark the poll unverified so decode_active_kv_tokens
-    // returns None, while +Inf keeps usage=1.0 and used_tokens=i32::MAX for overload vetoes.
-    for (raw, expected_usage, expected_used) in [
-        (f64::INFINITY, 1.0, i32::MAX),
-        (f64::NAN, 0.0, 0),
-        (f64::NEG_INFINITY, 0.0, 0),
-    ] {
-        for dp_rank in [None, Some(0)] {
-            let resp = WorkerLoadResponse {
-                dp_rank_count: 1,
-                dp_rank_count_unverified: false,
-                loads: vec![snapshot_row(0, 2, 0, raw)],
-                ..Default::default()
-            };
-            let (rows, _, verified) = rank_entries_verified(
-                resp,
-                |_| 1_000,
-                &[0],
-                dp_rank,
-                |_, f| (f.usage, f.used_tokens),
-                |_, _| (0.0, 0),
-            );
-            assert_eq!(rows, vec![(expected_usage, expected_used)]);
-            assert!(
-                !verified,
-                "raw={raw} dp_rank={dp_rank:?} must be unverified so invalid usage is not booked"
-            );
-        }
-    }
-
-    // A pinned query on a finite rank stays verified even if an unasked sibling rank is non-finite.
+fn rank_entries_verified_preserves_siblings_and_explicit_active_usage() {
+    // Unpinned multi-rank poll `[0.5, +Inf]`: coverage stays verified so healthy sibling rank 0
+    // keeps its verified `0.5` / 500-token reading, while rank 1's raw `+Inf` lets downstream
+    // per-rank consumers reject active-KV booking and keep the overload veto.
     let sibling_bad = WorkerLoadResponse {
         dp_rank_count: 2,
         dp_rank_count_unverified: false,
@@ -229,25 +168,47 @@ fn rank_entries_verified_marks_non_finite_usage_unverified_while_preserving_over
         ],
         ..Default::default()
     };
-    let (_, _, unpinned_verified) = rank_entries_verified(
-        sibling_bad.clone(),
-        |_| 1_000,
-        &[0, 1],
-        None,
-        |_, f| f.usage,
-        |_, _| 0.0,
-    );
-    assert!(!unpinned_verified);
-    let (pinned_rows, _, pinned_verified) = rank_entries_verified(
+    let (rows, agg, unpinned_verified) = rank_entries_verified(
         sibling_bad,
         |_| 1_000,
         &[0, 1],
-        Some(0),
-        |_, f| (f.usage, f.used_tokens),
-        |_, _| (0.0, 0),
+        None,
+        |_, f| (f.dp_rank, f.usage, f.used_tokens),
+        |r, _| (r, 0.0, 0),
     );
-    assert_eq!(pinned_rows, vec![(0.5, 500)]);
-    assert!(pinned_verified);
+    assert!(
+        unpinned_verified,
+        "one non-finite sibling must not invalidate rank coverage for healthy siblings"
+    );
+    assert_eq!(rows, vec![(0, 0.5, 500), (1, f64::INFINITY, i32::MAX)]);
+    assert_eq!(agg.avg_usage, 0.5);
+    assert_eq!(agg.avg_usage, mean(rows.iter().map(|&(_, u, _)| u)));
+
+    // Confirmed-idle rank with explicit `active_token_usage = Some(0.0)` and non-finite fallback
+    // `token_usage = NaN` stays verified and forwards `active_token_usage` intact.
+    let mut idle_explicit = snapshot_row(0, 0, 0, f64::NAN);
+    idle_explicit.active_token_usage = Some(0.0);
+    let resp = WorkerLoadResponse {
+        dp_rank_count: 1,
+        dp_rank_count_unverified: false,
+        loads: vec![idle_explicit],
+        ..Default::default()
+    };
+    for dp_rank in [None, Some(0)] {
+        let (rows, agg, verified) = rank_entries_verified(
+            resp.clone(),
+            |_| 1_000,
+            &[0],
+            dp_rank,
+            |l, f| (l.active_token_usage, f.usage),
+            |_, _| (None, 0.0),
+        );
+        assert!(verified, "explicit active_token_usage must stay verified");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, Some(0.0));
+        assert!(rows[0].1.is_nan());
+        assert_eq!(agg.avg_usage, 0.0);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

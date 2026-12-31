@@ -198,51 +198,16 @@ fn a_rank_read_alone_is_its_entry_of_the_full_answer() {
         );
         assert_eq!(
             alone.map(|(_, meta)| meta),
-            entries.first().map(|(_, _, figures)| {
-                figures.is_some().then_some(SampleMeta {
-                    reported: reported_meta,
-                    usage_verified: true,
-                })
-            }),
+            entries
+                .first()
+                .map(|(_, _, figures)| figures.is_some().then_some(reported_meta)),
             "sample meta for rank {dp_rank:?}"
         );
     }
 
-    for (raw, expected_usage, expected_used, expected_verified) in [
-        (1.0, 1.0, 1_000, true),
-        (f64::NAN, 0.0, 0, false),
-        (f64::NEG_INFINITY, 0.0, 0, false),
-        (f64::INFINITY, 1.0, i32::MAX, false),
-    ] {
-        let entry = rank_entry_with_status(
-            |_| {
-                Some(RankSample {
-                    snapshot: load(0, 1, 2, raw),
-                    waiting_uncached_tokens: None,
-                    reported: reported_meta,
-                })
-            },
-            |_| 1_000,
-            &[0],
-            Some(0),
-            |_, f| (f.usage, f.used_tokens),
-            |_, _| (0.0, 0),
-        );
-        assert_eq!(
-            entry,
-            Some((
-                (expected_usage, expected_used),
-                Some(SampleMeta {
-                    reported: reported_meta,
-                    usage_verified: expected_verified,
-                })
-            ))
-        );
-    }
-
-    // Push path (`LoadFromState::load_sample` + `record_with_queue`) must emit `dp_rank_count = 0`
-    // for non-finite usage while preserving sample timing/age and `+Inf` overload saturation, and
-    // emit `dp_rank_count = 1` for genuine finite `1.0` occupancy.
+    // Push path (`LoadFromState::load_sample` + `record_with_queue`) keeps `dp_rank_count = Some(1)`
+    // and raw per-rank `token_usage` / `active_token_usage` for every reported snapshot (reserving
+    // `Some(0)` strictly for genuinely absent placeholder ranks).
     use std::sync::Arc;
 
     use smg_grpc_client::{common_proto::EngineLoad, vllm_proto::SchedulerLoad};
@@ -254,6 +219,7 @@ fn a_rank_read_alone_is_its_entry_of_the_full_answer() {
 
     struct PushProbe {
         raw: Option<f64>,
+        active_usage: Option<f64>,
         meta: ReportedSample,
         engine: EngineLink,
     }
@@ -261,22 +227,27 @@ fn a_rank_read_alone_is_its_entry_of_the_full_answer() {
         fn rank_load_with_status(&self, dp_rank: Option<i32>) -> Option<(EngineLoad, Sample)> {
             let (entry, sample) = rank_entry_with_status(
                 |_| {
-                    self.raw.map(|raw| RankSample {
-                        snapshot: load(0, 2, 1, raw),
-                        waiting_uncached_tokens: None,
-                        reported: self.meta,
+                    self.raw.map(|raw| {
+                        let mut snapshot = load(0, 2, 1, raw);
+                        snapshot.active_token_usage = self.active_usage;
+                        RankSample {
+                            snapshot,
+                            waiting_uncached_tokens: None,
+                            reported: self.meta,
+                        }
                     })
                 },
                 |_| 1_000,
                 &[0],
                 dp_rank,
-                |_, f| SchedulerLoad {
+                |s, f| SchedulerLoad {
                     dp_rank: f.dp_rank,
                     num_running_reqs: f.running,
                     num_waiting_reqs: f.waiting,
                     num_used_tokens: f.used_tokens,
                     max_total_num_tokens: f.max_total_num_tokens,
                     token_usage: f.usage,
+                    active_token_usage: s.snapshot.active_token_usage,
                     ..Default::default()
                 },
                 |r, cap| SchedulerLoad {
@@ -296,15 +267,17 @@ fn a_rank_read_alone_is_its_entry_of_the_full_answer() {
         }
     }
 
-    for (raw, want_count, want_usage, want_used, want_age) in [
-        (Some(1.0), Some(1), 1.0, Some(1_000), 25),
-        (Some(f64::INFINITY), Some(0), 1.0, Some(i32::MAX), 25),
-        (Some(f64::NAN), Some(0), 0.0, Some(0), 25),
-        (Some(f64::NEG_INFINITY), Some(0), 0.0, Some(0), 25),
-        (None, Some(0), 0.0, Some(0), 0),
+    for (raw, active_usage, want_count, want_used, want_age) in [
+        (Some(1.0), None, Some(1), Some(1_000), 25),
+        (Some(f64::INFINITY), None, Some(1), Some(i32::MAX), 25),
+        (Some(f64::NAN), None, Some(1), Some(0), 25),
+        (Some(f64::NAN), Some(0.0), Some(1), Some(0), 25),
+        (Some(f64::NEG_INFINITY), None, Some(1), Some(0), 25),
+        (None, None, Some(0), Some(0), 0),
     ] {
         let probe = Arc::new(PushProbe {
             raw,
+            active_usage,
             meta: reported_meta,
             engine: EngineLink::default(),
         });
@@ -312,7 +285,15 @@ fn a_rank_read_alone_is_its_entry_of_the_full_answer() {
             .load_sample(Some(0))
             .expect("push sample");
         assert_eq!(pushed.record.dp_rank_count, want_count, "raw={raw:?}");
-        assert_eq!(pushed.record.token_usage, want_usage, "raw={raw:?}");
+        assert_eq!(
+            pushed.record.active_token_usage, active_usage,
+            "raw={raw:?}"
+        );
+        match raw {
+            Some(v) if v.is_nan() => assert!(pushed.record.token_usage.is_nan()),
+            Some(v) => assert_eq!(pushed.record.token_usage, v),
+            None => assert_eq!(pushed.record.token_usage, 0.0),
+        }
         assert_eq!(pushed.record.num_used_tokens, want_used, "raw={raw:?}");
         assert_eq!(pushed.record.age_ms, want_age, "raw={raw:?}");
         assert_eq!(pushed.sampled_at, raw.map(|_| received_at));
@@ -372,13 +353,7 @@ fn rank_entries_verified_rejects_placeholders_including_nonzero_lone_engine() {
             |_, f| f.dp_rank,
             |r, _| r
         ),
-        Some((
-            1,
-            Some(SampleMeta {
-                reported: sample_meta,
-                usage_verified: true,
-            })
-        ))
+        Some((1, Some(sample_meta)))
     );
     assert_eq!(
         rank_entry_with_status(

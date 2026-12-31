@@ -762,7 +762,7 @@ where
     let mut record = common::EngineLoad::from(load);
     record.waiting_uncached_tokens = Some(u32::try_from(queued).unwrap_or(0));
     if let Some(sample) = sample {
-        record.age_ms = ceil_millis(sample.reported.age);
+        record.age_ms = ceil_millis(sample.age);
     }
     record
 }
@@ -815,11 +815,11 @@ impl<S: RankLoads> LoadSource for LoadFromState<S> {
         record.engine_silence_ms = engine.output_silence_ms();
         record.engine_reports_steps = engine.reports_steps();
         record.prefill_pending_tokens = engine.prefill_pending_tokens();
-        record.dp_rank_count = if reported.is_some_and(|sample| sample.usage_verified) {
+        record.dp_rank_count = if reported.is_some() {
             u32::try_from(state.rank_count()).ok()
         } else {
-            // 0 marks an unreported placeholder or sanitized non-finite usage so the gateway never
-            // certifies it as verified active KV.
+            // 0 marks a zero-filled placeholder for an unreported rank so the
+            // gateway never certifies it as verified active KV.
             Some(0)
         };
         record.dp_rank_mask = state.rank_mask();
@@ -828,8 +828,8 @@ impl<S: RankLoads> LoadSource for LoadFromState<S> {
         }
         Some(LoadSample {
             record,
-            sampled_at: reported.map(|sample| sample.reported.received_at),
-            measured_at: reported.map(|sample| sample.reported.measured_at),
+            sampled_at: reported.map(|sample| sample.received_at),
+            measured_at: reported.map(|sample| sample.measured_at),
         })
     }
 
