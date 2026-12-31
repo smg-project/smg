@@ -76,6 +76,10 @@ impl std::fmt::Debug for Behind {
 impl ModelLists for Host {
     fn lists_of(&self, _: &str, _: &mut dyn FnMut(LentList<'_>)) {}
 
+    fn hands_pools(&self) -> bool {
+        self.hands.load(Relaxed)
+    }
+
     fn pools_of(&self, model: &str, hand: &mut dyn FnMut(Phase, &[LentList<'_>])) {
         self.asked.fetch_add(1, Relaxed);
         assert_ne!(*self.panics_for.lock(), Some(model), "the host's own panic");
@@ -606,6 +610,88 @@ fn each_model_of_a_worker_keeps_its_load_limits_over_a_change_with_no_line_of_th
             assert_eq!(bed.workers(model), [stand], "{change}, {model}");
         }
     }
+}
+
+#[test]
+fn a_quiet_model_survives_another_models_join_and_keeps_its_gauges_at_the_sweep() {
+    let mut bed = Bed::of(&singles(1));
+    bed.joins(0, WorkerType::Regular, &[MODEL]);
+    bed.joins(1, WorkerType::Regular, &[MODEL]);
+    bed.joins(2, WorkerType::Regular, &[OTHER]);
+    bed.joins(3, WorkerType::Regular, &["third"]);
+    bed.reports(&[(0, 0), (1, 0), (2, 0), (3, 0)]);
+
+    drop(bed.place_on(MODEL, None).expect("warm model A"));
+    assert_eq!(bed.workers(MODEL), [2]);
+
+    bed.leaves(1);
+    let said = logged(|| {
+        drop(bed.place_on(OTHER, None).expect("model B joins"));
+        bed.upkeep();
+    });
+    assert_eq!(said, "", "no false warning across B's join and sweep");
+    assert_eq!(
+        bed.workers(MODEL),
+        [1],
+        "quiet model A is relisted by sweep"
+    );
+    assert_eq!(bed.workers(OTHER), [1]);
+
+    let admitted = Arc::clone(
+        bed.engine
+            .in_force()
+            .spec
+            .engine()
+            .admitted()
+            .expect("admission active"),
+    );
+    bed.leaves(0);
+    drop(bed.place_on("third", None).expect("third model joins"));
+    assert_eq!(
+        admitted.retained_rooms(),
+        (3, 3, 3),
+        "third's join leaves departed model A's room for the sweep"
+    );
+    bed.upkeep();
+    assert!(
+        bed.workers(MODEL).is_empty(),
+        "departed model A retires at the sweep"
+    );
+    assert_eq!(
+        admitted.retained_rooms(),
+        (2, 2, 2),
+        "OTHER and third remain"
+    );
+}
+
+#[test]
+fn an_unknown_model_flood_stays_bounded_with_lists_attached() {
+    let bed = Bed::of(&singles(1));
+    for at in 0..200_u64 {
+        let model = format!("unknown-model-{at}");
+        let empty = PublishedList::new(Arc::from([]));
+        let request = PlaceRequest::of(&model, WorkerLists::Single(empty.lent()));
+        let answer = bed.engine.place(&request);
+        assert!(
+            matches!(answer, Err(Unplaced::Shed { .. })),
+            "{model}: {answer:?}"
+        );
+    }
+    let admitted = Arc::clone(
+        bed.engine
+            .in_force()
+            .spec
+            .engine()
+            .admitted()
+            .expect("admission active"),
+    );
+    assert!(
+        admitted.retained_rooms().0 <= 1,
+        "unknown-model flood must bound retained rooms: {:?}",
+        admitted.retained_rooms()
+    );
+    bed.upkeep();
+    assert_eq!(admitted.retained_rooms(), (0, 0, 0));
 }
 
 #[test]
