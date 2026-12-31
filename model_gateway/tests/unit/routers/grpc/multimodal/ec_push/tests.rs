@@ -2,6 +2,8 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::*;
 
+mod drop_no_runtime_tests;
+
 #[test]
 fn the_encoders_copy_of_the_prompt_mints_one_transfer_id_per_media_hash() {
     use crate::routers::grpc::backend_client::BasicWorkerBuilder;

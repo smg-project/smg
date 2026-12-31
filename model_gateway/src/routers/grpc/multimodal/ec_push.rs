@@ -360,15 +360,20 @@ impl PushCleanup {
 }
 
 impl Drop for PushCleanup {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "Bounded best-effort EC cleanup must outlive a cancelled request, like abort-on-drop."
-    )]
     fn drop(&mut self) {
         let Some((addr, ids)) = self.0.take() else {
             return;
         };
-        tokio::spawn(async move {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            tracing::warn!(
+                addr = %addr,
+                transfers = ids.len(),
+                "PushCleanup dropped without a Tokio runtime; skipping detached EC release"
+            );
+            return;
+        };
+        // Detached best-effort cleanup outlives request cancellation and is not awaited on shutdown.
+        handle.spawn(async move {
             match tokio::time::timeout(std::time::Duration::from_secs(2), release_push(&addr, &ids))
                 .await
             {
