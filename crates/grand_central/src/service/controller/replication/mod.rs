@@ -791,6 +791,7 @@ enum Why {
     Place(Position),
     Take(Position),
     NoTake(Position),
+    UnstatedTerm(u64),
     Backlog(u64),
     NoTerm,
     Sample,
@@ -815,6 +816,7 @@ impl fmt::Display for Why {
                 f,
                 "position {seq} under term {term} names no take this leader can match"
             ),
+            Self::UnstatedTerm(term) => write!(f, "term {term} carries no worker event for take"),
             Self::Backlog(events) => write!(
                 f,
                 "the standby held {events} events unacknowledged for a second"
@@ -1322,6 +1324,7 @@ impl Feed {
             .map_or(u64::MAX, |set| set.last_seq() - place);
         let most =
             usize::try_from(room.min(through)).map_or(Log::BATCH, |room| room.min(Log::BATCH));
+        let restarts = self.source.log.head_and_restarts().1;
         if self
             .source
             .log
@@ -1379,8 +1382,11 @@ impl Feed {
         let bound = MESSAGE_BYTES.saturating_sub(holder);
         let (world, d) = (self.source.store.snapshot(), self.deltas.as_ref());
         let copies = samples.as_deref().map(|s| (s, clock(), &*world, d));
-        let log = &self.source.log;
-        let fit = fitting(first, head, &self.entries, bound, documents, copies, log);
+        let Some(writer) = self.source.log.writer(restarts, first.term, None) else {
+            return self.resync(Why::Place(self.place), now);
+        };
+        let w = writer.as_ref();
+        let fit = fitting(first, head, &self.entries, bound, documents, copies, w);
         let (events, last) = match fit {
             Ok(fit) => fit,
             Err(Miss::TableChanged) => {
@@ -1388,6 +1394,12 @@ impl Feed {
             }
             Err(Miss::Superseded) => return self.resync(Why::Superseded, now),
         };
+        let has_member = events
+            .iter()
+            .any(|e| matches!(e.event, Some(Sent::Membership(_))));
+        if first.term != self.term && self.place.term != first.term && w.is_some() && !has_member {
+            return self.resync(Why::UnstatedTerm(first.term), now);
+        }
         if let (Some(set), Some(documents)) = (&samples, documents) {
             if !set.current(documents.generation()) {
                 return self.idle_until(now + RECHECK);
@@ -1489,7 +1501,7 @@ fn fitting(
     bound: usize,
     documents: Option<&Generations>,
     copies: Option<(&Samples, Instant, &StoreSnapshot, Option<&Installed>)>,
-    log: &Log,
+    writer: Option<&Take>,
 ) -> Result<(Vec<proto::ReplicationEvent>, Position), Miss> {
     let mut bytes = proto::ReplicationBatch {
         first_seq: first.seq,
@@ -1506,7 +1518,7 @@ fn fitting(
     for entry in entries {
         let mut event = worker_wire::replication(entry);
         if let Some(Sent::Membership(told)) = &mut event.event {
-            worker_wire::sign(told, log, None);
+            worker_wire::stamp(told, writer);
         }
         if let (Written::Generation { generation }, Some(documents)) = (&entry.event, documents) {
             event.event = Some(Sent::Generation(documents.sent(*generation)));

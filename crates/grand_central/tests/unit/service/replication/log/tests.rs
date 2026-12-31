@@ -1958,3 +1958,44 @@ fn a_same_writer_forward_restart_preserves_holds_and_behind_while_rollback_and_o
     );
     assert!(!retired.behind(at(4, 3), None));
 }
+
+#[cfg(feature = "controller")]
+#[test]
+fn writer_reports_lost_after_restart_or_term_eviction() {
+    use crate::service::elector::Take;
+
+    let take_a = Take {
+        holder: "leader-a@10.0.0.1:30100".to_owned(),
+        stamp: 11,
+    };
+    let take_b = Take {
+        holder: "leader-b@10.0.0.2:30100".to_owned(),
+        stamp: 22,
+    };
+    let log = Log::new(2);
+    apply(&log, at(1, 1), 1);
+    log.note_take(1, None, true, take_a.clone());
+    let restarts = log.head_and_restarts().1;
+    assert_eq!(log.writer(restarts, 1, None), Some(Some(take_a.clone())));
+
+    // Evicting term 1 from the ring removes its take and must report None.
+    apply(&log, at(2, 2), 2);
+    log.note_take(2, None, true, take_b.clone());
+    apply(&log, at(3, 2), 3);
+    apply(&log, at(4, 2), 4);
+    assert_eq!(log.floor().term, 2);
+    assert_eq!(log.writer(restarts, 1, None), None);
+    assert_eq!(log.writer(restarts, 2, None), Some(Some(take_b.clone())));
+
+    // A restart invalidates the pinned restart counter even for the same term.
+    log.restoring_as(Some(&(take_b, 2)), || log.restart(at(5, 2)))
+        .expect("restarted");
+    assert_eq!(log.writer(restarts, 2, None), None);
+    assert_eq!(
+        log.writer(log.head_and_restarts().1, 2, None),
+        Some(Some(Take {
+            holder: "leader-b@10.0.0.2:30100".to_owned(),
+            stamp: 22,
+        }))
+    );
+}

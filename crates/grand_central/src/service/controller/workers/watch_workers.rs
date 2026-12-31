@@ -851,8 +851,15 @@ impl Watching {
     }
 
     fn hand(&mut self, mut told: Option<Told>, now: time::Instant) -> Poll<Option<Told>> {
-        if let Some(Ok(told)) = &mut told {
-            worker_wire::sign(told, &self.source.feed.log, Some(self.restarts));
+        if let Some(Ok(event)) = &mut told {
+            match self.source.feed.log.writer(self.restarts, event.term, None) {
+                Some(take) => worker_wire::stamp(event, take.as_ref()),
+                None if matches!(self.at, At::Ended) => {}
+                None => {
+                    self.at = At::Ended;
+                    told = Some(Ok(worker_wire::start_again(self.source.feed.floor())));
+                }
+            }
         }
         self.handed = matches!(told, Some(Ok(_))).then_some(now);
         Poll::Ready(told)

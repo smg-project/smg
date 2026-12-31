@@ -315,7 +315,7 @@ fn a_replica_that_joins_late_learns_who_wrote_the_terms_before_its_leaders() {
         let sent = batch(from_b.look(at));
         follower.apply(&sent, at).expect("the late one follows B");
     }
-    assert_eq!(log.writer(None, 1), Some(take_a.clone()));
+    assert_eq!(log.writer(0, 1, None), Some(Some(take_a.clone())));
     assert!(log.holds_of(place, Some(&take_a)));
     assert!(
         !log.holds_of(place, Some(&take_b)),
@@ -323,6 +323,160 @@ fn a_replica_that_joins_late_learns_who_wrote_the_terms_before_its_leaders() {
     );
     let joins = log.join_at(place, 3, &take_b, Some(&take_a));
     assert_eq!(joins, JoinPlace::Held(place), "a standby that A led");
+}
+
+#[test]
+fn a_quiet_historical_term_restores_a_late_replica_instead_of_losing_its_writer() {
+    let leader_0 = leader_as("leader-0@10.0.0.1:30100");
+    leader_0.registers(worker("http://shared-1:8000"));
+    let after_first = leader_0.log.head();
+    let at = leader_0.at;
+    let take_0 = leader_0.elector.observed().expect("take 0").take();
+    let replica = || {
+        let (store, log, feed) = journaled_from(&LeasePlace::File("shared".into()), 0);
+        let objects = holder(&store);
+        let follower =
+            standby::Follower::new(Arc::clone(&store), Arc::clone(&log), Arc::clone(&objects));
+        (store, log, feed, objects, follower)
+    };
+
+    // Diverged take A followed leader 0 only through `shared-1`, takes term 2 (seq 3), and
+    // registers `phantom` at (term 2, seq 4).
+    let (store_a, log_a, _, objects_a, follower_a) = replica();
+    let mut feed_0a = joined_with(&leader_0.replication(), "a", 1, START, None, 0, at);
+    follower_a
+        .apply(&batch(feed_0a.look(at)), at)
+        .expect("A follows 0");
+    let mut elector_a =
+        Elector::alone("leader-a@10.0.0.2:30100", ElectionSettings::default()).expect("valid");
+    let _ = elector_a.step_down(Some(1), at);
+    let took_a = elector_a.tick_with_readiness(at, true, |term, take, synced| {
+        log_a.note_take(term, None, false, take.clone());
+        election::taken(&store_a, term, synced)
+    });
+    assert!(matches!(took_a, Ok(TickOutcome::Acquired { term: 2 })));
+    let take_a = elector_a.observed().expect("take A").take();
+    let _ = objects_a.upsert(&store_a, worker("http://phantom:8000"), Registrant::Control);
+    let diverged_place = log_a.head();
+
+    // Leader 0 writes `shared-2` at seq 3; quiet take B follows through seq 3 and starts term 2 at
+    // (term 2, seq 4) with no worker changes.
+    leader_0.registers(worker("http://shared-2:8000"));
+    let (store_b, log_b, feed_b, objects_b, follower_b) = replica();
+    let mut feed_0b = joined_with(&leader_0.replication(), "b", 1, START, None, 0, at);
+    follower_b
+        .apply(&batch(feed_0b.look(at)), at)
+        .expect("B follows 0");
+    let mut elector_b =
+        Elector::alone("leader-b@10.0.0.3:30100", ElectionSettings::default()).expect("valid");
+    let _ = elector_b.step_down(Some(1), at);
+    let took_b = elector_b.tick_with_readiness(at, true, |term, take, synced| {
+        log_b.note_take(term, None, false, take.clone());
+        election::taken(&store_b, term, synced)
+    });
+    assert!(matches!(took_b, Ok(TickOutcome::Acquired { term: 2 })));
+    let take_b = elector_b.observed().expect("take B").take();
+    assert_eq!(log_b.head(), diverged_place);
+    let source_b = Replication::new(
+        Arc::clone(&store_b),
+        Arc::clone(&log_b),
+        elector_b.fence(),
+        objects_b,
+        Wakes::new(feed_b.moved(), watch::channel(Some(2)).1),
+    );
+
+    // Leader C follows B through quiet term 2 (learning take B) and takes term 3.
+    let (store_c, log_c, feed_c, objects_c, follower_c) = replica();
+    let mut feed_bc = joined_with(&source_b, "c", 2, START, None, 0, at);
+    while log_c.head() != log_b.head() {
+        follower_c
+            .apply(&batch(feed_bc.look(at)), at)
+            .expect("C follows B");
+    }
+    let mut elector_c =
+        Elector::alone("leader-c@10.0.0.4:30100", ElectionSettings::default()).expect("valid");
+    let _ = elector_c.step_down(Some(2), at);
+    let took_c = elector_c.tick_with_readiness(at, true, |term, take, synced| {
+        log_c.note_take(term, None, false, take.clone());
+        election::taken(&store_c, term, synced)
+    });
+    assert!(matches!(took_c, Ok(TickOutcome::Acquired { term: 3 })));
+    let take_c = elector_c.observed().expect("take C").take();
+    let source_c = Replication::new(
+        Arc::clone(&store_c),
+        Arc::clone(&log_c),
+        elector_c.fence(),
+        objects_c,
+        Wakes::new(feed_c.moved(), watch::channel(Some(3)).1),
+    );
+
+    // A late replica joining C from START or from term 1 must restore at term 3 instead of
+    // replaying quiet term 2 without take B and accepting take A's diverged cursor at (2, 4).
+    for (name, resume_at, resume_take) in [
+        ("late-fresh", START, None),
+        ("late-from-t1", after_first, Some(&take_0)),
+    ] {
+        let (store_d, log_d, _, objects_d, follower_d) = replica();
+        if resume_at != START {
+            let mut seed = joined_with(&leader_0.replication(), name, 1, START, None, 0, at);
+            let first = batch(seed.look(at));
+            let prefix = proto::ReplicationBatch {
+                events: first.events[..2].to_vec(),
+                ..first
+            };
+            follower_d.apply(&prefix, at).expect("seed through seq 2");
+            assert_eq!(log_d.head(), after_first);
+        }
+        let mut from_c = joined_with(&source_c, name, 3, resume_at, resume_take, 0, at);
+        let mut saw_resync = false;
+        let mut staged = None;
+        while log_d.head() != log_c.head() {
+            let sent = batch(from_c.look(at));
+            if sent.resync_required {
+                saw_resync = true;
+                staged = Some(follower_d.staging());
+            } else if let Some(staging) = staged.as_mut() {
+                if let Some((cut, told, spending)) = staging.take(&sent, at).expect("part") {
+                    staged = None;
+                    let cut_at = cut.at;
+                    let restored = log_d.restoring_as(Some(&(take_c.clone(), 3)), || {
+                        follower_d.restore(cut, told.as_ref(), spending)
+                    });
+                    assert_eq!(restored, Ok(true));
+                    assert_eq!(cut_at, log_c.head());
+                }
+            } else {
+                follower_d.apply(&sent, at).expect("applies batch");
+            }
+        }
+        assert!(
+            !log_d.holds_of(diverged_place, Some(&take_a)),
+            "{name}: must not accept take A's diverged cursor at {diverged_place:?}"
+        );
+        assert!(
+            saw_resync,
+            "{name}: quiet historical term must trigger resync"
+        );
+        assert_eq!(
+            row_keys(&objects_d, &store_d),
+            vec!["http://shared-1:8000", "http://shared-2:8000"]
+        );
+    }
+
+    // Converse: a standby already synced to take B at (2, 4) still resumes incrementally on C.
+    let mut synced_b = joined_with(
+        &source_c,
+        "synced-b",
+        3,
+        diverged_place,
+        Some(&take_b),
+        0,
+        at,
+    );
+    assert!(matches!(synced_b.restore, Restore::No));
+    let delta = batch(synced_b.look(at));
+    assert!(!delta.resync_required);
+    assert_eq!(delta.term, 3);
 }
 
 #[test]

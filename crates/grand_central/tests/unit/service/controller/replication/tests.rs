@@ -1169,28 +1169,43 @@ fn a_batch_stops_at_its_bound_to_the_byte_and_holds_its_first_event_whatever_it_
     let read = leader.log.read(START, Log::BATCH, &mut entries);
     assert!(read.is_ok());
     let first = entries.first().expect("the take's event").at;
-    let (head, log) = (leader.log.head(), &leader.log);
-    let (all, last) =
-        fitting(first, head.seq, &entries, usize::MAX, None, None, log).expect("no copies");
+    let (head, restarts) = leader.log.head_and_restarts();
+    let writer = leader.log.writer(restarts, first.term, None).expect("held");
+    let (all, last) = fitting(
+        first,
+        head.seq,
+        &entries,
+        usize::MAX,
+        None,
+        None,
+        writer.as_ref(),
+    )
+    .expect("no copies");
     assert_eq!((all.len(), last), (5, head));
     let weighs = |count: usize| {
         proto::ReplicationBatch {
             first_seq: first.seq,
             term: first.term,
-            events: all.iter().take(count).cloned().collect(),
-            resync_required: false,
-            snapshot: None,
+            events: all[..count].to_vec(),
             head_seq: head.seq,
-            // The widest take a frame states.
             acquired_at_micros: u64::MAX,
             acquired_by: String::new(),
             acquired_term: u64::MAX,
+            ..proto::ReplicationBatch::default()
         }
         .encoded_len()
     };
     for count in 2..=5 {
-        let (fits, last) =
-            fitting(first, head.seq, &entries, weighs(count), None, None, log).expect("no copies");
+        let (fits, last) = fitting(
+            first,
+            head.seq,
+            &entries,
+            weighs(count),
+            None,
+            None,
+            writer.as_ref(),
+        )
+        .expect("no copies");
         assert_eq!(fits.len(), count);
         assert_eq!(last.seq, first.seq + count as u64 - 1);
         let (short, _) = fitting(
@@ -1200,12 +1215,13 @@ fn a_batch_stops_at_its_bound_to_the_byte_and_holds_its_first_event_whatever_it_
             weighs(count) - 1,
             None,
             None,
-            log,
+            writer.as_ref(),
         )
         .expect("no copies");
         assert_eq!(short.len(), count - 1, "one byte under {count} events");
     }
-    let (alone, last) = fitting(first, head.seq, &entries, 0, None, None, log).expect("no copies");
+    let (alone, last) =
+        fitting(first, head.seq, &entries, 0, None, None, writer.as_ref()).expect("no copies");
     assert_eq!((alone.len(), last), (1, first));
 }
 

@@ -1,6 +1,8 @@
+#[cfg(feature = "follower")]
 use smg_worker::registry::WorkerRegistry;
 
 use super::*;
+#[cfg(feature = "follower")]
 use crate::{
     service::{controller::workers::worker_wire, elector::Take, watcher::Watcher},
     worker_host::Objects,
@@ -137,6 +139,7 @@ async fn a_watch_is_served_by_the_leader_once_its_store_stands_in_the_term() {
 }
 
 /// Whether `service` says that the watcher is caught up, and what it tells within a moment.
+#[cfg(feature = "follower")]
 async fn opened(
     service: &Service,
     asked: proto::WatchWorkersRequest,
@@ -156,6 +159,7 @@ async fn opened(
 }
 
 /// A leader of term 1 from the log's start, as `holder`, over the one worker at `url`.
+#[cfg(feature = "follower")]
 async fn led_as(holder: &str, url: &str) -> (Elector, watch::Sender<ElectionObservation>, Service) {
     let (mut elector, standing, service) = service_alone(&[Scope::Gateway, Scope::Control]);
     elector.lead_at(Instant::now());
@@ -181,6 +185,7 @@ async fn led_as(holder: &str, url: &str) -> (Elector, watch::Sender<ElectionObse
     (elector, standing, service)
 }
 
+#[cfg(feature = "follower")]
 #[tokio::test]
 async fn a_gateway_starts_again_at_another_take_of_its_term_and_not_at_its_own() {
     use crate::service::proto::worker_event::Event;
@@ -211,6 +216,7 @@ async fn a_gateway_starts_again_at_another_take_of_its_term_and_not_at_its_own()
     );
 }
 
+#[cfg(feature = "follower")]
 #[tokio::test]
 async fn a_quiet_gateway_goes_on_at_a_leader_that_joined_late_and_does_not_know_its_take() {
     use crate::service::proto::replication_event::Event as Sent;

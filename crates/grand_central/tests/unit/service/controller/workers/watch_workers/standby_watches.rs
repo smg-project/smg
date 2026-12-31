@@ -796,7 +796,7 @@ async fn a_watch_ahead_of_its_standby_under_another_take_of_the_term_starts_agai
 }
 
 #[tokio::test]
-async fn a_page_told_behind_a_restore_states_no_take_of_the_restored_history() {
+async fn a_restore_between_snapshot_pages_tells_the_watch_to_start_again() {
     use crate::service::elector::Take;
 
     let of = |holder: &str| Take {
@@ -810,21 +810,37 @@ async fn a_page_told_behind_a_restore_states_no_take_of_the_restored_history() {
         leader.register_wide(0);
         leader.register_wide(1);
     }
-    let standby = standby();
-    standby.follows(&mine);
     let term = mine.head().term;
-    standby.feed.log.note_take(term, None, true, ours);
-    let mut stream = standby.watch(Start::Snapshot, &[]);
-    assert_eq!(next(&mut stream).await.acquired_by, "leader-a");
+    for restore_take in [other, ours.clone()] {
+        let standby = standby();
+        standby.follows(&mine);
+        standby.feed.log.note_take(term, None, true, ours.clone());
+        let mut stream = standby.watch(Start::Snapshot, &[]);
+        let first = next(&mut stream).await;
+        assert!(
+            matches!(first.event, Some(Event::Snapshot(ref page)) if !page.last),
+            "{first:?}"
+        );
+        assert_eq!(first.acquired_by, "leader-a");
 
-    let cut = theirs.objects.checkpoint(&theirs.store);
-    let restored = standby.feed.log.restoring_as(Some(&(other, term)), || {
-        standby.follower.restore(cut, None, Default::default())
-    });
-    assert!(matches!(restored, Ok(true)), "{restored:?}");
-    let page = next(&mut stream).await;
-    assert!(matches!(page.event, Some(Event::Snapshot(_))), "{page:?}");
-    assert_eq!(page.acquired_by, "", "rows of the former history");
+        let cut = theirs.objects.checkpoint(&theirs.store);
+        let restored = standby
+            .feed
+            .log
+            .restoring_as(Some(&(restore_take, term)), || {
+                standby.follower.restore(cut, None, Default::default())
+            });
+        assert!(matches!(restored, Ok(true)), "{restored:?}");
+        let word = next(&mut stream).await;
+        assert!(
+            matches!(word.event, Some(Event::SnapshotRequired(_))),
+            "restore between snapshot pages must end with SnapshotRequired, got {word:?}"
+        );
+        assert_eq!(
+            (word.acquired_at_micros, word.acquired_by.as_str()),
+            (0, "")
+        );
+    }
 }
 
 #[tokio::test]

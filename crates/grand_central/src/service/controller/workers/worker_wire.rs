@@ -15,8 +15,9 @@ use crate::{
         DemandFacts,
     },
     service::{
+        elector::Take,
         proto::{self, worker_event::Event},
-        replication::{Entry, Event as Written, Log},
+        replication::{Entry, Event as Written},
     },
     store::{
         membership::blank, EncodeHandoff, EncodeOffer, HealthPolicy, HttpVersion, MembershipChange,
@@ -322,10 +323,10 @@ pub(crate) fn rank_row(event: Event) -> Option<proto::RankRow> {
     Some(proto::RankRow { made: Some(made) })
 }
 
-/// States the take that wrote `told`, where `log` knows it ([`Log::writer`]).
-pub(crate) fn sign(told: &mut proto::WorkerEvent, log: &Log, restarts: Option<u64>) {
-    if let Some(take) = log.writer(restarts, told.term) {
-        (told.acquired_at_micros, told.acquired_by) = (take.stamp, take.holder);
+/// States the take that wrote `told`, where known.
+pub(crate) fn stamp(told: &mut proto::WorkerEvent, take: Option<&Take>) {
+    if let Some(take) = take {
+        (told.acquired_at_micros, told.acquired_by) = (take.stamp, take.holder.clone());
     }
 }
 

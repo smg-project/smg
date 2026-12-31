@@ -650,3 +650,79 @@ fn a_registration_states_its_bootstrap_port_and_a_change_of_it_is_made_in_place(
         .expect("registered");
     assert_eq!(row_of(&told).pairing, None);
 }
+
+#[test]
+fn a_membership_reply_after_a_same_term_restore_refuses_to_name_the_replacement_leader() {
+    use crate::service::elector::Take;
+
+    let (_, door_a) = door();
+    let take_a = Take {
+        holder: "leader-a@10.0.0.1:30100".to_owned(),
+        stamp: 11,
+    };
+    let take_b = Take {
+        holder: "leader-b@10.0.0.2:30100".to_owned(),
+        stamp: 22,
+    };
+    door_a.log.note_take(TERM, None, false, take_a.clone());
+
+    let normal = door_a
+        .register(
+            &operator(),
+            under(TERM),
+            &ask(spec("grpc://10.0.0.9:8000"), Mode::Add),
+        )
+        .expect("registered");
+    assert_eq!(
+        (normal.acquired_at_micros, normal.acquired_by.as_str()),
+        (take_a.stamp, take_a.holder.as_str())
+    );
+
+    let by = operator();
+    let request = ask(spec(URL), Mode::Add);
+    let result = door_a.call("RegisterWorker", &by, under(TERM), |term| {
+        let told = door_a.upsert(&by, &Registrant::Control, term, &request)?;
+        assert!(door_a.log.retire_lead(TERM, || true), "retired old lead");
+        door_a
+            .log
+            .restoring_as(Some(&(take_b.clone(), TERM)), || {
+                door_a.log.restart(Position {
+                    seq: told.seq,
+                    term: TERM,
+                })
+            })
+            .expect("restored under replacement take");
+        Ok(told)
+    });
+    let told = result.expect("original write still answers");
+    assert_eq!(
+        (told.acquired_at_micros, told.acquired_by.as_str()),
+        (take_a.stamp, take_a.holder.as_str()),
+        "reply must carry the take that wrote the event, not the replacement leader"
+    );
+
+    // An unchanged read whose turn wrote nothing refuses to answer across a same-term restore.
+    let (_, door_b) = door();
+    door_b.log.note_take(TERM, None, false, take_a.clone());
+    door_b
+        .register(&operator(), under(TERM), &ask(spec(URL), Mode::Add))
+        .expect("seeded");
+    let unchanged_req = ask(spec(URL), Mode::Upsert);
+    let refused = door_b
+        .call("RegisterWorker", &by, under(TERM), |term| {
+            let told = door_b.upsert(&by, &Registrant::Control, term, &unchanged_req)?;
+            assert!(door_b.log.retire_lead(TERM, || true), "retired old lead");
+            door_b
+                .log
+                .restoring_as(Some(&(take_b.clone(), TERM)), || {
+                    door_b.log.restart(Position {
+                        seq: told.seq,
+                        term: TERM,
+                    })
+                })
+                .expect("restored under replacement take");
+            Ok(told)
+        })
+        .expect_err("no-write reply across a same-term restore must be refused");
+    assert_eq!(refused.code(), Code::Unavailable);
+}

@@ -268,9 +268,10 @@ impl<G: Generation> Watcher<G> {
         let taken = self.taken(told, now);
         if taken.is_err() {
             self.stands = Stands::LetGo;
+        } else {
+            self.writer.0 = told.acquired_at_micros;
+            self.writer.1.clone_from(&told.acquired_by);
         }
-        self.writer.0 = told.acquired_at_micros;
-        self.writer.1.clone_from(&told.acquired_by);
         taken
     }
 

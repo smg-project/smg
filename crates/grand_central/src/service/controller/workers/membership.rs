@@ -306,12 +306,16 @@ impl MembershipCalls {
         leading: impl FnOnce() -> Result<u64, Status>,
         write: impl FnOnce(u64) -> Result<proto::WorkerEvent, Status>,
     ) -> Result<proto::WorkerEvent, Status> {
-        let mut answer = self.in_turn(|| leading().and_then(write));
+        let answer: Result<_, Status> = self.in_turn(|| {
+            let restarts = self.log.head_and_restarts().1;
+            let mut told = leading().and_then(write)?;
+            let take = self.log.writer(restarts, told.term, Some(told.seq));
+            let take = take.ok_or_else(|| Status::unavailable(LEADS_NO_TERM))?;
+            worker_wire::stamp(&mut told, take.as_ref());
+            Ok(told)
+        });
         if let Err(refusal) = &answer {
             audit_refusal(call, by, refusal.code(), refusal.message(), None);
-        }
-        if let Ok(told) = &mut answer {
-            worker_wire::sign(told, &self.log, None);
         }
         answer
     }

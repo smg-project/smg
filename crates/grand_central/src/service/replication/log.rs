@@ -254,6 +254,8 @@ struct Ring {
     /// The thread in the membership door's turn, and whether the lease refused it a write there.
     #[cfg(feature = "controller")]
     writer: Option<(ThreadId, bool)>,
+    #[cfg(feature = "controller")]
+    wrote: Option<(Position, Option<Take>)>,
     leads: bool,
     alone: bool,
     /// The highest number taken under no term; later ones are past it ([`Ring::fresh`]) even after
@@ -373,6 +375,8 @@ impl Log {
                 fence: None,
                 #[cfg(feature = "controller")]
                 writer: None,
+                #[cfg(feature = "controller")]
+                wrote: None,
                 leads: false,
                 alone: false,
                 unnamed: 0,
@@ -492,7 +496,8 @@ impl Log {
 
     #[cfg(feature = "controller")]
     pub(crate) fn start_turn(&self) {
-        self.ring.lock().writer = Some((thread::current().id(), false));
+        let mut ring = self.ring.lock();
+        (ring.writer, ring.wrote) = (Some((thread::current().id(), false)), None);
     }
 
     #[cfg(feature = "controller")]
@@ -658,6 +663,7 @@ impl Log {
                     at,
                     event: event.clone(),
                 });
+                ring.wrote = Some((at, ring.watched.take_for(at.term).cloned()));
             }
         }
         self.append(&mut ring, at, event);
@@ -878,12 +884,16 @@ impl Log {
         }
     }
 
-    /// The take that wrote the events of `term`, as far as the log knows it; `None` too where the
-    /// log restarted since `restarts`.
-    pub(crate) fn writer(&self, restarts: Option<u64>, term: u64) -> Option<Take> {
+    /// The take that wrote `term`, or `None` if restarted since `at` or evicted.
+    pub(crate) fn writer(&self, at: u64, term: u64, seq: Option<u64>) -> Option<Option<Take>> {
         let ring = self.ring.lock();
-        let stands = restarts.is_none_or(|restarts| restarts == ring.restarts);
-        ring.watched.take_for(term).filter(|_| stands).cloned()
+        if at == ring.restarts && (term == 0 || term >= ring.watched.floor.term) {
+            return Some(ring.watched.take_for(term).cloned());
+        }
+        let place = Position { seq: seq?, term };
+        ring.wrote
+            .as_ref()
+            .map(|(w, t)| (*w == place).then(|| t.clone()).flatten())
     }
 
     pub(crate) fn retire_lead(&self, term: u64, closed: impl FnOnce() -> bool) -> bool {

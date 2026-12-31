@@ -472,6 +472,61 @@ fn a_cut_snapshot_starts_again_and_a_refused_row_loses_the_place() {
 }
 
 #[test]
+fn a_watch_error_clears_the_kept_writer_and_resets_resume_to_a_fresh_snapshot() {
+    let told = Told::new();
+    told.store.upsert(facts("grpc://10.0.0.1:8000", 1));
+    told.store.upsert(facts("grpc://10.0.0.2:8000", 1));
+    let now = Instant::now();
+    let mut watcher = over(Arc::new(MemoryStore::new()));
+
+    // A stream dropped after an intermediate signed page must resume from a fresh snapshot.
+    let mut first_page = told.pages(1).remove(0);
+    first_page.acquired_at_micros = 11;
+    first_page.acquired_by = "leader-a".to_owned();
+    assert_eq!(watcher.take(&first_page, now), Ok(()));
+    let dropped = watcher.request();
+    assert_eq!(
+        (
+            dropped.resume_seq,
+            dropped.resume_term,
+            dropped.resume_acquired_at_micros,
+            dropped.resume_acquired_by.as_str(),
+        ),
+        (0, 0, 0, "")
+    );
+
+    // Completing a signed snapshot keeps the writer; a subsequent error clears it immediately.
+    let mut whole = told.pages(8).remove(0);
+    whole.acquired_at_micros = 11;
+    whole.acquired_by = "leader-a".to_owned();
+    assert_eq!(watcher.take(&whole, now), Ok(()));
+    let resumed = watcher.request();
+    assert_eq!(
+        (
+            resumed.resume_seq,
+            resumed.resume_term,
+            resumed.resume_acquired_at_micros,
+            resumed.resume_acquired_by.as_str(),
+        ),
+        (told.seq, TERM, 11, "leader-a")
+    );
+    let mut bad_order = whole.clone();
+    bad_order.acquired_at_micros = 22;
+    bad_order.acquired_by = "leader-b".to_owned();
+    assert_eq!(watcher.take(&bad_order, now), Err(WatchPositionLost::Order));
+    let reset = watcher.request();
+    assert_eq!(
+        (
+            reset.resume_seq,
+            reset.resume_term,
+            reset.resume_acquired_at_micros,
+            reset.resume_acquired_by.as_str(),
+        ),
+        (0, 0, 0, "")
+    );
+}
+
+#[test]
 fn a_stream_that_lost_the_place_tells_nothing_more() {
     let told = Told::new();
     for n in 1..=3 {
