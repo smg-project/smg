@@ -2921,7 +2921,7 @@ pub(crate) mod testing {
 
     use smg_worker::connection::http_client::WorkerHttpClientCache;
 
-    use super::{AppContext, BackendConnector, WorkflowEnginesSlot};
+    use super::{AppContext, AppContextBuilder, BackendConnector, WorkflowEnginesSlot};
     use crate::{
         admin::worker_service::WorkerService,
         config::RouterConfig,
@@ -2929,13 +2929,68 @@ pub(crate) mod testing {
         observability::inflight_tracker::InFlightRequestTracker,
         policies::PolicyRegistry,
         routers::{
-            common::{openai_bridge, realtime::RealtimeRegistry, snapshot::WorkerRegistry},
+            common::{
+                openai_bridge,
+                placement::hold::placing_by,
+                realtime::RealtimeRegistry,
+                snapshot::{WorkerMonitor, WorkerRegistry},
+            },
             grpc::multimodal::MultimodalConfigRegistry,
         },
         server::http_client,
     };
 
+    /// A context whose engine places by the document of `router_config`.
     pub(crate) fn app_context_for_tests(
+        router_config: RouterConfig,
+        worker_registry: Arc<WorkerRegistry>,
+    ) -> Arc<AppContext> {
+        let policies = placing_by(&router_config, &worker_registry)
+            .with_pd_pairing_mode(router_config.pd_pairing_mode);
+        app_context_placed_by(policies, router_config, worker_registry)
+    }
+
+    /// For a test that sets its own engine: a registry keeps its first one.
+    pub(crate) fn app_context_without_engine(
+        router_config: RouterConfig,
+        worker_registry: Arc<WorkerRegistry>,
+    ) -> Arc<AppContext> {
+        let policies = PolicyRegistry::for_engine(
+            router_config.policy.clone(),
+            router_config.routing_key_override.clone(),
+        )
+        .with_pd_pairing_mode(router_config.pd_pairing_mode);
+        app_context_placed_by(policies, router_config, worker_registry)
+    }
+
+    /// A context with the engine started as the gateway starts it, so that a worker's label gives
+    /// its model a policy.
+    pub(crate) fn started_app_context(mut router_config: RouterConfig) -> AppContext {
+        router_config.grand_central = true;
+        let policies = PolicyRegistry::of_config(&router_config);
+        let workers = Arc::new(WorkerRegistry::new());
+        let context = app_context_placed_by(policies, router_config, Arc::clone(&workers));
+        let policies = &context.policy_registry;
+        let monitor =
+            WorkerMonitor::new(Arc::clone(&workers), Arc::clone(policies), 1, false, true);
+        AppContextBuilder::start_engine_by_hand(
+            &context.router_config,
+            None,
+            policies,
+            &workers,
+            &monitor,
+        )
+        .expect("the settings' own spec");
+        AppContext::clone(&context)
+    }
+
+    pub(crate) fn classic_app_context(router_config: RouterConfig) -> Arc<AppContext> {
+        let policies = PolicyRegistry::new(router_config.policy.clone());
+        app_context_placed_by(policies, router_config, Arc::new(WorkerRegistry::new()))
+    }
+
+    pub(crate) fn app_context_placed_by(
+        policies: PolicyRegistry,
         router_config: RouterConfig,
         worker_registry: Arc<WorkerRegistry>,
     ) -> Arc<AppContext> {
@@ -2957,13 +3012,7 @@ pub(crate) mod testing {
             _spec_file_watch: None,
             engine_connector: BackendConnector::shared(),
             prefill_admission: None,
-            policy_registry: Arc::new(
-                PolicyRegistry::with_override(
-                    router_config.policy.clone(),
-                    router_config.routing_key_override.clone(),
-                )
-                .with_pd_pairing_mode(router_config.pd_pairing_mode),
-            ),
+            policy_registry: Arc::new(policies),
             gateway: None,
             response_storage: Arc::new(smg_data_connector::MemoryResponseStorage::new()),
             conversation_storage: Arc::new(smg_data_connector::MemoryConversationStorage::new()),
@@ -3036,13 +3085,14 @@ pub(crate) mod testing {
                 ..HealthCheckConfig::default()
             })
             .build_unchecked();
+        let workers = Arc::new(WorkerRegistry::new());
         let context = Arc::new(
             AppContext::builder()
                 .router_config(config.clone())
                 .client(http_client())
                 .tokenizer_registry(Arc::new(TokenizerRegistry::new()))
-                .worker_registry(Arc::new(WorkerRegistry::new()))
-                .policy_registry(Arc::new(PolicyRegistry::new(config.policy.clone())))
+                .policy_registry(Arc::new(placing_by(&config, &workers)))
+                .worker_registry(workers)
                 .response_storage(Arc::new(MemoryResponseStorage::new()))
                 .conversation_storage(Arc::new(MemoryConversationStorage::new()))
                 .conversation_item_storage(Arc::new(MemoryConversationItemStorage::new()))

@@ -9,7 +9,7 @@ use smg_grand_central::document::{AppliedSpec, PolicySpec};
 
 use super::*;
 use crate::{
-    app_context::testing::app_context_for_tests,
+    app_context::testing::app_context_without_engine,
     config::types::{PolicyConfig, RouterConfig},
     routers::{
         common::{
@@ -102,7 +102,7 @@ async fn routed(binding: serde_json::Value, profile: Option<&str>) -> (Response,
         policy: PolicyConfig::RoundRobin,
         ..RouterConfig::default()
     };
-    let app = app_context_for_tests(config, Arc::new(http_registry(&[url.as_str()])));
+    let app = app_context_without_engine(config, Arc::new(http_registry(&[url.as_str()])));
     engine_on(&app.policy_registry, bound_by(binding));
     let router = Router::new(&app).await.expect("the router");
     let mut headers = HeaderMap::new();

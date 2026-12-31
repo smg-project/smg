@@ -34,7 +34,9 @@ use crate::{
     routers::{
         common::{
             pair_index::PdWire,
-            placement::{select_pair, select_single, PlacementInputs, Stated},
+            placement::{
+                select_pair, select_single, tests::engine_registry, PlacementInputs, Stated,
+            },
             snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
         gateway::Gateway,
@@ -179,7 +181,7 @@ fn assert_branch_metric(rendered: &str, branch: &str, count: usize) {
 }
 
 #[tokio::test]
-async fn flush_cache_clears_approximate_tree_and_keeps_failed_worker() {
+async fn classic_flush_cache_clears_approximate_tree_and_keeps_failed_worker() {
     let ok_url = spawn_flush_stub(StatusCode::OK).await;
     let fail_url = spawn_flush_stub(StatusCode::INTERNAL_SERVER_ERROR).await;
 
@@ -326,7 +328,7 @@ async fn flush_cache_clears_approximate_tree_and_keeps_failed_worker() {
 }
 
 #[tokio::test]
-async fn flush_cache_clears_pd_multi_model_and_hash_policies() {
+async fn classic_flush_cache_clears_pd_multi_model_and_hash_policies() {
     let ok_url = spawn_flush_stub(StatusCode::OK).await;
     let fail_url = spawn_flush_stub(StatusCode::INTERNAL_SERVER_ERROR).await;
 
@@ -535,7 +537,7 @@ async fn flush_cache_cleanup_join_error_returns_500_preserving_worker_outcomes()
 }
 
 #[tokio::test]
-async fn flush_cache_clears_optimistic_predictions_behind_populated_kv_index() {
+async fn classic_flush_cache_clears_optimistic_predictions_behind_populated_kv_index() {
     let ok_url = spawn_flush_stub(StatusCode::OK).await;
     let fail_url = spawn_flush_stub(StatusCode::INTERNAL_SERVER_ERROR).await;
 
@@ -632,7 +634,7 @@ async fn flush_cache_clears_optimistic_predictions_behind_populated_kv_index() {
 }
 
 #[tokio::test]
-async fn flush_cache_redacts_worker_urls_while_clearing_raw_cache_keys() {
+async fn flush_cache_redacts_worker_urls() {
     let ok_base = spawn_flush_stub(StatusCode::OK).await;
     let fail_base = spawn_flush_stub(StatusCode::INTERNAL_SERVER_ERROR).await;
     let ok_addr = ok_base.strip_prefix("http://").unwrap();
@@ -640,48 +642,11 @@ async fn flush_cache_redacts_worker_urls_while_clearing_raw_cache_keys() {
     let ok_url = format!("http://user:oksecret@{ok_addr}?token=qok");
     let fail_url = format!("http://admin:failsecret@{fail_addr}?token=qfail");
 
-    let policy_config = PolicyConfig::CacheAware {
-        cache_threshold: 0.3,
-        balance_abs_threshold: 32,
-        balance_rel_threshold: 1.1,
-        eviction_interval_secs: 0,
-        max_tree_size: 10_000,
-        block_size: 16,
-        balance_token_usage_threshold: 1.0,
-        overload_token_usage_threshold: 1.0,
-        overlap_decay: 0.0,
-        selection_temperature: 0.0,
-        cache_index: CacheIndexKind::Tree,
-        cache_ttl_secs: Some(300),
-        cache_boundaries: Vec::new(),
-        selection_policy: None,
-        selection_accounting_ttl_ms: 0,
-        balance_prefix_margin_tokens: 0,
-        balance_uncached_credit: false,
-    };
-    let policy_registry = Arc::new(PolicyRegistry::new(policy_config));
-    let context = context_with_policy(Arc::clone(&policy_registry));
+    let context = context_with_policy(Arc::new(engine_registry()));
     let ok_worker = http_worker(&ok_url, "llama", WorkerType::Regular);
     let fail_worker = http_worker(&fail_url, "llama", WorkerType::Regular);
-    context
-        .worker_registry
-        .register(Arc::clone(&ok_worker))
-        .unwrap();
-    context
-        .worker_registry
-        .register(Arc::clone(&fail_worker))
-        .unwrap();
-
-    let policy = policy_registry.get_default_policy();
-    let tokens_ok: Vec<u32> = (0..32).collect();
-    let ok_only = [Arc::clone(&ok_worker)];
-    policy.select_worker(
-        &ok_only,
-        &SelectWorkerInfo {
-            tokens: Some(&tokens_ok),
-            ..Default::default()
-        },
-    );
+    context.worker_registry.register(ok_worker).unwrap();
+    context.worker_registry.register(fail_worker).unwrap();
 
     let response = app_of(context)
         .oneshot(
@@ -711,8 +676,36 @@ async fn flush_cache_redacts_worker_urls_while_clearing_raw_cache_keys() {
         body["failed"][0]["worker"],
         serde_json::json!(format!("http://***@{fail_addr}"))
     );
+}
 
-    // Raw worker URL was still used to clear the approximate tree.
+#[tokio::test]
+async fn classic_flush_cache_clears_the_tree_of_a_worker_whose_url_holds_a_secret() {
+    let ok_base = spawn_flush_stub(StatusCode::OK).await;
+    let ok_addr = ok_base.strip_prefix("http://").unwrap();
+    let ok_url = format!("http://user:oksecret@{ok_addr}?token=qok");
+
+    let policy = gc_cache_aware_policy(CacheIndexKind::Tree, 16, Vec::new(), 0);
+    let policy_registry = Arc::new(PolicyRegistry::new(policy));
+    let context = context_with_policy(Arc::clone(&policy_registry));
+    let ok_worker = http_worker(&ok_url, "llama", WorkerType::Regular);
+    context
+        .worker_registry
+        .register(Arc::clone(&ok_worker))
+        .unwrap();
+
+    let policy = policy_registry.get_default_policy();
+    let tokens_ok: Vec<u32> = (0..32).collect();
+    let ok_only = [Arc::clone(&ok_worker)];
+    policy.select_worker(
+        &ok_only,
+        &SelectWorkerInfo {
+            tokens: Some(&tokens_ok),
+            ..Default::default()
+        },
+    );
+
+    assert_eq!(post_flush_cache(app_of(context)).await, StatusCode::OK);
+
     let (after_rendered, after_outcome) = select_observing(
         &policy,
         &ok_only,
@@ -824,7 +817,7 @@ async fn flush_cache_500_redacts_worker_urls_and_matches_206_shape() {
 
 #[tokio::test]
 async fn flush_cache_redacts_digit_host_worker_removed_during_fan_out() {
-    let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    let policy_registry = Arc::new(engine_registry());
     let context = context_with_policy(policy_registry);
     let digit_host_url = "http://pebble@2130706433";
     let (removed_tx, removed_rx) = watch::channel(false);
@@ -1997,7 +1990,7 @@ mod remote_controller_flush {
             },
             ..RouterConfig::default()
         };
-        let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        let policy_registry = Arc::new(engine_registry());
         let worker_registry = Arc::new(WorkerRegistry::new());
         let settings = WorkerFollowerSettings::of(addr.to_owned(), None, "gateway".to_owned());
         let objects = Arc::new(Objects::new(Arc::clone(&worker_registry)));

@@ -6,7 +6,12 @@ use serde_json::json;
 use smg_worker::test_support::worker_with_model_aliases;
 
 use super::{tests::spawn_recording_stub, *};
-use crate::{app_context::testing::create_test_app_context, tenant::TenantKey};
+use crate::{
+    app_context::testing::{app_context_placed_by, create_test_app_context},
+    config::RouterConfig,
+    routers::common::{placement::tests::placing, snapshot::WorkerRegistry},
+    tenant::TenantKey,
+};
 
 const ALIAS: &str = "http-live-target/kimi-k2";
 const K3: &str = "http-live-target/kimi-k3";
@@ -35,7 +40,11 @@ async fn send(
 type Recorded = Arc<std::sync::Mutex<Vec<(String, Value)>>>;
 
 async fn http_workers(live: &str, alias: &str) -> (Router, PDRouter, Vec<Recorded>) {
-    let app = create_test_app_context();
+    let app = app_context_placed_by(
+        placing("round_robin"),
+        RouterConfig::default(),
+        Arc::new(WorkerRegistry::new()),
+    );
     let mut recorded = Vec::new();
     for role in [WorkerType::Regular, WorkerType::Prefill, WorkerType::Decode] {
         let (url, log) = spawn_recording_stub(r#"{"object":"chat.completion"}"#).await;
