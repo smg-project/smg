@@ -17,6 +17,7 @@ pub const LABEL: &str = "sglang_media_identity";
 /// The contract's version; an identity of another is declined.
 pub const VERSION: u32 = 1;
 const MAX_IDENTITY_BYTES: usize = 4 * 1024 * 1024;
+const SHA256_LEN: usize = 32;
 
 impl Batch for MultimodalInputs {
     fn hashed(&self) -> bool {
@@ -65,12 +66,20 @@ pub fn has_media_refs(req: &GenerateRequest) -> bool {
 
 /// Ignores side-specific routing/sampling fields; length prefixes avoid ambiguity.
 pub fn request_digest(req: &GenerateRequest) -> Vec<u8> {
+    request_digest_bytes(req).to_vec()
+}
+
+#[cfg(test)]
+thread_local! {
+    static DIGEST_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn request_digest_bytes(req: &GenerateRequest) -> [u8; SHA256_LEN] {
+    #[cfg(test)]
+    DIGEST_CALLS.with(|count| count.set(count.get() + 1));
     let mut hash = Sha256::new();
-    fn field(hash: &mut Sha256, bytes: &[u8]) {
-        hash.update((bytes.len() as u64).to_le_bytes());
-        hash.update(bytes);
-    }
-    field(&mut hash, req.request_id.as_bytes());
+    hash.update((req.request_id.len() as u64).to_le_bytes());
+    hash.update(req.request_id.as_bytes());
     if let Some(tokens) = &req.tokenized {
         tokenized_field(&mut hash, tokens);
     }
@@ -79,9 +88,9 @@ pub fn request_digest(req: &GenerateRequest) -> Vec<u8> {
         message_field(&mut hash, mm.as_ref());
     }
     if let Some(pd) = &req.disaggregated_params {
-        field(&mut hash, &pd.encode_to_vec());
+        message_field(&mut hash, pd);
     }
-    hash.finalize().to_vec()
+    hash.finalize().into()
 }
 
 /// The bytes must be prost's encoding: the text field, then the ids.
@@ -116,10 +125,7 @@ fn tokenized_field(hash: &mut Sha256, tokens: &TokenizedInput) {
 fn message_field(hash: &mut Sha256, message: &impl Message) {
     let len = message.encoded_len();
     hash.update((len as u64).to_le_bytes());
-    if len < 64 * 1024 {
-        let mut encoded = Vec::with_capacity(len);
-        message.encode_raw(&mut encoded);
-        hash.update(encoded);
+    if len == 0 {
         return;
     }
     let mut output = DigestBuffer {
@@ -217,7 +223,7 @@ pub fn validate(identity: &MediaIdentity, req: &GenerateRequest, key: &str) -> b
     if key.is_empty()
         || identity.version != VERSION
         || identity.processor_key != key
-        || identity.request_digest != request_digest(req)
+        || identity.request_digest.len() != SHA256_LEN
         || !reusable_request(req)
         || identity.input_ids.is_empty()
         || identity.encoded_len() > MAX_IDENTITY_BYTES
@@ -283,11 +289,13 @@ pub fn validate(identity: &MediaIdentity, req: &GenerateRequest, key: &str) -> b
             .iter()
             .try_fold(width, |n: usize, &d| n.checked_mul(d as usize))
             == Some(t.data.len())
-    })
+    }) && identity.request_digest.as_slice() == request_digest_bytes(req)
 }
 
 #[cfg(test)]
 mod tests {
+    mod guards_and_stack_digest;
+
     use super::*;
     use crate::{
         media_identity::identity,
