@@ -1002,7 +1002,7 @@ mod tests {
 
     #[test]
     fn the_first_http_workers_are_the_same_in_any_order_and_ranks_are_one_worker() {
-        let worker = |url: &str| BasicWorkerBuilder::new(url);
+        let worker = |url: &str| BasicWorkerBuilder::new(url).status(WorkerStatus::Ready);
         let rank = |rank| worker("http://a:8000").dp_config(rank, 2).build();
         let mut workers: Vec<Arc<dyn Worker>> = vec![
             Arc::new(rank(0)),
