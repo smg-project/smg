@@ -5,7 +5,7 @@
 )]
 
 use std::{
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     net::{SocketAddr, TcpStream},
     process::{Child, Command, ExitStatus, Stdio},
     sync::{Arc, Mutex, PoisonError},
@@ -262,20 +262,140 @@ fn check_attempt(
     Ok(false)
 }
 
-pub fn http_get_sync(port: u16, path: &str) -> Option<String> {
+#[derive(Debug, PartialEq, Eq)]
+pub enum HttpProbe {
+    Whole(String),
+    RefusedOrReset,
+    Incomplete(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PortOwner {
+    Ours(String),
+    NotOurs,
+    Unknown(String),
+}
+
+/// Reads an HTTP response to EOF (up to `max_bytes`) within one overall `limit`.
+pub fn http_get_whole_sync(port: u16, path: &str, limit: Duration, max_bytes: usize) -> HttpProbe {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(100)).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
+    let end = Instant::now() + limit;
+    let mut stream = match TcpStream::connect_timeout(&addr, limit) {
+        Ok(s) => s,
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::ConnectionRefused
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+            ) =>
+        {
+            return HttpProbe::RefusedOrReset;
+        }
+        Err(e) => return HttpProbe::Incomplete(format!("connect: {e}")),
+    };
+    let rem = end.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return HttpProbe::Incomplete("timed out after connect".into());
+    }
+    let _ = stream.set_write_timeout(Some(rem));
     let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
-    stream.write_all(req.as_bytes()).ok()?;
-    let mut buf = [0u8; 512];
-    let n = stream.read(&mut buf).ok()?;
-    Some(String::from_utf8_lossy(&buf[..n]).into_owned())
+    if let Err(e) = stream.write_all(req.as_bytes()) {
+        return if matches!(
+            e.kind(),
+            ErrorKind::ConnectionReset | ErrorKind::BrokenPipe | ErrorKind::ConnectionAborted
+        ) {
+            HttpProbe::RefusedOrReset
+        } else {
+            HttpProbe::Incomplete(format!("write: {e}"))
+        };
+    }
+    let mut body = Vec::new();
+    let mut chunk = [0u8; 512];
+    loop {
+        let rem = end.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return HttpProbe::Incomplete(format!(
+                "timed out before EOF after {} byte(s)",
+                body.len()
+            ));
+        }
+        let _ = stream.set_read_timeout(Some(rem));
+        match stream.read(&mut chunk) {
+            Ok(0) => return HttpProbe::Whole(String::from_utf8_lossy(&body).into_owned()),
+            Ok(n) => {
+                if body.len() + n > max_bytes {
+                    return HttpProbe::Incomplete(format!(
+                        "response exceeded {max_bytes} bytes without EOF"
+                    ));
+                }
+                body.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+                ) =>
+            {
+                return HttpProbe::RefusedOrReset;
+            }
+            Err(e) => {
+                return HttpProbe::Incomplete(format!("read after {} byte(s): {e}", body.len()));
+            }
+        }
+    }
+}
+
+pub fn classify_port_owner(
+    max_tries: usize,
+    needle: &str,
+    mut probe: impl FnMut() -> HttpProbe,
+) -> PortOwner {
+    let mut last_incomplete = String::from("no attempts");
+    for _ in 0..max_tries {
+        match probe() {
+            HttpProbe::Whole(body) if body.contains(needle) => return PortOwner::Ours(body),
+            HttpProbe::Whole(_) | HttpProbe::RefusedOrReset => return PortOwner::NotOurs,
+            HttpProbe::Incomplete(why) => last_incomplete = why,
+        }
+    }
+    PortOwner::Unknown(last_incomplete)
+}
+
+pub fn ensure_port_not_ours(
+    port: u16,
+    needle: &str,
+    max_tries: usize,
+    probe: impl FnMut() -> HttpProbe,
+) -> anyhow::Result<()> {
+    match classify_port_owner(max_tries, needle, probe) {
+        PortOwner::NotOurs => Ok(()),
+        PortOwner::Ours(_) => anyhow::bail!(
+            "partial-bind child must be killed before retry (port {port} still serves {needle})"
+        ),
+        PortOwner::Unknown(why) => anyhow::bail!(
+            "could not identify listener holding port {port} after {max_tries} tries: {why}"
+        ),
+    }
 }
 
 pub fn http_ok_sync(port: u16, path: &str) -> bool {
-    http_get_sync(port, path).is_some_and(|resp| resp.starts_with("HTTP/1.1 200"))
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(100)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
+    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 64];
+    stream
+        .read(&mut buf)
+        .ok()
+        .is_some_and(|n| String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200"))
 }
 
 /// Starts `mock-worker` on ports from `pick`, retrying up to `max_attempts` only when stdout logs
