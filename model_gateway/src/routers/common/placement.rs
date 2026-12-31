@@ -161,6 +161,7 @@ pub(crate) struct PlacementInputs<'a> {
     pub paid_admission: Option<&'a Arc<str>>,
     pub paid_admission_kept: Option<&'a OnceLock<Arc<str>>>,
     pub one_decode_room: OneDecodeRoom,
+    pub prefill_only: bool,
 }
 
 /// The pairs on which a request can wait for a decode room: it takes one there, and no check behind
@@ -816,6 +817,7 @@ fn with_single_request<const REALTIME: bool, R>(
     if REALTIME {
         request.demands.realtime = true;
     }
+    request.prefill_only = inputs.prefill_only;
     request.ring = ring;
     request.refusal_amount_kept = Some(&lacking);
     request.refusal_block_kept = Some(&block);
@@ -978,7 +980,8 @@ fn single_over_by_engine<'k, const COUNTED: bool>(
     answer: impl Into<Option<AskedSingle<'k>>>,
 ) -> Result<Placed, SingleMiss> {
     let stated = stated();
-    let ring = ModelRing::of(engine, policies, model_id, snapshot, &[Phase::Single]);
+    let phase = [Phase::Single, Phase::Prefill][usize::from(inputs.prefill_only)];
+    let ring = ModelRing::of(engine, policies, model_id, snapshot, &[phase]);
     let ring = ring.lent();
     placed_by_engine::<COUNTED>(
         engine, policies, model_id, snapshot, pool, ring, wire, &inputs, stated, answer,

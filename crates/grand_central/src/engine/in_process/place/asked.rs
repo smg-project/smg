@@ -387,6 +387,7 @@ fn frame<G: Generation>(
     profile: Names<'_>,
 ) -> Result<Frame, Option<DecisionUnavailable>> {
     let lists = match &request.lists {
+        WorkerLists::Single(_) if request.prefill_only => return Err(None),
         WorkerLists::Single(list) => [Some(*list), None, None],
         WorkerLists::Pair(pair) => [Some(pair.prefill), Some(pair.decode), None],
         WorkerLists::Encode(three) => {

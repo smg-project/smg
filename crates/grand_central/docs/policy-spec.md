@@ -1824,7 +1824,7 @@ A spec that names a number under `waiting_requests` or `token_usage` is refused 
 **Where a worker's thresholds come from.**
 
 - A gateway warns and drops a worker's own thresholds on local registration and update.
-  From flags it writes [load limits](run-in-the-gateway.md#turn-it-on-with-your-own-spec): both by default on pairs (and non-IGW HTTP PD token counts), and only stated thresholds on plain workers.
+  From flags it writes [load limits](run-in-the-gateway.md#turn-it-on-with-your-own-spec): both by default on pairs and HTTP PD token counts (`prefill` under `--enable-igw`), and only stated thresholds on plain workers.
 
 - At a standalone controller, a worker's registration states its thresholds.
 

@@ -4428,7 +4428,9 @@ fn reopens_rejects_worker_retired_between_over_and_load_reads() {
             member_cb.gone();
         }
     });
-    let outcome = room.load_limits.put_out_checked((-10, false), None, true);
+    let outcome = room
+        .load_limits
+        .put_out_checked((-10, false), FIRST, None, true);
 
     assert_eq!(
         calls.load(SeqCst),
@@ -4699,7 +4701,12 @@ fn pd_preemption_aborts_decode_eviction_when_prefill_load_panic_exhausts_prefill
     let outcome = {
         let mut payloads = DeferredPayloads::default();
         let _defer = LoadDefer::enter(&mut payloads);
-        limits.put_out_checked((-10, false), Some((Part::default(), FIRST | DECODES)), true)
+        limits.put_out_checked(
+            (-10, false),
+            FIRST | DECODES,
+            Some((Part::default(), FIRST | DECODES)),
+            true,
+        )
     };
 
     assert_eq!(p0_calls.load(SeqCst), 4);
@@ -4850,7 +4857,12 @@ fn pd_preemption_aborts_decode_eviction_when_pick_consumes_prefill_room_between_
         }
     });
 
-    let outcome = limits.put_out_checked((-10, false), Some((part(3), FIRST | DECODES)), true);
+    let outcome = limits.put_out_checked(
+        (-10, false),
+        FIRST | DECODES,
+        Some((part(3), FIRST | DECODES)),
+        true,
+    );
     drop(_hook);
     assert!(look_ran.load(SeqCst), "between-look callback must run");
     assert!(
@@ -4871,7 +4883,12 @@ fn pd_preemption_aborts_decode_eviction_when_pick_consumes_prefill_room_between_
     // Healthy case: once p1 opens and no turn is out, a 3-token PD arrival evicts the decode victim.
     admitted.unbook(Key::Seed(3), FIRST);
     limits.unbook(FIRST);
-    let healthy = limits.put_out_checked((-10, false), Some((part(3), FIRST | DECODES)), true);
+    let healthy = limits.put_out_checked(
+        (-10, false),
+        FIRST | DECODES,
+        Some((part(3), FIRST | DECODES)),
+        true,
+    );
     assert!(
         matches!(healthy, PutOut::Evicted(-100)),
         "healthy PD preemption must evict decode victim when prefill has room: {healthy:?}"

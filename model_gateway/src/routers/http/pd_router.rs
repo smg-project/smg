@@ -293,6 +293,7 @@ pub struct PDRouter {
     prefill_admission: Option<Arc<PrefillAdmission>>,
     moriio_dp_turn: AtomicUsize,
     rate_limit_manager: Option<Arc<RateLimitManager>>,
+    enable_igw: bool,
 }
 
 impl std::fmt::Debug for PDRouter {
@@ -557,6 +558,7 @@ impl PDRouter {
             prefill_admission: ctx.prefill_admission.clone(),
             moriio_dp_turn: AtomicUsize::new(0),
             rate_limit_manager: ctx.rate_limit_manager.clone(),
+            enable_igw: ctx.router_config.enable_igw,
         })
     }
 
@@ -976,6 +978,7 @@ impl PDRouter {
                     paid_admission,
                     paid_admission_kept: None,
                     one_decode_room: placement::OneDecodeRoom::Never,
+                    prefill_only: false,
                 },
                 sticky_key,
                 move || {
@@ -2638,7 +2641,11 @@ impl PDRouter {
     }
 
     fn count_tokens_needs_request_text(&self) -> bool {
-        self.policy_registry.prefill_single_needs_request_text()
+        if self.enable_igw {
+            self.policy_registry.pair_needs_request_text()
+        } else {
+            self.policy_registry.prefill_single_needs_request_text()
+        }
     }
 
     fn count_tokens_routing_text(
@@ -3667,6 +3674,7 @@ impl RouterTrait for PDRouter {
                     hold: Some(&hold),
                     asked_again: false,
                     missed: None,
+                    prefill_only: self.enable_igw,
                     ..Default::default()
                 },
                 placement::stating(
@@ -4233,6 +4241,7 @@ mod tests {
             prefill_admission: None,
             moriio_dp_turn: AtomicUsize::new(0),
             rate_limit_manager: None,
+            enable_igw: false,
         }
     }
 

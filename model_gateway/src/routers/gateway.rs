@@ -1680,8 +1680,8 @@ impl ModelLists for SingleLists {
     fn pools_of(&self, model: &str, hand: &mut dyn FnMut(Phase, &[LentList<'_>])) {
         let mounted = self.1.load(Ordering::Acquire);
         let has = |family: usize| mounted & (1 << family) != 0;
-        // While the HTTP pair router is mounted, token counts hold on `HttpPrefill` under
-        // `Phase::Single` even after the last prefill leaves; handled with pairs.
+        // While the HTTP pair router is mounted without IGW, token counts hold on `HttpPrefill`
+        // under `Phase::Single` even after the last prefill leaves; handled with pairs.
         if has(HTTP_PD_FAMILY) || (!has(HTTP_REGULAR_FAMILY) && !has(GRPC_REGULAR_FAMILY)) {
             return;
         }

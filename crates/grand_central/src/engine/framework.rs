@@ -9238,8 +9238,8 @@ impl Engine {
         of_its_binding().or_else(|| self.asked_holders(model, phase))
     }
 
-    /// Decides a request by one profile over `candidates`, under the `single` plan or for an encode
-    /// item of the `epd` plan; a `single` binding's sessions rule places a keyed request first.
+    /// Decides a request by one profile over `candidates`, under `single`, an `epd` encode item,
+    /// or a `pd-pair`/`epd` prefill-only request; matching bindings' sessions rules place first.
     pub fn decide(
         &self,
         facts: &RequestFacts<'_>,
@@ -9389,9 +9389,9 @@ impl Engine {
         }
         let marks = self.marks[at];
         let binding = &entry.binding;
-        let keyed = binding.sessions.is_some()
-            && binding.plan == Plan::Single
-            && !facts.session_key.is_none();
+        let keyed = binding.sessions.is_some_and(|r| {
+            binding.plan == Plan::Single || (facts.phase == Phase::Prefill && r.sides.covers(false))
+        }) && !facts.session_key.is_none();
         let encode = matches!(
             (binding.plan, facts.phase),
             (Plan::Epd { .. }, Phase::Encode)
@@ -9410,7 +9410,8 @@ impl Engine {
             return None;
         }
         if keyed
-            && !(marks.turns()
+            && !(binding.plan == Plan::Single
+                && marks.turns()
                 && entry.placing == Assignment::Delegate
                 && self.row_tests[at].is_some())
         {
@@ -9940,10 +9941,15 @@ impl Engine {
             vetoed: *vetoed,
         };
         let marks = self.marks[usize::from(index)];
+        let prefill = binding.plan == Plan::Single || facts.phase == Phase::Prefill;
+        let session = binding
+            .sessions
+            .filter(|r| binding.plan == Plan::Single || (prefill && r.sides.covers(false)));
+        let d = session.map_or(Assignment::Delegate, |r| r.assignment);
+        let side = (binding.plan != Plan::Single).then(|| placed_by(d, marks.by_assignment()));
+        let placing = side.as_ref().unwrap_or(placing);
         let placed = || {
-            marks.by_assignment()
-                && binding.plan == Plan::Single
-                && (binding.sessions.is_none() || facts.session_key.is_none())
+            marks.by_assignment() && prefill && (session.is_none() || facts.session_key.is_none())
         };
         let unwritten = || !cx.stalled.is_empty();
         let _opened = if marks.asks_nothing_first() {
@@ -9991,8 +9997,8 @@ impl Engine {
             }
             opened
         };
-        if let Some(rule) = binding.sessions {
-            if binding.plan == Plan::Single && !facts.session_key.is_none() {
+        if let Some(rule) = session {
+            if !facts.session_key.is_none() {
                 return self.decide_session::<false, KEEPS>(
                     profile, index, &rule, *placing, facts, pool, set, cx, scratch,
                 );
@@ -10391,7 +10397,9 @@ impl Engine {
             .scoped()
             .then(|| profile.open(facts, set.candidates, pool));
         if let Some(rule) = binding.sessions {
-            if binding.plan == Plan::Single {
+            if binding.plan == Plan::Single
+                || (facts.phase == Phase::Prefill && rule.sides.covers(false))
+            {
                 return self.decide_session::<false, KEEPS>(
                     profile, index, &rule, placing, facts, pool, set, cx, scratch,
                 );

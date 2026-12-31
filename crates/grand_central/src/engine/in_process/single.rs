@@ -23,7 +23,7 @@ use crate::{
         lease_events,
         records::{self, DecisionClock, PoolRecords},
         sticky_sessions::SessionVerdict,
-        view::{AffinityHolder, Constraints, Phase, RequestFacts, Role, Session, WorkerId},
+        view::{AffinityHolder, Constraints, Phase, RequestFacts, Session, WorkerId},
     },
     stages::Lifecycle,
     tracking::lease::{EventKind, Lease, LeaseId, LeaseKind, Side, DISPATCH_TTL},
@@ -736,7 +736,7 @@ pub(super) fn decide_lent(
         own.worker_verdicts(facts, &[members], loads, now, true)
     };
     let live = records::Live::of_front(spec.engine(), &own.clock, now, loads, key)
-        .judged_by(Role::Single, verdicts.as_ref().map(|v| v.as_dyn()))
+        .judged_by(facts.phase.role(), verdicts.as_ref().map(|v| v.as_dyn()))
         .turning(&members.rotation.0)
         .unread(unread)
         .first_alone(first_alone);

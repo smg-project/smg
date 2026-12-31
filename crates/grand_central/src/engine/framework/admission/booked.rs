@@ -25,7 +25,7 @@ use super::{
     member_among, reaches,
     worker::one,
     Admitted, DeferredPayloads, Engine, Hold, LoadDefer, LoadLimitRule, LoadLimits, Part, Senders,
-    Since, WorkerLoad, BEFORE_COUNT, REVISION, UNLISTED, WAITS,
+    Since, WorkerLoad, BANDED, BEFORE_COUNT, REVISION, UNLISTED, WAITS,
 };
 use crate::{
     engine::{
@@ -37,6 +37,7 @@ use crate::{
 };
 
 pub(crate) const ENCODERS: u8 = 1 << LoadLimits::ENCODERS;
+pub(crate) const PREFILL_ONLY: u8 = 1 << 3;
 
 /// Shared across the gateway's documents. Zero is available, a room number
 /// reserves the pass for a turn, and the maximum marks a request that passed.
@@ -66,6 +67,33 @@ impl FirstPass {
 impl LoadLimits {
     pub(crate) const fn hold(&self) -> &Hold {
         &self.hold
+    }
+
+    pub(crate) const fn pools_for(road: u8, phase: Phase) -> u8 {
+        let on = road & (FIRST | DECODES);
+        if on == FIRST && matches!(phase, Phase::Prefill) {
+            return FIRST | PREFILL_ONLY;
+        }
+        on
+    }
+
+    #[inline(always)]
+    pub(crate) fn open_on(&self, pools: u8, level: Option<usize>) -> bool {
+        let open = level.map_or_else(|| self.open(), |l| self.open_at(l));
+        if open || pools & PREFILL_ONLY == 0 {
+            return open;
+        }
+        let closed = self.enforced_queue_pools() & FIRST != 0
+            && self.closed_by_pool(&self.pools[0], true) & level.map_or(!0, crossed_for) != 0;
+        let deny = WAITS | if level.is_none() { BANDED } else { 0 };
+        let latch = self.latch.load(SeqCst);
+        let ok = !closed && latch & deny == 0;
+        ok && (latch & BEFORE_COUNT == 0 || self.first.take(FirstPass::USED))
+    }
+
+    #[inline(always)]
+    pub(super) fn checked_pools(&self, pools: u8) -> u8 {
+        self.enforced_queue_pools() & if pools & PREFILL_ONLY != 0 { FIRST } else { !0 }
     }
 
     #[inline(always)]
@@ -138,9 +166,14 @@ impl LoadLimits {
     /// The word is a pair's two pools': a load limit of the encoders
     /// counts no sends, so their pool says it to nobody.
     pub(crate) fn unlisted(&self) -> bool {
+        self.unlisted_on(FIRST | DECODES)
+    }
+
+    pub(crate) fn unlisted_on(&self, pools: u8) -> bool {
+        let mask = self.queue_pools & if pools & PREFILL_ONLY != 0 { FIRST } else { !0 };
         let mut said = false;
         for (pool, members) in self.members.iter().enumerate() {
-            if self.queue_pools & (1 << pool) == 0 {
+            if mask & (1 << pool) == 0 {
                 continue;
             }
             if members.load(Relaxed) & UNLISTED != 0 {
@@ -162,7 +195,7 @@ impl LoadLimits {
     /// worker with room; a failed turn sets the latch from the counts as they stand, never blind.
     pub(crate) fn book(&self, part: impl Booked, pools: u8) -> bool {
         let level = part.level();
-        let enforced = self.enforced_queue_pools();
+        let enforced = self.checked_pools(pools);
         let on = pools & enforced & (FIRST | DECODES);
         let mut stands = true;
         for (pool, room) in self.pools.iter().enumerate() {
@@ -204,7 +237,7 @@ impl LoadLimits {
     /// `unbooking_closed`, then `free`, in the same `SeqCst` order as `book`.
     #[inline(never)]
     pub(crate) fn turn_stands(&self, pools: u8, level: usize) -> bool {
-        let enforced = self.enforced_queue_pools();
+        let enforced = self.checked_pools(pools);
         let on = pools & enforced & (FIRST | DECODES);
         self.pools.iter().enumerate().all(|(pool, room)| {
             let bit = 1 << pool;
@@ -221,13 +254,18 @@ impl LoadLimits {
         })
     }
 
-    #[inline(never)]
+    #[cfg(test)]
     pub(crate) fn candidate(&self, part: impl Booked) -> bool {
+        self.candidate_on(part, FIRST | DECODES)
+    }
+
+    #[inline(never)]
+    pub(crate) fn candidate_on(&self, part: impl Booked, pools: u8) -> bool {
         if self.waiting_for_count() {
             return false;
         }
         let level = part.level();
-        let enforced = self.enforced_queue_pools();
+        let enforced = self.checked_pools(pools);
         self.pools.iter().enumerate().all(|(pool, room)| {
             if enforced & (1 << pool) == 0 {
                 return true;
@@ -563,7 +601,7 @@ impl LoadLimits {
         // Read before (a pick adds its part then ends its turn) and after (a scan panic may close one).
         let usable = |pool| self.usable_beyond_turns(pool, part.level());
         let asked = (part.level(), part.whole());
-        self.candidate(part)
+        self.candidate_on(part, pools)
             && (0..self.pools.len())
                 .filter(|pool| on & (1 << pool) != 0)
                 .all(|pool| usable(pool) && self.taken_on(pool, asked, true) && usable(pool))

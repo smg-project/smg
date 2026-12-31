@@ -814,6 +814,7 @@ impl<'a> SelectionInputs<'a> {
             paid_admission: self.paid_admission.as_ref(),
             paid_admission_kept: None,
             one_decode_room: self.one_decode_room,
+            prefill_only: false,
         }
     }
 }
@@ -3244,6 +3245,7 @@ impl WorkerSelectionStage {
                 paid_admission,
                 paid_admission_kept: None,
                 one_decode_room: OneDecodeRoom::Never,
+                prefill_only: false,
             },
             stated,
             answer,

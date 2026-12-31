@@ -190,7 +190,11 @@ pub(super) fn single<'a>(
 ) -> Result<Placement<'a>, Unplaced> {
     let mut call = Call::default();
     let spec = &engine.document.spec;
-    let named = if let Some(at) = engine.document.first_ask.every_single_target {
+    let named = if request.prefill_only {
+        number(engine, request)
+            .map_err(Unplaced::Refused)?
+            .map(|(n, _)| n)
+    } else if let Some(at) = engine.document.first_ask.every_single_target {
         carried(spec, at, request)
     } else {
         number_on(engine, request, list).map_err(Unplaced::Refused)?
@@ -311,7 +315,8 @@ fn holds_under<'s>(spec: &'s AppliedSpec, at: u32, request: &PlaceRequest<'_>) -
     if request.phase() == Phase::Single {
         return bindings.names_worker_alone_at(at, Phase::Single);
     }
-    if bindings.names_worker_at(at) == [false; 2] {
+    let sides = bindings.names_worker_at(at);
+    if (request.prefill_only && !sides[0]) || sides == [false; 2] {
         NumberHolds::No
     } else {
         NumberHolds::Every

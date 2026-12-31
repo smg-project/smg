@@ -933,6 +933,12 @@ fn placed_under<'a>(
             target::pair(own, request, lists, None)
         }
         WorkerLists::Pair(ref lists) => pair::place(own, request, lists, &mut Call::default()),
+        WorkerLists::Single(list) if request.prefill_only && own.document.spec.names_target() => {
+            target::single(own, request, list)
+        }
+        WorkerLists::Single(list) if request.prefill_only => {
+            single(own, request, Some(list), &mut Call::default())
+        }
         WorkerLists::Single(list) => match own.document.single_first {
             SingleFirst::Decision => single(own, request, Some(list), &mut Call::default()),
             SingleFirst::Place if request.admits.is_some() => {

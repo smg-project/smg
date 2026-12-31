@@ -1015,6 +1015,7 @@ impl LoadLimits {
     pub(crate) fn put_out_checked(
         &self,
         (band, aged): (i32, bool),
+        pools: u8,
         arrival: Option<(Part, u8)>,
         scan_open: bool,
     ) -> PutOut {
@@ -1029,14 +1030,15 @@ impl LoadLimits {
         }
         let own = (!aged).then_some(band);
         let level = own.map_or(0, |band| self.hold.entries.level_of(band));
-        let (lacking, saw_unbooking) = self.lacking_checked(level);
+        let enforced = self.checked_pools(pools);
+        let (lacking, saw_unbooking) = self.lacking_checked(level, enforced);
         if saw_unbooking {
             return PutOut::Deferred;
         }
         if lacking == 0 || lacking & !(FIRST | DECODES) != 0 {
             return PutOut::None;
         }
-        let open_pools = |pools: u8| pools & self.enforced_queue_pools() & !lacking;
+        let open_pools = |pools: u8| pools & enforced & !lacking;
         if !scan_open && arrival.is_some_and(|(_, pools)| open_pools(pools) != 0) {
             return PutOut::OffPath;
         }
@@ -1060,7 +1062,7 @@ impl LoadLimits {
             if self.waiting_for_count() {
                 return false;
             }
-            let (now_lacking, now_unbooking) = self.lacking_checked(level);
+            let (now_lacking, now_unbooking) = self.lacking_checked(level, enforced);
             if now_unbooking {
                 deferred.set(true);
                 return false;
@@ -1070,7 +1072,7 @@ impl LoadLimits {
             }
             // Turns before members, as in `fits`, and again after: a scan panic may close one.
             let now_untaken = untaken();
-            let (after, unbook) = self.lacking_checked(level);
+            let (after, unbook) = self.lacking_checked(level, enforced);
             unbook.then(|| deferred.set(true));
             !unbook
                 && after == lacking
@@ -1091,7 +1093,8 @@ impl LoadLimits {
 
     #[cfg(test)]
     pub(crate) fn put_out(&self, band: i32, arrival: Option<(Part, u8)>) -> Option<i32> {
-        match self.put_out_checked((band, false), arrival, true) {
+        let pools = arrival.map_or(FIRST | DECODES, |(_, p)| p);
+        match self.put_out_checked((band, false), pools, arrival, true) {
             PutOut::Evicted(band) => Some(band),
             PutOut::None | PutOut::Deferred | PutOut::OffPath => None,
         }

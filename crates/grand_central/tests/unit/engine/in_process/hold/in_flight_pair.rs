@@ -493,6 +493,469 @@ async fn an_unsent_unobservable_prefill_ahead_wakes_ticket_after_disable_and_ree
 }
 
 #[tokio::test]
+async fn prefill_only_single_uses_pd_pair_prefill_limits_independent_of_decode_and_survives_reload()
+{
+    let both_limits = |generation: u64| {
+        let mut spec: PolicySpec = serde_json::from_value(json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": generation,
+            "plans": { "pd-pair": { "pairing": "lenient", "decode": "with-prefill" } },
+            "profiles": {
+                "p": { "filter": ["healthy"], "pick": "round-robin" },
+                "s": { "filter": ["healthy"], "pick": "round-robin" }
+            },
+            "admissions": {
+                "gate": {
+                    "load_limits": {
+                        "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+                        "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
+                    },
+                    "scheduler": {
+                        "retry_after_s": { "min": 1, "max": 5 },
+                        "queues": [{ "size": 4, "timeout_ms": 60_000 }]
+                    }
+                }
+            },
+            "bindings": [
+                { "match": { "model": "*" }, "plan": "pd-pair", "profile": { "prefill": "p", "decode": "p" }, "admission": "gate" },
+                { "match": { "model": "*" }, "profile": "s" }
+            ]
+        }))
+        .expect("pd-pair + single spec");
+        spec.generation = generation;
+        spec
+    };
+
+    let engine = counting_hosted(&both_limits(1));
+    let prefills = PublishedList::new(side("prefill", WorkerType::Prefill, 1));
+    let prefill_req = |ticket: Option<Ticket>| PlaceRequest {
+        prefill_only: true,
+        ticket,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(prefills.lent()))
+    };
+
+    // 1) Passes with zero decode workers and places under the pd-pair prefill profile (`p`), not `s`.
+    let first = engine
+        .place(&prefill_req(None))
+        .expect("first prefill-only passes with no decode workers");
+    assert!(first.decode.is_none());
+    assert_eq!(first.profile, "p");
+    let first_placed = Placed::try_from(first).expect("single placement");
+    let (w, unsent, _) = first_placed.unsent();
+    let mut unsent = unsent.expect("owed prefill-only send");
+    let ahead = unsent.ahead(w, None);
+    let sent_first = unsent.sent(ahead);
+
+    // 2) Second prefill-only request holds on `load_limits.prefill`.
+    let ticket = match engine.place(&prefill_req(None)) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("second prefill-only must hold: {:?}", other.map(|_| ())),
+    };
+    let mut turn = pin!(engine.turn(ticket));
+    let (woke, waker) = recording_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(turn.as_mut().poll(&mut cx).is_pending());
+
+    // 3) Reloading the spec keeps the held ticket in the `Phase::Prefill` room (`InForce::room`).
+    engine
+        .apply(counting_validated(&both_limits(2)))
+        .expect("gen2 applies");
+    assert!(
+        turn.as_mut().poll(&mut cx).is_pending(),
+        "reload must keep held prefill-only ticket rather than shedding it"
+    );
+
+    // 4) Even if an empty decode list joins (unstaffed decode), prefill-only stays held on full prefill.
+    let empty_decode_sides = Sides {
+        published: [
+            PublishedList::new(Arc::clone(prefills.workers())),
+            PublishedList::new(Arc::from([])),
+        ],
+        classes: PartnerClasses::number(0, [&[][..]]),
+    };
+    let _ = engine.place(&empty_decode_sides.request(false));
+    assert!(
+        turn.as_mut().poll(&mut cx).is_pending(),
+        "empty decode pool must not wake a ticket waiting on full prefill"
+    );
+    assert!(
+        matches!(engine.place(&prefill_req(None)), Err(Unplaced::Held(_))),
+        "new prefill-only arrival must still hold when prefill is full even if decode is unstaffed"
+    );
+
+    // 5) Completing the first prefill-only placement wakes the held ticket.
+    drop(sent_first);
+    assert!(woke.0.load(Ordering::SeqCst));
+    assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+}
+
+#[test]
+fn prefill_only_single_supports_manual_profile_and_sessions_on_pd_pair() {
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": {
+            "headers": ["x-session"],
+            "routing_key": { "sources": [{ "header": "x-session" }] }
+        },
+        "plans": { "pd-pair": { "pairing": "lenient", "decode": "with-prefill" } },
+        "profiles": {
+            "p": { "filter": ["healthy"], "pick": "manual" },
+            "d": { "filter": ["healthy"], "pick": "round-robin" },
+            "s": { "filter": ["healthy"], "pick": "round-robin" }
+        },
+        "sessions": { "sticky": { "ttl_s": 60 } },
+        "bindings": [
+            {
+                "match": { "model": "*" },
+                "plan": "pd-pair",
+                "profile": { "prefill": "p", "decode": "d" },
+                "sessions": "sticky"
+            },
+            { "match": { "model": "*" }, "profile": "s" }
+        ]
+    }))
+    .expect("manual pd-pair spec");
+    let engine = counting_hosted(&spec);
+    let prefills = PublishedList::new(side("prefill", WorkerType::Prefill, 2));
+
+    let unkeyed = PlaceRequest {
+        prefill_only: true,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(prefills.lent()))
+    };
+    let placed = engine
+        .place(&unkeyed)
+        .expect("unkeyed manual prefill-only picks a worker");
+    assert_eq!(placed.profile, "p");
+
+    let headers = [("x-session", "sticky-caller")];
+    let keyed = PlaceRequest {
+        prefill_only: true,
+        headers: &headers,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(prefills.lent()))
+    };
+    let first = engine.place(&keyed).expect("first keyed prefill-only");
+    let second = engine.place(&keyed).expect("second keyed prefill-only");
+    assert_eq!(first.profile, "p");
+    assert!(
+        Arc::ptr_eq(&first.worker, &second.worker),
+        "keyed prefill-only must stick to the same prefill worker"
+    );
+}
+
+#[tokio::test]
+async fn prefill_only_held_ticket_with_zero_body_tokens_returns_under_estimated_rate_limit() {
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "plans": { "pd-pair": { "pairing": "lenient", "decode": "with-prefill" } },
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "admissions": {
+            "gate": {
+                "rate_limits": [
+                    { "by": "admission", "requests_per_minute": 2, "mode": "enforce" },
+                    { "by": "admission", "uncached_tokens_per_minute": 10_000, "cached_tokens_per_minute": 10_000, "mode": "enforce" }
+                ],
+                "load_limits": {
+                    "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
+                },
+                "scheduler": {
+                    "retry_after_s": { "min": 1, "max": 5 },
+                    "queues": [{ "size": 4, "timeout_ms": 60_000 }]
+                }
+            }
+        },
+        "bindings": [
+            { "match": { "model": "*" }, "plan": "pd-pair", "profile": { "prefill": "p", "decode": "p" }, "admission": "gate" }
+        ]
+    }))
+    .expect("estimated rate limit pd-pair spec");
+    let engine = counting_hosted(&spec);
+    let prefills = PublishedList::new(side("prefill", WorkerType::Prefill, 1));
+    let req = |ticket: Option<Ticket>| PlaceRequest {
+        prefill_only: true,
+        body_tokens: 0,
+        ticket,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(prefills.lent()))
+    };
+
+    let first = Placed::try_from(engine.place(&req(None)).expect("first passes")).expect("single");
+    let (w, unsent, _) = first.unsent();
+    let mut unsent = unsent.expect("owed prefill send");
+    let ahead = unsent.ahead(w, None);
+    let sent_first = unsent.sent(ahead);
+
+    let ticket = match engine.place(&req(None)) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("second must hold: {:?}", other.map(|_| ())),
+    };
+    let mut turn = pin!(engine.turn(ticket));
+    let (_, waker) = recording_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(turn.as_mut().poll(&mut cx).is_pending());
+
+    drop(sent_first);
+    assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+
+    let returned = engine
+        .place(&req(Some(ticket)))
+        .expect("returning zero-body-token prefill-only ticket must not double-charge FlowLimit");
+    assert_eq!(returned.profile, "p");
+}
+
+#[tokio::test]
+async fn prefill_only_low_priority_is_preemptible_and_high_priority_preempts_without_decode() {
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "plans": { "pd-pair": { "pairing": "lenient", "decode": "with-prefill" } },
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "admissions": {
+            "gate": {
+                "load_limits": {
+                    "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+                    "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
+                },
+                "scheduler": {
+                    "retry_after_s": { "min": 1, "max": 5 },
+                    "queues": [
+                        { "priority": -1, "size": 4, "timeout_ms": 60_000, "can_preempt": true },
+                        { "priority": -11, "size": 4, "timeout_ms": 60_000, "preemptible": "before_first_byte" }
+                    ]
+                }
+            }
+        },
+        "bindings": [
+            { "match": { "model": "*" }, "plan": "pd-pair", "profile": { "prefill": "p", "decode": "p" }, "admission": "gate" }
+        ]
+    }))
+    .expect("preemptible pd-pair spec");
+    let engine = counting_hosted(&spec);
+    let prefills = PublishedList::new(side("prefill", WorkerType::Prefill, 1));
+    let req = |priority: i32, ticket: Option<Ticket>| PlaceRequest {
+        prefill_only: true,
+        priority,
+        ticket,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(prefills.lent()))
+    };
+
+    let (low_res, low_wait) = engine.preemptible(|| engine.place(&req(-100, None)));
+    let low_wait = low_wait.expect("low-priority prefill-only arrival must be listed preemptible");
+    let low_placed = Placed::try_from(low_res.expect("low passes")).expect("single");
+    let (w, unsent, _) = low_placed.unsent();
+    let mut unsent = unsent.expect("owed prefill send");
+    let ahead = unsent.ahead(w, None);
+    let sent_low = unsent.sent(ahead);
+
+    let high_ticket = match engine.place(&req(-5, None)) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("high must hold while prefill full: {:?}", other.map(|_| ())),
+    };
+    assert!(
+        !low_wait.first_byte(),
+        "high-priority prefill-only must evict low-priority prefill-only even with decode empty"
+    );
+
+    let mut turn = pin!(engine.turn(high_ticket));
+    let (woke, waker) = recording_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(turn.as_mut().poll(&mut cx).is_pending());
+    drop(sent_low);
+    assert!(woke.0.load(Ordering::SeqCst));
+    assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+    drop(
+        engine
+            .place(&req(-5, Some(high_ticket)))
+            .expect("high passes"),
+    );
+
+    // Also verify preemption works when decode is staffed and full (1/1) while prefill is full (2/2).
+    let full_decode_spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "plans": { "pd-pair": { "pairing": "lenient", "decode": "with-prefill" } },
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "admissions": {
+            "gate": {
+                "load_limits": {
+                    "prefill": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }],
+                    "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
+                },
+                "scheduler": {
+                    "retry_after_s": { "min": 1, "max": 5 },
+                    "queues": [
+                        { "priority": -1, "size": 4, "timeout_ms": 60_000, "can_preempt": true },
+                        { "priority": -11, "size": 4, "timeout_ms": 60_000, "preemptible": "before_first_byte" }
+                    ]
+                }
+            }
+        },
+        "bindings": [
+            { "match": { "model": "*" }, "plan": "pd-pair", "profile": { "prefill": "p", "decode": "p" }, "admission": "gate" }
+        ]
+    }))
+    .expect("full-decode preemptible pd-pair spec");
+    let engine = counting_hosted(&full_decode_spec);
+    let sides = Sides::one_prefill();
+    let prefills = PublishedList::new(Arc::clone(sides.published[0].workers()));
+    let pair_placed = PlacedPair::by_engine(
+        engine
+            .place(&sides.request(false))
+            .expect("pair fills decode"),
+        Stated::nothing(),
+    )
+    .expect("pair");
+    let (pw, pu, _) = pair_placed.prefill.unsent();
+    let mut pu = pu.expect("owed pair prefill");
+    let pa = pu.ahead(pw, None);
+    let _sent_pair_prefill = pu.sent(pa);
+    let (dw, du, _) = pair_placed.decode.unsent();
+    let mut du = du.expect("owed pair decode");
+    let da = du.ahead(dw, None);
+    let _sent_pair_decode = du.sent(da);
+
+    let req2 = |priority: i32| PlaceRequest {
+        prefill_only: true,
+        priority,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(prefills.lent()))
+    };
+    let (low2, low2_wait) = engine.preemptible(|| engine.place(&req2(-100)));
+    let low2_wait = low2_wait.expect("low prefill-only listed even with decode full");
+    let low2_placed = Placed::try_from(low2.expect("low passes on open prefill")).expect("single");
+    let (lw, lu, _) = low2_placed.unsent();
+    let mut lu = lu.expect("owed low prefill");
+    let la = lu.ahead(lw, None);
+    let _sent_low2 = lu.sent(la);
+
+    assert!(matches!(engine.place(&req2(-5)), Err(Unplaced::Held(_))));
+    assert!(
+        !low2_wait.first_byte(),
+        "high-priority prefill-only must evict low-priority prefill-only even when decode is full"
+    );
+}
+
+#[tokio::test]
+async fn prefill_only_held_ticket_stays_held_across_decode_snapshot_drop() {
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "plans": { "pd-pair": { "pairing": "lenient", "decode": "with-prefill" } },
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "admissions": {
+            "gate": {
+                "load_limits": {
+                    "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+                    "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
+                },
+                "scheduler": {
+                    "retry_after_s": { "min": 1, "max": 5 },
+                    "queues": [{ "size": 4, "timeout_ms": 60_000 }]
+                }
+            }
+        },
+        "bindings": [
+            { "match": { "model": "*" }, "plan": "pd-pair", "profile": { "prefill": "p", "decode": "p" }, "admission": "gate" }
+        ]
+    }))
+    .expect("both-pools pd-pair spec");
+    let engine = counting_hosted(&spec);
+    let sides = Sides::one_prefill();
+    let prefills = PublishedList::new(Arc::clone(sides.published[0].workers()));
+
+    // Staff both prefill and decode pools via one completed pair.
+    drop(engine.place(&sides.request(false)).expect("warm pair"));
+
+    let prefill_req = |ticket: Option<Ticket>| PlaceRequest {
+        prefill_only: true,
+        ticket,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(prefills.lent()))
+    };
+    let first =
+        Placed::try_from(engine.place(&prefill_req(None)).expect("first passes")).expect("single");
+    let (w, unsent, _) = first.unsent();
+    let mut unsent = unsent.expect("owed prefill send");
+    let ahead = unsent.ahead(w, None);
+    let sent_first = unsent.sent(ahead);
+
+    let ticket = match engine.place(&prefill_req(None)) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("second must hold: {:?}", other.map(|_| ())),
+    };
+    let mut turn = pin!(engine.turn(ticket));
+    let (woke, waker) = recording_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(turn.as_mut().poll(&mut cx).is_pending());
+
+    // Drop decode's PublishedList (prefill stays alive) and sweep upkeep.
+    drop(sides);
+    engine.sweep(Instant::now());
+    assert!(
+        turn.as_mut().poll(&mut cx).is_pending(),
+        "decode snapshot drop must not wake a prefill-only ticket held on a full prefill pool"
+    );
+    let document = engine.in_force();
+    let room = document
+        .spec
+        .engine()
+        .admitted()
+        .expect("admitted")
+        .room(document.spec.engine(), "gate", MODEL, Phase::Prefill)
+        .expect("prefill room");
+    assert!(
+        room.unlisted(),
+        "prefill-only wake check must not consume decode's UNLISTED bit"
+    );
+
+    drop(sent_first);
+    assert!(woke.0.load(Ordering::SeqCst));
+    assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+}
+
+#[test]
+fn prefill_only_single_preserves_sessions_on_large_round_robin_pool() {
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": {
+            "headers": ["x-session"],
+            "routing_key": { "sources": [{ "header": "x-session" }] }
+        },
+        "plans": { "pd-pair": { "pairing": "lenient", "decode": "with-prefill" } },
+        "profiles": {
+            "p": { "filter": ["healthy"], "pick": "round-robin" },
+            "d": { "filter": ["healthy"], "pick": "round-robin" }
+        },
+        "sessions": { "sticky": { "ttl_s": 60 } },
+        "bindings": [
+            {
+                "match": { "model": "*" },
+                "plan": "pd-pair",
+                "profile": { "prefill": "p", "decode": "d" },
+                "sessions": "sticky"
+            }
+        ]
+    }))
+    .expect("large-pool sessions pd-pair spec");
+    let engine = counting_hosted(&spec);
+    let prefills = PublishedList::new(side("prefill", WorkerType::Prefill, 16));
+    let headers = [("x-session", "sticky-large")];
+    let keyed = PlaceRequest {
+        prefill_only: true,
+        headers: &headers,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(prefills.lent()))
+    };
+    let first = engine.place(&keyed).expect("first keyed");
+    let second = engine.place(&keyed).expect("second keyed");
+    assert_eq!(first.profile, "p");
+    assert!(
+        Arc::ptr_eq(&first.worker, &second.worker),
+        "keyed prefill-only on 16-worker round-robin pool must keep session stickiness ({} vs {})",
+        first.worker.url(),
+        second.worker.url()
+    );
+}
+
+#[tokio::test]
 async fn a_replicated_prefill_batch_guard_updates_without_locking_admitted_kept() {
     let engine = counting_hosted(&prefill_limit(2));
     let (sides, prefill) = unobservable_sides();

@@ -42,7 +42,7 @@ use crate::{
     engine::{
         framework::{
             admission::{
-                booked::Measure,
+                booked::{Measure, PREFILL_ONLY},
                 put_out::{Carried, PutOut},
                 BandEntries, BandTerms, DeferredPayloads, FirstPass, LoadDefer, LoadLimits, Part,
                 TicketEnd, DECODES,
@@ -114,6 +114,9 @@ pub(crate) trait Room {
     fn unstaffed(&self) -> bool;
     /// Reading clears it; the next pass of the load limits sets it again while it holds.
     fn unlisted(&self) -> bool;
+    fn free_on(&self, _pools: u8, unlisted: bool) -> bool {
+        (unlisted && self.unlisted()) || (!unlisted && self.unstaffed())
+    }
     /// A number no other room of the process has: a turn records its room by it.
     fn number(&self) -> u64;
     fn waits(&self, any: bool);
@@ -196,6 +199,10 @@ impl<P: Deref<Target: Room>> Room for P {
 
     fn unlisted(&self) -> bool {
         (**self).unlisted()
+    }
+
+    fn free_on(&self, pools: u8, unlisted: bool) -> bool {
+        (**self).free_on(pools, unlisted)
     }
 
     fn number(&self) -> u64 {
@@ -307,6 +314,10 @@ impl Room for Handed<'_> {
 
     fn unlisted(&self) -> bool {
         self.room.unlisted()
+    }
+
+    fn free_on(&self, pools: u8, unlisted: bool) -> bool {
+        self.room.free_on(pools, unlisted)
     }
 
     fn number(&self) -> u64 {
@@ -1420,8 +1431,9 @@ impl File {
         passes: bool,
         now: Instant,
     ) {
-        let unstaffed = room.unstaffed();
-        let unlisted = !unstaffed && !order.is_empty() && room.unlisted();
+        let first = order.first().and_then(|&(_, id)| tickets.get(&id));
+        let unstaffed = first.is_some_and(|t| room.free_on(t.pools, false));
+        let unlisted = !unstaffed && first.is_some_and(|t| room.free_on(t.pools, true));
         if passes && !unstaffed && !unlisted && !order.is_empty() {
             let waiting = (&mut *order, &mut *waiting);
             if Self::starved::<true>(tickets, told, waiting, room, now) {
@@ -1436,7 +1448,7 @@ impl File {
             let mut turned = false;
             let mut filed = tickets.get_mut(&id);
             if let Some(ticket) = filed.as_deref_mut() {
-                let free = unstaffed || unlisted;
+                let free = room.free_on(ticket.pools, false) || unlisted;
                 let booked = !free && room.book(ticket.part, ticket.pools, Some(ticket.band));
                 if !free && !booked {
                     break;
@@ -1467,14 +1479,14 @@ impl File {
         told: &mut Told,
         (order, waiting): (&mut Order, &mut u32),
         room: &dyn Room,
-        (unstaffed, unlisted): (bool, bool),
+        (_, unlisted): (bool, bool),
         now: Instant,
     ) {
-        let free = unstaffed || unlisted;
         while let Some(&(_, id)) = order.first() {
             let mut turned = false;
             let mut filed = tickets.get_mut(&id);
             if let Some(ticket) = filed.as_deref_mut() {
+                let free = room.free_on(ticket.pools, false) || unlisted;
                 let booked = !free && room.book(ticket.part, ticket.pools, Some(ticket.band));
                 if !free && !booked {
                     break;
@@ -2995,7 +3007,7 @@ impl Tickets {
                         if named
                             && !file.closed
                             && asked.holds
-                            && !room.unstaffed()
+                            && !room.free_on(ticket.pools, false)
                             && !room.turn_stands(ticket.pools, check_band)
                         {
                             let left = ticket.waiter.deadline.saturating_duration_since(now);
@@ -3094,7 +3106,7 @@ impl Tickets {
         let file = &mut *locked;
         let answer = 'admit: {
             let back = asked.minted_under == PUT_BACK;
-            if room.unstaffed() && !back {
+            if room.free_on(asked.pools, false) && !back {
                 break 'admit Admitted::Arrived {
                     booked: None,
                     returned,
@@ -4493,7 +4505,7 @@ impl Rooms for InForce {
 
     fn room(&self, admission: &str, model: &str, pools: u8) -> Option<Arc<LoadLimits>> {
         let engine = self.spec.engine();
-        let phase = if pools & DECODES == 0 {
+        let phase = if pools & (DECODES | PREFILL_ONLY) == 0 {
             Phase::Single
         } else {
             Phase::Prefill

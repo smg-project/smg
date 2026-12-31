@@ -105,6 +105,9 @@ impl InProcess {
     /// routing key is drawn anew at each call.
     #[must_use]
     pub fn copied_under(&self, request: &PlaceRequest<'_>) -> Option<Copied> {
+        if request.prefill_only {
+            return None;
+        }
         if !matches!(request.lists, WorkerLists::Single(_)) || request.is_retry() {
             return None;
         }
@@ -371,6 +374,8 @@ pub struct PlaceRequest<'a> {
     pub pair_already_targeted: bool,
     pub decode_again: bool,
     pub counted_on_decode: bool,
+    /// Places a single list against `Phase::Prefill` (`pd-pair`/`epd` prefill profile and load limits).
+    pub prefill_only: bool,
     pub ring: Option<&'a dyn LentRing>,
     pub admits: Option<WorkerRule<'a>>,
     pub admits_kept: Option<&'a RuleCell>,
@@ -423,6 +428,7 @@ impl<'a> PlaceRequest<'a> {
             pair_already_targeted: false,
             decode_again: false,
             counted_on_decode: false,
+            prefill_only: false,
             ring: None,
             admits: None,
             admits_kept: None,
@@ -497,6 +503,7 @@ impl<'a> PlaceRequest<'a> {
     pub(super) const fn phase(&self) -> Phase {
         match self.lists {
             WorkerLists::Pair(_) | WorkerLists::Encode(_) => Phase::Prefill,
+            WorkerLists::Single(_) if self.prefill_only => Phase::Prefill,
             WorkerLists::None | WorkerLists::Single(_) => Phase::Single,
         }
     }

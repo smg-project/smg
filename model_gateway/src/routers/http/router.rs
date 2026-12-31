@@ -1260,6 +1260,7 @@ impl Router {
                     paid_admission,
                     paid_admission_kept: None,
                     one_decode_room: Default::default(),
+                    prefill_only: false,
                 };
                 place(inputs, view.request)
             })
@@ -2072,6 +2073,7 @@ impl Router {
                 paid_admission: None,
                 paid_admission_kept: None,
                 one_decode_room: Default::default(),
+                prefill_only: false,
             })
         })
     }

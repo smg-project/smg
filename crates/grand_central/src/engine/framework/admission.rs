@@ -984,11 +984,11 @@ impl LoadLimits {
 
     /// Read `turns_out`, `unbooking_closed`, then `free` in `SeqCst` order; a stale refresh seen
     /// also reports the hold so eviction defers.
-    pub(super) fn lacking_checked(&self, level: usize) -> (u8, bool) {
+    pub(super) fn lacking_checked(&self, level: usize, enforced: u8) -> (u8, bool) {
         let mut lacking = 0;
         let mut saw_unbooking = false;
         for (pool, room) in self.pools.iter().enumerate() {
-            if self.enforced_queue_pools() & (1 << pool) == 0 {
+            if enforced & (1 << pool) == 0 {
                 continue;
             }
             let (closed, unbooking) = self.closed_by_pool_checked(room);

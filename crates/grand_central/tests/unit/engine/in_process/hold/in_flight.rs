@@ -11064,7 +11064,7 @@ fn assert_listed_load_panic_deferred(mode: ListedPanicMode) {
                 Arc::clone(&saw_file),
                 Arc::clone(&dropped_unlocked),
             );
-            let _ = room.put_out_checked((-10, false), Some((Part::default(), FIRST)), true);
+            let _ = room.put_out_checked((-10, false), FIRST, Some((Part::default(), FIRST)), true);
             drop(hook);
         }
         ListedPanicMode::Nested => {
@@ -11078,7 +11078,8 @@ fn assert_listed_load_panic_deferred(mode: ListedPanicMode) {
             let mut outer = DeferredPayloads::default();
             {
                 let _outer_guard = LoadDefer::enter(&mut outer);
-                let _ = room.put_out_checked((-10, false), Some((Part::default(), FIRST)), true);
+                let _ =
+                    room.put_out_checked((-10, false), FIRST, Some((Part::default(), FIRST)), true);
                 assert!(
                     !dropped_unlocked.load(Ordering::SeqCst),
                     "nested: inner put_out_checked guard must not drop payload before outer guard ends"

@@ -465,7 +465,7 @@ A profile whose `has-capacity` writes a limit of 3 on `load.queued` makes that 3
 
 For each worker the two limits built in read its registration first, then the gateway's two flags, then 8 queued requests and a KV usage of 800 thousandths.
 The two flags are `--worker-overload-waiting-requests` and `--worker-overload-token-usage`, and a gateway refuses either beside a spec **[built]**.
-Without a spec, pairs and non-IGW HTTP PD token counts keep both defaults while plain workers take stated thresholds, and workers build without thresholds **[built]**.
+Without a spec, pairs and HTTP PD token counts (`prefill` under `--enable-igw`) keep both defaults, plain workers take stated thresholds, and workers build without thresholds **[built]**.
 A limit on a load that a spec writes takes their place for its requests.
 
 | The filter in the profile | The binding's admission, for the profile's role | The limits that the filter reads |
