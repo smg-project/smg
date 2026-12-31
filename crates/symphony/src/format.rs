@@ -311,6 +311,7 @@ pub struct Format {
     needs_tool_descriptions: bool,
     one_call_a_message: bool,
     keeps_exits_out_of_json: bool,
+    thought_close_joins_after: bool,
     json_call_closes_after_newline: bool,
     marker_tokens: Vec<String>,
     layout: Option<Box<Layout>>,
@@ -413,6 +414,7 @@ impl Format {
             needs_tool_descriptions: false,
             one_call_a_message: false,
             keeps_exits_out_of_json: false,
+            thought_close_joins_after: false,
             json_call_closes_after_newline: true,
             marker_tokens: Vec::new(),
             layout: None,
@@ -834,6 +836,16 @@ impl Format {
         self.keeps_exits_out_of_json
     }
 
+    #[must_use]
+    pub(crate) fn thought_close_joins_after(mut self) -> Self {
+        self.thought_close_joins_after = true;
+        self
+    }
+
+    pub(crate) fn joins_thought_close_with_after(&self) -> bool {
+        self.thought_close_joins_after
+    }
+
     /// Limits the answer's JSON to runs of at most `run` whitespace characters between its tokens,
     /// a bound the answer grammar writes into the answer's schema node.
     #[must_use]
@@ -966,6 +978,7 @@ impl Format {
             }
         }
         self.thinks_first = false;
+        self.thought_close_joins_after = false;
         self.admits_thought_before_calls = false;
         self.layout = None;
         self
@@ -1011,6 +1024,7 @@ impl Format {
             }
         }
         self.calls = None;
+        self.thought_close_joins_after = false;
         self.layout = None;
         self
     }
@@ -1117,6 +1131,7 @@ impl Format {
             ForcedCall::List => CallSyntax::ForcedList,
         });
         self.call_id = CallId::Minted;
+        self.thought_close_joins_after = false;
         self.layout = None;
         self
     }

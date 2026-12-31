@@ -2107,7 +2107,7 @@ def test_mrope_positions_are_read_off_the_text_rope_config():
 
 def test_server_facts_carry_the_structural_tag_vocabulary_of_an_older_xgrammar(monkeypatch):
     # The xgrammar installed beside the engine predates the structural-tag
-    # nodes the Router writes (0.1.33 is the first release with them): the
+    # forms the Router writes (0.1.34 is the first release with all of them): the
     # key says so under xgrammar, and under a backend the engine has not
     # resolved yet (its default where a grammar runs at all). A current
     # xgrammar is named only under a resolved backend, and an explicit `none`

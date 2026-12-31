@@ -124,9 +124,9 @@ or new child).
   and published with a release store, so a new chain takes no lock on the root.
 - **Retry on split:** a walk whose plan is invalidated by a concurrent split gives up and restarts
   from the parent block.
-- **Window matching:** a run is matched by the engine hash at the end of a window, bisecting to the
-  first differing position on mismatch; the content hash at landing is checked, and a store failing
-  it falls back to placing by content, block by block.
+- **Matching by content:** a store shares a run's blocks up to the first whose content hash differs
+  and continues in a child run from there, whatever engine hashes the blocks carry. A wrong content
+  under a known engine hash therefore changes only its sender's scores.
 - **Lock-free recycling and size classes:** dead run headers, reference-counted hash arrays (shared
   across runs left by a split), and child tables return to lock-free free lists. Run IDs carry a
   generation so stale pointers to reused IDs are recognized. Hash arrays use size classes a quarter
@@ -595,7 +595,7 @@ at the keepalive timeout (pings every `30 s`, answered within `10 s`—faster pi
 | `smg_kv_index_arena_chunk_bytes` | Whole `8 MiB` chunks held from the allocator (retained once taken) |
 | `smg_kv_index_slab_bytes` | Bytes `RunSlab` holds from the allocator |
 | `smg_kv_index_moved_hashes` | Cumulative stores that moved a held engine hash to another place in `ChainIndex` |
-| `smg_kv_index_engine_conflicts` | Cumulative stored blocks whose engine hash differed from the one `ChainIndex` held for that block |
+| `smg_kv_index_engine_conflicts` | Cumulative stored blocks whose engine hash differed from the one `ChainIndex` held for that block (can overcount when a concurrent walk restarts) |
 | `smg_kv_index_cap_refusals` | Stores declined because a run's child table or hash array would outgrow an arena chunk, or the arena or run slab is at its end |
 
 #### Event stream and liveness

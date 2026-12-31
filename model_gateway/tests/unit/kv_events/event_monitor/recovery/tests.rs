@@ -493,52 +493,94 @@ fn a_completed_snapshot_forgets_a_rank_it_had_no_chunk_of_and_keeps_the_others()
 }
 
 #[test]
-fn a_sibling_gap_reset_rebases_incarnation_and_marks_counted_live_or_degraded_ranks() {
+fn a_sibling_gap_reset_records_catch_up_incarnation_and_marks_counted_live_or_degraded_ranks() {
     let mut rank = RankState::default();
     rank.reset_after_sibling_gap(true, 8);
     assert_eq!(rank.cursor(), Cursor::Initial);
     assert_eq!(rank.incarnation(), 0);
+    assert_eq!(rank.catch_up_incarnation(), 0);
     assert!(!rank.is_degraded());
 
     assert_eq!(rank.admit(5, false, 7), Admission::Apply);
     rank.reset_after_sibling_gap(true, 7);
     assert_eq!(rank.cursor(), Cursor::Initial);
     assert_eq!(rank.incarnation(), 7);
+    assert_eq!(rank.catch_up_incarnation(), 0);
     assert!(rank.is_degraded());
 
     rank.reset_after_sibling_gap(true, 0);
     assert!(rank.is_degraded());
     assert_eq!(rank.incarnation(), 7);
+    assert_eq!(rank.catch_up_incarnation(), 0);
 
     rank.reset_after_sibling_gap(true, 8);
     assert!(rank.is_degraded());
-    assert_eq!(rank.incarnation(), 8);
+    assert_eq!(rank.incarnation(), 7);
+    assert_eq!(rank.catch_up_incarnation(), 8);
 
     rank.reset_after_sibling_gap(false, 9);
     assert!(!rank.is_degraded());
-    assert_eq!(rank.incarnation(), 9);
+    assert_eq!(rank.incarnation(), 7);
+    assert_eq!(rank.catch_up_incarnation(), 9);
 
-    assert_eq!(rank.admit(5, false, 9), Admission::Apply);
-    rank.reset_after_sibling_gap(false, 9);
+    assert_eq!(rank.admit(5, false, 7), Admission::Apply);
+    assert_eq!(rank.incarnation(), 7);
+    assert_eq!(rank.catch_up_incarnation(), 0);
+    rank.reset_after_sibling_gap(false, 7);
     assert_eq!(rank.cursor(), Cursor::Initial);
     assert!(!rank.is_degraded());
-    assert_eq!(rank.incarnation(), 9);
+    assert_eq!(rank.incarnation(), 7);
+    assert_eq!(rank.catch_up_incarnation(), 0);
 
-    assert_eq!(rank.admit(5, false, 9), Admission::Apply);
-    assert_eq!(rank.admit(9, false, 9), Admission::Replay { expected: 6 });
+    assert_eq!(rank.admit(5, false, 7), Admission::Apply);
+    assert_eq!(rank.admit(9, false, 7), Admission::Replay { expected: 6 });
     rank.reset_after_sibling_gap(true, 9);
     assert!(rank.is_degraded());
     assert_eq!(rank.replay_pending(), None);
     assert_eq!(rank.cursor(), Cursor::Initial);
-    assert_eq!(rank.incarnation(), 9);
+    assert_eq!(rank.incarnation(), 7);
+    assert_eq!(rank.catch_up_incarnation(), 9);
 
-    assert_eq!(rank.admit(5, true, 9), Admission::Apply);
+    // Shared-life catch-up adopts 9 without restarting; a later change to 7 restarts.
+    assert_eq!(rank.admit(1, false, 9), Admission::Apply);
+    assert!(rank.is_degraded());
+    assert_eq!(rank.incarnation(), 9);
+    assert_eq!(rank.catch_up_incarnation(), 0);
+    assert_eq!(rank.admit(2, false, 7), Admission::Restart);
     assert!(!rank.is_degraded());
-    assert_eq!(rank.admit(9, false, 9), Admission::Replay { expected: 6 });
-    rank.reset_after_sibling_gap(false, 9);
+    assert_eq!(rank.incarnation(), 7);
+
+    // Independent continuation in 7 clears catch-up 8 so a later batch in 8 restarts.
+    rank.reset_after_sibling_gap(true, 8);
+    assert_eq!(rank.admit(4, false, 7), Admission::Apply);
+    assert!(rank.is_degraded());
+    assert_eq!(rank.incarnation(), 7);
+    assert_eq!(rank.catch_up_incarnation(), 0);
+    assert_eq!(rank.admit(5, false, 8), Admission::Restart);
+    assert!(!rank.is_degraded());
+    assert_eq!(rank.incarnation(), 8);
+
+    // A third incarnation restarts immediately; any unstamped batch clears catch-up too.
+    rank.reset_after_sibling_gap(true, 9);
+    assert_eq!(rank.admit(1, false, 10), Admission::Restart);
+    assert_eq!(rank.incarnation(), 10);
+    assert_eq!(rank.catch_up_incarnation(), 0);
+
+    rank.reset_after_sibling_gap(true, 11);
+    assert_eq!(rank.admit(5, false, 0), Admission::Apply);
+    assert_eq!(rank.catch_up_incarnation(), 0);
+    assert_eq!(rank.admit(2, false, 11), Admission::Restart);
+    assert_eq!(rank.incarnation(), 11);
+    assert_eq!(rank.catch_up_incarnation(), 0);
+
+    assert_eq!(rank.admit(3, true, 11), Admission::Apply);
+    assert!(!rank.is_degraded());
+    assert_eq!(rank.admit(9, false, 11), Admission::Replay { expected: 4 });
+    rank.reset_after_sibling_gap(false, 11);
     assert!(!rank.is_degraded());
     assert_eq!(rank.replay_pending(), None);
-    assert_eq!(rank.incarnation(), 9);
+    assert_eq!(rank.incarnation(), 11);
+    assert_eq!(rank.catch_up_incarnation(), 0);
 
     rank.reset();
     assert_eq!(rank.incarnation(), 0);
@@ -546,4 +588,69 @@ fn a_sibling_gap_reset_rebases_incarnation_and_marks_counted_live_or_degraded_ra
     rank.reset_after_sibling_gap(true, 8);
     assert!(rank.is_degraded());
     assert_eq!(rank.incarnation(), 0);
+    assert_eq!(rank.catch_up_incarnation(), 0);
+
+    let clears: [fn(&mut RankState); 7] = [
+        RankState::snapshot_completed,
+        RankState::reset,
+        RankState::reset_sequence,
+        RankState::clear_pending_replay,
+        |r| r.start_over_unsettled(true, 7),
+        |r| r.start_over_unsettled(false, 7),
+        |r| r.resync_to(3, 7),
+    ];
+    for clear in clears {
+        rank.reset();
+        assert_eq!(rank.admit(5, false, 7), Admission::Apply);
+        rank.reset_after_sibling_gap(true, 8);
+        assert_eq!(rank.catch_up_incarnation(), 8);
+        clear(&mut rank);
+        assert_eq!(rank.catch_up_incarnation(), 0);
+        if rank.incarnation() == 7 {
+            assert_eq!(rank.admit(6, false, 8), Admission::Restart);
+        }
+    }
+}
+
+#[test]
+fn an_unstamped_batch_after_sibling_gap_clears_catch_up_incarnation() {
+    let after_unstamped = || {
+        let mut rank = RankState::default();
+        assert_eq!(rank.admit(5, false, 10), Admission::Apply);
+        rank.reset_after_sibling_gap(true, 20);
+        assert_eq!(rank.cursor(), Cursor::Initial);
+        assert_eq!(rank.incarnation(), 10);
+        assert_eq!(rank.catch_up_incarnation(), 20);
+        assert!(rank.is_degraded());
+
+        assert_eq!(rank.admit(6, false, 0), Admission::Apply);
+        assert_eq!(rank.cursor(), Cursor::Live(6));
+        assert_eq!(rank.incarnation(), 10);
+        assert!(rank.is_degraded());
+        rank
+    };
+
+    let mut contiguous = after_unstamped();
+    let mut below = after_unstamped();
+    assert_eq!(
+        (
+            contiguous.catch_up_incarnation(),
+            contiguous.admit(7, false, 20),
+            below.admit(3, false, 20),
+        ),
+        (0, Admission::Restart, Admission::Restart)
+    );
+    for (rank, seq) in [(contiguous, 7), (below, 3)] {
+        assert_eq!(rank.cursor(), Cursor::Live(seq));
+        assert_eq!(rank.incarnation(), 20);
+        assert_eq!(rank.catch_up_incarnation(), 0);
+        assert!(!rank.is_degraded());
+    }
+
+    let mut same_life = after_unstamped();
+    assert_eq!(same_life.admit(7, false, 10), Admission::Apply);
+    assert_eq!(same_life.cursor(), Cursor::Live(7));
+    assert_eq!(same_life.incarnation(), 10);
+    assert_eq!(same_life.catch_up_incarnation(), 0);
+    assert!(same_life.is_degraded());
 }

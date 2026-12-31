@@ -16,7 +16,7 @@ use metrics::{Counter, Key, Label, Level, Metadata};
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use smg_external_router::metrics::handles::keep_handles;
-use symphony::{formats::Table, DropReason, Event, FinishReason, MalformedReason};
+use symphony::{formats::Table, DropReason, Event, FinishReason, MalformedReason, Text};
 use tracing::{debug, warn, Span};
 
 pub(crate) const OUTPUTS: &str = "smg_symphony_outputs_total";
@@ -405,8 +405,30 @@ impl Tally {
         self.shown += bytes as u64;
     }
 
+    pub(super) fn hold(&mut self, bytes: usize) {
+        self.at += bytes;
+    }
+
+    pub(super) fn unhold(&mut self, bytes: usize) {
+        self.at -= bytes;
+    }
+
+    pub(super) fn classify_held(&mut self, text: &Text<'_>, shown: bool) {
+        if shown {
+            self.shown += text.text.len() as u64;
+        } else {
+            self.dropped_space += text.text.len() as u64;
+            self.dropped_tokens += text.tokens.unwrap_or(0);
+        }
+    }
+
     pub(super) fn at(&self) -> usize {
         self.at
+    }
+
+    #[cfg(test)]
+    pub(super) fn held_counts(&self) -> (u64, u64, u32) {
+        (self.shown, self.dropped_space, self.dropped_tokens)
     }
 
     pub(super) fn is_empty(&self) -> bool {

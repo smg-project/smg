@@ -17,7 +17,7 @@ use serde_json::json;
 use smg_worker::identity::basic::Worker;
 
 use crate::routers::{
-    common::{json_response, snapshot::WorkerRegistry},
+    common::{json_response, snapshot::ModelWorkerSnapshot},
     error,
     grpc::spec::TranscriptionResponseFormat,
 };
@@ -62,16 +62,15 @@ pub(crate) fn family_for_members(workers: &[Arc<dyn Worker>]) -> Option<u8> {
 }
 
 pub(crate) fn resolve_family(
-    worker_registry: &WorkerRegistry,
+    canonical: Option<&ModelWorkerSnapshot>,
     model_id: &str,
 ) -> Option<&'static dyn TranscriptionFamily> {
     let by_id = family_of(model_id, FAMILIES.len());
     if by_id == Some(0) {
         return Some(FAMILIES[0]);
     }
-    let by_workers = worker_registry
-        .model_generation(model_id)
-        .and_then(|s| s.transcription_family())
+    let by_workers = canonical
+        .and_then(ModelWorkerSnapshot::transcription_family)
         .map(usize::from);
     let idx = [by_id, by_workers].into_iter().flatten().min()?;
     Some(FAMILIES[idx])

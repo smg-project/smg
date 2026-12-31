@@ -44,10 +44,38 @@ use crate::{
 const STUCK: Duration = Duration::from_secs(60);
 
 type WorkerLoadStep = Rc<dyn Fn(&dyn Worker)>;
+type MarkLoadStep = Rc<dyn Fn(&super::super::WorkerLoad, u64)>;
 
 thread_local! {
     static WORKER_LOAD_STEP: RefCell<Option<WorkerLoadStep>> = const { RefCell::new(None) };
     static LIVENESS_STEP: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static MARK_STEP: RefCell<Option<MarkLoadStep>> = const { RefCell::new(None) };
+}
+
+struct MarkHookGuard;
+
+impl Drop for MarkHookGuard {
+    fn drop(&mut self) {
+        MARK_STEP.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+fn on_mark_load(step: impl Fn(&super::super::WorkerLoad, u64) + 'static) -> MarkHookGuard {
+    MARK_STEP.with(|slot| *slot.borrow_mut() = Some(Rc::new(step)));
+    MarkHookGuard
+}
+
+pub(in crate::engine::framework::admission) fn run_the_mark_step(
+    load: &super::super::WorkerLoad,
+    marks: u64,
+) {
+    let step = MARK_STEP
+        .try_with(|slot| slot.borrow().clone())
+        .ok()
+        .flatten();
+    if let Some(step) = step {
+        step(load, marks);
+    }
 }
 
 struct LivenessHookGuard;
@@ -4225,5 +4253,683 @@ fn record_and_record_charged_defer_load_panic_payload_past_booking_shard_lock() 
     assert!(
         timed_out.is_empty(),
         "load panic payload unbooking same-shard seed 1 while recording seed 17 deadlocked in: {timed_out:?}"
+    );
+}
+
+#[test]
+fn takes_refuses_and_closes_finite_in_flight_rule_when_later_unbounded_rule_panics() {
+    use crate::engine::framework::admission::{DeferredPayloads, LoadDefer};
+
+    for mixed_request in [false, true] {
+        let mut rule0 = live(0, if mixed_request { 1000.0 } else { 2.0 });
+        if mixed_request {
+            rule0.terms.in_flight = 100.0;
+            rule0.request_terms = super::super::RequestTerms {
+                prompt: 1.0,
+                output: 0.0,
+            };
+        }
+        let (room, member, start) = single(
+            measure::sizing(COUNT_ONLY),
+            vec![rule0, unbound_running_window(1)],
+            0,
+        );
+        let guard = Placed::from(Arc::clone(&room.workers[0])).guard(None);
+        room.admitted
+            .swept(&room.clock, start + Duration::from_secs(1));
+        assert_eq!(member.load.over.load(SeqCst), 0);
+        assert!(room.load_limits.open());
+
+        let armed = Arc::new(AtomicBool::new(true));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let armed_cb = Arc::clone(&armed);
+        let calls_cb = Arc::clone(&calls);
+        let _hook = on_worker_load(move |_| {
+            if calls_cb.fetch_add(1, SeqCst) == 1 && armed_cb.load(SeqCst) {
+                panic_any("later unbound running-window rule panics in takes");
+            }
+        });
+        let fits = {
+            let mut payloads = DeferredPayloads::default();
+            let _defer = LoadDefer::enter(&mut payloads);
+            room.load_limits.fits(Part::default(), FIRST)
+        };
+        assert_eq!(calls.load(SeqCst), 2);
+        assert!(
+            !fits,
+            "mixed={mixed_request}: fits must refuse worker after later unbounded rule panics"
+        );
+        assert!(member.load.load_panicked.load(SeqCst));
+        let word = member.load.over.load(SeqCst);
+        assert_ne!(
+            word & over_bit(0, 0),
+            0,
+            "mixed={mixed_request}: earlier finite candidate.in_flight rule must close"
+        );
+        assert_eq!(word & over_bit(1, 0), 0);
+        if mixed_request {
+            assert_eq!(member.load.stated[0].room(0), f64::NEG_INFINITY);
+        }
+        assert!(room.overloaded(0));
+        assert!(!room.load_limits.open());
+        assert!(!room.load_limits.book(Part::default(), FIRST));
+
+        armed.store(false, SeqCst);
+        drop(guard);
+        room.admitted
+            .swept(&room.clock, start + Duration::from_secs(2));
+        assert_eq!(member.load.over.load(SeqCst), 0);
+        assert!(!member.load.load_panicked.load(SeqCst));
+        assert!(room.load_limits.open());
+        if mixed_request {
+            assert!(member.load.stated[0].room(0).is_finite());
+        }
+    }
+}
+
+#[test]
+fn takes_rejects_worker_retired_between_over_and_load_reads() {
+    use super::super::{RETIRED, UNCOUNTED};
+
+    let worker = without_runtime_state(ready_worker("http://worker-0:8000", MODEL));
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+    let (room, _start) = room_with(
+        measure::sizing(COUNT_ONLY),
+        vec![live(0, 2.0)],
+        workers,
+        &[(0, 0)],
+    );
+    let member = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("worker registered on room");
+    let g1 = Placed::from(Arc::clone(&worker)).guard(None);
+    let g2 = Placed::from(Arc::clone(&worker)).guard(None);
+    assert_eq!(member.load.over.load(SeqCst), 0);
+    assert_eq!(worker.load(), 2);
+
+    // Worker has load 2/2 (does not fit +1 while eligible); retire and drop g1 mid-`takes`.
+    let g1 = std::cell::Cell::new(Some(g1));
+    let member_cb = Arc::clone(&member);
+    let armed = Arc::new(AtomicBool::new(true));
+    let armed_cb = Arc::clone(&armed);
+    let _hook = on_worker_load(move |_| {
+        if armed_cb.swap(false, SeqCst) {
+            member_cb.gone();
+            drop(g1.take());
+        }
+    });
+    let accepted =
+        room.load_limits
+            .takes_for_test(&member.load, 0, (0, Part::default()), true, None);
+    assert!(!armed.load(SeqCst), "takes must have read worker.load()");
+    assert!(
+        !accepted,
+        "takes must reject a worker retired between its over read and its load reads"
+    );
+    assert_ne!(member.load.over.load(SeqCst) & (UNCOUNTED | RETIRED), 0);
+    drop(g2);
+}
+
+#[test]
+fn reopens_rejects_worker_retired_between_over_and_load_reads() {
+    use super::super::{
+        put_out::{Carried, PutOut},
+        RETIRED, UNCOUNTED,
+    };
+    use crate::document::spec::QueuePreemptible;
+
+    let entries = BandEntries::of([
+        BandTerms {
+            bands: (-10, -1),
+            ..BandTerms::default()
+        },
+        BandTerms {
+            bands: (-100, -11),
+            ..BandTerms::default()
+        },
+    ])
+    .putting_out([
+        (true, QueuePreemptible::Never),
+        (false, QueuePreemptible::BeforeFirstByte),
+    ]);
+    let hold = Hold {
+        entries,
+        ..COUNT_ONLY
+    };
+    let (room, member, start) = single(hold, vec![live(0, 2.0)], 0);
+    let g1 = Placed::from(Arc::clone(&room.workers[0])).guard(None);
+    let g2 = Placed::from(Arc::clone(&room.workers[0])).guard(None);
+    room.admitted
+        .swept(&room.clock, start + Duration::from_secs(1));
+    assert_ne!(member.load.over.load(SeqCst) & over_bit(0, 0), 0);
+
+    let target = Target {
+        id: room.ids[0],
+        ..Target::default()
+    };
+    let listed = room
+        .admitted
+        .list_placed(
+            &room.load_limits,
+            (Part::default(), FIRST, -100),
+            &target,
+            Carried::default(),
+        )
+        .expect("victim listed");
+    listed.guard_added();
+
+    // Retire the worker inside the committing second `reopens` look (`holds`) after `over` is read.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = Arc::clone(&calls);
+    let member_cb = Arc::clone(&member);
+    let _hook = on_worker_load(move |_| {
+        if calls_cb.fetch_add(1, SeqCst) == 1 {
+            member_cb.gone();
+        }
+    });
+    let outcome = room.load_limits.put_out_checked((-10, false), None, true);
+
+    assert_eq!(
+        calls.load(SeqCst),
+        2,
+        "put_out_checked must run both serves and holds reopens looks"
+    );
+    assert!(
+        matches!(outcome, PutOut::None),
+        "reopens must not evict a live victim for a worker retired mid-read: {outcome:?}"
+    );
+    assert_ne!(member.load.over.load(SeqCst) & (UNCOUNTED | RETIRED), 0);
+    drop((listed, g1, g2));
+}
+
+#[test]
+fn takes_closes_finite_in_flight_rule_when_report_only_rule_is_uncounted() {
+    use super::super::{uncounted_bit, DeferredPayloads, LoadDefer};
+    use crate::stages::cost_terms::LoadField;
+
+    let banded = Hold {
+        entries: BandEntries::of([BandTerms {
+            bands: (-100, -11),
+            limit_percent: 80,
+            queue_order: QueueOrder::FirstFit,
+            ..BandTerms::default()
+        }]),
+        ..COUNT_ONLY
+    };
+    let cases = [
+        (false, measure::sizing(COUNT_ONLY), 1, over_bit(0, 0)),
+        (true, measure::sizing(COUNT_ONLY), 1, over_bit(0, 0)),
+        (false, banded, 2, over_bit(0, 0) | over_bit(0, 1)),
+    ];
+    for (mixed_request, hold, levels, rule0_bits) in cases {
+        let mut rule0 = live(0, if mixed_request { 1000.0 } else { 2.0 });
+        if mixed_request {
+            rule0.terms.in_flight = 100.0;
+            rule0.request_terms = super::super::RequestTerms {
+                prompt: 1.0,
+                output: 0.0,
+            };
+        }
+        let mut report_only = load_limit(&[(CostTerm::Load(LoadField::Running), 1.0)], 10.0, None);
+        report_only.index = 2;
+        let room = room_holding(
+            hold,
+            |_| vec![rule0, unbound_running_window(1), report_only],
+            1,
+        );
+        let start = Instant::now();
+        // Staff with an empty LoadSnapshot so report-only rule 2 stays uncounted (`UNREPORTED`).
+        room.staffed(&Arc::new(LoadSnapshot::default()), start);
+        let member = room
+            .admitted
+            .member_of(&room.load_limits, 0, (room.ids[0], 0))
+            .expect("worker registered on room");
+        let guard = Placed::from(Arc::clone(&room.workers[0])).guard(None);
+        assert_ne!(
+            member.load.over.load(SeqCst) & uncounted_bit(2),
+            0,
+            "report-only rule 2 must start uncounted before first load report"
+        );
+        assert!((0..levels).all(|level| room.load_limits.open_at(level)));
+
+        let armed = Arc::new(AtomicBool::new(true));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let armed_cb = Arc::clone(&armed);
+        let calls_cb = Arc::clone(&calls);
+        let _hook = on_worker_load(move |_| {
+            if calls_cb.fetch_add(1, SeqCst) == 1 && armed_cb.load(SeqCst) {
+                panic_any("later unbound rule panics while report-only rule is uncounted");
+            }
+        });
+        let fits = {
+            let mut payloads = DeferredPayloads::default();
+            let _defer = LoadDefer::enter(&mut payloads);
+            room.load_limits.fits(Part::default(), FIRST)
+        };
+        assert_eq!(calls.load(SeqCst), 2);
+        assert!(
+            !fits,
+            "mixed={mixed_request}: fits must refuse panicked worker with uncounted report-only rule"
+        );
+        let word = member.load.over.load(SeqCst);
+        assert_eq!(
+            word & rule0_bits,
+            rule0_bits,
+            "mixed={mixed_request}: finite rule 0 must close even when report-only rule 2 is uncounted"
+        );
+        assert_eq!(word & over_bit(1, 0), 0);
+        if mixed_request {
+            assert_eq!(member.load.stated[0].room(0), f64::NEG_INFINITY);
+        }
+        assert!(room.overloaded(0));
+        assert!((0..levels).all(|level| !room.load_limits.open_at(level)));
+        assert!(!room.load_limits.book(Part::default(), FIRST));
+
+        armed.store(false, SeqCst);
+        drop(guard);
+    }
+}
+
+#[test]
+fn fits_rechecks_usable_capacity_after_mid_scan_load_panic_closes_a_worker() {
+    use super::super::{DeferredPayloads, LoadDefer};
+
+    let mut request_only = load_limit(&[], 10.0, None);
+    request_only.index = 2;
+    request_only.request_terms = super::super::RequestTerms {
+        prompt: 1.0,
+        output: 0.0,
+    };
+    let room = room_holding(
+        measure::sizing(COUNT_ONLY),
+        |_| vec![live(0, 2.0), unbound_running_window(1), request_only],
+        3,
+    );
+    let start = Instant::now();
+    // All three workers start free; rule 2 (`request.prompt_tokens`) refuses worker 2 only
+    // after we mark its request rule over, leaving free == 3 and usable == 2.
+    room.staffed(&room.loads(&[(0, 0), (1, 0), (2, 0)], start), start);
+    let m0 = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("w0");
+    let m2 = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[2], 0))
+        .expect("w2");
+    m2.mark(over_bit(2, 0));
+    assert!(room.load_limits.book(Part::default(), FIRST));
+
+    // One turn is out (free == 3, usable == 2). Panicking on w0's rule 1 closes w0 (free -> 2,
+    // usable -> 1), while w1 still satisfies `taken_on`. `fits` must recheck `usable` and refuse.
+    let w0_url = room.workers[0].url().to_owned();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = Arc::clone(&calls);
+    let _hook = on_worker_load(move |w| {
+        if w.url() == w0_url && calls_cb.fetch_add(1, SeqCst) == 1 {
+            panic_any("w0 rule 1 panics mid-scan");
+        }
+    });
+    let fits = {
+        let mut payloads = DeferredPayloads::default();
+        let _defer = LoadDefer::enter(&mut payloads);
+        room.load_limits.fits(Part::default(), FIRST)
+    };
+    assert_eq!(calls.load(SeqCst), 2);
+    assert!(m0.load.load_panicked.load(SeqCst));
+    assert_ne!(m0.load.over.load(SeqCst) & over_bit(0, 0), 0);
+    assert!(
+        !fits,
+        "fits must revalidate usable capacity after a mid-scan panic closes a worker"
+    );
+    room.load_limits.unbook(FIRST);
+}
+
+#[test]
+fn pd_preemption_aborts_decode_eviction_when_prefill_load_panic_exhausts_prefill_room() {
+    use super::super::{
+        booked::DECODES,
+        put_out::{Carried, PutOut},
+        DeferredPayloads, LoadDefer,
+    };
+    use crate::{document::spec::QueuePreemptible, engine::decision::Pair};
+
+    let entries = BandEntries::of([
+        BandTerms {
+            bands: (-10, -1),
+            queue_order: QueueOrder::FirstFit,
+            ..BandTerms::default()
+        },
+        BandTerms {
+            bands: (-100, -11),
+            queue_order: QueueOrder::FirstFit,
+            ..BandTerms::default()
+        },
+    ])
+    .putting_out([
+        (true, QueuePreemptible::Never),
+        (false, QueuePreemptible::BeforeFirstByte),
+    ]);
+    let hold = Hold {
+        entries,
+        ..COUNT_ONLY
+    };
+    let mut prefill_fin = live(0, 2.0);
+    prefill_fin.role = "prefill";
+    let mut prefill_unb = unbound_running_window(1);
+    prefill_unb.role = "prefill";
+    let decode_rule = LoadLimitRule {
+        index: 2,
+        role: "decode",
+        pool: 1,
+        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, None)
+    };
+    let mut admitted = Admitted::new(1);
+    admitted.admit(
+        "batch",
+        (-100, -1),
+        vec![prefill_fin, prefill_unb, decode_rule],
+        hold,
+        [0],
+    );
+    let limits = admitted.load_limits(0, MODEL).expect("admission on");
+    let clock = DecisionClock::new();
+    let start = Instant::now();
+    let p0 = ready_worker("http://prefill-0:8000", MODEL);
+    let p1 = ready_worker("http://prefill-1:8000", MODEL);
+    let d0 = ready_worker("http://decode-0:8000", MODEL);
+    let p_workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&p0), Arc::clone(&p1)]);
+    let p_ids = vec![worker_id(&*p0), worker_id(&*p1)];
+    let d_workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&d0)]);
+    let d_ids = vec![worker_id(&*d0)];
+    let loads = Arc::new(LoadSnapshot::default());
+    admitted.staffed(
+        &limits,
+        0,
+        (&p_workers, &p_ids, None),
+        Some(&loads),
+        &clock,
+        start,
+    );
+    admitted.staffed(
+        &limits,
+        1,
+        (&d_workers, &d_ids, None),
+        Some(&loads),
+        &clock,
+        start,
+    );
+
+    // Prefill has 2 free workers with 1 turn out (open); decode has 1 worker filled by a victim.
+    assert!(limits.book(Part::default(), FIRST));
+    let decode_target = Target {
+        pair: Some(Pair {
+            decode_id: d_ids[0],
+            ..Pair::default()
+        }),
+        ..Target::default()
+    };
+    assert!(admitted.record(
+        Key::Seed(1),
+        &limits,
+        Part::default(),
+        DECODES,
+        &decode_target,
+    ));
+    let listed = admitted
+        .list_placed(
+            &limits,
+            (Part::default(), DECODES, -100),
+            &decode_target,
+            Carried::default(),
+        )
+        .expect("decode victim listed");
+
+    // `first = untaken()` reads p0 healthy (calls 0 and 1); `holds`'s `untaken()` panics on p0's
+    // rule 1 (call 3), reducing prefill free 2 -> 1 == turns_out while p1 still satisfies taken_on.
+    let p0_url = p0.url().to_owned();
+    let p0_calls = Arc::new(AtomicUsize::new(0));
+    let p0_cb = Arc::clone(&p0_calls);
+    let _hook = on_worker_load(move |w| {
+        if w.url() == p0_url && p0_cb.fetch_add(1, SeqCst) == 3 {
+            panic_any("p0 rule 1 panics inside holds untaken()");
+        }
+    });
+    let outcome = {
+        let mut payloads = DeferredPayloads::default();
+        let _defer = LoadDefer::enter(&mut payloads);
+        limits.put_out_checked((-10, false), Some((Part::default(), FIRST | DECODES)), true)
+    };
+
+    assert_eq!(p0_calls.load(SeqCst), 4);
+    assert!(
+        matches!(outcome, PutOut::None),
+        "PD preemption must abort decode eviction after prefill panic exhausts prefill room: {outcome:?}"
+    );
+    drop(listed);
+    admitted.unbook(Key::Seed(1), DECODES);
+    limits.unbook(FIRST);
+}
+
+#[test]
+fn pd_preemption_aborts_decode_eviction_when_pick_consumes_prefill_room_between_reads() {
+    use super::super::{
+        booked::DECODES,
+        put_out::{Carried, PutOut},
+    };
+    use crate::{document::spec::QueuePreemptible, engine::decision::Pair};
+
+    let entries = BandEntries::of([
+        BandTerms {
+            bands: (-10, -1),
+            queue_order: QueueOrder::FirstFit,
+            ..BandTerms::default()
+        },
+        BandTerms {
+            bands: (-100, -11),
+            queue_order: QueueOrder::FirstFit,
+            ..BandTerms::default()
+        },
+    ])
+    .putting_out([
+        (true, QueuePreemptible::Never),
+        (false, QueuePreemptible::BeforeFirstByte),
+    ]);
+    let hold = Hold {
+        entries,
+        ..COUNT_ONLY
+    };
+    let mut prefill_tokens = load_limit(&[(CostTerm::SentTokens, 1.0)], 10.0, None);
+    prefill_tokens.index = 0;
+    prefill_tokens.role = "prefill";
+    let mut prefill_if = live(1, 100.0);
+    prefill_if.role = "prefill";
+    let decode_rule = LoadLimitRule {
+        index: 2,
+        role: "decode",
+        pool: 1,
+        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, None)
+    };
+    let mut admitted = Admitted::new(1);
+    admitted.admit(
+        "batch",
+        (-100, -1),
+        vec![prefill_tokens, prefill_if, decode_rule],
+        hold,
+        [0],
+    );
+    let admitted = Arc::new(admitted);
+    let limits = admitted.load_limits(0, MODEL).expect("admission on");
+    let clock = DecisionClock::new();
+    let start = Instant::now();
+    let p0 = ready_worker("http://prefill-0:8000", MODEL);
+    let p1 = ready_worker("http://prefill-1:8000", MODEL);
+    let d0 = ready_worker("http://decode-0:8000", MODEL);
+    let p_workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&p0), Arc::clone(&p1)]);
+    let p_ids = vec![worker_id(&*p0), worker_id(&*p1)];
+    let d_workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&d0)]);
+    let d_ids = vec![worker_id(&*d0)];
+    let loads = Arc::new(LoadSnapshot::default());
+    admitted.staffed(
+        &limits,
+        0,
+        (&p_workers, &p_ids, None),
+        Some(&loads),
+        &clock,
+        start,
+    );
+    admitted.staffed(
+        &limits,
+        1,
+        (&d_workers, &d_ids, None),
+        Some(&loads),
+        &clock,
+        start,
+    );
+
+    let part = |tokens| Part {
+        tokens,
+        uncached: 0,
+        output: 0,
+    };
+    let p0_target = Target {
+        id: p_ids[0],
+        ..Target::default()
+    };
+    let p1_target = Target {
+        id: p_ids[1],
+        ..Target::default()
+    };
+    let d0_target = Target {
+        pair: Some(Pair {
+            decode_id: d_ids[0],
+            ..Pair::default()
+        }),
+        ..Target::default()
+    };
+    // Prefill: p0 sits at 7/10, p1 sits at 0/10, 1 turn out (free == 2 > 1). Decode: d0 full.
+    assert!(admitted.record(Key::Seed(1), &limits, part(7), FIRST, &p0_target));
+    assert!(limits.book(part(2), FIRST));
+    assert!(admitted.record(Key::Seed(2), &limits, part(1), DECODES, &d0_target));
+    let listed = admitted
+        .list_placed(
+            &limits,
+            (part(1), DECODES, -100),
+            &d0_target,
+            Carried::default(),
+        )
+        .expect("decode victim listed");
+
+    // Between `serves` and `holds`, fill p1 (leaving only p0 at 7/10 with 1 turn out: free == 1).
+    let look_ran = Arc::new(AtomicBool::new(false));
+    let look_booked = Arc::new(AtomicBool::new(false));
+    let look_ran_cb = Arc::clone(&look_ran);
+    let look_booked_cb = Arc::clone(&look_booked);
+    let adm_look = Arc::clone(&admitted);
+    let lim_look = Arc::clone(&limits);
+    look::on_the_look_step(move || {
+        look_ran_cb.store(true, SeqCst);
+        let booked = adm_look.record(Key::Seed(3), &lim_look, part(10), FIRST, &p1_target);
+        look_booked_cb.store(booked, SeqCst);
+    });
+    // If `holds` ran `untaken()` before `lacking_checked`, the outstanding pick lands 2 tokens
+    // on p0 (7/10 -> 9/10, still free) and drops its turn between the two reads.
+    let p0_url = p0.url().to_owned();
+    let p0_reads = Arc::new(AtomicUsize::new(0));
+    let p0_cb = Arc::clone(&p0_reads);
+    let pick_booked = Arc::new(AtomicBool::new(false));
+    let pick_booked_cb = Arc::clone(&pick_booked);
+    let adm_pick = Arc::clone(&admitted);
+    let lim_pick = Arc::clone(&limits);
+    let _hook = on_worker_load(move |w| {
+        if w.url() == p0_url && p0_cb.fetch_add(1, SeqCst) == 1 {
+            let booked = adm_pick.record(Key::Seed(4), &lim_pick, part(2), FIRST, &p0_target);
+            pick_booked_cb.store(booked, SeqCst);
+            lim_pick.unbook(FIRST);
+        }
+    });
+
+    let outcome = limits.put_out_checked((-10, false), Some((part(3), FIRST | DECODES)), true);
+    drop(_hook);
+    assert!(look_ran.load(SeqCst), "between-look callback must run");
+    assert!(
+        look_booked.load(SeqCst),
+        "between-look booking of p1 must succeed"
+    );
+    assert_eq!(
+        p0_reads.load(SeqCst),
+        1,
+        "before-scan lacking_checked must prevent the second untaken() scan on p0"
+    );
+    assert!(!pick_booked.load(SeqCst));
+    assert!(
+        matches!(outcome, PutOut::None),
+        "PD preemption must not evict decode when pick consumes prefill room between reads: {outcome:?}"
+    );
+
+    // Healthy case: once p1 opens and no turn is out, a 3-token PD arrival evicts the decode victim.
+    admitted.unbook(Key::Seed(3), FIRST);
+    limits.unbook(FIRST);
+    let healthy = limits.put_out_checked((-10, false), Some((part(3), FIRST | DECODES)), true);
+    assert!(
+        matches!(healthy, PutOut::Evicted(-100)),
+        "healthy PD preemption must evict decode victim when prefill has room: {healthy:?}"
+    );
+    drop(listed);
+    admitted.unbook(Key::Seed(1), FIRST);
+    admitted.unbook(Key::Seed(2), DECODES);
+}
+
+#[test]
+fn gone_brackets_retirement_marks_with_odd_then_even_restating_generation() {
+    use super::super::{RETIRED, UNCOUNTED};
+
+    let (room, member, _start) = single(measure::sizing(COUNT_ONLY), vec![live(0, 2.0)], 0);
+    let before = member.load.restating.load(SeqCst);
+    assert_eq!(before & 1, 0, "restating starts even");
+
+    let observed_odd = Arc::new(AtomicBool::new(false));
+    let reader_rejected = Arc::new(AtomicBool::new(false));
+    let odd_cb = Arc::clone(&observed_odd);
+    let rej_cb = Arc::clone(&reader_rejected);
+    let limits_cb = Arc::clone(&room.load_limits);
+    let target_ptr = Arc::as_ptr(&member.load).addr();
+    let _hook = on_mark_load(move |load, marks| {
+        if std::ptr::from_ref(load).addr() == target_ptr && marks & RETIRED != 0 {
+            let over = load.over.load(SeqCst);
+            assert_eq!(
+                over & (UNCOUNTED | RETIRED),
+                UNCOUNTED | RETIRED,
+                "retirement bits must already be published at the mark checkpoint"
+            );
+            let during = load.restating.load(SeqCst);
+            assert_eq!(
+                during,
+                before.wrapping_add(1),
+                "restating must be odd while retirement marks are published (before={before}, during={during})"
+            );
+            odd_cb.store(true, SeqCst);
+            let accepted = limits_cb.takes_for_test(load, 0, (0, Part::default()), false, None);
+            assert!(
+                !accepted,
+                "reader sampling during retirement turn must reject"
+            );
+            rej_cb.store(true, SeqCst);
+        }
+    });
+
+    member.gone();
+
+    assert!(
+        observed_odd.load(SeqCst),
+        "mark checkpoint must have run during gone()"
+    );
+    assert!(reader_rejected.load(SeqCst));
+    let after = member.load.restating.load(SeqCst);
+    assert_eq!(
+        after,
+        before.wrapping_add(2),
+        "restating must finish even at before + 2 after gone()"
     );
 }

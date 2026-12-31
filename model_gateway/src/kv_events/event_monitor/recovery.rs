@@ -39,6 +39,7 @@ pub(crate) enum Admission {
 pub(crate) struct RankState {
     cursor: Cursor,
     incarnation: u64,
+    catch_up_incarnation: u64,
     replay: Option<PendingReplay>,
     degraded: bool,
     fresh: bool,
@@ -54,6 +55,11 @@ impl RankState {
 
     pub(crate) fn incarnation(&self) -> u64 {
         self.incarnation
+    }
+
+    #[cfg(test)]
+    pub(crate) fn catch_up_incarnation(&self) -> u64 {
+        self.catch_up_incarnation
     }
 
     /// The cursor to send when (re)subscribing: the last sequence applied, or 0 for none.
@@ -79,13 +85,13 @@ impl RankState {
     }
 
     /// Starts the rank over after a sibling's large gap or restart dropped its live blocks: degraded
-    /// if `counted` and active. A row's ranks share one publisher life, so a known incarnation
-    /// other than a nonzero `incarnation` is stale: rebased, catching up is no restart.
+    /// if `counted` and active. Keeps `self.incarnation` beside a differing `incarnation` as a
+    /// one-shot catch-up until the rank's next batch, avoiding false restarts on either life.
     pub(crate) fn reset_after_sibling_gap(&mut self, counted: bool, incarnation: u64) {
         let was_active = self.is_active();
         self.reset_sequence();
-        if incarnation != 0 && self.incarnation != 0 {
-            self.incarnation = incarnation;
+        if self.incarnation != 0 && incarnation != self.incarnation {
+            self.catch_up_incarnation = incarnation;
         }
         self.degraded = counted && was_active;
     }
@@ -115,6 +121,7 @@ impl RankState {
     /// A completed snapshot speaks for every rank: one it had no chunk of holds nothing.
     pub(crate) fn snapshot_completed(&mut self) {
         self.unsettled = false;
+        self.catch_up_incarnation = 0;
         if self.cursor == Cursor::Initial {
             self.incarnation = 0;
         }
@@ -124,6 +131,7 @@ impl RankState {
         self.replay = None;
         self.degraded = false;
         self.unsettled = false;
+        self.catch_up_incarnation = 0;
     }
 
     #[cfg(test)]
@@ -160,9 +168,14 @@ impl RankState {
         incarnation: u64,
     ) -> Admission {
         let fresh = std::mem::replace(&mut self.fresh, false);
+        let catch_up = std::mem::take(&mut self.catch_up_incarnation);
         if incarnation != 0 && self.incarnation != 0 && incarnation != self.incarnation {
-            self.resync_to(seq, incarnation);
-            return Admission::Restart;
+            if incarnation == catch_up {
+                self.incarnation = incarnation;
+            } else {
+                self.resync_to(seq, incarnation);
+                return Admission::Restart;
+            }
         }
         match self.cursor {
             Cursor::Initial => {
@@ -228,6 +241,7 @@ impl RankState {
     pub(crate) fn resync_to(&mut self, seq: u64, incarnation: u64) {
         self.cursor = Cursor::Live(seq);
         self.incarnation = incarnation;
+        self.catch_up_incarnation = 0;
         self.replay = None;
         self.degraded = false;
         self.fresh = false;
@@ -242,6 +256,7 @@ impl RankState {
         self.replay = None;
         self.degraded = false;
         self.unsettled = false;
+        self.catch_up_incarnation = 0;
     }
 
     pub(crate) fn reset(&mut self) {

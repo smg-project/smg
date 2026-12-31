@@ -914,6 +914,30 @@ fn removing_a_worker_degraded_by_a_large_gap_resets_degraded_ranks() {
             admit(&shared_feed, shared_id, &rank1_gap),
             SinkOutcome::Applied
         );
+        let rank0_id = shared_index.worker_id(&rank0).unwrap();
+        let rank1_id = shared_index.worker_id(&rank1).unwrap();
+        assert_eq!(shared_index.worker_block_count(rank0_id), 1);
+        assert_eq!(shared_index.worker_block_count(rank1_id), 1);
+        assert_eq!(
+            shared_index
+                .find_matches(&content_hashes(&[3]), false)
+                .scores
+                .get(&rank0_id)
+                .copied(),
+            Some(1)
+        );
+        assert!(shared_index
+            .find_matches(&content_hashes(&[4]), false)
+            .scores
+            .is_empty());
+        assert_eq!(
+            shared_index
+                .find_matches(&content_hashes(&[5]), false)
+                .scores
+                .get(&rank1_id)
+                .copied(),
+            Some(1)
+        );
         assert_eq!(
             series_value(&handle, "smg_kv_event_degraded_ranks", &[&rank0_label]),
             Some(0.0)
@@ -950,14 +974,8 @@ fn removing_a_worker_degraded_by_a_large_gap_resets_degraded_ranks() {
             series_value(&handle, "smg_kv_event_degraded_ranks", &[&rank1_label]),
             Some(0.0)
         );
-        assert_eq!(
-            shared_index.worker_block_count(shared_index.worker_id(&rank0).unwrap()),
-            1
-        );
-        assert_eq!(
-            shared_index.worker_block_count(shared_index.worker_id(&rank1).unwrap()),
-            0
-        );
+        assert_eq!(shared_index.worker_block_count(rank0_id), 1);
+        assert_eq!(shared_index.worker_block_count(rank1_id), 0);
 
         let far2 = far + 3 + GAP_CLEAR_THRESHOLD + 1;
         let rank1_gap2 = batch(far2, Some(1), vec![stored(None, &[6])]);
@@ -2572,6 +2590,8 @@ fn differential_random_streams_match_main_except_large_gap_and_exclusive_clear()
         late_restart_pinned: usize,
         late_restart_uncounted: usize,
         inc_restart_after_gap: usize,
+        catch_up_after_gap: usize,
+        independent_inc_after_gap: usize,
     }
 
     impl Stats {
@@ -2675,6 +2695,12 @@ fn differential_random_streams_match_main_except_large_gap_and_exclusive_clear()
                 .ranks
                 .get(&rank)
                 .map_or(0, RankState::incarnation);
+            let before_patch_catch_up = self
+                .sim
+                .state
+                .ranks
+                .get(&rank)
+                .map_or(0, RankState::catch_up_incarnation);
             let before_main_inc = self.main.ranks.get(&rank).map_or(0, |r| r.incarnation);
             let before_live_or_deg: BTreeSet<i32> = self
                 .sim
@@ -2729,12 +2755,24 @@ fn differential_random_streams_match_main_except_large_gap_and_exclusive_clear()
             let main_out = self.main.feed(b);
 
             let indexed = self.sim.state.indexes(b);
-            let inc_mismatch_patch = inc != 0 && before_patch_inc != 0 && inc != before_patch_inc;
+            let inc_mismatch_patch = inc != 0
+                && before_patch_inc != 0
+                && inc != before_patch_inc
+                && inc != before_patch_catch_up;
             let inc_mismatch_main = inc != 0 && before_main_inc != 0 && inc != before_main_inc;
 
             if let Some(chunk) = &b.snapshot {
                 assert_eq!(patch_out, main_out);
                 if chunk.index == 0 {
+                    for (&r, cursor) in &self.sim.state.ranks {
+                        assert_eq!(
+                            cursor.catch_up_incarnation(),
+                            0,
+                            "topo={} seed={} rank={r}: snapshot chunk 0 left catch-up incarnation",
+                            self.topo_idx,
+                            self.seed
+                        );
+                    }
                     self.fresh_ranks.clear();
                     self.entered_in.clear();
                     self.retained_inc.clear();
@@ -2745,6 +2783,41 @@ fn differential_random_streams_match_main_except_large_gap_and_exclusive_clear()
                 }
             } else {
                 assert_eq!(patch_out, main_out);
+                if before_patch_catch_up != 0 {
+                    assert_eq!(
+                        self.sim.state.ranks[&rank].catch_up_incarnation(),
+                        0,
+                        "topo={} seed={} rank={rank}: batch left catch-up incarnation",
+                        self.topo_idx,
+                        self.seed
+                    );
+                    if inc != 0 && (inc == before_patch_catch_up || inc == before_patch_inc) {
+                        assert!(!inc_mismatch_patch);
+                        assert_eq!(self.sim.state.ranks[&rank].incarnation(), inc);
+                        let removes = b
+                            .events
+                            .iter()
+                            .any(|e| matches!(&e.data, Some(kv_cache_event::Data::Removed(_))));
+                        if indexed
+                            && !effective_clear
+                            && !removes
+                            && patch_out == BatchOutcome::Applied
+                        {
+                            assert!(
+                                self.sim.indexer.worker_block_count(self.sim.worker)
+                                    >= before_blocks,
+                                "topo={} seed={} rank={rank}: catch-up/own incarnation dropped blocks",
+                                self.topo_idx,
+                                self.seed
+                            );
+                        }
+                        if inc == before_patch_catch_up {
+                            self.stats.catch_up_after_gap += 1;
+                        } else {
+                            self.stats.independent_inc_after_gap += 1;
+                        }
+                    }
+                }
                 if inc_mismatch_patch && !inc_mismatch_main && indexed {
                     // Only the patch kept this rank's incarnation through a sibling's large gap or
                     // restart, so only it restarts here. Give the reference the restart it missed.
@@ -2830,19 +2903,27 @@ fn differential_random_streams_match_main_except_large_gap_and_exclusive_clear()
                             for (&sib, cursor) in &self.sim.state.ranks {
                                 if sib != rank {
                                     let prev = before_sib_inc.get(&sib).copied().unwrap_or(0);
-                                    let expected = if prev != 0 && gap_inc != 0 {
-                                        gap_inc
-                                    } else {
-                                        prev
-                                    };
+                                    let expected_catch_up =
+                                        if prev != 0 && gap_inc != 0 && gap_inc != prev {
+                                            gap_inc
+                                        } else {
+                                            0
+                                        };
                                     assert_eq!(
                                         cursor.incarnation(),
-                                        expected,
+                                        prev,
                                         "topo={} seed={} rank={rank} sib={sib}: sibling incarnation after large gap",
                                         self.topo_idx,
                                         self.seed
                                     );
-                                    if expected != 0 {
+                                    assert_eq!(
+                                        cursor.catch_up_incarnation(),
+                                        expected_catch_up,
+                                        "topo={} seed={} rank={rank} sib={sib}: sibling catch-up incarnation after large gap",
+                                        self.topo_idx,
+                                        self.seed
+                                    );
+                                    if prev != 0 {
                                         self.retained_inc.insert(sib, RetainedInc::LargeGap);
                                     } else {
                                         self.retained_inc.remove(&sib);
@@ -2883,6 +2964,13 @@ fn differential_random_streams_match_main_except_large_gap_and_exclusive_clear()
                                             cursor.incarnation(),
                                             expected,
                                             "topo={} seed={} rank={rank} sib={sib}: sibling incarnation after restart",
+                                            self.topo_idx,
+                                            self.seed
+                                        );
+                                        assert_eq!(
+                                            cursor.catch_up_incarnation(),
+                                            0,
+                                            "topo={} seed={} rank={rank} sib={sib}: sibling catch-up incarnation after restart",
                                             self.topo_idx,
                                             self.seed
                                         );
@@ -3325,6 +3413,8 @@ fn differential_random_streams_match_main_except_large_gap_and_exclusive_clear()
     assert!(stats.late_restart_pinned > 0);
     assert!(stats.late_restart_uncounted > 0);
     assert!(stats.inc_restart_after_gap > 0);
+    assert!(stats.catch_up_after_gap > 0);
+    assert!(stats.independent_inc_after_gap > 0);
 }
 
 #[test]
@@ -3501,7 +3591,8 @@ fn sibling_catching_up_to_gap_incarnation_keeps_post_gap_blocks() {
         let gap = batch_inc(far, Some(0), vec![stored(None, &[2])], 8);
         assert_eq!(feed_after_a_lost_gap(&mut sim, &gap), BatchOutcome::Applied);
         assert_eq!(sim.indexer.worker_block_count(sim.worker), 1);
-        assert_eq!(sim.state.ranks[&1].incarnation(), 8);
+        assert_eq!(sim.state.ranks[&1].incarnation(), 7);
+        assert_eq!(sim.state.ranks[&1].catch_up_incarnation(), 8);
         assert!(sim.state.ranks[&0].is_degraded());
         assert!(sim.state.ranks[&1].is_degraded());
         assert_eq!(gauge(), Some(2.0));
@@ -3511,6 +3602,8 @@ fn sibling_catching_up_to_gap_incarnation_keeps_post_gap_blocks() {
             sim.feed(&batch_inc(1, Some(1), vec![], 8)),
             BatchOutcome::Applied
         );
+        assert_eq!(sim.state.ranks[&1].incarnation(), 8);
+        assert_eq!(sim.state.ranks[&1].catch_up_incarnation(), 0);
         assert_eq!(sim.indexer.worker_block_count(sim.worker), 1);
         assert!(!sim
             .indexer
@@ -3551,13 +3644,14 @@ fn sibling_catching_up_to_gap_incarnation_keeps_post_gap_blocks() {
             BatchOutcome::Applied
         );
         assert_eq!(unstamped.state.ranks[&1].incarnation(), 0);
+        assert_eq!(unstamped.state.ranks[&1].catch_up_incarnation(), 0);
         assert_eq!(
             unstamped.feed(&batch_inc(1, Some(1), vec![stored(None, &[12])], 9)),
             BatchOutcome::Applied
         );
         assert_eq!(unstamped.indexer.worker_block_count(unstamped.worker), 2);
 
-        // Pinned standalone row: skipped rank 0 rebases to rank 1's gap life too.
+        // Pinned standalone row: skipped rank 0 records rank 1's gap life as catch-up too.
         let mut pinned = Sim::new();
         pinned.state = WorkerStreamState::of_rank(Some(1));
         assert_eq!(
@@ -3573,11 +3667,14 @@ fn sibling_catching_up_to_gap_incarnation_keeps_post_gap_blocks() {
             feed_after_a_lost_gap(&mut pinned, &gap3),
             BatchOutcome::Applied
         );
-        assert_eq!(pinned.state.ranks[&0].incarnation(), 8);
+        assert_eq!(pinned.state.ranks[&0].incarnation(), 7);
+        assert_eq!(pinned.state.ranks[&0].catch_up_incarnation(), 8);
         assert_eq!(
             pinned.feed(&batch_inc(1, None, vec![], 8)),
             BatchOutcome::Applied
         );
+        assert_eq!(pinned.state.ranks[&0].incarnation(), 8);
+        assert_eq!(pinned.state.ranks[&0].catch_up_incarnation(), 0);
         assert_eq!(pinned.indexer.worker_block_count(pinned.worker), 1);
         assert_eq!(
             pinned.feed(&batch_inc(1, None, vec![], 9)),
@@ -3586,7 +3683,7 @@ fn sibling_catching_up_to_gap_incarnation_keeps_post_gap_blocks() {
         assert_eq!(pinned.indexer.worker_block_count(pinned.worker), 0);
         assert_eq!(gauge(), Some(0.0));
 
-        // An unstamped gap batch on a stamped rank still rebases siblings to the rank's life.
+        // An unstamped gap batch on a stamped rank still records the rank's life as catch-up.
         let mut unstamped_gap = Sim::new();
         assert_eq!(
             unstamped_gap.feed(&batch_inc(1, Some(1), vec![stored(None, &[30])], 7)),
@@ -3601,17 +3698,147 @@ fn sibling_catching_up_to_gap_incarnation_keeps_post_gap_blocks() {
             feed_after_a_lost_gap(&mut unstamped_gap, &gap4),
             BatchOutcome::Applied
         );
-        assert_eq!(unstamped_gap.state.ranks[&1].incarnation(), 8);
+        assert_eq!(unstamped_gap.state.ranks[&1].incarnation(), 7);
+        assert_eq!(unstamped_gap.state.ranks[&1].catch_up_incarnation(), 8);
         assert_eq!(
             unstamped_gap.feed(&batch_inc(1, Some(1), vec![], 8)),
             BatchOutcome::Applied
         );
+        assert_eq!(unstamped_gap.state.ranks[&1].incarnation(), 8);
+        assert_eq!(unstamped_gap.state.ranks[&1].catch_up_incarnation(), 0);
         assert_eq!(
             unstamped_gap
                 .indexer
                 .worker_block_count(unstamped_gap.worker),
             1
         );
+    });
+}
+
+#[test]
+fn sibling_continuing_in_its_own_incarnation_after_gap_keeps_post_gap_blocks() {
+    with_degraded_gauge(|gauge| {
+        let gauge = || gauge("grpc://w1:9000");
+        let far = 2 + GAP_CLEAR_THRESHOLD + 1;
+
+        // Independent per-rank incarnations: rank 1 continues in 7 after rank 0's gap in 8.
+        let mut sim = Sim::new();
+        assert_eq!(
+            sim.feed(&batch_inc(1, Some(1), vec![stored(None, &[1])], 7)),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sim.feed(&batch_inc(1, Some(0), vec![], 8)),
+            BatchOutcome::Applied
+        );
+        let gap = batch_inc(far, Some(0), vec![stored(None, &[2])], 8);
+        assert_eq!(feed_after_a_lost_gap(&mut sim, &gap), BatchOutcome::Applied);
+        assert_eq!(sim.indexer.worker_block_count(sim.worker), 1);
+        assert_eq!(sim.state.ranks[&1].incarnation(), 7);
+        assert_eq!(sim.state.ranks[&1].catch_up_incarnation(), 8);
+        assert!(sim.state.ranks[&0].is_degraded());
+        assert!(sim.state.ranks[&1].is_degraded());
+        assert_eq!(gauge(), Some(2.0));
+
+        // Rank 1's next ordinary batch still carries 7: must not restart or drop block 2.
+        assert_eq!(
+            sim.feed(&batch_inc(4, Some(1), vec![stored(None, &[3])], 7)),
+            BatchOutcome::Applied
+        );
+        assert_eq!(sim.indexer.worker_block_count(sim.worker), 2);
+        assert!(!sim
+            .indexer
+            .find_matches(&content_hashes(&[2]), false)
+            .scores
+            .is_empty());
+        assert!(!sim
+            .indexer
+            .find_matches(&content_hashes(&[3]), false)
+            .scores
+            .is_empty());
+        assert_eq!(sim.state.ranks[&1].incarnation(), 7);
+        assert_eq!(sim.state.ranks[&1].catch_up_incarnation(), 0);
+        assert!(sim.state.ranks[&0].is_degraded());
+        assert!(sim.state.ranks[&1].is_degraded());
+        assert_eq!(gauge(), Some(2.0));
+
+        // The stamped batch in 7 closed the catch-up window: a later batch in 8 restarts.
+        assert_eq!(
+            sim.feed(&batch_inc(1, Some(1), vec![], 8)),
+            BatchOutcome::Applied
+        );
+        assert_eq!(sim.indexer.worker_block_count(sim.worker), 0);
+        assert!(sim
+            .indexer
+            .find_matches(&content_hashes(&[2]), false)
+            .scores
+            .is_empty());
+        assert!(sim.state.ranks[&0].is_degraded());
+        assert!(!sim.state.ranks[&1].is_degraded());
+        assert_eq!(gauge(), Some(1.0));
+
+        // Jumping straight to a third incarnation (neither 7 nor 8) still restarts immediately.
+        let mut third = Sim::new();
+        assert_eq!(
+            third.feed(&batch_inc(1, Some(1), vec![stored(None, &[10])], 7)),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            third.feed(&batch_inc(1, Some(0), vec![], 8)),
+            BatchOutcome::Applied
+        );
+        let gap2 = batch_inc(far, Some(0), vec![stored(None, &[11])], 8);
+        assert_eq!(
+            feed_after_a_lost_gap(&mut third, &gap2),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            third.feed(&batch_inc(1, Some(1), vec![], 9)),
+            BatchOutcome::Applied
+        );
+        assert_eq!(third.indexer.worker_block_count(third.worker), 0);
+        assert!(!third.state.ranks[&0].is_degraded());
+        assert!(!third.state.ranks[&1].is_degraded());
+        assert_eq!(gauge(), Some(0.0));
+
+        // Pinned standalone row: rank 0 continuing in 7 after rank 1's gap in 8 keeps block 21.
+        let mut pinned = Sim::new();
+        pinned.state = WorkerStreamState::of_rank(Some(1));
+        assert_eq!(
+            pinned.feed(&batch_inc(1, Some(0), vec![stored(None, &[20])], 7)),
+            BatchOutcome::Skipped
+        );
+        assert_eq!(
+            pinned.feed(&batch_inc(1, Some(1), vec![], 8)),
+            BatchOutcome::Applied
+        );
+        let gap3 = batch_inc(far, Some(1), vec![stored(None, &[21])], 8);
+        assert_eq!(
+            feed_after_a_lost_gap(&mut pinned, &gap3),
+            BatchOutcome::Applied
+        );
+        assert_eq!(pinned.state.ranks[&0].incarnation(), 7);
+        assert_eq!(pinned.state.ranks[&0].catch_up_incarnation(), 8);
+        assert_eq!(
+            pinned.feed(&batch_inc(2, None, vec![stored(None, &[22])], 7)),
+            BatchOutcome::Applied
+        );
+        assert_eq!(pinned.state.ranks[&0].incarnation(), 7);
+        assert_eq!(pinned.state.ranks[&0].catch_up_incarnation(), 0);
+        assert_eq!(pinned.indexer.worker_block_count(pinned.worker), 2);
+        assert!(!pinned
+            .indexer
+            .find_matches(&content_hashes(&[21]), false)
+            .scores
+            .is_empty());
+        assert_eq!(
+            pinned.feed(&batch_inc(1, None, vec![], 8)),
+            BatchOutcome::Applied
+        );
+        assert_eq!(pinned.indexer.worker_block_count(pinned.worker), 0);
+        assert!(pinned.state.ranks[&1].is_degraded());
+        assert!(!pinned.state.ranks[&0].is_degraded());
+        assert_eq!(gauge(), Some(1.0));
     });
 }
 

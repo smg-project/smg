@@ -182,6 +182,64 @@ fn forget_workers_and_forget_all_purge_synchronously_with_optional_model_scope()
 }
 
 #[test]
+fn copies_trees_stay_isolated_propagate_lifecycle_and_drain_when_shadow_leaves() {
+    let trees = SentTrees::default();
+    let copies = trees.for_copies();
+    let spec = sized(1 << 20, 3_600);
+    let now = Instant::now();
+
+    // Departures before any copy tree exists are drained by due_all even when shadow is off.
+    trees.left(A);
+    assert!(trees.due_all(&spec, None, now, || true).is_none());
+    assert!(copies.standing.lock().left.is_empty());
+
+    let live_m = trees.token_tree("m");
+    let copy_m = copies.token_tree("m");
+    assert!(!Arc::ptr_eq(&live_m, &copy_m));
+
+    copy_m.insert_tokens(&[1, 2, 3, 4], B);
+    assert_eq!(live_m.total_token_size(), 0, "copy write stays off live");
+    live_m.insert_tokens(&[5, 6, 7, 8], A);
+    assert_eq!(held(&copy_m, A), 0, "live write stays off copy");
+
+    // left() + due_all(..., Some) sweeps both trees.
+    trees.left(A);
+    trees.left(B);
+    trees
+        .due_all(&spec, Some(&spec), now, || true)
+        .expect("both trees due")
+        .run();
+    assert_eq!(
+        (live_m.total_token_size(), copy_m.total_token_size()),
+        (0, 0)
+    );
+
+    // forget_workers and forget_all propagate to copies.
+    filled(&live_m);
+    filled(&copy_m);
+    trees.forget_workers(&[A], Some("m"));
+    assert_eq!((held(&live_m, A), held(&copy_m, A)), (0, 0));
+    assert_eq!((held(&live_m, B), held(&copy_m, B)), (4, 4));
+    trees.forget_all(Some("m"));
+    assert_eq!(
+        (live_m.total_token_size(), copy_m.total_token_size()),
+        (0, 0)
+    );
+
+    // Removing shadow (copies = None) resets and drains copy trees cleanly.
+    filled(&copy_m);
+    let weak = Arc::downgrade(&copy_m);
+    drop(copy_m);
+    trees
+        .due_all(&spec, None, now, || true)
+        .expect("retiring copy trees schedules a pass")
+        .run();
+    assert_eq!(copies.models(), 0);
+    assert_eq!(weak.strong_count(), 0);
+    assert!(trees.due_all(&spec, None, now, || true).is_none());
+}
+
+#[test]
 fn reset_swaps_generation_and_reclaims_old_trees_off_thread() {
     let trees = SentTrees::default();
     let spec = sized(1 << 20, u32::MAX);
@@ -259,4 +317,133 @@ fn reset_retires_trees_for_sweep_pass_and_reclaims_cached_contents_off_thread() 
         trees.due(&spec, now).is_none(),
         "retired trees are drained once"
     );
+}
+
+#[test]
+fn live_departure_before_first_tree_after_reset_is_removed_on_next_pass() {
+    let trees = SentTrees::default();
+    let spec = sized(1 << 20, u32::MAX);
+    let now = Instant::now();
+
+    // After reset (e.g. leadership take), models is empty until a decision creates the first tree.
+    trees.reset();
+    trees.left(A);
+
+    // An in-flight decision holding the old list creates the first tree and inserts the departed
+    // address; the queued departure must still purge it on the next pass.
+    let tree = trees.token_tree("m");
+    tree.insert_tokens(&[1, 2, 3, 4], A);
+    tree.insert_tokens(&[5, 6, 7, 8], B);
+
+    trees
+        .due_all(&spec, None, now, || true)
+        .expect("queued departure schedules a pass")
+        .run();
+    assert_eq!(held(&tree, A), 0, "departed address must be removed");
+    assert_eq!(held(&tree, B), 4, "surviving address must remain");
+}
+
+#[test]
+fn stale_no_shadow_tick_does_not_reset_copy_trees() {
+    let trees = SentTrees::default();
+    let copies = trees.for_copies();
+    let spec = sized(1 << 20, u32::MAX);
+    let now = Instant::now();
+
+    let copy_m = copies.token_tree("m");
+    filled(&copy_m);
+    trees.left(A);
+
+    // A stale tick holding a replaced no-shadow snapshot must neither wipe newly populated copy
+    // trees nor drain queued departures under the stale spec.
+    assert!(trees.due_all(&spec, None, now, || false).is_none());
+    assert_eq!(copies.models(), 1);
+    assert_eq!(copy_m.total_token_size(), 8);
+    assert_eq!(copies.standing.lock().left.len(), 1);
+
+    // Once the no-shadow snapshot is genuinely still in force, due_all retires and drains them.
+    trees
+        .due_all(&spec, None, now, || true)
+        .expect("in-force no-shadow snapshot drains copy trees")
+        .run();
+    assert_eq!(copies.models(), 0);
+    assert_eq!(copy_m.total_token_size(), 0);
+    assert!(copies.standing.lock().left.is_empty());
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn stale_no_shadow_store_snapshot_does_not_reset_copy_trees() {
+    use crate::{
+        document::{AppliedSpec, PolicySpec},
+        stages::StageRegistry,
+        store::{MemoryStore, StoreSnapshot},
+    };
+
+    let catalog = StageRegistry::builtin()
+        .holding_labels()
+        .sending_copies()
+        .stating_places_by_frames();
+    let plain_doc = |generation: u64| {
+        let mut doc = PolicySpec::preset("round_robin").expect("preset");
+        doc.generation = generation;
+        AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid plain spec")
+    };
+    let shadow_doc = |generation: u64| {
+        let mut doc: PolicySpec = serde_yaml::from_str(
+            "\
+apiVersion: smg.policy/v1
+view:
+  labels: [lane=live, lane=trial]
+profiles:
+  current: { pick: round-robin }
+bindings:
+  - match: { model: \"*\" }
+    labels: [lane=live]
+    profile: current
+    shadow: { labels: [lane=trial], percent: 100 }
+",
+        )
+        .expect("shadow spec");
+        doc.generation = generation;
+        AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid shadow spec")
+    };
+
+    let store = MemoryStore::new();
+    store.apply(plain_doc(1)).expect("apply gen 1");
+    let stale = store.snapshot();
+
+    // Gen 2 enables shadow and populates copy trees before the stale gen-1 tick calls due_all.
+    store.apply(shadow_doc(2)).expect("apply gen 2");
+    let trees = SentTrees::default();
+    let copies = trees.for_copies();
+    let copy_m = copies.token_tree("m");
+    filled(&copy_m);
+    let now = Instant::now();
+
+    assert!(trees
+        .due_all(
+            stale.spec(),
+            stale.copies_world().map(StoreSnapshot::spec),
+            now,
+            || stale.front().still_in_force(),
+        )
+        .is_none());
+    assert_eq!(copies.models(), 1);
+    assert_eq!(copy_m.total_token_size(), 8);
+
+    // Gen 3 removes shadow; an in-force gen-3 snapshot retires and drains the copy trees.
+    store.apply(plain_doc(3)).expect("apply gen 3");
+    let current = store.snapshot();
+    trees
+        .due_all(
+            current.spec(),
+            current.copies_world().map(StoreSnapshot::spec),
+            now,
+            || current.front().still_in_force(),
+        )
+        .expect("in-force no-shadow snapshot retires copy trees")
+        .run();
+    assert_eq!(copies.models(), 0);
+    assert_eq!(copy_m.total_token_size(), 0);
 }
