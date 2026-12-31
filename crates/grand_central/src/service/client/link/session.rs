@@ -1291,10 +1291,11 @@ impl Shared {
         };
         let id = frame.request_id.as_slice();
         let held = match &answer {
-            Answer::Decision(decision, _) => {
-                let asked = open.pending.get_key_value(id);
-                asked.and_then(|(request, _)| Held::of(decision, request))
-            }
+            Answer::Decision(decision, _) => open
+                .pending
+                .get_key_value(id)
+                .filter(|(_, waiting)| !waiting.mirror)
+                .and_then(|(request, _)| Held::of(decision, request)),
             Answer::Busy(_) => None,
         };
         let queued = match &answer {

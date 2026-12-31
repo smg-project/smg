@@ -31,10 +31,10 @@ pub(crate) fn told(
     listed: impl Fn(WorkerId, u16) -> bool,
 ) -> bool {
     let _acting = by.map(DecisionSlot::enter);
+    let mirror = found.record.picked.is_mirror();
     // Read the generation off a world, never the engine's cell: the store's writer keeps a
     // replaced world a reader holds, so no telling frees a replaced generation's stages here.
     let word = || {
-        let mirror = found.record.picked.is_mirror();
         let dispatch = |standing: &StoreSnapshot| {
             if mirror {
                 if let Some(copies) = standing.copies_world() {
@@ -52,12 +52,14 @@ pub(crate) fn told(
     };
     let told = catch_unwind(AssertUnwindSafe(word));
     let Err(payload) = told else {
-        store.call_returned();
+        if !mirror {
+            store.call_returned();
+        }
         return false;
     };
     // A payload's own drop can panic: the engine's helper frees it under a catch of its own.
     release(payload);
-    store.call_faulted()
+    !mirror && store.call_faulted()
 }
 
 /// `None` for a lease of a generation above the world's.

@@ -986,7 +986,7 @@ impl Deciding {
             }
             Ok(Err(reason)) => {
                 if caught {
-                    self.fault_said();
+                    self.fault_said(mirror);
                 }
                 let frame = if mirror {
                     self.reads.busy_uncounted(request.into_id(), reason)
@@ -1002,7 +1002,7 @@ impl Deciding {
                 // The next decision reads nothing of this one: the lists and places stay where the
                 // fault found them, and are dropped whole.
                 self.frames = FrameBuffers::default();
-                self.fault_said();
+                self.fault_said(mirror);
                 let frame = if mirror {
                     self.reads
                         .busy_uncounted(request.into_id(), Reason::Unspecified)
@@ -1012,10 +1012,10 @@ impl Deciding {
                 wire::Decided::Frame(frame)
             }
         };
-        self.faulted = faulted;
         if mirror {
             return answer;
         }
+        self.faulted = faulted;
         let outcome = match &answer {
             wire::Decided::Decision { .. } => 0,
             wire::Decided::Frame(_) => 1,
@@ -1032,8 +1032,10 @@ impl Deciding {
         answer
     }
 
-    fn fault_said(&self) {
-        self.reads.counts.record_fault();
+    fn fault_said(&self, mirror: bool) {
+        if !mirror {
+            self.reads.counts.record_fault();
+        }
         filing::faulted();
         if !self.faulted {
             error!(
@@ -1291,7 +1293,10 @@ impl Deciding {
             if world.spec().digest().is_none() {
                 return Err(Reason::Unspecified);
             }
-            let Some(copies) = world.copies_world() else {
+            let Some(copies) = world
+                .copies_world()
+                .filter(|_| world.spec().copied_under(taken.request.model()).is_some())
+            else {
                 let handed = clock();
                 if r.lead.leading(handed) != Some(term) {
                     return Err(Reason::NotLeader);

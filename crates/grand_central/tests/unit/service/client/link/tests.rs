@@ -1085,6 +1085,142 @@ async fn a_mirror_ask_after_reconnect_does_not_consume_a_live_retry_marker() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_mirror_lease_is_not_restored_in_hello_and_leaves_live_pins_intact() {
+    use crate::service::{
+        proto::{Dispatched, Pick},
+        protocol::PROTOCOL_VERSION,
+    };
+
+    let mut peer = Peer::speaking(4, 4);
+    peer.read_hello().await;
+    let link = peer.link.clone();
+    let session = link.session().expect("open session");
+
+    // 1. Live decision for session_key 77 -> worker 501 (lease 10), dispatched.
+    let mut live_ask = Box::pin(link.ask(request(30), WAIT));
+    assert!(poll(live_ask.as_mut()).is_pending());
+    assert_eq!(within(peer.requests.next()).await, Some(request(30)));
+    let live_decision = Decision {
+        leases: vec![Lease {
+            id: 10,
+            side: Side::Single.into(),
+            session_key: 77,
+            ..Lease::default()
+        }],
+        outcome: Some(decision::Outcome::Pick(Pick {
+            targets: vec![Target {
+                id: 501,
+                dp_rank: 0,
+                ..Target::default()
+            }],
+        })),
+        ..Decision::default()
+    };
+    peer.answer(
+        30,
+        WELCOME_TERM,
+        decide_answer::Answer::Decision(live_decision),
+    );
+    let _ = within(live_ask).await.expect("live decision");
+    let dispatched = |lease_id| {
+        gateway_frame::Frame::Dispatched(Dispatched {
+            lease_id,
+            target_index: 0,
+            side: Side::Single.into(),
+            since_decision_micros: 10,
+        })
+    };
+    assert_eq!(
+        link.queue_dispatched_on_session(session, dispatched(10)),
+        Ok(())
+    );
+    let _ = within(peer.reports.next())
+        .await
+        .expect("live dispatch sent");
+
+    // 2. Mirror decision for the SAME session_key 77 -> shadow worker 602 (lease 11), dispatched.
+    let mirror_req = DecideRequest {
+        mirror: true,
+        ..request(31)
+    };
+    let mut mirror_ask = Box::pin(link.ask(mirror_req.clone(), WAIT));
+    assert!(poll(mirror_ask.as_mut()).is_pending());
+    assert_eq!(within(peer.requests.next()).await, Some(mirror_req));
+    let mirror_decision = Decision {
+        leases: vec![Lease {
+            id: 11,
+            side: Side::Single.into(),
+            session_key: 77,
+            ..Lease::default()
+        }],
+        outcome: Some(decision::Outcome::Pick(Pick {
+            targets: vec![Target {
+                id: 602,
+                dp_rank: 0,
+                ..Target::default()
+            }],
+        })),
+        ..Decision::default()
+    };
+    peer.answer(
+        31,
+        WELCOME_TERM,
+        decide_answer::Answer::Decision(mirror_decision),
+    );
+    let _ = within(mirror_ask).await.expect("mirror decision");
+    assert_eq!(
+        link.queue_dispatched_on_session(session, dispatched(11)),
+        Ok(())
+    );
+    let sent_mirror_disp = within(peer.reports.next())
+        .await
+        .expect("mirror dispatch still forwarded on open session");
+    assert!(matches!(
+        sent_mirror_disp.frame,
+        Some(gateway_frame::Frame::Dispatched(ref d)) if d.lease_id == 11
+    ));
+
+    // 3. Reconnect Hello pages must list ONLY live lease 10 (not mirror lease 11), and keep pin
+    // 77 pointing to live worker 501 (not shadow worker 602).
+    let hello_frames = link.shared.hello(GATEWAY, LEADER_TERM, PROTOCOL_VERSION);
+    let leases: Vec<u64> = hello_frames
+        .iter()
+        .filter_map(|f| match &f.frame {
+            Some(gateway_frame::Frame::HelloPage(page)) => Some(
+                page.leases
+                    .iter()
+                    .filter_map(|l| l.lease.as_ref().map(|lease| lease.id)),
+            ),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(
+        leases,
+        vec![10],
+        "Hello must restore only live leases, never mirror leases"
+    );
+    let pin_workers: Vec<u64> = hello_frames
+        .iter()
+        .filter_map(|f| match &f.frame {
+            Some(gateway_frame::Frame::HelloPage(page)) => Some(
+                page.pins
+                    .iter()
+                    .filter(|p| p.key == 77)
+                    .map(|p| p.worker_id),
+            ),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(
+        pin_workers,
+        vec![501],
+        "mirror dispatch must not overwrite live pin 77 -> 501"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_ask_hands_where_an_encode_requests_items_go() {
     let mut peer = Peer::new(3);
     peer.read_hello().await;

@@ -552,7 +552,7 @@ admissions:
   rpm:
     rate_limits:
       - by: admission
-        requests_per_minute: 2
+        requests_per_minute: 3
         mode: enforce
 profiles:
   current: {{ filter: [healthy], pick: round-robin }}
@@ -735,8 +735,8 @@ bindings:
                 .lines()
                 .filter(|l| {
                     !l.starts_with('#')
-                        && (l.starts_with("smg_controller_decide_")
-                            || l.starts_with("smg_controller_busy_")
+                        && (l.starts_with("smg_grand_central_decide_")
+                            || l.starts_with("smg_selection_")
                             || l.starts_with("smg_policy_"))
                 })
                 .map(str::to_owned)
@@ -749,6 +749,12 @@ bindings:
             .expect("metrics before mirror");
         assert_eq!(status, 200);
         let before = live_lines(&before);
+        assert!(
+            before
+                .iter()
+                .any(|l| l.starts_with("smg_grand_central_decide_seconds_count")),
+            "baseline must capture live decide counters: {before:?}"
+        );
 
         // Mirror asks pass even though live's 2-rpm admission budget is exhausted, pin key 77 on
         // the copies side's own sticky table, and pick strictly trial workers.
@@ -802,6 +808,39 @@ bindings:
             live_lines(&after),
             before,
             "mirror asks must not move non-mirror counters"
+        );
+
+        // Live sticky pin key 77 still routes to `live_pinned` (3rd request uses remaining rpm
+        // budget untouched by mirror asks), and a 4th live request hits the 3-rpm rate limit.
+        ask_tx
+            .send(make_ask(b"l3", SHADOW_MODEL, Some(77), false))
+            .await
+            .expect("send l3");
+        let l3 = timeout(Duration::from_secs(10), answers.message())
+            .await
+            .expect("l3")
+            .expect("ok")
+            .expect("frame");
+        let (l3_worker, l3_lease) = pick_of(l3);
+        assert_eq!(
+            l3_worker, live_pinned,
+            "mirror traffic must not overwrite live sticky pin 77"
+        );
+        complete(l3_lease, l3_worker).await;
+
+        ask_tx
+            .send(make_ask(b"l4", SHADOW_MODEL, Some(99), false))
+            .await
+            .expect("send l4");
+        let l4 = timeout(Duration::from_secs(10), answers.message())
+            .await
+            .expect("l4")
+            .expect("ok")
+            .expect("frame");
+        assert_eq!(
+            shed_of(l4).0,
+            ShedReason::FlowLimit as i32,
+            "4th live request must hit the 3-rpm rate limit"
         );
 
         stop.send(()).expect("stop");
@@ -1395,6 +1434,327 @@ bindings:
                 if matches!(d.outcome, Some(decision::Outcome::Pick(ref p)) if p.targets[0].id == live_0.0)
         ));
         let _ = l2;
+        stop.send(()).expect("stop");
+    };
+    let (served, ()) = tokio::join!(serve, probe);
+    served.expect("clean stop");
+}
+
+#[tokio::test]
+async fn a_mirror_ask_for_an_earlier_unshadowed_binding_is_declined() {
+    use smg_grand_central::service::proto::ShedReason;
+
+    const GATEWAY: &str = "gateway-mirror-precedence";
+
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let mut controller = Controller::bind(config()).await.expect("bind");
+    controller
+        .identity_as_told("gateway")
+        .expect("a listener of the configuration");
+    let spec_path = dir.path().join("precedence.yaml");
+    // Unshadowed `small-*` binding precedes shadowed catch-all `*`.
+    std::fs::write(
+        &spec_path,
+        "\
+apiVersion: smg.policy/v1
+view:
+  labels: [lane=live, lane=trial]
+profiles:
+  current: { filter: [healthy], pick: round-robin }
+bindings:
+  - match: { model: \"small-*\" }
+    labels: [lane=live]
+    profile: current
+  - match: { model: \"*\" }
+    labels: [lane=live]
+    profile: current
+    shadow: { labels: [lane=trial], percent: 100 }
+",
+    )
+    .expect("write spec");
+    controller
+        .spec_file(&spec_path)
+        .await
+        .expect("controller accepts spec");
+    let (store, holder) = (controller.store(), controller.workers());
+    let add = |key: &str, lane: &str| {
+        let mut facts = WorkerFacts {
+            key: key.to_owned(),
+            engine: key.to_owned(),
+            incarnation: 1,
+            role: Role::Single,
+            models: vec!["small-1".to_owned(), "other-1".to_owned()],
+            dp_size: 1,
+            ..WorkerFacts::default()
+        };
+        facts.labels.insert("lane".to_owned(), lane.to_owned());
+        ready(&holder, &store, facts).expect("ready worker")
+    };
+    let _live = add("http://live-prec:8000", "live");
+    let trial = add("http://trial-prec:8000", "trial");
+
+    let addresses = controller.addresses();
+    let mut readiness = controller.readiness();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(crate::shutdown::requested(stopped));
+    let probe = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let addr = addresses.of(Scope::Gateway).expect("gateway scope");
+        let mut client = GrandCentralClient::connect(format!("http://{addr}"))
+            .await
+            .expect("connect");
+        let (tx, rx) = mpsc::channel(8);
+        let mut session = client
+            .session(stating(Some(GATEWAY), ReceiverStream::new(rx)))
+            .await
+            .expect("session")
+            .into_inner();
+        let mut hello = Hello::default();
+        GATEWAY.clone_into(&mut hello.gateway_id);
+        (hello.protocol_min, hello.protocol_max) = (3, 4);
+        let mut hf = GatewayFrame::default();
+        hf.frame = Some(gateway_frame::Frame::Hello(hello));
+        tx.send(hf).await.expect("hello");
+        let _ = timeout(Duration::from_secs(10), session.message())
+            .await
+            .expect("welcome")
+            .expect("ok")
+            .expect("frame");
+
+        let (ask_tx, ask_rx) = mpsc::channel(8);
+        let mut answers = client
+            .decide(stating(Some(GATEWAY), ReceiverStream::new(ask_rx)))
+            .await
+            .expect("decide")
+            .into_inner();
+        let ask = |id: &[u8], model: &str| {
+            let mut facts = RequestFacts::default();
+            model.clone_into(&mut facts.model);
+            facts.phase = proto::Phase::Single.into();
+            facts.budget_micros = 5_000_000;
+            let mut req = DecideRequest::default();
+            req.request_id = id.to_vec();
+            req.facts = Some(facts);
+            req.mirror = true;
+            req
+        };
+
+        // `small-1` matches the earlier unshadowed binding: must decline under `binding`.
+        ask_tx
+            .send(ask(b"small", "small-1"))
+            .await
+            .expect("send small");
+        let ans = timeout(Duration::from_secs(10), answers.message())
+            .await
+            .expect("small answer")
+            .expect("ok")
+            .expect("frame");
+        assert!(
+            matches!(
+                ans.answer,
+                Some(decide_answer::Answer::Decision(ref d))
+                    if d.leases.is_empty()
+                        && matches!(
+                            d.outcome,
+                            Some(decision::Outcome::Shed(ref s))
+                                if s.reason == ShedReason::PolicyDeclined as i32
+                                    && s.emptied_by == "binding"
+                        )
+            ),
+            "unshadowed small-* binding must decline mirror asks, got {ans:?}"
+        );
+
+        // `other-1` falls through to shadowed `*`: must place on trial.
+        ask_tx
+            .send(ask(b"other", "other-1"))
+            .await
+            .expect("send other");
+        let ans = timeout(Duration::from_secs(10), answers.message())
+            .await
+            .expect("other answer")
+            .expect("ok")
+            .expect("frame");
+        assert!(matches!(
+            ans.answer,
+            Some(decide_answer::Answer::Decision(ref d))
+                if matches!(d.outcome, Some(decision::Outcome::Pick(ref p)) if p.targets[0].id == trial.0)
+        ));
+
+        stop.send(()).expect("stop");
+    };
+    let (served, ()) = tokio::join!(serve, probe);
+    served.expect("clean stop");
+}
+
+#[tokio::test]
+async fn a_live_retry_with_same_request_id_does_not_abandon_a_waiting_mirror_lease() {
+    use smg_grand_central::{
+        engine::fingerprint,
+        service::proto::{completed::Class, Completed, Dispatched, Side},
+        store::{GatewayId, MemoryStore},
+        tracking::LeaseId,
+    };
+
+    const GATEWAY: &str = "gateway-mirror-retry-iso";
+    const MODEL: &str = "model-a";
+
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let mut controller = Controller::bind(config()).await.expect("bind");
+    controller
+        .identity_as_told("gateway")
+        .expect("a listener of the configuration");
+    let spec_path = dir.path().join("shadow.yaml");
+    std::fs::write(
+        &spec_path,
+        "\
+apiVersion: smg.policy/v1
+view:
+  labels: [lane=live, lane=trial]
+profiles:
+  current: { filter: [healthy], pick: round-robin }
+bindings:
+  - match: { model: \"*\" }
+    labels: [lane=live]
+    profile: current
+    shadow: { labels: [lane=trial], percent: 100 }
+",
+    )
+    .expect("write spec");
+    controller
+        .spec_file(&spec_path)
+        .await
+        .expect("controller accepts shadow spec");
+    let (store, holder) = (controller.store(), controller.workers());
+    let add = |key: &str, lane: &str| {
+        let mut facts = WorkerFacts {
+            key: key.to_owned(),
+            engine: key.to_owned(),
+            incarnation: 1,
+            role: Role::Single,
+            models: vec![MODEL.to_owned()],
+            dp_size: 1,
+            ..WorkerFacts::default()
+        };
+        facts.labels.insert("lane".to_owned(), lane.to_owned());
+        ready(&holder, &store, facts).expect("ready worker")
+    };
+    let live = add("http://live-retry:8000", "live");
+    let trial = add("http://trial-retry:8000", "trial");
+
+    let addresses = controller.addresses();
+    let mut readiness = controller.readiness();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(crate::shutdown::requested(stopped));
+    let probe = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let addr = addresses.of(Scope::Gateway).expect("gateway scope");
+        let mut client = GrandCentralClient::connect(format!("http://{addr}"))
+            .await
+            .expect("connect");
+        let (tx, rx) = mpsc::channel(8);
+        let mut session = client
+            .session(stating(Some(GATEWAY), ReceiverStream::new(rx)))
+            .await
+            .expect("session")
+            .into_inner();
+        let mut hello = Hello::default();
+        GATEWAY.clone_into(&mut hello.gateway_id);
+        (hello.protocol_min, hello.protocol_max) = (3, 4);
+        let mut hf = GatewayFrame::default();
+        hf.frame = Some(gateway_frame::Frame::Hello(hello));
+        tx.send(hf).await.expect("hello");
+        let _ = timeout(Duration::from_secs(10), session.message())
+            .await
+            .expect("welcome")
+            .expect("ok")
+            .expect("frame");
+
+        let (ask_tx, ask_rx) = mpsc::channel(8);
+        let mut answers = client
+            .decide(stating(Some(GATEWAY), ReceiverStream::new(ask_rx)))
+            .await
+            .expect("decide")
+            .into_inner();
+        let ask = |id: &[u8], mirror: bool, again: bool| {
+            let mut facts = RequestFacts::default();
+            MODEL.clone_into(&mut facts.model);
+            facts.phase = proto::Phase::Single.into();
+            facts.budget_micros = 5_000_000;
+            let mut req = DecideRequest::default();
+            req.request_id = id.to_vec();
+            req.facts = Some(facts);
+            req.mirror = mirror;
+            req.again = again;
+            req
+        };
+
+        // 1. Mirror lease is issued and still waiting (not yet dispatched) under `same-id`.
+        ask_tx
+            .send(ask(b"same-id", true, false))
+            .await
+            .expect("send mirror");
+        let m_ans = timeout(Duration::from_secs(10), answers.message())
+            .await
+            .expect("mirror answer")
+            .expect("ok")
+            .expect("frame");
+        let mirror_lease = match m_ans.answer {
+            Some(decide_answer::Answer::Decision(d)) => match d.outcome {
+                Some(decision::Outcome::Pick(p)) => {
+                    assert_eq!(p.targets[0].id, trial.0);
+                    d.leases[0].id
+                }
+                other => panic!("expected Pick, got {other:?}"),
+            },
+            other => panic!("expected Decision, got {other:?}"),
+        };
+
+        // 2. Live retry (`again = true`) under the same request ID must NOT abandon mirror_lease.
+        ask_tx
+            .send(ask(b"same-id", false, true))
+            .await
+            .expect("send live retry");
+        let l_ans = timeout(Duration::from_secs(10), answers.message())
+            .await
+            .expect("live retry answer")
+            .expect("ok")
+            .expect("frame");
+        assert!(matches!(
+            l_ans.answer,
+            Some(decide_answer::Answer::Decision(ref d))
+                if matches!(d.outcome, Some(decision::Outcome::Pick(ref p)) if p.targets[0].id == live.0)
+        ));
+
+        let gw = GatewayId(fingerprint(GATEWAY.as_bytes()));
+        assert!(
+            MemoryStore::get(&store, gw, LeaseId(mirror_lease)).is_some(),
+            "live retry with same request_id must not abandon waiting mirror lease"
+        );
+
+        // 3. The waiting mirror lease remains dispatchable and completes cleanly.
+        let mut d = Dispatched::default();
+        d.lease_id = mirror_lease;
+        d.side = Side::Single.into();
+        d.since_decision_micros = 50;
+        let mut c = Completed::default();
+        c.lease_id = mirror_lease;
+        c.side = Side::Single.into();
+        c.served = trial.0;
+        c.status = 200;
+        c.class = Class::Ok.into();
+        c.duration_micros = 1_000;
+        for f in [
+            gateway_frame::Frame::Dispatched(d),
+            gateway_frame::Frame::Completed(c),
+        ] {
+            let mut gf = GatewayFrame::default();
+            gf.frame = Some(f);
+            tx.send(gf).await.expect("send mirror completion");
+        }
+        while MemoryStore::get(&store, gw, LeaseId(mirror_lease)).is_some() {
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+
         stop.send(()).expect("stop");
     };
     let (served, ()) = tokio::join!(serve, probe);

@@ -145,3 +145,215 @@ async fn a_panic_whose_payload_panics_at_its_drop_costs_its_own_request_alone() 
     );
     assert!(!*ended.borrow(), "the thread stands");
 }
+
+#[tokio::test]
+async fn a_panicking_mirror_stage_answers_busy_uncounted_and_leaves_live_faults_zero() {
+    // Part A: caught stage fault inside copies engine (PanicsOnce picker on a shadowed bed).
+    let fired = Arc::new(AtomicBool::new(false));
+    let mut catalog = StageRegistry::builtin()
+        .holding_labels()
+        .sending_copies()
+        .stating_places_by_frames();
+    let flag = Arc::clone(&fired);
+    catalog
+        .picker("panics-once", move || -> Box<dyn Picker> {
+            Box::new(PanicsOnce(Arc::clone(&flag)))
+        })
+        .expect("free picker name");
+    let mut doc: PolicySpec = serde_yaml::from_str(
+        "\
+apiVersion: smg.policy/v1
+view:
+  labels: [lane=live, lane=trial]
+profiles:
+  p: { pick: panics-once }
+bindings:
+  - match: { model: \"*\" }
+    labels: [lane=live]
+    profile: p
+    shadow: { labels: [lane=trial], percent: 100 }
+",
+    )
+    .expect("shadow spec");
+    doc.generation = 1;
+    let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid shadow spec");
+    let mut picker_bed = bed(Some(spec), true, (1, 8), []);
+    let mut trial = WorkerFacts {
+        key: "http://trial-fault:8000".to_owned(),
+        engine: "http://trial-fault:8000".to_owned(),
+        incarnation: 1,
+        role: Role::Single,
+        models: vec![MODEL.to_owned()],
+        dp_size: 1,
+        ..WorkerFacts::default()
+    };
+    trial.labels.insert("lane".to_owned(), "trial".to_owned());
+    let _trial_id = written_ready(&picker_bed.store, &picker_bed.reads.objects, trial);
+
+    let mut req = frame(1, 1);
+    req.mirror = true;
+    let answer = picker_bed.ask(req).await;
+    assert_eq!((busy(&answer), answer.term), (Reason::Unspecified, 1));
+    assert_eq!(
+        picker_bed.counts.faults.load(Ordering::Relaxed),
+        0,
+        "caught mirror stage fault must not bump live no-decision fault counter"
+    );
+    assert_eq!(
+        picker_bed.counts.busy[Reason::Unspecified as usize].load(Ordering::Relaxed),
+        0,
+        "caught mirror stage fault must not bump live busy counter"
+    );
+
+    // Part B: outer unwind Err(payload) on mirror ask (Step::Bomb).
+    let mut plain_shadow: PolicySpec = serde_yaml::from_str(
+        "\
+apiVersion: smg.policy/v1
+view:
+  labels: [lane=live, lane=trial]
+profiles:
+  p: { pick: random }
+bindings:
+  - match: { model: \"*\" }
+    labels: [lane=live]
+    profile: p
+    shadow: { labels: [lane=trial], percent: 100 }
+",
+    )
+    .expect("shadow spec");
+    plain_shadow.generation = 1;
+    let spec = AppliedSpec::validate_in(
+        &plain_shadow,
+        &StageRegistry::builtin()
+            .holding_labels()
+            .sending_copies()
+            .stating_places_by_frames(),
+        &[],
+    )
+    .expect("valid shadow spec");
+    let mut bomb_bed = bed(Some(spec), true, (1, 8), [Step::Bomb]);
+    let ended = bomb_bed.deciders.ended();
+    let mut req = frame(2, 2);
+    req.mirror = true;
+    let answer = bomb_bed.ask(req).await;
+    assert_eq!((busy(&answer), answer.term), (Reason::Unspecified, 1));
+    assert_eq!(
+        bomb_bed.counts.faults.load(Ordering::Relaxed),
+        0,
+        "unwinding mirror panic must not bump live no-decision fault counter"
+    );
+    assert_eq!(
+        bomb_bed.counts.busy[Reason::Unspecified as usize].load(Ordering::Relaxed),
+        0,
+        "unwinding mirror panic must not bump live busy counter"
+    );
+    assert!(!*ended.borrow(), "the decider thread stands");
+}
+
+#[tokio::test]
+async fn a_mirror_lifecycle_callback_panic_leaves_live_lifecycle_faults_zero() {
+    use crate::{
+        engine::decision::Target,
+        service::controller::lifecycle,
+        tracking::lease::{EventSet, Lease},
+    };
+
+    #[derive(Debug)]
+    struct PanicOnDispatched;
+
+    impl Lifecycle for PanicOnDispatched {
+        fn hears(&self) -> EventSet {
+            EventSet::LEASE
+        }
+
+        fn on_dispatched(&self, _: &Lease, _: &Target, _: Side, _: u32) {
+            panic!("intentional mirror dispatch callback panic");
+        }
+    }
+
+    impl Picker for PanicOnDispatched {
+        fn name(&self) -> &'static str {
+            "panic-on-dispatched"
+        }
+
+        fn pick(
+            &self,
+            facts: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            kept: &[u32],
+            scores: &[f32],
+            band: TieBand,
+            out: &mut Targets,
+        ) {
+            Random.pick(facts, candidates, kept, scores, band, out);
+        }
+    }
+
+    let mut catalog = StageRegistry::builtin()
+        .holding_labels()
+        .sending_copies()
+        .stating_places_by_frames();
+    catalog
+        .picker("panic-on-dispatched", || Box::new(PanicOnDispatched))
+        .expect("free picker name");
+    let mut doc: PolicySpec = serde_yaml::from_str(
+        "\
+apiVersion: smg.policy/v1
+view:
+  labels: [lane=live, lane=trial]
+profiles:
+  p: { pick: panic-on-dispatched }
+bindings:
+  - match: { model: \"*\" }
+    labels: [lane=live]
+    profile: p
+    shadow: { labels: [lane=trial], percent: 100 }
+",
+    )
+    .expect("shadow spec");
+    doc.generation = 1;
+    let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid shadow spec");
+    let mut m_bed = bed(Some(spec), true, (1, 8), []);
+    let mut trial = WorkerFacts {
+        key: "http://trial-lc-fault:8000".to_owned(),
+        engine: "http://trial-lc-fault:8000".to_owned(),
+        incarnation: 1,
+        role: Role::Single,
+        models: vec![MODEL.to_owned()],
+        dp_size: 1,
+        ..WorkerFacts::default()
+    };
+    trial.labels.insert("lane".to_owned(), "trial".to_owned());
+    let _ = written_ready(&m_bed.store, &m_bed.reads.objects, trial);
+
+    let mut req = frame(1, 1);
+    req.mirror = true;
+    let answer = m_bed.ask(req).await;
+    let lease_id = match &answer.answer {
+        Some(Answer::Decision(d)) => d.leases[0].id,
+        other => panic!("expected mirror decision, got {other:?}"),
+    };
+    let hand = Hand::new(GATEWAY);
+    lifecycle::dispatched(
+        &m_bed.store,
+        &hand,
+        &proto::Dispatched {
+            lease_id,
+            target_index: 0,
+            side: proto::Side::Single.into(),
+            since_decision_micros: 10,
+        },
+        m_bed.script.taken + Duration::from_millis(2),
+    )
+    .expect("dispatch mirror");
+    settled(|| {
+        MemoryStore::get(&m_bed.store, GATEWAY, LeaseId(lease_id))
+            .is_some_and(|r| !r.state.is_issued())
+    })
+    .await;
+    assert_eq!(
+        m_bed.store.stats().lifecycle_faults,
+        0,
+        "mirror lifecycle callback panic must not increment live lifecycle_faults_total"
+    );
+}

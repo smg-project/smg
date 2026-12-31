@@ -61,9 +61,18 @@ enum CaseFile {
 }
 
 enum RefusalTarget {
-    GatewayCheck(&'static str, Vec<u8>, Vec<String>),
-    ControllerStart { input: &'static str, bytes: Vec<u8> },
-    GatewayPrint { flags: Vec<String> },
+    GatewayCheck {
+        input: &'static str,
+        bytes: Vec<u8>,
+        flags: Vec<String>,
+    },
+    ControllerStart {
+        input: &'static str,
+        bytes: Vec<u8>,
+    },
+    GatewayPrint {
+        flags: Vec<String>,
+    },
 }
 
 enum Case {
@@ -137,7 +146,11 @@ fn read_case(dir: &Path) -> Result<Case> {
             let target = match command.as_str() {
                 "smg --check-policy-spec" => {
                     let (input, bytes) = read_spec(spec, &None)?;
-                    RefusalTarget::GatewayCheck(input, bytes, flags.unwrap_or_default())
+                    RefusalTarget::GatewayCheck {
+                        input,
+                        bytes,
+                        flags: flags.unwrap_or_default(),
+                    }
                 }
                 "smg-grand-central --spec-file" => {
                     let (input, bytes) = read_spec(spec, &flags)?;
@@ -341,7 +354,12 @@ impl Case {
         files::own_folders().recursive(true).create(dir)?;
         match self {
             Self::Refused {
-                target: RefusalTarget::GatewayCheck(input, bytes, flags),
+                target:
+                    RefusalTarget::GatewayCheck {
+                        input,
+                        bytes,
+                        flags,
+                    },
                 exit,
                 contains,
             } => {

@@ -2880,10 +2880,11 @@ impl Leases {
     fn end_asked_again(&mut self, gateway: GatewayId, request: u64) -> Option<Sides> {
         let waits = |key: &Key| {
             key.0 == gateway
-                && self
-                    .records
-                    .get(key)
-                    .is_some_and(|held| held.record.request == request && self.waits(key, held))
+                && self.records.get(key).is_some_and(|held| {
+                    !held.record.picked.is_mirror()
+                        && held.record.request == request
+                        && self.waits(key, held)
+                })
         };
         let key = self.due.iter().map(|&(_, key)| key).find(waits)?;
         self.abandon(&key)

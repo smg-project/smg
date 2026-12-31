@@ -438,7 +438,11 @@ async fn refusals_require_the_exact_status_and_every_phrase_on_stderr() -> Resul
         "echo reason\necho 'bad field' >&2\nexit 1",
     )?;
     let refusal = |exit, text: &str| Case::Refused {
-        target: RefusalTarget::GatewayCheck("input.yaml", b"unknown: field".to_vec(), Vec::new()),
+        target: RefusalTarget::GatewayCheck {
+            input: "input.yaml",
+            bytes: b"unknown: field".to_vec(),
+            flags: Vec::new(),
+        },
         exit,
         contains: vec!["bad".to_owned(), text.to_owned()],
     };
@@ -1855,7 +1859,11 @@ async fn an_invocation_retries_while_the_gateway_file_is_open_for_writing() -> R
         drop(writer);
     });
     let case = Case::Refused {
-        target: RefusalTarget::GatewayCheck("input.yaml", b"unknown: field".to_vec(), Vec::new()),
+        target: RefusalTarget::GatewayCheck {
+            input: "input.yaml",
+            bytes: b"unknown: field".to_vec(),
+            flags: Vec::new(),
+        },
         exit: 1,
         contains: vec!["bad field".to_owned()],
     };
@@ -1865,6 +1873,25 @@ async fn an_invocation_retries_while_the_gateway_file_is_open_for_writing() -> R
         .join_next()
         .await
         .context("writer releaser task missing")??;
+
+    // Verify GatewayCheck forwards extra mode flags to the gateway binary.
+    let flagging = stand_in(
+        out.path(),
+        "smg-flags",
+        "for arg in \"$@\"; do [ \"$arg\" = '--pd-disaggregation' ] && { echo 'pd mode refused' >&2; exit 1; }; done\nexit 0",
+    )?;
+    let flagged_case = Case::Refused {
+        target: RefusalTarget::GatewayCheck {
+            input: "input.yaml",
+            bytes: b"apiVersion: smg.policy/v1".to_vec(),
+            flags: vec!["--pd-disaggregation".to_owned()],
+        },
+        exit: 1,
+        contains: vec!["pd mode refused".to_owned()],
+    };
+    flagged_case
+        .check(&resolved(flagging), &out.path().join("flagged"))
+        .await?;
     Ok(())
 }
 

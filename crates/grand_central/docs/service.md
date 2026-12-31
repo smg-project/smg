@@ -1174,7 +1174,10 @@ The call takes no principal.
 
 - Pairing `mirror` with another phase, `decode_later`, `decode_of`, `encode`, `named_profile` or `ticket` is out of range, and `again` on a mirror ask ends no earlier lease.
 
-- The controller accepts a `shadow` with `labels` (except beside a load-keeping stage) and places valid `mirror` asks from an isolated copies engine without touching non-mirror counters.
+- The controller accepts a `shadow` with `labels` unless its binding's profile runs a stage that keeps worker load reports.
+  It places valid `mirror` asks from an isolated copies engine without moving non-mirror counters, and `Link` omits mirror leases and pins from reconnect `Hello` pages.
+
+- The controller pushes such a spec too: a gateway under a controller sends no copy yet, so it refuses the push at `bindings[N].shadow` and keeps its earlier spec.
 
 - `Link` adds `again` to no mirror ask: a session's end keeps no mirror ask's id, and a non-mirror ask sent again under the same id still says it.
 
