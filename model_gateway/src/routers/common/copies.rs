@@ -401,7 +401,7 @@ impl RequestCopy {
             engine,
             &list,
             policies,
-            &self.model,
+            (&self.model, None),
             &inputs,
             self.stated,
             |request| {
