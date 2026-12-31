@@ -123,6 +123,23 @@ A comment says what the code cannot: an invariant, a lock or ordering rule, a du
 
 Run it with `python3 scripts/check_comment_limit.py origin/main`; the pre-push hook `comment-limit` runs it too. It prints the arithmetic, the files that add the most comment lines and each block over its cap, by `path:line`. In CI it only warns for now (`COMMENT_LIMIT: warn` in the `pre-commit` job). Once it blocks, a maintainer can let one pull request through with the label `comments-ok` and a rerun of the failed `pre-commit` job.
 
+## Logs
+
+An operator can promise its users zero data retention (ZDR): what they send and get is not kept. A log is kept, so request content stays out of it unless an operator turns DEBUG on.
+
+- **Request content is logged at DEBUG or TRACE only.** That is prompts, answers, token IDs, tool arguments and results, media and their URLs, schemas and stop strings.
+- **Error text from an engine, a provider or a library counts as content** on a request's path, because it can quote the request.
+- **INFO and above** say what finds the fault: the status, the kind of error, lengths, the request ID, the model, the worker.
+- **A credential is logged at no level.** A URL can hold one, and a library's connection error can hold the URL. Log the origin, or a worker's address through `Endpoint::redacted_str`.
+
+```rust
+// In the gateway, `LogStatus` writes a gRPC status without the engine's text.
+warn!(%request_id, error = %LogStatus(&status), "Engine refused the request");
+// Anywhere else, log what kind of error it is and how long its text is.
+warn!(%request_id, kind, error_bytes = text.len(), "Provider refused the request");
+debug!(%request_id, error = text, "Provider's error text");
+```
+
 ## Pull requests
 
 - **Fill in the [PR template](./.github/PULL_REQUEST_TEMPLATE.md)** — especially
