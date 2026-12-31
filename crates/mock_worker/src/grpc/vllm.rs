@@ -1458,6 +1458,7 @@ mod tests {
                 stall: std::time::Duration::ZERO,
                 after_tokens: None,
                 finish_error: false,
+                error: None,
                 scope: engine::FaultScope::Requests(1),
             }));
         let mut bad = request("vw-bad-before-fault", &[1, 2, 3], false);
@@ -1546,6 +1547,7 @@ mod tests {
                 stall: std::time::Duration::ZERO,
                 after_tokens: None,
                 finish_error: false,
+                error: None,
                 scope: engine::FaultScope::Requests(1),
             }));
         let mut bad = request("vw-legacy-before-fault", &[1, 2, 3], false);
@@ -2256,6 +2258,7 @@ mod tests {
                 stall: std::time::Duration::ZERO,
                 after_tokens: Some(0),
                 finish_error: true,
+                error: None,
                 scope: engine::FaultScope::Requests(1),
             }));
         let err_done =
