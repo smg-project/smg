@@ -28,6 +28,7 @@ fn flags_spec(shed: bool) -> PolicySpec {
     let config = RouterConfig {
         grand_central: true,
         policy: PolicyConfig::RoundRobin,
+        worker_overload_stated: (true, true),
         worker_overload_shed: shed,
         ..RouterConfig::default()
     };
@@ -185,6 +186,29 @@ async fn a_worker_the_engine_holds_no_record_of_is_served_under_the_shed_flag() 
 }
 
 #[tokio::test(start_paused = true)]
+async fn unstated_default_single_leaves_busy_worker_in_pick() {
+    let spec = RouterConfig {
+        grand_central: true,
+        policy: PolicyConfig::RoundRobin,
+        ..RouterConfig::default()
+    }
+    .policy_document_in_force()
+    .expect("default spec");
+    assert!(spec.admissions.is_empty());
+    let (registry, policies, feed) = gateway(&["http://w:1", "http://w:2"], &spec);
+    let mut loads = reports(&[("http://w:2", 0)]);
+    loads.insert("http://w:1".into(), one_rank_load_reqs_only(12, 0.9, 100.0));
+    feed.publish(&loads);
+    until("w:1 stays in pick above both old defaults", || {
+        let mut picks = placed(&registry, &policies, 4);
+        picks.sort();
+        picks.dedup();
+        picks == ["http://w:1", "http://w:2"]
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn each_flag_excludes_at_the_threshold_and_reopens_at_ninety_percent() {
     let (registry, policies, feed) = gateway(&["http://w:1", "http://w:2"], &flags_spec(false));
     let engine = policies.engine().expect("the gateway's engine");
@@ -247,7 +271,7 @@ async fn each_flag_excludes_at_the_threshold_and_reopens_at_ninety_percent() {
     .await;
     feed.publish(&reports(&[("http://w:1", 19), ("http://w:2", 0)]));
     until("w:1 report at 19 read", || {
-        usage(engine) == [(2, 19.0, 40.0), (2, 200.0, 1600.0)]
+        usage(engine) == [(2, 19.0, 40.0)]
     })
     .await;
     assert_eq!(

@@ -21,6 +21,7 @@ use crate::{
 fn protected(shed: bool) -> PolicySpec {
     let settings = RoutingSettings {
         policy: PolicySettings::of_label("power_of_two").expect("a policy"),
+        worker_overload_stated: (true, true),
         worker_overload_shed: shed,
         ..RoutingSettings::default()
     };

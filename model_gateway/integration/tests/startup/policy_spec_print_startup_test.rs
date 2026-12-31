@@ -55,12 +55,10 @@ fn the_print_is_the_document_alone_on_stdout_and_a_zero_exit() {
     let mut document: PolicySpec =
         serde_yaml::from_slice(&answer.stdout).expect("stdout is a document and nothing else");
     let preset = PolicySpec::preset("cache_aware").expect("a preset");
-    let limits: Vec<&str> = document.admissions.keys().map(String::as_str).collect();
-    assert_eq!(limits, ["worker_load_single"]);
-    document.admissions.clear();
+    assert!(document.admissions.is_empty());
     for binding in &mut document.bindings {
-        assert_eq!(binding.admission.as_deref(), Some("worker_load_single"));
-        binding.admission = None;
+        assert!(binding.admission.is_none());
+        assert!(!binding.overload.take().expect("overload switch").enabled);
     }
     assert_eq!(document, preset);
 

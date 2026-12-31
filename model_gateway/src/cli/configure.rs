@@ -1071,12 +1071,14 @@ impl CliArgs {
                 self.routing.worker_warmup_thin_ratio,
                 self.routing.worker_warmup_divert_every,
             )
-            .worker_overload_protection(
-                self.routing.worker_overload_protection
-                    && !self.routing.disable_worker_overload_protection,
+            .overload_flags(
+                self.routing
+                    .disable_worker_overload_protection
+                    .then_some(false)
+                    .or_else(|| self.routing.worker_overload_protection.then_some(true)),
+                self.routing.worker_overload_waiting_requests,
+                self.routing.worker_overload_token_usage,
             )
-            .worker_overload_waiting_requests(Some(self.routing.worker_overload_waiting_requests))
-            .worker_overload_token_usage(Some(self.routing.worker_overload_token_usage))
             .worker_overload_shed(self.routing.worker_overload_shed)
             .tenant_header_name(&self.serving.tenant_header_name)
             .trust_tenant_header(self.serving.trust_tenant_header)

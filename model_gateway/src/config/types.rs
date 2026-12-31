@@ -353,6 +353,8 @@ pub struct RouterConfig {
     /// switches this signal off.
     #[serde(default = "default_worker_overload_token_usage")]
     pub worker_overload_token_usage: Option<f64>,
+    #[serde(skip)]
+    pub worker_overload_stated: (bool, bool),
     /// Refuse a request with a 503 (`worker_overload_protection_shed`,
     /// Retry-After the poll interval) when every worker it could use is
     /// overloaded, instead of steering it to the least-loaded one (or, for a
@@ -2169,6 +2171,7 @@ impl Default for RouterConfig {
             worker_overload_protection: default_worker_overload_protection(),
             worker_overload_waiting_requests: default_worker_overload_waiting_requests(),
             worker_overload_token_usage: default_worker_overload_token_usage(),
+            worker_overload_stated: (false, false),
             worker_overload_shed: false,
             engine_metrics: false,
             multimodal_tensor_transport: None,

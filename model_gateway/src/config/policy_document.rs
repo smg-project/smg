@@ -534,6 +534,7 @@ impl RouterConfig {
             worker_overload_protection: self.worker_overload_protection,
             worker_overload_waiting_requests: self.worker_overload_waiting_requests,
             worker_overload_token_usage: self.worker_overload_token_usage,
+            worker_overload_stated: self.worker_overload_stated,
             worker_overload_shed: self.worker_overload_shed,
         }
     }

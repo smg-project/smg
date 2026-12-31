@@ -433,6 +433,15 @@ impl RouterConfigBuilder {
         self
     }
 
+    pub fn overload_flags(mut self, on: Option<bool>, w: Option<usize>, u: Option<f64>) -> Self {
+        let (c, all) = (&mut self.config, on == Some(true));
+        c.worker_overload_protection = on.unwrap_or(c.worker_overload_protection);
+        c.worker_overload_waiting_requests = w.or(c.worker_overload_waiting_requests);
+        c.worker_overload_token_usage = u.or(c.worker_overload_token_usage);
+        c.worker_overload_stated = (all || w.is_some(), all || u.is_some());
+        self
+    }
+
     pub fn worker_overload_shed(mut self, shed: bool) -> Self {
         self.config.worker_overload_shed = shed;
         self

@@ -724,7 +724,10 @@ class TestPolicyDocument:
             return default + "-moved"
         if isinstance(default, (list, tuple)):
             return [*default, 1]
-        return "moved" if "str" in str(RouterArgs.__annotations__[name]) else 1
+        ann = str(RouterArgs.__annotations__[name])
+        if "bool" in ann:
+            return True
+        return "moved" if "str" in ann else 1
 
     @pytest.mark.parametrize("name", DOCUMENT_REPLACES)
     def test_the_constructor_refuses_each_setting_a_document_replaces(self, tmp_path, name):

@@ -3,7 +3,7 @@ use smg_grand_central::document::{BindingSpec, OverloadSpec, PolicySpec};
 use super::{PolicyConfig, RouterConfig};
 use crate::{
     app_context::AppContextBuilder,
-    config::test_support::with_flag_limits,
+    config::test_support::{with_flag_limits, with_limits},
     observability::logging::test_support::{test_subscriber, LinesAtWarnOrAbove},
 };
 
@@ -81,7 +81,11 @@ fn startup_names_overload_steering_without_a_load_limit() {
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].contains(path), "{lines:?}");
     }
-    let limited = with_flag_limits(explicit);
+    let stated = RouterConfig {
+        worker_overload_stated: (true, true),
+        ..RouterConfig::default()
+    };
+    let limited = with_limits(explicit, &stated);
     assert!(warned(&supplied(limited), "states no load limit").is_empty());
 }
 
@@ -232,9 +236,27 @@ fn startup_names_a_refusal_no_load_limit_can_meet() {
         (steering, None),
         (shed_only, Some("bindings[0]")),
         (refuse_only, Some("bindings[0]")),
-        (with_flag_limits(by_block.clone()), None),
+        (
+            with_limits(
+                by_block.clone(),
+                &RouterConfig {
+                    worker_overload_stated: (true, true),
+                    ..RouterConfig::default()
+                },
+            ),
+            None,
+        ),
         (by_block, Some("bindings[0]")),
-        (with_flag_limits(by_profile.clone()), None),
+        (
+            with_limits(
+                by_profile.clone(),
+                &RouterConfig {
+                    worker_overload_stated: (true, true),
+                    ..RouterConfig::default()
+                },
+            ),
+            None,
+        ),
         (by_profile, Some("bindings[0]")),
     ] {
         let named = warned(&supplied(document), "states no load limit");

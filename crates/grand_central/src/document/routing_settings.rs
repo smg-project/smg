@@ -52,8 +52,12 @@ pub struct RoutingSettings {
     pub worker_overload_waiting_requests: Option<usize>,
     /// None writes no limit of token usage.
     pub worker_overload_token_usage: Option<f64>,
+    pub worker_overload_stated: (bool, bool),
     pub worker_overload_shed: bool,
 }
+
+const SINGLE_WAITING_ON: bool = false;
+const SINGLE_TOKEN_USAGE_ON: bool = false;
 
 impl Default for RoutingSettings {
     /// The overload thresholds are the worker crate's two defaults, 8 queued requests and a usage
@@ -79,6 +83,7 @@ impl Default for RoutingSettings {
             // This is the worker crate's `DEFAULT_TOKEN_USAGE_CEILING`, written out because this
             // module builds without that crate; keep the two equal.
             worker_overload_token_usage: Some(0.8),
+            worker_overload_stated: (false, false),
             worker_overload_shed: false,
         }
     }
@@ -614,6 +619,7 @@ impl RoutingSettings {
             let thresholds = (
                 settings.worker_overload_waiting_requests,
                 settings.worker_overload_token_usage,
+                settings.worker_overload_stated,
             );
             (settings.worker_overload_protection, thresholds)
         };
@@ -657,6 +663,18 @@ impl RoutingSettings {
         }
     }
 
+    pub(super) fn overload_thresholds_for(&self, plan: PlanName) -> (Option<usize>, Option<f64>) {
+        let (w, u) = self.overload_thresholds();
+        if plan != PlanName::Single {
+            return (w, u);
+        }
+        let (ws, us) = self.worker_overload_stated;
+        (
+            w.filter(|&v| SINGLE_WAITING_ON || ws || v != OVERLOAD_WAITING_REQUESTS as usize),
+            u.filter(|&v| SINGLE_TOKEN_USAGE_ON || us || v.to_bits() != 0.8_f64.to_bits()),
+        )
+    }
+
     fn overload_off_default(&self, plain: &Self) -> RoutingSettingsError {
         const STATES_ITS_OWN: &str = "a supplied document states its own load limits";
         fn shown(value: Option<impl ToString>) -> String {
@@ -668,7 +686,9 @@ impl RoutingSettings {
                 self.worker_overload_protection,
                 STATES_ITS_OWN,
             )
-        } else if self.worker_overload_waiting_requests != plain.worker_overload_waiting_requests {
+        } else if self.worker_overload_waiting_requests != plain.worker_overload_waiting_requests
+            || self.worker_overload_stated.0 != plain.worker_overload_stated.0
+        {
             let waiting = shown(self.worker_overload_waiting_requests);
             unsupported("worker_overload_waiting_requests", waiting, STATES_ITS_OWN)
         } else {

@@ -547,6 +547,7 @@ fn every_routing_setting_reaches_the_grand_central_crate_under_its_name() {
             worker_overload_protection: false,
             worker_overload_waiting_requests: Some(13),
             worker_overload_token_usage: Some(0.625),
+            worker_overload_stated: (false, false),
             worker_overload_shed: true,
         }
     );

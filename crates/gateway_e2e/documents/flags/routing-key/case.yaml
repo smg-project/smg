@@ -6,6 +6,7 @@ flags:
   - x-conversation
   - x-smg-routing-key
   - --routing-key-override
+  - --worker-overload-protection
 expected: spec.yaml
 decisions:
   workers:

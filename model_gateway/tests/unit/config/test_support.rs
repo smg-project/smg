@@ -38,27 +38,49 @@ pub(crate) fn with_limits(
 ) -> smg_grand_central::document::PolicySpec {
     use serde_json::{json, Value};
 
-    let mut limits = Vec::new();
-    if !config.worker_overload_protection {
-        return spec;
-    }
-    if let Some(waiting) = config.worker_overload_waiting_requests {
-        let waiting = f64::from(u32::try_from(waiting).unwrap_or(u32::MAX));
-        limits.push(json!({ "limit": waiting, "metrics": [{ "name": "load.queued" }] }));
-    }
-    if let Some(usage) = config.worker_overload_token_usage {
-        let permille = (usage * 1000.0).round().max(1.0);
+    let limits_for = |single: bool| {
+        let mut limits = Vec::new();
+        if !config.worker_overload_protection {
+            return limits;
+        }
+        let keep_w = !single
+            || config.worker_overload_stated.0
+            || config.worker_overload_waiting_requests != Some(8);
+        if let Some(waiting) = config.worker_overload_waiting_requests.filter(|_| keep_w) {
+            let waiting = f64::from(u32::try_from(waiting).unwrap_or(u32::MAX));
+            limits.push(json!({ "limit": waiting, "metrics": [{ "name": "load.queued" }] }));
+        }
+        let keep_kv = !single
+            || config.worker_overload_stated.1
+            || config.worker_overload_token_usage.map(f64::to_bits) != Some(0.8_f64.to_bits());
+        if let Some(usage) = config.worker_overload_token_usage.filter(|_| keep_kv) {
+            let permille = (usage * 1000.0).round().max(1.0);
+            limits.push(
+                json!({ "limit": permille, "metrics": [{ "name": "load.active_kv_permille" }] }),
+            );
+        }
         limits
-            .push(json!({ "limit": permille, "metrics": [{ "name": "load.active_kv_permille" }] }));
-    }
-    if limits.is_empty() {
-        return spec;
-    }
+    };
     let mut document = serde_json::to_value(&spec).expect("a document serializes");
     let bindings = document["bindings"].as_array_mut().expect("bindings");
+    let all_limited = bindings
+        .iter()
+        .all(|b| !limits_for(b["plan"].as_str().unwrap_or("single") == "single").is_empty());
     let mut admissions = serde_json::Map::new();
     for binding in bindings {
+        if !all_limited {
+            let block = binding
+                .as_object_mut()
+                .expect("binding object")
+                .entry("overload")
+                .or_insert_with(|| json!({}));
+            block["enabled"] = json!(false);
+        }
         let plan = binding["plan"].as_str().unwrap_or("single").to_owned();
+        let limits = limits_for(plan == "single");
+        if limits.is_empty() {
+            continue;
+        }
         let roles: &[&str] = match plan.as_str() {
             "pd-pair" => &["prefill", "decode"],
             "epd" => &["encode", "prefill", "decode"],
@@ -72,7 +94,9 @@ pub(crate) fn with_limits(
         admissions.insert(name.clone(), json!({ "load_limits": by_role }));
         binding["admission"] = json!(name);
     }
-    document["admissions"] = Value::Object(admissions);
+    if !admissions.is_empty() {
+        document["admissions"] = Value::Object(admissions);
+    }
     serde_json::from_value(document).expect("the limited document reads back")
 }
 

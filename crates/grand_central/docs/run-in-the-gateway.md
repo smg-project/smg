@@ -94,6 +94,11 @@ Grand Central then places the gateway's requests.
 The spec states the rule of your flags' policy as a profile: its filters, its scorer and its picker.
 The worker that a request goes to is not promised to be the one that the built-in policy would choose.
 
+The built-in policies skip a worker at 8 waiting requests or 80 percent KV-cache use.
+Under Grand Central, plain workers omit both limits by default so conversations keep their cached text.
+Pass `--worker-overload-protection` to restore both limits, or state either threshold flag alone.
+Prefill/decode pairs keep both limits by default.
+
 With no spec file, a worker's `policy` label still names the policy of its model's *single* requests, those that one worker answers alone, as with the built-in policies.
 A worker's *labels* are the `key=value` pairs that it registers with: the body of a `POST /workers` call carries them as a JSON object, `"labels": {"policy": "round_robin"}`.
 
@@ -117,7 +122,11 @@ That covers:
 - `--routing-key-override`, `--grouped-dp-sticky` and `--dp-minimum-tokens-scheduler`.
 
 A supplied spec states its own load limits.
-Otherwise each threshold becomes a load limit for every role in the plan, under an admission named `worker_load_<plan>`.
+Without one, the gateway writes active thresholds under `worker_load_<plan>`:
+
+- for `pd-pair` and `epd` roles, 8 queued requests and 0.8 KV usage by default;
+- for `single`, only thresholds you state (or both with `--worker-overload-protection`).
+
 `--print-policy-spec` shows these limits.
 
 A ready worker can serve as soon as it joins, including an HTTP worker without a load endpoint.
@@ -128,7 +137,7 @@ Write `reopen_at_percent: 100` in a supplied spec to reopen immediately below th
 On local registration or update, the gateway drops worker threshold overrides and logs the worker's address.
 Set the limits in the policy instead.
 
-With protection off or both thresholds unset, the generated spec omits the limits and writes `overload.enabled: false` on each binding.
+Whenever any binding of the generated spec has no load limit, the spec writes `overload.enabled: false` on each binding.
 This keeps a standalone controller's default thresholds off.
 A standalone gateway ignores that switch in supplied overload blocks, even where it defaults to true, and names all such switches in one startup warning.
 Under a controller, the gateway honors that switch for default-judged followed workers.

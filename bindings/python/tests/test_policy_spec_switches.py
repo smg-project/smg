@@ -119,7 +119,12 @@ def test_the_print_is_the_document_alone(printed):
 
 @pytest.mark.parametrize("interval_ms", [None, 1, 250, 30_000])
 def test_printed_load_limits_use_default_reopen_at_any_poll_interval(capfd, interval_ms):
-    router = _Router(worker_urls=[], print_policy_spec=True, load_monitor_interval_ms=interval_ms)
+    router = _Router(
+        worker_urls=[],
+        print_policy_spec=True,
+        worker_overload_protection=True,
+        load_monitor_interval_ms=interval_ms,
+    )
     router.start()
     document = yaml.safe_load(capfd.readouterr().out)
     limits = document["admissions"]["worker_load_single"]["load_limits"]["single"]
@@ -127,12 +132,28 @@ def test_printed_load_limits_use_default_reopen_at_any_poll_interval(capfd, inte
     assert all("reopen_at_percent" not in limit for limit in limits)
 
 
+def test_printed_spec_tells_stated_thresholds_from_omitted(capfd):
+    for kwargs, expected in [
+        ({}, 0),
+        ({"worker_overload_waiting_requests": 8}, 1),
+        ({"worker_overload_token_usage": 0.8}, 1),
+        ({"worker_overload_protection": True}, 2),
+    ]:
+        _Router(worker_urls=[], print_policy_spec=True, **kwargs).start()
+        document = yaml.safe_load(capfd.readouterr().out)
+        if expected == 0:
+            assert not document.get("admissions"), kwargs
+            assert document["bindings"][0]["overload"]["enabled"] is False
+        else:
+            limits = document["admissions"]["worker_load_single"]["load_limits"]["single"]
+            assert len(limits) == expected, kwargs
+
+
 def test_printing_without_thresholds_switches_off_controller_defaults(capfd):
     router = _Router(
         worker_urls=[],
         print_policy_spec=True,
-        worker_overload_waiting_requests=None,
-        worker_overload_token_usage=None,
+        worker_overload_protection=False,
     )
     router.start()
     document = yaml.safe_load(capfd.readouterr().out)
@@ -194,10 +215,11 @@ def test_a_warning_of_a_start_is_a_warning_row_on_stderr(printed, spec):
     assert answer.returncode == 0, answer.stderr
     assert answer.stdout == passes(path, ROUND_ROBIN_ROW)
     rows = [row for row in answer.stderr.splitlines() if row.startswith("WARNING: ")]
-    assert len(rows) == 1, answer.stderr
+    assert len(rows) == 2, answer.stderr
     assert rows[0].startswith(
         "WARNING: Grand Central: the policy spec in force binds no plan for the requests"
     )
+    assert rows[1].endswith("gateway ignores bindings[0].overload.enabled")
 
 
 def test_a_spec_that_a_start_would_refuse_ends_in_the_starts_refusal(spec):

@@ -660,6 +660,23 @@ fn each_corpus_item_converts_to_its_document_or_is_listed_with_its_reason() {
 }
 
 #[test]
+fn overload_flags_distinguish_stated_defaults_from_omitted() {
+    let limits_of = |extra: &[&str]| {
+        let owned: Vec<String> = extra.iter().map(|s| (*s).to_owned()).collect();
+        let doc = document(&["--policy", "round_robin"], &owned)
+            .expect("parses")
+            .expect("converts");
+        doc.admissions
+            .get("worker_load_single")
+            .map_or(0, |a| a.load_limits["single"].len())
+    };
+    assert_eq!(limits_of(&[]), 0);
+    assert_eq!(limits_of(&["--worker-overload-waiting-requests", "8"]), 1);
+    assert_eq!(limits_of(&["--worker-overload-token-usage", "0.8"]), 1);
+    assert_eq!(limits_of(&["--worker-overload-protection"]), 2);
+}
+
+#[test]
 fn each_policy_name_on_a_bare_command_line_is_its_preset() {
     for name in PRESETS {
         let line: Vec<&str> = match name {
@@ -789,13 +806,8 @@ const ROUTING_FLAGS: &[Row] = &[
     lands("bucket-adjust-interval-secs", BUCKET, &["10"]),
     lands("balance-token-usage-threshold", &[], &["0.3"]),
     lands("overload-token-usage-threshold", &[], &["0.9"]),
-    kept(
-        "worker-overload-protection",
-        &[],
-        &[],
-        "it says the default, and is kept so that an old command line still parses",
-    ),
-    lands("disable-worker-overload-protection", &[], &[]),
+    lands("worker-overload-protection", &[], &[]),
+    lands("disable-worker-overload-protection", PAIR, &[]),
     lands("worker-overload-waiting-requests", &[], &["32"]),
     lands("worker-overload-token-usage", &[], &["0.9"]),
     lands("worker-overload-shed", &[], &[]),

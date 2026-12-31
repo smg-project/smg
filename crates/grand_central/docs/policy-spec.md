@@ -1824,7 +1824,7 @@ A spec that names a number under `waiting_requests` or `token_usage` is refused 
 **Where a worker's thresholds come from.**
 
 - A gateway warns and drops a worker's own thresholds on local registration and update.
-  With protection on, it writes each configured threshold as a load limit for every role.
+  From flags it writes [load limits](run-in-the-gateway.md#turn-it-on-with-your-own-spec): both by default on pairs, and only stated thresholds on `single`.
 
 - At a standalone controller, a worker's registration states its thresholds.
 

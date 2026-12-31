@@ -878,8 +878,8 @@ class TestParseRouterArgs:
         assert router_args.worker_overload_token_usage == pytest.approx(0.9)
 
         defaults = parse_router_args([])
-        assert defaults.worker_overload_waiting_requests == 8
-        assert defaults.worker_overload_token_usage == pytest.approx(0.8)
+        assert defaults.worker_overload_waiting_requests is None
+        assert defaults.worker_overload_token_usage is None
 
     def test_prefixed_worker_overload_args(self):
         """The --router-prefixed aliases reach the same fields."""
@@ -913,7 +913,7 @@ class TestParseRouterArgs:
         assert router_args.disable_load_monitoring is True
 
         defaults = parse_router_args([])
-        assert defaults.worker_overload_protection is True
+        assert defaults.worker_overload_protection is None
         assert defaults.disable_load_monitoring is False
 
         disabled = parse_router_args(["--disable-worker-overload-protection"])
