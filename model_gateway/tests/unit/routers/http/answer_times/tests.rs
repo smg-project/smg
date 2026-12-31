@@ -451,13 +451,7 @@ fn states_failure_matches_reference_across_corpus() {
         r#"{"object":{"k":1,"k":2},"text":"error"}"#,
         r#"{"type":{"k":1,"k":2},"text":"error"}"#,
         r#"{"finish_reason":{"type":{"k":1,"k":2}},"text":"error"}"#,
-        // Private RawValue sentinel under checked fields (both sides return true) and non-first/top-level (both false)
-        r#"{"object":{"$serde_json::private::RawValue":"\"error\""}}"#,
-        r#"{"object":{"\u0024serde_json::private::RawValue":"\"error\""}}"#,
-        r#"{"type":{"$serde_json::private::RawValue":"\"error\""}}"#,
-        r#"{"finish_reason":{"$serde_json::private::RawValue":"\"abort\""}}"#,
-        r#"{"finish_reason":{"$serde_json::private::RawValue":"{\"type\":\"error\"}"}}"#,
-        r#"{"finish_reason":{"type":{"$serde_json::private::RawValue":"\"abort\""}}}"#,
+        // Private RawValue sentinel under checked fields (invalid/extra) and non-first/top-level (both false)
         r#"{"object":{"$serde_json::private::RawValue":"1e400"},"text":"error"}"#,
         r#"{"object":{"$serde_json::private::RawValue":"not-json"},"text":"error"}"#,
         r#"{"object":{"$serde_json::private::RawValue":123},"text":"error"}"#,
@@ -537,6 +531,29 @@ fn states_failure_matches_reference_across_corpus() {
         b"{\"other\":\"\xff\",\"text\":\"error\"}".to_vec(),
     ]);
 
+    // Marked private `RawValue` sentinel fixtures under checked fields: both sides enter the parser
+    // and return `true` (removing the sentinel guard fails all six).
+    let sentinel_cases = [
+        r#"{"object":{"$serde_json::private::RawValue":"\"error\""},"text":"error"}"#,
+        r#"{"object":{"\u0024serde_json::private::RawValue":"\"error\""},"text":"error"}"#,
+        r#"{"type":{"$serde_json::private::RawValue":"\"error\""},"text":"error"}"#,
+        r#"{"finish_reason":{"$serde_json::private::RawValue":"\"abort\""},"text":"error"}"#,
+        r#"{"finish_reason":{"$serde_json::private::RawValue":"{\"type\":\"error\"}"},"text":"error"}"#,
+        r#"{"finish_reason":{"type":{"$serde_json::private::RawValue":"\"abort\""}},"text":"error"}"#,
+    ];
+    let sentinel_missed: Vec<&str> = sentinel_cases
+        .into_iter()
+        .filter(|body| {
+            assert!(reference_states_failure(body.as_bytes()), "ref: {body}");
+            !states_failure(body.as_bytes())
+        })
+        .collect();
+    assert!(
+        sentinel_missed.is_empty(),
+        "sentinel guard missed {} of 6 fixtures: {sentinel_missed:#?}",
+        sentinel_missed.len()
+    );
+
     for (idx, body) in byte_cases.iter().enumerate() {
         let got = states_failure(body);
         let expected = reference_states_failure(body);
@@ -615,14 +632,24 @@ fn states_failure_checks_large_batches_and_error_values_within_fixed_allocation(
         "]".repeat(100_000)
     );
     let big_error_string = format!(r#"{{"error":"{}"}}"#, "a".repeat(128 << 10));
-    let big_escaped_unknown = format!(
+    let big_escaped_unknown_val = format!(
         r#"{{"note":"error","extra":"\n{}"}}"#,
         "a".repeat(128 << 10)
     );
     let big_escaped_error = format!(r#"{{"error":"\n{}"}}"#, "a".repeat(128 << 10));
+    let big_end_escaped_error = format!(r#"{{"error":"{}\n"}}"#, "a".repeat(128 << 10));
+    let big_multi_escaped_error = format!(
+        r#"{{"error":"{}"}}"#,
+        format!("{}\\n", "a".repeat(32)).repeat(4_000)
+    );
     let big_escaped_detail = format!(
         r#"{{"finish_reason":{{"type":"stop","detail":"\n{}"}},"text":"error"}}"#,
         "a".repeat(128 << 10)
+    );
+    let big_escaped_key = format!(r#"{{"\n{}":1,"text":"error"}}"#, "a".repeat(128 << 10));
+    let three_escaped_fields = format!(
+        r#"{{"object":"\n{p}","type":"\n{p}","finish_reason":{{"type":"stop","detail":"\n{p}"}},"text":"error"}}"#,
+        p = "a".repeat(128 << 10)
     );
 
     let mut big_choices = String::with_capacity(280_000);
@@ -655,7 +682,8 @@ fn states_failure_checks_large_batches_and_error_values_within_fixed_allocation(
         "reference must allocate >2x body on escaped finish_reason detail"
     );
 
-    // Zero-allocation cases: valid containers of any size/depth, unescaped strings, and escaped unknown keys.
+    // Zero-allocation cases: valid checked containers of any size/depth, unescaped strings, and
+    // escaped unknown-key values.
     for (name, body, expected) in [
         ("20k_fail_batch", batch_fail.as_bytes(), true),
         ("20k_ok_batch", batch_ok.as_bytes(), false),
@@ -665,8 +693,8 @@ fn states_failure_checks_large_batches_and_error_values_within_fixed_allocation(
         ("nested_error_arr", nested_error_arr.as_bytes(), true),
         ("128k_error_string", big_error_string.as_bytes(), true),
         (
-            "128k_escaped_unknown",
-            big_escaped_unknown.as_bytes(),
+            "128k_escaped_unknown_val",
+            big_escaped_unknown_val.as_bytes(),
             false,
         ),
         ("20k_choices", big_choices.as_bytes(), true),
@@ -688,20 +716,43 @@ fn states_failure_checks_large_batches_and_error_values_within_fixed_allocation(
         "deep_error_100k: allocated {deep_allocated} B (limit 8192 B)"
     );
 
-    // Escaped strings inside Value-validated fields use only serde_json's single decode buffer
-    // (at most one jemalloc-rounded Vec growth <= 2x body, never duplicating into a Value tree).
+    // Escaped strings inside Value-checked fields and escaped object keys use serde_json's single
+    // reusable decode buffer: cumulative allocated bytes stay <= 4x body under Vec doubling (peak
+    // live <= ~2.5x longest escaped string/key), with no Value tree duplication.
     for (name, body, expected) in [
         ("128k_escaped_error", big_escaped_error.as_bytes(), true),
+        (
+            "128k_end_escaped_error",
+            big_end_escaped_error.as_bytes(),
+            true,
+        ),
+        (
+            "128k_multi_escaped_error",
+            big_multi_escaped_error.as_bytes(),
+            true,
+        ),
         ("128k_escaped_detail", big_escaped_detail.as_bytes(), false),
+        ("128k_escaped_key", big_escaped_key.as_bytes(), false),
     ] {
         assert_eq!(states_failure(body), expected, "{name}");
         let allocated = bytes_allocated_during(|| {
             assert_eq!(states_failure(body), expected, "{name}");
         });
-        let bound = (body.len() as u64) * 2;
+        let bound = (body.len() as u64) * 4;
         assert!(
             allocated <= bound,
-            "{name}: allocated {allocated} B (single-buffer bound {bound} B)"
+            "{name}: allocated {allocated} B (decode-buffer bound {bound} B)"
         );
     }
+
+    // The single decode buffer is reused across multiple escaped fields in one body (< 1x body).
+    assert!(!states_failure(three_escaped_fields.as_bytes()));
+    let reused_allocated = bytes_allocated_during(|| {
+        assert!(!states_failure(three_escaped_fields.as_bytes()));
+    });
+    assert!(
+        reused_allocated < three_escaped_fields.len() as u64,
+        "three_escaped_fields: allocated {reused_allocated} B (expected reuse below {} B)",
+        three_escaped_fields.len()
+    );
 }

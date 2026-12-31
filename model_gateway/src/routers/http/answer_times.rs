@@ -206,7 +206,7 @@ impl<'de> Visitor<'de> for Opt {
     }
 }
 
-/// Classifies JSON object keys inspected by `states_failure` without allocating.
+/// Classifies JSON object keys inspected by `states_failure` without allocating a `String`.
 enum Key {
     Error,
     Object,
