@@ -4828,18 +4828,15 @@ fn draw_turns_hard(
         }
         contended = true;
     }
-    // Under heavy contention on a healthy pool, claim one turn wait-free and probe once outside
-    // any atomic CAS loop so candidate reads remain bounded.
+    // Under heavy contention on a healthy pool, claim each probed slot atomically via wait-free
+    // `advance` (outside any CAS loop) and skip excluded engine runs with one tagged CAS.
     if picked.is_none() && contended {
-        let cur = turns.advance(retry_key);
-        let start = (cur as usize) % total;
-        let mut step = 0usize;
         let mut misses = 0usize;
-        while step < total && misses <= probes {
-            let slot = (start + step) % total;
+        while misses <= probes {
+            let cur = turns.advance(retry_key);
+            let slot = (cur as usize) % total;
             let at = row_at(slot);
             let Some(row) = candidates.get(at) else {
-                step += 1;
                 misses += 1;
                 continue;
             };
@@ -4849,20 +4846,17 @@ fn draw_turns_hard(
                 && !excluded_ids.contains(&row.id)
                 && keep(row)
             {
-                if step > 0 {
-                    turns.advance_by(retry_key, step as u64);
-                }
                 picked = Some((slot, at));
                 break;
             }
-            let skip = if !hard.engines.is_empty() && contains_sorted_u32(hard.engines, row.engine)
-            {
-                hard.contiguous_engine_run_from(places, row.engine, slot as u32)
-                    .clamp(1, total - step)
-            } else {
-                1
-            };
-            step += skip;
+            if !hard.engines.is_empty() && contains_sorted_u32(hard.engines, row.engine) {
+                let run = hard
+                    .contiguous_engine_run_from(places, row.engine, slot as u32)
+                    .clamp(1, total);
+                if run > 1 {
+                    let _ = turns.commit_step(retry_key, cur.wrapping_add(1), (run - 1) as u64);
+                }
+            }
             misses += 1;
         }
     }

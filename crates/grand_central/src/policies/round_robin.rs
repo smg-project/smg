@@ -193,18 +193,6 @@ impl RoundRobin {
         }
     }
 
-    /// Wait-free advances `key`'s rotation cursor by `step` when its slot is present.
-    pub(crate) fn advance_by(&self, key: u64, step: u64) {
-        let (index, tag) = Self::bucket_of(key);
-        for way in &self.buckets[index].ways {
-            let word = way.load(Ordering::Relaxed);
-            if word & !POSITION_MASK == tag {
-                let _ = way.fetch_add(step & POSITION_MASK, Ordering::Relaxed);
-                return;
-            }
-        }
-    }
-
     /// Reads `key`'s rotation cursor, seeding an empty slot without advancing it.
     pub(crate) fn peek(&self, key: u64) -> u64 {
         let (index, tag) = Self::bucket_of(key);

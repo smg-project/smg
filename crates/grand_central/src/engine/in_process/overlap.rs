@@ -2017,7 +2017,6 @@ impl Table {
             && blocks_within(facts.prompt_size(), facts.hash_kind, block) > depth
     }
 
-    #[cfg(test)]
     fn read_record(
         &self,
         record: &PrefixRecord,
@@ -2026,23 +2025,6 @@ impl Table {
         keys: &mut Vec<u64>,
         deepest: &mut Vec<WorkerId>,
         waiting: Option<&Waiting>,
-    ) -> (u32, RecordRead) {
-        self.read_record_filtered(record, facts, reader, keys, deepest, waiting, None)
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "read_record_filtered takes prefix record, facts, reader, scratch buffers, waiting queue, and optional direct filter"
-    )]
-    fn read_record_filtered(
-        &self,
-        record: &PrefixRecord,
-        facts: &RequestFacts<'_>,
-        reader: Reader,
-        keys: &mut Vec<u64>,
-        deepest: &mut Vec<WorkerId>,
-        waiting: Option<&Waiting>,
-        direct: Option<&ColumnFilter<'_>>,
     ) -> (u32, RecordRead) {
         self.fold_keys(keys, facts);
         let tick = tick_of(facts.now_micros);
@@ -2072,7 +2054,7 @@ impl Table {
                     self.recorded(facts.hash_kind, reader, Some(row)),
                     "the read's two parts are the rule"
                 );
-                (every || self.past_index(row)) && direct.is_none_or(|f| f.admits(row))
+                every || self.past_index(row)
             })
         };
         let predictor = record.predictor.read();
@@ -2094,119 +2076,47 @@ impl Table {
             let mask = waiting.standing_mask(record, epochs.left);
             if mask != 0 {
                 let mut replay = Replay::Pending;
-                if let Some(filter) = direct {
-                    for (_, w) in waiting.standing_from(mask) {
-                        let Some(row) = self.spoken_row(w.target, facts.hash_kind, reader) else {
-                            continue;
-                        };
-                        if !filter.admits(row) {
-                            continue;
-                        }
-                        let got = shared(&w.keys, keys) as u32;
-                        if got == 0 || got < blocks {
-                            continue;
-                        }
-                        if got > blocks {
-                            (blocks, live, fresh, committed) = (got, !timed, false, 0);
-                            deepest.clear();
-                        }
-                        if !deepest.contains(&w.target) {
-                            deepest.push(w.target);
-                        }
+                for (i, w) in waiting.standing_from(mask) {
+                    if self.spoken_row(w.target, facts.hash_kind, reader).is_none() {
+                        continue;
                     }
-                    if timed && !live && blocks > 0 {
-                        let d = blocks as usize;
-                        let prefix = &keys[..d];
-                        for (i, w) in waiting.standing_from(mask) {
-                            let Some(row) = self.spoken_row(w.target, facts.hash_kind, reader)
-                            else {
-                                continue;
-                            };
-                            if shared(&w.keys, prefix) < d {
-                                continue;
-                            }
-                            let unheld = w.stamped_at(d, false, at, reader.0);
-                            let held = w.keys.get(d).map(|_| w.stamped_at(d, true, at, reader.0));
-                            if !unheld && !held.unwrap_or(false) {
-                                continue;
-                            }
-                            let fresh_at = match (w.keys.get(d), held) {
-                                (Some(&next), Some(held))
-                                    if unheld != held
-                                        && waiting.held_before(
-                                            i,
-                                            w,
-                                            mask,
-                                            (d, next, prefix),
-                                            &predictor,
-                                            &mut replay,
-                                        ) =>
+                    let got = shared(&w.keys, keys) as u32;
+                    if got == 0 || got < blocks {
+                        continue;
+                    }
+                    if got > blocks {
+                        (blocks, live, fresh, committed) = (got, !timed, false, 0);
+                        deepest.clear();
+                    }
+                    if timed && !live {
+                        let d = got as usize;
+                        let unheld = w.stamped_at(d, false, at, reader.0);
+                        let fresh_at = match w.keys.get(d) {
+                            Some(&next) => {
+                                let held = w.stamped_at(d, true, at, reader.0);
+                                if unheld != held
+                                    && waiting.held_before(
+                                        i,
+                                        w,
+                                        mask,
+                                        (d, next, keys.as_slice()),
+                                        &predictor,
+                                        &mut replay,
+                                    )
                                 {
                                     held
+                                } else {
+                                    unheld
                                 }
-                                _ => unheld,
-                            };
-                            if !fresh_at {
-                                continue;
                             }
-                            if filter.admits(row)
-                                || waiting.can_stamp_depth(
-                                    i,
-                                    w,
-                                    mask,
-                                    (d, prefix),
-                                    &predictor,
-                                    &mut replay,
-                                )
-                            {
-                                live = true;
-                                break;
-                            }
+                            None => unheld,
+                        };
+                        if fresh_at {
+                            live = true;
                         }
                     }
-                } else {
-                    for (i, w) in waiting.standing_from(mask) {
-                        if self.spoken_row(w.target, facts.hash_kind, reader).is_none() {
-                            continue;
-                        }
-                        let got = shared(&w.keys, keys) as u32;
-                        if got == 0 || got < blocks {
-                            continue;
-                        }
-                        if got > blocks {
-                            (blocks, live, fresh, committed) = (got, !timed, false, 0);
-                            deepest.clear();
-                        }
-                        if timed && !live {
-                            let d = got as usize;
-                            let unheld = w.stamped_at(d, false, at, reader.0);
-                            let fresh_at = match w.keys.get(d) {
-                                Some(&next) => {
-                                    let held = w.stamped_at(d, true, at, reader.0);
-                                    if unheld != held
-                                        && waiting.held_before(
-                                            i,
-                                            w,
-                                            mask,
-                                            (d, next, keys.as_slice()),
-                                            &predictor,
-                                            &mut replay,
-                                        )
-                                    {
-                                        held
-                                    } else {
-                                        unheld
-                                    }
-                                }
-                                None => unheld,
-                            };
-                            if fresh_at {
-                                live = true;
-                            }
-                        }
-                        if !deepest.contains(&w.target) {
-                            deepest.push(w.target);
-                        }
+                    if !deepest.contains(&w.target) {
+                        deepest.push(w.target);
                     }
                 }
             }
@@ -2215,9 +2125,7 @@ impl Table {
             let events = Reader::EVENTS;
             let (mut idx, mut kept) = (0usize, 0usize);
             deepest.retain(|&id| {
-                let keep = self
-                    .spoken_row(id, facts.hash_kind, events)
-                    .is_some_and(|row| direct.is_none_or(|f| f.admits(row)));
+                let keep = self.spoken_row(id, facts.hash_kind, events).is_some();
                 if keep && idx < committed {
                     kept += 1;
                 }
@@ -2260,20 +2168,7 @@ impl Table {
         (keys, deepest): (&mut Vec<u64>, &mut Vec<WorkerId>),
         waiting: &Waiting,
     ) -> (u32, RecordRead) {
-        self.read_written_filtered(record, facts, reader, (keys, deepest), waiting, None)
-    }
-
-    fn read_written_filtered(
-        &self,
-        record: &PrefixRecord,
-        facts: &RequestFacts<'_>,
-        reader: Reader,
-        (keys, deepest): (&mut Vec<u64>, &mut Vec<WorkerId>),
-        waiting: &Waiting,
-        direct: Option<&ColumnFilter<'_>>,
-    ) -> (u32, RecordRead) {
-        let (_, read) =
-            self.read_record_filtered(record, facts, reader, keys, deepest, Some(waiting), direct);
+        let (_, read) = self.read_record(record, facts, reader, keys, deepest, Some(waiting));
         (read.depth, read)
     }
 
@@ -2551,11 +2446,6 @@ impl Table {
         if facts.block_hashes.is_empty() {
             return None;
         }
-        let active_direct = if DIRECT {
-            direct.filter(|f| !f.admits_every_row())
-        } else {
-            None
-        };
         let mut built = false;
         let tokens = facts.hash_kind == HashKind::Token;
         let index = self.index.as_deref();
@@ -2578,10 +2468,8 @@ impl Table {
                 let row = self.row_of.get(number as usize).copied().unwrap_or(NONE);
                 if let Some(entry) = column.write(row) {
                     entry.overlap_blocks = blocks;
-                    if let Some(filter) = active_direct {
+                    if let (true, Some(filter)) = (DIRECT, direct) {
                         column.note_direct(row, blocks, filter);
-                    } else if DIRECT {
-                        column.note_admitted(blocks);
                     } else {
                         column.note(row, blocks, mask);
                     }
@@ -2593,8 +2481,11 @@ impl Table {
         }
         let speaks = self.recorded(facts.hash_kind, reader, None);
         let record = self.live_record().filter(|_| speaks)?;
+        // Record reads stay unfiltered like `fill` (`Eligible::Places`): shared prefix stamps
+        // belong to the whole block group so queued and flushed reads agree; `note_direct`
+        // filters `deepest`.
         let (blocks, read) = with_hashes(facts, pred, |f| {
-            self.read_written_filtered(record, f, reader, (keys, deepest), waiting, active_direct)
+            self.read_written(record, f, reader, (keys, deepest), waiting)
         });
         let (mut queued, mut queued_len) = ([WorkerId(0); Waiting::MOST], 0u8);
         let committed = read.committed as usize;
@@ -2611,13 +2502,10 @@ impl Table {
             let Some(row) = self.spoken_row(id, facts.hash_kind, reader) else {
                 continue;
             };
-            if active_direct.is_some_and(|filter| !filter.admits(row)) {
-                continue;
-            }
             if let Some(entry) = column.write(row) {
                 (entry.predicted_blocks, entry.cut) = (blocks, read.cut);
-                if DIRECT {
-                    column.note_admitted(blocks);
+                if let (true, Some(filter)) = (DIRECT, direct) {
+                    column.note_direct(row, blocks, filter);
                 } else {
                     column.note(row, blocks, mask);
                 }
@@ -2652,32 +2540,6 @@ pub(super) type HardExclude<'a> = (&'a HardExclusions<'a>, &'a [Candidate]);
 pub(super) struct ColumnFilter<'a> {
     pub(super) eligible: Eligible<'a>,
     pub(super) excluded: Option<HardExclude<'a>>,
-}
-
-impl ColumnFilter<'_> {
-    #[inline]
-    pub(super) fn admits_every_row(&self) -> bool {
-        matches!(self.eligible, Eligible::All)
-            && self
-                .excluded
-                .is_none_or(|(hard, _)| hard.places.is_empty() && hard.engines.is_empty())
-    }
-
-    #[inline]
-    pub(super) fn admits(&self, row: u32) -> bool {
-        let in_set = match self.eligible {
-            Eligible::All => true,
-            Eligible::Bits(bits) => is_set(bits, row as usize),
-            Eligible::Places([]) => false,
-            Eligible::Places(places) => places.binary_search(&row).is_ok(),
-        };
-        in_set
-            && self.excluded.is_none_or(|(hard, fixed)| {
-                fixed
-                    .get(row as usize)
-                    .is_some_and(|candidate| hard.admits(row, candidate.engine))
-            })
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2794,15 +2656,23 @@ impl Column {
     }
 
     #[inline]
-    fn note_admitted(&mut self, blocks: u32) {
-        if blocks > self.deepest {
-            self.deepest = blocks;
-        }
-    }
-
-    #[inline]
     fn note_direct(&mut self, row: u32, blocks: u32, filter: &ColumnFilter<'_>) {
-        if blocks > self.deepest && filter.admits(row) {
+        if blocks <= self.deepest {
+            return;
+        }
+        let in_set = match filter.eligible {
+            Eligible::All => true,
+            Eligible::Bits(bits) => is_set(bits, row as usize),
+            Eligible::Places([]) => return,
+            Eligible::Places(places) => places.binary_search(&row).is_ok(),
+        };
+        if in_set
+            && filter.excluded.is_none_or(|(hard, fixed)| {
+                fixed
+                    .get(row as usize)
+                    .is_some_and(|candidate| hard.admits(row, candidate.engine))
+            })
+        {
             self.deepest = blocks;
         }
     }
@@ -3178,159 +3048,6 @@ impl Waiting {
                 res
             }
             _ => FallbackVictims::default().held_before(i, w, (d, next), mask, &self.writes, pred),
-        }
-    }
-
-    /// Whether standing writes through `i` let `w` hold or place `prefix[d - 1]`, sharing `replay`
-    /// and its work budget with [`Self::held_before`].
-    fn can_stamp_depth(
-        &self,
-        i: usize,
-        w: &WaitingWrite,
-        mask: u8,
-        (d, prefix): (usize, &[u64]),
-        pred: &PrefixPredictor,
-        replay: &mut Replay,
-    ) -> bool {
-        let key_d = prefix[d - 1];
-        let (mut needed, mut any_before) = (0usize, false);
-        for (j, p) in self.writes[..=i].iter().enumerate() {
-            if (mask & (1u8 << j)) == 0 {
-                continue;
-            }
-            any_before |= j < i;
-            needed = needed.saturating_add(p.keys.len());
-        }
-        if pred.len().saturating_add(needed) <= pred.bound() {
-            return true;
-        }
-        if !any_before && pred.holds_key(key_d, w.target) {
-            return true;
-        }
-        if matches!(replay, Replay::Pending) {
-            *replay = self.build_replay_through(i, w, mask, prefix, pred);
-        }
-        if let Replay::Active(cur) = replay {
-            if i < cur.until {
-                while cur.cursor < i {
-                    let idx = cur.cursor;
-                    cur.cursor += 1;
-                    if (mask & (1u8 << idx)) != 0 {
-                        Self::replay_one(&mut cur.sim, &self.writes[idx], &mut cur.sweeping);
-                    }
-                }
-                if cur.sim.holds_key(key_d, w.target) {
-                    return true;
-                }
-                cur.cursor = i + 1;
-                Self::replay_one(&mut cur.sim, w, &mut cur.sweeping);
-                return cur.sim.holds_key(key_d, w.target);
-            }
-            let sweeping = w.record.sweeping.load(Ordering::Relaxed);
-            *replay = Replay::Capped(Box::new(CappedCursor::new(pred, sweeping)));
-        }
-        match replay {
-            Replay::Fallback(fb) => {
-                fb.held_before(i, w, (d - 1, key_d), mask, &self.writes, pred)
-                    || fb.unstarted_places(i, 0, (d - 1, key_d, w.target), mask, &self.writes, pred)
-            }
-            Replay::Capped(cur) => {
-                let mut failed = false;
-                while cur.cursor < i {
-                    let idx = cur.cursor;
-                    cur.cursor += 1;
-                    if (mask & (1u8 << idx)) != 0 && !cur.advance_one(idx, mask, &self.writes, pred)
-                    {
-                        failed = true;
-                        break;
-                    }
-                    cur.completed = idx + 1;
-                }
-                if !failed {
-                    if let Some(true) =
-                        cur.holds_before(i, w, (d - 1, key_d), (mask, &self.writes), pred)
-                    {
-                        return true;
-                    }
-                    cur.cursor = i + 1;
-                    if cur.advance_one(i, mask, &self.writes, pred) {
-                        cur.completed = i + 1;
-                        return cur.placed_depth[i] >= d;
-                    }
-                }
-                let fb = cur.take_fallback();
-                let res = fb.held_before(i, w, (d - 1, key_d), mask, &self.writes, pred)
-                    || fb.unstarted_places(
-                        i,
-                        0,
-                        (d - 1, key_d, w.target),
-                        mask,
-                        &self.writes,
-                        pred,
-                    );
-                *replay = Replay::Fallback(Box::new(fb));
-                res
-            }
-            _ => {
-                let fb = FallbackVictims::default();
-                fb.held_before(i, w, (d - 1, key_d), mask, &self.writes, pred)
-                    || fb.unstarted_places(i, 0, (d - 1, key_d, w.target), mask, &self.writes, pred)
-            }
-        }
-    }
-
-    fn build_replay_through(
-        &self,
-        i: usize,
-        w: &WaitingWrite,
-        mask: u8,
-        prefix: &[u64],
-        pred: &PrefixPredictor,
-    ) -> Replay {
-        let sweeping = w.record.sweeping.load(Ordering::Relaxed);
-        let (mut order, mut count) = ([0usize; Self::MOST], 0usize);
-        for idx in 0..self.writes.len() {
-            if (mask & (1u8 << idx)) != 0 {
-                order[count] = idx;
-                count += 1;
-            }
-        }
-        let cap = PrefixPredictor::REPLAY_WINDOW_CAP;
-        let (mut budget, mut pending, mut until, mut tail_next) = (0usize, 0usize, 0usize, None);
-        for &idx in &order[..count] {
-            let next_pending =
-                pending.saturating_add(Self::replay_cost(&self.writes[idx], sweeping));
-            if next_pending > cap {
-                if idx == until {
-                    let nw = &self.writes[idx];
-                    let got = shared(&nw.keys, prefix);
-                    if got > 0 && nw.keys.len() > got {
-                        tail_next = Some(nw.keys[got]);
-                    }
-                }
-                break;
-            }
-            pending = next_pending;
-            budget = pending;
-            until = idx + 1;
-        }
-        if until <= i {
-            return Replay::Capped(Box::new(CappedCursor::new(pred, sweeping)));
-        }
-        let keys = self.writes[..until]
-            .iter()
-            .enumerate()
-            .filter(|&(idx, _)| (mask & (1u8 << idx)) != 0)
-            .map(|(_, p)| p.keys.as_slice());
-        let probes = tail_next.as_slice();
-        match pred.replay_window(keys, probes, budget, cap) {
-            Some(sim) => Replay::Active(Box::new(ReplayCursor {
-                sim,
-                cursor: 0,
-                sweeping,
-                until,
-            })),
-            None => Replay::Capped(Box::new(CappedCursor::new(pred, sweeping))),
         }
     }
 
