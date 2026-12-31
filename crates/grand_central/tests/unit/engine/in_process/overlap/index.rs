@@ -195,10 +195,6 @@ fn a_document_rules_the_warming_rows_by_its_own_stage() {
     stock.generation = 1;
     let stock = AppliedSpec::validate(&stock).expect("valid preset");
     assert_eq!(warming(stock), (vec![], false));
-    let unruled = ruled_by(warm_up(60), |profile| {
-        profile.score.remove(0);
-    });
-    assert_eq!(warming(unruled), (vec![], false));
     let fifth = WarmupSliceParams {
         thin_ratio: Some(0.2),
         ..warm_up(60)

@@ -296,19 +296,17 @@ fn gates_of(p: &ProfileSpec, view: &ViewSpec) -> Gates {
     Gates::of(None, kv, view.block_size)
 }
 
-/// The load-aware scoring composition used by the cache-aware preset, matched by the built-ins and
-/// not the profile name: pairs and serialized documents may use it under another name.
+/// The load-aware scoring composition of the cache-aware preset, bare or led by one
+/// `warmup-slice`, matched by the built-ins and not the profile name: pairs and serialized
+/// documents may use it under another name.
 fn has_backend_queue(score: &[ScoreSpec]) -> bool {
-    let names = score.iter().map(ScoreSpec::name);
-    names
-        .clone()
+    let rest = match score {
+        [first, rest @ ..] if first.name() == "warmup-slice" => rest,
+        _ => score,
+    };
+    rest.iter()
+        .map(ScoreSpec::name)
         .eq(["prefix-affinity", "kv-pressure", "least-load"])
-        || names.eq([
-            "warmup-slice",
-            "prefix-affinity",
-            "kv-pressure",
-            "least-load",
-        ])
 }
 
 /// `spill.uncached_credit` is floored at the mean prefill, as the classic policy floors the

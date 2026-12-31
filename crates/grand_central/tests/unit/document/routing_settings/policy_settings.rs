@@ -164,14 +164,26 @@ fn cache_aware_default_omits_warmup_slice_while_explicit_tuning_keeps_it() {
         ["prefix-affinity", "kv-pressure", "least-load"]
     );
 
-    let tuned = RoutingSettings {
-        worker_warmup_secs: 45,
+    let thin_zero = RoutingSettings {
+        worker_warmup_thin_ratio: 0.0,
         ..config(at_flag_defaults("cache_aware"))
     }
     .policy_document()
-    .expect("tuned warmup secs");
+    .expect("zero thin ratio alone");
     assert_eq!(
-        names(&tuned),
+        names(&thin_zero),
+        ["prefix-affinity", "kv-pressure", "least-load"]
+    );
+
+    let age_only = RoutingSettings {
+        worker_warmup_secs: 45,
+        worker_warmup_thin_ratio: 0.0,
+        ..config(at_flag_defaults("cache_aware"))
+    }
+    .policy_document()
+    .expect("tuned warmup secs with zero thin ratio");
+    assert_eq!(
+        names(&age_only),
         [
             "warmup-slice",
             "prefix-affinity",
@@ -180,7 +192,48 @@ fn cache_aware_default_omits_warmup_slice_while_explicit_tuning_keeps_it() {
         ]
     );
     assert_eq!(validated(&plain).err(), None);
-    assert_eq!(validated(&tuned).err(), None);
+    assert_eq!(validated(&age_only).err(), None);
+}
+
+#[test]
+fn invalid_warmup_fractions_are_refused_even_when_warmup_is_omitted() {
+    for bad in [-0.1_f32, f32::NAN, 1.5, f32::INFINITY, f32::NEG_INFINITY] {
+        for (setting, set) in [
+            (
+                "worker_warmup_share",
+                (|s: &mut RoutingSettings, v| s.worker_warmup_share = v)
+                    as fn(&mut RoutingSettings, f32),
+            ),
+            ("worker_warmup_thin_ratio", |s, v| {
+                s.worker_warmup_thin_ratio = v;
+            }),
+        ] {
+            for hash in [false, true] {
+                let mut policy = at_flag_defaults("cache_aware");
+                if hash {
+                    if let PolicySettings::CacheAware {
+                        cache_index,
+                        cache_boundaries,
+                        ..
+                    } = &mut policy
+                    {
+                        *cache_index = IndexKind::Hash;
+                        *cache_boundaries = vec![512];
+                    }
+                }
+                let mut settings = config(policy);
+                set(&mut settings, bad);
+                assert!(
+                    matches!(
+                        settings.policy_document(),
+                        Err(RoutingSettingsError::UnsupportedSetting { setting: named, .. })
+                            if named == setting
+                    ),
+                    "{setting} = {bad} (hash={hash})"
+                );
+            }
+        }
+    }
 }
 
 #[test]

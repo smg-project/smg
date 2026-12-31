@@ -1394,14 +1394,22 @@ fn pair_two_by(scorer: &str) -> PolicySpec {
     document
 }
 
+fn prefix_affinity_slot(profile: &mut ProfileSpec) -> &mut ScoreSpec {
+    profile
+        .score
+        .iter_mut()
+        .find(|stage| stage.name() == "prefix-affinity")
+        .expect("the preset's prefix-affinity scorer")
+}
+
 fn affinity_with(parameter: &str, value: f32) -> PolicySpec {
     let mut document = preset("cache_aware");
     let profile = document.profiles.get_mut("cache_aware");
     let profile = profile.expect("the preset's profile");
     let stage = |text: &str| -> ScoreSpec { serde_json::from_str(text).expect("a scorer") };
-    let slot = &mut profile.score[1];
+    let slot = prefix_affinity_slot(profile);
     let plain = stage(r#"{"prefix-affinity":{"weight":4}}"#);
-    assert_eq!(*slot, plain, "the preset's second scorer");
+    assert_eq!(*slot, plain, "the preset's prefix-affinity scorer");
     *slot = stage(&format!(
         r#"{{"prefix-affinity":{{"weight":4,"{parameter}":{value}}}}}"#
     ));
@@ -1412,10 +1420,20 @@ fn handed_whole() -> PolicySpec {
     let mut document = preset("cache_aware");
     let profile = document.profiles.get_mut("cache_aware");
     let profile = profile.expect("the preset's profile");
+    let first = r#"{"warmup-slice":{"weight":8}}"#;
     let second = r#"{"warmup-slice":{"weight":1,"secs":7}}"#;
     profile
         .score
+        .insert(0, serde_json::from_str(first).expect("a scorer"));
+    profile
+        .score
         .push(serde_json::from_str(second).expect("a scorer"));
+    let engine = document.validate().expect("cache_aware_whole validates");
+    assert_eq!(
+        engine.affinity_rows_cap(MODEL, Phase::Single),
+        0,
+        "cache_aware_whole must hand the whole affinity column"
+    );
     document
 }
 
@@ -1436,9 +1454,9 @@ fn accounted() -> PolicySpec {
     let profile = document.profiles.get_mut("cache_aware");
     let profile = profile.expect("the preset's profile");
     let stage = |text: &str| -> ScoreSpec { serde_json::from_str(text).expect("a scorer") };
-    let slot = &mut profile.score[1];
+    let slot = prefix_affinity_slot(profile);
     let plain = stage(r#"{"prefix-affinity":{"weight":4}}"#);
-    assert_eq!(*slot, plain, "the preset's second scorer");
+    assert_eq!(*slot, plain, "the preset's prefix-affinity scorer");
     *slot = stage(r#"{"prefix-affinity":{"weight":4,"accounting_ttl_ms":60000}}"#);
     document
 }
@@ -1448,9 +1466,9 @@ fn credited() -> PolicySpec {
     let profile = document.profiles.get_mut("cache_aware");
     let profile = profile.expect("the preset's profile");
     let stage = |text: &str| -> ScoreSpec { serde_json::from_str(text).expect("a scorer") };
-    let slot = &mut profile.score[1];
+    let slot = prefix_affinity_slot(profile);
     let plain = stage(r#"{"prefix-affinity":{"weight":4}}"#);
-    assert_eq!(*slot, plain, "the preset's second scorer");
+    assert_eq!(*slot, plain, "the preset's prefix-affinity scorer");
     *slot = stage(r#"{"prefix-affinity":{"weight":4,"spill":{"uncached_credit":true}}}"#);
     document
 }

@@ -1548,8 +1548,9 @@ class RouterArgs:
                 " a worker becomes routable, until its index has grown by"
                 " --worker-warmup-blocks blocks, one cache miss in"
                 " 1/--worker-warmup-share is routed to it so it builds a cache"
-                " instead of idling. 0 disables. Defaults to 60"
-                " (off by default under --grand-central on unless tuned)."
+                " instead of idling. 0 disables. Defaults to 60 (off by default"
+                " under --grand-central on unless a --worker-warmup-* flag is set"
+                " to a positive value other than its default)."
             ),
         )
         routing_group.add_argument(
@@ -1578,7 +1579,9 @@ class RouterArgs:
                 "A worker whose index holds less than this share of the fleet's"
                 " median (or nothing) is thin and receives the warm-up slice until"
                 " it has grown by --worker-warmup-blocks, whatever emptied it. A"
-                " finite value from 0.0 to 1.0; 0 keeps the age rule alone. Defaults to 0.5."
+                " finite value from 0.0 to 1.0; 0 disables thin-cache warming"
+                " (keeps the age rule where warm-up is active; leaves warm-up off"
+                " alone under --grand-central on). Defaults to 0.5."
             ),
         )
         routing_group.add_argument(
