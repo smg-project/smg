@@ -680,22 +680,6 @@ struct Region<'a> {
     home: usize,
 }
 
-fn after_the_close(after: &str, body: Grammar) -> Grammar {
-    if after.is_empty() {
-        body
-    } else {
-        Grammar::Sequence(after_the_close_then(after, body))
-    }
-}
-
-fn after_the_close_then(after: &str, body: Grammar) -> Vec<Grammar> {
-    if after.is_empty() {
-        vec![body]
-    } else {
-        vec![Grammar::ConstString(after.to_string()), body]
-    }
-}
-
 fn after_then(first: Grammar, after: &str) -> Vec<Grammar> {
     if after.is_empty() {
         vec![first]
@@ -962,14 +946,14 @@ impl Format {
             return Some(self.bounded(tag));
         }
         let after = self.around(|layout| layout.thought.as_ref()).1;
-        // Under `auto` a bare triggered tag already takes free text before its trigger; an empty
-        // separator lets a call's opener split across an `AnyText` prefix and escape its schema.
-        // Keep the prefix when a separator guards the seam or a close into the block triggers it.
+        // Under `auto` a bare triggered tag already takes free text before its trigger; an empty or
+        // optional (joined-close) separator lets a call's opener split across an `AnyText` prefix
+        // and escape its schema. A required separator or a close into the block keeps the prefix.
         let prefixed = if prefixed
             && !options.at_least_one
             && options.reasoning_open
             && matches!(options.start, GrammarStart::Unknown | GrammarStart::Either)
-            && after.is_empty()
+            && (after.is_empty() || self.joins_thought_close_with_after())
         {
             let closes = |ways: &[WayIn<'_>]| ways.iter().any(|way| way.close.is_some());
             match block_ways.as_deref() {
@@ -1241,7 +1225,7 @@ impl Format {
     ) -> Option<Grammar> {
         if reasoning_open {
             return match start {
-                GrammarStart::AfterReasoning => Some(after_the_close(after, body)),
+                GrammarStart::AfterReasoning => Some(self.after_the_close(after, body)),
                 // The thought, closed by its own marker, comes first whether or not the tag takes
                 // a prefix, else the engine would force the tag's first text (a way in restating
                 // the close, or the body itself) before the model has thought.
@@ -1318,8 +1302,31 @@ impl Format {
         } else {
             elements.push(Grammar::AnyText { excludes });
         }
-        elements.extend(after_the_close_then(after, body));
+        elements.extend(self.after_the_close_then(after, body));
         Some(Grammar::Sequence(elements))
+    }
+
+    fn after_the_close(&self, after: &str, body: Grammar) -> Grammar {
+        if after.is_empty() {
+            body
+        } else {
+            Grammar::Sequence(self.after_the_close_then(after, body))
+        }
+    }
+
+    /// Optional where the tokenizer joins the thought's close to `after` (`>\n\n`), so a grammar
+    /// starting behind a reasoning parser may see `after` already consumed.
+    fn after_the_close_then(&self, after: &str, body: Grammar) -> Vec<Grammar> {
+        if after.is_empty() {
+            return vec![body];
+        }
+        let text = Grammar::ConstString(after.to_string());
+        let lead = if self.joins_thought_close_with_after() {
+            Grammar::Optional(Box::new(text))
+        } else {
+            text
+        };
+        vec![lead, body]
     }
 
     /// For an engine that starts the grammar at the first token: the thought ends at one of its
@@ -1353,8 +1360,8 @@ impl Format {
             excludes: self.excluded_but(&[]),
         };
         let thought = Grammar::Tag(Tag::bounded(begin, text, end));
-        let mut elements = vec![thought];
-        elements.extend(after_the_close_then(after, body));
+        let mut elements = after_then(thought, after);
+        elements.push(body);
         Some(Grammar::Sequence(elements))
     }
 
@@ -1410,7 +1417,7 @@ impl Format {
         };
         if !self.closes_from_the_turn_start(close) {
             if start == GrammarStart::AfterReasoning && !thought_closed {
-                return after_the_close(after, body);
+                return self.after_the_close(after, body);
             }
             if owed && !thought_closed && self.may_think_before_calls() {
                 // Only the thought's markers are excluded so the model may rehearse calls inside it.
@@ -1450,7 +1457,7 @@ impl Format {
         };
         let mut elements = vec![Grammar::Optional(Box::new(first))];
         if gated {
-            elements.extend(after_the_close_then(after, body));
+            elements.extend(self.after_the_close_then(after, body));
         } else {
             elements.push(body);
         }
@@ -2572,7 +2579,7 @@ mod tests {
                     }
                     _ => false,
                 };
-                // A close into the block or a nonempty post-thought separator keeps the prefix.
+                // A close into the block or a required post-thought separator keeps the prefix.
                 let mut kept = names(&starts_free);
                 kept.sort_unstable();
                 assert_eq!(
@@ -2584,7 +2591,6 @@ mod tests {
                         "longcat",
                         "qwen3",
                         "qwen3_tagged",
-                        "ripple",
                         "seed_oss",
                         "zaya",
                     ],
@@ -4299,6 +4305,25 @@ mod tests {
         assert_eq!(
             gated["format"]["elements"][2],
             unknown["format"]["elements"][1]
+        );
+        let joined_gated = left
+            .clone()
+            .thought_close_joins_after()
+            .grammar_for(
+                &tools,
+                Options {
+                    at_least_one: true,
+                    reasoning_open: false,
+                    thought_closed: false,
+                    one_call: true,
+                    start: GrammarStart::AfterReasoning,
+                },
+            )
+            .expect("a tag")
+            .payload();
+        assert_eq!(
+            joined_gated["format"]["elements"][1],
+            value!({"type": "optional", "content": newline})
         );
         for start in [
             GrammarStart::Unknown,

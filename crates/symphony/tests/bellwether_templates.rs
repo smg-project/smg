@@ -1564,6 +1564,48 @@ fn an_auto_tag_keeps_a_call_inside_its_tag_with_the_thought_open() {
         accepts(&qwen3_one, "Plan.</think>\n\nDone."),
         "qwen3 one_call: thought, separator, then plain answer"
     );
+    let bad_tool =
+        "<tool_call>\n{\"name\": \"not_a_tool\", \"arguments\": {\"x\": 1}}\n</tool_call>";
+    let bad_args =
+        "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": \"not_an_object\"}\n</tool_call>";
+    let ripple = symphony::formats::Table::Ripple.format();
+    for start in [GrammarStart::Unknown, GrammarStart::Either] {
+        for one_call in [false, true] {
+            let tag = ripple
+                .grammar_for(
+                    &tools,
+                    Options {
+                        at_least_one: false,
+                        reasoning_open: true,
+                        thought_closed: false,
+                        one_call,
+                        start,
+                    },
+                )
+                .expect("a tag");
+            for lead in ["", "plan</think>\n\n"] {
+                assert!(
+                    !accepts(&tag, &format!("{lead}{bad_tool}")),
+                    "ripple {start:?} one={one_call} lead={lead:?}: undeclared tool"
+                );
+                assert!(
+                    !accepts(&tag, &format!("{lead}{bad_args}")),
+                    "ripple {start:?} one={one_call} lead={lead:?}: off-schema args"
+                );
+                assert!(
+                    accepts(&tag, &format!("{lead}{json_call}")),
+                    "ripple {start:?} one={one_call} lead={lead:?}: valid call"
+                );
+            }
+            assert!(accepts(&tag, "plan</think>\n\nSunny."));
+            if one_call {
+                assert!(
+                    !accepts(&tag, &format!("plan</think>\n\n{json_call}\n{json_call}")),
+                    "ripple {start:?} one_call: second call must be refused"
+                );
+            }
+        }
+    }
 }
 
 const ONE_CALL_OF: &[(&str, &str, &str)] = &[
