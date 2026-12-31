@@ -1419,7 +1419,7 @@ impl Router {
                             cache_namespace: inputs.cache_namespace,
                         })
                     });
-                    let held = (held + edit, attempt.is_stream);
+                    let held = (held + edit, Some(attempt.is_stream));
                     return copies.send(sets, binding, held, policies, slot, || {
                         harmless.then(|| RequestCopy {
                             model: served.to_owned(),

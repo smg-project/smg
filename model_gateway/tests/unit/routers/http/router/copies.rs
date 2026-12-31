@@ -1424,7 +1424,7 @@ fn collected_permits_return_on_every_exit_path() {
         copies.send(
             copies.sets((0, true), "m"),
             0,
-            (2, false),
+            (2, Some(false)),
             policies,
             &mut live_guard,
             || {
@@ -1934,7 +1934,7 @@ fn oversized_shadow_replaced_mid_flight_skips_comparison_and_counts_worker_chang
         copies.send(
             sets,
             0,
-            (body.len(), false),
+            (body.len(), Some(false)),
             &router.policy_registry,
             &mut slot,
             || {
@@ -2143,7 +2143,7 @@ fn an_unsent_copy_cancelled_before_send_records_no_worker_request() {
         copies.send(
             copies.sets((0, true), "m"),
             0,
-            (2, true),
+            (2, Some(true)),
             policies,
             &mut live_guard,
             || Some(copy_for("m")),
@@ -2198,7 +2198,7 @@ fn no_copy_goes_to_a_worker_that_has_moved_to_the_live_side() {
         copies.send(
             copies.sets((0, true), "m"),
             0,
-            (2, true),
+            (2, Some(true)),
             policies,
             &mut first,
             || Some(copy_for("m")),
@@ -2214,7 +2214,7 @@ fn no_copy_goes_to_a_worker_that_has_moved_to_the_live_side() {
         copies.send(
             copies.sets((0, true), "m"),
             0,
-            (2, true),
+            (2, Some(true)),
             policies,
             &mut second,
             || Some(copy_for("m")),
@@ -2819,7 +2819,7 @@ fn a_body_counts_as_held_until_its_connection_lets_go_of_it() {
             copies.send(
                 copies.sets((0, true), "m"),
                 0,
-                (EACH, true),
+                (EACH, Some(true)),
                 policies,
                 &mut slot,
                 || {

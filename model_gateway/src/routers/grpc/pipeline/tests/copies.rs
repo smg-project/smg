@@ -243,7 +243,7 @@ fn start_copy(
     let sets = h.copies.sets((0, true), MODEL);
     let mut slot = None;
     h.copies
-        .send(sets, 0, (held, is_stream), &h.policies, &mut slot, || {
+        .send(sets, 0, (held, None), &h.policies, &mut slot, || {
             Some(RequestCopy {
                 model: MODEL.to_owned(),
                 edit: 0,
@@ -543,6 +543,35 @@ fn grpc_copy_transport_suffixes_reused_client_rid_and_retains_request_id_bytes()
             assert!(id.starts_with(&prefix));
             assert_eq!(id.len(), expected_id_bytes);
         }
+
+        // Copies with rid: None also receive distinct suffixed request IDs so multi-set or
+        // shared-server DP copies never collide on AbortRequest.
+        send_copy(
+            &h,
+            grpc_req("req-shared", true),
+            None,
+            64,
+            Some(Duration::from_secs(10)),
+        );
+        send_copy(
+            &h,
+            grpc_req("req-shared", true),
+            None,
+            64,
+            Some(Duration::from_secs(10)),
+        );
+        until("both rid:None copies done", || {
+            trial.started.load(Ordering::SeqCst) == 4 && free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+        let all_ids = seen_ids.lock().unwrap().clone();
+        assert_eq!(all_ids.len(), 4);
+        assert_ne!(
+            all_ids[2], all_ids[3],
+            "rid:None copies must still receive distinct suffixed request IDs"
+        );
+        assert!(all_ids[2].starts_with("req-shared-"));
+        assert!(all_ids[3].starts_with("req-shared-"));
     });
     assert!(dropped(&page).is_empty(), "{page}");
 
@@ -671,7 +700,8 @@ fn grpc_copy_transport_handles_eof_timeout_relabel_and_engine_error_breaker() {
     });
     assert_eq!(dropped(&page), [dropped_as("send_failed", 1)]);
 
-    // Timeout aborts stream, charges 504 on breaker, and drops as send_failed.
+    // Timeout aborts stream, charges 504 on breaker, reports (Timeout, 504) on lease, and drops as
+    // send_failed.
     let page = page_of(async {
         let aborted = Arc::new(Mutex::new(Vec::new()));
         let trial = GatedScheduler {
@@ -680,7 +710,8 @@ fn grpc_copy_transport_handles_eof_timeout_relabel_and_engine_error_breaker() {
             aborted_request_ids: Arc::clone(&aborted),
             ..Default::default()
         };
-        let h = setup_transport(trial.clone(), None).await;
+        let leases = Arc::new(LeaseEvents::default());
+        let h = setup_transport(trial.clone(), Some(Arc::clone(&leases))).await;
         let res = ResolvedResilience {
             retryable_status_codes: HashSet::from([504]),
             ..ResolvedResilience::default()
@@ -707,7 +738,12 @@ fn grpc_copy_transport_handles_eof_timeout_relabel_and_engine_error_breaker() {
         })
         .await;
         let w = h.registry.get_by_url(&trial_url).expect("trial");
-        assert!(!w.is_available(), "timeout must charge 504 on breaker");
+        assert!(!w.is_available(), "explicit timeout must charge 504");
+        assert_eq!(
+            leases.outcomes(),
+            vec![(TransportClass::Timeout, 504)],
+            "explicit timeout must report (Timeout, 504) to placement lease"
+        );
     });
     assert_eq!(dropped(&page), [dropped_as("send_failed", 1)]);
 
@@ -1044,7 +1080,7 @@ fn grpc_copy_transport_handles_dial_errors_client_cut_and_stream_deadline() {
     assert_eq!(dropped(&page), [dropped_as("send_failed", 1)]);
 
     // Worker-issued DEADLINE_EXCEEDED with timeout: None still charges 504 on the breaker
-    // (RequestDeadline is only armed when timeout is Some).
+    // (only locally stamped fallback timeouts match is_request_timeout(s)).
     let page = page_of(async {
         let trial = GatedScheduler {
             fail_deadline: true,
@@ -1271,48 +1307,49 @@ fn grpc_copy_transport_handles_overlapping_mid_stream_failures_stalled_dial_toke
         grpc::testing::{peer_ending, PeerEnd},
     };
 
-    // 1. Overlapping copies that both receive frame 0 and then time out record 200, 200, 504, 504
-    //    (sampling 200 once at first valid frame, matching TrackedStream::book), opening a
-    //    threshold-2 breaker instead of alternating 200/504 and masking consecutive failures.
+    // 1. Overlapping copies that both receive frame 0 and then fail mid-stream record 200, 200,
+    //    500, 500 (sampling 200 once at first valid frame, matching TrackedStream::book), opening
+    //    a threshold-2 breaker deterministically via gate_after_first instead of racing wall clock.
     let page = page_of(async {
+        let gate = Arc::new(AtomicBool::new(false));
         let trial = GatedScheduler {
-            hold_after_first: true,
-            abort_closes_stream: true,
+            fail_mid_stream: true,
+            gate_after_first: Some(Arc::clone(&gate)),
             ..Default::default()
         };
         let h = setup_transport(trial.clone(), None).await;
-        let res = ResolvedResilience {
-            retryable_status_codes: HashSet::from([504]),
-            ..ResolvedResilience::default()
-        };
         let two_failures = CircuitBreakerConfig {
             failure_threshold: 2,
             ..one_failure_opens()
         };
         let brk = worker_builder(h.trial_port, RuntimeType::TokenSpeed, "trial")
-            .resilience(res)
             .circuit_breaker_config(two_failures)
             .build();
         let trial_url = brk.url().to_owned();
         h.registry.register_or_replace(Arc::new(brk));
-        // Both copies start together with 150ms explicit timeout so both receive frame 0 first,
-        // then both expire together.
         send_copy(
             &h,
             grpc_req("req-overlap-1", true),
             None,
             64,
-            Some(Duration::from_millis(150)),
+            Some(Duration::from_secs(10)),
         );
         send_copy(
             &h,
             grpc_req("req-overlap-2", true),
             None,
             64,
-            Some(Duration::from_millis(150)),
+            Some(Duration::from_secs(10)),
         );
+        until("both overlapping copies received frame 0", || {
+            trial.first_sent_count.load(Ordering::SeqCst) == 2
+        })
+        .await;
+        // Let both clients read frame 0 and sample 200 before releasing both mid-stream errors.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        gate.store(true, Ordering::SeqCst);
         until("both overlapping copies settled", || {
-            trial.started.load(Ordering::SeqCst) == 2 && free(h.copies) == (1024, 64 << 20)
+            free(h.copies) == (1024, 64 << 20)
         })
         .await;
         let w = h.registry.get_by_url(&trial_url).expect("trial");
@@ -1436,7 +1473,7 @@ fn grpc_copy_transport_handles_overlapping_mid_stream_failures_stalled_dial_toke
     assert!(dropped(&page).is_empty(), "{page}");
 
     // 4. Fallback cap with timeout: None applies stream.apply_deadline so buffered Complete + EOF
-    //    cannot override it, aborts cleanly, and charges neither breaker nor lease.
+    //    cannot override it, aborts cleanly, and charges no 504 on the breaker.
     let page = page_of(async {
         use std::sync::mpsc as std_mpsc;
 
@@ -1474,8 +1511,7 @@ fn grpc_copy_transport_handles_overlapping_mid_stream_failures_stalled_dial_toke
             });
         });
         let port = port_rx.recv().expect("server port");
-        let leases = Arc::new(LeaseEvents::default());
-        let h = setup_transport(GatedScheduler::default(), Some(Arc::clone(&leases))).await;
+        let h = setup_transport(GatedScheduler::default(), None).await;
         h.registry
             .remove_by_url(&format!("grpc://127.0.0.1:{}", h.trial_port));
         let res_cfg = ResolvedResilience {
@@ -1602,4 +1638,236 @@ fn grpc_copy_transport_handles_overlapping_mid_stream_failures_stalled_dial_toke
         assert!(!w.is_available());
     });
     assert_eq!(dropped(&page), [dropped_as("send_failed", 1)]);
+}
+
+#[test]
+fn grpc_copy_transport_counts_error_complete_and_cut_tokens_guards_media_and_partition_and_skips_http_inspect(
+) {
+    use smg_grpc_client::vllm_proto as vllm;
+    use smg_worker::labels::CACHE_PARTITION_FIELDS_LABEL;
+
+    use crate::routers::common::copies::tests::hold;
+
+    // 1. Raw Complete with finish_reason="error" preserves prompt, output, and cached token counts
+    //    on the copy lease before converting to Status (matching ReportedStream), without sampling
+    //    breaker 200.
+    let page = page_of(async {
+        let trial = GatedScheduler {
+            error_complete: true,
+            cached: 1,
+            ..Default::default()
+        };
+        let leases = Arc::new(LeaseEvents::default());
+        let h = setup_transport(trial.clone(), Some(Arc::clone(&leases))).await;
+        let req = ProtoGenerateRequest::TokenSpeed(Box::new(ts::GenerateRequest {
+            request_id: "req-err-complete".to_owned(),
+            stream: true,
+            tokenized: Some(ts::TokenizedInput {
+                original_text: "hello world".to_owned(),
+                input_ids: vec![1, 2, 3, 4],
+            }),
+            ..Default::default()
+        }));
+        send_copy(&h, req, None, 64, Some(Duration::from_secs(10)));
+        until("error-complete copy settled", || {
+            free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+        assert_eq!(leases.outcomes(), vec![(TransportClass::ServerError, 500)]);
+        assert_eq!(
+            leases.tokens(),
+            vec![(4, 2, 1)],
+            "engine-error Complete frame must preserve prompt, output, and cached token counts"
+        );
+    });
+    assert_eq!(dropped(&page), [dropped_as("send_failed", 1)]);
+
+    // 2. Copy whose WireConstraint sets requires_media_refs is filtered against live
+    //    MediaDemands::accepts_refs so an incapable worker is never selected.
+    let page = page_of(async {
+        let trial = GatedScheduler::default();
+        let h = setup_transport(trial.clone(), None).await;
+        let mut wire = wire_of(RuntimeType::TokenSpeed);
+        wire.requires_media_refs = true;
+        let sets = h.copies.sets((0, true), MODEL);
+        let mut slot = None;
+        h.copies
+            .send(sets, 0, (64, None), &h.policies, &mut slot, || {
+                Some(RequestCopy {
+                    model: MODEL.to_owned(),
+                    edit: 0,
+                    route: "",
+                    headers: http::HeaderMap::new(),
+                    body: Bytes::new(),
+                    grpc: Some(Box::new(GrpcCopy(
+                        grpc_req("req-media-refs", true),
+                        wire,
+                        Some(Duration::from_secs(10)),
+                    ))),
+                    routing: Arc::new(RoutingDerivatives::default()),
+                    rid: None,
+                    stated: Stated::nothing(),
+                    is_stream: true,
+                    hides_first_token: false,
+                })
+            });
+        if let Some(m) = slot {
+            m.finish(("ok", None));
+        }
+        until("media-ref copy shed", || free(h.copies) == (1024, 64 << 20)).await;
+        assert_eq!(
+            trial.started.load(Ordering::SeqCst),
+            0,
+            "worker without media-ref capability must not receive requires_media_refs copy"
+        );
+    });
+    assert_eq!(dropped(&page), [dropped_as("no_worker", 1)]);
+
+    // 3. Salted vLLM gRPC copy requires CachePartitionDemand::met_by so a same-runtime vLLM worker
+    //    without cache_partition_fields is skipped as no_worker, while a capable worker is admitted.
+    let page = page_of(async {
+        let h = setup_transport(GatedScheduler::default(), None).await;
+        h.registry
+            .remove_by_url(&format!("grpc://127.0.0.1:{}", h.trial_port));
+        let closed_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            l.local_addr().expect("addr").port()
+        };
+        let incapable = worker_builder(closed_port, RuntimeType::Vllm, "trial").build();
+        h.registry.register_or_replace(Arc::new(incapable));
+        let salted = ProtoGenerateRequest::Vllm(Box::new(vllm::GenerateRequest {
+            request_id: "req-salted".to_owned(),
+            cache_salt: Some("tenant-a".to_owned()),
+            ..Default::default()
+        }));
+        let sets = h.copies.sets((0, true), MODEL);
+        let mut slot = None;
+        h.copies
+            .send(sets, 0, (64, None), &h.policies, &mut slot, || {
+                Some(RequestCopy {
+                    model: MODEL.to_owned(),
+                    edit: 0,
+                    route: "",
+                    headers: http::HeaderMap::new(),
+                    body: Bytes::new(),
+                    grpc: Some(Box::new(GrpcCopy(
+                        salted.clone(),
+                        wire_of(RuntimeType::Vllm),
+                        Some(Duration::from_secs(10)),
+                    ))),
+                    routing: Arc::new(RoutingDerivatives::default()),
+                    rid: None,
+                    stated: Stated::nothing(),
+                    is_stream: false,
+                    hides_first_token: false,
+                })
+            });
+        if let Some(m) = slot {
+            m.finish(("ok", None));
+        }
+        until("unsalted-worker copy shed", || {
+            free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+
+        // Now add cache_salt support to the vLLM trial worker: placement must accept it (and fail
+        // at dial against the closed port, proving placement admitted it).
+        let capable = worker_builder(closed_port, RuntimeType::Vllm, "trial")
+            .label(CACHE_PARTITION_FIELDS_LABEL, "cache_salt")
+            .build();
+        h.registry.register_or_replace(Arc::new(capable));
+        let sets = h.copies.sets((0, true), MODEL);
+        let mut slot = None;
+        h.copies
+            .send(sets, 0, (64, None), &h.policies, &mut slot, || {
+                Some(RequestCopy {
+                    model: MODEL.to_owned(),
+                    edit: 0,
+                    route: "",
+                    headers: http::HeaderMap::new(),
+                    body: Bytes::new(),
+                    grpc: Some(Box::new(GrpcCopy(
+                        salted.clone(),
+                        wire_of(RuntimeType::Vllm),
+                        Some(Duration::from_secs(10)),
+                    ))),
+                    routing: Arc::new(RoutingDerivatives::default()),
+                    rid: None,
+                    stated: Stated::nothing(),
+                    is_stream: false,
+                    hides_first_token: false,
+                })
+            });
+        if let Some(m) = slot {
+            m.finish(("ok", None));
+        }
+        until("capable-worker copy dialled", || {
+            free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+    });
+    assert_eq!(
+        dropped(&page),
+        [dropped_as("no_worker", 1), dropped_as("send_failed", 1)]
+    );
+
+    // 4. Mid-stream client disconnect flushes already-gathered token counts to RequestEnd for a
+    //    still-current dispatched worker before returning Ok(()) (Cancelled).
+    let page = page_of(async {
+        let trial = GatedScheduler {
+            hold_after_first: true,
+            abort_closes_stream: true,
+            cached: 2,
+            ..Default::default()
+        };
+        let leases = Arc::new(LeaseEvents::default());
+        let h = setup_transport(trial.clone(), Some(Arc::clone(&leases))).await;
+        let req = ProtoGenerateRequest::TokenSpeed(Box::new(ts::GenerateRequest {
+            request_id: "req-cut-tokens".to_owned(),
+            stream: true,
+            tokenized: Some(ts::TokenizedInput {
+                original_text: "hello world".to_owned(),
+                input_ids: vec![1, 2, 3, 4],
+            }),
+            ..Default::default()
+        }));
+        let mirror = start_copy(&h, req, None, 64, Some(Duration::from_secs(10)));
+        until("cut-tokens frame 0 sent", || {
+            trial.first_sent.load(Ordering::SeqCst)
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        drop(mirror);
+        until("cut-tokens copy settled", || {
+            free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+        assert_eq!(leases.outcomes(), vec![(TransportClass::Cancelled, 0)]);
+        assert_eq!(
+            leases.tokens(),
+            vec![(4, 1, 2)],
+            "mid-stream cut must preserve gathered prompt, output, and cached token counts"
+        );
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
+
+    // 5. Non-streaming gRPC copy is admitted when only 32 KiB is free (< 64 KiB HTTP
+    //    collected-answer inspection permit), without returning too_many_bytes.
+    let page = page_of(async {
+        let trial = GatedScheduler::default();
+        let h = setup_transport(trial.clone(), None).await;
+        let _occupied = hold(h.copies, 0, (64 << 20) - (32 << 10));
+        send_copy(
+            &h,
+            grpc_req("req-nonstream-32k", false),
+            None,
+            64,
+            Some(Duration::from_secs(10)),
+        );
+        until("non-streaming gRPC copy finished under 32 KiB free", || {
+            trial.started.load(Ordering::SeqCst) == 1 && free(h.copies).0 == 1024
+        })
+        .await;
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
 }

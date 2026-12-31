@@ -130,8 +130,10 @@ struct GatedScheduler {
     call_barrier: Option<(Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>)>,
     started: Arc<AtomicUsize>,
     first_sent: Arc<AtomicBool>,
+    first_sent_count: Arc<AtomicUsize>,
     fail_constraint: bool,
     fail_engine_report: bool,
+    error_complete: bool,
     /// Every call is refused as a gRPC server refuses a request above its receive limit
     /// (`grpc.max_receive_message_length`): `RESOURCE_EXHAUSTED` before the handler runs.
     fail_receive_limit: bool,
@@ -339,6 +341,24 @@ impl TokenSpeedScheduler for GatedScheduler {
                 vec![Err(Status::internal(ENGINE_ERROR_MESSAGE))];
             return Ok(TonicResponse::new(Box::pin(futures::stream::iter(items))));
         }
+        if self.error_complete {
+            use ts::generate_response::Response as GenResp;
+            let items = vec![Ok(ts::GenerateResponse {
+                request_id: request.request_id,
+                response: Some(GenResp::Complete(ts::GenerateComplete {
+                    output_ids: vec![100, 101],
+                    finish_reason: "error".to_string(),
+                    prompt_tokens,
+                    completion_tokens: 2,
+                    cached_tokens: self.cached,
+                    output_logprobs: None,
+                    matched_stop: None,
+                    index: 0,
+                    ..Default::default()
+                })),
+            })];
+            return Ok(TonicResponse::new(Box::pin(futures::stream::iter(items))));
+        }
         if let Some(delay) = self.answer_after {
             tokio::time::sleep(delay).await;
         }
@@ -359,6 +379,7 @@ impl TokenSpeedScheduler for GatedScheduler {
         let abort_notify = Arc::clone(&self.abort_notify);
         let gate_after_first = self.gate_after_first.clone();
         let first_sent = Arc::clone(&self.first_sent);
+        let first_sent_count = Arc::clone(&self.first_sent_count);
         let cached = self.cached;
         tokio::spawn(async move {
             if let Some(probe) = probe {
@@ -384,6 +405,7 @@ impl TokenSpeedScheduler for GatedScheduler {
                 }
                 if index == 0 {
                     first_sent.store(true, Ordering::SeqCst);
+                    first_sent_count.fetch_add(1, Ordering::SeqCst);
                 }
                 if hold_after_first && index == 0 {
                     // Longer than any wait of a test: the stream's end brings no abort in time.
