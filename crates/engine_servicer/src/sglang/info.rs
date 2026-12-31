@@ -6,7 +6,7 @@ use prost_types::Timestamp;
 use smg_grpc_client::{media_identity::sglang as contract, sglang_proto as sg};
 use tonic::Status;
 
-use super::{embed, generate, State};
+use super::{generate, State};
 use crate::{
     health_probe::{self, Verdict},
     load_report::{mean, rank_entries_verified, rank_entry_with_status, RankFigures, Sample},
@@ -75,12 +75,17 @@ async fn probe(state: &Arc<State>) -> Result<(), Status> {
         original_text: String::new(),
     });
     if !state.model.is_generation {
+        let client = state.shared.engine()?;
+        let (_registration, cancel) = state.shared.registry.register_uncounted(&request_id)?;
         let request = sg::EmbedRequest {
             request_id,
             tokenized,
             ..Default::default()
         };
-        return embed::embed(state, request).await.map(|_| ());
+        return tokio::select! {
+            result = client.embed_sglang(request) => result.map(|_| ()),
+            _ = cancel => Err(Status::cancelled("health probe cancelled")),
+        };
     }
     let request = sg::GenerateRequest {
         request_id,

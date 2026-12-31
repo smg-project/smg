@@ -685,6 +685,98 @@ async fn a_health_probe_is_counted_neither_as_a_request_nor_as_load() {
 }
 
 #[tokio::test]
+async fn an_embedding_health_probe_is_not_counted_as_an_active_request() {
+    let mut h = metrics_harness(SglangModelInfo {
+        is_generation: false,
+        ..model_info()
+    })
+    .await;
+    let (server, engine_in, engine_out) = (&h.server, &mut h.engine_in, &mut h.engine_out);
+    let state = &server.state;
+
+    let (answer, ()) = tokio::join!(
+        info::health_check_with(state, Duration::from_secs(5)),
+        async {
+            let frames = tokio::time::timeout(Duration::from_secs(2), engine_in.recv_frames())
+                .await
+                .expect("embedding probe sent to scheduler")
+                .unwrap();
+            assert_eq!(
+                SglangRequestType::from_frame(frames[0].as_ref()),
+                Some(SglangRequestType::Add)
+            );
+            let probe: TokenizedEmbeddingReqInput = decode_msgpack(frames[1].as_ref()).unwrap();
+            assert_eq!(
+                state.shared.registry.active(),
+                0,
+                "an embedding probe in flight is not an active request"
+            );
+            assert_eq!(server.active_requests(), 0);
+            assert_eq!(state.shared.registry.len(), 1);
+            let body = scrape(server);
+            assert_eq!(
+                sample(&body, "smg_servicer_requests_active", "wire=\"sglang\""),
+                0.0
+            );
+            let vector = BatchEmbeddingSlimOutput {
+                rids: vec![probe.rid],
+                embeddings: vec![vec![0.5]],
+                prompt_tokens: vec![1],
+                cached_tokens: vec![0],
+                finished_reasons: vec!["stop".to_string()],
+                finished_messages: vec![None],
+                finished_status: vec![None],
+                ..Default::default()
+            };
+            engine_out
+                .send_frames(vec![Bytes::from(encode_msgpack(&vector).unwrap())])
+                .await
+                .unwrap();
+        }
+    );
+    assert!(answer.healthy, "{}", answer.message);
+    assert_eq!(answer.message, "Health check passed");
+    assert_eq!(state.shared.registry.active(), 0);
+    assert_eq!(state.shared.registry.len(), 0);
+}
+
+#[tokio::test]
+async fn an_embedding_health_probe_cancels_and_aborts_on_shutdown() {
+    let mut h = harness(SglangModelInfo {
+        is_generation: false,
+        ..model_info()
+    })
+    .await;
+    let state = &h.server.state;
+    let engine_in = &mut h.engine_in;
+
+    let (cancelled, ()) = tokio::join!(
+        info::health_check_with(state, Duration::from_secs(5)),
+        async {
+            let frames = tokio::time::timeout(Duration::from_secs(2), engine_in.recv_frames())
+                .await
+                .expect("embedding probe sent to scheduler")
+                .unwrap();
+            assert_eq!(
+                SglangRequestType::from_frame(frames[0].as_ref()),
+                Some(SglangRequestType::Add)
+            );
+            let probe: TokenizedEmbeddingReqInput = decode_msgpack(frames[1].as_ref()).unwrap();
+            assert_eq!(state.shared.registry.active(), 0);
+            state.shared.registry.cancel_all().unwrap();
+            let aborted = tokio::time::timeout(Duration::from_secs(2), recv_abort(engine_in))
+                .await
+                .expect("abort sent to scheduler");
+            assert_eq!(aborted, vec![probe.rid]);
+        }
+    );
+    assert!(!cancelled.healthy);
+    assert_eq!(cancelled.message, "Health check probe failed");
+    assert_eq!(state.shared.registry.active(), 0);
+    assert_eq!(state.shared.registry.len(), 0);
+}
+
+#[tokio::test]
 async fn a_disaggregated_role_answers_health_without_a_probe() {
     let mut h = harness(SglangModelInfo {
         server_args_json: r#"{"disaggregation_mode":"decode"}"#.to_string(),
