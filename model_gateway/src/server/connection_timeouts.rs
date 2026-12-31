@@ -309,12 +309,18 @@ impl<I> TimedConnection<I> {
     fn deadline_for(&self, wait: &HeadWait) -> Option<(Instant, Timeout)> {
         let ConnectionTimeouts { header_read, idle } = self.timeouts;
         if !wait.keep_alive {
-            return header_read.map(|bound| (wait.since + bound, Timeout::HeaderRead));
+            return header_read
+                .and_then(|bound| wait.since.checked_add(bound))
+                .map(|at| (at, Timeout::HeaderRead));
         }
-        let idle_at = idle.map(|bound| (wait.since + bound, Timeout::Idle));
+        let idle_at = idle
+            .and_then(|bound| wait.since.checked_add(bound))
+            .map(|at| (at, Timeout::Idle));
         let head_at = match (self.protocol, header_read, wait.first_byte) {
             (Protocol::Http2, _, _) => None,
-            (_, Some(bound), Some(first_byte)) => Some((first_byte + bound, Timeout::HeaderRead)),
+            (_, Some(bound), Some(first_byte)) => first_byte
+                .checked_add(bound)
+                .map(|at| (at, Timeout::HeaderRead)),
             _ => None,
         };
         match (idle_at, head_at) {

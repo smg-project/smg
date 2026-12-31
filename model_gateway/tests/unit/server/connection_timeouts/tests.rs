@@ -554,3 +554,110 @@ fn zero_seconds_disables_a_bound() {
         }
     );
 }
+
+#[test]
+fn overflowing_durations_do_not_panic_and_preserve_finite_bounds() {
+    let now = Instant::now();
+    let conn = |timeouts, protocol| {
+        let mut c = idle_connection(timeouts);
+        c.protocol = protocol;
+        c
+    };
+    let fresh = HeadWait {
+        since: now,
+        keep_alive: false,
+        started: 0,
+        first_byte: None,
+    };
+    let between_requests = HeadWait {
+        since: now,
+        keep_alive: true,
+        started: 1,
+        first_byte: None,
+    };
+    let partial_next_head = HeadWait {
+        since: now,
+        keep_alive: true,
+        started: 1,
+        first_byte: Some(now),
+    };
+
+    let both_max = ConnectionTimeouts {
+        header_read: Some(Duration::MAX),
+        idle: Some(Duration::MAX),
+    };
+    assert_eq!(conn(both_max, Protocol::Http1).deadline_for(&fresh), None);
+    assert_eq!(
+        conn(both_max, Protocol::Http1).deadline_for(&between_requests),
+        None
+    );
+    assert_eq!(
+        conn(both_max, Protocol::Http1).deadline_for(&partial_next_head),
+        None
+    );
+
+    let finite_idle = ConnectionTimeouts {
+        header_read: Some(Duration::MAX),
+        idle: Some(Duration::from_secs(5)),
+    };
+    assert_eq!(
+        conn(finite_idle, Protocol::Http1).deadline_for(&partial_next_head),
+        Some((now + Duration::from_secs(5), Timeout::Idle))
+    );
+
+    let finite_head = ConnectionTimeouts {
+        header_read: Some(Duration::from_secs(5)),
+        idle: Some(Duration::MAX),
+    };
+    assert_eq!(
+        conn(finite_head, Protocol::Http1).deadline_for(&partial_next_head),
+        Some((now + Duration::from_secs(5), Timeout::HeaderRead))
+    );
+
+    let equal_bounds = ConnectionTimeouts::from_secs(5, 5);
+    assert_eq!(
+        conn(equal_bounds, Protocol::Http1).deadline_for(&partial_next_head),
+        Some((now + Duration::from_secs(5), Timeout::Idle))
+    );
+
+    let shorter_idle = ConnectionTimeouts::from_secs(10, 5);
+    assert_eq!(
+        conn(shorter_idle, Protocol::Http1).deadline_for(&partial_next_head),
+        Some((now + Duration::from_secs(5), Timeout::Idle))
+    );
+}
+
+#[tokio::test]
+async fn max_seconds_timeouts_serve_connections_without_panicking() {
+    let stats = with_server(
+        ConnectionTimeouts::from_secs(u64::MAX, u64::MAX),
+        |addr, _, _| async move {
+            let mut stream = connect(addr).await;
+            assert_eq!(
+                closed_within(&mut stream, Duration::from_millis(100)).await,
+                None,
+                "fresh connection with u64::MAX header_read timeout must stay open"
+            );
+            get_ok(&mut stream).await;
+            assert_eq!(
+                closed_within(&mut stream, Duration::from_millis(100)).await,
+                None,
+                "idle keep-alive connection with u64::MAX idle timeout must stay open"
+            );
+            stream
+                .write_all(b"GET /ok HTTP/1.1\r\nHost: te")
+                .await
+                .unwrap();
+            assert_eq!(
+                closed_within(&mut stream, Duration::from_millis(100)).await,
+                None,
+                "partial next head with u64::MAX header_read timeout must stay open"
+            );
+            stream.write_all(b"st\r\n\r\n").await.unwrap();
+            let response = read_response(&mut stream).await;
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        },
+    )
+    .await;
+    assert_eq!(counts(&stats), (0, 0));
+}
