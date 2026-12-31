@@ -426,9 +426,8 @@ fn states_failure_matches_reference_across_corpus() {
         r#"{"finish_reason":{"type":{"type":"abort"}}}"#,
         r#"{"choices":[{"delta":{"content":"error"},"finish_reason":null}]}"#,
         r#"{"message":{"type":"error","error":"x"},"text":"abort"}"#,
-        // Error field whitespace empty array
-        r#"{"error":[  
-	 ]}"#,
+        // Error field whitespace empty array (all four JSON whitespace bytes via escapes)
+        "{\"error\":[ \t\r\n ]}",
         // Out-of-range numbers, bad escapes, lone surrogates, and duplicate keys across skip sites
         r#"{"error":null,"finish_reason":{"type":"stop","detail":1e400}}"#,
         r#"{"finish_reason":{"message":1e400},"text":"error"}"#,
@@ -452,6 +451,19 @@ fn states_failure_matches_reference_across_corpus() {
         r#"{"object":{"k":1,"k":2},"text":"error"}"#,
         r#"{"type":{"k":1,"k":2},"text":"error"}"#,
         r#"{"finish_reason":{"type":{"k":1,"k":2}},"text":"error"}"#,
+        // Private RawValue sentinel under checked fields (both sides return true) and non-first/top-level (both false)
+        r#"{"object":{"$serde_json::private::RawValue":"\"error\""}}"#,
+        r#"{"object":{"\u0024serde_json::private::RawValue":"\"error\""}}"#,
+        r#"{"type":{"$serde_json::private::RawValue":"\"error\""}}"#,
+        r#"{"finish_reason":{"$serde_json::private::RawValue":"\"abort\""}}"#,
+        r#"{"finish_reason":{"$serde_json::private::RawValue":"{\"type\":\"error\"}"}}"#,
+        r#"{"finish_reason":{"type":{"$serde_json::private::RawValue":"\"abort\""}}}"#,
+        r#"{"object":{"$serde_json::private::RawValue":"1e400"},"text":"error"}"#,
+        r#"{"object":{"$serde_json::private::RawValue":"not-json"},"text":"error"}"#,
+        r#"{"object":{"$serde_json::private::RawValue":123},"text":"error"}"#,
+        r#"{"object":{"$serde_json::private::RawValue":"null","extra":1},"text":"error"}"#,
+        r#"{"object":{"a":1,"$serde_json::private::RawValue":"\"error\""},"text":"error"}"#,
+        r#"{"$serde_json::private::RawValue":"x","text":"error"}"#,
         // Malformed / wrong-shape marked bodies (must fail closed)
         r#""error""#,
         r#"["error"]"#,
@@ -474,12 +486,31 @@ fn states_failure_matches_reference_across_corpus() {
     .map(str::to_owned)
     .collect();
 
+    // Recursion-depth boundary around empty `error` arrays (125 wrappers fits; 126 hits depth 128).
+    let wrap_meta =
+        |n: usize, leaf: &str| format!("{}{leaf}{}", "{\"meta_info\":".repeat(n), "}".repeat(n));
     cases.extend([
         deep_ok_meta,
         deep_fail_meta,
         deep_ok_choices,
         deep_fail_choices,
         too_deep,
+        wrap_meta(125, r#"{"error":[]}"#),
+        wrap_meta(126, r#"{"error":[]}"#),
+        wrap_meta(126, r#"{"error":[ ]}"#),
+        format!("[{}]", wrap_meta(125, r#"{"error":[]}"#)),
+        format!(
+            "{}{{\"error\":[]}}{}",
+            "{\"choices\":[".repeat(63),
+            "]}".repeat(63)
+        ),
+        format!(
+            "[{}{}{{\"error\":[]}}{}{}]",
+            "{\"choices\":[".repeat(31),
+            "{\"meta_info\":".repeat(63),
+            "}".repeat(63),
+            "]}".repeat(31)
+        ),
         format!(r#"{{"type":{deep_arr},"text":"error"}}"#),
         format!(r#"{{"object":{deep_arr},"text":"error"}}"#),
         format!(r#"{{"finish_reason":{{"detail":{deep_arr}}},"text":"error"}}"#),
@@ -518,9 +549,8 @@ fn states_failure_matches_reference_across_corpus() {
         );
     }
 
-    // Shapes where the streaming check intentionally fails closed while the reference returns false:
-    // positional arrays accepted as tuple fields by `#[derive(Deserialize)]`, and an object carrying
-    // `serde_json`'s private `RawValue` sentinel token that `Value` re-parses as `null`.
+    // Fail-closed disagreements: positional arrays accepted as tuple fields by the derive, and
+    // private `RawValue` sentinel maps wrapping benign values (never sent on HTTP JSON wires).
     for body in [
         r#"[{"text":"error"},[]]"#,
         r#"{"meta_info":[],"text":"error"}"#,
@@ -530,6 +560,9 @@ fn states_failure_matches_reference_across_corpus() {
         r#"[[],"abort"]"#,
         r#"{"meta_info":[null,"abort"]}"#,
         r#"{"error":{"$serde_json::private::RawValue":"null"}}"#,
+        r#"{"error":{"$serde_json::private::RawValue":"\"\""}}"#,
+        r#"{"error":{"$serde_json::private::RawValue":"[]"}}"#,
+        r#"{"object":{"$serde_json::private::RawValue":"\"ok\""},"text":"error"}"#,
     ] {
         assert!(!reference_states_failure(body.as_bytes()), "{body}");
         assert!(states_failure(body.as_bytes()), "{body}");
@@ -574,8 +607,23 @@ fn states_failure_checks_large_batches_and_error_values_within_fixed_allocation(
     }
     big_error_object.push_str("}}");
 
+    let nested_error_obj = r#"{"error":{"message":"oom","details":{"code":500}}}"#;
+    let nested_error_arr = r#"{"error":[{"message":"oom"}]}"#;
+    let deep_error_100k = format!(
+        "{{\"error\":{}{}}}",
+        "[".repeat(100_000),
+        "]".repeat(100_000)
+    );
     let big_error_string = format!(r#"{{"error":"{}"}}"#, "a".repeat(128 << 10));
-    let big_escaped_error_string = format!(r#"{{"error":"\n{}"}}"#, "a".repeat(128 << 10));
+    let big_escaped_unknown = format!(
+        r#"{{"note":"error","extra":"\n{}"}}"#,
+        "a".repeat(128 << 10)
+    );
+    let big_escaped_error = format!(r#"{{"error":"\n{}"}}"#, "a".repeat(128 << 10));
+    let big_escaped_detail = format!(
+        r#"{{"finish_reason":{{"type":"stop","detail":"\n{}"}},"text":"error"}}"#,
+        "a".repeat(128 << 10)
+    );
 
     let mut big_choices = String::with_capacity(280_000);
     big_choices.push_str(r#"{"choices":[{"finish_reason":"abort"}"#);
@@ -596,32 +644,64 @@ fn states_failure_checks_large_batches_and_error_values_within_fixed_allocation(
         "reference must allocate >1 MiB on 50k error array"
     );
     assert!(
+        bytes_allocated_during(|| assert!(reference_states_failure(big_escaped_error.as_bytes())))
+            > (big_escaped_error.len() as u64) * 2,
+        "reference must allocate >2x body on escaped error string"
+    );
+    assert!(
         bytes_allocated_during(|| {
-            assert!(reference_states_failure(
-                big_escaped_error_string.as_bytes()
-            ));
-        }) > (128 << 10),
-        "reference must allocate >128 KiB on escaped error string"
+            assert!(!reference_states_failure(big_escaped_detail.as_bytes()));
+        }) > (big_escaped_detail.len() as u64) * 2,
+        "reference must allocate >2x body on escaped finish_reason detail"
     );
 
+    // Zero-allocation cases: valid containers of any size/depth, unescaped strings, and escaped unknown keys.
     for (name, body, expected) in [
         ("20k_fail_batch", batch_fail.as_bytes(), true),
         ("20k_ok_batch", batch_ok.as_bytes(), false),
         ("50k_error_array", big_error_array.as_bytes(), true),
         ("10k_error_object", big_error_object.as_bytes(), true),
+        ("nested_error_obj", nested_error_obj.as_bytes(), true),
+        ("nested_error_arr", nested_error_arr.as_bytes(), true),
         ("128k_error_string", big_error_string.as_bytes(), true),
         (
-            "128k_escaped_error_string",
-            big_escaped_error_string.as_bytes(),
-            true,
+            "128k_escaped_unknown",
+            big_escaped_unknown.as_bytes(),
+            false,
         ),
         ("20k_choices", big_choices.as_bytes(), true),
     ] {
-        // Warm once so thread-local allocator state is steady, then assert zero heap allocation.
         assert_eq!(states_failure(body), expected, "{name}");
         let allocated = bytes_allocated_during(|| {
             assert_eq!(states_failure(body), expected, "{name}");
         });
         assert_eq!(allocated, 0, "{name}: bytes states_failure allocated");
+    }
+
+    // 100k-deep nesting stops at serde_json's depth-128 limit with fixed error allocation (no O(depth) growth).
+    assert!(states_failure(deep_error_100k.as_bytes()));
+    let deep_allocated = bytes_allocated_during(|| {
+        assert!(states_failure(deep_error_100k.as_bytes()));
+    });
+    assert!(
+        deep_allocated <= 8192,
+        "deep_error_100k: allocated {deep_allocated} B (limit 8192 B)"
+    );
+
+    // Escaped strings inside Value-validated fields use only serde_json's single decode buffer
+    // (at most one jemalloc-rounded Vec growth <= 2x body, never duplicating into a Value tree).
+    for (name, body, expected) in [
+        ("128k_escaped_error", big_escaped_error.as_bytes(), true),
+        ("128k_escaped_detail", big_escaped_detail.as_bytes(), false),
+    ] {
+        assert_eq!(states_failure(body), expected, "{name}");
+        let allocated = bytes_allocated_during(|| {
+            assert_eq!(states_failure(body), expected, "{name}");
+        });
+        let bound = (body.len() as u64) * 2;
+        assert!(
+            allocated <= bound,
+            "{name}: allocated {allocated} B (single-buffer bound {bound} B)"
+        );
     }
 }

@@ -10,7 +10,7 @@ use serde::{
     de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor},
     Deserialize,
 };
-use serde_json::{value::RawValue, Value};
+use serde_json::Value;
 
 use crate::routers::common::sse::SseDecoder;
 
@@ -150,8 +150,7 @@ impl<'de> Visitor<'de> for Shape {
             match key {
                 Key::Error => {
                     mark(0, "error")?;
-                    let raw = map.next_value::<&'de RawValue>()?;
-                    failed |= !is_empty_error(raw.get());
+                    failed |= map.next_value_seed(Check::Holds)?;
                 }
                 Key::Object => {
                     mark(1, "object")?;
@@ -173,7 +172,8 @@ impl<'de> Visitor<'de> for Shape {
                     mark(5, "choices")?;
                     failed |= map.next_value_seed(Opt(Self::Seq))?;
                 }
-                Key::Other => {
+                Key::Other | Key::RawSentinel => {
+                    // Matches the reference derive, which skips unknown fields with `IgnoredAny`.
                     map.next_value::<IgnoredAny>()?;
                 }
             }
@@ -206,16 +206,6 @@ impl<'de> Visitor<'de> for Opt {
     }
 }
 
-/// The three falsy `error` values (`null`, `""`, empty array) are unconditionally valid JSON.
-fn is_empty_error(raw: &str) -> bool {
-    raw == "null"
-        || raw == "\"\""
-        || raw
-            .strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))
-            .is_some_and(|s| s.trim_matches([' ', '\t', '\r', '\n']).is_empty())
-}
-
 /// Classifies JSON object keys inspected by `states_failure` without allocating.
 enum Key {
     Error,
@@ -224,6 +214,7 @@ enum Key {
     FinishReason,
     MetaInfo,
     Choices,
+    RawSentinel,
     Other,
 }
 
@@ -243,6 +234,7 @@ impl<'de> Deserialize<'de> for Key {
                     "finish_reason" => Key::FinishReason,
                     "meta_info" => Key::MetaInfo,
                     "choices" => Key::Choices,
+                    "$serde_json::private::RawValue" => Key::RawSentinel,
                     _ => Key::Other,
                 })
             }
@@ -254,9 +246,11 @@ impl<'de> Deserialize<'de> for Key {
 /// Checks applied to a streamed JSON value without materializing it; `bool` means "states a failure".
 #[derive(Clone, Copy)]
 enum Check {
+    Holds,
     IsError,
     FailReason,
     ReasonType,
+    /// Parses discarded children as `Value` does, so any value `Value` refuses fails the body.
     Skip,
 }
 
@@ -276,31 +270,38 @@ impl<'de> Visitor<'de> for Check {
         Ok(false)
     }
     fn visit_bool<E>(self, _: bool) -> Result<bool, E> {
-        Ok(false)
+        Ok(matches!(self, Self::Holds))
     }
     fn visit_i64<E>(self, _: i64) -> Result<bool, E> {
-        Ok(false)
+        Ok(matches!(self, Self::Holds))
     }
     fn visit_u64<E>(self, _: u64) -> Result<bool, E> {
-        Ok(false)
+        Ok(matches!(self, Self::Holds))
     }
     fn visit_f64<E>(self, _: f64) -> Result<bool, E> {
-        Ok(false)
+        Ok(matches!(self, Self::Holds))
     }
     fn visit_str<E>(self, v: &str) -> Result<bool, E> {
         Ok(match self {
+            Self::Holds => !v.is_empty(),
             Self::IsError => v == "error",
             Self::FailReason | Self::ReasonType => matches!(v, "error" | "abort" | "failed"),
             Self::Skip => false,
         })
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+        let first = seq.next_element_seed(Self::Skip)?.is_some();
         while seq.next_element_seed(Self::Skip)?.is_some() {}
-        Ok(false)
+        Ok(matches!(self, Self::Holds) && first)
     }
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
-        let mut failed = false;
+        let mut failed = matches!(self, Self::Holds);
+        let mut first = true;
         while let Some(key) = map.next_key::<Key>()? {
+            if first && matches!(key, Key::RawSentinel) {
+                return Err(de::Error::custom("raw value sentinel"));
+            }
+            first = false;
             if matches!((self, key), (Self::FailReason, Key::Type)) {
                 failed = map.next_value_seed(Self::ReasonType)?;
             } else {
