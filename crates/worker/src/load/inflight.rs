@@ -25,6 +25,9 @@ pub struct WorkerRoutingKeyLoad {
     /// How many keys the map holds. The map's own length locks every shard
     /// (four a CPU), and every keyed request reads the count twice.
     active_keys: AtomicUsize,
+    /// Serializes `update_metrics()` outside all DashMap shard locks so concurrent `0 <-> 1`
+    /// transitions cannot overwrite the gauge out of order.
+    metrics_lock: std::sync::Mutex<()>,
 }
 
 impl WorkerRoutingKeyLoad {
@@ -33,6 +36,7 @@ impl WorkerRoutingKeyLoad {
             metrics: WorkerHandles::new(url),
             active_routing_keys: OnceLock::new(),
             active_keys: AtomicUsize::new(0),
+            metrics_lock: std::sync::Mutex::new(()),
         }
     }
 
@@ -52,36 +56,53 @@ impl WorkerRoutingKeyLoad {
         // A key already in flight is bumped in place; the map's copy of the key is built only for
         // its first request, after the lookup has let its shard go.
         let keys = self.active_routing_keys.get_or_init(dashmap::DashMap::new);
+        let mut added = false;
+        let mut bump = |count: &mut usize| {
+            // Counted under the key's shard lock, so the key's removal can never be counted first.
+            if *count == 0 {
+                self.active_keys.fetch_add(1, Ordering::Release);
+                added = true;
+            }
+            *count += 1;
+        };
         match keys.get_mut(routing_key) {
-            Some(mut count) => *count += 1,
+            Some(mut count) => bump(&mut count),
             None => match keys.entry(routing_key.to_string()) {
-                Entry::Occupied(mut count) => *count.get_mut() += 1,
+                Entry::Occupied(mut count) => bump(count.get_mut()),
                 Entry::Vacant(slot) => {
-                    // Counted under the key's shard lock, so the key's
-                    // removal can never be counted first.
-                    self.active_keys.fetch_add(1, Ordering::Relaxed);
+                    self.active_keys.fetch_add(1, Ordering::Release);
                     slot.insert(1);
+                    added = true;
                 }
             },
         }
-        self.update_metrics();
+        if added {
+            self.update_metrics();
+        }
     }
 
     pub fn decrement(&self, routing_key: &str) {
         let mut before = None;
-        let removed = self.active_routing_keys.get().and_then(|keys| {
+        if let Some(keys) = self.active_routing_keys.get() {
             keys.remove_if_mut(routing_key, |_, count| {
                 let was = *count;
                 before = Some(was);
-                *count = was.saturating_sub(1);
-                was == 1
-            })
-        });
-        if removed.is_some() {
-            self.active_keys.fetch_sub(1, Ordering::Relaxed);
+                if was <= 1 {
+                    if was == 1 {
+                        // Decremented under the key's shard lock, so a concurrent increment cannot
+                        // observe a vacant slot before this removal is counted.
+                        self.active_keys.fetch_sub(1, Ordering::Release);
+                    }
+                    true
+                } else {
+                    *count = was - 1;
+                    false
+                }
+            });
         }
         match before {
-            Some(1..) => {}
+            Some(1) => self.update_metrics(),
+            Some(2..) => {}
             Some(0) => {
                 tracing::warn!(
                     worker_url = %Endpoint::redacted_str(self.metrics.url()),
@@ -97,11 +118,17 @@ impl WorkerRoutingKeyLoad {
                 );
             }
         }
-        self.update_metrics();
     }
 
     fn update_metrics(&self) {
-        Metrics::set_worker_routing_keys_active(&self.metrics, self.value());
+        let _guard = self
+            .metrics_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Metrics::set_worker_routing_keys_active(
+            &self.metrics,
+            self.active_keys.load(Ordering::Acquire),
+        );
     }
 }
 
@@ -454,6 +481,9 @@ impl Drop for WorkerLoadGuard {
         }
     }
 }
+
+#[cfg(test)]
+mod concurrency_tests;
 
 #[cfg(test)]
 mod tests {
