@@ -3760,7 +3760,7 @@ mod tests {
     #[tokio::test]
     async fn batched_prefill_wave_records_started_and_first_timestamps_from_wave_origin() {
         let cal = Calibration::from_value(&json!({
-            "prefill_table_ms": [[32, 10.0], [256, 30.0], [1024, 60.0]],
+            "prefill_table_ms": [[32, 10.0], [256, 30.0], [1024, 200.0]],
             "prefill_pass_ms": {"intercept_ms": 20.0, "ms_per_token": 0.04},
             "decode_ms": [2.0, 0.0, 0.0],
         }))
@@ -3819,7 +3819,7 @@ mod tests {
                     &url,
                     &opener,
                     &burst,
-                    Duration::from_millis(12),
+                    Duration::from_millis(140),
                     timeout,
                 )
                 .await
@@ -5952,6 +5952,10 @@ note: no decode points: wrote default decode polynomial
         .await
         .expect("dual failure returns FitOutput");
         let both_path = dir.path().join("both-fail.json");
+        assert_eq!(
+            both_fail.batched_prefill_failure.as_deref(),
+            Some("batched prefill reference failed: batched boom")
+        );
         let both_err = write_fit_output(&both_path, &both_fail, &mut Vec::new())
             .unwrap_err()
             .to_string();
@@ -5964,6 +5968,36 @@ note: no decode points: wrote default decode polynomial
             "{both_err}"
         );
         Calibration::load(both_path.to_str().unwrap()).expect("dual-failure file still loads");
+
+        let zero_ref = run_with_sweeps(
+            &cfg,
+            7,
+            &mut Vec::new(),
+            prefill_40ms,
+            |_| async { Ok(Vec::new()) },
+            move |_opener, burst, _lead| async move {
+                let k = burst.len();
+                Ok(BatchedPrefillWave {
+                    opener_first_ms: 60.0,
+                    burst: (0..k)
+                        .map(|_| BatchedPrefillSample {
+                            usage: Some((1024, 1024)),
+                            started_ms: 10.0,
+                            first_ms: 115.0,
+                        })
+                        .collect(),
+                })
+            },
+        )
+        .await
+        .expect("zero-uncached reference returns FitOutput");
+        assert!(zero_ref.json.get("prefill_pass_ms").is_none());
+        assert_eq!(
+            zero_ref.batched_prefill_failure.as_deref(),
+            Some(
+                "batched prefill reference failed: reference request had zero uncached tokens (0/3 repeats valid)"
+            )
+        );
     }
 
     #[tokio::test]
