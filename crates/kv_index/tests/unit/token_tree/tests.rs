@@ -17,6 +17,7 @@ pub(super) use hit_state_tests::on_hit_gap;
 
 #[path = "inline_path_tests.rs"]
 mod inline_path_tests;
+pub(super) use inline_path_tests::note_last_tenant_try_write;
 
 fn on_threads(tree: &TokenTree, num_threads: usize, body: impl Fn(&TokenTree, usize) + Sync) {
     let body = &body;

@@ -1,6 +1,21 @@
-use std::sync::Barrier;
+use std::{cell::Cell, sync::Barrier};
 
 use super::*;
+
+thread_local! {
+    static LAST_TENANT_TRY_WRITES: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(in crate::token_tree) fn note_last_tenant_try_write() {
+    LAST_TENANT_TRY_WRITES.with(|n| n.set(n.get() + 1));
+}
+
+fn last_tenant_try_writes_during<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    let before = LAST_TENANT_TRY_WRITES.with(Cell::get);
+    let out = f();
+    let after = LAST_TENANT_TRY_WRITES.with(Cell::get);
+    (out, after - before)
+}
 
 fn page_tokens(page_id: u32) -> [TokenId; PAGE_SIZE] {
     let base = page_id * PAGE_SIZE as u32 + 1;
@@ -86,10 +101,18 @@ fn inline_path_matches_vec_across_empty_inline_and_overflow_depths() {
             );
         } else {
             assert_eq!(path.overflow.len(), depth - INLINE_PATH_CAP);
-            assert!(
-                path.overflow.capacity() >= OVERFLOW_INITIAL_CAP,
-                "depth={depth} must reserve at least {OVERFLOW_INITIAL_CAP} on first spill"
-            );
+            if depth <= INLINE_PATH_CAP + OVERFLOW_INITIAL_CAP {
+                assert_eq!(
+                    path.overflow.capacity(),
+                    OVERFLOW_INITIAL_CAP,
+                    "depth={depth} must stay within one {OVERFLOW_INITIAL_CAP}-slot overflow allocation"
+                );
+            } else {
+                assert!(
+                    path.overflow.capacity() >= OVERFLOW_INITIAL_CAP,
+                    "depth={depth} must reserve at least {OVERFLOW_INITIAL_CAP} on first spill"
+                );
+            }
         }
         let pref = path.prefix(depth - 1);
         assert_eq!(pref.len(), depth - 1);
@@ -157,7 +180,7 @@ fn match_and_insert_exact_parity_across_zero_inline_and_overflow_hops() {
         assert_eq!(hit.tenant.as_ref(), "w1");
         assert_eq!(hit.matched_tenants.len(), 1);
 
-        // Warm hit selecting a second tenant replays and attaches across every hop (including >8).
+        // Warm hit selecting a second tenant replays and attaches across inline (<= 2) and overflow hops.
         let other = tree.match_and_insert_with(&prompt, |r| {
             assert_eq!(r.matched_token_count, hops * PAGE_SIZE);
             Some("w2")
@@ -189,7 +212,8 @@ fn match_and_insert_exact_parity_across_zero_inline_and_overflow_hops() {
 fn overflow_path_lfu_retry_and_lost_edge_replay_credit_exact_hits() {
     const HOPS: usize = 22;
 
-    // 1. Direct RetryInsert with 22-hop InlinePath (> 18 inline cap) avoids double-crediting LFU.
+    // 1. Direct RetryInsert with 22-hop InlinePath (> 18 single-spill ceiling: 2 inline + 16 overflow)
+    //    avoids double-crediting LFU.
     let tree = TokenTree::with_config(PAGE_SIZE, EvictionPolicy::Lfu);
     let prompt = build_hops(&tree, HOPS, "w1", 6_000);
     let nodes = collect_chain_nodes(&tree, &prompt);
@@ -274,21 +298,34 @@ fn touch_any_tenant_hit_skips_write_lock_and_miss_refreshes_cache() {
     node.touch_tenant(&w2, 2, false);
     *node.last_tenant.write() = Some(w1.clone());
 
-    // Holding a shared read guard across hits at ts = 16, 32, 48, 64 proves hits never block or
-    // require a write lock on `last_tenant`, while still stamping and counting LFU hits.
-    let read_guard = node.last_tenant.read();
-    for ts in 10..=64 {
-        let track_lfu = ts % 2 == 0;
-        let picked = node.touch_any_tenant(ts, track_lfu).expect("owned");
-        assert!(Arc::ptr_eq(&picked, &w1));
-        assert_eq!(node.tenant_last_access_time.get(&w1), Some(ts));
-    }
+    // The counter proves cached hits at ts = 16, 32, 48, 64 never attempt `last_tenant.try_write()`
+    // (even unlocked), while holding a shared read guard proves hits never block on a writer lock.
+    let ((), hit_writes) = last_tenant_try_writes_during(|| {
+        for ts in 10..=64 {
+            let track_lfu = ts % 2 == 0;
+            let picked = node.touch_any_tenant(ts, track_lfu).expect("owned");
+            assert!(Arc::ptr_eq(&picked, &w1));
+            assert_eq!(node.tenant_last_access_time.get(&w1), Some(ts));
+        }
+    });
+    assert_eq!(hit_writes, 0, "cached hits must skip last_tenant.try_write");
     assert_eq!(node.hit_count.load(Ordering::Relaxed), 28);
+
+    let read_guard = node.last_tenant.read();
+    let (picked_under_read, guarded_writes) =
+        last_tenant_try_writes_during(|| node.touch_any_tenant(64, false).expect("owned"));
+    assert!(Arc::ptr_eq(&picked_under_read, &w1));
+    assert_eq!(guarded_writes, 0);
     drop(read_guard);
 
-    // Miss when cached tenant is evicted refreshes `last_tenant` to the live tenant and counts LFU.
+    // Miss when cached tenant is evicted calls `last_tenant.try_write()` once and counts LFU.
     node.tenant_last_access_time.remove("w1");
-    let picked = node.touch_any_tenant(70, true).expect("w2 remains");
+    let (picked, miss_writes) =
+        last_tenant_try_writes_during(|| node.touch_any_tenant(70, true).expect("w2 remains"));
+    assert_eq!(
+        miss_writes, 1,
+        "cache miss must attempt last_tenant.try_write once"
+    );
     assert!(Arc::ptr_eq(&picked, &w2));
     assert_eq!(node.tenant_last_access_time.get(&w2), Some(70));
     assert_eq!(node.hit_count.load(Ordering::Relaxed), 29);
@@ -298,9 +335,19 @@ fn touch_any_tenant_hit_skips_write_lock_and_miss_refreshes_cache() {
         .as_ref()
         .is_some_and(|t| Arc::ptr_eq(t, &w2)));
 
-    // Empty node returns None and does not bump hit_count.
+    // Confirm `touch_existing_tenant` at `ts & 0xF == 0` trips the counter, proving the hit test
+    // above would catch a regression calling `touch_existing_tenant`.
+    let (touched, existing_writes) =
+        last_tenant_try_writes_during(|| node.touch_existing_tenant(&w2, 80, false));
+    assert!(touched);
+    assert_eq!(existing_writes, 1);
+
+    // Empty node returns None and neither writes `last_tenant` nor bumps hit_count.
     node.tenant_last_access_time.remove("w2");
-    assert!(node.touch_any_tenant(71, true).is_none());
+    let (empty_pick, empty_writes) =
+        last_tenant_try_writes_during(|| node.touch_any_tenant(81, true));
+    assert!(empty_pick.is_none());
+    assert_eq!(empty_writes, 0);
     assert_eq!(node.hit_count.load(Ordering::Relaxed), 29);
 }
 
@@ -324,14 +371,29 @@ fn concurrent_deep_hits_and_evictions_keep_exact_accounting() {
                             tree.evict_tenant(&Arc::from("w3"), 5 * PAGE_SIZE);
                         } else {
                             let res = tree.match_and_insert_with(prompt, |_| Some(name.as_str()));
-                            if res.matched_token_count > 0 {
-                                assert!(!res.matched_tenants.is_empty());
-                            }
+                            assert_eq!(
+                                res.matched_token_count,
+                                prompt.len(),
+                                "policy={policy:?} t={t} round={round}: w0..w2 keep all 20 pages live"
+                            );
+                            assert!(!res.matched_tenants.is_empty());
                         }
                     }
                 });
             }
         });
+        // Thread 7 performs 15 full-chain inserts for w3 after its final eviction at round 48.
+        assert_eq!(
+            tree.tenant_token_size(&Arc::from("w3")),
+            prompt.len(),
+            "policy={policy:?}: w3 must re-own all 20 pages after join"
+        );
+        for (hop, node) in collect_chain_nodes(&tree, &prompt).iter().enumerate() {
+            assert!(
+                node.tenant_last_access_time.contains_key("w3"),
+                "policy={policy:?}: w3 missing from hop {hop}"
+            );
+        }
         let mut accounted: HashMap<String, usize> = HashMap::new();
         let mut stack = vec![Arc::clone(&tree.root)];
         while let Some(node) = stack.pop() {

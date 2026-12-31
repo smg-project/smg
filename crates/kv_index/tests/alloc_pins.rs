@@ -495,7 +495,7 @@ fn a_token_tree_fused_hit_uses_inline_path_without_path_heap_alloc() {
         "0-hop miss allocated {miss_calls} times ({miss_bytes} bytes), expected 0"
     );
 
-    // Build an 8-hop chain (inline ceiling) and a 12-hop chain (overflow).
+    // Build single-page chains covering the 2-hop inline cap and the 18-hop single-spill ceiling.
     let make_chain = |hops: usize, branch_base: u32| -> (TokenTree, Vec<u32>) {
         let tree = TokenTree::new();
         let mut prompt = Vec::with_capacity(hops * 16);
@@ -544,17 +544,20 @@ fn a_token_tree_fused_hit_uses_inline_path_without_path_heap_alloc() {
         "2-hop multi-owner warm hit allocated {multi_calls} times ({multi_bytes} bytes), expected <= 1 call and < 256 B"
     );
 
-    // 17-hop warm hit spills once at cap 16 (2 allocs total: matched_tenants + single overflow Vec).
-    let (deep_tree, deep_prompt) = make_chain(17, 3000);
-    let _ = deep_tree.match_and_insert_with(&deep_prompt, |_| Some(owner));
-    let (deep_calls, _) = counted_bytes(|| {
-        let deep = deep_tree.match_and_insert_with(&deep_prompt, |_| Some(owner));
-        assert_eq!(deep.matched_token_count, 17 * 16);
-    });
-    assert!(
-        deep_calls <= 2,
-        "17-hop warm hit allocated {deep_calls} times, expected <= 2 (single overflow Vec + matched_tenants)"
-    );
+    // 17- and 18-hop warm hits stay within the 2 + 16 single-spill ceiling (<= 2 allocs total:
+    // matched_tenants + one overflow Vec without reallocation).
+    for (hops, branch_base) in [(17usize, 3000u32), (18, 4000)] {
+        let (deep_tree, deep_prompt) = make_chain(hops, branch_base);
+        let _ = deep_tree.match_and_insert_with(&deep_prompt, |_| Some(owner));
+        let (deep_calls, _) = counted_bytes(|| {
+            let deep = deep_tree.match_and_insert_with(&deep_prompt, |_| Some(owner));
+            assert_eq!(deep.matched_token_count, hops * 16);
+        });
+        assert!(
+            deep_calls <= 2,
+            "{hops}-hop warm hit allocated {deep_calls} times, expected <= 2 (single overflow Vec + matched_tenants)"
+        );
+    }
 }
 
 #[test]

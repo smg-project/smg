@@ -873,6 +873,8 @@ impl Node {
         drop(guard);
 
         let tenant = self.tenant_last_access_time.first_key()?;
+        #[cfg(test)]
+        tests::note_last_tenant_try_write();
         if let Some(mut guard) = self.last_tenant.try_write() {
             *guard = Some(TenantKey::clone(&tenant));
         }
@@ -907,6 +909,8 @@ impl Node {
             self.hit_count.fetch_add(1, Ordering::Relaxed);
         }
         if ts & 0xF == 0 {
+            #[cfg(test)]
+            tests::note_last_tenant_try_write();
             if let Some(mut guard) = self.last_tenant.try_write() {
                 *guard = Some(TenantKey::clone(tenant));
             }
@@ -924,6 +928,8 @@ impl Node {
         let newly_attached = self.tenant_last_access_time.upsert_max(tenant, ts);
 
         if ts & 0xF == 0 {
+            #[cfg(test)]
+            tests::note_last_tenant_try_write();
             if let Some(mut guard) = self.last_tenant.try_write() {
                 *guard = Some(TenantKey::clone(tenant));
             }
@@ -971,6 +977,8 @@ impl Node {
         if track_lfu {
             self.hit_count.fetch_add(1, Ordering::Relaxed);
         }
+        #[cfg(test)]
+        tests::note_last_tenant_try_write();
         if let Some(mut guard) = self.last_tenant.try_write() {
             *guard = Some(TenantKey::clone(&tenant));
         }
