@@ -530,11 +530,13 @@ impl Plan {
     }
 }
 
-/// Fixed limits for taking the exact resizer above four megapixels so working memory stays bounded.
-const EXACT_RESIZE_MAX_SOURCE_PIXELS: u64 = 67_108_864;
+// Limits for the exact resizer where `bilinear_torch_aa_trails_generic` holds; the target cap is
+// the default canvas, and the two targets are the resized image and its global tile.
+const EXACT_RESIZE_MAX_SOURCE_PIXELS: u64 = 8192 * 8192;
 const EXACT_RESIZE_MAX_SOURCE_SIDE: u32 = 16_384;
-const EXACT_RESIZE_MAX_TARGET_PIXELS: u64 = 1_806_336;
+const EXACT_RESIZE_MAX_TARGET_PIXELS: u64 = DEFAULT_MAX_PATCHES as u64 * (TILE_SIZE as u64).pow(2);
 const EXACT_RESIZE_MAX_TARGETS: usize = 2;
+const _: () = assert!(EXACT_RESIZE_MAX_TARGET_PIXELS == 1_806_336);
 
 #[cfg(test)]
 mod resize_path_hits {
@@ -583,8 +585,9 @@ fn use_exact_bilinear_with(
     within_exact_bilinear_limits_shape(rgb_or_rgba, in_w, in_h, targets) || !trails_generic
 }
 
-/// Matches torchvision's `uint8` BILINEAR within fixed limits on every host so working memory
-/// stays bounded; inputs outside the limits keep [`transforms::bilinear_torch_aa_trails_generic`].
+/// Matches torchvision's `uint8` BILINEAR, except that an empty side or target list, and an image
+/// outside the fixed limits for which [`transforms::bilinear_torch_aa_trails_generic`] holds (a
+/// color image above four megapixels on the AVX2 rows), take the generic resizer.
 fn resized_rgb<const N: usize>(image: &DynamicImage, targets: [(u32, u32); N]) -> [Vec<u8>; N] {
     if !use_exact_bilinear_with(
         image,
@@ -1766,6 +1769,12 @@ mod tests {
             2304,
             &[(336, 336); 2]
         ));
+        let (fits, over) = ((1344, 1344), (1344, 1345));
+        for mixed in [[fits, over], [over, fits]] {
+            assert!(!within_exact_bilinear_limits_shape(
+                true, 4096, 2304, &mixed
+            ));
+        }
         assert!(!within_exact_bilinear_limits_shape(
             true,
             4096,
