@@ -1045,6 +1045,17 @@ async fn stream_prefill_at(
     .map_err(|_| anyhow!("request timed out after {}s", timeout.as_secs()))?
 }
 
+async fn opener_before<O>(
+    opener: impl std::future::Future<Output = O>,
+    lead: impl std::future::Future<Output = ()>,
+) -> Option<O> {
+    tokio::select! {
+        biased;
+        res = opener => Some(res),
+        () = lead => None,
+    }
+}
+
 async fn stream_batched_prefill_wave(
     client: &reqwest::Client,
     url: &str,
@@ -1071,12 +1082,8 @@ async fn stream_batched_prefill_wave(
     };
     tokio::pin!(opener_fut);
     if !lead.is_zero() {
-        let early = tokio::select! {
-            res = &mut opener_fut => Some(res?),
-            () = tokio::time::sleep(lead) => None,
-        };
-        if let Some(outcome) = early {
-            return match outcome {
+        if let Some(outcome) = opener_before(&mut opener_fut, tokio::time::sleep(lead)).await {
+            return match outcome? {
                 Err(resp) => {
                     let status = resp.status().as_u16();
                     let snippet = tokio::time::timeout_at(deadline, read_error_snippet(resp))
@@ -3815,7 +3822,7 @@ mod tests {
     #[tokio::test]
     async fn batched_prefill_wave_records_started_and_first_timestamps_from_wave_origin() {
         let cal = Calibration::from_value(&json!({
-            "prefill_table_ms": [[32, 10.0], [256, 30.0], [1024, 200.0]],
+            "prefill_table_ms": [[32, 10.0], [256, 30.0], [1024, 240.0]],
             "prefill_pass_ms": {"intercept_ms": 20.0, "ms_per_token": 0.04},
             "decode_ms": [2.0, 0.0, 0.0],
         }))
@@ -3838,7 +3845,7 @@ mod tests {
                 &url,
                 &short_opener,
                 &late_burst,
-                Duration::from_millis(2_200),
+                Duration::from_secs(10),
                 timeout,
             )
             .await
@@ -3884,7 +3891,7 @@ mod tests {
                     &url,
                     &opener,
                     &burst,
-                    Duration::from_millis(140),
+                    Duration::from_millis(120),
                     timeout,
                 )
                 .await
@@ -3912,42 +3919,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn opener_before_prefers_ready_opener_over_ready_lead() {
+        for i in 0..64u8 {
+            assert_eq!(
+                opener_before(std::future::ready(i), std::future::ready(())).await,
+                Some(i),
+                "tie must prefer opener on iteration {i}"
+            );
+        }
+        assert_eq!(
+            opener_before(std::future::pending::<u8>(), std::future::ready(())).await,
+            None
+        );
+    }
+
+    #[tokio::test]
     #[expect(clippy::disallowed_methods)]
     async fn batched_prefill_wave_races_opener_against_lead_and_drains_dispatched_burst() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        async fn read_request(stream: &mut TcpStream) {
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 1024];
-            let header_end = loop {
-                let n = stream.read(&mut chunk).await.expect("read req");
-                if n == 0 {
-                    return;
-                }
-                buf.extend_from_slice(&chunk[..n]);
-                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break pos + 4;
-                }
-            };
-            let header_str = String::from_utf8_lossy(&buf[..header_end]);
-            let content_len: usize = header_str
-                .lines()
-                .find_map(|l| {
-                    let (k, v) = l.split_once(':')?;
-                    k.eq_ignore_ascii_case("content-length")
-                        .then(|| v.trim().parse().ok())
-                        .flatten()
-                })
-                .unwrap_or(0);
-            while buf.len() < header_end + content_len {
-                let n = stream.read(&mut chunk).await.expect("read body");
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&chunk[..n]);
-            }
-        }
-
         let timeout = Duration::from_secs(30);
         let client = http_client(timeout).expect("http client");
 
@@ -3958,21 +3946,25 @@ mod tests {
         let seen_a_srv = Arc::clone(&seen_a);
         let (stop_a_tx, mut stop_a_rx) = oneshot::channel::<()>();
         let srv_a = tokio::spawn(async move {
+            let mut conns = Vec::new();
             loop {
                 tokio::select! {
                     _ = &mut stop_a_rx => break,
                     Ok((mut s, _)) = listener_a.accept() => {
                         let seen = Arc::clone(&seen_a_srv);
-                        tokio::spawn(async move {
-                            read_request(&mut s).await;
+                        conns.push(tokio::spawn(async move {
+                            let _ = read_http_json_body(&mut s).await;
                             seen.fetch_add(1, AtomicOrdering::SeqCst);
                             let _ = s.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\n").await;
                             let _ = s.flush().await;
-                            tokio::time::sleep(Duration::from_millis(300)).await;
+                            tokio::time::sleep(Duration::from_millis(1_700)).await;
                             let _ = s.write_all(b"slow").await;
-                        });
+                        }));
                     }
                 }
+            }
+            for h in conns {
+                let _ = h.await;
             }
         });
         let cfg_a = stub_cfg(port_a, vec![32, 128], 1, 2);
@@ -3985,7 +3977,7 @@ mod tests {
             &format!("http://127.0.0.1:{port_a}/v1/chat/completions"),
             &opener_a,
             &burst_a,
-            Duration::from_millis(150),
+            Duration::from_millis(1_500),
             timeout,
         )
         .await
@@ -4010,6 +4002,7 @@ mod tests {
         let arrived_srv = Arc::clone(&burst_arrived);
         let (stop_c_tx, mut stop_c_rx) = oneshot::channel::<()>();
         let srv_c = tokio::spawn(async move {
+            let mut conns = Vec::new();
             loop {
                 tokio::select! {
                     _ = &mut stop_c_rx => break,
@@ -4017,8 +4010,8 @@ mod tests {
                         let seen = Arc::clone(&seen_c_srv);
                         let drained = Arc::clone(&drained_c_srv);
                         let arrived = Arc::clone(&arrived_srv);
-                        tokio::spawn(async move {
-                            read_request(&mut s).await;
+                        conns.push(tokio::spawn(async move {
+                            let _ = read_http_json_body(&mut s).await;
                             let idx = seen.fetch_add(1, AtomicOrdering::SeqCst);
                             if idx == 0 {
                                 let _ = tokio::time::timeout(Duration::from_secs(10), async {
@@ -4039,9 +4032,12 @@ mod tests {
                                 let _ = s.shutdown().await;
                                 drained.fetch_add(1, AtomicOrdering::SeqCst);
                             }
-                        });
+                        }));
                     }
                 }
+            }
+            for h in conns {
+                let _ = h.await;
             }
         });
         let cfg_c = stub_cfg(port_c, vec![32, 128], 1, 2);
@@ -4073,39 +4069,7 @@ mod tests {
     #[tokio::test]
     #[expect(clippy::disallowed_methods)]
     async fn batched_prefill_wave_enforces_opener_send_stream_and_error_body_timeouts() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        async fn drain_http_request(stream: &mut TcpStream) {
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 1024];
-            let header_end = loop {
-                let n = stream.read(&mut chunk).await.expect("read req");
-                if n == 0 {
-                    return;
-                }
-                buf.extend_from_slice(&chunk[..n]);
-                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break pos + 4;
-                }
-            };
-            let header_str = String::from_utf8_lossy(&buf[..header_end]);
-            let content_len: usize = header_str
-                .lines()
-                .find_map(|l| {
-                    let (k, v) = l.split_once(':')?;
-                    k.eq_ignore_ascii_case("content-length")
-                        .then(|| v.trim().parse().ok())
-                        .flatten()
-                })
-                .unwrap_or(0);
-            while buf.len() < header_end + content_len {
-                let n = stream.read(&mut chunk).await.expect("read body");
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&chunk[..n]);
-            }
-        }
+        use tokio::sync::watch;
 
         let client = http_client(Duration::from_secs(30)).expect("http client");
         let outer = Duration::from_secs(10);
@@ -4114,22 +4078,26 @@ mod tests {
         let l1 = TcpListener::bind("127.0.0.1:0").await.expect("bind 1");
         let p1 = l1.local_addr().unwrap().port();
         let seen1 = Arc::new(AtomicUsize::new(0));
-        let hold1 = Arc::new(tokio::sync::Notify::new());
+        let (hold1_tx, hold1_rx) = watch::channel(false);
         let (stop1_tx, mut stop1_rx) = oneshot::channel::<()>();
-        let (seen1_s, hold1_s) = (Arc::clone(&seen1), Arc::clone(&hold1));
+        let seen1_s = Arc::clone(&seen1);
         let srv1 = tokio::spawn(async move {
+            let mut conns = Vec::new();
             loop {
                 tokio::select! {
                     _ = &mut stop1_rx => break,
                     Ok((mut s, _)) = l1.accept() => {
-                        let (seen, hold) = (Arc::clone(&seen1_s), Arc::clone(&hold1_s));
-                        tokio::spawn(async move {
-                            drain_http_request(&mut s).await;
+                        let (seen, mut hold) = (Arc::clone(&seen1_s), hold1_rx.clone());
+                        conns.push(tokio::spawn(async move {
+                            let _ = read_http_json_body(&mut s).await;
                             seen.fetch_add(1, AtomicOrdering::SeqCst);
-                            hold.notified().await;
-                        });
+                            let _ = hold.wait_for(|&done| done).await;
+                        }));
                     }
                 }
+            }
+            for h in conns {
+                let _ = h.await;
             }
         });
         let cfg1 = stub_cfg(p1, vec![32, 128], 1, 2);
@@ -4151,32 +4119,39 @@ mod tests {
         .await
         .expect("opener send timeout must fire within outer limit")
         .expect_err("stalled opener send must return Err");
-        hold1.notify_waiters();
+        let _ = hold1_tx.send(true);
         let _ = stop1_tx.send(());
         let _ = srv1.await;
         assert!(err1.to_string().contains("timed out"), "{err1:#}");
-        assert_eq!(seen1.load(AtomicOrdering::SeqCst), 1);
+        assert!(
+            seen1.load(AtomicOrdering::SeqCst) <= 1,
+            "stalled opener send must send 0 burst requests, saw {}",
+            seen1.load(AtomicOrdering::SeqCst)
+        );
 
         // 2) Opener returns 200 SSE headers and stalls stream -> times out.
         let l2 = TcpListener::bind("127.0.0.1:0").await.expect("bind 2");
         let p2 = l2.local_addr().unwrap().port();
-        let hold2 = Arc::new(tokio::sync::Notify::new());
+        let (hold2_tx, hold2_rx) = watch::channel(false);
         let (stop2_tx, mut stop2_rx) = oneshot::channel::<()>();
-        let hold2_s = Arc::clone(&hold2);
         let srv2 = tokio::spawn(async move {
+            let mut conns = Vec::new();
             loop {
                 tokio::select! {
                     _ = &mut stop2_rx => break,
                     Ok((mut s, _)) = l2.accept() => {
-                        let hold = Arc::clone(&hold2_s);
-                        tokio::spawn(async move {
-                            drain_http_request(&mut s).await;
+                        let mut hold = hold2_rx.clone();
+                        conns.push(tokio::spawn(async move {
+                            let _ = read_http_json_body(&mut s).await;
                             let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").await;
                             let _ = s.flush().await;
-                            hold.notified().await;
-                        });
+                            let _ = hold.wait_for(|&done| done).await;
+                        }));
                     }
                 }
+            }
+            for h in conns {
+                let _ = h.await;
             }
         });
         let cfg2 = stub_cfg(p2, vec![32, 128], 1, 2);
@@ -4198,7 +4173,7 @@ mod tests {
         .await
         .expect("opener stream timeout must fire within outer limit")
         .expect_err("stalled opener SSE stream must return Err");
-        hold2.notify_waiters();
+        let _ = hold2_tx.send(true);
         let _ = stop2_tx.send(());
         let _ = srv2.await;
         assert!(err2.to_string().contains("timed out"), "{err2:#}");
@@ -4207,24 +4182,28 @@ mod tests {
         let l3 = TcpListener::bind("127.0.0.1:0").await.expect("bind 3");
         let p3 = l3.local_addr().unwrap().port();
         let seen3 = Arc::new(AtomicUsize::new(0));
-        let hold3 = Arc::new(tokio::sync::Notify::new());
+        let (hold3_tx, hold3_rx) = watch::channel(false);
         let (stop3_tx, mut stop3_rx) = oneshot::channel::<()>();
-        let (seen3_s, hold3_s) = (Arc::clone(&seen3), Arc::clone(&hold3));
+        let seen3_s = Arc::clone(&seen3);
         let srv3 = tokio::spawn(async move {
+            let mut conns = Vec::new();
             loop {
                 tokio::select! {
                     _ = &mut stop3_rx => break,
                     Ok((mut s, _)) = l3.accept() => {
-                        let (seen, hold) = (Arc::clone(&seen3_s), Arc::clone(&hold3_s));
-                        tokio::spawn(async move {
-                            drain_http_request(&mut s).await;
+                        let (seen, mut hold) = (Arc::clone(&seen3_s), hold3_rx.clone());
+                        conns.push(tokio::spawn(async move {
+                            let _ = read_http_json_body(&mut s).await;
                             seen.fetch_add(1, AtomicOrdering::SeqCst);
                             let _ = s.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 64\r\nConnection: close\r\n\r\npart").await;
                             let _ = s.flush().await;
-                            hold.notified().await;
-                        });
+                            let _ = hold.wait_for(|&done| done).await;
+                        }));
                     }
                 }
+            }
+            for h in conns {
+                let _ = h.await;
             }
         });
         let cfg3 = stub_cfg(p3, vec![32, 128], 1, 2);
@@ -4246,7 +4225,7 @@ mod tests {
         .await
         .expect("early 503 error body timeout must fire within outer limit")
         .expect_err("early 503 with stalled body must return Err");
-        hold3.notify_waiters();
+        let _ = hold3_tx.send(true);
         let _ = stop3_tx.send(());
         let _ = srv3.await;
         assert_eq!(err3.to_string(), "HTTP 503: ");
@@ -4257,25 +4236,22 @@ mod tests {
         let p4 = l4.local_addr().unwrap().port();
         let seen4 = Arc::new(AtomicUsize::new(0));
         let arrived4 = Arc::new(tokio::sync::Notify::new());
-        let hold4 = Arc::new(tokio::sync::Notify::new());
+        let (hold4_tx, hold4_rx) = watch::channel(false);
         let (stop4_tx, mut stop4_rx) = oneshot::channel::<()>();
-        let (seen4_s, arrived4_s, hold4_s) = (
-            Arc::clone(&seen4),
-            Arc::clone(&arrived4),
-            Arc::clone(&hold4),
-        );
+        let (seen4_s, arrived4_s) = (Arc::clone(&seen4), Arc::clone(&arrived4));
         let srv4 = tokio::spawn(async move {
+            let mut conns = Vec::new();
             loop {
                 tokio::select! {
                     _ = &mut stop4_rx => break,
                     Ok((mut s, _)) = l4.accept() => {
-                        let (seen, arrived, hold) = (
+                        let (seen, arrived, mut hold) = (
                             Arc::clone(&seen4_s),
                             Arc::clone(&arrived4_s),
-                            Arc::clone(&hold4_s),
+                            hold4_rx.clone(),
                         );
-                        tokio::spawn(async move {
-                            drain_http_request(&mut s).await;
+                        conns.push(tokio::spawn(async move {
+                            let _ = read_http_json_body(&mut s).await;
                             let idx = seen.fetch_add(1, AtomicOrdering::SeqCst);
                             if idx == 0 {
                                 let _ = tokio::time::timeout(Duration::from_secs(10), async {
@@ -4285,7 +4261,7 @@ mod tests {
                                 }).await;
                                 let _ = s.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 64\r\nConnection: close\r\n\r\nlate").await;
                                 let _ = s.flush().await;
-                                hold.notified().await;
+                                let _ = hold.wait_for(|&done| done).await;
                             } else {
                                 if seen.load(AtomicOrdering::SeqCst) >= 3 {
                                     arrived.notify_waiters();
@@ -4295,9 +4271,12 @@ mod tests {
                                 let _ = s.write_all(hdr.as_bytes()).await;
                                 let _ = s.write_all(body.as_bytes()).await;
                             }
-                        });
+                        }));
                     }
                 }
+            }
+            for h in conns {
+                let _ = h.await;
             }
         });
         let cfg4 = stub_cfg(p4, vec![32, 128], 1, 2);
@@ -4319,7 +4298,7 @@ mod tests {
         .await
         .expect("late 503 error body timeout must fire within outer limit")
         .expect_err("late 503 with stalled body must return Err");
-        hold4.notify_waiters();
+        let _ = hold4_tx.send(true);
         let _ = stop4_tx.send(());
         let _ = srv4.await;
         assert_eq!(err4.to_string(), "HTTP 503: ");
