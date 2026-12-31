@@ -494,29 +494,42 @@ async fn glm53_flash_ends_an_answer_where_the_model_opens_another_turn() {
     const TURN: u32 = 101;
     let prefilled =
         json!([{"role": "user", "content": "hi"}, {"role": "assistant", "content": "a"}]);
+    let tools = json!([{"type": "function", "function": {"name": "f", "parameters": {}}}]);
+    let messages_tools = json!([{"name": "f", "input_schema": {"type": "object"}}]);
     let cases = [
-        (Endpoint::Chat, json!({}), vec![1, TURN, 2], true),
-        (Endpoint::Messages, json!({}), vec![1, TURN, 2], true),
+        (Endpoint::Chat, json!({}), vec![1, TURN, 2], "token1"),
+        (
+            Endpoint::Chat,
+            json!({"tools": tools}),
+            vec![1, TURN, 2],
+            "token1",
+        ),
+        (
+            Endpoint::Messages,
+            json!({"tools": messages_tools}),
+            vec![1, TURN, 2],
+            "token1",
+        ),
         (
             Endpoint::Chat,
             json!({"messages": prefilled, "continue_final_message": true, "add_generation_prompt": false}),
             vec![1, TURN, 2],
-            true,
+            "token1",
         ),
         (
             Endpoint::Chat,
-            json!({"add_generation_prompt": false}),
+            json!({"tools": tools, "add_generation_prompt": false}),
             vec![TURN, 1, 2],
-            false,
+            "<|assistant|> token1 token2",
         ),
         (
             Endpoint::Chat,
-            json!({"ignore_eos": true}),
+            json!({"tools": tools, "ignore_eos": true}),
             vec![1, TURN, 2],
-            false,
+            "token1 <|assistant|> token2",
         ),
     ];
-    for ((endpoint, extra, output_ids, ends), stream) in cases
+    for ((endpoint, extra, output_ids, answer), stream) in cases
         .into_iter()
         .flat_map(|case| [(case.clone(), false), (case, true)])
     {
@@ -577,9 +590,27 @@ async fn glm53_flash_ends_an_answer_where_the_model_opens_another_turn() {
             .await
             .unwrap();
         let body = String::from_utf8(body.to_vec()).unwrap();
-        assert!(body.contains("token1"), "{case}: {body}");
-        assert_eq!(body.contains("token2"), !ends, "{case}: {body}");
-        let sent: &[u32] = if ends { &[TURN] } else { &[] };
+        let events = if stream {
+            &body
+        } else {
+            &format!("data: {body}")
+        };
+        let text: String = events
+            .lines()
+            .filter_map(|line| serde_json::from_str(line.strip_prefix("data: ")?).ok())
+            .filter_map(|event: serde_json::Value| {
+                [
+                    "/choices/0/message/content",
+                    "/choices/0/delta/content",
+                    "/content/0/text",
+                    "/delta/text",
+                ]
+                .iter()
+                .find_map(|path| Some(event.pointer(path)?.as_str()?.to_owned()))
+            })
+            .collect();
+        assert_eq!(text, answer, "{case}: {body}");
+        let sent: &[u32] = if answer == "token1" { &[TURN] } else { &[] };
         assert_eq!(*seen_stops.lock().unwrap(), [sent], "{case}");
     }
 }

@@ -1081,7 +1081,8 @@ pub trait Tokenizer: Encoder + Decoder {
     }
 
     /// The token that opens another assistant turn, for a model that can run on into one past the
-    /// end of its answer.
+    /// end of its answer. Not an end token: stop at it only if the prompt already opened the turn,
+    /// since otherwise the model writes it first.
     fn next_turn_token_id(&self) -> Option<TokenIdType> {
         None
     }
