@@ -289,7 +289,7 @@ fn repair_entry_size(entry: &AgedRepairEntry) -> usize {
 
 fn decode_cursor(cursor: Option<&[u8]>) -> u64 {
     cursor
-        .and_then(|bytes| bincode::deserialize::<u64>(bytes).ok())
+        .and_then(|bytes| bytes.first_chunk::<8>().map(|b| u64::from_le_bytes(*b)))
         .unwrap_or(0)
 }
 
@@ -364,16 +364,128 @@ impl std::fmt::Debug for TreeSyncAdapter {
     }
 }
 
-fn decode<T: DeserializeOwned>(
+// Mirror mesh bincode fixint layouts before `bincode::deserialize`: bincode 1.3 ignores
+// `with_limit` on slices and passes raw sequence counts to `serde`'s `Vec::with_capacity`.
+// Change any wire struct field order or type together with its validator below.
+pub(super) struct Wire<'a>(pub(super) &'a [u8]);
+
+impl Wire<'_> {
+    fn eof() -> bincode::Error {
+        std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into()
+    }
+
+    pub(super) fn skip(&mut self, n: usize) -> bincode::Result<()> {
+        self.0 = self.0.split_at_checked(n).ok_or_else(Self::eof)?.1;
+        Ok(())
+    }
+
+    fn take<const N: usize>(&mut self) -> bincode::Result<[u8; N]> {
+        let (head, rest) = self.0.split_first_chunk::<N>().ok_or_else(Self::eof)?;
+        self.0 = rest;
+        Ok(*head)
+    }
+
+    fn len(&mut self, elem_min: usize) -> bincode::Result<usize> {
+        let raw = u64::from_le_bytes(self.take::<8>()?);
+        let n = usize::try_from(raw).map_err(|_| bincode::ErrorKind::SizeLimit)?;
+        (n <= self.0.len() / elem_min)
+            .then_some(n)
+            .ok_or_else(|| bincode::ErrorKind::SizeLimit.into())
+    }
+
+    pub(super) fn bytes(&mut self) -> bincode::Result<()> {
+        let n = self.len(1)?;
+        self.skip(n)
+    }
+
+    fn opt_bytes(&mut self) -> bincode::Result<()> {
+        match self.take::<1>()?[0] {
+            0 => Ok(()),
+            1 => self.bytes(),
+            v => Err(bincode::ErrorKind::InvalidTagEncoding(usize::from(v)).into()),
+        }
+    }
+
+    fn u32_vec(&mut self) -> bincode::Result<()> {
+        let n = self.len(4)?;
+        self.skip(n * 4)
+    }
+}
+
+trait BoundedWire: DeserializeOwned {
+    fn validate(w: &mut Wire<'_>) -> bincode::Result<()>;
+}
+
+impl BoundedWire for Vec<TreeDelta> {
+    fn validate(w: &mut Wire<'_>) -> bincode::Result<()> {
+        // TreeKind(4) + node_hash(8) + worker_url len(8) + epoch(8) = 28 min bytes.
+        for _ in 0..w.len(28)? {
+            w.skip(12)?;
+            w.bytes()?;
+            w.skip(8)?;
+        }
+        Ok(())
+    }
+}
+
+impl BoundedWire for TreeRepairRequest {
+    fn validate(w: &mut Wire<'_>) -> bincode::Result<()> {
+        for _ in 0..4 {
+            w.bytes()?;
+        }
+        w.skip(4)?;
+        w.opt_bytes()?;
+        w.skip(12)
+    }
+}
+
+impl BoundedWire for TreeRepairPage {
+    fn validate(w: &mut Wire<'_>) -> bincode::Result<()> {
+        w.bytes()?;
+        w.bytes()?;
+        w.skip(8)?;
+        // RepairEntry: tag(4) + path/tokens len(8) + tenants len(8) = 20; tenant: id(8) + epoch(8) = 16.
+        for _ in 0..w.len(20)? {
+            match u32::from_le_bytes(w.take::<4>()?) {
+                0 => w.bytes()?,
+                1 => w.u32_vec()?,
+                v => return Err(bincode::ErrorKind::InvalidTagEncoding(v as usize).into()),
+            }
+            for _ in 0..w.len(16)? {
+                w.bytes()?;
+                w.skip(8)?;
+            }
+        }
+        w.opt_bytes()?;
+        w.skip(1)?;
+        if !w.0.is_empty() {
+            for _ in 0..w.len(8)? {
+                w.u32_vec()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn decode<T: BoundedWire>(
     fragments: &[Bytes],
     on_error: impl FnOnce(&bincode::Error),
 ) -> Option<T> {
-    let total: usize = fragments.iter().map(Bytes::len).sum();
-    let mut bytes = Vec::with_capacity(total);
-    for frag in fragments {
-        bytes.extend_from_slice(frag);
-    }
-    match bincode::deserialize(&bytes) {
+    let owned;
+    let bytes: &[u8] = if fragments.len() == 1 {
+        &fragments[0]
+    } else {
+        let total: usize = fragments.iter().map(Bytes::len).sum();
+        owned = fragments
+            .iter()
+            .fold(Vec::with_capacity(total), |mut buf, frag| {
+                buf.extend_from_slice(frag);
+                buf
+            });
+        &owned
+    };
+    let mut wire = Wire(bytes);
+    match T::validate(&mut wire).and_then(|()| bincode::deserialize(bytes)) {
         Ok(value) => Some(value),
         Err(err) => {
             on_error(&err);

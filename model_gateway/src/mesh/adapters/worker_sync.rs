@@ -21,6 +21,7 @@ use smg_worker::{
 use tokio::{sync::broadcast, time::Instant};
 use tracing::{debug, info, warn};
 
+use super::tree_sync::Wire;
 use crate::routers::common::snapshot::WorkerRegistry;
 
 const PREFIX: &str = "worker:";
@@ -639,6 +640,12 @@ impl WorkerSyncAdapter {
         let Some(bytes) = self.workers.get(&format!("{PREFIX}{}", id.as_str())) else {
             return false;
         };
+        let Ok(mut tail) = validate_worker_prefix(&bytes) else {
+            return false;
+        };
+        if tail.bytes().is_err() {
+            return false;
+        }
         let Ok(stored) = bincode::deserialize::<WorkerState>(&bytes) else {
             return false;
         };
@@ -761,14 +768,31 @@ fn instance_of(spec: &[u8]) -> Option<String> {
         .and_then(|spec| spec.labels.get(DISCOVERY_ID_LABEL).cloned())
 }
 
+// Mirrors `WorkerState` / `LegacyWorkerState` up through `spec` (3 strings + health + load +
+// version + spec bytes), returning the remaining slice where `WorkerState::owner` begins.
+fn validate_worker_prefix(bytes: &[u8]) -> bincode::Result<Wire<'_>> {
+    let mut w = Wire(bytes);
+    for _ in 0..3 {
+        w.bytes()?;
+    }
+    w.skip(17)?;
+    w.bytes()?;
+    Ok(w)
+}
+
 /// Positional bincode cannot supply a missing `owner`. If the shorter legacy layout
 /// decodes, treat that record as having an unknown owner.
 fn decode_worker_state(bytes: &[u8]) -> bincode::Result<WorkerState> {
-    bincode::deserialize::<WorkerState>(bytes).or_else(|err| {
-        bincode::deserialize::<LegacyWorkerState>(bytes)
-            .map(WorkerState::from)
-            .map_err(|_| err)
-    })
+    let mut tail = validate_worker_prefix(bytes)?;
+    if tail.bytes().is_ok() {
+        bincode::deserialize::<WorkerState>(bytes).or_else(|err| {
+            bincode::deserialize::<LegacyWorkerState>(bytes)
+                .map(WorkerState::from)
+                .map_err(|_| err)
+        })
+    } else {
+        bincode::deserialize::<LegacyWorkerState>(bytes).map(WorkerState::from)
+    }
 }
 
 #[derive(serde::Deserialize)]
