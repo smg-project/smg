@@ -15,11 +15,11 @@ use validator::ValidationError;
 
 use super::{
     common::{
-        default_true, deserialize_null_as_empty_vec, empty_tool_name, json_type_name,
-        strict_schema_missing_additional_properties, validate_json_schema_shape, validate_stop,
-        ChatLogProbs, ContextManagementEntry, ConversationRef, Detail, Function, FunctionChoice,
-        GenerationRequest, PromptCacheRetention, PromptTokenUsageInfo, ResponsePrompt,
-        StreamOptions, StringOrArray, ToolChoice as ChatToolChoice,
+        append_tools_for_routing, default_true, deserialize_null_as_empty_vec, empty_tool_name,
+        json_type_name, strict_schema_missing_additional_properties, validate_json_schema_shape,
+        validate_stop, ChatLogProbs, ContextManagementEntry, ConversationRef, Detail, Function,
+        FunctionChoice, GenerationRequest, PromptCacheRetention, PromptTokenUsageInfo,
+        ResponsePrompt, StreamOptions, StringOrArray, ToolChoice as ChatToolChoice,
         ToolChoiceValue as ChatToolChoiceValue, ToolReference, Usage, UsageInfo,
     },
     sampling_params::{validate_top_k_value, validate_top_p_value},
@@ -6594,14 +6594,20 @@ impl GenerationRequest for ResponsesRequest {
         Some(self.model.as_str())
     }
 
-    /// The worker renders `instructions` as the system message ahead of
-    /// `input`, so the text starts with them, as a chat request's starts with
-    /// its system message: two requests that share instructions share a prefix.
+    /// The worker renders `tools` and `instructions` ahead of `input`, so the
+    /// routing text leads with `tools` (when non-empty), then `instructions`,
+    /// then `input` — matching the prefix layout of Chat and Messages requests.
     fn extract_text_for_routing(&self) -> String {
-        let mut result = String::with_capacity(256);
-        let mut has_parts = false;
+        let mut result = String::new();
+        let mut has_parts = append_tools_for_routing(&mut result, self.tools.as_deref());
+        if !has_parts {
+            result.reserve(256);
+        }
 
         let mut append_text = |text: &str| {
+            if text.is_empty() {
+                return;
+            }
             if has_parts {
                 result.push(' ');
             }
@@ -6644,8 +6650,12 @@ impl GenerationRequest for ResponsesRequest {
                             .iter()
                             .filter_map(AgentMessageContentPart::text)
                             .for_each(&mut append_text),
-                        ResponseInputOutputItem::AdditionalTools { .. }
-                        | ResponseInputOutputItem::FunctionToolCall { .. }
+                        ResponseInputOutputItem::AdditionalTools { tools, .. } => {
+                            if append_tools_for_routing(&mut result, Some(tools)) {
+                                has_parts = true;
+                            }
+                        }
+                        ResponseInputOutputItem::FunctionToolCall { .. }
                         | ResponseInputOutputItem::FunctionCallOutput { .. }
                         | ResponseInputOutputItem::McpApprovalRequest { .. }
                         | ResponseInputOutputItem::McpApprovalResponse { .. }
@@ -10062,6 +10072,63 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(empty.extract_text_for_routing(), "hi");
+    }
+
+    /// Declared tools lead the routing text ahead of instructions and input;
+    /// an empty tool list adds nothing.
+    #[test]
+    fn routing_text_leads_with_tools() {
+        let tool: ResponseTool = serde_json::from_value(serde_json::json!({
+            "type": "function",
+            "name": "get_weather",
+            "description": "Fetch weather",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"]
+            }
+        }))
+        .expect("a responses function tool");
+        let tools_json =
+            serde_json::to_string(std::slice::from_ref(&tool)).expect("tool serializes to JSON");
+
+        let with_instructions = ResponsesRequest {
+            tools: Some(vec![tool.clone()]),
+            instructions: Some("You are terse.".to_string()),
+            input: ResponseInput::Text("hi".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            with_instructions.extract_text_for_routing(),
+            format!("{tools_json} You are terse. hi")
+        );
+        assert_eq!(
+            with_instructions.routing_text(),
+            with_instructions.extract_text_for_routing()
+        );
+
+        let without_instructions = ResponsesRequest {
+            tools: Some(vec![tool]),
+            input: ResponseInput::Items(vec![ResponseInputOutputItem::SimpleInputMessage {
+                content: StringOrContentParts::String("hi".to_string()),
+                role: "user".to_string(),
+                r#type: None,
+                phase: None,
+            }]),
+            ..Default::default()
+        };
+        assert_eq!(
+            without_instructions.extract_text_for_routing(),
+            format!("{tools_json} hi")
+        );
+
+        let empty_tools = ResponsesRequest {
+            tools: Some(vec![]),
+            instructions: Some("You are terse.".to_string()),
+            input: ResponseInput::Text("hi".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(empty_tools.extract_text_for_routing(), "You are terse. hi");
     }
 
     /// Text-only content takes the text parts and refuses any other part,

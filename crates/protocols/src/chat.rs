@@ -10,13 +10,13 @@ use validator::{Validate, ValidateArgs, ValidateRange, ValidationErrors};
 
 use super::{
     common::{
-        default_true, deserialize_null_as_empty_vec, deserialize_null_as_false,
-        deserialize_null_as_true, empty_tool_name, invalid, invalid_at, is_false, is_true,
-        json_type_name, on_field, push_custom_error, push_range_error, schema_validation_error,
-        validate_json_schema_shape, validate_logit_bias, validate_stop, CachePartition,
-        ChatLogProbs, ContentPart, Function, FunctionCall, FunctionCallResponse, FunctionChoice,
-        GenerationRequest, ResponseFormat, StreamOptions, StringOrArray, Tool, ToolCall,
-        ToolCallDelta, ToolChoice, ToolChoiceValue, ToolReference, Usage,
+        append_tools_for_routing, default_true, deserialize_null_as_empty_vec,
+        deserialize_null_as_false, deserialize_null_as_true, empty_tool_name, invalid, invalid_at,
+        is_false, is_true, json_type_name, on_field, push_custom_error, push_range_error,
+        schema_validation_error, validate_json_schema_shape, validate_logit_bias, validate_stop,
+        CachePartition, ChatLogProbs, ContentPart, Function, FunctionCall, FunctionCallResponse,
+        FunctionChoice, GenerationRequest, ResponseFormat, StreamOptions, StringOrArray, Tool,
+        ToolCall, ToolCallDelta, ToolChoice, ToolChoiceValue, ToolReference, Usage,
     },
     sampling_params::{validate_top_k_value, validate_top_p_value},
 };
@@ -4242,6 +4242,12 @@ impl ChatCompletionRequest {
             }
         }
         let mut buffer = String::new();
+        if let Some(tools) = self.tools.as_deref() {
+            append_tools_for_routing(&mut buffer, Some(tools));
+        } else {
+            #[expect(deprecated)]
+            append_tools_for_routing(&mut buffer, self.functions.as_deref());
+        }
         let mut join_content = |buffer: &mut String, content: &MessageContent| match content {
             MessageContent::Text(text) => join(buffer, text),
             MessageContent::Parts(parts) => {
@@ -4255,10 +4261,20 @@ impl ChatCompletionRequest {
         };
         for msg in &self.messages {
             match msg {
-                ChatMessage::System { content, .. }
-                | ChatMessage::User { content, .. }
+                ChatMessage::System { content, ext, .. } => {
+                    join_content(&mut buffer, content);
+                    if let Some(tools) = ext.tools.as_ref().and_then(DeclaredTools::typed) {
+                        append_tools_for_routing(&mut buffer, Some(tools));
+                    }
+                }
+                ChatMessage::Developer { content, ext, .. } => {
+                    join_content(&mut buffer, content);
+                    if let Some(tools) = ext.tools.as_ref().and_then(DeclaredTools::typed) {
+                        append_tools_for_routing(&mut buffer, Some(tools));
+                    }
+                }
+                ChatMessage::User { content, .. }
                 | ChatMessage::Tool { content, .. }
-                | ChatMessage::Developer { content, .. }
                 | ChatMessage::Root { content, .. } => join_content(&mut buffer, content),
                 ChatMessage::Assistant {
                     content, reasoning, ..
@@ -5955,6 +5971,84 @@ mod tests {
                 marked
             );
         }
+    }
+
+    #[test]
+    fn tools_lead_chat_routing_text_ahead_of_system_and_messages() {
+        let parse = |body: Value| -> ChatCompletionRequest {
+            serde_json::from_value(body).expect("a chat request")
+        };
+        let weather_tool = json!([{
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Fetch current weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"]
+                }
+            }
+        }]);
+
+        let with_tools = parse(json!({
+            "model": "m",
+            "tools": weather_tool,
+            "tool_choice": "none",
+            "messages": [
+                {"role": "system", "content": "Be brief."},
+                {"role": "user", "content": "Hello"}
+            ]
+        }));
+        let tools_json = serde_json::to_string(with_tools.tools.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            with_tools.extract_text_for_routing(),
+            format!("{tools_json} Be brief. Hello")
+        );
+        assert_eq!(
+            with_tools.routing_text(),
+            with_tools.extract_text_for_routing()
+        );
+
+        let no_tools = parse(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}]
+        }));
+        let empty_tools = parse(json!({
+            "model": "m",
+            "tools": [],
+            "messages": [{"role": "user", "content": "hi"}]
+        }));
+        assert_eq!(no_tools.extract_text_for_routing(), "hi");
+        assert_eq!(empty_tools.extract_text_for_routing(), "hi");
+
+        let legacy = parse(json!({
+            "model": "m",
+            "functions": [{"name": "lookup", "parameters": {"type": "object"}}],
+            "messages": [{"role": "user", "content": "hi"}]
+        }));
+        assert!(legacy.extract_text_for_routing().contains("\"lookup\""));
+        assert!(legacy.extract_text_for_routing().ends_with(" hi"));
+
+        let suppressed = parse(json!({
+            "model": "m",
+            "tools": [],
+            "functions": [{"name": "lookup", "parameters": {"type": "object"}}],
+            "messages": [{"role": "user", "content": "hi"}]
+        }));
+        assert_eq!(suppressed.extract_text_for_routing(), "hi");
+
+        let dynamic = parse(json!({
+            "model": "m",
+            "messages": [
+                {"role": "system", "tools": weather_tool},
+                {"role": "user", "content": "hi"}
+            ]
+        }));
+        assert!(dynamic
+            .extract_text_for_routing()
+            .contains("\"get_weather\""));
+        assert!(dynamic.extract_text_for_routing().ends_with(" hi"));
     }
 }
 

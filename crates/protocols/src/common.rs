@@ -49,6 +49,33 @@ pub(crate) fn routing_text_of_input(input: &Value) -> String {
     }
 }
 
+/// Append serialized tool definitions to a routing text buffer when `tools`
+/// is present and non-empty.
+///
+/// Chat templates render declared tools at the start of the prompt ahead of
+/// system instructions and conversation messages, so requests that share the
+/// same tool catalog share a prefix even when they omit a system prompt and
+/// vary in their user turn. Leading with the serialized tools matches that
+/// prefix layout and leaves requests without tools unchanged.
+pub(crate) fn append_tools_for_routing<T: Serialize>(
+    buffer: &mut String,
+    tools: Option<&[T]>,
+) -> bool {
+    let Some(tools) = tools.filter(|tools| !tools.is_empty()) else {
+        return false;
+    };
+    let Ok(serialized) = serde_json::to_string(tools) else {
+        return false;
+    };
+    if buffer.is_empty() {
+        *buffer = serialized;
+    } else {
+        buffer.push(' ');
+        buffer.push_str(&serialized);
+    }
+    true
+}
+
 /// Default model for endpoints where model is optional (e.g., /generate).
 /// Uses UNKNOWN_MODEL_ID so routers treat it as "any available worker."
 pub fn default_unknown_model() -> String {

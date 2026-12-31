@@ -23,7 +23,7 @@ use validator::Validate;
 pub use crate::messages_validation::validate_with_betas;
 use crate::{
     chat::deserialize_reasoning_effort,
-    common::{self, invalid, CachePartition, GenerationRequest},
+    common::{self, append_tools_for_routing, invalid, CachePartition, GenerationRequest},
     model_card::ModelCard,
     profile::ProviderProfile,
     routing_marker::{
@@ -1527,11 +1527,16 @@ impl GenerationRequest for CreateMessageRequest {
     }
 
     fn extract_text_for_routing(&self) -> String {
-        joined_text(self.system.as_ref(), &self.messages, |_, _| {})
+        joined_text(
+            self.tools.as_deref(),
+            self.system.as_ref(),
+            &self.messages,
+            |_, _| {},
+        )
     }
 
     fn routing_text(&self) -> String {
-        marked_routing_text(self.system.as_ref(), &self.messages)
+        marked_routing_text(self.tools.as_deref(), self.system.as_ref(), &self.messages)
     }
 }
 
@@ -1544,9 +1549,11 @@ enum MarkedBlock<'a> {
     WebFetchDocument(&'a Value),
 }
 
-/// Walks the system prompt and messages in order, joining non-empty text pieces
-/// with one space and handing each media or file block to `other` at its place.
+/// Walks declared tools, system prompt and messages in prompt-cache prefix order
+/// (`tools` -> `system` -> `messages`), joining non-empty pieces with one space
+/// and handing each media or file block to `other` at its place.
 fn joined_text(
+    tools: Option<&[Tool]>,
     system: Option<&SystemContent>,
     messages: &[InputMessage],
     mut other: impl FnMut(&mut String, MarkedBlock<'_>),
@@ -1561,6 +1568,7 @@ fn joined_text(
     }
 
     let mut buffer = String::new();
+    append_tools_for_routing(&mut buffer, tools);
 
     if let Some(system) = system {
         match system {
@@ -1629,9 +1637,13 @@ fn joined_text(
     buffer
 }
 
-fn marked_routing_text(system: Option<&SystemContent>, messages: &[InputMessage]) -> String {
+fn marked_routing_text(
+    tools: Option<&[Tool]>,
+    system: Option<&SystemContent>,
+    messages: &[InputMessage],
+) -> String {
     let mut markers = 0;
-    joined_text(system, messages, |buffer, block| {
+    joined_text(tools, system, messages, |buffer, block| {
         if markers < PART_MARKERS_A_REQUEST {
             markers += 1;
             push_block_marker(buffer, block);
@@ -5075,11 +5087,16 @@ impl GenerationRequest for CountMessageTokensRequest {
     }
 
     fn extract_text_for_routing(&self) -> String {
-        joined_text(self.system.as_ref(), &self.messages, |_, _| {})
+        joined_text(
+            self.tools.as_deref(),
+            self.system.as_ref(),
+            &self.messages,
+            |_, _| {},
+        )
     }
 
     fn routing_text(&self) -> String {
-        marked_routing_text(self.system.as_ref(), &self.messages)
+        marked_routing_text(self.tools.as_deref(), self.system.as_ref(), &self.messages)
     }
 }
 
@@ -8889,5 +8906,67 @@ mod tests {
                 ),
             }
         }
+    }
+
+    #[test]
+    fn routing_text_leads_with_tools_for_create_and_count_tokens() {
+        let tools = json!([{
+            "name": "get_weather",
+            "description": "Fetch weather",
+            "input_schema": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"]
+            }
+        }]);
+        let create: CreateMessageRequest = serde_json::from_value(json!({
+            "model": "claude-sonnet-4-5-20250929",
+            "max_tokens": 16,
+            "tools": tools,
+            "system": "Be concise.",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        let tools_json = serde_json::to_string(create.tools.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            create.extract_text_for_routing(),
+            format!("{tools_json} Be concise. hi")
+        );
+        assert_eq!(create.routing_text(), create.extract_text_for_routing());
+
+        let count: CountMessageTokensRequest = serde_json::from_value(json!({
+            "model": "claude-sonnet-4-5-20250929",
+            "tools": tools,
+            "system": "Be concise.",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        assert_eq!(
+            count.extract_text_for_routing(),
+            create.extract_text_for_routing()
+        );
+        assert_eq!(count.routing_text(), create.routing_text());
+
+        let no_system: CreateMessageRequest = serde_json::from_value(json!({
+            "model": "claude-sonnet-4-5-20250929",
+            "max_tokens": 16,
+            "tools": tools,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        assert_eq!(
+            no_system.extract_text_for_routing(),
+            format!("{tools_json} hi")
+        );
+
+        let empty_tools: CreateMessageRequest = serde_json::from_value(json!({
+            "model": "claude-sonnet-4-5-20250929",
+            "max_tokens": 16,
+            "tools": [],
+            "system": "Be concise.",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        assert_eq!(empty_tools.extract_text_for_routing(), "Be concise. hi");
     }
 }
