@@ -9769,9 +9769,40 @@ mod tests {
             let mut srv = ServicerRank::start(cfg, index).await;
             let engine = find_rank_engine(&format!("zmq:{index}")).await;
 
+            // Capture the bare Error fallback status on this servicer so non-validation causes can
+            // assert exact fallback parity without hardcoding adapter text in mock-worker.
+            arm_fault_with_error(&engine, 500, 0, None, false, None, 1);
+            let mut bare_stream = srv
+                .client
+                .generate(gen_req("srv-bare"))
+                .await
+                .expect("bare generate rpc")
+                .into_inner();
+            let bare_status = loop {
+                match within(bare_stream.message(), "srv-bare").await {
+                    Ok(Some(_)) => continue,
+                    Ok(None) => panic!("{tag}/srv-bare: expected stream error"),
+                    Err(status) => break status,
+                }
+            };
+            assert_eq!(
+                bare_status.code(),
+                tonic::Code::Internal,
+                "{tag}/srv-bare: {bare_status}"
+            );
+            assert!(
+                !smg_grpc_client::is_constraint_refusal(&bare_status),
+                "{tag}/srv-bare: {bare_status:?}"
+            );
+            assert!(
+                !bare_status.message().is_empty(),
+                "{tag}/srv-bare: fallback message must be non-empty"
+            );
+            let bare_message = bare_status.message().to_string();
+
             // Validation rows check code, constraint trailer, and our payload words; the two
-            // Internal rows verify the fallback (wire fields for engine_paused are pinned by
-            // a_realistic_rank_emits_structured_request_error_causes_across_roles_and_handshakes).
+            // Internal rows verify exact parity with the bare Error fallback (wire fields for
+            // engine_paused are pinned by the rank test above).
             let cases = [
                 (
                     "srv-val",
@@ -9873,6 +9904,12 @@ mod tests {
                         err_status.message().contains(fragment),
                         "{tag}/{case}: expected {fragment:?} in {:?}",
                         err_status.message()
+                    );
+                } else {
+                    assert_eq!(
+                        err_status.message(),
+                        bare_message,
+                        "{tag}/{case}: non-validation cause must fall back to the bare Error status message"
                     );
                 }
             }
