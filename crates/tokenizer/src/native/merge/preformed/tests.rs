@@ -290,6 +290,96 @@ fn a_pair_is_inside_one_token() {
 }
 
 #[test]
+fn analyse_handles_unsorted_spans_multibyte_chars_and_per_bucket_head_tail_dedup() {
+    let mut ranks: FxHashMap<Vec<u8>, u32> = (0..=255u8).map(|b| (vec![b], u32::from(b))).collect();
+    // 2-byte 'é' (C3 A9), left-first 3-byte '中' (E4 B8 + AD), right-first 3-byte '文' (E6 + 96 87),
+    // and 'ü' (C3 BC -> id 261, paired below with wrong id 262); 'ß' (C3 9F) has no merge.
+    ranks.insert("é".as_bytes().to_vec(), 256);
+    ranks.insert(vec![0xE4, 0xB8], 257);
+    ranks.insert("中".as_bytes().to_vec(), 258);
+    ranks.insert(vec![0x96, 0x87], 259);
+    ranks.insert("文".as_bytes().to_vec(), 260);
+    ranks.insert("ü".as_bytes().to_vec(), 261);
+    let table = MergeTable::from_ranks(&ranks).expect("complete multibyte table");
+
+    // Duplicate heads/tails within a bucket, shared head `b"x"` and tail `b"q"` across distinct
+    // buckets, unordered cross-split tails (`b"r"` vs `b"q"`) on '中', 'ß' (no merge) under its
+    // first byte's id, and 'ü' / alias 'é' under ids their bytes do not merge to.
+    let entries: Vec<(u32, Vec<u8>)> = vec![
+        (u32::from(0xC3u8), "ß".as_bytes().to_vec()),
+        (256, "é".as_bytes().to_vec()),
+        (258, "中".as_bytes().to_vec()),
+        (260, "文".as_bytes().to_vec()),
+        (262, "ü".as_bytes().to_vec()),
+        (263, "é".as_bytes().to_vec()),
+        (1000, vec![b'x', 0xC3]),
+        (1001, vec![b'x', 0xC3]),
+        (1002, vec![b'x', 0xE4]),
+        (1003, vec![b'x', 0xE4, 0xB8]),
+        (1004, vec![b'y', 0xE4]),
+        (1005, vec![0xA9, b'z']),
+        (1006, vec![0xA9, b'q']),
+        (1007, vec![0xA9, b'z']),
+        (1008, vec![0xB8, 0xAD, b'r']),
+        (1009, vec![0xAD, b'q']),
+        (1010, vec![0xAD, b'r']),
+    ];
+    // Distinct rules on ids 256 and 258 assign rule indices in sorted id order.
+    let build = |order: &[(u32, Vec<u8>)]| {
+        let mut raws = Raws::for_tokens(order.len(), 0);
+        for (id, bytes) in order {
+            raws.push(*id, bytes.iter().copied().map(Some), |_| true);
+        }
+        Preformed::analyse(&table, raws, &[u32::MAX; 1011])
+    };
+    let mut rev = entries.clone();
+    rev.reverse();
+    let sorted = build(&entries);
+    let unsorted = build(&rev);
+
+    assert_eq!(sorted.bmp, unsorted.bmp);
+    assert!(
+        sorted.rules == unsorted.rules,
+        "rules differ on unsorted spans"
+    );
+    assert_eq!(sorted.bigrams, unsorted.bigrams);
+
+    let e_entry = sorted.bmp[usize::from('é' as u16)];
+    let z_entry = sorted.bmp[usize::from('中' as u16)];
+    let w_entry = sorted.bmp[usize::from('文' as u16)];
+    assert_eq!(sorted.bmp[usize::from('ß' as u16)], super::NO_ENTRY);
+    assert_eq!(sorted.bmp[usize::from('ü' as u16)], super::NO_ENTRY);
+    assert_eq!(e_entry & super::ID_MASK, 256);
+    assert_eq!(z_entry & super::ID_MASK, 258);
+    assert_eq!(w_entry & super::ID_MASK, 260);
+
+    let e_rule = &sorted.rules[(e_entry >> super::ID_BITS) as usize];
+    let z_rule = &sorted.rules[(z_entry >> super::ID_BITS) as usize];
+    assert_eq!(e_rule.heads, vec![Box::<[u8]>::from(b"x".as_slice())]);
+    assert_eq!(
+        e_rule.tails,
+        vec![
+            Box::<[u8]>::from(b"q".as_slice()),
+            Box::<[u8]>::from(b"z".as_slice()),
+        ]
+    );
+    assert_eq!(
+        z_rule.heads,
+        vec![
+            Box::<[u8]>::from(b"x".as_slice()),
+            Box::<[u8]>::from(b"y".as_slice()),
+        ]
+    );
+    assert_eq!(
+        z_rule.tails,
+        vec![
+            Box::<[u8]>::from(b"q".as_slice()),
+            Box::<[u8]>::from(b"r".as_slice()),
+        ]
+    );
+}
+
+#[test]
 fn fragment_eq_checks_length_and_every_byte() {
     for len in 0..=20usize {
         let a: Vec<u8> = (0..len).map(|i| b'a' + (i as u8)).collect();

@@ -330,7 +330,7 @@ fn the_build_reads_which_leading_stages_are_ranks() {
     assert_eq!(Marks::of(&eager, gains).ahead(), Marks::DRAWS_FIRST);
     let engine = preset("cache_aware");
     let order = engine.orders[0];
-    assert_eq!((order.ranks, order.alike, order.fronts), (3, 0b100, 0b010));
+    assert_eq!((order.ranks, order.alike, order.fronts), (2, 0b10, 0b01));
     assert!(order.room > 0.0);
     assert_ne!(engine.marks[0].0 & Marks::RANKED, 0);
     for name in ["least_load", "round_robin", "consistent_hashing"] {

@@ -1,16 +1,31 @@
+use std::time::Duration;
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
 use std::{
     future::Future,
     hint::black_box,
     pin::Pin,
     task::{Context, Poll, Waker},
-    time::Duration,
 };
 
 use tokio::sync::watch;
 
 use super::*;
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
 use crate::routers::grpc::testing::bytes_allocated_during;
 
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
 fn poll_ready<F: Future>(fut: F) -> F::Output {
     let mut fut = std::pin::pin!(fut);
     let mut cx = Context::from_waker(Waker::noop());
@@ -20,6 +35,11 @@ fn poll_ready<F: Future>(fut: F) -> F::Output {
     }
 }
 
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
 #[test]
 fn admit_fast_path_moves_request_id_without_cloning_or_extra_allocations() {
     let settings = default_settings();
@@ -123,8 +143,8 @@ async fn admit_preemption_and_queue_paths_move_request_id_without_cloning() {
     );
     drop(permit);
 
-    // Preemption-budget fallback -> queued path: victim releases after budget expires; `wait_for_slot`
-    // returns `RequestId` to `admit` for queueing without cloning.
+    // Preemption-budget fallback -> queued path: hold victim until `wait_for_slot` expires and
+    // returns `Err(request_id)` into the System queue, then release and verify admission.
     let slow_victim = scheduler
         .acquire_inflight(Class::Bulk, rid("bulk-victim-2"))
         .expect("bulk slot");
@@ -135,7 +155,14 @@ async fn admit_preemption_and_queue_paths_move_request_id_without_cloning() {
         scheduler.admit(Class::System, queued_id, CancellationToken::new()),
         async {
             slow_cancel.cancelled().await;
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while scheduler.class_queues[Class::System as usize].depth() < 1 {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .expect("fallback request must enter System queue after preemption budget expires");
+            assert_eq!(scheduler.class_queues[Class::System as usize].depth(), 1);
             drop(slow_victim);
         }
     );
@@ -146,7 +173,7 @@ async fn admit_preemption_and_queue_paths_move_request_id_without_cloning() {
     assert_eq!(
         permit.handle().request_id().0.as_ptr(),
         queued_ptr,
-        "preemption fallback queue path must move RequestId without cloning"
+        "fallback queue path must preserve the original RequestId returned by wait_for_slot"
     );
     drop(permit);
 

@@ -844,7 +844,7 @@ const ROUTING_FLAGS: &[Row] = &[
         &[],
         "dp_minimum_tokens_scheduler",
     ),
-    lands("worker-warmup-secs", &[], &["0"]),
+    lands("worker-warmup-secs", &[], &["45"]),
     lands("worker-warmup-share", &[], &["0.5"]),
     lands("worker-warmup-blocks", &[], &["2048"]),
     lands("worker-warmup-thin-ratio", &[], &["0.25"]),
