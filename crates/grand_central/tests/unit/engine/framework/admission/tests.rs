@@ -6706,25 +6706,35 @@ fn reentrant_join_from_list_as_waker_drop_does_not_deadlock_on_shard_lock() {
     let (tx, rx) = mpsc::channel();
     let admitted_bg = Arc::clone(&admitted);
     let handle = thread::spawn(move || {
-        // 16 placements wrap back to shard 0 where `list_as` prunes `ended` under `shard.listed`,
-        // dropping `JoinOtherOnDrop` and triggering model B's deferred join while `lim_a` is live.
-        let mut live = Vec::with_capacity(16);
-        for _ in 0..16 {
-            live.push(
-                admitted_bg
-                    .list_placed(
-                        &lim_a,
-                        (Part::default(), FIRST, -100),
-                        &target_a,
-                        Carried::default(),
-                    )
-                    .expect("listing succeeds"),
-            );
+        // End each of the 15 intermediate listings immediately so the room is quiescent
+        // (`live == 0` everywhere) before the 16th placement wraps back to shard 0 and prunes
+        // `ended` under `shard.listed` (before `live` increments at `list_as`).
+        let list_out = lim_a.put_out_list().expect("put_out list");
+        for _ in 0..15 {
+            let entry = admitted_bg
+                .list_placed(
+                    &lim_a,
+                    (Part::default(), FIRST, -100),
+                    &target_a,
+                    Carried::default(),
+                )
+                .expect("intermediate listing succeeds");
+            assert!(!list_out.ended(&entry));
         }
-        for entry in &live {
-            let _ = lim_a.put_out_list().expect("put_out list").ended(entry);
-        }
-        drop((live, lim_a));
+        assert!(
+            lim_a.is_quiescent(),
+            "room must be quiescent before the 16th placement so only strong_count == 2 guards it"
+        );
+        let wrapping = admitted_bg
+            .list_placed(
+                &lim_a,
+                (Part::default(), FIRST, -100),
+                &target_a,
+                Carried::default(),
+            )
+            .expect("16th listing succeeds");
+        assert!(!list_out.ended(&wrapping));
+        drop((wrapping, lim_a));
         let _ = tx.send(());
     });
     rx.recv_timeout(Duration::from_secs(60)).expect(
