@@ -131,10 +131,7 @@ impl Preformed {
         if !raws.whole {
             return Self::empty();
         }
-        let by_id = |&(id, ..): &(u32, u32, u32)| id;
-        if !raws.spans.is_sorted_by_key(by_id) {
-            raws.spans.sort_unstable_by_key(by_id);
-        }
+        raws.spans.sort_unstable_by_key(|&(id, ..)| id);
         let mut heads: FxHashMap<&[u8], Vec<&[u8]>> = FxHashMap::default();
         let mut tails: FxHashMap<&[u8], Vec<&[u8]>> = FxHashMap::default();
         for (_, raw) in raws.iter() {

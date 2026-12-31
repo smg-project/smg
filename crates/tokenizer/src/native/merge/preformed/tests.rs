@@ -303,8 +303,8 @@ fn analyse_handles_unsorted_spans_multibyte_chars_and_per_bucket_head_tail_dedup
     let table = MergeTable::from_ranks(&ranks).expect("complete multibyte table");
 
     // Duplicate heads/tails within a bucket, shared head `b"x"` and tail `b"q"` across distinct
-    // buckets, unordered cross-split tails (`b"r"` vs `b"q"`) on '中', unmerged 'ß' whose id matches
-    // its first byte (tests `wlen != 1`), and 'ü' / alias 'é' with wrong ids (tests `word[0] != *id`).
+    // buckets, unordered cross-split tails (`b"r"` vs `b"q"`) on '中', 'ß' (no merge) under its
+    // first byte's id, and 'ü' / alias 'é' under ids their bytes do not merge to.
     let entries: Vec<(u32, Vec<u8>)> = vec![
         (u32::from(0xC3u8), "ß".as_bytes().to_vec()),
         (256, "é".as_bytes().to_vec()),
