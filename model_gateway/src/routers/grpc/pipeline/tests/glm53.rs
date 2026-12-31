@@ -590,6 +590,7 @@ async fn glm53_flash_ends_an_answer_where_the_model_opens_another_turn() {
             .await
             .unwrap();
         let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(!body.contains("\"error\""), "{case}: {body}");
         let events = if stream {
             &body
         } else {
