@@ -856,7 +856,7 @@ fn emit_row_tiles(
 }
 
 #[cfg(target_arch = "x86_64")]
-const WIDE_POLYPHASE_MIN_FREQ: usize = 8;
+const WIDE_POLYPHASE_MIN_NEW_FREQ: usize = 8;
 
 #[cfg(target_arch = "x86_64")]
 const WIDE_POLYPHASE_MIN_BLOCKS: usize = RESAMPLE_TILE_BLOCKS * 2 + 1;
@@ -864,9 +864,33 @@ const WIDE_POLYPHASE_MIN_BLOCKS: usize = RESAMPLE_TILE_BLOCKS * 2 + 1;
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn uses_wide_polyphase_rows(orig_freq: usize, new_freq: usize, blocks: usize) -> bool {
-    orig_freq >= WIDE_POLYPHASE_MIN_FREQ
-        && new_freq >= WIDE_POLYPHASE_MIN_FREQ
+    orig_freq > RESAMPLE_WIDE_ROW_MAX_ORIG_FREQ
+        && new_freq >= WIDE_POLYPHASE_MIN_NEW_FREQ
         && blocks >= WIDE_POLYPHASE_MIN_BLOCKS
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn scatter_phase_tile(
+    row_out: &mut [f32],
+    new_freq: usize,
+    tile_start: usize,
+    phase: usize,
+    vals: &[f32],
+) {
+    let Some(tail) = row_out.get_mut(tile_start * new_freq..) else {
+        return;
+    };
+    let mut chunks = tail.chunks_exact_mut(new_freq);
+    let mut vals_iter = vals.iter();
+    for (block_out, &value) in (&mut chunks).zip(&mut vals_iter) {
+        block_out[phase] = value;
+    }
+    if let Some(&value) = vals_iter.next() {
+        if let Some(slot) = chunks.into_remainder().get_mut(phase) {
+            *slot = value;
+        }
+    }
 }
 
 /// Walk the source sequentially in 8-block strips to avoid strided gather cache misses across wide
@@ -973,28 +997,11 @@ fn convolve_rows_wide_polyphase(
             orig_freq,
             row_blocks,
             |tile_start, phase, vals| {
-                let Some(tail) = row_out.get_mut(tile_start * new_freq..) else {
-                    return;
-                };
-                let mut chunks = tail.chunks_exact_mut(new_freq);
-                let mut vals_iter = vals.iter();
-                for (block_out, &value) in (&mut chunks).zip(&mut vals_iter) {
-                    block_out[phase] = value;
-                }
-                if let Some(&value) = vals_iter.next() {
-                    if let Some(slot) = chunks.into_remainder().get_mut(phase) {
-                        *slot = value;
-                    }
-                }
+                scatter_phase_tile(row_out, new_freq, tile_start, phase, vals);
             },
         );
     }
 
-    debug_assert_eq!(
-        output.len(),
-        target_len,
-        "convolve_rows_wide_polyphase must write target_len output samples"
-    );
     Ok(true)
 }
 
@@ -1065,19 +1072,7 @@ fn convolve_rows(
                 orig_freq,
                 row_blocks,
                 |tile_start, phase, vals| {
-                    let Some(tail) = row_out.get_mut(tile_start * new_freq..) else {
-                        return;
-                    };
-                    let mut chunks = tail.chunks_exact_mut(new_freq);
-                    let mut vals_iter = vals.iter();
-                    for (block_out, &value) in (&mut chunks).zip(&mut vals_iter) {
-                        block_out[phase] = value;
-                    }
-                    if let Some(&value) = vals_iter.next() {
-                        if let Some(slot) = chunks.into_remainder().get_mut(phase) {
-                            *slot = value;
-                        }
-                    }
+                    scatter_phase_tile(row_out, new_freq, tile_start, phase, vals);
                 },
             );
         }
@@ -3673,28 +3668,30 @@ mod tests {
         use super::{
             build_polyphase_kernel, convolve_blocks, convolve_rows, convolve_rows_wide_polyphase,
             fill_strands, fill_strands_seq_8blk, uses_wide_polyphase_rows,
-            WIDE_POLYPHASE_MIN_BLOCKS, WIDE_POLYPHASE_MIN_FREQ,
+            RESAMPLE_WIDE_ROW_MAX_ORIG_FREQ, WIDE_POLYPHASE_MIN_BLOCKS,
+            WIDE_POLYPHASE_MIN_NEW_FREQ,
         };
 
         // Selection bounds observed directly on both sides without timing.
+        let min_orig = RESAMPLE_WIDE_ROW_MAX_ORIG_FREQ + 1;
         assert!(!uses_wide_polyphase_rows(
-            WIDE_POLYPHASE_MIN_FREQ - 1,
-            WIDE_POLYPHASE_MIN_FREQ,
+            RESAMPLE_WIDE_ROW_MAX_ORIG_FREQ,
+            WIDE_POLYPHASE_MIN_NEW_FREQ,
             WIDE_POLYPHASE_MIN_BLOCKS
         ));
         assert!(!uses_wide_polyphase_rows(
-            WIDE_POLYPHASE_MIN_FREQ,
-            WIDE_POLYPHASE_MIN_FREQ - 1,
+            min_orig,
+            WIDE_POLYPHASE_MIN_NEW_FREQ - 1,
             WIDE_POLYPHASE_MIN_BLOCKS
         ));
         assert!(!uses_wide_polyphase_rows(
-            WIDE_POLYPHASE_MIN_FREQ,
-            WIDE_POLYPHASE_MIN_FREQ,
+            min_orig,
+            WIDE_POLYPHASE_MIN_NEW_FREQ,
             WIDE_POLYPHASE_MIN_BLOCKS - 1
         ));
         assert!(uses_wide_polyphase_rows(
-            WIDE_POLYPHASE_MIN_FREQ,
-            WIDE_POLYPHASE_MIN_FREQ,
+            min_orig,
+            WIDE_POLYPHASE_MIN_NEW_FREQ,
             WIDE_POLYPHASE_MIN_BLOCKS
         ));
 
@@ -3854,6 +3851,24 @@ mod tests {
             }
         }
 
+        // Every orig_freq in 8..=17 at 128, 129, 256, 257 blocks matches convolve_rows/blocks.
+        for (orig_freq, new_freq) in [
+            (8_usize, 9_usize),
+            (9, 8),
+            (10, 9),
+            (11, 8),
+            (12, 11),
+            (13, 16),
+            (14, 9),
+            (15, 16),
+            (16, 9),
+            (17, 8),
+        ] {
+            for bc in [128_usize, 129, 256, 257] {
+                check_parity(orig_freq, new_freq, orig_freq + 3, bc * orig_freq, 1, None);
+            }
+        }
+
         // Exact one-sample interior window border for row `first_block = 64` at 441:160.
         let exact_end = 64 * 441 - 17 + 65 * 441;
         check_parity(441, 160, 17, exact_end, 1, Some(1));
@@ -3865,8 +3880,8 @@ mod tests {
     fn bandlimited_resample_dispatches_wide_polyphase_only_above_border() {
         use super::{
             greatest_common_divisor, resample_kernel_size, RESAMPLE_TILE_BLOCKS,
-            WIDE_POLYPHASE_MIN_BLOCKS, WIDE_POLYPHASE_MIN_FREQ, WIDE_POLYPHASE_ROW_ENTRIES,
-            WIDE_POLYPHASE_SEQ_ROWS,
+            RESAMPLE_WIDE_ROW_MAX_ORIG_FREQ, WIDE_POLYPHASE_MIN_BLOCKS,
+            WIDE_POLYPHASE_MIN_NEW_FREQ, WIDE_POLYPHASE_ROW_ENTRIES, WIDE_POLYPHASE_SEQ_ROWS,
         };
 
         let has_avx2_fma =
@@ -3913,7 +3928,8 @@ mod tests {
             )
         };
 
-        // Below each border: must NOT enter the wide polyphase walk or source-order fill.
+        let min_orig = RESAMPLE_WIDE_ROW_MAX_ORIG_FREQ + 1;
+        // Below each border (including 8:9 and 16:9): must stay on `convolve_rows` with (0, 0).
         for (src, dst, len, why) in [
             (
                 44_100,
@@ -3922,16 +3938,23 @@ mod tests {
                 "blocks below border",
             ),
             (
-                (WIDE_POLYPHASE_MIN_FREQ - 1) * 1_000,
-                WIDE_POLYPHASE_MIN_FREQ * 1_000,
-                WIDE_POLYPHASE_MIN_BLOCKS * (WIDE_POLYPHASE_MIN_FREQ - 1),
-                "orig_freq below border",
+                RESAMPLE_WIDE_ROW_MAX_ORIG_FREQ * 1_000,
+                (WIDE_POLYPHASE_MIN_NEW_FREQ + 1) * 1_000,
+                WIDE_POLYPHASE_MIN_BLOCKS * RESAMPLE_WIDE_ROW_MAX_ORIG_FREQ,
+                "orig_freq at RESAMPLE_WIDE_ROW_MAX_ORIG_FREQ (16:9)",
+            ),
+            (8_000, 9_000, 200 * 8, "8:9 stays on convolve_rows"),
+            (
+                18_000,
+                16_000,
+                256 * 9,
+                "18->16 kHz (9:8) stays on convolve_rows",
             ),
             (
-                WIDE_POLYPHASE_MIN_FREQ * 1_000,
-                (WIDE_POLYPHASE_MIN_FREQ - 1) * 1_000,
-                WIDE_POLYPHASE_MIN_BLOCKS * WIDE_POLYPHASE_MIN_FREQ,
-                "new_freq below border",
+                min_orig * 1_000,
+                (WIDE_POLYPHASE_MIN_NEW_FREQ - 1) * 1_000,
+                WIDE_POLYPHASE_MIN_BLOCKS * min_orig,
+                "new_freq below border (17:7)",
             ),
             (48_000, 16_000, WIDE_POLYPHASE_MIN_BLOCKS * 3, "narrow 3:1"),
         ] {
@@ -3939,17 +3962,17 @@ mod tests {
             assert_eq!((entries, seq_rows), (0, 0), "{why}");
         }
 
-        // At and above borders: pin exact computed source-order row counts.
-        let len_8_9_min = WIDE_POLYPHASE_MIN_BLOCKS * WIDE_POLYPHASE_MIN_FREQ;
-        assert_eq!(expected_seq_rows(8_000, 9_000, len_8_9_min), 0);
-        let (e_89, s_89, _) = run(8_000, 9_000, len_8_9_min);
-        assert_eq!((e_89, s_89), (want_wide, 0), "8:9 min has no interior row");
+        // Smallest admitted ratio orig_freq = 17 (17:8) and 44.1->16 kHz: pin exact seq rows.
+        let len_17_8_min = WIDE_POLYPHASE_MIN_BLOCKS * min_orig;
+        let exp_17_8_min = expected_seq_rows(min_orig * 1_000, 8_000, len_17_8_min);
+        let (e_17m, s_17m, _) = run(min_orig * 1_000, 8_000, len_17_8_min);
+        assert_eq!((e_17m, s_17m), (want_wide, exp_17_8_min * want_wide));
 
-        let len_8_9_long = 200 * WIDE_POLYPHASE_MIN_FREQ;
-        let exp_89_long = expected_seq_rows(8_000, 9_000, len_8_9_long);
-        assert!(exp_89_long >= 2);
-        let (e_89l, s_89l, _) = run(8_000, 9_000, len_8_9_long);
-        assert_eq!((e_89l, s_89l), (want_wide, exp_89_long * want_wide));
+        let len_17_8_long = 200 * min_orig;
+        let exp_17_8_long = expected_seq_rows(min_orig * 1_000, 8_000, len_17_8_long);
+        assert!(exp_17_8_long >= 2);
+        let (e_17l, s_17l, _) = run(min_orig * 1_000, 8_000, len_17_8_long);
+        assert_eq!((e_17l, s_17l), (want_wide, exp_17_8_long * want_wide));
 
         let len_441_min = WIDE_POLYPHASE_MIN_BLOCKS * 441;
         let exp_441_min = expected_seq_rows(44_100, 16_000, len_441_min);
