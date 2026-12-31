@@ -1063,6 +1063,31 @@ mod json_answer_tests {
     }
 
     #[test]
+    fn reads_json_calls_preserves_quoted_markers_in_calls_without_affecting_prose() {
+        let output = concat!(
+            "<|content_thinking|>say \"hi<|end_message|>",
+            "<|message_model|>lookup<|content_invoke_tool_json|>",
+            "{\"name\":\"lookup\",\"args\":{\"q\":\"a<|end_message|>b\"}}<|end_message|>",
+            "<|message_model|><|content_text|>say \"bye<|end_message|>"
+        );
+        let read = |pieces: &[&str]| {
+            let mut engine = Engine::new(inkling(), Declared::default()).reads_json_calls();
+            drive(&mut engine, PROMPT, pieces)
+        };
+        let said = the_same_at_every_cut(read, output);
+        assert_eq!(said.reasoning, "say \"hi");
+        assert_eq!(
+            said.calls,
+            [(
+                "lookup".to_string(),
+                "{\"q\":\"a<|end_message|>b\"}".to_string()
+            )]
+        );
+        assert_eq!(said.content, "say \"bye");
+        assert!(matches!(said.finish, Some((FinishReason::Stop, 1))));
+    }
+
+    #[test]
     fn an_unmatched_quote_in_a_kept_thought_moves_nothing() {
         let frame = concat!(
             "<|message_model|>get_weather<|content_invoke_tool_json|>",

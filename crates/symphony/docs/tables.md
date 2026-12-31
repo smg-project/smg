@@ -574,13 +574,19 @@ What the table says beyond the others:
   request that keeps the reasoning in the content keeps the four markers dropped
   (`Format::without_reasoning` leaves the message frame's terminals unshown; no variant but
   `Format::without_calls_as_written` shows them).
-- **A forced call's tag is the gateway's.** `Format::grammar` writes the tag the gateway's old
-  Inkling parser hand-writes: the call marker triggers it inside whatever message the model is
-  writing, the first one included, then `{"name":"NAME","args":`, the schema, `}` and
-  `<|end_message|>`; the tool's name before the marker, a thought and the template's empty
-  answer are free text, so the recorded thinking turn stays writable. A marker outside a
-  message's header is writable under the tag too and reads as that message's text: the
-  grammar is wider than the table there, as the gateway's tag is.
+- **A forced call's tag is the gateway's, but behind a thought.** `Format::grammar` writes the tag
+  the gateway's old Inkling parser hand-writes: the call marker triggers it, then
+  `{"name":"NAME","args":`, the schema, `}` and `<|end_message|>`. Under a call the request owes,
+  xgrammar admits no text before the first marker, so neither the tool's name, a thought nor the
+  template's empty answer can stand before the first call; text after a call stays free. Behind a
+  closed thought the reader stands between messages, where a bare marker is neither a call nor
+  text (its bytes come back malformed): there (an engine that starts after its reasoning parser,
+  or the thought at the first token) the tag writes `<|message_model|>` and a first call as the
+  template writes it, `NAME<|content_invoke_tool_json|>{"name":"NAME","args":`, then the tag above
+  with no call owed. The template's empty answer stays out: offered as an optional text before a
+  call, it led a live model to spell its closing markers in plain characters. A marker outside a
+  message's header is writable after a call and reads as no call: the grammar is wider than the
+  table there, as the gateway's tag is.
 - **The group is one template.** Inkling, Inkling-Small and Inkling-NVFP4 ship the same chat
   template byte for byte (one sha256 at the three checkpoints' recorded or current revisions), so
   the three read with the one table and the recorded `inkling` set stands for the group.
@@ -618,8 +624,9 @@ What the table says beyond the others:
   its text over and drops the bytes, a quoted thinking marker opens a thought, a quoted close
   ends the message early, and a quoted close inside a call's arguments ends the call there. The
   family's own parsers keep such spellings under their JSON mode, in the answer and in a call's
-  arguments alike, and the table reads the same under `Engine::reads_json_answer`, which the
-  gateway sets from the request's response format (`docs/engine.md`): the quote state is read
+  arguments alike, and the table reads the same under `Engine::reads_json_answer` (which the
+  gateway sets from the request's response format) or, for call arguments alone,
+  `Engine::reads_json_calls` (`docs/engine.md`): the quote state is read
   over the answer's text and over a call's arguments (a named-JSON call is one JSON value), a
   marker inside a string takes no row, and a frame outside the strings is a call as before, its
   arguments whole when they quote a spelling. The cases are the parsers' own, in the table's
@@ -1052,8 +1059,8 @@ the output as it comes, a marker where its state has a row for it and a block ob
   calls, where that parser read the list's own objects alone.
 - **`<|END_ACTION|>` inside a string argument ends the block there**, where that parser read on
   to the next one. A reader that follows the strings of the JSON keeps the marker as the
-  string's text, as that parser did: the forced variants, and the JSON-answer option
-  (`Engine::reads_json_answer`) inside a call.
+  string's text, as that parser did: the forced variants, `Engine::reads_json_answer`, and
+  `Engine::reads_json_calls` inside a call.
 - **Whitespace.** Whitespace alone between one part's close and the next part's opener is the
   template's wrapping and is dropped, where that parser kept it inside the text it joined.
   Whitespace alone inside an action block is content, where that parser dropped the block. The

@@ -67,6 +67,7 @@ pub struct Engine {
     region: Region,
     scratch: Events<'static>,
     json_answer: bool,
+    json_calls_quoted: bool,
     past_the_end: bool,
     passed_the_stop: bool,
     stop_tail: String,
@@ -436,6 +437,7 @@ impl Engine {
             region: Region::default(),
             scratch: Events::new(),
             json_answer: false,
+            json_calls_quoted: false,
             past_the_end: false,
             passed_the_stop: false,
             stop_tail: String::new(),
@@ -456,6 +458,14 @@ impl Engine {
     #[must_use]
     pub fn reads_json_answer(mut self) -> Self {
         self.json_answer = true;
+        self.reads_json_calls()
+    }
+
+    /// The engine for a request whose JSON calls are constrained by a grammar: inside a call's
+    /// JSON strings the table's markers are argument text, while plain content stays unaffected.
+    #[must_use]
+    pub fn reads_json_calls(mut self) -> Self {
+        self.json_calls_quoted = true;
         // A table whose output starts inside a call opened it in `new`: told now.
         if self.json_syntax() {
             if let Some(call) = &mut self.call {
@@ -488,7 +498,7 @@ impl Engine {
     }
 
     fn quoted(&mut self) -> bool {
-        if !self.json_answer {
+        if !self.json_answer && !self.json_calls_quoted {
             return false;
         }
         self.quote_handed();
@@ -498,10 +508,11 @@ impl Engine {
     fn in_json(&self) -> bool {
         match self.emits() {
             Emits::Content => {
-                !self.format.is_framing(self.state)
+                self.json_answer
+                    && !self.format.is_framing(self.state)
                     && (!self.format.is_remade(self.state) || self.format.hands_on_json(self.state))
             }
-            Emits::Arguments => self.json_syntax(),
+            Emits::Arguments => self.json_calls_quoted && self.json_syntax(),
             Emits::Reasoning | Emits::Wrapper => false,
         }
     }
@@ -564,6 +575,7 @@ impl Engine {
             region: self.region.clone(),
             scratch: Events::new(),
             json_answer: self.json_answer,
+            json_calls_quoted: self.json_calls_quoted,
             past_the_end: self.past_the_end,
             passed_the_stop: self.passed_the_stop,
             stop_tail: self.stop_tail.clone(),
@@ -900,7 +912,7 @@ impl Engine {
         {
             if let Some(quoted) = quoted_before {
                 self.scan_extra_stop_unquoted(&text, quoted);
-            } else if !self.quoted() {
+            } else if !(self.json_answer && self.quoted()) {
                 let _ = self.scan_extra_stop(&text);
             }
         }
@@ -922,7 +934,7 @@ impl Engine {
                 self.show(text, out);
             }
             Emits::Arguments => {
-                let in_json = self.json_answer && self.json_syntax();
+                let in_json = self.json_calls_quoted && self.json_syntax();
                 let Some(call) = &mut self.call else {
                     // An arguments state always has a call open; kept as content, not lost.
                     out.push_content(self.tokens.text(text));
@@ -1541,7 +1553,7 @@ impl Engine {
             self.format.value_reader(),
             &self.declared,
         );
-        if self.json_answer && json_calls(syntax.as_ref()) {
+        if self.json_calls_quoted && json_calls(syntax.as_ref()) {
             call.track_value();
         }
         if self.declared.calls_start_at_name() {
@@ -3859,6 +3871,178 @@ mod tests {
         assert_eq!(
             said(&read(xlam().without_reasoning(), &[&handed.content])).calls,
             said(&read(xlam(), &[&bare])).calls
+        );
+    }
+
+    #[test]
+    fn a_quoted_close_in_json_call_arguments_is_their_text_while_quotes_in_prose_move_nothing() {
+        use crate::{
+            formats::qwen3,
+            testing::{drive, the_same_at_every_cut},
+            CallSyntax,
+        };
+
+        let output = concat!(
+            "say \"unclosed",
+            "<tool_call>{\"name\":\"lookup\",\"arguments\":{\"q\":\"a</tool_call>b\"}}</tool_call>"
+        );
+        let read = |pieces: &[&str]| {
+            let mut engine =
+                Engine::new(qwen3(CallSyntax::Json), Declared::default()).reads_json_calls();
+            drive(&mut engine, "", pieces)
+        };
+        let got = the_same_at_every_cut(read, output);
+        assert_eq!(
+            got.content, "say \"unclosed",
+            "an unmatched quote in prose must not hide the call opener"
+        );
+        assert_eq!(
+            got.calls,
+            [(
+                "lookup".to_string(),
+                "{\"q\":\"a</tool_call>b\"}".to_string()
+            )],
+            "a quoted closing marker inside JSON call arguments stays argument text"
+        );
+    }
+
+    #[test]
+    fn a_copied_engine_keeps_reading_json_calls() {
+        use crate::{
+            formats::inkling,
+            testing::{drive, said},
+        };
+
+        let base = Engine::new(inkling(), Declared::default()).reads_json_calls();
+        let mut cloned = base.copied();
+        let output = concat!(
+            "<|message_model|>lookup<|content_invoke_tool_json|>",
+            "{\"name\":\"lookup\",\"args\":{\"q\":\"a<|end_message|>b\"}}<|end_message|>"
+        );
+        let got = said(&drive(&mut cloned, "", &[output]));
+        assert_eq!(
+            got.calls,
+            [(
+                "lookup".to_string(),
+                "{\"q\":\"a<|end_message|>b\"}".to_string()
+            )],
+            "a copied engine must preserve json_calls quote tracking"
+        );
+    }
+
+    #[test]
+    fn a_quoted_close_in_a_listed_calls_arguments_is_their_text() {
+        use crate::{
+            formats::command,
+            testing::{drive, said},
+        };
+
+        let mut engine = Engine::new(command(), Declared::default()).reads_json_calls();
+        let output = "<|START_ACTION|>[{\"tool_name\":\"lookup\",\"parameters\":{\"q\":\"a<|END_ACTION|>b\"}}]<|END_ACTION|>";
+        let got = said(&drive(&mut engine, "", &[output]));
+        assert_eq!(
+            got.calls,
+            [(
+                "lookup".to_string(),
+                "{\"q\":\"a<|END_ACTION|>b\"}".to_string()
+            )],
+            "JsonList assemblers must track value quotes when reads_json_calls is enabled"
+        );
+    }
+
+    #[test]
+    fn a_quoted_opener_in_json_call_arguments_opens_no_thought_so_an_overlapping_stop_counts() {
+        use crate::{CallSyntax, StopStrings};
+
+        let table = Format::new("json_call_with_think")
+            .terminal("think_open", "<think>")
+            .terminal("think_close", "</think>")
+            .terminal("call_open", "<call>")
+            .terminal("call_close", "</call>")
+            .state("content", Emits::Content)
+            .state("reasoning", Emits::Reasoning)
+            .state("calls", Emits::Arguments)
+            .transition("content", "think_open", "reasoning")
+            .transition("reasoning", "think_close", "content")
+            .transition("content", "call_open", "calls")
+            .transition("calls", "call_close", "content")
+            .transition("calls", "think_open", "reasoning")
+            .calls(CallSyntax::Json);
+        let stops = StopStrings::new(&table, &["x<th".to_string()], &[]);
+        assert!(
+            stops.rest_in_thoughts(),
+            "the stop rule rests inside a real thought so only a non-opening quote matches"
+        );
+        let mut stopping = Engine::new(table, Declared::default())
+            .reads_json_calls()
+            .stopping_at(&stops);
+        let mut events = Events::new();
+        for piece in [
+            "<call>{\"name\":\"lookup\",\"arguments\":{\"q\":\"a",
+            "x<think>b\"}}</call>",
+        ] {
+            stopping
+                .feed(
+                    Input::Delta {
+                        token_ids: &[],
+                        text: piece,
+                        spans: &[],
+                    },
+                    &mut events,
+                )
+                .expect("feed");
+        }
+        stopping
+            .feed(
+                Input::End {
+                    finish: EngineFinish::Stop,
+                },
+                &mut events,
+            )
+            .expect("end");
+        assert_eq!(
+            stopping.stopped_at(),
+            Some("x<th"),
+            "quoted thought opener inside JSON call arguments does not suppress overlapping stops"
+        );
+    }
+
+    #[test]
+    fn an_extra_stop_quoted_in_json_call_arguments_still_passes_the_end() {
+        use crate::{
+            formats::qwen3,
+            testing::{drive, said},
+            CallSyntax,
+        };
+
+        let with_extra = qwen3(CallSyntax::Json)
+            .terminal("to_frame", "<|frame|>")
+            .state("frame", Emits::Content)
+            .framing("frame")
+            .transition("calls", "to_frame", "frame")
+            .stop_tokens(["<|endoftext|>"]);
+        let mut past = Engine::new(with_extra, Declared::default())
+            .reads_json_calls()
+            .past_the_end();
+        let got = said(&drive(
+            &mut past,
+            "",
+            &[
+                "<tool_call>{\"name\":\"lookup\",\"arguments\":{\"q\":\"a",
+                "<|endoftext|>b\"}}<|frame|>after",
+            ],
+        ));
+        assert_eq!(
+            got.calls,
+            [(
+                "lookup".to_string(),
+                "{\"q\":\"a<|endoftext|>b\"}".to_string()
+            )],
+            "the call keeps its full JSON arguments containing the extra stop"
+        );
+        assert_eq!(
+            got.content, "after",
+            "an extra stop inside call arguments must still trip past_the_end: {got:?}"
         );
     }
 }

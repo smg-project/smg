@@ -422,7 +422,16 @@ pub(crate) fn decide(
     } else {
         tabled
     };
-    let untabled = if decided.table { None } else { tabled.as_ref() };
+    let assigned_constraint = tabled.as_ref().filter(|(kind, _)| {
+        if decided.table {
+            kind == "structural_tag"
+                && (decided.whole_turn
+                    || !asks.constrains_outside_the_format()
+                    || client_prefers_tool_constraint(ctx))
+        } else {
+            kind == "json_schema"
+        }
+    });
     let provider = ctx
         .state
         .provider
@@ -432,9 +441,14 @@ pub(crate) fn decide(
         None => symphony::reading(&names, model, &ctx.components.templates)
             .map_err(|why| error::bad_request("invalid_parser_configuration", why))?,
     };
-    let assignment = symphony::assign_for(read, asks, untabled, processed_text, provider, || {
-        together(ctx, model, |labels| labels.grammar_start)
-    });
+    let assignment = symphony::assign_for(
+        read,
+        asks,
+        assigned_constraint,
+        processed_text,
+        provider,
+        || together(ctx, model, |labels| labels.grammar_start),
+    );
     let marked_by_the_model = !assignment.format.engine_stops().is_empty()
         && symphony::marked_by_the_model(&names, model);
     let tool_constraints = tabled.or_else(|| {
@@ -1325,45 +1339,57 @@ mod tests {
     }
 
     #[test]
-    fn a_forced_call_under_the_schema_keeps_the_special_tokens_the_table_reads() {
-        let components = pool("inkling", Some("first_token"));
+    fn a_forced_call_keeps_the_special_tokens_the_table_reads_under_schema_or_tag() {
+        let outlines = pool_of(
+            ModelCard::new(SERVED).with_reasoning_parser("inkling"),
+            &[
+                (WorkerGrammarStart::LABEL, "first_token"),
+                (utils::TagVocabulary::LABEL, utils::TagVocabulary::OUTLINES),
+            ],
+        );
+        let xgrammar = pool("inkling", Some("first_token"));
         let tokenizer = hiding(&["<|content_thinking|>", "<|end_message|>"]);
-        for separate_reasoning in [true, false] {
-            let chat = forced(separate_reasoning);
-            let ctx = RequestContext::for_chat(
-                Arc::clone(&chat),
-                None,
-                SERVED.into(),
-                Arc::clone(&components),
-            );
+        for (components, expect_schema, kind) in [
+            (&outlines, true, "outlines"),
+            (&xgrammar, false, "xgrammar"),
+        ] {
+            for separate_reasoning in [true, false] {
+                let chat = forced(separate_reasoning);
+                let ctx = RequestContext::for_chat(
+                    Arc::clone(&chat),
+                    None,
+                    SERVED.into(),
+                    Arc::clone(components),
+                );
 
-            let tools = chat.tools.clone().unwrap_or_default();
-            let prepared = prepare(
-                &ctx,
-                Asks::Chat(&chat),
-                &tools,
-                None,
-                THINKING,
-                false,
-                &tokenizer,
-                "test",
-            )
-            .map_err(|response| response.status())
-            .expect("nothing refused");
-            let table = match &prepared.reading {
-                Some(Reading(format, _)) => Some(format.name()),
-                _ => None,
-            };
-            assert_eq!(table, Some("inkling"), "the table the card names reads");
-            assert!(
-                prepared.json_schema,
-                "the forced-call schema, not a tag: {:?}",
-                prepared.constraint
-            );
-            assert!(
-                prepared.keeps_special_tokens,
-                "separate_reasoning {separate_reasoning}"
-            );
+                let tools = chat.tools.clone().unwrap_or_default();
+                let prepared = prepare(
+                    &ctx,
+                    Asks::Chat(&chat),
+                    &tools,
+                    None,
+                    THINKING,
+                    false,
+                    &tokenizer,
+                    "test",
+                )
+                .map_err(|response| response.status())
+                .expect("nothing refused");
+                let table = match &prepared.reading {
+                    Some(Reading(format, _)) => Some(format.name()),
+                    _ => None,
+                };
+                assert_eq!(table, Some("inkling"), "the table the card names reads");
+                assert_eq!(
+                    prepared.json_schema, expect_schema,
+                    "{kind}: {:?}",
+                    prepared.constraint
+                );
+                assert!(
+                    prepared.keeps_special_tokens,
+                    "{kind}, separate_reasoning {separate_reasoning}"
+                );
+            }
         }
     }
 
@@ -2261,7 +2287,7 @@ mod tests {
     }
 
     #[test]
-    fn a_forced_call_the_table_has_no_tag_for_keeps_nothing() {
+    fn a_forced_call_a_schema_only_backend_cannot_spell_keeps_nothing() {
         use crate::routers::grpc::utils::{forced_calls, prepare_tools, PREPARED_TOOLS_SERIAL};
 
         let _serial = PREPARED_TOOLS_SERIAL
@@ -2311,19 +2337,99 @@ mod tests {
             format!("{:?}", prepared.constraint)
         };
 
+        let outlines = || {
+            pool_of(
+                ModelCard::new(SERVED).with_reasoning_parser("inkling"),
+                &[
+                    (WorkerGrammarStart::LABEL, "first_token"),
+                    (utils::TagVocabulary::LABEL, utils::TagVocabulary::OUTLINES),
+                ],
+            )
+        };
         assert!(forced_calls(&tools).is_none());
-        let unkept = asked(&pool("inkling", Some("first_token")));
+        let unkept = asked(&outlines());
 
         prepare_tools(&tools).expect("prepared");
         let calls = forced_calls(&tools).expect("the template's preparation kept the set");
-        let components = pool("inkling", Some("first_token"));
+        let components = outlines();
         for request in ["the first request", "the next"] {
             assert_eq!(asked(&components), unkept, "{request}");
             assert!(
                 calls.kept().is_empty(),
-                "{request}: no tag of the table to keep"
+                "{request}: no tag spelled for the backend to keep"
             );
         }
+    }
+
+    #[test]
+    fn an_inkling_first_token_forced_call_caches_its_tag_and_enables_call_quote_tracking() {
+        use crate::routers::grpc::utils::{forced_calls, prepare_tools, PREPARED_TOOLS_SERIAL};
+
+        let _serial = PREPARED_TOOLS_SERIAL
+            .lock()
+            .expect("the table's tests run one at a time");
+        let tokenizer = hiding(&["<|content_thinking|>", "<|end_message|>"]);
+        let chat: Arc<ChatCompletionRequest> = Arc::new(
+            serde_json::from_value(json!({
+                "model": SERVED, "messages": [{"role": "user", "content": "hi"}],
+                "separate_reasoning": true,
+                "tool_choice": {"type": "function", "function": {"name": "inkling_quoted_lookup"}},
+                "tools": [
+                    {"type": "function", "function": {"name": "inkling_quoted_lookup",
+                        "parameters": {"type": "object", "properties": {"q": {"type": "string"}},
+                                       "required": ["q"]}}},
+                ],
+            }))
+            .expect("chat request"),
+        );
+        let tools = chat.tools.clone().unwrap_or_default();
+        prepare_tools(&tools).expect("prepared");
+        let calls = forced_calls(&tools).expect("prepared set");
+
+        let components = pool("inkling", Some("first_token"));
+        let mut ctx = RequestContext::for_chat(
+            Arc::clone(&chat),
+            None,
+            SERVED.into(),
+            Arc::clone(&components),
+        );
+        let prepared = prepare(
+            &ctx,
+            Asks::Chat(&chat),
+            &tools,
+            Some(&calls),
+            THINKING,
+            false,
+            &tokenizer,
+            "test",
+        )
+        .map_err(|response| response.status())
+        .expect("nothing refused");
+        assert!(!prepared.json_schema, "xgrammar uses the structural tag");
+        assert_eq!(calls.kept().len(), 1, "xgrammar caches the forced tag");
+
+        let decided = decide(
+            &mut ctx,
+            Asks::Chat(&chat),
+            &tools,
+            THINKING,
+            prepared.constraint,
+            |_| Auto {
+                request: AutoRequest::Chat(Arc::clone(&chat), ProviderProfile::Generic),
+                reasoning_open: true,
+                thought_closed: false,
+            },
+        )
+        .map_err(|response| response.status())
+        .expect("decided");
+        assert!(
+            decided.assignment.json_calls,
+            "forced tag enables call quote tracking"
+        );
+        assert!(
+            !decided.assignment.json_answer,
+            "no json response_format asked"
+        );
     }
 
     #[test]
@@ -2900,5 +3006,241 @@ mod tests {
             Some("json_schema"),
             "PD pair with outlines prefill must never send structural_tag to prefill"
         );
+    }
+
+    #[test]
+    fn inkling_first_token_open_thought_falls_back_to_json_schema_with_outlines_pd_prefill() {
+        let card = ModelCard::new(SERVED)
+            .with_tool_parser("inkling")
+            .with_reasoning_parser("inkling");
+        let tokenizer = hiding(&["<|content_thinking|>", "<|end_message|>"]);
+        let chat: Arc<ChatCompletionRequest> = Arc::new(
+            serde_json::from_value(json!({
+                "model": SERVED,
+                "messages": [{"role": "user", "content": "hi"}],
+                "separate_reasoning": true,
+                "tool_choice": {"type": "function", "function": {"name": "lookup"}},
+                "tools": [{
+                    "type": "function",
+                    "function": {
+                        "name": "lookup",
+                        "parameters": {"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]},
+                    },
+                }],
+            }))
+            .expect("inkling chat request"),
+        );
+        let tools = chat.effective_tool_list();
+
+        for (prefill_backend, expect_kind, expect_json_calls) in [
+            ("xgrammar", "structural_tag", true),
+            ("outlines", "json_schema", false),
+        ] {
+            let registry = Arc::new(WorkerRegistry::new());
+            let prefill: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new("grpc://inkling-pre:50051")
+                    .worker_type(WorkerType::Prefill)
+                    .model(card.clone())
+                    .label(WorkerGrammarStart::LABEL, "first_token")
+                    .label(utils::TagBackend::LABEL, prefill_backend)
+                    .build(),
+            );
+            let decode: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new("grpc://inkling-dec:50051")
+                    .worker_type(WorkerType::Decode)
+                    .model(card.clone())
+                    .label(WorkerGrammarStart::LABEL, "first_token")
+                    .label(utils::TagBackend::LABEL, "xgrammar")
+                    .build(),
+            );
+            registry.register(Arc::clone(&prefill)).expect("prefill");
+            registry.register(Arc::clone(&decode)).expect("decode");
+            let mut comps =
+                components_over(Arc::new(TokenizerRegistry::new()), Arc::clone(&registry));
+            Arc::get_mut(&mut comps)
+                .expect("not shared yet")
+                .parser_resolver = utils::ParserResolver::with_flags(registry, None, None);
+
+            let mut ctx = RequestContext::for_chat(Arc::clone(&chat), None, SERVED.into(), comps);
+            let prep = prepare(
+                &ctx,
+                Asks::Chat(&chat),
+                &tools,
+                None,
+                THINKING,
+                false,
+                &tokenizer,
+                "test",
+            )
+            .map_err(|r| r.status())
+            .expect("prepared inkling PD");
+            assert_eq!(
+                prep.reading.as_ref().expect("inkling reading").0.name(),
+                "inkling",
+                "{prefill_backend}: ParserResolver must select Table::Inkling"
+            );
+            assert_eq!(
+                prep.json_schema,
+                expect_kind == "json_schema",
+                "{prefill_backend}"
+            );
+            ctx.state.workers = Some(WorkerSelection::Disaggregated {
+                encode_assignments: None,
+                prefill,
+                decode: decode.into(),
+                runtime_type: RuntimeType::Sglang,
+            });
+            let dec = decide(
+                &mut ctx,
+                Asks::Chat(&chat),
+                &tools,
+                THINKING,
+                prep.constraint,
+                |_| Auto {
+                    request: AutoRequest::Chat(Arc::clone(&chat), ProviderProfile::Generic),
+                    reasoning_open: true,
+                    thought_closed: false,
+                },
+            )
+            .map_err(|r| r.status())
+            .expect("decided inkling PD");
+            assert_eq!(dec.assignment.table(), "inkling", "{prefill_backend}");
+            assert_eq!(
+                dec.tool_constraints.as_ref().map(|(k, _)| k.as_str()),
+                Some(expect_kind),
+                "{prefill_backend}"
+            );
+            assert_eq!(
+                dec.assignment.json_calls, expect_json_calls,
+                "{prefill_backend}"
+            );
+        }
+    }
+
+    #[test]
+    fn client_regex_overriding_forced_schema_keeps_json_calls_off_so_trailing_text_survives() {
+        use ::symphony::adapt::chat;
+
+        let prompt = "<|im_start|>assistant\n";
+        let tokenizer = hiding(&["<think>", "</think>"]);
+        let chat_req: Arc<ChatCompletionRequest> = Arc::new(
+            serde_json::from_value(json!({
+                "model": SERVED,
+                "messages": [{"role": "user", "content": "hi"}],
+                "regex": ".*",
+                "tool_choice": {"type": "function", "function": {"name": "lookup"}},
+                "tools": [{
+                    "type": "function",
+                    "function": {
+                        "name": "lookup",
+                        "parameters": {"type": "object", "properties": {"q": {"type": "string"}}},
+                    },
+                }],
+            }))
+            .expect("regex chat request"),
+        );
+        let tools = chat_req.effective_tool_list();
+        let card = ModelCard::new(SERVED)
+            .with_tool_parser("qwen3")
+            .with_reasoning_parser("qwen3");
+
+        for (backend, runtime, expect_json_calls) in [
+            ("outlines", RuntimeType::Sglang, false),
+            ("xgrammar", RuntimeType::Sglang, false),
+            ("xgrammar", RuntimeType::Vllm, true),
+        ] {
+            let registry = Arc::new(WorkerRegistry::new());
+            let worker: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new("grpc://engine:50051")
+                    .worker_type(WorkerType::Regular)
+                    .runtime_type(runtime)
+                    .model(card.clone())
+                    .label(WorkerGrammarStart::LABEL, "after_reasoning")
+                    .label(utils::TagBackend::LABEL, backend)
+                    .build(),
+            );
+            registry.register(Arc::clone(&worker)).expect("worker");
+            let mut comps =
+                components_over(Arc::new(TokenizerRegistry::new()), Arc::clone(&registry));
+            Arc::get_mut(&mut comps)
+                .expect("not shared yet")
+                .parser_resolver = utils::ParserResolver::with_flags(registry, None, None);
+
+            let mut ctx =
+                RequestContext::for_chat(Arc::clone(&chat_req), None, SERVED.into(), comps);
+            let prep = prepare(
+                &ctx,
+                Asks::Chat(&chat_req),
+                &tools,
+                None,
+                prompt,
+                false,
+                &tokenizer,
+                "test",
+            )
+            .map_err(|r| r.status())
+            .expect("prepared");
+            ctx.state.workers = Some(WorkerSelection::Single {
+                worker: worker.into(),
+            });
+            let dec = decide(
+                &mut ctx,
+                Asks::Chat(&chat_req),
+                &tools,
+                prompt,
+                prep.constraint,
+                |_| Auto {
+                    request: AutoRequest::Chat(Arc::clone(&chat_req), ProviderProfile::Generic),
+                    reasoning_open: false,
+                    thought_closed: false,
+                },
+            )
+            .map_err(|r| r.status())
+            .expect("decided");
+            assert!(dec.assignment.forcing.is_none(), "{backend}/{runtime:?}");
+            assert_eq!(
+                dec.assignment.json_calls, expect_json_calls,
+                "{backend}/{runtime:?}"
+            );
+            if !expect_json_calls {
+                let mut events = ::symphony::Events::new();
+                let mut flushed = symphony::Delta::default();
+                let mut reader = symphony::Reader::new(
+                    &dec.assignment,
+                    chat_req.tools.clone().unwrap_or_default(),
+                    &mut events,
+                )
+                .expect("reader");
+                reader
+                    .tail(
+                        r#"<tool_call>{"name":"lookup","arguments":{"q":"x</tool_call>after"#
+                            .to_string(),
+                        &mut flushed,
+                        &mut events,
+                    )
+                    .expect("tail");
+                reader
+                    .end(
+                        ::symphony::EngineFinish::Stop,
+                        symphony::telemetry::Who {
+                            request_id: "r1",
+                            model: SERVED,
+                            choice: 0,
+                        },
+                        &mut events,
+                    )
+                    .expect("end");
+                let choice = chat::message(0, &events);
+                assert!(
+                    choice
+                        .message
+                        .content
+                        .as_deref()
+                        .is_some_and(|text| text.ends_with("after")),
+                    "{backend}/{runtime:?}: trailing text after </tool_call> must not be swallowed: {:?}",
+                    choice.message.content
+                );
+            }
+        }
     }
 }

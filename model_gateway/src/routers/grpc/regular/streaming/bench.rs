@@ -295,6 +295,7 @@ impl StoppedChat {
             opener: None,
             forced_ids: None,
             json_answer: false,
+            json_calls: false,
             span: tracing::Span::none(),
             marked: None,
         };
@@ -364,6 +365,7 @@ impl StreamBench {
             opener: None,
             forced_ids: None,
             json_answer: false,
+            json_calls: false,
             span: tracing::Span::none(),
             marked: None,
         };

@@ -53,14 +53,15 @@ pub(super) fn calls(
     count.triggered(vec![markers.call_open.to_string()], tags)
 }
 
-/// Wider than the parser: a marker outside a message's header is writable and reads as that
-/// message's text, so it satisfies `at_least_one` and yields no call.
-pub(super) fn named_calls(
+/// Wider than the parser under the marker's trigger: a marker outside a message's header is
+/// writable and satisfies `at_least_one`, yet yields no call (between messages, malformed bytes).
+/// With `named`, the tool's name stands before the marker, as the template writes a call.
+pub(super) fn named_tags(
     format: &Format,
     marker: &str,
     tools: &[&Tool],
-    count: Count<'_>,
-) -> Option<Grammar> {
+    named: bool,
+) -> Option<Vec<Tag>> {
     let (_, close, _) = format
         .transitions()
         .find(|&(source, _, target)| source == 0 && format.emits(target) == Emits::Wrapper)?;
@@ -68,15 +69,17 @@ pub(super) fn named_calls(
     let tags = tools
         .iter()
         .map(|tool| {
-            let quoted = Value::String(tool.function.name.clone());
+            let name = &tool.function.name;
+            let head = if named { name.as_str() } else { "" };
+            let quoted = Value::String(name.clone());
             Tag::new(
-                format!("{marker}{{\"name\":{quoted},\"args\":"),
+                format!("{head}{marker}{{\"name\":{quoted},\"args\":"),
                 arguments(tool),
                 format!("}}{close}"),
             )
         })
         .collect();
-    Some(count.triggered(vec![marker.to_string()], tags))
+    Some(tags)
 }
 
 pub(super) struct NamedArguments<'a> {

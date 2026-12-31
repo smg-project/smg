@@ -8,26 +8,6 @@ use symphony::{
     CallSyntax,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Gap {
-    OpenThoughtAtFirstToken,
-}
-
-/// The tables that write no forced tag today, each with its cause; an entry goes with the change
-/// that makes its table write the tag.
-const KNOWN_GAPS: &[(Table, Gap, &str)] = &[
-    (
-        Table::Inkling,
-        Gap::OpenThoughtAtFirstToken,
-        "the thought is a message of its own, and the tag finds no close of it to write before the call",
-    ),
-    (
-        Table::Inkling2,
-        Gap::OpenThoughtAtFirstToken,
-        "Inkling's rows: the thought is a message of its own, and the tag finds no close of it to write before the call",
-    ),
-];
-
 fn tool(name: &str, parameters: serde_json::Value) -> Tool {
     Tool {
         tool_type: "function".to_string(),
@@ -89,13 +69,6 @@ fn configurations() -> Vec<(String, Options, std::ops::Range<usize>)> {
     all
 }
 
-fn gap_of(table: Table) -> Option<Gap> {
-    KNOWN_GAPS
-        .iter()
-        .find(|(known, ..)| *known == table)
-        .map(|(_, gap, _)| *gap)
-}
-
 #[test]
 fn every_table_that_reads_calls_writes_a_forced_tag_in_every_configuration() {
     let tools = tools();
@@ -110,14 +83,7 @@ fn every_table_that_reads_calls_writes_a_forced_tag_in_every_configuration() {
             "{}: the forced table is not a registry table",
             table.name()
         );
-        let gap = gap_of(table);
         for (configuration, options, passed) in configurations() {
-            let expected = match gap {
-                Some(Gap::OpenThoughtAtFirstToken) => {
-                    options.reasoning_open && options.start == GrammarStart::FirstToken
-                }
-                None => false,
-            };
             let tag = format.grammar_for(&tools[passed], options);
             if !options.at_least_one {
                 if let Some(tag) = tag {
@@ -130,28 +96,19 @@ fn every_table_that_reads_calls_writes_a_forced_tag_in_every_configuration() {
                 }
                 continue;
             }
-            if expected {
-                assert!(
-                    tag.is_none(),
-                    "{} ({configuration}): the table writes a tag here now; remove its entry from \
-                     KNOWN_GAPS",
+            let tag = tag.unwrap_or_else(|| {
+                panic!(
+                    "{} ({configuration}): no structural tag, so a forced call on this table goes \
+                     to the older path",
                     table.name()
-                );
-            } else {
-                let tag = tag.unwrap_or_else(|| {
-                    panic!(
-                        "{} ({configuration}): no structural tag, so a forced call on this table \
-                         goes to the older path",
-                        table.name()
-                    )
-                });
-                tag.check().unwrap_or_else(|why| {
-                    panic!(
-                        "{} ({configuration}): the engines refuse the tag: {why}",
-                        table.name()
-                    )
-                });
-            }
+                )
+            });
+            tag.check().unwrap_or_else(|why| {
+                panic!(
+                    "{} ({configuration}): the engines refuse the tag: {why}",
+                    table.name()
+                )
+            });
             checked += 1;
         }
     }
@@ -282,21 +239,4 @@ fn every_answer_grammar_a_table_writes_passes_the_engines_rule() {
         }
     }
     assert!(checked > 0, "no table writes an answer grammar");
-}
-
-#[test]
-fn every_known_gap_names_a_table_that_reads_calls_once() {
-    for (at, (table, _, why)) in KNOWN_GAPS.iter().enumerate() {
-        assert!(
-            table.format().call_syntax().is_some(),
-            "{}: a table without calls has no tag to miss",
-            table.name()
-        );
-        assert!(
-            !KNOWN_GAPS[..at].iter().any(|(other, ..)| other == table),
-            "{} is listed twice",
-            table.name()
-        );
-        assert!(!why.is_empty(), "{}: a gap says why", table.name());
-    }
 }

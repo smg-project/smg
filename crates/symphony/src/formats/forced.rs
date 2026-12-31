@@ -974,13 +974,8 @@ mod tests {
         for (what, tools, nowhere) in &shapes {
             let without =
                 swept(|table, options| table.format().grammar_for(tools, options).is_none());
-            let expected = swept(|table, options| {
-                table.name() == "plain"
-                    || nowhere.contains(&table.name())
-                    || (matches!(table.name(), "inkling" | "inkling2")
-                        && options.reasoning_open
-                        && options.start == GrammarStart::FirstToken)
-            });
+            let expected =
+                swept(|table, _| table.name() == "plain" || nowhere.contains(&table.name()));
             assert_eq!(without, expected, "{what}");
         }
         let unnamed = [tool("", city())];

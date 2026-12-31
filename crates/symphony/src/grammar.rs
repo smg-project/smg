@@ -904,7 +904,16 @@ impl Format {
             CallSyntax::Xml => (xml::calls(markers?, self.separator(), &named, count)?, true),
             CallSyntax::Gemma(spelling) => (gemma::calls(markers?, *spelling, &named, count), true),
             CallSyntax::NamedJson(marker) => {
-                (json::named_calls(self, marker, &named, count)?, false)
+                let behind_the_thought = matches!(
+                    options.start,
+                    GrammarStart::AfterReasoning | GrammarStart::FirstToken
+                );
+                if options.at_least_one && options.reasoning_open && behind_the_thought {
+                    let start = options.start;
+                    return self.named_after_the_thought(marker, &named, count, start, model_opens);
+                }
+                let tags = json::named_tags(self, marker, &named, false)?;
+                (count.triggered(vec![marker.to_string()], tags), false)
             }
             CallSyntax::Shaped(shape) => {
                 let ways_in = markers.map(|markers| self.ways_into_block(markers, options));
@@ -1271,6 +1280,44 @@ impl Format {
             )),
             body,
         ]))
+    }
+
+    /// Behind the thought's close Inkling's reader stands between messages, where a bare marker is
+    /// no call: the opener comes first, then a call as the template writes it,
+    /// then what the tag allows after a call elsewhere. At the first token the thought comes first.
+    fn named_after_the_thought(
+        &self,
+        marker: &str,
+        tools: &[&Tool],
+        count: Count<'_>,
+        start: GrammarStart,
+        model_opens: bool,
+    ) -> Option<Grammar> {
+        let reasoning = self.state_emitting(Emits::Reasoning)?;
+        let (close, landing) = self.close_of(reasoning)?;
+        let mut elements = vec![Grammar::ConstString(self.path(landing, 0)?.concat())];
+        if start == GrammarStart::FirstToken {
+            let mut open = String::new();
+            if model_opens {
+                let (_, on, _) = self
+                    .transitions()
+                    .find(|&(source, _, target)| source == 0 && target == reasoning)?;
+                open = self.unopened_lead().unwrap_or_default() + self.terminal_text(on);
+            }
+            let text = Grammar::AnyText {
+                excludes: self.excluded_but(&[]),
+            };
+            elements.insert(0, Grammar::Tag(Tag::new(open, text, close)));
+        }
+        let first = json::named_tags(self, marker, tools, true)?;
+        elements.push(Grammar::Or(first.into_iter().map(Grammar::Tag).collect()));
+        if !count.one {
+            let mut rest = count;
+            rest.at_least_one = false;
+            let tags = json::named_tags(self, marker, tools, false)?;
+            elements.push(rest.triggered(vec![marker.to_string()], tags));
+        }
+        Some(self.bounded(Grammar::Sequence(elements)))
     }
 
     fn around(&self, which: impl Fn(&Layout) -> Option<&Message>) -> (&str, &str) {
@@ -2743,6 +2790,41 @@ mod tests {
             formats::inkling().grammar(&tools, true, true),
             formats::inkling().grammar(&tools, true, false)
         );
+        // Behind the thought's close: the opener, a call with its name, then the tag above unowed.
+        let mut options = Options {
+            at_least_one: true,
+            reasoning_open: true,
+            start: GrammarStart::AfterReasoning,
+            ..Options::default()
+        };
+        let tag = |format: Format, options| {
+            let tag = format.grammar_for(&tools, options).expect("a tag");
+            tag.payload()["format"].clone()
+        };
+        let after = tag(formats::inkling(), options)["elements"].clone();
+        let mut rest = payload["format"].clone();
+        rest["at_least_one"] = value!(false);
+        let opener = value!({"type": "const_string", "value": "<|message_model|>"});
+        assert_eq!(after, value!([opener, after[1], rest]));
+        let named = r#"get_weather<|content_invoke_tool_json|>{"name":"get_weather","args":"#;
+        assert_eq!(after[1]["elements"][0]["begin"], named);
+        let bounded = formats::inkling().marker_tokens(["<|message_model|>"]);
+        assert_eq!(tag(bounded, options)["elements"][0]["type"], "token");
+        options.one_call = true;
+        assert_eq!(tag(formats::inkling(), options)["elements"][2], Value::Null);
+        options.start = GrammarStart::FirstToken;
+        let first = tag(formats::inkling(), options)["elements"].clone();
+        assert_eq!((&first[0]["begin"], &first[1]), (&value!(""), &opener));
+        assert_eq!(first[0]["end"], "<|end_message|>");
+        let excludes = first[0]["content"]["excludes"].to_string();
+        assert!(excludes.contains("<|message_model|>"));
+        options.reasoning_open = false;
+        let opened = formats::inkling2().grammar_opening_the_thought(&tools, options);
+        let opened = &opened.expect("opened").payload()["format"]["elements"][0];
+        assert_eq!(opened["begin"], "<|message_model|><|content_thinking|>");
+        (options.at_least_one, options.reasoning_open) = (false, true);
+        options.start = GrammarStart::AfterReasoning;
+        assert_eq!(tag(formats::inkling(), options)["type"], "triggered_tags");
     }
 
     #[test]

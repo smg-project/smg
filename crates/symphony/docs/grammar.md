@@ -84,7 +84,8 @@ answer as after the thought (`reasoning_open` with `GrammarStart::AfterReasoning
 schema alone, as the gateway does.
 
 Inkling's named JSON takes the tag the gateway's old Inkling parser writes, the call marker its
-trigger inside whatever message the model is writing. Mistral's named arguments take a tag per tool
+trigger; behind a closed thought, where a bare marker starts no call, `<|message_model|>` and a
+first call with the tool's name come before it. Mistral's named arguments take a tag per tool
 from `[TOOL_CALLS]`, the name and `[ARGS]` to the tool's schema, with no end, as the template writes
 nothing after the object; where the named-arguments call has a close of its own and sits in a block
 (DeepSeek V3.1's `<｜tool▁call▁begin｜>NAME<｜tool▁sep｜>{…}<｜tool▁call▁end｜>`, V3's fenced call), the

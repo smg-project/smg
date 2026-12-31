@@ -473,7 +473,7 @@ impl<'a> Asks<'a> {
         }
     }
 
-    fn constrains_outside_the_format(self) -> bool {
+    pub(crate) fn constrains_outside_the_format(self) -> bool {
         match self {
             Self::Chat(request) => request.regex.is_some() || request.ebnf.is_some(),
             Self::Messages { .. } => false,
