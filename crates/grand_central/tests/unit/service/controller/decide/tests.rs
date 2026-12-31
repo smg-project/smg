@@ -1471,4 +1471,28 @@ async fn a_stream_reads_whether_its_gateway_takes_tickets_off_its_sessions_versi
     assert_eq!(shed_by(&older.answer().await), "admission", "an older one");
 }
 
+#[tokio::test]
+async fn a_stream_refuses_tried_engines_while_unsupported() {
+    let bed = bed().await;
+    let _seat = bed.welcomed(NAME, 1);
+    let mut stream = bed.opened(NAME).await;
+    let mut req = frame(1, 1);
+    req.demands = Some(proto::Demands {
+        native_realtime: true,
+        ..proto::Demands::default()
+    });
+    req.tried_engines = vec![bed.workers[0].0];
+    stream.send(req).await;
+    let status = stream
+        .next()
+        .await
+        .expect_err("controller must reject tried_engines while unsupported");
+    assert_eq!(status.code(), Code::InvalidArgument);
+    assert!(
+        status.message().contains("tried_engines"),
+        "unexpected error message: {}",
+        status.message()
+    );
+}
+
 const FIRST: u64 = 1 << LeaseId::MINTED_UNDER | 1;

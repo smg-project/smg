@@ -170,6 +170,7 @@ async fn scan_skips_open_sides_on_pair_and_claimed_gates() {
     {
         let _off = pd_admission::disable_for_thread(true);
         let gates = PairGates {
+            retained: None,
             prefills: prefill.workers,
             decodes: decode.workers,
             capacity: None,
@@ -188,6 +189,7 @@ async fn scan_skips_open_sides_on_pair_and_claimed_gates() {
     {
         let _on = pd_admission::disable_for_thread(false);
         let gates = PairGates {
+            retained: None,
             prefills: prefill.workers,
             decodes: decode.workers,
             capacity: None,
@@ -209,6 +211,7 @@ async fn scan_skips_open_sides_on_pair_and_claimed_gates() {
             {
                 let _off = pd_admission::disable_for_thread(true);
                 let gates = PairGates {
+                    retained: None,
                     prefills: prefill.workers,
                     decodes: decode.workers,
                     capacity: Some(capacity),
@@ -220,6 +223,7 @@ async fn scan_skips_open_sides_on_pair_and_claimed_gates() {
             {
                 let _on = pd_admission::disable_for_thread(false);
                 let gates = PairGates {
+                    retained: None,
                     prefills: prefill.workers,
                     decodes: decode.workers,
                     capacity: Some(capacity),
@@ -391,6 +395,7 @@ async fn a_side_that_closes_between_two_decisions_is_checked_on_the_second() {
         let _off = pd_admission::disable_for_thread(true);
         let ([prefill, decode], _) = pairs.lent();
         let gates = PairGates {
+            retained: None,
             prefills: prefill.workers,
             decodes: decode.workers,
             capacity: None,
@@ -448,6 +453,7 @@ async fn a_side_that_closes_between_two_decisions_is_checked_on_the_second() {
         let _off = pd_admission::disable_for_thread(true);
         let ([prefill, decode], _) = pairs.lent();
         let gates = PairGates {
+            retained: None,
             prefills: prefill.workers,
             decodes: decode.workers,
             capacity: None,
@@ -515,6 +521,7 @@ async fn a_side_that_closes_between_two_decisions_is_checked_on_the_second() {
     let _on = pd_admission::disable_for_thread(false);
     let ([prefill, decode], _) = dynamic_pairs.lent();
     let gates = PairGates {
+        retained: None,
         prefills: prefill.workers,
         decodes: decode.workers,
         capacity: None,
@@ -532,6 +539,18 @@ async fn a_side_that_closes_between_two_decisions_is_checked_on_the_second() {
         ..Default::default()
     });
     assert!(dyn_d1.try_admit_pd(1, 1));
+    let full = decode
+        .workers
+        .iter()
+        .position(|d| Arc::ptr_eq(d, &dyn_d1))
+        .unwrap();
+    let mut pinned = PairGates {
+        retained: Some([0, full as u32]),
+        ..gates
+    };
+    assert!(!pinned.has_room(full));
+    pinned.retained = Some([0, (1 - full) as u32]);
+    assert!(pinned.has_room(full), "a retry skips unrelated windows");
     for _ in 0..3 {
         let pair = select_pair(
             &dynamic_registry,
@@ -614,6 +633,7 @@ fn pair_and_claimed_gates_follow_admission_wait() {
     let trtllm_bounded = idx("grpc://d:4");
     let claimed_guard = WorkerLoadGuard::with_key(Arc::clone(&decode.workers[vllm_bounded]), None);
     let gates = PairGates {
+        retained: None,
         prefills: prefill.workers,
         decodes: decode.workers,
         capacity: None,
@@ -648,6 +668,7 @@ fn pair_and_claimed_gates_follow_admission_wait() {
     assert!(counted.waits_for_room(vllm, vllm_bounded));
 
     let never_waits = PairGates {
+        retained: None,
         prefills: prefill.workers,
         decodes: decode.workers,
         capacity: None,
@@ -695,6 +716,7 @@ fn a_pair_with_a_moriio_side_never_waits_for_room() {
     let [nixl_decode, moriio_decode] =
         ["grpc://d:1", "grpc://d:2"].map(|url| at(decode.workers, url));
     let gates = PairGates {
+        retained: None,
         prefills: prefill.workers,
         decodes: decode.workers,
         capacity: None,
@@ -734,6 +756,7 @@ fn a_pair_waits_for_room_only_on_one_runtime_that_dispatch_takes_from_its_prefil
     let decodes = side("d", WorkerType::Decode, Some(1));
     let waits = |one_decode_room: OneDecodeRoom| {
         let gates = PairGates {
+            retained: None,
             prefills: &prefills,
             decodes: &decodes,
             capacity: None,

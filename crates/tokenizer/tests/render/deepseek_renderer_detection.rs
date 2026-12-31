@@ -1032,6 +1032,50 @@ DEFAULT_REASONING_EFFORT = "high""#;
     }
 
     #[test]
+    fn keeps_empty_tool_calls_is_true_for_deepseek_v4_and_v41_alone() {
+        use llm_tokenizer::traits::ToolTurn;
+        let check = |tok: &dyn TokenizerTrait, expected: bool, label: &str| {
+            let order = |mid| {
+                tok.rendered_tool_result_order(&[
+                    ToolTurn::Calls(vec!["a", "b"]),
+                    mid,
+                    ToolTurn::Result("b"),
+                    ToolTurn::Result("a"),
+                ])
+            };
+            let resets_on_empty =
+                order(ToolTurn::Other).is_some() && order(ToolTurn::Calls(Vec::new())).is_none();
+            assert_eq!(tok.keeps_empty_tool_calls(), expected, "{label}");
+            assert_eq!(tok.keeps_empty_tool_calls(), resets_on_empty, "{label}");
+        };
+
+        let (_tmp_v4, v4_path) = write_dir(Some(&["DeepseekV4ForCausalLM"]));
+        let v4 = HuggingFaceTokenizer::from_file(&v4_path).unwrap();
+        check(&v4, true, "deepseek-v4");
+
+        let (_tmp_v41, v41) = v41_tokenizer();
+        check(&v41, true, "deepseek-v4.1");
+        let cached = llm_tokenizer::cache::CachedTokenizer::new(
+            std::sync::Arc::new(v41),
+            llm_tokenizer::cache::CacheConfig::default(),
+        );
+        check(&cached, true, "cached deepseek-v4.1");
+
+        let (_tmp_v32, v32_path) = write_dir(Some(&["DeepseekV32ForCausalLM"]));
+        let v32 = HuggingFaceTokenizer::from_file(&v32_path).unwrap();
+        check(&v32, false, "deepseek-v3.2");
+
+        let (_tmp_plain, plain_path) = write_dir(None);
+        let plain = HuggingFaceTokenizer::from_file(&plain_path).unwrap();
+        check(&plain, false, "plain jinja");
+
+        let tiktoken =
+            llm_tokenizer::TiktokenTokenizer::new(llm_tokenizer::TiktokenModel::Cl100kBase)
+                .unwrap();
+        check(&tiktoken, false, "tiktoken");
+    }
+
+    #[test]
     fn v41_non_boolean_thinking_kwarg_errors() {
         let (_tmp, tokenizer) = v41_tokenizer();
         let kw = HashMap::from([("thinking".to_string(), json!("yes"))]);

@@ -158,7 +158,7 @@ impl std::fmt::Display for ConnectionMode {
 /// premature removal of workers that haven't been locally verified.
 ///
 /// Uses `#[repr(u8)]` with explicit discriminants so atomic storage
-/// (`AtomicU8`) and wire compatibility do not depend on enum ordering.
+/// (one byte) and wire compatibility do not depend on enum ordering.
 #[repr(u8)]
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default, schemars::JsonSchema,
@@ -720,18 +720,18 @@ impl ConstrainedDecoding {
 
 /// The vocabulary of structural-tag nodes a worker's grammar compiler
 /// takes, from its `structural_tag_vocabulary` label: the current one unless
-/// the label says `older`, for a compiler that predates the `optional`,
-/// `plus` and `star` nodes and refuses a tag that carries one. The tables'
-/// tags go to such a worker spelled without them, the same language, which
-/// every compiler takes; a worker without the label gets the tag as the
-/// table built it.
+/// the label says `older`, for an xgrammar before 0.1.34 (0.1.33 added
+/// `optional`, `plus`, `star` and `token`; 0.1.34 allows an unlimited element
+/// before a sequence's end). Tags go to such a worker spelled without
+/// `optional`, `plus`, `star` or words after an unlimited element (a `token`
+/// node stays as derived); a worker without the label gets the tag as built.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TagVocabulary {
     /// Every node the tables use.
     #[default]
     Current,
-    /// Without the `optional`, `plus` and `star` nodes; a `token` node stays
-    /// as derived.
+    /// Without `optional`, `plus`, `star` or words after an unlimited element;
+    /// a `token` node stays as derived.
     Older,
 }
 
@@ -1083,6 +1083,12 @@ impl WorkerSpec {
         }
     }
 
+    /// The provider the spec names, else the one its URL names.
+    pub fn reached_provider(&self) -> Option<ProviderType> {
+        let named = self.provider.clone();
+        named.or_else(|| ProviderType::from_url(&self.url))
+    }
+
     /// Whether [`Self::url`] carries a rank: it is the spec's base
     /// ([`Self::dp_base_url`]), an `@` and digits, as a registration writes
     /// a rank's address beside its base. In any other address an `@` and
@@ -1250,6 +1256,41 @@ impl std::fmt::Display for GrpcPolicyRefusal {
 }
 
 impl std::error::Error for GrpcPolicyRefusal {}
+
+/// Why a gRPC connect failed: refused by this process, or failed dialing or awaiting the engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineConnectError {
+    /// Refused by this process (before a dial, or by its send policy after one); never charged.
+    NotDialed(String),
+    /// Failed dialing or awaiting the engine (refused socket, timeout, TLS, transport); charged.
+    Failed(String),
+}
+
+impl EngineConnectError {
+    pub fn not_dialed(reason: impl std::fmt::Display) -> Self {
+        Self::NotDialed(reason.to_string())
+    }
+
+    pub fn failed(reason: impl std::fmt::Display) -> Self {
+        Self::Failed(reason.to_string())
+    }
+
+    /// Unwraps a boxed [`EngineConnectError`], or classifies any other error as [`Self::Failed`].
+    pub fn from_boxed(error: Box<dyn std::error::Error + Send + Sync>) -> Self {
+        error
+            .downcast::<Self>()
+            .map_or_else(|other| Self::Failed(other.to_string()), |typed| *typed)
+    }
+}
+
+impl std::fmt::Display for EngineConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::NotDialed(reason) | Self::Failed(reason)) = self;
+        f.write_str(reason)
+    }
+}
+
+impl std::error::Error for EngineConnectError {}
 
 /// Primary HTTP/2 transport transitions reported on an [`EngineDial`] channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2021,6 +2062,14 @@ pub struct SchedulerLoadSnapshot {
     #[serde(skip)]
     #[schemars(skip)]
     pub verdict_excluded: bool,
+    /// Prompt tokens without a first output across all clients (`prefill_pending_tokens`), copied
+    /// from a pushed `EngineLoad`. `WorkerMonitor` keeps it only when `alone` holds (`Some(0)` is
+    /// zero backlog; `None` is polled, omitted, multi-rank, or unattributable); excluded rows keep
+    /// their value on file while `LoadSnapshot::has_prefill_pending` skips them, and a newer poll
+    /// replaces the row with `None`. Never serialized.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub prefill_pending_tokens: Option<u32>,
 }
 
 impl SchedulerLoadSnapshot {
@@ -3205,7 +3254,7 @@ mod load_snapshot_tests {
     #[test]
     fn a_load_entry_takes_the_pinned_bytes() {
         assert_eq!(size_of::<Option<std::time::Instant>>(), 16);
-        assert_eq!(size_of::<SchedulerLoadSnapshot>(), 384);
+        assert_eq!(size_of::<SchedulerLoadSnapshot>(), 392);
     }
 
     /// A count the entry keeps from an older record is offered where the

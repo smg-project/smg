@@ -80,7 +80,7 @@ pub struct Scanner {
     at: usize,
     stage: Stage,
     judging: bool,
-    judge: Option<Prefix>,
+    judge: Option<Box<Prefix>>,
     keys: Option<[u8; 2]>,
 }
 
@@ -378,7 +378,7 @@ impl Scanner {
                         end: None,
                     });
                 }
-                self.judge = (self.judging && key != Member::Arguments).then(Prefix::default);
+                self.judge = (self.judging && key != Member::Arguments).then(Box::default);
                 if self.judged(text, at, c).is_some() {
                     self.stage = Stage::Done;
                     return false;

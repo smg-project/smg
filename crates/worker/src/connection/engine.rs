@@ -11,6 +11,7 @@ use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use tokio::sync::OnceCell;
 
+pub use crate::worker::EngineConnectError;
 use crate::{
     common_proto::KvEventBatch,
     connection::{backend_tls::PoolTlsPolicyGuard, http_client::STALE_POOL_TLS_POLICY},
@@ -184,6 +185,8 @@ pub trait EngineConnection: Any + Send + Sync {
     }
 
     /// Subscribe to the engine's KV cache events from `start_seq` on.
+    /// Here and on each stream below, a status without a source reads as the engine's own answer,
+    /// for all of its ranks: a failure of the connection keeps its error as the source.
     async fn subscribe_kv_events(
         &self,
         start_seq: u64,
@@ -261,7 +264,7 @@ pub trait EngineConnector: fmt::Debug + Send + Sync {
         &self,
         base_url: &str,
         runtime: RuntimeType,
-    ) -> Result<Arc<dyn EngineConnection>, String>;
+    ) -> Result<Arc<dyn EngineConnection>, EngineConnectError>;
 
     /// [`Self::connect_grpc`] with what the dial brings beside the address: the worker's API key,
     /// which the connection sends on every call.
@@ -270,7 +273,7 @@ pub trait EngineConnector: fmt::Debug + Send + Sync {
         base_url: &str,
         runtime: RuntimeType,
         _dial: &EngineDial,
-    ) -> Result<Arc<dyn EngineConnection>, String> {
+    ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
         self.connect_grpc(base_url, runtime).await
     }
 

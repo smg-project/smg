@@ -370,6 +370,25 @@ impl<S: KvEventSink> WorkerSubscription<'_, S> {
             Role::Loads => (0, 0),
         }
     }
+
+    /// The stream is on the carrier's own connection: it says nothing of another member's.
+    fn note_record(&self, member: &Arc<dyn Worker>) {
+        if Arc::ptr_eq(member, self.worker) {
+            liveness::on_contact(member);
+        } else {
+            liveness::on_sibling_record(member);
+        }
+    }
+
+    /// A failure of that connection, or no answer on it in time, carries a source. A status without
+    /// one is the engine's answer, or that of what stands for it: to every member.
+    fn note_failure(&self, member: &Arc<dyn Worker>, error: &tonic::Status, what: &'static str) {
+        if Arc::ptr_eq(member, self.worker) {
+            liveness::on_contact_failed(member, what);
+        } else if std::error::Error::source(error).is_none() {
+            liveness::on_sibling_refused(member);
+        }
+    }
 }
 
 /// Returns `true` when the worker left; a contact ends the sleep early, but never before
@@ -438,9 +457,12 @@ async fn subscribe_with_resync(
         attempt = tokio::time::timeout(deadline, call) => match attempt {
             Ok(Ok(stream)) => Subscribed::Stream(stream),
             Ok(Err(status)) => Subscribed::Refused(status),
-            Err(_) => Subscribed::Refused(tonic::Status::unavailable(format!(
-                "SubscribeKvEvents did not answer within {deadline:?}"
-            ))),
+            Err(late) => {
+                let words = format!("SubscribeKvEvents did not answer within {deadline:?}");
+                let mut status = tonic::Status::unavailable(words);
+                status.set_source(Arc::new(late));
+                Subscribed::Refused(status)
+            }
         },
         () = async {
             woken(wake).await;
@@ -1090,7 +1112,7 @@ impl Rounds {
                 }
                 if liveness::is_connection_code(e.code()) {
                     for member in sub.roster.load().all() {
-                        liveness::on_contact_failed(member, "kv subscribe");
+                        sub.note_failure(member, &e, "kv subscribe");
                     }
                 }
                 warn!(
@@ -1174,7 +1196,7 @@ impl Rounds {
                 }
                 if liveness::is_connection_code(e.code()) {
                     for member in sub.roster.load().all() {
-                        liveness::on_contact_failed(member, "kv stream");
+                        sub.note_failure(member, &e, "kv stream");
                     }
                 }
                 warn!(
@@ -1255,7 +1277,7 @@ impl Rounds {
         let roster = sub.roster.load();
         let mut resolved: Option<Option<Arc<dyn PushedLoadSink>>> = None;
         roster.for_rank_connected(dp_rank, |worker| {
-            liveness::on_contact(worker);
+            sub.note_record(worker);
             let sink = resolved.get_or_insert_with(|| sub.load_sink.and_then(Weak::upgrade));
             if let Some(sink) = sink {
                 Arc::clone(sink).push_load_sent_by(worker, dp_rank, load, received_at, sent_by);
@@ -1291,7 +1313,7 @@ impl Rounds {
                         sub.incarnation.store(inc, Ordering::Relaxed);
                     }
                     let roster = sub.roster.load();
-                    if !roster.for_rank(i32::from(rank), liveness::on_contact) {
+                    if !roster.for_rank(i32::from(rank), |worker| sub.note_record(worker)) {
                         roster.visit_if_live(sub.worker, liveness::on_contact);
                     }
                 };
@@ -2432,7 +2454,7 @@ mod tests {
             &self,
             _base_url: &str,
             _runtime: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
+        ) -> Result<Arc<dyn EngineConnection>, crate::worker::EngineConnectError> {
             std::future::pending().await
         }
 
@@ -3644,7 +3666,7 @@ mod tests {
                 &self,
                 _: &str,
                 _: RuntimeType,
-            ) -> Result<Arc<dyn EngineConnection>, String> {
+            ) -> Result<Arc<dyn EngineConnection>, crate::worker::EngineConnectError> {
                 let rest = self.0.lock().unwrap().drain(..).collect();
                 Ok(Arc::new(Self(Mutex::new(rest))))
             }
@@ -5559,7 +5581,7 @@ mod tests {
             &self,
             _base_url: &str,
             _runtime: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
+        ) -> Result<Arc<dyn EngineConnection>, crate::worker::EngineConnectError> {
             Ok(Arc::new(self.clone()))
         }
         async fn connect_zmq(&self, _link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {

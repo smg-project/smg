@@ -538,8 +538,8 @@ mod tests {
 
     #[test]
     fn a_forced_call_is_the_block_holding_the_fenced_call_and_the_tools_schema() {
-        // The tag is written from the same rows as V3.1's: the block's ways in (from the turn's
-        // own state, or `</think>` first) around the one call, `<｜tool▁call▁begin｜>function
+        // The tag is written from the same rows as V3.1's: the block's way in (from the turn's
+        // own state alone, as no thought is open) around the one call, `<｜tool▁call▁begin｜>function
         // <｜tool▁sep｜>`, the tool's name and the fence the template opens, the arguments the
         // tool's schema accepts, and the fence's close with `<｜tool▁call▁end｜>`; then the block's
         // close, and nothing after it for a named function.
@@ -585,11 +585,8 @@ mod tests {
             got,
             value!({"format": {
                 "type": "triggered_tags",
-                "triggers": ["<｜tool▁calls▁begin｜>", "</think>"],
-                "tags": [
-                    tag("<｜tool▁calls▁begin｜>"),
-                    tag("</think><｜tool▁calls▁begin｜>"),
-                ],
+                "triggers": ["<｜tool▁calls▁begin｜>"],
+                "tags": [tag("<｜tool▁calls▁begin｜>")],
                 "at_least_one": true,
                 "stop_after_first": true,
             }})
@@ -610,13 +607,7 @@ mod tests {
             )
             .expect("a tag")
             .payload();
-        // The thought's close may stand once, before the first block; a later block opens by
-        // the block's opener alone.
-        assert_eq!(
-            more["format"]["elements"][0],
-            value!({"type": "optional", "content": {"type": "const_string", "value": "</think>"}})
-        );
-        let more = &more["format"]["elements"][1];
+        let more = &more["format"];
         assert_eq!(more["type"], "tags_with_separator");
         assert_eq!(more["separator"], "");
         assert_eq!(more["tags"][0]["begin"], "<｜tool▁calls▁begin｜>");

@@ -608,7 +608,10 @@ impl RankCredit {
         self.counts_behind(&held)
     }
 
-    #[cfg(feature = "in-process")]
+    /// [`Self::counts_through`] `rel`, how many of its tokens an estimate of `cap` tokens that
+    /// arrived at `hi` holds too, and where it can hold any, the sends of no stated size. Where no
+    /// held send is as old as `hi`, the counts are read with no lock and the rest is 0; else the
+    /// three are one state of the row, read under every lane's lock.
     #[cold]
     #[inline(never)]
     pub(crate) fn counts_reconciling_single(
@@ -617,13 +620,10 @@ impl RankCredit {
         hi: u64,
         cap: u64,
         counts_early: bool,
-    ) -> (DispatchCounts, u64) {
-        if self.reaches(rel) {
-            self.release_through(rel);
-        }
-        let held = self.held_word();
-        if held.0 == 0 {
-            return (DispatchCounts::default(), 0);
+    ) -> (DispatchCounts, u64, u16) {
+        let counts = self.counts_through(rel);
+        if self.release_from.load(Ordering::Acquire) > hi {
+            return (counts, 0, 0);
         }
         let mut held_lanes = self.lock_lanes();
         if self.release_from.load(Ordering::Acquire) <= rel {
@@ -631,8 +631,9 @@ impl RankCredit {
             self.release_held(&mut held_lanes, rel);
         }
         let counts = self.counts_behind(&self.held_word());
+        let unsized_sends = self.unsized_held.load(Ordering::Relaxed);
         if counts.tokens == 0 {
-            return (counts, 0);
+            return (counts, 0, unsized_sends);
         }
         let holds = |at_micros: u64, early: bool| at_micros <= hi && (counts_early || !early);
         let (mut eligible, mut all_folds_eligible) = (0u64, true);
@@ -652,7 +653,7 @@ impl RankCredit {
         let mut sends = held_lanes.iter().flat_map(|lane| &lane.0);
         let all_lanes_eligible = sends.all(|&(at, size)| holds(at, size.is_early()));
         if all_folds_eligible && all_lanes_eligible {
-            return (counts, counts.tokens.min(cap));
+            return (counts, counts.tokens.min(cap), unsized_sends);
         }
         if eligible < cap {
             'lanes: for lane in &held_lanes {
@@ -669,7 +670,8 @@ impl RankCredit {
                 }
             }
         }
-        (counts, eligible.min(cap).min(counts.tokens))
+        let shared = eligible.min(cap).min(counts.tokens);
+        (counts, shared, unsized_sends)
     }
 
     #[inline(always)]

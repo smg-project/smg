@@ -54,9 +54,14 @@ const PART: Part = Part {
 
 impl Turned {
     #[cfg(feature = "controller")]
+    pub(crate) fn current_wake(&self) -> Arc<Notify> {
+        self.wake()
+    }
+
+    #[cfg(feature = "controller")]
     pub(crate) fn tell(&self, id: u64) {
         self.list((Instant::now(), Reverse(0), id));
-        self.wake.notify_one();
+        self.wake().notify_one();
     }
 
     pub(crate) fn take(&self) -> Vec<u64> {
@@ -67,13 +72,13 @@ impl Turned {
     pub(crate) fn tell_named(&self, lease: u64) -> bool {
         let took = self.name(lease);
         if took {
-            self.wake.notify_one();
+            self.wake().notify_one();
         }
         took
     }
 
     #[cfg(feature = "controller")]
-    pub(crate) fn lock_named(&self) -> MutexGuard<'_, Vec<u64>> {
+    pub(crate) fn lock_named(&self) -> MutexGuard<'_, VecDeque<u64>> {
         self.named.lock()
     }
 }
@@ -207,6 +212,8 @@ struct Pool {
     number: u64,
     ended: RefCell<Vec<(i32, TicketEnd, Duration)>>,
     seekers: RefCell<Vec<i32>>,
+    /// Of each seeker, whether its look said that it is starved.
+    aged: RefCell<Vec<bool>>,
     turns: RefCell<Vec<i32>>,
     carried: RefCell<Vec<Carried>>,
     sought: Cell<(bool, bool)>,
@@ -218,6 +225,7 @@ impl Pool {
     fn with_room(free: u32) -> Self {
         Self {
             seekers: RefCell::default(),
+            aged: RefCell::default(),
             turns: RefCell::default(),
             carried: RefCell::default(),
             sought: Cell::new((true, true)),
@@ -353,11 +361,12 @@ impl Room for Pool {
         self.ended.borrow_mut().push((band, end, waited));
     }
 
-    fn put_out_checked(&self, _: Part, _: u8, band: i32, _: bool) -> PutOut {
+    fn put_out_checked(&self, _: Part, _: u8, (band, aged): (i32, bool), _: bool) -> PutOut {
         if self.unbooking.get() {
             return PutOut::Deferred;
         }
         self.seekers.borrow_mut().push(band);
+        self.aged.borrow_mut().push(aged);
         PutOut::None
     }
 

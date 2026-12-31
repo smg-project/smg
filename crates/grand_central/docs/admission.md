@@ -498,6 +498,7 @@ Under `first-fit` and `best-fit`, a ticket also passes over a worker that a sepa
 
 - **A worker that a pool takes later comes without those sends.**
   A pool takes a worker at the next request of its admission that this engine decides.
+  Where the host hands its lists, it takes one at the next check at the latest.
   That follows a host's start, a push that turns a load limit on or widens a pool, a relabel, or a registration.
 
 - **The load limit reads that worker low by each such send.**
@@ -590,7 +591,8 @@ Moved to [`admission-spec.md`](admission-spec.md#sends-across-a-push).
 
 - **The rule of a turn.**
   Each pool that counts sends reserves one place for the ticket until placement.
-  Only limits that count sends decide how many workers have room for a turn.
+  Limits that count sends decide how many workers have room for a turn.
+  For a `first-fit` or `best-fit` ticket that has not starved, a worker that a separate limit with a `request.` metric refuses does not count either.
 
 - A turn puts nothing on a worker and names no worker.
 
@@ -706,7 +708,8 @@ The periodic check also runs once a second, and every 100 ms while a request wai
 So a held request gets its turn at most about 100 ms after a worker recovers, whatever the cause.
 A worker that is lost while a request waits is counted out within 100 ms too.
 The early check reads the workers of the lists that stand.
-Behind a pushed spec or a dropped list it knows no worker, and adds no turn until a request has asked the next list.
+Where the host hands its lists (`ModelLists::pools_of`), it first joins the host's next ones, so behind a pushed spec or a dropped list it reads their workers.
+Where the host hands none, behind a pushed spec or a dropped list it knows no worker, and adds no turn until a request has asked the next list.
 `InProcess::run` and `Gateways::run` make this early check.
 A host that calls `DecisionEngine::sweep` on its own timer gets none: its timer's period is its bound.
 
@@ -803,7 +806,13 @@ This section is a host's own process.
 
 - **Between two worker lists.**
   A host may drop a pool's list before a request asks the next.
-  The pool then counts no worker.
+  A host that hands its lists (`ModelLists::pools_of`) has the engine take the next one itself: once a second, and while a request waits every 100 ms and at a join or a leave.
+  It takes those of each phase that a binding of the model places, but no list that counts no worker, and no pair with such a side.
+  A single-router SMG gateway in regular HTTP, gRPC or ZMQ mode hands a canonical model's regular single list when the model has no provider worker.
+  Pairs, encoders, multi-router (IGW) gateways and controllers hand none yet.
+  IGW mode is turned on by `--enable-igw`, or at start for discovery or `--grand-central-address` outside provider backends and native SGLang EPD; it always mounts the HTTP pair router.
+
+- **Between two lists of a host that hands none**, the pool counts no worker.
   One ticket's turn comes with no worker counted, each time that the engine looks and finds no list there.
   Only the check once a second looks for that: neither the early check nor another model's new list adds such a turn.
   Such a turn books no capacity, so its request can go over the load limit.
@@ -817,11 +826,12 @@ This section is a host's own process.
   One that waits on a ticket is shed so at its turn: its pair's load limits give that turn, or its longest wait ends it.
 
 - **A load limit of the `single`, `prefill` or `decode` role says nothing between two worker lists.**
-  It writes no warning and shows no row of its gauges until a request brings the next list.
+  It writes no warning and shows no row of its gauges until the next list comes: from the host, or with a request.
 
 - **Across a pushed spec.**
   A ticket that keeps its place stands on the later spec's load limits.
-  Those count no worker until a request asks a list of the model.
+  Where the host hands its lists, the next check takes them, and every ticket waits on.
+  Else those count no worker until a request asks a list of the model.
   One ticket's turn at a time comes so: its request has the list asked, and the others wait.
   The check once a second gives it, even where no worker is ready.
   That request is not held again, so it is refused if no worker is ready when it asks.
@@ -1015,6 +1025,12 @@ Decision 57 gave the block these three parts.
 
 - A request whose ticket took its turn starved is never put out.
   It has waited its queue's threshold, and ageing gave it that turn.
+
+- **A starved ticket** that stands first in its order may put a request out too.
+  It looks as it takes its turn: at each worker's whole ceiling, whatever its queue's `limit_percent`, and with no test of its size.
+  So where a worker has capacity under its whole ceiling, it puts nobody out.
+  Where a load limit reads `request.` metrics, `first-fit` and `best-fit` keep the size test for that look.
+  While another starved ticket waits behind it, the first ticket puts nobody out: that one would take the room.
 
 - **The choice** is a request that has sent nothing, then the lowest queue's, then the one placed last, among 32 looked at.
   Inside a queue the number of a request's band plays no part.
@@ -1497,7 +1513,7 @@ A send leaves the controller's load limits where its lease ends, as at its gatew
 | A turn | A `Session` frame from a controller lists the tickets whose turn has come. A session that starts is told each turn that stands. The library's link reads it. | Used as it is. |
 | The ticket on an ask | `DecideRequest.ticket` carries it. The library's call under a controller states it, and a controller reads it. | Used as it is. The ask is that ticket's request, decided again. |
 | A host's word that it holds requests | `DecideRequest.holds_requests` carries it. A host that holds requests says so at each ask. | Used as it is. A controller issues a ticket to an ask that says so, and to no other. |
-| A protocol number | 2 and 3. A controller speaks its own and the one before it. | Used as it is. A controller issues no ticket over a session of 2. Over 3 each ask says whether its host holds. |
+| A protocol number | 3 and 4. A controller speaks its own and the one before it. | Used as it is. Over both versions each ask says whether its host holds. |
 
 - The cap's shed crosses the wire by its name.
   The client's door keeps `admission` among the names it reads, as it keeps `binding`.

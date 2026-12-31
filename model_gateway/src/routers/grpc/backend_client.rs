@@ -22,22 +22,20 @@ use openai_protocol::{
 use smg_grpc_client::{
     common_proto, connect_channel_with_timeout,
     engine_labels::{ModelInfo, ServerInfo},
-    sglang_encoder_proto as sglang_encoder, sglang_proto,
+    is_transport_failure, sglang_encoder_proto as sglang_encoder, sglang_proto,
     tokenizer_bundle::StreamBundle,
     tokenspeed_encoder::{tokenspeed_encoder_proto as tokenspeed_encoder, TokenSpeedEncoderClient},
     tokenspeed_proto, vllm_proto, OutputConstraint, SglangGenerateRequestOptions,
     SglangSchedulerClient, TokenSpeedSchedulerClient, VllmEngineClient,
 };
 use smg_worker::{
-    connection::{
-        engine::{
-            AdminAnswer, ConnectorDefault, EngineConnection, EngineConnector, FailedConnects,
-            HealthAnswer, LoadRecordStream, LoadSource, ZmqLink,
-        },
-        http_client::STALE_POOL_TLS_POLICY,
+    connection::engine::{
+        AdminAnswer, ConnectorDefault, EngineConnectError, EngineConnection, EngineConnector,
+        HealthAnswer, LoadRecordStream, LoadSource, ZmqLink,
     },
+    health::liveness,
     identity::{
-        basic::{ConnectionModeExt, RuntimeType, Worker, WorkerTypeExt},
+        basic::{ConnectionMode, ConnectionModeExt, RuntimeType, Worker, WorkerTypeExt},
         builder,
         endpoint::Endpoint,
         error::{WorkerError, WorkerResult},
@@ -543,7 +541,7 @@ impl EngineConnector for BackendConnector {
         &self,
         base_url: &str,
         runtime: RuntimeType,
-    ) -> Result<Arc<dyn EngineConnection>, String> {
+    ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
         self.connect_grpc_with(base_url, runtime, &EngineDial::default())
             .await
     }
@@ -553,7 +551,7 @@ impl EngineConnector for BackendConnector {
         base_url: &str,
         runtime: RuntimeType,
         dial: &EngineDial,
-    ) -> Result<Arc<dyn EngineConnection>, String> {
+    ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
         let client = connect_stock_grpc(base_url, runtime, dial).await?;
         Ok(Arc::new(client))
     }
@@ -615,10 +613,10 @@ async fn connect_stock_grpc(
     base_url: &str,
     runtime: RuntimeType,
     dial: &EngineDial,
-) -> Result<BackendClient, String> {
+) -> Result<BackendClient, EngineConnectError> {
     match GrpcClient::connect_with(base_url, &runtime.to_string(), dial).await {
         Ok(client) => Ok(BackendClient::Grpc(client)),
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(EngineConnectError::from_boxed(e)),
     }
 }
 
@@ -640,6 +638,34 @@ pub struct Fronted {
     back: Back,
 }
 
+/// The back's failed connects: a count that moved by a caller's turn hands it the failure ahead
+/// of it (reason and whether the transport was lost), with no dial of its own.
+#[derive(Default)]
+struct BackFailed(parking_lot::Mutex<(u64, bool, String)>);
+
+impl BackFailed {
+    fn count(&self) -> u64 {
+        self.0.lock().0
+    }
+
+    fn since(&self, count: u64) -> Option<BackError> {
+        let failed = self.0.lock();
+        (failed.0 != count).then(|| BackError::Failed(failed.1, failed.2.clone()))
+    }
+
+    fn record(&self, transport: bool, reason: String) -> BackError {
+        let mut failed = self.0.lock();
+        *failed = (failed.0 + 1, transport, reason.clone());
+        BackError::Failed(transport, reason)
+    }
+}
+
+enum BackError {
+    NotDialed(String),
+    /// `(transport, reason)`: `true` when the dial or transport was lost, `false` for non-transport no-answer.
+    Failed(bool, String),
+}
+
 /// The gateway's client behind a front.
 enum Back {
     Handed(Arc<BackendClient>),
@@ -648,7 +674,7 @@ enum Back {
         runtime: RuntimeType,
         dial: EngineDial,
         client: OnceCell<Option<Arc<BackendClient>>>,
-        failed: FailedConnects,
+        failed: BackFailed,
     },
 }
 
@@ -677,7 +703,7 @@ impl Fronted {
             runtime,
             dial: dial.clone(),
             client: OnceCell::new(),
-            failed: FailedConnects::default(),
+            failed: BackFailed::default(),
         };
         Self { front, back }
     }
@@ -702,9 +728,8 @@ impl Fronted {
     /// kept too, as `None`, and is not dialed again: so is a runtime the
     /// client has no wire for, which is known ahead of any dial. A connect
     /// that fails, or an ask the channel itself ends, is the error, also of
-    /// the calls queued behind it ([`FailedConnects`]): nothing is kept, and
-    /// the next call tries again.
-    async fn make(&self) -> Result<Option<Arc<BackendClient>>, String> {
+    /// the calls queued behind it: nothing is kept, and the next call tries again.
+    async fn make(&self) -> Result<Option<Arc<BackendClient>>, BackError> {
         let Back::Made {
             base_url,
             runtime,
@@ -717,8 +742,11 @@ impl Fronted {
         };
         let failed_before = failed.count();
         let made = client.get_or_try_init(|| async {
-            if let Some(reason) = failed.since(failed_before) {
-                return Err(reason);
+            if let Some(Err(reason)) = dial.policy_guard().map(|guard| guard.check()) {
+                return Err(BackError::NotDialed(reason.to_string()));
+            }
+            if let Some(err) = failed.since(failed_before) {
+                return Err(err);
             }
             let url = Endpoint::redacted_str(base_url);
             if !GrpcClient::has_wire(*runtime) {
@@ -727,7 +755,12 @@ impl Fronted {
             }
             let stock = match connect_stock_grpc(base_url, *runtime, dial).await {
                 Ok(stock) => stock,
-                Err(reason) => return Err(failed.record(reason)),
+                Err(EngineConnectError::NotDialed(reason)) => {
+                    return Err(BackError::NotDialed(reason));
+                }
+                Err(EngineConnectError::Failed(reason)) => {
+                    return Err(failed.record(true, reason));
+                }
             };
             match asked(stock.health_check()).await {
                 Asked::Speaks => {
@@ -738,7 +771,8 @@ impl Fronted {
                     tracing::warn!(worker_url = %url, %runtime, "The engine behind a host's connection does not speak the gateway's wire");
                     Ok(None)
                 }
-                Asked::Lost(reason) => Err(failed.record(reason)),
+                Asked::PolicyRefused(reason) => Err(BackError::NotDialed(reason.to_string())),
+                Asked::Lost { reason, transport } => Err(failed.record(transport, reason)),
             }
         });
         made.await.cloned()
@@ -757,16 +791,23 @@ const ASK_BOUND: Duration = Duration::from_secs(CLASSIFY_PROBE_TIMEOUT_SECS);
 enum Asked {
     Speaks,
     NoWire,
-    Lost(String),
+    PolicyRefused(&'static str),
+    Lost { reason: String, transport: bool },
 }
 
 /// A server answers `Unimplemented` at once, from its router; a health call can be a deep probe, so
 /// an ask still pending at the bound reads as an engine that speaks the wire.
 async fn asked<T>(ask: impl Future<Output = Result<T, tonic::Status>>) -> Asked {
     match tokio::time::timeout(ASK_BOUND, ask).await {
+        Ok(Err(status)) if let Some(r) = smg_grpc_client::channel::policy_refusal(&status) => {
+            Asked::PolicyRefused(r)
+        }
         Ok(Err(status)) if status.is_no_answer() => {
             let reason = status.client_message();
-            Asked::Lost(format!("the engine's health call got no answer: {reason}"))
+            Asked::Lost {
+                reason: format!("the engine's health call got no answer: {reason}"),
+                transport: status.connection_failure().is_some(),
+            }
         }
         Ok(Err(status)) if status.code() == tonic::Code::Unimplemented => Asked::NoWire,
         Ok(_) | Err(_) => Asked::Speaks,
@@ -885,7 +926,7 @@ impl EngineConnector for Fronting {
         &self,
         base_url: &str,
         runtime: RuntimeType,
-    ) -> Result<Arc<dyn EngineConnection>, String> {
+    ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
         let made = self.0.connect_grpc(base_url, runtime).await?;
         Ok(fronted(made, base_url, runtime, &EngineDial::default()))
     }
@@ -895,7 +936,7 @@ impl EngineConnector for Fronting {
         base_url: &str,
         runtime: RuntimeType,
         dial: &EngineDial,
-    ) -> Result<Arc<dyn EngineConnection>, String> {
+    ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
         let made = self.0.connect_grpc_with(base_url, runtime, dial).await?;
         Ok(fronted(made, base_url, runtime, dial))
     }
@@ -952,17 +993,22 @@ const NOT_THE_GATEWAYS_REASON: &str = "its engine connection is not the gateway'
 
 #[cold]
 fn not_the_gateways(worker: &dyn Worker) -> WorkerError {
-    WorkerError::ConnectionFailed {
-        url: worker.url().to_string(),
-        reason: NOT_THE_GATEWAYS_REASON.to_string(),
-    }
+    WorkerError::refused_connect(worker.url(), NOT_THE_GATEWAYS_REASON)
 }
 
 async fn made(worker: &dyn Worker, fronted: &Fronted) -> WorkerResult<Arc<BackendClient>> {
     match Box::pin(fronted.make()).await {
         Ok(Some(client)) => Ok(client),
         Ok(None) => Err(not_the_gateways(worker)),
-        Err(reason) => Err(WorkerError::ConnectionFailed {
+        Err(BackError::NotDialed(reason)) => Err(WorkerError::refused_connect(
+            worker.url(),
+            format!("the gateway's client behind the host's connection: {reason}"),
+        )),
+        Err(BackError::Failed(true, reason)) => Err(WorkerError::NetworkError {
+            url: worker.url().to_string(),
+            error: format!("the gateway's client behind the host's connection: {reason}"),
+        }),
+        Err(BackError::Failed(false, reason)) => Err(WorkerError::ConnectionFailed {
             url: worker.url().to_string(),
             reason: format!("the gateway's client behind the host's connection: {reason}"),
         }),
@@ -1068,10 +1114,16 @@ pub(crate) enum EncodeDispatchFailure {
     Status(Box<tonic::Status>),
     /// The gateway's own words.
     Transport(String),
+    LocalRefusal(String),
+    Refused {
+        encoder: String,
+        reason: String,
+    },
     /// A transport failure whose `message` may quote the encoder; `logged` does not.
     Quoting {
         message: String,
         logged: String,
+        lost: Option<&'static str>,
     },
 }
 
@@ -1082,10 +1134,47 @@ impl From<String> for EncodeDispatchFailure {
 }
 
 impl EncodeDispatchFailure {
+    /// Only a prepared part can identify the encoder to exclude on a fresh attempt.
+    pub(crate) fn on_encoder(self, worker: &dyn Worker) -> Self {
+        let refused = match &self {
+            Self::Transport(_) => true,
+            Self::Status(status) => {
+                status.breaker_status().is_some()
+                    && (is_transport_failure(status)
+                        || matches!(
+                            status.code(),
+                            tonic::Code::Unavailable
+                                | tonic::Code::ResourceExhausted
+                                | tonic::Code::Cancelled
+                        ))
+            }
+            Self::Quoting { .. } | Self::LocalRefusal(_) | Self::Refused { .. } => false,
+        };
+        if refused {
+            Self::Refused {
+                encoder: worker.base_url().to_owned(),
+                reason: self.logged(),
+            }
+        } else {
+            self
+        }
+    }
+
     fn call(failed: &str, words: &str, status: &tonic::Status) -> Self {
         Self::Quoting {
             message: format!("{failed}: {words}"),
             logged: format!("{failed}: {}", LogStatus(status)),
+            lost: status.connection_failure(),
+        }
+    }
+
+    pub(crate) fn cool_down_if_disconnected(&self, worker: &Arc<dyn Worker>) {
+        if let Some(cause) = match self {
+            Self::Status(status) => status.connection_failure(),
+            Self::Quoting { lost, .. } => *lost,
+            Self::Transport(_) | Self::LocalRefusal(_) | Self::Refused { .. } => None,
+        } {
+            liveness::on_request_transport_failure(worker, cause);
         }
     }
 
@@ -1093,7 +1182,8 @@ impl EncodeDispatchFailure {
     pub(crate) fn logged(&self) -> String {
         match self {
             Self::Status(status) => LogStatus(status).to_string(),
-            Self::Transport(message) => message.clone(),
+            Self::Transport(message) | Self::LocalRefusal(message) => message.clone(),
+            Self::Refused { reason, .. } => reason.clone(),
             Self::Quoting { logged, .. } => logged.clone(),
         }
     }
@@ -1103,7 +1193,10 @@ impl std::fmt::Display for EncodeDispatchFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Status(status) => std::fmt::Display::fmt(status, f),
-            Self::Transport(message) | Self::Quoting { message, .. } => f.write_str(message),
+            Self::Transport(message)
+            | Self::LocalRefusal(message)
+            | Self::Quoting { message, .. } => f.write_str(message),
+            Self::Refused { reason, .. } => f.write_str(reason),
         }
     }
 }
@@ -1129,21 +1222,22 @@ pub(crate) fn record_sglang_encode_outcome(
             );
         }
         Err(EncodeDispatchFailure::Transport(_) | EncodeDispatchFailure::Quoting { .. }) => {
-            charges.record_outcome(worker, StatusCode::BAD_GATEWAY.as_u16());
+            charges.record_failure(worker);
             Metrics::record_worker_error(
                 worker.worker_type().as_metric_label(),
                 worker.connection_mode().as_metric_label(),
                 metrics_labels::ERROR_BACKEND,
             );
         }
+        Err(EncodeDispatchFailure::LocalRefusal(_) | EncodeDispatchFailure::Refused { .. }) => {}
     }
 }
 
 /// Dispatch one SGLang `Encode` RPC to `worker` and record its circuit-breaker outcome (through
 /// `charges`) and worker error metric once the call resolves.
 ///
-/// Local TLS policy refusals (`STALE_POOL_TLS_POLICY`) and backend-type mismatches do not charge
-/// the worker's breaker or error counter; a dropped future leaves the worker uncharged as well.
+/// Only failed gRPC connects ([`WorkerError::NetworkError`] / [`WorkerError::ConnectionFailed`])
+/// charge the breaker or error counter; refusals, non-gRPC workers, wrong backends, and drops do not.
 pub(crate) async fn send_sglang_encode_rpc(
     worker: &dyn Worker,
     request: sglang_encoder::EncodeRequest,
@@ -1154,27 +1248,26 @@ pub(crate) async fn send_sglang_encode_rpc(
     let backend = match get_backend_client(worker).await {
         Ok(Some(backend)) => backend,
         Ok(None) => {
-            let outcome = Err(EncodeDispatchFailure::Transport(
+            return Err(EncodeDispatchFailure::LocalRefusal(
                 "encoder connection unavailable".to_string(),
             ));
-            record_sglang_encode_outcome(worker, &outcome, charges);
-            return outcome;
         }
         Err(err) => {
-            let is_local_refusal = matches!(
-                &err,
-                WorkerError::ConnectionFailed { reason, .. }
-                    if reason == STALE_POOL_TLS_POLICY || reason == NOT_THE_GATEWAYS_REASON
-            );
-            let outcome = Err(EncodeDispatchFailure::Transport(err.to_string()));
-            if !is_local_refusal {
-                record_sglang_encode_outcome(worker, &outcome, charges);
+            if *worker.connection_mode() != ConnectionMode::Grpc
+                || !matches!(
+                    err,
+                    WorkerError::ConnectionFailed { .. } | WorkerError::NetworkError { .. }
+                )
+            {
+                return Err(EncodeDispatchFailure::LocalRefusal(err.to_string()));
             }
+            let outcome = Err(EncodeDispatchFailure::Transport(err.to_string()));
+            record_sglang_encode_outcome(worker, &outcome, charges);
             return outcome;
         }
     };
     let BackendClient::Grpc(GrpcClient::Sglang(client)) = backend.as_ref() else {
-        return Err(EncodeDispatchFailure::Transport(
+        return Err(EncodeDispatchFailure::LocalRefusal(
             "encoder requires SGLang gRPC".into(),
         ));
     };
@@ -1376,9 +1469,16 @@ pub(crate) mod tests {
         stamp_media_code, WorkerMediaFault,
     };
     use smg_worker::{
-        health::circuit_breaker::{CircuitBreakerConfig, CircuitState},
-        identity::basic::{ConnectionMode, WorkerType},
+        health::{
+            circuit_breaker::{CircuitBreakerConfig, CircuitState},
+            resilience::ResolvedResilience,
+        },
+        identity::{
+            basic::{WorkerMetadata, WorkerType},
+            error::WorkerResult,
+        },
         test_support::{no_health_check, NoEngine, RefusedAddress},
+        worker::WorkerStatus,
     };
     use tokio::sync::oneshot;
 
@@ -1662,7 +1762,7 @@ pub(crate) mod tests {
             &self,
             base_url: &str,
             runtime: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
             Hosts.connect_grpc(base_url, runtime).await
         }
 
@@ -1671,7 +1771,7 @@ pub(crate) mod tests {
             base_url: &str,
             runtime: RuntimeType,
             dial: &EngineDial,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
             let key = dial.api_key().map(str::to_owned);
             self.0.lock().expect("the keys").push(key);
             Hosts.connect_grpc(base_url, runtime).await
@@ -1716,7 +1816,7 @@ pub(crate) mod tests {
             &self,
             _: &str,
             _: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
             Ok(Arc::new(NoEngine))
         }
 
@@ -1850,6 +1950,360 @@ pub(crate) mod tests {
         }
     }
 
+    pub(crate) fn connectorless_grpc_worker(
+        url: &str,
+        model: &str,
+        cb: CircuitBreakerConfig,
+        hc: openai_protocol::worker::HealthCheckConfig,
+    ) -> Arc<dyn Worker> {
+        use openai_protocol::model_card::ModelCard;
+        Arc::new(
+            <builder::BasicWorkerBuilder>::new(url)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .model(ModelCard::new(model))
+                .circuit_breaker_config(cb)
+                .health_config(hc)
+                .build(),
+        )
+    }
+
+    #[tokio::test]
+    async fn only_a_connect_that_was_never_dialed_is_a_refused_one() {
+        use smg_worker::test_support::without_runtime_state;
+
+        let closed = RefusedAddress::reserve();
+        let plain = format!("grpc://127.0.0.1:{}", closed.port());
+        let tls = plain.replacen("grpc://", "grpcs://", 1);
+        let stock = |url: &str, runtime| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(runtime)
+                    .health_config(no_health_check())
+                    .build(),
+            )
+        };
+        let speed = RuntimeType::TokenSpeed;
+        let bare: Arc<dyn Worker> = Arc::new(
+            <builder::BasicWorkerBuilder>::new(&plain)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(speed)
+                .build(),
+        );
+        let tls_front: Arc<dyn Worker> =
+            Arc::new(hosted_by(Arc::new(Sourced(Arc::new(NoLoads))), &tls, speed));
+        let cases: [(&str, Arc<dyn Worker>, bool); 9] = [
+            ("a dead engine", stock(&plain, speed), false),
+            (
+                "dead engine behind a front",
+                Arc::new(hosted(&plain, speed)),
+                false,
+            ),
+            (
+                "dead engine through UnobservableWorker",
+                without_runtime_state(stock(&plain, speed)),
+                false,
+            ),
+            ("no TLS settings", stock(&tls, speed), true),
+            ("no TLS behind a front", Arc::new(hosted(&tls, speed)), true),
+            (
+                "no TLS on back behind TLS-capable front",
+                Arc::clone(&tls_front),
+                true,
+            ),
+            ("schemeless origin", stock("worker:8080", speed), true),
+            ("no wire", stock(&plain, RuntimeType::Generic), true),
+            ("no connector", bare, true),
+        ];
+        for (case, worker, refused) in cases {
+            for ask in 1..=2 {
+                let error = get_backend_client(worker.as_ref())
+                    .await
+                    .err()
+                    .expect("nothing listens");
+                let (expected, prefix) = if refused {
+                    (
+                        matches!(error, WorkerError::ConnectRefused { .. }),
+                        "Connection failed for worker",
+                    )
+                } else {
+                    (
+                        matches!(error, WorkerError::NetworkError { .. }),
+                        "Network error for worker",
+                    )
+                };
+                assert!(expected, "{case}, ask {ask}: {error:?}");
+                let text = error.to_string();
+                let shown = format!("{prefix} {}: ", worker.url());
+                assert!(text.starts_with(&shown), "{case}: {text}");
+            }
+        }
+        // A pre-dial refusal on a fronted back must preserve its real cause and not poison the
+        // cached cell as `NotTheGateways`.
+        let again = get_backend_client(tls_front.as_ref())
+            .await
+            .err()
+            .expect("missing TLS");
+        assert!(
+            matches!(&again, WorkerError::ConnectRefused { reason, .. } if reason.contains("TLS config required")),
+            "{again:?}"
+        );
+        assert!(
+            matches!(backend_client_if_initialized(tls_front.as_ref()), Ok(None)),
+            "a local refusal must leave the back uninitialized, not NotTheGateways"
+        );
+    }
+
+    #[derive(Debug)]
+    pub(crate) struct FixedConnectErrorWorker {
+        pub(crate) inner: Arc<dyn Worker>,
+        pub(crate) make_err: fn(&str) -> WorkerError,
+    }
+
+    #[async_trait]
+    impl Worker for FixedConnectErrorWorker {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn url(&self) -> &str {
+            self.inner.url()
+        }
+        fn api_key(&self) -> Option<&String> {
+            self.inner.api_key()
+        }
+        fn worker_type(&self) -> &WorkerType {
+            self.inner.worker_type()
+        }
+        fn connection_mode(&self) -> &ConnectionMode {
+            self.inner.connection_mode()
+        }
+        fn status(&self) -> WorkerStatus {
+            self.inner.status()
+        }
+        fn set_status(&self, status: WorkerStatus) {
+            self.inner.set_status(status);
+        }
+        fn load(&self) -> usize {
+            self.inner.load()
+        }
+        fn increment_load(&self) {
+            self.inner.increment_load();
+        }
+        fn decrement_load(&self) {
+            self.inner.decrement_load();
+        }
+        fn routing_key_load(&self) -> usize {
+            self.inner.routing_key_load()
+        }
+        fn routing_key_inflight(&self, routing_key: &str) -> usize {
+            self.inner.routing_key_inflight(routing_key)
+        }
+        fn increment_routing_key_load(&self, routing_key: &str) {
+            self.inner.increment_routing_key_load(routing_key);
+        }
+        fn decrement_routing_key_load(&self, routing_key: &str) {
+            self.inner.decrement_routing_key_load(routing_key);
+        }
+        fn processed_requests(&self) -> usize {
+            self.inner.processed_requests()
+        }
+        fn increment_processed(&self) {
+            self.inner.increment_processed();
+        }
+        fn metadata(&self) -> &WorkerMetadata {
+            self.inner.metadata()
+        }
+        fn circuit_breaker_state(&self) -> CircuitState {
+            self.inner.circuit_breaker_state()
+        }
+        fn circuit_breaker_can_execute(&self) -> bool {
+            self.inner.circuit_breaker_can_execute()
+        }
+        fn record_circuit_breaker_outcome(&self, success: bool) {
+            self.inner.record_circuit_breaker_outcome(success);
+        }
+        fn resilience(&self) -> &ResolvedResilience {
+            self.inner.resilience()
+        }
+        fn http_client(&self) -> Arc<reqwest::Client> {
+            self.inner.http_client()
+        }
+        fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+            self.inner.http_client_handle_if_initialized()
+        }
+        async fn check_health_async(&self) -> WorkerResult<()> {
+            self.inner.check_health_async().await
+        }
+        async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+            Err((self.make_err)(self.inner.url()))
+        }
+    }
+
+    #[test]
+    fn an_encoder_is_charged_for_a_failed_connect_and_not_for_a_refused_one() {
+        use smg_worker::test_support::without_runtime_state;
+
+        #[derive(Clone, Copy)]
+        enum Kind {
+            Plain,
+            Wrapped,
+            NoTls,
+            Retryable(&'static [u16]),
+            Cap503,
+            Http,
+            ZmqNoConnector,
+            ZmqPending,
+            Custom(fn(&str) -> WorkerError),
+        }
+
+        let cases: [(&str, Kind, Option<u64>, CircuitState); 12] = [
+            ("plain", Kind::Plain, Some(2), CircuitState::Open),
+            ("wrapped", Kind::Wrapped, Some(2), CircuitState::Open),
+            ("no-tls", Kind::NoTls, None, CircuitState::Closed),
+            (
+                "retryable-503",
+                Kind::Retryable(&[503]),
+                Some(2),
+                CircuitState::Open,
+            ),
+            (
+                "retryable-502",
+                Kind::Retryable(&[502]),
+                Some(2),
+                CircuitState::Open,
+            ),
+            (
+                "retryable-empty",
+                Kind::Retryable(&[]),
+                Some(2),
+                CircuitState::Open,
+            ),
+            ("cap-503", Kind::Cap503, Some(2), CircuitState::Open),
+            ("http", Kind::Http, None, CircuitState::Closed),
+            (
+                "zmq-no-connector",
+                Kind::ZmqNoConnector,
+                None,
+                CircuitState::Closed,
+            ),
+            ("zmq-pending", Kind::ZmqPending, None, CircuitState::Closed),
+            (
+                "operation-failed",
+                Kind::Custom(|url| WorkerError::OperationFailed {
+                    url: url.to_string(),
+                    operation: "Connection".to_string(),
+                    reason: "not a dial failure".to_string(),
+                }),
+                None,
+                CircuitState::Closed,
+            ),
+            (
+                "invalid-config",
+                Kind::Custom(|_| WorkerError::InvalidConfiguration {
+                    message: "bad encoder setup".to_string(),
+                }),
+                None,
+                CircuitState::Closed,
+            ),
+        ];
+
+        for (label, kind, errors, breaker) in cases {
+            let rendered = with_encode_metrics_rt(|_| async move {
+                let closed = RefusedAddress::reserve();
+                let mut resilience = ResolvedResilience::default();
+                match kind {
+                    Kind::Retryable(codes) => {
+                        resilience.retryable_status_codes = codes.iter().copied().collect();
+                    }
+                    Kind::Cap503 => {
+                        resilience.capacity_status_codes = [503].into_iter().collect();
+                    }
+                    Kind::Plain
+                    | Kind::Wrapped
+                    | Kind::NoTls
+                    | Kind::Http
+                    | Kind::ZmqNoConnector
+                    | Kind::ZmqPending
+                    | Kind::Custom(_) => {}
+                }
+                let inner: Arc<dyn Worker> = if matches!(kind, Kind::ZmqNoConnector) {
+                    Arc::new(
+                        <builder::BasicWorkerBuilder>::new(format!(
+                            "tcp://127.0.0.1:{}",
+                            closed.port()
+                        ))
+                        .worker_type(WorkerType::Encode)
+                        .connection_mode(ConnectionMode::Zmq)
+                        .runtime_type(RuntimeType::Sglang)
+                        .resilience(resilience)
+                        .circuit_breaker_config(encode_cb(2, Duration::from_secs(60)))
+                        .health_config(no_health_check())
+                        .build(),
+                    )
+                } else {
+                    let (mode, scheme) = match kind {
+                        Kind::Http => (ConnectionMode::Http, "http"),
+                        Kind::ZmqPending => (ConnectionMode::Zmq, "tcp"),
+                        Kind::NoTls => (ConnectionMode::Grpc, "grpcs"),
+                        _ => (ConnectionMode::Grpc, "grpc"),
+                    };
+                    let url = format!("{scheme}://127.0.0.1:{}", closed.port());
+                    Arc::new(
+                        BasicWorkerBuilder::new(url)
+                            .worker_type(WorkerType::Encode)
+                            .connection_mode(mode)
+                            .runtime_type(RuntimeType::Sglang)
+                            .resilience(resilience)
+                            .circuit_breaker_config(encode_cb(2, Duration::from_secs(60)))
+                            .health_config(no_health_check())
+                            .build(),
+                    )
+                };
+                let worker: Arc<dyn Worker> = match kind {
+                    Kind::Wrapped => without_runtime_state(Arc::clone(&inner)),
+                    Kind::Custom(make_err) => Arc::new(FixedConnectErrorWorker {
+                        inner: Arc::clone(&inner),
+                        make_err,
+                    }),
+                    Kind::Plain
+                    | Kind::NoTls
+                    | Kind::Retryable(_)
+                    | Kind::Cap503
+                    | Kind::Http
+                    | Kind::ZmqNoConnector
+                    | Kind::ZmqPending => Arc::clone(&inner),
+                };
+                let first = send_encode(worker.as_ref(), "first").await;
+                assert!(first.is_err(), "{label} #1");
+                if errors.is_none() {
+                    assert!(
+                        matches!(first, Err(EncodeDispatchFailure::LocalRefusal(_))),
+                        "{label} #1: {first:?}"
+                    );
+                }
+                assert_eq!(
+                    inner.circuit_breaker_state(),
+                    CircuitState::Closed,
+                    "{label} #1"
+                );
+                assert!(send_encode(worker.as_ref(), "second").await.is_err());
+                assert_eq!(inner.circuit_breaker_state(), breaker, "{label} #2");
+                assert_eq!(inner.stall_reason(), None, "{label}: no encode cooldown");
+                inner.abort_background_tasks();
+            });
+            if errors.is_none() {
+                assert!(
+                    !rendered.contains("smg_worker_errors_total{"),
+                    "{label}:\n{rendered}"
+                );
+            } else {
+                let counted = encode_error_count(&rendered, metrics_labels::ERROR_BACKEND);
+                assert_eq!(counted, errors, "{label}:\n{rendered}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_runtime_with_no_wire_behind_a_front_is_refused_by_name_with_no_dial() {
         let worker = hosted("grpc://127.0.0.1:1", RuntimeType::Generic);
@@ -1874,23 +2328,87 @@ pub(crate) mod tests {
         assert_eq!(answer(own).await, Asked::Speaks);
         let no_wire = tonic::Status::unimplemented("no such service");
         assert_eq!(answer(no_wire).await, Asked::NoWire);
+        use smg_worker::{
+            connection::http_client::STALE_POOL_TLS_POLICY, worker::GrpcPolicyRefusal,
+        };
+        let mut policy = tonic::Status::unavailable(STALE_POOL_TLS_POLICY);
+        policy.set_source(Arc::new(GrpcPolicyRefusal(STALE_POOL_TLS_POLICY)));
+        assert_eq!(
+            answer(policy).await,
+            Asked::PolicyRefused(STALE_POOL_TLS_POLICY)
+        );
+
+        use crate::routers::grpc::testing::{call_ended, PeerEnd};
 
         let Err(refused) = smg_grpc_client::connect_channel("grpc://127.0.0.1:1").await else {
             panic!("nothing listens on port 1");
         };
         let reset = h2::Error::from(h2::Reason::PROTOCOL_ERROR);
-        for no_answer in [
-            tonic::Status::from_error(Box::new(reset)),
-            tonic::Status::from_error(refused),
-            smg_grpc_client::keep_alive_timeout_status(),
-            tonic::Status::cancelled("operation was canceled"),
+        for (no_answer, expected_transport) in [
+            (tonic::Status::from_error(Box::new(reset)), false),
+            (call_ended(PeerEnd::Dies).await, true),
+            (call_ended(PeerEnd::ResetsTheStream).await, false),
+            (call_ended(PeerEnd::RefusesByGoaway).await, false),
+            (tonic::Status::from_error(refused), true),
+            (smg_grpc_client::keep_alive_timeout_status(), true),
+            (tonic::Status::cancelled("operation was canceled"), false),
         ] {
             let lost = answer(no_answer).await;
             assert!(
-                matches!(&lost, Asked::Lost(reason) if reason.contains("no answer")),
+                matches!(
+                    &lost,
+                    Asked::Lost { reason, transport }
+                        if reason.contains("no answer") && *transport == expected_transport
+                ),
                 "{lost:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_fronted_back_that_meets_a_stale_tls_policy_returns_a_refusal_without_charging() {
+        use std::collections::HashSet;
+
+        use smg_worker::{
+            connection::{
+                backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+                http_client::STALE_POOL_TLS_POLICY,
+            },
+            inference_pool::InferencePoolKey,
+        };
+
+        let closed = RefusedAddress::reserve();
+        let url = format!("grpc://127.0.0.1:{}", closed.port());
+        let pool_key = InferencePoolKey::new("ml", "fronted-pool").unwrap();
+        let tls_registry = Arc::new(PoolBackendTlsRegistry::new());
+        tls_registry.replace_snapshot(HashMap::new(), HashSet::from([pool_key.clone()]));
+        let guard = PoolTlsPolicyGuard::plaintext(Arc::clone(&tls_registry), pool_key);
+        let worker = BasicWorkerBuilder::new(&url)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .health_config(no_health_check())
+            .engine_connector(Fronting::around(Arc::new(Hosts)))
+            .http_client_policy_guard(guard)
+            .build();
+        let connection = worker.engine_connection().await.unwrap().unwrap();
+        let fronted = connection.downcast_arc::<Fronted>().expect("fronted");
+
+        // Revoke plaintext permission after the front is handed out, before `Fronted::make` runs:
+        // `made` must return `ConnectRefused` without dialing the closed address or caching `None`.
+        tls_registry.replace_snapshot(HashMap::new(), HashSet::new());
+        let err = made(&worker, &fronted)
+            .await
+            .err()
+            .expect("revoked plaintext policy must refuse the back");
+        assert!(
+            matches!(&err, WorkerError::ConnectRefused { reason, .. } if reason.contains(STALE_POOL_TLS_POLICY)),
+            "{err:?}"
+        );
+        assert!(fronted.standing().is_none());
+        let Back::Made { failed, .. } = &fronted.back else {
+            panic!("expected lazy back");
+        };
+        assert_eq!(failed.count(), 0);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1950,9 +2468,9 @@ pub(crate) mod tests {
             &self,
             base_url: &str,
             runtime: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
             let stock = BackendConnector.connect_grpc(base_url, runtime).await?;
-            Fronted::over(Arc::new(NoEngine), stock)
+            Fronted::over(Arc::new(NoEngine), stock).map_err(EngineConnectError::not_dialed)
         }
 
         async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
@@ -2006,7 +2524,7 @@ pub(crate) mod tests {
             &self,
             base_url: &str,
             runtime: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
             Hosts.connect_grpc(base_url, runtime).await
         }
 
@@ -2417,7 +2935,7 @@ pub(crate) mod tests {
             let refused_by_policy = send_encode(&policy_worker, "policy-1").await;
             assert!(matches!(
                 refused_by_policy,
-                Err(EncodeDispatchFailure::Transport(_))
+                Err(EncodeDispatchFailure::LocalRefusal(_))
             ));
             assert_eq!(policy_worker.circuit_breaker_state(), CircuitState::Closed);
 
@@ -2431,7 +2949,7 @@ pub(crate) mod tests {
                 .build();
             assert!(matches!(
                 send_encode(&non_gateway, "non-gateway-1").await,
-                Err(EncodeDispatchFailure::Transport(_))
+                Err(EncodeDispatchFailure::LocalRefusal(_))
             ));
             assert_eq!(non_gateway.circuit_breaker_state(), CircuitState::Closed);
         });

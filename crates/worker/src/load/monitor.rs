@@ -1581,6 +1581,9 @@ impl<G: Generation> WorkerMonitor<G> {
         let mut fresh = record.snapshot();
         fresh.dp_rank = dp_rank;
         fresh.sampled_at = Some(sampled_at);
+        if !alone {
+            fresh.prefill_pending_tokens = None;
+        }
         let dropped = record.values_sent().saturating_sub(fresh.values.len());
         if dropped != 0 {
             Metrics::record_engine_load_values_dropped(url, dropped);
@@ -3643,7 +3646,7 @@ fn polled_engines(polled: &[Arc<dyn Worker>]) -> Vec<Vec<Arc<dyn Worker>>> {
     let mut engines: Vec<Vec<Arc<dyn Worker>>> = Vec::with_capacity(polled.len());
     let mut by_address: HashMap<&str, usize> = HashMap::new();
     for worker in polled {
-        if worker.dp_rank().is_some() {
+        if engine_of(worker.as_ref()).0 {
             if let Some(&engine) = by_address.get(worker.base_url()) {
                 engines[engine].push(Arc::clone(worker));
                 continue;
@@ -3960,11 +3963,11 @@ impl Drop for FetchClaims {
 
 /// The engine a worker's fetch asks, as [`polled_engines`] groups them: the
 /// address of a data-parallel engine for each of its rank workers, and a
-/// worker's own URL otherwise.
+/// worker's own URL otherwise. A gRPC rank is asked alone, over the connection it holds.
 fn engine_of(worker: &dyn Worker) -> (bool, &str) {
     match worker.dp_rank() {
-        Some(_) => (true, worker.base_url()),
-        None => (false, worker.url()),
+        Some(_) if *worker.connection_mode() != ConnectionMode::Grpc => (true, worker.base_url()),
+        _ => (false, worker.url()),
     }
 }
 
@@ -5080,8 +5083,11 @@ mod native_loads_tests {
             &self,
             _base_url: &str,
             _runtime: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
-            Err("an HTTP worker connects no engine".to_string())
+        ) -> Result<Arc<dyn EngineConnection>, crate::worker::EngineConnectError> {
+            use crate::worker::EngineConnectError;
+            Err(EngineConnectError::not_dialed(
+                "an HTTP worker connects no engine",
+            ))
         }
 
         async fn connect_zmq(&self, _link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
@@ -5622,7 +5628,7 @@ mod native_loads_tests {
                 &self,
                 _base_url: &str,
                 _runtime: RuntimeType,
-            ) -> Result<Arc<dyn EngineConnection>, String> {
+            ) -> Result<Arc<dyn EngineConnection>, crate::worker::EngineConnectError> {
                 if !self.connect_delay.is_zero() {
                     tokio::time::sleep(self.connect_delay).await;
                 }
@@ -5794,7 +5800,7 @@ mod native_loads_tests {
             &self,
             _base_url: &str,
             _runtime: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
+        ) -> Result<Arc<dyn EngineConnection>, crate::worker::EngineConnectError> {
             std::future::pending().await
         }
 
@@ -6030,7 +6036,7 @@ mod native_loads_tests {
             &self,
             _base_url: &str,
             _runtime: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
+        ) -> Result<Arc<dyn EngineConnection>, crate::worker::EngineConnectError> {
             let _in_flight = InFlight(self);
             std::future::pending().await
         }
@@ -12879,7 +12885,7 @@ mod native_loads_tests {
             &self,
             _base_url: &str,
             _runtime: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
+        ) -> Result<Arc<dyn EngineConnection>, crate::worker::EngineConnectError> {
             Ok(Arc::clone(&self.0) as Arc<dyn EngineConnection>)
         }
         async fn connect_zmq(&self, _link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {

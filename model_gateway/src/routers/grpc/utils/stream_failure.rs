@@ -26,7 +26,10 @@ use crate::{
     observability::metrics::{metrics_labels, Metrics},
     routers::{
         error::error_type_for_status,
-        grpc::context::{DispatchMetadata, WorkerSelection},
+        grpc::{
+            context::{DispatchMetadata, WorkerSelection},
+            proto_wrapper::ProtoStream,
+        },
     },
 };
 
@@ -122,6 +125,29 @@ impl UpstreamClass {
             error_type_for_status(self.http)
         }
     }
+}
+
+/// Takes a worker out of routing when its connection failed under a call. Call it before the
+/// call's load guard drops.
+pub(crate) fn cool_down_if_disconnected(worker: Option<&Arc<dyn Worker>>, status: &tonic::Status) {
+    use smg_worker::health::liveness;
+
+    if let (Some(worker), Some(cause)) = (worker, status.connection_failure()) {
+        liveness::on_request_transport_failure(worker, cause);
+    }
+}
+
+/// Applies one-shot cooldown to a stream dispatch: cools on `Err`, or wraps `Ok` at the wire layer.
+pub(crate) fn cool_down_stream(
+    result: Result<ProtoStream, tonic::Status>,
+    worker: Option<&Arc<dyn Worker>>,
+) -> Result<ProtoStream, tonic::Status> {
+    result
+        .map(|s| match worker {
+            Some(w) => s.cool_on_disconnect(Arc::clone(w)),
+            None => s,
+        })
+        .inspect_err(|status| cool_down_if_disconnected(worker, status))
 }
 
 #[derive(Debug)]

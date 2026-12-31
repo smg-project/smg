@@ -56,7 +56,8 @@ use rustls::{
     ClientConfig, RootCertStore,
 };
 use smg_worker::worker::{
-    EngineDial, GrpcPolicyRefusal, GrpcSendPolicy, TransportState, TransportStateHook,
+    EngineConnectError, EngineDial, GrpcPolicyRefusal, GrpcSendPolicy, TransportState,
+    TransportStateHook,
 };
 #[cfg(feature = "test-util")]
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -400,7 +401,8 @@ pub async fn connect_channel_with_tls(
     dial: &EngineDial,
     tls: Option<GrpcTlsConfig>,
 ) -> Result<Channel, Box<dyn std::error::Error + Send + Sync>> {
-    let channel = Channel::unconnected_with_tls(endpoint, connect_timeout, dial, tls)?;
+    let channel = Channel::unconnected_with_tls(endpoint, connect_timeout, dial, tls)
+        .map_err(EngineConnectError::not_dialed)?;
     channel.shared.dial().await?;
     Ok(channel)
 }
@@ -425,8 +427,8 @@ pub async fn connect_channel_with_tls(
 ///
 /// The gateway's liveness asks a different question of the ends of its
 /// polls and streams, whether the peer is reachable for work, and answers
-/// it from the code alone (`worker::health::liveness::is_connection_code` in the
-/// gateway crate); the two are not interchangeable.
+/// it from the code; an event stream also asks for a source, to tell whose connection
+/// failed (`kv_events::subscription` in `smg-worker`). The two are not interchangeable.
 pub fn is_transport_failure(status: &tonic::Status) -> bool {
     sources(status).any(|error| error.is::<h2::Error>())
 }

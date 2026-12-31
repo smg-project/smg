@@ -553,10 +553,22 @@ impl LoadLimits {
     #[inline(never)]
     pub(crate) fn fits(&self, part: impl Booked, pools: u8) -> bool {
         let on = pools & self.enforced_queue_pools();
+        // Read before any member is: a pick adds its part to one, then ends its turn.
+        let usable = |pool| self.usable_beyond_turns(pool, part.level());
         self.candidate(part)
             && (0..self.pools.len())
                 .filter(|pool| on & (1 << pool) != 0)
-                .all(|pool| self.taken_on(pool, (part.level(), part.whole()), true))
+                .all(|pool| usable(pool) && self.taken_on(pool, (part.level(), part.whole()), true))
+    }
+
+    /// A turn out may take any usable worker, and none that a request limit refuses.
+    fn usable_beyond_turns(&self, pool: usize, level: usize) -> bool {
+        if self.request_rules == 0 || self.hears_no_report() {
+            return true;
+        }
+        let room = &self.pools[pool];
+        let out = room.turns_out.load(SeqCst);
+        i64::from(room.usable[level].load(SeqCst)) > i64::from(out)
     }
 
     pub(super) fn taken_on(&self, pool: usize, asked: (usize, Part), rejudge: bool) -> bool {

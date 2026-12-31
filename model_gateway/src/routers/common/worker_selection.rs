@@ -36,6 +36,7 @@ pub struct WorkerSelector<'a> {
 pub use smg_external_router::worker::SelectWorkerRequest;
 
 const MODEL_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_REFRESH_PAGES: usize = 64;
 
 /// Callers hold the shared prewarm refresh for its duration, so results do not outlive requests and
 /// a waiting caller can take over when the initiator disconnects.
@@ -80,8 +81,11 @@ fn model_inventory_unavailable() -> Response {
 
 /// `router.takes`, not `RoutingSnapshot::eligible_for_model`, even in a one-provider fleet: the caller's key
 /// reaches every worker returned and must not reach another provider.
-fn router_takes(router: Option<&ExternalRouterSpec>, worker: &Arc<dyn Worker>) -> bool {
-    router.is_none_or(|router| router.takes(worker.default_provider()))
+/// When `keyless`, each worker is asked with its own key, so a providerless fallback still holds.
+fn router_takes(router: Option<&ExternalRouterSpec>, w: &Arc<dyn Worker>, keyless: bool) -> bool {
+    router.is_none_or(|r| {
+        r.takes(w.registered_provider()) || (keyless && r.takes(w.default_provider()))
+    })
 }
 
 impl<'a> WorkerSelector<'a> {
@@ -198,9 +202,12 @@ impl<'a> WorkerSelector<'a> {
             |p| router.is_none_or(|r| r.takes(p)),
             router.is_none_or(ExternalRouterSpec::may_take_custom_provider),
         );
+        let scope = auth
+            .as_ref()
+            .map_or(scope, |_| scope.by_registered_provider());
         let readiness_before = self.registry.external_readiness_generation(scope);
         let fleet = self.registry.global_generation();
-        let in_scope = |w: &Arc<dyn Worker>| router_takes(req.router.as_ref(), w);
+        let in_scope = |w: &Arc<dyn Worker>| router_takes(router, w, auth.is_none());
         let eligible = |w: &Arc<dyn Worker>| {
             Self::matches_worker_filters(w, req)
                 && (!req.require_realtime_capable || w.is_realtime_capable())
@@ -332,7 +339,7 @@ impl<'a> WorkerSelector<'a> {
             .filter(|worker| {
                 worker.metadata().spec.runtime_type == RuntimeType::External
                     && worker.is_healthy()
-                    && router_takes(router, worker)
+                    && router_takes(router, worker, true)
             })
             .cloned()
             .collect()
@@ -371,51 +378,107 @@ async fn refresh_worker_models(
     worker: &Arc<dyn Worker>,
     auth_header: Option<&HeaderValue>,
 ) -> Result<(), ()> {
+    use rustc_hash::FxHashSet;
+    use serde_json::Value;
+
     let Ok(client) = try_http_client(worker.as_ref()) else {
         return Err(());
     };
     let url = worker.endpoint_url("/v1/models");
-    let mut backend_req = client.get(&url);
-
+    let shown = Endpoint::redacted_str(&url);
     let worker_auth = auth_header.cloned().or_else(|| {
         worker
             .api_key()
             .and_then(|k| HeaderValue::from_str(&format!("Bearer {k}")).ok())
     });
-    if let Some(ref auth) = worker_auth {
-        backend_req = apply_provider_headers(backend_req, &url, Some(auth));
-    }
+    let (mut all_cards, mut seen_ids, mut seen_cursors) =
+        (Vec::new(), FxHashSet::default(), FxHashSet::default());
+    let mut after_id: Option<String> = None;
 
+    let fail = |after_id: Option<&str>, why: &str| {
+        tracing::warn!(after_id, "Model refresh from {shown}: {why}");
+        Err(())
+    };
+    for _ in 0..MAX_REFRESH_PAGES {
+        let cursor_log = after_id.as_deref();
+        let json = fetch_models_page(&client, &url, worker_auth.as_ref(), cursor_log).await?;
+        let Some(data) = json.get("data").and_then(Value::as_array) else {
+            return fail(cursor_log, "missing data");
+        };
+        let page_cards = ListModelsResponse::parse_upstream(&json, None);
+        let has_more = match json.get("has_more") {
+            None | Some(Value::Null) if after_id.is_none() => false,
+            Some(Value::Bool(more)) => *more,
+            _ => return fail(cursor_log, "invalid has_more"),
+        };
+        let readable = data.len() == page_cards.len();
+        if !readable && (has_more || after_id.is_some()) {
+            return fail(cursor_log, "unreadable entries");
+        }
+        let next = has_more.then(|| {
+            json.get("last_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| page_cards.last().map(|c| c.id.as_str()))
+                .map(str::to_owned)
+        });
+        all_cards.extend(
+            page_cards
+                .into_iter()
+                .filter(|c| seen_ids.insert(c.id.clone())),
+        );
+        if !has_more {
+            if !all_cards.is_empty() {
+                let model_cards = preserve_card_metadata(worker.as_ref(), all_cards);
+                tracing::info!(
+                    "Model refresh: found {} models from {shown}",
+                    model_cards.len()
+                );
+                registry.refresh_models(worker, model_cards);
+            }
+            return if readable {
+                Ok(())
+            } else {
+                fail(None, "unreadable entries")
+            };
+        }
+        let Some(cursor) = next.flatten().filter(|c| seen_cursors.insert(c.clone())) else {
+            return fail(cursor_log, "no new cursor");
+        };
+        after_id = Some(cursor);
+    }
+    fail(after_id.as_deref(), "exceeded page cap")
+}
+
+async fn fetch_models_page(
+    client: &reqwest::Client,
+    url: &str,
+    auth: Option<&HeaderValue>,
+    after_id: Option<&str>,
+) -> Result<serde_json::Value, ()> {
+    let mut parsed = url::Url::parse(url).map_err(|_| {
+        tracing::warn!(
+            after_id,
+            "Invalid model refresh URL {}",
+            Endpoint::redacted_str(url)
+        );
+    })?;
+    if let Some(cursor) = after_id {
+        parsed.query_pairs_mut().append_pair("after_id", cursor);
+    }
+    let mut backend_req = client.get(parsed.as_str());
+    if let Some(auth) = auth {
+        backend_req = apply_provider_headers(backend_req, url, Some(auth));
+    }
     match backend_req.send().await {
         Ok(response) if response.status().is_success() => {
             match response.json::<serde_json::Value>().await {
-                Ok(json) => {
-                    let data = json
-                        .get("data")
-                        .and_then(serde_json::Value::as_array)
-                        .ok_or(())?;
-                    let model_cards = ListModelsResponse::parse_upstream(&json, None);
-
-                    let complete = data.len() == model_cards.len();
-                    if !model_cards.is_empty() {
-                        let model_cards = preserve_card_metadata(worker.as_ref(), model_cards);
-                        tracing::info!(
-                            "Model refresh: found {} models from {}",
-                            model_cards.len(),
-                            Endpoint::redacted_str(&url)
-                        );
-                        registry.refresh_models(worker, model_cards);
-                    }
-                    if complete {
-                        Ok(())
-                    } else {
-                        Err(())
-                    }
-                }
+                Ok(json) => Ok(json),
                 Err(e) => {
                     tracing::warn!(
+                        after_id,
                         "Failed to parse models response from {}: {}",
-                        Endpoint::redacted_str(&url),
+                        Endpoint::redacted_str(url),
                         e.without_url()
                     );
                     Err(())
@@ -424,16 +487,18 @@ async fn refresh_worker_models(
         }
         Ok(response) => {
             tracing::debug!(
+                after_id,
                 "Model refresh returned non-success status {} from {}",
                 response.status(),
-                Endpoint::redacted_str(&url)
+                Endpoint::redacted_str(url)
             );
             Err(())
         }
         Err(e) => {
             tracing::warn!(
+                after_id,
                 "Failed to fetch models from backend {}: {}",
-                Endpoint::redacted_str(&url),
+                Endpoint::redacted_str(url),
                 e.without_url()
             );
             Err(())
@@ -516,6 +581,16 @@ mod tests {
                 .health_config(no_health_check())
                 .build(),
         )
+    }
+
+    /// Names no provider of its own; its one card names Anthropic.
+    fn claude_proxy(url: &str) -> BasicWorkerBuilder {
+        let card = ModelCard::new("proxied-claude").with_provider(ProviderType::Anthropic);
+        BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Regular)
+            .runtime_type(RuntimeType::External)
+            .model(card)
+            .health_config(no_health_check())
     }
 
     #[tokio::test]
@@ -2176,33 +2251,29 @@ mod tests {
         assert_eq!(health_checks.load(Ordering::Relaxed), 1);
     }
 
-    #[tokio::test]
-    async fn a_realtime_miss_skips_the_second_walk_when_an_unlabeled_external_worker_becomes_ready()
-    {
+    /// The answer to a realtime miss during whose refresh `other` becomes ready, and how often the
+    /// one worker asked had its realtime label and its status read.
+    async fn a_realtime_miss_while_another_becomes_ready(
+        other: Arc<dyn Worker>,
+        router: Option<ExternalRouterSpec>,
+        headers: Option<&http::HeaderMap>,
+    ) -> (Response, usize, usize) {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         use axum::{routing::get, Json};
         use smg_worker::{identity::basic::ConnectionMode, worker::WorkerStatus};
 
         let registry = Arc::new(WorkerRegistry::new());
-        let unlabeled: Arc<dyn Worker> = Arc::new(
-            BasicWorkerBuilder::new("http://127.0.0.1:19994")
-                .worker_type(WorkerType::Regular)
-                .runtime_type(RuntimeType::External)
-                .model(ModelCard::new("other-model"))
-                .health_config(no_health_check())
-                .build(),
-        );
-        let unlabeled_id = registry
-            .register(Arc::clone(&unlabeled))
-            .expect("register unlabeled");
-        registry.transition_status(&unlabeled_id, WorkerStatus::NotReady);
+        let other_id = registry
+            .register(Arc::clone(&other))
+            .expect("register other");
+        registry.transition_status(&other_id, WorkerStatus::NotReady);
 
         let listing = {
             let registry = Arc::clone(&registry);
-            let unlabeled_id = unlabeled_id.clone();
+            let other_id = other_id.clone();
             move || {
-                registry.transition_status(&unlabeled_id, WorkerStatus::Ready);
+                registry.transition_status(&other_id, WorkerStatus::Ready);
                 std::future::ready(Json(serde_json::json!({"data": [{"id": "listed-model"}]})))
             }
         };
@@ -2234,6 +2305,8 @@ mod tests {
                 worker_type: Some(WorkerType::Regular),
                 connection_mode: Some(ConnectionMode::Http),
                 require_realtime_capable: true,
+                router,
+                headers,
                 ..Default::default()
             })
             .await
@@ -2241,11 +2314,43 @@ mod tests {
         let after = registry.global_generation();
         server.abort();
 
-        assert!(unlabeled.is_healthy());
+        assert!(other.is_healthy());
         assert!(Arc::ptr_eq(before.members(), after.members()));
+        let read = |count: &AtomicUsize| count.load(Ordering::Relaxed);
+        (refusal, read(&checks), read(&health_checks))
+    }
+
+    #[tokio::test]
+    async fn a_realtime_miss_skips_the_second_walk_when_an_unlabeled_external_worker_becomes_ready()
+    {
+        let unlabeled = BasicWorkerBuilder::new("http://127.0.0.1:19994")
+            .worker_type(WorkerType::Regular)
+            .runtime_type(RuntimeType::External)
+            .model(ModelCard::new("other-model"))
+            .health_config(no_health_check())
+            .build();
+        let (refusal, checks, health_checks) =
+            a_realtime_miss_while_another_becomes_ready(Arc::new(unlabeled), None, None).await;
         assert_eq!(status_and_code(&refusal), (404, "model_not_found"));
-        assert_eq!(checks.load(Ordering::Relaxed), 1);
-        assert_eq!(health_checks.load(Ordering::Relaxed), 1);
+        assert_eq!((checks, health_checks), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn a_miss_with_a_callers_key_skips_the_second_walk_when_a_proxy_kept_from_it_becomes_ready(
+    ) {
+        use axum::http::{header::AUTHORIZATION, HeaderMap};
+
+        let claude = claude_proxy("http://127.0.0.1:19995").label("realtime", "true");
+        let key = HeaderValue::from_static("Bearer callers-key");
+        let headers = HeaderMap::from_iter([(AUTHORIZATION, key)]);
+        let (refusal, checks, health_checks) = a_realtime_miss_while_another_becomes_ready(
+            Arc::new(claude.build()),
+            Some(known::OPENAI),
+            Some(&headers),
+        )
+        .await;
+        assert_eq!(status_and_code(&refusal), (404, "model_not_found"));
+        assert_eq!((checks, health_checks), (1, 1));
     }
 
     #[tokio::test]
@@ -2291,14 +2396,15 @@ mod tests {
         assert_eq!(status_and_code(&refusal), (404, "model_not_found"));
     }
 
-    #[tokio::test]
-    async fn a_miss_behind_an_eligible_worker_becoming_healthy_during_refresh_answers_inventory_unavailable(
-    ) {
+    async fn miss_while_a_worker_becomes_ready(
+        router: ExternalRouterSpec,
+        provider: &str,
+        second: Arc<dyn Worker>,
+    ) -> Response {
         use axum::{routing::get, Json};
         use smg_worker::worker::WorkerStatus;
 
         let registry = Arc::new(WorkerRegistry::new());
-        let second = provider_worker("http://127.0.0.1:19992", "openai", "other-model");
         let second_id = registry
             .register(Arc::clone(&second))
             .expect("register second worker");
@@ -2314,7 +2420,7 @@ mod tests {
         };
         let app = axum::Router::new().route("/v1/models", get(listing));
         let (addr, server) = spawn_stub_server(app).await;
-        let first = provider_worker(&format!("http://{addr}"), "openai", "declared-model");
+        let first = provider_worker(&format!("http://{addr}"), provider, "declared-model");
         registry
             .register(Arc::clone(&first))
             .expect("register first worker");
@@ -2323,7 +2429,7 @@ mod tests {
         let refusal = WorkerSelector::new(&registry)
             .select_worker(&SelectWorkerRequest {
                 model_id: "missing-model",
-                router: Some(known::OPENAI),
+                router: Some(router),
                 ..Default::default()
             })
             .await
@@ -2334,6 +2440,25 @@ mod tests {
         assert!(first.supports_model("listed-model"));
         assert!(second.is_healthy());
         assert!(Arc::ptr_eq(before.members(), after.members()));
+        refusal
+    }
+
+    #[tokio::test]
+    async fn a_miss_behind_an_eligible_worker_becoming_healthy_during_refresh_answers_inventory_unavailable(
+    ) {
+        let url = "http://127.0.0.1:19992";
+        let named = provider_worker(url, "openai", "other-model");
+        let refusal = miss_while_a_worker_becomes_ready(known::OPENAI, "openai", named).await;
+        assert_eq!(status_and_code(&refusal), INVENTORY_UNAVAILABLE);
+
+        let by_cards = Arc::new(claude_proxy(url).build());
+        let refusal =
+            miss_while_a_worker_becomes_ready(known::ANTHROPIC, "anthropic", by_cards).await;
+        assert_eq!(status_and_code(&refusal), INVENTORY_UNAVAILABLE);
+
+        let without_a_callers_key = Arc::new(claude_proxy(url).build());
+        let refusal =
+            miss_while_a_worker_becomes_ready(known::OPENAI, "openai", without_a_callers_key).await;
         assert_eq!(status_and_code(&refusal), INVENTORY_UNAVAILABLE);
     }
 
@@ -2787,6 +2912,148 @@ mod tests {
         );
         assert_eq!(openai_seen.lock().expect("openai lock").len(), 1);
         assert_eq!(anthropic_seen.lock().expect("anthropic lock").len(), 1);
+    }
+
+    /// Registers a proxy of Claude models through the workflow and asks for one it has since added:
+    /// the credentials it saw on that miss, and the answer.
+    #[cfg(feature = "provider-anthropic")]
+    async fn a_miss_behind_a_registered_claude_proxy(
+        mut spec: serde_json::Value,
+        patched: bool,
+        router: ExternalRouterSpec,
+        callers_key: Option<&'static str>,
+    ) -> (Vec<Vec<String>>, Result<(), u16>) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use axum::{
+            http::{header::AUTHORIZATION, HeaderMap},
+            routing::get,
+            Json,
+        };
+        use smg_worker::{jobs::WorkerJobAsker, labels::DECLARED_PROVIDER_LABEL};
+        use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowInstanceId};
+
+        use crate::{
+            app_context::testing::app_context_for_tests,
+            config::RouterConfig,
+            workflow::{
+                data::{WorkerRegistrationMode, WorkerUpdateWorkflowData, WorkerWorkflowData},
+                steps::{
+                    create_worker_update_workflow_data, create_worker_workflow_data,
+                    ActivateWorkersStep, ClassifyWorkerTypeStep, CreateExternalWorkersStep,
+                    DiscoverModelsStep, FindWorkerToUpdateStep, RegisterWorkersStep,
+                    UpdateWorkerPropertiesStep,
+                },
+            },
+        };
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let grown = Arc::new(AtomicBool::new(false));
+        let (recorded, added) = (Arc::clone(&seen), Arc::clone(&grown));
+        let listing = move |headers: HeaderMap| {
+            recorded.lock().push(recorded_credentials(&headers));
+            let mut models = vec![serde_json::json!({"id": "claude-x"})];
+            if added.load(Ordering::SeqCst) {
+                models.push(serde_json::json!({"id": "claude-new"}));
+            }
+            std::future::ready(Json(serde_json::json!({"data": models})))
+        };
+        let app = axum::Router::new().route("/v1/models", get(listing));
+        let (addr, server) = spawn_stub_server(app).await;
+        let url = format!("http://{addr}");
+        spec["url"] = url.clone().into();
+        spec["runtime_type"] = "external".into();
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let app_ctx = app_context_for_tests(RouterConfig::default(), Arc::clone(&registry));
+        let data = create_worker_workflow_data(
+            serde_json::from_value(spec).expect("worker spec"),
+            WorkerRegistrationMode::Upsert,
+            Arc::clone(&app_ctx),
+            WorkerJobAsker::Api,
+        );
+        let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+        let register: [&dyn StepExecutor<WorkerWorkflowData>; 5] = [
+            &ClassifyWorkerTypeStep,
+            &DiscoverModelsStep,
+            &CreateExternalWorkersStep,
+            &RegisterWorkersStep,
+            &ActivateWorkersStep,
+        ];
+        for step in register {
+            let done = step.execute(&mut ctx).await.expect("registration step");
+            assert_eq!(done, StepResult::Success);
+        }
+        if patched {
+            let labels = serde_json::json!({ DECLARED_PROVIDER_LABEL: "" });
+            let update =
+                serde_json::from_value(serde_json::json!({"priority": 25, "labels": labels}));
+            let data = create_worker_update_workflow_data(
+                url.clone(),
+                update.expect("priority update"),
+                app_ctx,
+                WorkerJobAsker::Api,
+            );
+            let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+            let update: [&dyn StepExecutor<WorkerUpdateWorkflowData>; 2] =
+                [&FindWorkerToUpdateStep, &UpdateWorkerPropertiesStep];
+            for step in update {
+                let done = step.execute(&mut ctx).await.expect("update step");
+                assert_eq!(done, StepResult::Success);
+            }
+            assert_eq!(registry.get_by_url(&url).expect("updated").priority(), 25);
+        }
+
+        grown.store(true, Ordering::SeqCst);
+        seen.lock().clear();
+        let key = callers_key.map(|key| (AUTHORIZATION, HeaderValue::from_static(key)));
+        let answer = WorkerSelector::new(&registry)
+            .select_worker(&SelectWorkerRequest {
+                model_id: "claude-new",
+                headers: Some(&HeaderMap::from_iter(key)),
+                router: Some(router),
+                ..Default::default()
+            })
+            .await;
+        server.abort();
+        let seen = std::mem::take(&mut *seen.lock());
+        let answer = answer.map(drop);
+        (seen, answer.map_err(|refusal| refusal.status().as_u16()))
+    }
+
+    #[cfg(feature = "provider-anthropic")]
+    #[tokio::test]
+    async fn a_miss_keeps_the_callers_key_from_a_proxy_whose_declared_cards_name_another_provider()
+    {
+        let declared = serde_json::json!([{"id": "claude-x", "provider": "anthropic"}]);
+        let keyless = serde_json::json!({"models": declared});
+        let own_key = serde_json::json!({"models": declared, "api_key": "proxy-key"});
+        let undeclared = serde_json::json!({"api_key": "proxy-key"});
+        let key = Some("Bearer callers-key");
+        let (openai, anthropic) = (known::OPENAI, known::ANTHROPIC);
+        let asked_with = |key: &str| (vec![vec![format!("authorization=Bearer {key}")]], Ok(()));
+        let not_asked = || (vec![], Err(404));
+
+        let mut cases = vec![
+            (&keyless, false, openai, key, not_asked()),
+            (&keyless, false, anthropic, key, asked_with("callers-key")),
+            (&own_key, false, openai, key, not_asked()),
+            (&own_key, true, openai, key, not_asked()),
+            (&own_key, false, anthropic, key, asked_with("callers-key")),
+            (&own_key, false, openai, None, asked_with("proxy-key")),
+        ];
+        // A proxy that declares no models registers only where the OpenAI-compatible router is built.
+        if cfg!(feature = "provider-openai") {
+            cases.push((&undeclared, false, openai, key, asked_with("callers-key")));
+        }
+        let (mut answers, mut expected) = (Vec::new(), Vec::new());
+        for (spec, patched, router, callers_key, answer) in cases {
+            let miss =
+                a_miss_behind_a_registered_claude_proxy(spec.clone(), patched, router, callers_key);
+            answers.push(Box::pin(miss).await);
+            expected.push(answer);
+        }
+        assert_eq!(answers, expected);
     }
 
     #[tokio::test]
@@ -3543,6 +3810,367 @@ mod tests {
             .expect("multi-model proxy must remain selectable via fleet snapshot");
         assert_eq!(linear_hit.url(), "http://127.0.0.1:18225");
         assert_eq!(effective_calls.load(Ordering::Relaxed), CARDS);
+    }
+
+    #[tokio::test]
+    async fn paginated_model_refresh_collects_all_pages_and_keeps_declared_aliases_and_providers() {
+        use std::sync::Mutex;
+
+        use axum::{
+            extract::Query,
+            http::{header::AUTHORIZATION, HeaderMap, StatusCode},
+            routing::get,
+            Json, Router,
+        };
+
+        let seen = Arc::new(Mutex::new(Vec::<(Option<String>, Vec<String>)>::new()));
+        let recorded = Arc::clone(&seen);
+        let app = Router::new().route(
+            "/v1/models",
+            get(
+                move |headers: HeaderMap, Query(params): Query<std::collections::HashMap<String, String>>| {
+                    let recorded = Arc::clone(&recorded);
+                    async move {
+                        let cursor = params.get("after_id").cloned();
+                        recorded
+                            .lock()
+                            .expect("seen lock")
+                            .push((cursor.clone(), recorded_credentials(&headers)));
+                        match cursor.as_deref() {
+                            None => Ok(Json(serde_json::json!({
+                                "data": [{"id": "claude-p1-only"}, {"id": "claude-a"}],
+                                "has_more": true,
+                                "last_id": "claude-a"
+                            }))),
+                            Some("claude-a") => Ok(Json(serde_json::json!({
+                                "data": [
+                                    {"id": "claude-a"},
+                                    {"id": "claude-b"},
+                                    {"id": "claude-new"}
+                                ],
+                                "has_more": false,
+                                "last_id": "claude-new"
+                            }))),
+                            _ => Err(StatusCode::BAD_REQUEST),
+                        }
+                    }
+                },
+            ),
+        );
+        let (addr, server) = spawn_stub_server(app).await;
+        let url = format!("http://{addr}");
+        let spec: WorkerSpec = serde_json::from_value(serde_json::json!({
+            "url": url,
+            "runtime_type": "external",
+            "models": [
+                {"id": "claude-a", "aliases": ["alias-p1"], "provider": "anthropic"},
+                {"id": "claude-b", "aliases": ["alias-p2"], "provider": "anthropic"},
+                {"id": "retired-model", "aliases": ["alias-retired"], "provider": "anthropic"}
+            ],
+        }))
+        .expect("proxy spec");
+        let registry = WorkerRegistry::new();
+        registry
+            .register(Arc::new(
+                BasicWorkerBuilder::from_spec(spec)
+                    .health_config(no_health_check())
+                    .build(),
+            ))
+            .expect("register");
+
+        let selector = WorkerSelector::new(&registry);
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer caller-key"));
+        let found = selector
+            .select_worker(&SelectWorkerRequest {
+                model_id: "claude-new",
+                headers: Some(&headers),
+                router: Some(known::ANTHROPIC),
+                ..Default::default()
+            })
+            .await
+            .expect("page-2 model found after paginated refresh");
+        assert_eq!(found.url(), url);
+
+        let listed_ids: Vec<String> = found.models().into_iter().map(|c| c.id).collect();
+        assert_eq!(
+            listed_ids,
+            ["claude-p1-only", "claude-a", "claude-b", "claude-new"]
+        );
+        for (model, expected) in [
+            ("claude-p1-only", Some(ProviderType::Anthropic)),
+            ("alias-p1", Some(ProviderType::Anthropic)),
+            ("claude-b", Some(ProviderType::Anthropic)),
+            ("alias-p2", Some(ProviderType::Anthropic)),
+        ] {
+            let picked = selector
+                .select_worker(&SelectWorkerRequest {
+                    model_id: model,
+                    router: Some(known::ANTHROPIC),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{model} must survive paginated refresh"));
+            assert_eq!(picked.url(), url, "{model}");
+            assert_eq!(
+                picked.effective_provider_for_model(model),
+                expected,
+                "{model}"
+            );
+        }
+
+        assert_eq!(
+            *seen.lock().expect("seen lock"),
+            [
+                (None, vec!["authorization=Bearer caller-key".to_owned()]),
+                (
+                    Some("claude-a".to_owned()),
+                    vec!["authorization=Bearer caller-key".to_owned()]
+                ),
+            ]
+        );
+
+        let retired = selector
+            .select_worker(&SelectWorkerRequest {
+                model_id: "alias-retired",
+                router: Some(known::ANTHROPIC),
+                ..Default::default()
+            })
+            .await
+            .expect_err("retired alias absent from all pages must not survive");
+        server.abort();
+        assert_eq!(retired.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn truncated_paginated_refresh_leaves_declared_cards_and_aliases_intact() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::{extract::Query, http::StatusCode, routing::get, Json, Router};
+
+        let mut bad = Vec::new();
+        for (case, expected_hits) in [
+            ("page2-500", 2),
+            ("looping-cursor", 2),
+            ("missing-cursor", 1),
+            ("page-cap", MAX_REFRESH_PAGES),
+            ("bad-has-more", 1),
+            ("missing-has-more-on-page2", 2),
+            ("null-has-more-on-page2", 2),
+            ("malformed-entry-on-page2", 2),
+        ] {
+            let hits = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&hits);
+            let app = Router::new().route(
+                "/v1/models",
+                get(
+                    move |Query(params): Query<std::collections::HashMap<String, String>>| {
+                        let counted = Arc::clone(&counted);
+                        async move {
+                            counted.fetch_add(1, Ordering::SeqCst);
+                            let cursor = params.get("after_id").map(String::as_str);
+                            let p1 = || {
+                                Ok(Json(serde_json::json!({
+                                    "data": [{"id": "claude-a"}],
+                                    "has_more": true,
+                                    "last_id": "claude-a"
+                                })))
+                            };
+                            match (case, cursor) {
+                                ("page2-500", None) => p1(),
+                                ("page2-500", Some(_)) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+                                ("looping-cursor", _) => Ok(Json(serde_json::json!({
+                                    "data": [{"id": "claude-a"}],
+                                    "has_more": true,
+                                    "last_id": "stuck"
+                                }))),
+                                ("missing-cursor", _) => Ok(Json(serde_json::json!({
+                                    "data": [],
+                                    "has_more": true
+                                }))),
+                                ("page-cap", c) => Ok(Json(serde_json::json!({
+                                    "data": [{"id": "claude-a"}],
+                                    "has_more": true,
+                                    "last_id": format!("{}x", c.unwrap_or_default())
+                                }))),
+                                ("bad-has-more", _) => Ok(Json(serde_json::json!({
+                                    "data": [{"id": "claude-a"}],
+                                    "has_more": "true"
+                                }))),
+                                ("missing-has-more-on-page2", None) => p1(),
+                                ("missing-has-more-on-page2", Some(_)) => {
+                                    Ok(Json(serde_json::json!({
+                                        "data": [{"id": "claude-c"}]
+                                    })))
+                                }
+                                ("null-has-more-on-page2", None) => p1(),
+                                ("null-has-more-on-page2", Some(_)) => {
+                                    Ok(Json(serde_json::json!({
+                                        "data": [{"id": "claude-c"}],
+                                        "has_more": null
+                                    })))
+                                }
+                                ("malformed-entry-on-page2", None) => p1(),
+                                ("malformed-entry-on-page2", Some(_)) => {
+                                    Ok(Json(serde_json::json!({
+                                        "data": [{}],
+                                        "has_more": false
+                                    })))
+                                }
+                                _ => Err(StatusCode::BAD_REQUEST),
+                            }
+                        }
+                    },
+                ),
+            );
+            let (addr, server) = spawn_stub_server(app).await;
+            let url = format!("http://{addr}");
+            let spec: WorkerSpec = serde_json::from_value(serde_json::json!({
+                "url": url,
+                "runtime_type": "external",
+                "models": [
+                    {"id": "claude-b", "aliases": ["fast-b"], "provider": "anthropic"}
+                ],
+            }))
+            .expect("proxy spec");
+            let registry = WorkerRegistry::new();
+            registry
+                .register(Arc::new(
+                    BasicWorkerBuilder::from_spec(spec)
+                        .health_config(no_health_check())
+                        .build(),
+                ))
+                .expect("register");
+            let selector = WorkerSelector::new(&registry);
+
+            let refusal = selector
+                .select_worker(&SelectWorkerRequest {
+                    model_id: "missing-model",
+                    router: Some(known::ANTHROPIC),
+                    ..Default::default()
+                })
+                .await
+                .expect_err("truncated refresh must fail closed");
+            let actual_hits = hits.load(Ordering::SeqCst);
+            if actual_hits != expected_hits {
+                bad.push((case, format!("hits {actual_hits} != {expected_hits}")));
+            }
+            if status_and_code(&refusal) != INVENTORY_UNAVAILABLE {
+                bad.push((case, format!("status {:?}", status_and_code(&refusal))));
+            }
+            for model in ["claude-b", "fast-b"] {
+                match selector
+                    .select_worker(&SelectWorkerRequest {
+                        model_id: model,
+                        router: Some(known::ANTHROPIC),
+                        ..Default::default()
+                    })
+                    .await
+                {
+                    Ok(kept) if kept.url() == url => {}
+                    other => bad.push((
+                        case,
+                        format!("{model}: {:?}", other.map(|w| w.url().to_owned())),
+                    )),
+                }
+            }
+            server.abort();
+        }
+        assert_eq!(bad, Vec::<(&str, String)>::new());
+    }
+
+    #[tokio::test]
+    async fn unreadable_entry_warning_logs_the_malformed_pages_cursor() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::{extract::Query, http::StatusCode, routing::get, Json, Router};
+
+        use crate::observability::logging::test_support::every_line;
+
+        for (malformed_page, expect_cursor) in [(1usize, false), (2usize, true)] {
+            let hits = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&hits);
+            let app = Router::new().route(
+                "/v1/models",
+                get(
+                    move |Query(params): Query<std::collections::HashMap<String, String>>| {
+                        let counted = Arc::clone(&counted);
+                        async move {
+                            counted.fetch_add(1, Ordering::SeqCst);
+                            match (malformed_page, params.get("after_id").map(String::as_str)) {
+                                (1, None) => Ok(Json(serde_json::json!({
+                                    "data": [{"id": "claude-a"}, {}],
+                                    "has_more": true,
+                                    "last_id": "claude-a"
+                                }))),
+                                (1, Some("claude-a")) => Ok(Json(serde_json::json!({
+                                    "data": [{"id": "claude-b"}],
+                                    "has_more": false
+                                }))),
+                                (2, None) => Ok(Json(serde_json::json!({
+                                    "data": [{"id": "claude-a"}],
+                                    "has_more": true,
+                                    "last_id": "claude-a"
+                                }))),
+                                (2, Some("claude-a")) => Ok(Json(serde_json::json!({
+                                    "data": [{}],
+                                    "has_more": false
+                                }))),
+                                _ => Err(StatusCode::BAD_REQUEST),
+                            }
+                        }
+                    },
+                ),
+            );
+            let (addr, server) = spawn_stub_server(app).await;
+            let proxy =
+                external_spec_worker(&format!("http://{addr}"), "anthropic", "declared", None);
+            let registry = WorkerRegistry::new();
+            registry.register(Arc::clone(&proxy)).expect("register");
+            let logs = every_line();
+
+            let result = refresh_worker_models(&registry, &proxy, None).await;
+            server.abort();
+            assert!(result.is_err(), "page {malformed_page}");
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                malformed_page,
+                "page {malformed_page}: must stop as soon as an unreadable entry is seen"
+            );
+            logs.assert(|lines| {
+                let matching: Vec<_> = lines
+                    .iter()
+                    .copied()
+                    .filter(|line| line.contains("unreadable entries"))
+                    .collect();
+                if matching.len() != 1 {
+                    return Err(format!(
+                        "page {malformed_page}: expected 1 line, got {matching:?}"
+                    ));
+                }
+                let line = matching[0];
+                if line.split_whitespace().nth(1) != Some("WARN") {
+                    return Err(format!(
+                        "page {malformed_page}: expected WARN, got {line:?}"
+                    ));
+                }
+                let has_after_id = line.contains("after_id=");
+                let has_cursor = line
+                    .split_whitespace()
+                    .any(|tok| tok == "after_id=claude-a" || tok == r#"after_id="claude-a""#);
+                if expect_cursor && !has_cursor {
+                    return Err(format!(
+                        "page {malformed_page}: missing after_id=claude-a in {line:?}"
+                    ));
+                }
+                if !expect_cursor && has_after_id {
+                    return Err(format!(
+                        "page {malformed_page}: unexpected after_id in {line:?}"
+                    ));
+                }
+                Ok(())
+            });
+        }
     }
 
     #[cfg(feature = "provider-openai")]

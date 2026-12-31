@@ -1576,6 +1576,16 @@ def _is_dist_initialized(torch_mod):
     return bool(callable(is_init) and is_init())
 
 
+def _is_uninitialized_tp_group_error(exc: BaseException) -> bool:
+    """Return True when ``exc`` indicates SGLang has not initialized or published ``tp_group``."""
+    msg = str(exc).lower()
+    if isinstance(exc, AssertionError):
+        return "tensor model parallel group is not initialized" in msg
+    if isinstance(exc, RuntimeError):
+        return "tp_group" in msg and "has not been written" in msg
+    return False
+
+
 def _resolve_tp_cpu_sync(encoder, tp_size=None):
     """Return ``(cpu_group, src_rank)`` for TP > 1 CPU collective sync, or ``None``."""
     size = _resolve_encoder_tp_size(encoder) if tp_size is None else tp_size
@@ -1605,8 +1615,16 @@ def _resolve_tp_cpu_sync(encoder, tp_size=None):
             getter = getattr(mod, getter_name, None)
             if not callable(getter):
                 continue
-            obj = getter()
-            tp_group = getattr(obj, "tp_group", None) if getter_name == "get_parallel" else obj
+            obj = getter() if getter_name == "get_parallel" else None
+            try:
+                tp_group = (
+                    getattr(obj, "tp_group", None) if getter_name == "get_parallel" else getter()
+                )
+            except (AssertionError, RuntimeError) as exc:
+                if not _is_uninitialized_tp_group_error(exc):
+                    raise
+                logger.debug("TP group lookup via %s.%s failed: %s", module_name, getter_name, exc)
+                continue
             if tp_group is not None:
                 break
     if tp_group is None:
@@ -1622,8 +1640,27 @@ def _resolve_tp_cpu_sync(encoder, tp_size=None):
     return cpu_group, src_rank
 
 
+def _resolve_tp_video_cpu_sync(encoder, tp_size=None):
+    """Return ``(cpu_group, src_rank)`` for TP > 1 video dedup sync, or ``None``."""
+    size = _resolve_encoder_tp_size(encoder) if tp_size is None else tp_size
+    if size <= 1:
+        return None
+    cached = getattr(encoder, "_smg_tp_video_cpu_sync", _TP_CPU_SYNC_UNSET)
+    if cached is not _TP_CPU_SYNC_UNSET:
+        return cached
+    return _resolve_tp_cpu_sync(encoder, size)
+
+
+def _tp_sync_video_prep(torch_mod, tp_sync, err_flag: int, empty_flag: int):
+    """All-reduce per-rank video prep status across all TP ranks before ViT forward."""
+    status = torch_mod.tensor([err_flag, empty_flag], dtype=torch_mod.int64)
+    torch_mod.distributed.all_reduce(status, group=tp_sync[0])
+    return int(status[0].item()) != 0, int(status[1].item()) != 0
+
+
 def _negotiate_tp_item_cache(encoder, rank, tp_size):
     """Agree across TP ranks at startup on collective availability and cache activation."""
+    encoder._smg_tp_video_cpu_sync = None
     try:
         import torch
     except ImportError:
@@ -1640,8 +1677,8 @@ def _negotiate_tp_item_cache(encoder, rank, tp_size):
     if not dist_ready:
         if rank == 0:
             logger.info(
-                "Disabling managed per-item embedding cache for tp_size=%d: "
-                "distributed startup sync is unavailable",
+                "Disabling managed per-item embedding cache and ephemeral GPU video reuse "
+                "for tp_size=%d: distributed startup sync is unavailable",
                 tp_size,
             )
         return None, 0
@@ -1656,8 +1693,8 @@ def _negotiate_tp_item_cache(encoder, rank, tp_size):
     if not gloo_available:
         if rank == 0:
             logger.info(
-                "Disabling managed per-item embedding cache for tp_size=%d: "
-                "Gloo backend is unavailable for TP startup sync",
+                "Disabling managed per-item embedding cache and ephemeral GPU video reuse "
+                "for tp_size=%d: Gloo backend is unavailable for TP startup sync",
                 tp_size,
             )
         return None, 0
@@ -1705,17 +1742,20 @@ def _negotiate_tp_item_cache(encoder, rank, tp_size):
             if rank == 0:
                 if any_have_sync:
                     logger.warning(
-                        "Disabling managed per-item embedding cache for tp_size=%d: "
-                        "TP CPU sync group is not available on all ranks",
+                        "Disabling managed per-item embedding cache and ephemeral GPU video reuse "
+                        "for tp_size=%d: TP CPU sync group is not available on all ranks",
                         tp_size,
                     )
                 else:
                     logger.info(
-                        "Disabling managed per-item embedding cache for tp_size=%d: "
-                        "TP CPU sync group is unavailable",
+                        "Disabling managed per-item embedding cache and ephemeral GPU video reuse "
+                        "for tp_size=%d: TP CPU sync group is unavailable",
                         tp_size,
                     )
             return None, 0
+        encoder._smg_tp_video_cpu_sync = tp_sync
+        if rank == 0:
+            logger.info("Enabled ephemeral GPU video embedding reuse for tp_size=%d", tp_size)
         if not rank0_wants:
             return None, 0
         return tp_sync, budget_bytes
@@ -1895,63 +1935,146 @@ async def _prepare_rank0_cache_plan(
 
 
 async def _dedup_compute_video_embedding(original, encoder, ctx, *, keep_on_gpu=False):
-    """Reuse ephemeral GPU video embeddings across overlapping TP=1 bursts and intra-request dupes."""
+    """Reuse ephemeral GPU video embeddings across overlapping bursts and intra-request dupes."""
     import torch
 
-    preproc, store = ctx.preprocess_result, _get_ephemeral_video_store(encoder)
+    preproc, tp_size = ctx.preprocess_result, _resolve_encoder_tp_size(encoder)
+    rank = getattr(encoder, "rank", 0) if tp_size > 1 else 0
+    store = _get_ephemeral_video_store(encoder) if rank == 0 else None
     rids = getattr(preproc, "_smg_batch_rids", None) or ((ctx.req_id,) if ctx.req_id else ())
+
+    def _release_rids():
+        nonlocal rids
+        if store is not None and rids:
+            store.release(*rids)
+            rids = ()
+
     try:
         counts = [int(c) for c in preproc.token_counts]
-        n, keys = len(counts), getattr(preproc, "_smg_item_keys", None)
-        if (
-            _resolve_encoder_tp_size(encoder) != 1
-            or len(getattr(ctx, "items_per_req", None) or ()) != 1
-            or not (0 < n == ctx.num_items)
-            or (not keep_on_gpu and n <= 1)
-            or not (keys and len(keys) == n)
-            or _slice_video_preproc_for_forward(preproc, None, n) is None
-            or (not keep_on_gpu and _prefix_mm_cache_enabled(encoder))
-        ):
-            if store is not None and rids:
-                store.release(*rids)
-                rids = ()
+        n = len(counts)
+        tp_sync = _resolve_tp_video_cpu_sync(encoder, tp_size) if tp_size > 1 else None
+        if not (0 < n == ctx.num_items) or (tp_size > 1 and tp_sync is None):
+            _release_rids()
             return await original(encoder, ctx, keep_on_gpu=keep_on_gpu)
 
-        dev = _resolve_encoder_device(encoder) if keep_on_gpu else torch.device("cpu")
-        use_store = store is not None and keep_on_gpu and dev.type != "cpu"
-        hit_items = [
-            store.get(keys[i], expected_rows=counts[i], device=dev) if use_store else None
-            for i in range(n)
-        ]
-        hit_keys = {keys[i] for i, h in enumerate(hit_items) if h is not None}
-        miss_groups = _dedup_miss_indices(
-            keys, counts, [i for i, h in enumerate(hit_items) if h is None]
-        )
-        fwd = list(miss_groups)
-        if not fwd:
+        keys = hit_items = miss_groups = bp = full_hit = None
+        hit_keys: set[bytes] = set()
+        use_store = False
+        decision = torch.zeros(n + 1, dtype=torch.uint8) if tp_size > 1 else None
+
+        def _plan_rank0():
+            nonlocal keys, hit_items, hit_keys, miss_groups, bp, full_hit, use_store
+            keys = getattr(preproc, "_smg_item_keys", None)
+            if (
+                len(getattr(ctx, "items_per_req", None) or ()) != 1
+                or (not keep_on_gpu and n <= 1)
+                or not (keys and len(keys) == n)
+                or _slice_video_preproc_for_forward(preproc, None, n) is None
+                or (not keep_on_gpu and _prefix_mm_cache_enabled(encoder))
+            ):
+                return _TP_CACHE_FALLBACK
+            dev = _resolve_encoder_device(encoder) if keep_on_gpu else torch.device("cpu")
+            use_store = store is not None and keep_on_gpu and dev.type != "cpu"
+            hit_items = [
+                store.get(keys[i], expected_rows=counts[i], device=dev) if use_store else None
+                for i in range(n)
+            ]
+            hit_keys = {keys[i] for i, h in enumerate(hit_items) if h is not None}
+            miss_groups = _dedup_miss_indices(
+                keys, counts, [i for i, h in enumerate(hit_items) if h is None]
+            )
+            if not miss_groups:
+                try:
+                    with torch.no_grad():
+                        full_hit = hit_items[0].clone() if n == 1 else torch.cat(hit_items, dim=0)
+                    hit_items = None
+                    return _TP_CACHE_MANAGED
+                except BaseException as exc:
+                    if not _is_allocation_oom(exc):
+                        raise
+                    logger.warning(
+                        "Ephemeral GPU video hit copy failed (%s); recomputing", str(exc)
+                    )
+                    store.evict(*hit_keys)
+                    hit_items, hit_keys = [None] * n, set()
+                    miss_groups = _dedup_miss_indices(keys, counts, range(n))
+            if not hit_keys and len(miss_groups) >= n and not use_store:
+                return _TP_CACHE_FALLBACK
+            bp = _slice_video_preproc_for_forward(preproc, list(miss_groups), n)
+            return _TP_CACHE_FALLBACK if bp is None else _TP_CACHE_MANAGED
+
+        if rank == 0:
             try:
-                with torch.no_grad():
-                    return hit_items[0].clone() if n == 1 else torch.cat(hit_items, dim=0)
+                mode = _plan_rank0()
+            except BaseException:
+                hit_items = full_hit = bp = None
+                if tp_size > 1:
+                    decision[0] = _TP_CACHE_ERROR
+                    torch.distributed.broadcast(decision, src=tp_sync[1], group=tp_sync[0])
+                raise
+        else:
+            mode = _TP_CACHE_FALLBACK
+
+        if tp_size > 1:
+            if rank == 0:
+                decision[0] = mode
+                if mode == _TP_CACHE_MANAGED and miss_groups:
+                    for idx in miss_groups:
+                        decision[idx + 1] = 1
+            torch.distributed.broadcast(decision, src=tp_sync[1], group=tp_sync[0])
+            mode = int(decision[0].item())
+            fwd = (
+                [i for i in range(n) if int(decision[i + 1].item()) != 0]
+                if mode == _TP_CACHE_MANAGED
+                else ()
+            )
+        else:
+            fwd = list(miss_groups) if mode == _TP_CACHE_MANAGED and miss_groups else ()
+
+        if mode == _TP_CACHE_ERROR:
+            raise ValueError("rank 0 video dedup preparation failed")
+        if mode == _TP_CACHE_FALLBACK:
+            hit_items = bp = None
+            _release_rids()
+            return await original(encoder, ctx, keep_on_gpu=keep_on_gpu)
+        if not fwd:
+            if rank != 0:
+                return None
+            hit_items = None
+            _release_rids()
+            return full_hit
+
+        prep_exc = mm_items = None
+        err_flag = empty_flag = 0
+        try:
+            try:
+                if rank != 0:
+                    bp = _slice_video_preproc_for_forward(preproc, fwd, n)
+                    if bp is None:
+                        raise ValueError("TP video dedup follower failed to slice video metadata")
+                mm_items = encoder._build_model_mm_items(ctx.mm_feature, bp, fwd, ctx.modality)
+                if not isinstance(mm_items, (list, tuple)) or not mm_items:
+                    if tp_size == 1:
+                        hit_items = mm_items = bp = None
+                        _release_rids()
+                        return await original(encoder, ctx, keep_on_gpu=keep_on_gpu)
+                    empty_flag = 1
             except BaseException as exc:
-                if not _is_allocation_oom(exc):
+                if tp_size == 1:
                     raise
-                logger.warning("Ephemeral GPU video hit copy failed (%s); recomputing", str(exc))
-                store.evict(*hit_keys)
-                hit_items, hit_keys = [None] * n, set()
-                miss_groups = _dedup_miss_indices(keys, counts, range(n))
-                fwd = list(miss_groups)
-        if not hit_keys and len(fwd) >= n and not use_store:
-            return await original(encoder, ctx, keep_on_gpu=keep_on_gpu)
-        bp = _slice_video_preproc_for_forward(preproc, fwd, n)
-        mm_items = (
-            encoder._build_model_mm_items(ctx.mm_feature, bp, fwd, ctx.modality) if bp else None
-        )
-        if not isinstance(mm_items, (list, tuple)) or not mm_items:
-            hit_items = mm_items = bp = None
-            if store is not None and rids:
-                store.release(*rids)
-                rids = ()
-            return await original(encoder, ctx, keep_on_gpu=keep_on_gpu)
+                prep_exc, err_flag = exc, 1
+
+            if tp_size > 1:
+                any_err, any_empty = _tp_sync_video_prep(torch, tp_sync, err_flag, empty_flag)
+                if any_err:
+                    hit_items = mm_items = bp = None
+                    raise prep_exc or RuntimeError("TP video dedup preparation failed on peer rank")
+                if any_empty:
+                    hit_items = mm_items = bp = None
+                    _release_rids()
+                    return await original(encoder, ctx, keep_on_gpu=keep_on_gpu)
+        finally:
+            prep_exc = None
 
         fwd_tokens, t0 = [counts[i] for i in fwd], time.perf_counter()
         try:
@@ -1959,19 +2082,23 @@ async def _dedup_compute_video_embedding(original, encoder, ctx, *, keep_on_gpu=
                 emb = _normalize_feature_output(
                     ctx.get_feature_fn(mm_items), expected_token_counts=fwd_tokens
                 )
-                emb = emb if keep_on_gpu else emb.cpu()
+                if rank == 0 and not keep_on_gpu:
+                    emb = emb.cpu()
         finally:
             mm_items = bp = None
         shape = getattr(emb, "shape", None)
         if not shape or int(shape[0]) != sum(fwd_tokens):
             got = int(shape[0]) if shape else "shapeless"
-            msg = "Video dedup forward returned %s rows for %d tokens of %d/%d videos; recomputing"
-            logger.warning(msg, got, sum(fwd_tokens), len(fwd), n)
+            msg = "Video dedup forward returned %s rows for %d tokens of %d/%d videos"
+            if tp_size > 1:
+                hit_items = emb = None
+                raise ValueError(msg % (got, sum(fwd_tokens), len(fwd), n))
+            logger.warning(msg + "; recomputing", got, sum(fwd_tokens), len(fwd), n)
             hit_items = emb = None
-            if store is not None and rids:
-                store.release(*rids)
-                rids = ()
+            _release_rids()
             return await original(encoder, ctx, keep_on_gpu=keep_on_gpu)
+        if rank != 0:
+            return None
 
         srv = sys.modules.get("sglang.srt.disaggregation.encoder.server")
         collector = getattr(srv, "encoder_metrics_collector", None) if srv else None
@@ -1995,12 +2122,12 @@ async def _dedup_compute_video_embedding(original, encoder, ctx, *, keep_on_gpu=
             except BaseException as exc:
                 if not _is_allocation_oom(exc):
                     raise
-                logger.warning("Ephemeral GPU video concat failed (%s); recomputing", str(exc))
                 if store is not None and hit_keys:
                     store.evict(*hit_keys)
-                if store is not None and rids:
-                    store.release(*rids)
-                    rids = ()
+                if tp_size > 1:
+                    raise
+                logger.warning("Ephemeral GPU video concat failed (%s); recomputing", str(exc))
+                _release_rids()
                 retry_original = True
         if retry_original:
             # Exit the except block first so exc.__traceback__ drops hit_items/emb frames before retry.
@@ -2008,15 +2135,12 @@ async def _dedup_compute_video_embedding(original, encoder, ctx, *, keep_on_gpu=
             return await original(encoder, ctx, keep_on_gpu=keep_on_gpu)
         # Drop consumed hits and release this request's interest before reserving peer clones.
         hit_items = None
-        if store is not None and rids:
-            store.release(*rids)
-            rids = ()
+        _release_rids()
         if use_store and emb.device.type != "cpu":
             await _retain_ephemeral_video_slices(store, keys, slices, fwd, (), emb.device)
         return result
     finally:
-        if store is not None and rids:
-            store.release(*rids)
+        _release_rids()
 
 
 async def cached_compute_direct_embedding(original, encoder, ctx, *, keep_on_gpu=False):
@@ -2359,7 +2483,7 @@ def install_bridge(encoder, processor_contract, max_artifact_bytes):
     )
     if tp_size > 1 and encoder.rank != 0:
         _release_follower_inputs(encoder)
-    if rank == 0 and tp_size == 1:
+    if rank == 0:
         _get_ephemeral_video_store(encoder, create=True)
     _install_mooncake_staging_pool(encoder)
     if hasattr(encoder, "cache_namespace"):

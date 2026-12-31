@@ -209,6 +209,51 @@ fn the_document_for_the_copies_holds_no_live_binding_and_no_admission() {
     assert!(plain.for_copies().is_none());
 }
 
+#[test]
+fn an_edit_that_no_copy_is_placed_by_leaves_their_document() {
+    let sticky = |document: &mut Value| {
+        document["view"]["routing_key"] = json!({ "sources": [{ "header": "x-team" }] });
+        document["sessions"] = json!({ "sticky": { "assignment": "random" } });
+        document["bindings"][1]["sessions"] = json!("sticky");
+    };
+    let digest = |edit: fn(&mut Value)| {
+        let document = document(|document| {
+            sticky(document);
+            edit(document);
+        });
+        AppliedSpec::validate_in(&document, &sending(), &[]).expect("the document validates");
+        let copies = document.for_copies().expect("a binding has a shadow");
+        AppliedSpec::validate_in(&copies, &sending(), &[]).expect("the document validates");
+        copies.digest().expect("a digest")
+    };
+    let first = digest(|_| {});
+    let kept: [fn(&mut Value); 5] = [
+        |document| document["bindings"][1]["shadow"]["percent"] = json!(1),
+        |document| document["profiles"]["next"] = json!({ "pick": "random" }),
+        |document| document["sessions"]["other"] = json!({ "assignment": "random" }),
+        |document| document["tenants"]["second"] = json!({}),
+        |document| {
+            let live = document["bindings"][0].clone();
+            document["profiles"]["third"] = json!({ "pick": "random" });
+            document["bindings"].as_array_mut().unwrap().insert(0, live);
+            document["bindings"][0]["match"]["model"] = json!("tiny-*");
+            document["bindings"][0]["profile"] = json!("third");
+        },
+    ];
+    for (at, edit) in kept.into_iter().enumerate() {
+        assert_eq!(digest(edit), first, "edit {at}");
+    }
+    let read: [fn(&mut Value); 4] = [
+        |document| document["bindings"][1]["shadow"]["labels"] = json!(["lane=trial", "zone=b"]),
+        |document| document["profiles"]["live"] = json!({ "pick": "round-robin" }),
+        |document| document["sessions"]["sticky"]["assignment"] = json!("min_load"),
+        |document| document["bindings"][1]["match"] = json!({ "model": "large-*" }),
+    ];
+    for (at, edit) in read.into_iter().enumerate() {
+        assert_ne!(digest(edit), first, "edit {at}");
+    }
+}
+
 /// The first binding's profile and the second's each state a time of a send that a load limit of
 /// their admission alone reads.
 fn timed(document: &mut Value) {
@@ -228,7 +273,7 @@ fn a_time_of_a_send_that_only_an_admission_read_stands_in_the_document_for_the_c
     let document = document(timed);
     AppliedSpec::validate_in(&document, &sending(), &[]).expect("the document validates");
     let copies = document.for_copies().expect("a binding has a shadow");
-    assert_eq!(copies.profiles, document.profiles);
+    assert_eq!(copies.profiles["live"], document.profiles["live"]);
     AppliedSpec::validate_in(&copies, &sending(), &[]).expect("the document validates");
 }
 

@@ -692,7 +692,7 @@ pub fn describe_series() {
     );
     describe_gauge!(
         "smg_worker_state",
-        "Routing state of a worker: 1 on the series of its current state and reason, 0 on a series it left; state is available or excluded, reason the first fact of the routing decision that excludes the worker (pending, not_ready, failed, draining: its status; overloaded: the load monitor's veto; unreachable, wedged: the liveness veto; circuit_open: its breaker) or none while it is available"
+        "Routing state of a worker: 1 on the series of its current state and reason, 0 on a series it left; state is available or excluded, reason the first fact of the routing decision that excludes the worker (pending, not_ready, failed, draining: its status; overloaded: the load monitor's veto; unreachable, wedged: the liveness veto, or for unreachable a transport cooldown; circuit_open: its breaker) or none while it is available"
     );
     describe_counter!(
         "smg_worker_stall_transitions_total",

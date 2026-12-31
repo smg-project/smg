@@ -20,8 +20,8 @@ use tokio::net::{TcpListener, TcpSocket};
 use crate::{
     common_proto::KvEventBatch,
     connection::engine::{
-        AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, LoadRecordStream, LoadSource,
-        ZmqLink,
+        AdminAnswer, EngineConnectError, EngineConnection, EngineConnector, HealthAnswer,
+        LoadRecordStream, LoadSource, ZmqLink,
     },
     health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
     identity::{
@@ -555,7 +555,7 @@ impl EngineConnector for CountingConnector {
         base_url: &str,
         runtime: RuntimeType,
         dial: &EngineDial,
-    ) -> Result<Arc<dyn EngineConnection>, String> {
+    ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
         self.keys.lock().push(dial.api_key().map(str::to_owned));
         self.connect_grpc(base_url, runtime).await
     }
@@ -564,7 +564,7 @@ impl EngineConnector for CountingConnector {
         &self,
         _base_url: &str,
         _runtime: RuntimeType,
-    ) -> Result<Arc<dyn EngineConnection>, String> {
+    ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
         self.connects.fetch_add(1, Ordering::SeqCst);
         Ok(Arc::new(NoEngine))
     }
@@ -790,7 +790,7 @@ impl EngineConnector for ScriptedConnector {
         base_url: &str,
         runtime: RuntimeType,
         dial: &EngineDial,
-    ) -> Result<Arc<dyn EngineConnection>, String> {
+    ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
         self.dials
             .lock()
             .push((base_url.to_owned(), dial.api_key().map(str::to_owned)));
@@ -801,7 +801,7 @@ impl EngineConnector for ScriptedConnector {
         &self,
         _base_url: &str,
         runtime: RuntimeType,
-    ) -> Result<Arc<dyn EngineConnection>, String> {
+    ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
         self.connects.fetch_add(1, Ordering::SeqCst);
         let scripted = self
             .engines

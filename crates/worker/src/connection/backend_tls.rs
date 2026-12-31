@@ -286,6 +286,15 @@ impl PoolTlsPolicyGuard {
     pub fn expected_digest(&self) -> Option<[u8; 32]> {
         self.expected_digest
     }
+
+    pub(crate) fn same_optional(a: Option<&Self>, b: Option<&Self>) -> bool {
+        (a.is_none() && b.is_none())
+            || a.zip(b).is_some_and(|(a, b)| {
+                Arc::ptr_eq(&a.registry, &b.registry)
+                    && a.pool_key == b.pool_key
+                    && a.expected_digest == b.expected_digest
+            })
+    }
 }
 
 /// Why a [`BackendTlsPolicyConfig`] failed validation or could not build a `rustls::ClientConfig`.

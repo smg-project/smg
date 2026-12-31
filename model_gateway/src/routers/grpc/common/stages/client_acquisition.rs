@@ -1,11 +1,17 @@
 use std::sync::Arc;
 
 use axum::response::Response;
-use smg_worker::identity::basic::Worker;
+use smg_worker::{
+    health::liveness,
+    identity::{
+        basic::{ConnectionMode, ConnectionModeExt, Worker, WorkerType, WorkerTypeExt},
+        error::WorkerError,
+    },
+};
 use tracing::error;
 
 use crate::routers::{
-    common::overload,
+    common::{attempt_ledger::mark_pending_failure, overload},
     error,
     grpc::{
         backend_client::{get_backend_client, BackendClient},
@@ -66,6 +72,8 @@ pub(crate) async fn acquire_clients(
 async fn get_backend_client_from_worker(
     worker: &Arc<dyn Worker>,
 ) -> Result<BackendClient, Response> {
+    use crate::observability::metrics::{metrics_labels, Metrics};
+
     let client_arc = get_backend_client(worker.as_ref())
         .await
         .map_err(|e| {
@@ -74,10 +82,28 @@ async fn get_backend_client_from_worker(
                 error = %e,
                 "Failed to get backend client from worker"
             );
-            error::internal_error(
-                "get_backend_client_failed",
-                format!("Failed to get backend client: {e}"),
-            )
+            let code = "get_backend_client_failed";
+            if *worker.connection_mode() != ConnectionMode::Grpc
+                || !matches!(
+                    e,
+                    WorkerError::ConnectionFailed { .. } | WorkerError::NetworkError { .. }
+                )
+            {
+                return error::internal_error(code, format!("Failed to get backend client: {e}"));
+            }
+            if matches!(e, WorkerError::NetworkError { .. })
+                && *worker.worker_type() == WorkerType::Regular
+            {
+                liveness::on_request_transport_failure(worker, "connect failed");
+            }
+            Metrics::record_worker_error(
+                worker.worker_type().as_metric_label(),
+                worker.connection_mode().as_metric_label(),
+                metrics_labels::ERROR_BACKEND,
+            );
+            let mut failure = error::service_unavailable(code, "Failed to connect to the worker");
+            mark_pending_failure(&mut failure, worker);
+            failure
         })?
         .ok_or_else(|| {
             error!(

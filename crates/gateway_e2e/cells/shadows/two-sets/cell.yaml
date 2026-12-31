@@ -1,0 +1,34 @@
+shows: Under a shadow each request is answered by a live worker, and each of its copies goes to a worker of the other set, which no answer names and no count of answers holds.
+
+workers:
+  - name: live-a
+    args: [--context-length, "65536"]
+  - name: live-b
+    args: [--context-length, "65536"]
+  - name: trial-a
+    args: [--context-length, "32768"]
+  - name: trial-b
+    args: [--context-length, "32768"]
+
+script:
+  - send: { as: asked, count: 8 }
+  - until:
+      metric: { name: smg_worker_requests_total, labels: { worker: "${trial-a}" }, is: 4 }
+  - until:
+      metric: { name: smg_worker_requests_total, labels: { worker: "${trial-b}" }, is: 4 }
+
+expect:
+  - answers: { of: asked, status: 200, worker: { live-a: 4, live-b: 4 } }
+  - received: { live-a: 4, live-b: 4, trial-a: 4, trial-b: 4 }
+  - metric:
+      name: smg_http_responses_total
+      labels: { path: /v1/chat/completions, status_code: "200" }
+      is: 8
+  - metric: { name: smg_router_requests_total, is: 8 }
+  - metric: { name: smg_worker_selection_total, is: 8 }
+  # The budget holds eight requests: a copy that was charged would leave a
+  # live request without one.
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: passed }
+      is: 8

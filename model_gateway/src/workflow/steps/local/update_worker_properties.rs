@@ -16,7 +16,7 @@ use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, Wo
 
 use super::check_local_worker::{validate_parser_overrides, warn_on_conflicting_parser_overrides};
 use crate::{
-    admin::worker_service::MAX_WORKER_LABELS,
+    admin::worker_service::{client_label_count, MAX_WORKER_LABELS},
     routers::grpc::backend_client::BasicWorkerBuilder,
     workflow::{
         data::{require_app_context, WorkerUpdateWorkflowData},
@@ -116,17 +116,15 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                         worker.url(),
                         "update_worker_properties",
                     )?;
-                    if updated_labels.len() > existing.len()
-                        && updated_labels.len() > MAX_WORKER_LABELS
-                    {
+                    let before = client_label_count(existing);
+                    let after = client_label_count(&updated_labels);
+                    if after > before && after > MAX_WORKER_LABELS {
                         return Err(WorkflowError::StepFailed {
                             step_id: StepId::new("update_worker_properties"),
                             message: format!(
-                                "{} labels on worker {} after this update ({} now, {} new); at most {MAX_WORKER_LABELS} are accepted",
-                                updated_labels.len(),
+                                "{after} labels on worker {} after this update ({before} now, {} new); at most {MAX_WORKER_LABELS} are accepted",
                                 worker.redacted_url(),
-                                existing.len(),
-                                updated_labels.len() - existing.len()
+                                after - before
                             ),
                         });
                     }

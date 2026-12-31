@@ -165,7 +165,8 @@ type AdmittedEpdSelection = (
 pub(crate) const SELECTION_QUEUE_TIMEOUT_ERROR_CODE: &str = "selection_queue_timeout";
 
 #[derive(Clone, Copy, Default)]
-struct EncodeStated {
+struct EncodeStated<'a> {
+    retained: Option<[&'a Arc<dyn Worker>; 2]>,
     stated: placement::Stated,
     media: MediaCounts,
 }
@@ -1135,6 +1136,7 @@ impl WorkerSelectionStage {
                                 partition: inputs.partition,
                             },
                             move || EncodeStated {
+                                retained: None,
                                 stated: caller()
                                     .limited(output_budget(&request.input.request_type)),
                                 media: multimodal::media_counts(
@@ -1218,6 +1220,7 @@ impl WorkerSelectionStage {
         format!("WorkerSelectionStage({:?})", self.mode)
     }
 
+    /// SGLang prepared retries keep their P/D pair and replace the refusing encoder.
     /// vLLM EC handoffs are replica-bound and cannot replay the pre-encode plan; TokenSpeed EPD
     /// re-selects only the P/D pair, as the first dispatch already launched the encode jobs.
     pub(crate) async fn reselect(
@@ -1426,6 +1429,70 @@ impl WorkerSelectionStage {
                         .map_or(pd_stated, Placed::stated);
                     policies.callers().states(kept, caller)
                 };
+                if let Some(EncodeOutputs::PreparedInput(input)) = &ctx.encode_outputs {
+                    let Some(WorkerSelection::Disaggregated {
+                        prefill, decode, ..
+                    }) = before
+                    else {
+                        return Err(Self::workers_unavailable(model_id));
+                    };
+                    // Classic indexes the filtered list. The original target already picked this pair.
+                    let resolved = headers
+                        .filter(|h| {
+                            self.policy_registry.engine().is_none()
+                                && h.contains_key("x-smg-target-worker")
+                        })
+                        .cloned()
+                        .map(|mut h| {
+                            h.remove("x-smg-target-worker");
+                            h
+                        });
+                    let retained = |worker: &dyn Worker| {
+                        same_worker(prefill, worker) || same_worker(decode.worker(), worker)
+                    };
+                    let stated = EncodeStated {
+                        retained: Some([prefill, decode.worker()]),
+                        stated: self.policy_registry.callers().states(pd_stated, caller),
+                        media: input.media_counts(),
+                    };
+                    let ((assignments, p, d, runtime_type), guard) = self
+                        .admit_encode_prefill_decode_workers(
+                            model_id,
+                            || PlacementInputs {
+                                headers: resolved.as_ref().or(headers),
+                                candidate_filter: Some(&retained),
+                                ..inputs
+                            },
+                            ctx.sticky_key.as_deref(),
+                            input.hashes(),
+                            EpdDemands {
+                                wire,
+                                encode: media,
+                                decode_vision: false,
+                                image_fanout: false,
+                                partition,
+                            },
+                            || stated,
+                        )
+                        .await?;
+                    if !Arc::ptr_eq(prefill, &p)
+                        || !Arc::ptr_eq(decode.worker(), d.worker())
+                        || assignments.is_empty()
+                        || assignments
+                            .iter()
+                            .any(|a| ctx.tried.iter().any(|url| url == a.worker.base_url()))
+                    {
+                        return Err(Self::workers_unavailable(model_id));
+                    }
+                    ctx.pd_prefill_guard = Some(guard);
+                    ctx.workers = Some(WorkerSelection::Disaggregated {
+                        encode_assignments: Some(assignments),
+                        prefill: p,
+                        decode: d,
+                        runtime_type,
+                    });
+                    return Ok(());
+                }
                 let (pair, guard) = self
                     .admit_pd_pair(
                         model_id,
@@ -1783,13 +1850,14 @@ impl WorkerSelectionStage {
         sticky_key: Option<&str>,
         encode_item_hashes: &[Vec<u8>],
         demand: EpdDemands,
-        stated: impl Fn() -> EncodeStated + Sync,
+        stated: impl Fn() -> EncodeStated<'a> + Sync,
     ) -> Result<(AdmittedEpdSelection, PrefillAhead), Response> {
         let mut decider;
         let mut answer = None;
         let mut ran = placement::Runs::default();
         let own = placement::OwnPlacer(self.policy_registry.engine());
-        if demand.wire.is_none() || own.0.is_some() {
+        // The controller cannot express an encoder-only retry with a retained pair.
+        if (demand.wire.is_none() || own.0.is_some()) && inputs().tried.is_empty() {
             decider = own.decider(&self.policy_registry);
             if let placement::Decider::Controller(asking) = &mut decider {
                 let asked = inputs().at_ask(&ran);
@@ -1820,6 +1888,11 @@ impl WorkerSelectionStage {
             sticky_key,
             |(_, prefill, _, _): &PlacedEpdSelection| prefill,
             |capacity| {
+                if !inputs().tried.is_empty() && stated().retained.is_none_or(|pair| {
+                    pair.iter().any(|w| !w.is_healthy() || !w.circuit_breaker_can_execute())
+                }) {
+                    return Err(EpdSelectionFailure::Unavailable);
+                }
                 self.placed_encode_prefill_decode_workers(
                     model_id,
                     inputs().at_run(&mut ran),
@@ -1904,7 +1977,7 @@ impl WorkerSelectionStage {
         inputs: PlacementInputs<'_>,
         encode_item_hashes: &[Vec<u8>],
         demand: EpdDemands,
-        stated: EncodeStated,
+        stated: EncodeStated<'_>,
     ) -> Option<placement::AskPair<'k>> {
         let snapshot = self.canonical_snapshot(model_id);
         let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
@@ -3463,14 +3536,14 @@ impl WorkerSelectionStage {
         clippy::too_many_arguments,
         reason = "the encode selection's own arguments, and the answer it is handed"
     )]
-    fn placed_encode_prefill_decode_workers(
+    fn placed_encode_prefill_decode_workers<'p>(
         &self,
         model_id: &str,
         inputs: PlacementInputs<'_>,
         encode_item_hashes: &[Vec<u8>],
         demand: EpdDemands,
         prefill_capacity: Option<&PrefillSelectionContext<'_>>,
-        stated: impl FnOnce() -> EncodeStated,
+        stated: impl FnOnce() -> EncodeStated<'p>,
         answer: Option<placement::AskedPair<'_>>,
     ) -> Result<PlacedEpdSelection, EpdSelectionFailure> {
         let snapshot = self.canonical_snapshot(model_id);
@@ -3501,7 +3574,7 @@ impl WorkerSelectionStage {
         encode_item_hashes: &[Vec<u8>],
         demand: EpdDemands,
         prefill_capacity: Option<&PrefillSelectionContext<'_>>,
-        stated: EncodeStated,
+        stated: EncodeStated<'_>,
         answer: Option<placement::AskedPair<'_>>,
     ) -> Result<PlacedEpdSelection, EpdSelectionFailure> {
         let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
@@ -3573,6 +3646,27 @@ impl WorkerSelectionStage {
         // The three rules read what a worker holds from its construction,
         // the generation's encoders and the request's partition demand: the
         // generation keeps their word of its two lists a demand.
+        if let Some([prefill, decode]) = stated.retained {
+            let position = |pool, worker: &Arc<dyn Worker>| {
+                let index = snapshot.routing().pool_member_index(pool)?;
+                u32::try_from(index.position_of(snapshot.pool(pool), worker)?).ok()
+            };
+            let (Some(p), Some(d)) = (
+                position(RoutingPool::GrpcPrefill, prefill),
+                position(RoutingPool::GrpcDecode, decode),
+            ) else {
+                return Err(EpdSelectionFailure::Unavailable);
+            };
+            return ask_with(
+                &ruled,
+                placement::EncodeAsk {
+                    retained: Some([p, d]),
+                    ..encode
+                },
+                false,
+            )
+            .map_err(|miss| EpdSelectionFailure::Placement(miss.into_failure(model_id)));
+        }
         let cell = snapshot.encode_rule(partition.number());
         match ask_with(
             &ruled,
@@ -3612,7 +3706,7 @@ impl WorkerSelectionStage {
         snapshot: &'a ModelWorkerSnapshot,
         encode_item_hashes: &[Vec<u8>],
         demand: EpdDemands,
-        stated: EncodeStated,
+        stated: EncodeStated<'_>,
         kept: &'a mut EncodeKeys<'a>,
     ) -> placement::EncodeAsk<'a> {
         let columns =
@@ -3636,6 +3730,7 @@ impl WorkerSelectionStage {
         items.references = demand.encode.media_refs;
         items.decode_images = demand.decode_vision;
         placement::EncodeAsk {
+            retained: None,
             generation: snapshot,
             columns,
             items,
@@ -3654,7 +3749,7 @@ impl WorkerSelectionStage {
         clippy::too_many_arguments,
         reason = "the encode selection's own arguments, and its caller's word"
     )]
-    fn encode_selection_over(
+    fn encode_selection_over<'p>(
         &self,
         snapshot: Arc<ModelWorkerSnapshot>,
         model_id: &str,
@@ -3662,7 +3757,7 @@ impl WorkerSelectionStage {
         encode_item_hashes: &[Vec<u8>],
         demand: EpdDemands,
         prefill_capacity: Option<&PrefillSelectionContext<'_>>,
-        stated: impl FnOnce() -> EncodeStated,
+        stated: impl FnOnce() -> EncodeStated<'p>,
         again: Option<Result<AskedAgain<'_>, EngineMiss>>,
         answer: Option<placement::AskedPair<'_>>,
     ) -> Result<PlacedEpdSelection, EpdSelectionFailure> {
@@ -3699,7 +3794,10 @@ impl WorkerSelectionStage {
                     None => false,
                 }
         };
-        let capable = |worker: &Arc<dyn Worker>| capable_for(worker, demand.encode);
+        let capable = |worker: &Arc<dyn Worker>| {
+            capable_for(worker, demand.encode)
+                && !inputs.tried.iter().any(|url| url == worker.base_url())
+        };
         if check_availability {
             available_encode.retain(capable);
         }
@@ -3751,6 +3849,9 @@ impl WorkerSelectionStage {
         if no_encoder {
             if let Some(Err(miss @ EngineMiss::Saturated(_))) = again {
                 return Err(EpdSelectionFailure::Placement(miss.into_failure(model_id)));
+            }
+            if !inputs.tried.is_empty() {
+                return Err(EpdSelectionFailure::Unavailable);
             }
             return Err(if registered_encode.iter().any(capable) {
                 EpdSelectionFailure::Unavailable
@@ -3848,7 +3949,8 @@ impl WorkerSelectionStage {
                     applies(worker) && decode_vision(worker)
                 }));
         let eligible_for = |encoders: &[Arc<dyn Worker>], worker: &dyn Worker| {
-            (!prefer_vision || decode_vision(worker))
+            (inputs.tried.is_empty() || inputs.candidate_filter.is_some_and(|keep| keep(worker)))
+                && (!prefer_vision || decode_vision(worker))
                 && partition.met_by(worker)
                 && (!needs_encode || encoders.iter().any(|e| compatible(e, worker)))
         };
@@ -6338,10 +6440,21 @@ mod tests {
         }
 
         async fn pair_spec_in_force_for(app: &AppContext, spec: &PolicySpec) {
-            let pushed = spec.digest().expect("the presets' digest");
+            let pushed = Some(spec.digest().expect("the presets' digest"));
             let engine = app.policy_registry.engine().expect("the engine runs");
-            let held = || engine.spec().digest() == Some(pushed);
-            until("the controller's pair spec in force", held).await;
+            let in_force = || engine.spec().digest();
+            let reached = async {
+                while in_force() != pushed {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            let waited = tokio::time::timeout(Duration::from_secs(20), reached).await;
+            assert!(
+                waited.is_ok(),
+                "the controller's pair spec is {pushed:?}, the one in force {:?}, a session stands: {}",
+                in_force(),
+                link(app).stands()
+            );
         }
 
         fn selected_pair(workers: Option<WorkerSelection>) -> (String, Placed) {
@@ -6621,6 +6734,8 @@ mod tests {
                     .await
                     .expect("the gateway starts");
                 until("the session with the controller", || link(&app).stands()).await;
+                // Where an answer is late the gateway decides by its spec: its own binds no pair.
+                pair_spec_in_force(&app).await;
                 let (prefills, decodes) = register_pd_workers(&app.worker_registry, MODEL, 1);
                 let own = [prefills[0].as_str(), decodes[0].as_str()];
                 let pool = app
@@ -11334,7 +11449,7 @@ mod tests {
         policies
     }
 
-    fn pictured(images: u16) -> EncodeStated {
+    fn pictured(images: u16) -> EncodeStated<'static> {
         let mut stated = EncodeStated::default();
         stated.media.images = images;
         stated
@@ -21952,6 +22067,106 @@ mod tests {
             None,
         );
         (registry, stage, encoders)
+    }
+
+    #[tokio::test]
+    async fn prepared_retry_preserves_a_numbered_pair_and_skips_the_refused_encoder() {
+        use smg_grand_central::document::{AppliedSpec, PolicySpec};
+
+        use crate::routers::{
+            common::placement::tests::engine_on,
+            grpc::{
+                common::stages::request_execution::tests::prepared_image_plan,
+                proto_wrapper::ProtoGenerateRequest,
+            },
+        };
+
+        let policies = PolicyRegistry::new(PolicyConfig::ConsistentHashing);
+        let (registry, classic, encoders) = prepared_epd_overload_fixture(policies, false);
+        let model = "epd-overload-model";
+        let add = |port, role| {
+            let worker = prepared_worker(model, port, role, Some(&sample_capability(role)), None);
+            registry.register(Arc::clone(&worker)).unwrap();
+            worker
+        };
+        let prefill = add(8974, WorkerType::Prefill);
+        let decode = add(8975, WorkerType::Decode);
+        let policies = PolicyRegistry::for_engine(PolicyConfig::RoundRobin, Default::default());
+        let mut spec = PolicySpec::epd_presets(
+            "consistent_hashing",
+            "consistent_hashing",
+            "consistent_hashing",
+        )
+        .unwrap();
+        spec.profiles
+            .get_mut("encode")
+            .unwrap()
+            .filter
+            .retain(|f| f.name() != "healthy");
+        let header = "x-smg-target-worker";
+        spec.view.headers.push(header.into());
+        let stages = crate::config::RouterConfig::hosted_stages(None);
+        let applied = AppliedSpec::validate_in(&spec, &stages, &[]).unwrap();
+        assert!(applied.names_target());
+        engine_on(&policies, applied);
+        let stage = WorkerSelectionStage::new(
+            Arc::clone(&registry),
+            Arc::new(policies),
+            WorkerSelectionMode::EncodePrefillDecode,
+            None,
+        );
+        let mut ctx = dispatch_ctx(model, grpc_wire(RuntimeType::Sglang));
+        ctx.routing.needs_vision = true;
+        ctx.wire.requires_media_refs = true;
+        ctx.headers = Some(HeaderMap::from_iter([(
+            http::header::HeaderName::from_static(header),
+            HeaderValue::from_static("1"),
+        )]));
+        ctx.encode_outputs = Some(EncodeOutputs::PreparedInput(Box::new(prepared_image_plan(
+            1,
+        ))));
+        ctx.workers = Some(WorkerSelection::Disaggregated {
+            encode_assignments: None,
+            prefill: Arc::clone(&prefill),
+            decode: Placed::from(Arc::clone(&decode)),
+            runtime_type: RuntimeType::Sglang,
+        });
+        ctx.tried.push(encoders[0].base_url().to_owned());
+        let plan = ExecutionPlan::EncodePrefillDecode {
+            request: ProtoGenerateRequest::Sglang(Box::default()),
+        };
+        // The load bound would otherwise keep only the idle, refused encoder.
+        let _busy = WorkerLoadGuard::with_key(Arc::clone(&encoders[1]), None);
+        for selection in [&classic, &stage] {
+            selection.reselect(&mut ctx, &plan).await.unwrap();
+            let picked = ctx.workers.as_ref().unwrap();
+            assert!(Arc::ptr_eq(picked.prefill_worker().unwrap(), &prefill));
+            assert!(Arc::ptr_eq(picked.decode_worker().unwrap(), &decode));
+            assert!(Arc::ptr_eq(
+                &picked.encode_assignments().unwrap()[0].worker,
+                &encoders[1]
+            ));
+        }
+        // A healthy encoder serving a different prefill must not suppress overload fallback.
+        for (port, role) in [(8976, WorkerType::Prefill), (8977, WorkerType::Encode)] {
+            let mut cap = sample_capability(role);
+            cap["embedding_backend"] = "other".into();
+            registry
+                .register(prepared_worker(model, port, role, Some(&cap), None))
+                .unwrap();
+        }
+        registry.set_worker_overloaded(&encoders[1], true);
+        for selection in [&classic, &stage] {
+            selection.reselect(&mut ctx, &plan).await.unwrap();
+            assert!(Arc::ptr_eq(
+                &ctx.workers.as_ref().unwrap().encode_assignments().unwrap()[0].worker,
+                &encoders[1]
+            ));
+        }
+        registry.set_worker_overloaded(&encoders[1], false);
+        stage.reselect(&mut ctx, &plan).await.unwrap();
+        registry.remove_by_url(prefill.url());
+        assert!(stage.reselect(&mut ctx, &plan).await.is_err());
     }
 
     fn hashing_encoders(overload_shed: bool) -> PolicyRegistry {

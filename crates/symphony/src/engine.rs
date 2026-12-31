@@ -69,6 +69,7 @@ pub struct Engine {
     json_answer: bool,
     past_the_end: bool,
     passed_the_stop: bool,
+    markers_in_strings: bool,
     stop_tail: String,
     quoted: Quoted,
     /// The stay in a state whose JSON call the request's variant hands on
@@ -315,6 +316,7 @@ fn assembler(
     index: u32,
     ids: CallIds,
     framed: bool,
+    closes_after_newline: bool,
     values: Values,
     declared: &Declared,
 ) -> Box<dyn CallAssembler> {
@@ -322,7 +324,9 @@ fn assembler(
     match syntax {
         // `None` is unreachable: `Format::validate`, run by `Engine::new`, refuses a table with
         // an arguments state and no call syntax. The arm keeps the match total.
-        Some(CallSyntax::Json) | None => Box::new(json::Assembler::new(index, id())),
+        Some(CallSyntax::Json) | None => Box::new(
+            json::Assembler::new(index, id()).keeping_markers_in_strings(closes_after_newline),
+        ),
         Some(CallSyntax::Tagged(_, placement)) => {
             Box::new(tagged::Assembler::new(index, ids, placement))
         }
@@ -418,6 +422,7 @@ impl Engine {
         let at_turn_start = format.start().is_some() || format.generated_opener.is_some();
         let mut engine = Self {
             scanner: format.scanner(),
+            markers_in_strings: format.json_call_closes_after_newline(),
             format,
             declared,
             names: None,
@@ -566,6 +571,7 @@ impl Engine {
             json_answer: self.json_answer,
             past_the_end: self.past_the_end,
             passed_the_stop: self.passed_the_stop,
+            markers_in_strings: self.markers_in_strings,
             stop_tail: self.stop_tail.clone(),
             quoted: self.quoted,
             handed: self.handed.as_deref().map(|handed| {
@@ -1538,6 +1544,7 @@ impl Engine {
             self.calls,
             self.ids,
             framed,
+            self.markers_in_strings,
             self.format.value_reader(),
             &self.declared,
         );

@@ -424,10 +424,11 @@ vLLM before 0.32. A cache record or count of a shape it does not expect is
 skipped without a log, rather than failing the step. The first unknown tier
 name, or split that is no map or has a key that is no name, is logged once. The
 family needs the engine's statistics, so it is absent under
-`--disable-log-stats`. It counts at admission and leaves out a preempted
-request's re-admission, as vLLM does, so it need not match
-`smg_servicer_prompt_tokens_cached_total`, which counts at each request's first
-output. Each scrape adds what the engine reported since the one before.
+`--disable-log-stats`, unless `--otlp-traces-endpoint` keeps them on. It counts
+at admission and leaves out a preempted request's re-admission, as vLLM does,
+so it need not match `smg_servicer_prompt_tokens_cached_total`, which counts at
+each request's first output. Each scrape adds what the engine reported since
+the one before.
 
 ```bash
 vllm serve Qwen/Qwen3-0.6B --grpc --port 50051 --metrics-port 29100
@@ -971,8 +972,9 @@ token.
 The Rust servicer's launcher also advertises the vocabulary of structural-tag
 nodes the engine's grammar compiler takes (`GetServerInfo.structural_tag_vocabulary`,
 the `structural_tag_vocabulary` label): `older` when the xgrammar installed
-beside the engine predates the `optional`, `plus`, `star` and `token` nodes
-(0.1.33 is the first release with them) under `xgrammar` or `auto`, read off
+beside the engine predates 0.1.34 (0.1.33 added `optional`, `plus`, `star` and
+`token`, and 0.1.34 is the first release that also accepts an unlimited element
+before the end of a sequence) under `xgrammar` or `auto`, read off
 the distribution's metadata at start-up without importing it;
 `xgrammar-0.2.7` from that release on; absent for one in between, for another
 backend, and for a vLLM engine without a tokenizer or with a diffusion model.
@@ -980,7 +982,8 @@ The deprecated Python servicer does not pin xgrammar under `auto`, so it reports
 `xgrammar-0.2.7` under `xgrammar` alone. Under `constrained_decoding:
 requested`, a router sends a strict tool's grammar under `tool_choice: "auto"`
 only to a worker that reports `xgrammar-0.2.7`. It spells an `older` worker's
-structural tags without `optional`, `plus` and `star`, the same language,
+structural tags without `optional`, `plus`, `star` or words after an unlimited
+element,
 instead of a compile-time refusal per request; a `token` node stays as
 derived, so a table that writes single-token markers still meets the older
 compiler's refusal.
@@ -1294,12 +1297,13 @@ under `xgrammar`; with no key
 it judges nothing ahead of the engine.
 
 The Rust servicer's launcher also writes the `structural_tag_vocabulary` key
-(`older`) when the xgrammar installed beside the engine predates the
-`optional`, `plus`, `star` and `token` structural-tag nodes (0.1.33 is the
-first release with them), under `xgrammar` or a backend not yet resolved, and
+(`older`) when the xgrammar installed beside the engine predates 0.1.34
+(0.1.33 added `optional`, `plus`, `star` and `token`, and 0.1.34 is the first
+release that also accepts an unlimited element before the end of a sequence),
+under `xgrammar` or a backend not yet resolved, and
 `xgrammar-0.2.7` from that release on under `xgrammar`; a router spells an `older`
-worker's structural tags without `optional`, `plus` and
-`star` (a `token` node stays as derived).
+worker's structural tags without `optional`, `plus`, `star` or words after an
+unlimited element (a `token` node stays as derived).
 
 Both TokenSpeed servicers also report the engine's constrained-decoding policy,
 when it declares one, as `GetServerInfo.constrained_decoding` (a field of its
@@ -1436,12 +1440,13 @@ under `xgrammar`; a backend it
 does not know (a plugin of the scheduler's) is left to the engine.
 
 The Rust servicer's launcher also writes the `structural_tag_vocabulary` key
-(`older`) when the xgrammar installed beside the engine predates the
-`optional`, `plus`, `star` and `token` structural-tag nodes (0.1.33 is the
-first release with them), under `xgrammar` or an unresolved backend, and
+(`older`) when the xgrammar installed beside the engine predates 0.1.34
+(0.1.33 added `optional`, `plus`, `star` and `token`, and 0.1.34 is the first
+release that also accepts an unlimited element before the end of a sequence),
+under `xgrammar` or an unresolved backend, and
 `xgrammar-0.2.7` from that release on under `xgrammar`; a router spells an `older`
-worker's structural tags without `optional`, `plus` and `star` (a
-`token` node stays as derived).
+worker's structural tags without `optional`, `plus`, `star` or words after an
+unlimited element (a `token` node stays as derived).
 
 #### Start settings for SGLang
 
@@ -1909,12 +1914,14 @@ exposes (see the vLLM section above), with `wire="trtllm"`.
 Its launcher also advertises the vocabulary of structural-tag nodes the
 engine's guided-decoding backend takes
 (`GetServerInfo.structural_tag_vocabulary`, the `structural_tag_vocabulary`
-label): `older` when the xgrammar installed beside the engine predates the
-`optional`, `plus`, `star` and `token` nodes (0.1.33 is the first release with
-them) under `guided_decoding_backend: xgrammar`, read off the distribution's
+label): `older` when the xgrammar installed beside the engine predates 0.1.34
+(0.1.33 added `optional`, `plus`, `star` and `token`, and 0.1.34 is the first
+release that also accepts an unlimited element before the end of a sequence)
+under `guided_decoding_backend: xgrammar`, read off the distribution's
 metadata at start-up; `xgrammar-0.2.7` from that release on; absent otherwise. A router
 spells an `older` worker's
-structural tags without `optional`, `plus` and `star` (a `token` node stays as
+structural tags without `optional`, `plus`, `star` or words after an unlimited
+element (a `token` node stays as
 derived). The engine's own servicer does not report the field.
 
 The Rust servicer also says where the engine starts a request's grammar on a
