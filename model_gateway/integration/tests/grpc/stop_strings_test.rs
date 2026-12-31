@@ -107,25 +107,33 @@ impl Gateway {
         let endpoint = format!("http://127.0.0.1:{port}");
         // Server startup clears any script left under a reused port, so wait for
         // this worker to answer an RPC before enqueueing answers.
-        match wire {
-            SchedulerWire::Vllm => {
-                VllmEngineClient::connect(&endpoint)
-                    .await
-                    .expect("connect to the mock vLLM worker")
-                    .get_model_info()
-                    .await
-                    .expect("the mock vLLM worker answers");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            match wire {
+                SchedulerWire::Vllm => {
+                    VllmEngineClient::connect(&endpoint)
+                        .await
+                        .expect("connect to the mock vLLM worker")
+                        .get_model_info()
+                        .await
+                        .expect("the mock vLLM worker answers");
+                }
+                SchedulerWire::Sglang => {
+                    SglangSchedulerClient::connect(&endpoint)
+                        .await
+                        .expect("connect to the mock SGLang worker")
+                        .get_model_info()
+                        .await
+                        .expect("the mock SGLang worker answers");
+                }
+                other => panic!("unexpected wire: {other:?}"),
             }
-            SchedulerWire::Sglang => {
-                SglangSchedulerClient::connect(&endpoint)
-                    .await
-                    .expect("connect to the mock SGLang worker")
-                    .get_model_info()
-                    .await
-                    .expect("the mock SGLang worker answers");
-            }
-            other => panic!("unexpected wire: {other:?}"),
-        }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "timed out waiting for mock {wire:?} worker at {endpoint} to answer get_model_info"
+            )
+        });
         let worker = format!("grpc:{port}");
         Self {
             router,
