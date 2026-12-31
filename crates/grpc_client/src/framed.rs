@@ -8,7 +8,7 @@ use std::future::poll_fn;
 use bytes::{BufMut, Bytes, BytesMut};
 use http_body_util::StreamBody;
 use prost::{
-    encoding::{encode_key, encode_varint, message, string, WireType},
+    encoding::{encode_key, encode_varint, encoded_len_varint, key_len, string, WireType},
     Message,
 };
 use tonic::{
@@ -96,29 +96,31 @@ fn prefix_of(len: usize) -> Result<u32, Status> {
 
 /// prost writes the key as field 1 unless it is empty and the value as field 2 unless it is the
 /// default.
-fn map_entry_frames<M: Message + Default + PartialEq>(
+fn map_entry_frames<M: Message>(
     tag: u32,
     key: String,
     value: M,
     out: &mut Frames,
-    value_frames: fn(u32, M, &mut Frames),
+    value_body: fn(M, &mut Frames),
 ) {
-    let key_len = if key.is_empty() {
+    let key_bytes = if key.is_empty() {
         0
     } else {
         string::encoded_len(1, &key)
     };
-    let value_len = if value == M::default() {
+    let inner_len = value.encoded_len();
+    let value_bytes = if inner_len == 0 {
         0
     } else {
-        message::encoded_len(2, &value)
+        key_len(2) + encoded_len_varint(inner_len as u64) + inner_len
     };
-    out.length_delimited(tag, key_len + value_len);
-    if key_len != 0 {
+    out.length_delimited(tag, key_bytes + value_bytes);
+    if key_bytes != 0 {
         string::encode(1, &key, &mut out.scratch);
     }
-    if value_len != 0 {
-        value_frames(2, value, out);
+    if inner_len != 0 {
+        out.length_delimited(2, inner_len);
+        value_body(value, out);
     }
 }
 
@@ -331,10 +333,11 @@ fn inputs_frames(inputs: vllm::MultimodalInputs, out: &mut Frames) {
         encoder_input_key,
     } = inputs;
     if let Some(tensor) = pixel_values {
-        tensor_frames(2, tensor, out);
+        out.length_delimited(2, tensor.encoded_len());
+        tensor_body(tensor, out);
     }
     for (key, tensor) in model_specific_tensors {
-        map_entry_frames(3, key, tensor, out, tensor_frames);
+        map_entry_frames(3, key, tensor, out, tensor_body);
     }
     vllm::MultimodalInputs {
         im_token_id,
@@ -351,8 +354,7 @@ fn inputs_frames(inputs: vllm::MultimodalInputs, out: &mut Frames) {
 }
 
 /// The payload oneof is the vLLM tensor's first field, so it comes before shape and dtype.
-fn tensor_frames(tag: u32, tensor: vllm::TensorData, out: &mut Frames) {
-    out.length_delimited(tag, tensor.encoded_len());
+fn tensor_body(tensor: vllm::TensorData, out: &mut Frames) {
     match tensor {
         vllm::TensorData {
             shape,
@@ -499,7 +501,8 @@ fn sglang_inputs_frames(inputs: sg::MultimodalInputs, out: &mut Frames) {
     }
     .encode_raw(&mut out.scratch);
     if let Some(tensor) = pixel_values {
-        sglang_tensor_frames(4, tensor, out);
+        out.length_delimited(4, tensor.encoded_len());
+        sglang_tensor_body(tensor, out);
     }
     // The raw media lists are owned byte vectors, not shared buffers; they stay in the scratch.
     sg::MultimodalInputs {
@@ -511,7 +514,7 @@ fn sglang_inputs_frames(inputs: sg::MultimodalInputs, out: &mut Frames) {
     }
     .encode_raw(&mut out.scratch);
     for (key, tensor) in model_specific_tensors {
-        map_entry_frames(9, key, tensor, out, sglang_tensor_frames);
+        map_entry_frames(9, key, tensor, out, sglang_tensor_body);
     }
     sg::MultimodalInputs {
         im_token_id,
@@ -523,8 +526,7 @@ fn sglang_inputs_frames(inputs: sg::MultimodalInputs, out: &mut Frames) {
 }
 
 /// The payload is the SGLang tensor's first field, a plain bytes field.
-fn sglang_tensor_frames(tag: u32, tensor: sg::TensorData, out: &mut Frames) {
-    out.length_delimited(tag, tensor.encoded_len());
+fn sglang_tensor_body(tensor: sg::TensorData, out: &mut Frames) {
     if !frames_its_own(&tensor.data) {
         tensor.encode_raw(&mut out.scratch);
         return;
@@ -1723,3 +1725,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod map_entry_tests;

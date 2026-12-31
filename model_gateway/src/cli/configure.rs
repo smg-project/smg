@@ -1071,12 +1071,14 @@ impl CliArgs {
                 self.routing.worker_warmup_thin_ratio,
                 self.routing.worker_warmup_divert_every,
             )
-            .worker_overload_protection(
-                self.routing.worker_overload_protection
-                    && !self.routing.disable_worker_overload_protection,
+            .overload_flags(
+                self.routing
+                    .disable_worker_overload_protection
+                    .then_some(false)
+                    .or_else(|| self.routing.worker_overload_protection.then_some(true)),
+                self.routing.worker_overload_waiting_requests.map(Some),
+                self.routing.worker_overload_token_usage.map(Some),
             )
-            .worker_overload_waiting_requests(Some(self.routing.worker_overload_waiting_requests))
-            .worker_overload_token_usage(Some(self.routing.worker_overload_token_usage))
             .worker_overload_shed(self.routing.worker_overload_shed)
             .tenant_header_name(&self.serving.tenant_header_name)
             .trust_tenant_header(self.serving.trust_tenant_header)
@@ -1552,14 +1554,19 @@ impl PolicySpecPrint {
         // A document this gateway's check refuses or that leaves a served family
         // unbound is still the one the flags mean: print it with the refusal.
         let stages = config.stage_table(None);
-        if let Err(refusal) = config.hosted_policy(&document, &stages) {
-            return PolicySpecPrint::DocumentRefused {
-                document: yaml,
-                refusal: refusal.to_string(),
-            };
-        }
+        let spec = match config.hosted_policy(&document, &stages) {
+            Ok(spec) => spec,
+            Err(refusal) => {
+                return PolicySpecPrint::DocumentRefused {
+                    document: yaml,
+                    refusal: refusal.to_string(),
+                };
+            }
+        };
         match config.left_out(&document, &stages) {
-            Ok(left) if left.is_empty() => PolicySpecPrint::Document(yaml),
+            Ok(left) if left.is_empty() => {
+                PolicySpecPrint::Document(yaml, config.overload_warnings(&document, &spec))
+            }
             Ok(left) => {
                 let records: Vec<String> = left.iter().map(ToString::to_string).collect();
                 let refusal = format!(
@@ -1578,7 +1585,7 @@ impl PolicySpecPrint {
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum PolicySpecPrint {
-    Document(String),
+    Document(String, Vec<String>),
     DocumentRefused { document: String, refusal: String },
     Refused(String),
 }
@@ -1594,14 +1601,21 @@ impl PolicySpecPrint {
 
     pub(crate) fn document(&self) -> Option<&str> {
         match self {
-            Self::Document(document) | Self::DocumentRefused { document, .. } => Some(document),
+            Self::Document(document, _) | Self::DocumentRefused { document, .. } => Some(document),
             Self::Refused(_) => None,
+        }
+    }
+
+    pub(crate) fn warnings(&self) -> &[String] {
+        match self {
+            Self::Document(_, warnings) => warnings,
+            Self::DocumentRefused { .. } | Self::Refused(_) => &[],
         }
     }
 
     pub(crate) fn refusal(&self) -> Option<&str> {
         match self {
-            Self::Document(_) => None,
+            Self::Document(..) => None,
             Self::DocumentRefused { refusal, .. } | Self::Refused(refusal) => Some(refusal),
         }
     }

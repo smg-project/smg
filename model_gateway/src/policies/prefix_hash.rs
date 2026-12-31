@@ -63,11 +63,26 @@ const CHARS_PER_TOKEN: usize = 4;
 #[derive(Debug)]
 pub struct PrefixHashPolicy {
     config: PrefixHashConfig,
+    /// Prefix-max character budget for each `config.cache_boundaries` entry, avoiding a per-step
+    /// rescan when `text_boundary_prefixes` walks backward.
+    text_boundary_budgets: Vec<usize>,
 }
 
 impl PrefixHashPolicy {
     pub fn new(config: PrefixHashConfig) -> Self {
-        Self { config }
+        let mut max_budget = 0usize;
+        let text_boundary_budgets = config
+            .cache_boundaries
+            .iter()
+            .map(|&boundary| {
+                max_budget = max_budget.max(boundary.saturating_mul(CHARS_PER_TOKEN));
+                max_budget
+            })
+            .collect();
+        Self {
+            config,
+            text_boundary_budgets,
+        }
     }
 
     pub fn with_defaults() -> Self {
@@ -112,8 +127,7 @@ impl PrefixHashPolicy {
     ) -> impl Iterator<Item = (usize, &'a [u8])> + 'a {
         let mut chars = text.char_indices();
         let (mut consumed, mut valid, mut cur_end, mut cur_consumed) = (0, 0, 0, 0);
-        for &boundary in &self.config.cache_boundaries {
-            let budget = boundary.saturating_mul(CHARS_PER_TOKEN);
+        for &budget in &self.text_boundary_budgets {
             while consumed < budget && chars.next().is_some() {
                 consumed += 1;
             }
@@ -127,13 +141,11 @@ impl PrefixHashPolicy {
             cur_consumed = consumed;
             valid += 1;
         }
-        let mut boundaries = &self.config.cache_boundaries[..valid];
+        let mut remaining: usize = valid;
         iter::from_fn(move || {
-            let (&boundary, rest) = boundaries.split_last()?;
-            let target = rest
-                .iter()
-                .map(|&b| b.saturating_mul(CHARS_PER_TOKEN))
-                .fold(boundary.saturating_mul(CHARS_PER_TOKEN), usize::max);
+            remaining = remaining.checked_sub(1)?;
+            let boundary = self.config.cache_boundaries[remaining];
+            let target = self.text_boundary_budgets[remaining];
             let drop_chars = cur_consumed - target;
             if drop_chars > 0 {
                 if let Some((offset, _)) = text[..cur_end].char_indices().rev().nth(drop_chars - 1)
@@ -142,7 +154,6 @@ impl PrefixHashPolicy {
                 }
                 cur_consumed = target;
             }
-            boundaries = rest;
             Some((boundary, &text.as_bytes()[..cur_end]))
         })
     }
@@ -182,15 +193,7 @@ impl PrefixHashPolicy {
     ) -> (Option<usize>, Branch, usize) {
         let pre_admitted = super::is_pre_admitted();
         let is_eligible = |w: &Arc<dyn Worker>| pre_admitted || w.is_healthy_and_eligible();
-        let mut pool_load = None;
-        let mut get_pool_load = || {
-            *pool_load.get_or_insert_with(|| {
-                workers
-                    .iter()
-                    .filter(|w| is_eligible(w))
-                    .fold((0, 0), |(total, count), w| (total + w.load(), count + 1))
-            })
-        };
+        let mut pool_load: Option<(usize, usize)> = None;
 
         if let Some(ref ring) = info.hash_ring {
             // For a ring URL with multiple matches, use the last healthy, eligible worker.
@@ -212,14 +215,39 @@ impl PrefixHashPolicy {
                     found.get().is_some()
                 });
                 let Some(idx) = found.get() else {
+                    // HashRing::walk_from visits every member, so a miss is a miss for all keys.
                     break;
                 };
 
                 let worker_load = workers[idx].load();
+                // load_ok's threshold is at least avg + balance_abs_threshold (avg > 0), so this passes.
                 if worker_load <= self.config.balance_abs_threshold {
                     return (Some(idx), Branch::RingHit, level);
                 }
-                let (total_load, num_workers) = get_pool_load();
+                let (total_load, num_workers) = match pool_load {
+                    Some(cached) => cached,
+                    None => {
+                        let mut owner_eligible = false;
+                        let computed = workers
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, w)| is_eligible(w))
+                            .fold((0, 0), |(total, count), (i, w)| {
+                                let load = if i == idx {
+                                    owner_eligible = true;
+                                    worker_load
+                                } else {
+                                    w.load()
+                                };
+                                (total + load, count + 1)
+                            });
+                        pool_load = Some(computed);
+                        if !owner_eligible {
+                            continue;
+                        }
+                        computed
+                    }
+                };
                 if self.load_ok(worker_load, total_load, num_workers) {
                     return (Some(idx), Branch::RingHit, level);
                 }
@@ -228,8 +256,9 @@ impl PrefixHashPolicy {
                 }
             }
 
-            if let Some((initial_idx, initial_level)) = initial {
-                let (total_load, num_workers) = get_pool_load();
+            if let (Some((initial_idx, initial_level)), Some((total_load, num_workers))) =
+                (initial, pool_load)
+            {
                 let least_loaded = workers
                     .iter()
                     .enumerate()
@@ -242,7 +271,9 @@ impl PrefixHashPolicy {
                     return (Some(idx), Branch::LoadBalanceWalk, 0);
                 }
 
-                return (Some(initial_idx), Branch::LoadBalanceWalk, initial_level);
+                if is_eligible(&workers[initial_idx]) {
+                    return (Some(initial_idx), Branch::LoadBalanceWalk, initial_level);
+                }
             }
         }
 

@@ -7,6 +7,9 @@ mod common;
 
 #[path = "allocation_pins/byte_bounds.rs"]
 mod byte_bounds;
+#[cfg(feature = "in-process")]
+#[path = "allocation_pins/peer_source.rs"]
+mod peer_source;
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -46,6 +49,11 @@ thread_local! {
 /// Net bytes requested by this thread, excluding allocator size-class rounding.
 fn bytes_held() -> usize {
     ASKED.with(Cell::get).wrapping_sub(GIVEN.with(Cell::get))
+}
+
+#[cfg(feature = "in-process")]
+fn bytes_asked() -> usize {
+    ASKED.with(Cell::get)
 }
 
 fn stepped(count: &'static std::thread::LocalKey<Cell<usize>>, bytes: usize) {
@@ -1304,13 +1312,13 @@ fn a_digest_allocates_nothing() {
 }
 
 #[test]
-fn a_fused_walk_of_one_page_allocates_one_list_for_its_path() {
+fn a_fused_walk_of_one_page_allocates_nothing() {
     let tree = kv_index::TokenTree::new();
     let page = vec![7u32; tree.page_size()];
     let walk = || allocations_during(|| tree.match_and_insert_with(&page, |_| None)).1;
     // The first call interns the tenant an empty tree answers with: unmeasured.
     let _ = walk();
-    assert_eq!(walk(), 1);
+    assert_eq!(walk(), 0);
 }
 
 #[cfg(feature = "in-process")]
@@ -2245,6 +2253,7 @@ mod in_process {
 
         let settings = RoutingSettings {
             policy: PolicySettings::of_label("power_of_two").expect("a policy"),
+            worker_overload_stated: (true, true),
             ..RoutingSettings::default()
         };
         let mut document = settings.policy_document().expect("the settings' document");

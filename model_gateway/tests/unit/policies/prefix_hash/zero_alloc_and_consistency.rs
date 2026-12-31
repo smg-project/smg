@@ -1,6 +1,11 @@
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+use std::hint::black_box;
 use std::{
     any::Any,
-    hint::black_box,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -31,10 +36,19 @@ struct ScriptedLoadWorker {
     inner: BasicWorker,
     loads: Vec<usize>,
     reads: Arc<AtomicUsize>,
+    flip_not_ready_on_read: Option<usize>,
 }
 
 impl ScriptedLoadWorker {
     fn with_loads(url: &str, loads: Vec<usize>) -> (Arc<dyn Worker>, Arc<AtomicUsize>) {
+        Self::with_loads_and_flip(url, loads, None)
+    }
+
+    fn with_loads_and_flip(
+        url: &str,
+        loads: Vec<usize>,
+        flip_not_ready_on_read: Option<usize>,
+    ) -> (Arc<dyn Worker>, Arc<AtomicUsize>) {
         let inner = BasicWorkerBuilder::new(url)
             .worker_type(WorkerType::Regular)
             .health_config(no_health_check())
@@ -44,6 +58,7 @@ impl ScriptedLoadWorker {
             inner,
             loads,
             reads: Arc::clone(&reads),
+            flip_not_ready_on_read,
         });
         (worker, reads)
     }
@@ -77,6 +92,9 @@ impl Worker for ScriptedLoadWorker {
     }
     fn load(&self) -> usize {
         let n = self.reads.fetch_add(1, Ordering::SeqCst);
+        if self.flip_not_ready_on_read == Some(n) {
+            self.inner.set_status(WorkerStatus::NotReady);
+        }
         let idx = n.min(self.loads.len().saturating_sub(1));
         self.loads.get(idx).copied().unwrap_or(0)
     }
@@ -324,8 +342,7 @@ fn selection_matches_reference_across_prompts_duplicates_health_and_overload() {
         "http://w2:8000",
         "http://w1:8000",
     ]);
-    // Include an extra URL on the ring so ring.worker_count() == workers.len()
-    // even while workers contains duplicate URLs.
+    // Stale URLs match no worker, so the walk also skips ring members it cannot place on.
     let ring = Arc::new(HashRing::new([
         "http://w0:8000",
         "http://w1:8000",
@@ -582,8 +599,8 @@ fn overload_fallback_returns_deepest_initial_when_no_worker_passes_load_ok() {
     for i in 0..3 {
         let url = format!("http://w{i}:8000");
         let loads = if i == deep_idx {
-            // 1st read: deep ring candidate (100 > avg), 2nd read: total_load (100), 3rd: fallback (100).
-            vec![100, 100, 100]
+            // 1st read: deep ring candidate (reused in pool fold), 2nd read: fallback (100).
+            vec![100, 100]
         } else if i == shallow_idx {
             // 1st read: total_load (10), 2nd read: shallow ring candidate (100 > avg), 3rd: fallback (100).
             vec![10, 100, 100]
@@ -634,8 +651,7 @@ fn ring_hit_within_absolute_threshold_skips_pool_load_scan() {
         );
     }
 
-    // Load 11 > 10 must scan the pool and spill to w1 (total 11, avg 6.0, threshold 16.0 -> ok at 11;
-    // use owner_load 20 -> total 20, avg 10.5, threshold 20.5; use 25 -> avg 13.0, threshold 23.0 -> spill).
+    // Over the absolute margin the pool is scanned: 25 exceeds 23.0 (avg 13.0 + 10), so w1 takes it.
     let (w0, _) = ScriptedLoadWorker::with_loads("http://w0:8000", vec![25]);
     let (w1, peer_reads) = ScriptedLoadWorker::with_loads("http://w1:8000", vec![0]);
     let workers = vec![w0, w1];
@@ -644,6 +660,75 @@ fn ring_hit_within_absolute_threshold_skips_pool_load_scan() {
         (Some(1), Branch::LoadBalanceWalk, 0)
     );
     assert!(peer_reads.load(Ordering::SeqCst) > 0);
+}
+
+#[test]
+fn concurrent_owner_load_increase_reuses_owner_sample_in_pool_total() {
+    let policy = PrefixHashPolicy::with_defaults();
+    // With load_factor=1.25, balance_abs_threshold=10, and one idle peer, consistent samples of
+    // 22 (> 21.5) and 23 (> 22.0) are both overloaded. Reading 22 for the owner and 23 in the
+    // pool fold would accept 22 <= 22.0 as a RingHit unless the initial sample is reused.
+    let (w0, w0_reads) = ScriptedLoadWorker::with_loads("http://w0:8000", vec![22, 23]);
+    let (w1, _) = ScriptedLoadWorker::with_loads("http://w1:8000", vec![0]);
+    let workers = vec![w0, w1];
+    let ring = Arc::new(HashRing::new(["http://w0:8000"]));
+    let info = SelectWorkerInfo {
+        routing_key: Some("load-spike"),
+        hash_ring: Some(ring),
+        ..Default::default()
+    };
+
+    assert_eq!(
+        policy.select_worker_impl(&workers, &info),
+        (Some(1), Branch::LoadBalanceWalk, 0)
+    );
+    assert_eq!(
+        w0_reads.load(Ordering::SeqCst),
+        2,
+        "owner load must be read once for ring check (reused in pool fold) and once in fallback"
+    );
+}
+
+#[test]
+fn owner_becoming_ineligible_during_pool_scan_or_fallback_is_never_selected() {
+    let policy = PrefixHashPolicy::with_defaults();
+    let ring = Arc::new(HashRing::new(["http://w0:8000"]));
+    let info = SelectWorkerInfo {
+        routing_key: Some("flip-not-ready"),
+        hash_ring: Some(Arc::clone(&ring)),
+        ..Default::default()
+    };
+
+    // Case 1: owner flips NotReady right after the ring probe (before the lazy pool scan) while
+    // its peer is idle. Pool scan excludes w0 (total_load=0), so w0 must be discarded, not picked.
+    let (w0, _) = ScriptedLoadWorker::with_loads_and_flip("http://w0:8000", vec![100], Some(0));
+    let (w1, _) = ScriptedLoadWorker::with_loads("http://w1:8000", vec![0]);
+    assert_eq!(
+        policy.select_worker_impl(&[w0, w1], &info),
+        (Some(1), Branch::FallbackLeastLoad, 0)
+    );
+
+    // Case 1b: sole owner flips NotReady before pool scan -> NoHealthyWorkers.
+    let (sole, _) = ScriptedLoadWorker::with_loads_and_flip("http://w0:8000", vec![100], Some(0));
+    assert_eq!(
+        policy.select_worker_impl(&[sole], &info),
+        (None, Branch::NoHealthyWorkers, 0)
+    );
+
+    // Case 2: owner stays Ready through pool scan (saved as `initial`), then flips NotReady during
+    // LoadBalanceWalk when all workers fail load_ok; must recheck eligibility and fall back to w1.
+    let strict = PrefixHashPolicy::new(PrefixHashConfig {
+        load_factor: 1.0,
+        balance_abs_threshold: 0,
+        ..Default::default()
+    });
+    let (w0, _) =
+        ScriptedLoadWorker::with_loads_and_flip("http://w0:8000", vec![100, 100], Some(1));
+    let (w1, _) = ScriptedLoadWorker::with_loads("http://w1:8000", vec![10, 100]);
+    assert_eq!(
+        strict.select_worker_impl(&[w0, w1], &info),
+        (Some(1), Branch::FallbackLeastLoad, 0)
+    );
 }
 
 #[test]
@@ -731,12 +816,7 @@ fn multi_boundary_text_overload_steps_back_through_three_boundaries() {
 ))]
 #[test]
 fn selection_performs_zero_heap_allocations_across_all_paths() {
-    fn bytes_allocated(f: impl FnOnce()) -> u64 {
-        let counter = tikv_jemalloc_ctl::thread::allocatedp::read().expect("thread.allocatedp");
-        let before = counter.get();
-        f();
-        counter.get() - before
-    }
+    use crate::routers::grpc::testing::bytes_allocated_during as bytes_allocated;
 
     // Prove the thread-local jemalloc counter is live before asserting zero allocations.
     assert!(
@@ -782,9 +862,9 @@ fn selection_performs_zero_heap_allocations_across_all_paths() {
             ..Default::default()
         };
 
-        let (token_owner, _, _) = policy.select_worker_impl(&workers, &token_info);
+        let _ = policy.select_worker_impl(&workers, &token_info);
         let _ = policy.select_worker_impl(&workers, &text_info);
-        let _ = policy.select_worker_impl(&workers, &keyed_info);
+        let (keyed_owner, _, _) = policy.select_worker_impl(&workers, &keyed_info);
         let _ = policy.select_worker_impl(&workers, &no_ring_info);
 
         assert!(
@@ -847,17 +927,19 @@ fn selection_performs_zero_heap_allocations_across_all_paths() {
             "high-load ring-hit path must not allocate at {n} workers"
         );
 
-        let owner = token_owner.expect("ring owner");
+        let owner = keyed_owner.expect("keyed ring owner");
         let _overload: Vec<_> = (0..10)
             .map(|_| WorkerLoadGuard::with_key(workers[owner].clone(), None))
             .collect();
         assert_eq!(
             bytes_allocated(|| {
-                let (idx, _, _) = policy.select_worker_impl(&workers, &token_info);
+                let (idx, branch, _) = policy.select_worker_impl(&workers, &keyed_info);
                 assert!(idx.is_some());
+                assert_ne!(idx, Some(owner));
+                assert_eq!(branch, Branch::LoadBalanceWalk);
             }),
             0,
-            "overload fallback path must not allocate at {n} workers"
+            "overload LoadBalanceWalk path must not allocate at {n} workers"
         );
     }
 }
