@@ -48,7 +48,7 @@ use crate::{
     app_context::AppContext,
     config::{HistoryBackend, RoutingMode},
     middleware::TenantRequestMeta,
-    policies::PolicyRegistry,
+    policies::{PolicyRegistry, PrefillHolds},
     routers::{
         common::{
             body_policy::REASON_MODEL_SELECTION,
@@ -321,6 +321,9 @@ impl Gateway {
         Arc::new(SingleLists(
             Arc::clone(&self.worker_registry),
             Arc::clone(&self.mounted_families),
+            self.policies
+                .as_deref()
+                .map(|p| Arc::clone(p.prefill_holds())),
         ))
     }
 
@@ -1665,7 +1668,11 @@ impl std::fmt::Debug for Gateway {
 }
 
 #[derive(Debug)]
-struct SingleLists(Arc<WorkerRegistry>, Arc<AtomicU8>);
+struct SingleLists(
+    Arc<WorkerRegistry>,
+    Arc<AtomicU8>,
+    Option<Arc<PrefillHolds>>,
+);
 
 impl ModelLists for SingleLists {
     // Cell warm-up is not wired here; first use (or upkeep for models with load limits) fills the cell.
@@ -1674,19 +1681,25 @@ impl ModelLists for SingleLists {
     fn hands_pools(&self) -> bool {
         let mounted = self.1.load(Ordering::Acquire);
         let has = |family: usize| mounted & (1 << family) != 0;
-        !has(HTTP_PD_FAMILY) && (has(HTTP_REGULAR_FAMILY) || has(GRPC_REGULAR_FAMILY))
+        has(HTTP_REGULAR_FAMILY) || has(GRPC_REGULAR_FAMILY)
     }
 
     fn pools_of(&self, model: &str, hand: &mut dyn FnMut(Phase, &[LentList<'_>])) {
         let mounted = self.1.load(Ordering::Acquire);
         let has = |family: usize| mounted & (1 << family) != 0;
-        // While the HTTP pair router is mounted, token counts hold on `HttpPrefill` under
-        // `Phase::Single` even after the last prefill leaves; handled with pairs.
-        if has(HTTP_PD_FAMILY) || (!has(HTTP_REGULAR_FAMILY) && !has(GRPC_REGULAR_FAMILY)) {
+        if !has(HTTP_REGULAR_FAMILY) && !has(GRPC_REGULAR_FAMILY) {
             return;
         }
         let snapshot = self.0.get_canonical_routing_snapshot(model);
         if snapshot.is_empty() || !snapshot.pool(RoutingPool::External).is_empty() {
+            return;
+        }
+        // While `HTTP_PD` is mounted, token counts hold on `HttpPrefill` under `Phase::Single`;
+        // withhold regular lists while a prefill stands or a token count waits on `model`.
+        if has(HTTP_PD_FAMILY)
+            && (!snapshot.pool(RoutingPool::HttpPrefill).is_empty()
+                || self.2.as_ref().is_some_and(|holds| holds.contains(model)))
+        {
             return;
         }
         let http = has(HTTP_REGULAR_FAMILY) && !snapshot.pool(RoutingPool::HttpRegular).is_empty();

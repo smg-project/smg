@@ -266,6 +266,67 @@ pub struct PolicyRegistry {
     made_or_asked: Arc<AtomicUsize>,
 }
 
+/// Per-model count of held `/v1/messages/count_tokens` waits on `HttpPrefill`.
+#[derive(Debug, Default)]
+pub(crate) struct PrefillHolds {
+    total: AtomicUsize,
+    counts: Mutex<HashMap<Arc<str>, usize>>,
+}
+
+#[derive(Debug)]
+pub(crate) struct PrefillHold {
+    holds: Arc<PrefillHolds>,
+    model: Arc<str>,
+}
+
+impl PrefillHolds {
+    pub(crate) fn hold(self: &Arc<Self>, model: &str) -> PrefillHold {
+        let key: Arc<str> = Arc::from(model);
+        let mut counts = self.counts.lock();
+        *counts.entry(Arc::clone(&key)).or_default() += 1;
+        self.total.fetch_add(1, Ordering::Release);
+        drop(counts);
+        PrefillHold {
+            holds: Arc::clone(self),
+            model: key,
+        }
+    }
+
+    pub(crate) fn contains(&self, model: &str) -> bool {
+        self.total.load(Ordering::Acquire) != 0 && self.counts.lock().contains_key(model)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total(&self) -> usize {
+        self.total.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn models_len(&self) -> usize {
+        self.counts.lock().len()
+    }
+}
+
+impl Drop for PrefillHold {
+    fn drop(&mut self) {
+        let mut counts = self.holds.counts.lock();
+        let removed = match counts.get_mut(&self.model) {
+            Some(count) if *count > 1 => {
+                *count -= 1;
+                self.holds.total.fetch_sub(1, Ordering::Release);
+                None
+            }
+            Some(_) => {
+                self.holds.total.fetch_sub(1, Ordering::Release);
+                counts.remove_entry(&self.model)
+            }
+            None => None,
+        };
+        drop(counts);
+        drop(removed);
+    }
+}
+
 /// The engine's half of the registry: what Grand Central runs on in this gateway.
 ///
 /// Where the classic policies answer a question too, both types have a method of the same name:
@@ -307,6 +368,7 @@ pub struct EngineHost {
     /// nothing bounds them here: with that bound off, and with no
     /// controller, where the spec's own check holds its caps under it.
     hold_room: Option<Arc<Semaphore>>,
+    prefill_holds: Arc<PrefillHolds>,
 }
 
 /// A sticky key with this many of its own requests already in flight on its
@@ -521,6 +583,7 @@ impl EngineHost {
             labels: Arc::default(),
             callers: Arc::default(),
             hold_room: None,
+            prefill_holds: Arc::default(),
         }
     }
 
@@ -888,6 +951,11 @@ impl EngineHost {
     #[inline]
     pub(crate) fn callers(&self) -> &Callers {
         &self.callers
+    }
+
+    #[inline]
+    pub(crate) fn prefill_holds(&self) -> &Arc<PrefillHolds> {
+        &self.prefill_holds
     }
 
     /// `Ok(None)` where nothing bounds the held requests; `Err` where one more would reach the
