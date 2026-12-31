@@ -3211,7 +3211,17 @@ fn a_forced_inkling_tag_preserves_a_quoted_close_marker_without_response_format(
         }}],
     }));
     let tools = req.effective_tool_list();
+    let tag = ("structural_tag".to_string(), "{}".to_string());
     let assignment = assign_for(
+        Reading(Table::Inkling.shared(), false),
+        Asks::Chat(&req),
+        Some(&tag),
+        prompt,
+        ProviderProfile::Generic,
+        || GrammarStart::FirstToken,
+    );
+    assert!(assignment.json_calls);
+    let unconstrained = assign_for(
         Reading(Table::Inkling.shared(), false),
         Asks::Chat(&req),
         None,
@@ -3219,7 +3229,7 @@ fn a_forced_inkling_tag_preserves_a_quoted_close_marker_without_response_format(
         ProviderProfile::Generic,
         || GrammarStart::FirstToken,
     );
-    assert!(assignment.json_calls);
+    assert!(!unconstrained.json_calls);
     assert!(!assignment.json_answer);
 
     let output = concat!(

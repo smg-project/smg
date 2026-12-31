@@ -422,7 +422,13 @@ pub(crate) fn decide(
     } else {
         tabled
     };
-    let untabled = if decided.table { None } else { tabled.as_ref() };
+    let assigned_constraint = tabled.as_ref().filter(|(kind, _)| {
+        if decided.table {
+            kind == "structural_tag"
+        } else {
+            kind == "json_schema"
+        }
+    });
     let provider = ctx
         .state
         .provider
@@ -432,9 +438,14 @@ pub(crate) fn decide(
         None => symphony::reading(&names, model, &ctx.components.templates)
             .map_err(|why| error::bad_request("invalid_parser_configuration", why))?,
     };
-    let assignment = symphony::assign_for(read, asks, untabled, processed_text, provider, || {
-        together(ctx, model, |labels| labels.grammar_start)
-    });
+    let assignment = symphony::assign_for(
+        read,
+        asks,
+        assigned_constraint,
+        processed_text,
+        provider,
+        || together(ctx, model, |labels| labels.grammar_start),
+    );
     let marked_by_the_model = !assignment.format.engine_stops().is_empty()
         && symphony::marked_by_the_model(&names, model);
     let tool_constraints = tabled.or_else(|| {
@@ -2996,29 +3007,9 @@ mod tests {
 
     #[test]
     fn inkling_first_token_open_thought_falls_back_to_json_schema_with_outlines_pd_prefill() {
-        let registry = Arc::new(WorkerRegistry::new());
         let card = ModelCard::new(SERVED)
             .with_tool_parser("inkling")
             .with_reasoning_parser("inkling");
-        let prefill: Arc<dyn Worker> = Arc::new(
-            BasicWorkerBuilder::new("grpc://inkling-pre:50051")
-                .worker_type(WorkerType::Prefill)
-                .model(card.clone())
-                .label(WorkerGrammarStart::LABEL, "first_token")
-                .label(utils::TagBackend::LABEL, "outlines")
-                .build(),
-        );
-        let decode: Arc<dyn Worker> = Arc::new(
-            BasicWorkerBuilder::new("grpc://inkling-dec:50051")
-                .worker_type(WorkerType::Decode)
-                .model(card)
-                .label(WorkerGrammarStart::LABEL, "first_token")
-                .label(utils::TagBackend::LABEL, "xgrammar")
-                .build(),
-        );
-        registry.register(Arc::clone(&prefill)).expect("prefill");
-        registry.register(Arc::clone(&decode)).expect("decode");
-        let comps = components_over(Arc::new(TokenizerRegistry::new()), registry);
         let tokenizer = hiding(&["<|content_thinking|>", "<|end_message|>"]);
         let chat: Arc<ChatCompletionRequest> = Arc::new(
             serde_json::from_value(json!({
@@ -3037,47 +3028,207 @@ mod tests {
             .expect("inkling chat request"),
         );
         let tools = chat.effective_tool_list();
-        let mut ctx = RequestContext::for_chat(Arc::clone(&chat), None, SERVED.into(), comps);
+
+        for (prefill_backend, expect_kind, expect_json_calls) in [
+            ("xgrammar", "structural_tag", true),
+            ("outlines", "json_schema", false),
+        ] {
+            let registry = Arc::new(WorkerRegistry::new());
+            let prefill: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new("grpc://inkling-pre:50051")
+                    .worker_type(WorkerType::Prefill)
+                    .model(card.clone())
+                    .label(WorkerGrammarStart::LABEL, "first_token")
+                    .label(utils::TagBackend::LABEL, prefill_backend)
+                    .build(),
+            );
+            let decode: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new("grpc://inkling-dec:50051")
+                    .worker_type(WorkerType::Decode)
+                    .model(card.clone())
+                    .label(WorkerGrammarStart::LABEL, "first_token")
+                    .label(utils::TagBackend::LABEL, "xgrammar")
+                    .build(),
+            );
+            registry.register(Arc::clone(&prefill)).expect("prefill");
+            registry.register(Arc::clone(&decode)).expect("decode");
+            let mut comps =
+                components_over(Arc::new(TokenizerRegistry::new()), Arc::clone(&registry));
+            Arc::get_mut(&mut comps)
+                .expect("not shared yet")
+                .parser_resolver = utils::ParserResolver::with_flags(registry, None, None);
+
+            let mut ctx = RequestContext::for_chat(Arc::clone(&chat), None, SERVED.into(), comps);
+            let prep = prepare(
+                &ctx,
+                Asks::Chat(&chat),
+                &tools,
+                None,
+                THINKING,
+                false,
+                &tokenizer,
+                "test",
+            )
+            .map_err(|r| r.status())
+            .expect("prepared inkling PD");
+            assert_eq!(
+                prep.reading.as_ref().expect("inkling reading").0.name(),
+                "inkling",
+                "{prefill_backend}: ParserResolver must select Table::Inkling"
+            );
+            assert_eq!(
+                prep.json_schema,
+                expect_kind == "json_schema",
+                "{prefill_backend}"
+            );
+            ctx.state.workers = Some(WorkerSelection::Disaggregated {
+                encode_assignments: None,
+                prefill,
+                decode: decode.into(),
+                runtime_type: RuntimeType::Sglang,
+            });
+            let dec = decide(
+                &mut ctx,
+                Asks::Chat(&chat),
+                &tools,
+                THINKING,
+                prep.constraint,
+                |_| Auto {
+                    request: AutoRequest::Chat(Arc::clone(&chat), ProviderProfile::Generic),
+                    reasoning_open: true,
+                    thought_closed: false,
+                },
+            )
+            .map_err(|r| r.status())
+            .expect("decided inkling PD");
+            assert_eq!(dec.assignment.table(), "inkling", "{prefill_backend}");
+            assert_eq!(
+                dec.tool_constraints.as_ref().map(|(k, _)| k.as_str()),
+                Some(expect_kind),
+                "{prefill_backend}"
+            );
+            assert_eq!(
+                dec.assignment.json_calls, expect_json_calls,
+                "{prefill_backend}"
+            );
+        }
+    }
+
+    #[test]
+    fn client_regex_overriding_forced_schema_keeps_json_calls_off_so_trailing_text_survives() {
+        use ::symphony::adapt::chat;
+
+        let comps = pool_of(
+            ModelCard::new(SERVED)
+                .with_tool_parser("qwen3")
+                .with_reasoning_parser("qwen3"),
+            &[
+                (WorkerGrammarStart::LABEL, "after_reasoning"),
+                (utils::TagBackend::LABEL, "outlines"),
+            ],
+        );
+        let tokenizer = hiding(&["<think>", "</think>"]);
+        let chat_req: Arc<ChatCompletionRequest> = Arc::new(
+            serde_json::from_value(json!({
+                "model": SERVED,
+                "messages": [{"role": "user", "content": "hi"}],
+                "regex": ".*",
+                "tool_choice": {"type": "function", "function": {"name": "lookup"}},
+                "tools": [{
+                    "type": "function",
+                    "function": {
+                        "name": "lookup",
+                        "parameters": {"type": "object", "properties": {"q": {"type": "string"}}},
+                    },
+                }],
+            }))
+            .expect("regex chat request"),
+        );
+        let tools = chat_req.effective_tool_list();
+        let mut ctx = RequestContext::for_chat(
+            Arc::clone(&chat_req),
+            None,
+            SERVED.into(),
+            Arc::clone(&comps),
+        );
         let prep = prepare(
             &ctx,
-            Asks::Chat(&chat),
+            Asks::Chat(&chat_req),
             &tools,
             None,
-            THINKING,
+            "<|im_start|>assistant
+",
             false,
             &tokenizer,
             "test",
         )
         .map_err(|r| r.status())
-        .expect("prepared inkling PD");
-        assert!(
-            prep.json_schema,
-            "Outlines PD prefill keeps Inkling FirstToken + open thought on json_schema fallback"
-        );
-        ctx.state.workers = Some(WorkerSelection::Disaggregated {
-            encode_assignments: None,
-            prefill,
-            decode: decode.into(),
-            runtime_type: RuntimeType::Sglang,
+        .expect("prepared");
+        let worker = comps
+            .worker_registry
+            .get_all()
+            .into_iter()
+            .next()
+            .expect("worker");
+        ctx.state.workers = Some(WorkerSelection::Single {
+            worker: worker.into(),
         });
         let dec = decide(
             &mut ctx,
-            Asks::Chat(&chat),
+            Asks::Chat(&chat_req),
             &tools,
-            THINKING,
+            "<|im_start|>assistant
+",
             prep.constraint,
             |_| Auto {
-                request: AutoRequest::Chat(Arc::clone(&chat), ProviderProfile::Generic),
-                reasoning_open: true,
+                request: AutoRequest::Chat(Arc::clone(&chat_req), ProviderProfile::Generic),
+                reasoning_open: false,
                 thought_closed: false,
             },
         )
         .map_err(|r| r.status())
-        .expect("decided inkling PD");
-        assert_eq!(
-            dec.tool_constraints.as_ref().map(|(k, _)| k.as_str()),
-            Some("json_schema"),
-            "Inkling PD pair with Outlines prefill must not send XGrammar structural_tag to prefill"
+        .expect("decided");
+        assert!(dec.tool_constraints.is_none());
+        assert!(dec.assignment.forcing.is_none());
+        assert!(
+            !dec.assignment.json_calls,
+            "unconstrained/client-regex call must not enable json_calls"
+        );
+        let mut events = ::symphony::Events::new();
+        let mut flushed = symphony::Delta::default();
+        let mut reader = symphony::Reader::new(
+            &dec.assignment,
+            chat_req.tools.clone().unwrap_or_default(),
+            &mut events,
+        )
+        .expect("reader");
+        reader
+            .tail(
+                r#"<tool_call>{"name":"lookup","arguments":{"q":"x</tool_call>after"#.to_string(),
+                &mut flushed,
+                &mut events,
+            )
+            .expect("tail");
+        reader
+            .end(
+                ::symphony::EngineFinish::Stop,
+                symphony::telemetry::Who {
+                    request_id: "r1",
+                    model: SERVED,
+                    choice: 0,
+                },
+                &mut events,
+            )
+            .expect("end");
+        let choice = chat::message(0, &events);
+        assert!(
+            choice
+                .message
+                .content
+                .as_deref()
+                .is_some_and(|text| text.ends_with("after")),
+            "trailing text after </tool_call> must not be swallowed: {:?}",
+            choice.message.content
         );
     }
 }

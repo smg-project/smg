@@ -421,7 +421,8 @@ async fn build_plan_on_sglang_keeps_required_call_schema_over_json_format_and_pr
             &mut events,
         )
         .expect("end");
-    let choice = ::symphony::adapt::chat::message(0, &events);
+    use ::symphony::adapt::chat;
+    let choice = chat::message(0, &events);
     assert!(
         choice.message.tool_calls.is_none(),
         "client structural_tag output must not be read as broken lookup tool arguments: {:?}",

@@ -280,7 +280,8 @@ pub(crate) fn assign_for(
         },
         Some(ForcedStart::AfterTheReplay) | None => (prompt, None),
     };
-    let json_calls = !schema_alone && asks.choice().is_some_and(|choice| choice.forces_call());
+    let json_calls = constraint.is_some_and(|(kind, _)| kind == "structural_tag")
+        && asks.choice().is_some_and(|choice| choice.forces_call());
     Assignment {
         opener,
         json_answer: asks.json_answer(),

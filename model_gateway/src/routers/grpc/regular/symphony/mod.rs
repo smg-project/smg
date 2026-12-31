@@ -45,11 +45,14 @@ impl From<SymphonyError> for StreamFailure {
 #[cfg(any(test, feature = "test-util"))]
 pub(crate) use self::constraint::Forbids;
 #[cfg(test)]
-pub(crate) use self::{constraint::constraint, reader::assign};
+pub(crate) use self::{
+    constraint::{backend_of, constraint},
+    reader::assign,
+};
 pub(crate) use self::{
     constraint::{
-        backend_of, constraint_for, grammar_start_of, keeps_references, turn_constraint,
-        vocabulary_of, worker_constraint, Asks, AutoRequest, AutoTag, Prepared, PreparedConstraint,
+        constraint_for, grammar_start_of, keeps_references, turn_constraint, vocabulary_of,
+        worker_constraint, Asks, AutoRequest, AutoTag, Prepared, PreparedConstraint,
         ToolConstraint,
     },
     names::{
