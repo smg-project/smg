@@ -16,6 +16,10 @@ impl Remembered {
         self.0.as_deref().map_or((0, 0), held)
     }
 
+    fn ordered(&self) -> usize {
+        self.0.as_deref().map_or(0, |tables| tables.ordered)
+    }
+
     fn room(&self) -> (usize, usize) {
         let room = |tables: &Tables| (tables.leases.capacity(), tables.order.capacity());
         self.0.as_deref().map_or((0, 0), room)
@@ -112,9 +116,10 @@ fn a_file_remembers_the_last_4096_ends_and_the_oldest_leaves_first() {
     }
     assert_eq!(of(&mut table, 1), [1, 2]);
     let [second, third] = [2, 3].map(|gateway| of(&mut table, gateway).len());
-    assert_eq!((second, third), (REMEMBERED / 2 - 1, REMEMBERED / 2 - 1));
+    assert_eq!(second + third, REMEMBERED - 2);
+    assert!(second.abs_diff(third) <= 1);
     table.forget_gateways(&[GatewayId(3)]);
-    let left = REMEMBERED / 2 + 1;
+    let left = second + 2;
     assert_eq!(table.held(), (left, left), "one that goes takes its places");
     table.forget_gateways(&[GatewayId(1), GatewayId(2)]);
     assert_eq!((table.held(), table.room()), ((0, 0), (0, 0)));
@@ -221,15 +226,159 @@ fn a_file_remembers_the_last_4096_ends_and_the_oldest_leaves_first() {
     }
     assert!(remembers_of(&mut table, 1, 1, t0), "dead slots yield first");
 
-    // Duplicate same-instant repeat slots still evict the busiest gateway's oldest.
+    // Duplicate same-instant repeat slots coalesce so gateway 2's second lease survives.
     let mut table = Remembered::default();
     keep_again(&mut table, key(1, 1), t0);
-    keep_again(&mut table, key(1, 1), t0);
+    assert!(!keep_again(&mut table, key(1, 1), t0));
+    assert_eq!(table.held(), (1, 1));
     for id in 1..=REMEMBERED as u64 {
         keep_again(&mut table, key(2, id), t0);
     }
+    assert_eq!(table.held(), (REMEMBERED, REMEMBERED));
     assert!(remembers_of(&mut table, 1, 1, t0));
     assert!(!remembers_of(&mut table, 2, 1, t0));
+    assert!(remembers_of(&mut table, 2, 2, t0));
+
+    // Duplicate same-instant deadline slots coalesce and preserve all 4,096 live leases.
+    let mut table = Remembered::default();
+    assert!(keep(&mut table, 1, t0));
+    assert!(!keep(&mut table, 1, t0));
+    assert_eq!((table.held(), table.ordered()), ((1, 1), 1));
+    for id in 2..=REMEMBERED as u64 {
+        keep(&mut table, id, t0);
+    }
+    assert_eq!(
+        (table.held(), table.ordered()),
+        ((REMEMBERED, REMEMBERED), REMEMBERED)
+    );
+    assert!(remembers(&mut table, 1, t0) && remembers(&mut table, 2, t0));
+
+    // Re-keeping after forget, take, or kind-flip at one instant leaves duplicate live slots that
+    // must be deduplicated at the bound rather than growing past REMEMBERED.
+    let mut table = Remembered::default();
+    keep(&mut table, 1, t0);
+    table.forget(&key(1, 1));
+    keep(&mut table, 1, t0);
+    keep(&mut table, 2, t0);
+    assert!(table.take(&key(1, 2)).is_some());
+    keep(&mut table, 2, t0);
+    keep(&mut table, 3, t0);
+    keep_again(&mut table, key(1, 3), t0);
+    keep(&mut table, 3, t0);
+    for id in 4..=REMEMBERED as u64 + 10 {
+        keep(&mut table, id, t0);
+        assert!(
+            table.held().1 <= REMEMBERED,
+            "order places never exceed bound after same-instant re-keep"
+        );
+    }
+    assert_eq!(
+        (table.held(), table.ordered()),
+        ((REMEMBERED, REMEMBERED), REMEMBERED)
+    );
+    if let Some(tables) = table.0.as_mut() {
+        assert!(
+            !super::reclaim_dead(&mut tables.order, &tables.leases, super::Kind::Order),
+            "reclaim_dead returns false when every entry is distinct and live"
+        );
+    }
+    assert!(remembers(&mut table, REMEMBERED as u64 + 10, t0));
+
+    // Same-instant forget/take/re-keep on repeats also deduplicates at the bound.
+    let mut table = Remembered::default();
+    keep_again(&mut table, key(1, 1), t0);
+    table.forget(&key(1, 1));
+    keep_again(&mut table, key(1, 1), t0);
+    keep_again(&mut table, key(1, 2), t0);
+    assert!(table.take(&key(1, 2)).is_some());
+    keep_again(&mut table, key(1, 2), t0);
+    for id in 1..=REMEMBERED as u64 + 10 {
+        keep_again(&mut table, key(2, id), t0);
+        assert!(
+            table.held().1 <= REMEMBERED,
+            "repeat places never exceed bound after same-instant re-keep"
+        );
+    }
+    assert_eq!(table.held(), (REMEMBERED, REMEMBERED));
+    assert!(remembers_of(&mut table, 1, 1, t0) && remembers_of(&mut table, 1, 2, t0));
+    assert!(remembers_of(&mut table, 2, REMEMBERED as u64 + 10, t0));
+
+    // Out-of-order overwrite then revert at t0 never lets order exceed REMEMBERED.
+    let mut table = Remembered::default();
+    let t1 = t0 + Duration::from_secs(1);
+    keep(&mut table, 1, t0);
+    keep(&mut table, 1, t1);
+    keep(&mut table, 1, t0);
+    for id in 2..=REMEMBERED as u64 + 4 {
+        keep(&mut table, id, t0);
+        assert!(table.held().1 <= REMEMBERED);
+    }
+    assert_eq!(
+        (table.held(), table.ordered()),
+        ((REMEMBERED, REMEMBERED), REMEMBERED)
+    );
+
+    // Interior dead deadline slots compact in one pass without dropping live ends.
+    let mut table = Remembered::default();
+    for id in 1..=REMEMBERED as u64 {
+        keep(&mut table, id, t0);
+    }
+    for id in 2..=2_049_u64 {
+        table.forget(&key(1, id));
+    }
+    assert_eq!(table.ordered(), REMEMBERED - 2_048);
+    keep_again(&mut table, key(2, 1), t0);
+    assert_eq!(
+        table.held(),
+        (REMEMBERED - 2_047, REMEMBERED - 2_047),
+        "one pass compacts all interior dead order slots"
+    );
+    assert!(remembers(&mut table, 1, t0) && remembers(&mut table, REMEMBERED as u64, t0));
+    assert!(remembers_of(&mut table, 2, 1, t0));
+
+    // Front dead deadline slot yields in O(1) without touching a live back or interior dead slot.
+    let mut table = Remembered::default();
+    for id in 1..=REMEMBERED as u64 {
+        keep(&mut table, id, t0);
+    }
+    table.forget(&key(1, 1));
+    table.forget(&key(1, 3));
+    keep_again(&mut table, key(2, 1), t0);
+    assert_eq!(table.held(), (REMEMBERED - 1, REMEMBERED));
+    assert!(remembers(&mut table, 2, t0) && remembers(&mut table, REMEMBERED as u64, t0));
+
+    // Interior dead repeat slots compact in one pass without dropping live ends.
+    let mut table = Remembered::default();
+    for id in 1..=REMEMBERED as u64 {
+        keep_again(&mut table, key(1, id), t0);
+    }
+    for id in 2..=2_049_u64 {
+        table.forget(&key(1, id));
+    }
+    keep_again(&mut table, key(2, 1), t0);
+    assert_eq!(
+        table.held(),
+        (REMEMBERED - 2_047, REMEMBERED - 2_047),
+        "one pass compacts all interior dead repeat slots"
+    );
+    assert!(
+        remembers_of(&mut table, 1, 1, t0)
+            && remembers_of(&mut table, 1, REMEMBERED as u64, t0)
+            && remembers_of(&mut table, 2, 1, t0)
+    );
+
+    // Front dead repeat slot yields in O(1) without touching a live back or interior dead slot.
+    let mut table = Remembered::default();
+    for id in 1..=REMEMBERED as u64 {
+        keep_again(&mut table, key(1, id), t0);
+    }
+    table.forget(&key(1, 1));
+    table.forget(&key(1, 3));
+    keep_again(&mut table, key(2, 1), t0);
+    assert_eq!(table.held(), (REMEMBERED - 1, REMEMBERED));
+    assert!(
+        remembers_of(&mut table, 1, 2, t0) && remembers_of(&mut table, 1, REMEMBERED as u64, t0)
+    );
 
     // Taking one of a busy gateway's repeats keeps its remaining live count intact.
     let mut table = Remembered::default();
@@ -298,6 +447,48 @@ fn the_sweep_lets_every_aged_place_go_and_an_end_two_at_most() {
     );
     table.forget_aged(later + 2 * REMEMBERED_FOR);
     assert_eq!((table.held(), table.room()), ((0, 0), (0, 0)));
+
+    // An older timestamp behind 4,095 newer entries inserts in order, updates the sweep hint, and
+    // ages out at +120 s so a repeat can take its place.
+    let mut table = Remembered::default();
+    let newer = t0 + Duration::from_secs(1);
+    for id in 1..REMEMBERED as u64 {
+        keep(&mut table, id, newer);
+    }
+    assert_eq!(table.first_leaves(), Some(newer + REMEMBERED_FOR));
+    assert!(
+        keep(&mut table, REMEMBERED as u64, t0),
+        "earlier front asks for an earlier sweep"
+    );
+    assert_eq!(table.first_leaves(), Some(t0 + REMEMBERED_FOR));
+    let due = t0 + REMEMBERED_FOR;
+    assert!(!keep_again(&mut table, key(2, 1), due));
+    assert!(
+        remembers_of(&mut table, 2, 1, due),
+        "aged older entry yielded so the repeat is kept"
+    );
+    assert!(!remembers(&mut table, REMEMBERED as u64, due));
+    assert!(remembers(&mut table, 1, due));
+
+    // Equal timestamps keep FIFO order and middle timestamps sort between ends.
+    let (mut table, t1, t2) = (
+        Remembered::default(),
+        t0 + Duration::from_secs(1),
+        t0 + Duration::from_secs(2),
+    );
+    assert!(keep(&mut table, 1, t0));
+    assert!(!keep(&mut table, 3, t2));
+    assert!(!keep(&mut table, 2, t0));
+    assert!(!keep(&mut table, 4, t1));
+    for id in 5..=REMEMBERED as u64 + 1 {
+        keep(&mut table, id, t2);
+    }
+    assert!(!remembers(&mut table, 1, t2), "older tie left first");
+    assert!(remembers(&mut table, 2, t2) && remembers(&mut table, 4, t2));
+    keep(&mut table, REMEMBERED as u64 + 2, t2);
+    assert!(!remembers(&mut table, 2, t2) && remembers(&mut table, 4, t2));
+    keep(&mut table, REMEMBERED as u64 + 3, t2);
+    assert!(!remembers(&mut table, 4, t2) && remembers(&mut table, 3, t2));
 }
 
 #[test]
@@ -321,7 +512,9 @@ fn a_lease_leaves_by_a_take_a_word_its_gateway_or_its_files_emptying() {
     }
     let other = key(2, 9);
     table.keep(other, single(other, t0), true, (true, 7, 16, true), t0);
+    assert_eq!(table.ordered(), 5);
     let taken = table.take(&key(1, 1)).expect("remembered");
+    assert_eq!(table.ordered(), 4);
     assert_eq!((taken.sides, taken.keyed), (single(key(1, 1), t0), false));
     assert_eq!(
         (
@@ -334,10 +527,16 @@ fn a_lease_leaves_by_a_take_a_word_its_gateway_or_its_files_emptying() {
     );
     assert!(!remembers(&mut table, 1, t0), "taken once");
     table.forget(&key(1, 2));
+    assert_eq!(table.ordered(), 3);
     assert!(!remembers(&mut table, 2, t0));
+    keep_again(&mut table, key(2, 10), t0);
     table.forget_gateways(&[GatewayId(1)]);
+    assert_eq!(table.ordered(), 1, "only live order entries count");
     assert!(!remembers(&mut table, 3, t0) && !remembers(&mut table, 4, t0));
+    assert!(table.take(&key(2, 10)).is_some());
+    assert_eq!(table.ordered(), 1);
     let kept = table.take(&other).expect("another gateway's stands");
+    assert_eq!(table.ordered(), 0);
     assert_eq!(
         (
             kept.keyed,
@@ -348,10 +547,14 @@ fn a_lease_leaves_by_a_take_a_word_its_gateway_or_its_files_emptying() {
         ),
         (true, true, 7, 16, true)
     );
-    assert_eq!(table.held(), (0, 1));
+    assert_eq!(table.held(), (0, 2));
     keep(&mut table, 5, t0);
+    assert_eq!(table.ordered(), 1);
     table.clear();
-    assert_eq!((table.held(), table.room()), ((0, 0), (0, 0)));
+    assert_eq!(
+        (table.held(), table.room(), table.ordered()),
+        ((0, 0), (0, 0), 0)
+    );
 }
 
 #[test]
@@ -372,8 +575,21 @@ fn a_lease_kept_again_under_its_key_outlives_the_place_of_its_first_end() {
     for id in 1..=REMEMBERED as u64 {
         keep(&mut table, id, t0);
     }
-    assert_eq!(table.held(), (REMEMBERED, REMEMBERED));
+    assert_eq!(
+        (table.held(), table.ordered()),
+        ((REMEMBERED, REMEMBERED), REMEMBERED)
+    );
     assert!(remembers(&mut table, 1, t0));
+
+    // Overwriting a live lease at a later instant pushes a new place that ages out on time.
+    let mut table = Remembered::default();
+    keep(&mut table, 1, t0);
+    keep(&mut table, 1, again);
+    assert_eq!((table.held(), table.ordered()), ((1, 2), 1));
+    table.forget_aged(t0 + REMEMBERED_FOR);
+    assert_eq!((table.held(), table.ordered()), ((1, 1), 1));
+    table.forget_aged(again + REMEMBERED_FOR);
+    assert_eq!((table.held(), table.ordered()), ((0, 0), 0));
 }
 
 #[cfg(feature = "controller")]
@@ -382,8 +598,10 @@ fn a_held_lease_is_let_go_by_no_later_end_and_leaves_no_table_behind() {
     let (mut table, t0) = (Remembered::default(), Instant::now());
     let later = t0 + Duration::from_secs(1);
     keep(&mut table, 1, t0);
+    assert_eq!(table.ordered(), 1);
     let held = key(1, 1);
     table.hold(held, single(held, later), true, (true, 7, 32, true), later);
+    assert_eq!(table.ordered(), 0, "hold uncounts replaced order lease");
     for id in 2..=1 + u64::try_from(REMEMBERED).expect("a count") {
         keep(&mut table, id, later);
     }
@@ -448,6 +666,26 @@ fn a_held_lease_is_let_go_by_no_later_end_and_leaves_no_table_behind() {
     );
     keep_again(&mut table, key(2, 1), t0);
     assert!(remembers(&mut table, 1, t0) && remembers_of(&mut table, 2, 1, t0));
+
+    // keep -> hold -> keep at one instant leaves a duplicate live slot that deduplicates at bound.
+    let mut table = Remembered::default();
+    keep(&mut table, 1, t0);
+    table.hold(
+        key(1, 1),
+        single(key(1, 1), t0),
+        false,
+        (false, 0, 0, false),
+        t0,
+    );
+    keep(&mut table, 1, t0);
+    for id in 2..=REMEMBERED as u64 + 5 {
+        keep(&mut table, id, t0);
+        assert!(table.held().1 <= REMEMBERED);
+    }
+    assert_eq!(
+        (table.held(), table.ordered()),
+        ((REMEMBERED, REMEMBERED), REMEMBERED)
+    );
 }
 
 #[cfg(feature = "controller")]
@@ -485,6 +723,13 @@ fn sparse_offers_allocate_nothing_unused_and_evict_with_their_leases() {
     assert!(table.take(&key(1, 4)).is_some());
     assert_eq!(offers_len(&table), 0, "take drops offer");
 
+    table.keep_offer(key(1, 5), kept_offer_stub());
+    keep(&mut table, 5, t0);
+    assert_eq!(
+        offers_len(&table),
+        0,
+        "coalescing same-instant key clears stale offer"
+    );
     table.keep_offer(key(1, 5), kept_offer_stub());
     keep(&mut table, 5, t0 + Duration::from_secs(1));
     assert_eq!(

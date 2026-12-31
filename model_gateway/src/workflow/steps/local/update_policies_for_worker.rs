@@ -1,17 +1,19 @@
 use std::collections::HashSet;
 
 use async_trait::async_trait;
-use smg_worker::registry::event::WorkerConnected;
+use smg_worker::{labels::shadow_set, registry::event::WorkerConnected};
 use tracing::debug;
 use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
 use super::remove_from_policy_registry::RemoveFromPolicyRegistryStep;
 use crate::{
     policies::as_cache_aware,
-    routers::common::pd_admission,
+    routers::common::{pd_admission, snapshot::WorkerRegistry},
     workflow::{
         data::{require_app_context, WorkerUpdateWorkflowData},
-        steps::shared::{start_kv_stream, RetireUnstartedStalls, UpdatePoliciesStep},
+        steps::shared::{
+            let_go_unserved, start_kv_stream, RetireUnstartedStalls, UpdatePoliciesStep,
+        },
     },
 };
 
@@ -87,6 +89,13 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdatePoliciesForWorkerStep {
             for worker in workers.iter() {
                 worker.set_completion_sink(app_context.policy_registry.worker_completion_sink());
             }
+        }
+
+        // The update may have made a model's last live worker a shadow worker.
+        let shadows = updated_workers.iter();
+        for shadow in shadows.filter(|w| shadow_set(w.as_ref()).is_some()) {
+            UpdatePoliciesStep::warn_on_shadow_without_copies(app_context, shadow);
+            let_go_unserved(app_context, WorkerRegistry::policy_model_ids(shadow));
         }
 
         let prefill_workers = app_context.worker_registry.get_prefill_workers();

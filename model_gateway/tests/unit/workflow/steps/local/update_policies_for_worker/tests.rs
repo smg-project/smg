@@ -8,6 +8,7 @@ use smg_worker::{
     identity::basic::{ConnectionMode, Worker},
     jobs::WorkerJobAsker,
     kv_events::SubscriptionKind,
+    labels::SHADOW_LABEL,
     test_support::ready_worker,
 };
 use tracing_test::traced_test;
@@ -85,6 +86,38 @@ async fn the_step_routes_the_updated_workers_through_the_cache_aware_tree() {
         .unwrap();
 
     assert_eq!(tree(&app_context), ["http://w1:8000", "http://w2:8000"]);
+}
+
+#[tokio::test]
+async fn a_model_whose_last_live_worker_became_a_shadow_worker_lets_go_of_its_policy() {
+    let app_context = context_with_cache_aware_model();
+    let worker = BasicWorkerBuilder::new("http://w1:8000").model(ModelCard::new(MODEL));
+    let worker: Arc<dyn Worker> = Arc::new(worker.label(SHADOW_LABEL, "new").build());
+    let registry = &app_context.worker_registry;
+    let live = registry.register(ready_worker("http://w2:8000", MODEL));
+    registry.register(Arc::clone(&worker)).unwrap();
+    let update = async || {
+        let mut data = create_worker_update_workflow_data(
+            "http://w1:8000".to_string(),
+            WorkerUpdateRequest {
+                priority: None,
+                cost: None,
+                labels: None,
+                api_key: None,
+                health: None,
+            },
+            Arc::clone(&app_context),
+            WorkerJobAsker::Api,
+        );
+        data.updated_workers = Some(vec![Arc::clone(&worker)]);
+        let mut context = WorkflowContext::new(WorkflowInstanceId::new(), data);
+        let step = UpdatePoliciesForWorkerStep.execute(&mut context);
+        step.await.unwrap();
+        app_context.policy_registry.get_policy(MODEL).is_some()
+    };
+    assert!(update().await, "another worker still serves the model");
+    registry.remove(&live.unwrap()).unwrap();
+    assert!(!update().await);
 }
 
 fn grpc_worker() -> Arc<dyn Worker> {

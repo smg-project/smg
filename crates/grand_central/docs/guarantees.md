@@ -490,6 +490,8 @@ A pick carries a **lease** that books its worker.
   At the bound, dead places leave first, then the oldest live repeat of the gateway with the most.
   An off-file `Hello` page forgets a repeat's copy and restores from the page.
 
+- Like a deadline-ended lease, a repeat-ended single recovered late trues up no token-limit charge.
+
 - A pair is filed again by its prefill's dispatch, or by its decode's while that side waited or stood chosen: a parallel dispatch reports the decode first.
   One whose prefill had ended is filed again by its decode's: a decode sent later than its own deadline behind that prefill's end.
 

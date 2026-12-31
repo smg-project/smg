@@ -2565,3 +2565,45 @@ async fn a_sole_worker_in_a_transport_cooldown_still_takes_requests() {
         assert_eq!(placed.url(), workers[0].url(), "{name}");
     }
 }
+
+#[tokio::test]
+async fn a_pd_pool_in_transport_cooldown_still_forms_a_pair_and_prefers_overloaded_healthy() {
+    use smg_worker::health::liveness::on_request_transport_failure;
+
+    for grand_central in [false, true] {
+        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        if grand_central {
+            let document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+            engine_on(&policies, AppliedSpec::validate(&document).expect("valid"));
+        }
+
+        // All prefill workers in cooldown still form a pair.
+        let registry = pd_registry(&[
+            ("grpc://p:1", WorkerType::Prefill, Some("NixlConnector")),
+            ("grpc://d:1", WorkerType::Decode, Some("NixlConnector")),
+        ]);
+        let prefill = registry.get_by_url("grpc://p:1").expect("prefill");
+        on_request_transport_failure(&prefill, "connection lost");
+        assert!(!prefill.is_available());
+        let pair = pair_from(&registry, &policies).expect("pair placed when all prefills cool");
+        assert_eq!(pair.prefill.worker().url(), "grpc://p:1");
+
+        // An overloaded healthy prefill is preferred over one in transport cooldown.
+        let registry = pd_registry(&[
+            ("grpc://p:1", WorkerType::Prefill, Some("NixlConnector")),
+            ("grpc://p:2", WorkerType::Prefill, Some("NixlConnector")),
+            ("grpc://d:1", WorkerType::Decode, Some("NixlConnector")),
+        ]);
+        let cooling = registry.get_by_url("grpc://p:1").expect("cooling");
+        let overloaded = registry.get_by_url("grpc://p:2").expect("overloaded");
+        on_request_transport_failure(&cooling, "connection lost");
+        registry.set_worker_overloaded(&cooling, true);
+        registry.set_worker_overloaded(&overloaded, true);
+        let pair = pair_from(&registry, &policies).expect("pair placed");
+        assert_eq!(
+            pair.prefill.worker().url(),
+            "grpc://p:2",
+            "grand_central={grand_central}: overloaded healthy beats cooling"
+        );
+    }
+}

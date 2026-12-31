@@ -8,7 +8,7 @@ use std::{
     mem,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -35,6 +35,7 @@ pub(crate) struct SentTrees {
     standing: Mutex<Standing>,
     passing: Arc<AtomicBool>,
     generation: AtomicU64,
+    copies: OnceLock<Arc<SentTrees>>,
 }
 
 impl SentTrees {
@@ -55,10 +56,17 @@ impl SentTrees {
         tree
     }
 
+    pub(crate) fn for_copies(&self) -> Arc<Self> {
+        Arc::clone(self.copies.get_or_init(Arc::default))
+    }
+
     /// Queue only the address in the holder's turn. The next pass removes it from every tree,
     /// including entries sent to a new worker at that address before the pass.
     pub(crate) fn left(&self, address: &str) {
         self.standing.lock().left.push(TenantId::from(address));
+        if let Some(copies) = self.copies.get() {
+            copies.left(address);
+        }
     }
 
     fn trees_for(&self, model: Option<&str>) -> Vec<Arc<TokenTree>> {
@@ -77,6 +85,9 @@ impl SentTrees {
                     tree.remove_tenant_all(&TenantId::from(a.as_ref()));
                 }
             }
+            if let Some(copies) = self.copies.get() {
+                copies.forget_workers(addresses, model);
+            }
         }
     }
 
@@ -84,18 +95,73 @@ impl SentTrees {
         for tree in self.trees_for(model) {
             tree.evict_tenant_by_size(0);
         }
+        if let Some(copies) = self.copies.get() {
+            copies.forget_all(model);
+        }
     }
 
     pub(crate) fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
 
-    pub(crate) fn reset(&self) {
-        let mut s = self.standing.lock();
+    /// Caller holds `standing`.
+    fn retire(&self, s: &mut Standing) {
         s.left.clear();
         let old = mem::take(&mut s.models);
         s.retired.extend(old.into_values().map(|kept| kept.tree));
         self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    /// Read `still_in_force` while holding `standing`: `token_tree` takes the same lock, so a
+    /// newer world's copy decisions cannot add a tree between the check and the retire.
+    fn retire_if_unused(&self, still_in_force: impl FnOnce() -> bool) -> Option<Pass> {
+        let mut s = self.standing.lock();
+        if !still_in_force() {
+            return None;
+        }
+        if !s.models.is_empty() {
+            self.retire(&mut s);
+        }
+        if self.passing.load(Ordering::Acquire) {
+            return None;
+        }
+        s.left.clear();
+        let retired = mem::take(&mut s.retired);
+        (!retired.is_empty()).then(|| {
+            self.passing.store(true, Ordering::Release);
+            Pass {
+                left: Vec::new(),
+                trees: Vec::new(),
+                sized: Vec::new(),
+                retired,
+                passing: Arc::clone(&self.passing),
+                next: None,
+            }
+        })
+    }
+
+    pub(crate) fn reset(&self) {
+        self.retire(&mut self.standing.lock());
+        if let Some(copies) = self.copies.get() {
+            copies.reset();
+        }
+    }
+
+    pub(crate) fn due_all(
+        &self,
+        spec: &AppliedSpec,
+        copies: Option<&AppliedSpec>,
+        now: Instant,
+        still_in_force: impl FnOnce() -> bool,
+    ) -> Option<Pass> {
+        let live = self.due(spec, now);
+        let copy = self.copies.get().and_then(|trees| match copies {
+            Some(spec) => trees.due(spec, now),
+            None => trees.retire_if_unused(still_in_force),
+        });
+        let Some(mut live) = live else { return copy };
+        live.next = copy.map(Box::new);
+        Some(live)
     }
 
     /// `None` if nothing is due or a pass is outstanding; `u32::MAX` for `sweep_s` disables sizing.
@@ -131,6 +197,7 @@ impl SentTrees {
             sized,
             retired,
             passing: Arc::clone(&self.passing),
+            next: None,
         })
     }
 }
@@ -142,6 +209,7 @@ pub(crate) struct Pass {
     sized: Vec<(Arc<TokenTree>, usize)>,
     retired: Vec<Arc<TokenTree>>,
     passing: Arc<AtomicBool>,
+    next: Option<Box<Pass>>,
 }
 
 impl Pass {
@@ -158,6 +226,9 @@ impl Pass {
             if let Err(tree) = Arc::try_unwrap(tree) {
                 tree.evict_tenant_by_size(0);
             }
+        }
+        if let Some(next) = self.next.take() {
+            next.run();
         }
     }
 }

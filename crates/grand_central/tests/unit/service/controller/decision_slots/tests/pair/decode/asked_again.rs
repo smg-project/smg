@@ -430,9 +430,14 @@ impl Controller<'_> {
                 for at in (1..words.len()).rev() {
                     words.swap(at, seed.below(at + 1));
                 }
-                let mut asked = false;
+                let (mut asked, mut pending) = (false, false);
                 if !run.behind_a_word {
                     request.send(held.id.clone()).expect("the asks run");
+                    if n % 8 == 0 {
+                        done.recv().expect("they ran");
+                    } else {
+                        pending = true;
+                    }
                     asked = true;
                 }
                 for (at, word) in words {
@@ -441,10 +446,15 @@ impl Controller<'_> {
                     if said && !asked {
                         request.send(held.id.clone()).expect("the asks run");
                         asked = true;
+                        if !held.sent && n % 8 == 0 {
+                            done.recv().expect("they ran");
+                        } else {
+                            pending = true;
+                        }
                     }
                     seed.pause();
                 }
-                if asked {
+                if pending {
                     done.recv().expect("they ran");
                 }
                 if !held.sent {

@@ -877,3 +877,58 @@ fn a_start_ban_binds_the_text_before_a_lead_not_the_lead() {
         .expect("the lead lexeme of the <X> state");
     assert!(lead.ends_with("~/(?:ab)(?s:.*)b/"), "{lead}");
 }
+
+#[test]
+fn ripple_after_an_open_thought_spells_auto_lazy_and_required_with_optional_blank_line() {
+    let format = Table::Ripple.format();
+    let tools = crate::testing::weather_tools();
+    for start in [GrammarStart::Unknown, GrammarStart::Either] {
+        let auto = format
+            .grammar_for(
+                &tools,
+                Options {
+                    at_least_one: false,
+                    reasoning_open: true,
+                    thought_closed: false,
+                    one_call: false,
+                    start,
+                },
+            )
+            .expect("auto")
+            .to_lark(&AddedTokens::default())
+            .expect("spelled");
+        well_formed(&auto.text).expect("auto reads");
+        assert!(
+            auto.text.contains("l2[lazy]: T1 \"<tool_call>\""),
+            "{}",
+            auto.text
+        );
+        assert!(!auto.text.contains("(\"\\n\\n\")?"), "{}", auto.text);
+        let req = format
+            .grammar_for(
+                &tools,
+                Options {
+                    at_least_one: true,
+                    reasoning_open: true,
+                    thought_closed: false,
+                    one_call: false,
+                    start,
+                },
+            )
+            .expect("required")
+            .to_lark(&AddedTokens::default())
+            .expect("spelled");
+        well_formed(&req.text).expect("required reads");
+        assert!(
+            req.text.contains("start: (T1 (\"\\n\\n\")? "),
+            "{}",
+            req.text
+        );
+        let t1 = req
+            .text
+            .lines()
+            .find(|line| line.starts_with("T1:"))
+            .expect("T1");
+        assert!(t1.contains("<tool_call>"), "{t1}");
+    }
+}
