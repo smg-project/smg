@@ -66,13 +66,16 @@ Two modes:
   in 32 bits (canned answers keep `--output-tokens`); following vLLM `v0.35.0`
   (`vllm/sampling_params.py:726-731`, `chat_completion/serving.py:363-383`,
   `completion/protocol.py:400,423`, `error_response.py:43-46`), `/v1/chat/completions`
-  refuses on the limit the mock will apply (`max_completion_tokens` when it is
-  a JSON integer at most `u32::MAX`, otherwise falling through to `max_tokens`,
-  matching the limit reader; refused when `<= 0`) and `/v1/completions` refuses
+  refuses a limit `<= 0` read from `max_completion_tokens` when it is a JSON
+  integer at most `u32::MAX` and otherwise from `max_tokens` (the limit
+  reader's fall-through, except that a negative `max_completion_tokens` is
+  refused, as vLLM does, where the reader skips it) and `/v1/completions` refuses
   `max_tokens < 0` or `max_tokens == 0` unless `echo` is `true` (the mock does
   not echo the prompt: `echo: true` only lifts the refusal of a zero limit on
-  `/v1/completions`, and the text of that answer is empty where vLLM returns
-  the prompt) with HTTP 400
+  `/v1/completions`; on a realistic or scripted answer whose read limit is 0 the
+  text is empty where vLLM returns the prompt, whereas a canned answer keeps its
+  fixed `"mock"` / `"x"` text and `--output-tokens` length because canned
+  answers ignore the request's token limit for every limit) with HTTP 400
   `{"error": {"message": "max_tokens must be at least 1, got N.", "type": "BadRequestError", "param": "max_tokens", "code": 400}}`
   ahead of prefill, scripted, realistic, and canned handling (stated difference
   from SGLang `v0.5.21`: SGLang's chat route reads `0` as unset at
@@ -92,13 +95,16 @@ Two modes:
   the gateway refuses all of those non-integer values on its buffered, typed
   request path before a worker sees them, whereas a request body the gateway
   streams through unchanged (retries disabled, or a body above its buffer
-  limit) reaches the worker as sent; also, because the mock's limit reader
-  checks `max_completion_tokens` first on every route, a `/v1/completions`
+  limit) reaches the worker as sent; also, because the mock's limit reader is
+  route-blind — checking `max_completion_tokens`, `max_tokens`, `max_new_tokens`,
+  and `sampling_params.max_new_tokens` on every route — a `/v1/completions`
   request carrying `max_completion_tokens: 0` passes the `max_tokens`-only
   validation check and is then answered with 0 tokens (`length`), whereas vLLM
   `v0.35.0`'s `CompletionRequest` (`vllm/entrypoints/openai/completion/protocol.py:68`,
   `completion/serving.py:243`) has no `max_completion_tokens` field and ignores
-  it as an extra field), and scripted answers read
+  it as an extra field, and a `/v1/chat/completions` request carrying
+  `max_new_tokens: 0` (top-level or under `sampling_params`) likewise passes
+  validation and is answered with 0 tokens (`length`)), and scripted answers read
   the count of choices from `n` on `/v1/chat/completions` and `/v1/completions`
   and from `sampling_params.n` on `/generate` (0 counts as 1; canned and
   realistic answers always return one choice)

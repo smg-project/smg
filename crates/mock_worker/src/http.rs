@@ -3873,18 +3873,58 @@ mod tests {
         assert_eq!(echo_stream[1]["usage"]["completion_tokens"], 0);
 
         let canned = state_of(None, None, "http:max-tokens-canned-echo");
-        for stream in [false, true] {
-            let resp = handle(
-                Route::Completions,
-                Arc::clone(&canned),
-                Bytes::from(
-                    json!({"model": "m", "prompt": "hi", "max_tokens": 0, "echo": true, "stream": stream})
-                        .to_string(),
-                ),
-            )
-            .await;
-            assert_eq!(resp.status(), StatusCode::OK, "canned echo stream={stream}");
-        }
+        let canned_whole = post_json(
+            &canned,
+            Route::Completions,
+            &json!({"model": "m", "prompt": "hi", "max_tokens": 0, "echo": true, "stream": false}),
+        )
+        .await;
+        assert_eq!(canned_whole["object"], "text_completion", "{canned_whole}");
+        assert_eq!(
+            canned_whole["choices"],
+            json!([{"index": 0, "text": "mock", "logprobs": null, "finish_reason": "stop"}]),
+            "{canned_whole}"
+        );
+        assert_eq!(
+            canned_whole["usage"],
+            json!({"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}),
+            "{canned_whole}"
+        );
+        let canned_stream = post_sse(
+            &canned,
+            Route::Completions,
+            &json!({
+                "model": "m",
+                "prompt": "hi",
+                "max_tokens": 0,
+                "echo": true,
+                "stream": true,
+                "stream_options": {"include_usage": true},
+            }),
+        )
+        .await;
+        assert_eq!(
+            canned_stream.len(),
+            4,
+            "2 canned tokens + finish + usage: {canned_stream:?}"
+        );
+        assert_eq!(
+            canned_stream[0]["choices"],
+            json!([{"index": 0, "text": "x", "finish_reason": null}])
+        );
+        assert_eq!(
+            canned_stream[1]["choices"],
+            json!([{"index": 0, "text": "x", "finish_reason": null}])
+        );
+        assert_eq!(
+            canned_stream[2]["choices"],
+            json!([{"index": 0, "text": "", "finish_reason": "stop"}])
+        );
+        assert_eq!(canned_stream[3]["choices"], json!([]));
+        assert_eq!(
+            canned_stream[3]["usage"],
+            json!({"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3})
+        );
 
         for body in [
             json!({"model": "m", "prompt": "hi", "max_completion_tokens": 0, "max_tokens": 5, "stream": false}),
@@ -3977,7 +4017,7 @@ mod tests {
                 Some(5),
             ),
             (
-                json!({"max_completion_tokens": "5"}),
+                json!({"max_completion_tokens": "3"}),
                 StatusCode::OK,
                 None,
                 Some(5),
@@ -3994,6 +4034,7 @@ mod tests {
                 None,
                 Some(3),
             ),
+            (json!({"max_new_tokens": 0}), StatusCode::OK, None, Some(0)),
         ];
 
         let mut expected_hits = 0u64;
@@ -4034,10 +4075,17 @@ mod tests {
                 let served = payload["usage"]["completion_tokens"]
                     .as_u64()
                     .expect("completion_tokens");
-                assert!(
-                    served >= 1,
-                    "no served row may have 0 tokens: row={extra} payload={payload}"
-                );
+                if extra == &json!({"max_new_tokens": 0}) {
+                    assert_eq!(
+                        served, 0,
+                        "stated route-blind limit-reader limit on chat: max_new_tokens=0 passes validation and serves 0 tokens until extract_max_tokens becomes route-aware: payload={payload}"
+                    );
+                } else {
+                    assert!(
+                        served >= 1,
+                        "no served row (except stated max_new_tokens=0 limit) may have 0 tokens: row={extra} payload={payload}"
+                    );
+                }
                 assert_eq!(Some(served), *want_tokens, "row={extra} payload={payload}");
                 expected_hits += 1;
             }
