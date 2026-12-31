@@ -2672,8 +2672,18 @@ pub(crate) fn zmq_status(error: engine_zmq_client::Error) -> tonic::Status {
 }
 
 fn zmq_status_of(error: &engine_zmq_client::Error) -> tonic::Status {
-    if let engine_zmq_client::Error::Shared(inner) = error {
-        return zmq_status_of(inner);
+    use engine_zmq_client::Error;
+    match error {
+        Error::Shared(inner) => return zmq_status_of(inner),
+        // The engine lives and is behind on its input. UNAVAILABLE would count each such request
+        // as a failure of the worker, and its circuit breaker would refuse everybody for a minute
+        // after the engine goes on.
+        Error::EngineInputBlocked { .. }
+        | Error::EngineInputFull { .. }
+        | Error::EngineInputBytesFull { .. } => {
+            return own_report(tonic::Status::resource_exhausted(error.to_string()));
+        }
+        _ => {}
     }
     // A terminal `Shared(Decode)` is INTERNAL while a later submit on the same dead client is
     // UNAVAILABLE, on purpose: a protocol mismatch is not cured by replaying on another worker.
@@ -2708,9 +2718,6 @@ fn is_served_elsewhere(error: &engine_zmq_client::Error) -> bool {
         | Error::ClientClosed { .. }
         | Error::CancellationPending { .. }
         | Error::CancellationCapacity
-        | Error::EngineInputBlocked { .. }
-        | Error::EngineInputFull { .. }
-        | Error::EngineInputBytesFull { .. }
         | Error::RequestStreamClosed { .. } => true,
         Error::Shared(inner) => is_served_elsewhere(inner),
         _ => false,
@@ -3808,16 +3815,34 @@ mod tests {
     }
 
     #[test]
-    fn retained_input_exhaustion_answers_unavailable() {
-        let status = zmq_status(engine_zmq_client::Error::Shared(Arc::new(
-            engine_zmq_client::Error::EngineInputBytesFull {
+    fn an_engine_behind_on_its_input_is_pushback_and_not_an_outage() {
+        use engine_zmq_client::Error;
+
+        let cases: [fn() -> Error; 3] = [
+            || Error::EngineInputBlocked {
+                timeout: Duration::from_secs(10),
+            },
+            || Error::EngineInputFull {
+                frames: 10,
+                bytes: 10,
+                request_bytes: 1,
+                limit_frames: 10,
+                limit_bytes: 10,
+            },
+            || Error::EngineInputBytesFull {
                 retained_bytes: 10,
                 request_bytes: 1,
                 limit_bytes: 10,
             },
-        )));
-        assert_eq!(status.code(), Code::Unavailable);
-        assert!(status.message().contains("10 bytes"));
+        ];
+        for make in cases {
+            for error in [make(), Error::Shared(Arc::new(make()))] {
+                let text = error.to_string();
+                let status = zmq_status(error);
+                assert_eq!(status.code(), Code::ResourceExhausted, "{text}");
+                assert_eq!(status.message(), text);
+            }
+        }
     }
 
     #[test]
