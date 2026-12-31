@@ -103,7 +103,7 @@ impl OverloadThresholds {
     /// usage) would mark every worker overloaded.
     pub fn is_overloaded(&self, load: &WorkerLoadResponse) -> bool {
         if let Some(threshold) = self.waiting_requests {
-            if load.total_waiting_reqs() >= threshold as i64 {
+            if i64::try_from(threshold).is_ok_and(|t| load.total_waiting_reqs() >= t) {
                 return true;
             }
         }
@@ -231,5 +231,41 @@ mod tests {
             ..Default::default()
         };
         assert!(!thresholds.is_overloaded(&load));
+    }
+
+    #[test]
+    fn waiting_requests_threshold_above_i64_max_never_wraps_negative() {
+        let max_thresholds = OverloadThresholds {
+            waiting_requests: Some(usize::MAX),
+            token_usage: None,
+        };
+        assert!(!max_thresholds.is_overloaded(&response(0, 0.0)));
+        assert!(!max_thresholds.is_overloaded(&response(-1, 0.0)));
+        assert!(!max_thresholds.is_overloaded(&response(i32::MAX, 0.0)));
+
+        #[cfg(target_pointer_width = "64")]
+        {
+            let just_above_i64_max = OverloadThresholds {
+                waiting_requests: Some((i64::MAX as usize) + 1),
+                token_usage: None,
+            };
+            assert!(!just_above_i64_max.is_overloaded(&response(0, 0.0)));
+            assert!(!just_above_i64_max.is_overloaded(&response(i32::MAX, 0.0)));
+
+            let at_i64_max = OverloadThresholds {
+                waiting_requests: Some(i64::MAX as usize),
+                token_usage: None,
+            };
+            assert!(!at_i64_max.is_overloaded(&response(0, 0.0)));
+            assert!(!at_i64_max.is_overloaded(&response(i32::MAX, 0.0)));
+        }
+
+        // Token-usage signal remains active when waiting_requests exceeds i64::MAX.
+        let paired = OverloadThresholds {
+            waiting_requests: Some(usize::MAX),
+            token_usage: Some(DEFAULT_TOKEN_USAGE_CEILING),
+        };
+        assert!(!paired.is_overloaded(&response(0, 0.7)));
+        assert!(paired.is_overloaded(&response(0, DEFAULT_TOKEN_USAGE_CEILING)));
     }
 }
