@@ -1,7 +1,7 @@
 //! What the reader records about an output: counters per table, a sampled line per output with a
 //! malformed run, an undeclared call or nothing shown, and the request span's `symphony.*` fields.
 //! A run's text is model output and is never logged, but for the first undeclared function's name,
-//! cut to `NAME_SHOWN` bytes.
+//! cut to `NAME_SHOWN` bytes, and above DEBUG only where it reads as a name.
 
 use std::{
     cell::RefCell,
@@ -194,6 +194,15 @@ fn shown_name(name: &str) -> Box<str> {
         end -= 1;
     }
     name[..end].into()
+}
+
+/// Whether what the model wrote as a function's name can be one, and is not other text it wrote.
+fn reads_as_a_name(name: &str) -> bool {
+    let name = name.strip_prefix('$').unwrap_or(name);
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-.:/".contains(c))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -460,10 +469,20 @@ impl Tally {
         let Some(suppressed_lines) = series.unknown_tool_lines.allow() else {
             return;
         };
-        let (tool, tool_bytes, at) = match &self.undeclared {
+        let (mut tool, tool_bytes, at) = match &self.undeclared {
             Some(call) => (&*call.name, call.bytes, call.at),
             None => ("", 0, 0),
         };
+        if !reads_as_a_name(tool) {
+            debug!(
+                target: "smg::symphony",
+                request_id = who.request_id,
+                choice = who.choice,
+                tool,
+                "The undeclared function's name does not read as one"
+            );
+            tool = "";
+        }
         warn!(
             target: "smg::symphony",
             request_id = who.request_id,

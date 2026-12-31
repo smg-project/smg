@@ -1518,8 +1518,7 @@ fn an_undeclared_call_beside_a_refused_run_leaves_the_output_malformed() {
 #[tracing_test::traced_test]
 #[test]
 fn a_long_undeclared_name_is_cut_on_the_line_with_its_whole_length_beside_it() {
-    // Forty two-byte characters: the cut falls on a character boundary, below the bound.
-    let name = "ü".repeat(40);
+    let name = format!("${}", "web_search".repeat(8));
     rendered(|| {
         let mut tally = Tally::default();
         for event in undeclared_call(0, &name) {
@@ -1535,8 +1534,40 @@ fn a_long_undeclared_name_is_cut_on_the_line_with_its_whole_length_beside_it() {
             },
         );
     });
-    assert!(logs_contain(&format!("tool=\"{}\"", "ü".repeat(32))));
-    assert!(logs_contain("tool_bytes=80"));
+    assert!(logs_contain(&format!("tool=\"{}\"", &name[..64])));
+    assert!(logs_contain("tool_bytes=81"));
+}
+
+#[test]
+fn an_undeclared_name_that_does_not_read_as_one_is_quoted_at_debug_alone() {
+    use crate::observability::logging::test_support::every_line;
+    // The last one's 64th byte falls inside its 22nd character.
+    for name in [
+        "2+2",
+        "a private sentence",
+        "4111111111111111",
+        &"名".repeat(30),
+    ] {
+        let logs = every_line();
+        rendered(|| {
+            let mut tally = Tally::default();
+            for event in undeclared_call(0, name) {
+                tally.see(&event, false);
+            }
+            tally.see(&finish(1), false);
+            tally.report(
+                "qwen3",
+                Who {
+                    request_id: "req-undeclared-text",
+                    model: "m",
+                    choice: 0,
+                },
+            );
+        });
+        let shown: String = name.chars().take(21).collect();
+        logs.assert_only_debug_quotes(&format!("tool=\"{shown}\""));
+        assert!(logs.contain(&format!("tool=\"\" tool_bytes={}", name.len())));
+    }
 }
 
 #[test]
