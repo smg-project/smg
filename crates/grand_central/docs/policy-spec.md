@@ -2829,7 +2829,7 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
 - Both lines have the `request_id` that the client got back under `x-request-id`, the [times](metrics.md#the-times-of-an-answer), and the input, cached and output tokens that the gateway reads.
   The copy's line has its `worker`, `status` and `outcome` too, and its `set` where that has a name.
 
-- A copy whose client left before it ended writes no line, and neither does one whose worker left or was registered again.
+- A copy whose client left before the live request's first send ended writes no line, and neither does one whose worker left or was registered again.
   A copy that ended first has its line, though on a stream both sides count `cut`.
 
 - `outcome` is `ok` or `error`, as in `smg_mirror_answers_total`, and a copy that failed has no times.
