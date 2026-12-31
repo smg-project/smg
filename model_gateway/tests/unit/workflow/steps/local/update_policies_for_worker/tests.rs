@@ -133,6 +133,19 @@ async fn a_model_whose_last_live_worker_became_a_shadow_worker_lets_go_of_its_po
     assert!(update().await, "another worker still serves the model");
     registry.remove(&live.unwrap()).unwrap();
     assert!(!update().await);
+
+    let replacement = ready_worker("http://w3:8000", MODEL);
+    registry.register(Arc::clone(&replacement)).unwrap();
+    UpdatePoliciesStep::register(&app_context, &[replacement], Some("least_load"), false).await;
+    let next_labelled =
+        smg_grand_central::document::RoutingSettings::label_profile("least_load", MODEL);
+    assert_eq!(
+        app_context
+            .policy_registry
+            .placing_profile(MODEL)
+            .as_deref(),
+        Some(next_labelled.as_str())
+    );
 }
 
 fn grpc_worker() -> Arc<dyn Worker> {

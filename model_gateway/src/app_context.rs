@@ -2985,7 +2985,11 @@ pub(crate) mod testing {
     }
 
     pub(crate) fn classic_app_context(router_config: RouterConfig) -> Arc<AppContext> {
-        let policies = PolicyRegistry::new(router_config.policy.clone());
+        let policies = PolicyRegistry::with_override(
+            router_config.policy.clone(),
+            router_config.routing_key_override.clone(),
+        )
+        .with_pd_pairing_mode(router_config.pd_pairing_mode);
         app_context_placed_by(policies, router_config, Arc::new(WorkerRegistry::new()))
     }
 

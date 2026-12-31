@@ -772,6 +772,21 @@ mod tests {
         register(&app_context, shadow, &[("policy", "cache_aware")]).await;
 
         assert_eq!(app_context.policy_registry.placing_profile(MODEL), before);
+
+        let live = Arc::new(
+            BasicWorkerBuilder::new("http://live:8000")
+                .model(ModelCard::new(MODEL))
+                .build(),
+        );
+        register(&app_context, live, &[("policy", "cache_aware")]).await;
+
+        assert_eq!(
+            app_context
+                .policy_registry
+                .placing_profile(MODEL)
+                .as_deref(),
+            Some(labelled.as_str())
+        );
         monitor.stop().await;
     }
 
