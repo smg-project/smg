@@ -688,6 +688,108 @@ mod api_routing_tests {
     }
 
     #[tokio::test]
+    async fn harmony_parse_routes_round_trip_in_both_directions() {
+        let ctx = ParserTestContext::new(vec![]).await;
+        let app = ctx.create_app();
+        let weather_call =
+            json!([{"function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}}]);
+
+        // /parse/reasoning -> /parse/function_call on gpt_oss: asides and thought + call + final.
+        for (text, want_reasoning, want_remaining) in [
+            (
+                " to=python<|channel|>analysis<|message|>print(1)<|end|><|start|>assistant \
+                 to=functions.get_weather<|channel|>commentary <|constrain|>json<|message|>\
+                 {\"city\":\"Paris\"}<|call|>",
+                "print(1)",
+                "",
+            ),
+            (
+                "<|channel|>commentary to=browser<|message|>open(1)<|end|><|start|>assistant \
+                 to=functions.get_weather<|channel|>commentary <|constrain|>json<|message|>\
+                 {\"city\":\"Paris\"}<|call|>",
+                "open(1)",
+                "",
+            ),
+            (
+                "<|channel|>analysis<|message|>Plan.<|end|><|start|>assistant\
+                 <|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>\
+                 {\"city\":\"Paris\"}<|call|><|start|>assistant<|channel|>final<|message|>Done.",
+                "Plan.",
+                "Done.",
+            ),
+        ] {
+            let (status, first) = answer(
+                &app,
+                "/parse/reasoning",
+                json!({"text": text, "reasoning_parser": "gpt_oss"}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            assert_eq!(first["success"], json!(true), "{text}");
+            assert_eq!(first["reasoning_text"], json!(want_reasoning), "{text}");
+            let handed = first["normal_text"].as_str().expect("normal_text");
+            let (status, second) = answer(
+                &app,
+                "/parse/function_call",
+                json!({"text": handed, "tool_call_parser": "gpt_oss", "tools": weather_tools()}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            assert_eq!(
+                second,
+                json!({
+                    "remaining_text": want_remaining,
+                    "tool_calls": weather_call,
+                    "success": true
+                }),
+                "{text}"
+            );
+        }
+
+        // /parse/function_call -> /parse/reasoning on gpt_oss and beam keeps plain and thought+answer.
+        for parser in ["gpt_oss", "beam"] {
+            for (text, want_normal, want_reasoning) in [
+                ("<|channel|>final<|message|>Hello", "Hello", ""),
+                (
+                    "<|channel|>analysis<|message|>Plan.<|end|><|start|>assistant\
+                     <|channel|>final<|message|>Hello",
+                    "Hello",
+                    "Plan.",
+                ),
+            ] {
+                let (status, first) = answer(
+                    &app,
+                    "/parse/function_call",
+                    json!({"text": text, "tool_call_parser": parser, "tools": weather_tools()}),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{parser} {text}");
+                assert_eq!(first["success"], json!(true), "{parser} {text}");
+                assert_eq!(first["tool_calls"], json!([]), "{parser} {text}");
+                let remaining = first["remaining_text"].as_str().expect("remaining_text");
+                let (status, second) = answer(
+                    &app,
+                    "/parse/reasoning",
+                    json!({"text": remaining, "reasoning_parser": parser}),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{parser} {text}");
+                assert_eq!(
+                    second,
+                    json!({
+                        "normal_text": want_normal,
+                        "reasoning_text": want_reasoning,
+                        "success": true
+                    }),
+                    "{parser} {text}"
+                );
+            }
+        }
+
+        ctx.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn a_framed_turn_with_no_call_reads_its_answer_alone_on_the_reasoning_route() {
         let ctx = ParserTestContext::new(vec![]).await;
         let app = ctx.create_app();

@@ -1573,6 +1573,9 @@ impl EngineHost {
         if let Some(trees) = self.lent_trees.get() {
             trees.forget_workers(worker_urls);
         }
+        if let Some(copies) = self.copies.get() {
+            copies.clear_cache(worker_urls);
+        }
     }
 }
 

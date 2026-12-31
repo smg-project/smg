@@ -1,32 +1,39 @@
 //! The copies a binding's `shadow` asks for. A request's first send starts a task that owns all it
-//! holds and sends the body once more, to a worker that an engine of the copies' own picks.
+//! holds and sends the body once more, to a worker that an engine of the copies' own picks. It does
+//! so for each set of workers that the `shadow` copies to.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use axum::http::{
     header::{AUTHORIZATION, CONTENT_TYPE},
     HeaderMap, HeaderValue,
 };
 use bytes::Bytes;
+use parking_lot::RwLock;
+use rustc_hash::FxHashMap;
 use smg_grand_central::{
     document::{AppliedSpec, PolicySpec},
     engine::{
-        CacheIndexes, EngineCaches, InProcess, Members, ShedReason, Unplaced, WorkerData,
+        CacheIndexes, EngineCaches, InProcess, Members, Phase, ShedReason, Unplaced, WorkerData,
         TARGET_WORKER,
     },
 };
 use smg_worker::{identity::basic, load::state::LoadReceiver, metrics::writers};
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::{watch, OnceCell, Semaphore, SemaphorePermit};
 
 use super::{
     attach_sized_body,
     header_utils::apply_forwarded_request_headers,
     placement::{self, Placed, PlacementInputs, Stated},
     request_lease::RoutingDerivatives,
-    snapshot::WorkerRegistry,
+    snapshot::{ModelWorkerSnapshot, WorkerRegistry, WorkerRegistryExt},
 };
 use crate::{
     kv_events::event_monitor::KvEventMonitor,
+    middleware::sse_keepalive::names_event_stream,
     observability::metrics::Metrics,
     policies::{CopyTrees, PolicyRegistry},
     routers::{http::router::untraced, inference_pool::Outbound},
@@ -34,79 +41,269 @@ use crate::{
 
 const MAX_COPIES: usize = 1024;
 const MAX_COPY_BYTES: usize = 64 << 20;
+/// Sets by name in the life of the process, because each keeps its engine.
+pub(crate) const MAX_SETS: usize = 64;
 
-pub(crate) struct Copies {
-    engine: &'static InProcess,
-    workers: Arc<WorkerRegistry>,
+pub(crate) type AnswerEnd = (&'static str, Option<(Option<Duration>, Duration)>);
+
+#[derive(Default)]
+struct PairState {
+    sent: bool,
+    live: Option<AnswerEnd>,
+    shadow: Option<AnswerEnd>,
+}
+
+struct MirrorPair {
+    binding: u32,
+    set: &'static CopySet,
+    model: String,
+    compare: bool,
+    cut: watch::Sender<bool>,
+    state: parking_lot::Mutex<PairState>,
+}
+
+impl Drop for MirrorPair {
+    fn drop(&mut self) {
+        let s = self.state.get_mut();
+        if !s.sent || !self.compare {
+            return;
+        }
+        let (live, cut) = (s.live.unwrap_or(("cut", None)), s.live.is_none());
+        let shadow = if cut {
+            ("cut", None)
+        } else {
+            s.shadow.unwrap_or(("cut", None))
+        };
+        let of = (self.binding, &*self.set.name);
+        Metrics::record_mirror_answer(&self.model, of, "live", live);
+        Metrics::record_mirror_answer(&self.model, of, "shadow", shadow);
+    }
+}
+
+/// Live side of a request's copies. Dropping without `finish` signals that its client left.
+#[must_use = "dropping LiveMirror cuts the copies as a client disconnect"]
+pub(crate) struct LiveMirror(Vec<Arc<MirrorPair>>);
+
+impl LiveMirror {
+    pub(crate) fn finish(mut self, end: AnswerEnd) {
+        for pair in self.0.drain(..) {
+            pair.state.lock().live = Some(end);
+        }
+    }
+}
+
+impl Drop for LiveMirror {
+    fn drop(&mut self) {
+        for pair in &self.0 {
+            let _ = pair.cut.send(true);
+        }
+    }
+}
+
+/// One set of workers that copies go to: under its name, or under an empty one the set that a
+/// `shadow` names by `labels`. A slow set fills its own bounds and no other's.
+pub(crate) struct CopySet {
+    name: Arc<str>,
+    engine: OnceCell<Option<SetEngine>>,
     places: Semaphore,
     bytes: Semaphore,
 }
 
+impl CopySet {
+    pub(crate) fn dropped(&self, binding: u32, reason: &'static str) {
+        Metrics::record_copy_dropped((binding, &self.name), reason);
+    }
+}
+
+/// A set's engine, and its own record of the prompts that its workers got.
+type SetEngine = (&'static InProcess, Arc<OnceLock<Arc<CopyTrees>>>);
+
+pub(crate) type CopySpecs = Box<dyn Fn(&PolicySpec) -> Option<AppliedSpec> + Send + Sync>;
+
+pub(crate) struct Copies {
+    engine: Box<dyn Fn() -> Option<SetEngine> + Send + Sync>,
+    workers: Arc<WorkerRegistry>,
+    /// A set stands as long as the process, as its engine does: its workers can come back.
+    sets: RwLock<FxHashMap<Arc<str>, &'static CopySet>>,
+    /// Whether a `shadow` copies to the sets that workers name by their label.
+    pub(crate) to_named_sets: bool,
+}
+
 pub(crate) struct RequestCopy {
     pub(crate) model: String,
+    /// The bytes held for a second body, which names the model for a client that did not, or 0.
+    pub(crate) edit: usize,
     pub(crate) route: &'static str,
     pub(crate) headers: HeaderMap,
     pub(crate) body: Bytes,
-    pub(crate) routing: RoutingDerivatives,
+    pub(crate) routing: Arc<RoutingDerivatives>,
     pub(crate) rid: Option<String>,
     pub(crate) stated: Stated,
+    pub(crate) is_stream: bool,
+    pub(crate) hides_first_token: bool,
 }
 
 impl Copies {
-    /// Starts the engine that picks the copies' workers. It reads the live engine's worker data, and
-    /// keeps pins, turns and sent prompts of its own.
-    pub(crate) fn start(
-        document: &PolicySpec,
-        spec: AppliedSpec,
+    /// The engine that picks a set's workers reads the live engine's worker data, and keeps pins,
+    /// turns and sent prompts of its own. A named set's starts with the set's first copy.
+    pub(crate) fn of(
+        document: PolicySpec,
+        specs: CopySpecs,
         workers: Arc<WorkerRegistry>,
         loads: Option<LoadReceiver>,
         events: Option<Arc<KvEventMonitor>>,
     ) -> Self {
-        let trees = Arc::default();
-        if spec.needs().sent_prefixes {
-            CopyTrees::lend(&trees, document, spec.block_size(), &workers);
-        }
-        let caches = EngineCaches::of(events, trees, false);
-        let caches = caches.map(|caches| Arc::new(caches) as Arc<dyn CacheIndexes>);
-        let members = Arc::clone(&workers) as Arc<dyn Members>;
-        let (engine, task) = InProcess::start(spec, WorkerData::of(members, loads, caches));
-        tokio::runtime::Handle::current().spawn(task);
-        Self {
-            engine,
+        let all = Arc::clone(&workers);
+        let by_labels = document.bindings.iter().any(|own| !own.labels.is_empty());
+        let to_named_sets = document.bindings.iter().any(|own| own.labels.is_empty());
+        let engine = move || {
+            let (spec, trees) = (specs(&document)?, Arc::default());
+            if spec.needs().sent_prefixes {
+                CopyTrees::lend(&trees, &document, spec.block_size(), &all);
+            }
+            let caches = EngineCaches::of(events.clone(), Arc::clone(&trees), false);
+            let caches = caches.map(|caches| Arc::new(caches) as Arc<dyn CacheIndexes>);
+            let members = Arc::clone(&all) as Arc<dyn Members>;
+            let data = WorkerData::of(members, loads.clone(), caches);
+            let (engine, task) = InProcess::start(spec, data);
+            tokio::runtime::Handle::current().spawn(task);
+            Some((engine, trees))
+        };
+        let copies = Self {
+            engine: Box::new(engine),
             workers,
-            places: Semaphore::new(MAX_COPIES),
-            bytes: Semaphore::new(MAX_COPY_BYTES),
+            sets: RwLock::default(),
+            to_named_sets,
+        };
+        if by_labels {
+            if let Some(set) = copies.set(&Arc::default()) {
+                let _ = set.engine.set((copies.engine)());
+            }
+        }
+        copies
+    }
+
+    /// `None` for a name past the first `MAX_SETS`.
+    fn set(&self, name: &Arc<str>) -> Option<&'static CopySet> {
+        let full = |sets: &FxHashMap<Arc<str>, _>| {
+            sets.len() - usize::from(sets.contains_key("")) >= MAX_SETS
+        };
+        let sets = self.sets.read();
+        // No set leaves, so a name that finds no room here never gets any.
+        if sets.contains_key(name) || full(&sets) {
+            return sets.get(name).copied();
+        }
+        drop(sets);
+        let mut sets = self.sets.write();
+        if full(&sets) {
+            return sets.get(name).copied();
+        }
+        let set = sets.entry(Arc::clone(name)).or_insert_with(|| {
+            Box::leak(Box::new(CopySet {
+                name: Arc::clone(name),
+                engine: OnceCell::new(),
+                places: Semaphore::new(MAX_COPIES),
+                bytes: Semaphore::new(MAX_COPY_BYTES),
+            }))
+        });
+        Some(*set)
+    }
+
+    fn list(&self, set: &CopySet, model: &str) -> Option<Arc<ModelWorkerSnapshot>> {
+        if set.name.is_empty() {
+            return Some(self.workers.get_routing_snapshot(model));
+        }
+        self.workers.shadow_sets(model)?.get(&set.name).cloned()
+    }
+
+    /// The sets that get a copy: the one that the `shadow` names by `labels`, or each set of
+    /// `model`'s shadow workers.
+    pub(crate) fn sets(
+        &self,
+        (binding, by_labels): (u32, bool),
+        model: &str,
+    ) -> Vec<&'static CopySet> {
+        if by_labels {
+            return self.set(&Arc::default()).into_iter().collect();
+        }
+        let sets = self.workers.shadow_sets(model);
+        let names = sets.iter().flat_map(|sets| sets.keys());
+        let kept = names.filter_map(|name| {
+            let set = self.set(name);
+            if set.is_none() {
+                Metrics::record_copy_dropped((binding, name), "too_many_sets");
+            }
+            set
+        });
+        kept.collect()
+    }
+
+    pub(crate) fn clear_cache(&self, worker_urls: &[String]) {
+        let sets: Vec<_> = self.sets.read().values().copied().collect();
+        for (engine, trees) in sets.iter().filter_map(|set| set.engine.get()?.as_ref()) {
+            if let Some(trees) = trees.get() {
+                engine.forget_prefixes(worker_urls);
+                trees.forget_workers(worker_urls);
+            }
         }
     }
 
-    /// `held` is what the copy keeps, in bytes. Behind both bounds `copy` judges the request.
+    /// `held` is the most bytes one copy holds. Behind a set's bounds `copy` judges the request.
     pub(crate) fn send(
         &'static self,
+        sets: Vec<&'static CopySet>,
         binding: u32,
         held: usize,
         policies: &Arc<PolicyRegistry>,
-        copy: impl FnOnce() -> Option<RequestCopy>,
+        slot: &mut Option<LiveMirror>,
+        copy: impl Fn() -> Option<RequestCopy>,
     ) {
-        let Ok(place) = self.places.try_acquire() else {
-            return Metrics::record_copy_dropped(binding, "too_many");
-        };
         let held = u32::try_from(held).unwrap_or(u32::MAX);
-        let Ok(bytes) = self.bytes.try_acquire_many(held) else {
-            return Metrics::record_copy_dropped(binding, "too_many_bytes");
-        };
-        let (Some(copy), policies) = (copy(), Arc::clone(policies)) else {
-            return Metrics::record_copy_dropped(binding, "unjudged");
-        };
+        let mut pairs = Vec::new();
+        for set in sets {
+            match self.send_to(set, binding, held, policies, &copy) {
+                Ok(pair) => pairs.push(pair),
+                Err(reason) => set.dropped(binding, reason),
+            }
+        }
+        *slot = Some(LiveMirror(pairs));
+    }
+
+    fn send_to(
+        &'static self,
+        set: &'static CopySet,
+        binding: u32,
+        held: u32,
+        policies: &Arc<PolicyRegistry>,
+        copy: impl Fn() -> Option<RequestCopy>,
+    ) -> Result<Arc<MirrorPair>, &'static str> {
+        let place = set.places.try_acquire().map_err(|_| "too_many")?;
+        let bytes = set.bytes.try_acquire_many(held);
+        let bytes = bytes.map_err(|_| "too_many_bytes")?;
+        let (copy, policies) = (copy().ok_or("unjudged")?, Arc::clone(policies));
+        let (cut, cut_rx) = watch::channel(false);
+        let (model, compare) = (copy.model.clone(), copy.is_stream);
+        let state = PairState::default().into();
+        let pair = Arc::new(MirrorPair {
+            binding,
+            set,
+            model,
+            compare,
+            cut,
+            state,
+        });
+        let own = Arc::clone(&pair);
         #[expect(
             clippy::disallowed_methods,
             reason = "no answer and no shutdown waits for a copy: the task ends with its worker's answer, at the client's time limit or with the runtime"
         )]
         tokio::spawn(async move {
             let _place = place;
-            if let Err(reason) = copy.run(self, &policies, bytes).await {
-                Metrics::record_copy_dropped(binding, reason);
+            if let Err(reason) = copy.run(self, &policies, bytes, own, cut_rx).await {
+                set.dropped(binding, reason);
             }
         });
+        Ok(pair)
     }
 }
 
@@ -128,13 +325,21 @@ impl RequestCopy {
         mut self,
         copies: &'static Copies,
         policies: &PolicyRegistry,
-        bytes: SemaphorePermit<'static>,
+        mut bytes: SemaphorePermit<'static>,
+        pair: Arc<MirrorPair>,
+        mut cut_rx: watch::Receiver<bool>,
     ) -> Result<(), &'static str> {
-        use crate::routers::http::stream_failure::UpstreamCut;
-        // The client's key may be the live worker's, and the trace is the live request's.
-        for left_out in [AUTHORIZATION.as_str(), "traceparent", "tracestate"] {
-            self.headers.remove(left_out);
-        }
+        use crate::routers::http::{
+            answer_times::AnswerTimes, request_body::with_model, stream_failure::UpstreamCut,
+        };
+        // The client's key may be the live worker's; keep other headers intact for placement so
+        // the copies' engine sees the same view as the live engine (including `tracestate`).
+        self.headers.remove(AUTHORIZATION);
+        // A start takes the thread for a while, and live requests run on this one.
+        let start = || async { tokio::task::spawn_blocking(|| (copies.engine)()).await };
+        let start = || async { start().await.ok().flatten() };
+        let started = pair.set.engine.get_or_init(start).await.as_ref();
+        let &(engine, _) = started.ok_or("refused")?;
         let headers = Some(&self.headers);
         let inputs = PlacementInputs {
             text: self.routing.text.as_deref(),
@@ -147,21 +352,38 @@ impl RequestCopy {
         };
         // Reads the worker list as it is now: a worker that turned live since the live send gets
         // no copy.
+        let list = copies.list(pair.set, &self.model).ok_or("no_worker")?;
+        let of_a_name = !pair.set.name.is_empty();
+        // A worker of several models would choose one for a request that names none.
+        if self.edit > 0 {
+            let named = with_model(&self.body, &self.model).ok_or("unjudged")?;
+            let added = named.len().saturating_sub(self.body.len());
+            self.body = named.into();
+            drop(bytes.split(self.edit.saturating_sub(added)));
+        }
+        if of_a_name && engine.needs_ring(&[Phase::Single]) {
+            list.fill_hash_ring(None);
+        }
         let placed = placement::with_copy_request(
-            copies.engine,
-            &copies.workers,
+            engine,
+            &list,
             policies,
             &self.model,
             &inputs,
             self.stated,
-            |request| match copies.engine.place(request) {
-                Ok(placement) => Placed::try_from(placement).map_err(|_| "refused"),
-                Err(Unplaced::Shed {
-                    reason: ShedReason::NoEndpoints,
-                    emptied_by,
-                    ..
-                }) if emptied_by != TARGET_WORKER => Err("no_worker"),
-                Err(_) => Err("refused"),
+            |request| {
+                if of_a_name && engine.names_a_worker(request) {
+                    return Err("refused");
+                }
+                match engine.place(request) {
+                    Ok(placement) => Placed::try_from(placement).map_err(|_| "refused"),
+                    Err(Unplaced::Shed {
+                        reason: ShedReason::NoEndpoints,
+                        emptied_by,
+                        ..
+                    }) if emptied_by != TARGET_WORKER => Err("no_worker"),
+                    Err(_) => Err("refused"),
+                }
             },
         )?;
         let worker = placed.worker();
@@ -171,25 +393,59 @@ impl RequestCopy {
         if !basic::is_tls_policy_current(worker.as_ref()) {
             return Err("stale_tls");
         }
-        let _load = placed.guard_keeping_end(policies.sticky_key(headers, inputs.rid_key));
+        let key = policies
+            .sticky_key(headers, inputs.rid_key)
+            .map(str::to_owned);
+        drop((self.routing, self.rid));
         let outbound = Outbound::worker(worker.as_ref(), self.route);
         let request = outbound.client().post(outbound.url());
         let request = request.header(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        drop((self.routing, self.rid));
         let body = Held {
             body: self.body,
             _bytes: bytes,
         };
         let request = attach_sized_body(request, Bytes::from_owner(body));
-        let request = apply_forwarded_request_headers(request, headers, worker.api_key());
+        // The trace is the live request's: strip it only after placement, before forwarding.
+        for left_out in ["traceparent", "tracestate"] {
+            self.headers.remove(left_out);
+        }
+        let request =
+            apply_forwarded_request_headers(request, Some(&self.headers), worker.api_key());
         drop(self.headers);
-        writers::Metrics::record_worker_request(worker.as_ref());
-        placed.take_count().count();
+        let mut _load = None;
         let answered = async {
+            {
+                let mut s = pair.state.lock();
+                if *pair.cut.borrow() {
+                    return Ok(None);
+                }
+                s.sent = true;
+            }
+            _load = Some(placed.guard_keeping_end(key.as_deref()));
+            writers::Metrics::record_worker_request(worker.as_ref());
+            placed.take_count().count();
+            let mut times = AnswerTimes::sent_now(self.route, self.hides_first_token);
             let mut answer = untraced(request.send()).await?;
-            // A model server stops where the connection closes, so the answer is read to its end.
-            while answer.chunk().await?.is_some() {}
-            Ok::<_, reqwest::Error>(answer.status())
+            let (status, ok) = (answer.status(), answer.status().is_success());
+            let ct = answer
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok());
+            let sse = ok && self.is_stream && ct.is_none_or(names_event_stream);
+            while let Some(chunk) = answer.chunk().await? {
+                if let Some(t) = times.as_mut().filter(|_| sse) {
+                    t.read(&chunk);
+                }
+            }
+            let end = match (ok, self.is_stream, sse) {
+                (false, _, _) => ("error", None),
+                (true, true, false) => ("ok", None),
+                (true, s, _) => match times.and_then(AnswerTimes::ended) {
+                    Some((t, w)) => ("ok", Some((s.then_some(t).flatten(), w))),
+                    None => ("error", None),
+                },
+            };
+            Ok::<_, reqwest::Error>(Some((status, end)))
         };
         // Other labels stand on another worker object under the same URL.
         let replaced = async {
@@ -199,15 +455,22 @@ impl RequestCopy {
             }
         };
         let answered = tokio::select! {
-            answered = answered => answered.map_err(|error| UpstreamCut::of(&error).status()),
+            biased;
+            _ = cut_rx.wait_for(|cut| *cut) => return Ok(()),
             () = replaced => return Err("worker_changed"),
+            answered = answered => match answered {
+                Ok(None) => return Ok(()),
+                Ok(Some(v)) => Ok(v),
+                Err(error) => Err(UpstreamCut::of(&error).status()),
+            },
         };
-        let status = answered.unwrap_or_else(|status| status);
+        let status = answered.as_ref().map_or_else(|&s| s, |&(s, _)| s);
         // The worker registered anew at its URL may share the breaker: it takes no copy's outcome.
         let record = || worker.record_outcome(status.as_u16());
         let current = copies.workers.with_current_worker(worker, record);
         current.ok_or("worker_changed")?;
         placed.ended(status.as_u16(), || answered.is_ok());
+        pair.state.lock().shadow = Some(answered.as_ref().map_or(("error", None), |&(_, e)| e));
         answered.map(drop).map_err(|_| "send_failed")
     }
 }

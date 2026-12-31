@@ -1746,7 +1746,7 @@ def test_a_launch_that_fails_stops_the_already_bound_server(monkeypatch, tmp_pat
 
 def test_server_facts_carry_the_structural_tag_vocabulary_of_an_older_xgrammar(monkeypatch):
     # The xgrammar installed beside the engine predates the structural-tag
-    # nodes the Router writes (0.1.33 is the first release with them): the
+    # forms the Router writes (0.1.34 is the first release with all of them): the
     # key says so under the backends that run xgrammar (the engine's default
     # included), and `xgrammar-0.2.7` from that release on; a backend with
     # a vocabulary of its own leaves no key.

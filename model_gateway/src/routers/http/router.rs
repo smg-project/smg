@@ -1,5 +1,6 @@
 use std::{
     borrow::{Borrow, Cow},
+    cell::LazyCell,
     convert::Infallible,
     error::Error as _,
     future::Future,
@@ -70,6 +71,7 @@ use crate::{
     },
     observability::{
         events::{self, Event},
+        logging::logs_generations,
         metrics::{bool_to_static_str, error_reason_from_status, metrics_labels, Metrics},
         otel_trace::{inject_trace_context_http, with_trace_context_http},
     },
@@ -88,7 +90,7 @@ use crate::{
                 REASON_NO_AVAILABLE_WORKER, REASON_POLICY_NEEDS_TEXT, REASON_WORKER_MUTATES_BODY,
             },
             cache_namespace::CacheNamespace,
-            copies::{Copies, RequestCopy},
+            copies::{Copies, LiveMirror, RequestCopy},
             decisions::{SglangDecisionAdapter, UPSTREAM_ROUTE},
             header_utils,
             kv_transfer::DATA_PARALLEL_RANK_HEADER,
@@ -116,6 +118,7 @@ use crate::{
         external::GatewayWorker,
         gateway::Gateway,
         grpc::{
+            common::stages::helpers::middleware_request_id,
             utils::{
                 error_reason_for_response, error_type_for_response, error_type_from_status,
                 route_to_endpoint,
@@ -126,10 +129,10 @@ use crate::{
             answer_times::{states_failure, AnswerTimes},
             request_body::{
                 ask_usage_frame, serialize_request_body, serialize_request_body_preserving_fields,
-                RequestBodyError,
+                with_model_len, RequestBodyError,
             },
             request_stream::{CappedBodyStream, StreamProgress},
-            stream_failure::{cause, head_success_recorded, RelaySource},
+            stream_failure::{self, cause, head_success_recorded, RelaySource},
             stream_relay::{relay_streaming_body, ChunkMode, Relay},
             tenant_rate_limit::{self, TenantEstimate, TenantReservation},
             token_estimate::TenantCharge,
@@ -980,8 +983,10 @@ impl Router {
                 Err(response) => return response,
             };
 
+        // The guard drops behind the breaker's charge: the place it gives back wakes a held request.
+        let mut g = None;
         let response = self
-            .dispatch_attempt(attempt, served, &placed, &mut decision_adapter)
+            .dispatch_attempt(attempt, served, &placed, &mut decision_adapter, &mut g)
             .await;
 
         let head_success_recorded = head_success_recorded(&response);
@@ -1292,6 +1297,7 @@ impl Router {
         served: &str,
         placed: &placement::Placed,
         decision_adapter: &mut Option<SglangDecisionAdapter>,
+        load_guard: &mut Option<WorkerLoadGuard>,
     ) -> Response {
         let worker = placed.worker();
         let headers = attempt.headers;
@@ -1303,9 +1309,9 @@ impl Router {
             route
         };
 
-        let load_guard = lease.with_view(|view| {
+        *load_guard = Some(lease.with_view(|view| {
             placed.guard_keeping_end(self.policy_registry.sticky_key(headers, view.rid_key))
-        });
+        }));
 
         events::RequestSentEvent {
             url: worker.redacted_url(),
@@ -1326,8 +1332,13 @@ impl Router {
         ) {
             Ok(body) => {
                 let outbound = self.outbound_for(worker.as_ref(), upstream_route, attempt.scope);
+                let mut source = RelaySource::new(attempt.model_id, route, Arc::clone(worker));
+                if logs_generations() {
+                    source.logged_id = middleware_request_id(attempt.caller).map(str::to_owned);
+                }
                 if let (Some(copies), Ok(_)) = (self.policy_registry.copies.get(), &outbound) {
-                    self.copy_attempt(copies, attempt, served, worker.as_ref(), &body);
+                    let (worker, slot) = (worker.as_ref(), &mut source.mirror);
+                    self.copy_attempt(copies, attempt, served, worker, &body, slot);
                 }
                 lease.release_dispatch();
                 if let Some(adapter) = decision_adapter.as_mut() {
@@ -1338,7 +1349,7 @@ impl Router {
                     body,
                     upstream_route,
                     mode,
-                    RelaySource::new(attempt.model_id, route, Arc::clone(worker)),
+                    source,
                     (load_guard, placed.take_count()),
                     outbound,
                 )
@@ -1357,49 +1368,74 @@ impl Router {
         served: &str,
         worker: &dyn Worker,
         body: &Bytes,
+        slot: &mut Option<LiveMirror>,
     ) {
         let policies = &self.policy_registry;
         Self::with_attempt_inputs(attempt, Reask::Fresh, |inputs, request| {
             let stated = placement::Stated::of_limit(request.max_output_tokens());
             let live = policies.engine().filter(|_| inputs.tried.is_empty());
-            let binding = live.and_then(|live| {
+            let under = live.and_then(|live| {
                 let ask = |request: &PlaceRequest<'_>| live.copied_under(request);
-                let workers = &self.worker_registry;
-                placement::with_copy_request(live, workers, policies, served, &inputs, stated, ask)
+                let list = self.worker_registry.get_routing_snapshot(served);
+                let copied = placement::with_copy_request(
+                    live, &list, policies, served, &inputs, stated, ask,
+                )?;
+                let followed = |count| list.routing().is_among_the_first(worker, count);
+                copied.live_workers.is_none_or(followed).then_some(copied)
             });
-            let Some(binding) = binding else {
+            let Some(copied) = under else {
                 return;
             };
-            let reason = match (attempt.scope, request.get_model()) {
-                (Some(_), _) => "inference_pool",
-                (None, _) if worker.mutates_request() => "worker_edit",
-                (None, None | Some(UNKNOWN_MODEL_ID)) => "unjudged",
-                (None, _) if attempt.model_id == UNKNOWN_MODEL_ID => "unjudged",
-                (None, _) => {
+            let (binding, sets) = (
+                copied.binding,
+                copies.sets((copied.binding, copied.by_labels), served),
+            );
+            let reason = match attempt.scope {
+                Some(_) => "inference_pool",
+                None if worker.mutates_request() => "worker_edit",
+                None if served == UNKNOWN_MODEL_ID
+                    || attempt.canonical_model == Some(UNKNOWN_MODEL_ID) =>
+                {
+                    "unjudged"
+                }
+                None => {
                     let head = inputs.headers.into_iter().flatten();
                     let head = head.map(|(name, value)| name.as_str().len() + value.len());
                     let text = inputs.text.map_or(0, str::len) + inputs.rid.map_or(0, str::len);
                     let held = body.len() + head.sum::<usize>() + text;
                     let held = held + inputs.tokens.map_or(0, size_of_val);
-                    return copies.send(binding, held, policies, || {
-                        (request.second_send() == SecondSend::Harmless).then(|| RequestCopy {
+                    let named = request.get_model().is_some_and(|m| m != UNKNOWN_MODEL_ID);
+                    let edit = if named {
+                        0
+                    } else {
+                        with_model_len(body, served)
+                    };
+                    let harmless = LazyCell::new(|| request.second_send() == SecondSend::Harmless);
+                    let routing = LazyCell::new(|| {
+                        Arc::new(RoutingDerivatives {
+                            tokens: inputs.tokens.map(<[u32]>::to_vec),
+                            text: inputs.text.map(str::to_owned),
+                            rid_key: inputs.rid_key.map(str::to_owned),
+                            cache_namespace: inputs.cache_namespace,
+                        })
+                    });
+                    return copies.send(sets, binding, held + edit, policies, slot, || {
+                        harmless.then(|| RequestCopy {
                             model: served.to_owned(),
+                            edit,
                             route: attempt.route,
                             headers: inputs.headers.cloned().unwrap_or_default(),
                             body: body.clone(),
-                            routing: RoutingDerivatives {
-                                tokens: inputs.tokens.map(<[u32]>::to_vec),
-                                text: inputs.text.map(str::to_owned),
-                                rid_key: inputs.rid_key.map(str::to_owned),
-                                cache_namespace: inputs.cache_namespace,
-                            },
+                            routing: Arc::clone(&routing),
                             rid: inputs.rid.map(str::to_owned),
                             stated,
+                            is_stream: attempt.is_stream,
+                            hides_first_token: request.hides_first_token(),
                         })
                     });
                 }
             };
-            Metrics::record_copy_dropped(binding, reason);
+            sets.iter().for_each(|set| set.dropped(binding, reason));
         });
     }
 
@@ -2180,6 +2216,7 @@ impl Router {
         match sent {
             Ok(res) => Ok(res),
             Err(e) => {
+                stream_failure::cool_down_if_disconnected(placed.worker(), &e);
                 error!(
                     "Failed to send multipart transcription request worker_url={} route={} error={}",
                     Endpoint::redacted_str(worker.url()),
@@ -2235,7 +2272,7 @@ impl Router {
         route: &'static str,
         mode: StreamRelayMode,
         mut source: RelaySource,
-        (load_guard, count): (WorkerLoadGuard, CountAtSend),
+        (load_guard, count): (&mut Option<WorkerLoadGuard>, CountAtSend),
         outbound: Result<Outbound, Response>,
     ) -> Response {
         let worker = source.worker();
@@ -2277,6 +2314,7 @@ impl Router {
         let res = match send_with_stale_conn_retry(request_builder).await {
             Ok(res) => res,
             Err(e) => {
+                source.cool_down_if_disconnected(&e);
                 error!(
                     "Failed to send typed request worker_url={} route={} error={}",
                     Endpoint::redacted_str(worker.url()),
@@ -2284,6 +2322,7 @@ impl Router {
                     cause(&e)
                 );
 
+                source.end_mirror("error");
                 return convert_reqwest_error(e);
             }
         };
@@ -2301,7 +2340,7 @@ impl Router {
         res: reqwest::Response,
         mode: StreamRelayMode,
         mut source: RelaySource,
-        load_guard: WorkerLoadGuard,
+        load_guard: &mut Option<WorkerLoadGuard>,
     ) -> Response {
         let StreamRelayMode {
             is_stream,
@@ -2312,8 +2351,13 @@ impl Router {
             ..
         } = mode;
         let status = res.status();
+        let logs_usage = source.times.is_some() && source.logged_id.is_some();
 
+        debug_assert!(!is_stream || load_guard.is_some(), "streaming needs guard");
         if is_stream {
+            let Some(load_guard) = load_guard.take() else {
+                return error::internal_error("missing_load_guard", "Missing load guard");
+            };
             let mut response_headers = header_utils::preserve_response_headers(res.headers());
             header_utils::insert_routed_worker_id(
                 &mut response_headers,
@@ -2350,7 +2394,8 @@ impl Router {
                         keeps_frame,
                     )
                 })
-                .flatten();
+                .flatten()
+                .or_else(|| logs_usage.then(|| StreamUsageObserver::reading(None, route, None)));
             let mut response = relay_streaming_body(
                 res.bytes_stream(),
                 Relay {
@@ -2371,8 +2416,13 @@ impl Router {
         } else {
             let response_headers = header_utils::preserve_response_headers(res.headers());
 
+            let stream = res.bytes_stream().inspect(|item| {
+                if let Err(e) = item {
+                    source.cool_down_if_disconnected(e);
+                }
+            });
             let mut response = match Self::read_worker_body_capped(
-                res.bytes_stream(),
+                stream,
                 self.max_payload_size,
                 source.worker().url(),
             )
@@ -2381,7 +2431,10 @@ impl Router {
                 Ok(body) => {
                     if status.is_success() {
                         source.times.take_if(|_| states_failure(&body));
-                        source.record_times(None);
+                        let route = source.route();
+                        source.record_times(|| {
+                            logs_usage.then(|| usage::usage_of_whole(route, &body, samples))?
+                        });
                         // One reading for the tenant's metrics and for the
                         // request's end. Under a spec that limits tokens
                         // the end takes the answer's tokens, ahead of the
@@ -2390,11 +2443,15 @@ impl Router {
                         // answer nobody reads asks it nothing.
                         let callers = self.policy_registry.callers();
                         if usage.is_some() || callers.limits_tokens() {
-                            let end = placement::RequestEnd::of(&load_guard);
+                            let end = load_guard
+                                .as_ref()
+                                .map_or_else(Default::default, placement::RequestEnd::of);
                             let (route, cached) = (source.route(), usage::CachedPart::Stated);
                             let usage = usage.as_ref();
                             usage::read_whole(route, &body, usage, &end, callers, samples, cached);
                         }
+                    } else {
+                        source.end_mirror("error");
                     }
                     let mut response = Response::new(Body::from(body));
                     *response.status_mut() = status;
@@ -2403,6 +2460,7 @@ impl Router {
                     response
                 }
                 Err(mut error_response) => {
+                    source.end_mirror("error");
                     if status.is_success() {
                         if let Some(target) = usage {
                             InterruptedUsage::mark(&mut error_response, target);
@@ -2431,7 +2489,7 @@ impl Router {
         route: &'static str,
         usage: Option<TenantUsageTarget>,
         source: RelaySource,
-        (load_guard, count): (WorkerLoadGuard, CountAtSend),
+        (load_guard, count): (&mut Option<WorkerLoadGuard>, CountAtSend),
         scope: Option<&InferencePoolScope>,
     ) -> Response {
         let worker = source.worker();
@@ -2499,6 +2557,7 @@ impl Router {
                 );
             }
             Err(e) => {
+                source.cool_down_if_disconnected(&e);
                 error!(
                     "Failed to send streamed request worker_url={} route={} error={}",
                     Endpoint::redacted_str(worker.url()),
@@ -3117,6 +3176,7 @@ fn worker_error(status: StatusCode) {
     }
 }
 
+const STREAM_RELAY_BUFFER: usize = 32;
 #[expect(
     clippy::too_many_arguments,
     reason = "the answer, its accounting and the request's end are passed separately"
@@ -3136,7 +3196,6 @@ fn relay_transcription_stream(
     let mut response_headers = header_utils::preserve_response_headers(res.headers());
     header_utils::insert_routed_worker_id(&mut response_headers, worker.redacted_url());
     let stream = res.bytes_stream();
-    const STREAM_RELAY_BUFFER: usize = 32;
     let (tx, rx) = mpsc::channel::<Result<Bytes, String>>(STREAM_RELAY_BUFFER);
     let worker_for_stream = worker.clone();
     let stream_header_status = status;
@@ -3165,7 +3224,9 @@ fn relay_transcription_stream(
                         }
                     }
                     Some(Err(e)) => {
+                        stream_failure::cool_down_if_disconnected(&worker_for_stream, &e);
                         stream_failed = true;
+                        charges.record_outcome(worker_for_stream.as_ref(), 502);
                         let _ = tx.send(Err(format!("Stream error: {}", cause(&e)))).await;
                         break;
                     }
@@ -3182,9 +3243,9 @@ fn relay_transcription_stream(
         let effective_status = if stream_failed {
             StatusCode::BAD_GATEWAY
         } else {
+            charges.record_outcome(worker_for_stream.as_ref(), stream_header_status.as_u16());
             stream_header_status
         };
-        charges.record_outcome(worker_for_stream.as_ref(), effective_status.as_u16());
         worker_error(effective_status);
         if !(client_disconnected && stream_header_status.is_success()) {
             end.report(effective_status.as_u16(), || !stream_failed);
@@ -3216,10 +3277,13 @@ async fn buffer_transcription_response(
 ) -> Response {
     let worker = placed.worker().as_ref();
     let response_headers = header_utils::preserve_response_headers(res.headers());
+    let stream = res.bytes_stream().inspect(|item| {
+        if let Err(e) = item {
+            stream_failure::cool_down_if_disconnected(placed.worker(), e);
+        }
+    });
     let (mut response, reason, read) =
-        match Router::read_worker_body_capped(res.bytes_stream(), max_payload_size, worker.url())
-            .await
-        {
+        match Router::read_worker_body_capped(stream, max_payload_size, worker.url()).await {
             Ok(body) => {
                 let mut response = Response::new(Body::from(body));
                 *response.status_mut() = status;
@@ -3571,8 +3635,9 @@ impl Router {
             "false",
         );
 
-        let load_guard =
-            placed.guard_keeping_end(self.policy_registry.sticky_header_key(Some(req.headers())));
+        // As in `route_typed_request_once`, the guard drops behind the breaker's charge.
+        let key = self.policy_registry.sticky_header_key(Some(req.headers()));
+        let mut g = Some(placed.guard_keeping_end(key));
         events::RequestSentEvent {
             url: worker.redacted_url(),
         }
@@ -3597,7 +3662,7 @@ impl Router {
                 route,
                 usage_target,
                 RelaySource::new(model_id, route, Arc::clone(worker)),
-                (load_guard, placed.take_count()),
+                (&mut g, placed.take_count()),
                 scope,
             )
             .await;
@@ -4277,6 +4342,10 @@ mod callers;
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/http/router/counted_at_send.rs"]
 mod counted_at_send;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/http/router/transport_cooldown.rs"]
+mod transport_cooldown;
 
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/http/router/holds.rs"]
@@ -6303,7 +6372,7 @@ mod tests {
         clippy::disallowed_methods,
         reason = "test-only server task; lives no longer than the test"
     )]
-    async fn spawn_close_after_headers_stub() -> String {
+    pub(super) async fn spawn_close_after_headers_stub() -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -8445,7 +8514,7 @@ mod tests {
         format!("http://{addr}")
     }
 
-    fn half_open_worker(url: &str) -> BasicWorker {
+    pub(super) fn half_open_worker(url: &str) -> BasicWorker {
         half_open_worker_closing_after(url, 1)
     }
 
@@ -8466,7 +8535,7 @@ mod tests {
         worker
     }
 
-    fn fragile_worker(url: &str) -> BasicWorker {
+    pub(super) fn fragile_worker(url: &str) -> BasicWorker {
         BasicWorkerBuilder::new(url)
             .worker_type(WorkerType::Regular)
             .health_config(no_health_check())
@@ -8583,6 +8652,7 @@ mod tests {
             .body(reqwest::Body::wrap_stream(stream::iter(items)))
             .unwrap();
 
+        let mut load_guard = Some(WorkerLoadGuard::with_key(Arc::clone(&worker), None));
         let response = router
             .forward_worker_response(
                 reqwest::Response::from(upstream),
@@ -8595,9 +8665,11 @@ mod tests {
                     hides_first_token: false,
                 },
                 RelaySource::new("m", "/v1/chat/completions", Arc::clone(&worker)),
-                WorkerLoadGuard::with_key(Arc::clone(&worker), None),
+                &mut load_guard,
             )
             .await;
+
+        assert!(load_guard.is_none(), "the body holds it");
 
         assert!(head_success_recorded(&response));
         assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);

@@ -983,6 +983,30 @@ async fn a_decision_that_leaves_as_busy_keeps_its_prefix_for_the_next_request() 
     assert_eq!(next, late, "the late decision's entry is followed");
 }
 
+#[tokio::test]
+async fn a_mirror_ask_whose_budget_expires_during_decision_answers_busy_uncounted() {
+    let steps = [Duration::ZERO, BUDGET].map(Step::At);
+    let mut bed = bed(Some(keyed_cache_aware(1)), true, (1, 8), steps);
+    let mut frame = hashed(1, 100);
+    frame.mirror = true;
+    let answer = bed.ask(frame).await;
+    assert_eq!(busy(&answer), Reason::BudgetGoneOnArrival);
+    assert_eq!(
+        bed.counts
+            .busy
+            .iter()
+            .map(|c| c.load(Ordering::Relaxed))
+            .sum::<u64>(),
+        0,
+        "mirror expiry busy must stay uncounted"
+    );
+    assert_eq!(
+        bed.counts.outlasted.load(Ordering::Relaxed),
+        0,
+        "mirror expiry must not bump outlasted"
+    );
+}
+
 /// `None` means the engine has no sent-prefix record for `MODEL`.
 fn sent_prefixes(bed: &Bed) -> Option<Vec<WorkerId>> {
     let held = bed.store.deciding(|world| world.front().affinity().held());

@@ -51,8 +51,8 @@ async fn a_gateway_gone_past_its_grace_period_is_let_go_by_the_run_loop() {
             .into_inner();
         let mut hello = Hello::default();
         hello.gateway_id = GATEWAY.to_owned();
-        hello.protocol_min = 2;
-        hello.protocol_max = 2;
+        hello.protocol_min = 3;
+        hello.protocol_max = 3;
         frames
             .send({
                 let mut built = GatewayFrame::default();
@@ -163,8 +163,8 @@ async fn a_future_floor_leaves_the_lone_controller_leading_until_a_retry_can_rai
                         built.frame = Some(gateway_frame::Frame::Hello({
                             let mut hello = Hello::default();
                             hello.gateway_id = gateway.to_owned();
-                            hello.protocol_min = 2;
-                            hello.protocol_max = 2;
+                            hello.protocol_min = 3;
+                            hello.protocol_max = 3;
                             hello
                         }));
                         built
@@ -266,8 +266,8 @@ async fn a_serve_dropped_under_an_open_session_closes_the_fence_at_the_drop() {
                 built.frame = Some(gateway_frame::Frame::Hello({
                     let mut hello = Hello::default();
                     hello.gateway_id = GATEWAY.to_owned();
-                    hello.protocol_min = 2;
-                    hello.protocol_max = 2;
+                    hello.protocol_min = 3;
+                    hello.protocol_max = 3;
                     hello
                 }));
                 built

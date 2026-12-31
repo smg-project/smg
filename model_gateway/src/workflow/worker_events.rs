@@ -6,6 +6,7 @@ use std::sync::{Arc, Weak};
 
 use smg_worker::{
     identity::basic::Worker,
+    labels::shadow_set,
     registry::{event::WorkerEvent, worker_model_ids, WorkerId, WorkerOrigin},
     worker::WorkerStatus,
 };
@@ -216,6 +217,7 @@ async fn load_tokenizer_of_import(
 ) {
     if !worker.connection_mode().uses_grpc_pipeline()
         || !registered_by_no_workflow(context, worker_id)
+        || shadow_set(worker.as_ref()).is_some()
     {
         return;
     }

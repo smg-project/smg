@@ -7,7 +7,8 @@ use async_trait::async_trait;
 use smg_worker::{
     common_proto::KvEventBatch,
     connection::engine::{
-        AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, LoadRecordStream, ZmqLink,
+        AdminAnswer, EngineConnectError, EngineConnection, EngineConnector, HealthAnswer,
+        LoadRecordStream, ZmqLink,
     },
     worker::{ProfileOptions, RuntimeType, SchedulerLoadSnapshot, WorkerLoadResponse},
 };
@@ -28,7 +29,7 @@ impl EngineConnector for Lines {
         &self,
         base_url: &str,
         _runtime: RuntimeType,
-    ) -> Result<Arc<dyn EngineConnection>, String> {
+    ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
         Ok(Arc::new(Line {
             address: address_of(base_url).to_owned(),
         }))

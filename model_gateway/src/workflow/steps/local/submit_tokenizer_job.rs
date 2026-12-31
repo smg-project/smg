@@ -4,7 +4,8 @@ use async_trait::async_trait;
 use llm_tokenizer::TokenizerRegistry;
 use openai_protocol::UNKNOWN_MODEL_ID;
 use smg_worker::{
-    identity::basic::ConnectionMode, registry::worker_model_ids, workflow::WorkerKind,
+    identity::basic::ConnectionMode, labels::SHADOW_LABEL, registry::worker_model_ids,
+    workflow::WorkerKind,
 };
 use tracing::{debug, info, warn};
 use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
@@ -37,6 +38,10 @@ impl StepExecutor<WorkerWorkflowData> for SubmitTokenizerJobStep {
         }
 
         let labels = &context.data.final_labels;
+        // Live requests read the model's tokenizer, and a shadow worker serves none of them.
+        if labels.contains_key(SHADOW_LABEL) {
+            return Ok(StepResult::Skip);
+        }
         let app_context = require_app_context(context.data.host.as_ref())?;
         let workers = context
             .data

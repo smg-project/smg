@@ -100,6 +100,24 @@ fn the_models_binding_decides_whether_the_number_holds_its_request() {
     assert!(overriding::rotates(&turns), "{turns:?}");
 }
 
+#[test]
+fn a_target_entrys_value_names_a_worker_where_the_profile_reads_it() {
+    let (engine, _) = matching(r#""model":"ring-model""#, ["ring", "round_robin"]);
+    let members = PublishedList::new(pool(4));
+    let named = |model: &str, header: &str, value: &str| {
+        engine.names_a_worker(&PlaceRequest {
+            headers: &[(header, value)],
+            ..PlaceRequest::of(model, WorkerLists::Single(members.lent()))
+        })
+    };
+    for value in ["0", "9", "not-a-number"] {
+        assert!(named("ring-model", TARGET, value), "{value}");
+        assert!(!named(MODEL, TARGET, value), "{value}: no profile reads it");
+        assert!(!named("ring-model", "x-talk", value), "{value}: a key");
+    }
+    assert!(!named("ring-model", TARGET, ""));
+}
+
 fn asked<'a>(
     members: &'a PublishedList,
     tokens: &'a [u32],

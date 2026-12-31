@@ -46,7 +46,7 @@ use crate::routers::{
     },
     grpc::{
         multimodal::{log_mm_timing_enabled, mm_rdma_exporter},
-        utils::{stream_failure::cool_down_if_disconnected, tonic_ext::TonicStatusExt},
+        utils::tonic_ext::TonicStatusExt,
         zmq_client::ZmqGenerateStream,
     },
 };
@@ -738,6 +738,8 @@ pub enum ProtoStream {
     Ahead(Box<AheadStream>),
     Watched(Box<WatchedStream>),
     Reported(Box<ReportedStream>),
+    /// Wire-level one-shot cooldown: cools the worker once on the first connection-failure read.
+    Cooled(Box<(ProtoStream, Option<Arc<dyn Worker>>)>),
 }
 
 /// Lies under the stream's tracked layer and is the one reader that tells a worker's end from a
@@ -1187,9 +1189,6 @@ impl TrackedStream {
             }
             _ => self.output = None,
         }
-        if let Some(Err(status)) = item {
-            cool_down_if_disconnected(Some(&self.worker), status);
-        }
     }
 }
 
@@ -1470,6 +1469,11 @@ fn reject_engine_error(
 }
 
 impl ProtoStream {
+    #[must_use]
+    pub(crate) fn cool_on_disconnect(self, worker: Arc<dyn Worker>) -> Self {
+        Self::Cooled(Box::new((self, Some(worker))))
+    }
+
     /// Counts this stream's responses as progress for `worker`, and `prompt_tokens` as pending
     /// prefill there until the first response.
     #[must_use]
@@ -1654,6 +1658,7 @@ impl ProtoStream {
         match self {
             Self::Ahead(_) => true,
             Self::Fanout(fanout) => fanout.holds_ahead(),
+            Self::Cooled(c) => c.0.holds_ahead(),
             _ => false,
         }
     }
@@ -1855,6 +1860,9 @@ impl ProtoStream {
     /// A form added to the stream counts as layered until it is named here.
     #[inline]
     fn has_no_layer(&self) -> bool {
+        if let Self::Cooled(c) = self {
+            return c.0.has_no_layer();
+        }
         matches!(
             self,
             Self::Sglang(_)
@@ -1874,6 +1882,7 @@ impl ProtoStream {
             Self::DecodeSide(side) => side.inner.reported(),
             Self::Ahead(ahead) => ahead.inner.reported(),
             Self::Watched(watched) => watched.inner.as_mut()?.reported(),
+            Self::Cooled(c) => c.0.reported(),
             Self::Sglang(_)
             | Self::Vllm(_)
             | Self::Trtllm(_)
@@ -1999,6 +2008,20 @@ impl ProtoStream {
     }
 
     async fn next_inner(&mut self, reject: bool) -> FanoutItem {
+        let (stream, cooled) = match self {
+            Self::Cooled(c) => (&mut c.0, Some(&mut c.1)),
+            other => (other, None),
+        };
+        let item = stream.next_uncooled(reject).await;
+        if let (Some(slot), Some(Err(s))) = (cooled, &item) {
+            if let Some((cause, w)) = s.connection_failure().and_then(|k| Some((k, slot.take()?))) {
+                liveness::on_request_transport_failure(&w, cause);
+            }
+        }
+        item
+    }
+
+    async fn next_uncooled(&mut self, reject: bool) -> FanoutItem {
         let item = match self {
             Self::Sglang(stream) => stream
                 .next()
@@ -2063,6 +2086,7 @@ impl ProtoStream {
                 reported.met(item.as_ref(), read_ahead, more_ahead);
                 return item.map(reject_engine_error);
             }
+            Self::Cooled(_) => return Box::pin(self.next_inner(reject)).await,
         };
         if reject {
             item.map(reject_engine_error)
@@ -2091,6 +2115,7 @@ impl ProtoStream {
                 }
             }
             Self::Reported(reported) => reported.inner.mark_completed(),
+            Self::Cooled(c) => c.0.mark_completed(),
         }
     }
 
@@ -2114,6 +2139,7 @@ impl ProtoStream {
                 }
             }
             Self::Reported(reported) => reported.inner.apply_deadline(deadline),
+            Self::Cooled(c) => c.0.apply_deadline(deadline),
         }
     }
 
@@ -2201,6 +2227,7 @@ impl ProtoStream {
                 reported.inner = inner.defer_abort_within(bound);
                 Self::Reported(reported)
             }
+            Self::Cooled(c) => Self::Cooled(Box::new((c.0.defer_abort_within(bound), c.1))),
         }
     }
 }

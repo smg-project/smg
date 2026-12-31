@@ -74,6 +74,7 @@ fn register_pending_ask(link: &Link, id: u8) -> oneshot::Receiver<Delivered> {
             deadline: None,
             answer: Some(sender),
             answered: false,
+            mirror: false,
         },
     );
     receiver

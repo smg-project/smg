@@ -9,12 +9,14 @@ use async_trait::async_trait;
 
 use super::*;
 use crate::{
-    connection::engine::EngineConnection,
+    connection::engine::{EngineConnection, NoConnector},
     health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
     identity::{
         basic::{ConnectionMode, WorkerMetadata},
+        builder::BasicWorkerBuilder,
         error::WorkerResult,
     },
+    labels::SHADOW_LABEL,
     runtime::WorkerRuntime,
     test_support::ready_worker,
     worker::{WorkerStatus, WorkerType},
@@ -92,6 +94,49 @@ fn the_first_global_read_after_a_write_builds_nothing() {
     check(1);
     registry.remove(&id).expect("remove");
     check(0);
+}
+
+#[test]
+fn a_shadow_worker_is_in_its_set_alone() {
+    let registry = WorkerRegistry::<Counted>::new();
+    let labelled = |url: &str, set: &str| {
+        let worker = BasicWorkerBuilder::<NoConnector>::new(url).models(vec![ModelCard::new("m")]);
+        Arc::new(worker.label(SHADOW_LABEL, set).build()) as Arc<dyn Worker>
+    };
+    let urls = |list: &[Arc<dyn Worker>]| -> Vec<String> {
+        list.iter().map(|worker| worker.url().to_owned()).collect()
+    };
+    let shows = |live: &[&str], sets: &[(&str, &str)]| {
+        assert_eq!(urls(&registry.get_by_model("m")), live);
+        assert_eq!(registry.global_generation().members().len(), live.len());
+        assert_eq!(registry.get_by_type(WorkerType::Regular).len(), live.len());
+        let shown = registry.shadow_sets("m").unwrap_or_default();
+        let shown = shown.iter();
+        let shown: BTreeMap<_, _> = shown
+            .map(|(name, set)| (Arc::clone(name), urls(set.members())))
+            .collect();
+        let sets = sets
+            .iter()
+            .map(|&(name, url)| (name.into(), vec![url.to_owned()]));
+        assert_eq!(shown, sets.collect());
+    };
+    let (a, b, c) = ("http://a:8000", "http://b:8000", "http://c:8000");
+    let joined = registry.register(labelled(b, "new")).expect("register");
+    shows(&[], &[("new", b)]);
+    registry.register(ready_worker(a, "m")).expect("register");
+    let other = registry.register(labelled(c, "flags")).expect("register");
+    shows(&[a], &[("flags", c), ("new", b)]);
+    assert!(registry.replace(&other, labelled(c, "")));
+    shows(&[a], &[("new", b)]);
+    assert!(registry.replace(&other, ready_worker(c, "m")));
+    shows(&[a, c], &[("new", b)]);
+    assert!(registry.replace(&other, labelled(c, "new2")));
+    registry.remove(&joined).expect("remove");
+    shows(&[a], &[("new2", c)]);
+    let moved = registry.get(&other).expect("registered");
+    assert!(registry.refresh_models(&moved, vec![ModelCard::new("n")]));
+    shows(&[a], &[]);
+    assert_eq!(registry.shadow_sets("n").expect("sets").len(), 1);
 }
 
 #[test]
@@ -2369,6 +2414,86 @@ fn healthy_external_urls_follow_the_fleet_and_readiness_and_read_no_worker() {
     turn(WorkerStatus::Ready);
     assert_eq!(urls(anthropic), [BY_URL, "https://eu.anthropic.com"]);
     assert_eq!(urls(None), [NAMED, "http://proxy:8000"]);
+}
+
+#[test]
+fn healthy_external_urls_group_providerless_proxies_by_declared_card_provider() {
+    use crate::{
+        test_support::{no_health_check, BasicWorkerBuilder},
+        worker::WorkerModels,
+    };
+
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    let claude = ModelCard::new("claude-x").with_provider(ProviderType::Anthropic);
+    let gpt = ModelCard::new("gpt-4o").with_provider(ProviderType::OpenAI);
+    let declared = WorkerModels::from(vec![claude.clone()]);
+
+    let declared_proxy = BasicWorkerBuilder::new("http://declared-claude:8000")
+        .runtime_type(RuntimeType::External)
+        .models(vec![claude.clone()])
+        .health_config(no_health_check())
+        .build();
+    let discovered_declared = BasicWorkerBuilder::new("http://discovered-declared:8000")
+        .runtime_type(RuntimeType::External)
+        .models(vec![claude.clone(), gpt])
+        .discovered_models(true)
+        .declared_models(&declared)
+        .health_config(no_health_check())
+        .build();
+    let discovered_only = BasicWorkerBuilder::new("http://discovered-only:8000")
+        .runtime_type(RuntimeType::External)
+        .models(vec![claude])
+        .discovered_models(true)
+        .health_config(no_health_check())
+        .build();
+
+    let id_declared = registry.register(Arc::new(declared_proxy)).expect("reg");
+    registry
+        .register(Arc::new(discovered_declared))
+        .expect("reg");
+    registry.register(Arc::new(discovered_only)).expect("reg");
+
+    let urls = |provider: Option<ProviderType>, by_registered: bool| {
+        let mut scope =
+            ExternalReadinessScope::new(None, None, false, |p| p == provider.as_ref(), false);
+        if by_registered {
+            scope = scope.by_registered_provider();
+        }
+        let mut out: Vec<_> = registry
+            .healthy_external_urls(scope)
+            .flat_map(|list| list.to_vec())
+            .map(|u| u.to_string())
+            .collect();
+        out.sort_unstable();
+        out
+    };
+
+    let expected_anthropic = [
+        "http://declared-claude:8000",
+        "http://discovered-declared:8000",
+    ];
+    let expected_none = ["http://discovered-only:8000"];
+    assert_eq!(
+        urls(Some(ProviderType::Anthropic), false),
+        expected_anthropic
+    );
+    assert_eq!(
+        urls(Some(ProviderType::Anthropic), true),
+        expected_anthropic
+    );
+    assert_eq!(urls(None, false), expected_none);
+    assert_eq!(urls(None, true), expected_none);
+
+    registry.transition_status(&id_declared, WorkerStatus::NotReady);
+    assert_eq!(
+        urls(Some(ProviderType::Anthropic), true),
+        ["http://discovered-declared:8000"]
+    );
+    registry.transition_status(&id_declared, WorkerStatus::Ready);
+    assert_eq!(
+        urls(Some(ProviderType::Anthropic), true),
+        expected_anthropic
+    );
 }
 
 #[test]

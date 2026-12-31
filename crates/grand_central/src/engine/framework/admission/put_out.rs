@@ -19,8 +19,8 @@ use parking_lot::{Mutex, MutexGuard};
 
 use super::{
     booked::{Booked, Left, DECODES, FIRST},
-    fits, has_room, over_bit, Admitted, BandEntries, LoadLimitRule, LoadLimits, Part, WorkerLoad,
-    WAITS,
+    fits, has_room, over_bit, Admitted, BandEntries, DeferredPayloads, LoadDefer, LoadLimitRule,
+    LoadLimits, Part, WorkerLoad, WAITS,
 };
 use crate::{
     document::spec::QueuePreemptible,
@@ -1040,6 +1040,8 @@ impl LoadLimits {
         if !scan_open && arrival.is_some_and(|(_, pools)| open_pools(pools) != 0) {
             return PutOut::OffPath;
         }
+        let mut p = DeferredPayloads::default();
+        let _defer = self.reads_in_flight().then(|| LoadDefer::enter(&mut p));
         // Read anew at each look: a dispatch between the two can take the room it saw.
         let untaken = || {
             arrival.map_or(0, |(part, pools)| {
@@ -1063,7 +1065,16 @@ impl LoadLimits {
                 deferred.set(true);
                 return false;
             }
-            now_lacking == lacking && self.gives(listed, (lacking, untaken()), level, arrival)
+            if now_lacking != lacking {
+                return false;
+            }
+            // Turns before members, as in `fits`, and again after: a scan panic may close one.
+            let now_untaken = untaken();
+            let (after, unbook) = self.lacking_checked(level);
+            unbook.then(|| deferred.set(true));
+            !unbook
+                && after == lacking
+                && self.gives(listed, (lacking, now_untaken), level, arrival)
         };
         let Some(out) = list.put_out_held(floor, band, serves, holds) else {
             return if deferred.get() {
