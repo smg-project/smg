@@ -15,11 +15,11 @@ use validator::ValidationError;
 
 use super::{
     common::{
-        default_true, deserialize_null_as_empty_vec, empty_tool_name, json_type_name,
-        strict_schema_missing_additional_properties, validate_json_schema_shape, validate_stop,
-        ChatLogProbs, ContextManagementEntry, ConversationRef, Detail, Function, FunctionChoice,
-        GenerationRequest, PromptCacheRetention, PromptTokenUsageInfo, ResponsePrompt,
-        StreamOptions, StringOrArray, ToolChoice as ChatToolChoice,
+        append_tools_for_routing, default_true, deserialize_null_as_empty_vec, empty_tool_name,
+        json_type_name, strict_schema_missing_additional_properties, validate_json_schema_shape,
+        validate_stop, ChatLogProbs, ContextManagementEntry, ConversationRef, Detail, Function,
+        FunctionChoice, GenerationRequest, PromptCacheRetention, PromptTokenUsageInfo,
+        ResponsePrompt, StreamOptions, StringOrArray, ToolChoice as ChatToolChoice,
         ToolChoiceValue as ChatToolChoiceValue, ToolReference, Usage, UsageInfo,
     },
     sampling_params::{validate_top_k_value, validate_top_p_value},
@@ -6594,58 +6594,70 @@ impl GenerationRequest for ResponsesRequest {
         Some(self.model.as_str())
     }
 
-    /// The worker renders `instructions` as the system message ahead of
-    /// `input`, so the text starts with them, as a chat request's starts with
-    /// its system message: two requests that share instructions share a prefix.
+    /// The worker renders `tools` and `instructions` ahead of `input`, so the
+    /// routing text leads with `tools` (when non-empty), then `instructions`,
+    /// then `input` — matching the prefix layout of Chat and Messages requests.
     fn extract_text_for_routing(&self) -> String {
-        let mut result = String::with_capacity(256);
-        let mut has_parts = false;
-
-        let mut append_text = |text: &str| {
-            if has_parts {
+        fn append_text(result: &mut String, has_parts: &mut bool, text: &str) {
+            if *has_parts {
                 result.push(' ');
             }
-            has_parts = true;
+            *has_parts = true;
             result.push_str(text);
-        };
+        }
+
+        let mut result = String::new();
+        let mut has_parts = append_response_tools_for_routing(&mut result, self.tools.as_deref());
+        if !has_parts {
+            result.reserve(256);
+        }
 
         if let Some(instructions) = self.instructions.as_deref().filter(|s| !s.is_empty()) {
-            append_text(instructions);
+            append_text(&mut result, &mut has_parts, instructions);
         }
 
         match &self.input {
-            ResponseInput::Text(text) => append_text(text),
+            ResponseInput::Text(text) => append_text(&mut result, &mut has_parts, text),
             ResponseInput::Items(items) => {
                 for item in items {
                     match item {
-                        ResponseInputOutputItem::Message { content, .. } => content
-                            .iter()
-                            .filter_map(ResponseContentPart::text)
-                            .for_each(&mut append_text),
+                        ResponseInputOutputItem::Message { content, .. } => {
+                            for text in content.iter().filter_map(ResponseContentPart::text) {
+                                append_text(&mut result, &mut has_parts, text);
+                            }
+                        }
                         ResponseInputOutputItem::SimpleInputMessage { content, .. } => {
                             match content {
-                                StringOrContentParts::String(s) => append_text(s.as_str()),
-                                StringOrContentParts::Array(parts) => parts
-                                    .iter()
-                                    .filter_map(ResponseContentPart::text)
-                                    .for_each(&mut append_text),
+                                StringOrContentParts::String(s) => {
+                                    append_text(&mut result, &mut has_parts, s.as_str());
+                                }
+                                StringOrContentParts::Array(parts) => {
+                                    for text in parts.iter().filter_map(ResponseContentPart::text) {
+                                        append_text(&mut result, &mut has_parts, text);
+                                    }
+                                }
                             }
                         }
                         ResponseInputOutputItem::Reasoning { content, .. } => {
                             for part in content {
                                 match part {
                                     ResponseReasoningContent::ReasoningText { text } => {
-                                        append_text(text.as_str());
+                                        append_text(&mut result, &mut has_parts, text.as_str());
                                     }
                                 }
                             }
                         }
-                        ResponseInputOutputItem::AgentMessage { content, .. } => content
-                            .iter()
-                            .filter_map(AgentMessageContentPart::text)
-                            .for_each(&mut append_text),
-                        ResponseInputOutputItem::AdditionalTools { .. }
-                        | ResponseInputOutputItem::FunctionToolCall { .. }
+                        ResponseInputOutputItem::AgentMessage { content, .. } => {
+                            for text in content.iter().filter_map(AgentMessageContentPart::text) {
+                                append_text(&mut result, &mut has_parts, text);
+                            }
+                        }
+                        ResponseInputOutputItem::AdditionalTools { tools, .. } => {
+                            if append_response_tools_for_routing(&mut result, Some(tools)) {
+                                has_parts = true;
+                            }
+                        }
+                        ResponseInputOutputItem::FunctionToolCall { .. }
                         | ResponseInputOutputItem::FunctionCallOutput { .. }
                         | ResponseInputOutputItem::McpApprovalRequest { .. }
                         | ResponseInputOutputItem::McpApprovalResponse { .. }
@@ -6676,6 +6688,79 @@ impl GenerationRequest for ResponsesRequest {
 
         result
     }
+}
+
+fn response_tool_has_secrets(tool: &ResponseTool) -> bool {
+    match tool {
+        ResponseTool::Mcp(mcp) => mcp.authorization.is_some() || mcp.headers.is_some(),
+        ResponseTool::Shell(shell) => matches!(
+            &shell.environment,
+            Some(ShellEnvironment::ContainerAuto(ContainerAutoEnvironment {
+                network_policy: Some(ContainerNetworkPolicy::Allowlist(
+                    ContainerNetworkAllowlist {
+                        domain_secrets: Some(_),
+                        ..
+                    }
+                )),
+                ..
+            }))
+        ),
+        ResponseTool::CodeInterpreter(ci) => ci
+            .container
+            .as_ref()
+            .and_then(|c| c.get("network_policy"))
+            .and_then(|np| np.get("domain_secrets"))
+            .is_some(),
+        _ => false,
+    }
+}
+
+/// Append serialized Responses tools to the routing text while stripping
+/// credentials (`McpTool.authorization`/`headers` and container
+/// `domain_secrets`) so secrets never enter the long-lived cache-aware routing
+/// tree or break prefix affinity on token rotation.
+fn append_response_tools_for_routing(buffer: &mut String, tools: Option<&[ResponseTool]>) -> bool {
+    let Some(tools) = tools.filter(|tools| !tools.is_empty()) else {
+        return false;
+    };
+    if !tools.iter().any(response_tool_has_secrets) {
+        return append_tools_for_routing(buffer, Some(tools));
+    }
+    let mut sanitized = tools.to_vec();
+    for tool in &mut sanitized {
+        match tool {
+            ResponseTool::Mcp(mcp) => {
+                mcp.authorization = None;
+                mcp.headers = None;
+            }
+            ResponseTool::Shell(shell) => {
+                if let Some(ShellEnvironment::ContainerAuto(ContainerAutoEnvironment {
+                    network_policy:
+                        Some(ContainerNetworkPolicy::Allowlist(ContainerNetworkAllowlist {
+                            domain_secrets,
+                            ..
+                        })),
+                    ..
+                })) = &mut shell.environment
+                {
+                    *domain_secrets = None;
+                }
+            }
+            ResponseTool::CodeInterpreter(ci) => {
+                if let Some(np) = ci
+                    .container
+                    .as_mut()
+                    .and_then(Value::as_object_mut)
+                    .and_then(|obj| obj.get_mut("network_policy"))
+                    .and_then(Value::as_object_mut)
+                {
+                    np.remove("domain_secrets");
+                }
+            }
+            _ => {}
+        }
+    }
+    append_tools_for_routing(buffer, Some(&sanitized))
 }
 
 /// Validate the conversation reference's ID format.
@@ -10062,6 +10147,218 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(empty.extract_text_for_routing(), "hi");
+    }
+
+    /// Declared tools lead the routing text ahead of instructions and input;
+    /// an empty tool list adds nothing.
+    #[test]
+    fn routing_text_leads_with_tools() {
+        let tool: ResponseTool = serde_json::from_value(serde_json::json!({
+            "type": "function",
+            "name": "get_weather",
+            "description": "Fetch weather",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"]
+            }
+        }))
+        .expect("a responses function tool");
+        let tools_json =
+            serde_json::to_string(std::slice::from_ref(&tool)).expect("tool serializes to JSON");
+
+        let with_instructions = ResponsesRequest {
+            tools: Some(vec![tool.clone()]),
+            instructions: Some("You are terse.".to_string()),
+            input: ResponseInput::Text("hi".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            with_instructions.extract_text_for_routing(),
+            format!("{tools_json} You are terse. hi")
+        );
+        assert_eq!(
+            with_instructions.routing_text(),
+            with_instructions.extract_text_for_routing()
+        );
+
+        let without_instructions = ResponsesRequest {
+            tools: Some(vec![tool]),
+            input: ResponseInput::Items(vec![ResponseInputOutputItem::SimpleInputMessage {
+                content: StringOrContentParts::String("hi".to_string()),
+                role: "user".to_string(),
+                r#type: None,
+                phase: None,
+            }]),
+            ..Default::default()
+        };
+        assert_eq!(
+            without_instructions.extract_text_for_routing(),
+            format!("{tools_json} hi")
+        );
+
+        let empty_tools = ResponsesRequest {
+            tools: Some(vec![]),
+            instructions: Some("You are terse.".to_string()),
+            input: ResponseInput::Text("hi".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(empty_tools.extract_text_for_routing(), "You are terse. hi");
+    }
+
+    #[test]
+    fn routing_text_redacts_mcp_and_container_secrets() {
+        let req_a: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            "model": "m",
+            "tools": [
+                {
+                    "type": "mcp",
+                    "server_label": "docs",
+                    "server_url": "https://mcp.example.com",
+                    "authorization": "Bearer secret-token-aaa",
+                    "headers": {"X-Api-Key": "header-secret-aaa"}
+                },
+                {
+                    "type": "shell",
+                    "environment": {
+                        "type": "container_auto",
+                        "network_policy": {
+                            "type": "allowlist",
+                            "allowed_domains": ["api.example.com"],
+                            "domain_secrets": [
+                                {"domain": "api.example.com", "name": "TOKEN", "value": "shell-secret-aaa"}
+                            ]
+                        }
+                    }
+                }
+            ],
+            "input": [
+                {
+                    "type": "additional_tools",
+                    "tools": [{
+                        "type": "mcp",
+                        "server_label": "extra",
+                        "server_url": "https://extra.example.com",
+                        "authorization": "Bearer extra-secret-aaa",
+                        "headers": {"X-Extra": "extra-header-aaa"}
+                    }]
+                },
+                {"type": "message", "role": "user", "content": "hi"}
+            ]
+        }))
+        .expect("responses request with secrets");
+
+        let req_b: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            "model": "m",
+            "tools": [
+                {
+                    "type": "mcp",
+                    "server_label": "docs",
+                    "server_url": "https://mcp.example.com",
+                    "authorization": "Bearer rotated-token-bbb",
+                    "headers": {"X-Api-Key": "header-secret-bbb"}
+                },
+                {
+                    "type": "shell",
+                    "environment": {
+                        "type": "container_auto",
+                        "network_policy": {
+                            "type": "allowlist",
+                            "allowed_domains": ["api.example.com"],
+                            "domain_secrets": [
+                                {"domain": "api.example.com", "name": "TOKEN", "value": "shell-secret-bbb"}
+                            ]
+                        }
+                    }
+                }
+            ],
+            "input": [
+                {
+                    "type": "additional_tools",
+                    "tools": [{
+                        "type": "mcp",
+                        "server_label": "extra",
+                        "server_url": "https://extra.example.com",
+                        "authorization": "Bearer rotated-extra-bbb",
+                        "headers": {"X-Extra": "extra-header-bbb"}
+                    }]
+                },
+                {"type": "message", "role": "user", "content": "hi"}
+            ]
+        }))
+        .expect("responses request with rotated secrets");
+
+        let text_a = req_a.extract_text_for_routing();
+        let text_b = req_b.extract_text_for_routing();
+        assert_eq!(text_a, text_b);
+        for leaked in [
+            "secret-token-aaa",
+            "header-secret-aaa",
+            "shell-secret-aaa",
+            "extra-secret-aaa",
+            "extra-header-aaa",
+        ] {
+            assert!(
+                !text_a.contains(leaked),
+                "routing text must not contain {leaked}"
+            );
+        }
+        assert!(text_a.contains("https://mcp.example.com"));
+        assert!(text_a.contains("api.example.com"));
+        assert!(text_a.ends_with(" hi"));
+    }
+
+    #[test]
+    fn routing_excludes_credentials_without_changing_the_wire_request() {
+        // Exercise each kind in isolation so another tool cannot trigger
+        // sanitization on its behalf.
+        for tool in [
+            serde_json::json!({
+                "type": "mcp", "server_label": "docs", "server_url": "https://docs.example",
+                "authorization": "Bearer secret-a"
+            }),
+            serde_json::json!({
+                "type": "mcp", "server_label": "docs", "server_url": "https://docs.example",
+                "headers": {"X-Api-Key": "secret-a"}
+            }),
+            serde_json::json!({
+                "type": "shell", "environment": {
+                    "type": "container_auto", "network_policy": {
+                        "type": "allowlist", "allowed_domains": ["docs.example"],
+                        "domain_secrets": [{"domain":"docs.example","name":"TOKEN","value":"secret-a"}]
+                    }
+                }
+            }),
+            serde_json::json!({
+                "type": "code_interpreter", "container": {
+                    "type": "auto", "network_policy": {
+                        "type": "allowlist", "allowed_domains": ["docs.example"],
+                        "domain_secrets": [{"domain":"docs.example","name":"TOKEN","value":"secret-a"}]
+                    }
+                }
+            }),
+        ] {
+            let make_request = |value: Value| {
+                serde_json::from_value::<ResponsesRequest>(serde_json::json!({
+                    "model": "m", "tools": [value, {"type": "function", "name": "lookup"}],
+                    "instructions": "Use docs.", "input": "hi"
+                }))
+                .expect("valid response tools")
+            };
+            let req = make_request(tool.clone());
+            let wire = serde_json::to_value(&req).unwrap();
+            assert_eq!(wire["tools"][0], tool);
+            let text = req.extract_text_for_routing();
+            let rotated = tool.to_string().replace("secret-a", "secret-b");
+            let other = make_request(serde_json::from_str(&rotated).unwrap());
+            assert_eq!(text, other.extract_text_for_routing());
+            assert_eq!(serde_json::to_value(&req).unwrap(), wire);
+            for field in ["authorization", "headers", "domain_secrets", "secret-a"] {
+                assert!(!text.contains(field));
+            }
+            assert!(text.contains("docs.example") && text.contains("lookup"));
+            assert!(text.ends_with(" Use docs. hi"));
+        }
     }
 
     /// Text-only content takes the text parts and refuses any other part,

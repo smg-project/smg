@@ -1356,7 +1356,10 @@ fn test_responses_request_creation() {
     assert!(!request.is_stream());
     assert_eq!(request.get_model(), Some("test-model"));
     let routing_text = request.extract_text_for_routing();
-    assert_eq!(routing_text, "Be helpful Hello, world!");
+    assert_eq!(
+        routing_text,
+        "[{\"type\":\"web_search_preview\"}] Be helpful Hello, world!"
+    );
 }
 
 #[test]
