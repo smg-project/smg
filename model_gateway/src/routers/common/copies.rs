@@ -375,6 +375,7 @@ impl Copies {
                 own.state.lock().dropped = true;
                 set.dropped(binding, reason);
             }
+            // Ahead of `_place`: the pair's last drop publishes before its place returns.
             drop(own);
         });
         Ok(pair)

@@ -30,7 +30,10 @@ use crate::{
     observability::metrics::test_support::render_with_recorder,
     routers::{
         common::{
-            copies::{tests::free, Copies, GrpcCopy, LiveMirror, RequestCopy},
+            copies::{
+                tests::{free, mirror_answer_in, mirror_count_in, mirror_labels, mirror_rows},
+                Copies, GrpcCopy, LiveMirror, RequestCopy,
+            },
             placement::{PipelinePin, Stated, WireConstraint},
             request_lease::RoutingDerivatives,
         },
@@ -239,34 +242,52 @@ fn start_copy(
     held: usize,
     timeout: Option<Duration>,
 ) -> Option<LiveMirror> {
-    let is_stream = req.stream();
+    start_copy_opts(h, req, (rid, held), false, timeout)
+}
+
+fn start_copy_opts(
+    h: &TransportHarness,
+    req: ProtoGenerateRequest,
+    (rid, held): (Option<&str>, usize),
+    hides_first_token: bool,
+    timeout: Option<Duration>,
+) -> Option<LiveMirror> {
     let sets = h.copies.sets((0, true), MODEL);
     let mut slot = None;
     h.copies
         .send(sets, 0, (held, None), &h.policies, &mut slot, || {
-            Some(RequestCopy {
-                model: MODEL.to_owned(),
-                edit: 0,
-                route: "",
-                headers: http::HeaderMap::new(),
-                body: Bytes::new(),
-                grpc: Some(Box::new(GrpcCopy(
-                    req.clone(),
-                    wire_of(RuntimeType::TokenSpeed),
-                    false,
-                    ContextRequirements::default(),
-                    timeout,
-                ))),
-                routing: Arc::new(RoutingDerivatives::default()),
-                rid: rid.map(str::to_owned),
-                stated: Stated::nothing(),
-                is_stream,
-                hides_first_token: false,
-                samples: 1,
-                logged_id: None,
-            })
+            Some(grpc_copy(&req, rid, hides_first_token, timeout))
         });
     slot
+}
+
+fn grpc_copy(
+    req: &ProtoGenerateRequest,
+    rid: Option<&str>,
+    hides_first_token: bool,
+    timeout: Option<Duration>,
+) -> RequestCopy {
+    RequestCopy {
+        model: MODEL.to_owned(),
+        edit: 0,
+        route: "",
+        headers: http::HeaderMap::new(),
+        body: Bytes::new(),
+        grpc: Some(Box::new(GrpcCopy(
+            req.clone(),
+            wire_of(RuntimeType::TokenSpeed),
+            false,
+            ContextRequirements::default(),
+            timeout,
+        ))),
+        routing: Arc::new(RoutingDerivatives::default()),
+        rid: rid.map(str::to_owned),
+        stated: Stated::nothing(),
+        is_stream: req.stream(),
+        hides_first_token,
+        samples: 1,
+        logged_id: None,
+    }
 }
 
 fn send_copy(
@@ -850,6 +871,13 @@ fn grpc_copy_transport_handles_eof_timeout_relabel_and_engine_error_breaker() {
             .is_available());
     });
     assert_eq!(dropped(&page), [dropped_as("worker_changed", 1)]);
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_answers_total{"),
+        [
+            mirror_answer("live", "ok", 1),
+            mirror_answer("shadow", "cut", 1),
+        ]
+    );
 
     // Engine-reported errors skip the breaker on collected copies and charge it on streamed copies.
     for (streamed, fail_engine_report, fail_mid_stream, still_up) in
@@ -2062,69 +2090,22 @@ fn grpc_copy_transport_counts_error_complete_and_cut_tokens_guards_media_and_par
     assert_eq!(dropped(&page), [dropped_as("no_worker", 1)]);
 }
 
-fn mirror_rows(page: &str, prefix: &str) -> Vec<String> {
-    let mut rows: Vec<_> = page
-        .lines()
-        .filter(|l| l.starts_with(prefix))
-        .map(str::to_owned)
-        .collect();
-    rows.sort_unstable();
-    rows
-}
-
 fn mirror_answer(side: &str, outcome: &str, count: u32) -> String {
-    format!(
-        r#"smg_mirror_answers_total{{model="{MODEL}",binding="0",side="{side}",outcome="{outcome}"}} {count}"#
-    )
+    mirror_answer_in((MODEL, ""), side, outcome, count)
 }
 
 fn mirror_count(family: &str, side: &str, count: u32) -> String {
-    format!(r#"{family}_count{{model="{MODEL}",binding="0",side="{side}"}} {count}"#)
+    mirror_count_in((MODEL, ""), family, side, count)
 }
 
 fn mirror_sum(page: &str, family: &str, side: &str) -> f64 {
-    let prefix = format!(r#"{family}_sum{{model="{MODEL}",binding="0",side="{side}"}} "#);
+    let labels = mirror_labels((MODEL, ""), side);
+    let prefix = format!("{family}_sum{{{labels}}} ");
     page.lines()
         .find_map(|l| l.strip_prefix(&prefix))
         .expect("histogram sum row")
         .parse()
         .expect("f64 sum")
-}
-
-fn start_copy_opts(
-    h: &TransportHarness,
-    req: ProtoGenerateRequest,
-    hides_first_token: bool,
-    timeout: Option<Duration>,
-) -> Option<LiveMirror> {
-    let is_stream = req.stream();
-    let sets = h.copies.sets((0, true), MODEL);
-    let mut slot = None;
-    h.copies
-        .send(sets, 0, (64, None), &h.policies, &mut slot, || {
-            Some(RequestCopy {
-                model: MODEL.to_owned(),
-                edit: 0,
-                route: "",
-                headers: http::HeaderMap::new(),
-                body: Bytes::new(),
-                grpc: Some(Box::new(GrpcCopy(
-                    req.clone(),
-                    wire_of(RuntimeType::TokenSpeed),
-                    false,
-                    ContextRequirements::default(),
-                    timeout,
-                ))),
-                routing: Arc::new(RoutingDerivatives::default()),
-                rid: None,
-                stated: Stated::nothing(),
-                is_stream,
-                hides_first_token,
-                samples: 1,
-                logged_id: None,
-            })
-        });
-    slot
 }
 
 fn ts_frame(response: Option<ts::generate_response::Response>) -> ts::GenerateResponse {
@@ -2137,8 +2118,11 @@ fn ts_frame(response: Option<ts::generate_response::Response>) -> ts::GenerateRe
 #[test]
 fn grpc_copy_records_streaming_ttft_duration_and_failure_comparisons() {
     use ts::generate_response::Response as GenResp;
+    const HELD: Duration = Duration::from_millis(300);
+    const GAP: Duration = Duration::from_millis(100);
 
-    // 1. Streaming clean pair with leading control frame + empty chunk, live finishing before copy.
+    // 1. Streaming clean pair held after its control frame and empty chunk, with frames a gap
+    //    apart; the live side finishes before the copy.
     let page = page_of(async {
         let arrived = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
@@ -2166,20 +2150,22 @@ fn grpc_copy_records_streaming_ttft_duration_and_failure_comparisons() {
         ];
         let trial = GatedScheduler {
             scripted_frames: Some(frames),
-            pause_after: Some((2, Arc::clone(&arrived), Arc::clone(&release))),
+            frame_gap: Some(GAP),
+            pause_after: Some((1, Arc::clone(&arrived), Arc::clone(&release))),
             ..Default::default()
         };
         let h = setup_transport(trial, None).await;
         let mirror = start_copy_opts(
             &h,
             grpc_req("req-stream-ok", true),
+            (None, 64),
             false,
             Some(Duration::from_secs(10)),
         )
         .expect("live mirror");
         tokio::time::timeout(Duration::from_secs(5), arrived.notified())
             .await
-            .expect("token chunk sent");
+            .expect("empty chunk sent");
         mirror.finish((
             "ok",
             Some((Some(Duration::from_millis(12)), Duration::from_millis(45))),
@@ -2189,6 +2175,7 @@ fn grpc_copy_records_streaming_ttft_duration_and_failure_comparisons() {
             1023,
             "normal live finish must not cut copy"
         );
+        tokio::time::sleep(HELD).await;
         release.notify_one();
         until("streamed copy settled", || {
             free(h.copies) == (1024, 64 << 20)
@@ -2219,9 +2206,14 @@ fn grpc_copy_records_streaming_ttft_duration_and_failure_comparisons() {
     );
     let shadow_ttft = mirror_sum(&page, "smg_mirror_first_token_seconds", "shadow");
     let shadow_dur = mirror_sum(&page, "smg_mirror_duration_seconds", "shadow");
+    // Lower bounds only: the token chunk leaves after the hold, and the Complete a gap after it.
     assert!(
-        shadow_ttft >= 0.0 && shadow_ttft <= shadow_dur,
-        "shadow ttft {shadow_ttft} must not exceed duration {shadow_dur}"
+        shadow_ttft >= HELD.as_secs_f64(),
+        "shadow ttft {shadow_ttft} must skip the control frame and the empty chunk"
+    );
+    assert!(
+        shadow_dur - shadow_ttft >= GAP.as_secs_f64() / 2.0,
+        "shadow ttft {shadow_ttft} must be the first token's, not the last (duration {shadow_dur})"
     );
 
     // 2. Streaming with zero output tokens or hides_first_token omits shadow TTFT but keeps duration.
@@ -2253,6 +2245,7 @@ fn grpc_copy_records_streaming_ttft_duration_and_failure_comparisons() {
             let mirror = start_copy_opts(
                 &h,
                 grpc_req(label, true),
+                (None, 64),
                 hides,
                 Some(Duration::from_secs(10)),
             )
@@ -2336,7 +2329,7 @@ fn grpc_copy_records_streaming_ttft_duration_and_failure_comparisons() {
         let page = page_of(async {
             let h = setup_transport(trial, None).await;
             let mirror =
-                start_copy_opts(&h, grpc_req(label, true), false, timeout).expect("live mirror");
+                start_copy(&h, grpc_req(label, true), None, 64, timeout).expect("live mirror");
             mirror.finish((
                 "ok",
                 Some((Some(Duration::from_millis(5)), Duration::from_millis(20))),
@@ -2373,6 +2366,7 @@ fn grpc_copy_records_streaming_ttft_duration_and_failure_comparisons() {
 #[test]
 fn grpc_copy_records_non_streaming_duration_failures_and_disagreement() {
     use smg_worker::labels::SHADOW_LABEL;
+    use ts::generate_response::Response as GenResp;
 
     use crate::routers::common::copies::tests::free_of;
 
@@ -2413,8 +2407,8 @@ fn grpc_copy_records_non_streaming_duration_failures_and_disagreement() {
         ]
     );
 
-    // 2. Non-streaming dial failure (closed port), error Complete, and empty EOF (no Complete)
-    //    record shadow outcome="error" with no shadow duration.
+    // 2. Non-streaming dial failure (closed port), error Complete, empty EOF and a lone Chunk (no
+    //    Complete) record shadow outcome="error" with no shadow duration.
     let page = page_of(async {
         let h = setup_transport(GatedScheduler::default(), None).await;
         h.registry
@@ -2464,6 +2458,20 @@ fn grpc_copy_records_non_streaming_duration_failures_and_disagreement() {
             "coll-empty-eof",
             GatedScheduler {
                 empty_stream: true,
+                ..Default::default()
+            },
+            None,
+        ),
+        (
+            "coll-chunk-only",
+            GatedScheduler {
+                scripted_frames: Some(vec![ts_frame(Some(GenResp::Chunk(
+                    ts::GenerateStreamChunk {
+                        token_ids: vec![42],
+                        completion_tokens: 1,
+                        ..Default::default()
+                    },
+                )))]),
                 ..Default::default()
             },
             None,
@@ -2591,28 +2599,9 @@ fn grpc_copy_records_non_streaming_duration_failures_and_disagreement() {
         let copies = *policies.copies.get_or_init(|| Box::leak(Box::new(c)));
         let sets = copies.sets((0, false), MODEL);
         let mut slot = None;
+        let req = grpc_req("req-named", true);
         copies.send(sets, 0, (64, None), &policies, &mut slot, || {
-            Some(RequestCopy {
-                model: MODEL.to_owned(),
-                edit: 0,
-                route: "",
-                headers: http::HeaderMap::new(),
-                body: Bytes::new(),
-                grpc: Some(Box::new(GrpcCopy(
-                    grpc_req("req-named", true),
-                    wire_of(RuntimeType::TokenSpeed),
-                    false,
-                    ContextRequirements::default(),
-                    Some(Duration::from_secs(10)),
-                ))),
-                routing: Arc::new(RoutingDerivatives::default()),
-                rid: None,
-                stated: Stated::nothing(),
-                is_stream: true,
-                hides_first_token: false,
-                samples: 1,
-                logged_id: None,
-            })
+            Some(grpc_copy(&req, None, false, Some(Duration::from_secs(10))))
         });
         slot.expect("mirror").finish((
             "ok",
@@ -2624,26 +2613,20 @@ fn grpc_copy_records_non_streaming_duration_failures_and_disagreement() {
         .await;
     });
     assert!(dropped(&page).is_empty(), "{page}");
+    let canary = (MODEL, "canary");
     assert_eq!(
         mirror_rows(&page, "smg_mirror_answers_total{"),
         [
-            format!(
-                r#"smg_mirror_answers_total{{model="{MODEL}",binding="0",set="canary",side="live",outcome="ok"}} 1"#
-            ),
-            format!(
-                r#"smg_mirror_answers_total{{model="{MODEL}",binding="0",set="canary",side="shadow",outcome="ok"}} 1"#
-            ),
+            mirror_answer_in(canary, "live", "ok", 1),
+            mirror_answer_in(canary, "shadow", "ok", 1),
         ]
     );
+    let ttft = "smg_mirror_first_token_seconds";
     assert_eq!(
         mirror_rows(&page, "smg_mirror_first_token_seconds_count{"),
         [
-            format!(
-                r#"smg_mirror_first_token_seconds_count{{model="{MODEL}",binding="0",set="canary",side="live"}} 1"#
-            ),
-            format!(
-                r#"smg_mirror_first_token_seconds_count{{model="{MODEL}",binding="0",set="canary",side="shadow"}} 1"#
-            ),
+            mirror_count_in(canary, ttft, "live", 1),
+            mirror_count_in(canary, ttft, "shadow", 1),
         ]
     );
 }

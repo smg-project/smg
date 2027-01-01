@@ -41,7 +41,10 @@ use crate::{
         common::{
             bench_support::thread_allocated_bytes,
             copies::{
-                tests::{copy_tree_chars, free, free_of, hold, hold_in, is_oversized},
+                tests::{
+                    copy_tree_chars, free, free_of, hold, hold_in, is_oversized, mirror_answer_in,
+                    mirror_count_in, mirror_rows,
+                },
                 MAX_SETS,
             },
             placement::tests::engine_registry,
@@ -746,24 +749,12 @@ fn a_copy_counts_its_headers_and_its_request_id_as_held() {
     }
 }
 
-fn mirror_rows(page: &str, family: &str) -> Vec<String> {
-    let mut rows: Vec<String> = page
-        .lines()
-        .filter(|row| row.starts_with(family))
-        .map(str::to_owned)
-        .collect();
-    rows.sort_unstable();
-    rows
-}
-
 fn mirror_answer(side: &str, outcome: &str, count: u32) -> String {
-    format!(
-        r#"smg_mirror_answers_total{{model="m",binding="0",side="{side}",outcome="{outcome}"}} {count}"#
-    )
+    mirror_answer_in(("m", ""), side, outcome, count)
 }
 
 fn mirror_count(family: &str, side: &str, count: u32) -> String {
-    format!(r#"{family}_count{{model="m",binding="0",side="{side}"}} {count}"#)
+    mirror_count_in(("m", ""), family, side, count)
 }
 
 #[test]
