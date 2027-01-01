@@ -798,7 +798,7 @@ fn a_bucket_scorer_on_a_non_prefill_side_is_warned_of_at_its_start() {
     }
 
     let full_canary = parse(
-        r#"{"apiVersion":"smg.policy/v1","generation":1,
+        r#"{"apiVersion":"smg.policy/v1","generation":2,
             "profiles":{
               "b":{"filter":["healthy"],"score":["bucket"],"pick":"best"},
               "rr":{"filter":["healthy"],"pick":"round-robin"}
@@ -808,53 +808,115 @@ fn a_bucket_scorer_on_a_non_prefill_side_is_warned_of_at_its_start() {
                          "canary":{"profile":{"decode":"rr"},"percent":100},
                          "override":"allowed"}]}"#,
     );
+    let mut before_canary = full_canary.clone();
+    before_canary.generation = 1;
+    before_canary.bindings[0].canary = None;
     let follow_and_name = StageRegistry::builtin()
         .following_first_decisions()
         .naming_profiles();
-    let applied =
+    let before =
+        AppliedSpec::validate_in(&before_canary, &follow_and_name, &[]).expect("valid base spec");
+    let after =
         AppliedSpec::validate_in(&full_canary, &follow_and_name, &[]).expect("valid 100% canary");
-    let said = logged(|| InProcess::warn_of_start(&applied));
-    let row = one_bucket_row(&said, "100% canary pd-pair decode still directly reachable");
-    assert!(row.ends_with("bindings=0 (decode, profile b)"), "{row}");
+    let names: Vec<String> = after
+        .engine()
+        .profiles()
+        .iter()
+        .map(|p| p.name.clone())
+        .collect();
     {
+        use smg_worker::{
+            identity::{basic::Worker, builder::BasicWorkerBuilder},
+            runtime::PoolRoutingSummary,
+            test_support::no_health_check,
+            worker::{WorkerSpec, WorkerStatus, WorkerType},
+        };
+
         use crate::engine::{
-            Candidate, Constraints, Health, PairPools, PoolFacts, RequestFacts, Scratch, WorkerId,
+            framework::pair_classes::PartnerClasses,
+            in_process::pair::{PairAdmission, PairLists},
+            records::worker_id,
+            Constraints,
         };
-        let healthy = Health {
-            healthy: true,
-            ..Health::default()
+
+        #[derive(Debug)]
+        struct Open;
+        impl PairAdmission for Open {
+            fn has_capacity(&self, _: usize) -> bool {
+                true
+            }
+            fn has_room(&self, _: usize) -> bool {
+                true
+            }
+        }
+
+        let worker = |url: &str, worker_type| -> Arc<dyn Worker> {
+            let w = <BasicWorkerBuilder>::from_spec(WorkerSpec {
+                worker_type,
+                ..WorkerSpec::new(url.to_owned())
+            })
+            .health_config(no_health_check())
+            .build();
+            w.set_status(WorkerStatus::Ready);
+            Arc::new(w)
         };
-        let prefill = Candidate {
-            id: WorkerId(1),
-            health: healthy,
-            ..Candidate::default()
-        };
-        let decode = Candidate {
-            id: WorkerId(2),
-            health: healthy,
-            ..Candidate::default()
-        };
-        let facts = RequestFacts {
-            model: "m",
-            ..RequestFacts::default()
-        };
-        let decision = applied.engine().decide_decode(
-            &facts,
-            &PoolFacts::default(),
-            PairPools {
-                prefills: &[prefill],
-                decodes: &[decode],
-                ..PairPools::default()
+        let prefills: Arc<[Arc<dyn Worker>]> =
+            Arc::from([worker("grpc://p-0:9000", WorkerType::Prefill)]);
+        let decodes: Arc<[Arc<dyn Worker>]> =
+            Arc::from([worker("grpc://d-0:9000", WorkerType::Decode)]);
+        let [prefill_list, decode_list] = [&prefills, &decodes].map(|list| {
+            PublishedList::with_summary(Arc::clone(list), PoolRoutingSummary::from_workers(list))
+        });
+        let classes = PartnerClasses::number(1, [&[0u32][..]]);
+        let lists = PairLists::of(prefill_list.lent(), decode_list.lent(), &classes, &Open);
+        let req = || Request {
+            id: b"",
+            facts: RequestFacts {
+                model: "m",
+                ..RequestFacts::default()
             },
-            (prefill.id, 0),
-            None,
-            &Constraints::default(),
-            &mut Scratch::new(),
+            constraints: Constraints {
+                decode_later: true,
+                ..Constraints::default()
+            },
+        };
+        let target =
+            |d: &Decision, label: &str| *d.pick().expect(label).targets.first().expect("a target");
+        let now = Instant::now();
+        let engine = InProcess::new(before);
+        let first = lists.decide(&engine, None, now, &mut req(), None);
+        let held = target(&first, "first pair pick");
+        assert!(
+            !held.pair.expect("first pair").decode_placing.under_canary(),
+            "first pair predates the canary"
         );
-        let ran = applied.engine().profiles()[usize::from(decision.trace().profile)]
-            .name
-            .as_str();
-        assert_eq!(ran, "b", "keyless decide_decode runs binding's own decode");
+        let said = logged(|| engine.apply(after).expect("apply 100% canary"));
+        let row = one_bucket_row(&said, "100% canary pd-pair decode still directly reachable");
+        assert!(row.ends_with("bindings=0 (decode, profile b)"), "{row}");
+        let later = lists.decide(&engine, None, now, &mut req(), Some(&held));
+        let picked = target(&later, "held non-canary pair succeeds on decode");
+        let pair = picked.pair.expect("decode pick carries pair");
+        assert_eq!(pair.decode_id, worker_id(decodes[0].as_ref()));
+        assert!(!pair.decode_placing.under_canary());
+        assert_eq!(
+            names[usize::from(later.trace().profile)],
+            "b",
+            "held non-canary pair runs binding's own decode across 100%-canary apply"
+        );
+        let fresh = lists.decide(&engine, None, now, &mut req(), None);
+        let fresh_held = target(&fresh, "fresh pair pick");
+        assert!(fresh_held
+            .pair
+            .expect("fresh pair")
+            .decode_placing
+            .under_canary());
+        let fresh_decode = lists.decide(&engine, None, now, &mut req(), Some(&fresh_held));
+        assert!(fresh_decode.pick().is_some());
+        assert_eq!(
+            names[usize::from(fresh_decode.trace().profile)],
+            "rr",
+            "new pair after apply takes the 100% canary decode"
+        );
     }
 
     let shadowed = parse(

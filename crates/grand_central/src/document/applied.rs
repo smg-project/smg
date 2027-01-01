@@ -14,7 +14,11 @@ use crate::document::spec::{
     PeerReadSpec, ProfileNames, ProfileSpec, ScoreSpec, ScoreStage, ShadowSpec, SignalSpec,
 };
 #[cfg(feature = "in-process")]
-use crate::engine::{framework::Profile, sticky_sessions::SessionTable, Refusals};
+use crate::engine::{
+    framework::{slot, Profile, PHASES},
+    sticky_sessions::SessionTable,
+    Refusals,
+};
 use crate::{
     document::spec::{
         routing_key::{KeptName, KeySources},
@@ -924,13 +928,6 @@ fn unordering_scorers(
     engine: &Engine,
     named: &[NamedProfile],
 ) -> Box<[UnorderingScorer]> {
-    const PHASES: [Phase; 4] = [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode];
-    let phase_slot = |phase: Phase| match phase {
-        Phase::Single => 0,
-        Phase::Prefill => 1,
-        Phase::Decode => 2,
-        Phase::Encode => 3,
-    };
     let profiles = engine.profiles();
     let inert = |p: &Arc<Profile>| {
         p.scorers
@@ -967,7 +964,7 @@ fn unordering_scorers(
         let Some((profile, per_phase)) = by_name.get(name) else {
             return;
         };
-        for &scorer in &per_phase[phase_slot(phase)] {
+        for &scorer in &per_phase[slot(phase)] {
             places.push(UnorderingScorer {
                 binding,
                 phase,
@@ -1013,13 +1010,15 @@ fn unordering_scorers(
             }
         }
     }
-    let order_key = |h: &UnorderingScorer| {
-        let name = profiles
-            .get(usize::from(h.profile))
-            .map_or("", |p| p.name.as_str());
-        (h.binding, h.phase.name(), name, h.scorer, h.by_override)
-    };
-    places.sort_unstable_by(|a, b| order_key(a).cmp(&order_key(b)));
+    places.sort_unstable_by_key(|h| {
+        (
+            h.binding,
+            h.phase.name(),
+            h.profile,
+            h.scorer,
+            h.by_override,
+        )
+    });
     places.dedup_by(|a, b| {
         (a.binding, a.phase, a.profile, a.scorer) == (b.binding, b.phase, b.profile, b.scorer)
     });
