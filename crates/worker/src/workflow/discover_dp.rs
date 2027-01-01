@@ -20,6 +20,7 @@ use crate::{
         counts::FetchFailure,
         monitor::{NativeLoads, WorkerMonitor, ENGINE_LOADS_ROUTE},
     },
+    runtime_profile::RuntimeProfile,
     worker::{EngineDial, WorkerSpec, WorkerType},
     UNKNOWN_MODEL_ID,
 };
@@ -79,19 +80,19 @@ fn dp_info_of(
     }
 }
 
-/// A vLLM servicer may start above rank zero. A policy refusal must stop registration even when an
+/// A servicer may start above rank zero. A policy refusal must stop registration even when an
 /// unconfirmed width would give a single worker.
-async fn vllm_fallback_width<H: WorkflowHost>(
+async fn grpc_fallback_width<H: WorkflowHost>(
     host: &H,
     url: &str,
+    runtime: RuntimeType,
     count: usize,
     dial: &EngineDial,
 ) -> Result<Option<usize>, String> {
     let connector = host.engine_connector();
     dial.check_grpc_with_tls(url, connector.supports_tls())?;
     let read = async {
-        let connection =
-            connect_grpc_for_probe(connector.as_ref(), url, RuntimeType::Vllm, dial).await?;
+        let connection = connect_grpc_for_probe(connector.as_ref(), url, runtime, dial).await?;
         let loads = connection
             .get_loads()
             .await
@@ -118,6 +119,16 @@ async fn vllm_fallback_width<H: WorkflowHost>(
             Ok(None)
         }
     }
+}
+
+#[cfg(test)]
+async fn vllm_fallback_width<H: WorkflowHost>(
+    host: &H,
+    url: &str,
+    count: usize,
+    dial: &EngineDial,
+) -> Result<Option<usize>, String> {
+    grpc_fallback_width(host, url, RuntimeType::Vllm, count, dial).await
 }
 
 /// A read that learned nothing lacks the rank loads too: the step has no later read.
@@ -178,26 +189,36 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Discov
                     .and_then(|_| dp_info_of(labels, &config.url, None))
             }
             _ if !rank_aware => None,
-            // The vLLM wire accepts rank pins independently of its width report.
             Some(ConnectionMode::Grpc) => {
                 let policy_guard = context.data.check_pool_tls_guard(DISCOVER_DP_STEP)?;
                 let fallback = match (
-                    context.data.detected_runtime_type.as_deref(),
+                    context
+                        .data
+                        .detected_runtime_type
+                        .as_deref()
+                        .and_then(RuntimeProfile::by_str)
+                        .filter(|profile| profile.supports_grpc_dp_width_fallback()),
                     config.dp_size,
                 ) {
-                    (Some("vllm"), Some(count))
+                    (Some(profile), Some(count))
                         if count > 1
                             && !labels.contains_key("dp_size")
                             && !labels.contains_key("attn_dp_size") =>
                     {
                         let dial = EngineDial::for_key(config.api_key.as_deref())
                             .with_policy_guard(policy_guard);
-                        vllm_fallback_width(host.as_ref(), &config.url, count, &dial)
-                            .await
-                            .map_err(|message| WorkflowError::StepFailed {
-                                step_id: StepId::new(DISCOVER_DP_STEP),
-                                message,
-                            })?
+                        grpc_fallback_width(
+                            host.as_ref(),
+                            &config.url,
+                            profile.runtime(),
+                            count,
+                            &dial,
+                        )
+                        .await
+                        .map_err(|message| WorkflowError::StepFailed {
+                            step_id: StepId::new(DISCOVER_DP_STEP),
+                            message,
+                        })?
                     }
                     _ => None,
                 };
