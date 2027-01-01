@@ -245,8 +245,9 @@ pub fn capture_warnings(f: impl FnOnce()) -> String {
         fn exit(&self, _: &Id) {}
     }
 
-    // Keep a second live dispatcher so tracing-core cannot cache a callsite as disabled on another
-    // parallel test thread before `with_default` installs `Capture`.
+    // While only one dispatcher is registered, tracing takes a callsite's interest from the first
+    // thread to reach it, which may be a parallel test with no subscriber; a second dispatcher
+    // avoids that.
     static BESIDE: OnceLock<tracing::Dispatch> = OnceLock::new();
     BESIDE.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
     let logs = Arc::new(Mutex::new(Vec::new()));
