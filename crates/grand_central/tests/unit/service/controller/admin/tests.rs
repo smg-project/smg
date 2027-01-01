@@ -535,8 +535,9 @@ bindings:
     );
 
     store.apply(shadow_doc(1)).expect("apply shadow gen 1");
-    store.deciding(|world| {
-        let copies = world.copies_world().expect("copies world stands");
+    let retained = store.snapshot();
+    {
+        let copies = retained.copies_world().expect("copies world stands");
         let err = copies
             .front()
             .decide_without_lease(&PanicDecision, Instant::now())
@@ -546,7 +547,7 @@ bindings:
             &Membership::Added(WorkerId(1)),
             RevisionChange::Set(WorkerId(1), 1),
         );
-    });
+    }
     assert_eq!(
         read_family(app.clone(), "smg_policy_copies_faults_total").await,
         [1, 1, 0]
@@ -557,10 +558,26 @@ bindings:
     );
 
     store.apply(plain_doc(2)).expect("remove shadow gen 2");
+    assert!(store.deciding(|world| world.copies_world().is_none()));
+    {
+        let copies = retained
+            .copies_world()
+            .expect("retained copies world stands");
+        let err = copies
+            .front()
+            .decide_without_lease(&PanicDecision, Instant::now())
+            .err();
+        assert_eq!(err, Some(DecisionRefused::Faulted));
+    }
+    drop(retained);
     assert_eq!(
         read_family(app.clone(), "smg_policy_copies_faults_total").await,
-        [1, 1, 0],
-        "copies faults must stay monotonic after shadow leaves"
+        [2, 1, 0],
+        "retained copies faults must keep advancing after shadow leaves"
+    );
+    assert_eq!(
+        read_family(app.clone(), "smg_policy_faults_total").await,
+        [0, 0, 0]
     );
 
     store.apply(shadow_doc(3)).expect("re-add shadow gen 3");
@@ -579,7 +596,7 @@ bindings:
     });
     assert_eq!(
         read_family(app.clone(), "smg_policy_copies_faults_total").await,
-        [2, 1, 0]
+        [3, 1, 0]
     );
     assert_eq!(read_family(app, "smg_policy_faults_total").await, [1, 0, 0]);
 }
