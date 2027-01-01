@@ -819,7 +819,7 @@ def test_plugin_nonpositive_explicit_capture_size_preserved(parser_class, monkey
     assert parsed_cc.max_cudagraph_capture_size is None
 
 
-def test_plugin_multinode_http_and_grpc_pods_agree(parser_class, monkeypatch):
+def test_plugin_multinode_http_and_grpc_pods_agree(parser_class, monkeypatch, capsys):
     _mock_cuda_platform(monkeypatch, memory=80 * GIB, capability=(9, 0))
     _mock_runner_resolver(monkeypatch, lambda _args: "generate")
     flags = ["m", "-tp", "16", "--nnodes", "2"]
@@ -856,11 +856,41 @@ def test_plugin_multinode_http_and_grpc_pods_agree(parser_class, monkeypatch):
     assert dp_leader.max_num_seqs is None
     assert dp_worker.max_num_seqs is None
 
+    # External-LB / explicitly ranked DP (no --data-parallel-size-local): rank 0 matches rank 1.
+    for tp_flags in ([], ["-tp", "2"]):
+        rank0 = _serve_parser(parser_class).parse_args(
+            ["--grpc", "m", "-dp", "2", "--data-parallel-rank", "0", *tp_flags]
+        )
+        rank1 = _serve_parser(parser_class).parse_args(
+            ["--grpc", "m", "-dp", "2", "--data-parallel-rank", "1", *tp_flags]
+        )
+        assert (rank0.max_num_seqs, rank1.max_num_seqs) == (None, None)
+        assert (rank0.max_cudagraph_capture_size, rank1.max_cudagraph_capture_size) == (None, None)
+    for lb_flag in ("--data-parallel-hybrid-lb", "--data-parallel-external-lb"):
+        lb_pod = _serve_parser(parser_class).parse_args(["--grpc", "m", "-dp", "2", lb_flag])
+        assert lb_pod.max_num_seqs is None
+
     # Explicit =on on every multi-node gRPC pod caps both leader and --headless worker identically.
     monkeypatch.setenv(START_DEFAULTS_ENV, "on")
     grpc_on = _serve_parser(parser_class).parse_args(["--grpc", *flags, "--node-rank", "0"])
     worker_on = _serve_parser(parser_class).parse_args([*flags, "--node-rank", "1", "--headless"])
     assert (grpc_on.max_num_seqs, worker_on.max_num_seqs) == (256, 256)
+    rank0_on = _serve_parser(parser_class).parse_args(
+        ["--grpc", "m", "-dp", "2", "--data-parallel-rank", "0"]
+    )
+    rank1_on = _serve_parser(parser_class).parse_args(
+        ["--grpc", "m", "-dp", "2", "--data-parallel-rank", "1"]
+    )
+    assert (rank0_on.max_num_seqs, rank1_on.max_num_seqs) == (160, 160)
+
+    _mock_cuda_platform(monkeypatch, memory=RuntimeError("nvml"), capability=(9, 0))
+    for rank in ("0", "1"):
+        with pytest.raises(SystemExit) as exc:
+            _serve_parser(parser_class).parse_args(
+                ["--grpc", "m", "-dp", "2", "--data-parallel-rank", rank]
+            )
+        assert exc.value.code == 2
+        assert "nvml" in capsys.readouterr().err
 
 
 def test_plugin_sm10x_blackwell_stays_uncapped_preserving_1024_ceiling(parser_class, monkeypatch):
@@ -1198,6 +1228,65 @@ def test_plugin_standalone_zmq_headless_warns_on_probe_failure(
             _serve_parser(parser_class, seq_default=None).parse_args(remote_args)
         assert exc.value.code == 2
         assert "nvml" in capsys.readouterr().err
+
+
+def test_plugin_standalone_headless_probe_warning_reaches_stderr_without_root_handler(
+    parser_class, monkeypatch, capsys
+):
+    zmq_base = [
+        "m",
+        "--headless",
+        "--data-parallel-size",
+        "1",
+        "--data-parallel-size-local",
+        "1",
+        "--data-parallel-address",
+        "127.0.0.1",
+        "--data-parallel-rpc-port",
+        "24321",
+    ]
+    monkeypatch.setenv(START_DEFAULTS_ENV, "on")
+    _mock_cuda_platform(monkeypatch, memory=RuntimeError("nvml"), capability=(9, 0))
+    pkg_logger = logging.getLogger("smg_grpc_servicer")
+
+    with _no_handlers_anywhere():
+        capsys.readouterr()
+        parsed = _serve_parser(parser_class, seq_default=None).parse_args(zmq_base)
+        err = capsys.readouterr().err
+        held_messages = [
+            rec.getMessage() for h in pkg_logger.handlers for rec in getattr(h, "records", ())
+        ]
+    assert parsed.max_num_seqs is None
+    assert "Start default probe failed (nvml)" in err
+    assert "--max-num-seqs" in err
+    assert not any("Start default probe failed" in m for m in held_messages)
+
+    with _no_handlers_anywhere():
+        capsys.readouterr()
+        ns = _ns(
+            max_num_seqs=None,
+            headless=True,
+            data_parallel_size=1,
+            data_parallel_size_local=1,
+            data_parallel_address="127.0.0.1",
+        )
+        assert apply_start_defaults(ns, environ={START_DEFAULTS_ENV: "on"}) == {}
+        direct_err = capsys.readouterr().err
+        direct_handlers = list(pkg_logger.handlers)
+    assert "Start default probe failed (nvml)" in direct_err
+    assert direct_handlers == []
+
+    stream = io.StringIO()
+    with _no_handlers_anywhere():
+        capsys.readouterr()
+        vllm_logger = logging.getLogger("vllm")
+        vllm_logger.handlers = [logging.StreamHandler(stream)]
+        vllm_logger.setLevel(logging.INFO)
+        parsed_vllm = _serve_parser(parser_class, seq_default=None).parse_args(zmq_base)
+        vllm_err = capsys.readouterr().err
+    assert parsed_vllm.max_num_seqs is None
+    assert "Start default probe failed (nvml)" in stream.getvalue()
+    assert vllm_err == ""
 
 
 def test_dead_detect_wrapper_removed():

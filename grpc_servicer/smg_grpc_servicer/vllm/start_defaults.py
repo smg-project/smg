@@ -11,12 +11,12 @@ from typing import Any
 
 from smg_grpc_servicer.hostport import host_flags, split_tcp_host_port
 from smg_grpc_servicer.rust_lifecycle import ServicerConfigError
-from smg_grpc_servicer.vllm import attach_vllm_logging
+from smg_grpc_servicer.vllm import attach_vllm_logging, settle_logging
 
 logger, START_DEFAULTS_ENV = logging.getLogger(__name__), "SMG_VLLM_SERVICER_DEFAULTS"
 DEFAULT_MAX_NUM_SEQS_TP1, DEFAULT_MAX_NUM_SEQS_MULTI_TP = 160, 256
 _FLAG, _MISSING, _logged = "--max-num-seqs", object(), set[str]()
-_RANKS = ("node_rank", "data_parallel_start_rank", "data_parallel_rank")
+_RANKS = ("node_rank", "data_parallel_start_rank")
 _LB = ("data_parallel_hybrid_lb", "data_parallel_external_lb")
 _RAY = ("data_parallel_backend", "distributed_executor_backend")
 
@@ -94,6 +94,7 @@ def apply_start_defaults(
     g, headless = getattr, bool(getattr(parsed, "headless", False))
     multi = (_pi(parsed, "nnodes") or 1) > 1 or (d is not None and d < dp)
     multi = multi or any(_pi(parsed, k) for k in _RANKS) or any(g(parsed, k, False) for k in _LB)
+    multi = multi or g(parsed, "data_parallel_rank", None) is not None
     if (env.get(START_DEFAULTS_ENV) or "").strip().lower() in ("", "auto") and (multi or headless):
         return {}
     if headless and not multi:
@@ -132,7 +133,7 @@ def apply_start_defaults(
         if multi:
             msg = f"Multi-node start default probe failed ({exc}); pass shared {_FLAG} on every pod"
             raise ServicerConfigError(f"{msg} or set {START_DEFAULTS_ENV}=off") from exc
-        attach_vllm_logging()
+        (settle_logging if headless else attach_vllm_logging)()
         logger.warning("Start default probe failed (%s); leaving %s unset", exc, _FLAG)
         return {}
     if rt != "generate":
@@ -140,6 +141,7 @@ def apply_start_defaults(
     try:
         parsed.max_num_seqs = cap
     except (AttributeError, TypeError):
+        (settle_logging if headless else attach_vllm_logging)()
         logger.warning("Start default %s %s cannot be set; keeping %r", _FLAG, cap, cur)
         return {}
     why = f"CUDA-graph headroom; default was {res}; override: {_FLAG} or {START_DEFAULTS_ENV}=off"

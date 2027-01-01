@@ -1012,11 +1012,12 @@ one INFO line naming the applied cap and how to override it:
   (`--pipeline-parallel-size > 1`), pooling/embedding runners (including
   auto-selected checkpoints with `--runner auto`), and HTTP `vllm serve`
   launches.
-- Multi-node launches (`--nnodes > 1`, `--node-rank > 0`, split data-parallel
-  `--data-parallel-size-local < --data-parallel-size` /
-  `--data-parallel-start-rank > 0`, and any `vllm serve --headless` pod) stay
-  uncapped under the default `auto` mode so HTTP leaders and `--headless`
-  worker pods never diverge.
+- Multi-node launches (`--nnodes > 1`, `--node-rank > 0`, split or externally
+  ranked data-parallel `--data-parallel-size-local < --data-parallel-size`,
+  `--data-parallel-start-rank > 0`, `--data-parallel-rank`,
+  `--data-parallel-hybrid-lb`, `--data-parallel-external-lb`, and any
+  `vllm serve --headless` pod) stay uncapped under the default `auto` mode so
+  HTTP leaders, ranked DP peers, and `--headless` worker pods never diverge.
 
 Pass an explicit `--max-num-seqs` (any value, `1024` included) to override, or
 set `SMG_VLLM_SERVICER_DEFAULTS=off` (or `0`/`false`/`no`/`engine`; default
