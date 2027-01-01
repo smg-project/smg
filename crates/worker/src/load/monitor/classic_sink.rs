@@ -178,10 +178,10 @@ impl<G: Generation> ClassicLoadSink<G> {
         {
             return;
         }
-        let has_unpub = file
+        let unjudged = file
             .as_deref()
             .is_some_and(|f| f.has_deferred(&reading.loads, super::DEFER_VERDICT));
-        let demoted = stays_demoted && merged.placeholder_preserved && !has_unpub;
+        let demoted = stays_demoted && merged.placeholder_preserved && !unjudged;
         if !reading.loads.is_sorted_by_key(|row| row.dp_rank) {
             reading.to_mut().loads.sort_by_key(|row| row.dp_rank);
         }

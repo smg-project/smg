@@ -1127,7 +1127,7 @@ impl PushedFile {
         }
         load.timestamp.clone_from(&self.report.timestamp);
         "pushed".clone_into(&mut load.version);
-        load.sampled_at = self.report.sampled_at;
+        load.sampled_at = NewestSample::of(load.current_ranks()).or(self.report.sampled_at);
         load.aggregate = None;
         load.source = LoadReportSource::Events;
     }
@@ -1219,19 +1219,18 @@ impl PushedFile {
         version: Option<(u64, u64)>,
         poll_stamp: Option<PollStamp>,
     ) -> WorkerLoadResponse {
-        let loads = report
-            .loads
-            .iter()
-            .filter(|r| self.row_counts(r.dp_rank, version))
-            .map(|r| SchedulerLoadSnapshot {
-                verdict_excluded: false,
-                ..r.clone()
-            })
-            .collect();
         let mut load = WorkerLoadResponse {
-            loads,
+            loads: report
+                .loads
+                .iter()
+                .filter(|r| self.row_counts(r.dp_rank, version))
+                .cloned()
+                .collect(),
             ..Default::default()
         };
+        for row in &mut load.loads {
+            row.verdict_excluded = false;
+        }
         self.exclude_superseded_remap_ranks(&mut load, poll_stamp, version);
         load.loads.retain(|row| !row.verdict_excluded);
         load
@@ -1401,6 +1400,9 @@ struct RankSample {
 
 impl RankSample {
     fn remap_key(&self) -> RemapKey {
+        if self.is_excluded() {
+            return ((None, None), 0);
+        }
         self.remap_key
             .unwrap_or_else(|| ((self.version, self.received.or(self.asked)), self.seq))
     }
@@ -2179,6 +2181,7 @@ impl<G: Generation> WorkerMonitor<G> {
         let listed = load.loads.len();
         let placeholder_only_poll = is_placeholder_only_poll(load);
         let mut pushed = 0;
+        let mut added_pushed = false;
         let mut replayed_push = true;
         let mut placeholder_preserved = false;
         let mut excluded = false;
@@ -2210,13 +2213,7 @@ impl<G: Generation> WorkerMonitor<G> {
             if !keep_excluded && !keeps_rank && !preserve_placeholder {
                 if let Some(i) = slot {
                     let polled_row = &load.loads[i];
-                    let prev_key = polled_row.is_placeholder.then(|| {
-                        if sample.is_excluded() {
-                            ((None, None), 0)
-                        } else {
-                            sample.remap_key()
-                        }
-                    });
+                    let prev_key = polled_row.is_placeholder.then(|| sample.remap_key());
                     row.clone_from(polled_row);
                     let at = *row.sampled_at.get_or_insert(received);
                     let pushed_width =
@@ -2259,6 +2256,7 @@ impl<G: Generation> WorkerMonitor<G> {
             if let Some(i) = slot {
                 load.loads[i].clone_from(row);
             } else {
+                added_pushed |= !row.verdict_excluded;
                 let at = load.loads.iter().position(|r| r.dp_rank > row.dp_rank);
                 load.loads
                     .insert(at.unwrap_or(load.loads.len()), row.clone());
@@ -2348,7 +2346,7 @@ impl<G: Generation> WorkerMonitor<G> {
         replayed_push &= pushed > 0 && pushed == load.loads.len() && !excluded && !departed;
         MergedPoll {
             pushed,
-            added_pushed: !same_members,
+            added_pushed,
             replayed_push,
             placeholder_preserved,
             pushed_ranks,
@@ -2499,11 +2497,10 @@ impl<G: Generation> WorkerMonitor<G> {
                     let push = self.queued_report(&mut reports, &worker, &mut timestamp);
                     clear_deferred(&mut reports, &worker);
                     if track_batch {
-                        let next = push.is_some().then_some(true).or_else(|| {
-                            self.published_demoted(&worker, Some(&batch_demoted))
-                                .map(|_| true)
-                        });
-                        batch_demoted.insert(key, next);
+                        let had = self
+                            .published_demoted(&worker, Some(&batch_demoted))
+                            .is_some();
+                        batch_demoted.insert(key, (push.is_some() || had).then_some(true));
                     }
                     let outcome = push.map_or(LoadOutcome::Failed, LoadOutcome::retired);
                     outcomes.push((worker, outcome));
@@ -2826,10 +2823,8 @@ impl<G: Generation> WorkerMonitor<G> {
                     classic.judge_poll(worker, load, file.as_deref_mut(), &merged, stamp);
                 }
             }
-            if !is_retired {
-                if let Some(f) = file {
-                    f.clear_deferred_for(&load.loads, !0);
-                }
+            if let Some(f) = file.filter(|_| !is_retired) {
+                f.clear_deferred_for(&load.loads, !0);
             }
         }
         capacity

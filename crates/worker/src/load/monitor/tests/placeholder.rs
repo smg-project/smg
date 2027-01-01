@@ -6291,9 +6291,27 @@ async fn older_policy_generation_does_not_suppress_versioned_writer_second_clear
         writer.calls.lock().is_empty(),
         "repeated demoted placeholder poll after consuming unpublished clear must not write again"
     );
+    let before_snap = monitor.load_snapshot();
+    let demoted_sample = before_snap
+        .sample_for(&w)
+        .expect("demoted sample must remain retained");
     assert!(
-        monitor.load_snapshot().report(w.url()).is_none(),
-        "excluded rank 0 must still be AdmissionOnly before its first effective snapshot poll"
+        !demoted_sample.starting,
+        "retained sample must not be a starting placeholder"
+    );
+    assert!(
+        demoted_sample
+            .load
+            .loads
+            .iter()
+            .find(|r| r.dp_rank == 0)
+            .expect("rank 0 retained")
+            .verdict_excluded,
+        "rank 0 must still be excluded before its first effective snapshot poll"
+    );
+    assert!(
+        before_snap.scored_for(w.as_ref()).is_none(),
+        "excluded rank 0 must remain AdmissionOnly before its first effective snapshot poll"
     );
 
     writer.calls.lock().clear();
@@ -6895,4 +6913,265 @@ async fn wider_older_generation_does_not_make_writer_second_clear_depend_on_flus
         );
         assert!(!w.is_overloaded());
     }
+}
+
+#[tokio::test]
+async fn mixed_partial_poll_remap_eligibility_ignores_excluded_sibling_flush_order() {
+    let (registry, monitor) = build_monitor();
+    let t0 = Instant::now();
+    let push = |kv: f64| common::EngineLoad {
+        dp_rank_count: Some(1),
+        dp_rank_mask: None,
+        token_usage: kv,
+        active_token_usage: Some(kv),
+        max_total_num_tokens: Some(16_384),
+        max_running_requests: 0,
+        ..Default::default()
+    };
+    let mixed_poll = |at: Instant| WorkerLoadResponse {
+        dp_rank_count: 3,
+        dp_rank_count_unverified: true,
+        source: LoadReportSource::Poll,
+        sampled_at: Some(at),
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                is_placeholder: false,
+                token_usage: 0.0,
+                max_running_requests: 0,
+                sampled_at: Some(at),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 2,
+                is_placeholder: true,
+                token_usage: 0.0,
+                max_running_requests: 0,
+                sampled_at: Some(at),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let mk_worker = |url: &str| {
+        let w = BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("llama-3"))
+            .overload_defaults(OverloadThresholds {
+                waiting_requests: None,
+                token_usage: Some(0.8),
+            })
+            .health_config(no_health_check())
+            .build();
+        w.set_status(WorkerStatus::Ready);
+        let w: Arc<dyn Worker> = Arc::new(w);
+        registry.register(Arc::clone(&w)).expect("reg worker");
+        w
+    };
+
+    for flush_first in [false, true] {
+        let w = mk_worker(&format!(
+            "grpc://ph-mixed-partial-excl-{flush_first}.invalid:50051"
+        ));
+        monitor.apply_pushed_load(&w, 0, &push(0.0), t0);
+        monitor.apply_pushed_load(&w, 1, &push(1.0), t0 + Duration::from_millis(20));
+        assert!(w.is_overloaded(), "hot rank 1 push sets 0.8 KV veto");
+        if flush_first {
+            monitor.flush_pushed();
+        }
+        publish_poll_at(
+            &monitor,
+            &w,
+            t0 + Duration::from_millis(10),
+            mixed_poll(t0 + Duration::from_millis(25)),
+        );
+        let snap = monitor.load_snapshot();
+        let report = snap.report(w.url()).expect("mixed poll published").0;
+        let current: Vec<i32> = report.current_ranks().map(|r| r.dp_rank).collect();
+        assert_eq!(
+            current,
+            [1, 2],
+            "excluded sibling rank 0 must not trigger remapping (flush={flush_first})"
+        );
+        assert!(
+            !w.is_overloaded(),
+            "mixed partial poll verdict must not depend on flush timing (flush={flush_first})"
+        );
+    }
+
+    for flush_first in [false, true] {
+        let w = mk_worker(&format!(
+            "grpc://ph-mixed-partial-live-add-{flush_first}.invalid:50051"
+        ));
+        monitor.apply_pushed_load(&w, 0, &push(0.0), t0 + Duration::from_millis(20));
+        monitor.apply_pushed_load(&w, 1, &push(1.0), t0 + Duration::from_millis(30));
+        assert!(w.is_overloaded());
+        if flush_first {
+            monitor.flush_pushed();
+        }
+        publish_poll_at(
+            &monitor,
+            &w,
+            t0 + Duration::from_millis(10),
+            mixed_poll(t0 + Duration::from_millis(35)),
+        );
+        let snap = monitor.load_snapshot();
+        let report = snap.report(w.url()).expect("remap poll published").0;
+        let current: Vec<i32> = report.current_ranks().map(|r| r.dp_rank).collect();
+        assert_eq!(
+            current,
+            [1],
+            "current appended sibling rank 0 still triggers remapping (flush={flush_first})"
+        );
+        assert!(
+            w.is_overloaded(),
+            "remapped poll keeps hot rank 1 veto (flush={flush_first})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn empty_versioned_poll_recomputes_all_pushed_sampled_at_from_current_ranks() {
+    struct VersionedWriter {
+        registry: Arc<WorkerRegistry>,
+    }
+    impl OverloadWriter for VersionedWriter {
+        fn version(&self) -> Option<(u64, u64)> {
+            Some((1, 1))
+        }
+        fn write(&self, w: &Arc<dyn Worker>, overloaded: bool, _: (u64, u64)) -> bool {
+            self.registry.set_worker_overloaded(w, overloaded)
+        }
+    }
+    impl LoadConsumer for VersionedWriter {
+        fn needs_loads(&self) -> bool {
+            true
+        }
+        fn reconcile_in_flight(&self, _: &dyn Worker) {}
+        fn overload_writer(&self) -> Option<&dyn OverloadWriter> {
+            Some(self)
+        }
+    }
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let writer = Arc::new(VersionedWriter {
+        registry: Arc::clone(&registry),
+    });
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::clone(&writer),
+        5,
+        false,
+        false,
+    ));
+    let w = BasicWorkerBuilder::new("grpc://ph-empty-versioned-stamp.invalid:50051")
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .model(ModelCard::new("llama-3"))
+        .health_config(no_health_check())
+        .build();
+    w.set_status(WorkerStatus::Ready);
+    let w: Arc<dyn Worker> = Arc::new(w);
+    registry.register(Arc::clone(&w)).expect("reg worker");
+
+    let t0 = Instant::now();
+    let push = |age_ms: u32| common::EngineLoad {
+        dp_rank_count: Some(1),
+        dp_rank_mask: None,
+        max_total_num_tokens: Some(16_384),
+        max_running_requests: 0,
+        age_ms,
+        ..Default::default()
+    };
+    let t_push0 = t0 + Duration::from_millis(500);
+    let expected_r0 = t_push0 - PUSHED_ONE_WAY_MARGIN;
+    monitor.apply_pushed_load(&w, 0, &push(0), t_push0);
+    monitor.apply_pushed_load(&w, 1, &push(0), t0 + Duration::from_millis(600));
+
+    let run = monitor.polls.lock().run;
+    let ph_at = t0 + Duration::from_millis(702);
+    assert!(monitor.publish_polled(
+        run,
+        w.model_id(),
+        std::slice::from_ref(&w),
+        vec![PollAnswer::new(
+            t0 + Duration::from_millis(700),
+            0,
+            Some((1, 1)),
+            vec![(
+                Arc::clone(&w),
+                Some(WorkerLoadResponse {
+                    dp_rank_count: 2,
+                    dp_rank_count_unverified: true,
+                    source: LoadReportSource::Poll,
+                    sampled_at: Some(ph_at),
+                    loads: [0, 1]
+                        .into_iter()
+                        .map(|dp_rank| SchedulerLoadSnapshot {
+                            dp_rank,
+                            is_placeholder: true,
+                            sampled_at: Some(ph_at),
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                }),
+            )],
+        )],
+    ));
+
+    let t_refresh1 = t0 + Duration::from_millis(1_050);
+    let expected_r1 = t_refresh1 - Duration::from_millis(900) - PUSHED_ONE_WAY_MARGIN;
+    assert!(
+        expected_r1 < expected_r0,
+        "refreshed rank 1 sample must predate omitted rank 0"
+    );
+    monitor.apply_pushed_load(&w, 1, &push(900), t_refresh1);
+
+    assert!(monitor.publish_polled(
+        run,
+        w.model_id(),
+        std::slice::from_ref(&w),
+        vec![PollAnswer::new(
+            t0 + Duration::from_millis(800),
+            0,
+            Some((1, 1)),
+            vec![(
+                Arc::clone(&w),
+                Some(WorkerLoadResponse {
+                    dp_rank_count: 1,
+                    dp_rank_count_unverified: true,
+                    source: LoadReportSource::Poll,
+                    sampled_at: Some(t0 + Duration::from_millis(1_060)),
+                    loads: Vec::new(),
+                    ..Default::default()
+                }),
+            )],
+        )],
+    ));
+
+    let snap = monitor.load_snapshot();
+    let (report, at) = snap
+        .report(w.url())
+        .expect("empty versioned poll published");
+    let current: Vec<i32> = report.current_ranks().map(|r| r.dp_rank).collect();
+    assert_eq!(current, [1], "omitted deferred rank 0 must stay absent");
+    assert_eq!(
+        report.sampled_at,
+        Some(expected_r1),
+        "all-pushed report must not copy omitted rank 0's newer timestamp"
+    );
+    assert_eq!(at, expected_r1);
+    let scored = snap
+        .scored_with_baseline_for(w.as_ref())
+        .expect("idle report scored");
+    let baseline = scored
+        .baseline_slot
+        .and_then(|slot| snap.local_baseline(slot))
+        .expect("idle-load baseline recorded");
+    assert_eq!(
+        baseline.sampled_at, expected_r1,
+        "idle-load baseline must be taken at surviving rank 1's timestamp, not omitted rank 0's"
+    );
 }
