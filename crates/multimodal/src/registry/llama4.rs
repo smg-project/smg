@@ -201,6 +201,10 @@ impl ModelProcessorSpec for Llama4Spec {
             ("patches_per_image".to_string(), FieldLayout::Batched),
         ])
     }
+
+    fn keep_on_cpu_keys(&self) -> Vec<String> {
+        vec!["aspect_ratios".to_string(), "patches_per_image".to_string()]
+    }
 }
 
 #[cfg(test)]
@@ -209,7 +213,7 @@ mod tests {
 
     use crate::{
         registry::{test_helpers::*, ModelMetadata, ModelRegistry},
-        types::ImageSize,
+        types::{ImageSize, Modality},
     };
 
     fn tokenizer() -> TestTokenizer {
@@ -243,6 +247,10 @@ mod tests {
         let registry = ModelRegistry::new();
         let spec = registry.lookup(&metadata).expect("llama4 spec");
         assert_eq!(spec.name(), "llama4");
+        assert_eq!(
+            spec.keep_on_cpu_keys_for(Modality::Image),
+            ["aspect_ratios", "patches_per_image"]
+        );
 
         let pp = test_preprocessed_with_aspects(&[ImageSize::new(336, 336)], &[(1, 1)]);
         let replacements = spec.prompt_replacements(&metadata, &pp).unwrap();
@@ -308,7 +316,7 @@ mod tests {
             let preprocessor_config =
                 crate::vision::PreProcessorConfig::from_value(json!({})).expect("config");
             let processor = spec
-                .vision_processor(&config, &preprocessor_config, crate::types::Modality::Image)
+                .vision_processor(&config, &preprocessor_config, Modality::Image)
                 .expect("the image processor");
             for ((width, height), tiles) in [((300, 200), 1), ((672, 672), 5), ((1008, 336), 4)] {
                 let image = image::DynamicImage::new_rgb8(width, height);

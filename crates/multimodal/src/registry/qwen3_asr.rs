@@ -482,6 +482,16 @@ impl ModelProcessorSpec for Qwen3AsrSpec {
             }
         }
     }
+
+    fn keep_on_cpu_keys_for(&self, modality: Modality) -> Vec<String> {
+        match modality {
+            Modality::Audio => vec![
+                "audio_feature_lengths".to_string(),
+                "feature_attention_mask".to_string(),
+            ],
+            Modality::Image | Modality::Video | Modality::ImageEmbeds => vec![],
+        }
+    }
 }
 
 #[cfg(test)]
@@ -571,6 +581,17 @@ mod tests {
                 requested: 11,
             })
         );
+    }
+
+    #[test]
+    fn asr_audio_lengths_and_mask_stay_on_cpu() {
+        assert_eq!(
+            Qwen3AsrSpec.keep_on_cpu_keys_for(Modality::Audio),
+            ["audio_feature_lengths", "feature_attention_mask"]
+        );
+        assert!(Qwen3AsrSpec
+            .keep_on_cpu_keys_for(Modality::Image)
+            .is_empty());
     }
 
     #[test]
