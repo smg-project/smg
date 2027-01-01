@@ -368,8 +368,8 @@ message HelloPage {
 // `lease.generation` and `lease.dispatch_ttl_ms` are not read.
 // A single stated `chosen` is a copy's lease (`DecideRequest.mirror`): it is
 // restored as a copy and keeps no session key. A lease the controller holds
-// as the other kind, copy or live, is released as expired where it was
-// dispatched, and otherwise is not restored.
+// or remembers as the other kind, copy or live, is released as expired where
+// it was dispatched, and otherwise is not restored.
 //
 // The worker a message names is the one the controller lists under
 // `worker_id`. Where it lists none under that id, it is the worker whose

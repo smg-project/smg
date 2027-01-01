@@ -758,11 +758,11 @@ async fn restore_hello(
     seat.wait_for_reports(term).await?;
     let (mut leases, mut pins) = (0, 0);
     if let Some(pages) = pages {
-        let mut mismatched = 0;
-        seat.restore_step(term, || {
-            mismatched = hand.release_unlisted(pages, hello.resume, || seat.replaced());
-        })
-        .await?;
+        let mismatched = seat
+            .restore_step(term, || {
+                hand.release_unlisted(pages, hello.resume, || seat.replaced())
+            })
+            .await?;
         if mismatched != 0 {
             warn!(gateway = %hello.gateway_id, mismatched, "a gateway's pages list dispatched leases as the other kind, copy or live: each is released as expired");
         }

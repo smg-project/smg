@@ -1072,22 +1072,28 @@ async fn a_mirror_lease_is_listed_chosen_without_live_pins_and_survives_unread_c
         vec![(41, 70, 1)],
         "mirror dispatch must never write a live session pin"
     );
-    let mirror_listed = |listed: &[LeaseAssertion], when: &str| {
-        let lease_8 = |a: &&LeaseAssertion| a.lease.as_ref().is_some_and(|l| l.id == 8);
-        let copy = listed.iter().find(lease_8);
-        let copy = copy.unwrap_or_else(|| panic!("{when}: the copy's lease is listed"));
+    let mirror_listed = |listed: &[LeaseAssertion], id: u64, when: &str| {
+        let matches = |a: &&LeaseAssertion| a.lease.as_ref().is_some_and(|l| l.id == id);
+        let copy = listed.iter().find(matches);
+        let copy = copy.unwrap_or_else(|| panic!("{when}: the copy's lease {id} is listed"));
         assert!(copy.chosen && copy.dispatched, "{when}: {copy:?}");
         assert_eq!((copy.worker_id, copy.dp_rank), (81, 1), "{when}");
         let key = copy.lease.as_ref().map(|lease| lease.session_key);
         assert_eq!(key, Some(0), "{when}: a copy states no session key");
     };
-    mirror_listed(&listed, "dispatched");
+    let listed_ids = |listed: &[LeaseAssertion]| -> Vec<u64> {
+        listed
+            .iter()
+            .filter_map(|a| a.lease.as_ref().map(|l| l.id))
+            .collect()
+    };
+    mirror_listed(&listed, 8, "dispatched");
 
     // The copy's end is queued and its session closes before the transport reads it.
     link.queue_frame(completed(8));
     peer.end_session().await;
     drop(peer);
-    mirror_listed(&paged(&link, 4).1, "behind the first hand-back");
+    mirror_listed(&paged(&link, 4).1, 8, "behind the first hand-back");
 
     // The next session's start queues the replay behind its Welcome, and the hold rides with it.
     let mut next = Peer::session(
@@ -1105,12 +1111,63 @@ async fn a_mirror_lease_is_listed_chosen_without_live_pins_and_survives_unread_c
     );
     assert_eq!(opened_with(&mut next).await, (2, 2));
     next.end_session().await;
-    mirror_listed(&paged(&link, 4).1, "behind the second hand-back");
+    drop(next);
+    mirror_listed(&paged(&link, 4).1, 8, "behind the second hand-back");
 
-    // A full line drops the copy's end, and its hold with it.
+    // Reconnecting and consuming the replayed Completed leaves only live lease 7 listed after close.
+    let mut consumed = Peer::session(
+        link.clone(),
+        Endpoint::from_static(NOWHERE),
+        Welcome {
+            protocol: 4,
+            ..welcome(8, GRACE)
+        },
+    );
+    assert_eq!(opened_with(&mut consumed).await, (2, 2));
+    let replayed = within(consumed.reports.next()).await.expect("replayed end");
+    assert_eq!(replayed.frame, Some(completed(8)));
+    consumed.end_session().await;
+    drop(consumed);
+    assert_eq!(
+        listed_ids(&paged(&link, 4).1),
+        vec![7],
+        "consumed copy Completed must not return to HelloPage after session close"
+    );
+
+    // Overflow eviction: a full line drops an unread copy's end and its hold with it.
+    let mut overflow = Peer::session(
+        link.clone(),
+        Endpoint::from_static(NOWHERE),
+        Welcome {
+            protocol: 4,
+            ..welcome(8, GRACE)
+        },
+    );
+    assert_eq!(opened_with(&mut overflow).await, (1, 1));
+    let mirror_req2 = DecideRequest {
+        mirror: true,
+        ..request(3)
+    };
+    let mut mirror_ask2 = Box::pin(link.ask(mirror_req2.clone(), WAIT));
+    assert!(poll(mirror_ask2.as_mut()).is_pending());
+    assert_eq!(within(overflow.requests.next()).await, Some(mirror_req2));
+    overflow.answer(3, WELCOME_TERM, keyed(9, 99, &[80, 81]));
+    let _ = within(mirror_ask2).await.expect("second mirror decision");
+    link.queue_frame(sent(9, 1));
+    let _ = within(overflow.reports.next())
+        .await
+        .expect("second mirror dispatch");
+    link.queue_frame(completed(9));
+    overflow.end_session().await;
+    drop(overflow);
+    mirror_listed(&paged(&link, 4).1, 9, "before line overflow");
     for lease in (100..).take(LINE) {
         link.queue_frame(gone(lease));
     }
     assert_eq!(link.frames_dropped(), 1);
-    assert_eq!(said(&link, 4).0, 1, "the dropped end took the copy's lease");
+    assert_eq!(
+        listed_ids(&paged(&link, 4).1),
+        vec![7],
+        "the dropped end took the copy's lease"
+    );
 }

@@ -697,7 +697,7 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - Behind pages with `resume`, the controller also drops each ticket it holds of that gateway ahead of releasing unlisted sides.
 
 - A single listed `chosen` is a copy's lease (`DecideRequest.mirror`), and one listed otherwise a live lease.
-  A lease the controller holds as the other kind is not restored.
+  A lease the controller holds or remembers as the other kind is not restored.
 
 - Where such a lease was dispatched it is released as expired, and where it waits it is left to its five seconds.
   The controller warns once for the `Hello`, naming the gateway and how many it so released.
@@ -753,7 +753,7 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 **What a restored lease carries.**
 
-- Its id, its worker and rank, its request's id, its session key and the tokens its request stated.
+- Its id, its worker and rank, its request's id, its session key (none for a copy) and the tokens its request stated.
 
 - Each side of a pair carries its own worker and rank, session key and tokens, and the stages hear each side's words.
 
