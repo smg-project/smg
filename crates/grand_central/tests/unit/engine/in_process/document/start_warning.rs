@@ -473,14 +473,22 @@ fn the_values_above_every_cap_are_warned_of_at_the_start() {
         !said.contains("team (5)") && !said.contains("base (4)"),
         "{said}"
     );
-    let reached = r#","tenants":{"acme":{"max_priority":7}}"#;
+    let reached = r#","tenants":{"*":{"max_priority":4},"acme":{"max_priority":7}}"#;
     assert_eq!(warned(&started(&format!("{table}{reached}"))), 0);
-    let said = started(r#","tenants":{"acme":{"max_priority":100}}"#);
+    let said = started(r#","tenants":{"*":{"max_priority":0},"acme":{"max_priority":100}}"#);
     assert!(said.contains("values=system (200)"), "{said}");
-    let said = started(r#","tenants":{"acme":{"priority":-5}}"#);
+    let said = started(r#","tenants":{"*":{"max_priority":0},"acme":{"priority":-5}}"#);
     assert!(
         said.contains("values=interactive (100), system (200)"),
         "{said}"
+    );
+    assert_eq!(
+        warned(&started(r#","tenants":{"acme":{"max_priority":100}}"#)),
+        0
+    );
+    assert_eq!(
+        warned(&started(r#","tenants":{"acme":{"priority":-5}}"#)),
+        0
     );
     assert_eq!(warned(&started(r#","tenants":{"acme":{}}"#)), 0);
     assert_eq!(warned(&started("")), 0);
