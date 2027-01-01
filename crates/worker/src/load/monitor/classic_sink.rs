@@ -86,9 +86,6 @@ impl<G: Generation> ClassicLoadSink<G> {
             Some(file) if merged.pushed > 0 => file.for_verdict(report, version),
             _ => Cow::Borrowed(report),
         };
-        if merged.keep_demoted && worker.metadata().overload.is_overloaded(&reading) {
-            return;
-        }
         self.apply_overload_verdict(worker, Some(&reading), "poll", version);
     }
 

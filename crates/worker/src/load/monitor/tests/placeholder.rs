@@ -4172,3 +4172,318 @@ async fn placeholder_only_poll_does_not_revive_withdrawn_report_on_overload_writ
     );
     assert!(snap.report(batch_w.url()).is_none());
 }
+
+#[tokio::test]
+async fn placeholder_only_poll_live_overload_verdict_independent_of_flush_order() {
+    let (registry, monitor) = build_monitor();
+    let t0 = Instant::now();
+    let mk_worker = |url: &str| -> Arc<dyn Worker> {
+        let w = BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("llama-3"))
+            .overload_defaults(OverloadThresholds {
+                waiting_requests: None,
+                token_usage: Some(0.8),
+            })
+            .health_config(no_health_check())
+            .build();
+        w.set_status(WorkerStatus::Ready);
+        let w: Arc<dyn Worker> = Arc::new(w);
+        registry.register(Arc::clone(&w)).expect("reg worker");
+        w
+    };
+    let kv_push = |usage: f64| common::EngineLoad {
+        dp_rank_count: Some(2),
+        token_usage: usage,
+        active_token_usage: Some(usage),
+        max_total_num_tokens: Some(16_384),
+        max_running_requests: 64,
+        ..Default::default()
+    };
+    let rank1_ph = |at: Instant| WorkerLoadResponse {
+        dp_rank_count: 1,
+        dp_rank_count_unverified: true,
+        source: LoadReportSource::Poll,
+        sampled_at: Some(at),
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 1,
+            is_placeholder: true,
+            sampled_at: Some(at),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    for (url, flush_before_poll) in [
+        ("grpc://ph-live-flushed.invalid:50051", true),
+        ("grpc://ph-live-unflushed.invalid:50051", false),
+    ] {
+        let worker = mk_worker(url);
+        monitor.apply_pushed_load(&worker, 0, &kv_push(0.0), t0);
+        monitor.flush_pushed();
+        assert!(!worker.is_overloaded());
+
+        let poll_asked = t0 + Duration::from_millis(10);
+        monitor.apply_pushed_load(&worker, 1, &kv_push(1.0), t0 + Duration::from_millis(20));
+        if flush_before_poll {
+            monitor.flush_pushed();
+        }
+        assert!(
+            !worker.is_overloaded(),
+            "mean 0.5 across [0, 1] is below 0.8 threshold"
+        );
+
+        publish_poll_at(
+            &monitor,
+            &worker,
+            poll_asked,
+            rank1_ph(t0 + Duration::from_millis(25)),
+        );
+        assert!(
+            worker.is_overloaded(),
+            "live worker must set overload veto when rank 0 is excluded regardless of flush order (flush_before_poll={flush_before_poll})"
+        );
+        assert!(monitor.load_snapshot().report(worker.url()).is_some());
+    }
+}
+
+#[tokio::test]
+async fn placeholder_only_poll_withdrawn_replay_skips_all_overload_writer_verdicts() {
+    struct RecordingWriter {
+        registry: Arc<WorkerRegistry>,
+        calls: Mutex<Vec<(String, bool)>>,
+    }
+    impl OverloadWriter for RecordingWriter {
+        fn version(&self) -> Option<(u64, u64)> {
+            Some((2, 1))
+        }
+        fn write(&self, w: &Arc<dyn Worker>, ov: bool, _: (u64, u64)) -> bool {
+            self.calls.lock().push((w.url().to_string(), ov));
+            self.registry.set_worker_overloaded(w, ov)
+        }
+    }
+    impl LoadConsumer for RecordingWriter {
+        fn needs_loads(&self) -> bool {
+            false
+        }
+        fn reconcile_in_flight(&self, _: &dyn Worker) {}
+        fn overload_writer(&self) -> Option<&dyn OverloadWriter> {
+            Some(self)
+        }
+    }
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let writer = Arc::new(RecordingWriter {
+        registry: Arc::clone(&registry),
+        calls: Mutex::new(Vec::new()),
+    });
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::clone(&writer),
+        5,
+        false,
+        false,
+    ));
+    let t0 = Instant::now();
+    let mk_worker = |url: &str| -> Arc<dyn Worker> {
+        let w = BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("llama-3"))
+            .overload_defaults(OverloadThresholds {
+                waiting_requests: None,
+                token_usage: Some(0.5),
+            })
+            .health_config(no_health_check())
+            .build();
+        w.set_status(WorkerStatus::Ready);
+        let w: Arc<dyn Worker> = Arc::new(w);
+        registry.register(Arc::clone(&w)).expect("reg worker");
+        w
+    };
+    let hot_unmasked = common::EngineLoad {
+        dp_rank_count: Some(1),
+        dp_rank_mask: None,
+        token_usage: 1.0,
+        active_token_usage: Some(1.0),
+        max_total_num_tokens: Some(16_384),
+        max_running_requests: 64,
+        ..Default::default()
+    };
+    let empty_pos = || WorkerLoadResponse {
+        dp_rank_count: 1,
+        source: LoadReportSource::Poll,
+        loads: Vec::new(),
+        ..Default::default()
+    };
+    let ph_list = |ranks: &[i32], at: Instant| WorkerLoadResponse {
+        dp_rank_count: ranks.len() as i32,
+        dp_rank_count_unverified: true,
+        source: LoadReportSource::Poll,
+        sampled_at: Some(at),
+        loads: ranks
+            .iter()
+            .map(|&dp_rank| SchedulerLoadSnapshot {
+                dp_rank,
+                is_placeholder: true,
+                sampled_at: Some(at),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let publish_v = |w: &Arc<dyn Worker>, asked: Instant, load: Option<WorkerLoadResponse>| {
+        let run = monitor.polls.lock().run;
+        assert!(monitor.publish_polled(
+            run,
+            w.model_id(),
+            std::slice::from_ref(w),
+            vec![PollAnswer::new(
+                asked,
+                0,
+                Some((2, 1)),
+                vec![(Arc::clone(w), load)],
+            )],
+        ));
+    };
+
+    let w1 = mk_worker("grpc://ph-ow-withdrawn-sep.invalid:50051");
+    monitor.apply_pushed_load(&w1, 0, &hot_unmasked, t0);
+    monitor.flush_pushed();
+    assert!(w1.is_overloaded());
+    writer.calls.lock().clear();
+
+    publish_v(&w1, t0 + Duration::from_millis(10), Some(empty_pos()));
+    let withdrawn_pub = match monitor.load_snapshot().update_for(&w1) {
+        Some(LoadUpdate::Withdrawn(p)) => p,
+        other => panic!("expected Withdrawn, got {other:?}"),
+    };
+    for (step, ranks) in [
+        (20u64, &[0, 1, 2][..]),
+        (30, &[0, 1][..]),
+        (40, &[0, 1, 2][..]),
+    ] {
+        publish_v(
+            &w1,
+            t0 + Duration::from_millis(step),
+            Some(ph_list(ranks, t0 + Duration::from_millis(step + 2))),
+        );
+    }
+    assert!(
+        writer.calls.lock().is_empty(),
+        "discarded withdrawn replays must write no positive or negative overload verdicts, got {:?}",
+        *writer.calls.lock()
+    );
+    assert!(w1.is_overloaded());
+    assert!(matches!(
+        monitor.load_snapshot().update_for(&w1),
+        Some(LoadUpdate::Withdrawn(p)) if p == withdrawn_pub
+    ));
+
+    publish_v(
+        &w1,
+        t0 + Duration::from_millis(50),
+        Some(WorkerLoadResponse {
+            dp_rank_count: 1,
+            source: LoadReportSource::Poll,
+            sampled_at: Some(t0 + Duration::from_millis(52)),
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                token_usage: 0.0,
+                active_token_usage: Some(0.0),
+                max_total_num_tokens: 16_384,
+                sampled_at: Some(t0 + Duration::from_millis(52)),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+    );
+    assert_eq!(*writer.calls.lock(), vec![(w1.url().to_string(), false)]);
+    assert!(!w1.is_overloaded());
+    assert!(monitor.load_snapshot().report(w1.url()).is_some());
+
+    let w2 = mk_worker("grpc://ph-ow-withdrawn-batch.invalid:50051");
+    monitor.apply_pushed_load(&w2, 0, &hot_unmasked, t0);
+    monitor.flush_pushed();
+    assert!(w2.is_overloaded());
+    writer.calls.lock().clear();
+
+    let run = monitor.polls.lock().run;
+    assert!(monitor.publish_polled(
+        run,
+        w2.model_id(),
+        std::slice::from_ref(&w2),
+        vec![
+            PollAnswer::new(
+                t0 + Duration::from_millis(10),
+                0,
+                Some((2, 1)),
+                vec![(Arc::clone(&w2), Some(empty_pos()))],
+            ),
+            PollAnswer::new(
+                t0 + Duration::from_millis(20),
+                0,
+                Some((2, 1)),
+                vec![(
+                    Arc::clone(&w2),
+                    Some(ph_list(&[0, 1, 2], t0 + Duration::from_millis(22)))
+                )],
+            ),
+            PollAnswer::new(
+                t0 + Duration::from_millis(30),
+                0,
+                Some((2, 1)),
+                vec![(
+                    Arc::clone(&w2),
+                    Some(ph_list(&[0, 1], t0 + Duration::from_millis(32)))
+                )],
+            ),
+            PollAnswer::new(
+                t0 + Duration::from_millis(40),
+                0,
+                Some((2, 1)),
+                vec![(
+                    Arc::clone(&w2),
+                    Some(ph_list(&[0, 1, 2], t0 + Duration::from_millis(42)))
+                )],
+            ),
+        ],
+    ));
+    assert!(
+        writer.calls.lock().is_empty(),
+        "same-batch withdrawal followed by placeholder-only replays must write no verdicts, got {:?}",
+        *writer.calls.lock()
+    );
+    assert!(w2.is_overloaded());
+    assert!(matches!(
+        monitor.load_snapshot().update_for(&w2),
+        Some(LoadUpdate::Withdrawn(_))
+    ));
+
+    let w3 = mk_worker("grpc://ph-ow-demoted.invalid:50051");
+    monitor.apply_pushed_load(&w3, 0, &hot_unmasked, t0);
+    monitor.flush_pushed();
+    assert!(w3.is_overloaded());
+    writer.calls.lock().clear();
+
+    publish_v(&w3, t0 + Duration::from_millis(10), None);
+    for (step, ranks) in [
+        (20u64, &[0, 1, 2][..]),
+        (30, &[0, 1][..]),
+        (40, &[0, 1, 2][..]),
+    ] {
+        publish_v(
+            &w3,
+            t0 + Duration::from_millis(step),
+            Some(ph_list(ranks, t0 + Duration::from_millis(step + 2))),
+        );
+    }
+    assert!(
+        writer.calls.lock().is_empty(),
+        "demoted placeholder-only replays must write no overload verdicts, got {:?}",
+        *writer.calls.lock()
+    );
+    assert!(w3.is_overloaded());
+    assert!(monitor.load_snapshot().report(w3.url()).is_none());
+}

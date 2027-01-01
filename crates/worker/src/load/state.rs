@@ -2269,8 +2269,8 @@ impl<G: Generation> LoadState<G> {
 
     /// Only the current registration may change a URL's load, and only while Ready unless it
     /// withdraws its own sample, checked under the writer lock; mirror scored changes to the
-    /// engine gauges once the watch lock is released. Returns the rank rows of exact push replays
-    /// it left unpublished.
+    /// engine gauges once the watch lock is released. Returns the rank rows it left unpublished:
+    /// exact push replays, and placeholder-only replays over a withdrawn sample.
     pub(super) fn publish(&self, mut outcomes: Vec<(Arc<dyn Worker>, LoadOutcome)>) -> usize {
         if outcomes.is_empty() {
             return 0;

@@ -126,7 +126,9 @@ use crate::{
     load::{
         counts::{FetchFailure, PollCounts, PollTotals},
         port::{GroupTick, LoadSink, PollMode, PolledMember, PolledRanks, PolledReport},
-        state::{LoadOutcome, LoadReceiver, LoadSnapshot, LoadState, PlaceholderObserve},
+        state::{
+            LoadOutcome, LoadReceiver, LoadSnapshot, LoadState, LoadUpdate, PlaceholderObserve,
+        },
     },
     metrics::writers::Metrics,
     registry::{
@@ -2277,7 +2279,10 @@ impl<G: Generation> WorkerMonitor<G> {
         let mut outcomes = Vec::with_capacity(engines.len());
         let mut group_loads = Vec::new();
         let mut timestamp = None;
+        let mut batch_demoted: FxHashMap<usize, Option<bool>> = FxHashMap::default();
+        let mut remaining = engines.len();
         for answer in engines {
+            remaining -= 1;
             let mut engine = answer.engine;
             engine.retain(|(worker, response)| {
                 if !self.load_state.is_current_incarnation(worker) {
@@ -2301,16 +2306,36 @@ impl<G: Generation> WorkerMonitor<G> {
                 true
             });
             let times = (answer.asked, answer.received);
-            let merged =
-                self.merge_poll(&mut reports, &mut engine, times, answer.version, &failures);
+            let merged = self.merge_poll(
+                &mut reports,
+                &mut engine,
+                times,
+                answer.version,
+                &failures,
+                &batch_demoted,
+            );
+            let track_batch = remaining > 0 && self.classic.is_some();
             for ((worker, response), merge) in engine.into_iter().zip(merged) {
+                let key = Arc::as_ptr(&worker).addr();
                 let Some(load) = response else {
                     let push = self.queued_report(&mut reports, &worker, &mut timestamp);
+                    if track_batch {
+                        let next = if push.is_some() {
+                            Some(true)
+                        } else {
+                            self.published_demoted(&worker, &batch_demoted)
+                                .map(|_| true)
+                        };
+                        batch_demoted.insert(key, next);
+                    }
                     let outcome = push.map_or(LoadOutcome::Failed, LoadOutcome::retired);
                     outcomes.push((worker, outcome));
                     continue;
                 };
                 if load.current_ranks().next().is_none() {
+                    if track_batch {
+                        batch_demoted.insert(key, Some(true));
+                    }
                     outcomes.push((worker, LoadOutcome::Empty));
                     continue;
                 }
@@ -2324,7 +2349,13 @@ impl<G: Generation> WorkerMonitor<G> {
                 if merge.transient_window {
                     report = report.transient_window();
                 }
-                if failures.contains_key(&Arc::as_ptr(&worker).addr()) {
+                let retired = failures.contains_key(&key);
+                if track_batch {
+                    let kept = merge.keep_demoted
+                        && self.published_demoted(&worker, &batch_demoted) == Some(true);
+                    batch_demoted.insert(key, Some(retired || kept));
+                }
+                if retired {
                     report = report.retired();
                 } else if merge.replayed_push {
                     report = report.replayed();
@@ -2393,10 +2424,17 @@ impl<G: Generation> WorkerMonitor<G> {
         self.tell_failure(engine, polled_at);
         let times = (polled_at, Instant::now());
         let mut reports = self.pushed_reports.lock();
-        self.merge_poll(&mut reports, engine, times, version, &FxHashMap::default())
-            .into_iter()
-            .map(|merge| merge.carries_capacity)
-            .collect()
+        self.merge_poll(
+            &mut reports,
+            engine,
+            times,
+            version,
+            &FxHashMap::default(),
+            &FxHashMap::default(),
+        )
+        .into_iter()
+        .map(|merge| merge.carries_capacity)
+        .collect()
     }
 
     // A host can reenter here. The gateway applies failures under the reports lock.
@@ -2414,6 +2452,22 @@ impl<G: Generation> WorkerMonitor<G> {
         told
     }
 
+    fn published_demoted(
+        &self,
+        worker: &Arc<dyn Worker>,
+        batch: &FxHashMap<usize, Option<bool>>,
+    ) -> Option<bool> {
+        if let Some(&state) = batch.get(&Arc::as_ptr(worker).addr()) {
+            return state;
+        }
+        let snap = self.load_state.snapshot();
+        match snap.update_for(worker)? {
+            LoadUpdate::Withdrawn(_) => Some(true),
+            LoadUpdate::Sample(s) if s.starting => None,
+            LoadUpdate::Sample(_) => Some(snap.report_for_worker(worker).is_none()),
+        }
+    }
+
     fn merge_poll(
         &self,
         reports: &mut FxHashMap<String, PushedFile>,
@@ -2421,6 +2475,7 @@ impl<G: Generation> WorkerMonitor<G> {
         (asked, received): (Instant, Instant),
         version: Option<(u64, u64)>,
         retired: &FxHashMap<usize, u64>,
+        batch_demoted: &FxHashMap<usize, Option<bool>>,
     ) -> Vec<PollMerge> {
         if self.classic.is_none() && engine.iter().all(|(_, response)| response.is_none()) {
             return vec![PollMerge::default(); engine.len()];
@@ -2590,7 +2645,11 @@ impl<G: Generation> WorkerMonitor<G> {
                 liveness::on_load_poll(worker, state.as_deref(), waiting);
             }
             if let Some(classic) = &self.classic {
-                if version.is_some() || !retired.contains_key(&Arc::as_ptr(worker).addr()) {
+                let key = Arc::as_ptr(worker).addr();
+                let skip_verdict = merged.keep_demoted
+                    && (retired.contains_key(&key)
+                        || self.published_demoted(worker, batch_demoted) == Some(true));
+                if !skip_verdict && (version.is_some() || !retired.contains_key(&key)) {
                     classic.judge_poll(worker, load, file.as_deref(), &merged, version);
                 }
             }
