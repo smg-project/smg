@@ -364,6 +364,13 @@ pub(crate) fn inference_pool_workers(
         .collect()
 }
 
+const MIN_CHECK_INTERVAL: Duration = Duration::from_millis(1);
+const MAX_CHECK_INTERVAL: Duration = Duration::from_secs(31_536_000);
+
+fn clamp_check_interval(interval: Duration) -> Duration {
+    interval.clamp(MIN_CHECK_INTERVAL, MAX_CHECK_INTERVAL)
+}
+
 /// Configuration for [`run_inference_pool_discovery`].
 #[derive(Debug, Clone)]
 pub struct InferencePoolDiscoveryConfig {
@@ -438,12 +445,13 @@ pub async fn run_inference_pool_discovery(
             );
             return;
         }
+        let check_interval = clamp_check_interval(config.check_interval);
         info!(
             namespace = config.namespace.as_deref().unwrap_or("*"),
-            check_interval_secs = config.check_interval.as_secs(),
+            check_interval_secs = check_interval.as_secs(),
             "InferencePool Pod store synced; reconciling on change and periodically"
         );
-        let mut interval = time::interval(config.check_interval);
+        let mut interval = time::interval(check_interval);
         interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
         interval.tick().await;
 
@@ -477,3 +485,7 @@ pub async fn run_inference_pool_discovery(
 #[cfg(test)]
 #[path = "../tests/unit/inference_pool/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/inference_pool/interval_tests.rs"]
+mod interval_tests;
