@@ -167,7 +167,7 @@ impl WorkerSyncAdapter {
                 if let Some(retry) = &reconcile.retry_imports {
                     tokio::select! {
                         _ = interval.tick() => reconcile.reconcile_once(),
-                        _ = retry.notified() => reconcile.backfill_existing(),
+                        () = retry.notified() => reconcile.backfill_existing(),
                     }
                 } else {
                     interval.tick().await;

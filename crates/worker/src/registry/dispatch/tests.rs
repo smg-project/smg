@@ -5,7 +5,7 @@ use std::{
 
 use super::*;
 use crate::{
-    http_dispatch::{HttpDrainObservationError, HttpDrainState, MissingHttpDispatch},
+    http_dispatch::{HttpDispatch, HttpDrainObservationError, HttpDrainState, MissingHttpDispatch},
     registry::{RoutingPool, RoutingSnapshot, WorkerId, WorkerRegistry},
     test_support::{ready_worker, BasicWorkerBuilder, Members},
     worker::{ConnectionMode, RuntimeType, WorkerStatus, WorkerType},
@@ -694,6 +694,25 @@ fn http_dispatch_atomic_replacement_retires_only_the_predecessor() {
 }
 
 #[test]
+fn http_dispatch_exempt_outcomes_follow_the_handle_not_the_url() {
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    let provider = || -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new("http://external:8000")
+                .runtime_type(RuntimeType::External)
+                .build(),
+        )
+    };
+    let worker = provider();
+    let id = registry.register(worker.clone()).unwrap();
+    let record = || registry.with_current_http_dispatch(&worker, &HttpDispatch::Exempt, || ());
+    assert!(record().is_some());
+    assert!(registry.replace(&id, provider()));
+    assert!(!registry.is_current_http_dispatch(&worker, &HttpDispatch::Exempt));
+    assert!(record().is_none());
+}
+
+#[test]
 fn http_dispatch_detach_and_rejoin_of_the_same_handle_isolates_live_work() {
     let registry = WorkerRegistry::<RoutingSnapshot>::new();
     let other = WorkerRegistry::<RoutingSnapshot>::new();
@@ -708,7 +727,15 @@ fn http_dispatch_detach_and_rejoin_of_the_same_handle_isolates_live_work() {
     let next_id = registry.register(worker.clone()).unwrap();
     let next = gate(&registry, &next_id);
     assert_ne!(first.registration_revision(), next.registration_revision());
-    let other_id = other.register(worker).unwrap();
+    let old = HttpDispatch::Tracked(first.clone());
+    let current = HttpDispatch::Tracked(next.clone());
+    assert!(!registry.is_current_http_dispatch(&worker, &old));
+    assert!(registry.is_current_http_dispatch(&worker, &current));
+    assert!(registry
+        .with_current_http_dispatch(&worker, &old, || panic!("stale write"))
+        .is_none());
+    let other_id = other.register(worker.clone()).unwrap();
+    assert!(!other.is_current_http_dispatch(&worker, &old));
     assert_ne!(
         registry.http_dispatch_instance_id(),
         other.http_dispatch_instance_id()

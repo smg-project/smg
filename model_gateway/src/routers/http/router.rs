@@ -171,6 +171,7 @@ struct StreamRelayMode {
 }
 
 mod binding;
+pub(crate) use binding::CopyDispatch;
 use binding::{bind_placement, regular_at, HttpSelection};
 
 #[derive(Debug)]
@@ -295,14 +296,16 @@ impl binding::Fenced {
     // A refusal can move to a new placement, but isn't a failed worker attempt
     // when the retry executor checks for exhaustion on the last try.
     fn for_attempt(self, moves: bool) -> Response {
-        let mut response = self.response();
+        let mut response = self.into_response();
         if !moves {
             mark_non_retryable(&mut response);
         }
         response
     }
+}
 
-    fn response(self) -> Response {
+impl IntoResponse for binding::Fenced {
+    fn into_response(self) -> Response {
         error::service_unavailable(
             "worker_draining",
             "Selected worker registration is no longer accepting requests",
@@ -320,6 +323,8 @@ struct TypedAttempt<'a, T> {
     is_stream: bool,
     ledger: &'a AttemptLedger,
     tried: &'a parking_lot::Mutex<Vec<String>>,
+    // A fence excludes a candidate without consuming the request's one shadow decision.
+    shadow_claimed: OnceLock<()>,
     usage_target: Option<&'a TenantUsageTarget>,
     body_tokens: Option<BodyTokens>,
     samples: u32,
@@ -473,32 +478,54 @@ impl Router {
         &self,
         scope: Option<&InferencePoolScope>,
     ) -> Result<HttpSelection<Arc<dyn Worker>>, Response> {
-        self.first_worker_except(scope, None)
+        self.first_eligible_worker(scope, |_| true)
+            .unwrap_or_else(|| {
+                Err(match scope {
+                    Some(pool) => pool_unavailable(format!(
+                        "No healthy workers available in InferencePool {pool}"
+                    )),
+                    None => error::service_unavailable("no_workers", "No workers are available"),
+                })
+            })
     }
 
-    fn first_worker_except(
+    async fn reselect_get_worker(
         &self,
         scope: Option<&InferencePoolScope>,
-        previous: Option<&Arc<dyn Worker>>,
+        selected: &HttpSelection<Arc<dyn Worker>>,
+        fenced: binding::Fenced,
     ) -> Result<HttpSelection<Arc<dyn Worker>>, Response> {
+        let previous = selected.target();
+        // Only self-hosted workers can be fenced. Keep their caller's headers
+        // on self-hosted workers, including after a replacement is published.
+        let compatible = |worker: &Arc<dyn Worker>| {
+            !Arc::ptr_eq(previous, worker) && !RoutingPool::External.matches(worker.as_ref())
+        };
+        selected
+            .after_fence(&self.worker_registry, UNKNOWN_MODEL_ID, previous, || {
+                self.first_eligible_worker(scope, compatible)
+            })
+            .await
+            .unwrap_or_else(|| Err(fenced.into_response()))
+    }
+
+    fn first_eligible_worker(
+        &self,
+        scope: Option<&InferencePoolScope>,
+        accepts: impl Fn(&Arc<dyn Worker>) -> bool,
+    ) -> Option<Result<HttpSelection<Arc<dyn Worker>>, Response>> {
         let fleet = self.worker_registry.global_generation();
         let position = fleet
             .pool(RoutingPool::HttpRegular)
             .iter()
             .position(|worker| {
-                previous.is_none_or(|old| !Arc::ptr_eq(old, worker))
+                accepts(worker)
                     && worker.is_healthy()
                     && scope.is_none_or(|pool| pool.accepts(worker.as_ref()))
-            })
-            .ok_or_else(|| match scope {
-                Some(pool) => pool_unavailable(format!(
-                    "No healthy workers available in InferencePool {pool}"
-                )),
-                None => error::service_unavailable("no_workers", "No workers are available"),
             })?;
-        regular_at(&fleet, position).map_err(|err| {
+        Some(regular_at(&fleet, position).map_err(|err| {
             missing_dispatch_response("Router::proxy_get_request", UNKNOWN_MODEL_ID, err)
-        })
+        }))
     }
 
     async fn proxy_get_request(&self, req: Request<Body>, endpoint: &str) -> Response {
@@ -815,6 +842,7 @@ impl Router {
                 is_stream,
                 ledger: &ledger,
                 tried: &tried,
+                shadow_claimed: OnceLock::new(),
                 usage_target: usage_target.as_ref(),
                 body_tokens,
                 samples,
@@ -1479,7 +1507,7 @@ impl Router {
             attempt.scope,
         );
         let body = match (self.policy_registry.copies.get(), &post) {
-            (Some(copies), Ok(_)) => {
+            (Some(copies), Ok(_)) if attempt.shadow_claimed.set(()).is_ok() => {
                 let shared = Bytes::from(body);
                 self.copy_attempt(
                     copies,
@@ -1519,8 +1547,13 @@ impl Router {
         let policies = &self.policy_registry;
         Self::with_attempt_inputs(attempt, &Reask::Fresh, |inputs, request| {
             let stated = placement::Stated::of_limit(request.max_output_tokens());
-            let live = policies.engine().filter(|_| inputs.tried.is_empty());
-            let binding = live.and_then(|live| {
+            // The engine treats any tried URL as a retry. At the first send
+            // those URLs are fenced picks, not previous dispatches.
+            let inputs = PlacementInputs {
+                tried: &[],
+                ..inputs
+            };
+            let binding = policies.engine().and_then(|live| {
                 let ask = |request: &PlaceRequest<'_>, _: &ModelWorkerSnapshot| {
                     live.copied_under(request)
                 };
@@ -1746,10 +1779,9 @@ impl Router {
             }
         };
 
-        let mut fenced = None;
         while let Some(result) = stream.next().await {
             match result {
-                Ok(head) => {
+                Ok(Some(head)) => {
                     let status = head.status();
                     let answer = match head.buffer_simple(self.max_payload_size, None).await {
                         Ok(answer) => answer,
@@ -1769,15 +1801,13 @@ impl Router {
                     };
                     keep(rank, answer);
                 }
-                Err(transport::BranchError::Failed(response)) => keep(Rank::Failure, response),
-                Err(transport::BranchError::Fenced(refusal)) => fenced = Some(refusal),
+                Ok(None) => {}
+                Err(response) => keep(Rank::Failure, response),
             }
         }
 
-        fallback.map_or_else(
-            || fenced.expect("nonempty fan-out with no answer").response(),
-            |(_, response)| response,
-        )
+        // The target list was nonempty. Only a fully fenced fan-out has no answer.
+        fallback.map_or_else(|| binding::Fenced.into_response(), |(_, response)| response)
     }
 
     async fn route_multipart_transcription(
@@ -2369,7 +2399,7 @@ impl Router {
             let upstream_sse = response_headers
                 .get(CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok())
-                .map_or(status.is_success(), names_event_stream);
+                .map_or_else(|| status.is_success(), names_event_stream);
             let rechunker = chat_wire.filter(|_| upstream_sse).and_then(Wire::rechunker);
             let end = placement::RequestEnd::of(&load_guard);
             let callers = self.policy_registry.callers();
@@ -3165,10 +3195,7 @@ fn worker_error(status: StatusCode) {
 }
 
 const STREAM_RELAY_BUFFER: usize = 32;
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the answer, its accounting and the request's end are passed separately"
-)]
+
 fn relay_transcription_stream(
     reply: Response<impl Stream<Item = Result<Bytes, reqwest::Error>> + Send + Unpin + 'static>,
     worker: &Arc<dyn Worker>,
@@ -3294,7 +3321,6 @@ async fn buffer_transcription_response(
 }
 
 mod transport;
-pub(crate) use transport::CopyDispatch;
 
 /// A stale pooled connection can fail before the response head. The worker may already
 /// have processed the request; this classification alone does not authorize replay.
@@ -5949,6 +5975,7 @@ mod tests {
             is_stream: false,
             ledger: &ledger,
             tried: &tried,
+            shadow_claimed: OnceLock::new(),
             usage_target: None,
             body_tokens: None,
             samples: 1,

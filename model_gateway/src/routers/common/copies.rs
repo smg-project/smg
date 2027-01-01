@@ -307,10 +307,8 @@ impl RequestCopy {
             };
             Ok::<_, reqwest::Error>(Some((status, end)))
         };
-        // Other labels stand on another worker object under the same URL.
         let replaced = async {
-            let now = || copies.workers.get_by_url(worker.url());
-            while now().is_some_and(|now| Arc::ptr_eq(&now, worker)) {
+            while dispatch.is_current(&copies.workers) {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         };
@@ -326,9 +324,9 @@ impl RequestCopy {
         };
         let status = answered.as_ref().map_or_else(|&s| s, |&(s, _)| s);
         // The worker registered anew at its URL may share the breaker: it takes no copy's outcome.
-        let record = || worker.record_outcome(status.as_u16());
-        let current = copies.workers.with_current_worker(worker, record);
-        current.ok_or("worker_changed")?;
+        dispatch
+            .record_outcome(&copies.workers, status.as_u16())
+            .ok_or("worker_changed")?;
         placed.ended(status.as_u16(), || answered.is_ok());
         pair.state.lock().shadow = Some(answered.as_ref().map_or(("error", None), |&(_, e)| e));
         answered.map(drop).map_err(|_| "send_failed")

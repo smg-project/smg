@@ -14,7 +14,7 @@ use axum::{
         header::{CONTENT_LENGTH, CONTENT_TYPE},
         HeaderMap, HeaderValue, StatusCode,
     },
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use bytes::Bytes;
 use futures_util::{Stream, TryStreamExt};
@@ -34,8 +34,8 @@ use tracing::error;
 use super::{
     binding::Fenced, buffer_transcription_response, convert_reqwest_error, header_utils,
     mark_non_retryable, placement, relay_transcription_stream, retry_after_error,
-    send_with_stale_conn_retry, untraced, worker_reply, CancelTarget, CountAtSend, GuardedStream,
-    HttpSelection, InferencePoolScope, Outbound, RelaySource, Router, SimpleRequest,
+    send_with_stale_conn_retry, untraced, worker_reply, CancelTarget, CopyDispatch, CountAtSend,
+    GuardedStream, HttpSelection, InferencePoolScope, Outbound, RelaySource, Router, SimpleRequest,
     StreamProgress, StreamRelayMode, TranscriptionAttempt, DATA_PARALLEL_RANK_HEADER,
     ROUTED_DP_RANK_OVERRIDE_HEADER,
 };
@@ -62,24 +62,13 @@ impl HttpSelection<Arc<dyn Worker>> {
         let (selection, handoff) = match self.reserve() {
             Ok(handoff) => (self, handoff),
             Err(fenced) => {
-                if !self
-                    .can_reselect(
-                        &router.worker_registry,
-                        super::UNKNOWN_MODEL_ID,
-                        scope,
-                        self.target(),
-                    )
-                    .await
-                {
-                    return fenced.response();
-                }
-                next = match router.first_worker_except(scope, Some(self.target())) {
+                next = match router.reselect_get_worker(scope, self, fenced).await {
                     Ok(selection) => selection,
                     Err(response) => return response,
                 };
                 match next.reserve() {
                     Ok(handoff) => (&next, handoff),
-                    Err(fenced) => return fenced.response(),
+                    Err(fenced) => return fenced.into_response(),
                 }
             }
         };
@@ -113,19 +102,15 @@ impl HttpSelection<Arc<dyn Worker>> {
     }
 }
 
-pub(super) enum BranchError {
-    Fenced(Fenced),
-    Failed(Response),
-}
-
 impl CancelTarget {
+    /// `Ok(None)` skips a fenced target without preparing or sending a request.
     pub(super) async fn send_simple(
         &self,
         router: &Router,
         request: &SimpleRequest<'_>,
         scope: Option<&InferencePoolScope>,
         endpoint: &str,
-    ) -> Result<RegularUpstream, BranchError> {
+    ) -> Result<Option<RegularUpstream>, Response> {
         let worker = self.worker().as_ref();
         let prepare = || {
             let outbound = router.outbound_for(worker, &request.route, scope)?;
@@ -133,28 +118,26 @@ impl CancelTarget {
         };
         let result = match self {
             Self::Regular(selection) => {
-                let handoff = selection.reserve().map_err(BranchError::Fenced)?;
-                let builder = prepare().map_err(BranchError::Failed)?;
-                execute_bodyless(selection, handoff, builder).await
+                let Ok(handoff) = selection.reserve() else {
+                    return Ok(None);
+                };
+                execute_bodyless(selection, handoff, prepare()?).await
             }
-            Self::Decode(_) => {
-                let builder = prepare().map_err(BranchError::Failed)?;
-                send_with_stale_conn_retry(builder)
-                    .await
-                    .map(|response| RegularUpstream {
-                        response,
-                        drain: None,
-                    })
-            }
+            Self::Decode(_) => send_with_stale_conn_retry(prepare()?)
+                .await
+                .map(|response| RegularUpstream {
+                    response,
+                    drain: None,
+                }),
         };
-        result.map_err(|e| {
+        result.map(Some).map_err(|e| {
             error!(
                 worker = Endpoint::redacted_str(worker.url()),
                 endpoint,
                 "Failed to send request: {}",
                 cause(&e)
             );
-            BranchError::Failed(convert_reqwest_error(e))
+            convert_reqwest_error(e)
         })
     }
 }
@@ -169,24 +152,7 @@ async fn execute_bodyless(
     execute_retryable(first, || reserve_head(replay?, selection)).await
 }
 
-/// Shadow sends are best-effort, but must use the selection's registration
-/// and keep its upload and response alive just like a live HTTP request.
-pub(crate) struct CopyDispatch(HttpSelection<placement::Placed>);
-
 impl CopyDispatch {
-    pub(crate) fn bind(
-        snapshot: &super::ModelWorkerSnapshot,
-        placed: placement::Placed,
-    ) -> Result<Self, &'static str> {
-        super::bind_placement(snapshot, placed)
-            .map(Self)
-            .map_err(|_| "worker_changed")
-    }
-
-    pub(crate) fn placed(&self) -> &placement::Placed {
-        self.0.target()
-    }
-
     pub(crate) fn prepare(
         &self,
         builder: RequestBuilder,
@@ -662,7 +628,7 @@ async fn execute_retryable(
     };
     drop(error);
     execute_reserved(retry, || {
-        Metrics::record_upstream_send_retry(metrics_labels::ROUTER_HTTP)
+        Metrics::record_upstream_send_retry(metrics_labels::ROUTER_HTTP);
     })
     .await
 }

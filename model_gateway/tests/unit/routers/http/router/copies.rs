@@ -600,11 +600,10 @@ fn a_copy_is_cut_when_the_client_leaves() {
 }
 
 #[test]
-fn a_shadow_stream_holds_only_its_original_registration_until_cancelled() {
+fn a_shadow_stream_ends_when_its_handle_rejoins_without_cutting_the_live_stream() {
     use smg_worker::{
         http_dispatch::HttpDrainState::{Drained, Stopped},
         test_support::tracked_http_gate,
-        worker::WorkerStatus,
     };
 
     page_of(async {
@@ -618,21 +617,19 @@ fn a_shadow_stream_holds_only_its_original_registration_until_cancelled() {
         body.frame().await.unwrap().unwrap();
         until("the shadow send reaches its worker", || trial.seen() == 1).await;
 
-        // The shadow's URL and pointer checks still pass after a same-handle rejoin.
-        registry.remove_by_url(&trial.url).unwrap();
-        trial_worker.set_status(WorkerStatus::Ready);
-        registry.register(Arc::clone(&trial_worker)).unwrap();
+        worker_drain::rejoin(registry, &trial.url);
         let fresh = registry.get_routing_snapshot("m");
         let successor = tracked_http_gate(fresh.routing(), &trial_worker);
         assert_eq!(gate.state(), Stopped);
         assert!(Arc::clone(successor).try_reserve().is_some());
 
-        drop(body);
-        until("the shadow response has been dropped", || {
-            gate.state() == Drained
+        until("the old registration's shadow is cut", || {
+            gate.state() == Drained && trial.closed.load(Ordering::SeqCst) == 1
         })
         .await;
+        assert_eq!(live.closed.load(Ordering::SeqCst), 0);
         assert_eq!(trial.seen(), 1);
+        drop(body);
     });
 }
 
@@ -1683,6 +1680,56 @@ fn a_body_counts_as_held_until_its_connection_lets_go_of_it() {
 }
 
 #[test]
+fn a_fenced_pick_leaves_the_first_real_send_eligible_for_one_copy() {
+    use crate::routers::common::test_support::fast_retry_config;
+
+    for tries in [1, 2] {
+        let page = page_of(async {
+            let stale = stub(Does::Answers).await;
+            let live = stub(Does::Answers).await;
+            let trial = stub(Does::Answers).await;
+            let mut router = two_sets(&stale, &trial.url);
+            router.retry_config = fast_retry_config(tries);
+            let mut req = Request::new(Body::empty());
+            req.extensions_mut().insert(tenant());
+            let picked = router
+                .select_worker_for_model(
+                    placement::OwnPlacer(router.policy_registry.engine()),
+                    None,
+                    "m",
+                    PlacementInputs::default(),
+                    None,
+                    placement::Stated::nothing,
+                )
+                .unwrap();
+            assert_eq!(picked.target().worker().url(), stale.url);
+            HandedBack::carry(&mut req, "m", HandedBackOutcome::Placed(picked), None);
+            worker_drain::rejoin(&router.worker_registry, &stale.url);
+            router
+                .worker_registry
+                .register(Arc::new(worker(&live.url, "live")))
+                .unwrap();
+
+            let caller = req.extensions().get::<TenantRequestMeta>().unwrap();
+            let answer = chat_of(&router, req.headers(), caller).await;
+            assert_eq!(answer.status(), StatusCode::OK);
+            let body = answer.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(body, whole());
+            until("the shadow has ended", || {
+                free(copies_of(&router)).0 == 1024
+            })
+            .await;
+            assert_eq!(
+                (stale.seen(), live.seen(), trial.seen()),
+                (0, 1, 1),
+                "tries={tries}"
+            );
+        });
+        assert!(dropped(&page).is_empty(), "{page}");
+    }
+}
+
+#[test]
 fn a_retry_sends_no_second_copy() {
     let page = page_of(async {
         let refuses = stub(Does::Refuses).await;
@@ -1805,25 +1852,31 @@ fn one_failure_opens() -> CircuitBreakerConfig {
 }
 
 #[test]
-fn an_answer_after_its_worker_turned_live_moves_no_breaker() {
-    let page = page_of(async {
-        let (live, trial) = (stub(Does::Answers).await, stub(Does::FailsLate).await);
-        let made = |lane| built(&trial.url, lane).circuit_breaker_config(one_failure_opens());
-        let workers = vec![worker(&live.url, "live"), made("trial").build()];
-        let router = router_under(&document(), workers);
-        let live_answer = chat(&router, &HeaderMap::new()).await;
-        assert_eq!(live_answer.status(), StatusCode::OK);
-        until("the copy is sent", || trial.seen() == 1).await;
-        // Replace before releasing the trial's 500, ahead of the registry watch's next tick.
-        let workers = &router.worker_registry;
-        workers.register_or_replace(Arc::new(made("live").build()));
-        trial.gate.notify_one();
-        until("the copy has ended", || free(copies_of(&router)).0 == 1024).await;
-        drop(live_answer);
-        let now = workers.get_by_url(&trial.url).expect("the worker");
-        assert!(now.is_available(), "the copy's failure is no live worker's");
-    });
-    assert_eq!(dropped(&page), [dropped_as("worker_changed", 1)]);
+fn a_late_shadow_failure_does_not_charge_a_successor_registration() {
+    for reuse_handle in [false, true] {
+        let page = page_of(async {
+            let (live, trial) = (stub(Does::Answers).await, stub(Does::FailsLate).await);
+            let made = |lane| built(&trial.url, lane).circuit_breaker_config(one_failure_opens());
+            let workers = vec![worker(&live.url, "live"), made("trial").build()];
+            let router = router_under(&document(), workers);
+            let live_answer = chat(&router, &HeaderMap::new()).await;
+            assert_eq!(live_answer.status(), StatusCode::OK);
+            until("the copy is sent", || trial.seen() == 1).await;
+            // Replace before releasing the trial's 500, ahead of the registry watch's next tick.
+            let workers = &router.worker_registry;
+            if reuse_handle {
+                worker_drain::rejoin(workers, &trial.url);
+            } else {
+                workers.register_or_replace(Arc::new(made("live").build()));
+            }
+            trial.gate.notify_one();
+            until("the copy has ended", || free(copies_of(&router)).0 == 1024).await;
+            drop(live_answer);
+            let now = workers.get_by_url(&trial.url).expect("the worker");
+            assert!(now.is_available(), "the copy's failure is no live worker's");
+        });
+        assert_eq!(dropped(&page), [dropped_as("worker_changed", 1)]);
+    }
 }
 
 #[test]

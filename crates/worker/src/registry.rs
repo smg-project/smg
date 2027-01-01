@@ -1431,12 +1431,29 @@ impl<G: Generation> WorkerRegistry<G> {
     /// whereas any registry rebuild (`PATCH /workers`, relabel, or mesh re-import) installs a new
     /// `Arc` and counts as a replacement.
     pub fn is_current_handle(&self, worker: &Arc<dyn Worker>) -> bool {
+        self.is_matching_worker(worker, |_| true)
+    }
+
+    fn is_matching_worker(
+        &self,
+        worker: &Arc<dyn Worker>,
+        matches: impl FnOnce(&Dispatch) -> bool,
+    ) -> bool {
         let Some(worker_id) = self.url_to_id.get(worker.url()).map(|id| id.clone()) else {
             return false;
         };
-        self.workers
-            .get(&worker_id)
-            .is_some_and(|current| Arc::ptr_eq(&current.worker, worker))
+        self.matches_entry(&worker_id, worker, matches)
+    }
+
+    fn matches_entry(
+        &self,
+        id: &WorkerId,
+        worker: &Arc<dyn Worker>,
+        matches: impl FnOnce(&Dispatch) -> bool,
+    ) -> bool {
+        self.workers.get(id).is_some_and(|current| {
+            Arc::ptr_eq(&current.worker, worker) && matches(&current.dispatch)
+        })
     }
 
     /// Lower the overload flag on every registered worker, returning how many were lowered.
@@ -2548,15 +2565,20 @@ impl<G: Generation> WorkerRegistry<G> {
         worker: &Arc<dyn Worker>,
         f: impl FnOnce() -> R,
     ) -> Option<R> {
+        self.with_matching_worker(worker, |_| true, f)
+    }
+
+    fn with_matching_worker<R>(
+        &self,
+        worker: &Arc<dyn Worker>,
+        matches: impl FnOnce(&Dispatch) -> bool,
+        f: impl FnOnce() -> R,
+    ) -> Option<R> {
         let worker_id = self.url_to_id.get(worker.url()).map(|id| id.clone())?;
         let mut drain = DrainPromotionsGuard::new(self);
         let lock = self.mutation_lock_for(&worker_id);
         let _guard = lock.lock();
-        let current = self
-            .workers
-            .get(&worker_id)
-            .is_some_and(|standing| Arc::ptr_eq(&standing.worker, worker));
-        if !current {
+        if !self.matches_entry(&worker_id, worker, matches) {
             drain.disarm();
             drop(_guard);
             drop(lock);

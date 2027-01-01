@@ -109,6 +109,36 @@ async fn proxy_uses_the_captured_registration() {
 }
 
 #[tokio::test]
+async fn a_provider_can_receive_an_initial_get_but_not_a_fenced_workers_fallback() {
+    timeout(LIMIT, async {
+        let original = Peer::listen("m").await;
+        let mut provider = Peer::listen("m").await;
+        let router = streaming_router(PolicyConfig::RoundRobin, 1024, vec![original.worker()]);
+        let selected = router.select_first_worker(None).unwrap();
+        router.worker_registry.register(Arc::new(
+            provider.builder().runtime_type(RuntimeType::External).build(),
+        )).unwrap();
+        status_of(&router, &original, WorkerStatus::Draining);
+
+        let headers = vec![("authorization".to_owned(), "Bearer local".to_owned())];
+        tokio::select! {
+            _ = provider.requests.recv() => panic!("a local GET went to the provider"),
+            answer = selected.proxy_get(&router, "get_server_info", None, headers) => assert_refused(answer).await,
+        }
+        router.worker_registry.remove_by_url(&original.url).unwrap();
+        let request = Request::builder()
+            .header("authorization", "Bearer provider")
+            .body(Body::empty()).unwrap();
+        let mut send = std::pin::pin!(router.get_server_info(request));
+        let (headers, out) = bodyless_head(&mut provider, &mut send, Method::GET, INFO).await;
+        assert_eq!(headers["authorization"], "Bearer provider");
+        reply(out, StatusCode::OK, b"info");
+        assert_eq!(send.await.status(), StatusCode::OK);
+        assert_eq!(provider.arrivals.load(Ordering::SeqCst), 1);
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn proxy_reselects_after_pause_or_unpublished_replacement() {
     use futures_util::FutureExt;
 
@@ -116,11 +146,16 @@ async fn proxy_reselects_after_pause_or_unpublished_replacement() {
         timeout(LIMIT, async {
             let mut original = Peer::listen("m").await;
             let mut alternate = Peer::listen("m").await;
+            let mut provider = Peer::listen("m").await;
             let router = streaming_router(PolicyConfig::RoundRobin, 1024, vec![original.worker()]);
             let registry = &router.worker_registry;
             let selected = router.select_first_worker(None).unwrap();
+            registry.register(Arc::new(
+                provider.builder().runtime_type(RuntimeType::External).build(),
+            )).unwrap();
+            let headers = vec![("authorization".to_owned(), "Bearer local".to_owned())];
             let mut send =
-                std::pin::pin!(selected.proxy_get(&router, "get_server_info", None, vec![]));
+                std::pin::pin!(selected.proxy_get(&router, "get_server_info", None, headers));
             let winner = if replace {
                 let id = registry.get_id_by_url(&original.url).unwrap();
                 registry.batch_membership_atomic(2, || {
@@ -135,7 +170,11 @@ async fn proxy_reselects_after_pause_or_unpublished_replacement() {
                 &mut alternate
             };
             let gate = winner.gate(&router);
-            let (_, out) = bodyless_head(winner, &mut send, Method::GET, INFO).await;
+            let (headers, out) = tokio::select! {
+                _ = provider.requests.recv() => panic!("provider selected instead of a local fallback"),
+                head = bodyless_head(winner, &mut send, Method::GET, INFO) => head,
+            };
+            assert_eq!(headers["authorization"], "Bearer local");
             registry.remove_by_url(&winner.url).unwrap();
             assert_eq!(gate.state(), Stopped);
             reply(out, StatusCode::OK, b"fresh");

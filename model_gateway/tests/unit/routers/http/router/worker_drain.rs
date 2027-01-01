@@ -109,7 +109,7 @@ async fn assert_no_stale_dispatch(stream_request: bool) {
     let send = || async {
         let admitted = match selection.admit() {
             Ok(admitted) => admitted,
-            Err(fenced) => return fenced.response(),
+            Err(fenced) => return fenced.into_response(),
         };
         let mut guard = Some(WorkerLoadGuard::with_key(Arc::clone(selected), None));
         let start = (&mut guard, CountAtSend::default());
@@ -240,7 +240,7 @@ fn assert_terminal_fence(response: &Response, rows: &[String], endpoint: &str, r
 
 // Removal alone demotes the worker and can fail the engine's final eligibility check.
 // Rejoin the same object: the pick stays eligible but its captured registration is fenced.
-fn rejoin(registry: &WorkerRegistry, url: &str) {
+pub(super) fn rejoin(registry: &WorkerRegistry, url: &str) {
     let worker = registry.remove_by_url(url).unwrap();
     worker.set_status(WorkerStatus::Ready);
     registry.register(worker).unwrap();

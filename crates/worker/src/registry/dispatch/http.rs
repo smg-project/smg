@@ -26,6 +26,29 @@ impl<G: Generation> WorkerRegistry<G> {
         self.registration_instance_id
     }
 
+    /// Whether the selected worker handle and its dispatch binding are still current.
+    /// Tracked workers keep their gate across in-place refreshes but get a new one
+    /// when the same handle is removed and re-registered. Exempt workers match by
+    /// handle alone.
+    pub fn is_current_http_dispatch(
+        &self,
+        worker: &Arc<dyn Worker>,
+        binding: &HttpDispatch,
+    ) -> bool {
+        self.is_matching_worker(worker, |current| binding.matches(current))
+    }
+
+    /// Like [`Self::with_current_worker`], but require the selected binding too.
+    /// The same mutation lock covers the identity check and the conditional write.
+    pub fn with_current_http_dispatch<R>(
+        &self,
+        worker: &Arc<dyn Worker>,
+        binding: &HttpDispatch,
+        f: impl FnOnce() -> R,
+    ) -> Option<R> {
+        self.with_matching_worker(worker, |current| binding.matches(current), f)
+    }
+
     /// Whether a strict removal has permanently fenced this live registration.
     /// This early admin check is repeated by the metadata writer under the ID lock.
     pub fn http_registration_fenced(&self, id: &WorkerId) -> bool {
@@ -103,6 +126,16 @@ pub enum HttpDispatch {
     Tracked(Arc<HttpDispatchGate>),
     /// An external provider in the regular HTTP pool is not tracked.
     Exempt,
+}
+
+impl HttpDispatch {
+    fn matches(&self, current: &Dispatch) -> bool {
+        match (self, current) {
+            (Self::Tracked(selected), Dispatch::Http(live)) => Arc::ptr_eq(selected, live),
+            (Self::Exempt, Dispatch::Untracked) => true,
+            _ => false,
+        }
+    }
 }
 
 /// A missing binding does not authorize a send.
