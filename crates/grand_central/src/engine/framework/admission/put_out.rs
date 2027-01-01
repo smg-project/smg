@@ -796,6 +796,8 @@ impl Restated {
     }
 }
 
+type Seen = [Option<(Weak<Since>, u32)>; 2];
+
 impl LoadLimits {
     fn reopens(
         &self,
@@ -804,7 +806,7 @@ impl LoadLimits {
         listed: &Listed,
         off: (i64, i64, i64),
         (pool, asked, lacks): (usize, Option<Part>, bool),
-    ) -> bool {
+    ) -> Option<u32> {
         let turn = load.restating.load(SeqCst);
         #[cfg(test)]
         super::tests::look::run_the_reopen_step();
@@ -815,7 +817,7 @@ impl LoadLimits {
             over & self.queue_rules
         };
         if word & super::UNCOUNTED != 0 || lacks && has_room(word, level) || turn & 1 != 0 {
-            return false;
+            return None;
         }
         // Read `sent_on` and `live_guards` after `turn` so a guard release that
         // already lowered `worker.load()` before this restate is reflected here.
@@ -843,7 +845,7 @@ impl LoadLimits {
             let live = load.in_flight();
             if live == i64::MAX {
                 let _ = self.closed_by_panic(load, pool);
-                return false;
+                return None;
             }
             live
         } else {
@@ -945,7 +947,7 @@ impl LoadLimits {
             && (pool != 0
                 || (listed.sent_on(pool) == dispatched
                     && i64::from(listed.live_guards()) == live_guards));
-        frees && unchanged
+        (frees && unchanged).then_some(turn)
     }
 
     pub(crate) fn reads_in_flight(&self) -> bool {
@@ -1019,19 +1021,23 @@ impl LoadLimits {
         level: usize,
         arrival: Option<(Part, u8)>,
         evict: bool,
-    ) -> bool {
-        (0..2).all(|pool| {
+    ) -> Option<Seen> {
+        let mut seen: Seen = [None, None];
+        for (pool, slot) in seen.iter_mut().enumerate() {
             let lacks = lacking & (1 << pool) != 0;
             if !lacks && untaken & (1 << pool) == 0 {
-                return true;
+                continue;
             }
             let ([requests, tokens, left], on) = self.frees_on(listed, pool);
             let books = |&(_, pools): &(Part, u8)| pools & (1 << pool) != 0;
             let asked = (pool, arrival.filter(books).map(|(part, _)| part), lacks);
             let part = (requests, tokens, left);
             let off = if evict { part } else { (0, 0, 0) };
-            requests != 0 && on.is_some_and(|on| self.reopens(&on.load, level, listed, off, asked))
-        })
+            let on = on.filter(|_| requests != 0)?;
+            let turn = self.reopens(&on.load, level, listed, off, asked)?;
+            *slot = Some((Arc::downgrade(&on), turn));
+        }
+        Some(seen)
     }
 
     pub(crate) fn sought(&self, band: i32) -> (bool, bool) {
@@ -1088,9 +1094,15 @@ impl LoadLimits {
         let first = untaken();
         let free = RefCell::new(None);
         let serves = |listed: &Arc<Listed>| {
-            let ok = self.gives(listed, (lacking, first), level, arrival, true);
+            let ok = self
+                .gives(listed, (lacking, first), level, arrival, true)
+                .is_some();
             let need_free = ok && free.borrow().is_none();
-            if need_free && self.gives(listed, (lacking, first), level, arrival, false) {
+            if need_free
+                && self
+                    .gives(listed, (lacking, first), level, arrival, false)
+                    .is_some()
+            {
                 *free.borrow_mut() = Some(Arc::clone(listed));
             }
             ok
@@ -1121,23 +1133,44 @@ impl LoadLimits {
             }
             let (pools, hit) = ((lacking | now_untaken) & (FIRST | DECODES), free.take());
             let probe = |l: &Listed, ev| self.gives(l, (lacking, now_untaken), level, arrival, ev);
-            let free_on = match hit.as_deref().filter(|l| probe(l, false)) {
-                Some(l) => Some(l),
-                None if !probe(listed, true) => return false,
-                None => probe(listed, false).then_some(listed),
-            };
-            if let Some(l) = free_on {
+            let reopen = |l: &Listed| {
                 reopened.set(l.on_workers(pools, |s| s.set_preempt_reopen(level) && s.rejudged()));
-                return false;
+                false
+            };
+            if let Some(l) = hit.as_deref().filter(|l| probe(l, false).is_some()) {
+                return reopen(l);
             }
-            // The last look can close a pool by panic or see a worker retire, as the scan can.
+            let guard_state = (listed.sent_on(0), listed.live_guards());
+            let Some(seen) = probe(listed, true) else {
+                return false;
+            };
+            if probe(listed, false).is_some() {
+                return reopen(listed);
+            }
+            // The last look can close a pool by panic, drop a worker, or overlap a restate.
             let (last, unbook) = self.lacking_checked(level);
             unbook.then(|| deferred.set(true));
-            let stale = |s: &Since| {
-                s.load.load_panicked.load(SeqCst)
-                    || s.load.over.load(SeqCst) & (super::NOT_READY | super::RETIRED) != 0
-            };
-            if unbook || last != lacking || listed.on_workers(pools, stale) {
+            let valid = seen.iter().enumerate().all(|(pool, slot)| {
+                let Some((w, turn)) = slot else {
+                    return true;
+                };
+                if pool == 0 && (listed.sent_on(0), listed.live_guards()) != guard_state {
+                    return false;
+                }
+                let ([requests, ..], on) = self.frees_on(listed, pool);
+                let Some(s) =
+                    on.filter(|s| requests != 0 && std::ptr::eq(Arc::as_ptr(s), w.as_ptr()))
+                else {
+                    return false;
+                };
+                let over = s.load.over.load(SeqCst);
+                let lacks = lacking & (1 << pool) != 0;
+                s.load.restating.load(SeqCst) == *turn
+                    && !s.load.load_panicked.load(SeqCst)
+                    && over & (super::NOT_READY | super::RETIRED) == 0
+                    && !(lacks && has_room(over & self.queue_rules, level))
+            });
+            if unbook || last != lacking || !valid {
                 return false;
             }
             armed_pools.set(pools);

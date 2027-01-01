@@ -4449,6 +4449,95 @@ fn reopens_rejects_worker_retired_between_over_and_load_reads() {
 }
 
 #[test]
+fn reopens_rejects_worker_removed_without_extra_strong_ref_during_final_probe() {
+    use super::super::put_out::{Carried, PutOut};
+
+    let mut admitted = Admitted::new(1);
+    admitted.admit(
+        "batch",
+        (-100, -1),
+        vec![live(0, 2.0)],
+        Hold {
+            entries: pd_preempt_entries(),
+            ..COUNT_ONLY
+        },
+        [0],
+    );
+    let admitted = Arc::new(admitted);
+    let limits = admitted.load_limits(0, MODEL).expect("admission on");
+    let clock = Arc::new(DecisionClock::new());
+    let start = Instant::now();
+    let w0 = ready_worker("http://single-removed:8000", MODEL);
+    let id = worker_id(&*w0);
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+    let workers = Arc::new(Mutex::new(Some(list)));
+    let loads = Arc::new(LoadSnapshot::default());
+    admitted.staffed(
+        &limits,
+        0,
+        (workers.lock().as_ref().expect("staffed list"), &[id], None),
+        Some(&loads),
+        &clock,
+        start,
+    );
+    let member_weak = Arc::downgrade(&admitted.member_of(&limits, 0, (id, 0)).expect("member"));
+    let g1 = Placed::from(Arc::clone(&w0)).guard(None);
+    let g2 = Placed::from(Arc::clone(&w0)).guard(None);
+    admitted.swept(&clock, start + Duration::from_secs(1));
+    assert_eq!(limits.lacking_checked(0), (FIRST, false));
+    assert!(member_weak.strong_count() > 0);
+
+    let target = Target {
+        id,
+        ..Target::default()
+    };
+    let listed = admitted
+        .list_placed(
+            &limits,
+            (Part::default(), FIRST, -100),
+            &target,
+            Carried::default(),
+        )
+        .expect("victim listed");
+    listed.guard_added();
+
+    // Remove the worker list and sweep during call 3 (final no-eviction probe) with no extra
+    // strong `Arc<Since>` held so `Weak::upgrade` fails once that probe returns.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = Arc::clone(&calls);
+    let workers_cb = Arc::clone(&workers);
+    let admitted_cb = Arc::clone(&admitted);
+    let clock_cb = Arc::clone(&clock);
+    let _hook = on_worker_load(move |_| {
+        if calls_cb.fetch_add(1, SeqCst) == 3 {
+            workers_cb.lock().take();
+            admitted_cb.swept(&clock_cb, start + Duration::from_secs(2));
+        }
+    });
+    let outcome = limits.put_out_checked((-10, false), None, true);
+
+    assert_eq!(
+        calls.load(SeqCst),
+        4,
+        "put_out_checked must run both serves looks and both holds looks"
+    );
+    assert_eq!(
+        member_weak.strong_count(),
+        0,
+        "worker membership must have no remaining strong reference after sweep"
+    );
+    assert!(
+        matches!(outcome, PutOut::None),
+        "disappeared worker membership must not evict: {outcome:?}"
+    );
+    assert!(
+        limits.put_out_list().expect("list").commit(&listed),
+        "victim must stay listed when worker disappears during final probe"
+    );
+    drop((_hook, listed, g1, g2));
+}
+
+#[test]
 fn takes_closes_finite_in_flight_rule_when_report_only_rule_is_uncounted() {
     use super::super::{uncounted_bit, DeferredPayloads, LoadDefer};
     use crate::stages::cost_terms::LoadField;

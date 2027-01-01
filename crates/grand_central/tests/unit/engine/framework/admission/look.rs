@@ -549,6 +549,88 @@ fn a_concurrent_first_report_filling_a_rule_stops_preemption() {
 }
 
 #[test]
+fn a_concurrent_report_during_final_probe_raising_load_past_ceiling_stops_preemption() {
+    use smg_worker::load::state::{one_rank_load_reqs_only, LoadSnapshot};
+
+    use crate::stages::cost_terms::LoadField;
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(
+        &[
+            (CostTerm::Load(LoadField::Running), 1.0),
+            (CostTerm::SentRequests, 1.0),
+        ],
+        4.0,
+        Some(&tally),
+    );
+    let room: &'static Room = Box::leak(Box::new(room_holding(putting_out(), |_| vec![rule], 1)));
+    let start = Instant::now();
+    let mut initial = one_rank_load_reqs_only(0, 0.0, 0.0);
+    initial.loads[0].num_running_reqs = 3;
+    initial.sampled_at = Some(start);
+    let initial_snapshot =
+        LoadSnapshot::from_loads_for_test(vec![(room.workers[0].url().to_owned(), initial)]);
+    room.staffed(&initial_snapshot, start);
+    let victim = Part {
+        tokens: 1,
+        uncached: 0,
+        output: 0,
+    };
+    let target = Target {
+        id: room.ids[0],
+        ..Target::default()
+    };
+    assert!(room.pick(1, 0, victim), "victim booking fills ceiling 4");
+    assert!(
+        !room.load_limits.open_at(0),
+        "closed at running 3 + booking 1 == ceiling 4"
+    );
+    let listed = room
+        .admitted
+        .list_placed(
+            &room.load_limits,
+            (victim, FIRST, -50),
+            &target,
+            Carried::default(),
+        )
+        .expect("listed");
+    let reported_at = start + Duration::from_secs(1);
+    let mut raised = one_rank_load_reqs_only(0, 0.0, 0.0);
+    raised.loads[0].num_running_reqs = 5;
+    raised.sampled_at = Some(reported_at);
+    let snapshot =
+        LoadSnapshot::from_loads_for_test(vec![(room.workers[0].url().to_owned(), raised)]);
+    let fired = Rc::new(Cell::new(false));
+    let mark = Rc::clone(&fired);
+    at_the_look(move || {
+        at_the_reopen(move || {
+            at_the_reopen(move || {
+                room.admitted.reported(&snapshot, &room.clock, reported_at);
+                mark.set(true);
+            });
+        });
+    });
+    assert_eq!(
+        room.load_limits.put_out(0, None),
+        None,
+        "a concurrent report raising running load from 3 to 5 during final probe must stop preemption"
+    );
+    drop(AT_THE_LOOK.with(RefCell::take));
+    drop(AT_THE_REOPEN.with(RefCell::take));
+    assert!(
+        fired.get(),
+        "the concurrent report must run inside the final holds probe"
+    );
+    assert!(
+        room.load_limits
+            .put_out_list()
+            .expect("list")
+            .commit(&listed),
+        "the victim stayed listed"
+    );
+}
+
+#[test]
 fn hysteresis_reopen_survives_overlapping_restate_without_evicting() {
     use std::{sync::Barrier, thread};
 
