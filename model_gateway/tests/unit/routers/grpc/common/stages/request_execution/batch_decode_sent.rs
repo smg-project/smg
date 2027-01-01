@@ -875,3 +875,104 @@ async fn sequential_pd_batch_cancel_or_early_drop_releases_all_loads_and_sides()
 
     engine.abort();
 }
+
+#[tokio::test]
+async fn deregistered_decode_in_leased_pd_batch_releases_both_sides_without_dispatching() {
+    let (client, engine) = spawn_mock_vllm().await;
+    let clients = ClientSelection::Disaggregated {
+        prefill: client.clone(),
+        decode: client,
+    };
+
+    for n in [1_u32, 2_u32] {
+        let (policies, heard) = leased_pair_policies();
+        let StatedPair {
+            registry,
+            workers,
+            ahead,
+            prefill_worker,
+            decode_worker,
+        } = place_stated_pair(&policies, "NixlConnector", RuntimeType::Vllm, None, false);
+        assert!(registry.remove_by_url(decode_worker.url()).is_some());
+
+        let stage = WorkerSelectionStage::new(
+            Arc::clone(&registry),
+            Arc::clone(&policies),
+            WorkerSelectionMode::PrefillDecode,
+            None,
+        );
+        let routing = routing_snapshot(false);
+        let mut guards = LoadGuards::behind_prefill(&workers, None, 2);
+        let mut moved = None;
+        let mut behind = Some(DecodeBehindPrefill {
+            stage: &stage,
+            model_id: MODEL,
+            routing: &routing,
+            headers: None,
+            wire: wire_constraint(RuntimeType::Vllm),
+            tried: &[],
+            guards: &mut guards,
+            moved: &mut moved,
+        });
+        let req = |id: &str| {
+            ProtoGenerateRequest::Vllm(Box::new(GenerateRequest {
+                request_id: id.to_owned(),
+                stream: false,
+                input: Some(Input::Tokenized(TokenizedInput {
+                    original_text: "hi".to_owned(),
+                    input_ids: vec![1, 2],
+                })),
+                sampling_params: Some(SamplingParams {
+                    max_tokens: Some(4),
+                    n,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+        };
+
+        let Err(refused) = execute_batch_dispatch(
+            ExecutionPlanKind::PrefillDecode,
+            vec![req("d-0"), req("d-1")],
+            &clients,
+            &workers,
+            MODEL,
+            Some(ahead),
+            &AttemptLedger::default(),
+            Instant::now(),
+            &CacheSessionHeaders::new(None),
+            &mut behind,
+            false,
+            &registry,
+        )
+        .await
+        else {
+            panic!("n={n}: expected deregistered decode refusal");
+        };
+        assert_eq!(
+            error_code(&refused).as_deref(),
+            Some("decode_worker_failed_to_start"),
+            "n={n}"
+        );
+        assert!(
+            behind.is_some(),
+            "n={n}: deregistered decode must not consume behind or announce batch decode sent"
+        );
+        drop((guards, workers));
+        assert_eq!(prefill_worker.load(), 0, "n={n}");
+        assert_eq!(decode_worker.load(), 0, "n={n}");
+        assert_eq!(
+            heard_of(&heard),
+            [
+                "limit 64",
+                "issued",
+                "issued",
+                "released Abandoned",
+                "released Abandoned",
+            ],
+            "n={n}"
+        );
+    }
+
+    engine.abort();
+}

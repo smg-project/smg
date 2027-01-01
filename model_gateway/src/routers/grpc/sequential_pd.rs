@@ -440,6 +440,17 @@ pub(crate) struct SequentialPlan {
     streaming: bool,
 }
 
+pub(crate) fn batch_skips_prefill(
+    workers: &WorkerSelection,
+    requests: &[ProtoGenerateRequest],
+) -> bool {
+    !requests.is_empty()
+        && workers
+            .prefill_worker()
+            .is_none_or(|w| connector_mode_for_worker(w.as_ref()) != KvConnectorMode::Store)
+        && requests.iter().all(|request| request.sampling_n() > 1)
+}
+
 impl SequentialPlan {
     /// [`Self::refuses`] makes the same refusals without the plan: a refusal added here is added
     /// there.
@@ -622,7 +633,7 @@ pub(crate) struct DecodeBehindPrefill<'a> {
 #[expect(clippy::too_many_arguments)]
 pub(crate) async fn execute_sequential_pd(
     plan: SequentialPlan,
-    proto_request: ProtoGenerateRequest,
+    mut proto_request: ProtoGenerateRequest,
     clients: &mut ClientSelection,
     workers: &WorkerSelection,
     model: &str,
@@ -640,33 +651,32 @@ pub(crate) async fn execute_sequential_pd(
         clients.disaggregated_or_mismatch("execute_sequential_pd")?;
 
     let kv_connector_label = plan.mode.metrics_label();
-    if !plan.relay_kv_params {
+    if !plan.relay_kv_params && plan.mode != KvConnectorMode::Store {
         debug_assert!(!plan.stripped_mm_decode);
-        let mut decode_request = proto_request;
-        if let ProtoGenerateRequest::Vllm(request) = &mut decode_request {
+        if let ProtoGenerateRequest::Vllm(request) = &mut proto_request {
             request.ec_transfer_params_json = None;
         }
         if let Some(rank) = workers.decode_worker().and_then(|w| w.dp_rank()) {
-            decode_request.set_data_parallel_rank(rank as i32);
+            proto_request.set_data_parallel_rank(rank as i32);
         }
         debug!(
-            request_id = %decode_request.request_id(),
+            request_id = %proto_request.request_id(),
             "vLLM PD over gRPC: n>1 fan-out cannot consume a KV handoff; dispatching to decode only"
         );
-        let decode_count = prefill.skipped();
         if let Some(decode) = workers.decode_worker() {
             if !worker_registry.is_current_handle(decode) {
                 return Err(deregistered_decode_response(decode.as_ref()));
             }
         }
+        let decode_count = prefill.skipped();
         if let (Some(behind), Some(decode)) = (behind, workers.decode()) {
             behind.guards.map_decode(|ahead| decode.sent(ahead));
         }
-        let sides = PdSides::of(workers, ledger, &decode_request, plan.streaming);
+        let sides = PdSides::of(workers, ledger, &proto_request, plan.streaming);
         let (decode_stream, decode_sent) = sequential_decode_side(
             &sides,
             &plan,
-            decode_request,
+            proto_request,
             decode_client.clone(),
             false,
             decode_count,

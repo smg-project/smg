@@ -273,6 +273,31 @@ pub(crate) fn cleanup_generate_request_shm(request: &ProtoGenerateRequest) {
     cleanup_mm_shm_handles(&handles);
 }
 
+pub(crate) struct ShmCleanupGuard(Vec<common::ShmHandle>);
+
+impl ShmCleanupGuard {
+    pub(crate) fn collect<'a>(reqs: impl Iterator<Item = &'a ProtoGenerateRequest>) -> Self {
+        let handles = reqs.flat_map(|r| match r {
+            ProtoGenerateRequest::Vllm(r) => collect_vllm_generate_request_shm_handles(r),
+            ProtoGenerateRequest::TokenSpeed(r) => {
+                collect_tokenspeed_generate_request_shm_handles(r)
+            }
+            _ => Vec::new(),
+        });
+        Self(handles.collect())
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for ShmCleanupGuard {
+    fn drop(&mut self) {
+        cleanup_mm_shm_handles(&self.0);
+    }
+}
+
 pub(crate) fn finish_tokenspeed_request(
     tokenspeed_mm: Option<tokenspeed::MultimodalInputs>,
     build: impl FnOnce(

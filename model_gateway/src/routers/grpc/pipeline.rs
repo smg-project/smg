@@ -32,6 +32,7 @@ use super::{
     },
     context::*,
     mode::Mode,
+    proto_wrapper::ShmCleanupGuard,
     regular::{
         processor,
         stages::{
@@ -552,6 +553,7 @@ impl RequestPipeline {
         Ok(build)
     }
 
+    #[expect(clippy::too_many_arguments)]
     async fn run_attempt(
         &self,
         dctx: &mut DispatchContext,
@@ -560,6 +562,7 @@ impl RequestPipeline {
         stamp: &AttemptStamp,
         attempt: u32,
         last_attempt: bool,
+        shm_guard: &mut ShmCleanupGuard,
     ) -> Result<Option<Response>, Response> {
         dctx.attempt = attempt;
         let consumed = || {
@@ -624,6 +627,7 @@ impl RequestPipeline {
             &self.stages.worker_selection,
         )
         .await?;
+        shm_guard.disarm();
         self.stages
             .response_processing
             .process(dctx, attempt_spec)
@@ -700,6 +704,7 @@ impl RequestPipeline {
                 spec,
                 stamp,
             } = build;
+            let mut shm_guard = ShmCleanupGuard::collect(plan.generate_requests_mut().map(|r| &*r));
 
             let model_id = ctx.input.model_id.clone();
             let mut dctx = match ctx.into_dispatch() {
@@ -734,6 +739,7 @@ impl RequestPipeline {
                         &stamp,
                         attempt,
                         last_attempt,
+                        &mut shm_guard,
                     )
                     .await
                 {

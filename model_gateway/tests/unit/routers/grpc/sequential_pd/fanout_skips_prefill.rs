@@ -718,7 +718,7 @@ async fn vllm_grpc_pd_fanout_non_streaming_decode_stream_error_preserves_decode_
                 .connection_mode(ConnectionMode::Grpc)
                 .runtime_type(RuntimeType::Vllm)
                 .bootstrap_port(Some(refused_bootstrap.addr().port()))
-                .kv_connector(NIXL_CONNECTOR)
+                .kv_connector(MOONCAKE_CONNECTOR)
                 .model(ModelCard::new(MODEL))
                 .circuit_breaker_config(CircuitBreakerConfig {
                     failure_threshold: 1,
@@ -1018,4 +1018,164 @@ async fn vllm_grpc_pd_fanout_rejects_deregistered_decode_without_contacting_eith
     assert!(prefill_stub.take_seen().is_empty());
     assert!(decode_stub.take_seen().is_empty());
     assert_eq!((prefill.load(), decode.load()), (0, 0));
+}
+
+#[tokio::test]
+async fn vllm_grpc_pd_fanout_store_connector_keeps_untagged_prefill_single_and_batch() {
+    let prefill_stub = RecordingVllmStub::ok(None);
+    let decode_stub = RecordingVllmStub::ok(None);
+    let prefill_port = serve_vllm(prefill_stub.clone()).await;
+    let decode_port = serve_vllm(decode_stub.clone()).await;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let prefill = vllm_worker(
+        prefill_port,
+        WorkerType::Prefill,
+        Some("SharedStorageConnector"),
+        None,
+        None,
+    );
+    let decode = vllm_worker(decode_port, WorkerType::Decode, None, None, None);
+    registry.register(Arc::clone(&prefill));
+    registry.register(Arc::clone(&decode));
+
+    let policies = Arc::new(engine_registry());
+    stock_engine_on(&policies, "round_robin");
+    let pipeline = build_pipeline(Arc::clone(&registry), policies);
+    let components = build_components(Arc::clone(&registry)).await;
+    let retry = retry_config(1);
+
+    for (label, prompt, stream, expected_sub_requests, expected_choices) in [
+        ("single non-streaming", json!("hello world"), false, 1, 2),
+        ("single streaming", json!("hello world"), true, 1, 2),
+        (
+            "batch non-streaming",
+            json!(["hello", "world"]),
+            false,
+            2,
+            4,
+        ),
+    ] {
+        let response = send_completion(
+            &pipeline,
+            &components,
+            completion_request(prompt, 2, stream),
+            &retry,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK, "{label}");
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        if stream {
+            let text = String::from_utf8(body.to_vec()).expect("utf8 sse");
+            assert!(text.contains("data: [DONE]"), "{label}");
+        } else {
+            let parsed: Value = serde_json::from_slice(&body).expect("json body");
+            assert_eq!(
+                parsed["choices"].as_array().map(Vec::len),
+                Some(expected_choices),
+                "{label}"
+            );
+        }
+
+        let prefill_seen = prefill_stub.take_seen();
+        let decode_seen = decode_stub.take_seen();
+        assert_eq!(
+            prefill_seen.len(),
+            expected_sub_requests,
+            "{label}: store connector must keep untagged prefill for n>1"
+        );
+        assert_eq!(decode_seen.len(), expected_sub_requests, "{label}");
+        for req in &prefill_seen {
+            assert_eq!(
+                req.sampling_params.as_ref().and_then(|p| p.max_tokens),
+                Some(1),
+                "{label}: prefill max_tokens=1"
+            );
+            assert!(!req.stream, "{label}: prefill unstreamed");
+            assert_eq!(req.kv_transfer_params, None, "{label}");
+            assert_eq!(req.kv_transfer_params_json, None, "{label}");
+        }
+        for req in &decode_seen {
+            assert_eq!(
+                req.sampling_params.as_ref().map(|p| p.n),
+                Some(2),
+                "{label}"
+            );
+            assert_eq!(req.kv_transfer_params, None, "{label}");
+            assert_eq!(req.kv_transfer_params_json, None, "{label}");
+        }
+        assert_eq!((prefill.load(), decode.load()), (0, 0), "{label}");
+    }
+}
+
+#[tokio::test]
+async fn vllm_grpc_pd_fanout_streaming_mooncake_decode_error_skips_prefill_probe() {
+    let refused_bootstrap = RefusedAddress::reserve();
+    for (label, prompt) in [
+        ("single streaming", json!("hello world")),
+        ("batch streaming", json!(["hello", "world"])),
+    ] {
+        let prefill_stub = RecordingVllmStub::ok(None);
+        let decode_stub =
+            RecordingVllmStub::stream_failing(false, Status::internal(ENGINE_ERROR_MESSAGE));
+        let prefill_port = serve_vllm(prefill_stub.clone()).await;
+        let decode_port = serve_vllm(decode_stub.clone()).await;
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let prefill = Arc::new({
+            let w = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{prefill_port}"))
+                .worker_type(WorkerType::Prefill)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .bootstrap_port(Some(refused_bootstrap.addr().port()))
+                .kv_connector(MOONCAKE_CONNECTOR)
+                .model(ModelCard::new(MODEL))
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    success_threshold: 1,
+                    timeout_duration: Duration::from_secs(60),
+                    window_duration: Duration::from_secs(60),
+                })
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build();
+            w.set_status(WorkerStatus::Ready);
+            w
+        }) as Arc<dyn Worker>;
+        let decode = vllm_worker(decode_port, WorkerType::Decode, None, None, None);
+        registry.register(Arc::clone(&prefill));
+        registry.register(Arc::clone(&decode));
+
+        let policies = Arc::new(engine_registry());
+        stock_engine_on(&policies, "round_robin");
+        let pipeline = build_pipeline(Arc::clone(&registry), policies);
+        let components = build_components(Arc::clone(&registry)).await;
+        let retry = retry_config(1);
+
+        let response = send_completion(
+            &pipeline,
+            &components,
+            completion_request(prompt, 2, true),
+            &retry,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK, "{label}");
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read sse body");
+        let text = String::from_utf8(body.to_vec()).expect("utf8 sse");
+        assert!(text.contains("data: [DONE]"), "{label}: {text}");
+        assert!(text.contains("\"error\""), "{label}: {text}");
+        assert!(
+            !text.contains("rendezvous"),
+            "{label}: skipped Mooncake prefill must not be probed for rendezvous: {text}"
+        );
+        assert!(prefill_stub.take_seen().is_empty(), "{label}");
+        assert!(!decode_stub.take_seen().is_empty(), "{label}");
+        assert_eq!((prefill.load(), decode.load()), (0, 0), "{label}");
+    }
 }

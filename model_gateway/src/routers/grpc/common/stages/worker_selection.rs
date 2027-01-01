@@ -21805,9 +21805,13 @@ mod tests {
         use crate::routers::grpc::regular::stages::testing::mock_backend_client;
 
         let (client, engine) = mock_backend_client("m").await;
-        let stage = regular_stage(Arc::new(WorkerRegistry::new()));
+        let registry = Arc::new(WorkerRegistry::new());
         let (heard, workers, ahead) =
             a_pair_ahead_of_its_send("NixlConnector", RuntimeType::Vllm, None);
+        registry.register(Arc::clone(
+            workers.decode_worker().expect("a pair's decode"),
+        ));
+        let stage = regular_stage(registry);
         let mut ctx = an_attempt_over(workers, ahead, &client, RuntimeType::Vllm);
         let request = || ProtoGenerateRequest::Vllm(Box::default());
         let plan = ExecutionPlan::Batch {

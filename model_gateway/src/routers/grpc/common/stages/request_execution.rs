@@ -43,7 +43,7 @@ use crate::{
                 Charges,
             },
             pd_admission,
-            pd_failure::{deregistered_response, PdSide, SidePhase},
+            pd_failure::{deregistered_decode_response, deregistered_response, PdSide, SidePhase},
             placement::{CountAtSend, Placed, RequestEnd},
             prefill_load::{PrefillAhead, PrefillLoadGuard},
             retry::mark_non_retryable,
@@ -65,7 +65,9 @@ use crate::{
                 DispatchBooking, FanoutStream, FirstItem, PrefillTicket, ProtoEmbedRequest,
                 ProtoGenerateRequest, ProtoGenerateResponse, ProtoRequest, ProtoStream,
             },
-            sequential_pd::{execute_sequential_pd, DecodeBehindPrefill, SequentialPlan},
+            sequential_pd::{
+                batch_skips_prefill, execute_sequential_pd, DecodeBehindPrefill, SequentialPlan,
+            },
             utils::{
                 account_pd_side_failure,
                 isolation::unfinished,
@@ -1439,10 +1441,15 @@ pub(super) async fn execute_batch_dispatch(
             workers.take_count(),
         ),
         ExecutionPlanKind::PrefillDecode | ExecutionPlanKind::EncodePrefillDecode => {
-            let mut prefill = require_prefill_guard(prefill_guard)?;
+            let prefill = require_prefill_guard(prefill_guard)?;
             prefill.ahead_of_its_send(|| {
                 pd_batch_refusal(&requests, workers, language_model_reads_grids)
             })?;
+            if let Some(decode) = workers.decode_worker() {
+                if !worker_registry.is_current_handle(decode) {
+                    return Err(deregistered_decode_response(decode.as_ref()));
+                }
+            }
             // Said even where the refusal above is skipped: a prefill that owes no send pairs with
             // a decode that keeps no side, whose send tells the engine nothing.
             if let Some(sent_at) = behind
@@ -1451,16 +1458,12 @@ pub(super) async fn execute_batch_dispatch(
             {
                 decode_dispatched_at = sent_at;
             }
-            let skip_prefill = workers
+            let sequential = workers
                 .disaggregated_runtime_type()
                 .and_then(|runtime| PdProtocol::for_runtime(*runtime))
-                .is_some_and(|protocol| protocol.dispatch == PdDispatch::Sequential)
-                && !requests.is_empty()
-                && requests.iter().all(|request| request.sampling_n() > 1);
-            if skip_prefill {
-                let count = prefill.take_count();
-                drop(prefill);
-                (requests.iter().map(|_| None).collect(), count)
+                .is_some_and(|protocol| protocol.dispatch == PdDispatch::Sequential);
+            if sequential && batch_skips_prefill(workers, &requests) {
+                (requests.iter().map(|_| None).collect(), prefill.skipped())
             } else {
                 let (load, count) = prefill.sent();
                 let loads = load.replicate_to(requests.len());
