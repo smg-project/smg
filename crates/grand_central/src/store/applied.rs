@@ -101,11 +101,11 @@ impl Applied {
                     }
                     Some(Arc::new(next))
                 }
-                (Some(standing), None) if standing.spec.engine().keeps_loads() => {
-                    standing.engine.retire_kept_loads();
+                (Some(standing), None) => {
+                    standing.engine.retire();
                     None
                 }
-                (_, None) => None,
+                (None, None) => None,
             };
             Self {
                 engine: Arc::clone(&self.engine),

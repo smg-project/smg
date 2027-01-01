@@ -227,8 +227,10 @@ impl InProcess {
         self.loads.clear_kept();
     }
 
+    /// Permanently retires an engine that has left the world and will never be applied again,
+    /// invalidating every [`Loaded`] handle (`still_in_force` stays false) and clearing kept loads.
     #[cfg(feature = "controller")]
-    pub(crate) fn retire_kept_loads(&self) {
+    pub(crate) fn retire(&self) {
         self.applied.store(0, Ordering::Release);
         self.loads.clear_kept();
     }
