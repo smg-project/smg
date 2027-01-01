@@ -644,7 +644,7 @@ A written scheduler always enforces.
 | Field | What it holds | Default |
 |---|---|---|
 | `retry_after_s` | The range a refusal's retry hint is drawn from: `min` and `max`, each 1 to 65535 seconds. | Required |
-| `size` | The cap: the most requests held in one host over all the queues, from 1 to 65535. | The sum of the queues' sizes, 65535 at the most |
+| `size` | The cap on new tickets held in one host across all queues, from 1 to 65535; put-backs and returning sized turns can wait past it. | The sum of the queues' sizes, 65535 at the most |
 | `queues` | From 1 to 8 queues in any list order. The queue with the higher priority goes first. | Required |
 | `refusal` | The answer to a request that a full queue refuses or whose wait ran out: a `status`, and `headers` added as written. | Status 429, no header |
 
@@ -679,7 +679,7 @@ A queue states what the scheduler keeps for the priorities it holds:
 | Field | What it holds | Default |
 |---|---|---|
 | `priority` | The queue's priority, a signed 32-bit integer. The reader refuses a range here. | Unset: the top queue, holding every priority above the others (one queue at most) |
-| `size` | The most tickets of those bands in one host, from 1 to 65535, and at most a written cap. | Required |
+| `size` | The cap on new tickets of those bands in one host, from 1 to 65535, at most a written cap; put-backs and returning sized turns can exceed it. | Required |
 | `timeout_ms` | The longest a ticket of those bands waits, from 1 to 3599999. | Required |
 | `limit_percent` | The percent of each worker's ceiling under which those bands' requests pass, but for a starved ticket: a whole number, 1 to 100, at most that of the queue above. | `100` |
 | `starvation_threshold_ms` | The age at which the first waiting ticket of those bands is starved, from 1 to under the queue's `timeout_ms`. | Unset: no ageing |
@@ -731,11 +731,14 @@ A queue states what the scheduler keeps for the priorities it holds:
   One queue at most states none: the top queue, which holds every priority above the others, and every priority where it stands alone.
   A scheduler lists eight queues at the most.
 
-- The scheduler's cap bounds the tickets of every queue together.
+- The scheduler's cap bounds new tickets across every queue together.
   It is the scheduler's `size`, or the sum of the queues' sizes where it writes none.
   Under a written `size` the queues' sizes may sum to more than it.
 
-- A queue at its own `size` is refused as at a full hold, and counted as `band-full` while the hold has room.
+- Put-backs and non-starved returning `first-fit` or `best-fit` turns can wait past a queue's and scheduler's `size`.
+  They still count toward the scheduler's cap, so excess waiters in one queue can refuse another band's new arrival as at a full hold.
+
+- A queue at its own `size` refuses new arrivals as at a full hold, counted as `band-full` while the hold has room.
 
 - Under a controller a queue's `size` is the fleet's, as the scheduler's cap is.
   Where its controller gives no answer, a gateway bounds its own tickets by each queue's `size` too.

@@ -2021,7 +2021,15 @@ fn returning_sized_turn_waits_past_full_queue_while_new_arrivals_and_aged_turns_
             &spec,
             now + Duration::from_millis(15),
         );
-        assert!(matches!(again, Admitted::Held { id, filed: false, .. } if id == id_a));
+        assert_eq!(
+            again,
+            Admitted::Held {
+                id: id_a,
+                max_wait_micros: 59_985_000,
+                filed: false,
+            },
+            "{order:?}: repeated return must preserve original deadline"
+        );
         assert_eq!(tickets.waiting(), vec![(Arc::from(ADMISSION), 2)]);
         assert!(tickets.give_up(id_a, &spec, now + Duration::from_millis(20)));
         assert_eq!(tickets.waiting(), vec![(Arc::from(ADMISSION), 1)]);
@@ -2061,25 +2069,30 @@ fn returning_sized_turn_waits_past_full_queue_while_new_arrivals_and_aged_turns_
             },
         );
         let tickets = Tickets::default();
-        let id_low = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+        let id_low_a = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
         spec.pool().free.set(1);
         wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+        let id_low_b = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+        spec.pool().free.set(2);
+        wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
         spec.pool().free.set(0);
-        let _id_fill = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
-        let band_ret = tickets.admit(
-            &Asked {
-                ticket: Some(id_low),
-                ..asked(-100, 1)
-            },
-            spec.pool(),
-            &spec,
-            now + Duration::from_millis(5),
-        );
-        assert!(
-            matches!(band_ret, Admitted::Held { id, filed: false, .. } if id == id_low),
-            "{order:?}: returning sized turn must wait past full band cap: {band_ret:?}"
-        );
-        let band_new = tickets.admit(&asked(-100, 3), spec.pool(), &spec, now);
+        let _id_fill = held(tickets.admit(&asked(-100, 3), spec.pool(), &spec, now));
+        for (id, seed) in [(id_low_a, 1), (id_low_b, 2)] {
+            let band_ret = tickets.admit(
+                &Asked {
+                    ticket: Some(id),
+                    ..asked(-100, seed)
+                },
+                spec.pool(),
+                &spec,
+                now + Duration::from_millis(5),
+            );
+            assert!(
+                matches!(band_ret, Admitted::Held { id: got, filed: false, .. } if got == id),
+                "{order:?}: returning sized turn must wait past full band cap: {band_ret:?}"
+            );
+        }
+        let band_new = tickets.admit(&asked(-100, 4), spec.pool(), &spec, now);
         assert!(
             matches!(
                 band_new,
@@ -2091,11 +2104,23 @@ fn returning_sized_turn_waits_past_full_queue_while_new_arrivals_and_aged_turns_
             ),
             "{order:?}: brand-new arrival in full band must shed band_alone: {band_new:?}"
         );
-        let _id_high = held(tickets.admit(&asked(-10, 4), spec.pool(), &spec, now));
-        assert_eq!(tickets.waiting(), vec![(Arc::from(ADMISSION), 3)]);
+        let _id_high = held(tickets.admit(&asked(-10, 5), spec.pool(), &spec, now));
+        assert_eq!(tickets.waiting(), vec![(Arc::from(ADMISSION), 4)]);
+        let high_over_cap = tickets.admit(&asked(-10, 6), spec.pool(), &spec, now);
+        assert!(
+            matches!(
+                high_over_cap,
+                Admitted::Full {
+                    band_alone: false,
+                    returned: false,
+                    ..
+                }
+            ),
+            "{order:?}: over-cap low returners count toward admission cap: {high_over_cap:?}"
+        );
         assert_eq!(
             tickets.close(&spec, now + Duration::from_millis(20)),
-            Some(3)
+            Some(4)
         );
         assert!(tickets.waiting().is_empty());
 

@@ -2334,7 +2334,7 @@ impl File {
             (emptied && under == file.under).then(|| room.waits(false));
             return None;
         }
-        if defer && room.entries().sizes(ticket.band) {
+        if defer && room.entries().sizes_tickets() {
             unbook.then(|| room.unbook_quiet(ticket.part, ticket.pools));
             (!emptied && under == file.under).then(|| file.turned.defer_ticket(ticket));
             (emptied && under == file.under).then(|| room.waits(false));
@@ -3896,10 +3896,14 @@ impl Tickets {
     /// Returns `false` if lent a spec older than the spec in force so the caller can retry under
     /// the active spec; removes nothing then.
     pub(crate) fn give_up(&self, id: u64, rooms: &impl Rooms, now: Instant) -> bool {
-        Self::with_load_defer(rooms, || self.give_up_inner(id, rooms, now))
+        Self::with_load_defer(rooms, || self.give_up_in(id, rooms, now, false))
     }
 
-    fn give_up_inner(&self, id: u64, rooms: &impl Rooms, now: Instant) -> bool {
+    pub(crate) fn give_up_deferred(&self, id: u64, rooms: &impl Rooms, now: Instant) -> bool {
+        Self::with_load_defer(rooms, || self.give_up_in(id, rooms, now, true))
+    }
+
+    fn give_up_in(&self, id: u64, rooms: &impl Rooms, now: Instant, defer: bool) -> bool {
         #[cfg(test)]
         tests::run_at_the_file();
         let deferred = {
@@ -3909,7 +3913,12 @@ impl Tickets {
             }
             if let Some((ticket, emptied)) = file.leave(id) {
                 let ended = (TicketEnd::Client, now);
-                let deferred = File::left((self, &mut file), (&ticket, emptied), ended, rooms, now);
+                let deferred = File::left_in(
+                    (self, &mut file),
+                    (&ticket, emptied),
+                    ended,
+                    (rooms, now, defer),
+                );
                 file.spare_waiters.keep(ticket.waiter);
                 deferred
             } else {
@@ -4648,6 +4657,15 @@ impl InProcess {
         }
         let now = Instant::now();
         until_taken(|| self.tickets.give_up(id, &*self.in_force(), now));
+    }
+
+    pub(super) fn given_up_deferred(&self, id: u64) {
+        #[cfg(feature = "follower")]
+        if self.asked_ended(id, Some(ReleaseReason::Abandoned)) {
+            return;
+        }
+        let now = Instant::now();
+        until_taken(|| self.tickets.give_up_deferred(id, &*self.in_force(), now));
     }
 
     /// Gives up ticket `id` for `gateway`, by `reason`: `Expired` counts `waited`, any other

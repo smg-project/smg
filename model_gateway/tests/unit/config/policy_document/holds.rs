@@ -141,7 +141,7 @@ fn an_admission_under_enforce_is_taken_under_a_controllers_address() {
 }
 
 #[test]
-fn a_gateway_under_a_controller_keeps_room_for_fewer_waits_than_its_bound() {
+fn a_gateway_keeps_room_for_fewer_waits_than_its_bound() {
     let room = |address: bool, scheduler: bool, in_flight: i32| {
         let config = RouterConfig {
             grand_central_address: address.then(|| "127.0.0.1:9".to_owned()),

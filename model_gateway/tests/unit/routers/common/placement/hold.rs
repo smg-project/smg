@@ -1100,6 +1100,131 @@ async fn a_standalone_gateway_bounds_held_and_returning_sized_turns_below_max_co
     drop(p2);
 }
 
+#[tokio::test(start_paused = true)]
+async fn standalone_hold_room_rejection_unfiles_best_fit_ticket_without_scanning_workers() {
+    use std::sync::atomic::AtomicUsize;
+
+    use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
+    use smg_worker::test_support::count_worker_reads;
+
+    use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let registry = Arc::new(WorkerRegistry::new());
+    for url in ["http://w:1", "http://w:2"] {
+        let worker = BasicWorkerBuilder::new(url)
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build();
+        registry
+            .register(count_worker_reads(Arc::new(worker), Arc::clone(&reads)))
+            .expect("worker registers");
+    }
+
+    let spec: PolicySpec = serde_json::from_value(serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "admissions": {
+            "batch": {
+                "load_limits": {
+                    "single": [
+                        { "limit": 10, "metrics": [{ "name": "sent.tokens" }], "reopen_at_percent": 100 },
+                        { "limit": 10, "metrics": [{ "name": "candidate.in_flight" }], "reopen_at_percent": 100 }
+                    ]
+                },
+                "scheduler": {
+                    "size": 3,
+                    "retry_after_s": { "min": 3, "max": 3 },
+                    "queues": [{
+                        "priority": -100,
+                        "size": 3,
+                        "timeout_ms": 60_000,
+                        "order": "best-fit"
+                    }]
+                }
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }]
+    }))
+    .expect("best-fit spec");
+
+    let policies = PolicyRegistry::of_config(&RouterConfig {
+        grand_central: true,
+        max_concurrent_requests: 4,
+        ..RouterConfig::default()
+    });
+    policies.set_engine(engine_under(&registry, &spec));
+
+    let s0 = ask_sized(&registry, &policies, 6, None).expect("w0 6/10");
+    let s1 = ask_sized(&registry, &policies, 6, None).expect("w1 6/10");
+    let f0 = ask_sized(&registry, &policies, 4, None).expect("w0 10/10");
+    let f1 = ask_sized(&registry, &policies, 4, None).expect("w1 10/10");
+
+    let h_turn = RequestHold::default();
+    assert!(ask_sized(&registry, &policies, 4, Some(&h_turn)).is_err());
+    let wait_turn = turn(h_turn, &policies).expect("t_turn takes permit 1/3");
+
+    let h1 = RequestHold::default();
+    assert!(ask_sized(&registry, &policies, 8, Some(&h1)).is_err());
+    let mut wait1 = turn(h1, &policies).expect("v1 takes permit 2/3");
+    assert!(futures::poll!(&mut wait1).is_pending());
+
+    let h2 = RequestHold::default();
+    assert!(ask_sized(&registry, &policies, 8, Some(&h2)).is_err());
+    let mut wait2 = turn(h2, &policies).expect("v2 takes permit 3/3");
+    assert!(futures::poll!(&mut wait2).is_pending());
+
+    drop((f0, f1));
+    let h_turn = wait_turn
+        .await
+        .expect("t_turn gets one of two open workers");
+
+    let h3 = RequestHold::default();
+    assert!(ask_sized(&registry, &policies, 8, Some(&h3)).is_err());
+    assert!(h3.waits(), "engine files v3 into slot 3/3");
+    reads.store(0, Ordering::SeqCst);
+
+    let mut wait3 = turn(h3, &policies).expect("wait_place rejects v3 at 3/3 permits");
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        0,
+        "wait_place rejection must not synchronously scan workers via BestFit::next"
+    );
+    let held_row = r#"smg_policy_admission_held{admission="batch"} "#;
+    assert_eq!(
+        counted(&policies, held_row),
+        Some(2),
+        "rejected local ticket must unfile immediately"
+    );
+    let std::task::Poll::Ready(Err(refusal)) = futures::poll!(&mut wait3) else {
+        panic!("wait_place rejection must answer 429 policy_hold_full immediately");
+    };
+    assert_eq!(
+        read(&refusal),
+        (StatusCode::TOO_MANY_REQUESTS, HOLD_FULL_CODE, Some("1"))
+    );
+
+    for _ in 0..4 {
+        if reads.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        reads.load(Ordering::SeqCst) > 0,
+        "deferred sized wake must run on upkeep task"
+    );
+
+    drop((wait1, wait2, h_turn, s0, s1));
+}
+
 fn held_once(registry: &WorkerRegistry, policies: &PolicyRegistry) -> Turning {
     let hold = RequestHold::default();
     assert!(ask(registry, policies, Some(&hold)).is_err());
