@@ -2073,18 +2073,19 @@ to `max_batched_tokens`, `max_running`, or queuing); a burst size is kept only
 when more than half of its repeats are valid, and a wave error drains any
 already-dispatched burst and skips remaining repeats for that `k` with a stderr
 note. If fewer than two distinct burst sizes survive, fewer than two distinct
-uncached prefill lengths were measured, the measured pass times have a negative
-raw slope, or the fitted `prefill_pass_ms` falls outside the calibration
-loader's bounds, `calibrate` still writes the file without `prefill_pass_ms` so
-it loads with `--timing fit:`, then exits non-zero naming the cause. Limits:
-synchronous fair/round-robin chunking that finishes all `k` requests together on
-a later pass, a shared proxy stall, or a router splitting requests across
-multiple workers cannot be detected from client timestamps alone — point
-`--endpoint` directly at one idle engine, keep the opener's tokenized prompt
-within one engine pass, and size the bursts so the total tokenized prompt size
-across all `k` requests (including the unique marker word and chat-template
-overhead, with headroom) fits within `max_batched_tokens`. Because the opener
-uses `max_tokens: 1`, on an engine that is slow to send the first token of a
+uncached prefill lengths were measured, the fitted line falls over the swept
+token range by more than `1e-9` of the mean pass time, or the fitted
+`prefill_pass_ms` falls outside the calibration loader's bounds, `calibrate`
+still writes the file without `prefill_pass_ms` so it loads with `--timing
+fit:`, then exits non-zero naming the cause. Limits: synchronous
+fair/round-robin chunking that finishes all `k` requests together on a later
+pass, a shared proxy stall, or a router splitting requests across multiple
+workers cannot be detected from client timestamps alone — point `--endpoint`
+directly at one idle engine, keep the opener's tokenized prompt within one
+engine pass, and size the bursts so the total tokenized prompt size across all
+`k` requests (including the unique marker word and chat-template overhead, with
+headroom) fits within `max_batched_tokens`. Because the opener uses
+`max_tokens: 1`, on an engine that is slow to send the first token of a
 single-token answer, every pass time reads low by that delay — shifting the
 fitted `intercept_ms` down by the same amount (leaving `ms_per_token`
 unaffected) and shrinking the reference-derived bounds.

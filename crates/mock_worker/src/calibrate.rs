@@ -31,6 +31,8 @@ pub const MAX_BATCHED_PREFILL_BATCH: usize = 4096;
 pub const BATCHED_PREFILL_REF_MIN_FRAC: f64 = 0.25;
 pub const BATCHED_PREFILL_PASS_MIN_FRAC: f64 = 0.5;
 pub const BATCHED_PREFILL_SPLIT_FRAC: f64 = 0.5;
+// Far above f64 rounding, far below any timer's resolution.
+const FLAT_REL: f64 = 1e-9;
 const OPENER_MAX_LEN: usize = 1024;
 const OPENER_LEAD_FRAC: f64 = 0.2;
 const OPENER_LEAD_MIN_MS: f64 = 2.0;
@@ -1638,12 +1640,23 @@ where
                             "batched prefill sweep kept {kept} of {} burst sizes (< 2 distinct totals required): {detail}",
                             batches.len()
                         ));
-                    } else if let Some(raw_slope) =
-                        line_stats(&finite(&batched_prefill)).2.filter(|&s| s < 0.0)
-                    {
+                    } else if let Some((raw_slope, drop_ms, span_x, mean_y)) = {
+                        let pts = finite(&batched_prefill);
+                        let (_, mean_y, raw_slope) = line_stats(&pts);
+                        let (min_x, max_x) = pts
+                            .iter()
+                            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+                                (lo.min(p.0), hi.max(p.0))
+                            });
+                        let span_x = max_x - min_x;
+                        raw_slope.and_then(|s| {
+                            let drop_ms = -s * span_x;
+                            (drop_ms > FLAT_REL * mean_y).then_some((s, drop_ms, span_x, mean_y))
+                        })
+                    } {
                         batched_prefill.clear();
                         let reason = format!(
-                            "batched prefill sweep had negative raw slope ({raw_slope:.6} ms/token); rerun with more --repeats or burst sizes further apart"
+                            "batched prefill sweep fell by {drop_ms:.4} ms over {span_x:.0} tokens (raw slope {raw_slope:.6} ms/token, exceeding {FLAT_REL:.0e} * mean {mean_y:.2} ms); rerun with more --repeats or burst sizes further apart"
                         );
                         let _ = writeln!(log, "note: {reason}: omitted prefill_pass_ms");
                         batched_prefill_failure = Some(reason);
@@ -6447,7 +6460,7 @@ note: no decode points: wrote default decode polynomial
         .await
         .expect("falling batched sweep returns FitOutput");
         assert!(falling.json.get("prefill_pass_ms").is_none());
-        let want_neg_msg = "batched prefill sweep had negative raw slope (-0.004883 ms/token); rerun with more --repeats or burst sizes further apart";
+        let want_neg_msg = "batched prefill sweep fell by 10.0000 ms over 2048 tokens (raw slope -0.004883 ms/token, exceeding 1e-9 * mean 55.00 ms); rerun with more --repeats or burst sizes further apart";
         assert_eq!(
             falling.batched_prefill_failure.as_deref(),
             Some(want_neg_msg)
@@ -6491,6 +6504,146 @@ note: no decode points: wrote default decode polynomial
         assert_eq!(flat.batched_prefill_failure, None);
         let flat_cal = Calibration::from_value(&flat.json).expect("flat line loads");
         assert_eq!(flat_cal.prefill_pass, Some((60.0, 0.0)));
+    }
+
+    #[tokio::test]
+    async fn run_with_batched_prefill_flat_tolerance_bounds() {
+        let sample = |started_ms, first_ms, prompt: u32| BatchedPrefillSample {
+            usage: Some((prompt, 0)),
+            started_ms,
+            first_ms,
+        };
+        let prefill_40ms = |body: Value| async move {
+            let words = prompt_word_count(&body) as u32;
+            let ms = if words <= 128 { 10.0 } else { 40.0 };
+            Ok((Some((words, 0)), ms))
+        };
+
+        // (a) 3-point identical times [1024, 2048, 4096] at 60.3 ms (line_stats rounds to -6.6e-34) -> accepted with slope 0.
+        let mut flat3_cfg = fixed_cfg(vec![128, 1024], 1, None);
+        flat3_cfg.batched_prefill_batches = Some(vec![2, 4, 8]);
+        flat3_cfg.batched_prefill_length = 512;
+        let flat3 = run_with_sweeps(
+            &flat3_cfg,
+            7,
+            &mut Vec::new(),
+            prefill_40ms,
+            |_| async { Ok(Vec::new()) },
+            move |_opener, burst, _lead| async move {
+                let k = burst.len();
+                let pass_ms = if k == 1 { 40.0 } else { 60.3 };
+                Ok(BatchedPrefillWave {
+                    opener_first_ms: 60.0,
+                    opener_finished_before_burst: false,
+                    burst: (0..k)
+                        .map(|i| sample(10.0 + i as f64 * 0.1, 60.0 + pass_ms, 512))
+                        .collect(),
+                })
+            },
+        )
+        .await
+        .expect("3-point flat sweep succeeds");
+        assert_eq!(flat3.batched_prefill_failure, None);
+        let flat3_cal = Calibration::from_value(&flat3.json).expect("3-point flat loads");
+        assert_eq!(flat3_cal.prefill_pass.expect("prefill_pass_ms").1, 0.0);
+
+        // (b) equally spaced totals [1024, 2048, 3072] with symmetric times (a, b, a) -> accepted with slope 0.
+        let mut aba_cfg = fixed_cfg(vec![128, 1024], 1, None);
+        aba_cfg.batched_prefill_batches = Some(vec![2, 4, 6]);
+        aba_cfg.batched_prefill_length = 512;
+        let aba = run_with_sweeps(
+            &aba_cfg,
+            7,
+            &mut Vec::new(),
+            prefill_40ms,
+            |_| async { Ok(Vec::new()) },
+            move |_opener, burst, _lead| async move {
+                let k = burst.len();
+                let pass_ms = match k {
+                    1 => 40.0,
+                    4 => 70.1,
+                    _ => 60.3,
+                };
+                Ok(BatchedPrefillWave {
+                    opener_first_ms: 60.0,
+                    opener_finished_before_burst: false,
+                    burst: (0..k)
+                        .map(|i| sample(10.0 + i as f64 * 0.1, 60.0 + pass_ms, 512))
+                        .collect(),
+                })
+            },
+        )
+        .await
+        .expect("symmetric a,b,a sweep succeeds");
+        assert_eq!(aba.batched_prefill_failure, None);
+        let aba_cal = Calibration::from_value(&aba.json).expect("a,b,a loads");
+        assert_eq!(aba_cal.prefill_pass.expect("prefill_pass_ms").1, 0.0);
+
+        let mut two_pt_cfg = fixed_cfg(vec![128, 1024], 1, None);
+        two_pt_cfg.batched_prefill_batches = Some(vec![2, 4]);
+        two_pt_cfg.batched_prefill_length = 1024;
+
+        // (c) drop of 1e-12 of mean over swept range -> within FLAT_REL (1e-9), accepted with slope 0.
+        let tiny_fall = run_with_sweeps(
+            &two_pt_cfg,
+            7,
+            &mut Vec::new(),
+            prefill_40ms,
+            |_| async { Ok(Vec::new()) },
+            move |_opener, burst, _lead| async move {
+                let k = burst.len();
+                let pass_ms = match k {
+                    1 => 40.0,
+                    2 => 100.0,
+                    _ => 100.0 - 1e-10,
+                };
+                Ok(BatchedPrefillWave {
+                    opener_first_ms: 60.0,
+                    opener_finished_before_burst: false,
+                    burst: (0..k)
+                        .map(|i| sample(10.0 + i as f64 * 0.1, 60.0 + pass_ms, 1024))
+                        .collect(),
+                })
+            },
+        )
+        .await
+        .expect("1e-12 fall succeeds");
+        assert_eq!(tiny_fall.batched_prefill_failure, None);
+        let tiny_cal = Calibration::from_value(&tiny_fall.json).expect("1e-12 fall loads");
+        assert_eq!(tiny_cal.prefill_pass.expect("prefill_pass_ms").1, 0.0);
+
+        // (d) drop of 1e-6 of mean over swept range -> exceeds FLAT_REL (1e-9), refused with boundary message.
+        let small_fall = run_with_sweeps(
+            &two_pt_cfg,
+            7,
+            &mut Vec::new(),
+            prefill_40ms,
+            |_| async { Ok(Vec::new()) },
+            move |_opener, burst, _lead| async move {
+                let k = burst.len();
+                let pass_ms = match k {
+                    1 => 40.0,
+                    2 => 100.0,
+                    _ => 100.0 - 1e-4,
+                };
+                Ok(BatchedPrefillWave {
+                    opener_first_ms: 60.0,
+                    opener_finished_before_burst: false,
+                    burst: (0..k)
+                        .map(|i| sample(10.0 + i as f64 * 0.1, 60.0 + pass_ms, 1024))
+                        .collect(),
+                })
+            },
+        )
+        .await
+        .expect("1e-6 fall returns FitOutput");
+        assert!(small_fall.json.get("prefill_pass_ms").is_none());
+        assert_eq!(
+            small_fall.batched_prefill_failure.as_deref(),
+            Some(
+                "batched prefill sweep fell by 0.0001 ms over 2048 tokens (raw slope -0.000000 ms/token, exceeding 1e-9 * mean 100.00 ms); rerun with more --repeats or burst sizes further apart"
+            )
+        );
     }
 
     #[tokio::test]
