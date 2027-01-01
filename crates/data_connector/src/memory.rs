@@ -52,9 +52,11 @@ enum Fate {
 /// Only a sequence matching `live` may evict its ID; stale entries left by deletions or newer
 /// appends must never evict a newer record.
 struct Order<K> {
-    queue: VecDeque<(DateTime<Utc>, u64, K)>,
+    queue: VecDeque<(DateTime<Utc>, u64, K, bool)>,
     live: HashMap<K, u64>,
     next: u64,
+    /// Lowest stamp among entries requeued via `Fate::Stays`; once expired, `evict` sweeps the queue.
+    requeued_earliest: Option<DateTime<Utc>>,
 }
 
 impl<K> Default for Order<K> {
@@ -63,6 +65,7 @@ impl<K> Default for Order<K> {
             queue: VecDeque::new(),
             live: HashMap::new(),
             next: 0,
+            requeued_earliest: None,
         }
     }
 }
@@ -71,14 +74,14 @@ impl<K: Clone + Eq + Hash> Order<K> {
     fn push(&mut self, stamp: DateTime<Utc>, id: K) {
         self.next += 1;
         self.live.insert(id.clone(), self.next);
-        self.queue.push_back((stamp, self.next, id));
+        self.queue.push_back((stamp, self.next, id, false));
     }
 
     fn touch(&mut self, now: DateTime<Utc>, id: &K) {
         if let Some(sequence) = self.live.get_mut(id) {
             self.next += 1;
             *sequence = self.next;
-            self.queue.push_back((now, self.next, id.clone()));
+            self.queue.push_back((now, self.next, id.clone(), false));
             self.compact();
         }
     }
@@ -91,12 +94,14 @@ impl<K: Clone + Eq + Hash> Order<K> {
     fn clear(&mut self) {
         self.queue.clear();
         self.live.clear();
+        self.requeued_earliest = None;
     }
 
     fn compact(&mut self) {
         if self.queue.len() > 2 * self.live.len().max(64) {
             let live = &self.live;
-            self.queue.retain(|(_, seq, id)| live.get(id) == Some(seq));
+            self.queue
+                .retain(|(_, seq, id, _)| live.get(id) == Some(seq));
         }
     }
 
@@ -105,7 +110,7 @@ impl<K: Clone + Eq + Hash> Order<K> {
         let seq = *self.live.get(id)?;
         let at = self
             .queue
-            .binary_search_by_key(&seq, |(_, entry, _)| *entry)
+            .binary_search_by_key(&seq, |(_, entry, _, _)| *entry)
             .ok()?;
         Some(self.queue[at].0)
     }
@@ -120,26 +125,34 @@ impl<K: Clone + Eq + Hash> Order<K> {
         mut remove: impl FnMut(&K, Why) -> Fate,
     ) -> usize {
         let mut evicted = 0;
-        let mut budget = self.queue.len();
-        while budget > 0 {
-            let Some((stamp, _, _)) = self.queue.front() else {
+        let sweep_requeued = self
+            .requeued_earliest
+            .is_some_and(|earliest| bounds.expired(earliest, now));
+        let mut next_requeued: Option<DateTime<Utc>> = None;
+        for _ in 0..self.queue.len() {
+            let Some((stamp, _, _, _)) = self.queue.front() else {
                 break;
             };
             let why = if bounds.expired(*stamp, now) {
-                Why::Expired
+                Some(Why::Expired)
             } else if bounds.over(len) {
-                Why::Over
+                Some(Why::Over)
+            } else if sweep_requeued {
+                None
             } else {
                 break;
             };
-            budget -= 1;
-            let Some((stamp, seq, id)) = self.queue.pop_front() else {
+            let Some((stamp, seq, id, was_requeued)) = self.queue.pop_front() else {
                 break;
             };
             if self.live.get(&id) != Some(&seq) {
                 continue;
             }
-            match remove(&id, why) {
+            let fate = match why {
+                Some(reason) => remove(&id, reason),
+                None => Fate::Stays,
+            };
+            match fate {
                 Fate::Removed => {
                     self.live.remove(&id);
                     evicted += 1;
@@ -148,8 +161,23 @@ impl<K: Clone + Eq + Hash> Order<K> {
                 Fate::Absent => {
                     self.live.remove(&id);
                 }
-                Fate::Stays => self.push(stamp, id),
+                Fate::Stays => {
+                    let requeued = was_requeued || why.is_some();
+                    self.next += 1;
+                    if let Some(sequence) = self.live.get_mut(&id) {
+                        *sequence = self.next;
+                    }
+                    self.queue.push_back((stamp, self.next, id, requeued));
+                    if requeued {
+                        next_requeued = Some(next_requeued.map_or(stamp, |prev| prev.min(stamp)));
+                        self.requeued_earliest =
+                            Some(self.requeued_earliest.map_or(stamp, |prev| prev.min(stamp)));
+                    }
+                }
             }
+        }
+        if sweep_requeued {
+            self.requeued_earliest = next_requeued;
         }
         self.compact();
         evicted
@@ -891,8 +919,8 @@ impl InnerStore {
         stored
     }
 
-    /// Count eviction can requeue a running record behind newer entries, so the pass may miss it;
-    /// check its own stamp too so an expired record cannot block the write.
+    /// Concurrent writers can push an older stamp behind a newer one, so the eviction pass may
+    /// miss it; check its own stamp too so an expired record cannot block the write.
     fn insert_unless_held(
         &mut self,
         stored: Arc<StoredResponse>,

@@ -756,3 +756,207 @@ fn the_hold_of_one_files_turn_by_the_count_measured() {
         }
     }
 }
+
+fn longest_zero_with_held_turns(
+    store: &MemoryStore,
+    hold_from: usize,
+    workers: Option<&FxHashSet<WorkerId>>,
+) -> (Vec<SideOnFile>, bool) {
+    let result = thread::scope(|scope| {
+        let held: Vec<_> = store.files[hold_from..]
+            .iter()
+            .map(|file| file.take())
+            .collect();
+        let (tx, rx) = mpsc::channel();
+        scope.spawn(move || {
+            let _ = tx.send(store.longest_on_file(0, workers));
+        });
+        let got = rx.recv_timeout(Duration::from_secs(2));
+        // Drop held turns before returning so a blocked reader unblocks and joins cleanly.
+        drop(held);
+        got
+    });
+    result.expect("longest_on_file(0, ..) must exit without locking held later shards")
+}
+
+fn reference_longest_on_file(
+    store: &MemoryStore,
+    most: usize,
+    workers: Option<&FxHashSet<WorkerId>>,
+) -> (Vec<SideOnFile>, bool) {
+    let mut all = Vec::new();
+    let mut incomplete = false;
+    for file in store.files.iter() {
+        let leases = file.take();
+        let mut left = SIDES_A_TURN;
+        for (key, held) in &leases.records {
+            let record = &held.record;
+            let worth = if record.decode.is_some() { 2 } else { 1 };
+            let Some(rest) = left.checked_sub(worth) else {
+                incomplete = true;
+                break;
+            };
+            left = rest;
+            let decode = record
+                .decode
+                .and_then(|_| leases.decodes.get(held.decode, key));
+            let parts = crate::store::Sides {
+                record: *record,
+                decode: decode.map(|d| d.side),
+            };
+            let own = record
+                .state
+                .is_live()
+                .then_some((Side::Prefill, record.target));
+            let other = decode
+                .filter(|d| d.side.state.is_live())
+                .map(|d| (Side::Decode, d.side.target));
+            for (side, worker) in own.into_iter().chain(other) {
+                if workers.is_some_and(|told| !told.contains(&worker)) {
+                    continue;
+                }
+                if let Some(entry) = SideOnFile::of(&parts, side) {
+                    all.push(entry);
+                }
+            }
+        }
+    }
+    all.sort();
+    let left_out = incomplete || all.len() > most;
+    all.truncate(most);
+    (all, left_out)
+}
+
+#[test]
+fn longest_on_file_zero_early_exits_without_locking_later_shards() {
+    let live = store(4);
+    let now = live.origin;
+    for file in 0..4u8 {
+        issued(&live, file, single(1, 7, now + u32::from(file) * SECOND));
+    }
+    let (sides, left_out) = longest_zero_with_held_turns(&live, 1, None);
+    assert!(sides.is_empty());
+    assert!(left_out);
+
+    let after_dead = store(4);
+    let now = after_dead.origin;
+    let mut due = single(1, 7, now);
+    due.dispatch_deadline = now + SECOND;
+    issued(&after_dead, 0, due);
+    assert_eq!(after_dead.expire(now + 2 * SECOND).len(), 1);
+    let done_id = issued(&after_dead, 0, single(2, 7, now));
+    let mut completed_rec = after_dead.get(GatewayId(2), done_id).expect("on file");
+    completed_rec.state = LeaseState::Completed;
+    assert_eq!(after_dead.restore(GatewayId(2), &[completed_rec]), 1);
+    assert_eq!(after_dead.files[0].take().records.len(), 1);
+
+    assert_eq!(after_dead.longest_on_file(0, None), (Vec::new(), false));
+
+    issued(&after_dead, 1, single(4, 7, now + 3 * SECOND));
+    issued(&after_dead, 2, single(4, 7, now + 4 * SECOND));
+    issued(&after_dead, 3, single(4, 7, now + 5 * SECOND));
+    let (sides, left_out) = longest_zero_with_held_turns(&after_dead, 2, None);
+    assert!(sides.is_empty());
+    assert!(left_out);
+
+    let on_seven: FxHashSet<WorkerId> = [WorkerId(7)].into_iter().collect();
+    let bounded = store(4);
+    let now = bounded.origin;
+    for _ in 0..SIDES_A_TURN {
+        issued(&bounded, 0, single(1, 99, now));
+    }
+    assert_eq!(
+        bounded.longest_on_file(0, Some(&on_seven)),
+        (Vec::new(), false)
+    );
+    issued(&bounded, 0, single(1, 99, now));
+    let (sides, left_out) = longest_zero_with_held_turns(&bounded, 1, Some(&on_seven));
+    assert!(sides.is_empty());
+    assert!(left_out);
+}
+
+#[test]
+fn longest_on_file_zero_respects_worker_filter_and_pair_decode_sides() {
+    let on_nine: FxHashSet<WorkerId> = [WorkerId(9)].into_iter().collect();
+    let on_missing: FxHashSet<WorkerId> = [WorkerId(42)].into_iter().collect();
+    let empty_set: FxHashSet<WorkerId> = FxHashSet::default();
+
+    let empty = store(4);
+    assert_eq!(empty.longest_on_file(0, None), (Vec::new(), false));
+    assert_eq!(
+        empty.longest_on_file(0, Some(&on_nine)),
+        (Vec::new(), false)
+    );
+
+    let one = store(1);
+    let now = one.origin;
+    for i in 0..4u64 {
+        issued(&one, 0, single(1 + i, 7, now + i as u32 * SECOND));
+    }
+    issued_pair(
+        &one,
+        prefill(10, 8, now + 5 * SECOND),
+        decode(9, LeaseState::ISSUED),
+    );
+    assert_eq!(one.longest_on_file(0, Some(&on_nine)), (Vec::new(), true));
+    assert_eq!(
+        one.longest_on_file(0, Some(&on_missing)),
+        (Vec::new(), false)
+    );
+    assert_eq!(
+        one.longest_on_file(0, Some(&empty_set)),
+        (Vec::new(), false)
+    );
+
+    let multi = store(3);
+    let now = multi.origin;
+    issued(&multi, 0, single(1, 7, now));
+    issued(&multi, 1, single(2, 9, now + SECOND));
+    issued(&multi, 2, single(3, 9, now + 2 * SECOND));
+    assert_eq!(
+        longest_zero_with_held_turns(&multi, 2, Some(&on_nine)),
+        (Vec::new(), true)
+    );
+}
+
+#[test]
+fn longest_on_file_matches_full_scan_reference_across_limits_and_filters() {
+    let store = store(4);
+    let now = store.origin;
+    let at = |s: u32| now + s * SECOND;
+
+    let mut expiring = single(1, 7, at(0));
+    expiring.dispatch_deadline = at(1);
+    issued(&store, 0, expiring);
+    assert_eq!(store.expire(at(2)).len(), 1);
+
+    let released = issued(&store, 1, single(1, 8, at(3)));
+    assert!(store.released(GatewayId(1), released, None, ReleaseReason::ClientGone));
+
+    let s0 = issued(&store, 0, single(2, 7, at(10)));
+    assert!(store.dispatched(GatewayId(2), s0, on(Side::Single), at(11)));
+    issued(&store, 0, single(3, 9, at(5)));
+    issued_pair(&store, prefill(4, 8, at(6)), decode(9, LeaseState::ISSUED));
+    let half = issued_pair(&store, prefill(5, 7, at(4)), decode(10, LeaseState::ISSUED));
+    assert!(store.dispatched(GatewayId(5), half, on(Side::Prefill), at(5)));
+    assert!(store.completed(GatewayId(5), half, &done(Side::Prefill)));
+    issued_pair(&store, prefill(6, 9, at(7)), decode(7, LeaseState::Chosen));
+    issued(&store, 1, single(7, 7, at(3)));
+    issued(&store, 2, single(8, 9, at(8)));
+    issued(&store, 3, single(9, 7, at(2)));
+    issued(&store, 3, single(10, 10, at(9)));
+
+    let on_seven: FxHashSet<WorkerId> = [WorkerId(7)].into_iter().collect();
+    let on_nine: FxHashSet<WorkerId> = [WorkerId(9)].into_iter().collect();
+    let empty_set: FxHashSet<WorkerId> = FxHashSet::default();
+
+    for workers in [None, Some(&on_seven), Some(&on_nine), Some(&empty_set)] {
+        for most in [0, 1, 2, 4, 8, 64] {
+            assert_eq!(
+                store.longest_on_file(most, workers),
+                reference_longest_on_file(&store, most, workers),
+                "most={most} workers={workers:?}"
+            );
+        }
+    }
+}
