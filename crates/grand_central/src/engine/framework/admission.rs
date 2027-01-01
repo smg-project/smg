@@ -394,13 +394,8 @@ impl LoadLimitRule {
     }
 
     #[inline(always)]
-    fn fits_room(&self, room: f64, asked: (u32, u32)) -> bool {
-        self.request_terms.load_of(asked.0, asked.1) < room
-    }
-
-    #[inline(always)]
     fn room_for(&self, level: usize, stated: &Stated, asked: (u32, u32)) -> bool {
-        self.fits_room(stated.room(level), asked)
+        self.request_terms.load_of(asked.0, asked.1) < stated.room(level)
     }
 
     #[inline(always)]
@@ -630,6 +625,22 @@ struct Binding {
     hits: AtomicU64,
 }
 
+impl Binding {
+    const BIAS: u64 = 1 << 30;
+    fn levels() -> Box<[[AtomicU64; BandEntries::LEVELS]; POOLS]> {
+        Box::new(std::array::from_fn(|_| {
+            std::array::from_fn(|_| AtomicU64::new((Self::BIAS << 32) | Self::BIAS))
+        }))
+    }
+    fn delta(free: i32, binding: i32) -> u64 {
+        (i64::from(free) << 32).wrapping_add(i64::from(binding)) as u64
+    }
+    fn unpack(word: u64) -> (i32, i32) {
+        let sub = |v: u64| (v as u32).wrapping_sub(Self::BIAS as u32) as i32;
+        (sub(word >> 32), sub(word))
+    }
+}
+
 fn held_bands((least, most): (i32, i32)) -> [bool; BANDS.len() + 1] {
     let mut held = [false; BANDS.len() + 1];
     let mut named = 0_i64;
@@ -683,7 +694,7 @@ pub(crate) struct LoadLimits {
     unbooking: AtomicU32,
     unobservable_stale: AtomicU64,
     binding: Option<Arc<Binding>>,
-    binding_levels: Option<Box<[[AtomicI32; BandEntries::LEVELS]; POOLS]>>,
+    binding_levels: Option<Box<[[AtomicU64; BandEntries::LEVELS]; POOLS]>>,
     #[cfg(feature = "controller")]
     remembered_offers: AtomicU64,
 }
@@ -790,7 +801,7 @@ impl LoadLimits {
             unobservable_in_flight: AtomicU32::new(0),
             unbooking: AtomicU32::new(0),
             unobservable_stale: AtomicU64::new(0),
-            binding_levels: (binding.is_some() && hold.enforce).then(Box::default),
+            binding_levels: (binding.is_some() && hold.enforce).then(Binding::levels),
             binding,
             #[cfg(feature = "controller")]
             remembered_offers: AtomicU64::new(0),
@@ -955,7 +966,6 @@ impl LoadLimits {
         self.counts.count(priority, judged);
     }
 
-    #[inline(always)]
     pub(super) fn binding_over_at(&self, word: u64, level: usize) -> bool {
         let over = word & self.queue_rules & (OVER << level);
         word & (RETIRED | NOT_READY) == 0
@@ -1153,8 +1163,8 @@ impl LoadLimits {
             sends: AtomicU64::new(0.0_f64.to_bits()),
             reported: AtomicU64::new(0.0_f64.to_bits()),
             cap: inf(),
-            room: rule
-                .reads_request()
+            room: (rule.reads_request()
+                || (self.binding.is_some() && self.reads_request() && rule.terms.in_flight != 0.0))
                 .then(|| (0..levels).map(|_| inf()).collect()),
             before_end: (self.outs.is_some() && rule.reads_sends()).then(Box::default),
         };
@@ -2312,7 +2322,7 @@ impl Held {
                     let (over, back) = rule.marks(entries, level, cap);
                     let bit = over_bit(at, level);
                     let held = (used, sends);
-                    let track = rule.reads_request() && !load_limits.counts_nothing(rule);
+                    let track = load.stated[at].room.is_some() && !load_limits.counts_nothing(rule);
                     if track && at < rooms.len() {
                         rooms[at][level] = load_limits.room_of(over, held, added);
                     }
@@ -3252,8 +3262,7 @@ pub(crate) struct Admitted {
     turning: Mutex<()>,
     owes: Arc<(AtomicBool, AtomicI32)>,
     in_flight_wake: OnceLock<InFlightWake>,
-    tracks_binding: bool,
-    binding: OnceLock<Arc<Binding>>,
+    binding: Option<Arc<Binding>>,
 }
 
 impl Drop for Admitted {
@@ -3297,17 +3306,12 @@ impl Admitted {
             turning: Mutex::default(),
             owes: Arc::default(),
             in_flight_wake: OnceLock::new(),
-            tracks_binding: false,
-            binding: OnceLock::new(),
+            binding: None,
         }
     }
 
     pub(crate) fn arm_found_binding(&mut self) {
-        self.tracks_binding = true;
-    }
-
-    fn binding(&self) -> &Arc<Binding> {
-        self.binding.get_or_init(Arc::default)
+        self.binding = Some(Arc::default());
     }
 
     pub(crate) fn set_generation(&mut self, generation: u64) {
@@ -3699,7 +3703,7 @@ impl Admitted {
             return Arc::clone(load_limits);
         }
         let counts = of.counts.load_full();
-        let binding = (self.tracks_binding && of.auto_share).then(|| Arc::clone(self.binding()));
+        let binding = self.binding.as_ref().filter(|_| of.auto_share).cloned();
         let made = |own: &Weak<LoadLimits>| {
             LoadLimits::new(
                 &of.name,
@@ -5051,26 +5055,24 @@ impl Admitted {
     #[cold]
     #[inline(never)]
     pub(crate) fn note_rate_limit_refusal(&self, at: u32) {
-        let auto = self.tracks_binding
-            && self
-                .limited_of_binding
-                .get(at as usize)
-                .and_then(|&place| self.limited.get(place?))
-                .is_some_and(|limited| limited.auto_share);
-        if auto {
-            self.binding().hits.fetch_add(1, Release);
+        let Some(binding) = &self.binding else { return };
+        if self
+            .limited_of_binding
+            .get(at as usize)
+            .and_then(|&p| self.limited.get(p?))
+            .is_some_and(|l| l.auto_share)
+        {
+            binding.hits.fetch_add(1, Release);
         }
     }
 
     pub(crate) fn found_binding(&self) -> (u64, bool) {
-        self.binding.get().map_or((0, false), |b| {
-            (b.hits.load(Acquire), b.over.load(Acquire) > 0)
+        self.binding.as_deref().map_or((0, false), |b| {
+            let over = b.over.load(Acquire) > 0;
+            #[cfg(test)]
+            tests::run_the_room_step();
+            (b.hits.load(Acquire), over)
         })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn binding_armed_for_test(&self) -> (bool, bool) {
-        (self.tracks_binding, self.binding.get().is_some())
     }
 
     pub(crate) fn counts(&self, mut each: impl FnMut(AdmissionCount<'_>)) {

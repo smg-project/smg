@@ -285,10 +285,8 @@ pub(super) fn admitted_of(
             admitted.admit(name, bands, rules, hold, places());
         }
         if stated.is_none() {
-            admitted.mark_last_auto(
-                !admission.rate_limits.is_empty(),
-                load_limited && reads_sends,
-            );
+            let rate = !admission.rate_limits.is_empty();
+            admitted.mark_last_auto(rate, load_limited && reads_sends);
         }
         any = true;
     }

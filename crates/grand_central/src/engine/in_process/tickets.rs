@@ -3368,11 +3368,17 @@ impl Tickets {
     #[cold]
     #[inline(never)]
     fn arrives_binding(room: &dyn Room, asked: &Asked<'_>, f: [bool; 5]) -> bool {
+        let [ahead, file_open, full, returned, owed] = f;
         let own = asked
             .ticket
             .is_some_and(|id| unanswered(id) && asked.minted_under == LeaseId::OWN);
-        let rec = f[1] && !own && !if f[2] || !asked.holds { f[3] } else { f[4] };
-        room.arrives_binding(asked.part, asked.pools, asked.band, (f[0], rec))
+        let counted = if full || !asked.holds {
+            !returned
+        } else {
+            !owed
+        };
+        let rec = file_open && !own && counted;
+        room.arrives_binding(asked.part, asked.pools, asked.band, (ahead, rec))
     }
 
     /// The rest of a filing under entries that may evict (`can_preempt`), after

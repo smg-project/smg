@@ -71,6 +71,11 @@ const MAX_AGE: Duration = Duration::from_secs(15);
 const COUNT_ONLY: Hold = Hold::NONE;
 
 impl Admitted {
+    pub(crate) fn binding_armed_for_test(&self) -> (bool, bool) {
+        let on = self.binding.is_some();
+        (on, on)
+    }
+
     pub(crate) fn staffed_into(
         &self,
         load_limits: &Arc<LoadLimits>,
@@ -1278,6 +1283,11 @@ pub(super) fn run_the_room_step() {
     if let Some(step) = AT_THE_ROOM_STEP.try_with(RefCell::take).ok().flatten() {
         step();
     }
+}
+
+pub(super) fn run_the_binding_step() {
+    run_the_set_step();
+    run_the_room_step();
 }
 
 pub(crate) fn at_the_room_step(step: impl FnOnce() + 'static) {
@@ -5306,7 +5316,22 @@ fn invalidated_request_rooms_preserve_refusal_without_binding_hit() {
         "invalidated room must not record binding evidence in booked::taken_on"
     );
 
-    // Once finite room (300) is republished, a genuine 400-token refusal records binding evidence.
+    let prompt_over = Part {
+        tokens: 400,
+        uncached: 0,
+        output: 0,
+    };
+    assert!(
+        !lim.taken_on(0, (0, prompt_over), false),
+        "invalidated room with exceeding send tokens must still refuse in booked::taken_on"
+    );
+    assert_eq!(
+        admitted.found_binding(),
+        (1, false),
+        "invalidated request room must not mask independent send-cost rejection in booked::taken_on"
+    );
+
+    // Once finite room (300) is republished, a genuine 400-token output refusal records binding evidence.
     since.publish_request_room();
     let over_req = Part {
         tokens: 0,
@@ -5316,8 +5341,179 @@ fn invalidated_request_rooms_preserve_refusal_without_binding_hit() {
     assert!(!lim.taken_on(0, (0, over_req), false));
     assert_eq!(
         admitted.found_binding(),
-        (1, false),
+        (2, false),
         "finite room exhaustion must still record binding evidence in booked::taken_on"
+    );
+}
+
+#[test]
+fn arrives_binding_checks_unbooking_before_free() {
+    use smg_worker::test_support::without_runtime_state;
+
+    let t0 = Instant::now();
+    let clock = DecisionClock::new();
+    let rule = load_limit(&[(CostTerm::InFlight, 1.0)], 1.0, None);
+    let hold = Hold {
+        enforce: true,
+        share: 1.0,
+        queue_timeout_ms: 1000,
+        queue_size: 4,
+        retry_after_s: (1, 2),
+        entries: BandEntries::default(),
+    };
+    let mut admitted = Admitted::new(1);
+    admitted.arm_found_binding();
+    admitted.admit("cap", (i32::MIN, -1), vec![rule], hold, [0]);
+    admitted.mark_last_auto(false, true);
+    let admitted = Arc::new(admitted);
+    let lim = admitted.load_limits(0, MODEL).expect("load limits");
+    let worker = without_runtime_state(ready_worker("http://w0:8000", MODEL));
+    let id = worker_id(&*worker);
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+    admitted.staffed(&lim, 0, (&list, &[id], None), None, &clock, t0);
+
+    // 1. Active unbook hold: worker fills and unbook hold lifts between reads.
+    assert!(lim.begin_unbook_hold());
+    let (w_cb, a_cb, l_cb) = (Arc::clone(&worker), Arc::clone(&admitted), Arc::clone(&lim));
+    at_the_room_step(move || {
+        w_cb.increment_load();
+        a_cb.recheck_unobservable_in_flight(&l_cb);
+        l_cb.end_unbook_hold();
+    });
+    assert!(
+        !lim.arrives_binding(0, false, true),
+        "arrives_binding must check unbooking_closed before free during unbook hold"
+    );
+
+    // 2. Stale unobservable flag: worker fills and refresh clears stale between reads.
+    worker.decrement_load();
+    admitted.recheck_unobservable_in_flight(&lim);
+    lim.mark_unobservable_stale();
+    let (w_cb, a_cb, l_cb) = (Arc::clone(&worker), Arc::clone(&admitted), Arc::clone(&lim));
+    at_the_room_step(move || {
+        w_cb.increment_load();
+        a_cb.recheck_unobservable_in_flight(&l_cb);
+    });
+    assert!(
+        !lim.arrives_binding(0, false, true),
+        "arrives_binding must check unbooking_closed before free during stale refresh"
+    );
+}
+
+#[test]
+fn arrives_binding_readiness_transition_does_not_record_stale_binding_hit() {
+    use smg_worker::worker::WorkerStatus;
+
+    use super::BandTerms;
+
+    let t0 = Instant::now();
+    let clock = DecisionClock::new();
+    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 2.0, None);
+    let entries = BandEntries::of([BandTerms {
+        bands: (i32::MIN, -1),
+        queue_timeout_ms: 1000,
+        queue_size: 4,
+        limit_percent: 50,
+        ..BandTerms::default()
+    }]);
+    let hold = Hold {
+        enforce: true,
+        share: 1.0,
+        queue_timeout_ms: 1000,
+        queue_size: 4,
+        retry_after_s: (1, 2),
+        entries,
+    };
+    let mut admitted = Admitted::new(1);
+    admitted.arm_found_binding();
+    admitted.admit("cap", (i32::MIN, -1), vec![rule], hold, [0]);
+    admitted.mark_last_auto(false, true);
+    let admitted = Arc::new(admitted);
+    let lim = admitted.load_limits(0, MODEL).expect("load limits");
+    let w0 = ready_worker("http://w0:8000", MODEL);
+    let w1 = ready_worker("http://w1:8001", MODEL);
+    let ids = [worker_id(&*w0), worker_id(&*w1)];
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0), Arc::clone(&w1)]);
+    admitted.staffed(&lim, 0, (&list, &ids, None), None, &clock, t0);
+
+    // w0 crosses lowered ceiling 1 at level 1 while w1 stays free (level 0 ceiling 2 untouched).
+    let since0 = admitted.member_of(&lim, 0, (ids[0], 0)).expect("member 0");
+    since0.sent(Part::default(), 0);
+    assert_eq!(admitted.found_binding(), (0, false));
+
+    let (w0_cb, w1_cb, a_cb) = (Arc::clone(&w0), Arc::clone(&w1), Arc::clone(&admitted));
+    let mut fired = false;
+    on_set_step(move || {
+        if !fired {
+            fired = true;
+            w0_cb.set_status(WorkerStatus::NotReady);
+            a_cb.swept(&DecisionClock::new(), t0);
+            w1_cb.set_status(WorkerStatus::NotReady);
+            a_cb.swept(&DecisionClock::new(), t0);
+        }
+    });
+    let arrived = lim.arrives_binding(1, false, true);
+    clear_set_step();
+
+    assert!(!arrived, "pool with both workers NotReady must close");
+    assert_eq!(
+        admitted.found_binding(),
+        (0, false),
+        "readiness-only hold after overloaded peer turns NotReady must not record a binding hit"
+    );
+
+    // Converse: w0 returns Ready and crosses lowered ceiling 1 while w1 stays NotReady -> genuine hit.
+    w0.set_status(WorkerStatus::Ready);
+    admitted.swept(&clock, t0 + Duration::from_secs(1));
+    since0.sent(Part::default(), 0);
+    assert!(!lim.arrives_binding(1, false, true));
+    assert_eq!(
+        admitted.found_binding(),
+        (1, false),
+        "genuine lower-band hold with ready overloaded worker must record a binding hit"
+    );
+}
+
+#[test]
+fn found_binding_acquires_over_before_hits() {
+    let t0 = Instant::now();
+    let clock = DecisionClock::new();
+    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, None);
+    let hold = Hold {
+        enforce: true,
+        share: 1.0,
+        queue_timeout_ms: 1000,
+        queue_size: 4,
+        retry_after_s: (1, 2),
+        entries: BandEntries::default(),
+    };
+    let mut admitted = Admitted::new(1);
+    admitted.arm_found_binding();
+    admitted.admit("cap", (i32::MIN, -1), vec![rule], hold, [0]);
+    admitted.mark_last_auto(false, true);
+    let admitted = Arc::new(admitted);
+    let lim = admitted.load_limits(0, MODEL).expect("load limits");
+    let w0 = ready_worker("http://w0:8000", MODEL);
+    let id = worker_id(&*w0);
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+    admitted.staffed(&lim, 0, (&list, &[id], None), None, &clock, t0);
+    let since0 = admitted.member_of(&lim, 0, (id, 0)).expect("member");
+
+    assert_eq!(admitted.found_binding(), (0, false));
+    let s_cb = Arc::clone(&since0);
+    at_the_room_step(move || {
+        s_cb.picked(Part::default(), 0);
+    });
+    let (hits1, over1) = admitted.found_binding();
+    assert!(
+        hits1 >= 1,
+        "ceiling crossing observed during found_binding must include its hits increment; got ({hits1}, {over1})"
+    );
+    since0.unpicked(Part::default(), 0, false);
+    assert_eq!(
+        admitted.found_binding(),
+        (hits1, false),
+        "after clearing, the same single crossing must not appear as a fresh hit in the next window"
     );
 }
 

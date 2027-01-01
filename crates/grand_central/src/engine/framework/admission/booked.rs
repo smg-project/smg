@@ -255,19 +255,22 @@ impl LoadLimits {
         if (ahead && (!record || levels.is_none())) || self.waiting_for_count() {
             return false;
         }
-        let enforced = self.enforced_queue_pools();
-        let (mut open, mut binding) = (true, false);
+        let (enforced, mut open, mut binding) = (self.enforced_queue_pools(), true, false);
         for (pool, room) in self.pools.iter().enumerate() {
             if enforced & (1 << pool) == 0 {
                 continue;
             }
-            let slot = levels.and_then(|l| l[pool].get(level));
-            let before = slot.map_or(0, |s| s.load(SeqCst));
-            let out = room.turns_out.load(SeqCst);
-            let free = room.free.get(level).map_or(0, |f| f.load(SeqCst));
-            if self.unbooking_closed() || i64::from(free) <= i64::from(out) {
+            let (out, unbooking) = (room.turns_out.load(SeqCst), self.unbooking_closed());
+            #[cfg(test)]
+            super::tests::run_the_binding_step();
+            let (free, over) = match levels.and_then(|l| l[pool].get(level)) {
+                Some(slot) => super::Binding::unpack(slot.load(SeqCst)),
+                None => (room.free.get(level).map_or(0, |f| f.load(SeqCst)), 0),
+            };
+            let closed = i64::from(free) <= i64::from(out);
+            if unbooking || closed {
                 open = false;
-                binding = before > 0 || slot.is_some_and(|s| s.load(SeqCst) > 0);
+                binding |= closed && over > 0;
                 if binding || !record || levels.is_none() {
                     break;
                 }
@@ -427,10 +430,12 @@ impl LoadLimits {
         if turn & 1 != 0 {
             return rejudge && self.takes_after_restate(load, pool, (level, part), turn, rejected);
         }
-        let (takes, hit) = self.takes_rules(load, pool, (level, part), turn);
+        let takes = self.takes_rules(load, pool, (level, part), turn);
+        let hit =
+            !takes && self.binding.is_some() && self.send_rejected(load, pool, (level, part), turn);
         let next = load.restating.load(SeqCst);
         if next == turn {
-            *rejected |= !takes && hit;
+            *rejected |= hit;
             return takes;
         }
         rejudge && self.takes_after_restate(load, pool, (level, part), next, rejected)
@@ -443,58 +448,86 @@ impl LoadLimits {
         pool: usize,
         (level, part): (usize, Part),
         turn: u32,
-    ) -> (bool, bool) {
+    ) -> bool {
         let counted = self.counted(pool, part);
-        let (track, req) = (self.binding.is_some(), (part.tokens, part.output));
-        let (mut takes, mut send_rejected) = (true, false);
-        for (rule, stated) in self.readings(load) {
+        let mut rules = self.readings(load);
+        let takes = rules.all(|(rule, stated)| {
             if rule.pool != pool {
-                continue;
+                return true;
             }
             let counts_request = rule.reads_request() && !self.counts_nothing(rule);
-            if counts_request {
-                let room = stated.room(level);
-                if !rule.fits_room(room, req) {
-                    takes = false;
-                    send_rejected |= rule.reads_sends() && room.is_finite();
-                    if send_rejected || !track {
-                        break;
-                    }
-                    continue;
-                }
+            if counts_request && !rule.room_for(level, stated, (part.tokens, part.output)) {
+                return false;
             }
             if !rule.reads_sends() {
-                continue;
+                return true;
             }
             let (held, cap) = stated.read();
             let (held, added) = rule.live(load, turn, held, stated);
             let marks = rule.marks(&self.hold.entries, level, cap);
-            if counts_request {
-                let live_room = self.room_of(marks.0, held, added);
-                if !rule.fits_room(live_room, req) {
-                    takes = false;
-                    send_rejected |= live_room.is_finite();
-                    if send_rejected || !track {
-                        break;
-                    }
-                    continue;
-                }
+            if counts_request
+                && rule.request_terms.load_of(part.tokens, part.output)
+                    >= self.room_of(marks.0, held, added)
+            {
+                return false;
             }
             let asked = rule.added(counted);
-            let ok = if fits(asked, cap, 0.0) {
+            if fits(asked, cap, 0.0) {
                 fits(held.0 + added + asked, marks.0, 0.0)
             } else {
                 self.is_back(marks, held, added, 0.0)
-            };
-            if !ok {
-                (takes, send_rejected) = (false, true);
-                break;
             }
-        }
+        });
         if self.closed_by_panic(load, pool) {
-            return (false, false);
+            return false;
         }
-        (takes, send_rejected)
+        takes
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn send_rejected(
+        &self,
+        load: &WorkerLoad,
+        pool: usize,
+        (level, part): (usize, Part),
+        turn: u32,
+    ) -> bool {
+        if self.closed_by_panic(load, pool) || load.load_panicked.load(SeqCst) {
+            return false;
+        }
+        if !self.reads_request() {
+            return true;
+        }
+        let counted = self.counted(pool, part);
+        self.readings(load).any(|(rule, stated)| {
+            if rule.pool != pool || !rule.reads_sends() {
+                return false;
+            }
+            let req_on = rule.reads_request() && !self.counts_nothing(rule);
+            let req = rule.request_terms.load_of(part.tokens, part.output);
+            let room = stated.room(level);
+            if req_on && room.is_finite() && req >= room {
+                return true;
+            }
+            let ((held, cap), asked) = (stated.read(), rule.added(counted));
+            let marks = rule.marks(&self.hold.entries, level, cap);
+            let (h, added) = if rule.terms.in_flight != 0.0 && room.is_finite() {
+                ((marks.0 * super::UNDER_SLACK - room, 0.0), 0.0)
+            } else {
+                let (on, u) = (load.on.read(), rule.live_units(load, turn, held.1));
+                let h = u.map_or(held, |_| (stated.reported(), 0.0));
+                let [a, b, c] = u.unwrap_or([on.0 as f64, on.1 as f64, on.2 as f64]);
+                (h, rule.weighed_units([a, b, c, 0.0]))
+            };
+            let lr = (req_on && !room.is_finite()).then(|| self.room_of(marks.0, h, added));
+            let ok = if fits(asked, cap, 0.0) {
+                fits(h.0 + added + asked, marks.0, 0.0)
+            } else {
+                self.is_back(marks, h, added, 0.0)
+            };
+            lr.is_some_and(|r| r.is_finite() && req >= r) || !ok
+        })
     }
 
     #[cold]
@@ -518,10 +551,13 @@ impl LoadLimits {
                 turn = load.restating.load(SeqCst);
                 continue;
             }
-            let (takes, hit) = self.takes_rules(load, pool, (level, part), turn);
+            let takes = self.takes_rules(load, pool, (level, part), turn);
+            let hit = !takes
+                && self.binding.is_some()
+                && self.send_rejected(load, pool, (level, part), turn);
             let next = load.restating.load(SeqCst);
             if next == turn {
-                *rejected |= !takes && hit;
+                *rejected |= hit;
                 return takes;
             }
             turn = next;

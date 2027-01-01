@@ -181,25 +181,20 @@ impl InProcess {
         if latest_pub == 0 {
             return;
         }
-        let (hits, over) = document
-            .spec
-            .engine()
-            .admitted()
-            .map_or((0, false), |admitted| admitted.found_binding());
+        let eng = document.spec.engine();
+        let (hits, over) = eng.admitted().map_or((0, false), |a| a.found_binding());
         let generation = document.spec.generation();
         let mut found = self.found.lock();
         if latest_pub <= found.last_pub {
             return;
         }
         found.last_pub = latest_pub;
-        let (bound, next_hits) = match found.last_binding {
-            Some((prev_gen, prev_hits)) if prev_gen == generation => {
-                (over || hits > prev_hits, prev_hits.max(hits))
-            }
-            _ => (over || hits > 0, hits),
-        };
-        found.last_binding = Some((generation, next_hits));
-        let _ = found.read(own, reported, partial, bound, now);
+        let prev = found
+            .last_binding
+            .filter(|(g, _)| *g == generation)
+            .map_or(0, |(_, h)| h);
+        found.last_binding = Some((generation, prev.max(hits)));
+        let _ = found.read(own, reported, partial, over || hits > prev, now);
     }
 
     #[cfg(test)]

@@ -5,7 +5,7 @@ use std::{
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{
         atomic::{
-            fence, AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicU8,
+            fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8,
             Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
         },
         Arc,
@@ -19,9 +19,9 @@ use tracing::warn;
 
 use super::{
     defer_contained, defer_or_release, fits, has_room, member_among, over_bit, reaches,
-    uncounted_bit, under, Admitted, BandEntries, DeferredPayloads, Held, Key, LoadDefer,
+    uncounted_bit, under, Admitted, BandEntries, Binding, DeferredPayloads, Held, Key, LoadDefer,
     LoadLimitRule, LoadLimits, OwnLimit, Part, Senders, Since, Stated, Tally, Update, WorkerLoad,
-    NOT_READY, OVER_MASK, POOLS, RETIRED, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED, USAGE_FAILED,
+    NOT_READY, OVER_MASK, RETIRED, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED, USAGE_FAILED,
     USAGE_WARNED,
 };
 use crate::{
@@ -191,27 +191,23 @@ impl WorkerVerdict for RequestVerdicts<'_> {
         let Ok((member, pool)) = self.0.standing(role, key)? else {
             return Some(true);
         };
-        let lim = self.0.limits;
-        if lim.request_pools & (1 << pool) == 0 {
-            return Some(false);
-        }
-        let track = lim.binding.is_some();
-        let (mut over, mut auto_send) = (false, false);
-        for (rule, st) in lim.readings(&member.load) {
-            if rule.pool != pool || lim.counts_nothing(rule) {
-                continue;
-            }
-            let room = st.room(self.0.level);
-            if rule.fits_room(room, (self.1, self.2)) {
-                continue;
-            }
-            over = true;
-            auto_send |= track && rule.reads_sends() && room.is_finite();
-            if !track || auto_send {
-                break;
-            }
-        }
-        if auto_send && member.load.over.load(Relaxed) & (RETIRED | NOT_READY) == 0 {
+        let (lim, level, req) = (self.0.limits, self.0.level, (self.1, self.2));
+        let hit_req = |send: bool| {
+            lim.readings(&member.load).any(|(r, st)| {
+                if r.pool != pool || !r.reads_request() || lim.counts_nothing(r) {
+                    return false;
+                }
+                let room = st.room(level);
+                (!send || (r.reads_sends() && room.is_finite()))
+                    && r.request_terms.load_of(req.0, req.1) >= room
+            })
+        };
+        let over = lim.request_pools & (1 << pool) != 0 && hit_req(false);
+        if over
+            && lim.binding.is_some()
+            && member.load.over.load(Relaxed) & (RETIRED | NOT_READY) == 0
+            && hit_req(true)
+        {
             lim.note_binding_hit();
         }
         Some(over)
@@ -410,9 +406,6 @@ impl LoadLimits {
     pub(super) fn moved(&self, pool: usize, was: u64, is: u64) -> bool {
         let mut gained = false;
         let mut lost = false;
-        if let Some(slots) = self.binding_levels.as_deref() {
-            self.update_binding_levels(slots, pool, (was, is), true, None);
-        }
         if self.enforced_queue_pools() & (1 << pool) != 0 && (was ^ is) & self.queue_rules != 0 {
             let room = &self.pools[pool];
             let free = room.free.iter().enumerate();
@@ -430,12 +423,12 @@ impl LoadLimits {
                     }
                 }
             }
+            if self.binding_levels.is_some() {
+                self.step_binding(pool, (was, is), None);
+            }
         }
         if lost {
             self.close(pool);
-        }
-        if let Some(slots) = self.binding_levels.as_deref() {
-            self.update_binding_levels(slots, pool, (was, is), false, None);
         }
         self.moved_counted(pool, was, is);
         gained
@@ -443,34 +436,39 @@ impl LoadLimits {
 
     #[cold]
     #[inline(never)]
-    fn update_binding_levels(
+    fn step_binding(
         &self,
-        slots: &[[AtomicI32; BandEntries::LEVELS]; POOLS],
         pool: usize,
         (was, is): (u64, u64),
-        enter: bool,
-        mut drops: Option<(&mut [i32; BandEntries::LEVELS], &mut bool)>,
+        mut pending: Option<(&mut PendingFree<'_>, bool)>,
     ) {
-        if self.queue_pools & (1 << pool) == 0 || (was ^ is) & self.queue_rules == 0 {
+        let Some(slots) = self.binding_levels.as_deref() else {
             return;
-        }
-        let levels = self.hold.entries.levels();
-        for (level, slot) in slots[pool].iter().enumerate().take(levels) {
-            let (had, has) = (
-                self.binding_over_at(was, level),
-                self.binding_over_at(is, level),
-            );
-            if had == has || has != enter {
-                continue;
-            }
-            match (enter, drops.as_mut()) {
-                (true, Some((d, _))) if d[level] > 0 => d[level] -= 1,
-                (true, _) => _ = slot.fetch_add(1, SeqCst),
-                (false, Some((d, any))) => {
-                    d[level] += 1;
-                    **any = true;
+        };
+        let (q, n) = (self.queue_rules, self.hold.entries.levels());
+        for (level, slot) in slots[pool][..n].iter().enumerate() {
+            let df = i32::from(has_room(is & q, level)) - i32::from(has_room(was & q, level));
+            let db = i32::from(self.binding_over_at(is, level))
+                - i32::from(self.binding_over_at(was, level));
+            let (rf, rb) = match pending.as_mut() {
+                None => (df, db),
+                Some((p, false)) => {
+                    p.binding_deltas[level].0 += df;
+                    p.binding_deltas[level].1 += db;
+                    p.any |= df != 0 || db != 0;
+                    continue;
                 }
-                (false, None) => _ = slot.fetch_sub(1, SeqCst),
+                Some((p, true)) => {
+                    let (f, b) = &mut p.binding_deltas[level];
+                    let (cf, cb) = ((*f).min((-df).max(0)), (-*b).max(0).min(db.max(0)));
+                    *f += if df < 0 { -cf } else { df };
+                    *b += if db > 0 { cb } else { db };
+                    p.any |= df > 0 || db < 0;
+                    (df.min(0) + cf, db.max(0) - cb)
+                }
+            };
+            if rf != 0 || rb != 0 {
+                slot.fetch_add(Binding::delta(rf, rb), SeqCst);
             }
         }
     }
@@ -513,15 +511,14 @@ impl LoadLimits {
 
     #[cold]
     #[inline(never)]
-    fn moved_binding_over(&self, binding: &super::Binding, was: u64, is: u64) {
-        let (was_over, is_over) = (self.binding_over_at(was, 0), self.binding_over_at(is, 0));
-        if was_over != is_over {
-            if is_over {
+    fn moved_binding_over(&self, binding: &Binding, was: u64, is: u64) {
+        match (self.binding_over_at(was, 0), self.binding_over_at(is, 0)) {
+            (false, true) => {
                 binding.hits.fetch_add(1, Relaxed);
                 binding.over.fetch_add(1, Release);
-            } else {
-                binding.over.fetch_sub(1, AcqRel);
             }
+            (true, false) => _ = binding.over.fetch_sub(1, AcqRel),
+            _ => {}
         }
     }
 
@@ -626,7 +623,7 @@ struct PendingFree<'a> {
     load_limits: &'a LoadLimits,
     pool: usize,
     deltas: [i32; BandEntries::LEVELS],
-    binding_drops: [i32; BandEntries::LEVELS],
+    binding_deltas: [(i32, i32); BandEntries::LEVELS],
     any: bool,
 }
 
@@ -637,18 +634,21 @@ impl<'a> PendingFree<'a> {
             load_limits,
             pool,
             deltas: [0; BandEntries::LEVELS],
-            binding_drops: [0; BandEntries::LEVELS],
+            binding_deltas: [(0, 0); BandEntries::LEVELS],
             any: false,
         }
     }
 
     fn defer(&mut self, mid: u64, next: u64) {
-        self.sync_binding((mid, next), false);
         let queue_rules = self.load_limits.queue_rules;
         if self.load_limits.enforced_queue_pools() & (1 << self.pool) == 0
             || (mid ^ next) & queue_rules == 0
         {
             return;
+        }
+        if self.load_limits.binding_levels.is_some() {
+            self.load_limits
+                .step_binding(self.pool, (mid, next), Some((self, false)));
         }
         for level in 0..self.load_limits.hold.entries.levels() {
             let had = has_room(mid & queue_rules, level);
@@ -661,22 +661,12 @@ impl<'a> PendingFree<'a> {
         }
     }
 
-    #[inline(always)]
-    fn sync_binding(&mut self, pair: (u64, u64), enter: bool) {
-        if let Some(slots) = self.load_limits.binding_levels.as_deref() {
-            let drops = Some((&mut self.binding_drops, &mut self.any));
-            self.load_limits
-                .update_binding_levels(slots, self.pool, pair, enter, drops);
-        }
-    }
-
     /// Applies a closing transition `(was, is)` (`is = was | added`), cancelling
     /// any `-free` delta against a previously deferred `+free` at the same level
     /// before touching `PoolRoom::free`. Returns whether any level's published
     /// `free` count actually decreased and needs [`LoadLimits::close`].
     fn apply_closing(&mut self, was: u64, is: u64) -> bool {
         let mut decreased = false;
-        self.sync_binding((was, is), true);
         let queue_rules = self.load_limits.queue_rules;
         if self.load_limits.enforced_queue_pools() & (1 << self.pool) != 0
             && (was ^ is) & queue_rules != 0
@@ -698,6 +688,10 @@ impl<'a> PendingFree<'a> {
                     *deferred += delta;
                     self.any = true;
                 }
+            }
+            if self.load_limits.binding_levels.is_some() {
+                self.load_limits
+                    .step_binding(self.pool, (was, is), Some((self, true)));
             }
         }
         self.load_limits.moved_counted(self.pool, was, is);
@@ -729,10 +723,10 @@ impl<'a> PendingFree<'a> {
             }
         }
         if let Some(slots) = self.load_limits.binding_levels.as_deref() {
-            for (slot, drop) in slots[self.pool].iter().zip(&mut self.binding_drops) {
-                let amount = std::mem::replace(drop, 0);
-                if amount != 0 {
-                    slot.fetch_sub(amount, SeqCst);
+            for (slot, def) in slots[self.pool].iter().zip(&mut self.binding_deltas) {
+                let (df, db) = std::mem::take(def);
+                if df != 0 || db != 0 {
+                    slot.fetch_add(Binding::delta(df, db), SeqCst);
                 }
             }
         }
