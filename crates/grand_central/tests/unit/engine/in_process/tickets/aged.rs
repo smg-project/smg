@@ -1100,16 +1100,21 @@ fn aged_cooldown_still_allows_normal_draining_below_limit_percent() {
     };
     let spec = Spec::default().with(ADMISSION, MODEL, pool);
     let (tickets, now) = (Tickets::default(), Instant::now());
+    spec.pool().sought.set((true, false));
     spec.pool().booked.set(2);
 
-    let t1 = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
-    let t2 = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
-    let t3 = held(tickets.admit(&asked(-100, 3), spec.pool(), &spec, now));
+    let file = |seed| {
+        let id = held(tickets.admit(&asked(-100, seed), spec.pool(), &spec, now));
+        tickets.sought(id, spec.pool(), -100, now);
+        id
+    };
+    let (t1, t2, t3, t4) = (file(1), file(2), file(3), file(4));
 
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
     assert_eq!(stands(&tickets, t1), Some(Wait::Now));
     assert_eq!(stands(&tickets, t2), None);
     assert_eq!(stands(&tickets, t3), None);
+    assert_eq!(stands(&tickets, t4), None);
     assert_eq!(spec.pool().booked.get(), 3);
 
     spec.pool().booked.set(0);
@@ -1117,25 +1122,37 @@ fn aged_cooldown_still_allows_normal_draining_below_limit_percent() {
     wake(&tickets, ADMISSION, MODEL, spec.pool(), under);
     assert_eq!(stands(&tickets, t2), Some(Wait::Now));
     assert_eq!(stands(&tickets, t3), Some(Wait::Now));
+    assert_eq!(
+        stands(&tickets, t4),
+        None,
+        "fourth ticket stops at limit_percent during aged cooldown"
+    );
     assert_eq!(spec.pool().booked.get(), 2);
 
-    assert!(matches!(
-        tickets.admit(&again(-100, t1), spec.pool(), &spec, under),
-        Admitted::Passed { booked: Some(_) }
-    ));
-    assert!(matches!(
-        tickets.admit(&again(-100, t2), spec.pool(), &spec, under),
-        Admitted::Passed { booked: Some(_) }
-    ));
-    assert!(matches!(
-        tickets.admit(&again(-100, t3), spec.pool(), &spec, under),
-        Admitted::Passed { booked: Some(_) }
-    ));
+    let room_num = spec.pool().number();
+    assert_eq!(tickets.reserved_room(t1, GatewayId::LOCAL), Some(room_num));
+    assert_eq!(tickets.reserved_room(t2, GatewayId::LOCAL), None);
+    assert_eq!(tickets.reserved_room(t3, GatewayId::LOCAL), None);
+
+    for id in [t1, t2, t3] {
+        assert!(matches!(
+            tickets.admit(&again(-100, id), spec.pool(), &spec, under),
+            Admitted::Passed { booked: Some(_) }
+        ));
+    }
     let ends: Vec<_> = ended(spec.pool())
         .into_iter()
         .map(|(_, end, _)| end)
         .collect();
-    assert_eq!(ends, [TicketEnd::Aged, TicketEnd::Turn, TicketEnd::Turn]);
+    assert_eq!(
+        ends,
+        [TicketEnd::Aged, TicketEnd::Aged, TicketEnd::Aged],
+        "non-bypassing starved turns during cooldown still count as aged"
+    );
+    assert!(
+        spec.pool().turns.borrow().is_empty(),
+        "non-bypassing starved turns during cooldown are never listed for eviction"
+    );
 }
 
 #[test]

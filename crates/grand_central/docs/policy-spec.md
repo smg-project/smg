@@ -513,7 +513,7 @@ A queue at its `size` sheds the same way, while the other queues still take tick
 A queue's `limit_percent` is the percent of each worker's ceiling under which a request of its bands passes.
 What the queue leaves over that part stays free for the bands above, and no queue states more than the queue above it.
 
-A queue may state `starvation_threshold_ms` too: once its first ticket has waited that long, one aged turn per interval goes ahead of higher bands.
+A queue may state `starvation_threshold_ms` too: once its first ticket has waited that long, one aged bypass per interval goes ahead of higher bands.
 Such a ticket is judged by each worker's whole ceiling, whatever its queue's `limit_percent`.
 
 A queue that ages may also state `order`.
@@ -759,13 +759,13 @@ A queue states what the scheduler keeps for the priorities it holds:
 
 - Once a queue's first ticket has waited `starvation_threshold_ms`, it is starved.
   Only that ticket is asked its age: tickets behind it wait.
-  At most one aged turn per queue promotes per `starvation_threshold_ms`, lowest band first.
+  At most one aged bypass per queue promotes per `starvation_threshold_ms`, lowest band first.
 
-- A starved ticket that finds a worker with capacity takes its turn ahead of every higher band, and ahead of a request that arrives.
-  Where none does, the order goes on without them.
+- Once per queue per `starvation_threshold_ms`, a starved ticket with capacity takes its turn ahead of higher bands and arrivals.
+  Where none does, or during cooldown, the order goes on without bypassing.
   A starved turn that is taken up counts as `aged` among the tickets' ends.
 
-- A starved ticket uses each worker's whole ceiling.
+- When not in cooldown, a starved ticket uses each worker's whole ceiling.
   It skips both its queue's `limit_percent` and the size check of `first-fit` or `best-fit`.
 
 - A queue that states no threshold does not age.

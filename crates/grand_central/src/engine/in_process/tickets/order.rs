@@ -45,47 +45,20 @@ impl Starved {
     }
 }
 
-/// Tracks the last aged-turn timestamp per ageing queue (`entry.bands.1`).
+/// Per ageing queue (`entry.bands.1`), the last aged turn that bypassed a higher band,
+/// `limit_percent` or sizing.
 #[derive(Debug, Default)]
 struct AgedPace([Option<(i32, Instant)>; BandEntries::MOST]);
 
 impl AgedPace {
-    fn can_age(&self, band: i32, starved: Starved) -> bool {
-        self.0
-            .iter()
-            .flatten()
-            .find(|&&(b, _)| b == band)
-            .is_none_or(|&(_, at)| starved.at(at))
-    }
-
     fn record(&mut self, band: i32, now: Instant) {
-        let idx = self
-            .0
-            .iter()
-            .position(|s| s.is_some_and(|(b, _)| b == band))
-            .or_else(|| self.0.iter().position(Option::is_none))
-            .or_else(|| {
-                self.0
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, s)| s.map(|(_, at)| at))
-                    .map(|(i, _)| i)
-            });
-        if let Some(slot) = idx.and_then(|i| self.0.get_mut(i)) {
+        if let Some(slot) = self.0.iter_mut().min_by_key(|s| match s {
+            Some((b, _)) if *b == band => (0, None),
+            None => (1, None),
+            Some((_, at)) => (2, Some(*at)),
+        }) {
             *slot = Some((band, now));
         }
-    }
-
-    fn retain(&mut self, mut keep: impl FnMut(i32) -> bool) {
-        for slot in &mut self.0 {
-            if slot.is_some_and(|(b, _)| !keep(b)) {
-                *slot = None;
-            }
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.0.iter().all(Option::is_none)
     }
 }
 
@@ -303,21 +276,25 @@ impl Order {
     }
 
     pub(super) fn can_age(&self, band: i32, starved: Starved) -> bool {
-        self.aged
-            .as_deref()
-            .is_none_or(|pace| pace.can_age(band, starved))
+        self.aged.as_deref().is_none_or(|pace| {
+            pace.0
+                .iter()
+                .flatten()
+                .find(|&&(b, _)| b == band)
+                .is_none_or(|&(_, at)| starved.at(at))
+        })
     }
 
     pub(super) fn record_aged(&mut self, band: i32, now: Instant) {
         self.aged.get_or_insert_default().record(band, now);
     }
 
-    pub(super) fn prune_aged(&mut self, keep: impl FnMut(i32) -> bool) {
+    pub(super) fn prune_aged(&mut self, mut keep: impl FnMut(i32) -> bool) {
         if let Some(pace) = self.aged.as_deref_mut() {
-            pace.retain(keep);
-            if pace.is_empty() {
-                self.aged = None;
+            for slot in &mut pace.0 {
+                slot.take_if(|(b, _)| !keep(*b));
             }
+            self.aged.take_if(|p| p.0.iter().all(Option::is_none));
         }
     }
 

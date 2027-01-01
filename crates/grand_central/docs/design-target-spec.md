@@ -735,7 +735,7 @@ The keys of one queue:
 | `size` | The most requests that wait in the queue at one time. | Required |
 | `timeout_ms` | The longest that a request waits in the queue. | Required |
 | `limit_percent` | The queue's own ceiling: the percent of each load limit under which its requests pass. | `100` |
-| `starvation_threshold_ms` | The age at which the queue's first request goes ahead of higher priorities. | Unset: it never does |
+| `starvation_threshold_ms` | The age and minimum interval at which one waiting request goes ahead of higher priorities. | Unset: it never does |
 | `order` | Which waiting request of the queue goes next. | `fifo` |
 | `can_preempt` | Whether a request of the queue that would wait may evict a request of a lower queue. | `false` |
 | `preemptible` | How far an eviction reaches into the queue's own requests. | `never` |

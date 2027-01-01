@@ -1529,11 +1529,12 @@ impl File {
                 let sf = entry.queue_order == QueueOrder::SmallestFirst;
                 let threshold = Duration::from_millis(entry.starvation_threshold_ms.into());
                 let starved = Starved::of((highest, now, threshold));
-                if !sf && !order.can_age(highest, starved) {
-                    return false;
-                }
+                let can_age = order.can_age(highest, starved);
                 let first = match order.first().copied() {
                     Some((Reverse(band), _)) if band > highest => {
+                        if !can_age {
+                            return false;
+                        }
                         let run = (Reverse(highest), u64::MIN)..=(Reverse(lowest), u64::MAX);
                         order.range(run).next().copied()
                     }
@@ -1557,11 +1558,11 @@ impl File {
                     }
                     return false;
                 }
-                if sf && !order.can_age(highest, starved) {
-                    return false;
-                }
                 let higher = order.first().is_some_and(|&(Reverse(top), _)| top > band.0)
                     || arrival_band.is_some_and(|ab| ab > band.0);
+                if higher && !can_age {
+                    return false;
+                }
                 let by_size_head = sf
                     && !put_back(id)
                     && order
@@ -1582,12 +1583,20 @@ impl File {
                     return false;
                 };
                 let bypassed = higher || !room.candidate(ticket.part, ticket.pools, band.0);
-                if !room.book(ticket.part, ticket.pools, None) {
+                if bypassed && !can_age {
                     return false;
                 }
+                if !room.book(ticket.part, ticket.pools, (!can_age).then_some(band.0)) {
+                    return false;
+                }
+                let booking = if can_age {
+                    TurnBooking::Aged
+                } else {
+                    TurnBooking::Room
+                };
                 ticket.counts = Counts::Aged;
                 ticket.starved = true;
-                ticket.turn(now, TurnBooking::Aged(room.number()));
+                ticket.turn(now, booking(room.number()));
                 Self::tell(turned, ticket, id);
                 order.leave(&(band, id), ticket);
                 if bypassed {
