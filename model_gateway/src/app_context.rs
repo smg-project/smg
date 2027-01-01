@@ -1008,8 +1008,16 @@ impl AppContextBuilder {
                 return self;
             }
             Some(bound) if bypassed => {
-                let rps = config.rate_limit_tokens_per_second.filter(|&t| t > 0);
-                info!(?rps, burst = bound, "Standing admission bound disabled while policy spec scheduler holds requests (rate limit still applies when rps is Some)");
+                match config.rate_limit_tokens_per_second.filter(|&t| t > 0) {
+                    Some(rps) => info!(
+                        rps,
+                        burst = bound,
+                        "Standing admission bound disabled for all traffic while a policy spec scheduler holds requests; the rate limit still applies"
+                    ),
+                    None => info!(
+                        "Admission bound disabled for all traffic while a policy spec scheduler holds requests"
+                    ),
+                }
                 bound
             }
             Some(bound) if auto => {
