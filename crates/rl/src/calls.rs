@@ -14,8 +14,8 @@ pub struct RankReply {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallFailure {
     Timeout,
-    /// Transport or connection failure; cache cleanup conservatively treats it as possibly
-    /// dispatched.
+    /// Any other failure, such as a lost connection or an engine's error reply; cache cleanup
+    /// conservatively treats it as possibly dispatched.
     Failed(String),
     /// The engine's wire has no control calls, so the route is answered as for a worker without a
     /// control endpoint.
