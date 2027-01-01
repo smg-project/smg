@@ -1554,10 +1554,8 @@ impl BasicWorker {
     }
 
     fn live_guard(rt: &WorkerRuntime, slot: &ConnectionSlot) -> Option<Arc<WorkerLivenessGuard>> {
-        let _alive = slot.upgrade()?;
-        rt.liveness_guard
-            .load_full()
-            .filter(|g| !g.retired.load(Ordering::Acquire) && slot.ptr_eq(&g.slot))
+        let g = slot.upgrade().and_then(|_| rt.liveness_guard.load_full())?;
+        (!g.retired.load(Ordering::Acquire) && slot.ptr_eq(&g.slot)).then_some(g)
     }
 
     pub(crate) fn slot_live(worker: &Arc<dyn Worker>, rt: &WorkerRuntime) -> bool {
@@ -1625,11 +1623,10 @@ impl BasicWorker {
         // Ahead of the publish, which goes by the breaker of the guard.
         self.attach_liveness_guard(true);
         let _liveness = shared_runtime.liveness_lock();
-        let same_slot = self
-            .engine_connection
-            .slot_ptr_eq(&other.engine_connection.slot_weak());
-        if !same_slot {
-            shared_runtime.clear_deferred_wedged(true);
+        let old_slot = other.engine_connection.slot_weak();
+        if !self.engine_connection.slot_ptr_eq(&old_slot) {
+            liveness::clear_deferred_wedged(self, same_engine.then_some(&shared_runtime), true);
+            shared_runtime.discard_deferred_wedged(true);
         }
         if !same_engine {
             shared_runtime.forget_load_records();
