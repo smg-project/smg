@@ -1,5 +1,5 @@
 use std::{
-    collections::{hash_map::Entry, BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{hash_map::Entry, BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     hash::{BuildHasherDefault, Hasher},
     io,
     pin::Pin,
@@ -14,6 +14,8 @@ use futures::{stream, Stream, StreamExt};
 use smg_grpc_client::common_proto as common;
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Notify};
 use tonic::Status;
+
+use crate::engine_tiers::{BlockCopies, HostTier, TierParams};
 
 type Instant = tokio::time::Instant;
 
@@ -485,6 +487,7 @@ pub struct EngineParams {
     pub pass_time_scale: f64,
     pub global_l3_blocks: u64,
     pub global_l3_ms_per_token: f64,
+    pub tiers: TierParams,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -607,6 +610,7 @@ impl Default for EngineParams {
             pass_time_scale: 1.0,
             global_l3_blocks: 0,
             global_l3_ms_per_token: 0.0,
+            tiers: TierParams::default(),
         }
     }
 }
@@ -800,6 +804,8 @@ struct EngineShared {
     name: String,
     oracle_retired: AtomicBool,
     cache_mirror: RwLock<KeyMap<u8>>,
+    /// Locked only while `cache_mirror` is, so that a reader of both sees one pass.
+    host_mirror: RwLock<KeyMap<u8>>,
     faults: Faults,
     cut_streams: watch::Sender<u64>,
     resume: Notify,
@@ -838,6 +844,7 @@ impl EngineShared {
             name,
             oracle_retired: AtomicBool::new(false),
             cache_mirror: RwLock::new(KeyMap::default()),
+            host_mirror: RwLock::new(KeyMap::default()),
             faults: Faults::default(),
             cut_streams: watch::channel(0).0,
             resume: Notify::new(),
@@ -890,14 +897,16 @@ impl EngineShared {
         }
     }
 
-    fn match_prefix_aligned(&self, keys: &[u64], prompt_len: Option<u32>) -> (usize, bool) {
+    /// The device's match, what Host adds past it, and whether both are aligned to the hit step.
+    fn match_tiers(&self, keys: &[u64], prompt_len: Option<u32>) -> (usize, usize, bool) {
         if !self.prefix_cache {
-            return (0, true);
+            return (0, 0, true);
         }
         let mirror = self.cache_mirror.read().unwrap_or_else(|p| p.into_inner());
+        let host = self.host_mirror.read().unwrap_or_else(|p| p.into_inner());
         let main = keys.iter().take_while(|k| mirror.contains_key(k)).count();
         let unrecorded = unrecorded_mask(&self.kv_cache_groups);
-        match_blocks_in_groups(
+        let (local, aligned) = match_blocks_in_groups(
             main,
             keys,
             prompt_len,
@@ -905,7 +914,19 @@ impl EngineShared {
             self.block_size,
             self.prefix_hit_step,
             |key| mirror.get(&key).copied().unwrap_or(unrecorded),
-        )
+        );
+        if host.is_empty() {
+            return (local, 0, aligned);
+        }
+        let groups_on = |tier: &KeyMap<u8>, key: u64| tier.get(&key).copied().unwrap_or(0);
+        let restorable = match_past_device(
+            local,
+            keys,
+            prompt_len,
+            (&self.kv_cache_groups, self.block_size, self.prefix_hit_step),
+            |key| groups_on(&mirror, key) | groups_on(&host, key),
+        );
+        (local, restorable, aligned)
     }
 }
 
@@ -1922,11 +1943,11 @@ impl Engine {
         let bs = self.shared.block_size.max(1);
         let keys = namespaced_blocks(token_ids, bs as usize, cache_salt, namespace).0;
         let prompt_len = token_ids.len() as u32;
-        let (local, aligned) = self.shared.match_prefix_aligned(&keys, Some(prompt_len));
+        let (local, host, aligned) = self.shared.match_tiers(&keys, Some(prompt_len));
         let (matched, restored) = if aligned {
-            (local, 0)
+            (local, host)
         } else {
-            let restorable = l3_match_prefix(&keys, local, self.shared.global_l3);
+            let restorable = host + l3_match_prefix(&keys, local + host, self.shared.global_l3);
             reuse_blocks(
                 local,
                 restorable,
@@ -1977,6 +1998,39 @@ impl Engine {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .len()
+    }
+
+    /// Every block either tier holds, by its key (an event's `block_hash`).
+    pub fn tier_truth(&self) -> BTreeMap<u64, BlockCopies> {
+        let device = self.shared.cache_mirror.read();
+        let device = device.unwrap_or_else(|p| p.into_inner());
+        let host = self.shared.host_mirror.read();
+        let host = host.unwrap_or_else(|p| p.into_inner());
+        let mut truth = BTreeMap::<u64, BlockCopies>::new();
+        for (&key, &groups) in device.iter() {
+            truth.entry(key).or_default().device = groups;
+        }
+        for (&key, &groups) in host.iter() {
+            truth.entry(key).or_default().host = groups;
+        }
+        truth.retain(|_, copies| *copies != BlockCopies::default());
+        truth
+    }
+
+    /// How many tiers hold a block for at least one cache group.
+    pub fn copy_count(&self, key: u64) -> usize {
+        let device = self
+            .shared
+            .cache_mirror
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        let host = self
+            .shared
+            .host_mirror
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        let has = |mirror: &KeyMap<u8>| mirror.get(&key).is_some_and(|&groups| groups != 0);
+        usize::from(has(&device)) + usize::from(has(&host))
     }
 
     pub fn block_keys(prompt_token_ids: &[u32], block_size: usize) -> Vec<u64> {
@@ -2238,12 +2292,24 @@ async fn run(
         // replay held across load publish) before releasing its KV batch and
         // delivering its events, so no woken or replaying reader sees older state.
         finish_pass(&state, &mut step, &params);
-        if step.cleared || !step.inserted.is_empty() || !step.evicted.is_empty() {
+        if step.cleared
+            || !step.inserted.is_empty()
+            || !step.evicted.is_empty()
+            || !step.trimmed.is_empty()
+            || step.host != Default::default()
+        {
             let mut mirror = shared
                 .cache_mirror
                 .write()
                 .unwrap_or_else(|p| p.into_inner());
             apply_mirror(&mut mirror, step.cleared, &step.evicted, &step.inserted);
+            mirror.extend(step.trimmed);
+            let mut host = shared
+                .host_mirror
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            let (evicted, copied) = &step.host;
+            apply_mirror(&mut host, step.cleared, evicted, copied);
         }
         let admitted_at = SystemTime::now();
         for admitted in step.admitted {
@@ -2452,7 +2518,8 @@ fn arrival_oracle_tokens(
             owned = namespaced_blocks(ids, engine.block_size as usize, cache_salt, namespace).0;
             &owned
         };
-        let (local, aligned) = engine.match_prefix_aligned(engine_keys, None);
+        let (device, host, aligned) = engine.match_tiers(engine_keys, None);
+        let local = device + host;
         if aligned {
             best_tokens = best_tokens.max((local as u32 * engine.block_size).min(prompt_len));
             continue;
@@ -2592,6 +2659,11 @@ fn handle_msg(
                     .write()
                     .unwrap_or_else(|p| p.into_inner());
                 apply_mirror(&mut mirror, true, &[], &[]);
+                let mut host = shared
+                    .host_mirror
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner());
+                apply_mirror(&mut host, true, &[], &[]);
             }
             let (replay_batch, evicted, replay_guard) =
                 stage_kv_batch(shared, batch, params.kv_replay_capacity);
@@ -2813,6 +2885,18 @@ impl BlockPool {
         })
     }
 
+    /// Takes the oldest idle blocks out of group `bit` until it holds `cap`, or none is idle.
+    fn trim_group(&mut self, bit: u8, cap: usize) -> Vec<(u64, u8)> {
+        let groups = &mut self.groups;
+        let held = groups.values().filter(|held| **held & bit != 0).count();
+        let trimmed = self.free_lru.iter().filter_map(|&(_, key)| {
+            let held = groups.get_mut(&key).filter(|held| **held & bit != 0)?;
+            *held &= !bit;
+            Some((key, bit))
+        });
+        trimmed.take(held.saturating_sub(cap)).collect()
+    }
+
     fn force_reserve(&mut self, n: u64, capacity: u64, evicted: &mut Vec<u64>) {
         while capacity.saturating_sub(self.allocated) < n {
             match self.evict_lru() {
@@ -2889,6 +2973,7 @@ struct SchedulerState {
     waiting: VecDeque<WaitingReq>,
     held_ids: KeyMap<usize>,
     pool: BlockPool,
+    host: HostTier,
     kv_seq: u64,
     next_kv_seq: Option<u64>,
     kv_event_id: u64,
@@ -2912,6 +2997,9 @@ struct Step {
     snapshot: LoadSnapshot,
     inserted: Vec<(u64, u8)>,
     evicted: Vec<u64>,
+    /// Kept out of `inserted`: the shared tier takes each block there as newly written.
+    trimmed: Vec<(u64, u8)>,
+    host: (Vec<u64>, Vec<(u64, u8)>),
     #[cfg(test)]
     raw_evicted: Vec<u64>,
     cleared: bool,
@@ -2965,6 +3053,7 @@ impl SchedulerState {
             waiting: VecDeque::new(),
             held_ids: KeyMap::default(),
             pool: BlockPool::default(),
+            host: HostTier::default(),
             kv_seq: 0,
             next_kv_seq: None,
             kv_event_id: 0,
@@ -3030,6 +3119,7 @@ impl SchedulerState {
             }
         }
         self.pool = BlockPool::default();
+        self.host = HostTier::default();
         let mut kv = Vec::new();
         if p.prefix_cache {
             self.kv_event_id += 1;
@@ -3222,10 +3312,22 @@ impl SchedulerState {
             return (0, 0);
         }
         let (local, aligned) = self.pool.match_prefix_aligned(keys, Some(prompt_len), p);
+        let host = if p.tiers.host_cache_blocks != 0 {
+            match_past_device(
+                local,
+                keys,
+                Some(prompt_len),
+                (&p.kv_cache_groups, p.block_size, p.prefix_hit_step),
+                |key| self.pool.groups_of(key, 0) | self.host.groups_of(key),
+            )
+        } else {
+            0
+        };
         if aligned {
-            return (local, 0);
+            return (local, host);
         }
-        let restorable = l3_match_prefix_in(keys, local, p.global_l3_blocks > 0, self.l3);
+        let restorable =
+            host + l3_match_prefix_in(keys, local + host, p.global_l3_blocks > 0, self.l3);
         reuse_blocks(
             local,
             restorable,
@@ -3378,6 +3480,7 @@ impl SchedulerState {
                 self.preempt_last_at(p, at, None);
             }
             self.pool = BlockPool::default();
+            self.host = HostTier::default();
             if p.prefix_cache {
                 self.kv_event_id += 1;
                 kv.push(common::KvCacheEvent {
@@ -3502,6 +3605,8 @@ impl SchedulerState {
             for k in prefix {
                 self.pool.hit(*k);
             }
+            let reused = &front.keys[..cached_blocks + restored_blocks];
+            self.host.touch(reused.iter().rev().copied());
             debug_assert!(
                 self.running.is_empty() || self.pool.fits(gate, capacity),
                 "pre-hit room check must match post-hit pool state"
@@ -3663,6 +3768,7 @@ impl SchedulerState {
             }
         });
         self.running = running;
+        let trimmed = self.trim_groups(&mut kv, &spans, p);
         let prefill_left = self.waiting.iter().any(|w| !w.req.events.is_closed())
             || self.running.iter().any(RunningReq::prefilling);
         if p.prefill_first
@@ -3715,6 +3821,8 @@ impl SchedulerState {
             snapshot: self.snapshot_with(p, 0),
             inserted,
             evicted,
+            trimmed,
+            host: self.host.take_changes(),
             #[cfg(test)]
             raw_evicted,
             cleared,
@@ -3966,7 +4074,6 @@ impl SchedulerState {
         let has_sparse = has_sparse_group(&p.kv_cache_groups);
         let mut stored = Vec::new();
         let r = &mut self.running[idx];
-        let prompt_full_blocks = r.prompt_tokens as usize / bs;
         let start = r.computed as usize;
         let end = start + chunk as usize;
         r.pending.reserve(bs.saturating_sub(r.pending.len()));
@@ -3978,7 +4085,7 @@ impl SchedulerState {
                 r.held.push(key);
                 if p.prefix_cache {
                     let fresh = self.pool.register(key);
-                    if fresh || (has_sparse && index < prompt_full_blocks) {
+                    if fresh || has_sparse || p.tiers.host_write_through {
                         let tokens = std::mem::take(&mut r.pending);
                         stored.push(Completed {
                             index,
@@ -4014,18 +4121,20 @@ impl SchedulerState {
         let index = r.held.len();
         let key = r.rolling_hash;
         r.held.push(key);
-        let stored = if p.prefix_cache && self.pool.register(key) {
-            let tokens = std::mem::take(&mut r.pending);
-            vec![Completed {
-                index,
-                key,
-                tokens,
-                fresh: true,
-            }]
-        } else {
-            r.pending.clear();
-            Vec::new()
-        };
+        let mut stored = Vec::new();
+        if p.prefix_cache {
+            let fresh = self.pool.register(key);
+            if fresh || p.tiers.host_write_through {
+                let tokens = std::mem::take(&mut r.pending);
+                stored.push(Completed {
+                    index,
+                    key,
+                    tokens,
+                    fresh,
+                });
+            }
+        }
+        r.pending.clear();
         self.running[idx].partial = false;
         stored
     }
@@ -4086,11 +4195,70 @@ impl SchedulerState {
         if freed.is_empty() || !p.prefix_cache {
             return;
         }
-        let group_count = p.kv_cache_groups.len().clamp(1, 8);
         let unrecorded = unrecorded_mask(&p.kv_cache_groups);
+        let with_groups = |key| (key, self.pool.take_groups_of(key, unrecorded));
+        let dropped: Vec<(u64, u8)> = freed.into_iter().map(with_groups).collect();
+        self.push_dropped(kv, spans, &dropped, p);
+        for (key, _) in dropped {
+            self.host.forget(key);
+        }
+    }
+
+    /// Returns the blocks that lost a group, each with the groups that still hold it.
+    fn trim_groups(
+        &mut self,
+        kv: &mut Vec<common::KvCacheEvent>,
+        spans: &[(usize, Vec<u32>)],
+        p: &EngineParams,
+    ) -> Vec<(u64, u8)> {
+        let mut trimmed = Vec::new();
+        let caps = p.kv_cache_groups.iter().zip(&p.tiers.group_cache_blocks);
+        for (index, (group, cap)) in caps.take(8).enumerate() {
+            let Some(cap) = cap.filter(|_| !group.is_main()) else {
+                continue;
+            };
+            let dropped = self.pool.trim_group(1u8 << index, cap);
+            self.push_dropped(kv, spans, &dropped, p);
+            trimmed.extend(dropped);
+        }
+        for (key, groups) in &mut trimmed {
+            *groups = self.pool.groups_of(*key, 0);
+        }
+        trimmed
+    }
+
+    fn push_host_copies(
+        &mut self,
+        kv: &mut Vec<common::KvCacheEvent>,
+        blocks: &[(u64, u8)],
+        p: &EngineParams,
+    ) {
+        let spec = |group: u32| {
+            let group = &p.kv_cache_groups[group as usize];
+            let window = (group.sliding_window > 0).then_some(group.sliding_window);
+            (group.kind.clone(), window)
+        };
+        for data in self.host.copy(blocks, p.tiers.host_cache_blocks, spec) {
+            self.kv_event_id += 1;
+            kv.push(common::KvCacheEvent {
+                event_id: self.kv_event_id,
+                data: Some(data),
+            });
+        }
+    }
+
+    /// Host copies go first, so a reader never finds an evicted block on no tier.
+    fn push_dropped(
+        &mut self,
+        kv: &mut Vec<common::KvCacheEvent>,
+        spans: &[(usize, Vec<u32>)],
+        dropped: &[(u64, u8)],
+        p: &EngineParams,
+    ) {
+        self.push_host_copies(kv, dropped, p);
+        let group_count = p.kv_cache_groups.len().clamp(1, 8);
         let mut per_group: Vec<Vec<i64>> = vec![Vec::new(); group_count];
-        for key in freed {
-            let mask = self.pool.take_groups_of(key, unrecorded);
+        for &(key, mask) in dropped {
             for (group, hashes) in per_group.iter_mut().enumerate() {
                 if mask & (1u8 << group) != 0 {
                     if p.kv_cache_groups
@@ -4167,6 +4335,16 @@ impl SchedulerState {
                 }
             })
             .collect();
+        for b in blocks.iter().filter(|_| p.tiers.host_cache_blocks > 0) {
+            let stored = common::KvBlocksStored {
+                blocks: vec![b.block.clone()],
+                parent_block_hash: b.index.checked_sub(1).map(|pos| held[pos] as i64),
+                lora_name: adapter.map(|a| a.name.clone()),
+                cache_salt: cache_salt.clone(),
+                ..Default::default()
+            };
+            self.host.remember(b.key, stored);
+        }
         let prompt_end = blocks.partition_point(|b| b.index < prompt_full_blocks);
         let mut emit = |group_idx: usize,
                         group: &KvCacheGroup,
@@ -4269,6 +4447,11 @@ impl SchedulerState {
                 span_base = e;
                 s = e;
             }
+        }
+        if p.tiers.host_write_through {
+            let with_groups = |b: &CompletedBlock| (b.key, pool.groups_of(b.key, 0));
+            let copied: Vec<(u64, u8)> = blocks.iter().rev().map(with_groups).collect();
+            self.push_host_copies(kv, &copied, p);
         }
     }
 }
@@ -4470,6 +4653,7 @@ fn cancel_pass_mamba_store(
             &ev.data,
             Some(common::kv_cache_event::Data::Stored(s))
                 if s.group_idx == target_group
+                    && s.medium.is_none()
                     && s.kv_cache_spec_kind.as_deref() == Some("mamba")
                     && s.blocks.len() == 1
                     && s.blocks[0].block_hash == target_hash
@@ -4512,6 +4696,27 @@ fn match_blocks_in_groups(
         hit_over_groups_step(main, keys, groups, bs as usize, step, mask_of),
         true,
     )
+}
+
+/// How many blocks a match over every tier (`mask_of`) adds to the device's own.
+fn match_past_device(
+    local: usize,
+    keys: &[u64],
+    prompt_len: Option<u32>,
+    (groups, block_size, prefix_hit_step): (&[KvCacheGroup], u32, Option<u32>),
+    mask_of: impl Fn(u64) -> u8,
+) -> usize {
+    let main = keys.iter().take_while(|k| mask_of(**k) != 0).count();
+    let (total, _) = match_blocks_in_groups(
+        main,
+        keys,
+        prompt_len,
+        groups,
+        block_size,
+        prefix_hit_step,
+        mask_of,
+    );
+    total.saturating_sub(local)
 }
 
 #[cfg(test)]
@@ -4741,6 +4946,9 @@ pub(crate) fn step_passes_for_test(
     }
     out
 }
+
+#[cfg(test)]
+mod tier_tests;
 
 #[cfg(test)]
 mod tests {

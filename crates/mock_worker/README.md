@@ -987,7 +987,8 @@ cancellation.
 - Payload: vLLM's `EventBatch`, `[ts, events, data_parallel_rank]`; events are
   tagged maps in vLLM's field order with its `omit_defaults`: `BlockStored`
   (`type`, `block_hashes`, `parent_block_hash`, `token_ids`, `block_size`,
-  `lora_id`, `medium: "GPU"`, `lora_name`, `extra_keys` when any block carries
+  `lora_id`, `medium` (`"GPU"`, or `"CPU"` for a Host copy), `lora_name`,
+  `extra_keys` when any block carries
   extra keys (for each block, in vLLM's order: the adapter's name,
   `[identifier, offset]` for each media item the block overlaps, and the salt
   on sequence block 0 alone; a block with none carries `nil` and a store with
@@ -1009,6 +1010,13 @@ cancellation.
   `block_hashes`, `medium`, `group_idx`), `AllBlocksCleared` (`type`). Block
   hashes are unsigned 64-bit integers (vLLM's int form of the same bits the
   gRPC stream carries signed).
+- Host copies and group caps: off unless a Rust caller sets
+  `EngineParams::tiers`; no flag does. With `host_cache_blocks`, each block and
+  group that the Host tier takes or evicts has a `BlockStored` or
+  `BlockRemoved` of its own with `medium: "CPU"`; one `AllBlocksCleared`
+  empties both tiers. SGLang's wire names no medium, so a relay counts a Host
+  copy there as one more device copy. With `group_cache_blocks`, a group evicts
+  blocks that the other groups keep.
 - Replay (`--kv-events-replay`, on by default): a DEALER sends
   `[b"", start as 8 bytes big-endian]`; the ROUTER answers every buffered
   batch from `start` as `[b"", topic, seq, payload]` and then
