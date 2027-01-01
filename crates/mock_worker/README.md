@@ -63,7 +63,49 @@ Two modes:
   `stop`); realistic and scripted answers read the request's token limit from
   the first of `max_completion_tokens`, `max_tokens`, `max_new_tokens` and
   `sampling_params.max_new_tokens` that holds a non-negative integer that fits
-  in 32 bits (canned answers keep `--output-tokens`), and scripted answers read
+  in 32 bits (canned answers keep `--output-tokens`); following vLLM `v0.35.0`
+  (`vllm/sampling_params.py:726-731`, `chat_completion/serving.py:363-383`,
+  `completion/protocol.py:400,423`, `error_response.py:43-46`), `/v1/chat/completions`
+  refuses a limit `<= 0` read from `max_completion_tokens` when it is a JSON
+  integer at most `u32::MAX` and otherwise from `max_tokens` (the limit
+  reader's fall-through, except that a negative `max_completion_tokens` is
+  refused, as vLLM does, where the reader skips it) and `/v1/completions` refuses
+  `max_tokens < 0` or `max_tokens == 0` unless `echo` is `true` (the mock does
+  not echo the prompt: `echo: true` only lifts the refusal of a zero limit on
+  `/v1/completions`; on a realistic or scripted answer whose read limit is 0 the
+  text is empty where vLLM returns the prompt, whereas a canned answer keeps its
+  fixed `"mock"` / `"x"` text and `--output-tokens` length because canned
+  answers ignore the request's token limit for every limit) with HTTP 400
+  `{"error": {"message": "max_tokens must be at least 1, got N.", "type": "BadRequestError", "param": "max_tokens", "code": 400}}`
+  ahead of prefill, scripted, realistic, and canned handling (stated difference
+  from SGLang `v0.5.21`: SGLang's chat route reads `0` as unset at
+  `python/sglang/srt/entrypoints/openai/protocol.py:862-871,1132`, and its
+  completions route refuses `max_tokens <= 0` even when `echo` is `true` at
+  `protocol.py:416-421`; `/generate` and `/v1/messages` are unchanged; known
+  limit: like the mock's limit reader everywhere, this check reads a limit only
+  when it is a JSON integer, so any other JSON value is treated as unset and
+  served with the worker's default length, whereas vLLM `v0.35.0` uses Pydantic
+  v2 lax mode (`OpenAIBaseModel` in
+  `vllm/entrypoints/serve/engine/protocol.py:37-39`, `chat_completion/protocol.py:271-276`,
+  `completion/protocol.py:68`) and coerces integral floats, numeric strings,
+  and booleans to an integer first — refusing `0.0`, `"0"`, and `false` as a
+  zero limit at `vllm/sampling_params.py:726-731` — and refuses a non-integral
+  float such as `1.5` via `validation_exception_handler` at
+  `vllm/entrypoints/serve/exception_handling/handlers/validation.py:158-195`;
+  the gateway refuses all of those non-integer values on its buffered, typed
+  request path before a worker sees them, whereas a request body the gateway
+  streams through unchanged (retries disabled, or a body above its buffer
+  limit) reaches the worker as sent; also, because the mock's limit reader is
+  route-blind — checking `max_completion_tokens`, `max_tokens`, `max_new_tokens`,
+  and `sampling_params.max_new_tokens` on every route — a `/v1/completions`
+  request carrying `max_completion_tokens: 0` passes the `max_tokens`-only
+  validation check and is then answered with 0 tokens (`length`), whereas vLLM
+  `v0.35.0`'s `CompletionRequest` (`vllm/entrypoints/openai/completion/protocol.py:68`,
+  `completion/serving.py:243`) has no `max_completion_tokens` field and ignores
+  it as an extra field; likewise, a `/v1/chat/completions` request whose limit
+  the reader takes from `max_new_tokens: 0` (top-level or under
+  `sampling_params`) passes validation and is answered with 0 tokens
+  (`length`)), and scripted answers read
   the count of choices from `n` on `/v1/chat/completions` and `/v1/completions`
   and from `sampling_params.n` on `/generate` (0 counts as 1; canned and
   realistic answers always return one choice)
@@ -475,9 +517,12 @@ saturating difference, and omits `prefill_stats` when it has no output tokens
 and finishes with `abort` or `error`. A realistic ZMQ rank (including a prefill
 rank under `--prefill-engine true`) keys its prefix cache by the request's
 `cache_salt` as opaque bytes, by its adapter's name (`lora_request`) and by its
-typed media (`mm_features`), and stamps the salt on stored KV events; no salt
-and an empty salt share the unsalted cache, and `POST /admin/truth/{worker}`
-queries the unsalted cache with no adapter and no media.
+media (`mm_features`, typed or raw), and stamps the salt on stored KV events;
+no salt and an empty salt share the unsalted cache, and
+`POST /admin/truth/{worker}` queries the unsalted cache with no adapter and no
+media. Every ZMQ rank, including a canned rank, a scripted request, and a
+prefill rank under `--prefill-engine false`, rejects an `Add` whose raw
+`mm_features` is malformed with a `validation_error` before serving it.
 `--zmq-step-ms <ms>` has the ranks send an engine's steps: one message per
 period carrying the next token of every running request (a request that
 produced faster than the period waits its turn, one output per step), instead
@@ -502,9 +547,10 @@ startup handshake named a `coordinator_output` without
 `data_parallel_external_lb: true`, matching vLLM's `include_finished_set` rule
 (so this repository's default frontend handshake omits the field).
 Engine-decided finishes outside a scheduler step (an `Add` refused while
-stopping, a script error on `Add`, a pre-engine `fail` status fault including a
-prefill rank's status fault with `after_tokens`, an internal `Engine::abort`, or
-a scripted `abort`) always carry `finished_requests`, matching vLLM's
+stopping, a script error on `Add`, a malformed raw `mm_features` validation
+error on `Add`, a pre-engine `fail` status fault including a prefill rank's
+status fault with `after_tokens`, an internal `Engine::abort`, or a scripted
+`abort`) always carry `finished_requests`, matching vLLM's
 `_send_finish_outputs_to_client`. A realistic ZMQ rank honors
 `POST /admin/fault/zmq:<index>/fail` for unscripted requests (see [Fault
 hooks](#fault-hooks)): `stall_ms` holds the request without blocking other
@@ -998,7 +1044,8 @@ engines do not expose:
   cached blocks and preemptions under `"engine": "realistic"` and, in a
   canned process, each listener with its name under `"engine": "canned"`
   and, on an HTTP or gRPC worker, `requests`: the generation requests that
-  reached it since the process started, one it refused for its rendezvous or
+  reached it since the process started, one it refused for its rendezvous,
+  HTTP OpenAI non-positive `max_tokens`, or
   failed by a fault hook included, one its server could not read (a message
   the wire refuses, a body over the size limit) or a vLLM gRPC entry refusal
   of the transfer fields (`kv_transfer_params_json` that is empty, not JSON,
@@ -1027,9 +1074,12 @@ engines do not expose:
   record) and the streams it cut;
 - `GET /admin/received/{worker}?since=<seq>&limit=<n>` — one receipt for each
   generation request that reached the worker (`all`: every worker), filed
-  as the request arrives, by the counting rule of `requests` above (so vLLM
+  as the request arrives, by the counting rule of `requests` above (so an HTTP
+  OpenAI non-positive `max_tokens` 400 counts as an arrival and files a receipt
+  like the HTTP rendezvous 400 without moving any serving counter, whereas vLLM
   gRPC entry refusals of `kv_transfer_params_json` or legacy
-  `kv_transfer_params` leave no receipt in any role, while a decode worker's
+  `kv_transfer_params` never reach the counters and leave no receipt in any
+  role, while a decode worker's
   missing-rendezvous refusal files one). The two
   agree but for one case: on the TokenSpeed wire a prefill request waits for
   its encode side ahead of its count, so a request that the wait ends has a
@@ -1490,8 +1540,9 @@ otherwise. Because an HTTP worker carries no tokenizer, a limit above 0 that
 cuts an answer with `output_ids` whose non-empty `output_text` is not one piece
 per id is refused
 on the HTTP wire with 412 and the reason (the answers taken for the refused
-request are spent; give one piece per id to have the text cut); a limit of 0
-answers no text.
+request are spent; give one piece per id to have the text cut); on routes that
+accept a limit of 0 (`/v1/completions` with `echo: true`, `/generate`,
+`/v1/messages`), a limit of 0 answers no text.
 
 A worker that stalls is scripted with the same fields:
 
@@ -2095,9 +2146,66 @@ and the default decode polynomial so it loads with `--timing fit:`, then exits
 non-zero with a message naming the cause and stating that the file holds no
 `decode_table_vs_batch_ms`.
 
+With `--batched-prefill-batches <K1,K2,...>` (at least two distinct integers in
+`2..=4096`, requiring at least two distinct `--lengths`) and
+`--batched-prefill-length <L>` (default `512`, minimum `1`; requires
+`--batched-prefill-batches`), `calibrate` also measures batched prefill pass
+time against total uncached tokens and writes `prefill_pass_ms` (without
+`--batched-prefill-batches`, the sweep does not run and both the JSON and log
+output are unchanged). Because an idle continuous-batching engine starts a pass
+as soon as the first request arrives, each repeat sends one opener request first
+(prompt length equal to the largest `--lengths` entry up to `1024` words, or the
+smallest `--lengths` entry when every entry exceeds `1024`, with `max_tokens: 1`
+so it finishes at the end of pass 1 and leaves no decode step in pass 2 on
+either prefill-first or mixed-batch engines), waits a short lead-in (`20%` of
+the opener's measured TTFT, clamped to `2..=15` ms; if the opener returns a
+non-2xx status or finishes before the lead ends, no burst is sent), and launches
+the `k` unique burst requests together so they queue and admit together on pass
+2. Before running the listed burst sizes, `calibrate` measures a single-request
+reference (`k = 1` of `--batched-prefill-length` words under the same opener
+hold, `--repeats` times; never included in the fitted line or written to the
+file) to obtain `ref_pass_ms`, checking that more than half of its repeats are
+valid and that `ref_pass_ms >= 0.25 * T1` (where `T1` is the single-request TTFT
+interpolated piecewise-linearly from `prefill_table_ms`, clamped at the ends);
+if the reference fails, the batched sweep is abandoned, `prefill_pass_ms` is
+omitted, the valid fallback file is written, and `calibrate` exits non-zero
+naming the cause (transport error, opener too short or client launch stall,
+`--batched-prefill-length` below `--lengths`, or opener failing to hold the
+reference into its own pass / pass too short next to per-request overhead). For
+each listed burst size `k`, the repeat's pass time is
+`median(burst_first_token) - opener_first_token` (so constant network and
+client delay cancels out) and its token count is the sum of the burst's
+uncached tokens. A repeat is refused rather than fitted if any burst request
+started at or after the opener completed (opener too short or client stall), if
+`min(burst_first_token) - opener_first_token < 0.5 * ref_pass_ms` (burst shared
+the opener's pass or raced ahead of it), if any burst request had zero uncached
+tokens, or if the burst's first-token spread `max - min` exceeds
+`0.5 * ref_pass_ms` (a split across passes — including a single straggler — due
+to `max_batched_tokens`, `max_running`, or queuing); a burst size is kept only
+when more than half of its repeats are valid, and a wave error drains any
+already-dispatched burst and skips remaining repeats for that `k` with a stderr
+note. If fewer than two distinct burst sizes survive, fewer than two distinct
+uncached prefill lengths were measured, the fitted line falls over the swept
+token range by more than `1e-9` of the mean pass time, or the fitted
+`prefill_pass_ms` falls outside the calibration loader's bounds, `calibrate`
+still writes the file without `prefill_pass_ms` so it loads with `--timing
+fit:`, then exits non-zero naming the cause. Limits: synchronous
+fair/round-robin chunking that finishes all `k` requests together on a later
+pass, a shared proxy stall, or a router splitting requests across multiple
+workers cannot be detected from client timestamps alone — point `--endpoint`
+directly at one idle engine, keep the opener's tokenized prompt within one
+engine pass, and size the bursts so the total tokenized prompt size across all
+`k` requests (including the unique marker word and chat-template overhead, with
+headroom) fits within `max_batched_tokens`. Because the opener uses
+`max_tokens: 1`, on an engine that is slow to send the first token of a
+single-token answer, every pass time reads low by that delay — shifting the
+fitted `intercept_ms` down by the same amount (leaving `ms_per_token`
+unaffected) and shrinking the reference-derived bounds.
+
 ```bash
 target/release/calibrate --endpoint http://127.0.0.1:9000 --model mock-model \
   --lengths 128,512,1024,4096 --decode-batches 1,2,4,8 --decode-tokens 64 \
+  --batched-prefill-batches 2,4,8 --batched-prefill-length 512 \
   --repeats 3 --out /tmp/calibration.json
 target/release/mock-worker --engine realistic --http-base-port 9001 --http-count 1 \
   --timing fit:/tmp/calibration.json

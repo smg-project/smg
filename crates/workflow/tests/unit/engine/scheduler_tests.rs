@@ -144,8 +144,8 @@ fn scheduling_launches_an_any_step_once_and_defers_a_delayed_step_to_its_wait() 
 fn the_wait_is_until_the_soonest_delayed_step_and_a_short_tick_once_every_wait_is_over() {
     let now = std::time::Instant::now();
     let mut tracker = StepTracker::default();
-    tracker.set_waiting(1, now + Duration::from_secs(50));
-    tracker.set_waiting(2, now + Duration::from_secs(5));
+    tracker.set_waiting(1, Some(now + Duration::from_secs(50)));
+    tracker.set_waiting(2, Some(now + Duration::from_secs(5)));
     let wait = time_to_next_wait(&tracker);
     assert!(
         wait > Duration::from_secs(4) && wait <= Duration::from_secs(5),
@@ -153,8 +153,9 @@ fn the_wait_is_until_the_soonest_delayed_step_and_a_short_tick_once_every_wait_i
     );
 
     let mut tracker = StepTracker::default();
-    tracker.set_waiting(1, now - Duration::from_secs(1));
+    tracker.set_waiting(1, Some(now - Duration::from_secs(1)));
     assert_eq!(time_to_next_wait(&tracker), Duration::from_millis(10));
+    assert_eq!(tracker.get_ready_waiting_indices(), vec![1]);
 }
 
 #[tokio::test]
