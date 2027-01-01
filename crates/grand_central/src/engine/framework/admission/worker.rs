@@ -80,7 +80,7 @@ impl RequestVerdicts<'_> {
     #[inline(never)]
     pub(crate) fn at(mut self, a: &Admitted, c: &DecisionClock, now: Instant) -> Self {
         self.4 = self.0.limits.hears_no_report();
-        (!self.4 && !a.columns.is_empty()).then(|| self.3 = c.micros(now));
+        (!self.4 && !a.columns.is_empty()).then(|| self.3 = c.micros(now).max(1));
         self
     }
 }
@@ -163,10 +163,9 @@ impl Held {
     }
 }
 
-type Mem<'a> = Result<(&'a Since, usize), ()>;
 impl Verdicts<'_> {
     #[inline(always)]
-    fn standing<const T: bool>(&self, role: Role, key: Key, at: (u64, bool)) -> Option<Mem<'_>> {
+    fn member(&self, role: Role, key: (WorkerId, u16)) -> Option<Result<(&Since, usize), ()>> {
         let pool = match role {
             Role::Single | Role::Prefill => 0,
             Role::Decode => 1,
@@ -182,40 +181,55 @@ impl Verdicts<'_> {
         if self.shut && self.limits.queue_pools & (1 << pool) != 0 {
             return Some(Err(()));
         }
-        let old = || T && at.0 != 0 && at.0 > member.valid_through.load(SeqCst);
-        let fresh = !old();
-        #[cfg(test)]
-        T.then(super::tests::due_refresh::run_standing_step);
-        let word = self.limits.verdict_word(member.load.over.load(SeqCst));
-        let word = word & !(u64::from(T && at.1) * self.limits.reads_report_rules);
-        Some(
-            (fresh && has_room(word, self.level) && !old())
-                .then_some((&**member, pool))
-                .ok_or(()),
-        )
+        Some(Ok((&**member, pool)))
     }
 }
 
 impl WorkerVerdict for Verdicts<'_> {
     fn overloaded(&self, role: Role, key: (WorkerId, u16)) -> Option<bool> {
-        Some(self.standing::<false>(role, key, (0, false))?.is_err())
+        let Ok((m, _)) = self.member(role, key)? else {
+            return Some(true);
+        };
+        Some(!has_room(
+            self.limits.verdict_word(m.load.over.load(SeqCst)),
+            self.level,
+        ))
     }
 }
 
 impl WorkerVerdict for RequestVerdicts<'_> {
     fn overloaded(&self, role: Role, key: (WorkerId, u16)) -> Option<bool> {
-        let Ok((member, pool)) = self.0.standing::<true>(role, key, (self.3, self.4))? else {
+        let Ok((member, pool)) = self.0.member(role, key)? else {
             return Some(true);
         };
         let lim = self.0.limits;
-        Some(
-            lim.request_pools & (1 << pool) != 0
-                && lim.readings(&member.load).any(|(rule, st)| {
-                    rule.pool == pool
-                        && !lim.counts_nothing(rule)
-                        && !rule.room_for(self.0.level, st, (self.1, self.2))
-                }),
-        )
+        let req = lim.request_pools & (1 << pool) != 0;
+        for _ in 0..64 {
+            let turn = member.load.restating.load(SeqCst);
+            if turn & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let fresh = self.3 == 0 || self.3 <= member.valid_through.load(SeqCst);
+            #[cfg(test)]
+            super::tests::due_refresh::run_standing_step();
+            let word = lim.verdict_word(member.load.over.load(SeqCst))
+                & !(u64::from(self.4) * lim.reads_report_rules);
+            let ok = fresh
+                && has_room(word, self.0.level)
+                && !(req
+                    && lim.readings(&member.load).any(|(rule, st)| {
+                        rule.pool == pool
+                            && !lim.counts_nothing(rule)
+                            && !rule.room_for(self.0.level, st, (self.1, self.2))
+                    }));
+            #[cfg(test)]
+            super::tests::due_refresh::run_standing_step();
+            if member.load.restating.load(SeqCst) == turn {
+                return Some(!ok);
+            }
+        }
+        Some(true)
     }
 }
 
@@ -1251,8 +1265,32 @@ impl Since {
         }
     }
 
+    pub(super) fn clear_report_rules(&self, lim: &LoadLimits) {
+        let (_j, turn) = (self.load.judging.lock(), Turn::begin(&self.load.restating));
+        let inf = f64::INFINITY.to_bits();
+        for (r, st) in lim.readings(&self.load) {
+            if r.pool == self.pool && lim.counts_nothing(r) {
+                st.cap.store(inf, SeqCst);
+                if let Some(rm) = st.room.as_deref() {
+                    rm.iter().for_each(|s| s.store(inf, Release));
+                }
+            }
+        }
+        let was = self.load.over.load(SeqCst);
+        self.valid_through.store(u64::MAX, SeqCst);
+        let _ = self.restated(was, was & !lim.reads_report_rules);
+        drop(turn);
+        if self.load.rejudge.swap(false, SeqCst) {
+            let _ = self.rejudged();
+        }
+        if let Some(s) = lim.sizing(self.pool) {
+            s.refresh_slot_in(self.sizing_slot.load(Acquire), &self.load, (lim, self.pool));
+        }
+    }
+
     pub(super) fn reactivate(&self) {
         let _judging = self.load.judging.lock();
+        let _turn = Turn::begin(&self.load.restating);
         self.load.near.state((i64::MAX, i64::MAX, i64::MAX));
         for stated in &self.load.stated {
             stated.load.store(0.0_f64.to_bits(), SeqCst);

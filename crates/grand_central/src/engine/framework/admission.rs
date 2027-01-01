@@ -634,6 +634,7 @@ fn held_bands((least, most): (i32, i32)) -> [bool; BANDS.len() + 1] {
 #[derive(Debug)]
 pub(crate) struct LoadLimits {
     latch: AtomicU64,
+    valid_through: AtomicU64,
     /// Zero is free, a room number reserves it for a turn, and u64::MAX says a request took it.
     first: FirstPass,
     bands: (i32, i32),
@@ -673,6 +674,7 @@ pub(crate) struct LoadLimits {
     unobservable_in_flight: AtomicU32,
     unbooking: AtomicU32,
     unobservable_stale: AtomicU64,
+    origin: OnceLock<Instant>,
     #[cfg(feature = "controller")]
     remembered_offers: AtomicU64,
 }
@@ -752,6 +754,7 @@ impl LoadLimits {
         }
         Self {
             latch: AtomicU64::new(every | banded | waiting),
+            valid_through: AtomicU64::new(u64::MAX),
             first: first.clone(),
             bands,
             rules: Arc::clone(rules),
@@ -783,6 +786,7 @@ impl LoadLimits {
             unobservable_in_flight: AtomicU32::new(0),
             unbooking: AtomicU32::new(0),
             unobservable_stale: AtomicU64::new(0),
+            origin: OnceLock::new(),
             #[cfg(feature = "controller")]
             remembered_offers: AtomicU64::new(0),
         }
@@ -908,6 +912,19 @@ impl LoadLimits {
     #[inline(always)]
     pub(crate) fn refuses_one(&self) -> bool {
         self.refused.load(SeqCst) != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_due(&self, now: Instant) -> bool {
+        let t = self.valid_through.load(Acquire);
+        t != u64::MAX && self.is_due_slow(t, now)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn is_due_slow(&self, t: u64, now: Instant) -> bool {
+        let past = |&o| now.saturating_duration_since(o).as_micros() > u128::from(t);
+        !self.hears_no_report() && (t == 0 || self.origin.get().is_some_and(past))
     }
 
     pub(crate) const fn holds(&self, priority: i32) -> bool {
@@ -1225,6 +1242,7 @@ pub(super) struct Since {
     /// Last unobservable count under `Admitted::kept`. Sized rechecks can skip a wake
     /// pass if load did not fall.
     last_unobservable_in_flight: AtomicI64,
+    /// Earliest active signal expiry under `load.restating` (shrink before `over`, extend after; `0` expired, `u64::MAX` none).
     valid_through: AtomicU64,
 }
 
@@ -2702,6 +2720,7 @@ struct Known {
     load_limits: Arc<LoadLimits>,
     lists: [Vec<Listed>; POOLS],
     said: Box<[edges::Said]>,
+    expiries: BTreeSet<(u64, Key)>,
 }
 
 #[derive(Debug, Default)]
@@ -2746,6 +2765,36 @@ fn update_expiry(expiries: &mut BTreeSet<(u64, Key)>, key: Key, old: u64, new: u
     }
 }
 
+fn update_rooms(
+    (known, by_num): (&mut [Known], &FxHashMap<u64, usize>),
+    held: &Held,
+    key: Key,
+    (old, new): (u64, u64),
+) {
+    for m in held
+        .of
+        .iter()
+        .filter(|m| old != new && m.load_limits.reads_report_rules != 0)
+    {
+        if let Some(&i) = by_num.get(&m.load_limits.number()) {
+            update_expiry(&mut known[i].expiries, key, old, new);
+        }
+    }
+}
+
+fn publish_room(k: &Known, origin: Instant, now: u64, reopened: &mut bool) {
+    let next = k.expiries.first().map_or(u64::MAX, |e| e.0);
+    (next != u64::MAX).then(|| k.load_limits.origin.set(origin));
+    let prev = k.load_limits.valid_through.swap(next, Release);
+    let due = |t| t != u64::MAX && (t == 0 || now > t);
+    *reopened |= due(prev) && !due(next) && k.load_limits.has_waiters();
+}
+
+type ExpiryIndex<'a> = (
+    &'a mut BTreeSet<(u64, Key)>,
+    &'a mut [Known],
+    &'a FxHashMap<u64, usize>,
+);
 /// Replaces the entries ahead of `.1` by `.2`, also on an unwind. A split costs less only for many.
 struct Restated<'a>(&'a mut BTreeSet<(u64, Key)>, (u64, Key), Vec<(u64, Key)>);
 
@@ -3610,10 +3659,13 @@ impl Admitted {
         if self.hears_no_report.swap(true, Relaxed) {
             return;
         }
-        for known in &kept.known {
+        for known in &mut kept.known {
             known.load_limits.hear_no_report();
+            known.expiries.clear();
+            known.load_limits.valid_through.store(u64::MAX, Release);
         }
         let Kept {
+            known,
             workers,
             expiries,
             last_cursor,
@@ -3624,7 +3676,17 @@ impl Admitted {
             held.forget_report();
             held.valid_through = 0;
             expiries.insert((0, key));
+            held.of
+                .iter()
+                .filter(|m| {
+                    !m.load_limits.needs_reports_to_hold() && m.load_limits.reads_report_rules != 0
+                })
+                .for_each(|m| m.since.clear_report_rules(&m.load_limits));
         }
+        known
+            .iter()
+            .filter(|k| !k.load_limits.needs_reports_to_hold())
+            .for_each(|k| k.load_limits.latched());
         *last_cursor = LoadCursor::default();
         self.publish_valid_through(if expiries.is_empty() { u64::MAX } else { 0 });
     }
@@ -3706,6 +3768,7 @@ impl Admitted {
             load_limits: Arc::clone(&load_limits),
             lists: Default::default(),
             said,
+            expiries: BTreeSet::new(),
         });
         // Publish last so lock-free readers see a room already registered in `kept.known`.
         of.rooms.store(next);
@@ -3854,6 +3917,7 @@ impl Admitted {
     ) {
         let Kept {
             known,
+            known_by_number,
             workers: held,
             dirty,
             by_url,
@@ -3882,7 +3946,9 @@ impl Admitted {
                         // not count. After its list drops, a whole pass can restore the current
                         // object; a sweep rebind reads `latest` if a snapshot is kept.
                         mark_dirty(dirty, key, held.ranks);
+                        let old_v = held.valid_through;
                         let (old, woke) = rebind_held(held, worker, key, wake, by_url, expiries);
+                        update_rooms((known, known_by_number), held, key, (old_v, u64::MAX));
                         retry.remove(&key);
                         if woke {
                             *reopened = true;
@@ -4244,6 +4310,7 @@ impl Admitted {
             });
             let named: FxHashSet<_> = objects.collect();
             let mut first_alive: Option<FxHashMap<Key, &Arc<dyn Worker>>> = None;
+            let mut drop_expiries = Vec::new();
             for (key, held) in workers.iter_mut() {
                 let stands = |member: &Member| {
                     let at = at_of(&member.load_limits);
@@ -4255,6 +4322,14 @@ impl Admitted {
                 }
                 for member in leave {
                     let number = member.load_limits.number();
+                    if held.valid_through != u64::MAX
+                        && !held
+                            .of
+                            .iter()
+                            .any(|o| Arc::ptr_eq(&o.load_limits, &member.load_limits))
+                    {
+                        drop_expiries.push((number, held.valid_through, *key));
+                    }
                     if member.unobservable {
                         unindex_unobservable(unobservable, number, *key);
                     }
@@ -4295,6 +4370,7 @@ impl Admitted {
                     };
                     if let Some(stands) = stands {
                         mark_dirty(dirty, *key, held.ranks);
+                        let old_v = held.valid_through;
                         let (old, woke) = rebind_held(
                             held,
                             stands,
@@ -4303,6 +4379,11 @@ impl Admitted {
                             by_url,
                             expiries,
                         );
+                        if old_v != u64::MAX {
+                            for m in &held.of {
+                                drop_expiries.push((m.load_limits.number(), old_v, *key));
+                            }
+                        }
                         if is_sweep {
                             retry.insert(*key, None);
                         } else {
@@ -4325,6 +4406,11 @@ impl Admitted {
                 expiries.remove(&(held.valid_through, key));
                 retry.remove(&key);
                 deferred_workers.push(held.worker);
+            }
+            for (num, at, k) in drop_expiries {
+                if let Some(&idx) = known_by_number.get(&num) {
+                    known[idx].expiries.remove(&(at, k));
+                }
             }
             // Publish before reading credit: a send writes credit before reading this table, and
             // sequential consistency lets a send missed by the first restate see the joining
@@ -4397,6 +4483,7 @@ impl Admitted {
                     }
                 }
                 update_expiry(expiries, key, old, until);
+                update_rooms((known, known_by_number), held, key, (old, until));
                 reopened |= woke;
             };
             for url in changed_urls {
@@ -4414,7 +4501,7 @@ impl Admitted {
             }
             reopened |= self.restate_expired(
                 workers,
-                expiries,
+                (expiries, known, known_by_number),
                 retry,
                 (!forced).then_some(&mut *pending_latches),
                 (now_micros, 0),
@@ -4425,7 +4512,7 @@ impl Admitted {
             scoped_latch = true;
             reopened |= self.restate_expired(
                 workers,
-                expiries,
+                (expiries, known, known_by_number),
                 retry,
                 (!forced).then_some(&mut *pending_latches),
                 (now_micros, if refresh { EXPIRY_BATCH } else { 0 }),
@@ -4478,6 +4565,7 @@ impl Admitted {
                     keep_stale(&mut stale_gens, known, held);
                 }
                 update_expiry(expiries, key, old, until);
+                update_rooms((known, known_by_number), held, key, (old, until));
                 through = through.min(until);
                 reopened |= woke;
             }
@@ -4504,6 +4592,7 @@ impl Admitted {
             for num in pending_latches.drain(..) {
                 if let Some(&idx) = known_by_number.get(&num) {
                     self.latched(&mut known[idx..=idx], payloads);
+                    publish_room(&known[idx], clock.origin, now_micros, &mut reopened);
                 }
             }
         } else {
@@ -4512,6 +4601,11 @@ impl Admitted {
         *latch_all = false;
         if let Some((_, _, (rooms, listings), _)) = deferred.as_mut() {
             self.retire_quiescent(known, known_by_number, rooms, listings, retire_staffed);
+        }
+        if !(scoped_latch && !forced) {
+            known
+                .iter()
+                .for_each(|k| publish_room(k, clock.origin, now_micros, &mut reopened));
         }
         self.publish_valid_through(through);
         for key in cleared {
@@ -4648,7 +4742,7 @@ impl Admitted {
     fn restate_expired(
         &self,
         workers: &mut FxHashMap<Key, Held>,
-        expiries: &mut BTreeSet<(u64, Key)>,
+        (expiries, known, by_num): ExpiryIndex<'_>,
         retry: &mut RetryMap,
         mut pending_latches: Option<&mut Vec<u64>>,
         (now_micros, limit): (u64, usize),
@@ -4667,7 +4761,7 @@ impl Admitted {
                 return reopened;
             }
             if let Some(held) = workers.get_mut(&key) {
-                let due = held.due(now_micros);
+                let (old, due) = (held.valid_through, held.due(now_micros));
                 let res =
                     held.refresh_until(key, now_micros, &self.columns, (false, false), payloads);
                 if let Some(pending) = pending_latches.as_mut().filter(|_| due) {
@@ -4676,10 +4770,12 @@ impl Admitted {
                     }
                 }
                 let Some((until, woke)) = res else {
-                    park_due(held, now_micros);
+                    let until = park_due(held, now_micros);
+                    update_rooms((known, by_num), held, key, (old, until));
                     retry.entry(key).or_insert(None);
                     continue;
                 };
+                update_rooms((known, by_num), held, key, (old, until));
                 if until != u64::MAX {
                     index.2.push((until, key));
                 }
@@ -5391,6 +5487,7 @@ pub struct AdmissionLoadLimitUse<'a> {
 #[cfg(test)]
 pub(crate) use tests::{
     at_the_room_step, clear_set_step,
+    due_refresh::{at_refuses_step, clear_refuses_step, run_refuses_step},
     index::{on_between_pools, on_rebind},
     load_panics::on_worker_load,
     on_set_step,

@@ -592,11 +592,12 @@ fn step_as<'m>(
         ..Part::of(facts)
     };
     let booked_on = road & (FIRST | DECODES);
-    if ticket.is_none() && load_limits.open() {
+    let due = ticket.is_none() && load_limits.is_due(now);
+    if ticket.is_none() && !due && load_limits.open() {
         let booked = keeps.then_some((part, booked_on));
         return passed(load_limits, facts, true, booked, None);
     }
-    if ticket.is_none() && load_limits.hold().entries.banded() {
+    if ticket.is_none() && !due && load_limits.hold().entries.banded() {
         let (booked, fits) = by_band(load_limits, part, booked_on, keeps, facts, late);
         if fits {
             let booked = booked.then_some((part, booked_on));

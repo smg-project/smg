@@ -1,7 +1,7 @@
 //! Ticket orders share a band level. Only `first-fit` and `best-fit` size
 //! tickets against the remaining room on individual workers.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{put_out, Carried, Measure, Part, PutOut, Room, Terms};
 use crate::engine::framework::admission::{booked::Under, BandEntries, LoadLimits, TicketEnd};
@@ -81,6 +81,10 @@ impl Room for LoadLimits {
 
     fn needs_unobservable_refresh(&self) -> bool {
         Self::needs_unobservable_recheck(self)
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        Self::is_due(self, now)
     }
 
     fn unstaffed(&self) -> bool {

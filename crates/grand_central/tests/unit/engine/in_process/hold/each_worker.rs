@@ -560,7 +560,7 @@ async fn a_decision_expires_only_the_older_signal_between_sweeps() {
     let past = end + Duration::from_micros(1);
     assert_eq!([decide(past), decide(past)], [1, 1]);
     assert_eq!(held(engine).0, [3.0]);
-    assert!(!engine.expire_batch(past));
+    assert_eq!(engine.expire_batch(past), Some(false));
     assert_eq!(held(engine).0, [2.0]);
 }
 
@@ -719,10 +719,173 @@ async fn expire_batch_requests_yield_on_caught_unwind() {
     assert_eq!(admitted.valid_through.load(Acquire), 0);
 
     at_the_put_out_look(|| panic!("planted expire_batch unwind"));
-    let should_yield = engine.expire_batch(start + Duration::from_millis(1));
+    let step = engine.expire_batch(start + Duration::from_millis(1));
     at_the_put_out_look(|| {});
+    assert_eq!(
+        step, None,
+        "expire_batch must return None on a caught unwind so expire_next backs off instead of spinning"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn expired_fleet_holds_before_and_between_upkeep_batches() {
+    let load_limits = single(&[limit(3, &["signal.held", "sent.requests"])]);
+    let mut document = holding(stock("round_robin"), 1, load_limits, 8);
+    let signal = serde_json::from_value(json!({ "unit": "tokens", "max_age_ms": 50 }))
+        .expect("a well-formed signal");
+    document.signals.insert("held".to_owned(), signal);
+    let origin = Instant::now() - Duration::from_secs(10);
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::with_origin(
+        validated(&document),
+        origin,
+    )));
+    let members = PublishedList::new(pool(65));
+    let mut loads = stating_queued(&[0; 65]);
+    for report in loads.values_mut() {
+        report.sampled_at = Some(origin);
+        report.loads[0].values = vec![NamedValue {
+            name: "held".into(),
+            unit: "tokens".into(),
+            value: 1.0,
+            age_ms: None,
+        }];
+    }
+    let snapshot = LoadSnapshot::from_loads_for_test(loads.clone().into_iter().collect());
+    let init = asks(1, &members, Some(snapshot));
+    assert!(engine.decide_at(&init, || origin).is_ok());
+    assert_eq!(held(engine).0, [65.0]);
+
+    let expired = Instant::now();
+    let req = request(-100, 0, None, WorkerLists::Single(members.lent()));
+    let Err(Unplaced::Held(t1)) = engine.place(&req) else {
+        panic!("scheduled arrival before batch 1 must be held, not bypass or shed");
+    };
+
+    let _ = engine.expire_batch(expired);
+    assert_eq!(held(engine).0, [1.0], "batch 1 leaves one expired worker");
+    engine.tickets.reported(&*engine.in_force(), expired);
     assert!(
-        should_yield,
-        "expire_batch must return true on a caught unwind so expire_next yields instead of spinning"
+        !engine.tickets.turned_for(t1.id, MODEL, FIRST),
+        "ticket must not wake on the un-restated expired worker between batches"
+    );
+    let Err(Unplaced::Held(t2)) = engine.place(&req) else {
+        panic!("scheduled arrival between batches must be held, not bypass or shed");
+    };
+
+    let _ = engine.expire_batch(expired);
+    assert_eq!(held(engine).0, [0.0], "batch 2 drains the 65th worker");
+
+    let fresh_at = Instant::now();
+    for report in loads.values_mut() {
+        report.sampled_at = Some(fresh_at);
+    }
+    let fresh = LoadSnapshot::from_loads_for_test(loads.into_iter().collect());
+    engine.reported(&fresh, fresh_at);
+    assert_eq!(engine.turn(t1).await, Turn::Now);
+    assert_eq!(engine.turn(t2).await, Turn::Now);
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn hear_no_report_publishes_local_only_capacity_before_first_refresh_batch() {
+    let load_limits = single(&[
+        limit(3, &["load.queued", "sent.requests"]),
+        limit(10, &["sent.requests"]),
+    ]);
+    let document = holding(stock("round_robin"), 1, load_limits, 8);
+    let engine = hosted(&document);
+    let members = PublishedList::new(pool(2));
+    let loads = stating_queued(&[3, 3]);
+    let start = tokio::time::Instant::now().into_std();
+    let snapshot = LoadSnapshot::from_loads_for_test(loads.into_iter().collect());
+    engine.reported(&snapshot, start);
+    let init = asks(1, &members, None);
+    assert!(engine.decide_at(&init, || start).is_ok());
+    let req = request(-100, 0, None, WorkerLists::Single(members.lent()));
+    let Err(Unplaced::Held(t0)) = engine.place(&req) else {
+        panic!("mixed report rule closes the pool before controller switch");
+    };
+    engine.given_up(t0.id);
+
+    let admitted = engine
+        .standing_spec()
+        .engine()
+        .admitted()
+        .expect("admission");
+    admitted.hear_no_report();
+    assert!(
+        engine.place(&req).is_ok(),
+        "local-only capacity must pass an arrival before the first refresh batch"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn expire_next_backs_off_on_repeating_unwind() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+    use crate::engine::framework::admission::at_the_put_out_look;
+
+    fn arm(on: Arc<AtomicBool>) {
+        at_the_put_out_look(move || {
+            if on.load(SeqCst) {
+                arm(Arc::clone(&on));
+                panic!("repeating expire_next unwind");
+            }
+        });
+    }
+
+    let load_limits = single(&[limit(3, &["load.queued", "signal.held", "sent.requests"])]);
+    let mut document = holding(stock("round_robin"), 1, load_limits, 8);
+    let signal = serde_json::from_value(json!({ "unit": "tokens", "max_age_ms": 50 }))
+        .expect("a well-formed signal");
+    document.signals.insert("held".to_owned(), signal);
+    let engine = hosted(&document);
+    let members = PublishedList::new(pool(2));
+    let mut loads = stating_queued(&[1, 1]);
+    let start = tokio::time::Instant::now().into_std();
+    for report in loads.values_mut() {
+        report.sampled_at = Some(start);
+        report.loads[0].values = vec![NamedValue {
+            name: "held".into(),
+            unit: "tokens".into(),
+            value: 0.0,
+            age_ms: None,
+        }];
+    }
+    let (_feed, channel) = monitor(&loads);
+    let req = asks(1, &members, Some(Arc::clone(&channel.borrow())));
+    assert!(engine.decide_at(&req, || start).is_ok());
+
+    let task = spawned(engine.run()).await;
+    let on = Arc::new(AtomicBool::new(true));
+    arm(Arc::clone(&on));
+    let admitted = engine
+        .standing_spec()
+        .engine()
+        .admitted()
+        .expect("admission");
+    admitted.hear_no_report();
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(Duration::from_millis(50)).await;
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    let faults_during_backoff = engine.held_faults()[2];
+    tokio::time::advance(Duration::from_millis(60)).await;
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    let faults_after_backoff = engine.held_faults()[2];
+    on.store(false, SeqCst);
+    at_the_put_out_look(|| {});
+    task.abort();
+    assert_eq!(
+        faults_during_backoff, 1,
+        "repeating unwind must back off instead of spinning"
+    );
+    assert!(
+        faults_after_backoff >= 2,
+        "upkeep must retry after the backoff interval"
     );
 }

@@ -482,3 +482,132 @@ fn drawn_path_vetoes_expired_signal_without_request_path_restate() {
         "drawn path past signal expiry must not restate workers under the admission lock"
     );
 }
+
+#[test]
+fn drawn_path_does_not_bypass_verdict_when_upkeep_finishes_mid_refuses_one() {
+    use smg_worker::worker::NamedValue;
+
+    use crate::engine::framework::admission::{at_refuses_step, clear_refuses_step};
+
+    let mut document = protected(false);
+    let signal = serde_json::from_value(json!({ "unit": "tokens", "max_age_ms": 2_000 }))
+        .expect("a well-formed signal");
+    document.signals.insert("held".to_owned(), signal);
+    let limit = json!({
+        "load_limits": {
+            "single": [{ "limit": 9, "metrics": [{ "name": "signal.held" }] }]
+        }
+    });
+    for admission in document.admissions.values_mut() {
+        *admission = serde_json::from_value(limit.clone()).expect("an admission");
+    }
+    let origin = Instant::now() - Duration::from_secs(10);
+    let applied = AppliedSpec::validate(&document).expect("the document validates");
+    let engine = hosted(InProcess::with_origin(applied, origin));
+    assert_eq!(first_under(engine), SingleFirst::Drawn);
+
+    let list = pool(8);
+    let members = standing(&list);
+    place(engine, &members);
+
+    let fresh_now = Instant::now();
+    let loads: HashMap<_, _> = list
+        .iter()
+        .enumerate()
+        .map(|(at, worker)| {
+            let (waiting, sampled_at) = if at == 7 {
+                (1_000_000, Some(fresh_now))
+            } else {
+                (0, Some(origin))
+            };
+            let mut resp = one_rank_load(waiting, 0.2, 1_000.0);
+            resp.sampled_at = sampled_at;
+            resp.loads[0].values = vec![NamedValue {
+                name: "held".into(),
+                unit: "tokens".into(),
+                value: 0.0,
+                age_ms: None,
+            }];
+            (worker.url().to_owned(), resp)
+        })
+        .collect();
+    let snapshot = LoadSnapshot::from_loads_for_test(loads.into_iter().collect());
+    engine.reported(&snapshot, origin);
+
+    let fresh_id = worker_id(list[7].as_ref());
+    at_refuses_step(move || {
+        let _ = engine.expire_batch(Instant::now());
+    });
+    let picked = place(engine, &members);
+    clear_refuses_step();
+    assert_eq!(
+        picked, fresh_id,
+        "upkeep finishing mid-refuses_one must not let an unchecked draw pick an expired worker"
+    );
+}
+
+#[test]
+fn drawn_path_keeps_fast_draw_on_fresh_model_when_unrelated_model_expires() {
+    use smg_worker::worker::NamedValue;
+
+    let mut document = protected(false);
+    let signal = serde_json::from_value(json!({ "unit": "tokens", "max_age_ms": 2_000 }))
+        .expect("a well-formed signal");
+    document.signals.insert("held".to_owned(), signal);
+    let limit = json!({
+        "load_limits": {
+            "single": [{ "limit": 9, "metrics": [{ "name": "signal.held" }] }]
+        }
+    });
+    for admission in document.admissions.values_mut() {
+        *admission = serde_json::from_value(limit.clone()).expect("an admission");
+    }
+    let origin = Instant::now() - Duration::from_secs(10);
+    let applied = AppliedSpec::validate(&document).expect("the document validates");
+    let engine = hosted(InProcess::with_origin(applied, origin));
+    assert_eq!(first_under(engine), SingleFirst::Drawn);
+
+    let list_a = pool(8);
+    let list_b: Arc<[Arc<dyn Worker>]> = (0..8)
+        .map(|at| ready_worker(&format!("http://model-b-{at}:8000"), "model-b"))
+        .collect();
+    let members_a = standing(&list_a);
+    let members_b = standing(&list_b);
+    let place_b = || {
+        let mut req = stated(&members_b, Prompt::NONE);
+        req.model = "model-b";
+        engine.place(&req).expect("model-b placement").id()
+    };
+    place(engine, &members_a);
+    place_b();
+
+    let fresh_now = Instant::now();
+    let make = |sampled_at| {
+        let mut resp = one_rank_load(0, 0.2, 1_000.0);
+        resp.sampled_at = Some(sampled_at);
+        resp.loads[0].values = vec![NamedValue {
+            name: "held".into(),
+            unit: "tokens".into(),
+            value: 0.0,
+            age_ms: None,
+        }];
+        resp
+    };
+    let mut loads = HashMap::new();
+    for worker in list_a.iter() {
+        loads.insert(worker.url().to_owned(), make(origin));
+    }
+    for worker in list_b.iter() {
+        loads.insert(worker.url().to_owned(), make(fresh_now));
+    }
+    let snapshot = LoadSnapshot::from_loads_for_test(loads.into_iter().collect());
+    engine.reported(&snapshot, origin);
+
+    RECORDS_WRITTEN.with(|written| written.set(0));
+    place_b();
+    let written = RECORDS_WRITTEN.with(Cell::get);
+    assert_eq!(
+        written, 2,
+        "expiry in model-a must not force fresh model-b off the two-worker fast draw"
+    );
+}

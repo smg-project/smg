@@ -286,7 +286,7 @@ impl InProcess {
         let _woken = self.held(|| self.tickets.wake_deferred_orders(&*self.in_force(), now));
     }
 
-    pub(crate) fn expire_batch(&self, now: Instant) -> bool {
+    pub(crate) fn expire_batch(&self, now: Instant) -> Option<bool> {
         self.held(|| {
             let doc = self.in_force();
             let a = doc.spec.engine().admitted()?;
@@ -295,17 +295,24 @@ impl InProcess {
             reopened.then(|| self.tickets.reported(&*doc, now));
             Some(a.is_due(&self.clock, now))
         })
-        .is_none_or(Option::unwrap_or_default)
+        .map(Option::unwrap_or_default)
     }
 
-    pub(crate) async fn expire_next(&self) {
+    pub(crate) async fn expire_next(&self, backoff: &mut Option<time::Instant>) {
+        if let Some(until) = *backoff {
+            time::sleep_until(until).await;
+            *backoff = None;
+        }
         loop {
             let changed = self.expiry_wake.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
             let d = self.document.load();
-            let a = d.spec.engine().admitted();
-            let t = a.map_or(u64::MAX, |a| a.valid_through.load(Ordering::Acquire));
+            let t = d
+                .spec
+                .engine()
+                .admitted()
+                .map_or(u64::MAX, |a| a.valid_through.load(Ordering::Acquire));
             drop(d);
             let dur = |u| self.clock.origin.checked_add(Duration::from_micros(u));
             match (t, t.checked_add(1).and_then(dur)) {
@@ -317,8 +324,10 @@ impl InProcess {
                 _ => changed.await,
             }
         }
-        if self.expire_batch(time::Instant::now().into_std()) {
-            tokio::task::yield_now().await;
+        match self.expire_batch(time::Instant::now().into_std()) {
+            Some(true) => tokio::task::yield_now().await,
+            Some(false) => {}
+            None => *backoff = Some(time::Instant::now() + RECHECK),
         }
     }
 
@@ -332,6 +341,7 @@ impl InProcess {
         let mut members = None;
         let mut told = SignalCells::default();
         let wake_orders = self.ticket_wake();
+        let mut expiry_backoff = None;
         self.step(
             &upkeep,
             &mut members,
@@ -345,7 +355,7 @@ impl InProcess {
                     self.step(&upkeep, &mut members, &mut told, (&mut taken, &mut feed_gen), &mut feed);
                 }
                 _ = recheck.tick() => self.recheck(),
-                () = self.expire_next() => {}
+                () = self.expire_next(&mut expiry_backoff) => {}
                 () = wake_orders.notified() => {
                     let now = time::Instant::now().into_std();
                     self.wake_tickets(now);

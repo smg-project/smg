@@ -228,8 +228,11 @@ impl<'d> Loaded<'_, 'd> {
         members.admits_ahead(&self.document.spec, facts.model, facts.phase)
             && self
                 .worker_limits(facts, (&[members], None), loads, now)
-                .is_some_and(|(a, l)| {
-                    l.refuses_one() || (!l.hears_no_report() && a.is_due(&self.clock, now))
+                .is_some_and(|(_, l)| {
+                    let due = l.is_due(now);
+                    #[cfg(test)]
+                    admission::run_refuses_step();
+                    due || l.refuses_one()
                 })
     }
 

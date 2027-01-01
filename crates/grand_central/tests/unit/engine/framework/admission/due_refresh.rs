@@ -2,7 +2,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io::Write as _,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     sync::{
@@ -35,7 +35,8 @@ use crate::{
 
 thread_local! {
     static VISITS: Cell<usize> = const { Cell::new(0) };
-    static STANDING_STEP: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static STANDING_STEPS: RefCell<VecDeque<Box<dyn FnOnce()>>> = const { RefCell::new(VecDeque::new()) };
+    static REFUSES_STEP: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
 pub(in crate::engine::framework::admission) fn count_visit() {
@@ -43,18 +44,41 @@ pub(in crate::engine::framework::admission) fn count_visit() {
 }
 
 pub(in crate::engine::framework::admission) fn run_standing_step() {
-    let step = STANDING_STEP.with(|slot| slot.borrow_mut().take());
+    let step = STANDING_STEPS.with(|slot| slot.borrow_mut().pop_front());
     if let Some(step) = step {
         step();
     }
 }
 
 fn at_standing_step(step: impl FnOnce() + 'static) {
-    STANDING_STEP.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+    STANDING_STEPS.with(|slot| {
+        let mut q = slot.borrow_mut();
+        q.clear();
+        q.push_back(Box::new(step));
+    });
+}
+
+fn push_standing_step(step: impl FnOnce() + 'static) {
+    STANDING_STEPS.with(|slot| slot.borrow_mut().push_back(Box::new(step)));
 }
 
 fn clear_standing_step() {
-    STANDING_STEP.with(|slot| *slot.borrow_mut() = None);
+    STANDING_STEPS.with(|slot| slot.borrow_mut().clear());
+}
+
+pub(crate) fn run_refuses_step() {
+    let step = REFUSES_STEP.with(|slot| slot.borrow_mut().take());
+    if let Some(step) = step {
+        step();
+    }
+}
+
+pub(crate) fn at_refuses_step(step: impl FnOnce() + 'static) {
+    REFUSES_STEP.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+}
+
+pub(crate) fn clear_refuses_step() {
+    REFUSES_STEP.with(|slot| *slot.borrow_mut() = None);
 }
 
 fn visits(pass: impl FnOnce()) -> usize {
@@ -898,6 +922,106 @@ async fn standing_vetoes_expired_worker_on_overload_clear_shrink_race() {
             .overloaded(Role::Single, key),
         Some(false),
         "fresh report after expiry must reopen the worker"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn standing_vetoes_worker_across_shrink_then_overload_restate_race() {
+    use smg_worker::worker::{LoadRecord, LoadTelemetry, NamedValue, SchedulerLoadSnapshot};
+
+    use crate::engine::{records::WorkerVerdict, view::Role};
+
+    struct DatedBrief(f64, Option<u32>);
+
+    impl LoadRecord for DatedBrief {
+        fn age(&self) -> Duration {
+            Duration::ZERO
+        }
+        fn telemetry(&self) -> LoadTelemetry {
+            LoadTelemetry::all()
+        }
+        fn fields(&self) -> SchedulerLoadSnapshot {
+            let stated = |name: &str, value, age_ms| NamedValue {
+                name: name.into(),
+                unit: "tokens".into(),
+                value,
+                age_ms,
+            };
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 1,
+                num_waiting_reqs: 1,
+                values: vec![stated("brief", self.0, self.1), stated("held", 0.0, None)],
+                ..Default::default()
+            }
+        }
+        fn values_sent(&self) -> usize {
+            2
+        }
+        fn engine_silence(&self) -> Option<Duration> {
+            None
+        }
+        fn reports_every_step(&self) -> bool {
+            false
+        }
+        fn prefill_pending(&self) -> Option<u64> {
+            None
+        }
+    }
+
+    let workers = ready("shrink-then-over", 1);
+    let fleet = Arc::new(Fleet::of(&workers, [SHORT, LONG], ENFORCE));
+    let start = fleet.start;
+    let (limits, _list) = fleet.list("shrink-then-over", &workers, start);
+    let t1 = start + Duration::from_secs(2);
+    fleet.monitor.apply_pushed_load(
+        &workers[0],
+        0,
+        &DatedBrief(10.0, None),
+        t1 + Duration::from_millis(20),
+    );
+    fleet.monitor.flush_pushed_for_test();
+    fleet.publish(t1);
+    let key = (worker_id(&*workers[0]), 0);
+
+    let r_now = start + Duration::from_millis(3_000);
+    let verdicts = fleet
+        .admitted
+        .verdicts(&limits, Some(-100))
+        .for_request(0, 0)
+        .at(&fleet.admitted, &fleet.clock, r_now);
+    let f1 = Arc::clone(&fleet);
+    let w1 = Arc::clone(&workers[0]);
+    let t2 = t1 + Duration::from_millis(100);
+    at_standing_step(move || {
+        f1.monitor.apply_pushed_load(
+            &w1,
+            0,
+            &DatedBrief(0.0, Some(1_500)),
+            t2 + Duration::from_millis(20),
+        );
+        f1.monitor.flush_pushed_for_test();
+        f1.publish(t2);
+    });
+    let f2 = Arc::clone(&fleet);
+    let w2 = Arc::clone(&workers[0]);
+    let t3 = start + Duration::from_secs(3);
+    push_standing_step(move || {
+        f2.monitor.apply_pushed_load(
+            &w2,
+            0,
+            &DatedBrief(10.0, None),
+            t3 + Duration::from_millis(20),
+        );
+        f2.monitor.flush_pushed_for_test();
+        f2.publish(t3);
+    });
+    let verdict = verdicts.overloaded(Role::Single, key);
+    clear_standing_step();
+    assert_eq!(
+        verdict,
+        Some(true),
+        "reader must not pair 4s deadline, 2.6s clear overload word, and 5s overloaded deadline"
     );
 }
 

@@ -2011,6 +2011,17 @@ fn rebind_restate_panic_does_not_zero_shared_valid_through_for_healthy_model() {
         .decide_encode_at(&asks_ba1, EncodeItems::default(), &mut placed, || t0)
         .expect("registers model-a");
 
+    let admitted_b = engine_b
+        .standing_spec()
+        .engine()
+        .admitted()
+        .expect("admission");
+    let before_vt = admitted_b.valid_through.load(SeqCst);
+    assert!(
+        before_vt != 0 && before_vt != u64::MAX,
+        "model-b must publish a finite nonzero expiry before replacement panic: {before_vt}"
+    );
+
     let da_bl2 = PublishedList::new(Arc::from([make_worker(da_b_url, WorkerType::Decode)]));
     let asks_ba2 = EncodeAsks {
         model: MODEL,
@@ -2025,6 +2036,11 @@ fn rebind_restate_panic_does_not_zero_shared_valid_through_for_healthy_model() {
         t0 + Duration::from_millis(100)
     });
     assert!(matches!(fault_b, Err(DecisionRefused::Faulted)));
+    assert_eq!(
+        admitted_b.valid_through.load(SeqCst),
+        before_vt,
+        "replacement panic must preserve the published expiry bound unchanged"
+    );
 
     let asks_bb_cached = EncodeAsks {
         model: "model-b",

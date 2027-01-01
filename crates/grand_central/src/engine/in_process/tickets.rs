@@ -112,6 +112,9 @@ pub(crate) trait Room {
     fn needs_unobservable_refresh(&self) -> bool {
         false
     }
+    fn due(&self, _now: Instant) -> bool {
+        false
+    }
     fn unstaffed(&self) -> bool;
     /// Reading clears it; the next pass of the load limits sets it again while it holds.
     fn unlisted(&self) -> bool;
@@ -189,6 +192,10 @@ impl<P: Deref<Target: Room>> Room for P {
 
     fn needs_unobservable_refresh(&self) -> bool {
         (**self).needs_unobservable_refresh()
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        (**self).due(now)
     }
 
     fn unstaffed(&self) -> bool {
@@ -300,6 +307,10 @@ impl Room for Handed<'_> {
 
     fn needs_unobservable_refresh(&self) -> bool {
         Room::needs_unobservable_refresh(self.room)
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        Room::due(self.room, now)
     }
 
     fn unstaffed(&self) -> bool {
@@ -1423,6 +1434,10 @@ impl File {
     ) {
         let unstaffed = room.unstaffed();
         let unlisted = !unstaffed && !order.is_empty() && room.unlisted();
+        if !unstaffed && !unlisted && room.due(now) {
+            room.waits(!order.is_empty());
+            return;
+        }
         if passes && !unstaffed && !unlisted && !order.is_empty() {
             let waiting = (&mut *order, &mut *waiting);
             if Self::starved::<true>(tickets, told, waiting, room, now) {
@@ -1674,7 +1689,7 @@ impl File {
         let mut first = None;
         let mut emptied = false;
         if let Some(order) = held.orders.get_mut(asked.model) {
-            if lent == self.under {
+            if lent == self.under && !room.due(now) {
                 let before = held.waiting;
                 let files = (&mut self.tickets, &mut self.turned);
                 let waiting = (&mut *order, &mut held.waiting);
@@ -2171,7 +2186,7 @@ impl File {
         lent: u64,
         now: Instant,
     ) {
-        if lent != self.under || !room.candidate(asked.part, asked.pools, band) {
+        if lent != self.under || room.due(now) || !room.candidate(asked.part, asked.pools, band) {
             return;
         }
         let Some(held) = self.held.get_mut(asked.admission) else {
@@ -3009,7 +3024,8 @@ impl Tickets {
                             && !file.closed
                             && asked.holds
                             && !room.unstaffed()
-                            && !room.turn_stands(ticket.part, ticket.pools, check_band)
+                            && (room.due(now)
+                                || !room.turn_stands(ticket.part, ticket.pools, check_band))
                         {
                             let left = ticket.waiter.deadline.saturating_duration_since(now);
                             let max_wait_micros =
@@ -3167,7 +3183,7 @@ impl Tickets {
             // Set the flag first: a load report that frees capacity after the test below
             // reads it and wakes the order.
             room.waits(true);
-            if !ahead && room.arrives(asked.part, asked.pools, asked.band) {
+            if !ahead && !room.due(now) && room.arrives(asked.part, asked.pools, asked.band) {
                 room.waits(first.is_some());
                 break 'admit Admitted::Arrived {
                     booked: Some((asked.part, asked.pools)),

@@ -1359,10 +1359,14 @@ impl InProcess {
         if self.asks.load(Ordering::Acquire) {
             return;
         }
-        let _held = self.telling.lock();
+        let held = self.telling.lock();
         Self::hear_no_report(self.document.load().spec.engine());
         self.affinity.set_asks_controller();
         self.asks.store(true, Ordering::Release);
+        drop(held);
+        if self.tickets.any_waits() {
+            self.tickets.reported(&*self.in_force(), Instant::now());
+        }
     }
 
     fn hear_no_report(engine: &Engine) {
