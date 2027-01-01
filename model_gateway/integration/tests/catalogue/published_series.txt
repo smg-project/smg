@@ -1,0 +1,300 @@
+# Each line gives the family name, its described types, `recorded=` for any undescribed types,
+# the label keys of its records (sets apart by `|`) and, for a histogram a macro describes, its buckets
+# or `summary`. `-` stands for no labels, `?` for what the scan cannot read. A new family gets its line
+# here. For a changed or removed line, name the change as breaking or say why the published series stay
+# the same.
+router_mesh_peer_ack_total counter labels=peer,status
+router_mesh_peer_connections gauge labels=peer
+router_mesh_peer_nack_total counter labels=peer
+router_mesh_peer_reconnects_total counter labels=peer
+router_mesh_sync_round_duration_seconds histogram labels=peer buckets=0.001,0.005,0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10,15,30,45,60,90,120,180,240,300,480,900,1200,1800,2700,3600,5400,7200
+smg_admission_inflight gauge labels=-
+smg_admission_queue_depth gauge labels=-
+smg_admission_queue_rejected_total counter labels=reason
+smg_allocator_active_bytes gauge labels=-
+smg_allocator_allocated_bytes gauge labels=-
+smg_allocator_metadata_bytes gauge labels=-
+smg_allocator_prof_dumps_total counter labels=outcome
+smg_allocator_resident_bytes gauge labels=-
+smg_cache_aware_match_ratio histogram labels=?|selection buckets=0,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1
+smg_cache_aware_policy_branch_total counter labels=branch,selection
+smg_cache_aware_prefix_margin_held_total counter labels=-
+smg_cache_placement_entries gauge labels=model
+smg_cache_tree_chars gauge labels=model
+smg_cache_tree_tenants gauge labels=model,tree
+smg_cache_tree_tokens gauge labels=model
+smg_consistent_hashing_policy_branch_total counter labels=branch
+smg_detokenize_prefix_mismatch_total counter labels=kind
+smg_discovery_deregistrations_total counter labels=reason,source
+smg_discovery_registrations_total counter labels=result,source
+smg_discovery_skipped_total counter labels=reason,source
+smg_discovery_snapshot_errors_total counter labels=reason,source
+smg_discovery_sync_duration_seconds histogram labels=source buckets=0.001,0.005,0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10,15,30,45,60,90,120,180,240,300,480,900,1200,1800,2700,3600,5400,7200
+smg_discovery_workers_discovered gauge labels=source
+smg_engine_cache_hit_rate gauge labels=?
+smg_engine_gen_throughput gauge labels=?
+smg_engine_kv_capacity_tokens gauge labels=?|dp_rank,model,role,worker
+smg_engine_load_polls_total counter labels=mode,worker
+smg_engine_load_values_dropped_total counter labels=worker
+smg_engine_pd_decode_queue_reqs gauge labels=?
+smg_engine_pd_kv_transfer_latency_ms gauge labels=?
+smg_engine_pd_kv_transfer_speed_gb_s gauge labels=?
+smg_engine_pd_prefill_queue_reqs gauge labels=?
+smg_engine_running_requests gauge labels=?
+smg_engine_token_usage gauge labels=?
+smg_engine_waiting_requests gauge labels=?
+smg_grand_central_circuit_breakers_open recorded=gauge labels=-
+smg_grand_central_decide_answers_dropped_total counter labels=?
+smg_grand_central_decide_asked_again_total counter labels=?
+smg_grand_central_decide_budget_outlasted_total counter labels=-
+smg_grand_central_decide_busy_total counter labels=?
+smg_grand_central_decide_candidates_undialed_total counter labels=-
+smg_grand_central_decide_hashes_cut_total counter labels=-
+smg_grand_central_decide_no_decision_total counter labels=?
+smg_grand_central_decide_seconds histogram labels=?
+smg_grand_central_election_step_failures_total counter labels=?
+smg_grand_central_hello_leases_total counter labels=?
+smg_grand_central_hello_pins_total counter labels=?
+smg_grand_central_lease_takeovers_total counter labels=?
+smg_grand_central_lifecycle_faults_total counter labels=-
+smg_grand_central_load_poll_failures_total counter labels=?
+smg_grand_central_load_polls_total counter labels=?
+smg_grand_central_load_rows_total counter labels=-
+smg_grand_central_load_scrape_failures_total counter labels=?
+smg_grand_central_load_scrapes_total counter labels=-
+smg_grand_central_load_values_dropped_total counter labels=-
+smg_grand_central_members_outside_list gauge labels=list
+smg_grand_central_overload_flips_total counter labels=-
+smg_grand_central_replication_lag_seconds gauge labels=-
+smg_grand_central_replication_off gauge labels=-
+smg_grand_central_replication_restores_asked_total counter labels=-
+smg_grand_central_replication_synced gauge labels=-
+smg_grand_central_settings_mismatches gauge labels=-
+smg_grand_central_spec_file_differs gauge labels=-
+smg_grand_central_spec_store_refused gauge labels=-
+smg_grand_central_start_time_seconds gauge labels=-
+smg_grand_central_state gauge labels=state
+smg_grand_central_worker_list_unproven gauge labels=-
+smg_history_memory_records gauge labels=kind
+smg_http_connection_timeouts_total counter labels=timeout
+smg_http_connections_active gauge labels=-
+smg_http_connections_rejected_total counter labels=-
+smg_http_inflight_request_age_count gauge labels=?
+smg_http_rate_limit_total counter labels=result
+smg_http_request_duration_seconds histogram labels=method,path buckets=0.001,0.005,0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10,15,30,45,60,90,120,180,240,300,480,900,1200,1800,2700,3600,5400,7200
+smg_http_requests_total counter labels=method,path
+smg_http_responses_total counter labels=error_code,path,status_code
+smg_kv_block_size_tokens gauge labels=model
+smg_kv_event_apply_seconds histogram labels=worker buckets=0.0000005,0.000001,0.000002,0.000004,0.000008,0.000016,0.000032,0.000064,0.000128,0.000256,0.000512,0.001024,0.002048,0.004096,0.008192,0.016384,0.065536,0.262144
+smg_kv_event_batches_total counter labels=?|disposition,worker
+smg_kv_event_blocks_total counter labels=op,worker
+smg_kv_event_cap_refused_blocks_total counter labels=worker
+smg_kv_event_cap_refused_stores_total counter labels=worker
+smg_kv_event_degraded_ranks gauge labels=?|worker
+smg_kv_event_gaps_total counter labels=?|outcome,worker
+smg_kv_event_lag_seconds histogram labels=worker buckets=0.0001,0.00025,0.0005,0.001,0.0025,0.005,0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10,30,60
+smg_kv_event_missed_batches_total counter labels=?|worker
+smg_kv_event_parentless_blocks_total counter labels=worker
+smg_kv_event_parentless_stores_total counter labels=worker
+smg_kv_event_resyncs_total counter labels=?|reason,worker
+smg_kv_event_stream_errors_total counter labels=?|error,worker
+smg_kv_event_sub_block_blocks_total counter labels=worker
+smg_kv_event_sub_block_stores_total counter labels=worker
+smg_kv_event_subscription_failures_total counter labels=reason,worker
+smg_kv_event_subscriptions_total counter labels=worker
+smg_kv_events_unavailable gauge labels=?|worker
+smg_kv_index_arena_bytes gauge labels=model
+smg_kv_index_arena_chunk_bytes gauge labels=model
+smg_kv_index_arena_free_bytes gauge labels=model
+smg_kv_index_blocks gauge labels=?|worker
+smg_kv_index_blocks_live gauge labels=model
+smg_kv_index_cap_refusals gauge labels=model
+smg_kv_index_engine_conflicts gauge labels=model
+smg_kv_index_entries gauge labels=?|model
+smg_kv_index_lookup_seconds histogram labels=index buckets=0.0000005,0.000001,0.000002,0.000004,0.000008,0.000016,0.000032,0.000064,0.000128,0.000256,0.000512,0.001024,0.002048,0.004096,0.008192,0.016384,0.065536,0.262144
+smg_kv_index_memberships gauge labels=model
+smg_kv_index_moved_hashes gauge labels=model
+smg_kv_index_runs_live gauge labels=model
+smg_kv_index_slab_bytes gauge labels=model
+smg_log_dropped_lines gauge labels=sink
+smg_manual_policy_branch_total counter labels=branch
+smg_manual_policy_cache_entries gauge labels=-
+smg_mcp_servers_active gauge labels=-
+smg_mcp_tool_calls_total counter labels=model,result,tool_name
+smg_mcp_tool_duration_seconds histogram labels=model,tool_name buckets=0.001,0.005,0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10,15,30,45,60,90,120,180,240,300,480,900,1200,1800,2700,3600,5400,7200
+smg_mcp_tool_iterations_total counter labels=model
+smg_messages_thread_turns_total counter labels=op,outcome
+smg_mm_inflight_bytes gauge labels=-
+smg_mm_media_fetch_bytes_total counter labels=modality,model,source
+smg_mm_media_fetch_seconds histogram labels=modality,model,outcome,source buckets=0.0005,0.001,0.0025,0.005,0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10,30
+smg_mm_media_items_total counter labels=modality,model,source
+smg_mm_media_per_request histogram labels=modality,model buckets=1,2,3,4,5,6,8,10,16,32,64
+smg_mm_pixel_cache_budget_bypasses_total counter labels=model
+smg_mm_pixel_cache_bytes gauge labels=-
+smg_mm_pixel_cache_entries gauge labels=-
+smg_mm_pixel_cache_evictions_total counter labels=-
+smg_mm_pixel_cache_hits_total counter labels=model
+smg_mm_pixel_cache_misses_total counter labels=model
+smg_mm_processing_seconds histogram labels=model,stage buckets=0.0005,0.001,0.0025,0.005,0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10,30
+smg_mm_processing_total counter labels=mode,model,reason
+smg_mm_request_images histogram labels=model,source_class buckets=0,1,2,3,5,8,12,20,30,50,100,200
+smg_mm_shm_write_failures_total counter labels=runtime
+smg_mm_tensor_bytes_total counter labels=path,runtime
+smg_mm_tensors_total counter labels=path,runtime
+smg_mm_turbojpeg_available gauge labels=-
+smg_mm_webp_available gauge labels=-
+smg_pd_admission_queued gauge labels=-
+smg_pd_admission_sheds_total counter labels=-
+smg_pd_admission_wait_seconds histogram labels=- buckets=0.001,0.005,0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10,15,30,45,60,90,120,180,240,300,480,900,1200,1800,2700,3600,5400,7200
+smg_pd_admission_waits_total counter labels=-
+smg_pd_admission_window gauge labels=worker
+smg_pd_bootstrap_failures_total counter labels=-
+smg_pd_decode_ttft_seconds histogram labels=backend_type,model,runtime buckets=0.001,0.005,0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10,15,30,45,60,90,120,180,240,300,480,900,1200,1800,2700,3600,5400,7200
+smg_pd_kv_connector_mode_total counter labels=mode
+smg_pd_kv_transfer_duration_seconds histogram labels=backend_type,model,runtime buckets=0.001,0.005,0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10,15,30,45,60,90,120,180,240,300,480,900,1200,1800,2700,3600,5400,7200
+smg_pd_kv_transfer_failures_total counter labels=-
+smg_pd_prefill_admission_inflight gauge labels=worker
+smg_pd_prefill_admission_queued gauge labels=-
+smg_pd_prefill_admission_rejections_total counter labels=reason
+smg_pd_prefill_admission_wait_seconds histogram labels=- summary
+smg_pd_prefill_duration_seconds histogram labels=backend_type,model,runtime buckets=0.001,0.005,0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10,15,30,45,60,90,120,180,240,300,480,900,1200,1800,2700,3600,5400,7200
+smg_pd_rendezvous_failures_total counter labels=leg,phase
+smg_pd_ttft_seconds histogram labels=backend_type,model,runtime buckets=0.001,0.005,0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10,15,30,45,60,90,120,180,240,300,480,900,1200,1800,2700,3600,5400,7200
+smg_policy_admission_held gauge labels=?
+smg_policy_admission_load_limit_use_ratio gauge labels=?
+smg_policy_admission_load_limit_workers gauge labels=?
+smg_policy_admission_load_limit_workers_without_window gauge labels=?
+smg_policy_admission_preempted_total counter labels=?
+smg_policy_admission_rate_limit_counters gauge labels=?
+smg_policy_admission_rate_limit_requests_total counter labels=?
+smg_policy_admission_rate_limit_tokens_total counter labels=?
+smg_policy_admission_requests_total counter labels=?
+smg_policy_admission_tickets_total counter labels=?
+smg_policy_admission_wait_seconds histogram labels=?
+smg_policy_faults_total counter labels=?|kind
+smg_policy_hosts gauge labels=?
+smg_policy_hosts_wait_seconds gauge labels=?
+smg_policy_inflight_reconciled_total counter labels=policy
+smg_policy_placed_without_controller_total counter labels=?
+smg_policy_session_table_full_total counter labels=?
+smg_policy_shadow_decisions_total counter labels=?|binding,kind,side
+smg_policy_sheds_total counter labels=?
+smg_policy_spec_apply_total counter labels=?|result
+smg_policy_spec_generation gauge labels=-|?
+smg_policy_tenant_priority_cut_total counter labels=?
+smg_policy_without_controller_seconds gauge labels=?
+smg_policy_worker_list_age_seconds gauge labels=?
+smg_prefix_hash_policy_branch_total counter labels=branch
+smg_responses_not_stored_total counter labels=mode,step
+smg_responses_stream_failures_total counter labels=model,reason
+smg_responses_ws_cache_bytes recorded=gauge labels=-
+smg_responses_ws_cache_evictions_total recorded=counter labels=-
+smg_responses_ws_cache_hits_total recorded=counter labels=-
+smg_responses_ws_cache_misses_total recorded=counter labels=-
+smg_responses_ws_requests_total recorded=counter labels=-
+smg_rl_control_call_duration_seconds histogram labels=op buckets=0.001,0.005,0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10,15,30,45,60,90,120,180,240,300,480,900,1200,1800,2700,3600,5400,7200
+smg_rl_control_calls_total counter labels=op,result
+smg_rl_fanout_duration_seconds histogram labels=- buckets=0.001,0.005,0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10,15,30,45,60,90,120,180,240,300,480,900,1200,1800,2700,3600,5400,7200
+smg_rl_fanout_total counter labels=result
+smg_router_controller_ask_duration_seconds histogram labels=kind,outcome buckets=0.001,0.005,0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10,15,30,45,60,90,120,180,240,300,480,900,1200,1800,2700,3600,5400,7200
+smg_router_dispatch_wait_after_body_seconds histogram labels=backend_type,endpoint,model,router_type buckets=0.001,0.005,0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10,15,30,45,60,90,120,180,240,300,480,900,1200,1800,2700,3600,5400,7200
+smg_router_dispatch_wait_seconds histogram labels=backend_type,endpoint,model,router_type buckets=0.001,0.005,0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10,15,30,45,60,90,120,180,240,300,480,900,1200,1800,2700,3600,5400,7200
+smg_router_generation_duration_seconds histogram labels=backend_type,endpoint,model,router_type buckets=0.001,0.005,0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10,15,30,45,60,90,120,180,240,300,480,900,1200,1800,2700,3600,5400,7200
+smg_router_local_stop_aborts_total counter labels=backend_type,endpoint,model,router_type
+smg_router_local_stop_tail_tokens_total counter labels=backend_type,endpoint,model,router_type
+smg_router_request_body_path_total counter labels=path,reason
+smg_router_request_buffers_released_early_bytes_total counter labels=-
+smg_router_request_duration_seconds histogram labels=backend_type,connection_mode,endpoint,model,router_type buckets=0.001,0.005,0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10,15,30,45,60,90,120,180,240,300,480,900,1200,1800,2700,3600,5400,7200
+smg_router_request_errors_total counter labels=backend_type,connection_mode,endpoint,error_type,model,reason,router_type
+smg_router_request_time_per_output_token_seconds histogram labels=backend_type,endpoint,model,router_type buckets=0.001,0.0015,0.002,0.003,0.005,0.0075,0.01,0.015,0.02,0.03,0.05,0.075,0.1,0.15,0.2,0.3,0.5,0.75,1,2.5,10
+smg_router_requests_total counter labels=backend_type,connection_mode,endpoint,model,router_type,streaming
+smg_router_time_to_first_token_seconds histogram labels=backend_type,endpoint,model,router_type buckets=0.01,0.015,0.02,0.03,0.05,0.075,0.1,0.15,0.2,0.3,0.5,0.75,1,1.5,2,3,5,7.5,10,20,30,60,120
+smg_router_tokens_total counter labels=backend_type,endpoint,model,router_type,token_type
+smg_router_tpot_seconds histogram labels=backend_type,endpoint,model,router_type buckets=0.001,0.005,0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10,15,30,45,60,90,120,180,240,300,480,900,1200,1800,2700,3600,5400,7200
+smg_router_ttft_seconds histogram labels=backend_type,endpoint,model,router_type buckets=0.001,0.005,0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10,15,30,45,60,90,120,180,240,300,480,900,1200,1800,2700,3600,5400,7200
+smg_router_upstream_responses_total counter labels=error_code,router_type,status_code
+smg_router_upstream_send_retries_total counter labels=router_type
+smg_routing_key_source_total counter labels=source
+smg_scheduler_admit_total counter labels=class,outcome
+smg_scheduler_clamp_total counter labels=effective_class,requested_class,tenant
+smg_scheduler_class_capacity_pressure gauge labels=class
+smg_scheduler_inflight gauge labels=class
+smg_scheduler_preemption_total counter labels=by_class,victim_class
+smg_scheduler_queue_depth gauge labels=class
+smg_scheduler_queue_size_limit gauge labels=class
+smg_scheduler_queue_wait_seconds histogram labels=class summary
+smg_scheduler_starvation_promotion_total counter labels=class
+smg_scheduler_unknown_priority_value_total counter labels=tenant
+smg_scheduler_utilization gauge labels=-
+smg_selection_decisions_total counter labels=outcome,selection
+smg_selection_time_to_first_token_seconds histogram labels=model,outcome,selection buckets=0.01,0.015,0.02,0.03,0.05,0.075,0.1,0.15,0.2,0.3,0.5,0.75,1,1.5,2,3,5,7.5,10,20,30,60,120
+smg_servicer_e2e_request_latency_seconds histogram labels=?
+smg_servicer_generation_tokens_total counter labels=?
+smg_servicer_inter_token_latency_seconds histogram labels=?
+smg_servicer_media_identity_total recorded=counter labels=outcome,?
+smg_servicer_media_items_per_request histogram labels=modality,?
+smg_servicer_media_processing_seconds histogram labels=stage,?
+smg_servicer_media_requests_total counter labels=outcome,?
+smg_servicer_metrics_dropped_total counter labels=family,?
+smg_servicer_metrics_scrape_seconds gauge labels=?
+smg_servicer_metrics_scrapes_total counter labels=code,?
+smg_servicer_prompt_tokens_cached_total counter labels=?
+smg_servicer_prompt_tokens_total counter labels=?
+smg_servicer_request_errors_total counter labels=code,?
+smg_servicer_request_generation_tokens histogram labels=?
+smg_servicer_request_params_max_tokens histogram labels=?
+smg_servicer_request_params_n histogram labels=?
+smg_servicer_request_prompt_tokens histogram labels=?
+smg_servicer_request_time_per_output_token_seconds histogram labels=?
+smg_servicer_requests_active gauge labels=?
+smg_servicer_requests_refused_total counter labels=reason,?
+smg_servicer_requests_total counter labels=finish_reason,rank,?
+smg_servicer_start_time_seconds gauge labels=?
+smg_servicer_state gauge labels=state,?
+smg_servicer_string_stops_total counter labels=?
+smg_servicer_time_to_first_token_seconds histogram labels=?
+smg_symphony_calls_forbidden_total counter labels=?
+smg_symphony_calls_suppressed_total counter labels=?
+smg_symphony_malformed_bytes histogram labels=? buckets=1,4,16,64,256,1024,4096,16384,65536
+smg_symphony_malformed_total counter labels=?
+smg_symphony_outputs_total counter labels=?
+smg_symphony_refused_total counter labels=?
+smg_tenant_token_usage_outcomes_total counter labels=endpoint,model,outcome,tenant
+smg_tenant_tokens_total counter labels=endpoint,model,tenant,token_type
+smg_tokenizer_cache_evictions_total counter labels=layer
+smg_tokenizer_cache_lookups_total counter labels=layer,result
+smg_tokenizer_cache_reused_bytes_total counter labels=layer
+smg_tokenizer_encode_fallbacks_total counter labels=reason
+smg_tokenizer_encode_path_loads_total counter labels=path
+smg_tokio_alive_tasks gauge labels=-
+smg_tokio_event_loop_delay_seconds histogram labels=- buckets=0,0.001,0.005,0.01,0.025,0.05,0.1,0.25,0.5,1
+smg_tokio_event_loop_stalls_total counter labels=-
+smg_tokio_global_queue_depth gauge labels=-
+smg_tokio_worker_busy_ratio gauge labels=worker
+smg_tokio_worker_parks_total counter labels=worker
+smg_tokio_workers gauge labels=-
+smg_worker_cb_consecutive_failures gauge labels=worker
+smg_worker_cb_consecutive_successes gauge labels=worker
+smg_worker_cb_health_readmissions_total counter labels=worker
+smg_worker_cb_outcomes_total counter labels=outcome,worker
+smg_worker_cb_state gauge labels=worker
+smg_worker_cb_transitions_total counter labels=from,to,worker
+smg_worker_errors_total counter labels=connection_mode,error_type,worker_type
+smg_worker_health gauge labels=worker
+smg_worker_health_checks_total counter labels=?|result,worker_type
+smg_worker_http2 gauge labels=worker
+smg_worker_liveness_fallback_total counter labels=stage
+smg_worker_overload_fallback_total counter labels=stage
+smg_worker_overload_shed_total counter labels=stage
+smg_worker_pool_size gauge labels=connection_mode,model,worker_type
+smg_worker_requests_active gauge labels=worker
+smg_worker_requests_total counter labels=model,worker
+smg_worker_retries_exhausted_total counter labels=endpoint,worker_type
+smg_worker_retries_total counter labels=endpoint,worker_type
+smg_worker_retry_backoff_seconds histogram labels=attempt buckets=0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10,30,60
+smg_worker_routing_keys_active gauge labels=worker
+smg_worker_selection_total counter labels=connection_mode,model,policy,worker_type
+smg_worker_stall_transitions_total counter labels=reason,worker
+smg_worker_stalled gauge labels=reason,worker
+smg_worker_state gauge labels=reason,state,worker
+smg_workers_overloaded gauge labels=?|model
