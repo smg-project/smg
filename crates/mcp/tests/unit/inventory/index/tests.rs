@@ -745,3 +745,161 @@ fn the_entries_of_servers_come_through_the_server_index() {
         [(0, "three"), (2, "one"), (2, "two")].map(|(rank, tool)| (rank, tool.to_string()));
     assert_eq!(listed, expected);
 }
+
+#[test]
+fn test_insert_entry_category_change_updates_and_prunes_category_index() {
+    let inventory = ToolInventory::new();
+    inventory.insert_entry(
+        ToolEntry::from_server_tool("s", create_test_tool("t1"))
+            .with_category(ToolCategory::Dynamic),
+    );
+    assert_eq!(inventory.index_counts().categories, 1);
+
+    inventory.insert_entry(
+        ToolEntry::from_server_tool("s", create_test_tool("t1"))
+            .with_category(ToolCategory::Static),
+    );
+    assert!(inventory.list_by_category(ToolCategory::Dynamic).is_empty());
+    assert_eq!(inventory.list_by_category(ToolCategory::Static).len(), 1);
+    assert_eq!(inventory.index_counts().categories, 1);
+
+    inventory.insert_entry(
+        ToolEntry::from_server_tool("s", create_test_tool("t2"))
+            .with_category(ToolCategory::Static),
+    );
+    inventory.insert_entry(
+        ToolEntry::from_server_tool("s", create_test_tool("t1"))
+            .with_category(ToolCategory::Builtin),
+    );
+    assert_eq!(inventory.list_by_category(ToolCategory::Static).len(), 1);
+    assert_eq!(
+        inventory.list_by_category(ToolCategory::Static)[0].tool_name(),
+        "t2"
+    );
+    assert_eq!(inventory.list_by_category(ToolCategory::Builtin).len(), 1);
+    assert_eq!(
+        inventory.list_by_category(ToolCategory::Builtin)[0].tool_name(),
+        "t1"
+    );
+    assert_eq!(inventory.index_counts().categories, 2);
+}
+
+#[test]
+fn test_update_entry_category_change_updates_and_prunes_category_index() {
+    let inventory = ToolInventory::new();
+    inventory.insert_entry(
+        ToolEntry::from_server_tool("s", create_test_tool("t1"))
+            .with_category(ToolCategory::Dynamic),
+    );
+    assert!(inventory.update_entry("s", "t1", |e| e.category = ToolCategory::Builtin));
+    assert!(inventory.list_by_category(ToolCategory::Dynamic).is_empty());
+    assert_eq!(inventory.list_by_category(ToolCategory::Builtin).len(), 1);
+    assert_eq!(inventory.index_counts().categories, 1);
+
+    assert!(inventory.update_entry("s", "t1", |e| e.category = ToolCategory::Builtin));
+    assert_eq!(inventory.list_by_category(ToolCategory::Builtin).len(), 1);
+    assert_eq!(inventory.index_counts().categories, 1);
+
+    assert!(!inventory.update_entry("s", "missing", |e| e.category = ToolCategory::Static));
+    assert_eq!(inventory.index_counts().categories, 1);
+}
+
+#[test]
+fn test_remove_entry_prunes_empty_category_buckets() {
+    let inventory = ToolInventory::new();
+    inventory.insert_entry(
+        ToolEntry::from_server_tool("s1", create_test_tool("t1"))
+            .with_category(ToolCategory::Dynamic),
+    );
+    inventory.insert_entry(
+        ToolEntry::from_server_tool("s2", create_test_tool("t2"))
+            .with_category(ToolCategory::Static),
+    );
+    assert_eq!(inventory.index_counts().categories, 2);
+
+    inventory.clear_server_tools("s1");
+    assert!(inventory.list_by_category(ToolCategory::Dynamic).is_empty());
+    assert_eq!(inventory.index_counts().categories, 1);
+
+    inventory.clear_server_tools("s2");
+    assert!(inventory.list_by_category(ToolCategory::Static).is_empty());
+    assert_eq!(inventory.index_counts().categories, 0);
+}
+
+#[test]
+fn test_concurrent_category_mutations_and_reads_stay_consistent() {
+    use std::sync::{Arc, Barrier};
+
+    let inventory = Arc::new(ToolInventory::new());
+    let cats = [
+        ToolCategory::Static,
+        ToolCategory::Dynamic,
+        ToolCategory::Custom,
+        ToolCategory::Builtin,
+    ];
+    for (idx, &cat) in cats.iter().enumerate() {
+        inventory.insert_entry(
+            ToolEntry::from_server_tool("s", create_test_tool(&format!("t{idx}")))
+                .with_category(cat),
+        );
+    }
+
+    let barrier = Arc::new(Barrier::new(4));
+    std::thread::scope(|scope| {
+        for worker in 0..4 {
+            let inv = Arc::clone(&inventory);
+            let bar = Arc::clone(&barrier);
+            scope.spawn(move || {
+                bar.wait();
+                for iter in 0..300 {
+                    let tool_name = format!("t{}", (iter + worker) % 4);
+                    let next_cat = cats[(iter + worker * 2) % cats.len()];
+                    match worker {
+                        0 => inv.insert_entry(
+                            ToolEntry::from_server_tool("s", create_test_tool(&tool_name))
+                                .with_category(next_cat),
+                        ),
+                        1 => {
+                            inv.update_entry("s", &tool_name, |e| e.category = next_cat);
+                        }
+                        2 => {
+                            for cat in cats {
+                                for entry in inv.list_by_category(cat) {
+                                    assert_eq!(entry.category, cat);
+                                }
+                            }
+                        }
+                        _ => {
+                            inv.insert_entry(
+                                ToolEntry::from_server_tool("tmp", create_test_tool("ephemeral"))
+                                    .with_category(next_cat),
+                            );
+                            inv.clear_server_tools("tmp");
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let mut expected_cats = HashSet::new();
+    let mut total_listed = 0;
+    for cat in [
+        ToolCategory::Static,
+        ToolCategory::Alias,
+        ToolCategory::Dynamic,
+        ToolCategory::Custom,
+        ToolCategory::Builtin,
+    ] {
+        let entries = inventory.list_by_category(cat);
+        if !entries.is_empty() {
+            expected_cats.insert(cat);
+        }
+        for entry in &entries {
+            assert_eq!(entry.category, cat);
+        }
+        total_listed += entries.len();
+    }
+    assert_eq!(total_listed, inventory.index_counts().tools);
+    assert_eq!(inventory.index_counts().categories, expected_cats.len());
+}

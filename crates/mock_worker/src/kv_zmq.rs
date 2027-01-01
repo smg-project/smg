@@ -18,8 +18,8 @@
 //! vLLM wire (`Wire::Vllm`): events in vLLM's field order with its
 //! `omit_defaults`: a `BlockStored` carries `block_hashes`, `parent_block_hash`,
 //! `token_ids`, `block_size`, `lora_id`, `medium`, `lora_name` (nil when unset),
-//! `extra_keys` when any block carries non-empty text keys (the salt on block 0,
-//! nil for later blocks), `group_idx`, `kv_cache_spec_kind`, and for a window
+//! `extra_keys` when any block carries keys (adapter name, `[identifier, offset]`
+//! media, the salt on block 0), `group_idx`, `kv_cache_spec_kind`, and for a window
 //! group `kv_cache_spec_sliding_window` (a sparse group's store carries the
 //! step's prompt full-block span while its hashes name only the blocks the
 //! group retains, as `cache_full_blocks` writes a masked group; a hybrid
@@ -45,17 +45,19 @@
 use std::{cmp::Ordering, collections::VecDeque, future::Future, io};
 
 use futures::StreamExt;
-use smg_grpc_client::common_proto as common;
+use smg_grpc_client::common_proto::{self as common, kv_block_extra_key::Key as ExtraKey};
 use zeromq::{
     prelude::{SocketRecv, SocketSend},
     PubSocket, RouterSocket, ZmqError, ZmqMessage,
 };
 
 mod bind;
+mod frames;
 #[cfg(test)]
 pub(crate) use bind::alloc_non_ephemeral_port;
 pub use bind::{bind, bind_ephemeral, BoundPublisher};
 pub(crate) use bind::{close_all, is_loopback_handshake, KvPublisherGuard};
+pub use frames::{run_frames, ReplayRequest};
 
 use crate::engine::{unix_seconds, Engine, EngineParams, KvCacheGroup, Place, Published};
 
@@ -613,6 +615,20 @@ mod msgpack {
         buf.extend_from_slice(text.as_bytes());
     }
 
+    pub(super) fn bin(buf: &mut Vec<u8>, bytes: &[u8]) {
+        let len = bytes.len() as u32;
+        if let Ok(len) = u8::try_from(len) {
+            buf.extend_from_slice(&[0xc4, len]);
+        } else if let Ok(len) = u16::try_from(len) {
+            buf.push(0xc5);
+            buf.extend_from_slice(&len.to_be_bytes());
+        } else {
+            buf.push(0xc6);
+            buf.extend_from_slice(&len.to_be_bytes());
+        }
+        buf.extend_from_slice(bytes);
+    }
+
     pub(super) fn uint(buf: &mut Vec<u8>, n: u64) {
         if n < 128 {
             buf.push(n as u8);
@@ -676,13 +692,33 @@ fn block_size(stored: &common::KvBlocksStored) -> i64 {
     stored.blocks.first().map_or(0, |b| i64::from(b.block_size))
 }
 
-fn block_text_keys(block: &common::KvBlock) -> impl Iterator<Item = &str> {
-    block.extra_keys.iter().filter_map(|k| match &k.key {
-        Some(common::kv_block_extra_key::Key::Text(text)) if !text.is_empty() => {
-            Some(text.as_str())
+fn block_keys(block: &common::KvBlock) -> impl Iterator<Item = &ExtraKey> {
+    block
+        .extra_keys
+        .iter()
+        .filter_map(|k| k.key.as_ref())
+        .filter(|key| !matches!(key, ExtraKey::Text(text) if text.is_empty()))
+}
+
+fn write_extra_key(buf: &mut Vec<u8>, key: &ExtraKey) {
+    match key {
+        ExtraKey::Text(text) => msgpack::string(buf, text),
+        ExtraKey::Blob(blob) => msgpack::bin(buf, blob),
+        ExtraKey::Number(number) => msgpack::int(buf, *number),
+        ExtraKey::Multimodal(media) => {
+            msgpack::array_head(buf, 2);
+            msgpack::string(buf, &media.identifier);
+            msgpack::int(buf, media.offset);
         }
-        _ => None,
-    })
+    }
+}
+
+fn write_lora_id(buf: &mut Vec<u8>, stored: &common::KvBlocksStored) {
+    msgpack::string(buf, "lora_id");
+    match stored.blocks.first().and_then(|block| block.lora_id) {
+        Some(id) => msgpack::int(buf, id),
+        None => msgpack::nil(buf),
+    }
 }
 
 fn write_stored(buf: &mut Vec<u8>, stored: &common::KvBlocksStored, span: Option<&[u32]>) {
@@ -691,7 +727,7 @@ fn write_stored(buf: &mut Vec<u8>, stored: &common::KvBlocksStored, span: Option
     let has_extra_keys = stored
         .blocks
         .iter()
-        .any(|block| block_text_keys(block).next().is_some());
+        .any(|block| block_keys(block).next().is_some());
     msgpack::map_head(
         buf,
         10 + usize::from(has_extra_keys) + usize::from(window.is_some()),
@@ -720,23 +756,25 @@ fn write_stored(buf: &mut Vec<u8>, stored: &common::KvBlocksStored, span: Option
     }
     msgpack::string(buf, "block_size");
     msgpack::int(buf, block_size(stored));
-    msgpack::string(buf, "lora_id");
-    msgpack::nil(buf);
+    write_lora_id(buf, stored);
     msgpack::string(buf, "medium");
     msgpack::string(buf, "GPU");
     msgpack::string(buf, "lora_name");
-    msgpack::nil(buf);
+    match &stored.lora_name {
+        Some(name) => msgpack::string(buf, name),
+        None => msgpack::nil(buf),
+    }
     if has_extra_keys {
         msgpack::string(buf, "extra_keys");
         msgpack::array_head(buf, stored.blocks.len());
         for block in &stored.blocks {
-            let count = block_text_keys(block).count();
+            let count = block_keys(block).count();
             if count == 0 {
                 msgpack::nil(buf);
             } else {
                 msgpack::array_head(buf, count);
-                for text in block_text_keys(block) {
-                    msgpack::string(buf, text);
+                for key in block_keys(block) {
+                    write_extra_key(buf, key);
                 }
             }
         }
@@ -791,8 +829,7 @@ fn write_sglang_stored(buf: &mut Vec<u8>, stored: &common::KvBlocksStored) {
     write_tokens(buf, &stored.blocks);
     msgpack::string(buf, "block_size");
     msgpack::int(buf, block_size(stored));
-    msgpack::string(buf, "lora_id");
-    msgpack::nil(buf);
+    write_lora_id(buf, stored);
     if let Some(salt) = salt {
         msgpack::string(buf, "cache_salt");
         msgpack::string(buf, salt);
@@ -1500,17 +1537,12 @@ mod tests {
         let plain = encode_batch(&root_plain, Some(3), Wire::Vllm, &[]);
         if let Some(common::kv_cache_event::Data::Stored(s)) = &mut root_plain.events[0].data {
             s.cache_salt = Some(String::new());
-            s.blocks[0].extra_keys = vec![
-                text_key(""),
-                common::KvBlockExtraKey {
-                    key: Some(Key::Number(7)),
-                },
-            ];
+            s.blocks[0].extra_keys = vec![text_key(""), common::KvBlockExtraKey { key: None }];
         }
         assert_eq!(
             encode_batch(&root_plain, Some(3), Wire::Vllm, &[]),
             plain,
-            "empty text and non-text extra keys write byte-identical unsalted vLLM wire"
+            "empty text and unset extra keys write byte-identical unsalted vLLM wire"
         );
     }
 
@@ -3346,7 +3378,14 @@ mod tests {
             let per_block: Vec<Vec<&str>> = stored
                 .blocks
                 .iter()
-                .map(|block| block_text_keys(block).collect())
+                .map(|block| {
+                    block_keys(block)
+                        .map(|key| match key {
+                            ExtraKey::Text(text) => text.as_str(),
+                            other => panic!("the reference writes text keys alone: {other:?}"),
+                        })
+                        .collect()
+                })
                 .collect();
             if per_block.iter().any(|keys| !keys.is_empty()) {
                 entries.push((

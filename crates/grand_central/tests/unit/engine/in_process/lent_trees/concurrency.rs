@@ -464,6 +464,7 @@ fn concurrent_follow_retire_forget_and_readers_leave_no_deadlock_or_zombie_store
                     let (spec_a, spec_b) = (spec_a.clone(), spec_b.clone());
                     scope.spawn(move || {
                         start.wait();
+                        let mut saw_spec_b_populated = false;
                         for round in 0..24u64 {
                             let next = if round % 2 == 0 {
                                 spec_b.clone()
@@ -473,7 +474,23 @@ fn concurrent_follow_retire_forget_and_readers_leave_no_deadlock_or_zombie_store
                             let prev = trees.follow(next);
                             assert!(prev.generation == 1 || prev.generation == 2);
                             trees.retire();
+                            if round % 2 == 0 && (!saw_spec_b_populated || round == 22) {
+                                while !trees.stores_snap.load().iter().any(|s| s.page == 32)
+                                    || !trees
+                                        .placements_snap
+                                        .load()
+                                        .iter()
+                                        .any(|p| p.ttl_s == 90 || p.ttl_s == 180)
+                                {
+                                    thread::yield_now();
+                                }
+                                saw_spec_b_populated = true;
+                            }
                         }
+                        assert!(
+                            saw_spec_b_populated,
+                            "at least one populated spec_b generation must exist before retiring"
+                        );
                         while trees.stores_snap.load().is_empty()
                             || trees.placements_snap.load().is_empty()
                         {
@@ -579,4 +596,332 @@ fn apply_repair_skips_elapsed_ages_when_either_sweep_or_ttl_is_unbounded() {
             "sweep_s={sweep_s}, ttl_s={ttl_s:?}: ts_none={ts_none}, ts_zero={ts_zero}"
         );
     }
+}
+
+fn padded_doc(generation: u64) -> PolicySpec {
+    let mut doc = base_doc();
+    doc.generation = generation;
+    doc.view.block_size = Some(16);
+    for i in 0..64u32 {
+        doc.index.insert(
+            format!("pad-{i:03}"),
+            tree_spec(10_000 + u64::from(i), 3_600),
+        );
+    }
+    doc
+}
+
+#[derive(Debug, Default)]
+struct RendezvousHost {
+    entered_take_sent: AtomicBool,
+}
+
+impl TreeHost for RendezvousHost {
+    fn hold_to_size(&self, _: &ModelTrees, _: usize, _: Duration) {}
+    fn sweep(&self, _: &ModelPlacements, _: Duration, _: Instant) {}
+    fn tree_let_go(&self, _: &str, _: LentTree) {}
+    fn map_let_go(&self, _: &str) {}
+    fn unnamed_key(&self) -> &str {
+        self.entered_take_sent.store(true, Ordering::Release);
+        "default"
+    }
+    fn says(&self, _: TreeWord<'_>) {}
+}
+
+#[test]
+fn take_sent_rechecks_policy_across_reload_and_never_drops_queued_unnamed_prompt() {
+    let mut doc_distinct = base_doc();
+    doc_distinct.generation = 1;
+    doc_distinct.view.block_size = Some(16);
+    for i in 0..2_048u32 {
+        doc_distinct.index.insert(
+            format!("pad-{i:04}*"),
+            tree_spec(10_000 + u64::from(i), 3_600),
+        );
+    }
+    doc_distinct
+        .index
+        .insert("default".to_owned(), tree_spec(128, 3_600));
+    let mut doc_merged = base_doc();
+    doc_merged.generation = 2;
+    doc_merged.view.block_size = Some(16);
+
+    for round in 0..64u32 {
+        let trees = Arc::new(LentTrees::of_document(
+            RendezvousHost::default(),
+            doc_distinct.clone(),
+            16,
+        ));
+        trees.keep_sent();
+        // Warm only the distinct store (`max_size = 128`); wildcard store does not exist yet.
+        let _ = trees.string_tree("default");
+        trees.host.entered_take_sent.store(false, Ordering::Release);
+        let prompt = format!("queued-unnamed-prompt-{round}");
+        let expected_hash = hash_node_path(&prompt);
+        let start = Arc::new(Barrier::new(2));
+        let done = Arc::new(AtomicBool::new(false));
+
+        let seen: Vec<(String, u64)> = thread::scope(|scope| {
+            let (t_drain, s_drain, d_drain) =
+                (Arc::clone(&trees), Arc::clone(&start), Arc::clone(&done));
+            let drainer = scope.spawn(move || {
+                let mut collected = Vec::new();
+                s_drain.wait();
+                loop {
+                    let finished = d_drain.load(Ordering::Acquire);
+                    t_drain.take_sent(|model, h, _| collected.push((model.to_owned(), h)));
+                    if finished {
+                        break;
+                    }
+                }
+                collected
+            });
+
+            start.wait();
+            for _ in 0..1_000_000u32 {
+                if trees.host.entered_take_sent.load(Ordering::Acquire) {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+            // Brief spin while the drainer scans `doc_distinct`'s `index_for("")` after loading `in_force`.
+            for _ in 0..((round % 16) * 128 + 32) {
+                std::hint::spin_loop();
+            }
+            trees.follow(doc_merged.clone());
+            let tree = trees.string_tree("default");
+            tree.match_and_insert_with(&prompt, |_| Some("http://w0:8000"));
+            done.store(true, Ordering::Release);
+
+            let mut all = drainer.join().expect("drainer thread");
+            trees.take_sent(|model, h, _| all.push((model.to_owned(), h)));
+            all
+        });
+
+        assert!(
+            !seen.iter().any(|(m, _)| m.is_empty()),
+            "round {round}: take_sent mislabeled queued unnamed prompt as empty id: {seen:?}"
+        );
+        assert!(
+            seen.iter()
+                .any(|(m, h)| m == "default" && *h == expected_hash),
+            "round {round}: queued unnamed prompt missing from take_sent output: {seen:?}"
+        );
+    }
+}
+
+#[test]
+fn text_store_and_apply_repair_never_select_replacement_store_after_reload() {
+    let mut p0 = padded_doc(1);
+    p0.index.insert("target".to_owned(), tree_spec(128, 3_600));
+    p0.index.insert("other".to_owned(), tree_spec(256, 3_600));
+
+    let mut p1 = padded_doc(2);
+    p1.index.insert("target".to_owned(), hash_spec(120, 3_600));
+    p1.index.insert("other".to_owned(), tree_spec(256, 3_600));
+
+    let mut p2 = padded_doc(3);
+    p2.index.insert("target".to_owned(), hash_spec(120, 3_600));
+    p2.index.insert("other".to_owned(), tree_spec(128, 3_600));
+
+    let key_k: TreeKey = (16, 128, IndexSpec::default().ttl_seconds(), 3_600);
+
+    for round in 0..400u32 {
+        let trees = Arc::new(LentTrees::of_document(TestHost::default(), p0.clone(), 16));
+        let _ = trees.string_tree("other");
+        let start = Arc::new(Barrier::new(2));
+        let done = Arc::new(AtomicBool::new(false));
+
+        thread::scope(|scope| {
+            let (t_rep, s_rep, d_rep) = (Arc::clone(&trees), Arc::clone(&start), Arc::clone(&done));
+            scope.spawn(move || {
+                s_rep.wait();
+                while !d_rep.load(Ordering::Acquire) {
+                    let _ = t_rep.apply_repair(
+                        "target",
+                        [("repair-prompt", [("http://w0:8000", None)])],
+                        |_| true,
+                    );
+                }
+            });
+
+            start.wait();
+            trees.follow(p1.clone());
+            trees.retire();
+            trees.follow(p2.clone());
+            let _ = trees.string_tree("other");
+            done.store(true, Ordering::Release);
+        });
+
+        let snap = trees.stores_snap.load();
+        let replacement = snap
+            .iter()
+            .find(|s| s.key() == key_k)
+            .expect("replacement store K created for other under p2");
+        assert!(
+            replacement.trees.string_tree("target").is_none(),
+            "round {round}: apply_repair wrote target into replacement store K that never served target"
+        );
+    }
+}
+
+#[test]
+fn keyed_lookups_never_select_replacement_store_across_reload() {
+    let mut p0 = padded_doc(1);
+    p0.index.insert("target".to_owned(), tree_spec(128, 3_600));
+    p0.index.insert("target-h".to_owned(), hash_spec(60, 3_600));
+    p0.index.insert("other".to_owned(), tree_spec(256, 3_600));
+    p0.index.insert("other-h".to_owned(), hash_spec(120, 3_600));
+
+    let mut p1 = padded_doc(2);
+    p1.index.insert("target".to_owned(), tree_spec(512, 3_600));
+    p1.index
+        .insert("target-h".to_owned(), hash_spec(240, 3_600));
+    p1.index.insert("other".to_owned(), tree_spec(256, 3_600));
+    p1.index.insert("other-h".to_owned(), hash_spec(120, 3_600));
+
+    let mut p2 = padded_doc(3);
+    p2.index.insert("target".to_owned(), tree_spec(512, 3_600));
+    p2.index
+        .insert("target-h".to_owned(), hash_spec(240, 3_600));
+    p2.index.insert("other".to_owned(), tree_spec(128, 3_600));
+    p2.index.insert("other-h".to_owned(), hash_spec(60, 3_600));
+
+    let tree_k: TreeKey = (16, 128, IndexSpec::default().ttl_seconds(), 3_600);
+    let place_k: PlacementKey = (60, 3_600);
+
+    for round in 0..400u32 {
+        let trees = Arc::new(LentTrees::of_document(TestHost::default(), p0.clone(), 16));
+        let _ = trees.token_tree("other");
+        let _ = trees.placement_map("other-h");
+        let start = Arc::new(Barrier::new(4));
+        let done = Arc::new(AtomicBool::new(false));
+
+        thread::scope(|scope| {
+            for mode in 0..3u8 {
+                let (t_rd, s_rd, d_rd) =
+                    (Arc::clone(&trees), Arc::clone(&start), Arc::clone(&done));
+                scope.spawn(move || {
+                    s_rd.wait();
+                    while !d_rd.load(Ordering::Acquire) {
+                        match mode {
+                            0 => {
+                                let _ = t_rd.token_tree("target");
+                            }
+                            1 => {
+                                let _ = t_rd.string_tree("target");
+                            }
+                            _ => {
+                                let _ = t_rd.placement_map("target-h");
+                            }
+                        }
+                    }
+                });
+            }
+
+            start.wait();
+            trees.follow(p1.clone());
+            trees.retire();
+            trees.follow(p2.clone());
+            let _ = trees.token_tree("other");
+            let _ = trees.placement_map("other-h");
+            done.store(true, Ordering::Release);
+        });
+
+        let tree_snap = trees.stores_snap.load();
+        let rep_tree = tree_snap
+            .iter()
+            .find(|s| s.key() == tree_k)
+            .expect("replacement tree store K created for other under p2");
+        assert!(
+            rep_tree.trees.token_tree("target").is_none(),
+            "round {round}: token_tree selected replacement store K that never served target"
+        );
+        assert!(
+            rep_tree.trees.string_tree("target").is_none(),
+            "round {round}: string_tree selected replacement store K that never served target"
+        );
+        let place_snap = trees.placements_snap.load();
+        let rep_place = place_snap
+            .iter()
+            .find(|p| p.key() == place_k)
+            .expect("replacement placement store K created for other-h under p2");
+        assert!(
+            rep_place.maps.get("target-h").is_none(),
+            "round {round}: placement_map selected replacement store K that never served target-h"
+        );
+    }
+}
+
+#[test]
+fn warm_hit_rejects_replacement_store_when_in_force_changes() {
+    let mut p0 = base_doc();
+    p0.generation = 1;
+    p0.index.insert("target".to_owned(), tree_spec(128, 3_600));
+    p0.index.insert("target-h".to_owned(), hash_spec(60, 3_600));
+
+    let mut p1 = base_doc();
+    p1.generation = 2;
+    p1.index.insert("target".to_owned(), hash_spec(120, 3_600));
+    p1.index
+        .insert("target-h".to_owned(), hash_spec(240, 3_600));
+
+    let mut p2 = p1.clone();
+    p2.generation = 3;
+    p2.index.insert("other".to_owned(), tree_spec(128, 3_600));
+    p2.index.insert("other-h".to_owned(), hash_spec(60, 3_600));
+
+    let trees = LentTrees::of_document(TestHost::default(), p0, 16);
+    let _ = trees.token_tree("target");
+    let _ = trees.placement_map("target-h");
+    let stale = trees.in_force.load();
+    let stale_tree_key = stale.tree_key_if_tree("target").expect("tree under p0");
+    let stale_place_key = stale.placement_key("target-h");
+
+    // While `in_force` is unchanged, warm_hit succeeds for both tree and placement snapshots.
+    assert!(trees
+        .warm_hit(
+            &stale,
+            &trees.stores_snap,
+            stale_tree_key,
+            TreeStoreView::key,
+            Arc::clone
+        )
+        .is_some());
+    assert!(trees
+        .warm_hit(
+            &stale,
+            &trees.placements_snap,
+            stale_place_key,
+            PlacementStoreView::key,
+            Arc::clone
+        )
+        .is_some());
+
+    // Retire K under p1, then recreate replacement K for another model under p2.
+    trees.follow(p1);
+    trees.retire();
+    trees.follow(p2);
+    let _ = trees.token_tree("other");
+    let _ = trees.placement_map("other-h");
+
+    // Holding stale p0 must reject the replacement stores in both snapshots.
+    assert!(trees
+        .warm_hit(
+            &stale,
+            &trees.stores_snap,
+            stale_tree_key,
+            TreeStoreView::key,
+            Arc::clone
+        )
+        .is_none());
+    assert!(trees
+        .warm_hit(
+            &stale,
+            &trees.placements_snap,
+            stale_place_key,
+            PlacementStoreView::key,
+            Arc::clone
+        )
+        .is_none());
 }

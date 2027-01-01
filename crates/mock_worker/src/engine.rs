@@ -627,6 +627,53 @@ pub struct NewRequest {
     pub events: mpsc::UnboundedSender<GenEvent>,
 }
 
+/// One multimodal item: its identifier and the placeholder tokens it covers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockMedia {
+    pub identifier: String,
+    pub offset: usize,
+    pub length: usize,
+}
+
+/// One LoRA adapter: its name and, when it fits in `i64`, its numeric id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdapterNamespace {
+    pub id: Option<i64>,
+    pub name: String,
+}
+
+/// What besides the cache salt keeps a request's blocks apart from others of the same tokens.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RequestNamespace {
+    /// The adapter's id and name. An empty name counts as no adapter.
+    pub lora: Option<AdapterNamespace>,
+    /// In offset order, as vLLM sends them.
+    pub media: Vec<BlockMedia>,
+}
+
+impl RequestNamespace {
+    fn lora(&self) -> Option<(Option<i64>, &str)> {
+        let lora = self.lora.as_ref()?;
+        (!lora.name.is_empty()).then_some((lora.id, lora.name.as_str()))
+    }
+
+    /// The items that overlap the block at `start`, each with its offset from `start`.
+    fn media_in(&self, start: usize, block_size: usize) -> impl Iterator<Item = (&str, i64)> {
+        let end = start.saturating_add(block_size);
+        self.media
+            .iter()
+            .filter(move |media| {
+                media.length > 0
+                    && media.offset < end
+                    && media.offset.saturating_add(media.length) > start
+            })
+            .map(move |media| {
+                let offset = media.offset as i64 - start as i64;
+                (media.identifier.as_str(), offset)
+            })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SchedKind {
     Queued,
@@ -956,7 +1003,7 @@ pub struct RequestFault {
 }
 
 /// The fault as an engine arms it, `None` for one that would do nothing.
-fn check_fault(mut f: RequestFault) -> Result<Option<RequestFault>, String> {
+pub(crate) fn check_fault(mut f: RequestFault) -> Result<Option<RequestFault>, String> {
     check_status(f.status)?;
     f.after_tokens = f.after_tokens.or_else(|| f.finish_error.then_some(0));
     match (f.finish_error, f.status, f.after_tokens, &f.error, f.scope) {
@@ -973,7 +1020,7 @@ fn invalid(why: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, why.into())
 }
 
-fn check_status(status: u16) -> Result<(), String> {
+pub(crate) fn check_status(status: u16) -> Result<(), String> {
     let why = format!("status must be 0 or an error status (400-599), got {status}");
     matches!(status, 0 | 400..=599).then_some(()).ok_or(why)
 }
@@ -1053,7 +1100,12 @@ pub(crate) enum Place {
 }
 
 enum EngineMsg {
-    Request(NewRequest, Option<Vec<u32>>, Option<String>),
+    Request(
+        NewRequest,
+        Option<Vec<u32>>,
+        Option<String>,
+        Option<Arc<RequestNamespace>>,
+    ),
     Abort(String),
     ReapClosed,
     Reset,
@@ -1418,6 +1470,18 @@ impl Engine {
         self.submit_keyed_salted(req, None, cache_salt);
     }
 
+    pub fn submit_partitioned(
+        &self,
+        req: NewRequest,
+        cache_salt: Option<String>,
+        namespace: Option<Arc<RequestNamespace>>,
+    ) {
+        let cache_salt = normalize_salt(cache_salt);
+        let _ = self
+            .tx
+            .send(EngineMsg::Request(req, None, cache_salt, namespace));
+    }
+
     pub(crate) fn submit_keyed(&self, req: NewRequest, key_token_ids: Option<Vec<u32>>) {
         self.submit_keyed_salted(req, key_token_ids, None);
     }
@@ -1432,6 +1496,7 @@ impl Engine {
             req,
             key_token_ids,
             normalize_salt(cache_salt),
+            None,
         ));
     }
 
@@ -1846,8 +1911,18 @@ impl Engine {
     }
 
     pub fn cached_tokens_for(&self, token_ids: &[u32]) -> CacheTruth {
+        self.cached_tokens_in(token_ids, None, None)
+    }
+
+    pub fn cached_tokens_in(
+        &self,
+        token_ids: &[u32],
+        cache_salt: Option<&str>,
+        namespace: Option<&RequestNamespace>,
+    ) -> CacheTruth {
         let bs = self.shared.block_size.max(1);
-        let keys = prompt_blocks(token_ids, bs as usize).0;
+        let seed = namespace_seed(cache_salt, namespace);
+        let keys = namespaced_blocks(token_ids, bs as usize, seed, namespace).0;
         let prompt_len = token_ids.len() as u32;
         let (local, aligned) = self.shared.match_prefix_aligned(&keys, Some(prompt_len));
         let (matched, restored) = if aligned {
@@ -2345,6 +2420,7 @@ fn arrival_oracle_tokens(
     ids: &[u32],
     keys: &[u64],
     seed: u64,
+    namespace: Option<&RequestNamespace>,
     prompt_len: u32,
 ) -> u32 {
     if !params.prefix_cache {
@@ -2375,7 +2451,7 @@ fn arrival_oracle_tokens(
         let engine_keys = if engine.block_size == params.block_size {
             keys
         } else {
-            owned = prompt_blocks_with_seed(ids, engine.block_size as usize, seed).0;
+            owned = namespaced_blocks(ids, engine.block_size as usize, seed, namespace).0;
             &owned
         };
         let (local, aligned) = engine.match_prefix_aligned(engine_keys, None);
@@ -2401,7 +2477,7 @@ fn arrival_oracle_tokens(
         let class_keys = if bs == params.block_size {
             keys
         } else {
-            owned = prompt_blocks_with_seed(ids, bs as usize, seed).0;
+            owned = namespaced_blocks(ids, bs as usize, seed, namespace).0;
             &owned
         };
         let total = max_local + l3_match_prefix(class_keys, max_local, l3_on);
@@ -2424,21 +2500,22 @@ fn handle_msg(
     msg: EngineMsg,
 ) {
     match msg {
-        EngineMsg::Request(req, key_ids, cache_salt) => {
+        EngineMsg::Request(req, key_ids, cache_salt, namespace) => {
             if req.events.is_closed() {
                 return;
             }
             let cache_salt = normalize_salt(cache_salt);
-            let seed = salt_seed(cache_salt.as_deref());
+            let seed = namespace_seed(cache_salt.as_deref(), namespace.as_deref());
             let ids = key_ids.as_deref().unwrap_or(&req.prompt_token_ids);
             let (keys, rolling_hash) =
-                prompt_blocks_with_seed(ids, params.block_size as usize, seed);
+                namespaced_blocks(ids, params.block_size as usize, seed, namespace.as_deref());
             let oracle_tokens = arrival_oracle_tokens(
                 shared,
                 params,
                 ids,
                 &keys,
                 seed,
+                namespace.as_deref(),
                 req.prompt_token_ids.len() as u32,
             );
             if state.is_idle() {
@@ -2447,7 +2524,7 @@ fn handle_msg(
             state.enqueue_with_oracle(
                 req,
                 key_ids,
-                cache_salt,
+                (cache_salt, namespace),
                 (keys, rolling_hash),
                 params,
                 oracle_tokens,
@@ -2556,6 +2633,7 @@ struct RunningReq {
     seq_prompt: Vec<u32>,
     seq_key: Option<Vec<u32>>,
     cache_salt: Option<String>,
+    namespace: Option<Arc<RequestNamespace>>,
     seq_keys: Vec<u64>,
     prompt_tokens: u32,
     cached_tokens: u32,
@@ -2606,6 +2684,7 @@ struct WaitingReq {
     req: NewRequest,
     key_ids: Option<Vec<u32>>,
     cache_salt: Option<String>,
+    namespace: Option<Arc<RequestNamespace>>,
     keys: Vec<u64>,
     rolling_hash: u64,
     prompt_tokens: u32,
@@ -3119,7 +3198,8 @@ impl SchedulerState {
     #[cfg(test)]
     fn enqueue_hashed(&mut self, req: NewRequest, p: &EngineParams, oracle_tokens: u32) {
         let (keys, rolling_hash) = prompt_blocks(&req.prompt_token_ids, p.block_size as usize);
-        self.enqueue_with_oracle(req, None, None, (keys, rolling_hash), p, oracle_tokens);
+        let partition = (None, None);
+        self.enqueue_with_oracle(req, None, partition, (keys, rolling_hash), p, oracle_tokens);
     }
 
     #[cfg(test)]
@@ -3134,7 +3214,7 @@ impl SchedulerState {
         let seed = salt_seed(cache_salt.as_deref());
         let ids = key_ids.as_deref().unwrap_or(&req.prompt_token_ids);
         let blocks = prompt_blocks_with_seed(ids, p.block_size as usize, seed);
-        self.enqueue_with_oracle(req, key_ids, cache_salt, blocks, p, 0);
+        self.enqueue_with_oracle(req, key_ids, (cache_salt, None), blocks, p, 0);
     }
 
     fn match_reusable(&self, keys: &[u64], prompt_len: u32, p: &EngineParams) -> (usize, usize) {
@@ -3180,7 +3260,7 @@ impl SchedulerState {
         &mut self,
         req: NewRequest,
         key_ids: Option<Vec<u32>>,
-        cache_salt: Option<String>,
+        (cache_salt, namespace): (Option<String>, Option<Arc<RequestNamespace>>),
         blocks: (Vec<u64>, u64),
         p: &EngineParams,
         oracle_tokens: u32,
@@ -3199,6 +3279,7 @@ impl SchedulerState {
             req,
             key_ids,
             cache_salt,
+            namespace,
             keys,
             rolling_hash,
             prompt_tokens,
@@ -3467,10 +3548,10 @@ impl SchedulerState {
                             0.0
                         };
                         self.cache_hit_ewma = ewma(self.cache_hit_ewma, sample, 0.2);
-                        let seed = match p.output_seed {
-                            OutputSeed::RequestId => fnv_hash_str(&request_id),
-                            OutputSeed::Prompt if w.cache_salt.is_none() => w.rolling_hash,
-                            OutputSeed::Prompt => {
+                        let seed = match (p.output_seed, &w.cache_salt, &w.namespace) {
+                            (OutputSeed::RequestId, ..) => fnv_hash_str(&request_id),
+                            (OutputSeed::Prompt, None, None) => w.rolling_hash,
+                            (OutputSeed::Prompt, ..) => {
                                 let ids = w.key_ids.as_deref().unwrap_or(&prompt_token_ids);
                                 prompt_blocks(ids, 0).1
                             }
@@ -3498,6 +3579,7 @@ impl SchedulerState {
                 seq_prompt: prompt_token_ids,
                 seq_key: w.key_ids,
                 cache_salt: w.cache_salt,
+                namespace: w.namespace,
                 prompt_tokens: w.prompt_tokens,
                 cached_tokens: reported_cached,
                 computed: cached,
@@ -3757,11 +3839,12 @@ impl SchedulerState {
             ids.extend_from_slice(output);
             ids
         });
-        let seed = salt_seed(r.cache_salt.as_deref());
-        let (keys, rolling_hash) = prompt_blocks_with_seed(
+        let namespace = r.namespace.as_deref();
+        let (keys, rolling_hash) = namespaced_blocks(
             seq_key.as_deref().unwrap_or(&seq),
             p.block_size.max(1) as usize,
-            seed,
+            namespace_seed(r.cache_salt.as_deref(), namespace),
+            namespace,
         );
         self.waiting.push_front(WaitingReq {
             req: NewRequest {
@@ -3773,6 +3856,7 @@ impl SchedulerState {
             },
             key_ids: seq_key,
             cache_salt: r.cache_salt,
+            namespace: r.namespace,
             keys,
             rolling_hash,
             prompt_tokens: r.prompt_tokens,
@@ -3832,13 +3916,16 @@ impl SchedulerState {
             .collect();
         debug_assert_eq!(token_ids.len(), bs);
         let parent = idx.checked_sub(1).map(|pos| r.held[pos] as i64);
+        let namespace = r.namespace.as_deref();
+        let lora = namespace.and_then(RequestNamespace::lora);
+        let salt = r.cache_salt.as_deref().filter(|_| idx == 0);
         let block = common::KvBlock {
             block_hash: key as i64,
             token_ids,
             block_size: p.block_size as i32,
-            lora_id: None,
+            lora_id: lora.and_then(|(id, _)| id),
             cache_level: None,
-            extra_keys: block_extra_keys(idx, r.cache_salt.as_deref()),
+            extra_keys: extra_keys(namespace, salt, idx * bs, bs),
         };
         for (group_idx, group) in p.kv_cache_groups.iter().take(8).enumerate() {
             if mamba_groups & (1u8 << group_idx) == 0 {
@@ -3856,6 +3943,7 @@ impl SchedulerState {
                         group_idx: Some(group_idx as u32),
                         kv_cache_spec_kind: Some(group.kind.clone()),
                         kv_cache_spec_sliding_window: None,
+                        lora_name: lora.map(|(_, name)| name.to_string()),
                         cache_salt: r.cache_salt.clone(),
                         ..Default::default()
                     },
@@ -3960,6 +4048,10 @@ impl SchedulerState {
             .unwrap_or_else(|| next_token(r, p.output_table.as_deref()));
         r.generated += 1;
         r.output_ids.push(token_id);
+        if r.pending.is_empty() {
+            let start = r.held.len() * bs;
+            r.rolling_hash = fold_media(r.rolling_hash, r.namespace.as_deref(), start, bs);
+        }
         r.rolling_hash = fnv_step(r.rolling_hash, token_id);
         r.pending.reserve(bs.saturating_sub(r.pending.len()));
         r.pending.push(token_id);
@@ -4050,6 +4142,8 @@ impl SchedulerState {
         let block_size = p.block_size.max(1) as usize;
         let request = &running[idx];
         let cache_salt = request.cache_salt.clone();
+        let namespace = request.namespace.as_deref();
+        let lora = namespace.and_then(RequestNamespace::lora);
         let held = &request.held;
         let prompt_tokens = request.prompt_tokens as usize;
         let resend_boundary = (prompt_tokens.max(1) - 1) / block_size;
@@ -4057,18 +4151,22 @@ impl SchedulerState {
         let unrecorded = unrecorded_mask(&p.kv_cache_groups);
         let blocks: Vec<CompletedBlock> = completed
             .into_iter()
-            .map(|c| CompletedBlock {
-                index: c.index,
-                key: c.key,
-                fresh: c.fresh,
-                block: common::KvBlock {
-                    block_hash: c.key as i64,
-                    token_ids: c.tokens,
-                    block_size: p.block_size as i32,
-                    lora_id: None,
-                    cache_level: None,
-                    extra_keys: block_extra_keys(c.index, cache_salt.as_deref()),
-                },
+            .map(|c| {
+                let salt = cache_salt.as_deref().filter(|_| c.index == 0);
+                let extra_keys = extra_keys(namespace, salt, c.index * block_size, block_size);
+                CompletedBlock {
+                    index: c.index,
+                    key: c.key,
+                    fresh: c.fresh,
+                    block: common::KvBlock {
+                        block_hash: c.key as i64,
+                        token_ids: c.tokens,
+                        block_size: p.block_size as i32,
+                        lora_id: lora.and_then(|(id, _)| id),
+                        cache_level: None,
+                        extra_keys,
+                    },
+                }
             })
             .collect();
         let prompt_end = blocks.partition_point(|b| b.index < prompt_full_blocks);
@@ -4091,6 +4189,7 @@ impl SchedulerState {
                         kv_cache_spec_kind: Some(group.kind.clone()),
                         kv_cache_spec_sliding_window: (group.sliding_window > 0)
                             .then_some(group.sliding_window),
+                        lora_name: lora.map(|(_, name)| name.to_string()),
                         cache_salt: cache_salt.clone(),
                         ..Default::default()
                     },
@@ -4233,6 +4332,8 @@ impl LoadSnapshot {
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 const CACHE_SALT_DOMAIN: &[u8] = b"mock_worker.cache_salt.v1\0";
+const LORA_DOMAIN: &[u8] = b"mock_worker.lora.v1\0";
+const MEDIA_DOMAIN: &[u8] = b"mock_worker.media.v1\0";
 
 fn normalize_salt(salt: Option<String>) -> Option<String> {
     salt.filter(|s| !s.is_empty())
@@ -4242,17 +4343,68 @@ fn salt_seed(salt: Option<&str>) -> u64 {
     let Some(salt) = salt.filter(|s| !s.is_empty()) else {
         return FNV_OFFSET;
     };
-    let len = (salt.len() as u64).to_le_bytes();
-    let mut h = FNV_OFFSET;
-    for &b in CACHE_SALT_DOMAIN
+    fold_text(FNV_OFFSET, CACHE_SALT_DOMAIN, salt)
+}
+
+fn namespace_seed(cache_salt: Option<&str>, namespace: Option<&RequestNamespace>) -> u64 {
+    let seed = salt_seed(cache_salt);
+    let lora = namespace.and_then(RequestNamespace::lora);
+    lora.map_or(seed, |(_, name)| fold_text(seed, LORA_DOMAIN, name))
+}
+
+fn fold_media(
+    h: u64,
+    namespace: Option<&RequestNamespace>,
+    start: usize,
+    block_size: usize,
+) -> u64 {
+    namespace
+        .into_iter()
+        .flat_map(|namespace| namespace.media_in(start, block_size))
+        .fold(h, |h, (identifier, offset)| {
+            fold_bytes(
+                fold_text(h, MEDIA_DOMAIN, identifier),
+                &offset.to_le_bytes(),
+            )
+        })
+}
+
+fn fold_text(h: u64, domain: &[u8], text: &str) -> u64 {
+    let len = (text.len() as u64).to_le_bytes();
+    [domain, &len, text.as_bytes()]
+        .into_iter()
+        .fold(h, fold_bytes)
+}
+
+fn fold_bytes(h: u64, bytes: &[u8]) -> u64 {
+    bytes
         .iter()
-        .chain(len.iter())
-        .chain(salt.as_bytes())
-    {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(FNV_PRIME);
-    }
-    h
+        .fold(h, |h, &b| (h ^ u64::from(b)).wrapping_mul(FNV_PRIME))
+}
+
+/// A block's keys in the order vLLM hashes them: adapter, media, then the salt.
+fn extra_keys(
+    namespace: Option<&RequestNamespace>,
+    salt: Option<&str>,
+    start: usize,
+    block_size: usize,
+) -> Vec<common::KvBlockExtraKey> {
+    use common::kv_block_extra_key::Key;
+    let text = |text: &str| Key::Text(text.to_string());
+    let lora = namespace.and_then(RequestNamespace::lora);
+    let media = namespace
+        .into_iter()
+        .flat_map(|namespace| namespace.media_in(start, block_size))
+        .map(|(identifier, offset)| {
+            let identifier = identifier.to_string();
+            Key::Multimodal(common::KvMultimodalKey { identifier, offset })
+        });
+    lora.map(|(_, name)| text(name))
+        .into_iter()
+        .chain(media)
+        .chain(salt.map(text))
+        .map(|key| common::KvBlockExtraKey { key: Some(key) })
+        .collect()
 }
 
 fn fnv_step(mut h: u64, token: u32) -> u64 {
@@ -4297,20 +4449,6 @@ impl Hasher for KeyHasher {
         // takes its bucket from the low bits: fold the mixed high half down.
         self.0 = key ^ (key >> 32);
     }
-}
-
-fn block_extra_keys(index: usize, cache_salt: Option<&str>) -> Vec<common::KvBlockExtraKey> {
-    if index != 0 {
-        return Vec::new();
-    }
-    cache_salt
-        .filter(|s| !s.is_empty())
-        .map(|salt| {
-            vec![common::KvBlockExtraKey {
-                key: Some(common::kv_block_extra_key::Key::Text(salt.to_string())),
-            }]
-        })
-        .unwrap_or_default()
 }
 
 fn unrecorded_mask(groups: &[KvCacheGroup]) -> u8 {
@@ -4456,19 +4594,32 @@ fn prompt_blocks(ids: &[u32], block_size: usize) -> (Vec<u64>, u64) {
 }
 
 fn prompt_blocks_with_seed(ids: &[u32], block_size: usize, seed: u64) -> (Vec<u64>, u64) {
+    namespaced_blocks(ids, block_size, seed, None)
+}
+
+/// The key of each full block, and the hash after the partial one that output tokens continue.
+fn namespaced_blocks(
+    ids: &[u32],
+    block_size: usize,
+    seed: u64,
+    namespace: Option<&RequestNamespace>,
+) -> (Vec<u64>, u64) {
     let hash = |h: u64, tokens: &[u32]| tokens.iter().fold(h, |h, &t| fnv_step(h, t));
     if block_size == 0 {
         return (Vec::new(), hash(seed, ids));
     }
-    let blocks = ids.chunks_exact(block_size);
-    let tail = blocks.remainder();
     let mut keys = Vec::with_capacity(ids.len() / block_size);
     let mut h = seed;
-    for block in blocks {
-        h = hash(h, block);
-        keys.push(h);
+    for (index, block) in ids.chunks(block_size).enumerate() {
+        h = hash(
+            fold_media(h, namespace, index * block_size, block_size),
+            block,
+        );
+        if block.len() == block_size {
+            keys.push(h);
+        }
     }
-    (keys, hash(h, tail))
+    (keys, h)
 }
 
 const OUTPUT_ID_FIRST: u32 = 100;
@@ -4807,7 +4958,7 @@ mod tests {
                 &mut state,
                 &engines[0].shared,
                 &params,
-                EngineMsg::Request(request, None, None),
+                EngineMsg::Request(request, None, None, None),
             );
             assert_eq!(state.in_flight(), 1, "the arrival is queued");
             cloned.push(FLEET_HANDLES_CLONED.get());
@@ -5930,7 +6081,7 @@ mod tests {
             &mut st,
             &engine.shared,
             &p,
-            EngineMsg::Request(closed, None, None),
+            EngineMsg::Request(closed, None, None, None),
         );
         assert!(st.in_flight() == 0 && st.waiting.is_empty() && st.held_ids.is_empty());
         assert!(st.abort("y", &p).is_empty());
@@ -7847,8 +7998,9 @@ mod tests {
             }
             let receiver = &l3_engines[count - 1].shared;
             L3_PREFIX_SCANS.set(0);
-            let oracle =
-                arrival_oracle_tokens(receiver, &l3_params, &l3_ids, &l3_keys, FNV_OFFSET, 32);
+            let oracle = arrival_oracle_tokens(
+                receiver, &l3_params, &l3_ids, &l3_keys, FNV_OFFSET, None, 32,
+            );
             assert_eq!(
                 oracle, 16,
                 "warm peer's 2 local blocks extend with L3 blocks 2..4 to 16 oracle tokens"
@@ -11765,6 +11917,7 @@ mod tests {
             seq_prompt: prompt,
             seq_key: None,
             cache_salt: None,
+            namespace: None,
             prompt_tokens: 12,
             cached_tokens: 0,
             computed: 12,
@@ -18499,5 +18652,125 @@ mod tests {
             engine.admit().await;
         }
         assert_eq!(t_admit.elapsed(), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn request_namespace_media_in_ignores_zero_length_and_respects_bounds() {
+        let item = |id: &str, offset: usize, length: usize| BlockMedia {
+            identifier: id.to_string(),
+            offset,
+            length,
+        };
+        let ns = RequestNamespace {
+            lora: None,
+            media: vec![
+                item("zero0", 0, 0),
+                item("zero2", 2, 0),
+                item("zero4", 4, 0),
+                item("zero6", 6, 0),
+                item("in0", 1, 2),
+                item("end4", 1, 3),
+                item("cross", 2, 3),
+                item("at4", 4, 2),
+                item("at8", 8, 1),
+            ],
+        };
+        let b0: Vec<_> = ns.media_in(0, 4).collect();
+        let b1: Vec<_> = ns.media_in(4, 4).collect();
+        assert_eq!(b0, vec![("in0", 1), ("end4", 1), ("cross", 2)]);
+        assert_eq!(b1, vec![("cross", -2), ("at4", 0)]);
+
+        let zero_only = RequestNamespace {
+            lora: None,
+            media: vec![item("z0", 0, 0), item("z2", 2, 0), item("z6", 6, 0)],
+        };
+        let prompt: Vec<u32> = (1..=10).collect();
+        assert_eq!(
+            namespaced_blocks(&prompt, 4, FNV_OFFSET, Some(&zero_only)),
+            prompt_blocks(&prompt, 4)
+        );
+        assert!(extra_keys(Some(&zero_only), None, 0, 4).is_empty());
+        assert!(extra_keys(Some(&zero_only), None, 4, 4).is_empty());
+    }
+
+    #[test]
+    fn request_namespace_lora_preserves_name_without_id_and_skips_empty_name() {
+        let mk = |id: Option<i64>, name: &str| RequestNamespace {
+            lora: Some(AdapterNamespace {
+                id,
+                name: name.to_string(),
+            }),
+            media: Vec::new(),
+        };
+        assert_eq!(RequestNamespace::default().lora(), None);
+        assert_eq!(mk(Some(9), "").lora(), None);
+        assert_eq!(mk(Some(7), "a").lora(), Some((Some(7), "a")));
+        assert_eq!(mk(None, "a").lora(), Some((None, "a")));
+
+        let p = EngineParams {
+            block_size: 4,
+            kv_cache_groups: vec![KvCacheGroup::full_attention(), test_group("mamba", 0)],
+            ..Default::default()
+        };
+        for want_id in [Some(7), None] {
+            let ns = Arc::new(mk(want_id, "a"));
+            let prompt = vec![1, 2, 3, 4];
+            let seed = namespace_seed(None, Some(&ns));
+            let (keys, _) = namespaced_blocks(&prompt, 4, seed, Some(&ns));
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let mut st = SchedulerState::new();
+            assert!(st.pool.register(keys[0]));
+            st.running.push(RunningReq {
+                request_id: "lora".to_string(),
+                events: tx,
+                seq_keys: keys.clone(),
+                seq_prompt: prompt.clone(),
+                seq_key: None,
+                cache_salt: None,
+                namespace: Some(ns),
+                prompt_tokens: 2,
+                cached_tokens: 0,
+                computed: 2,
+                max_new: 2,
+                generated: 2,
+                resumed_output: 0,
+                output_ids: vec![3, 4],
+                held: keys.clone(),
+                partial: false,
+                pending: Vec::new(),
+                rolling_hash: 0,
+                token_seed: 0,
+                choice: 0,
+                scheduling: Vec::new(),
+            });
+            let (mut kv, mut spans, mut inserted) = (Vec::new(), Vec::new(), Vec::new());
+            let completed = vec![Completed {
+                index: 0,
+                key: keys[0],
+                tokens: prompt,
+                fresh: true,
+            }];
+            st.push_stored(&mut kv, &mut spans, &mut inserted, 0, completed, &p);
+            let r = st.running.pop().expect("running req");
+            st.cache_mamba_on_free(&r, &mut kv, &mut inserted, &p);
+            let stored: Vec<_> = kv
+                .iter()
+                .filter_map(|e| match &e.data {
+                    Some(common::kv_cache_event::Data::Stored(s)) => Some(s),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(stored.len(), 2);
+            for s in stored {
+                assert_eq!(s.lora_name.as_deref(), Some("a"));
+                assert_eq!(s.blocks[0].lora_id, want_id);
+                assert_eq!(
+                    s.blocks[0].extra_keys,
+                    vec![common::KvBlockExtraKey {
+                        key: Some(common::kv_block_extra_key::Key::Text("a".to_string())),
+                    }]
+                );
+            }
+        }
     }
 }

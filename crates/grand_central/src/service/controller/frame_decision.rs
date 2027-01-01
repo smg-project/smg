@@ -47,7 +47,7 @@ use crate::{
         snapshot::{GatewayVetoes, StandingVeto},
         MemoryStore, StoreSnapshot,
     },
-    worker_host::{reach::ListReach, Members, Objects, OpenAdmission, RowLent},
+    worker_host::{reach::ListReach, LeavingRead, Members, Objects, OpenAdmission, RowLent},
 };
 
 #[derive(Debug, Default)]
@@ -361,6 +361,7 @@ fn decide_at(
     let over_none = || FrameRequest::new(frame, &read, left, WorkerLists::None);
     let (leaving, generation, list_rev) =
         leaving_then_generation((store, world), objects, model, spec.engine().keeps_loads());
+    let leaving = leaving.as_ref();
     #[cfg(test)]
     tests::after_pinned_generation();
     let (decision, said) = match generation.as_ref() {
@@ -657,24 +658,24 @@ fn ready_generation_of(objects: &Objects<Members>, model: &str) -> Option<Arc<Me
 /// whose leave the count no longer shows. [`named_front`]'s earlier read decides nothing.
 #[inline(always)]
 fn leaving_then_generation<'a>(
-    (store, world): Leaving<'a>,
+    (store, world): (&'a MemoryStore, &'a StoreSnapshot),
     objects: &Objects<Members>,
     model: &str,
     keeps_loads: bool,
 ) -> (Option<Leaving<'a>>, Option<Arc<Members>>, Option<u64>) {
     if !keeps_loads {
-        let mut leaving = objects.leaving().then_some((store, world));
+        let mut leaving = objects.leaving_snapshot().map(|s| (store, world, s));
         let Some(generation) = generation_of(objects, model) else {
             return (leaving, None, None);
         };
         let generation = objects.ready_generation(generation, || {
-            leaving = objects.leaving().then_some((store, world));
+            leaving = objects.leaving_snapshot().map(|s| (store, world, s));
             generation_of(objects, model)
         });
         return (leaving, generation, None);
     }
     let load = || {
-        let leaving = objects.leaving().then_some((store, world));
+        let leaving = objects.leaving_snapshot().map(|s| (store, world, s));
         let rev1 = objects.list_revision();
         let generation = generation_of(objects, model);
         fence(Ordering::SeqCst);
@@ -703,24 +704,33 @@ fn count_undialed(places: &GatewayPlaces, own: &Part) {
     }
 }
 
-type Leaving<'a> = (&'a MemoryStore, &'a StoreSnapshot);
+type Leaving<'a> = (&'a MemoryStore, &'a StoreSnapshot, LeavingRead);
 
 #[inline(always)]
 fn taken_of<'a>(
     places: &'a mut GatewayPlaces,
     joins: &mut Joins,
-    leaving: Option<Leaving<'_>>,
+    leaving: Option<&'a Leaving<'_>>,
     (reach, records): (&'a ListReach, &PoolRecords),
     asking: Asking,
     (vetoes, of, now): (GatewayVetoes<'_>, &Arc<Members>, Instant),
 ) -> Taken<'a> {
     debug_assert_eq!(reach.worker_count(), records.len(), "one list");
     let ids = records.by_id();
-    match leaving {
+    let full = vetoes.is_none() && reach.whole(asking.wires) && asking.subset != Some(0);
+    match leaving.and_then(|&(store, world, ref snap)| {
+        let snap = snap.as_deref()?;
+        let past = snap.trust_epoch() && world.members_epoch > snap.0;
+        let dep = snap.places(of, records.fixed().first()?.role)?;
+        let gone = past || store.with_snapshot(|w| w.members_epoch) > snap.0;
+        gone.then_some((store, world, past, dep))
+    }) {
         None => places.taken_under(joins, reach, asking, vetoes, Listed { of, ids }, now),
-        Some(leaving) => {
+        Some((_, _, true, Ok(s))) if full => places.taken_whole(s),
+        Some((store, world, past, dep)) => {
             let vetoes = vetoes.standing_among(ids, now);
-            taken_of_members(places, leaving, (reach, records), asking, vetoes)
+            let m = (store, world, !past);
+            taken_of_members(places, m, (reach, records), (asking, dep), vetoes)
         }
     }
 }
@@ -731,9 +741,9 @@ fn taken_of<'a>(
 #[inline(never)]
 fn taken_of_members<'a>(
     places: &'a mut GatewayPlaces,
-    (store, world): Leaving<'_>,
+    (store, world, check): (&MemoryStore, &StoreSnapshot, bool),
     (reach, records): (&'a ListReach, &PoolRecords),
-    asking: Asking,
+    (asking, dep): (Asking, Result<&[u32], &[WorkerId]>),
     vetoes: impl Iterator<Item = StandingVeto>,
 ) -> Taken<'a> {
     let member = |id| world.lists(id) || store.lists(id);
@@ -742,10 +752,21 @@ fn taken_of_members<'a>(
         let listed = id.is_some_and(|&id| world.lists(id));
         debug_assert!(listed, "a veto names a member");
     });
-    // The places of the workers that are no member. The ids go by place: the places rise.
-    let left = (0_u32..).zip(records.ids()).filter(|&(_, &id)| !member(id));
-    let hold = left.map(|(place, _)| StandingVeto { place, held: true });
-    places.taken(reach, asking, vetoes.chain(hold))
+    let r = records.ids();
+    let hold = |place: u32| {
+        let listed = check && r.get(place as usize).is_some_and(|&id| member(id));
+        (!listed).then_some(StandingVeto { place, held: true })
+    };
+    match dep {
+        Ok(s) => {
+            let h = s.iter().copied().filter_map(hold);
+            places.taken(reach, asking, vetoes.chain(h))
+        }
+        Err(ids) => {
+            let f = |&id: &WorkerId| hold(records.held_place(id, 0)?);
+            places.taken(reach, asking, vetoes.chain(ids.iter().filter_map(f)))
+        }
+    }
 }
 
 /// A request made with no keys (`keyed` false) books under no session, and its lease counts for
@@ -944,6 +965,7 @@ fn decide_sides(
     let over_none = || FrameRequest::new(frame, &read, left, WorkerLists::None);
     let (leaving, generation, list_rev) =
         leaving_then_generation((store, world), objects, model, spec.engine().keeps_loads());
+    let leaving = leaving.as_ref();
     let mut said = [None; 2];
     let mut held_tokens = 0;
     let (decision, _) = match generation.as_ref() {
@@ -1466,6 +1488,7 @@ pub(crate) fn decide_decode(
     let over_none = || FrameRequest::new(frame, &read, left, WorkerLists::None).estimated(est);
     let (leaving, generation, list_rev) =
         leaving_then_generation((store, world), objects, model, spec.engine().keeps_loads());
+    let leaving = leaving.as_ref();
     let listed = generation.as_ref().map(|generation| {
         let lent = objects.lent(generation, Role::Decode);
         index_models.note(frame, lent.workers.first(), None);

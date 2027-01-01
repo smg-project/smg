@@ -826,3 +826,45 @@ fn mirror_fraction_sampling_is_deterministic() {
     let hits = (0..100u64).filter(|&r| quarter.should_mirror(r)).count();
     assert_eq!(hits, 25);
 }
+
+#[test]
+fn percent_decode_preserves_utf8_parity_and_reuses_buffer_for_valid_utf8() {
+    assert!(matches!(percent_decode(""), Cow::Borrowed("")));
+    assert!(matches!(
+        percent_decode("plain-value"),
+        Cow::Borrowed("plain-value")
+    ));
+
+    for (encoded, expected) in [
+        ("%20", " "),
+        ("hello%20world%2Fpath", "hello world/path"),
+        ("check=%E2%9C%93&rocket=%f0%9f%9a%80", "check=✓&rocket=🚀"),
+        ("prefix%74rue", "prefixtrue"),
+        ("%+a&%zz&%4&%", "%+a&%zz&%4&%"),
+    ] {
+        let decoded = percent_decode(encoded);
+        assert_eq!(decoded.as_ref(), expected, "input={encoded:?}");
+        match decoded {
+            Cow::Owned(s) => assert_eq!(
+                s.capacity(),
+                encoded.len(),
+                "valid UTF-8 decode should reuse the initial Vec buffer without a second copy: {encoded:?}"
+            ),
+            Cow::Borrowed(_) => panic!("expected Cow::Owned for percent-containing {encoded:?}"),
+        }
+    }
+
+    for (encoded, expected) in [
+        ("%FF", "\u{FFFD}"),
+        ("%E2%9C", "\u{FFFD}"),
+        ("ok%FF%E2%9C%93", "ok\u{FFFD}✓"),
+        ("a%C0%AFb", "a\u{FFFD}\u{FFFD}b"),
+        ("%ED%A0%80", "\u{FFFD}\u{FFFD}\u{FFFD}"),
+    ] {
+        assert_eq!(
+            percent_decode(encoded).as_ref(),
+            expected,
+            "invalid UTF-8 input={encoded:?}"
+        );
+    }
+}
