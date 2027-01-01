@@ -864,8 +864,9 @@ A queue states what the scheduler keeps for the priorities it holds:
   It puts out a request that has sent nothing, then the lowest queue's, then the one placed last, among 32 looked at.
 
 - The room is not kept for the arrival: the end of the request put out hands the room to the first waiting ticket.
-  Eviction checks and reopens the victim's worker strictly below the evicting band's ceiling rather than waiting for `reopen_at_percent`.
-  Non-preempted load drops still wait for `reopen_at_percent`.
+
+- Eviction checks and reopens the victim's worker strictly below the arrival band's ceiling rather than waiting for `reopen_at_percent`.
+  If that worker is already under that ceiling, it reopens without evicting anyone; non-preempted load drops still wait for `reopen_at_percent`.
 
 - A limit that sums `load.` and `sent.` metrics can still count the evicted request in the worker's last report.
   The next report can then free room.

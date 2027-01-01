@@ -1101,4 +1101,34 @@ fn controller_single_victim_preemption_reopens_below_ceiling_at_default_reopen()
         [waiter_ticket],
         "6th non-preempted completion reaches 54/60 (90%) and turns waiter"
     );
+    let mut take_waiter = frame_of(62, Some(waiter_ticket));
+    take_waiter.facts.as_mut().expect("facts").priority = 100;
+    let placed_waiter = leased_frame(&bed, take_waiter);
+    send(&bed, &hand, &placed_waiter);
+    fillers.push(placed_waiter);
+    for id in 63..=66_u8 {
+        let l = leased_in(&bed, id, 100);
+        send(&bed, &hand, &l);
+        fillers.push(l);
+    }
+    let hyst_victim = leased_in(&bed, 67, -100);
+    send(&bed, &hand, &hyst_victim);
+    pass(store);
+
+    // One non-preempted completion drops 60 -> 59 (closed in hysteresis band): seeking must
+    // reopen and turn the high-priority arrival WITHOUT naming hyst_victim.
+    let drop_one = fillers.pop().expect("filler");
+    completed(store, &hand, &a_completed(drop_one.id.0, drop_one.booked)).expect("the frame reads");
+    let mut hyst_high = frame_of(69, None);
+    hyst_high.facts.as_mut().expect("facts").priority = 100;
+    let hyst_ticket = ticket_of(&answered(&bed, hyst_high, GATEWAY, false));
+    assert!(
+        session.take_named().is_empty(),
+        "controller must not name hyst_victim when worker is already at 59/60 (< 60)"
+    );
+    assert_eq!(
+        turned(store, GATEWAY),
+        [hyst_ticket],
+        "controller must reopen 59/60 worker without eviction and turn hyst_ticket"
+    );
 }

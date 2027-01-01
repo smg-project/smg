@@ -2,7 +2,7 @@
 //! model, under queues whose scheduler states `can_preempt`.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     cmp::Reverse,
     sync::{
         atomic::{
@@ -355,31 +355,25 @@ impl Listed {
         )
     }
 
-    fn arm_workers(&self, pools: u8, level: usize, rejudge: bool) -> bool {
-        let run = |since: Option<Arc<Since>>| {
-            since.is_some_and(|s| s.set_preempt_reopen(level) && (!rejudge || s.rejudged()))
-        };
-        let first = pools & FIRST != 0 && run(self.on.as_ref().and_then(Weak::upgrade));
+    fn on_workers(&self, pools: u8, f: impl Fn(&Since) -> bool) -> bool {
+        let run = |w: Option<&Weak<Since>>| w.and_then(Weak::upgrade).is_some_and(|s| f(&s));
         let decode = (pools & DECODES != 0)
-            .then(|| self.decode.lock().on.as_ref().and_then(Weak::upgrade))
+            .then(|| self.decode.lock().on.clone())
             .flatten();
-        first | run(decode)
+        (pools & FIRST != 0 && run(self.on.as_ref())) | run(decode.as_ref())
     }
 
     fn arm_preempt_reopen(&self, level: usize, pools: u8) -> bool {
         let word = EVICTED_BIT | ((pools & (FIRST | DECODES)) << 4) | (level as u8 & 0x0f);
         self.evicted.store(word, SeqCst);
-        self.arm_workers(pools, level, true)
+        self.on_workers(pools, |s| s.set_preempt_reopen(level) && s.rejudged())
     }
 
     pub(crate) fn rearm_preempt_reopen(&self) {
-        let word = self.evicted.load(Acquire);
-        if word & EVICTED_BIT != 0 {
-            let _ = self.arm_workers(
-                (word >> 4) & (FIRST | DECODES),
-                usize::from(word & 0x0f),
-                false,
-            );
+        let w = self.evicted.load(Acquire);
+        let (pools, lvl) = ((w >> 4) & (FIRST | DECODES), usize::from(w & 0x0f));
+        if w & EVICTED_BIT != 0 {
+            self.on_workers(pools, |s| s.set_preempt_reopen(lvl));
         }
     }
 
@@ -641,7 +635,7 @@ impl List {
         by: i32,
         serves: impl Fn(&Listed) -> bool,
     ) -> Option<Arc<Listed>> {
-        self.put_out_with(floor, by, serves, |_| true, |_| {})
+        self.put_out_with(floor, by, |l| serves(l), |_| true, |_| {})
     }
 
     /// The walk holds no lock where it ends, so two arrivals may choose one request; a
@@ -651,7 +645,7 @@ impl List {
         &self,
         floor: i32,
         by: i32,
-        serves: impl Fn(&Listed) -> bool,
+        serves: impl Fn(&Arc<Listed>) -> bool,
         holds: impl FnOnce(&Listed) -> bool,
         on_evict: impl FnOnce(&Listed),
     ) -> Option<Arc<Listed>> {
@@ -764,7 +758,7 @@ impl List {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PutOut {
     Evicted(i32),
-    Reopened(i32),
+    Reopened(Option<i32>),
     None,
     Deferred,
     /// Only upkeep may walk the open pool to check a sized arrival.
@@ -831,7 +825,7 @@ impl LoadLimits {
         } else {
             0
         };
-        let off_if = if pool != 0 {
+        let off_if = if pool != 0 || off.0 == 0 {
             0
         } else if dispatched {
             live_guards
@@ -875,7 +869,8 @@ impl LoadLimits {
             // Under a finite `sent_ttl_ms`, an unsent booking has no issued TTL credit yet:
             // cancelling it removes the entire booking from `load.on`.
             let booking_free = counts_free || (frees_in_flight && !dispatched);
-            let ends_free = booking_free || frees_in_flight;
+            let ends_free =
+                booking_free || frees_in_flight || (off.0 == 0 && rule.terms.in_flight != 0.0);
             let drop = [
                 if counts_free { rest.0 } else { 0 },
                 if counts_free { rest.1 } else { 0 },
@@ -1022,6 +1017,7 @@ impl LoadLimits {
         (lacking, untaken): (u8, u8),
         level: usize,
         arrival: Option<(Part, u8)>,
+        evict: bool,
     ) -> bool {
         (0..2).all(|pool| {
             let lacks = lacking & (1 << pool) != 0;
@@ -1031,7 +1027,8 @@ impl LoadLimits {
             let ([requests, tokens, left], on) = self.frees_on(listed, pool);
             let books = |&(_, pools): &(Part, u8)| pools & (1 << pool) != 0;
             let asked = (pool, arrival.filter(books).map(|(part, _)| part), lacks);
-            let off = (requests, tokens, left);
+            let part = (requests, tokens, left);
+            let off = if evict { part } else { (0, 0, 0) };
             requests != 0 && on.is_some_and(|on| self.reopens(&on.load, level, listed, off, asked))
         })
     }
@@ -1088,9 +1085,18 @@ impl LoadLimits {
             })
         };
         let first = untaken();
-        let serves = |listed: &Listed| self.gives(listed, (lacking, first), level, arrival);
+        let free = RefCell::new(None);
+        let serves = |listed: &Arc<Listed>| {
+            let ok = self.gives(listed, (lacking, first), level, arrival, true);
+            let need_free = ok && free.borrow().is_none();
+            if need_free && self.gives(listed, (lacking, first), level, arrival, false) {
+                *free.borrow_mut() = Some(Arc::clone(listed));
+            }
+            ok
+        };
         let deferred = Cell::new(false);
         let armed_pools = Cell::new(0_u8);
+        let reopened = Cell::new(false);
         let holds = |listed: &Listed| {
             #[cfg(test)]
             super::tests::look::run_the_look_step();
@@ -1109,19 +1115,29 @@ impl LoadLimits {
             let now_untaken = untaken();
             let (after, unbook) = self.lacking_checked(level);
             unbook.then(|| deferred.set(true));
-            let ok = !unbook
-                && after == lacking
-                && self.gives(listed, (lacking, now_untaken), level, arrival);
-            if ok {
-                armed_pools.set((lacking | now_untaken) & (FIRST | DECODES));
+            if unbook || after != lacking {
+                return false;
             }
-            ok
+            let (pools, hit) = ((lacking | now_untaken) & (FIRST | DECODES), free.take());
+            let probe = |l: &Listed, ev| self.gives(l, (lacking, now_untaken), level, arrival, ev);
+            let free_on = match hit.as_deref().filter(|l| probe(l, false)) {
+                Some(l) => Some(l),
+                None if !probe(listed, true) => return false,
+                None => probe(listed, false).then_some(listed),
+            };
+            if let Some(l) = free_on {
+                reopened.set(l.on_workers(pools, |s| s.stabilize_with(true, 1 << level)));
+                return false;
+            }
+            armed_pools.set(pools);
+            true
         };
-        let reopened = Cell::new(false);
-        let on_evict = |out: &Listed| {
+        let Some(out) = list.put_out_with(floor, band, serves, holds, |out| {
             reopened.set(out.arm_preempt_reopen(level, armed_pools.get()));
-        };
-        let Some(out) = list.put_out_with(floor, band, serves, holds, on_evict) else {
+        }) else {
+            if reopened.get() {
+                return PutOut::Reopened(None);
+            }
             return if deferred.get() {
                 PutOut::Deferred
             } else {
@@ -1132,17 +1148,16 @@ impl LoadLimits {
             self.counts.put_out(out.band, band);
         }
         if reopened.get() {
-            PutOut::Reopened(out.band)
-        } else {
-            PutOut::Evicted(out.band)
+            return PutOut::Reopened(Some(out.band));
         }
+        PutOut::Evicted(out.band)
     }
 
     #[cfg(test)]
     pub(crate) fn put_out(&self, band: i32, arrival: Option<(Part, u8)>) -> Option<i32> {
         match self.put_out_checked((band, false), arrival, true) {
-            PutOut::Evicted(band) | PutOut::Reopened(band) => Some(band),
-            PutOut::None | PutOut::Deferred | PutOut::OffPath => None,
+            PutOut::Evicted(band) | PutOut::Reopened(Some(band)) => Some(band),
+            PutOut::Reopened(None) | PutOut::None | PutOut::Deferred | PutOut::OffPath => None,
         }
     }
 

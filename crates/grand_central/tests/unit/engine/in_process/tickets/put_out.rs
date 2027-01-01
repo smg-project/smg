@@ -1381,6 +1381,7 @@ fn reopened_eviction_wakes_next_waiter_even_when_seeker_leaves_and_promotes_behi
         spec: &'a Spec,
         now: Instant,
         cancel_first: Option<u64>,
+        reopen: PutOut,
         calls: &'a Cell<usize>,
     }
 
@@ -1438,7 +1439,7 @@ fn reopened_eviction_wakes_next_waiter_even_when_seeker_leaves_and_promotes_behi
                     assert!(self.tickets.give_up(cancel_id, self.spec, self.now));
                 }
                 self.pool.free.set(1);
-                return PutOut::Reopened(-100);
+                return self.reopen;
             }
             PutOut::Evicted(-100)
         }
@@ -1493,6 +1494,7 @@ fn reopened_eviction_wakes_next_waiter_even_when_seeker_leaves_and_promotes_behi
         spec: &spec,
         now,
         cancel_first: Some(t1),
+        reopen: PutOut::Reopened(Some(-100)),
         calls: &calls,
     };
     tickets.seek_deferred_on(t1, spec.number(), &hook, now);
@@ -1522,6 +1524,7 @@ fn reopened_eviction_wakes_next_waiter_even_when_seeker_leaves_and_promotes_behi
         spec: &spec2,
         now,
         cancel_first: None,
+        reopen: PutOut::Reopened(None),
         calls: &calls2,
     };
     tickets2.seek_deferred_on(a1, spec2.number(), &hook2, now);

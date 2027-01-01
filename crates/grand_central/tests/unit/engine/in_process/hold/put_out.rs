@@ -5350,7 +5350,23 @@ async fn preemption_reopen_handles_mid_eviction_completion_rearm_and_inline_reop
         .expect("t2 places back to 60/60");
     p2.sent(Side::Single);
 
-    // Inline PutOut::Reopened on a worker sitting in the hysteresis band (59/60, > 54).
+    let count_out = || {
+        let doc = engine.in_force();
+        let mut count = 0;
+        doc.spec
+            .engine()
+            .admitted()
+            .expect("admitted")
+            .put_outs(|row| {
+                if row.admission == "batch" && row.band == Some(-100) {
+                    count += row.count;
+                }
+            });
+        count
+    };
+    assert_eq!(count_out(), 1, "one eviction so far from 60/60");
+
+    // Hysteresis band (59/60, > 54): seeking must reopen below ceiling WITHOUT evicting v_hyst.
     let (v_hyst, w_hyst) = {
         drop(fillers.drain(..6));
         let mut extra: Vec<_> = (0..5)
@@ -5375,9 +5391,111 @@ async fn preemption_reopen_handles_mid_eviction_completion_rearm_and_inline_reop
     assert_eq!(
         t3_turn.as_mut().poll(&mut noop_cx),
         Poll::Ready(Turn::Now),
-        "PutOut::Reopened must wake t3 immediately before victim ends or puts back"
+        "hysteresis reopen at 59/60 must wake t3 immediately"
     );
-    assert!(put_out(&w_hyst).is_some(), "v_hyst evicted");
-    engine.give_up(t3, ReleaseReason::ClientGone);
-    drop((v_hyst, w_hyst, p1, p2, fillers));
+    assert!(
+        put_out(&w_hyst).is_none(),
+        "victim must stay pending when worker is already strictly below ceiling at 59/60"
+    );
+    assert_eq!(
+        count_out(),
+        1,
+        "reopening at 59/60 without eviction must not increment preempted counter"
+    );
+    let mut p3 = place(100, Some(t3), false)
+        .0
+        .expect("t3 takes the already-free 60th slot");
+    p3.sent(Side::Single);
+
+    // Back at 60/60, the next high-priority arrival genuinely needs v_hyst and evicts it.
+    let Err(Unplaced::Held(t4)) = place(100, None, false).0.map(|_| ()) else {
+        panic!("worker back at 60/60 must hold t4");
+    };
+    assert!(
+        put_out(&w_hyst).is_some(),
+        "v_hyst stayed listed and is evicted once worker is back at 60/60"
+    );
+    assert_eq!(count_out(), 2);
+    drop((v_hyst, w_hyst));
+    assert_eq!(engine.turn(t4).await, Turn::Now);
+    engine.give_up(t4, ReleaseReason::ClientGone);
+    drop((p1, p2, p3, fillers));
+}
+
+#[tokio::test]
+async fn hysteresis_reopen_prefers_below_ceiling_worker_over_evicting_full_worker() {
+    let load_limits = json!({
+        "single": [{ "limit": 60, "metrics": [{ "name": "sent.requests" }] }],
+    });
+    let queues = json!([
+        { "priority": 100, "size": 8, "timeout_ms": 30_000, "can_preempt": true },
+        { "priority": -100, "size": 8, "timeout_ms": 30_000, "preemptible": "before_first_byte" },
+    ]);
+    let engine = hosted(&queued(
+        holding(stock("round_robin"), 1, load_limits, 16),
+        queues,
+    ));
+    let members = PublishedList::new(pool(2));
+    let place_on = |at: usize, priority: i32, consent: bool| {
+        let run = || single_on(engine, &members, at, priority, None);
+        if consent {
+            engine.preemptible(run)
+        } else {
+            (run(), None)
+        }
+    };
+
+    // w0 hits 60/60 with older victim v0, then 1 filler drops leaving w0 closed at 59/60.
+    let mut f0: Vec<_> = (0..59)
+        .map(|_| {
+            let mut p = place_on(0, -100, false).0.expect("w0 room");
+            p.sent(Side::Single);
+            p
+        })
+        .collect();
+    let (v0, w0) = place_on(0, -100, true);
+    let mut v0 = v0.expect("w0 60th");
+    v0.sent(Side::Single);
+    let w0 = w0.expect("v0 listed");
+    drop(f0.pop());
+
+    // w1 hits 60/60 with newer victim v1 (higher turn than v0).
+    let f1: Vec<_> = (0..59)
+        .map(|_| {
+            let mut p = place_on(1, -100, false).0.expect("w1 room");
+            p.sent(Side::Single);
+            p
+        })
+        .collect();
+    let (v1, w1) = place_on(1, -100, true);
+    let mut v1 = v1.expect("w1 60th");
+    v1.sent(Side::Single);
+    let w1 = w1.expect("v1 listed");
+
+    let req = request(100, 0, None, WorkerLists::Single(members.lent()));
+    let Err(Unplaced::Held(t)) = engine.place(&req).map(|_| ()) else {
+        panic!("both workers closed (w0=59/60 hysteresis, w1=60/60 full) must hold t");
+    };
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    let mut turn = pin!(engine.turn(t));
+    assert_eq!(
+        turn.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "seeking must reopen w0 at 59/60 immediately"
+    );
+    assert!(put_out(&w0).is_none(), "v0 on 59/60 worker must stay alive");
+    assert!(
+        put_out(&w1).is_none(),
+        "newer v1 on 60/60 worker must not be evicted while w0 has a free slot at 59/60"
+    );
+    let placed = engine
+        .place(&request(
+            100,
+            0,
+            Some(t),
+            WorkerLists::Single(members.lent()),
+        ))
+        .expect("t places on reopened w0");
+    assert_eq!(placed.worker.url(), members.workers()[0].url());
+    drop((placed, v0, w0, v1, w1, f0, f1));
 }

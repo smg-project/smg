@@ -2183,12 +2183,10 @@ impl Held {
                 }
             }
             let judging = load.judging.lock();
-            if !ready {
-                load.preempt_reopen.store(0, SeqCst);
-            }
             let preempt = if ready {
                 load.preempt_reopen.load(SeqCst)
             } else {
+                load.preempt_reopen.store(0, SeqCst);
                 0
             };
             for ((rule, stated), part) in load_limits.readings(load).zip(&member.parts) {
@@ -2276,11 +2274,8 @@ impl Held {
                     if track && at < rooms.len() {
                         rooms[at][level] = load_limits.room_of(over, held, added);
                     }
-                    let back = if rule.reads_sends() && preempt & (1 << level) != 0 {
-                        over
-                    } else {
-                        back
-                    };
+                    let reopen_at_cap = rule.reads_sends() && preempt & (1 << level) != 0;
+                    let back = if reopen_at_cap { over } else { back };
                     let overloaded = if was & bit != 0 {
                         !load_limits.is_back((over, back), held, added, 0.0)
                     } else {
@@ -2328,9 +2323,7 @@ impl Held {
                 member.parts.fill(None);
             }
             let (mut cleared, mut gained) = since.restated(was, is);
-            if preempt != 0 {
-                load_limits.clear_preempt_reopen(load, preempt, load.over.load(SeqCst));
-            }
+            load_limits.clear_preempt_reopen(load, preempt, load.over.load(SeqCst));
             drop(judging);
             drop(turn);
             let recheck = load.rejudge.swap(false, SeqCst);
@@ -2390,11 +2383,10 @@ impl Held {
     fn mark_not_ready(&mut self) {
         for m in &mut self.of {
             m.parts.fill(None);
-            let was = {
-                let _judging = m.since.load.judging.lock();
-                m.since.load.preempt_reopen.store(0, SeqCst);
-                m.since.mark(NOT_READY)
-            };
+            let _judging = m.since.load.judging.lock();
+            m.since.load.preempt_reopen.store(0, SeqCst);
+            let was = m.since.mark(NOT_READY);
+            drop(_judging);
             if was & NOT_READY == 0 {
                 m.since.load_limits.moved(m.pool, was, was | NOT_READY);
             }

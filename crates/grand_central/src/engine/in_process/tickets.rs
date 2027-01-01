@@ -3438,15 +3438,13 @@ impl Tickets {
                             let prev = file.head_of(&adm, &model);
                             file.wake(&adm, &model, room, room.entries().passes(), lent, now);
                             file.arm_promoted_for(&adm, &model, prev, lent);
-                            file.deferred_for(&adm, &model, room, lent, now)
-                                .and_then(|next_id| {
-                                    file.claim_deferred_seek(next_id, lent, room, now)
-                                        .map(|s| (next_id, s))
-                                })
+                            let n = file.deferred_for(&adm, &model, room, lent, now);
+                            n.and_then(|n| {
+                                file.claim_deferred_seek(n, lent, room, now).map(|s| (n, s))
+                            })
                         };
                         if let Some((next_id, next_seeker)) = next {
-                            id = next_id;
-                            seeker = next_seeker;
+                            (id, seeker) = (next_id, next_seeker);
                             continue;
                         }
                     }

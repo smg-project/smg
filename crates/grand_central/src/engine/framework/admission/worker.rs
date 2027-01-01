@@ -391,7 +391,12 @@ impl LoadLimits {
 
     pub(super) fn clear_preempt_reopen(&self, load: &WorkerLoad, preempt: u16, over: u64) {
         let word = over & self.queue_rules;
-        let done = (0..self.hold.entries.levels())
+        let levels = if preempt == 0 {
+            0
+        } else {
+            self.hold.entries.levels()
+        };
+        let done = (0..levels)
             .filter(|&level| preempt & (1 << level) != 0 && has_room(word, level))
             .fold(0_u16, |bits, level| bits | (1 << level));
         if done != 0 {
@@ -1032,6 +1037,10 @@ impl Since {
     #[cold]
     #[inline(never)]
     pub(super) fn stabilize(&self, notify_resized: bool) -> bool {
+        self.stabilize_with(notify_resized, 0)
+    }
+
+    pub(super) fn stabilize_with(&self, notify_resized: bool, extra_preempt: u16) -> bool {
         #[cfg(test)]
         super::tests::run_the_wait_step(
             self.load.judging.is_locked() && !self.load.judging.is_owned_by_current_thread(),
@@ -1043,7 +1052,7 @@ impl Since {
         let mut notify = notify_resized;
         let live = self.load.live_worker.is_some() || self.has_sends();
         let reads_full = loop {
-            let step = self.rejudged_step(notify, &mut pending, &mut deferred);
+            let step = self.rejudged_step(notify, &mut pending, &mut deferred, extra_preempt);
             notify = false;
             if step.deferred {
                 break step.reads_full;
@@ -1079,6 +1088,7 @@ impl Since {
         notify_resized: bool,
         pending: &mut PendingFree<'_>,
         deferred: &mut DeferredPanics,
+        extra_preempt: u16,
     ) -> RecheckStep {
         let load_limits = &*self.load_limits;
         let entries = &load_limits.hold.entries;
@@ -1105,6 +1115,7 @@ impl Since {
             let panicked_before = self.load.load_panicked.load(SeqCst);
             let was = self.load.over.load(SeqCst);
             let preempt = self.load.preempt_reopen.load(SeqCst);
+            let active = preempt | (extra_preempt * u16::from(was & (NOT_READY | RETIRED) == 0));
             let mut next = was;
             let mut rooms = [[f64::INFINITY; BandEntries::LEVELS]; super::put_out::RULES];
             let mut reads_full = false;
@@ -1133,11 +1144,8 @@ impl Since {
                         continue;
                     }
                     let bit = over_bit(at, level);
-                    let back = if preempt & (1 << level) != 0 {
-                        over
-                    } else {
-                        back
-                    };
+                    let at_cap = active & (1 << level) != 0;
+                    let back = if at_cap { over } else { back };
                     let overloaded = if was & bit != 0 {
                         !load_limits.is_back((over, back), held, added, 0.0)
                     } else {
@@ -1171,9 +1179,7 @@ impl Since {
                 {
                     continue;
                 }
-                if preempt != 0 {
-                    load_limits.clear_preempt_reopen(&self.load, preempt, was);
-                }
+                load_limits.clear_preempt_reopen(&self.load, preempt, was);
                 // A smaller part can let a ticket fit without clearing a mark.
                 self.mark_sizing_dirty();
                 if notify_resized && !reads_full {
@@ -1190,9 +1196,7 @@ impl Since {
             super::tests::run_the_rejudge_step();
             match self.remark(was, next) {
                 Ok(_) => {
-                    if preempt != 0 {
-                        load_limits.clear_preempt_reopen(&self.load, preempt, next);
-                    }
+                    load_limits.clear_preempt_reopen(&self.load, preempt, next);
                     self.mark_sizing_dirty();
                     let added = next & !was;
                     let cleared = was & !next;
@@ -1274,13 +1278,12 @@ impl Since {
     pub(super) fn set_preempt_reopen(&self, level: usize) -> bool {
         let _judging = self.load.judging.lock();
         let over = self.load.over.load(SeqCst);
-        if over & (NOT_READY | RETIRED) == 0
-            && !has_room(over & self.load_limits.queue_rules, level)
-        {
+        let arm = over & (NOT_READY | RETIRED) == 0
+            && !has_room(over & self.load_limits.queue_rules, level);
+        if arm {
             self.load.preempt_reopen.fetch_or(1_u16 << level, SeqCst);
-            return true;
         }
-        false
+        arm
     }
 
     /// A booking can outlive the worker. A retired member does not count unless reactivated.
