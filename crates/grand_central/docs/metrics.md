@@ -270,7 +270,8 @@ This is the family an embedded gateway publishes.
 - `upkeep` is a run of the engine's upkeep, a load report read, or a worker read isolated during an admission restate that panicked.
 
 **`smg_policy_copies_faults_total`.**
-This series counts panics held by the controller's copies engine for bindings carrying a `shadow`, with the same `kind` values (`decision`, `event` or `upkeep`).
+This series counts panics held by the controller's copies engine, the second engine it keeps for a binding's [`shadow`](policy-spec.md#a-shadow), with the same `kind` values (`decision`, `event` or `upkeep`).
+A standalone controller of this build refuses a `shadow`, so each kind reads zero until controller shadow placement is enabled.
 
 - Its counts stand for the store's life across `shadow` reloads, removals and later returns, without moving live `smg_policy_faults_total`.
   Each kind stands at zero from startup.
