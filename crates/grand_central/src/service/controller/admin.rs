@@ -95,6 +95,7 @@ async fn metrics(AxumState(admin): AxumState<Admin>) -> Response {
             &admin.decides,
             || Scraped {
                 store: admin.store.stats(),
+                copies_faults: admin.store.copies_faults(),
                 outside: (admin.outside)(),
                 list_unproven: admin.store.list_unproven(Instant::now()),
                 shadows: Some(&admin.store),
