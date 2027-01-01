@@ -46,11 +46,15 @@ const HANDED: u8 = 5;
 const CUT: u8 = 6;
 const CUT_HANDED: u8 = 7;
 
+/// Replaces one poll makes before it leaves the last displacer's waker registered.
+const MAX_POLL_RETRIES: u8 = 4;
+
 /// [`TAKEN`] and [`SENT`] must stay the two lowest words: one compare reads either
 /// ([`Mark::stands`]), and a request that sent nothing sorts ahead of one that sent a byte.
 #[derive(Debug)]
 pub(crate) struct Mark {
     word: AtomicU8,
+    /// Bumped under `waker`'s lock on every replace, so `Relaxed` is enough.
     epoch: AtomicU32,
     waker: Mutex<Option<Waker>>,
 }
@@ -131,7 +135,7 @@ impl Mark {
             let ready = matches!(word, PUT_OUT | HANDED | CUT | CUT_HANDED);
             let old = if ready
                 || word > SENT
-                || tries >= 4
+                || tries >= MAX_POLL_RETRIES
                 || (waker.is_some() && prev == Some(self.epoch.load(Relaxed)))
                 || waker.as_ref().is_some_and(|k| k.will_wake(cx.waker()))
             {
@@ -448,7 +452,13 @@ pub(crate) enum OfLease {
 }
 
 const PRUNE_KEEP: usize = 64;
-type ShardListed = ([Vec<Arc<Listed>>; CLASSES], Vec<Arc<Listed>>);
+
+/// `pruned` is always empty under the lock; only its capacity is lent to multi-entry prunes.
+#[derive(Debug, Default)]
+struct ShardListed {
+    by_class: [Vec<Arc<Listed>>; CLASSES],
+    pruned: Vec<Arc<Listed>>,
+}
 
 #[cold]
 #[inline(never)]
@@ -577,7 +587,7 @@ impl List {
         sent(&listed);
         let (mut first, mut rest) = (None, Vec::new());
         let mut classes = shard.listed.lock();
-        let (by_class, pruned) = &mut *classes;
+        let ShardListed { by_class, pruned } = &mut *classes;
         let of_class = by_class.get_mut(class)?;
         let stand = usize::try_from(live.load(Relaxed)).unwrap_or(usize::MAX);
         if of_class.len() > stand.saturating_mul(2) {
@@ -595,11 +605,11 @@ impl List {
             drop(classes);
             drop_pruned(first, &mut rest);
             classes = shard.listed.lock();
-            if rest.capacity() <= PRUNE_KEEP && classes.1.capacity() < rest.capacity() {
-                mem::swap(&mut classes.1, &mut rest);
+            if rest.capacity() <= PRUNE_KEEP && classes.pruned.capacity() < rest.capacity() {
+                mem::swap(&mut classes.pruned, &mut rest);
             }
         }
-        classes.0.get_mut(class)?.push(Arc::clone(&listed));
+        classes.by_class.get_mut(class)?.push(Arc::clone(&listed));
         live.fetch_add(1, Relaxed);
         drop(classes);
         drop(rest);
@@ -703,7 +713,7 @@ impl List {
             for shard in self.shards.iter().filter(stands) {
                 let mut replaced = None;
                 let classes = shard.listed.lock();
-                let Some(of_class) = classes.0.get(class) else {
+                let Some(of_class) = classes.by_class.get(class) else {
                     continue;
                 };
                 for listed in of_class.iter().rev().take(share.min(reach)) {
@@ -717,6 +727,8 @@ impl List {
                     let better =
                         |(best, read): &(Arc<Listed>, u8)| key(listed, word) < key(best, *read);
                     if best.as_ref().is_none_or(better) {
+                        // Only a shard's first swap can hand back an earlier shard's entry (maybe
+                        // its last `Arc`); later swaps hand back clones `of_class` still holds.
                         let prev = best.replace((Arc::clone(listed), word));
                         replaced = replaced.or(prev);
                     }
@@ -767,14 +779,14 @@ impl List {
     pub(super) fn sweep(&self, out: &mut Vec<Arc<Listed>>) {
         for shard in &self.shards {
             let mut classes = shard.listed.lock();
-            for of_class in classes.0.iter_mut().filter(|c| !c.is_empty()) {
+            for of_class in classes.by_class.iter_mut().filter(|c| !c.is_empty()) {
                 out.extend(of_class.extract_if(.., |kept| !kept.stands()));
                 if of_class.is_empty() {
                     *of_class = Vec::new();
                 }
             }
-            let empty = classes.0.iter().all(Vec::is_empty);
-            let pruned = empty.then(|| mem::take(&mut classes.1));
+            let empty = classes.by_class.iter().all(Vec::is_empty);
+            let pruned = empty.then(|| mem::take(&mut classes.pruned));
             drop(classes);
             drop(pruned);
         }
@@ -793,7 +805,7 @@ impl List {
         let mut held = (0, 0);
         for shard in &self.shards {
             let classes = shard.listed.lock();
-            for of_class in &classes.0 {
+            for of_class in &classes.by_class {
                 held.0 += of_class.len();
                 held.1 += of_class.iter().filter(|kept| kept.stands()).count();
             }

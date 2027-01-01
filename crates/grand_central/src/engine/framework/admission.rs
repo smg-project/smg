@@ -4469,7 +4469,8 @@ impl Admitted {
                 continue;
             }
             if defer_staffed && entry.load_limits.was_staffed() {
-                // Kept for the sweep: drain ended listings into deferred drops now.
+                // Kept for the sweep. A join runs none, so drain ended listings now: their wakers
+                // drop with the deferred drops, outside `kept`.
                 entry.load_limits.sweep_put_out(deferred_listings, false);
             } else {
                 candidates.push(idx);

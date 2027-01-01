@@ -1426,14 +1426,14 @@ fn shard_and_mark_sizes_stay_pinned_and_staging_buffer_bounds_burst_and_clears_o
         assert!(!list.ended(&e));
     }
     let after = list.list(PART, 1, -50, Carried::default()).expect("listed");
-    let cap = list.shards[0].listed.lock().1.capacity();
+    let cap = list.shards[0].listed.lock().pruned.capacity();
     assert!((1..=PRUNE_KEEP).contains(&cap), "cap={cap}");
     assert!(!list.ended(&after));
 
     // Sweep on empty shards releases the staging buffer.
     let mut drained = Vec::new();
     list.sweep(&mut drained);
-    assert_eq!(list.shards[0].listed.lock().1.capacity(), 0);
+    assert_eq!(list.shards[0].listed.lock().pruned.capacity(), 0);
 
     // Burst over PRUNE_KEEP drops excess staging capacity outside lock instead of pinning it.
     let mut burst = Vec::new();
@@ -1448,7 +1448,7 @@ fn shard_and_mark_sizes_stay_pinned_and_staging_buffer_bounds_burst_and_clears_o
         assert!(!list.ended(&e));
     }
     let after_burst = list.list(PART, 1, -50, Carried::default()).expect("listed");
-    assert_eq!(list.shards[0].listed.lock().1.capacity(), 0);
+    assert_eq!(list.shards[0].listed.lock().pruned.capacity(), 0);
     assert!(!list.ended(&after_burst));
 }
 
@@ -1596,8 +1596,9 @@ fn poll_put_out_concurrent_two_thread_polls_terminate_boundedly() {
     t_a.join().expect("thread A finished");
     t_b.join().expect("thread B finished");
     let (clones_a, clones_b) = (gate.clones[0].load(SeqCst), gate.clones[1].load(SeqCst));
+    let cap = usize::from(MAX_POLL_RETRIES);
     assert!(
-        clones_a <= 4 && clones_b <= 4,
+        clones_a <= cap && clones_b <= cap,
         "concurrent poll_put_out must terminate within retry cap: clones_a={clones_a} clones_b={clones_b}"
     );
     mark.wake();
