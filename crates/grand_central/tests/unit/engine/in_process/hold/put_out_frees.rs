@@ -198,3 +198,160 @@ async fn a_resized_ticket_frees_the_tokens_of_its_dispatch_when_put_out() {
     assert_eq!(engine.turn(next).await, Turn::Now);
     assert_eq!(held(engine).0, [0.0]);
 }
+
+#[test]
+fn preemptible_list_as_prune_runs_waker_drop_outside_shard_lock_and_strands_nothing() {
+    use std::{
+        future::Future as _,
+        panic::{catch_unwind, AssertUnwindSafe},
+        sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+            mpsc,
+        },
+        task::{Context, Wake, Waker},
+        thread,
+        time::Duration,
+    };
+
+    struct SweepOnDrop {
+        engine: &'static InProcess,
+        reentered: Arc<AtomicBool>,
+    }
+
+    #[expect(
+        clippy::manual_noop_waker,
+        reason = "custom Drop re-enters engine.sweep() during list_as pruning"
+    )]
+    impl Wake for SweepOnDrop {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    impl Drop for SweepOnDrop {
+        fn drop(&mut self) {
+            self.engine.sweep(Instant::now());
+            self.reentered.store(true, SeqCst);
+        }
+    }
+
+    struct PanicOnDrop {
+        msg: &'static str,
+        drops: Arc<AtomicUsize>,
+    }
+
+    #[expect(
+        clippy::manual_noop_waker,
+        reason = "custom Drop panics during list_as pruning to verify zero stranded listings"
+    )]
+    impl Wake for PanicOnDrop {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, SeqCst);
+            panic!("{}", self.msg);
+        }
+    }
+
+    let make_engine = || {
+        let limits =
+            json!({ "single": [{ "limit": 64, "metrics": [{ "name": "sent.requests" }] }] });
+        hosted(&putting_out(holding(stock("round_robin"), 1, limits, 8)))
+    };
+
+    // Part 1: re-entrant Waker::drop calling engine.sweep() during 16th placement wrap.
+    let engine = make_engine();
+    let members = PublishedList::new(pool(1));
+    let reentered = Arc::new(AtomicBool::new(false));
+    {
+        let ask = request(-100, 0, None, WorkerLists::Single(members.lent()));
+        let (placed, wait) = engine.preemptible(|| engine.place(&ask));
+        let placed = placed.expect("placed");
+        let wait = wait.expect("listed");
+        let w = Waker::from(Arc::new(SweepOnDrop {
+            engine,
+            reentered: Arc::clone(&reentered),
+        }));
+        let mut cx = Context::from_waker(&w);
+        let mut fut = Box::pin(wait.preempted());
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+        drop(fut);
+        drop((w, placed, wait));
+    }
+    let (tx, rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        for _ in 0..16 {
+            let ask = request(-100, 0, None, WorkerLists::Single(members.lent()));
+            let (placed, wait) = engine.preemptible(|| engine.place(&ask));
+            assert!(placed.is_ok() && wait.is_some());
+            drop((placed, wait));
+        }
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(5))
+        .expect("re-entrant sweep from waker drop during list_as must not deadlock");
+    handle.join().expect("thread finished");
+    assert!(reentered.load(SeqCst));
+    assert_eq!(engine.listings.kept(), 0);
+
+    // Part 2: two panicking wakers on shard 0 drop cleanly and strand no listing.
+    let engine = make_engine();
+    let members = PublishedList::new(pool(1));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let ask_one = || {
+        let ask = request(-100, 0, None, WorkerLists::Single(members.lent()));
+        let (placed, wait) = engine.preemptible(|| engine.place(&ask));
+        (placed.expect("placed"), wait.expect("listed"))
+    };
+    let arm = |wait: &crate::engine::Preemptible, msg: &'static str| {
+        let w = Waker::from(Arc::new(PanicOnDrop {
+            msg,
+            drops: Arc::clone(&drops),
+        }));
+        let mut cx = Context::from_waker(&w);
+        let mut fut = Box::pin(wait.preempted());
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+    };
+    let first = ask_one();
+    arm(&first.1, "first in-process waker");
+    for _ in 0..15 {
+        drop(ask_one());
+    }
+    let second = ask_one();
+    arm(&second.1, "second in-process waker");
+    drop((first, second));
+    for _ in 0..15 {
+        drop(ask_one());
+    }
+    let err = catch_unwind(AssertUnwindSafe(|| {
+        let _ = ask_one();
+    }))
+    .expect_err("first panicking waker must propagate");
+    assert_eq!(
+        err.downcast_ref::<String>().map(String::as_str),
+        Some("first in-process waker")
+    );
+    assert_eq!(
+        drops.load(SeqCst),
+        2,
+        "both panicking wakers dropped in one pass"
+    );
+    assert_eq!(engine.listings.kept(), 0, "no listing stranded on unwind");
+    let room = engine
+        .in_force()
+        .spec
+        .engine()
+        .admitted()
+        .expect("an admission")
+        .load_limits(0, MODEL)
+        .expect("the model's load limits");
+    assert_eq!(
+        room.put_out_list().expect("a list").held(),
+        (15, 0),
+        "no standing listing stranded and shard 0 drained on unwind"
+    );
+    for _ in 0..16 {
+        drop(ask_one());
+    }
+    assert_eq!(engine.listings.kept(), 0);
+}

@@ -89,6 +89,10 @@ impl<'a> Kept<'a> {
         }
     }
 
+    fn done(&self) -> bool {
+        self.most == 0 && self.left_out
+    }
+
     fn pass(&mut self, leases: &Leases, sides: usize) {
         let mut left = sides;
         for (key, held) in &leases.records {
@@ -119,6 +123,8 @@ impl<'a> Kept<'a> {
                         decode: decode.map(|decode| decode.side),
                     });
                     self.keep(SideOnFile::of(parts, side));
+                } else if self.done() {
+                    return;
                 }
             }
         }
@@ -156,6 +162,9 @@ impl MemoryStore {
         let mut kept = Kept::new(most, workers);
         for file in self.files.iter() {
             kept.pass(&file.take(), SIDES_A_TURN);
+            if kept.done() {
+                break;
+            }
         }
         (kept.sides.into_sorted_vec(), kept.left_out)
     }
