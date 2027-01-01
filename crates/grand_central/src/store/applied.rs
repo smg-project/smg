@@ -11,6 +11,8 @@ use tokio::sync::watch;
 #[cfg(feature = "in-process")]
 use tokio::sync::Notify;
 
+#[cfg(feature = "controller")]
+use crate::engine::in_process::HeldFaults;
 #[cfg(feature = "in-process")]
 use crate::engine::in_process::{InProcess, Loaded, SpecHandle};
 #[cfg(feature = "controller")]
@@ -28,6 +30,14 @@ pub struct EngineFaults {
     pub upkeep: u64,
 }
 
+fn engine_faults([decisions, events, upkeep]: [u64; 3]) -> EngineFaults {
+    EngineFaults {
+        decisions,
+        events,
+        upkeep,
+    }
+}
+
 /// Decisions hold the spec only through their world, so only a thread applying a spec or publishing
 /// a world frees retired stages.
 #[derive(Debug)]
@@ -40,6 +50,8 @@ pub(crate) struct Applied {
     spec: AppliedSpec,
     #[cfg(feature = "controller")]
     origin: Instant,
+    #[cfg(feature = "controller")]
+    copies_faults: Arc<HeldFaults>,
     #[cfg(feature = "controller")]
     copies: Option<Arc<Self>>,
 }
@@ -58,6 +70,8 @@ impl Applied {
                 #[cfg(feature = "controller")]
                 origin,
                 #[cfg(feature = "controller")]
+                copies_faults: Arc::default(),
+                #[cfg(feature = "controller")]
                 copies: None,
             }
         };
@@ -67,6 +81,24 @@ impl Applied {
             Self { spec }
         };
         applied
+    }
+
+    #[cfg(feature = "controller")]
+    fn unbound_with_faults(origin: Instant, copies_faults: Arc<HeldFaults>) -> Self {
+        let spec = AppliedSpec::unbound();
+        let engine = Arc::new(InProcess::with_origin_and_faults(
+            spec,
+            origin,
+            Arc::clone(&copies_faults),
+        ));
+        let spec = engine.spec();
+        Self {
+            engine,
+            spec,
+            origin,
+            copies_faults,
+            copies: None,
+        }
     }
 
     /// Take the workers lock then the loads lock and, with both held, call this after the last
@@ -91,7 +123,9 @@ impl Applied {
             let copies = match (self.copies.as_ref(), copies_spec) {
                 (Some(standing), Some(cs)) => Some(Arc::new(standing.next(cs, None)?)),
                 (None, Some(cs)) => {
-                    let next = Self::unbound(self.origin).next(cs, None)?;
+                    let next =
+                        Self::unbound_with_faults(self.origin, Arc::clone(&self.copies_faults))
+                            .next(cs, None)?;
                     if let Some(indexes) = copy_indexes {
                         next.front().affinity().set_indexes(Arc::clone(indexes));
                     }
@@ -104,6 +138,8 @@ impl Applied {
                 spec: self.engine.spec(),
                 #[cfg(feature = "controller")]
                 origin: self.origin,
+                #[cfg(feature = "controller")]
+                copies_faults: Arc::clone(&self.copies_faults),
                 #[cfg(feature = "controller")]
                 copies,
             }
@@ -171,14 +207,15 @@ impl Applied {
     )]
     pub(crate) fn faults(&self) -> EngineFaults {
         #[cfg(feature = "in-process")]
-        let [decisions, events, upkeep] = self.engine.held_faults();
+        let held = self.engine.held_faults();
         #[cfg(not(feature = "in-process"))]
-        let [decisions, events, upkeep] = [0; 3];
-        EngineFaults {
-            decisions,
-            events,
-            upkeep,
-        }
+        let held = [0; 3];
+        engine_faults(held)
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn copies_faults(&self) -> EngineFaults {
+        engine_faults(self.copies_faults.read())
     }
 
     /// Call under the workers lock.
