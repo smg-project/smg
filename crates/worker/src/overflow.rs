@@ -233,41 +233,16 @@ impl RetainedLoad {
 
 impl Drop for RetainedLoad {
     fn drop(&mut self) {
-        let Some(mut loads) = self.loads.take() else {
+        let Some(loads) = self.loads.take() else {
             return;
         };
-        loop {
-            match Arc::try_unwrap(loads) {
-                Ok(owned) => {
-                    // `strong_count` is already 0, so release the pin before freeing storage.
-                    self.pins.fetch_add(PIN_SEQ_STEP - 1, Ordering::SeqCst);
-                    drop(owned);
-                    return;
-                }
-                Err(shared) => {
-                    if Arc::strong_count(&shared) == 1 {
-                        loads = shared;
-                        continue;
-                    }
-                    self.pins
-                        .fetch_add(PIN_SEQ_STEP + PIN_TRANSITION_STEP, Ordering::SeqCst);
-                    match Arc::try_unwrap(shared) {
-                        Ok(owned) => {
-                            self.pins
-                                .fetch_sub(PIN_TRANSITION_STEP + 1, Ordering::SeqCst);
-                            drop(owned);
-                            return;
-                        }
-                        Err(still_shared) => {
-                            drop(still_shared);
-                            self.pins
-                                .fetch_sub(PIN_TRANSITION_STEP + 1, Ordering::SeqCst);
-                            return;
-                        }
-                    }
-                }
-            }
-        }
+        self.pins
+            .fetch_add(PIN_SEQ_STEP + PIN_TRANSITION_STEP, Ordering::SeqCst);
+        // `into_inner` returns the last reference, so storage frees after the transition ends.
+        let last = Arc::into_inner(loads);
+        self.pins
+            .fetch_sub(PIN_TRANSITION_STEP + 1, Ordering::SeqCst);
+        drop(last);
     }
 }
 
@@ -2326,8 +2301,11 @@ impl PoolOverflowIndex {
     }
 
     /// Disables internal feedless-retry load pins once a host load feed supplies retry snapshots.
+    #[inline]
     pub fn mark_load_feed_attached(&self) {
-        if self.inner.has_load_feed.swap(true, Ordering::AcqRel) {
+        if self.inner.has_load_feed.load(Ordering::Acquire)
+            || self.inner.has_load_feed.swap(true, Ordering::AcqRel)
+        {
             return;
         }
         if let Some(cur) = self.inner.snapshot.load_full() {

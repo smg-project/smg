@@ -9,12 +9,11 @@ use std::{
     ptr,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Weak,
+        Arc, OnceLock, Weak,
     },
     time::Instant,
 };
 
-use arc_swap::ArcSwapOption;
 use parking_lot::Mutex;
 use tokio::sync::{watch, Notify};
 
@@ -1362,8 +1361,8 @@ pub struct LoadSnapshot {
     delta_len: u8,
     deltas: [ChangedKeys; DELTA_HISTORY],
     /// Lazily allocated per-generation pin state for feedless overflow retry discovery; stays
-    /// `None` behind a load feed so `LoadState::publish` allocates nothing extra.
-    internal_pins: ArcSwapOption<AtomicU64>,
+    /// uninitialized behind a load feed so `LoadSnapshot` clone and drop add no work.
+    internal_pins: OnceLock<Arc<AtomicU64>>,
 }
 
 impl Clone for LoadSnapshot {
@@ -1381,7 +1380,7 @@ impl Clone for LoadSnapshot {
             sequence: self.sequence,
             delta_len: self.delta_len,
             deltas: self.deltas.clone(),
-            internal_pins: ArcSwapOption::empty(),
+            internal_pins: OnceLock::new(),
         }
     }
 }
@@ -1408,25 +1407,15 @@ impl LoadSnapshot {
 
     #[inline]
     pub(crate) fn pin_counter(&self) -> Arc<AtomicU64> {
-        if let Some(counter) = self.internal_pins.load_full() {
-            return counter;
-        }
-        self.init_pin_counter()
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn init_pin_counter(&self) -> Arc<AtomicU64> {
-        let fresh = Arc::new(AtomicU64::new(0));
-        let prev = self
-            .internal_pins
-            .compare_and_swap(&Option::<Arc<AtomicU64>>::None, Some(Arc::clone(&fresh)));
-        prev.as_ref().map_or(fresh, Arc::clone)
+        Arc::clone(
+            self.internal_pins
+                .get_or_init(|| Arc::new(AtomicU64::new(0))),
+        )
     }
 
     #[inline]
     pub(crate) fn existing_pin_counter(&self) -> Option<Arc<AtomicU64>> {
-        self.internal_pins.load_full()
+        self.internal_pins.get().cloned()
     }
 
     pub fn get(&self, url: &str) -> Option<&WorkerLoadResponse> {
