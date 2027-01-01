@@ -5698,7 +5698,10 @@ async fn requeued_grpc_victim_client_disconnect_releases_ticket() {
         .await;
 
         low.abort();
-        let _ = low.await;
+        assert!(
+            matches!(low.await, Err(err) if err.is_cancelled()),
+            "streaming={streaming}"
+        );
         until("disconnected victim gives up its put-back ticket", || {
             engine_metric_total(&policies, "smg_policy_admission_held{") == 0
         })
@@ -6713,7 +6716,7 @@ async fn requeued_grpc_victim_releases_single_pool_hold_on_requeue_completion_an
 
         if disconnect {
             low.abort();
-            let _ = low.await;
+            assert!(matches!(low.await, Err(err) if err.is_cancelled()));
             until("disconnected victim releases its ticket", || {
                 engine_metric_total(&policies, "smg_policy_admission_held{") == 0
             })
