@@ -419,6 +419,7 @@ fn a_request_names_its_start_or_is_refused_by_the_field() {
         resume_seq,
         with_needs,
         resume_term,
+        ..Default::default()
     };
     assert_eq!(start(&request(0, 0, false)).ok(), Some(Start::Snapshot));
     assert_eq!(
