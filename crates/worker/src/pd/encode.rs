@@ -1,8 +1,9 @@
 use std::{collections::HashMap, fmt::Write as _};
 
 use super::prepared_input::PreparedInputCapability;
+pub use crate::runtime_profile::EncodeHandoff;
 use crate::{
-    runtime_profile::{EncodeHandoffKind, RuntimeProfile},
+    runtime_profile::RuntimeProfile,
     worker::{RuntimeType, WorkerType},
 };
 
@@ -15,21 +16,8 @@ const EC_CONNECTOR_LABEL: &str = "ec_connector";
 
 const EC_BOTH: &str = "ec_both";
 
-/// How an encode worker's output reaches the prefill side.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EncodeHandoff {
-    PreparedInput,
-    Rendezvous,
-    Push,
-}
-
 pub const fn encode_handoff(runtime: RuntimeType) -> Option<EncodeHandoff> {
-    match RuntimeProfile::of(runtime).encode_handoff() {
-        Some(EncodeHandoffKind::PreparedInput) => Some(EncodeHandoff::PreparedInput),
-        Some(EncodeHandoffKind::Rendezvous) => Some(EncodeHandoff::Rendezvous),
-        Some(EncodeHandoffKind::Push) => Some(EncodeHandoff::Push),
-        None => None,
-    }
+    RuntimeProfile::of(runtime).encode_handoff()
 }
 
 impl RuntimeType {

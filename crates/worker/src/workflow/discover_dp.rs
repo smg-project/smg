@@ -121,16 +121,6 @@ async fn grpc_fallback_width<H: WorkflowHost>(
     }
 }
 
-#[cfg(test)]
-async fn vllm_fallback_width<H: WorkflowHost>(
-    host: &H,
-    url: &str,
-    count: usize,
-    dial: &EngineDial,
-) -> Result<Option<usize>, String> {
-    grpc_fallback_width(host, url, RuntimeType::Vllm, count, dial).await
-}
-
 /// A read that learned nothing lacks the rank loads too: the step has no later read.
 fn missing_rank_loads(loads: &NativeLoads, ranks: usize) -> Option<&'static str> {
     match loads {

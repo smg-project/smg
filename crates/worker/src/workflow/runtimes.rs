@@ -80,12 +80,12 @@ const fn build_http_runtimes() -> [HttpRuntime; HTTP_RUNTIME_COUNT] {
 pub(super) const HTTP_RUNTIMES: [HttpRuntime; HTTP_RUNTIME_COUNT] = build_http_runtimes();
 
 pub(super) const GRPC_RUNTIMES: [RuntimeType; GRPC_RUNTIME_COUNT] =
-    RuntimeProfile::ordered_grpc_runtimes(false);
+    RuntimeProfile::grpc_reach_runtimes();
 
 /// The runtimes a gRPC detection asks one after another, in that order. The same five as
 /// [`GRPC_RUNTIMES`], the last two swapped; each list's failure text follows its own order.
 pub(super) const GRPC_DETECTION_ORDER: [RuntimeType; GRPC_RUNTIME_COUNT] =
-    RuntimeProfile::ordered_grpc_runtimes(true);
+    RuntimeProfile::grpc_detection_runtimes();
 
 pub(super) const DEFAULT_RUNTIME: RuntimeType = RuntimeProfile::default_runtime();
 
@@ -138,6 +138,30 @@ mod tests {
         };
         assert_eq!(sorted(&GRPC_RUNTIMES), sorted(&GRPC_DETECTION_ORDER));
         assert_eq!(sorted(&GRPC_RUNTIMES).len(), GRPC_RUNTIMES.len());
+    }
+
+    #[test]
+    fn grpc_lists_preserve_exact_reach_and_detection_order() {
+        assert_eq!(
+            GRPC_RUNTIMES,
+            [
+                RuntimeType::Sglang,
+                RuntimeType::Vllm,
+                RuntimeType::Trtllm,
+                RuntimeType::Mlx,
+                RuntimeType::TokenSpeed,
+            ]
+        );
+        assert_eq!(
+            GRPC_DETECTION_ORDER,
+            [
+                RuntimeType::Sglang,
+                RuntimeType::Vllm,
+                RuntimeType::Trtllm,
+                RuntimeType::TokenSpeed,
+                RuntimeType::Mlx,
+            ]
+        );
     }
 
     #[test]

@@ -1,12 +1,13 @@
-//! Static per-runtime capabilities for the worker crate.
+//! Static per-runtime capabilities held in [`PROFILES`].
 //!
-//! Each `RuntimeType` fills one row of [`PROFILES`] via `runtime_profiles!`, so adding a runtime
-//! requires deciding every static worker capability here instead of updating scattered matches.
+//! Each `RuntimeType` fills one row of [`PROFILES`] via `runtime_profiles!`, so a new runtime
+//! does not build until its row decides each capability held here.
 
 use crate::worker::RuntimeType;
 
+/// How an encode worker's output reaches the prefill side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EncodeHandoffKind {
+pub enum EncodeHandoff {
     PreparedInput,
     Rendezvous,
     Push,
@@ -30,6 +31,20 @@ pub(crate) enum MetadataRead {
 
 #[cfg(any(test, feature = "workflow"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GrpcRanks {
+    reach: u8,
+    detection: u8,
+}
+
+#[cfg(any(test, feature = "workflow"))]
+#[derive(Clone, Copy)]
+enum GrpcOrder {
+    Reach,
+    Detection,
+}
+
+#[cfg(any(test, feature = "workflow"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ZmqProfile {
     order: u8,
     supports_disaggregation: bool,
@@ -37,13 +52,6 @@ pub(crate) struct ZmqProfile {
 
 #[cfg(any(test, feature = "workflow"))]
 impl ZmqProfile {
-    const fn new(order: u8, supports_disaggregation: bool) -> Self {
-        Self {
-            order,
-            supports_disaggregation,
-        }
-    }
-
     pub(crate) const fn order(self) -> u8 {
         self.order
     }
@@ -66,24 +74,6 @@ pub(crate) struct HttpProbeProfile {
 
 #[cfg(any(test, feature = "workflow"))]
 impl HttpProbeProfile {
-    const fn new(
-        order: u8,
-        owners: &'static [&'static str],
-        path: &'static str,
-        legacy_path: Option<&'static str>,
-        metadata: MetadataRead,
-        reports_dp: bool,
-    ) -> Self {
-        Self {
-            order,
-            owners,
-            path,
-            legacy_path,
-            metadata,
-            reports_dp,
-        }
-    }
-
     pub(crate) const fn order(&self) -> u8 {
         self.order
     }
@@ -109,15 +99,16 @@ impl HttpProbeProfile {
 struct WorkflowProfile {
     runtime: RuntimeType,
     default_runtime: bool,
+    /// The gRPC wire accepts rank pins independently of its width report, as vLLM's does.
     grpc_dp_width_fallback: bool,
-    grpc_ranks: Option<(u8, u8)>,
+    grpc_ranks: Option<GrpcRanks>,
     zmq: Option<ZmqProfile>,
     http_probe: Option<HttpProbeProfile>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct RuntimeProfile {
-    encode_handoff: Option<EncodeHandoffKind>,
+    encode_handoff: Option<EncodeHandoff>,
     #[cfg(any(test, feature = "runtime"))]
     self_hosted: bool,
     #[cfg(any(test, feature = "runtime"))]
@@ -128,16 +119,16 @@ pub(crate) struct RuntimeProfile {
 
 macro_rules! runtime_profiles {
     ($(
-        RuntimeType::$variant:ident => (
-            $default:expr,
-            $self_hosted:expr,
-            $handoff:expr,
-            $bootstrap:ident,
-            $dp_fallback:expr,
-            $grpc_ranks:expr,
-            $zmq:expr,
-            $http:expr $(,)?
-        )
+        RuntimeType::$variant:ident => {
+            default_runtime: $default:expr,
+            self_hosted: $self_hosted:expr,
+            encode_handoff: $handoff:expr,
+            prefill_bootstrap: $bootstrap:ident,
+            grpc_dp_width_fallback: $dp_fallback:expr,
+            grpc_ranks: $grpc_ranks:expr,
+            zmq: $zmq:expr,
+            http_probe: $http:expr $(,)?
+        }
     ),+ $(,)?) => {
         #[repr(usize)]
         enum ProfileSlot { $($variant,)+ }
@@ -172,36 +163,104 @@ macro_rules! runtime_profiles {
 }
 
 runtime_profiles! {
-    RuntimeType::Unspecified => (false, true, None, Always, false, None, None, None),
-    RuntimeType::Sglang => (
-        true,
-        true,
-        Some(EncodeHandoffKind::PreparedInput),
-        Always,
-        false,
-        Some((0, 0)),
-        Some(ZmqProfile::new(2, false)),
-        Some(HttpProbeProfile::new(1, &["sglang", "nvidia"], "/server_info", Some("/get_server_info"), MetadataRead::InfoRoutes, true)),
-    ),
-    RuntimeType::Vllm => (
-        false,
-        true,
-        Some(EncodeHandoffKind::Push),
-        MooncakeOnly,
-        true,
-        Some((1, 1)),
-        Some(ZmqProfile::new(0, false)),
-        Some(HttpProbeProfile::new(0, &["vllm"], "/version", None, MetadataRead::ModelListAndPath, false)),
-    ),
-    RuntimeType::Trtllm => (false, true, None, Always, false, Some((2, 2)), None, None),
-    RuntimeType::Mlx => (false, true, None, Always, false, Some((3, 4)), None, None),
-    RuntimeType::TokenSpeed => (false, true, Some(EncodeHandoffKind::Rendezvous), Always, false, Some((4, 3)), Some(ZmqProfile::new(1, true)), None),
-    RuntimeType::Generic => (false, true, None, Always, false, None, None, None),
-    RuntimeType::External => (false, false, None, Always, false, None, None, None),
+    RuntimeType::Unspecified => {
+        default_runtime: false,
+        self_hosted: true,
+        encode_handoff: None,
+        prefill_bootstrap: Always,
+        grpc_dp_width_fallback: false,
+        grpc_ranks: None,
+        zmq: None,
+        http_probe: None,
+    },
+    RuntimeType::Sglang => {
+        default_runtime: true,
+        self_hosted: true,
+        encode_handoff: Some(EncodeHandoff::PreparedInput),
+        prefill_bootstrap: Always,
+        grpc_dp_width_fallback: false,
+        grpc_ranks: Some(GrpcRanks { reach: 0, detection: 0 }),
+        zmq: Some(ZmqProfile { order: 2, supports_disaggregation: false }),
+        http_probe: Some(HttpProbeProfile {
+            order: 1,
+            owners: &["sglang", "nvidia"],
+            path: "/server_info",
+            legacy_path: Some("/get_server_info"),
+            metadata: MetadataRead::InfoRoutes,
+            reports_dp: true,
+        }),
+    },
+    RuntimeType::Vllm => {
+        default_runtime: false,
+        self_hosted: true,
+        encode_handoff: Some(EncodeHandoff::Push),
+        prefill_bootstrap: MooncakeOnly,
+        grpc_dp_width_fallback: true,
+        grpc_ranks: Some(GrpcRanks { reach: 1, detection: 1 }),
+        zmq: Some(ZmqProfile { order: 0, supports_disaggregation: false }),
+        http_probe: Some(HttpProbeProfile {
+            order: 0,
+            owners: &["vllm"],
+            path: "/version",
+            legacy_path: None,
+            metadata: MetadataRead::ModelListAndPath,
+            reports_dp: false,
+        }),
+    },
+    RuntimeType::Trtllm => {
+        default_runtime: false,
+        self_hosted: true,
+        encode_handoff: None,
+        prefill_bootstrap: Always,
+        grpc_dp_width_fallback: false,
+        grpc_ranks: Some(GrpcRanks { reach: 2, detection: 2 }),
+        zmq: None,
+        http_probe: None,
+    },
+    RuntimeType::Mlx => {
+        default_runtime: false,
+        self_hosted: true,
+        encode_handoff: None,
+        prefill_bootstrap: Always,
+        grpc_dp_width_fallback: false,
+        grpc_ranks: Some(GrpcRanks { reach: 3, detection: 4 }),
+        zmq: None,
+        http_probe: None,
+    },
+    RuntimeType::TokenSpeed => {
+        default_runtime: false,
+        self_hosted: true,
+        encode_handoff: Some(EncodeHandoff::Rendezvous),
+        prefill_bootstrap: Always,
+        grpc_dp_width_fallback: false,
+        grpc_ranks: Some(GrpcRanks { reach: 4, detection: 3 }),
+        zmq: Some(ZmqProfile { order: 1, supports_disaggregation: true }),
+        http_probe: None,
+    },
+    RuntimeType::Generic => {
+        default_runtime: false,
+        self_hosted: true,
+        encode_handoff: None,
+        prefill_bootstrap: Always,
+        grpc_dp_width_fallback: false,
+        grpc_ranks: None,
+        zmq: None,
+        http_probe: None,
+    },
+    RuntimeType::External => {
+        default_runtime: false,
+        self_hosted: false,
+        encode_handoff: None,
+        prefill_bootstrap: Always,
+        grpc_dp_width_fallback: false,
+        grpc_ranks: None,
+        zmq: None,
+        http_probe: None,
+    },
 }
 
 impl RuntimeProfile {
-    pub(crate) const fn encode_handoff(&self) -> Option<EncodeHandoffKind> {
+    pub(crate) const fn encode_handoff(&self) -> Option<EncodeHandoff> {
         self.encode_handoff
     }
 }
@@ -276,11 +335,14 @@ impl RuntimeProfile {
         count
     }
 
-    pub(crate) const fn ordered_grpc_runtimes<const N: usize>(detection: bool) -> [RuntimeType; N] {
+    const fn ordered_grpc_runtimes<const N: usize>(order: GrpcOrder) -> [RuntimeType; N] {
         let (mut out, mut seen, mut i) = ([Self::default_runtime(); N], [false; N], 0);
         while i < PROFILES.len() {
-            if let Some((rank, det_rank)) = PROFILES[i].workflow.grpc_ranks {
-                let idx = if detection { det_rank } else { rank } as usize;
+            if let Some(ranks) = PROFILES[i].workflow.grpc_ranks {
+                let idx = match order {
+                    GrpcOrder::Reach => ranks.reach,
+                    GrpcOrder::Detection => ranks.detection,
+                } as usize;
                 assert!(idx < N && !seen[idx], "invalid gRPC runtime rank");
                 out[idx] = PROFILES[i].workflow.runtime;
                 seen[idx] = true;
@@ -293,6 +355,14 @@ impl RuntimeProfile {
             k += 1;
         }
         out
+    }
+
+    pub(crate) const fn grpc_reach_runtimes<const N: usize>() -> [RuntimeType; N] {
+        Self::ordered_grpc_runtimes(GrpcOrder::Reach)
+    }
+
+    pub(crate) const fn grpc_detection_runtimes<const N: usize>() -> [RuntimeType; N] {
+        Self::ordered_grpc_runtimes(GrpcOrder::Detection)
     }
 }
 
@@ -338,9 +408,7 @@ mod tests {
             );
         }
         assert_eq!(
-            RuntimeProfile::ordered_grpc_runtimes::<{ RuntimeProfile::grpc_runtime_count() }>(
-                false
-            ),
+            RuntimeProfile::grpc_reach_runtimes::<{ RuntimeProfile::grpc_runtime_count() }>(),
             [
                 RuntimeType::Sglang,
                 RuntimeType::Vllm,
@@ -350,7 +418,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            RuntimeProfile::ordered_grpc_runtimes::<{ RuntimeProfile::grpc_runtime_count() }>(true),
+            RuntimeProfile::grpc_detection_runtimes::<{ RuntimeProfile::grpc_runtime_count() }>(),
             [
                 RuntimeType::Sglang,
                 RuntimeType::Vllm,
@@ -361,15 +429,15 @@ mod tests {
         );
         assert_eq!(
             RuntimeProfile::of(RuntimeType::Sglang).encode_handoff(),
-            Some(EncodeHandoffKind::PreparedInput)
+            Some(EncodeHandoff::PreparedInput)
         );
         assert_eq!(
             RuntimeProfile::of(RuntimeType::Vllm).encode_handoff(),
-            Some(EncodeHandoffKind::Push)
+            Some(EncodeHandoff::Push)
         );
         assert_eq!(
             RuntimeProfile::of(RuntimeType::TokenSpeed).encode_handoff(),
-            Some(EncodeHandoffKind::Rendezvous)
+            Some(EncodeHandoff::Rendezvous)
         );
         let zmq_vllm = RuntimeProfile::of(RuntimeType::Vllm)
             .zmq()
