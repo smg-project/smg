@@ -553,7 +553,6 @@ impl RequestPipeline {
         Ok(build)
     }
 
-    #[expect(clippy::too_many_arguments)]
     async fn run_attempt(
         &self,
         dctx: &mut DispatchContext,
@@ -562,7 +561,6 @@ impl RequestPipeline {
         stamp: &AttemptStamp,
         attempt: u32,
         last_attempt: bool,
-        shm_guard: &mut ShmCleanupGuard,
     ) -> Result<Option<Response>, Response> {
         dctx.attempt = attempt;
         let consumed = || {
@@ -627,7 +625,6 @@ impl RequestPipeline {
             &self.stages.worker_selection,
         )
         .await?;
-        shm_guard.disarm();
         self.stages
             .response_processing
             .process(dctx, attempt_spec)
@@ -704,7 +701,7 @@ impl RequestPipeline {
                 spec,
                 stamp,
             } = build;
-            let mut shm_guard = ShmCleanupGuard::collect(plan.generate_requests_mut().map(|r| &*r));
+            let shm_guard = ShmCleanupGuard::collect(plan.generate_requests_mut().map(|r| &*r));
 
             let model_id = ctx.input.model_id.clone();
             let mut dctx = match ctx.into_dispatch() {
@@ -714,6 +711,7 @@ impl RequestPipeline {
                     return Err(response);
                 }
             };
+            dctx.shm_guard = shm_guard;
             Metrics::record_request_buffers_released_early(plan.wire_len());
 
             // Skip retries that cannot safely replay an encoder's replica-bound handoff (the
@@ -739,7 +737,6 @@ impl RequestPipeline {
                         &stamp,
                         attempt,
                         last_attempt,
-                        &mut shm_guard,
                     )
                     .await
                 {

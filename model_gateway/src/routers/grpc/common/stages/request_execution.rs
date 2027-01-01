@@ -64,6 +64,7 @@ use crate::{
             proto_wrapper::{
                 DispatchBooking, FanoutStream, FirstItem, PrefillTicket, ProtoEmbedRequest,
                 ProtoGenerateRequest, ProtoGenerateResponse, ProtoRequest, ProtoStream,
+                ShmCleanupGuard,
             },
             sequential_pd::{
                 batch_skips_prefill, execute_sequential_pd, DecodeBehindPrefill, SequentialPlan,
@@ -391,6 +392,7 @@ pub(crate) fn execute_plan<'a>(
             input.limit_deadline(limit);
         }
         let language_model_reads_grids = ctx.routing.language_model_reads_grids;
+        let shm_guard = &ctx.shm_guard;
         let dispatch = async {
             match execution_plan {
                 ExecutionPlan::Single(request) => match request {
@@ -403,6 +405,7 @@ pub(crate) fn execute_plan<'a>(
                             ledger,
                             dispatched_at.into_std(),
                             &CacheSessionHeaders::new(ctx.headers.as_ref()),
+                            shm_guard,
                         )
                         .await
                     }
@@ -430,6 +433,7 @@ pub(crate) fn execute_plan<'a>(
                         behind.take(),
                         language_model_reads_grids,
                         selection.worker_registry(),
+                        shm_guard,
                     ))
                     .await
                 }
@@ -447,6 +451,7 @@ pub(crate) fn execute_plan<'a>(
                         behind.take(),
                         language_model_reads_grids,
                         selection.worker_registry(),
+                        shm_guard,
                     ))
                     .await
                 }
@@ -464,6 +469,7 @@ pub(crate) fn execute_plan<'a>(
                         &mut behind,
                         language_model_reads_grids,
                         selection.worker_registry(),
+                        shm_guard,
                     )
                     .await
                 }
@@ -812,6 +818,7 @@ pub(super) async fn execute_pd_dispatch(
     behind: Option<DecodeBehindPrefill<'_>>,
     language_model_reads_grids: bool,
     worker_registry: &WorkerRegistry,
+    shm_guard: &ShmCleanupGuard,
 ) -> Result<ExecutionResult, Response> {
     let Some(runtime_type) = workers.disaggregated_runtime_type() else {
         return Err(pd_selection_missing());
@@ -835,6 +842,7 @@ pub(super) async fn execute_pd_dispatch(
                 behind,
                 batch_dispatched_at,
                 worker_registry,
+                shm_guard,
             )
             .await
         }
@@ -852,6 +860,7 @@ pub(super) async fn execute_pd_dispatch(
                         room_residue,
                         encode,
                         None,
+                        shm_guard,
                     )
                     .await
                 }
@@ -864,6 +873,7 @@ pub(super) async fn execute_pd_dispatch(
                         ledger,
                         encode,
                         prepared_deadline,
+                        shm_guard,
                     )
                     .await
                 }
@@ -974,6 +984,7 @@ async fn execute_fanout_pd(
     room_residue: Option<RoomResidue>,
     encode: Option<EncodeWatch>,
     prepared: Option<PreparedInputPlan>,
+    shm_guard: &ShmCleanupGuard,
 ) -> Result<ExecutionResult, Response> {
     let mut subs = pd_fanout_requests(&proto_request, n, workers, room_residue);
     debug!(
@@ -1004,6 +1015,7 @@ async fn execute_fanout_pd(
                     ledger,
                     child_encode,
                     child_deadline,
+                    shm_guard,
                 )
                 .await
             }
@@ -1071,6 +1083,7 @@ pub(super) async fn execute_epd_dispatch(
     behind: Option<DecodeBehindPrefill<'_>>,
     language_model_reads_grids: bool,
     worker_registry: &WorkerRegistry,
+    shm_guard: &ShmCleanupGuard,
 ) -> Result<ExecutionResult, Response> {
     let non_retryable_encode = matches!(
         encode,
@@ -1095,6 +1108,7 @@ pub(super) async fn execute_epd_dispatch(
                     None,
                     None,
                     Some(*input),
+                    shm_guard,
                 )
                 .await?;
                 return Ok(attribute_pd_sides(result, workers, streaming, None));
@@ -1122,6 +1136,7 @@ pub(super) async fn execute_epd_dispatch(
             behind,
             language_model_reads_grids,
             worker_registry,
+            shm_guard,
         )
         .await;
         if result.is_ok() {
@@ -1434,6 +1449,7 @@ pub(super) async fn execute_batch_dispatch(
     behind: &mut Option<DecodeBehindPrefill<'_>>,
     language_model_reads_grids: bool,
     worker_registry: &WorkerRegistry,
+    shm_guard: &ShmCleanupGuard,
 ) -> Result<ExecutionResult, Response> {
     let mut decode_dispatched_at = dispatched_at;
     let (prefill_guards, count): (Vec<Option<PrefillLoadGuard>>, _) = match kind {
@@ -1446,9 +1462,15 @@ pub(super) async fn execute_batch_dispatch(
             prefill.ahead_of_its_send(|| {
                 pd_batch_refusal(&requests, workers, language_model_reads_grids)
             })?;
-            if let Some(decode) = workers.decode_worker() {
-                if !worker_registry.is_current_handle(decode) {
-                    return Err(deregistered_decode_response(decode.as_ref()));
+            let sequential = workers
+                .disaggregated_runtime_type()
+                .and_then(|runtime| PdProtocol::for_runtime(*runtime))
+                .is_some_and(|protocol| protocol.dispatch == PdDispatch::Sequential);
+            if sequential {
+                if let Some(decode) = workers.decode_worker() {
+                    if !worker_registry.is_current_handle(decode) {
+                        return Err(deregistered_decode_response(decode.as_ref()));
+                    }
                 }
             }
             // Said even where the refusal above is skipped: a prefill that owes no send pairs with
@@ -1459,10 +1481,6 @@ pub(super) async fn execute_batch_dispatch(
             {
                 decode_dispatched_at = sent_at;
             }
-            let sequential = workers
-                .disaggregated_runtime_type()
-                .and_then(|runtime| PdProtocol::for_runtime(*runtime))
-                .is_some_and(|protocol| protocol.dispatch == PdDispatch::Sequential);
             if sequential && batch_skips_prefill(workers, &requests) {
                 (requests.iter().map(|_| None).collect(), prefill.skipped())
             } else {
@@ -1489,6 +1507,7 @@ pub(super) async fn execute_batch_dispatch(
                             ledger,
                             dispatched_at,
                             session_headers,
+                            shm_guard,
                         )
                         .await
                     }
@@ -1506,6 +1525,7 @@ pub(super) async fn execute_batch_dispatch(
                             None, // the decode's send is said: by its guard, or by the batch above
                             language_model_reads_grids,
                             worker_registry,
+                            shm_guard,
                         )
                         .await
                     }
@@ -1625,6 +1645,7 @@ fn note_unpinned_prefill_room(prefill: &dyn Worker, request: &'static str) {
     });
 }
 
+#[expect(clippy::too_many_arguments)]
 pub(super) async fn execute_single(
     mut proto_request: ProtoGenerateRequest,
     clients: &mut ClientSelection,
@@ -1633,6 +1654,7 @@ pub(super) async fn execute_single(
     ledger: &AttemptLedger,
     dispatched_at: Instant,
     session_headers: &CacheSessionHeaders<'_>,
+    shm_guard: &ShmCleanupGuard,
 ) -> Result<ExecutionResult, Response> {
     let client = clients.single_or_mismatch("execute_single")?;
 
@@ -1646,6 +1668,7 @@ pub(super) async fn execute_single(
     if let Some(worker) = worker {
         WorkerMetrics::record_worker_request(worker.as_ref());
     }
+    let send_shm = shm_guard.track_send(&proto_request);
     let result = dispatch_single_booked(
         Box::pin(client.generate_with_cache_session(proto_request, Some(session_headers), count)),
         worker,
@@ -1654,6 +1677,9 @@ pub(super) async fn execute_single(
         dispatched_at,
     )
     .await;
+    if result.is_ok() {
+        send_shm.disarm();
+    }
     // A call the worker took is no success yet: the stream samples it at its first response.
     if let Some(status) = result.breaker_status().filter(|_| result.is_err()) {
         workers.record_outcome(ledger, status);
@@ -1977,6 +2003,7 @@ async fn await_prepared_prefill(
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 async fn execute_parallel_pd(
     proto_request: ProtoGenerateRequest,
     clients: &mut ClientSelection,
@@ -1985,6 +2012,7 @@ async fn execute_parallel_pd(
     ledger: &AttemptLedger,
     encode: Option<EncodeWatch>,
     prepared_deadline: Option<tokio::time::Instant>,
+    shm_guard: &ShmCleanupGuard,
 ) -> Result<ExecutionResult, Response> {
     let streaming = proto_request.stream();
     let runtime = workers
@@ -2073,6 +2101,7 @@ async fn execute_parallel_pd(
     let (prefill_count, decode_count) = (counts.next(), counts.next());
     let prefill_cooled = prefill_worker.cloned();
     let decode_cooled = workers.decode_worker().cloned();
+    let prefill_shm = shm_guard.track_send(&prefill_request);
     let mut prefill_dispatch: SideDispatch = Box::pin(dispatch_prefill_within(
         PrefillWait {
             bound: bound.clone(),
@@ -2082,6 +2111,7 @@ async fn execute_parallel_pd(
             let count = prefill_count.unwrap_or_default();
             let sent = prefill_client.generate_with_cache_session(prefill_request, None, count);
             let mut stream = cool_down_stream(sent.await, prefill_cooled.as_ref())?;
+            prefill_shm.disarm();
             if let Some(tx) = prepared_prefill {
                 relay_prefill_layout(stream.next(), tx).await?;
             }
@@ -2151,6 +2181,7 @@ async fn execute_parallel_pd(
             .map_err(|s| s.to_http_error("prepared_input", s.message().to_owned()))?;
         prefill_dispatch = Box::pin(std::future::ready(Ok(stream)));
     }
+    let decode_shm = shm_guard.track_send(&decode_request);
     let decode_dispatch: SideDispatch = Box::pin(async move {
         if let Some(key) = reuse_key {
             // Bound the optimization, not just inference. Stale capability
@@ -2167,7 +2198,9 @@ async fn execute_parallel_pd(
         }
         let count = decode_count.unwrap_or_default();
         let sent = decode_client.generate_with_cache_session(decode_request, None, count);
-        cool_down_stream(sent.await, decode_cooled.as_ref())
+        let stream = cool_down_stream(sent.await, decode_cooled.as_ref())?;
+        decode_shm.disarm();
+        Ok(stream)
     });
 
     let handoff_to = bound.as_ref().and(prefill_worker);
@@ -8576,6 +8609,7 @@ pub(crate) mod tests {
             &mut None,
             false,
             &registry,
+            &ShmCleanupGuard::default(),
         )
         .await
         .expect("batch dispatches");
@@ -8875,6 +8909,7 @@ pub(crate) mod tests {
             &mut behind,
             false,
             &registry,
+            &ShmCleanupGuard::default(),
         )
         .await
         .expect("batch dispatches");
@@ -9033,6 +9068,7 @@ pub(crate) mod tests {
             None,
             false,
             &WorkerRegistry::new(),
+            &ShmCleanupGuard::default(),
         )
         .await
         else {

@@ -40,7 +40,7 @@ use super::{
     },
     proto_wrapper::{
         EncodeItemBootstrapInfo, ProtoEmbedComplete, ProtoEmbedRequest, ProtoGenerateRequest,
-        ProtoInputLogProbs, ProtoRequest, ProtoStream,
+        ProtoInputLogProbs, ProtoRequest, ProtoStream, ShmCleanupGuard,
     },
     regular::{
         stages::decisions::scoring::{DecisionPrompt, DecisionScoring},
@@ -374,6 +374,7 @@ pub(crate) struct DispatchContext {
     pub dispatch: Option<DispatchMetadata>,
     pub load_guards: Option<LoadGuards>,
     pub pd_prefill_guard: Option<PrefillAhead>,
+    pub shm_guard: ShmCleanupGuard,
     pub response: ResponseState,
 }
 
@@ -1184,6 +1185,7 @@ impl RequestContext {
             dispatch: None,
             load_guards: None,
             pd_prefill_guard: self.state.pd_prefill_guard,
+            shm_guard: ShmCleanupGuard::default(),
             response: self.state.response,
         }))
     }

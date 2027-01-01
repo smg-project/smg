@@ -23,7 +23,7 @@ use crate::routers::{
             RequestContext,
         },
         multimodal::ec_push::PushEncodePlan,
-        proto_wrapper::ProtoGenerateRequest,
+        proto_wrapper::{ProtoGenerateRequest, ShmCleanupGuard},
         regular::stages::testing::mock_backend_client,
         zmq_client::CacheSessionHeaders,
     },
@@ -207,6 +207,7 @@ async fn a_single_request_counts_at_its_call_and_not_at_its_guards() {
             &AttemptLedger::default(),
             Instant::now(),
             &CacheSessionHeaders::new(None),
+            &ShmCleanupGuard::default(),
         )
         .await;
         assert_eq!(counted(&single.stage), expected, "{}", sent.is_ok());
@@ -267,6 +268,7 @@ async fn a_zmq_request_refused_ahead_of_the_adapter_counts_nothing() {
         &AttemptLedger::default(),
         Instant::now(),
         &CacheSessionHeaders::new(None),
+        &ShmCleanupGuard::default(),
     )
     .await;
     assert!(refused.is_err(), "the lane serves no such request");
@@ -302,6 +304,7 @@ async fn a_zmq_request_counts_at_the_adapters_send_and_not_at_its_refusal() {
             &AttemptLedger::default(),
             Instant::now(),
             &CacheSessionHeaders::new(None),
+            &ShmCleanupGuard::default(),
         )
         .await;
         assert_eq!(counted(&single.stage), expected, "{}", sent.is_ok());
@@ -337,6 +340,7 @@ async fn a_zmq_pair_the_adapter_refuses_counts_nothing() {
         None,
         false,
         &WorkerRegistry::new(),
+        &ShmCleanupGuard::default(),
     )
     .await;
     assert!(sent.is_err(), "the adapter refuses both sides");
@@ -416,6 +420,7 @@ async fn a_pair_counts_at_its_prefills_call() {
             None,
             false,
             &registry,
+            &ShmCleanupGuard::default(),
         )
         .await;
         assert_eq!(
@@ -460,6 +465,7 @@ async fn a_batch_counts_once_at_its_first_sub_requests_call() {
             &mut None,
             false,
             &registry,
+            &ShmCleanupGuard::default(),
         )
         .await;
         assert_eq!(
@@ -491,6 +497,7 @@ async fn a_batch_of_single_requests_counts_once() {
         &mut None,
         false,
         &WorkerRegistry::new(),
+        &ShmCleanupGuard::default(),
     )
     .await;
     assert_eq!(counted(&single.stage), 1, "{}", sent.is_ok());
@@ -544,6 +551,7 @@ async fn a_push_request_counts_at_its_encoders_call() {
             None,
             false,
             &registry,
+            &ShmCleanupGuard::default(),
         )
         .await;
         assert_eq!(
@@ -586,6 +594,7 @@ async fn a_prepared_request_whose_job_is_not_built_counts_nothing() {
             None,
             false,
             &WorkerRegistry::new(),
+            &ShmCleanupGuard::default(),
         )
         .await;
         assert!(refused.is_err(), "n={n}");
@@ -650,6 +659,7 @@ async fn a_prepared_request_none_of_whose_legs_reaches_a_client_counts_nothing()
         None,
         false,
         &WorkerRegistry::new(),
+        &ShmCleanupGuard::default(),
     )
     .await;
     let Err(response) = refused else {

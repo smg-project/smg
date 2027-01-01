@@ -114,6 +114,7 @@ async fn a_call_that_cannot_reach_its_worker_takes_the_worker_out() {
                 &ledger,
                 Instant::now(),
                 &CacheSessionHeaders::new(None),
+                &ShmCleanupGuard::default(),
             )
             .await
         };
@@ -254,6 +255,7 @@ async fn a_dead_pd_side_leaves_rotation_while_its_partner_stays() {
                 None,
                 false,
                 &registry,
+                &ShmCleanupGuard::default(),
             )
             .await;
             live_task.abort();
@@ -404,6 +406,7 @@ async fn a_prefill_read_ahead_disconnect_and_dropped_decode_handoff_disconnect_b
         None,
         false,
         &registry,
+        &ShmCleanupGuard::default(),
     )
     .await;
     assert!(res.is_err());
@@ -446,6 +449,7 @@ async fn a_prefill_read_ahead_disconnect_and_dropped_decode_handoff_disconnect_b
         let notified = cooled.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
+        let shm_guard = ShmCleanupGuard::default();
         let dispatch = execute_pd_dispatch(
             ProtoGenerateRequest::Sglang(Box::default()),
             &mut clients2,
@@ -459,6 +463,7 @@ async fn a_prefill_read_ahead_disconnect_and_dropped_decode_handoff_disconnect_b
             None,
             false,
             &registry2,
+            &shm_guard,
         );
         tokio::pin!(dispatch);
         tokio::time::timeout(Duration::from_secs(2), async {

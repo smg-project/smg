@@ -5483,6 +5483,433 @@ async fn vllm_grpc_pd_fanout_deregistered_decode_retains_shm_for_retry_and_unlin
 }
 
 #[tokio::test]
+#[cfg(target_os = "linux")]
+async fn tokenspeed_parallel_pd_immediate_decode_refusal_keeps_shm_until_retired_prefill_finishes()
+{
+    use std::fs;
+
+    use axum::http::StatusCode;
+    use openai_protocol::worker::WorkerStatus;
+    use serde_json::json;
+    use tokio::sync::Notify;
+
+    use crate::routers::{
+        common::placement::tests::{engine_registry, stock_engine_on},
+        grpc::{
+            backend_client::BasicWorkerBuilder,
+            proto_wrapper::{
+                collect_tokenspeed_generate_request_shm_handles, mm_shm_dev_writable,
+                write_tokenspeed_shm_with, ProtoGenerateRequest,
+            },
+            regular::symphony::template::Templates,
+            test_engine::serve_on_loopback,
+            utils,
+        },
+    };
+
+    const TS_MODEL: &str = "tokenspeed-parallel-pd-shm-retire-model";
+
+    #[derive(Clone, Copy)]
+    enum PrefillBehavior {
+        DelayedRead,
+        DelayedFailWithoutReading,
+        QueuedUnreadOkStream,
+    }
+
+    #[derive(Clone)]
+    struct ShmTokenSpeedStub {
+        behavior: PrefillBehavior,
+        reject_immediately: bool,
+        release: Arc<Notify>,
+        done: Arc<Notify>,
+        hits: Arc<AtomicUsize>,
+        shm_bytes_read: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    #[tonic::async_trait]
+    impl TokenSpeedScheduler for ShmTokenSpeedStub {
+        type GenerateStream = GenStream;
+        type SubscribeKvEventsStream = KvEventStream;
+        type GetTokenizerStream = TokenizerStream;
+
+        async fn generate(
+            &self,
+            request: TonicRequest<ts::GenerateRequest>,
+        ) -> Result<TonicResponse<Self::GenerateStream>, Status> {
+            self.hits.fetch_add(1, Ordering::SeqCst);
+            if self.reject_immediately {
+                return Err(Status::unavailable("decode refused immediately"));
+            }
+            let inner = request.into_inner();
+            match self.behavior {
+                PrefillBehavior::DelayedRead => {
+                    self.release.notified().await;
+                    for handle in collect_tokenspeed_generate_request_shm_handles(&inner) {
+                        let path = Path::new("/dev/shm").join(&handle.name);
+                        let bytes = fs::read(&path).map_err(|err| {
+                            self.done.notify_one();
+                            Status::internal(format!("missing shm {}: {err}", handle.name))
+                        })?;
+                        let _ = fs::remove_file(&path);
+                        self.shm_bytes_read
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push(bytes);
+                    }
+                    self.done.notify_one();
+                }
+                PrefillBehavior::DelayedFailWithoutReading => {
+                    self.release.notified().await;
+                    self.done.notify_one();
+                    return Err(Status::unavailable("prefill failed after retirement"));
+                }
+                PrefillBehavior::QueuedUnreadOkStream => {
+                    self.done.notify_one();
+                }
+            }
+            let items = generate_frames(&inner.request_id, 2, 0);
+            Ok(TonicResponse::new(Box::pin(futures::stream::iter(items))))
+        }
+
+        async fn health_check(
+            &self,
+            _: TonicRequest<ts::HealthCheckRequest>,
+        ) -> Result<TonicResponse<ts::HealthCheckResponse>, Status> {
+            Ok(TonicResponse::new(ts::HealthCheckResponse {
+                healthy: true,
+                message: "ok".to_owned(),
+            }))
+        }
+
+        async fn abort(
+            &self,
+            _: TonicRequest<ts::AbortRequest>,
+        ) -> Result<TonicResponse<ts::AbortResponse>, Status> {
+            Ok(TonicResponse::new(ts::AbortResponse {
+                success: true,
+                message: String::new(),
+            }))
+        }
+
+        async fn get_model_info(
+            &self,
+            _: TonicRequest<ts::GetModelInfoRequest>,
+        ) -> Result<TonicResponse<ts::GetModelInfoResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn get_server_info(
+            &self,
+            _: TonicRequest<ts::GetServerInfoRequest>,
+        ) -> Result<TonicResponse<ts::GetServerInfoResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn get_loads(
+            &self,
+            _: TonicRequest<ts::GetLoadsRequest>,
+        ) -> Result<TonicResponse<ts::GetLoadsResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn subscribe_kv_events(
+            &self,
+            _: TonicRequest<common::SubscribeKvEventsRequest>,
+        ) -> Result<TonicResponse<Self::SubscribeKvEventsStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn flush_cache(
+            &self,
+            _: TonicRequest<common::FlushCacheRequest>,
+        ) -> Result<TonicResponse<common::FlushCacheResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn start_profile(
+            &self,
+            _: TonicRequest<common::StartProfileRequest>,
+        ) -> Result<TonicResponse<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn stop_profile(
+            &self,
+            _: TonicRequest<common::StopProfileRequest>,
+        ) -> Result<TonicResponse<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn get_tokenizer(
+            &self,
+            _: TonicRequest<common::GetTokenizerRequest>,
+        ) -> Result<TonicResponse<Self::GetTokenizerStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+    }
+
+    struct AttachTokenSpeedShmStage {
+        inner: Box<dyn BuildStage>,
+        handle: common::ShmHandle,
+    }
+
+    #[async_trait::async_trait]
+    impl BuildStage for AttachTokenSpeedShmStage {
+        async fn build(&self, ctx: &mut RequestContext) -> Result<BuildOutput, Response> {
+            use ts::tensor_data::Payload;
+
+            let mut build = self.inner.build(ctx).await?;
+            for req in build.plan.generate_requests_mut() {
+                if let ProtoGenerateRequest::TokenSpeed(ts_req) = req {
+                    ts_req.mm_inputs = Some(ts::MultimodalInputs {
+                        items: vec![ts::MultimodalItem {
+                            encoder_input: Some(ts::TensorData {
+                                payload: Some(Payload::Shm(self.handle.clone())),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }],
+                    });
+                }
+            }
+            Ok(build)
+        }
+
+        fn name(&self) -> &'static str {
+            self.inner.name()
+        }
+
+        fn signature(&self) -> String {
+            self.inner.signature()
+        }
+    }
+
+    struct CleanupOnPanic(Option<PathBuf>);
+    impl Drop for CleanupOnPanic {
+        fn drop(&mut self) {
+            if let Some(path) = self.0.take() {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+
+    if !mm_shm_dev_writable() {
+        return;
+    }
+
+    let make_worker = |port: u16, role: WorkerType| -> Arc<dyn Worker> {
+        let w = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+            .worker_type(role)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .bootstrap_port(Some(8998))
+            .model(ModelCard::new(TS_MODEL))
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 1,
+                success_threshold: 1,
+                timeout_duration: Duration::from_secs(60),
+                window_duration: Duration::from_secs(60),
+            })
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build();
+        w.set_status(WorkerStatus::Ready);
+        Arc::new(w)
+    };
+
+    for (label, behavior) in [
+        (
+            "delayed prefill read succeeds after decode refusal",
+            PrefillBehavior::DelayedRead,
+        ),
+        (
+            "delayed prefill failure unlinks shm after retirement",
+            PrefillBehavior::DelayedFailWithoutReading,
+        ),
+        (
+            "queued unread ok prefill keeps shm after decode refusal",
+            PrefillBehavior::QueuedUnreadOkStream,
+        ),
+    ] {
+        let release = Arc::new(Notify::new());
+        let done = Arc::new(Notify::new());
+        let prefill_stub = ShmTokenSpeedStub {
+            behavior,
+            reject_immediately: false,
+            release: Arc::clone(&release),
+            done: Arc::clone(&done),
+            hits: Arc::new(AtomicUsize::new(0)),
+            shm_bytes_read: Arc::new(Mutex::new(Vec::new())),
+        };
+        let decode_stub = ShmTokenSpeedStub {
+            behavior,
+            reject_immediately: true,
+            release: Arc::new(Notify::new()),
+            done: Arc::new(Notify::new()),
+            hits: Arc::new(AtomicUsize::new(0)),
+            shm_bytes_read: Arc::new(Mutex::new(Vec::new())),
+        };
+        let prefill_port = serve_on_loopback(
+            Server::builder().add_service(TokenSpeedSchedulerServer::new(prefill_stub.clone())),
+        )
+        .await
+        .0
+        .port();
+        let decode_port = serve_on_loopback(
+            Server::builder().add_service(TokenSpeedSchedulerServer::new(decode_stub.clone())),
+        )
+        .await
+        .0
+        .port();
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let prefill = make_worker(prefill_port, WorkerType::Prefill);
+        let decode = make_worker(decode_port, WorkerType::Decode);
+        registry.register(Arc::clone(&prefill));
+        registry.register(Arc::clone(&decode));
+
+        let handle = write_tokenspeed_shm_with(4, |bytes| {
+            bytes.copy_from_slice(&[9, 8, 7, 6]);
+            Ok(())
+        })
+        .expect("stage /dev/shm segment");
+        let shm_path = Path::new("/dev/shm").join(&handle.name);
+        let mut panic_guard = CleanupOnPanic(Some(shm_path.clone()));
+        assert!(shm_path.exists(), "{label}: segment staged");
+
+        let policies = Arc::new(engine_registry());
+        stock_engine_on(&policies, "round_robin");
+        let deps = PipelineDeps::new(
+            Arc::clone(&registry),
+            policies,
+            None,
+            None,
+            Duration::from_secs(60),
+        );
+        let mut pipeline = RequestPipeline::build(Endpoint::Completion, Mode::PrefillDecode, &deps)
+            .expect("parallel PD completion pipeline");
+        let mut stages = Arc::into_inner(pipeline.stages).expect("unique stages");
+        stages.request_building = Box::new(AttachTokenSpeedShmStage {
+            inner: stages.request_building,
+            handle,
+        });
+        pipeline.stages = Arc::new(stages);
+
+        let tokenizer_registry = Arc::new(TokenizerRegistry::new());
+        let tokenizer = Arc::new(MockTokenizer::new()) as Arc<dyn Tokenizer>;
+        tokenizer_registry
+            .load("tok", TS_MODEL, "test", || async move { Ok(tokenizer) })
+            .await
+            .expect("load mock tokenizer");
+        let components = Arc::new(SharedComponents {
+            templates: Arc::new(Templates::new(Arc::clone(&tokenizer_registry))),
+            tokenizer_registry,
+            worker_registry: Arc::clone(&registry),
+            parser_resolver: utils::ParserResolver::disabled(),
+            multimodal: None,
+            tokenizer_autoload: true,
+            tokenizer_load_failures: Arc::default(),
+        });
+
+        let request: Arc<CompletionRequest> = Arc::new(
+            serde_json::from_value(json!({
+                "model": TS_MODEL,
+                "prompt": "hello world",
+                "max_tokens": 4,
+                "n": 1,
+                "stream": false,
+            }))
+            .expect("valid completion request"),
+        );
+        let retry = RetryConfig {
+            max_retries: 1,
+            initial_backoff_ms: 1,
+            max_backoff_ms: 1,
+            ..Default::default()
+        };
+        let response = pipeline
+            .execute_completion(
+                request,
+                None,
+                TS_MODEL.to_owned(),
+                components,
+                None,
+                None,
+                Some(&retry),
+            )
+            .await;
+
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{label}"
+        );
+        assert_eq!(decode_stub.hits.load(Ordering::SeqCst), 1, "{label}");
+        assert!(
+            shm_path.exists(),
+            "{label}: /dev/shm segment must survive abandonment while retired prefill is pending"
+        );
+
+        match behavior {
+            PrefillBehavior::DelayedRead => {
+                release.notify_one();
+                tokio::time::timeout(Duration::from_secs(5), done.notified())
+                    .await
+                    .expect("retired prefill completed");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert_eq!(
+                    *prefill_stub
+                        .shm_bytes_read
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner),
+                    vec![vec![9, 8, 7, 6]],
+                    "{label}: retired prefill read intact /dev/shm payload"
+                );
+                assert_eq!(
+                    prefill.circuit_breaker_state(),
+                    CircuitState::Closed,
+                    "{label}: healthy retired prefill must not be charged"
+                );
+                assert!(!shm_path.exists(), "{label}: prefill unlinked after read");
+            }
+            PrefillBehavior::DelayedFailWithoutReading => {
+                release.notify_one();
+                tokio::time::timeout(Duration::from_secs(5), done.notified())
+                    .await
+                    .expect("retired prefill returned failure");
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while shm_path.exists() && Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                assert!(
+                    !shm_path.exists(),
+                    "{label}: failed retired prefill must unlink /dev/shm"
+                );
+            }
+            PrefillBehavior::QueuedUnreadOkStream => {
+                tokio::time::timeout(Duration::from_secs(5), done.notified())
+                    .await
+                    .expect("prefill returned ok stream");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert!(
+                    shm_path.exists(),
+                    "{label}: gateway must not unlink /dev/shm after prefill accepted RPC"
+                );
+                assert_eq!(
+                    prefill.circuit_breaker_state(),
+                    CircuitState::Closed,
+                    "{label}"
+                );
+                fs::remove_file(&shm_path).expect("test removes unread segment");
+            }
+        }
+        panic_guard.0 = None;
+    }
+}
+
+#[tokio::test]
 async fn an_embedding_request_of_another_runtime_is_refused_by_the_dispatch_by_name() {
     use smg_grpc_client::sglang_proto;
 

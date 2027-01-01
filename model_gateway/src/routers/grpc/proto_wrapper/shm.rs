@@ -11,12 +11,13 @@ use std::{
     process,
     sync::{
         atomic::{AtomicU64, Ordering},
-        OnceLock,
+        Arc, OnceLock,
     },
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use memmap2::MmapOptions;
+use parking_lot::Mutex;
 #[cfg(target_os = "linux")]
 use rustix::fs::FallocateFlags;
 use smg_grpc_client::{common_proto as common, tokenspeed_proto as tokenspeed, vllm_proto as vllm};
@@ -260,41 +261,78 @@ pub fn cleanup_mm_shm_handles(handles: &[common::ShmHandle]) {
     }
 }
 
-pub(crate) fn cleanup_generate_request_shm(request: &ProtoGenerateRequest) {
-    let handles = match request {
+fn generate_request_shm_handles(request: &ProtoGenerateRequest) -> Vec<common::ShmHandle> {
+    match request {
         ProtoGenerateRequest::Vllm(request) => collect_vllm_generate_request_shm_handles(request),
         ProtoGenerateRequest::TokenSpeed(request) => {
             collect_tokenspeed_generate_request_shm_handles(request)
         }
         ProtoGenerateRequest::Sglang(_)
         | ProtoGenerateRequest::Trtllm(_)
-        | ProtoGenerateRequest::Mlx(_) => return,
-    };
-    cleanup_mm_shm_handles(&handles);
+        | ProtoGenerateRequest::Mlx(_) => Vec::new(),
+    }
 }
 
-pub(crate) struct ShmCleanupGuard(Vec<common::ShmHandle>);
+pub(crate) fn cleanup_generate_request_shm(request: &ProtoGenerateRequest) {
+    cleanup_mm_shm_handles(&generate_request_shm_handles(request));
+}
+
+struct ShmCleanupInner {
+    handles: Mutex<Vec<common::ShmHandle>>,
+}
+
+impl Drop for ShmCleanupInner {
+    fn drop(&mut self) {
+        cleanup_mm_shm_handles(self.handles.get_mut());
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct ShmCleanupGuard(Option<Arc<ShmCleanupInner>>);
+
+struct ShmSendInner {
+    guard: Arc<ShmCleanupInner>,
+    sent: Vec<common::ShmHandle>,
+}
+
+pub(crate) struct ShmSendGuard(Option<Box<ShmSendInner>>);
 
 impl ShmCleanupGuard {
     pub(crate) fn collect<'a>(reqs: impl Iterator<Item = &'a ProtoGenerateRequest>) -> Self {
-        let handles = reqs.flat_map(|r| match r {
-            ProtoGenerateRequest::Vllm(r) => collect_vllm_generate_request_shm_handles(r),
-            ProtoGenerateRequest::TokenSpeed(r) => {
-                collect_tokenspeed_generate_request_shm_handles(r)
-            }
-            _ => Vec::new(),
-        });
-        Self(handles.collect())
+        let handles: Vec<_> = reqs.flat_map(generate_request_shm_handles).collect();
+        if handles.is_empty() {
+            Self(None)
+        } else {
+            Self(Some(Arc::new(ShmCleanupInner {
+                handles: Mutex::new(handles),
+            })))
+        }
     }
 
-    pub(crate) fn disarm(&mut self) {
-        self.0.clear();
+    pub(crate) fn track_send(&self, request: &ProtoGenerateRequest) -> ShmSendGuard {
+        let Some(inner) = self.0.as_ref() else {
+            return ShmSendGuard(None);
+        };
+        let sent = generate_request_shm_handles(request);
+        if sent.is_empty() {
+            return ShmSendGuard(None);
+        }
+        ShmSendGuard(Some(Box::new(ShmSendInner {
+            guard: Arc::clone(inner),
+            sent,
+        })))
     }
 }
 
-impl Drop for ShmCleanupGuard {
-    fn drop(&mut self) {
-        cleanup_mm_shm_handles(&self.0);
+impl ShmSendGuard {
+    pub(crate) fn disarm(self) {
+        if let Some(inner) = self.0 {
+            inner
+                .guard
+                .handles
+                .lock()
+                .retain(|h| !inner.sent.iter().any(|s| s.name == h.name));
+        }
     }
 }
 

@@ -45,7 +45,7 @@ use crate::{
             multimodal::worker_language_model_only,
             proto_wrapper::{
                 FirstItem, PrefillCachedTokens, PrefillTicket, ProtoGenerateRequest,
-                ProtoInputLogProbs, ProtoResponseVariant, ProtoStream,
+                ProtoInputLogProbs, ProtoResponseVariant, ProtoStream, ShmCleanupGuard,
             },
             utils::{
                 account_pd_side_failure, mark_error_reason,
@@ -445,10 +445,10 @@ pub(crate) fn batch_skips_prefill(
     requests: &[ProtoGenerateRequest],
 ) -> bool {
     !requests.is_empty()
+        && requests.iter().all(|request| request.sampling_n() > 1)
         && workers
             .prefill_worker()
             .is_none_or(|w| connector_mode_for_worker(w.as_ref()) != KvConnectorMode::Store)
-        && requests.iter().all(|request| request.sampling_n() > 1)
 }
 
 impl SequentialPlan {
@@ -643,6 +643,7 @@ pub(crate) async fn execute_sequential_pd(
     behind: Option<DecodeBehindPrefill<'_>>,
     batch_dispatched_at: Option<Instant>,
     worker_registry: &WorkerRegistry,
+    shm_guard: &ShmCleanupGuard,
 ) -> Result<ExecutionResult, Response> {
     let runtime = workers
         .disaggregated_runtime_type()
@@ -682,6 +683,7 @@ pub(crate) async fn execute_sequential_pd(
             false,
             decode_count,
             batch_dispatched_at,
+            shm_guard,
         )
         .await?;
         Metrics::record_pd_kv_connector_mode(kv_connector_label);
@@ -695,6 +697,7 @@ pub(crate) async fn execute_sequential_pd(
     let (prefill_request, mut decode_request) = plan.requests(proto_request, workers);
     let mut sides = PdSides::of(workers, ledger, &prefill_request, plan.streaming);
 
+    let prefill_shm = shm_guard.track_send(&prefill_request);
     let harvest = sequential_prefill_side(
         &sides,
         Box::pin({
@@ -702,7 +705,9 @@ pub(crate) async fn execute_sequential_pd(
             let prefill_cooled = workers.prefill_worker().cloned();
             async move {
                 let sent = client.generate_with_cache_session(prefill_request, None, count);
-                cool_down_stream(sent.await, prefill_cooled.as_ref())
+                let stream = cool_down_stream(sent.await, prefill_cooled.as_ref())?;
+                prefill_shm.disarm();
+                Ok(stream)
             }
         }),
         prefill_guard,
@@ -815,6 +820,7 @@ pub(crate) async fn execute_sequential_pd(
         handed_off,
         CountAtSend::default(),
         batch_dispatched_at,
+        shm_guard,
     )
     .await?;
     Metrics::record_pd_kv_connector_mode(kv_connector_label);
@@ -1126,6 +1132,7 @@ fn relay_to_decode(
     Ok(handed_off)
 }
 
+#[expect(clippy::too_many_arguments)]
 async fn sequential_decode_side(
     sides: &PdSides<'_>,
     plan: &SequentialPlan,
@@ -1134,6 +1141,7 @@ async fn sequential_decode_side(
     handed_off: bool,
     count: CountAtSend,
     batch_dispatched_at: Option<Instant>,
+    shm_guard: &ShmCleanupGuard,
 ) -> Result<(ProtoStream, Instant), Response> {
     let workers = sides.workers;
     if let Some(decode) = workers.decode_worker() {
@@ -1152,15 +1160,18 @@ async fn sequential_decode_side(
     };
     let decode_worker = workers.decode_worker().cloned();
     let decode_cooled = decode_worker.clone();
+    let decode_shm = shm_guard.track_send(&decode_request);
     let decode_stream = dispatch_decode_within(
         decode_bound,
         Box::pin(async move {
-            cool_down_stream(
+            let stream = cool_down_stream(
                 decode_client
                     .generate_with_cache_session(decode_request, None, count)
                     .await,
                 decode_cooled.as_ref(),
-            )
+            )?;
+            decode_shm.disarm();
+            Ok(stream)
         }),
         decode_worker.clone(),
         sides.decode_label,

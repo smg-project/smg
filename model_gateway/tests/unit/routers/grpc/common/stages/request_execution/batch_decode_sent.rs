@@ -13,10 +13,11 @@ use mock_worker::{
 };
 use smg_grand_central::document::{AppliedSpec, PolicySpec};
 use smg_grpc_client::{
+    sglang_proto,
     vllm_proto::{
         generate_request::Input, GenerateRequest, MediaRefs, SamplingParams, TokenizedInput,
     },
-    VllmEngineClient,
+    SglangSchedulerClient, VllmEngineClient,
 };
 use smg_worker::{
     identity::basic::{ConnectionMode, WorkerType, MORIIO_CONNECTOR},
@@ -90,9 +91,46 @@ async fn spawn_mock_vllm() -> (BackendClient, JoinHandle<()>) {
     (BackendClient::Grpc(GrpcClient::Vllm(vllm)), engine)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "bounded test fixture; mock engine task is aborted before exit"
+)]
+async fn spawn_mock_sglang() -> (BackendClient, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock worker");
+    let port = listener.local_addr().expect("mock worker address").port();
+    let config = Arc::new(MockConfig {
+        admin_port: None,
+        host: "127.0.0.1".to_owned(),
+        http_base_port: 0,
+        http_count: 0,
+        grpc_base_port: port,
+        grpc_count: 1,
+        grpc_wire: SchedulerWire::Sglang,
+        zmq_handshake: None,
+        zmq_count: 0,
+        zmq_start_index: 0,
+        model_id: MODEL.to_owned(),
+        tokenizer_path: MODEL.to_owned(),
+        gen_delay: Duration::ZERO,
+        output_tokens: 2,
+        realistic: false,
+        ..MockConfig::default()
+    });
+    fresh_for_port(port);
+    let engine = tokio::spawn(serve_with_listener(config, listener));
+    let url = format!("http://127.0.0.1:{port}");
+    let sglang = SglangSchedulerClient::connect(&url)
+        .await
+        .expect("connect mock sglang");
+    (BackendClient::Grpc(GrpcClient::Sglang(sglang)), engine)
+}
+
 fn pair_worker(
     url: &str,
     worker_type: WorkerType,
+    runtime_type: RuntimeType,
     connector: &str,
     vision: Option<&str>,
     unobservable: bool,
@@ -100,10 +138,12 @@ fn pair_worker(
     let mut builder = BasicWorkerBuilder::new(url)
         .model(ModelCard::new(MODEL))
         .worker_type(worker_type)
-        .runtime_type(RuntimeType::Vllm)
+        .runtime_type(runtime_type)
         .connection_mode(ConnectionMode::Grpc)
-        .kv_connector(connector)
         .health_config(no_health_check());
+    if !connector.is_empty() {
+        builder = builder.kv_connector(connector);
+    }
     if let Some(vision) = vision {
         builder = builder.label(SUPPORTS_VISION_LABEL, vision);
     }
@@ -147,9 +187,14 @@ fn place_stated_pair(
     unobservable_prefill: bool,
 ) -> StatedPair {
     let registry = Arc::new(WorkerRegistry::new());
+    let worker_runtime = match runtime_type {
+        RuntimeType::Sglang => RuntimeType::Sglang,
+        _ => RuntimeType::Vllm,
+    };
     let prefill_worker = pair_worker(
         "grpc://p:30001",
         WorkerType::Prefill,
+        worker_runtime,
         connector,
         None,
         unobservable_prefill,
@@ -157,6 +202,7 @@ fn place_stated_pair(
     let decode_worker = pair_worker(
         "grpc://d:30002",
         WorkerType::Decode,
+        worker_runtime,
         connector,
         decode_vision,
         false,
@@ -303,6 +349,7 @@ fn dispatch_context(
         load_guards: None,
         multimodal_inflight: None,
         pd_prefill_guard: Some(ahead),
+        shm_guard: ShmCleanupGuard::default(),
         response: Default::default(),
     }
 }
@@ -382,6 +429,7 @@ async fn unkeyed_stated_sequential_pd_batch_consumes_behind_when_prefill_owes_no
             &mut behind,
             false,
             &registry,
+            &ShmCleanupGuard::default(),
         )
         .await
         .expect("stated unkeyed sequential PD batch dispatches");
@@ -505,6 +553,7 @@ async fn unkeyed_stated_sequential_pd_batch_preserves_per_subrequest_refusal_and
             &mut behind,
             false,
             &registry,
+            &ShmCleanupGuard::default(),
         )
         .await
         else {
@@ -570,6 +619,7 @@ async fn owed_send_sequential_pd_batch_sends_decode_once_without_double_charging
         &mut behind,
         false,
         &registry,
+        &ShmCleanupGuard::default(),
     )
     .await
     .expect("leased sequential PD batch dispatches");
@@ -685,6 +735,7 @@ async fn owed_send_sequential_pd_batch_refusal_and_missing_prefill_guard_leave_d
         &mut behind,
         true,
         &registry,
+        &ShmCleanupGuard::default(),
     )
     .await
     else {
@@ -750,6 +801,7 @@ async fn owed_send_sequential_pd_batch_refusal_and_missing_prefill_guard_leave_d
         &mut behind,
         false,
         &registry,
+        &ShmCleanupGuard::default(),
     )
     .await
     else {
@@ -832,6 +884,7 @@ async fn sequential_pd_batch_cancel_or_early_drop_releases_all_loads_and_sides()
         });
 
         {
+            let shm_guard = ShmCleanupGuard::default();
             let mut dispatch = pin!(execute_batch_dispatch(
                 ExecutionPlanKind::PrefillDecode,
                 vec![vllm_request("c-0", false), vllm_request("c-1", false)],
@@ -845,6 +898,7 @@ async fn sequential_pd_batch_cancel_or_early_drop_releases_all_loads_and_sides()
                 &mut behind,
                 false,
                 &registry,
+                &shm_guard,
             ));
             assert!(
                 poll!(dispatch.as_mut()).is_pending(),
@@ -917,6 +971,7 @@ async fn deregistered_decode_in_leased_pd_batch_releases_both_sides_without_disp
             headers: None,
             wire: wire_constraint(RuntimeType::Vllm),
             tried: &[],
+            attempt: None,
             guards: &mut guards,
             moved: &mut moved,
         });
@@ -950,6 +1005,7 @@ async fn deregistered_decode_in_leased_pd_batch_releases_both_sides_without_disp
             &mut behind,
             false,
             &registry,
+            &ShmCleanupGuard::default(),
         )
         .await
         else {
@@ -981,4 +1037,171 @@ async fn deregistered_decode_in_leased_pd_batch_releases_both_sides_without_disp
     }
 
     engine.abort();
+}
+
+#[tokio::test]
+async fn leased_parallel_pd_batch_with_replaced_decode_dispatches_through_execute_plan() {
+    let (sglang_client, sglang_engine) = spawn_mock_sglang().await;
+    let sglang_clients = ClientSelection::Disaggregated {
+        prefill: sglang_client.clone(),
+        decode: sglang_client,
+    };
+
+    let (policies, heard) = leased_pair_policies();
+    let StatedPair {
+        registry,
+        workers,
+        ahead,
+        prefill_worker,
+        decode_worker,
+    } = place_stated_pair(&policies, "", RuntimeType::Sglang, None, false);
+    assert!(registry.remove_by_url(decode_worker.url()).is_some());
+
+    let sglang_req = |id: &str| {
+        ProtoGenerateRequest::Sglang(Box::new(sglang_proto::GenerateRequest {
+            request_id: id.to_owned(),
+            stream: true,
+            tokenized: Some(sglang_proto::TokenizedInput {
+                original_text: "hi".to_owned(),
+                input_ids: vec![1, 2],
+            }),
+            sampling_params: Some(sglang_proto::SamplingParams {
+                max_new_tokens: Some(4),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+    };
+    let plan = ExecutionPlan::Batch {
+        kind: ExecutionPlanKind::PrefillDecode,
+        shared_request_id: "batch-sglang".to_owned(),
+        requests: vec![sglang_req("p-0"), sglang_req("p-1")],
+    };
+    assert!(!decode_guard_is_made_ahead(&plan, &workers));
+
+    let stage = WorkerSelectionStage::new(
+        Arc::clone(&registry),
+        Arc::clone(&policies),
+        WorkerSelectionMode::PrefillDecode,
+        None,
+    );
+    let mut ctx = dispatch_context(workers, ahead, sglang_clients, RuntimeType::Sglang);
+    execute_plan(&mut ctx, plan, true, None, GroupedDpSticky::Off, &stage)
+        .await
+        .expect("leased parallel PD batch must not be rejected post-guard");
+
+    if let Some(ExecutionResult::Batch { ref mut results }) = ctx.response.execution_result {
+        assert_eq!(results.len(), 2);
+        for result in results {
+            let ExecutionResult::PrefillDecode { decode, .. } = result else {
+                panic!("expected PD sub-result");
+            };
+            let mut saw_output = false;
+            while let Some(item) = decode.next().await {
+                saw_output |= item.expect("decode streams").carries_output_tokens();
+            }
+            assert!(saw_output, "each parallel sub-request yields output tokens");
+        }
+    } else {
+        panic!("expected batch execution result");
+    }
+    drop(ctx);
+    assert_eq!(prefill_worker.load(), 0);
+    assert_eq!(decode_worker.load(), 0);
+    let events = heard_of(&heard);
+    assert!(
+        events.iter().any(|event| event == "dispatched Decode"),
+        "events: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| event == "dispatched Prefill"),
+        "events: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| event == "completed Cancelled"),
+        "parallel batch must not record a fictitious cancellation: {events:?}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.starts_with("completed Ok 200"))
+            .count(),
+        2,
+        "both sides complete cleanly: {events:?}"
+    );
+
+    let (vllm_client, vllm_engine) = spawn_mock_vllm().await;
+    let vllm_clients = ClientSelection::Disaggregated {
+        prefill: vllm_client.clone(),
+        decode: vllm_client,
+    };
+    for n in [1_u32, 2_u32] {
+        let (policies, heard) = leased_pair_policies();
+        let StatedPair {
+            registry,
+            workers,
+            ahead,
+            prefill_worker,
+            decode_worker,
+        } = place_stated_pair(&policies, "NixlConnector", RuntimeType::Vllm, None, false);
+        assert!(registry.remove_by_url(decode_worker.url()).is_some());
+
+        let req = |id: &str| {
+            ProtoGenerateRequest::Vllm(Box::new(GenerateRequest {
+                request_id: id.to_owned(),
+                stream: false,
+                input: Some(Input::Tokenized(TokenizedInput {
+                    original_text: "hi".to_owned(),
+                    input_ids: vec![1, 2],
+                })),
+                sampling_params: Some(SamplingParams {
+                    max_tokens: Some(4),
+                    n,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+        };
+        let plan = ExecutionPlan::Batch {
+            kind: ExecutionPlanKind::PrefillDecode,
+            shared_request_id: format!("batch-vllm-{n}"),
+            requests: vec![req("v-0"), req("v-1")],
+        };
+        assert!(decode_guard_is_made_ahead(&plan, &workers));
+
+        let stage = WorkerSelectionStage::new(
+            Arc::clone(&registry),
+            Arc::clone(&policies),
+            WorkerSelectionMode::PrefillDecode,
+            None,
+        );
+        let mut ctx = dispatch_context(workers, ahead, vllm_clients.clone(), RuntimeType::Vllm);
+        let Err(refused) =
+            execute_plan(&mut ctx, plan, true, None, GroupedDpSticky::Off, &stage).await
+        else {
+            panic!("n={n}: expected sequential deregistered decode refusal");
+        };
+        assert_eq!(
+            error_code(&refused).as_deref(),
+            Some("decode_worker_failed_to_start"),
+            "n={n}"
+        );
+        drop(ctx);
+        assert_eq!(prefill_worker.load(), 0, "n={n}");
+        assert_eq!(decode_worker.load(), 0, "n={n}");
+        assert_eq!(
+            heard_of(&heard),
+            [
+                "limit 64",
+                "issued",
+                "issued",
+                "released Abandoned",
+                "released Abandoned",
+            ],
+            "n={n}: sequential refusal leaves both sides unsent"
+        );
+    }
+
+    sglang_engine.abort();
+    vllm_engine.abort();
 }
