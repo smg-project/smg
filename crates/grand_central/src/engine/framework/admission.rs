@@ -1893,6 +1893,9 @@ pub(super) fn caught<T>(read: impl FnOnce() -> T, payloads: &mut DeferredPayload
         .ok()
 }
 
+#[cfg(feature = "controller")]
+pub(crate) type AllVetoed = ArcSwap<FxHashMap<WorkerId, u64>>;
+
 fn worker_ready(worker: &dyn Worker, payloads: &mut DeferredPayloads) -> Option<bool> {
     caught(
         || object_stated(worker).0.routable_ignoring_overload(),
@@ -1941,6 +1944,7 @@ struct Held {
     samples: Vec<ReportSample>,
     cells: SignalCells,
     valid_through: u64,
+    veto_end: Option<u64>,
     /// Per-worker usage-scrape panic state (`USAGE_WARNED`, `USAGE_FAILED`, `USAGE_READ`).
     usage_panic_state: AtomicU8,
     of: Vec<Member>,
@@ -1961,6 +1965,7 @@ impl Held {
             samples: Vec::new(),
             cells: SignalCells::default(),
             valid_through: u64::MAX,
+            veto_end: None,
             usage_panic_state: AtomicU8::new(0),
             of: Vec::new(),
         }
@@ -2097,7 +2102,7 @@ impl Held {
         payloads: &mut DeferredPayloads,
     ) -> Option<bool> {
         let worker = &self.worker;
-        let ready = worker_ready(&**worker, payloads)?;
+        let ready = self.veto_end.is_none() && worker_ready(&**worker, payloads)?;
         let (ranks, report) = ((first, self.ranks), self.report);
         let needs_window = self.of.iter().any(|m| {
             m.load_limits.limits().any(|(r, _)| {
@@ -2400,7 +2405,7 @@ impl Held {
     }
 
     fn readiness_changed(&self, payloads: &mut DeferredPayloads) -> Option<bool> {
-        let ready = worker_ready(&*self.worker, payloads)?;
+        let ready = self.veto_end.is_none() && worker_ready(&*self.worker, payloads)?;
         Some(
             self.of
                 .iter()
@@ -3219,6 +3224,8 @@ pub(crate) struct Admitted {
     turning: Mutex<()>,
     owes: Arc<(AtomicBool, AtomicI32)>,
     in_flight_wake: OnceLock<InFlightWake>,
+    #[cfg(feature = "controller")]
+    all_vetoed: OnceLock<Arc<AllVetoed>>,
 }
 
 impl Drop for Admitted {
@@ -3262,7 +3269,26 @@ impl Admitted {
             turning: Mutex::default(),
             owes: Arc::default(),
             in_flight_wake: OnceLock::new(),
+            #[cfg(feature = "controller")]
+            all_vetoed: OnceLock::new(),
         }
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn share_vetoed(&self, vetoed: Arc<AllVetoed>) {
+        let _ = self.all_vetoed.set(vetoed);
+    }
+
+    #[cfg_attr(not(feature = "controller"), expect(clippy::unused_self))]
+    fn veto_end(&self, id: WorkerId, now: u64) -> Option<u64> {
+        #[cfg(feature = "controller")]
+        if let Some(v) = self.all_vetoed.get() {
+            fence(SeqCst);
+            let &u = v.load().get(&id)?;
+            return (u > now).then(|| (u - 1).max(1));
+        }
+        let _ = (id, now);
+        None
     }
 
     pub(crate) fn set_generation(&mut self, generation: u64) {
@@ -4355,6 +4381,7 @@ impl Admitted {
                 let was_pending = pend.is_some();
                 let retained = pend.flatten().filter(|_| !no_report);
                 let out = (&mut *retry, &mut cleared, &mut *payloads);
+                held.veto_end = self.veto_end(key.0, now_micros);
                 let (until, woke, _) = held.step_update(
                     key,
                     (None, published, retained.as_deref()),
@@ -4423,6 +4450,7 @@ impl Admitted {
                     .flatten()
                     .filter(|_| !no_report);
                 let pub_snap = published.or_else(|| pend.then_some(latest_heard).flatten());
+                held.veto_end = self.veto_end(key.0, now_micros);
                 let flags = (force_all || pend, is_sweep, pend);
                 let mut step = || {
                     let out = (&mut *retry, &mut cleared, &mut *payloads);
@@ -4636,6 +4664,7 @@ impl Admitted {
             index.1 = (at, key);
             if let Some(held) = workers.get_mut(&key) {
                 let due = held.due(now_micros);
+                held.veto_end = self.veto_end(key.0, now_micros);
                 let res =
                     held.refresh_until(key, now_micros, &self.columns, (false, false), payloads);
                 if let Some(pending) = pending_latches.as_mut().filter(|_| due) {
@@ -4727,6 +4756,7 @@ impl Admitted {
                 let key = (id, first);
                 let covers = |held: &&mut Held| rank - first < held.ranks;
                 if let Some(held) = workers.get_mut(&key).filter(covers) {
+                    held.veto_end = self.veto_end(id, now_micros);
                     match held.restate(key, now_micros, (wake_sized, false), defer.sink()) {
                         Some(reopened) => reopened_for_waiters |= reopened,
                         None => {
@@ -4742,6 +4772,21 @@ impl Admitted {
         drop(kept);
         drop(defer);
         (reopened_for_waiters | self.takes_owed(), faults)
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn mark_vetoed(&self, ids: &[WorkerId]) -> bool {
+        let kept = &mut *self.kept.lock();
+        let mut hit = false;
+        for (&key, held) in &mut kept.workers {
+            if ids.binary_search(&key.0).is_ok() {
+                let old = std::mem::replace(&mut held.valid_through, 0);
+                update_expiry(&mut kept.expiries, key, old, 0);
+                hit = true;
+            }
+        }
+        hit.then(|| self.valid_through.store(0, Release));
+        hit
     }
 
     /// Write dispatch credit first so a concurrent join cannot miss the send on both sides; keep

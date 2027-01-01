@@ -47,6 +47,10 @@ mod said_two_specs_on;
 mod start_warning;
 
 impl InProcess {
+    pub(crate) fn behind_the_store_for_test(step: impl FnOnce() + 'static) {
+        behind_the_store(step);
+    }
+
     pub(crate) fn loaded(&self) -> Loaded<'_, 'static> {
         self.under(Box::leak(Box::new(self.document.load_full())))
     }

@@ -612,6 +612,7 @@ impl Shared {
             .ok_or_else(|| Status::failed_precondition(decide::NO_SESSION))
     }
 
+    #[cfg(test)]
     pub(crate) fn welcome(
         &self,
         gateway: GatewayId,
@@ -627,12 +628,14 @@ impl Shared {
         gateway: GatewayId,
         subject: &str,
         (protocol, locality): (u32, Option<&proto::Locality>),
+        vetoes: &[(WorkerId, i32, Instant)],
         term: u64,
         now: Instant,
-    ) -> Result<SessionPlace, Refused> {
-        let seat = self.welcome(gateway, subject, term, now)?;
+    ) -> Result<(SessionPlace, usize), Refused> {
+        let g = &self.gateways;
+        let (seat, n) = g.welcome_with(gateway, subject, term, now, Some(vetoes))?;
         seat.said(protocol, locality.map_or("", |said| said.zone.as_str()));
-        Ok(seat)
+        Ok((seat, n))
     }
 
     pub(crate) fn presence_task(

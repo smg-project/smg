@@ -477,6 +477,7 @@ Under `first-fit` and `best-fit`, a ticket also passes over a worker that a sepa
 
 - **Which workers.**
   A load limit counts the workers a decision takes before its overload veto: ready, with no open breaker and no liveness veto.
+  On a controller, a worker vetoed by every present gateway leaves the count until a veto clears or expires, or another gateway joins.
   Of these it counts the ones with a value of every `load.` name and a fresh value of every signal it reads.
 
 - **Under labels.**

@@ -26,6 +26,7 @@ mod left;
 mod pair;
 mod put_out;
 mod sends;
+mod vetoed;
 
 const TERM: u64 = 3;
 

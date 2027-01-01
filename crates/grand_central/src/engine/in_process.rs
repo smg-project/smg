@@ -59,6 +59,8 @@ pub(crate) use told_loads::RevisionChange;
 pub(super) mod unplaced;
 mod with_shadow;
 
+#[cfg(feature = "controller")]
+use std::sync::atomic::fence;
 use std::{
     cell::{Cell, RefCell},
     fmt,
@@ -95,6 +97,8 @@ use self::{
     short_eq::eq as str_eq,
     with_shadow::Beside,
 };
+#[cfg(feature = "controller")]
+use super::framework::admission::AllVetoed;
 use super::{
     decision::{LiftedVeto, Target},
     decision_engine::{
@@ -220,6 +224,8 @@ pub struct InProcess {
     first: FirstPass,
     /// Shared booking tables across documents; set when a document with an admission is installed.
     bookings: OnceLock<Arc<booked::ActiveBookings>>,
+    #[cfg(feature = "controller")]
+    all_vetoed: OnceLock<Arc<AllVetoed>>,
     /// Pairs reserve one ID each. Threads reserve 64 at a time for singles. The gateway bit
     /// [`LeaseId::OWN`] lasts until the counter advances by 2^63 (at least 2^57 runs of 64).
     leases: OwnWord,
@@ -714,6 +720,8 @@ impl InProcess {
             hosts_generation: Mutex::new(0),
             first,
             bookings,
+            #[cfg(feature = "controller")]
+            all_vetoed: OnceLock::new(),
             leases: OwnWord(AtomicU64::new(LeaseId::OWN)),
             sessions,
             affinity: Affinity::default(),
@@ -768,6 +776,24 @@ impl InProcess {
     /// The booking table of `generation` while its document lives or still holds a booking.
     fn bookings_of(&self, generation: u64) -> Option<Arc<booked::Bookings>> {
         self.bookings.get()?.of(generation)
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn all_vetoed(&self) -> &Arc<AllVetoed> {
+        self.all_vetoed.get_or_init(Arc::default)
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn restate_vetoed(&self, workers: &[WorkerId], now: Instant) {
+        fence(Ordering::SeqCst);
+        let doc = self.document.load_full();
+        if let Some(a) = doc.spec.engine().admitted() {
+            if a.mark_vetoed(workers) {
+                let (reopened, faults) = a.refresh(&self.clock, now);
+                self.note_upkeep(faults);
+                reopened.then(|| self.word_caught(|| self.tickets.reported(&*doc, now)));
+            }
+        }
     }
 
     /// Use the host's origin so stages read host-dated leases on the clock that wrote them.

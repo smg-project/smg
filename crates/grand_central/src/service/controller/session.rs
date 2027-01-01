@@ -516,16 +516,6 @@ async fn session(
         return Some(status);
     }
     let gateway = principal.gateway();
-    let seat = match shared.welcome_hello(
-        gateway,
-        &principal.subject,
-        (protocol, hello.locality.as_ref()),
-        term,
-        now,
-    ) {
-        Ok(seat) => seat,
-        Err(why) => return Some(refused_hello(shared, answers, why).await),
-    };
     let vetoes: Vec<(WorkerId, i32, Instant)> = hello
         .vetoes
         .iter()
@@ -534,7 +524,12 @@ async fn session(
             (WorkerId(veto.worker_id), veto.kind, now + remaining)
         })
         .collect();
-    let vetoes_restored = seat.restore(&vetoes, now);
+    let loc = (protocol, hello.locality.as_ref());
+    let seated = shared.welcome_hello(gateway, &principal.subject, loc, &vetoes, term, now);
+    let (seat, vetoes_restored) = match seated {
+        Ok(welcomed) => welcomed,
+        Err(why) => return Some(refused_hello(shared, answers, why).await),
+    };
     let mut hand = shared.hand(gateway);
     let restored = restore_hello(&seat, &hand, term, now, &hello, protocol, pages.as_mut()).await;
     let (leases_restored, pins_restored) = match restored {

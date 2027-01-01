@@ -28,6 +28,7 @@ use crate::{
 };
 
 type Ends = Vec<(i32, Instant)>;
+type Veto = (WorkerId, i32, Instant);
 
 fn latest(ends: &[(i32, Instant)]) -> Option<Instant> {
     ends.iter().map(|&(_, end)| end).max()
@@ -246,6 +247,7 @@ impl SessionPlace {
             .say(self.gateway, self.session, protocol, zone);
     }
 
+    #[cfg(test)]
     pub(crate) fn restore(&self, vetoes: &[(WorkerId, i32, Instant)], now: Instant) -> usize {
         self.gateways
             .restore(self.gateway, self.session, vetoes, now)
@@ -430,6 +432,7 @@ impl Gateways {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn welcome(
         self: &Arc<Self>,
         gateway: GatewayId,
@@ -437,6 +440,18 @@ impl Gateways {
         term: u64,
         now: Instant,
     ) -> Result<SessionPlace, Refused> {
+        self.welcome_with(gateway, subject, term, now, None)
+            .map(|w| w.0)
+    }
+
+    pub(crate) fn welcome_with(
+        self: &Arc<Self>,
+        gateway: GatewayId,
+        subject: &str,
+        term: u64,
+        now: Instant,
+        vetoes: Option<&[(WorkerId, i32, Instant)]>,
+    ) -> Result<(SessionPlace, usize), Refused> {
         let mut table = self.table.lock();
         let Some(session) = table.sessions.checked_add(1) else {
             return Err(Refused::Exhausted);
@@ -510,16 +525,21 @@ impl Gateways {
         row.superseded = Arc::new(Replaced::default());
         let superseded = Arc::clone(&row.superseded);
         let restoring = Arc::clone(&row.restoring);
+        self.store.note_gateway(gateway);
+        let restored = vetoes.map_or(0, |v| self.veto_row(gateway, row, v, now));
         let deadline = self.deadline(row, now);
         Self::set_deadline(&mut table, gateway, deadline);
         self.restate(&mut table, now);
-        Ok(SessionPlace {
+        let seat = SessionPlace {
             gateways: Arc::clone(self),
             gateway,
             session,
             superseded,
             restoring,
-        })
+        };
+        drop(table);
+        self.store.sync_vetoes(None, now);
+        Ok((seat, restored))
     }
 
     pub(crate) fn presence(&self, gateway: GatewayId, now: Instant) -> Option<Presence> {
@@ -596,6 +616,7 @@ impl Gateways {
         // no `Hello` waits for the read or for a line.
         let term = table.led.unwrap_or(0);
         drop(table);
+        self.store.sync_vetoes(None, now);
         if let Some(sizes) = self.sizes.as_ref() {
             if sizes.block_sizes_epoch() != self.resized.borrow().epoch {
                 let snap = session::hashing_snapshot(sizes, term);
@@ -794,6 +815,8 @@ impl Gateways {
         }
         let deadline = self.deadline(row, now);
         Self::set_deadline(&mut table, gateway, deadline);
+        drop(table);
+        self.store.sync_vetoes(Some(worker), now);
         vetoed
     }
 
@@ -850,6 +873,7 @@ impl Gateways {
         answers
     }
 
+    #[cfg(test)]
     fn restore(
         &self,
         gateway: GatewayId,
@@ -861,6 +885,15 @@ impl Gateways {
         let Some(row) = Self::standing(&mut table, gateway, session) else {
             return 0;
         };
+        let held = self.veto_row(gateway, row, vetoes, now);
+        let deadline = self.deadline(row, now);
+        Self::set_deadline(&mut table, gateway, deadline);
+        drop(table);
+        self.store.sync_vetoes(None, now);
+        held
+    }
+
+    fn veto_row(&self, gateway: GatewayId, row: &mut Row, vetoes: &[Veto], now: Instant) -> usize {
         let mut listed: FxHashMap<WorkerId, Ends> = FxHashMap::default();
         for &(worker, kind, end) in vetoes {
             if end <= now {
@@ -893,10 +926,7 @@ impl Gateways {
         row.left_at = None;
         row.held = row.vetoes.values().map(Vec::len).sum();
         row.next_end = row.vetoes.values().flatten().map(|&(_, end)| end).min();
-        let held = row.held;
-        let deadline = self.deadline(row, now);
-        Self::set_deadline(&mut table, gateway, deadline);
-        held
+        row.held
     }
 
     /// Returns the active leader term if leading. At the first read under a higher term, or after

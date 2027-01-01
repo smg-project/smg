@@ -240,6 +240,8 @@ impl MemoryStore {
         drop(before);
         self.forget_gone(&ended);
         #[cfg(feature = "controller")]
+        self.sync_vetoes(None, Instant::now());
+        #[cfg(feature = "controller")]
         self.leader_followed(term);
         #[cfg(feature = "controller")]
         if matches!(door, Door::Bare) {
@@ -350,6 +352,8 @@ impl MemoryStore {
             if keep_local {
                 let stays = |id: &WorkerId| workers.rows.contains_key(id);
                 health.vetoes.retain(|(_, id), _| stays(id));
+                #[cfg(feature = "controller")]
+                self.retain_vetoed(&mut health, stays);
             }
         }
         previous.retain(|id, _| !workers.rows.contains_key(id));
@@ -1023,6 +1027,8 @@ impl MemoryStore {
     fn forget_worker(&self, id: WorkerId) {
         let mut health = self.health.lock();
         health.forget(id);
+        #[cfg(feature = "controller")]
+        self.retain_vetoed(&mut health, |w| *w != id);
     }
 
     #[cfg_attr(
@@ -1690,6 +1696,10 @@ impl MemoryStore {
 #[derive(Default)]
 struct HealthTables {
     vetoes: FxHashMap<(GatewayId, WorkerId), Instant>,
+    #[cfg(feature = "controller")]
+    present: Vec<GatewayId>,
+    #[cfg(feature = "controller")]
+    all_vetoed: FxHashMap<WorkerId, u64>,
 }
 
 impl HealthTables {
@@ -1700,6 +1710,8 @@ impl HealthTables {
     fn forget_gateways(&mut self, gone: &[GatewayId]) {
         self.vetoes
             .retain(|(owner, _), _| gone.binary_search(owner).is_err());
+        #[cfg(feature = "controller")]
+        self.present.retain(|g| gone.binary_search(g).is_err());
     }
 }
 
@@ -1773,6 +1785,54 @@ impl MemoryStore {
             .vetoes
             .get(&(gateway, id))
             .is_some_and(|until| *until > now)
+    }
+}
+
+#[cfg(feature = "controller")]
+impl MemoryStore {
+    pub(crate) fn note_gateway(&self, gateway: GatewayId) {
+        let mut h = self.health.lock();
+        (!h.present.contains(&gateway)).then(|| h.present.push(gateway));
+    }
+
+    fn retain_vetoed(&self, h: &mut HealthTables, keep: impl Fn(&WorkerId) -> bool) {
+        let n = h.all_vetoed.len();
+        h.all_vetoed.retain(|id, _| keep(id));
+        if h.all_vetoed.len() != n {
+            let next = Arc::new(h.all_vetoed.clone());
+            self.world.load().front().all_vetoed().store(next);
+        }
+    }
+
+    pub(crate) fn sync_vetoes(&self, id: Option<WorkerId>, now: Instant) {
+        let mut h = self.health.lock();
+        if h.all_vetoed.is_empty() && (h.present.is_empty() || h.vetoes.is_empty()) {
+            return;
+        }
+        let floor = micros(self.origin, now).saturating_add(1).max(2);
+        let mut ids: Vec<_> = id.into_iter().collect();
+        if id.is_none() {
+            ids.extend(h.all_vetoed.keys().copied());
+            let g0 = h.present.first().copied();
+            ids.extend(h.vetoes.keys().filter(|k| Some(k.0) == g0).map(|k| k.1));
+        }
+        ids.retain(|&id| {
+            let min = h.present.iter().try_fold(None::<Instant>, |m, &g| {
+                let &u = h.vetoes.get(&(g, id)).filter(|&&u| u > now)?;
+                Some(Some(m.map_or(u, |m| m.min(u))))
+            });
+            match min.flatten().map(|u| micros(self.origin, u).max(floor)) {
+                Some(end) => h.all_vetoed.insert(id, end) != Some(end),
+                None => h.all_vetoed.remove(&id).is_some(),
+            }
+        });
+        if !ids.is_empty() {
+            ids.sort_unstable();
+            let next = Arc::new(h.all_vetoed.clone());
+            self.world.load().front().all_vetoed().store(next);
+            drop(h);
+            self.world.load().front().restate_vetoed(&ids, now);
+        }
     }
 }
 
