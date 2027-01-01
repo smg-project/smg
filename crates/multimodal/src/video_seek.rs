@@ -63,10 +63,7 @@ impl FrameTable {
                     start_time_us = Some(if start == "N/A" {
                         0
                     } else {
-                        let us = (start.parse::<f64>().ok()? * 1_000_000.0).round();
-                        (i64::MIN as f64..i64::MAX as f64)
-                            .contains(&us)
-                            .then_some(us as i64)?
+                        parse_start_time_us(start)?
                     });
                 }
                 _ => {}
@@ -83,13 +80,14 @@ impl FrameTable {
         if !matches!(frames.first(), Some((_, true))) {
             return None;
         }
+        let start_time_us = start_time_us.unwrap_or(0);
         // Sorted by `pts` with `num > 0`, so bounding the endpoints bounds every frame.
-        absolute_us(frames.first()?.0, time_base)?;
-        absolute_us(frames.last()?.0, time_base)?;
+        relative_us(frames.first()?.0, time_base, start_time_us)?;
+        relative_us(frames.last()?.0, time_base, start_time_us)?;
         Some(Self {
             frames,
             time_base,
-            start_time_us: start_time_us.unwrap_or(0),
+            start_time_us,
         })
     }
 
@@ -115,8 +113,7 @@ impl FrameTable {
     }
 
     fn seek_seconds(&self, index: usize) -> Option<String> {
-        let absolute_us = absolute_us(self.frames[index].0, self.time_base)?;
-        let relative_us = absolute_us - i128::from(self.start_time_us);
+        let relative_us = relative_us(self.frames[index].0, self.time_base, self.start_time_us)?;
         let sign = if relative_us < 0 { "-" } else { "" };
         let magnitude = relative_us.unsigned_abs();
         let out = format!(
@@ -128,6 +125,40 @@ impl FrameTable {
     }
 }
 
+/// Parses fixed-point decimal seconds into exact signed microseconds without `f64` precision loss.
+fn parse_start_time_us(start: &str) -> Option<i64> {
+    let (negative, unsigned) = match start.as_bytes().first()? {
+        b'-' => (true, &start[1..]),
+        b'+' => (false, &start[1..]),
+        _ => (false, start),
+    };
+    let (whole, frac) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    if (whole.is_empty() && frac.is_empty())
+        || !whole
+            .bytes()
+            .chain(frac.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let secs: i128 = if whole.is_empty() {
+        0
+    } else {
+        whole.parse().ok()?
+    };
+    let mut us = secs.checked_mul(1_000_000)?;
+    let mut scale = 100_000i128;
+    for byte in frac.bytes().take(6) {
+        us = us.checked_add(i128::from(byte - b'0') * scale)?;
+        scale /= 10;
+    }
+    if frac.as_bytes().get(6).is_some_and(|&digit| digit >= b'5') {
+        us = us.checked_add(1)?;
+    }
+    let signed = if negative { us.checked_neg()? } else { us };
+    i64::try_from(signed).ok()
+}
+
 /// Round half up to microseconds, for negative timestamps as well.
 fn absolute_us(pts: i64, (num, den): (u64, u64)) -> Option<i128> {
     let doubled = i128::from(pts)
@@ -135,6 +166,11 @@ fn absolute_us(pts: i64, (num, den): (u64, u64)) -> Option<i128> {
         .checked_mul(2_000_000)?;
     let den = i128::from(den);
     Some(doubled.checked_add(den)?.div_euclid(2 * den))
+}
+
+fn relative_us(pts: i64, time_base: (u64, u64), start_time_us: i64) -> Option<i64> {
+    let abs = absolute_us(pts, time_base)?;
+    i64::try_from(abs.checked_sub(i128::from(start_time_us))?).ok()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -414,26 +450,62 @@ mod tests {
     #[test]
     fn non_finite_or_out_of_range_start_time_is_declined() {
         for bad in [
+            "",
+            "-",
+            "+",
+            ".",
+            "-.",
             "NaN",
             "inf",
             "-inf",
             "1e20",
             "-1e20",
+            "1.2.3",
+            " 0.0",
             "9223372036854.775808",
-            "9223372036854.776",
-            "-9223372036854.777",
+            "9223372036854.7758075",
+            "-9223372036854.775809",
+            "-9223372036854.7758085",
         ] {
+            assert_eq!(
+                parse_start_time_us(bad),
+                None,
+                "start_time={bad:?} must be declined"
+            );
             let input = listing(48, 48, bad);
             assert!(
                 FrameTable::parse(input.as_bytes()).is_none(),
-                "start_time={bad:?} must be declined"
+                "listing with start_time={bad:?} must be declined"
             );
         }
 
-        let min_start = FrameTable::parse(listing(48, 48, "-9223372036854.775808").as_bytes())
-            .expect("i64::MIN boundary");
-        assert_eq!(min_start.start_time_us, i64::MIN);
-        assert!(FrameTable::parse(listing(48, 48, "9223372036854.774").as_bytes()).is_some());
+        // Exact i64 microsecond bounds and decimal/rounding forms.
+        assert_eq!(parse_start_time_us("9223372036854.775807"), Some(i64::MAX));
+        assert_eq!(parse_start_time_us("-9223372036854.775808"), Some(i64::MIN));
+        assert_eq!(parse_start_time_us("+1.25"), Some(1_250_000));
+        assert_eq!(parse_start_time_us(".5"), Some(500_000));
+        assert_eq!(parse_start_time_us("7"), Some(7_000_000));
+        assert_eq!(parse_start_time_us("0.120000"), Some(120_000));
+        assert_eq!(parse_start_time_us("0.0000004"), Some(0));
+        assert_eq!(parse_start_time_us("0.0000005"), Some(1));
+        assert_eq!(parse_start_time_us("0.0000006"), Some(1));
+        assert_eq!(parse_start_time_us("-0.0000005"), Some(-1));
+
+        let max_start = "format,9223372036854.775807\npacket,0,K__\nstream,1/1";
+        let max_table = FrameTable::parse(max_start.as_bytes()).expect("exact i64::MAX start");
+        assert_eq!(max_table.start_time_us, i64::MAX);
+        assert_eq!(
+            max_table.seek_seconds(0).as_deref(),
+            Some("-9223372036854.775807")
+        );
+
+        let min_start = "format,-9223372036854.775808\npacket,-1,K__\nstream,1/1";
+        let min_table = FrameTable::parse(min_start.as_bytes()).expect("exact i64::MIN start");
+        assert_eq!(min_table.start_time_us, i64::MIN);
+        assert_eq!(
+            min_table.seek_seconds(0).as_deref(),
+            Some("9223372036853.775808")
+        );
 
         let negative_start = "format,-1.500000\npacket,-30720,K__\npacket,0,___\nstream,1/15360";
         let table = FrameTable::parse(negative_start.as_bytes()).expect("valid negative start");
@@ -443,11 +515,17 @@ mod tests {
     }
 
     #[test]
-    fn overflowing_pts_and_time_base_are_declined_without_panic() {
+    fn overflowing_pts_and_relative_seek_times_are_declined_without_panic() {
         for bad in [
+            // i128 multiplication overflow on single frame, last frame, and first frame.
             "format,0.000000\npacket,9223372036854775807,K__\nstream,18446744073709551615/1",
             "format,0.000000\npacket,0,K__\npacket,9223372036854775807,___\nstream,18446744073709551615/1",
             "format,0.000000\npacket,-9223372036854775808,K__\npacket,0,___\nstream,18446744073709551615/1",
+            // checked_mul(2_000_000) succeeds (gap 105_727 to i128::MAX) but checked_add(500_000) overflows.
+            "format,0.000000\npacket,7112818931059,K__\nstream,11960179579261240338/500000",
+            // Valid absolute_us and start_time_us, but relative_us exceeds i64 (ffmpeg int64_t).
+            "format,-9223372036854.775808\npacket,0,K__\nstream,1/1",
+            "format,9223372036854.775807\npacket,-2,K__\nstream,1/1",
         ] {
             assert!(
                 FrameTable::parse(bad.as_bytes()).is_none(),
@@ -462,5 +540,9 @@ mod tests {
         };
         assert_eq!(direct.seek_seconds(0), None);
         assert!(SeekPlan::build(&direct, 1, &[0]).is_none());
+
+        // Exact half-microsecond rounding: +1562.5 -> +1563, -1562.5 -> -1562 (half toward +inf).
+        assert_eq!(absolute_us(24, (1, 15_360)), Some(1_563));
+        assert_eq!(absolute_us(-24, (1, 15_360)), Some(-1_562));
     }
 }
