@@ -1179,7 +1179,9 @@ The call takes no principal.
   It places valid `mirror` asks from an isolated copies engine without moving non-mirror counters.
 
 - The controller pushes such a spec too: a gateway whose HTTP router serves single workers accepts it and asks with `InProcess::place_mirror_asked`.
-  A copy uses credit only while more than half the decide window stays free, and drops without local placement on refusal, older protocol or timeout.
+  Any other gateway refuses it at `bindings[N].shadow` and keeps its earlier spec.
+
+- A copy takes credit only while more than half the decide window stays free, and drops without local placement on refusal, older protocol, no session or timeout.
 
 - `Link` adds `again` to no mirror ask: a session's end keeps no mirror ask's id, and a non-mirror ask sent again under the same id still says it.
 

@@ -199,6 +199,7 @@ pub struct InProcess {
     /// [`Self::apply`] enables `candidate.in_flight` with Release before publishing the spec. Guard
     /// paths that test this flag need just one Acquire load to see it's disabled.
     reads_in_flight: AtomicBool,
+    has_copies: AtomicBool,
     words: AtomicU8,
     /// Serializes membership notifications with [`Self::apply`] and the first `asks_a_controller`
     /// call so stages hear changes outside replacement. Decisions take no such lock.
@@ -691,10 +692,12 @@ impl InProcess {
         #[cfg(feature = "follower")]
         let digest = Arc::new(DigestInForce(Mutex::new(document.load().spec.digest())));
         let applied = document.load().applied;
+        let has_copies = document.load().spec.has_copies();
         let words = document.load().words();
         let engine = Self {
             applied: AtomicU64::new(applied),
             reads_in_flight: AtomicBool::new(reads_in_flight),
+            has_copies: AtomicBool::new(has_copies),
             words: AtomicU8::new(words),
             tickets,
             in_flight_wake,
@@ -1329,6 +1332,12 @@ impl InProcess {
     #[must_use]
     pub fn takes_profile_names(&self) -> bool {
         document::names_of(self.words.load(Ordering::Acquire))
+    }
+
+    /// True if any binding of the spec in force carries a `shadow`.
+    #[must_use]
+    pub fn has_copies(&self) -> bool {
+        self.has_copies.load(Ordering::Acquire)
     }
 
     /// True if a scheduler queue allows preemption under `enforce`.

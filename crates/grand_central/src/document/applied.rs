@@ -531,7 +531,27 @@ impl AppliedSpec {
     #[cfg(feature = "in-process")]
     #[must_use]
     pub fn has_copies(&self) -> bool {
-        !self.copied.0.is_empty()
+        self.copied
+            .0
+            .first()
+            .is_some_and(|(_, shadow)| shadow.percent != Some(0))
+    }
+
+    /// Whether `worker` satisfies the active `shadow` labels for `model`.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn shadow_admits(&self, model: &str, worker: &dyn Worker) -> bool {
+        let Some((_, shadow)) = self.copied_under(model) else {
+            return false;
+        };
+        if shadow.labels.is_empty() {
+            return false;
+        }
+        let held = &worker.metadata().spec.labels;
+        shadow.labels.iter().all(|label| {
+            let (key, value) = selector(label);
+            held.get(key)
+                .is_some_and(|held| value.is_none_or(|value| value == held))
+        })
     }
 
     /// What tells the sets of workers that the `shadow`s name from another document's.

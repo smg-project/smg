@@ -72,8 +72,16 @@ fn a_shadow_is_taken_where_its_host_sends_the_copies() {
 fn a_controller_asking_host_refuses_a_shadow_with_no_labels() {
     let asking = sending().asking_controller();
     let labelled = document(|_| {});
-    AppliedSpec::validate_in(&labelled, &asking, &[])
+    let live_spec = AppliedSpec::validate_in(&labelled, &asking, &[])
         .expect("a controller-asking host takes a `shadow` with `labels`");
+    assert!(live_spec.has_copies());
+    let copies_doc = labelled.for_copies().expect("copies spec");
+    let copies_spec =
+        AppliedSpec::validate_in(&copies_doc, &sending(), &[]).expect("copies spec validates");
+    assert!(
+        !copies_spec.has_copies(),
+        "for_copies spec carries no shadow of its own"
+    );
 
     let unlabelled = document(|document| {
         document["bindings"][1]["shadow"] = json!({ "percent": 10 });

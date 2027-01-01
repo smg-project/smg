@@ -15,6 +15,7 @@ use smg_worker::{
 
 use super::opens_without_room;
 use crate::{
+    document::AppliedSpec,
     engine::{
         decision::{Decision, Pick, MAX_TARGETS},
         framework::{EncodeItems, EncodePlaced},
@@ -213,6 +214,7 @@ pub(super) fn holds<G: Generation>(
     request: &PlaceRequest<'_>,
     list: LentList<'_>,
     pick: &Pick,
+    mirror_spec: Option<&AppliedSpec>,
 ) -> Option<Taken> {
     let found = Found {
         objects,
@@ -224,6 +226,9 @@ pub(super) fn holds<G: Generation>(
             return None;
         }
         let (object, place) = object_in(objects, list, target.id, None)?;
+        if mirror_spec.is_some_and(|spec| !spec.shadow_admits(request.model, object.as_ref())) {
+            return None;
+        }
         let sent = sends(found, request, target.id, object.as_ref())
             && on_held_runtime(request, Role::Single, place);
         sent.then_some((index, object, None))

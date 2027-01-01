@@ -105,6 +105,52 @@ fn pinned(link: &Link, offered: u32) -> (u32, Vec<(u64, u64, u32)>) {
     (count, pins.collect())
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_mirror_dispatch_updates_no_live_pin_and_is_omitted_from_hello_pages() {
+    let mut peer = Peer::speaking(4, 4);
+    peer.read_hello().await;
+
+    // Live keyed pick (session_key = 42 -> worker 1, lease 10) dispatched.
+    taken(&mut peer, 1, keyed(10, 42, &[1])).await;
+    peer.link.queue_frame(sent(10, 0));
+    let _ = within(peer.reports.next()).await;
+
+    // Mirror keyed pick (same session_key = 42 -> worker 99, lease 20) dispatched.
+    let mirror = DecideRequest {
+        mirror: true,
+        ..request(2)
+    };
+    let mut ask = Box::pin(peer.link.ask(mirror.clone(), WAIT));
+    assert!(poll(ask.as_mut()).is_pending());
+    assert_eq!(within(peer.requests.next()).await, Some(mirror));
+    peer.answer(2, WELCOME_TERM, keyed(20, 42, &[99]));
+    let _ = within(ask).await.expect("mirror answer");
+    peer.link.queue_frame(sent(20, 0));
+    let _ = within(peer.reports.next()).await;
+
+    let ((lease_count, pin_count), leases, pins) = paged(&peer.link, 4);
+    assert_eq!(
+        (lease_count, pin_count),
+        (1, 1),
+        "HelloPage must list only the live lease and live pin"
+    );
+    assert_eq!(
+        leases
+            .iter()
+            .filter_map(|a| a.lease.as_ref().map(|l| l.id))
+            .collect::<Vec<_>>(),
+        vec![10],
+        "mirror lease must be omitted from HelloPage"
+    );
+    assert_eq!(
+        pins.iter()
+            .map(|p| (p.key, p.worker_id))
+            .collect::<Vec<_>>(),
+        vec![(42, 1)],
+        "mirror dispatch must not overwrite the live session pin"
+    );
+}
+
 fn asserted(lease: u64, id: u8, worker: u64, dispatched: bool) -> LeaseAssertion {
     LeaseAssertion {
         lease: picked_of(lease, Side::Single, &[]).leases.pop(),

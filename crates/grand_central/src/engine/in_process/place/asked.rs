@@ -38,7 +38,7 @@ use crate::{
             tickets::{self, Again},
             InProcess, WorkerLists,
         },
-        view::{fingerprint, RequestFacts, WorkerId},
+        view::{fingerprint, RequestFacts, WireModes, WorkerId},
         Role,
     },
     service::{
@@ -190,15 +190,25 @@ impl InProcess {
     }
 
     /// Asks the controller for a worker of the request's `shadow` (`DecideRequest.mirror`), with no
-    /// ticket or local fallback; a controller below protocol 4 is refused unsent.
+    /// ticket or local fallback; `wire_modes` constrains the candidate transport (use
+    /// [`WireModes::NONE`] to leave unrestricted), and controllers below protocol 4 are refused
+    /// unsent.
     pub fn place_mirror_asked<'k, G: Generation>(
         &'static self,
         link: &'k Link,
         objects: &'k Objects<G>,
         request: &PlaceRequest<'_>,
+        wire_modes: WireModes,
         wait: Duration,
     ) -> impl Future<Output = Asked<'k, G>> + Send + use<'k, G> {
-        self.ask_controller(link, objects, request, Names::Mirror, wait, None)
+        self.ask_controller(
+            link,
+            objects,
+            request,
+            Names::Mirror(wire_modes),
+            wait,
+            None,
+        )
     }
 
     fn ask_controller<'k, G: Generation>(
@@ -210,7 +220,7 @@ impl InProcess {
         wait: Duration,
         cancelled: Option<(Instant, fn(Instant))>,
     ) -> impl Future<Output = Asked<'k, G>> + Send + use<'k, G> {
-        let mirror = matches!(names, Names::Mirror);
+        let mirror = matches!(names, Names::Mirror(_));
         let mut apart = None;
         let waits = match request.ticket {
             Some(ticket) if !mirror && !wait.is_zero() => {
@@ -329,7 +339,7 @@ fn asks_again(cause: Option<&DecisionUnavailable>, asks: bool) -> Option<Again> 
 enum Names<'n> {
     Stated(&'n [u8]),
     Kept(Option<NonZeroU16>),
-    Mirror,
+    Mirror(WireModes),
 }
 
 #[inline(never)]
@@ -431,7 +441,11 @@ fn frame<G: Generation>(
     decode_of: Option<LeaseId>,
     profile: Names<'_>,
 ) -> Result<Frame, Option<DecisionUnavailable>> {
-    let mirror = matches!(profile, Names::Mirror);
+    let mirror_wires = match profile {
+        Names::Mirror(wires) => Some(wires),
+        _ => None,
+    };
+    let mirror = mirror_wires.is_some();
     let lists = match &request.lists {
         WorkerLists::Single(list) => [Some(*list), None, None],
         WorkerLists::Pair(pair) if !mirror => [Some(pair.prefill), Some(pair.decode), None],
@@ -492,7 +506,7 @@ fn frame<G: Generation>(
             let kept = number.and_then(|number| document.name_of(number));
             kept.map_or(&[][..], str::as_bytes)
         }
-        Names::Mirror => &[],
+        Names::Mirror(_) => &[],
     };
     // The link rechecks the name under its send lock; a downgrade below protocol 3 strips the name
     // but leaves the computed positions.
@@ -545,6 +559,9 @@ fn frame<G: Generation>(
             &digest
         }
     };
+    if let Some(wires) = mirror_wires {
+        stated.constraints.wire_modes = wires;
+    }
     let number = named.map(|(number, _)| number);
     let (mut asked, left_out) = match items {
         Some(items) => wire::encode_request(&stated, items, number),
@@ -1015,7 +1032,9 @@ impl<G: Generation> Asked<'_, G> {
                 });
             }
             (Ok(pick), WorkerLists::Single(list)) => {
-                holds(objects, link, request, *list, pick).map(no_item)
+                let doc = mirror.then(|| engine.in_force());
+                let spec = doc.as_deref().map(|d| &d.spec);
+                holds(objects, link, request, *list, pick, spec).map(no_item)
             }
             (Ok(pick), WorkerLists::Pair(lists)) => {
                 let pair = pair_holds(objects, link, request, lists, pick);

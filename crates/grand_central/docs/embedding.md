@@ -1161,6 +1161,12 @@ These calls belong to a host's own code, not to a spec.
 - Where `for_copies` answers `None`, the new spec has no `shadow`.
   The host then stops after the first step, updates the live engine and asks the second one nothing.
 
+- Under `StageRegistry::asking_controller`, every `shadow` needs `labels` and no local copies engine runs.
+  Ask with `InProcess::place_mirror_asked` and the copy's `WireModes` on protocol 4, which takes credit only while more than half the window stays free.
+
+- Drop the copy without local placement when `Asked::by_host()` is set.
+  Otherwise place with `Asked::place_saying_without_fallback`, treating `GivenUp::NoTargetHeld` as no worker.
+
 **A peer to read a prefix from.**
 
 - A host says that it names peers where it validates a spec: its catalog is `StageRegistry::builtin().naming_peers()`.

@@ -822,6 +822,7 @@ impl InProcess {
         {
             *digest = next.spec.digest();
         }
+        let has_copies = next.spec.has_copies();
         let reads_in_flight = next
             .spec
             .engine()
@@ -846,6 +847,7 @@ impl InProcess {
             .store(reads_in_flight, Ordering::Release);
         // The words are stored behind the number, so an entry made behind a read of the next word
         // finds the next document.
+        self.has_copies.store(has_copies, Ordering::Release);
         self.words.store(words, Ordering::Release);
         self.members.owe_read();
         self.loads.handed_again();

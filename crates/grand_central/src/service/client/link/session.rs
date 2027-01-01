@@ -1298,7 +1298,9 @@ impl Shared {
         let held = match &answer {
             Answer::Decision(decision, _) => {
                 let asked = open.pending.get_key_value(id);
-                asked.and_then(|(request, _)| Held::of(decision, request))
+                asked
+                    .filter(|(_, waiting)| !waiting.mirror)
+                    .and_then(|(request, _)| Held::of(decision, request))
             }
             Answer::Busy(_) => None,
         };

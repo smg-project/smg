@@ -3443,7 +3443,7 @@ impl Router {
         p.copies
             .get()
             .copied()
-            .filter(|_| p.engine().is_none_or(|e| e.spec().has_copies()))
+            .filter(|_| p.engine().is_none_or(|e| e.has_copies()))
     }
 
     fn request_body_path(&self, headers: &HeaderMap, wasm_request_hooks: bool) -> BodyPath {

@@ -18,7 +18,7 @@ use smg_grand_central::{
     document::{AppliedSpec, PolicySpec},
     engine::{
         CacheIndexes, EngineCaches, GivenUp, InProcess, Members, Phase, ShedReason, UnmetDemand,
-        Unplaced, WorkerData, TARGET_WORKER,
+        Unplaced, WireModes, WorkerData, TARGET_WORKER,
     },
 };
 use smg_grpc_client::{is_request_timeout, RequestDeadline};
@@ -549,9 +549,10 @@ impl RequestCopy {
             None => None,
             Some(under) => {
                 let (to, p, s) = ((&*self.model, wire), policies, self.stated);
+                let wires = wire.map_or(WireModes::HTTP, |w| WireModes::from(w.connection));
                 let w = placement::copy_controller_wait(p);
                 let ask = placement::with_copy_request(engine, &list, p, to, &inputs, s, |r| {
-                    engine.place_mirror_asked(&under.link, &under.objects, r, w)
+                    engine.place_mirror_asked(&under.link, &under.objects, r, wires, w)
                 });
                 drop(list);
                 let asked = tokio::select! {
