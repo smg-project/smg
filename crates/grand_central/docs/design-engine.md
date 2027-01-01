@@ -118,10 +118,12 @@ pub struct InProcess {
     affinity: Affinity,   // cache affinity: the host's index of cache events, and the engine's own
                           // record of the prefixes it sent, one for each model
     epochs: AtomicU64,    // how many list values were made
-    held: HeldFaults,     // the panics the engine held, three counts: decisions that panicked, lease events
+    held: Arc<HeldFaults>, // the panics the engine held, three counts: decisions that panicked, lease events
                           // and membership changes that panicked inside a stage, and steps of the engine's
                           // own task that panicked (the upkeep, the registry's follow, a telling of load
-                          // reports). A controller's store reads them of its one engine
+                          // reports). A controller's store reads the live engine's block through
+                          // Applied::faults and shares one store-lifetime block across every copies engine
+                          // through with_origin_and_faults (read via Applied::copies_faults)
     loads: task::Loads,   // the host's load channel, once handed, and the newest load snapshot
                           // the engine's own task keeps at hand
     members: membership::Handed, // the host's worker registry, once handed: the engine's own task
