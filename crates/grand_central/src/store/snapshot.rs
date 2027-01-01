@@ -418,6 +418,8 @@ pub struct StoreSnapshot {
     origin: Instant,
     #[cfg(feature = "controller")]
     members: Arc<FxHashSet<WorkerId>>,
+    #[cfg(feature = "controller")]
+    pub(crate) members_epoch: u64,
     vetoes: Arc<[GatewayRun]>,
     spec: Arc<Applied>,
     /// The served decider reads this with the world, before following the pointer to the
@@ -433,6 +435,9 @@ impl std::fmt::Debug for StoreSnapshot {
         f.debug_struct("StoreSnapshot").finish_non_exhaustive()
     }
 }
+
+#[cfg(all(test, feature = "controller"))]
+thread_local!(pub(crate) static LISTS_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 
 impl StoreSnapshot {
     /// A reader that saw a generation never sees a lower one; the engine is lent under a borrow of
@@ -481,6 +486,8 @@ impl StoreSnapshot {
     /// ([`MemoryStore::lists`](crate::store::MemoryStore::lists)).
     #[cfg(feature = "controller")]
     pub(crate) fn lists(&self, id: WorkerId) -> bool {
+        #[cfg(test)]
+        LISTS_LOOKUPS.with(|n| n.set(n.get() + 1));
         self.members.contains(&id)
     }
 
@@ -526,6 +533,8 @@ pub(super) struct Writer {
     origin: Instant,
     #[cfg(feature = "controller")]
     members: Arc<FxHashSet<WorkerId>>,
+    #[cfg(feature = "controller")]
+    members_epoch: u64,
     /// Replaced worlds a reader still held ([`Self::replaced`]), so a decider's drop frees
     /// nothing; a publication frees each once no reader holds it.
     worlds: Vec<Arc<StoreSnapshot>>,
@@ -546,6 +555,8 @@ impl Writer {
             origin,
             #[cfg(feature = "controller")]
             members: Arc::default(),
+            #[cfg(feature = "controller")]
+            members_epoch: 0,
             worlds: Vec::new(),
             publications: 0,
             vetoes: Arc::default(),
@@ -563,6 +574,7 @@ impl Writer {
             Arc::new(StoreSnapshot {
                 origin: self.origin,
                 members: Arc::clone(&self.members),
+                members_epoch: self.members_epoch,
                 vetoes: Arc::clone(&self.runs),
                 spec: Arc::clone(spec),
                 samples_decisions: false,
@@ -573,6 +585,8 @@ impl Writer {
             origin: self.origin,
             #[cfg(feature = "controller")]
             members: Arc::clone(&self.members),
+            #[cfg(feature = "controller")]
+            members_epoch: self.members_epoch,
             vetoes: Arc::clone(&self.runs),
             spec: Arc::clone(&self.spec),
             #[cfg(feature = "controller")]
@@ -620,6 +634,7 @@ impl Writer {
             return false;
         }
         Arc::make_mut(&mut self.members).insert(id);
+        self.members_epoch += 1;
         true
     }
 
@@ -629,6 +644,7 @@ impl Writer {
         #[cfg(feature = "controller")]
         if self.members.contains(&id) {
             Arc::make_mut(&mut self.members).remove(&id);
+            self.members_epoch += 1;
             moved = true;
         }
         if let Some(vetoes) = self.vetoes.without(id, at) {
@@ -674,6 +690,7 @@ impl Writer {
             let mut members = FxHashSet::with_capacity_and_hasher(ids.len(), Default::default());
             members.extend(ids);
             self.members = Arc::new(members);
+            self.members_epoch += 1;
         }
         self.publish()
     }
