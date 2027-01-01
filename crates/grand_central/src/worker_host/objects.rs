@@ -668,6 +668,7 @@ impl<G: Generation> Objects<G> {
             .filter(|g| g.is_some())
     }
 
+    /// The caller holds `self.turn` until the returned guard drops, serializing membership writes.
     pub(super) fn leave<'a>(&'a self, s: &'a MemoryStore, ids: &[WorkerId]) -> Leave<'a, G> {
         #[cfg(feature = "controller")]
         let before = s.with_snapshot(|w| w.members_epoch);
@@ -1686,6 +1687,9 @@ fn same_thresholds(one: &Arc<dyn Worker>, other: &Arc<dyn Worker>) -> bool {
     one.metadata().overload == other.metadata().overload
 }
 
+#[cfg(feature = "controller")]
+const DISTRUST_EPOCH: u8 = 0x80;
+
 pub(super) struct Leave<'a, G>(&'a Objects<G>, &'a MemoryStore, u64);
 
 impl<G> Drop for Leave<'_, G> {
@@ -1694,7 +1698,7 @@ impl<G> Drop for Leave<'_, G> {
             #[cfg(feature = "controller")]
             if self.1.with_snapshot(|w| w.members_epoch) != self.2 {
                 if let Some(s) = self.0.leaving_snapshot.load().as_deref() {
-                    s.1.fetch_or(0x80, Release);
+                    s.1.fetch_or(DISTRUST_EPOCH, Release);
                 }
                 return;
             }
@@ -1726,51 +1730,48 @@ impl LeavingSnapshot {
         ids.extend_from_slice(departing);
         ids.sort_unstable();
         ids.dedup();
-        let (mut mask, mut models, mut known) = (u8::from(prev.is_some()) << 7, Vec::new(), true);
-        let held = o.held.read();
-        for &id in &ids {
-            let Some((_, l)) = held.objects.get(&id) else {
-                (mask, known) = (mask | 0b1111, false);
-                continue;
-            };
-            mask |= 1 << Role::from(*l.object.worker_type()) as usize;
-            models.extend_from_slice(&l.remainder.models);
-            models.extend(worker_model_ids(&l.object));
-            models.push(l.object.model_id().to_owned());
+        let mut mask = if prev.is_some() || o.leaving.load(Acquire) != 0 {
+            DISTRUST_EPOCH
+        } else {
+            0
+        };
+        {
+            let held = o.held.read();
+            for &id in &ids {
+                match held.objects.get(&id) {
+                    Some((_, l)) => mask |= 1 << Role::from(*l.object.worker_type()) as usize,
+                    None => mask |= 0b1111,
+                }
+            }
         }
-        drop(held);
-        models.sort_unstable();
-        models.dedup();
         let roles = [Role::Single, Role::Prefill, Role::Decode, Role::Encode];
         let mut gens = FxHashMap::default();
-        let mut put = |g: Arc<Members>, scan: bool| {
+        let mut put = |g: Arc<Members>| {
             let addr = Arc::as_ptr(&g).addr();
             if gens.contains_key(&addr) || g.lent_if_cut(Role::Single).is_none() {
                 return;
             }
             let hit = |(i, x): (u32, &FixedFacts)| ids.binary_search(&x.id?).ok().map(|_| i);
             let by_role = roles.map(|r| {
-                let on = scan && mask & (1 << r as usize) != 0;
-                let f = g.lent_if_cut(r).filter(|_| on).and_then(|l| l.facts);
-                let f = f.unwrap_or_default();
+                let f = g.lent_if_cut(r).filter(|_| mask & (1 << r as usize) != 0);
+                let f = f.and_then(|l| l.facts).unwrap_or_default();
                 (0_u32..).zip(f).filter_map(hit).collect()
             });
             gens.insert(addr, (Arc::downgrade(&g), by_role));
         };
         let reg = &o.registry;
-        let get = |m: &String| reg.model_generation(m);
-        put(reg.global_generation(), true);
-        models.iter().filter_map(get).for_each(|g| put(g, true));
-        if known {
-            let ms = reg.get_models();
-            ms.iter().filter_map(get).for_each(|g| put(g, false));
+        put(reg.global_generation());
+        for m in reg.get_models() {
+            if let Some(g) = reg.model_generation(&m) {
+                put(g);
+            }
         }
         let e = prev.map_or(epoch, |p| p.0);
         Self(e, AtomicU8::new(mask), ids.into(), gens)
     }
 
     pub(crate) fn trust_epoch(&self) -> bool {
-        self.1.load(Acquire) & 0x80 == 0
+        self.1.load(Acquire) & DISTRUST_EPOCH == 0
     }
 
     pub(crate) fn places(&self, g: &Arc<Members>, r: Role) -> Option<Result<&[u32], &[WorkerId]>> {

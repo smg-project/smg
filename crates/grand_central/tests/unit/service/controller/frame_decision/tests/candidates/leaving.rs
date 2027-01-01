@@ -1066,3 +1066,194 @@ fn taken_of_borrows_precomputed_leaving_slice_directly_via_taken_whole() {
         "taken_of must borrow precomputed LeavingSnapshot slice directly via taken_whole"
     );
 }
+
+#[test]
+fn an_empty_gone_post_store_unwind_distrusts_the_next_leaving_snapshot() {
+    let leader = JournaledReplica::new();
+    let standby = JournaledReplica::new();
+    standby
+        .store
+        .apply(preset("random", 1))
+        .expect("above the unbound start");
+    let w_l = member(&leader.store, &leader.objects, 0);
+    let w = member(&standby.store, &standby.objects, 0);
+    assert_eq!(w_l, w);
+    let now = Instant::now();
+    assert_eq!(
+        named(&served(
+            &standby.store,
+            &standby.objects,
+            frame_for(BOOKED, 1, 1),
+            GATEWAY,
+            (now, now),
+            None,
+        )),
+        vec![w]
+    );
+    let mut same_cut = leader.objects.checkpoint(&leader.store);
+    same_cut.at.term = 1;
+    same_cut.at.seq = 10;
+    same_cut.epoch = 10;
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        let _ = standby.objects.restore_from_with(
+            &standby.store,
+            same_cut,
+            |s, c, d| -> Result<bool, ()> {
+                assert!(d.is_empty(), "checkpoint drops no workers");
+                assert!(s
+                    .restore_handed(c, d, RestoredSpec::None, || {})
+                    .expect("restore_handed"));
+                panic!("post-store empty-gone panic");
+            },
+        );
+    }));
+    assert!(unwound.is_err());
+    assert!(
+        standby.objects.leaving(),
+        "empty-gone post-store unwind keeps leaving armed"
+    );
+    assert!(standby.objects.leaving_snapshot().is_none());
+
+    let row = standby.objects.read_row(w).expect("w stands");
+    assert_eq!(
+        standby.objects.remove(&standby.store, w, row.revision),
+        Some(MembershipChange::Removed { id: w })
+    );
+    assert!(
+        standby.objects.leaving(),
+        "count stays armed across subsequent leave"
+    );
+    let snap = standby
+        .objects
+        .leaving_snapshot()
+        .expect("subsequent leave snapshot stays alive");
+    assert!(
+        !snap.as_deref().expect("snapshot").trust_epoch(),
+        "snapshot built while leaving is already armed must distrust epoch"
+    );
+    drop(snap);
+
+    let rejoined = member(&standby.store, &standby.objects, 0);
+    assert_eq!(
+        rejoined, w,
+        "same key and incarnation reuse the same WorkerId"
+    );
+    assert_eq!(
+        named(&served(
+            &standby.store,
+            &standby.objects,
+            frame_for(BOOKED, 2, 2),
+            GATEWAY,
+            (now, now),
+            None,
+        )),
+        vec![w],
+        "re-registered worker with same id must remain routable after prior empty-gone unwind"
+    );
+}
+
+#[test]
+fn a_refresh_models_dropping_a_card_still_excludes_the_departing_worker_on_that_model() {
+    use openai_protocol::model_card::ModelCard;
+
+    let replica = Rc::new(JournaledReplica::new());
+    let (store, objects) = (&replica.store, &replica.objects);
+    store
+        .apply(preset("random", 1))
+        .expect("above the unbound start");
+    let add = |key: &str, models: &[&str]| {
+        let facts = WorkerFacts {
+            key: key.to_owned(),
+            engine: key.to_owned(),
+            incarnation: 1,
+            role: Role::Single,
+            wire_modes: WireModes::HTTP,
+            models: models.iter().map(|&m| m.to_owned()).collect(),
+            dp_size: 1,
+            max_running: Some(4),
+            ..WorkerFacts::default()
+        };
+        let id = objects
+            .upsert(store, facts, Registrant::Control)
+            .expect("upsert")
+            .id();
+        let row = objects.read_row(id).expect("row");
+        objects.connect_row(store, id, row.revision);
+        id
+    };
+    let stays_b = add("http://stays-b:8000", &["model-b"]);
+    let leaves = add("http://leaves-ab:8000", &["model-a", "model-b"]);
+    let untouched = add("http://untouched-c:8000", &["model-c"]);
+    let obj_id = objects.object(leaves).expect("leaves object");
+    let worker = objects.registry().get(&obj_id).expect("worker");
+    assert!(objects
+        .registry()
+        .refresh_models(&worker, vec![ModelCard::new("model-a")]));
+    let now = Instant::now();
+    for model in ["model-a", "model-b", "model-c"] {
+        assert!(!named(&served(
+            store,
+            objects,
+            frame_for(model, 1, 1),
+            GATEWAY,
+            (now, now),
+            None,
+        ))
+        .is_empty());
+    }
+    let (b_places, c_places, b_picks, lookups) =
+        inside_removal(&replica, leaves, move |store, objects| {
+            let snap_guard = objects.leaving_snapshot().expect("leaving snapshot");
+            let snap = snap_guard.as_deref().expect("snapshot");
+            let gen_b = objects
+                .registry()
+                .model_generation("model-b")
+                .expect("gen b");
+            let gen_c = objects
+                .registry()
+                .model_generation("model-c")
+                .expect("gen c");
+            let b_places = snap
+                .places(&gen_b, Role::Single)
+                .map(|r| r.map(<[u32]>::len).map_err(<[WorkerId]>::len));
+            let c_places = snap
+                .places(&gen_c, Role::Single)
+                .map(|r| r.map(<[u32]>::len).map_err(<[WorkerId]>::len));
+            let _ = take_lists_lookups();
+            let picks: Vec<Vec<WorkerId>> = (1..=16)
+                .map(|n| {
+                    named(&served(
+                        store,
+                        objects,
+                        frame_for("model-b", n, u64::from(n)),
+                        GATEWAY,
+                        (now, now),
+                        None,
+                    ))
+                })
+                .collect();
+            (b_places, c_places, picks, take_lists_lookups())
+        });
+    assert_eq!(
+        b_places,
+        Some(Ok(1)),
+        "dropped card model-b must still precompute departing place"
+    );
+    assert_eq!(
+        c_places, None,
+        "unaffected cut model-c must stay on taken_under fast path"
+    );
+    assert!(b_picks.iter().all(|p| p == &[stays_b]));
+    assert_eq!(lookups, 0);
+    assert_eq!(
+        named(&served(
+            store,
+            objects,
+            frame_for("model-c", 2, 2),
+            GATEWAY,
+            (now, now),
+            None,
+        )),
+        vec![untouched]
+    );
+}
