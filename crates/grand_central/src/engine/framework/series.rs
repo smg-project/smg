@@ -310,6 +310,7 @@ struct Text {
     limit_counters: String,
     limit_tokens: String,
     preempted: String,
+    scratch: String,
 }
 
 impl Text {
@@ -383,11 +384,14 @@ impl Text {
         ratio: f64,
         (workers, without_window): (u32, u32),
     ) {
-        let labels = format!(
+        self.scratch.clear();
+        let _ = write!(
+            self.scratch,
             "{{admission=\"{}\",model=\"{}\",role=\"{role}\",load_limit=\"{load_limit}\"}}",
             escaped(admission),
             escaped(model)
         );
+        let labels = &self.scratch;
         let (load_limit_use, load_limit_workers) = (LOAD_LIMIT_USE.name, LOAD_LIMIT_WORKERS.name);
         let _ = writeln!(self.load_limit_use, "{load_limit_use}{labels} {ratio}");
         let _ = writeln!(
@@ -404,10 +408,16 @@ impl Text {
     fn limit(&mut self, (admission, limit): (&str, usize), counts: &Counts) {
         let admission = escaped(admission);
         let (requests, held) = (LIMIT_REQUESTS.name, LIMIT_COUNTERS.name);
+        self.scratch.clear();
+        let _ = write!(
+            self.scratch,
+            "{requests}{{admission=\"{admission}\",rate_limit=\"{limit}\",result=\""
+        );
+        let prefix_len = self.scratch.len();
         for (place, (result, count)) in RESULTS.into_iter().zip(counts.results).enumerate() {
-            let row = format!(
-                "{requests}{{admission=\"{admission}\",rate_limit=\"{limit}\",result=\"{result}\""
-            );
+            self.scratch.truncate(prefix_len);
+            let _ = write!(self.scratch, "{result}\"");
+            let row = &self.scratch;
             let Some(by_amount) = counts.by_amount(place) else {
                 let _ = writeln!(self.limit_requests, "{row}}} {count}");
                 continue;

@@ -565,7 +565,7 @@ async fn a_watch_parked_across_a_same_writer_restore_does_not_hold_decisions_aft
 
     // Replay reaches `target` and standby promotes with an unproven list before the next poll.
     standby.follows(&leader_a);
-    assert!(standby.feed.holds(target));
+    assert!(standby.feed.holds(target, None));
     assert_eq!(
         standby.elector.tick(Instant::now()).expect("a tick"),
         TickOutcome::Acquired { term: 2 }
@@ -623,7 +623,7 @@ async fn a_watch_parked_across_a_same_writer_restore_does_not_hold_decisions_aft
         });
     assert!(matches!(restored, Ok(true)), "{restored:?}");
     standby_other.follows(&leader_b);
-    assert!(!standby_other.feed.holds(foreign_target));
+    assert!(!standby_other.feed.holds(foreign_target, None));
     assert_eq!(
         standby_other.elector.tick(Instant::now()).expect("a tick"),
         TickOutcome::Acquired { term: 2 }
@@ -759,6 +759,90 @@ async fn a_standbys_watch_resumed_ahead_of_its_log_is_held_until_its_applier_lan
         (row.id, told.seq, told.term),
         (third.0, taken.seq + 1, taken.term)
     );
+}
+
+#[tokio::test]
+async fn a_watch_ahead_of_its_standby_under_another_take_of_the_term_starts_again_at_once() {
+    use crate::service::elector::Take;
+
+    let leader = leader();
+    leader.register(0, 1, "model-a");
+    let standby = standby();
+    standby.follows(&leader);
+    let take = Take {
+        holder: "leader-a".to_owned(),
+        stamp: 11,
+    };
+    standby.feed.log.note_take(1, None, true, take);
+    leader.register(1, 1, "model-a");
+    let ahead = leader.head();
+    let written_by = |stamp: u64, holder: &str| proto::WatchWorkersRequest {
+        resume_term: 1,
+        resume_acquired_at_micros: stamp,
+        resume_acquired_by: holder.to_owned(),
+        ..Default::default()
+    };
+    for (stamp, holder) in [(11, "leader-a"), (0, "")] {
+        let waits = standby.watch(Start::After(ahead), &[]);
+        parks(
+            &mut waits.resumed_by(&written_by(stamp, holder)),
+            &Woken::waker().1,
+        );
+    }
+    let lost = standby.watch(Start::After(ahead), &[]);
+    let word = next(&mut lost.resumed_by(&written_by(11, "leader-b"))).await;
+    assert!(
+        matches!(word.event, Some(Event::SnapshotRequired(_))),
+        "{word:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_restore_between_snapshot_pages_tells_the_watch_to_start_again() {
+    use crate::service::elector::Take;
+
+    let of = |holder: &str| Take {
+        holder: holder.to_owned(),
+        stamp: 11,
+    };
+    let (ours, other) = (of("leader-a"), of("leader-b"));
+    let mine = leader();
+    let theirs = leader();
+    for leader in [&mine, &theirs] {
+        leader.register_wide(0);
+        leader.register_wide(1);
+    }
+    let term = mine.head().term;
+    for restore_take in [other, ours.clone()] {
+        let standby = standby();
+        standby.follows(&mine);
+        standby.feed.log.note_take(term, None, true, ours.clone());
+        let mut stream = standby.watch(Start::Snapshot, &[]);
+        let first = next(&mut stream).await;
+        assert!(
+            matches!(first.event, Some(Event::Snapshot(ref page)) if !page.last),
+            "{first:?}"
+        );
+        assert_eq!(first.acquired_by, "leader-a");
+
+        let cut = theirs.objects.checkpoint(&theirs.store);
+        let restored = standby
+            .feed
+            .log
+            .restoring_as(Some(&(restore_take, term)), || {
+                standby.follower.restore(cut, None, Default::default())
+            });
+        assert!(matches!(restored, Ok(true)), "{restored:?}");
+        let word = next(&mut stream).await;
+        assert!(
+            matches!(word.event, Some(Event::SnapshotRequired(_))),
+            "restore between snapshot pages must end with SnapshotRequired, got {word:?}"
+        );
+        assert_eq!(
+            (word.acquired_at_micros, word.acquired_by.as_str()),
+            (0, "")
+        );
+    }
 }
 
 #[tokio::test]

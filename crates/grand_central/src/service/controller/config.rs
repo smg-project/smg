@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     fmt,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     path::PathBuf,
     thread,
     time::Duration,
@@ -369,11 +369,14 @@ fn dialable(advertise: &str, port: u16) -> Result<String, ConfigError> {
             Ok(ip)
         }
     };
-    let bare = advertise
+    if let Some(bracketed) = advertise
         .strip_prefix('[')
         .and_then(|rest| rest.strip_suffix(']'))
-        .unwrap_or(advertise);
-    if let Ok(ip) = bare.parse::<IpAddr>() {
+    {
+        let ip = bracketed.parse::<Ipv6Addr>().map_err(|_| malformed())?;
+        return Ok(SocketAddr::new(dialed(IpAddr::V6(ip))?, port).to_string());
+    }
+    if let Ok(ip) = advertise.parse::<IpAddr>() {
         return Ok(SocketAddr::new(dialed(ip)?, port).to_string());
     }
     if let Ok(addr) = advertise.parse::<SocketAddr>() {

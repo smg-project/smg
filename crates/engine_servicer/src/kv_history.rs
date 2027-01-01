@@ -19,6 +19,7 @@ enum Entry {
 }
 
 const ENTRY_OVERHEAD: usize = 96;
+const _: () = assert!(ENTRY_OVERHEAD >= size_of::<Entry>());
 
 /// A relayed batch as the window keeps it: encoded once, shared by history and live subscribers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -381,13 +382,16 @@ impl History {
         self.append(seq, Entry::Lost, ENTRY_OVERHEAD);
     }
 
-    /// Only the newest `max_batches` can stay, so a run longer than that starts the window over at
-    /// the slots that would have survived.
+    /// Only the newest surviving slots can stay, so a run longer than that starts the window over
+    /// at the slots that would have survived.
     pub(crate) fn push_lost_range(&mut self, from: u64, to: u64) {
         if to < from {
             return;
         }
-        let max_span = (self.max_batches - 1) as u64;
+        let cap = self
+            .max_batches
+            .min((self.max_bytes / ENTRY_OVERHEAD).max(1));
+        let max_span = (cap - 1) as u64;
         let start = if to - from > max_span {
             self.clear();
             to - max_span
@@ -407,17 +411,20 @@ impl History {
         } else {
             self.first = seq;
         }
+        // Evict before pushing so a full window reuses existing ring slots instead of doubling
+        // `self.entries` capacity right before popping.
+        self.evict_for(bytes);
         if matches!(entry, Entry::Lost) {
             self.holes += 1;
         }
         self.entries.push_back(entry);
         self.bytes += bytes;
-        self.evict();
     }
 
-    fn evict(&mut self) {
-        while self.entries.len() > self.max_batches
-            || (self.bytes > self.max_bytes && self.entries.len() > 1)
+    fn evict_for(&mut self, incoming_bytes: usize) {
+        while !self.entries.is_empty()
+            && (self.entries.len() >= self.max_batches
+                || self.bytes.saturating_add(incoming_bytes) > self.max_bytes)
         {
             let Some(entry) = self.entries.pop_front() else {
                 break;
