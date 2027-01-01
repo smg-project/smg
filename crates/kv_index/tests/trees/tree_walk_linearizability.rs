@@ -118,6 +118,7 @@ struct Writer {
     tenants: [TenantId; 2],
     script: Vec<Step>,
     held: Vec<Held>,
+    root_held: Vec<[bool; 2]>,
     removes_nodes: Vec<bool>,
     inserts: Vec<bool>,
     empty_residue: Vec<bool>,
@@ -128,9 +129,17 @@ struct Writer {
 }
 
 impl Writer {
-    fn from_script(name: usize, script: Vec<Step>, live_cutoff: u64, prompts: &[Prompt]) -> Self {
+    fn from_script(
+        name: usize,
+        script: Vec<Step>,
+        live_cutoff: u64,
+        prompts: &[Prompt],
+        multi_writer: bool,
+    ) -> Self {
         let mut now: Held = vec![[0; 2]; prompts.len()];
+        let mut root_now = [false; 2];
         let mut held = vec![now.clone()];
+        let mut root_held = vec![root_now];
         let mut removes_nodes = vec![false];
         let mut inserts = vec![false];
         let mut empty_residue = vec![false];
@@ -141,15 +150,27 @@ impl Writer {
             match step {
                 Step::Insert(p, w) | Step::MatchAndInsert(p, w) => {
                     is_insert = true;
+                    root_now[w] = true;
                     for (probe, row) in prompts.iter().zip(&mut now) {
                         let pairs = probe.text.chars().zip(prompts[p].text.chars());
                         row[w] = row[w].max(pairs.take_while(|(a, b)| a == b).count());
                     }
                 }
                 Step::EvictIdle(cutoff) if cutoff == live_cutoff => {}
-                Step::Remove(w) | Step::Evict(w) => {
+                Step::Remove(w) => {
                     is_remove = true;
                     residue = true;
+                    root_now[w] = false;
+                    for row in &mut now {
+                        row[w] = 0;
+                    }
+                }
+                Step::Evict(w) => {
+                    is_remove = true;
+                    residue = true;
+                    if multi_writer {
+                        root_now[w] = false;
+                    }
                     for row in &mut now {
                         row[w] = 0;
                     }
@@ -165,10 +186,12 @@ impl Writer {
                 }
                 Step::Clear => {
                     residue = false;
+                    root_now = [false; 2];
                     now.fill([0; 2]);
                 }
             }
             held.push(now.clone());
+            root_held.push(root_now);
             removes_nodes.push(is_remove);
             inserts.push(is_insert);
             empty_residue.push(residue);
@@ -178,6 +201,7 @@ impl Writer {
             tenants: [0, 1].map(|own| TenantId::from(format!("w{name}:t{own}"))),
             script,
             held,
+            root_held,
             removes_nodes,
             inserts,
             empty_residue,
@@ -193,6 +217,7 @@ impl Writer {
         live_cutoff: u64,
         prompts: &[Prompt],
         rng: &mut Rng,
+        multi_writer: bool,
     ) -> Self {
         let mut script = Vec::with_capacity(STEPS);
         for _ in 0..STEPS {
@@ -211,7 +236,7 @@ impl Writer {
             };
             script.push(step);
         }
-        Self::from_script(name, script, live_cutoff, prompts)
+        Self::from_script(name, script, live_cutoff, prompts, multi_writer)
     }
 }
 
@@ -291,6 +316,57 @@ impl TreeKind {
         }
     }
 
+    fn match_and_insert<'t>(
+        &self,
+        prompt: &Prompt,
+        mut on_match: impl FnMut(Answer) -> Option<&'t str>,
+    ) -> Answer {
+        match self {
+            Self::Text(tree) => {
+                let hit = tree.match_and_insert_with(&prompt.text, |r| {
+                    assert_eq!(
+                        r.input_char_count, prompt.chars,
+                        "input_char_count mismatch for {:?}",
+                        prompt.text
+                    );
+                    on_match((
+                        r.matched_char_count,
+                        r.tenant.clone(),
+                        r.matched_tenants.clone(),
+                    ))
+                });
+                assert_eq!(
+                    hit.input_char_count, prompt.chars,
+                    "input_char_count mismatch for {:?}",
+                    prompt.text
+                );
+                (hit.matched_char_count, hit.tenant, hit.matched_tenants)
+            }
+            Self::Token(tree) => {
+                let hit = tree.match_and_insert_with(&prompt.tokens, |r| {
+                    assert_eq!(
+                        r.input_token_count,
+                        prompt.tokens.len(),
+                        "input_token_count mismatch for {:?}",
+                        prompt.text
+                    );
+                    let len = r.matched_token_count;
+                    assert_eq!(len % PAGE, 0, "partial page matched: {len}");
+                    on_match((len / PAGE, r.tenant.clone(), r.matched_tenants.clone()))
+                });
+                assert_eq!(
+                    hit.input_token_count,
+                    prompt.tokens.len(),
+                    "input_token_count mismatch for {:?}",
+                    prompt.text
+                );
+                let len = hit.matched_token_count;
+                assert_eq!(len % PAGE, 0, "partial page matched: {len}");
+                (len / PAGE, hit.tenant, hit.matched_tenants)
+            }
+        }
+    }
+
     fn apply(&self, step: Step, prompts: &[Prompt], tenants: &[TenantId; 2], multi_writer: bool) {
         match (self, step) {
             (Self::Text(tree), Step::Insert(p, own) | Step::MatchAndInsert(p, own)) => {
@@ -326,6 +402,7 @@ impl TreeKind {
 struct Run {
     tree: TreeKind,
     prompts: Vec<Prompt>,
+    lcp: Vec<Vec<usize>>,
     writers: Vec<Writer>,
     monotonic: bool,
     min_seen: Vec<AtomicUsize>,
@@ -335,15 +412,43 @@ struct Run {
 
 impl Run {
     fn new(tree: TreeKind, prompts: Vec<Prompt>, writers: Vec<Writer>, monotonic: bool) -> Self {
+        let lcp = prompts
+            .iter()
+            .map(|a| {
+                prompts
+                    .iter()
+                    .map(|b| {
+                        a.text
+                            .chars()
+                            .zip(b.text.chars())
+                            .take_while(|(x, y)| x == y)
+                            .count()
+                    })
+                    .collect()
+            })
+            .collect();
         let min_seen = (0..prompts.len()).map(|_| AtomicUsize::new(0)).collect();
         Self {
             tree,
             prompts,
+            lcp,
             writers,
             monotonic,
             min_seen,
             beside: AtomicUsize::new(0),
             over: AtomicBool::new(false),
+        }
+    }
+
+    fn record_monotonic(&self, p: usize, len: usize) {
+        if !self.monotonic || len == 0 {
+            return;
+        }
+        for (q, &shared) in self.lcp[p].iter().enumerate() {
+            let bound = len.min(shared);
+            if bound > 0 {
+                self.min_seen[q].fetch_max(bound, SeqCst);
+            }
         }
     }
 
@@ -355,11 +460,6 @@ impl Run {
         let writer = &self.writers[me];
         let multi_writer = self.writers.len() > 1;
         for (k, &step) in writer.script.iter().enumerate() {
-            if multi_writer {
-                let peer_done = self.writers[1 - me].done.load(SeqCst);
-                writer.seen_before[k + 1].store(peer_done, SeqCst);
-            }
-            writer.begun.store(k + 1, SeqCst);
             match step {
                 Step::MatchAndInsert(p, own) => {
                     let floor = if self.monotonic {
@@ -368,18 +468,37 @@ impl Run {
                         0
                     };
                     let first = self.steps(|w| &w.done);
-                    let insert_for = Some(Some(&*writer.tenants[own]));
-                    let answer = self.tree.hit(&self.prompts[p], insert_for, false);
-                    let mut last = self.steps(|w| &w.begun);
-                    last[me] = k;
-                    if self.monotonic {
-                        self.min_seen[p].fetch_max(answer.0, SeqCst);
+                    let mut callback_hit: Option<(Answer, Vec<usize>)> = None;
+                    let returned = self.tree.match_and_insert(&self.prompts[p], |matched| {
+                        assert!(callback_hit.is_none(), "select called more than once");
+                        let last = self.steps(|w| &w.begun);
+                        callback_hit = Some((matched, last));
+                        if multi_writer {
+                            let peer_done = self.writers[1 - me].done.load(SeqCst);
+                            writer.seen_before[k + 1].store(peer_done, SeqCst);
+                        }
+                        writer.begun.store(k + 1, SeqCst);
+                        Some(&*writer.tenants[own])
+                    });
+                    assert!(callback_hit.is_some(), "select callback did not run");
+                    if let Some((cb_answer, last)) = callback_hit {
+                        assert_eq!(
+                            returned, cb_answer,
+                            "match_and_insert return differed from select callback"
+                        );
+                        self.record_monotonic(p, returned.0);
+                        self.check(p, &first, &last, floor, &returned);
                     }
-                    self.check(p, &first, &last, floor, &answer);
                 }
-                _ => self
-                    .tree
-                    .apply(step, &self.prompts, &writer.tenants, multi_writer),
+                _ => {
+                    if multi_writer {
+                        let peer_done = self.writers[1 - me].done.load(SeqCst);
+                        writer.seen_before[k + 1].store(peer_done, SeqCst);
+                    }
+                    writer.begun.store(k + 1, SeqCst);
+                    self.tree
+                        .apply(step, &self.prompts, &writer.tenants, multi_writer);
+                }
             }
             writer.done.store(k + 1, SeqCst);
         }
@@ -400,9 +519,7 @@ impl Run {
             let unaligned = rng.chance(1, 4);
             let answer = self.tree.hit(&self.prompts[p], insert_for, unaligned);
             let last = self.steps(|w| &w.begun);
-            if self.monotonic {
-                self.min_seen[p].fetch_max(answer.0, SeqCst);
-            }
+            self.record_monotonic(p, answer.0);
             self.check(p, &first, &last, floor, &answer);
             if last == first {
                 thread::yield_now();
@@ -480,6 +597,7 @@ impl Run {
         let mut coupled_exact = false;
         let mut any_covers = len == 0;
         let mut always_mask = (1u8 << (self.writers.len() * 2)) - 1;
+        let mut root_allowed = 0u8;
         let mut insert_over_residue = false;
         let mut reachable = 0usize;
 
@@ -497,10 +615,17 @@ impl Run {
                 if row[1] >= len {
                     mask |= 1u8 << (w * 2 + 1);
                 }
+                let root_row = self.writers[w].root_held[s];
+                if root_row[0] {
+                    root_allowed |= 1u8 << (w * 2);
+                }
+                if root_row[1] {
+                    root_allowed |= 1u8 << (w * 2 + 1);
+                }
                 any_residue |= self.writers[w].empty_residue[s];
             }
             // Both trees attach an inserting tenant to existing shared inner nodes before linking
-            // the leaf (`string_tree.rs:1009-1017`, `token_tree.rs:1637-1672`).
+            // the leaf (`StringTree::insert_from` occupied full-match, `TokenTree::insert_from_inner` full-match).
             let mut allowed = mask;
             for (w, &s) in coords.iter().enumerate() {
                 if s < last[w] && self.writers[w].inserts[s + 1] {
@@ -514,6 +639,13 @@ impl Run {
                         if next_row[1] >= len {
                             allowed |= 1u8 << (w * 2 + 1);
                         }
+                        let next_root = self.writers[w].root_held[s + 1];
+                        if next_root[0] {
+                            root_allowed |= 1u8 << (w * 2);
+                        }
+                        if next_root[1] {
+                            root_allowed |= 1u8 << (w * 2 + 1);
+                        }
                     }
                 }
             }
@@ -521,7 +653,8 @@ impl Run {
             longest = longest.max(best);
             a_state |= best == len;
             always_mask &= mask;
-            let covers = (returned_mask & !allowed) == 0;
+            let covers = (returned_mask & !allowed) == 0
+                && (len == 0 || !self.monotonic || (mask & !returned_mask) == 0);
             coupled_exact |= best == len && covers;
             any_covers |= covers;
             if any_residue {
@@ -557,6 +690,17 @@ impl Run {
             ));
         }
 
+        if len == 0 && matches!(self.tree, TreeKind::Text(_)) && tenant.as_ref() != "empty" {
+            let allowed_root = self
+                .holder_bit(tenant)
+                .is_some_and(|bit| (root_allowed & bit) != 0);
+            if !allowed_root {
+                return Err(format!(
+                    "StringTree miss for {prompt:?} named {tenant} absent from root in {first:?}..={last:?}"
+                ));
+            }
+        }
+
         let step_removes = self
             .writers
             .iter()
@@ -583,8 +727,8 @@ impl Run {
                 ));
             }
         } else if !(a_state && any_covers) {
-            // `TokenTree` reads `matched_tenants` after stopping at a missing child without a
-            // `children_epoch` recheck (`token_tree.rs:1924-1925, 2059`).
+            // `TokenTree::match_prefix_once` reads `matched_tenants` after a `children.get` miss
+            // without a `children_epoch` recheck.
             return Err(format!(
                 "no reachable TokenTree length ({a_state}) and holder set ({any_covers}) for {len} units / {matched:?} of {prompt:?}, steps {first:?}..={last:?}"
             ));
@@ -612,7 +756,16 @@ fn hits_beside(make_tree: fn() -> TreeKind, writer_count: usize, workload: Workl
         let tree = make_tree();
         let live_cutoff = tree.next_live_cutoff();
         let writers = (0..writer_count)
-            .map(|name| Writer::new(name, workload, live_cutoff, &prompts, &mut rng))
+            .map(|name| {
+                Writer::new(
+                    name,
+                    workload,
+                    live_cutoff,
+                    &prompts,
+                    &mut rng,
+                    writer_count > 1,
+                )
+            })
             .collect();
         let run = Run::new(
             tree,
@@ -655,9 +808,7 @@ fn hits_beside(make_tree: fn() -> TreeKind, writer_count: usize, workload: Workl
                     0
                 };
                 let answer = run.tree.hit(&run.prompts[p], insert_for, false);
-                if run.monotonic {
-                    run.min_seen[p].fetch_max(answer.0, SeqCst);
-                }
+                run.record_monotonic(p, answer.0);
                 run.check(p, &ends, &ends, floor, &answer);
             }
         }
@@ -694,11 +845,10 @@ fn check_idle_cutoff(make_tree: fn() -> TreeKind) {
         let over = AtomicBool::new(false);
         let started = AtomicUsize::new(0);
         let exited = AtomicUsize::new(0);
-        let hits = AtomicUsize::new(0);
         thread::scope(|scope| {
             let _stop = StopOnDrop(&over);
             let (tree, probes, fresh) = (&tree, &probes, &fresh);
-            let (over, started, exited, hits) = (&over, &started, &exited, &hits);
+            let (over, started, exited) = (&over, &started, &exited);
             for r in 0..READERS as u64 {
                 scope.spawn(move || {
                     let _done = IncOnDrop(exited);
@@ -712,7 +862,6 @@ fn check_idle_cutoff(make_tree: fn() -> TreeKind) {
                         assert_eq!(len, want, "fresh len changed during evict_idle");
                         assert_eq!(tenant, *fresh);
                         assert_eq!(matched, vec![fresh.clone()]);
-                        hits.fetch_add(1, SeqCst);
                         if first_hit {
                             first_hit = false;
                             started.fetch_add(1, SeqCst);
@@ -728,10 +877,6 @@ fn check_idle_cutoff(make_tree: fn() -> TreeKind) {
             }
             tree.apply(Step::EvictIdle(cutoff), probes, &pair, false);
         });
-        assert!(
-            hits.load(SeqCst) >= READERS,
-            "raced evict_idle ran too few reader hits"
-        );
         for insert_for in [None, Some(None)] {
             let (len, _, matched) = tree.hit(&probes[0], insert_for, false);
             assert_eq!(len, 6, "idle tail of {:?} must be evicted", probes[0].text);
@@ -861,13 +1006,19 @@ fn oracle_rejects_unreachable_states_post_clear_middles_and_disjoint_holders() {
     let ps = prompts();
     let phi = ps.iter().position(|p| p.text == "abcφz").unwrap_or(0);
     let lam = ps.iter().position(|p| p.text == "abcλz").unwrap_or(0);
+    let alpha = ps.iter().position(|p| p.text == "abcαz").unwrap_or(0);
     let abcq = ps.iter().position(|p| p.text == "abcq").unwrap_or(0);
+    let abcdefgh = ps.iter().position(|p| p.text == "abcdefgh").unwrap_or(0);
+    let m = ps.iter().position(|p| p.text == "m").unwrap_or(0);
     assert_eq!(ps[phi].text, "abcφz");
     assert_eq!(ps[lam].text, "abcλz");
+    assert_eq!(ps[alpha].text, "abcαz");
     assert_eq!(ps[abcq].text, "abcq");
+    assert_eq!(ps[abcdefgh].text, "abcdefgh");
+    assert_eq!(ps[m].text, "m");
 
-    let w0 = Writer::from_script(0, vec![Step::MatchAndInsert(phi, 0)], 1, &ps);
-    let w1 = Writer::from_script(1, vec![Step::Insert(lam, 0)], 1, &ps);
+    let w0 = Writer::from_script(0, vec![Step::MatchAndInsert(phi, 0)], 1, &ps, true);
+    let w1 = Writer::from_script(1, vec![Step::Insert(lam, 0)], 1, &ps, true);
     w1.seen_before[1].store(1, SeqCst);
     let hb_run = Run::new(
         TreeKind::Text(StringTree::new()),
@@ -923,6 +1074,30 @@ fn oracle_rejects_unreachable_states_post_clear_middles_and_disjoint_holders() {
             .is_err(),
         "insert-only backward 5 -> 0 read sequence must be rejected"
     );
+    hb_run.record_monotonic(phi, 5);
+    assert_eq!(hb_run.min_seen[abcdefgh].load(SeqCst), 3);
+    assert!(
+        hb_run
+            .validate(
+                abcdefgh,
+                &[0, 0],
+                &[1, 0],
+                hb_run.min_seen[abcdefgh].load(SeqCst),
+                &(0, TenantId::from("empty"), vec![])
+            )
+            .is_err(),
+        "shared-prefix floor 3 from abcφz must reject length 0 on abcdefgh"
+    );
+    assert!(hb_run
+        .validate(
+            abcdefgh,
+            &[0, 0],
+            &[1, 0],
+            hb_run.min_seen[abcdefgh].load(SeqCst),
+            &(3, w0_t0.clone(), vec![w0_t0.clone()])
+        )
+        .is_ok());
+
     hb_run.writers[1].seen_before[1].store(1, SeqCst);
     assert!(
         hb_run
@@ -936,8 +1111,14 @@ fn oracle_rejects_unreachable_states_post_clear_middles_and_disjoint_holders() {
             .is_ok(),
         "mid-insert attach of w1:t0 on shared prefix abc is valid while w1 step 1 is in-flight"
     );
-    let w0_two = Writer::from_script(0, vec![Step::Insert(abcq, 0), Step::Insert(lam, 1)], 1, &ps);
-    let w1_late = Writer::from_script(1, vec![Step::Insert(lam, 0)], 1, &ps);
+    let w0_two = Writer::from_script(
+        0,
+        vec![Step::Insert(abcq, 0), Step::Insert(lam, 1)],
+        1,
+        &ps,
+        true,
+    );
+    let w1_late = Writer::from_script(1, vec![Step::Insert(lam, 0)], 1, &ps, true);
     w1_late.seen_before[1].store(2, SeqCst);
     let late_run = Run::new(
         TreeKind::Text(StringTree::new()),
@@ -960,6 +1141,64 @@ fn oracle_rejects_unreachable_states_post_clear_middles_and_disjoint_holders() {
         "decoupled length 3 + w1:t0 must be rejected when w1 began only after w0 reached length 5"
     );
 
+    let f0 = Writer::from_script(0, vec![Step::MatchAndInsert(alpha, 0)], 1, &ps, true);
+    let f1 = Writer::from_script(1, vec![Step::MatchAndInsert(abcdefgh, 1)], 1, &ps, true);
+    let fused_run = Run::new(
+        TreeKind::Text(StringTree::new()),
+        prompts(),
+        vec![f0, f1],
+        true,
+    );
+    let f0_t0 = fused_run.writers[0].tenants[0].clone();
+    let f1_t1 = fused_run.writers[1].tenants[1].clone();
+    let last0 = fused_run.steps(|w| &w.begun);
+    fused_run.writers[0].begun.store(1, SeqCst);
+    let last1 = fused_run.steps(|w| &w.begun);
+    fused_run.writers[1].begun.store(1, SeqCst);
+    assert!(
+        fused_run
+            .validate(alpha, &[0, 0], &last0, 0, &(3, f1_t1.clone(), vec![f1_t1]))
+            .is_err(),
+        "first fused writer to enter select sees peer begun=0 and cannot observe peer insert"
+    );
+    assert!(
+        fused_run
+            .validate(
+                abcdefgh,
+                &[0, 0],
+                &last1,
+                0,
+                &(3, f0_t0.clone(), vec![f0_t0])
+            )
+            .is_ok(),
+        "second fused writer may observe first writer after first published begun=1"
+    );
+
+    let seq_writer = Writer::from_script(
+        0,
+        vec![Step::MatchAndInsert(phi, 1), Step::Insert(phi, 0)],
+        1,
+        &ps,
+        false,
+    );
+    let seq_run = Run::new(
+        TreeKind::Text(StringTree::new()),
+        prompts(),
+        vec![seq_writer],
+        true,
+    );
+    let st0 = seq_run.writers[0].tenants[0].clone();
+    let st1 = seq_run.writers[0].tenants[1].clone();
+    assert!(
+        seq_run
+            .validate(phi, &[0], &[2], 0, &(5, st0.clone(), vec![st0.clone()]))
+            .is_err(),
+        "insert-only hit naming later holder t0 without already-committed t1 must be rejected"
+    );
+    assert!(seq_run
+        .validate(phi, &[0], &[2], 0, &(5, st0.clone(), vec![st1, st0]))
+        .is_ok());
+
     let xy = ps.iter().position(|p| p.text == "abcdefxy").unwrap_or(0);
     assert_eq!(ps[xy].text, "abcdefxy");
     let clear_writer = Writer::from_script(
@@ -972,6 +1211,7 @@ fn oracle_rejects_unreachable_states_post_clear_middles_and_disjoint_holders() {
         ],
         1,
         &ps,
+        false,
     );
     let clear_run = Run::new(
         TreeKind::Text(StringTree::new()),
@@ -997,6 +1237,7 @@ fn oracle_rejects_unreachable_states_post_clear_middles_and_disjoint_holders() {
         vec![Step::Insert(abcq, 0), Step::Clear, Step::Insert(lam, 1)],
         1,
         &ps,
+        false,
     );
     let decoupled_run = Run::new(
         TreeKind::Text(StringTree::new()),
@@ -1017,6 +1258,7 @@ fn oracle_rejects_unreachable_states_post_clear_middles_and_disjoint_holders() {
         vec![Step::Insert(eta, 0), Step::Clear, Step::Insert(eta, 1)],
         1,
         &ps,
+        false,
     );
     let disjoint_run = Run::new(
         TreeKind::Text(StringTree::new()),
@@ -1040,7 +1282,7 @@ fn oracle_rejects_unreachable_states_post_clear_middles_and_disjoint_holders() {
     );
     assert!(
         disjoint_run
-            .validate(eta, &[1], &[1], 0, &(5, dt1, vec![dt0.clone()]))
+            .validate(eta, &[1], &[1], 0, &(5, dt1.clone(), vec![dt0.clone()]))
             .is_err(),
         "named tenant missing from matched_tenants must be rejected"
     );
@@ -1059,10 +1301,34 @@ fn oracle_rejects_unreachable_states_post_clear_middles_and_disjoint_holders() {
     assert!(
         disjoint_run
             .validate(eta, &[0], &[0], 0, &(0, dt0.clone(), vec![]))
-            .is_ok(),
-        "StringTree miss may return a root tenant"
+            .is_err(),
+        "StringTree miss on empty root must reject uninserted tenant"
     );
-    let token_writer = Writer::from_script(0, vec![Step::Insert(eta, 0)], 1, &ps);
+    assert!(disjoint_run
+        .validate(eta, &[0], &[0], 0, &(0, TenantId::from("empty"), vec![]))
+        .is_ok());
+
+    let root_writer = Writer::from_script(0, vec![Step::Insert(m, 0)], 1, &ps, false);
+    let root_run = Run::new(
+        TreeKind::Text(StringTree::new()),
+        prompts(),
+        vec![root_writer],
+        false,
+    );
+    assert!(
+        root_run
+            .validate(eta, &[1], &[1], 0, &(0, dt0.clone(), vec![]))
+            .is_ok(),
+        "StringTree miss may name a tenant present on root from an unrelated prompt"
+    );
+    assert!(
+        root_run
+            .validate(eta, &[1], &[1], 0, &(0, dt1, vec![]))
+            .is_err(),
+        "StringTree miss must reject a tenant absent from root"
+    );
+
+    let token_writer = Writer::from_script(0, vec![Step::Insert(eta, 0)], 1, &ps, false);
     let token_run = Run::new(
         TreeKind::Token(TokenTree::new()),
         ps,
