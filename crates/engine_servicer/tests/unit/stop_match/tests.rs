@@ -82,3 +82,110 @@ fn byte_fallback_invalid_byte_after_a_character_does_not_fail_stop_observation()
         }
     }
 }
+
+#[test]
+fn empty_stop_strings_without_tokenizer_return_none_and_non_empty_fails() {
+    for empty_stops in [
+        Vec::<String>::new(),
+        vec![String::new()],
+        vec![String::new(), String::new()],
+    ] {
+        assert!(
+            RequestStops::new(None, &empty_stops, true)
+                .expect("empty stop lists need no tokenizer")
+                .is_none(),
+            "without tokenizer: {empty_stops:?}"
+        );
+    }
+
+    for needs_tokenizer in [
+        vec!["stop".to_string()],
+        vec![String::new(), "stop".to_string()],
+    ] {
+        let err = RequestStops::new(None, &needs_tokenizer, true)
+            .err()
+            .expect("non-empty stop without tokenizer must fail");
+        assert_eq!(
+            err.code(),
+            tonic::Code::FailedPrecondition,
+            "{needs_tokenizer:?}"
+        );
+    }
+}
+
+#[test]
+fn empty_stop_strings_with_tokenizer_return_none_without_building_decoder() {
+    let tokenizer = byte_fallback_tokenizer();
+
+    for empty_stops in [
+        Vec::<String>::new(),
+        vec![String::new()],
+        vec![String::new(), String::new()],
+    ] {
+        let built = RequestStops::new(Some(&tokenizer), &empty_stops, true)
+            .expect("empty stop lists succeed with tokenizer");
+        assert!(built.is_none(), "with tokenizer: {empty_stops:?}");
+        assert_eq!(
+            rule_builds(&empty_stops),
+            0,
+            "empty stop lists must not build stop rules: {empty_stops:?}"
+        );
+
+        let mut matcher = StopMatcher::new(built.map(|s| s.decoder()), 0);
+        assert!(matcher.decoder.is_none());
+        assert_eq!(matcher.feed(&[1, 2, 3, 5]).unwrap(), None);
+        assert_eq!(matcher.generated, 4);
+    }
+}
+
+#[test]
+fn mixed_empty_and_non_empty_stop_strings_match_identically() {
+    let tokenizer = byte_fallback_tokenizer();
+
+    for (plain, mixed, min_tokens, tokens, expected) in [
+        (
+            vec!["é".to_string()],
+            vec![String::new(), "é".to_string(), String::new()],
+            0,
+            &[2u32, 3, 4, 5][..],
+            Some("é".to_string()),
+        ),
+        (
+            vec!["té".to_string()],
+            vec![String::new(), "té".to_string()],
+            1,
+            &[1u32, 2, 3][..],
+            Some("té".to_string()),
+        ),
+        (
+            vec!["t".to_string()],
+            vec!["t".to_string(), String::new()],
+            1,
+            &[1u32, 2, 3, 5][..],
+            None,
+        ),
+    ] {
+        let plain_decoder = RequestStops::new(Some(&tokenizer), &plain, true)
+            .unwrap()
+            .map(|s| s.decoder());
+        let mixed_decoder = RequestStops::new(Some(&tokenizer), &mixed, true)
+            .unwrap()
+            .map(|s| s.decoder());
+        assert!(mixed_decoder.is_some(), "mixed={mixed:?}");
+
+        let mut plain_matcher = StopMatcher::new(plain_decoder, min_tokens);
+        let mut mixed_matcher = StopMatcher::new(mixed_decoder, min_tokens);
+        let mut plain_steps = Vec::new();
+        let mut mixed_steps = Vec::new();
+        for &id in tokens {
+            plain_steps.push(plain_matcher.feed(&[id]).unwrap());
+            mixed_steps.push(mixed_matcher.feed(&[id]).unwrap());
+        }
+        assert_eq!(mixed_steps, plain_steps, "mixed={mixed:?}");
+        assert_eq!(
+            mixed_steps.into_iter().flatten().next(),
+            expected,
+            "mixed={mixed:?}"
+        );
+    }
+}
