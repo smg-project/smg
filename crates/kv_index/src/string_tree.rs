@@ -348,10 +348,6 @@ impl Drop for Node {
 }
 
 impl Node {
-    fn matched_tenants(&self) -> Vec<TenantId> {
-        self.tenant_last_access_time.matched_tenants()
-    }
-
     #[inline(always)]
     fn tenants_of_hit(&self, named: &mut TenantKey) -> Vec<TenantId> {
         hook!(on_hit_gap);
@@ -1050,19 +1046,19 @@ impl Tree {
     }
 
     /// Confirms a non-root node is held while `missing` stays absent across an unchanged
-    /// `children_epoch` (pure read-only check; takes no shard write lock).
+    /// `children_epoch`, returning that epoch so the hit step can re-check it after reading holders.
     #[inline(never)]
-    fn held_without_child(node: &NodeRef, missing: char) -> bool {
+    fn held_without_child(node: &NodeRef, missing: char) -> Option<u64> {
         let e0 = node.children_epoch.load(Ordering::Acquire);
         if node.children.contains_key(&missing) {
-            return false;
+            return None;
         }
         hook!(on_missing_child_check);
         if node.tenant_last_access_time.is_empty() {
-            return false;
+            return None;
         }
         fence(Ordering::SeqCst);
-        node.children_epoch.load(Ordering::Acquire) == e0
+        (node.children_epoch.load(Ordering::Acquire) == e0).then_some(e0)
     }
 
     #[cold]
@@ -1388,6 +1384,7 @@ impl Tree {
         let mut consumed_chars = 0usize;
         let mut prev = Arc::clone(&self.root);
         let mut partial_parent = 0usize;
+        let mut missing_child_epoch = None;
 
         while let Some(first_char) = remaining.chars().next() {
             let child_node = prev.children.get(&first_char).map(|e| e.value().clone());
@@ -1424,8 +1421,11 @@ impl Tree {
                     break;
                 }
             } else {
-                if matched_chars != 0 && !Self::held_without_child(&prev, first_char) {
-                    return self.match_prefix_held(text);
+                if matched_chars != 0 {
+                    let Some(e0) = Self::held_without_child(&prev, first_char) else {
+                        return self.match_prefix_held(text);
+                    };
+                    missing_child_epoch = Some(e0);
                 }
                 break;
             }
@@ -1433,47 +1433,55 @@ impl Tree {
 
         let curr = prev;
         let input_char_count = consumed_chars + remaining.chars().count();
-        let (mut tenant, took_slow_path) = self.resolve_lookup(&curr, matched_chars);
+        let Some((result, _)) = self.finish_fast_hit(
+            &curr,
+            partial_parent,
+            missing_child_epoch,
+            matched_chars,
+            input_char_count,
+        ) else {
+            return self.match_prefix_held(text);
+        };
+        result
+    }
+
+    #[inline(always)]
+    fn finish_fast_hit(
+        &self,
+        curr: &NodeRef,
+        partial_parent: usize,
+        missing_child_epoch: Option<u64>,
+        matched_chars: usize,
+        input_char_count: usize,
+    ) -> Option<(PrefixMatchResult, TenantKey)> {
+        let (mut tenant, took_slow_path) = self.resolve_lookup(curr, matched_chars);
         let cached = tenant.clone();
-        let mut matched_tenants = Vec::new();
-        if matched_chars > 0 {
-            matched_tenants = curr.tenants_of_hit(&mut tenant);
-            if matched_tenants.is_empty()
+        let matched_tenants = if matched_chars > 0 {
+            let tenants = curr.tenants_of_hit(&mut tenant);
+            if tenants.is_empty()
                 || (partial_parent != 0
                     && curr.parent_ptr.load(Ordering::Acquire) != partial_parent)
+                || missing_child_epoch.is_some_and(|e0| {
+                    fence(Ordering::SeqCst);
+                    curr.children_epoch.load(Ordering::Acquire) != e0
+                })
             {
-                return self.match_prefix_held(text);
+                return None;
             }
-        }
+            tenants
+        } else {
+            Vec::new()
+        };
+        let matched_key = TenantKey::clone(&tenant);
         let write_cached = took_slow_path || tenant != cached;
-        self.finish_lookup_matched(
-            &curr,
+        let result = self.finish_lookup_matched(
+            curr,
             (tenant, matched_tenants, write_cached),
             matched_chars,
             input_char_count,
             partial_parent != 0,
-        )
-    }
-
-    /// The fused walk resolves through this before its insert adds the inserting tenant, so the
-    /// slow-path tenant pick sees the tree as a standalone match would.
-    #[expect(
-        clippy::unused_self,
-        reason = "method logically belongs to the tree; the match's tenant resolution"
-    )]
-    fn resolve_tenant_readonly(&self, node: &NodeRef) -> (TenantKey, bool) {
-        let cached = node.last_tenant.read();
-        if let Some(ref t) = *cached {
-            if node.tenant_last_access_time.contains_key(t) {
-                return (TenantKey::clone(t), false);
-            }
-        }
-        drop(cached);
-        let t = node
-            .tenant_last_access_time
-            .first_key()
-            .unwrap_or_else(|| intern_tenant("empty"));
-        (t, true)
+        );
+        Some((result, matched_key))
     }
 
     /// Matches `text` and inserts it for `tenant` in one walk down the tree.
@@ -1523,14 +1531,13 @@ impl Tree {
         let mut remaining = text;
         let mut matched_chars = 0usize;
         let mut consumed_chars = 0usize;
-        let mut path: Vec<NodeRef> = Vec::with_capacity(16);
-        let mut keys: Vec<char> = Vec::with_capacity(16);
+        let mut path: Vec<(NodeRef, char)> = Vec::with_capacity(16);
         let mut current: Option<usize> = None;
         let mut partial: Option<NodeRef> = None;
 
         while let Some(first_char) = remaining.chars().next() {
             let current_node = match current {
-                Some(i) => &path[i],
+                Some(i) => &path[i].0,
                 None => &self.root,
             };
             let child_node = current_node
@@ -1558,8 +1565,7 @@ impl Tree {
                     matched_chars += matched_node_text_count;
                     consumed_chars += matched_node_text_count;
                     remaining = &remaining[matched_node_text_len..];
-                    path.push(matched_node);
-                    keys.push(first_char);
+                    path.push((matched_node, first_char));
                     current = Some(path.len() - 1);
                 }
                 Some(shared) => {
@@ -1571,23 +1577,40 @@ impl Tree {
                 }
             }
         }
+        let mut missing_child_epoch = None;
+        match (&partial, current) {
+            (Some(p), _) if p.tenant_last_access_time.is_empty() => {
+                return self.match_and_insert_held(text, path_hash, select);
+            }
+            (None, Some(i)) => {
+                if let Some(first_char) = remaining.chars().next() {
+                    let Some(e0) = Self::held_without_child(&path[i].0, first_char) else {
+                        return self.match_and_insert_held(text, path_hash, select);
+                    };
+                    missing_child_epoch = Some(e0);
+                }
+            }
+            _ => {}
+        }
         let input_char_count = consumed_chars + remaining.chars().count();
 
         let match_curr: &NodeRef = match (&partial, current) {
             (Some(node), _) => node,
-            (None, Some(i)) => &path[i],
+            (None, Some(i)) => &path[i].0,
             (None, None) => &self.root,
         };
-        let (match_tenant, match_slow) = self.resolve_tenant_readonly(match_curr);
-        let matched_key = TenantKey::clone(&match_tenant);
-        let result = self.finish_match(
+        let partial_parent = partial.as_ref().map_or(0, |_| {
+            Arc::as_ptr(current.map_or(&self.root, |i| &path[i].0)) as usize
+        });
+        let Some((result, matched_key)) = self.finish_fast_hit(
             match_curr,
-            match_tenant,
-            match_slow,
+            partial_parent,
+            missing_child_epoch,
             matched_chars,
             input_char_count,
-            partial.is_some(),
-        );
+        ) else {
+            return self.match_and_insert_held(text, path_hash, select);
+        };
 
         let Some(tenant) = select(&result) else {
             return result;
@@ -1619,22 +1642,36 @@ impl Tree {
         // Where on the path the text ends (past it if it goes on), and the stamp for that node.
         let end = path.len().wrapping_sub(usize::from(remaining.is_empty()));
         let end_stamp = if remaining.is_empty() { get_epoch() } else { 0 };
-        for (i, node) in path.iter().enumerate() {
+        let mut parent_ptr = Arc::as_ptr(&self.root) as usize;
+        for (i, (node, key)) in path.iter().enumerate() {
             if i == end {
+                // Check `parent_ptr` under `node.text.read()` before touching tenants so a split
+                // cannot reparent `node` between `touch_drawn` and the parent check.
+                let _text = node.text.read();
+                if node.parent_ptr.load(Ordering::Acquire) != parent_ptr {
+                    lost_edge = true;
+                    break;
+                }
                 if node.touch_drawn(&tenant_id, end_stamp) {
+                    parent_ptr = Arc::as_ptr(node) as usize;
                     continue;
                 }
             } else if node.tenant_last_access_time.contains_key(&tenant_id) {
+                if node.parent_ptr.load(Ordering::Acquire) != parent_ptr {
+                    lost_edge = true;
+                    break;
+                }
+                parent_ptr = Arc::as_ptr(node) as usize;
                 continue;
             }
-            let parent = if i == 0 { &self.root } else { &path[i - 1] };
+            let parent = i.checked_sub(1).map_or(&self.root, |p| &path[p].0);
             let _extend = (i > 0).then(|| ExtendGuard::lock(parent));
             if i > 0 && !parent.tenant_last_access_time.contains_key(&tenant_id) {
                 lost_edge = true;
                 break;
             }
             hook!(on_extend_publish(i > 0));
-            let edge = parent.children.get(&keys[i]);
+            let edge = parent.children.get(key);
             if !edge
                 .as_ref()
                 .is_some_and(|edge| Arc::ptr_eq(edge.value(), node))
@@ -1654,6 +1691,7 @@ impl Tree {
             }
             drop(text_guard);
             drop(edge);
+            parent_ptr = Arc::as_ptr(node) as usize;
         }
 
         if lost_edge {
@@ -1667,7 +1705,7 @@ impl Tree {
         } else if remaining.is_empty() {
             hook!(on_insert_end);
             let leaf = match current {
-                Some(i) => &path[i],
+                Some(i) => &path[i].0,
                 None => &self.root,
             };
             if path.is_empty() {
@@ -1676,11 +1714,11 @@ impl Tree {
             self.record_if_live(leaf, path_hash.map_or(sent, Naming::Newest));
         } else {
             let resume = current.map(|i| {
-                let parent = if i == 0 { &self.root } else { &path[i - 1] };
+                let parent = i.checked_sub(1).map_or(&self.root, |p| &path[p].0);
                 (
                     Arc::clone(parent),
-                    keys[i],
-                    Arc::clone(&path[i]),
+                    path[i].1,
+                    Arc::clone(&path[i].0),
                     text.len() - remaining.len(),
                 )
             });
@@ -1696,41 +1734,22 @@ impl Tree {
         result
     }
 
-    #[expect(
-        clippy::unused_self,
-        reason = "method logically belongs to the tree; the match's tail"
-    )]
-    fn finish_match(
+    #[cold]
+    #[inline(never)]
+    fn match_and_insert_held<'t>(
         &self,
-        match_node: &NodeRef,
-        tenant: TenantKey,
-        took_slow_path: bool,
-        matched_chars: usize,
-        input_char_count: usize,
-        ends_inside: bool,
+        text: &str,
+        path_hash: Option<u64>,
+        select: &mut dyn FnMut(&PrefixMatchResult) -> Option<&'t str>,
     ) -> PrefixMatchResult {
-        if took_slow_path {
-            *match_node.last_tenant.write() = Some(TenantKey::clone(&tenant));
-        }
-
-        // Touch only 1 in 8 to keep tenant-map contention low. Skip the synthetic "empty" tenant, and
-        // a match that ends inside an edge, whose unused rest would share the stamp.
-        let epoch = get_epoch();
-        if epoch & 0x7 == 0 && !ends_inside && tenant.as_ref() != "empty" {
-            // By a copy: the cold path takes an address, which would spill `tenant` on every match.
-            match_node.touch_drawn(&tenant.clone(), epoch);
-        }
-
-        PrefixMatchResult {
-            tenant: tenant.into(),
-            matched_char_count: matched_chars,
-            input_char_count,
-            matched_tenants: if matched_chars > 0 {
-                match_node.matched_tenants()
-            } else {
-                Vec::new()
-            },
-        }
+        let result = self.match_prefix_held(text);
+        let Some(tenant) = select(&result) else {
+            return result;
+        };
+        let tenant_id = intern_tenant(tenant);
+        let naming = path_hash.map_or(Naming::Sent(&tenant_id), Naming::Newest);
+        self.insert_text_stamped(text, tenant, naming, None);
+        result
     }
 
     /// Returns the prefix of `text` the tree matched and the tenant to route to.

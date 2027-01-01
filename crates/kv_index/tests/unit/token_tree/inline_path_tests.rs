@@ -6,8 +6,25 @@ thread_local! {
     static LAST_TENANT_TRY_WRITES: Cell<usize> = const { Cell::new(0) };
 }
 
-pub(in crate::token_tree) fn note_last_tenant_try_write() {
-    LAST_TENANT_TRY_WRITES.with(|n| n.set(n.get() + 1));
+pub(in crate::token_tree) struct LastTenantLock<T>(ParkingLotRwLock<T>);
+
+impl<T> LastTenantLock<T> {
+    pub(in crate::token_tree) fn new(value: T) -> Self {
+        Self(ParkingLotRwLock::new(value))
+    }
+
+    pub(in crate::token_tree) fn read(&self) -> parking_lot::RwLockReadGuard<'_, T> {
+        self.0.read()
+    }
+
+    pub(in crate::token_tree) fn write(&self) -> parking_lot::RwLockWriteGuard<'_, T> {
+        self.0.write()
+    }
+
+    pub(in crate::token_tree) fn try_write(&self) -> Option<parking_lot::RwLockWriteGuard<'_, T>> {
+        LAST_TENANT_TRY_WRITES.with(|n| n.set(n.get() + 1));
+        self.0.try_write()
+    }
 }
 
 fn last_tenant_try_writes_during<R>(f: impl FnOnce() -> R) -> (R, usize) {
@@ -298,10 +315,11 @@ fn touch_any_tenant_hit_skips_write_lock_and_miss_refreshes_cache() {
     node.touch_tenant(&w2, 2, false);
     *node.last_tenant.write() = Some(w1.clone());
 
-    // The counter proves cached hits at ts = 16, 32, 48, 64 never attempt `last_tenant.try_write()`
-    // (even unlocked), while holding a shared read guard proves hits never block on a writer lock.
+    // The wrapper counter proves cached hits at ts = 16, 32, 48 never attempt
+    // `last_tenant.try_write()` (even unlocked), and holding a shared read guard across the final
+    // `(64, true)` hit proves timestamp + LFU updates still succeed without a writer lock.
     let ((), hit_writes) = last_tenant_try_writes_during(|| {
-        for ts in 10..=64 {
+        for ts in 10..=63 {
             let track_lfu = ts % 2 == 0;
             let picked = node.touch_any_tenant(ts, track_lfu).expect("owned");
             assert!(Arc::ptr_eq(&picked, &w1));
@@ -309,13 +327,19 @@ fn touch_any_tenant_hit_skips_write_lock_and_miss_refreshes_cache() {
         }
     });
     assert_eq!(hit_writes, 0, "cached hits must skip last_tenant.try_write");
-    assert_eq!(node.hit_count.load(Ordering::Relaxed), 28);
+    assert_eq!(node.hit_count.load(Ordering::Relaxed), 27);
 
     let read_guard = node.last_tenant.read();
     let (picked_under_read, guarded_writes) =
-        last_tenant_try_writes_during(|| node.touch_any_tenant(64, false).expect("owned"));
+        last_tenant_try_writes_during(|| node.touch_any_tenant(64, true).expect("owned"));
     assert!(Arc::ptr_eq(&picked_under_read, &w1));
     assert_eq!(guarded_writes, 0);
+    assert_eq!(node.tenant_last_access_time.get(&w1), Some(64));
+    assert_eq!(node.hit_count.load(Ordering::Relaxed), 28);
+    let (contended_write, contended_writes) =
+        last_tenant_try_writes_during(|| node.last_tenant.try_write());
+    assert!(contended_write.is_none());
+    assert_eq!(contended_writes, 1);
     drop(read_guard);
 
     // Miss when cached tenant is evicted calls `last_tenant.try_write()` once and counts LFU.

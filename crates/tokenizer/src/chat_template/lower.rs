@@ -20,14 +20,16 @@ use minijinja::{
     syntax::SyntaxConfig,
 };
 
-/// Whole-template binding and usage facts for verifying slice materialization.
-/// Any unsupported construct sets `abort` so the template is left untouched.
+use super::{calls_namespace, guard_break};
+
+/// Whole-template binding and usage facts for slice materialization and guard-loop
+/// breaking. Any unsupported construct sets `abort` so the template stays untouched.
 /// Intentional limits: a name rebound after a reading loop, or a default slice
 /// reset in a later `if`/`else` arm, is disqualified and left alone.
 #[derive(Default)]
-struct TemplateFacts<'a> {
+pub(super) struct TemplateFacts<'a> {
     abort: bool,
-    messages_rebound: bool,
+    pub(super) messages_rebound: bool,
     slice_index: HashMap<&'a str, usize>,
     /// Single `(lo, hi)` candidate range of the active enclosing `if`'s true
     /// arm; nested `if`s with an intervening slice do not stack outer ranges.
@@ -35,10 +37,27 @@ struct TemplateFacts<'a> {
     disqualified_slice_vars: HashSet<&'a str>,
     loop_indexed_vars: HashSet<&'a str>,
     slice_candidates: Vec<(&'a str, usize, usize)>,
+    pub(super) guard: guard_break::GuardFacts<'a>,
 }
 
 impl<'a> TemplateFacts<'a> {
-    fn record_binding(&mut self, name: &'a str, allow_slice: bool) {
+    fn visit_getattr_base(&mut self, mut base: &'a Expr<'a>, ctx: (bool, bool)) {
+        while let Expr::GetAttr(g) = base {
+            self.guard.on_getattr(&g.expr, g.name);
+            base = &g.expr;
+        }
+        if let Expr::Var(v) = base {
+            if v.id == "debug" {
+                self.abort = true;
+            } else {
+                self.disqualified_slice_vars.insert(v.id);
+            }
+        } else {
+            self.visit_expr(base, ctx, false);
+        }
+    }
+
+    fn record_binding(&mut self, name: &'a str, allow_slice: bool, is_ns: bool) {
         if name == "debug" {
             self.abort = true;
         }
@@ -48,6 +67,7 @@ impl<'a> TemplateFacts<'a> {
         if !allow_slice {
             self.disqualified_slice_vars.insert(name);
         }
+        self.guard.on_binding(name, is_ns);
     }
 
     fn record_set(&mut self, v: &'a str, expr: &'a Expr<'a>, top_level: bool) {
@@ -56,7 +76,7 @@ impl<'a> TemplateFacts<'a> {
         let (lo, hi) = self.false_arm_slices;
         let prior = self.slice_index.get(v);
         let ok = top_level && is_src && prior.is_none_or(|&i| !is_slice && (lo..hi).contains(&i));
-        self.record_binding(v, ok);
+        self.record_binding(v, ok, calls_namespace(expr));
         if let (true, Expr::Slice(s)) = (ok, expr) {
             self.slice_index.insert(v, self.slice_candidates.len());
             let sp = s.span();
@@ -67,9 +87,12 @@ impl<'a> TemplateFacts<'a> {
 
     fn bind_target(&mut self, expr: &'a Expr<'a>, ctx: (bool, bool)) {
         match expr {
-            Expr::Var(n) => self.record_binding(n.id, false),
+            Expr::Var(n) => self.record_binding(n.id, false, false),
             Expr::List(n) => n.items.iter().for_each(|i| self.bind_target(i, ctx)),
-            Expr::GetAttr(n) => self.visit_expr(&n.expr, ctx, false),
+            Expr::GetAttr(n) => {
+                self.guard.on_bind_getattr(&n.expr, n.name);
+                self.visit_getattr_base(&n.expr, ctx);
+            }
             _ => self.abort = true,
         }
     }
@@ -123,12 +146,14 @@ impl<'a> TemplateFacts<'a> {
                         self.abort = true;
                         return;
                     }
-                    self.bind_target(target, ctx);
                     self.visit_expr(iter, ctx, true);
                     if let Some(filter) = filter_expr {
                         self.visit_expr(filter, (true, ctx.1), false);
                     }
+                    self.guard.on_loop(None);
+                    self.bind_target(target, ctx);
                     self.visit_stmts(body, false, (true, ctx.1));
+                    self.guard.on_loop(Some(n));
                     self.visit_stmts(else_body, false, ctx);
                 }
                 Stmt::IfCond(n) => {
@@ -150,13 +175,14 @@ impl<'a> TemplateFacts<'a> {
                     self.false_arm_slices = saved;
                 }
                 Stmt::Macro(n) => {
+                    self.guard.on_macro();
                     let Macro {
                         name,
                         args,
                         defaults,
                         body,
                     } = &**n;
-                    self.record_binding(name, false);
+                    self.record_binding(name, false, false);
                     args.iter()
                         .for_each(|a| self.bind_target(a, (false, false)));
                     defaults
@@ -202,12 +228,16 @@ impl<'a> TemplateFacts<'a> {
                     self.abort = true;
                     return;
                 }
+                self.guard.on_var_read(var.id);
                 if !allowed_slice_use {
                     self.disqualified_slice_vars.insert(var.id);
                 }
             }
             Expr::Const(_) => {}
-            Expr::GetAttr(g) => self.visit_expr(&g.expr, ctx, false),
+            Expr::GetAttr(g) => {
+                self.guard.on_getattr(&g.expr, g.name);
+                self.visit_getattr_base(&g.expr, ctx);
+            }
             Expr::GetItem(n) => {
                 let GetItem {
                     expr,
@@ -287,6 +317,7 @@ impl<'a> TemplateFacts<'a> {
             }
             Expr::Call(n) => {
                 let Call { expr, args } = &**n;
+                self.guard.on_call(expr);
                 self.visit_expr(expr, ctx, false);
                 self.visit_call_args(args, ctx);
             }
@@ -360,9 +391,12 @@ fn apply_splices(template: &str, mut splices: Vec<(usize, usize, String)>) -> Op
     splices.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
     let mut rewritten = template.to_owned();
     let mut last_start = usize::MAX;
+    let mut last_empty = false;
     for (start, end, replacement) in splices {
+        let is_empty = start == end;
         if !(start <= end
             && end <= last_start
+            && !(is_empty && last_empty && end == last_start)
             && end <= rewritten.len()
             && rewritten.is_char_boundary(start)
             && rewritten.is_char_boundary(end))
@@ -371,21 +405,24 @@ fn apply_splices(template: &str, mut splices: Vec<(usize, usize, String)>) -> Op
         }
         rewritten.replace_range(start..end, &replacement);
         last_start = start;
+        last_empty = is_empty;
     }
     Some(rewritten)
 }
 
-/// Materializes loop-indexed non-negative constant slices of unshadowed
-/// `messages` using an already-parsed AST, returning `None` if untouched.
-pub(super) fn materialize_indexed_slices_from_ast(
-    template: &str,
-    ast: &Stmt<'_>,
-) -> Option<String> {
+fn slice_lowering_enabled() -> bool {
     #[cfg(test)]
-    if tests::is_disabled() {
-        return None;
-    }
-    if !may_slice_messages(template) {
+    return !tests::is_disabled();
+    #[cfg(not(test))]
+    true
+}
+
+fn may_lower_with_slice(template: &str, has_slice: bool) -> bool {
+    (slice_lowering_enabled() && has_slice) || guard_break::may_have_guard_loop(template, has_slice)
+}
+
+fn lower_from_ast_with_slice(template: &str, ast: &Stmt<'_>, has_slice: bool) -> Option<String> {
+    if !may_lower_with_slice(template, has_slice) {
         return None;
     }
     let Stmt::Template(root) = ast else {
@@ -395,35 +432,48 @@ pub(super) fn materialize_indexed_slices_from_ast(
     tests::count_ast_walk();
     let mut facts = TemplateFacts::default();
     facts.visit_stmts(&root.children, true, (false, false));
-    if facts.abort || facts.messages_rebound {
+    if facts.abort {
         return None;
     }
     let mut splices = Vec::new();
-    for &(target, start, end) in &facts.slice_candidates {
-        if !facts.disqualified_slice_vars.contains(target)
-            && facts.loop_indexed_vars.contains(target)
-        {
-            let slice = template.get(start..end)?;
-            splices.push((start, end, format!("({slice} | list)")));
+    if slice_lowering_enabled() && !facts.messages_rebound {
+        for &(target, start, end) in &facts.slice_candidates {
+            if !facts.disqualified_slice_vars.contains(target)
+                && facts.loop_indexed_vars.contains(target)
+            {
+                let slice = template.get(start..end)?;
+                splices.push((start, end, format!("({slice} | list)")));
+            }
         }
     }
+    guard_break::collect_guard_break_splices(template, &facts, has_slice, &mut splices)?;
     apply_splices(template, splices)
 }
 
-/// Parses `template` (when it may slice `messages`) and materializes verified
-/// loop-indexed constant slices of `messages`, returning `None` if untouched.
-pub(super) fn materialize_indexed_slices(template: &str) -> Option<String> {
-    if !may_slice_messages(template) {
+/// Applies AST-verified load-time lowering passes from an already-parsed AST.
+pub(super) fn lower_from_ast(template: &str, ast: &Stmt<'_>) -> Option<String> {
+    lower_from_ast_with_slice(template, ast, may_slice_messages(template))
+}
+
+/// Parses `template` when a prefilter matches and applies verified lowering passes.
+pub(super) fn lower_template(template: &str) -> Option<String> {
+    let has_slice = may_slice_messages(template);
+    if !may_lower_with_slice(template, has_slice) {
         return None;
     }
     #[cfg(test)]
     tests::count_parse();
     let ast = parse(template, "chat", SyntaxConfig, WhitespaceConfig::default()).ok()?;
-    materialize_indexed_slices_from_ast(template, &ast)
+    lower_from_ast_with_slice(template, &ast, has_slice)
 }
 
 #[cfg(test)]
-pub(super) use tests::with_slice_lowering_disabled;
+pub(super) use tests::{take_ast_walks, with_flag_true, with_slice_lowering_disabled};
+
+#[cfg(test)]
+pub(super) fn materialize_indexed_slices(template: &str) -> Option<String> {
+    guard_break::test_hooks::with_guard_break_disabled(|| lower_template(template))
+}
 
 #[cfg(test)]
 mod tests {
@@ -442,15 +492,22 @@ mod tests {
         DISABLE_FOR_TEST.with(Cell::get)
     }
 
-    pub fn with_slice_lowering_disabled<T>(f: impl FnOnce() -> T) -> T {
-        struct Reset(bool);
+    pub(crate) fn with_flag_true<T>(
+        flag: &'static std::thread::LocalKey<Cell<bool>>,
+        f: impl FnOnce() -> T,
+    ) -> T {
+        struct Reset(&'static std::thread::LocalKey<Cell<bool>>, bool);
         impl Drop for Reset {
             fn drop(&mut self) {
-                DISABLE_FOR_TEST.with(|cell| cell.set(self.0));
+                self.0.with(|cell| cell.set(self.1));
             }
         }
-        let _guard = Reset(DISABLE_FOR_TEST.with(|cell| cell.replace(true)));
+        let _guard = Reset(flag, flag.with(|cell| cell.replace(true)));
         f()
+    }
+
+    pub fn with_slice_lowering_disabled<T>(f: impl FnOnce() -> T) -> T {
+        with_flag_true(&DISABLE_FOR_TEST, f)
     }
 
     pub(super) fn count_scan(n: usize) {
@@ -459,6 +516,10 @@ mod tests {
 
     pub(super) fn count_ast_walk() {
         AST_WALKS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(crate) fn take_ast_walks() -> usize {
+        AST_WALKS.with(|c| c.replace(0))
     }
 
     pub(super) fn count_parse() {
@@ -521,14 +582,51 @@ mod tests {
         // sit in sibling arms under distinct names so single-slice liveness keeps both as candidates.
         let full = "{%- if true -%}{%- set a = messages[1:] -%}{%- else -%}{%- set b = messages[2:] -%}{%- endif -%}{%- for i in range(a | length) -%}{{ a[i] }}{%- endfor -%}{%- for i in range(b | length) -%}{{ b[i] }}{%- endfor -%}";
         let ast = parse(full, "chat", SyntaxConfig, WhitespaceConfig::default()).unwrap();
-        let rewritten = materialize_indexed_slices_from_ast(full, &ast)
-            .expect("uncut template must rewrite both candidates");
+        let rewritten =
+            lower_from_ast(full, &ast).expect("uncut template must rewrite both candidates");
         assert!(
             rewritten.contains("(messages[1:] | list)")
                 && rewritten.contains("(messages[2:] | list)")
         );
         let cut = full.find("messages[2:]").unwrap() + 4;
-        assert!(materialize_indexed_slices_from_ast(&full[..cut], &ast).is_none());
+        assert!(lower_from_ast(&full[..cut], &ast).is_none());
+
+        let adj_after = apply_splices(
+            base,
+            vec![
+                (p1, e1, "(messages[1:] | list)".to_owned()),
+                (e1, e1, "{% break %}".to_owned()),
+            ],
+        )
+        .expect("adjacent zero-width after non-empty");
+        assert!(adj_after.contains("(messages[1:] | list){% break %}"));
+
+        let adj_before = apply_splices(
+            base,
+            vec![
+                (p1, p1, "{% break %}".to_owned()),
+                (p1, e1, "(messages[1:] | list)".to_owned()),
+            ],
+        )
+        .expect("adjacent zero-width before non-empty");
+        assert!(adj_before.contains("{% break %}(messages[1:] | list)"));
+
+        assert!(apply_splices(
+            base,
+            vec![
+                (p1, e1, "(messages[1:] | list)".to_owned()),
+                (p1 + 3, p1 + 3, "{% break %}".to_owned()),
+            ],
+        )
+        .is_none());
+        assert!(apply_splices(
+            base,
+            vec![
+                (e1, e1, "{% break %}".to_owned()),
+                (e1, e1, "{% break %}".to_owned()),
+            ],
+        )
+        .is_none());
     }
 
     fn may_slice_messages_ref(template: &str) -> bool {
@@ -676,11 +774,11 @@ mod tests {
         let ast = parse(tmpl, "chat", SyntaxConfig, WhitespaceConfig::default()).unwrap();
 
         AST_WALKS.with(|c| c.set(0));
-        assert!(materialize_indexed_slices_from_ast(tmpl, &ast).is_none());
+        assert!(lower_from_ast(tmpl, &ast).is_none());
         assert_eq!(
             AST_WALKS.with(Cell::get),
             0,
-            "materialize_indexed_slices_from_ast must not walk AST when no messages slice exists"
+            "lower_from_ast must not walk AST when no messages slice or guard loop exists"
         );
 
         PARSE_CALLS.with(|c| c.set(0));
@@ -717,7 +815,7 @@ mod tests {
         )
         .unwrap();
         AST_WALKS.with(|c| c.set(0));
-        assert!(materialize_indexed_slices_from_ast(look_alike, &la_ast).is_none());
+        assert!(lower_from_ast(look_alike, &la_ast).is_none());
         assert_eq!(AST_WALKS.with(Cell::get), 1);
     }
 
@@ -873,6 +971,26 @@ mod tests {
             PREFILTER_SCANNED.with(Cell::get),
             both_scanned_after_load,
             "repeated apply() on combined template must not re-run slice prefilter"
+        );
+    }
+
+    #[test]
+    fn materialize_indexed_slices_leaves_guard_loop_without_slice_untouched() {
+        let guard_only = "{%- set ns = namespace(found=false) -%}\
+            {%- for i in range(4) -%}\
+                {%- if not ns.found -%}\
+                    {%- if i == 1 -%}{%- set ns.found = true -%}{%- endif -%}\
+                {%- endif -%}\
+            {%- endfor -%}";
+        assert!(
+            lower_template(guard_only)
+                .as_deref()
+                .is_some_and(|s| s.contains("{% break %}")),
+            "lower_template must insert a break for a guard-loop-only template"
+        );
+        assert!(
+            materialize_indexed_slices(guard_only).is_none(),
+            "materialize_indexed_slices must leave a guard-loop-only template untouched"
         );
     }
 }

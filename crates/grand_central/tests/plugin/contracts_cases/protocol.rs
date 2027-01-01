@@ -543,6 +543,8 @@ const RESUME_FIELDS: &[(&str, &[ResumeField])] = &[
             ("resume_seq", 2, Type::Uint64),
             ("with_needs", 3, Type::Bool),
             ("resume_term", 4, Type::Uint64),
+            ("resume_acquired_at_micros", 5, Type::Uint64),
+            ("resume_acquired_by", 6, Type::String),
         ],
     ),
     (
@@ -551,6 +553,8 @@ const RESUME_FIELDS: &[(&str, &[ResumeField])] = &[
             ("seq", 1, Type::Uint64),
             ("membership_epoch", 2, Type::Uint64),
             ("term", 11, Type::Uint64),
+            ("acquired_at_micros", 13, Type::Uint64),
+            ("acquired_by", 14, Type::String),
         ],
     ),
     ("SnapshotRequired", &[("oldest_seq", 1, Type::Uint64)]),

@@ -59,37 +59,33 @@ impl RateLimitEngine {
     }
 
     /// Decode under the entry lock so malformed puts serialize with valid writes to the same key.
-    fn merge_insert(&self, key: &str, value: &[u8], version: RateLimitVersion) -> MergeOutcome {
-        match self.entries.entry(key.to_string()) {
+    fn merge_insert(
+        &self,
+        key: &str,
+        value: &[u8],
+        version: RateLimitVersion,
+        capture_prior: bool,
+    ) -> MergeOutcome {
+        let (changed, prior_state) = match self.entries.entry(key.to_string()) {
             MapEntry::Occupied(mut occupied) => {
                 let entry = occupied.get_mut();
-                let prior_live = entry.state.encode_live();
-                let now_live = matches!(&entry.state, RateLimitState::Live(_));
-                let Some(incoming) = ratelimit::state_from_insert_value(value, version) else {
-                    return MergeOutcome {
-                        changed: false,
-                        prior_live,
-                        new_is_live: now_live,
-                    };
-                };
                 // Only two empty states (no live points or tombstone) can yield `None`.
                 // Both inputs must have content, so treat a violation as a no-op.
-                let Some(merged) = entry.state.clone().merge(incoming) else {
-                    return MergeOutcome {
-                        changed: false,
-                        prior_live,
-                        new_is_live: now_live,
-                    };
-                };
-                let changed = merged != entry.state;
-                let new_is_live = matches!(&merged, RateLimitState::Live(_));
-                if changed {
-                    update_entry(entry, merged);
-                }
-                MergeOutcome {
-                    changed,
-                    prior_live,
-                    new_is_live,
+                match ratelimit::state_from_insert_value(value, version)
+                    .and_then(|incoming| entry.state.clone().merge(incoming))
+                {
+                    None => (false, capture_prior.then(|| entry.state.clone())),
+                    Some(merged) => {
+                        let changed = merged != entry.state;
+                        let new_is_live = matches!(&merged, RateLimitState::Live(_));
+                        let prior = if changed {
+                            let previous = update_entry(entry, merged);
+                            (capture_prior && !new_is_live).then_some(previous)
+                        } else {
+                            capture_prior.then_some(merged)
+                        };
+                        (changed, prior)
+                    }
                 }
             }
             MapEntry::Vacant(vacant) => {
@@ -97,7 +93,6 @@ impl RateLimitEngine {
                     return MergeOutcome {
                         changed: false,
                         prior_live: None,
-                        new_is_live: false,
                     };
                 };
                 let new_is_live = matches!(&incoming, RateLimitState::Live(_));
@@ -106,37 +101,38 @@ impl RateLimitEngine {
                     state: incoming,
                     tombstoned_at,
                 });
-                MergeOutcome {
-                    changed: true,
-                    prior_live: None,
-                    new_is_live,
-                }
+                (true, None)
             }
+        };
+        MergeOutcome {
+            changed,
+            prior_live: prior_state.and_then(|state| encode_prior_live(&state)),
         }
     }
 
-    fn merge_remove(&self, key: &str, version: RateLimitVersion) -> MergeOutcome {
+    fn merge_remove(
+        &self,
+        key: &str,
+        version: RateLimitVersion,
+        capture_prior: bool,
+    ) -> MergeOutcome {
         let incoming = RateLimitState::Tombstone(version);
-        match self.entries.entry(key.to_string()) {
+        let (changed, prior_state) = match self.entries.entry(key.to_string()) {
             MapEntry::Occupied(mut occupied) => {
                 let entry = occupied.get_mut();
-                let prior_live = entry.state.encode_live();
-                let Some(merged) = entry.state.clone().merge(incoming) else {
-                    return MergeOutcome {
-                        changed: false,
-                        prior_live,
-                        new_is_live: matches!(&entry.state, RateLimitState::Live(_)),
-                    };
-                };
-                let changed = merged != entry.state;
-                let new_is_live = matches!(&merged, RateLimitState::Live(_));
-                if changed {
-                    update_entry(entry, merged);
-                }
-                MergeOutcome {
-                    changed,
-                    prior_live,
-                    new_is_live,
+                match entry.state.clone().merge(incoming) {
+                    None => (false, None),
+                    Some(merged) => {
+                        let changed = merged != entry.state;
+                        let new_is_live = matches!(&merged, RateLimitState::Live(_));
+                        let prior = if changed {
+                            let previous = update_entry(entry, merged);
+                            (capture_prior && !new_is_live).then_some(previous)
+                        } else {
+                            None
+                        };
+                        (changed, prior)
+                    }
                 }
             }
             MapEntry::Vacant(vacant) => {
@@ -144,28 +140,41 @@ impl RateLimitEngine {
                     state: incoming,
                     tombstoned_at: Some(Instant::now()),
                 });
-                MergeOutcome {
-                    changed: true,
-                    prior_live: None,
-                    new_is_live: false,
-                }
+                (true, None)
             }
+        };
+        MergeOutcome {
+            changed,
+            prior_live: prior_state.and_then(|state| encode_prior_live(&state)),
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static PRIOR_LIVE_ENCODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn encode_prior_live(state: &RateLimitState) -> Option<Vec<u8>> {
+    let encoded = state.encode_live();
+    #[cfg(test)]
+    if encoded.is_some() {
+        PRIOR_LIVE_ENCODES.with(|count| count.set(count.get() + 1));
+    }
+    encoded
 }
 
 struct MergeOutcome {
     changed: bool,
     prior_live: Option<Vec<u8>>,
-    new_is_live: bool,
 }
 
 /// Give each new winning tombstone its full GC grace period. A late dominated
 /// or repeated remove must not extend grace for the same winning version.
-fn update_entry(entry: &mut ShardEntry, merged: RateLimitState) {
+fn update_entry(entry: &mut ShardEntry, merged: RateLimitState) -> RateLimitState {
     let was_tombstone_version = tombstone_version_of(&entry.state);
     let now_tombstone_version = tombstone_version_of(&merged);
-    entry.state = merged;
+    let previous = std::mem::replace(&mut entry.state, merged);
     match (was_tombstone_version, now_tombstone_version) {
         (None, Some(_)) => entry.tombstoned_at = Some(Instant::now()),
         (Some(_), None) => entry.tombstoned_at = None,
@@ -174,6 +183,7 @@ fn update_entry(entry: &mut ShardEntry, merged: RateLimitState) {
         }
         _ => {}
     }
+    previous
 }
 
 fn tombstone_version_of(state: &RateLimitState) -> Option<RateLimitVersion> {
@@ -188,7 +198,7 @@ impl NamespaceCrdtEngine for RateLimitEngine {
         let timestamp = self.clock.tick();
         let version = RateLimitVersion::new(timestamp, self.replica_id);
 
-        let outcome = self.merge_insert(key, &value, version);
+        let outcome = self.merge_insert(key, &value, version, true);
 
         if outcome.changed {
             let op = Operation::insert(key.to_string(), value, timestamp, self.replica_id);
@@ -200,11 +210,7 @@ impl NamespaceCrdtEngine for RateLimitEngine {
             );
         }
 
-        match (outcome.changed, outcome.new_is_live) {
-            (false, _) => outcome.prior_live,
-            (true, false) => outcome.prior_live,
-            (true, true) => None,
-        }
+        outcome.prior_live
     }
 
     fn delete_local(&self, key: &str) -> Option<Vec<u8>> {
@@ -214,7 +220,7 @@ impl NamespaceCrdtEngine for RateLimitEngine {
             "RateLimitEngine remove: key={}, timestamp={}, replica={}",
             key, timestamp, self.replica_id
         );
-        let outcome = self.merge_remove(key, version);
+        let outcome = self.merge_remove(key, version, true);
         if outcome.changed {
             let op = Operation::remove(key.to_string(), timestamp, self.replica_id);
             self.append_op(op);
@@ -222,11 +228,7 @@ impl NamespaceCrdtEngine for RateLimitEngine {
         }
         // Only Live -> Tombstone displaces a shard. A lower-version remove can
         // leave live points behind, and an existing tombstone has no live bytes.
-        if outcome.changed && !outcome.new_is_live {
-            outcome.prior_live
-        } else {
-            None
-        }
+        outcome.prior_live
     }
 
     fn get(&self, key: &str) -> Option<Vec<u8>> {
@@ -289,7 +291,7 @@ impl NamespaceCrdtEngine for RateLimitEngine {
                     replica_id,
                 } => {
                     let version = RateLimitVersion::new(timestamp, replica_id);
-                    self.merge_insert(&key, &value, version).changed
+                    self.merge_insert(&key, &value, version, false).changed
                 }
                 Operation::Remove {
                     key,
@@ -297,7 +299,7 @@ impl NamespaceCrdtEngine for RateLimitEngine {
                     replica_id,
                 } => {
                     let version = RateLimitVersion::new(timestamp, replica_id);
-                    self.merge_remove(&key, version).changed
+                    self.merge_remove(&key, version, false).changed
                 }
             };
             if changed {
@@ -349,3 +351,7 @@ impl NamespaceCrdtEngine for RateLimitEngine {
         removed
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/crdt_kv/engine/rate_limit/tests.rs"]
+mod tests;

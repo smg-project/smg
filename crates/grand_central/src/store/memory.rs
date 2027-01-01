@@ -1013,6 +1013,11 @@ impl MemoryStore {
     }
 
     #[cfg(feature = "controller")]
+    pub(crate) fn copies_faults(&self) -> EngineFaults {
+        self.world.load().applied().copies_faults()
+    }
+
+    #[cfg(feature = "controller")]
     pub(crate) fn shadow_growth(&self, last: &mut ShadowsRead, each: impl FnMut(ShadowCount, u64)) {
         self.world.load().front().shadow_growth(last, each);
     }
@@ -2883,6 +2888,7 @@ impl Leases {
                 && self
                     .records
                     .get(key)
+                    .filter(|h| !h.record.picked.is_mirror())
                     .is_some_and(|held| held.record.request == request && self.waits(key, held))
         };
         let key = self.due.iter().map(|&(_, key)| key).find(waits)?;
