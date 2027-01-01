@@ -764,8 +764,11 @@ pub(super) fn stated_signals<'c>(
     ReportSignals::new(cells.row(0).unwrap_or_default())
 }
 
+type ListLoads<'a> = (&'a [Arc<dyn Worker>], &'a Arc<LoadSnapshot>);
+type ClockAt<'a> = (&'a DecisionClock, u64);
+
 #[cfg(any(test, feature = "in-process"))]
-pub(crate) struct BuiltReported(Arc<Reported>);
+pub(crate) struct StagedRows(Arc<Reported>);
 
 #[derive(Debug)]
 struct Reported {
@@ -1346,6 +1349,11 @@ impl PoolRecords {
         self.converting.lock()
     }
 
+    #[cfg(test)]
+    pub(crate) fn reported_is(&self, loads: &Arc<LoadSnapshot>) -> bool {
+        self.reported_snapshot.load(Ordering::Acquire) == Arc::as_ptr(loads) as usize
+    }
+
     pub(crate) fn facts<'a>(&'a self, live: &Live<'a>, reported: bool) -> PoolFacts<'a> {
         PoolFacts {
             pool_size: self.fixed.len() as u32,
@@ -1773,32 +1781,22 @@ impl PoolRecords {
     }
 
     #[cfg(any(test, feature = "in-process"))]
-    pub(crate) fn build_preconvert(
-        &self,
-        pair: (&[Arc<dyn Worker>], &Arc<LoadSnapshot>),
-        (clock, now): (&DecisionClock, u64),
-    ) -> Option<BuiltReported> {
-        let held = self.reported.load();
+    pub(crate) fn build_preconvert(&self, p: ListLoads<'_>, at: ClockAt<'_>) -> Option<StagedRows> {
+        let (held, (c, now)) = (self.reported.load(), at);
         let cur = held.as_deref();
         let skip = self.fixed.is_empty()
-            || cur.is_some_and(|r| r.is_of(pair.1) || r.outlasts(pair.1, now, true));
-        (!skip).then(|| {
-            let since = cur.map_or(now, |r| now.max(r.since_micros));
-            BuiltReported(self.build_reported(pair, (clock, since)))
-        })
+            || cur.is_some_and(|r| r.is_of(p.1) || r.outlasts(p.1, now, true));
+        let since = cur.map_or(now, |r| now.max(r.since_micros));
+        (!skip).then(|| StagedRows(self.build_reported(p, (c, since))))
     }
 
     #[cfg(any(test, feature = "in-process"))]
-    pub(crate) fn publish_preconvert(&self, loads: &Arc<LoadSnapshot>, built: BuiltReported) {
-        let _ = self.publish_reported(loads, built.0, true);
+    pub(crate) fn publish_preconvert(&self, loads: &Arc<LoadSnapshot>, built: StagedRows) {
+        let _ = self.publish(loads, built.0, true);
     }
 
     #[cfg(any(test, feature = "in-process"))]
-    pub(crate) fn preconvert(
-        &self,
-        pair: (&[Arc<dyn Worker>], &Arc<LoadSnapshot>),
-        at: (&DecisionClock, u64),
-    ) {
+    pub(crate) fn preconvert(&self, pair: ListLoads<'_>, at: ClockAt<'_>) {
         if let Some(built) = self.build_preconvert(pair, at) {
             self.publish_preconvert(pair.1, built);
         }
@@ -1833,16 +1831,13 @@ impl PoolRecords {
             return None;
         }
         let built = self.build_reported((workers, loads), (live.clock, live.now_micros));
-        let out = self.publish_reported(loads, built, false);
+        let out = self.publish(loads, built, false);
         drop(claim);
-        out
+        Some(out)
     }
 
-    fn build_reported(
-        &self,
-        (workers, loads): (&[Arc<dyn Worker>], &Arc<LoadSnapshot>),
-        (clock, since_micros): (&DecisionClock, u64),
-    ) -> Arc<Reported> {
+    fn build_reported(&self, p: ListLoads<'_>, at: ClockAt<'_>) -> Arc<Reported> {
+        let ((workers, loads), (clock, since_micros)) = (p, at);
         #[cfg(test)]
         ON_PATH_WORK.update(|(c, f)| (c + 1, f));
         let mut all = true;
@@ -1902,34 +1897,25 @@ impl PoolRecords {
         })
     }
 
-    fn publish_reported(
-        &self,
-        loads: &Arc<LoadSnapshot>,
-        converted: Arc<Reported>,
-        force: bool,
-    ) -> Option<Arc<Reported>> {
-        let since = converted.since_micros;
-        let guard = force
+    fn publish(&self, l: &Arc<LoadSnapshot>, new: Arc<Reported>, f: bool) -> Arc<Reported> {
+        let g = f
             .then(|| self.publishing.lock())
             .or_else(|| self.publishing.try_lock());
-        let Some(_g) = guard else {
-            return Some(converted);
-        };
-        let cur = self.reported.load();
-        let old = cur.as_ref();
-        let (out, dropped) = if let Some(e) = old.filter(|e| e.is_of(loads)) {
-            (Some(Arc::clone(e)), None)
-        } else if old.is_some_and(|e| e.outlasts(loads, since, force)) {
-            ((!force).then(|| Arc::clone(&converted)), None)
-        } else {
-            let dropped = self.reported.swap(Some(Arc::clone(&converted)));
-            self.reported_snapshot
-                .store(Arc::as_ptr(loads) as usize, Ordering::Release);
-            self.conversions.fetch_add(1, Ordering::Relaxed);
-            (Some(Arc::clone(&converted)), dropped)
+        let Some(_g) = g else { return new };
+        let (cur, mut old) = (self.reported.load(), None);
+        let out = match cur.as_ref() {
+            Some(e) if e.is_of(l) => Arc::clone(e),
+            Some(e) if e.outlasts(l, new.since_micros, f) => Arc::clone(&new),
+            _ => {
+                old = self.reported.swap(Some(Arc::clone(&new)));
+                self.reported_snapshot
+                    .store(Arc::as_ptr(l) as usize, Ordering::Release);
+                self.conversions.fetch_add(1, Ordering::Relaxed);
+                Arc::clone(&new)
+            }
         };
         drop(_g);
-        drop((converted, dropped));
+        drop((new, old));
         out
     }
 

@@ -390,13 +390,14 @@ impl ToldLoads {
                 if objects.list_revision() == rev_before {
                     self.maybe_shrink();
                     self.cursor = cursor;
-                    world
-                        .applied()
-                        .preconvert_loads(newest, Instant::now(), Some(true), |c| {
-                            if let Some(w) = if c { world.copies_world() } else { Some(world) } {
-                                w.front().keep_loads_if_reads(newest, rev_before);
-                            }
-                        });
+                    let app = world.applied();
+                    app.preconvert_loads(newest, Instant::now(), Some(true), |c| {
+                        if let Some(w) = if c { world.copies_world() } else { Some(world) } {
+                            #[cfg(test)]
+                            tests::before_keep_loads(store, w, newest, c);
+                            w.front().keep_loads_if_reads(newest, rev_before);
+                        }
+                    });
                     return true;
                 }
                 full_scan = true;

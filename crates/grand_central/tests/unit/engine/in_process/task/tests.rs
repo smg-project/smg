@@ -1086,7 +1086,7 @@ async fn preconvert_loads_covers_named_override_documents_and_drops_retired_outs
     .expect("spec 2 validates");
     engine.apply(spec2).expect("apply gen 2");
     let doc2 = engine.in_force();
-    let [live, retired] = engine.collect_tracked(doc2.applied);
+    let (_, [live, retired], _) = engine.collect_tracked(doc2.applied, None);
     assert!(engine.tracked.try_lock().is_some());
     assert!(
         live.is_empty(),
@@ -1253,4 +1253,167 @@ async fn reloading_from_least_load_to_round_robin_clears_tracked_via_task() {
         "round-robin must not track new snapshot weak refs"
     );
     task.abort();
+}
+
+#[test]
+fn preconvert_member_drops_tracked_lock_before_reading_worker_loads() {
+    use std::sync::{atomic::AtomicU8, mpsc};
+
+    use smg_worker::test_support::{panicking_reads_with, PANIC_URL};
+
+    let engine = preset("least_load");
+    let mask = Arc::new(AtomicU8::new(0));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let gate = Arc::new(parking_lot::Mutex::new((
+        Some(entered_tx),
+        Some(release_rx),
+    )));
+    let hook_gate = Arc::clone(&gate);
+    let blocking: Arc<[Arc<dyn Worker>]> = vec![panicking_reads_with(
+        ready_worker("http://block-0:8000", MODEL),
+        Arc::clone(&mask),
+        Arc::new(move || {
+            let (tx, rx) = {
+                let mut g = hook_gate.lock();
+                (g.0.take(), g.1.take())
+            };
+            if let Some(tx) = tx {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = rx {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+        }),
+    )]
+    .into();
+    let warm_list = Arc::new(PublishedList::new(blocking));
+    let other_list = PublishedList::new(pool(2));
+
+    let snap = LoadSnapshot::from_loads_for_test(vec![(
+        "http://block-0:8000".to_owned(),
+        one_rank_load(5, 0.1, 1_000.0),
+    )]);
+    engine.preconvert_loads(&snap, Instant::now());
+    let _ = engine.members_of(warm_list.lent());
+    mask.store(PANIC_URL, Ordering::Release);
+
+    let (t_engine, t_list) = (Arc::clone(&engine), Arc::clone(&warm_list));
+    let handle = thread::spawn(move || {
+        t_engine.preconvert_member(t_engine.members_of(t_list.lent()));
+    });
+
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("preconvert_member must reach worker load read");
+    let got_lock = engine.tracked.try_lock().is_some();
+    if got_lock {
+        let _ = engine.members_of(other_list.lent());
+        assert_eq!(engine.tracked.lock().0.len(), 2);
+    }
+    let _ = release_tx.send(());
+    handle.join().expect("preconvert_member thread finished");
+    assert!(
+        got_lock,
+        "preconvert_member must drop tracked lock before running whole-list preconvert"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn list_warmed_between_stage_preconvert_and_publish_staged_gets_incoming_snapshot_rows() {
+    use smg_worker::{
+        common_proto::EngineLoad,
+        test_support::{LoadReaders, WorkerMonitor, WorkerRegistry},
+    };
+
+    use crate::engine::records::ON_PATH_WORK;
+
+    let engine = preset("least_load");
+    let workers = pool(4);
+    let reg = Arc::new(WorkerRegistry::new());
+    for w in workers.iter() {
+        reg.register(Arc::clone(w)).expect("register");
+    }
+    let mon = Arc::new(WorkerMonitor::new(
+        reg,
+        Arc::new(LoadReaders::Aware),
+        1,
+        false,
+        false,
+    ));
+    let t0 = Instant::now();
+    let push = |short: usize, dt_ms: u64| {
+        for (i, w) in workers.iter().enumerate() {
+            mon.apply_pushed_load(
+                w,
+                0,
+                &EngineLoad {
+                    waiting_requests: if i == short { 0 } else { 90_000 },
+                    ..EngineLoad::default()
+                },
+                t0 + Duration::from_millis(dt_ms),
+            );
+        }
+        mon.flush_pushed_for_test();
+        mon.load_snapshot()
+    };
+    let snap_a = push(1, 0);
+    let snap_b = push(3, 10);
+    mon.stop().await;
+    assert!(snap_b.cursor().is_after(snap_a.cursor()));
+
+    let list_a = PublishedList::new(Arc::clone(&workers));
+    let list_b = PublishedList::new(Arc::clone(&workers));
+    let list_c = PublishedList::new(Arc::clone(&workers));
+
+    engine.preconvert_loads(&snap_a, t0);
+    let _ = engine.under(&engine.in_force()).warm_members(list_a.lent());
+    assert_eq!(
+        picked(&engine, &asks(1, &list_a, Some(Arc::clone(&snap_a)))),
+        1
+    );
+
+    let staged = engine.stage_preconvert(&snap_b, t0 + Duration::from_millis(10));
+
+    // Warm a brand-new list between stage_preconvert and publish_staged while t.1 still points to A.
+    let _ = engine.under(&engine.in_force()).warm_members(list_b.lent());
+    assert!(engine.members_of(list_b.lent()).reported_is(&snap_a));
+    let _ = ON_PATH_WORK.replace((0, 0));
+    assert_eq!(
+        picked(&engine, &asks(2, &list_b, Some(Arc::clone(&snap_a)))),
+        1
+    );
+    assert_eq!(
+        ON_PATH_WORK.replace((0, 0)),
+        (0, 0),
+        "intervening warm must still serve prior snapshot A before publish_staged"
+    );
+
+    engine.publish_staged(staged);
+
+    assert!(engine.members_of(list_b.lent()).reported_is(&snap_b));
+    let _ = ON_PATH_WORK.replace((0, 0));
+    assert_eq!(
+        picked(&engine, &asks(3, &list_b, Some(Arc::clone(&snap_b)))),
+        3
+    );
+    assert_eq!(
+        ON_PATH_WORK.replace((0, 0)),
+        (0, 0),
+        "list warmed between stage_preconvert and publish_staged must incur zero on-path work on B"
+    );
+    assert_eq!(
+        picked(&engine, &asks(4, &list_a, Some(Arc::clone(&snap_b)))),
+        3
+    );
+    assert_eq!(ON_PATH_WORK.replace((0, 0)), (0, 0));
+
+    let _ = engine.under(&engine.in_force()).warm_members(list_c.lent());
+    assert!(engine.members_of(list_c.lent()).reported_is(&snap_b));
+    let _ = ON_PATH_WORK.replace((0, 0));
+    assert_eq!(
+        picked(&engine, &asks(5, &list_c, Some(Arc::clone(&snap_b)))),
+        3
+    );
+    assert_eq!(ON_PATH_WORK.replace((0, 0)), (0, 0));
 }

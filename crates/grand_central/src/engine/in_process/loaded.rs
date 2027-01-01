@@ -285,11 +285,6 @@ impl InProcess {
         let document = self.in_force();
         self.under(&document).members_of(lent)
     }
-
-    pub(super) fn warm_members<'a>(&self, lent: LentList<'a>) -> &'a PoolMembers {
-        let document = self.in_force();
-        self.under(&document).warm_members(lent)
-    }
 }
 
 #[cfg(all(test, feature = "controller"))]

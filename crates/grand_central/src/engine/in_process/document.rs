@@ -1,6 +1,5 @@
 use std::{
     cell::Cell,
-    mem,
     num::NonZeroU16,
     ops::Deref,
     rc::Rc,
@@ -860,10 +859,9 @@ impl InProcess {
         // that stands now says whether it still waits. The push ends the
         // hold of the file that the store began.
         let wakes = push.applied(&*self.document.load_full(), Instant::now());
-        let stale_tracked = clear_tracked.then(|| mem::take(&mut *self.tracked.lock()));
         self.spec_applied();
         drop(held);
-        drop(stale_tracked);
+        let _ = clear_tracked.then(|| self.collect_tracked(0, None));
         drop(wakes);
         Ok(())
     }

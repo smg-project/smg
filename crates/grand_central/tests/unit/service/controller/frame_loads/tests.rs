@@ -1956,10 +1956,12 @@ async fn keeps_loads_batch_never_delivers_after_membership_removed() {
 
 type BeforeTellHook = Box<dyn FnOnce() + Send>;
 type DeferredHook = Box<dyn FnOnce() + Send>;
+type BeforeKeepHook = Arc<dyn Fn(&StoreSnapshot, &Arc<LoadSnapshot>, bool) + Send + Sync>;
 
 static BEFORE_TELL: Mutex<Vec<(WorkerId, BeforeTellHook)>> = Mutex::new(Vec::new());
 static DEFERRED_HOOKS: Mutex<Vec<(usize, DeferredHook)>> = Mutex::new(Vec::new());
 static BEFORE_DRAIN: Mutex<Vec<(usize, DeferredHook)>> = Mutex::new(Vec::new());
+static BEFORE_KEEP: Mutex<Vec<(usize, BeforeKeepHook)>> = Mutex::new(Vec::new());
 
 fn on_before_tell_load(id: WorkerId, hook: impl FnOnce() + Send + 'static) {
     BEFORE_TELL.lock().push((id, Box::new(hook)));
@@ -2013,6 +2015,40 @@ pub(super) fn before_drain_events(store: &MemoryStore) {
     };
     if let Some(hook) = hook {
         hook();
+    }
+}
+
+struct KeepHookGuard(usize);
+
+impl Drop for KeepHookGuard {
+    fn drop(&mut self) {
+        BEFORE_KEEP.lock().retain(|(target, _)| *target != self.0);
+    }
+}
+
+fn on_before_keep_loads(
+    store: &MemoryStore,
+    hook: impl Fn(&StoreSnapshot, &Arc<LoadSnapshot>, bool) + Send + Sync + 'static,
+) -> KeepHookGuard {
+    let key = std::ptr::from_ref(store).addr();
+    BEFORE_KEEP.lock().push((key, Arc::new(hook)));
+    KeepHookGuard(key)
+}
+
+pub(super) fn before_keep_loads(
+    store: &MemoryStore,
+    world: &StoreSnapshot,
+    newest: &Arc<LoadSnapshot>,
+    is_copies: bool,
+) {
+    let key = std::ptr::from_ref(store).addr();
+    let hook = BEFORE_KEEP
+        .lock()
+        .iter()
+        .find(|(target, _)| *target == key)
+        .map(|(_, hook)| Arc::clone(hook));
+    if let Some(hook) = hook {
+        hook(world, newest, is_copies);
     }
 }
 
@@ -3557,6 +3593,10 @@ async fn keeps_loads_delivers_equal_sent_by_buffered_burst_via_revision() {
 
 #[tokio::test(start_paused = true)]
 async fn keeper_event_and_retry_branches_never_install_unconverted_snapshot() {
+    use std::collections::HashMap;
+
+    use tokio::sync::mpsc;
+
     use crate::{
         document::spec::{AcrossRanks, PolicySpec, SignalSpec},
         engine::{records::ON_PATH_WORK, view::WireModes},
@@ -3573,10 +3613,9 @@ async fn keeper_event_and_retry_branches_never_install_unconverted_snapshot() {
         store: Arc<MemoryStore>,
         objects: Arc<Objects<Members>>,
         column: SignalColumn,
-        expect_before: Arc<AtomicU64>,
-        expect_marker: Arc<AtomicU64>,
+        committed_convs: Arc<AtomicU64>,
+        committed_marker: Arc<AtomicU64>,
         premature: Arc<AtomicUsize>,
-        seen: Arc<Notify>,
     }
 
     impl Lifecycle for CheckingKeeper {
@@ -3592,8 +3631,7 @@ async fn keeper_event_and_retry_branches_never_install_unconverted_snapshot() {
                 .column
                 .told(signals)
                 .map_or(0, |cell| cell.value as u64);
-            let want = self.expect_marker.load(Ordering::Acquire);
-            if marker == want && want != 0 {
+            if marker > self.committed_marker.load(Ordering::Acquire) {
                 let gen = self
                     .objects
                     .registry()
@@ -3604,10 +3642,9 @@ async fn keeper_event_and_retry_branches_never_install_unconverted_snapshot() {
                         .members_of(self.objects.lent(&gen, Role::Single))
                         .conversions()
                 });
-                if convs > self.expect_before.load(Ordering::Acquire) {
+                if convs > self.committed_convs.load(Ordering::Acquire) {
                     self.premature.fetch_add(1, Ordering::Relaxed);
                 }
-                self.seen.notify_waiters();
             }
         }
     }
@@ -3638,19 +3675,52 @@ async fn keeper_event_and_retry_branches_never_install_unconverted_snapshot() {
 
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
-    let expect_before = Arc::new(AtomicU64::new(0));
-    let expect_marker = Arc::new(AtomicU64::new(0));
+    let committed_convs = Arc::new(AtomicU64::new(0));
+    let committed_marker = Arc::new(AtomicU64::new(0));
     let premature = Arc::new(AtomicUsize::new(0));
-    let seen = Arc::new(Notify::new());
+    let not_ready_at_keep = Arc::new(AtomicUsize::new(0));
+    let markers: Arc<Mutex<HashMap<usize, u64>>> = Arc::new(Mutex::new(HashMap::new()));
+    let (kept_tx, mut kept_rx) = mpsc::unbounded_channel();
+
+    let (kh_objects, kh_convs, kh_committed, kh_not_ready, kh_markers) = (
+        Arc::clone(&objects),
+        Arc::clone(&committed_convs),
+        Arc::clone(&committed_marker),
+        Arc::clone(&not_ready_at_keep),
+        Arc::clone(&markers),
+    );
+    let _keep_hook = on_before_keep_loads(&store, move |world, newest, _| {
+        let gen = kh_objects
+            .registry()
+            .canonical_model_generation("m")
+            .expect("model m");
+        let members = world
+            .front()
+            .members_of(kh_objects.lent(&gen, Role::Single));
+        let convs = members.conversions();
+        let ready = members.reported_is(newest);
+        let marker = kh_markers
+            .lock()
+            .get(&(Arc::as_ptr(newest) as usize))
+            .copied()
+            .unwrap_or(0);
+        let prev_convs = kh_convs.load(Ordering::Acquire);
+        let prev_marker = kh_committed.load(Ordering::Acquire);
+        if !ready || (marker > prev_marker && convs <= prev_convs) {
+            kh_not_ready.fetch_add(1, Ordering::Relaxed);
+        }
+        kh_convs.store(convs, Ordering::Release);
+        kh_committed.fetch_max(marker, Ordering::AcqRel);
+        let _ = kept_tx.send(marker);
+    });
 
     let mut catalog = StageRegistry::builtin();
-    let (k_store, k_objects, k_before, k_marker, k_premature, k_seen) = (
+    let (k_store, k_objects, k_convs, k_marker, k_premature) = (
         Arc::clone(&store),
         Arc::clone(&objects),
-        Arc::clone(&expect_before),
-        Arc::clone(&expect_marker),
+        Arc::clone(&committed_convs),
+        Arc::clone(&committed_marker),
         Arc::clone(&premature),
-        Arc::clone(&seen),
     );
     catalog
         .scorer_with("checking-keeper", move |build| {
@@ -3658,10 +3728,9 @@ async fn keeper_event_and_retry_branches_never_install_unconverted_snapshot() {
                 store: Arc::clone(&k_store),
                 objects: Arc::clone(&k_objects),
                 column: build.signal_column("held")?,
-                expect_before: Arc::clone(&k_before),
-                expect_marker: Arc::clone(&k_marker),
+                committed_convs: Arc::clone(&k_convs),
+                committed_marker: Arc::clone(&k_marker),
                 premature: Arc::clone(&k_premature),
-                seen: Arc::clone(&k_seen),
             }))
         })
         .expect("free scorer");
@@ -3709,8 +3778,9 @@ async fn keeper_event_and_retry_branches_never_install_unconverted_snapshot() {
     tokio::task::yield_now().await;
 
     let t0 = Instant::now();
-    let snap_at = |marker: u64| {
-        LoadSnapshot::from_loads_for_test(vec![(
+    let mut keep_alive = Vec::new();
+    let mut snap_at = |marker: u64| {
+        let s = LoadSnapshot::from_loads_for_test(vec![(
             "http://keep-0:8000".to_owned(),
             load_report(
                 t0 + Duration::from_millis(marker * 10),
@@ -3719,7 +3789,10 @@ async fn keeper_event_and_retry_branches_never_install_unconverted_snapshot() {
                 0,
                 Some(marker as f64),
             ),
-        )])
+        )]);
+        markers.lock().insert(Arc::as_ptr(&s) as usize, marker);
+        keep_alive.push(Arc::clone(&s));
+        s
     };
 
     let convs_of = || {
@@ -3734,6 +3807,21 @@ async fn keeper_event_and_retry_branches_never_install_unconverted_snapshot() {
         })
     };
 
+    async fn wait_kept(rx: &mut mpsc::UnboundedReceiver<u64>, target: u64) -> Vec<u64> {
+        let mut saw = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(m) = rx.recv().await {
+                saw.push(m);
+                if m == target {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("target snapshot kept");
+        saw
+    }
+
     let s1 = snap_at(1);
     raw_tx.send_replace(Arc::clone(&s1));
     tokio::time::timeout(
@@ -3743,12 +3831,15 @@ async fn keeper_event_and_retry_branches_never_install_unconverted_snapshot() {
     .await
     .expect("s1 published")
     .expect("open");
+    let _ = wait_kept(&mut kept_rx, 1).await;
+    assert_eq!(
+        not_ready_at_keep.load(Ordering::Relaxed),
+        0,
+        "s1 rows must be published before keep_loads_if_reads"
+    );
 
     // Branch 1: membership event races a fresh LoadSnapshot publication.
     for round in 2..=33u64 {
-        let before = convs_of();
-        expect_before.store(before, Ordering::Release);
-        expect_marker.store(round, Ordering::Release);
         let next = snap_at(round);
         let aux_url = format!("http://aux-ev-{round}:8000");
         let _aux = written_ready(
@@ -3772,9 +3863,11 @@ async fn keeper_event_and_retry_branches_never_install_unconverted_snapshot() {
         .await
         .expect("event round snapshot published")
         .expect("open");
-        assert!(
-            convs_of() > before,
-            "event round {round} must pre-convert before keeping snapshot"
+        let _ = wait_kept(&mut kept_rx, round).await;
+        assert_eq!(
+            not_ready_at_keep.load(Ordering::Relaxed),
+            0,
+            "event round {round} must publish converted rows before keep_loads_if_reads"
         );
         let _ = ON_PATH_WORK.replace((0, 0));
         let _ = pick_on(&store, &store.snapshot(), &objects);
@@ -3790,20 +3883,82 @@ async fn keeper_event_and_retry_branches_never_install_unconverted_snapshot() {
         "membership-event branch must not publish new rows ahead of keeper delivery"
     );
 
-    // Branch 2: retry (yield_now) after an 8-pass revision burst races a fresh LoadSnapshot.
-    for round in 34..=65u64 {
-        let burst_snap = snap_at(round * 2);
-        let race_snap = snap_at(round * 2 + 1);
+    // Branch 2a: synchronize on the actual retry arm before queuing the replacement snapshot.
+    for round in 34..=37u64 {
+        let burst_marker = round * 2;
+        let race_marker = round * 2 + 1;
+        let burst_snap = snap_at(burst_marker);
+        let race_snap = snap_at(race_marker);
         let before = convs_of();
-        expect_before.store(before + 1, Ordering::Release);
-        expect_marker.store(round * 2 + 1, Ordering::Release);
         for pass in 0..8usize {
-            let (h_store, h_objects, h_tx, h_race) = (
-                Arc::clone(&store),
-                Arc::clone(&objects),
-                raw_tx.clone(),
-                Arc::clone(&race_snap),
-            );
+            let (h_store, h_objects) = (Arc::clone(&store), Arc::clone(&objects));
+            let url = format!("http://aux-sync-{round}-{pass}:8000");
+            on_before_drain_events(&store, move || {
+                let _ = written_ready(
+                    &h_store,
+                    &h_objects,
+                    WorkerFacts {
+                        key: url.clone(),
+                        engine: url,
+                        incarnation: 1,
+                        role: Role::Single,
+                        wire_modes: WireModes::HTTP,
+                        models: vec!["other".into()],
+                        ..WorkerFacts::default()
+                    },
+                );
+            });
+        }
+        raw_tx.send_replace(Arc::clone(&burst_snap));
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            dec_rx.wait_for(|s| Arc::ptr_eq(s, &burst_snap)),
+        )
+        .await
+        .expect("burst snapshot passed initial send")
+        .expect("open");
+        let _ = wait_kept(&mut kept_rx, burst_marker).await;
+        assert_eq!(
+            convs_of(),
+            before + 1,
+            "sync retry round {round} must commit burst snapshot on the retry arm"
+        );
+        assert_eq!(
+            not_ready_at_keep.load(Ordering::Relaxed),
+            0,
+            "sync retry round {round} must publish burst rows before keep_loads_if_reads"
+        );
+        let _ = ON_PATH_WORK.replace((0, 0));
+        let _ = pick_on(&store, &store.snapshot(), &objects);
+        assert_eq!(ON_PATH_WORK.replace((0, 0)), (0, 0));
+
+        raw_tx.send_replace(Arc::clone(&race_snap));
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            dec_rx.wait_for(|s| Arc::ptr_eq(s, &race_snap)),
+        )
+        .await
+        .expect("replacement snapshot published")
+        .expect("open");
+        let _ = wait_kept(&mut kept_rx, race_marker).await;
+        assert_eq!(convs_of(), before + 2);
+        assert_eq!(
+            not_ready_at_keep.load(Ordering::Relaxed),
+            0,
+            "replacement round {round} must publish rows before keep_loads_if_reads"
+        );
+    }
+
+    // Branch 2b: retry (yield_now) after an 8-pass revision burst races a fresh LoadSnapshot.
+    let mut retry_wins = 0usize;
+    let mut direct_wins = 0usize;
+    for round in 38..=69u64 {
+        let burst_marker = round * 2;
+        let race_marker = round * 2 + 1;
+        let burst_snap = snap_at(burst_marker);
+        let race_snap = snap_at(race_marker);
+        for pass in 0..8usize {
+            let (h_store, h_objects) = (Arc::clone(&store), Arc::clone(&objects));
             let url = format!("http://aux-retry-{round}-{pass}:8000");
             on_before_drain_events(&store, move || {
                 let _ = written_ready(
@@ -3819,12 +3974,19 @@ async fn keeper_event_and_retry_branches_never_install_unconverted_snapshot() {
                         ..WorkerFacts::default()
                     },
                 );
-                if pass == 7 {
-                    h_tx.send_replace(h_race);
-                }
             });
         }
-        raw_tx.send_replace(burst_snap);
+        raw_tx.send_replace(Arc::clone(&burst_snap));
+        // Wait for tell_engine to finish send(&burst_snap) and poll yield_now() once in select!.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            dec_rx.wait_for(|s| Arc::ptr_eq(s, &burst_snap)),
+        )
+        .await
+        .expect("burst snapshot passed send before retry race")
+        .expect("open");
+        // Queue replacement while yield_now() is already armed so both select! arms race.
+        raw_tx.send_replace(Arc::clone(&race_snap));
         tokio::time::timeout(
             Duration::from_secs(5),
             dec_rx.wait_for(|s| Arc::ptr_eq(s, &race_snap)),
@@ -3832,9 +3994,16 @@ async fn keeper_event_and_retry_branches_never_install_unconverted_snapshot() {
         .await
         .expect("retry round snapshot published")
         .expect("open");
-        assert!(
-            convs_of() > before,
-            "retry round {round} must pre-convert before keeping snapshot"
+        let saw = wait_kept(&mut kept_rx, race_marker).await;
+        if saw.contains(&burst_marker) {
+            retry_wins += 1;
+        } else {
+            direct_wins += 1;
+        }
+        assert_eq!(
+            not_ready_at_keep.load(Ordering::Relaxed),
+            0,
+            "retry round {round} must publish converted rows before keep_loads_if_reads"
         );
         let _ = ON_PATH_WORK.replace((0, 0));
         let _ = pick_on(&store, &store.snapshot(), &objects);
@@ -3844,14 +4013,24 @@ async fn keeper_event_and_retry_branches_never_install_unconverted_snapshot() {
             "retry round {round} kept snapshot must incur zero on-path work"
         );
     }
+    assert!(
+        retry_wins > 0 && direct_wins > 0,
+        "retry race must exercise both retry ({retry_wins}) and direct replacement ({direct_wins})"
+    );
     assert_eq!(
         premature.load(Ordering::Relaxed),
         0,
         "retry branch must not publish new rows ahead of keeper delivery"
     );
+    assert_eq!(
+        not_ready_at_keep.load(Ordering::Relaxed),
+        0,
+        "all keeps must observe published rows before keep_loads_if_reads"
+    );
 
     stop_tx.send_replace(true);
     let _ = teller.join_next().await;
+    drop(keep_alive);
 }
 
 /// What each build of the `keeper` scorer heard: `(build, worker)` for each word.
@@ -4778,6 +4957,23 @@ bindings:
         false,
         false,
     ));
+    let keep_events = Arc::new(Mutex::new(Vec::new()));
+    let (kh_objects, kh_events) = (Arc::clone(&objects), Arc::clone(&keep_events));
+    let _keep_hook = on_before_keep_loads(&store, move |world, newest, is_copies| {
+        let gen = kh_objects
+            .registry()
+            .canonical_model_generation("m")
+            .expect("model m");
+        let members = world
+            .front()
+            .members_of(kh_objects.lent(&gen, Role::Single));
+        kh_events.lock().push((
+            is_copies,
+            Arc::as_ptr(newest) as usize,
+            members.reported_is(newest),
+            members.conversions(),
+        ));
+    });
     let (raw_tx, raw_rx) = watch::channel(Arc::new(LoadSnapshot::default()));
     let (dec_tx, mut dec_rx) = watch::channel(Arc::clone(&raw_rx.borrow()));
     let (stop_tx, stop_rx) = watch::channel(false);
@@ -4848,6 +5044,23 @@ bindings:
         "paused shadow keeper must not force main decision to rebuild cells or rows on-path"
     );
 
+    let (before_main, before_copies) = {
+        let gen = objects
+            .registry()
+            .canonical_model_generation("m")
+            .expect("model m");
+        let w = store.snapshot();
+        (
+            w.front()
+                .members_of(objects.lent(&gen, Role::Single))
+                .conversions(),
+            w.copies_world()
+                .expect("copies")
+                .front()
+                .members_of(objects.lent(&gen, Role::Single))
+                .conversions(),
+        )
+    };
     resume_tx.send(()).expect("release shadow keeper");
     tokio::time::timeout(
         Duration::from_secs(10),
@@ -4856,6 +5069,20 @@ bindings:
     .await
     .expect("snap B published")
     .expect("channel open");
+
+    let snap_b_ptr = Arc::as_ptr(&snap_b) as usize;
+    let events = keep_events.lock().clone();
+    for (is_copies, before) in [(false, before_main), (true, before_copies)] {
+        let (_, _, ready, convs) = events
+            .iter()
+            .copied()
+            .find(|&(c, ptr, _, _)| c == is_copies && ptr == snap_b_ptr)
+            .expect("snap B must fire keep hook for world");
+        assert!(
+            ready && convs > before,
+            "world (copies={is_copies}) must publish snap B rows before keep_loads_if_reads"
+        );
+    }
 
     let _ = ON_PATH_WORK.replace((0, 0));
     assert_eq!(

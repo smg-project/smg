@@ -138,18 +138,19 @@ impl ListCell {
             let warn = !warned && older >= CHAIN_WARN_DEPTH;
             let made = cell.0.get_or_init(|| {
                 filled = true;
-                Arc::new(Made {
+                let made = Arc::new(Made {
                     under: number,
                     warned: warn,
                     members: make(live),
                     next: Self::default(),
-                })
+                });
+                if let Some(engine) = track {
+                    engine.track_list(&made);
+                }
+                made
             });
             if filled && warn {
                 warn_chain_growth(older);
-            }
-            if let Some(engine) = track.filter(|_| filled) {
-                engine.track_list(made);
             }
             if made.under == number {
                 return &made.members;
