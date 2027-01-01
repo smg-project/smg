@@ -3518,23 +3518,6 @@ mod tests {
             assert_eq!(got_err, want_err, "{w}x{h}->{tw}x{th} error text");
         }
 
-        // On 32-bit, 37_838 * 37_838 * 3 wraps u32 (so `from_raw` returns None -> ShapeError
-        // through `resize_bicubic_torch_aa_rgb`); on 64-bit it fits in usize without wrapping.
-        let cfg_37838 = PreProcessorConfig {
-            size: Some(HashMap::from([("longest_edge".to_string(), 37_838_u32)])),
-            patch_size: Some(PatchSize {
-                height: Some(37_838),
-                width: Some(37_838),
-            }),
-            ..Default::default()
-        };
-        let proc_37838 = PixtralProcessor::from_preprocessor_config(&cfg_37838);
-        assert!(proc_37838.validate().is_ok());
-        assert_eq!(
-            proc_37838.get_resize_output_size(1, 1).expect("37838 size"),
-            (37_838, 37_838)
-        );
-
         #[cfg(target_arch = "x86_64")]
         {
             use crate::{
@@ -3585,7 +3568,59 @@ mod tests {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn resized_matches_reference_across_downscale_upscale_and_odd_sizes() {
+        use crate::test_support::lcg_bytes;
+
+        let proc = PixtralProcessor::new();
+        for (w, h, seed) in [
+            (1920_u32, 1080_u32, 91_u32),
+            (100, 112, 97),
+            (513, 512, 101),
+            (37, 29, 103),
+        ] {
+            let img = DynamicImage::ImageRgb8(
+                RgbImage::from_raw(w, h, lcg_bytes(w as usize * h as usize * 3, seed))
+                    .expect("img"),
+            );
+            let (tw, th) = {
+                let (out_h, out_w) = proc.get_resize_output_size(h, w).expect("target size");
+                (out_w, out_h)
+            };
+            let (_, _, rgb) = rgb_bytes(&img);
+            let want = resize_bicubic_torch_aa_rgb(&rgb, w, h, tw, th)
+                .expect("reference")
+                .into_raw();
+            let got = proc.resized(&img).expect("resized");
+            assert_eq!(&*got, want.as_slice(), "{w}x{h}->{tw}x{th} bytes");
+        }
+    }
+
+    #[cfg(all(
+        target_pointer_width = "32",
+        not(target_arch = "x86_64"),
+        not(debug_assertions)
+    ))]
+    #[test]
+    fn non_x86_32bit_release_resize_returns_shape_error_on_wrapped_rgb_len() {
+        let cfg = PreProcessorConfig {
+            size: Some(HashMap::from([("longest_edge".to_string(), 37_838_u32)])),
+            patch_size: Some(PatchSize {
+                height: Some(37_838),
+                width: Some(37_838),
+            }),
+            ..Default::default()
+        };
+        let proc = PixtralProcessor::from_preprocessor_config(&cfg);
+        assert!(proc.validate().is_ok());
+        let tiny = DynamicImage::ImageRgb8(RgbImage::new(1, 1));
+        assert!(matches!(
+            proc.resized(&tiny),
+            Err(TransformError::ShapeError(_))
+        ));
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
     #[test]
     fn pooled_rgb_len_rejects_overflow_without_allocating() {
         // First multiplication overflows usize (wrapping_mul would produce 0).
