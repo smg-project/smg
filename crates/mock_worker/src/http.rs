@@ -4042,16 +4042,16 @@ mod tests {
                 Some(0),
             ),
             (
-                json!({"max_tokens": 5, "max_new_tokens": 0}),
+                json!({"max_tokens": 3, "max_new_tokens": 0}),
                 StatusCode::OK,
                 None,
-                Some(5),
+                Some(3),
             ),
             (
-                json!({"max_new_tokens": 5, "sampling_params": {"max_new_tokens": 0}}),
+                json!({"max_new_tokens": 3, "sampling_params": {"max_new_tokens": 0}}),
                 StatusCode::OK,
                 None,
-                Some(5),
+                Some(3),
             ),
         ];
 
