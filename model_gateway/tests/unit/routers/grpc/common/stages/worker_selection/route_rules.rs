@@ -17,6 +17,10 @@ use super::{
     super::tests::{refs_plan, windowed_worker_on},
     *,
 };
+use crate::{
+    config::types::{PolicyConfig, RoutingKeyOverrideConfig},
+    routers::common::placement::tests::engine_on,
+};
 
 fn decisions(page: &str) -> u64 {
     counted_in(
@@ -654,6 +658,29 @@ async fn a_registration_with_no_demand_facts_takes_references_by_its_labels() {
 struct CountingPreparedWorker {
     inner: Arc<dyn Worker>,
     prepared_reads: Arc<AtomicUsize>,
+    metadata_reads: Option<Arc<AtomicUsize>>,
+}
+
+impl CountingPreparedWorker {
+    fn prepared_only(inner: Arc<dyn Worker>, prepared_reads: Arc<AtomicUsize>) -> Arc<dyn Worker> {
+        Arc::new(Self {
+            inner,
+            prepared_reads,
+            metadata_reads: None,
+        })
+    }
+
+    fn tracking_metadata(
+        inner: Arc<dyn Worker>,
+        prepared_reads: Arc<AtomicUsize>,
+        metadata_reads: Arc<AtomicUsize>,
+    ) -> Arc<dyn Worker> {
+        Arc::new(Self {
+            inner,
+            prepared_reads,
+            metadata_reads: Some(metadata_reads),
+        })
+    }
 }
 
 #[async_trait::async_trait]
@@ -751,7 +778,14 @@ impl Worker for CountingPreparedWorker {
     }
 
     fn metadata(&self) -> &WorkerMetadata {
+        if let Some(reads) = &self.metadata_reads {
+            reads.fetch_add(1, Ordering::Relaxed);
+        }
         self.inner.metadata()
+    }
+
+    fn max_running_requests(&self) -> Option<u16> {
+        self.inner.max_running_requests()
     }
 
     fn pd_pairing(&self) -> &PdPairing {
@@ -796,9 +830,19 @@ impl Worker for CountingPreparedWorker {
     }
 }
 
-fn prepared_sglang_worker(port: u16, role: WorkerType, revision: &str) -> Arc<dyn Worker> {
+fn prepared_sglang_worker_with_version(
+    port: u16,
+    role: WorkerType,
+    revision: &str,
+    version: u32,
+) -> Arc<dyn Worker> {
     let mut cap = test_capability(role, 2);
     cap.model_revision = revision.into();
+    cap.version = version;
+    let cap_json = serde_json::to_string(&cap).expect("prepared capability json");
+    let key = prepared_input::PreparedInputCapability::parse(&cap_json)
+        .expect("parsed prepared capability")
+        .pairing_key();
     Arc::new(
         BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
             .model(ModelCard::new(MODEL))
@@ -807,11 +851,8 @@ fn prepared_sglang_worker(port: u16, role: WorkerType, revision: &str) -> Arc<dy
             .connection_mode(ConnectionMode::Grpc)
             .health_config(no_health_check())
             .label("supports_vision", "true")
-            .label(
-                "sglang_prepared",
-                serde_json::to_string(&cap).expect("prepared capability json"),
-            )
-            .label("sglang_prepared_key", "same-pd-contract")
+            .label("sglang_prepared", cap_json)
+            .label("sglang_prepared_key", key)
             .label("cache_partition_fields", "cache_salt")
             .label(
                 "mm_processor",
@@ -826,19 +867,28 @@ fn prepared_sglang_worker(port: u16, role: WorkerType, revision: &str) -> Arc<dy
     )
 }
 
+fn prepared_sglang_worker(port: u16, role: WorkerType, revision: &str) -> Arc<dyn Worker> {
+    prepared_sglang_worker_with_version(port, role, revision, prepared_input::VERSION)
+}
+
 #[tokio::test]
 async fn a_controllers_prepared_input_answer_checks_no_encoder_on_the_request_path() {
     let spec = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin")
         .expect("epd round-robin presets");
     let pushed = spec.digest().expect("spec digest");
     let served = served_under(spec).await;
-    for (port, role, revision) in [
-        (8970, WorkerType::Encode, "rev-a"),
-        (8971, WorkerType::Prefill, "rev-a"),
-        (8972, WorkerType::Decode, "rev-unserved"),
-        (8973, WorkerType::Decode, "rev-a"),
+    for (port, role, revision, version) in [
+        (8970, WorkerType::Encode, "rev-a", prepared_input::VERSION),
+        (8971, WorkerType::Prefill, "rev-a", prepared_input::VERSION),
+        (
+            8972,
+            WorkerType::Decode,
+            "rev-a",
+            prepared_input::VERSION + 1,
+        ),
+        (8973, WorkerType::Decode, "rev-a", prepared_input::VERSION),
     ] {
-        served.tell(prepared_sglang_worker(port, role, revision).as_ref());
+        served.tell(prepared_sglang_worker_with_version(port, role, revision, version).as_ref());
     }
     let (app, stage) = stage_under(
         &served,
@@ -851,10 +901,10 @@ async fn a_controllers_prepared_input_answer_checks_no_encoder_on_the_request_pa
 
     let encoder_reads = Arc::new(AtomicUsize::new(0));
     for port in 8980..8984 {
-        let wrapped: Arc<dyn Worker> = Arc::new(CountingPreparedWorker {
-            inner: prepared_sglang_worker(port, WorkerType::Encode, "rev-other"),
-            prepared_reads: Arc::clone(&encoder_reads),
-        });
+        let wrapped = CountingPreparedWorker::prepared_only(
+            prepared_sglang_worker(port, WorkerType::Encode, "rev-other"),
+            Arc::clone(&encoder_reads),
+        );
         hold_here(&app, wrapped);
     }
     assert_eq!(
@@ -868,8 +918,16 @@ async fn a_controllers_prepared_input_answer_checks_no_encoder_on_the_request_pa
     let place_once = |demand: EpdDemands| {
         let stage = &stage;
         async move {
-            let (selected, (_, mut ahead)) =
+            let (selected, ((encoders, prefill, decode, _), mut ahead)) =
                 the_controller_places_of(stage, &[vec![7]], demand, None).await;
+            assert!(
+                prepared_input::pipeline_fits(
+                    encoders[0].worker.as_ref(),
+                    prefill.as_ref(),
+                    decode.worker().as_ref(),
+                ),
+                "every selected prepared-input triple must satisfy pipeline_fits"
+            );
             ahead.take_count().count();
             assert_eq!(selected.placed, (1, 0), "controller must place the request");
             selected.pair.1
@@ -906,18 +964,25 @@ async fn a_controllers_prepared_input_answer_checks_no_encoder_on_the_request_pa
         "checking controller answers under a cold partition demand must not scan the encode pool"
     );
 
-    // Generation change: adding a compatible encoder admits the previously unserved decode.
-    hold_here(
-        &app,
-        Arc::new(CountingPreparedWorker {
-            inner: prepared_sglang_worker(8985, WorkerType::Encode, "rev-unserved"),
-            prepared_reads: Arc::clone(&encoder_reads),
-        }),
-    );
+    // Generation change: add a compatible rev-b triple with capability-derived pairing keys.
+    for (port, role) in [
+        (8974, WorkerType::Prefill),
+        (8975, WorkerType::Decode),
+        (8976, WorkerType::Encode),
+    ] {
+        served.tell(prepared_sglang_worker(port, role, "rev-b").as_ref());
+    }
+    until("the rev-b triple joins the gateway", || {
+        let snap = app.worker_registry.get_routing_snapshot(MODEL);
+        snap.pool(RoutingPool::GrpcPrefill).len() == 2
+            && snap.pool(RoutingPool::GrpcDecode).len() == 3
+            && snap.pool(RoutingPool::GrpcEncode).len() == 6
+    })
+    .await;
     let _ = place_once(one_image(None)).await;
     encoder_reads.store(0, Ordering::SeqCst);
     let mut seen = BTreeSet::new();
-    for _ in 0..4 {
+    for _ in 0..6 {
         seen.insert(place_once(one_image(None)).await);
     }
     assert_eq!(
@@ -926,8 +991,151 @@ async fn a_controllers_prepared_input_answer_checks_no_encoder_on_the_request_pa
         "after a generation change, controller checks must still not scan the encode pool"
     );
     assert!(
-        seen.contains("grpc://127.0.0.1:8972") && seen.contains("grpc://127.0.0.1:8973"),
-        "both decodes should be served after adding a matching encoder: {seen:?}"
+        seen.contains("grpc://127.0.0.1:8973")
+            && seen.contains("grpc://127.0.0.1:8975")
+            && !seen.contains("grpc://127.0.0.1:8972"),
+        "both rev-a and rev-b decodes should be served with pipeline_fits triples: {seen:?}"
     );
     served.stopped().await;
+}
+
+#[test]
+fn a_named_prepared_input_epd_request_uses_lent_decode_places_without_per_decode_lookups() {
+    let mut spec =
+        PolicySpec::epd_presets("round_robin", "consistent_hashing", "consistent_hashing")
+            .expect("epd consistent-hashing presets");
+    spec.generation = 1;
+    let applied = AppliedSpec::validate(&spec).expect("valid epd spec");
+    let policies = PolicyRegistry::for_engine(
+        PolicyConfig::ConsistentHashing,
+        RoutingKeyOverrideConfig::default(),
+    );
+    engine_on(&policies, applied);
+    let policies = Arc::new(policies);
+
+    let mut target_zero = HeaderMap::new();
+    target_zero.insert("x-smg-target-worker", HeaderValue::from_static("0"));
+    let named_inputs = PlacementInputs {
+        headers: Some(&target_zero),
+        ..PlacementInputs::default()
+    };
+
+    // Case 1 (all served): named EPD must not call prepared_decode_is_served per decode in taking.
+    let all_registry = Arc::new(WorkerRegistry::new());
+    all_registry
+        .register(prepared_sglang_worker(9010, WorkerType::Encode, "rev-a"))
+        .expect("encode");
+    all_registry
+        .register(prepared_sglang_worker(9011, WorkerType::Prefill, "rev-a"))
+        .expect("prefill");
+    let mut all_meta: Vec<(String, Arc<AtomicUsize>)> = Vec::new();
+    let prepared_reads = Arc::new(AtomicUsize::new(0));
+    for port in 9020..9028 {
+        let meta = Arc::new(AtomicUsize::new(0));
+        let worker = CountingPreparedWorker::tracking_metadata(
+            prepared_sglang_worker(port, WorkerType::Decode, "rev-a"),
+            Arc::clone(&prepared_reads),
+            Arc::clone(&meta),
+        );
+        all_meta.push((worker.url().to_owned(), meta));
+        all_registry.register(worker).expect("decode");
+    }
+    let all_stage = WorkerSelectionStage::new(
+        all_registry,
+        Arc::clone(&policies),
+        WorkerSelectionMode::EncodePrefillDecode,
+        None,
+    );
+    let _ = all_stage
+        .select_encode_prefill_decode_workers(
+            MODEL,
+            named_inputs,
+            &[vec![7]],
+            one_image(None),
+            None,
+        )
+        .unwrap_or_else(|_| panic!("warm named all-served EPD"));
+    prepared_reads.store(0, Ordering::SeqCst);
+    for (_, meta) in &all_meta {
+        meta.store(0, Ordering::SeqCst);
+    }
+    let (_, _, chosen, _) = all_stage
+        .select_encode_prefill_decode_workers(
+            MODEL,
+            named_inputs,
+            &[vec![7]],
+            one_image(None),
+            None,
+        )
+        .unwrap_or_else(|_| panic!("named all-served EPD"));
+    assert_eq!(prepared_reads.load(Ordering::SeqCst), 0);
+    for (url, meta) in &all_meta {
+        if url != chosen.url() {
+            assert_eq!(
+                meta.load(Ordering::SeqCst),
+                1,
+                "non-selected decode {url} must only read metadata once for states_runtime (no per-decode prepared lookup)"
+            );
+        }
+    }
+
+    // Case 2 (partial serve): lent decode_places skips unserved decodes completely in taking.
+    let partial_registry = Arc::new(WorkerRegistry::new());
+    partial_registry
+        .register(prepared_sglang_worker(9030, WorkerType::Encode, "rev-a"))
+        .expect("encode");
+    partial_registry
+        .register(prepared_sglang_worker(9031, WorkerType::Prefill, "rev-a"))
+        .expect("prefill");
+    partial_registry
+        .register(prepared_sglang_worker(9032, WorkerType::Decode, "rev-a"))
+        .expect("served decode");
+    let unserved_meta = Arc::new(AtomicUsize::new(0));
+    for port in 9040..9048 {
+        let worker = CountingPreparedWorker::tracking_metadata(
+            prepared_sglang_worker_with_version(
+                port,
+                WorkerType::Decode,
+                "rev-a",
+                prepared_input::VERSION + 1,
+            ),
+            Arc::clone(&prepared_reads),
+            Arc::clone(&unserved_meta),
+        );
+        partial_registry.register(worker).expect("unserved decode");
+    }
+    let partial_stage = WorkerSelectionStage::new(
+        partial_registry,
+        policies,
+        WorkerSelectionMode::EncodePrefillDecode,
+        None,
+    );
+    let (_, _, chosen, _) = partial_stage
+        .select_encode_prefill_decode_workers(
+            MODEL,
+            named_inputs,
+            &[vec![7]],
+            one_image(None),
+            None,
+        )
+        .unwrap_or_else(|_| panic!("warm named partial EPD"));
+    assert_eq!(chosen.url(), "grpc://127.0.0.1:9032");
+    prepared_reads.store(0, Ordering::SeqCst);
+    unserved_meta.store(0, Ordering::SeqCst);
+    let (_, _, chosen, _) = partial_stage
+        .select_encode_prefill_decode_workers(
+            MODEL,
+            named_inputs,
+            &[vec![7]],
+            one_image(None),
+            None,
+        )
+        .unwrap_or_else(|_| panic!("named partial EPD"));
+    assert_eq!(chosen.url(), "grpc://127.0.0.1:9032");
+    assert_eq!(prepared_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        unserved_meta.load(Ordering::SeqCst),
+        0,
+        "unserved decodes must not be visited by admits during named bulk taking"
+    );
 }

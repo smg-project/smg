@@ -3781,6 +3781,8 @@ fn with_pair_request<'e, R>(
                 excluded = tried_encode_positions(encode.generation, inputs.tried);
                 lists.encoders_stalled = &excluded;
                 lists.encoders_held = &excluded;
+            } else {
+                lists.pair.decode_places = pairs.generation().prepared_decode_places();
             }
             let lists = WorkerLists::Encode(lists);
             let mut request = place_request(model_id, lists, &inputs, &tried, wire, stated);
