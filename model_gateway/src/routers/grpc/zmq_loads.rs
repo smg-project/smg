@@ -1,13 +1,37 @@
-use std::{collections::VecDeque, time::Instant};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
-use engine_zmq_client::protocol::EngineLoad as NativeLoad;
+use engine_zmq_client::{protocol::EngineLoad as NativeLoad, LoadSignal};
 use futures::stream;
 use smg_grpc_client::common_proto::{EngineLoad, KvEventBatch};
 use smg_worker::connection::engine::LoadRecordStream;
-use tokio::sync::watch;
+use tokio::{sync::watch, time::Instant as TokioInstant};
 use tonic::Status;
 
-use super::zmq_client::ZmqEngineClient;
+use super::zmq_client::{ZmqDialect, ZmqEngineClient};
+
+const HEARTBEAT: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(5)];
+const MIN_GAP: Duration = Duration::from_millis(20);
+
+type VllmStamp = (i32, i32, bool, Option<u64>, bool, Option<u64>, f64, f64);
+type VllmMeta = (u32, Option<i32>, Option<i32>, Duration, TokioInstant);
+
+fn stamp_changed(a: VllmStamp, b: VllmStamp) -> bool {
+    let near = |x: f64, y: f64| x.is_finite() == y.is_finite() && (x - y).abs() <= 0.005;
+    (a.0, a.1, a.2, a.3, a.4, a.5) != (b.0, b.1, b.2, b.3, b.4, b.5)
+        || !near(a.6, b.6)
+        || !near(a.7, b.7)
+}
+
+struct VllmHeartbeat {
+    signal: LoadSignal,
+    closed: watch::Receiver<bool>,
+    clocks: Vec<(Option<VllmStamp>, Option<TokioInstant>, u32)>,
+    last_read: Option<(TokioInstant, u64)>,
+    wake_at: Option<TokioInstant>,
+}
 
 struct ZmqLoads {
     client: ZmqEngineClient,
@@ -15,7 +39,8 @@ struct ZmqLoads {
     ranks: Vec<(i32, u32)>,
     dp_rank_mask: Option<u64>,
     seen: Vec<Option<Instant>>,
-    pending: VecDeque<(i32, NativeLoad, Instant)>,
+    pending: VecDeque<(i32, NativeLoad, Option<VllmMeta>, Instant)>,
+    heartbeat: Option<VllmHeartbeat>,
     sample: u64,
 }
 
@@ -32,15 +57,85 @@ pub(super) fn ensure_alive(client: &ZmqEngineClient) -> Result<(), Status> {
 }
 
 impl ZmqLoads {
+    async fn scan_vllm(&mut self) -> Result<(), Status> {
+        let Some(hb) = self.heartbeat.as_mut() else {
+            return Ok(());
+        };
+        if let Some((read_at, seen)) = hb.last_read {
+            let earliest = read_at + MIN_GAP;
+            if TokioInstant::now() < earliest {
+                tokio::select! {
+                    biased;
+                    _ = hb.closed.wait_for(|&dead| dead) => return Err(closed()),
+                    () = tokio::time::sleep_until(earliest) => {}
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = hb.closed.wait_for(|&dead| dead) => return Err(closed()),
+                () = hb.signal.changed(seen) => {}
+                () = tokio::time::sleep_until(hb.wake_at.unwrap_or(earliest)), if hb.wake_at.is_some() => {}
+            }
+        }
+        let seen = hb.signal.version();
+        ensure_alive(&self.client)?;
+        let (c, now) = (&self.client, TokioInstant::now());
+        hb.last_read = Some((now, seen));
+        let silence = c.output_silence();
+        let (sil, st) = (silence.map(|d| d.as_secs()), c.reports_steps());
+        let pp = (c.engine_count() == 1).then(|| c.prefill_pending_tokens());
+        let sil_at =
+            silence.map(|d| now + Duration::from_millis(1_000 - u64::from(d.subsec_millis())));
+        let mut wake_at: Option<TokioInstant> = None;
+        let step = |idle: u32| HEARTBEAT[usize::from(idle >= 2)];
+        for (slot, &(rank, index)) in self.ranks.iter().enumerate() {
+            let Some(sample) = c.rank_load_sample_by_rank(index) else {
+                continue;
+            };
+            let s = &sample.snapshot;
+            let (r, w) = (s.num_running_reqs, s.num_waiting_reqs);
+            let (u, a) = (s.token_usage, s.active_token_usage);
+            let stamp = (r, w, a.is_some(), sil, st, pp, u, a.unwrap_or(u));
+            let (last, sent_at, idle) = &mut hb.clocks[slot];
+            let changed = last.is_none_or(|prev| stamp_changed(stamp, prev));
+            if changed || sent_at.is_none_or(|at| now.saturating_duration_since(at) >= step(*idle))
+            {
+                *idle = if changed { 0 } else { idle.saturating_add(1) };
+                (*last, *sent_at) = (Some(stamp), Some(now));
+                let cap = (s.max_total_num_tokens > 0).then_some(s.max_total_num_tokens);
+                let used = cap.filter(|_| u.is_finite()).map(|_| s.num_used_tokens);
+                let win = u32::try_from(s.max_running_requests).unwrap_or(0);
+                let native = NativeLoad {
+                    num_running: u64::try_from(r).unwrap_or(0),
+                    num_waiting: u64::try_from(w).unwrap_or(0),
+                    kv_cache_usage: u,
+                    active_kv_usage: a,
+                    ..NativeLoad::default()
+                };
+                let meta = (win, cap, used, sample.age, sample.measured_at);
+                self.pending
+                    .push_back((rank, native, Some(meta), sample.received_at));
+            }
+            for at in sent_at.map(|at| at + step(*idle)).into_iter().chain(sil_at) {
+                wake_at = Some(wake_at.map_or(at, |p| p.min(at)));
+            }
+        }
+        hb.wake_at = wake_at;
+        Ok(())
+    }
     async fn next(&mut self) -> Result<KvEventBatch, Status> {
         loop {
             // Mark the version before checking liveness so a concurrent
             // shutdown wakes changed(). Only consume updates for a new scan.
-            if self.pending.is_empty() {
+            if self.pending.is_empty() && self.heartbeat.is_none() {
                 self.updates.borrow_and_update();
             }
             ensure_alive(&self.client)?;
-            if let Some((rank, load, received_at)) = self.pending.pop_front() {
+            if let Some((rank, load, meta, received_at)) = self.pending.pop_front() {
+                let (max_running, max_tokens, used_tokens, elapsed) = meta.map_or_else(
+                    || (0, None, None, received_at.elapsed()),
+                    |(w, c, u, age, at)| (w, c, u, age.saturating_add(at.elapsed())),
+                );
                 self.sample += 1;
                 return Ok(KvEventBatch {
                     sequence_number: 0,
@@ -54,6 +149,9 @@ impl ZmqLoads {
                             .map(|tokens| u32::try_from(tokens).unwrap_or(u32::MAX)),
                         token_usage: load.kv_cache_usage,
                         active_token_usage: load.active_kv_usage,
+                        max_running_requests: max_running,
+                        num_used_tokens: used_tokens,
+                        max_total_num_tokens: max_tokens,
                         dp_rank_count: u32::try_from(self.client.engine_count()).ok(),
                         dp_rank_mask: self.dp_rank_mask,
                         num_resident_tokens: load.num_resident_tokens,
@@ -68,7 +166,7 @@ impl ZmqLoads {
                             u32::try_from(self.client.prefill_pending_tokens()).unwrap_or(u32::MAX),
                         ),
                         // Include time in the queue and round up to avoid dating the sample too late.
-                        age_ms: u32::try_from(received_at.elapsed().as_nanos().div_ceil(1_000_000))
+                        age_ms: u32::try_from(elapsed.as_nanos().div_ceil(1_000_000))
                             .unwrap_or(u32::MAX),
                         sample: self.sample,
                         load_only: true,
@@ -76,6 +174,10 @@ impl ZmqLoads {
                     }),
                     ..Default::default()
                 });
+            }
+            if self.heartbeat.is_some() {
+                self.scan_vllm().await?;
+                continue;
             }
             for (slot, &(rank, index)) in self.ranks.iter().enumerate() {
                 let Some((load, received_at)) = self.client.engine_load_observation(index) else {
@@ -85,7 +187,7 @@ impl ZmqLoads {
                     continue;
                 }
                 self.seen[slot] = Some(received_at);
-                self.pending.push_back((rank, load, received_at));
+                self.pending.push_back((rank, load, None, received_at));
             }
             if self.pending.is_empty() {
                 self.updates.changed().await.map_err(|_| closed())?;
@@ -99,7 +201,7 @@ pub(super) fn records(
     dp_rank: Option<usize>,
 ) -> Result<LoadRecordStream, Status> {
     ensure_alive(client)?;
-    if !client.has_load_heartbeat() {
+    if !client.has_load_heartbeat() && client.dialect() != ZmqDialect::Vllm {
         return Err(Status::unimplemented(
             "ZMQ engine has no idle load heartbeat",
         ));
@@ -113,6 +215,13 @@ pub(super) fn records(
     let ranks = client.load_rank_indices(dp_rank);
     let updates = client.load_updates();
     let seen = vec![None; ranks.len()];
+    let heartbeat = (!client.has_load_heartbeat()).then(|| VllmHeartbeat {
+        signal: client.load_signal(),
+        closed: client.closed(),
+        clocks: vec![(None, None, 0); ranks.len()],
+        last_read: None,
+        wake_at: None,
+    });
     let state = ZmqLoads {
         client: client.clone(),
         updates,
@@ -120,6 +229,7 @@ pub(super) fn records(
         dp_rank_mask,
         seen,
         pending: VecDeque::new(),
+        heartbeat,
         sample: 0,
     };
     Ok(Box::pin(stream::try_unfold(
@@ -198,6 +308,732 @@ mod tests {
             assert_eq!(batch.dp_rank, Some(1));
             assert_eq!(load.dp_rank_count, Some(2));
             assert_eq!(load.dp_rank_mask, Some(0b11));
+        }
+    }
+
+    async fn connect_vllm_ranks(
+        dir: &std::path::Path,
+        ready: Vec<EngineCoreReadyResponse>,
+    ) -> (
+        ZmqEngineClient,
+        Vec<engine_zmq_client::mock_engine::MockEngine>,
+    ) {
+        let ep = |name: &str| format!("ipc://{}", dir.join(name).display());
+        let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+        let count = ready.len();
+        let ranks = ready.into_iter().enumerate().map(|(i, ready)| {
+            connect_to_frontend(&hs, EngineId::from_engine_index(i as u32), ready)
+        });
+        let (client, engines) = tokio::join!(
+            ZmqEngineClient::connect(
+                &hs,
+                &inp,
+                &out,
+                count,
+                "test-model".into(),
+                EosTokenIds::default(),
+                RuntimeType::Vllm,
+                Duration::from_secs(10),
+            ),
+            futures::future::join_all(ranks),
+        );
+        (
+            client.expect("vllm connect"),
+            engines.into_iter().map(Result::unwrap).collect(),
+        )
+    }
+
+    async fn send_vllm_stats(
+        engine: &mut engine_zmq_client::mock_engine::MockEngine,
+        engine_index: u32,
+        running: u64,
+        waiting: u64,
+        usage: f64,
+    ) {
+        use engine_zmq_client::protocol::vllm::{
+            output::{EngineCoreOutputs, RequestBatchOutputs},
+            stats::SchedulerStats,
+        };
+
+        let batch = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            engine_index,
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: running,
+                num_waiting_reqs: waiting,
+                kv_cache_usage: usage,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        engine
+            .send_output(vec![bytes::Bytes::from(encode_msgpack(&batch).unwrap())])
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn direct_zmq_vllm_load_stream_pushes_capacity_unread_tokens_and_activates_auto_bound() {
+        use std::sync::Arc;
+
+        use engine_zmq_client::{
+            protocol::vllm::output::{EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs},
+            ENGINE_CORE_DEAD_SENTINEL,
+        };
+        use openai_protocol::{
+            model_card::ModelCard,
+            worker::{ConnectionMode, LoadReportSource, WorkerStatus, WorkerType},
+        };
+        use smg_grpc_client::vllm_proto::{self as vllm, generate_request::Input};
+        use smg_worker::{
+            identity::basic::Worker,
+            load::monitor::WorkerMonitor,
+            registry::WorkerRegistry,
+            test_support::{no_health_check, LoadReaders},
+        };
+        use tonic::Code;
+
+        use crate::{
+            middleware::{concurrency::AutoAdmissionBound, TokenBucket},
+            routers::grpc::backend_client::BasicWorkerBuilder,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let (client, mut engines) = connect_vllm_ranks(
+            dir.path(),
+            vec![EngineCoreReadyResponse {
+                max_num_seqs: 128,
+                kv_cache_size_tokens: Some(100_000),
+                ..default_ready_response()
+            }],
+        )
+        .await;
+        let mut stream = records(&client, None).expect("vLLM direct-ZMQ load stream");
+        assert!(futures::poll!(stream.next()).is_pending());
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let worker: Arc<dyn Worker> = {
+            let built = BasicWorkerBuilder::new("ipc:///tmp/vllm-zmq-o5.sock")
+                .connection_mode(ConnectionMode::Zmq)
+                .runtime_type(RuntimeType::Vllm)
+                .worker_type(WorkerType::Regular)
+                .model(ModelCard::new("test-model"))
+                .health_config(no_health_check())
+                .build();
+            built.set_status(WorkerStatus::Ready);
+            Arc::new(built)
+        };
+        registry.register(Arc::clone(&worker)).expect("register");
+        let bucket = Arc::new(TokenBucket::new(4096, 0));
+        let bound = AutoAdmissionBound::new(Arc::clone(&bucket), 4096);
+        bound.watch_workers(Arc::clone(&registry));
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            1,
+            false,
+            false,
+        ));
+        assert_eq!(bucket.available_tokens(), 4096.0);
+
+        send_vllm_stats(&mut engines[0], 0, 0, 0, 0.0).await;
+        let first = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("first batch")
+            .expect("stream item")
+            .expect("ok batch");
+        let load = first.load.expect("EngineLoad");
+        assert_eq!(first.dp_rank, Some(0));
+        assert_eq!(load.dp_rank_count, Some(1));
+        assert_eq!(load.dp_rank_mask, Some(0b1));
+        assert_eq!(load.max_running_requests, 128);
+        assert_eq!(load.max_total_num_tokens, Some(100_000));
+        assert_eq!(load.num_used_tokens, Some(0));
+        assert_eq!(load.prefill_pending_tokens, Some(0));
+        assert!(
+            load.age_ms <= 5_000,
+            "unexpected idle age_ms={}",
+            load.age_ms
+        );
+
+        monitor.apply_pushed_load(&worker, 0, &load, Instant::now());
+        monitor.flush_pushed_for_test();
+        let snap = monitor.load_snapshot();
+        let published = snap.get(worker.url()).expect("published load");
+        assert_eq!(published.source, LoadReportSource::Events);
+        assert!(snap.has_unread_for_model("test-model"));
+        assert_eq!(snap.unread_for(worker.as_ref()), Some((0, 0)));
+        assert_eq!(worker.max_running_requests(), Some(128));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while (bucket.available_tokens() - 115.0).abs() > f64::EPSILON {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("auto-bound tightened to floor(128 * 0.9) = 115");
+
+        let req = vllm::GenerateRequest {
+            request_id: "o5-unread".to_string(),
+            input: Some(Input::Tokenized(vllm::TokenizedInput {
+                original_text: String::new(),
+                input_ids: vec![1; 4_096],
+            })),
+            sampling_params: Some(vllm::SamplingParams {
+                max_tokens: Some(4),
+                ..Default::default()
+            }),
+            stream: true,
+            ..Default::default()
+        };
+        let _gen = client.generate_vllm(req).await.expect("submit vllm");
+        let _inbound = engines[0].recv_request().await.expect("engine recv");
+
+        let pending_batch = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("prefill pending push")
+            .expect("stream item")
+            .expect("ok batch");
+        let pending_load = pending_batch.load.expect("EngineLoad");
+        assert_eq!(pending_load.prefill_pending_tokens, Some(4_096));
+        monitor.apply_pushed_load(&worker, 0, &pending_load, Instant::now());
+        monitor.flush_pushed_for_test();
+        assert_eq!(
+            monitor.load_snapshot().unread_for(worker.as_ref()),
+            Some((4_096, 0))
+        );
+
+        let tok = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            engine_index: 0,
+            outputs: vec![EngineCoreOutput {
+                request_id: "o5-unread".into(),
+                new_token_ids: vec![42],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        engines[0]
+            .send_output(vec![bytes::Bytes::from(encode_msgpack(&tok).unwrap())])
+            .await
+            .unwrap();
+        let cleared = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("prefill cleared push")
+            .expect("stream item")
+            .expect("ok batch");
+        assert_eq!(cleared.load.expect("load").prefill_pending_tokens, Some(0));
+
+        engines[0]
+            .send_output(vec![bytes::Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)])
+            .await
+            .unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("disconnect wakes stream")
+            .expect("stream item")
+            .unwrap_err();
+        assert_eq!(err.code(), Code::Unavailable);
+        assert_eq!(
+            records(&client, None).err().unwrap().code(),
+            Code::Unavailable
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_zmq_vllm_idle_heartbeat_backs_off_from_1s_to_5s_and_resets_on_change() {
+        use std::task::Poll;
+
+        use engine_zmq_client::ENGINE_CORE_DEAD_SENTINEL;
+        use tonic::Code;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (client, mut engines) = connect_vllm_ranks(
+            dir.path(),
+            vec![EngineCoreReadyResponse {
+                max_num_seqs: 64,
+                kv_cache_size_tokens: Some(100_000),
+                ..default_ready_response()
+            }],
+        )
+        .await;
+        let mut stream = records(&client, None).expect("vLLM load stream");
+        send_vllm_stats(&mut engines[0], 0, 0, 0, 0.0).await;
+        let first = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("initial batch")
+            .expect("item")
+            .expect("ok");
+        assert_eq!(first.load.as_ref().unwrap().sample, 1);
+
+        tokio::time::pause();
+        {
+            let mut next = std::pin::pin!(stream.next());
+            let hb1 = match futures::poll!(next.as_mut()) {
+                Poll::Ready(item) => item,
+                Poll::Pending => {
+                    tokio::time::advance(Duration::from_millis(1_002)).await;
+                    match futures::poll!(next.as_mut()) {
+                        Poll::Ready(item) => item,
+                        Poll::Pending => panic!("hb1 did not fire within 1s"),
+                    }
+                }
+            }
+            .expect("hb1")
+            .expect("ok");
+            assert_eq!(hb1.load.as_ref().unwrap().sample, 2);
+            assert_eq!(hb1.load.as_ref().unwrap().age_ms, 0);
+        }
+        {
+            let mut next = std::pin::pin!(stream.next());
+            assert!(futures::poll!(next.as_mut()).is_pending());
+            tokio::time::advance(Duration::from_millis(999)).await;
+            assert!(futures::poll!(next.as_mut()).is_pending());
+            tokio::time::advance(Duration::from_millis(2)).await;
+            let Poll::Ready(Some(Ok(hb2))) = futures::poll!(next.as_mut()) else {
+                panic!("hb2 must fire at 1s");
+            };
+            assert_eq!(hb2.load.as_ref().unwrap().sample, 3);
+            assert_eq!(hb2.load.as_ref().unwrap().age_ms, 0);
+        }
+        {
+            let mut next = std::pin::pin!(stream.next());
+            assert!(futures::poll!(next.as_mut()).is_pending());
+            tokio::time::advance(Duration::from_millis(4_999)).await;
+            assert!(
+                futures::poll!(next.as_mut()).is_pending(),
+                "third idle heartbeat must back off to 5s"
+            );
+            tokio::time::advance(Duration::from_millis(2)).await;
+            let Poll::Ready(Some(Ok(hb3))) = futures::poll!(next.as_mut()) else {
+                panic!("hb3 must fire at 5s");
+            };
+            assert_eq!(hb3.load.as_ref().unwrap().sample, 4);
+            assert_eq!(hb3.load.as_ref().unwrap().age_ms, 0);
+        }
+
+        tokio::time::resume();
+        send_vllm_stats(&mut engines[0], 0, 3, 1, 0.5).await;
+        let changed = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("changed batch arrives immediately")
+            .expect("item")
+            .expect("ok");
+        let load = changed.load.expect("EngineLoad");
+        assert_eq!(load.running_requests, 3);
+        assert_eq!(load.waiting_requests, 1);
+        assert_eq!(load.num_used_tokens, Some(50_000));
+
+        tokio::time::pause();
+        {
+            let mut next = std::pin::pin!(stream.next());
+            let reset_hb = match futures::poll!(next.as_mut()) {
+                Poll::Ready(item) => item,
+                Poll::Pending => {
+                    tokio::time::advance(Duration::from_millis(1_002)).await;
+                    match futures::poll!(next.as_mut()) {
+                        Poll::Ready(item) => item,
+                        Poll::Pending => panic!("backoff did not reset to 1s after change"),
+                    }
+                }
+            }
+            .expect("backoff reset to 1s")
+            .expect("ok");
+            assert_eq!(reset_hb.load.as_ref().unwrap().running_requests, 3);
+        }
+
+        tokio::time::resume();
+        engines[0]
+            .send_output(vec![bytes::Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)])
+            .await
+            .unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("dead sentinel wakes stream")
+            .expect("item")
+            .unwrap_err();
+        assert_eq!(err.code(), Code::Unavailable);
+    }
+
+    #[tokio::test]
+    async fn direct_zmq_sglang_load_stream_stays_unimplemented_and_shared_vllm_dp_ranks_both_wake()
+    {
+        use engine_zmq_client::{mock_engine::sglang_ready_response, ENGINE_CORE_DEAD_SENTINEL};
+        use tonic::Code;
+
+        let sg_dir = tempfile::tempdir().unwrap();
+        let sg_ep = |name: &str| format!("ipc://{}", sg_dir.path().join(name).display());
+        let (sg_hs, sg_in, sg_out) = (sg_ep("hs.sock"), sg_ep("in.sock"), sg_ep("out.sock"));
+        let (sg_client, sg_engine) = tokio::join!(
+            ZmqEngineClient::connect(
+                &sg_hs,
+                &sg_in,
+                &sg_out,
+                1,
+                "test-model".into(),
+                EosTokenIds::default(),
+                RuntimeType::Sglang,
+                Duration::from_secs(10),
+            ),
+            connect_to_frontend(
+                &sg_hs,
+                EngineId::from_engine_index(0),
+                sglang_ready_response()
+            ),
+        );
+        let sg_client = sg_client.expect("sglang connect");
+        let _sg_engine = sg_engine.expect("sglang mock");
+        assert_eq!(
+            records(&sg_client, None).err().unwrap().code(),
+            Code::Unimplemented
+        );
+
+        let dp_dir = tempfile::tempdir().unwrap();
+        let (dp_client, mut dp_engines) = connect_vllm_ranks(
+            dp_dir.path(),
+            vec![
+                EngineCoreReadyResponse {
+                    data_parallel_size: 2,
+                    data_parallel_rank: 0,
+                    max_num_seqs: 64,
+                    kv_cache_size_tokens: Some(80_000),
+                    ..default_ready_response()
+                },
+                EngineCoreReadyResponse {
+                    data_parallel_size: 2,
+                    data_parallel_rank: 1,
+                    max_num_seqs: 96,
+                    kv_cache_size_tokens: None,
+                    ..default_ready_response()
+                },
+            ],
+        )
+        .await;
+        let mut s0 = records(&dp_client, Some(0)).expect("rank 0 stream");
+        let mut s1 = records(&dp_client, Some(1)).expect("rank 1 stream");
+        send_vllm_stats(&mut dp_engines[0], 0, 2, 0, 0.25).await;
+        send_vllm_stats(&mut dp_engines[1], 1, 5, 1, 0.5).await;
+        let (b0, b1) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(s0.next(), s1.next())
+        })
+        .await
+        .expect("both pinned rank streams wake on shared LoadSignal");
+        let b0 = b0.expect("item 0").expect("ok 0");
+        let b1 = b1.expect("item 1").expect("ok 1");
+        let l0 = b0.load.expect("load 0");
+        let l1 = b1.load.expect("load 1");
+        assert_eq!(
+            (
+                b0.dp_rank,
+                l0.dp_rank_count,
+                l0.dp_rank_mask,
+                l0.max_running_requests,
+                l0.max_total_num_tokens,
+                l0.num_used_tokens,
+            ),
+            (Some(0), Some(2), Some(0b11), 64, Some(80_000), Some(20_000))
+        );
+        assert_eq!(
+            (
+                b1.dp_rank,
+                l1.dp_rank_count,
+                l1.dp_rank_mask,
+                l1.max_running_requests,
+                l1.max_total_num_tokens,
+                l1.num_used_tokens,
+            ),
+            (Some(1), Some(2), Some(0b11), 96, None, None)
+        );
+
+        dp_engines[0]
+            .send_output(vec![bytes::Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)])
+            .await
+            .unwrap();
+        let (e0, e1) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(s0.next(), s1.next())
+        })
+        .await
+        .expect("both streams wake on disconnect");
+        assert_eq!(e0.expect("e0").unwrap_err().code(), Code::Unavailable);
+        assert_eq!(e1.expect("e1").unwrap_err().code(), Code::Unavailable);
+    }
+
+    #[tokio::test]
+    async fn direct_zmq_vllm_throttles_unchanged_steps_paces_min_gap_and_gates_multi_rank_pp() {
+        use std::task::Poll;
+
+        use smg_grpc_client::vllm_proto::{self as vllm, generate_request::Input};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (client, mut engines) = connect_vllm_ranks(
+            dir.path(),
+            vec![EngineCoreReadyResponse {
+                max_num_seqs: 64,
+                kv_cache_size_tokens: Some(100_000),
+                ..default_ready_response()
+            }],
+        )
+        .await;
+        let mut updates = client.load_updates();
+        let mut stream = records(&client, None).expect("vLLM load stream");
+        send_vllm_stats(&mut engines[0], 0, 4, 0, 0.500).await;
+        let first = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("first batch")
+            .expect("item")
+            .expect("ok");
+        assert_eq!(first.load.as_ref().unwrap().running_requests, 4);
+
+        for usage in [0.501, 0.502, 0.503, 0.504, 0.502] {
+            send_vllm_stats(&mut engines[0], 0, 4, 0, usage).await;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while client
+                    .engine_load(0)
+                    .is_none_or(|l| (l.kv_cache_usage - usage).abs() > 1e-9)
+                {
+                    updates.changed().await.unwrap();
+                }
+            })
+            .await
+            .expect("deadband batch recorded");
+        }
+        tokio::time::pause();
+        {
+            let mut next = std::pin::pin!(stream.next());
+            assert!(futures::poll!(next.as_mut()).is_pending());
+            tokio::time::advance(Duration::from_millis(50)).await;
+            assert!(
+                futures::poll!(next.as_mut()).is_pending(),
+                "unchanged steps within 0.005 usage deadband must not emit"
+            );
+        }
+
+        tokio::time::resume();
+        send_vllm_stats(&mut engines[0], 0, 5, 0, 0.60).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while client.engine_load(0).is_none_or(|l| l.num_running != 5) {
+                updates.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("b5 recorded");
+        tokio::time::pause();
+        {
+            let mut next = std::pin::pin!(stream.next());
+            let b5 = match futures::poll!(next.as_mut()) {
+                Poll::Ready(item) => item,
+                Poll::Pending => {
+                    tokio::time::advance(Duration::from_millis(25)).await;
+                    match futures::poll!(next.as_mut()) {
+                        Poll::Ready(item) => item,
+                        Poll::Pending => panic!("b5 must arrive after MIN_GAP"),
+                    }
+                }
+            }
+            .expect("item")
+            .expect("ok");
+            assert_eq!(b5.load.as_ref().unwrap().running_requests, 5);
+        }
+
+        // No timer is active here, so the paused clock stays frozen at b5's instant while IPC lands.
+        send_vllm_stats(&mut engines[0], 0, 6, 0, 0.70).await;
+        while client.engine_load(0).is_none_or(|l| l.num_running != 6) {
+            updates.changed().await.unwrap();
+        }
+        {
+            let mut next = std::pin::pin!(stream.next());
+            assert!(
+                futures::poll!(next.as_mut()).is_pending(),
+                "must pace rapid changes by MIN_GAP"
+            );
+            tokio::time::advance(Duration::from_millis(10)).await;
+            assert!(
+                futures::poll!(next.as_mut()).is_pending(),
+                "must still wait before 20ms MIN_GAP elapses"
+            );
+            tokio::time::advance(Duration::from_millis(11)).await;
+            let Poll::Ready(Some(Ok(b6))) = futures::poll!(next.as_mut()) else {
+                panic!("b6 must emit once MIN_GAP elapses");
+            };
+            assert_eq!(b6.load.as_ref().unwrap().running_requests, 6);
+        }
+
+        tokio::time::resume();
+        let dp_dir = tempfile::tempdir().unwrap();
+        let (dp_client, mut dp_engines) = connect_vllm_ranks(
+            dp_dir.path(),
+            vec![
+                EngineCoreReadyResponse {
+                    data_parallel_size: 2,
+                    data_parallel_rank: 0,
+                    max_num_seqs: 64,
+                    kv_cache_size_tokens: Some(100_000),
+                    ..default_ready_response()
+                },
+                EngineCoreReadyResponse {
+                    data_parallel_size: 2,
+                    data_parallel_rank: 1,
+                    max_num_seqs: 64,
+                    kv_cache_size_tokens: Some(100_000),
+                    ..default_ready_response()
+                },
+            ],
+        )
+        .await;
+        let mut dp_stream = records(&dp_client, None).expect("dp load stream");
+        send_vllm_stats(&mut dp_engines[0], 0, 1, 0, 0.25).await;
+        send_vllm_stats(&mut dp_engines[1], 1, 1, 0, 0.25).await;
+        for _ in 0..2 {
+            tokio::time::timeout(Duration::from_secs(10), dp_stream.next())
+                .await
+                .expect("dp initial batch")
+                .expect("item")
+                .expect("ok");
+        }
+        let make_req = |id: &str, tokens: usize| vllm::GenerateRequest {
+            request_id: id.to_string(),
+            input: Some(Input::Tokenized(vllm::TokenizedInput {
+                original_text: String::new(),
+                input_ids: vec![1; tokens],
+            })),
+            sampling_params: Some(vllm::SamplingParams {
+                max_tokens: Some(4),
+                ..Default::default()
+            }),
+            stream: true,
+            ..Default::default()
+        };
+        let _gen1 = dp_client
+            .generate_vllm(make_req("dp-sil-arm", 16))
+            .await
+            .expect("submit dp 1");
+        // Drain the None -> Some(0s) output_silence transition so only prefill_pending changes next.
+        for _ in 0..2 {
+            tokio::time::timeout(Duration::from_secs(10), dp_stream.next())
+                .await
+                .expect("dp silence transition")
+                .expect("item")
+                .expect("ok");
+        }
+        let _gen2 = dp_client
+            .generate_vllm(make_req("dp-pp-suppress", 4_096))
+            .await
+            .expect("submit dp 2");
+        assert_eq!(dp_client.prefill_pending_tokens(), 4_112);
+        tokio::time::pause();
+        {
+            let mut next = std::pin::pin!(dp_stream.next());
+            assert!(futures::poll!(next.as_mut()).is_pending());
+            tokio::time::advance(Duration::from_millis(50)).await;
+            assert!(
+                futures::poll!(next.as_mut()).is_pending(),
+                "multi-rank prefill_pending change must not trigger spurious pushes"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_zmq_vllm_non_finite_and_overflow_usage_preserves_valid_used_tokens() {
+        use std::sync::Arc;
+
+        use openai_protocol::{
+            model_card::ModelCard,
+            worker::{ConnectionMode, WorkerStatus, WorkerType},
+        };
+        use smg_worker::{
+            identity::basic::Worker,
+            load::monitor::WorkerMonitor,
+            test_support::{no_health_check, LoadReaders},
+        };
+
+        use crate::routers::{
+            common::snapshot::WorkerRegistry, grpc::backend_client::BasicWorkerBuilder,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let (client, mut engines) = connect_vllm_ranks(
+            dir.path(),
+            vec![EngineCoreReadyResponse {
+                max_num_seqs: 64,
+                kv_cache_size_tokens: Some(100_000),
+                ..default_ready_response()
+            }],
+        )
+        .await;
+        let registry = Arc::new(WorkerRegistry::new());
+        let worker: Arc<dyn Worker> = {
+            let built = BasicWorkerBuilder::new("ipc:///tmp/vllm-zmq-o5-nan.sock")
+                .connection_mode(ConnectionMode::Zmq)
+                .runtime_type(RuntimeType::Vllm)
+                .worker_type(WorkerType::Regular)
+                .model(ModelCard::new("test-model"))
+                .health_config(no_health_check())
+                .build();
+            built.set_status(WorkerStatus::Ready);
+            Arc::new(built)
+        };
+        registry.register(Arc::clone(&worker)).expect("register");
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            1,
+            false,
+            false,
+        ));
+        let mut stream = records(&client, None).expect("vLLM load stream");
+
+        send_vllm_stats(&mut engines[0], 0, 2, 0, 0.4).await;
+        let valid = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("valid")
+            .expect("item")
+            .expect("ok")
+            .load
+            .expect("load");
+        assert_eq!(valid.num_used_tokens, Some(40_000));
+        monitor.apply_pushed_load(&worker, 0, &valid, Instant::now());
+        monitor.flush_pushed_for_test();
+        assert_eq!(
+            monitor.load_snapshot().get(worker.url()).unwrap().loads[0].num_used_tokens,
+            40_000
+        );
+
+        send_vllm_stats(&mut engines[0], 0, 3, 0, 1.5).await;
+        let overflow = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("overflow")
+            .expect("item")
+            .expect("ok")
+            .load
+            .expect("load");
+        assert_eq!(overflow.max_total_num_tokens, Some(100_000));
+        assert_eq!(overflow.num_used_tokens, Some(100_000));
+        monitor.apply_pushed_load(&worker, 0, &overflow, Instant::now());
+        monitor.flush_pushed_for_test();
+        assert_eq!(
+            monitor.load_snapshot().get(worker.url()).unwrap().loads[0].num_used_tokens,
+            100_000
+        );
+
+        for bad in [f64::NAN, f64::INFINITY] {
+            let running = if bad.is_nan() { 4 } else { 5 };
+            send_vllm_stats(&mut engines[0], 0, running, 0, bad).await;
+            let pushed = tokio::time::timeout(Duration::from_secs(10), stream.next())
+                .await
+                .expect("non-finite")
+                .expect("item")
+                .expect("ok")
+                .load
+                .expect("load");
+            assert_eq!(pushed.max_total_num_tokens, Some(100_000));
+            assert_eq!(
+                pushed.num_used_tokens, None,
+                "non-finite usage must leave USED_TOKENS unset"
+            );
+            monitor.apply_pushed_load(&worker, 0, &pushed, Instant::now());
+            monitor.flush_pushed_for_test();
+            assert_eq!(
+                monitor.load_snapshot().get(worker.url()).unwrap().loads[0].num_used_tokens,
+                100_000,
+                "keep_telemetry must preserve last valid num_used_tokens"
+            );
         }
     }
 }
