@@ -1,7 +1,7 @@
 use std::{
     fmt,
     sync::{
-        atomic::{fence, Ordering},
+        atomic::{fence, AtomicUsize, Ordering},
         Arc, OnceLock,
     },
 };
@@ -378,6 +378,7 @@ pub struct PoolMemberIndex {
     workers: Workers,
     by_url_fingerprint: OnceLock<FxHashMap<u64, usize>>,
     by_address: OnceLock<FxHashMap<usize, usize>>,
+    peer_cursors: OnceLock<([AtomicUsize; 16], AtomicUsize)>,
 }
 
 impl fmt::Debug for PoolMemberIndex {
@@ -410,6 +411,7 @@ impl PoolMemberIndex {
             workers: Arc::clone(workers),
             by_url_fingerprint: OnceLock::from(by_url_fingerprint),
             by_address: OnceLock::from(by_address),
+            peer_cursors: OnceLock::new(),
         })
     }
 
@@ -420,7 +422,13 @@ impl PoolMemberIndex {
             workers: Arc::clone(workers),
             by_url_fingerprint: OnceLock::new(),
             by_address: OnceLock::new(),
+            peer_cursors: OnceLock::new(),
         })
+    }
+
+    /// List-scoped bucket and fallback cursors for standing-peer lookup.
+    pub fn peer_cursors(&self) -> &([AtomicUsize; 16], AtomicUsize) {
+        self.peer_cursors.get_or_init(Default::default)
     }
 
     /// Whether this index covers the exact worker sequence of `workers`.

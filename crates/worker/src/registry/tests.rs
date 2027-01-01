@@ -8789,3 +8789,69 @@ fn apply_if_revision_none_preserves_and_same_status_cancels_deferred_ready_promo
         "returning Some of the current status from apply_if_revision must cancel deferred Ready promotion"
     );
 }
+
+#[test]
+fn peer_snapshot_tracks_live_membership_only_after_registry_write() {
+    let make = |url: &str, models: &[&str], shadow: bool| -> Arc<dyn Worker> {
+        let mut b = BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Regular)
+            .models(
+                models
+                    .iter()
+                    .map(|m| ModelCard::new(*m))
+                    .collect::<Vec<_>>(),
+            )
+            .health_config(no_health_check());
+        if shadow {
+            b = b.label(crate::labels::SHADOW_LABEL, "canary");
+        }
+        Arc::new(b.build())
+    };
+    let reg = WorkerRegistry::new();
+    let w0 = make("http://peer-reg-0:8080", &["m-a", "m-b"], false);
+    let id0 = reg.register(Arc::clone(&w0)).expect("register w0");
+    let w1 = make("http://peer-reg-1:8080", &["m-a", "m-b"], false);
+    let shadow = make("http://peer-reg-shadow:8080", &["m-b"], true);
+    let id_s = reg.register(Arc::clone(&shadow)).expect("register shadow");
+    assert_eq!(reg.registered_models(&shadow).as_deref(), Some(&[][..]));
+
+    let (reached_rx, resume_tx) = reg.arm_before_worker_insert_pause();
+    let cursors: ([AtomicUsize; 16], AtomicUsize) = Default::default();
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0), Arc::clone(&w1)]);
+    let skip = [Arc::as_ptr(&w0).cast::<()>().addr()];
+    let find = || {
+        reg.standing_peers(
+            (&w0, &list, "m-a", 0, 1),
+            (&skip, &cursors),
+            |w, _| w.is_healthy(),
+            |ws| {
+                ws.iter()
+                    .map(|w| Some(Arc::as_ptr(w).cast::<()>().addr()))
+                    .collect()
+            },
+            |_| false,
+        )
+    };
+    let id1 = std::thread::scope(|s| {
+        let h = s.spawn(|| reg.register(Arc::clone(&w1)));
+        reached_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("pause before workers.insert");
+        assert_eq!(
+            find(),
+            None,
+            "worker must not appear in peer snapshot before workers.insert"
+        );
+        resume_tx.send(()).expect("resume");
+        h.join().expect("join").expect("register w1")
+    });
+    let p1 = Arc::as_ptr(&w1).cast::<()>().addr();
+    assert_eq!(find(), Some(vec![p1, p1, p1]));
+
+    let g_before = reg.peers.read().0;
+    assert!(reg.remove(&id1).is_some());
+    assert!(reg.peers.read().0 > g_before);
+    assert_eq!(find(), None);
+    assert!(reg.remove(&id_s).is_some());
+    assert!(reg.remove(&id0).is_some());
+}

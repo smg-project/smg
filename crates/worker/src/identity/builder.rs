@@ -76,6 +76,7 @@ pub struct BasicWorkerBuilder<D = NoConnector> {
     discovered_labels: HashMap<String, String>,
     discovered_models: bool,
     declared_provider: Option<String>,
+    peer_scope: Option<(Option<u64>, u8)>,
     /// Card fields set by hand at registration; carried by `carrying`, cleared by `from_spec` and
     /// by `models`/`model` when the model id or shape changes. Set after `.model(...)`/`.models(...)`.
     #[cfg(feature = "workflow")]
@@ -114,6 +115,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             discovered_labels: HashMap::new(),
             discovered_models: false,
             declared_provider: None,
+            peer_scope: None,
             #[cfg(feature = "workflow")]
             explicit_card_fields: ExplicitCardFields::empty(),
         }
@@ -156,6 +158,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         builder.discovered_models = metadata.has_discovered_models();
         if let Some(previous) = worker.as_any().downcast_ref::<BasicWorker>() {
             builder.key_check = previous.key_check.clone();
+            builder.peer_scope = previous.peer_scope;
             builder = builder.circuit_breaker_config(previous.circuit_breaker_config());
             builder.zmq_rank_discovery = previous.zmq_rank_discovery.clone();
             #[cfg(feature = "workflow")]
@@ -463,6 +466,11 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         self
     }
 
+    pub fn peer_scope(mut self, scope: (Option<u64>, u8)) -> Self {
+        self.peer_scope = Some(scope);
+        self
+    }
+
     pub fn build(mut self) -> BasicWorker {
         use std::sync::atomic::AtomicBool;
 
@@ -602,6 +610,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             )),
             prepared_input: PreparedInputCapability::of(&metadata.spec.labels).map(Arc::new),
             native_realtime_capabilities,
+            peer_scope: self.peer_scope,
             metadata,
             engine_connection,
             engine_connector,

@@ -1,8 +1,6 @@
 //! The holder of a replica's worker objects: every writer of a row writes through it, and it writes
 //! the registry.
 
-#[cfg(feature = "follower")]
-use std::sync::atomic::AtomicUsize;
 #[cfg(feature = "controller")]
 use std::{any::Any, sync::atomic::Ordering::SeqCst};
 #[cfg(feature = "in-process")]
@@ -28,12 +26,8 @@ use parking_lot::{Mutex, RwLock};
 use rustc_hash::{FxHashMap, FxHashSet};
 #[cfg(feature = "discovery")]
 use smg_worker::identity::endpoint::{endpoint_key, EndpointKey};
-#[cfg(feature = "controller")]
-use smg_worker::registry::worker_model_ids;
 #[cfg(all(feature = "in-process", feature = "follower"))]
 use smg_worker::worker::WorkerSpec;
-#[cfg(any(feature = "controller", feature = "follower"))]
-use smg_worker::UNKNOWN_MODEL_ID;
 use smg_worker::{
     connection::{
         engine::EngineConnector,
@@ -46,6 +40,8 @@ use smg_worker::{
 };
 #[cfg(feature = "in-process")]
 use smg_worker::{labels, worker::WorkerType};
+#[cfg(feature = "controller")]
+use smg_worker::{registry::worker_model_ids, UNKNOWN_MODEL_ID};
 use tokio::sync::watch;
 use tracing::warn;
 
@@ -61,8 +57,6 @@ use super::members::{CarriedRings, StagedCut};
 use super::object::KV_ENGINE_ID_LABEL;
 #[cfg(feature = "in-process")]
 use super::object::{runtime, wire_number};
-#[cfg(feature = "follower")]
-use super::reach::WIRE_SETS;
 #[cfg(feature = "in-process")]
 use super::reach::{ListReach, Reach};
 #[cfg(feature = "controller")]
@@ -138,8 +132,6 @@ struct Laid {
     previous: Option<Weak<dyn Worker>>,
     #[cfg(all(feature = "in-process", feature = "follower"))]
     outgoing: Option<Weak<dyn Worker>>,
-    #[cfg(feature = "follower")]
-    in_registry: bool,
     #[cfg(feature = "in-process")]
     stated: Stated,
 }
@@ -234,291 +226,6 @@ struct Held {
     tables: Option<Arc<KvTables>>,
     #[cfg(feature = "controller")]
     sent: Option<Arc<SentTrees>>,
-    #[cfg(feature = "follower")]
-    peers: peers::Index,
-}
-
-#[cfg(feature = "follower")]
-mod peers {
-    use super::*;
-
-    const FAST: usize = 2;
-    const REPAIR: usize = 16;
-    const FALLBACK: usize = 14;
-    const MISS_CAP: usize = 32;
-    type Key = (Role, Reachability, u8);
-    type Cand = (WorkerId, Arc<dyn Worker>);
-    type Models = Box<[Box<str>]>;
-    type Slot = (Option<WorkerId>, u16, bool);
-
-    /// `[model, list]` cursors stay separate so list and model scans never alias.
-    #[derive(Default)]
-    struct Bucket(Vec<WorkerId>, FxHashMap<WorkerId, usize>, [AtomicUsize; 2]);
-
-    fn edit(b: &mut Bucket, row: WorkerId, add: bool) -> bool {
-        if add {
-            let rows = &mut b.0;
-            b.1.entry(row).or_insert_with(|| {
-                rows.push(row);
-                rows.len() - 1
-            });
-        } else if let Some(at) = b.1.remove(&row) {
-            b.0.swap_remove(at);
-            if let Some(&moved) = b.0.get(at) {
-                b.1.insert(moved, at);
-            }
-        }
-        b.0.is_empty()
-    }
-
-    #[derive(Default)]
-    pub(super) struct Index {
-        by_model: FxHashMap<String, FxHashMap<Key, Bucket>>,
-        fleet: FxHashMap<(Reachability, u8), Bucket>,
-        by_row: FxHashMap<WorkerId, (Key, Models)>,
-        fallback_cur: AtomicUsize,
-    }
-
-    fn live_models(w: &dyn Worker) -> Models {
-        let mut out: Vec<Box<str>> = Vec::new();
-        w.any_model(&mut |c| {
-            if !out.iter().any(|m| m.as_ref() == c.id.as_str()) {
-                out.push(c.id.as_str().into());
-            }
-            false
-        });
-        if out.is_empty() {
-            out.push(w.model_id().into());
-        }
-        out.into_boxed_slice()
-    }
-
-    impl Index {
-        pub(super) fn remove(&mut self, row: WorkerId) {
-            let Some((k, ms)) = self.by_row.remove(&row) else {
-                return;
-            };
-            let fk = (k.1, k.2);
-            if self.fleet.get_mut(&fk).is_some_and(|b| edit(b, row, false)) {
-                self.fleet.remove(&fk);
-            }
-            for m in &ms {
-                if let Some(by_k) = self.by_model.get_mut(m.as_ref()) {
-                    if by_k.get_mut(&k).is_some_and(|b| edit(b, row, false)) {
-                        by_k.remove(&k);
-                    }
-                    if by_k.is_empty() {
-                        self.by_model.remove(m.as_ref());
-                    }
-                }
-            }
-        }
-
-        pub(super) fn upsert(&mut self, row: WorkerId, prev: Option<&Laid>, laid: &Laid) {
-            if !laid.in_registry || labels::shadow_set(laid.object.as_ref()).is_some() {
-                return self.remove(row);
-            }
-            let r = &laid.remainder;
-            let k = (
-                Role::from(*laid.object.worker_type()),
-                r.reachable_from,
-                r.wire_modes.bits(),
-            );
-            let same = prev.is_some_and(|p| Arc::ptr_eq(&p.object, &laid.object));
-            if same && self.by_row.get(&row).is_some_and(|e| e.0 == k) {
-                return;
-            }
-            let ms = live_models(laid.object.as_ref());
-            if self.by_row.get(&row).is_some_and(|e| e.0 == k && e.1 == ms) {
-                return;
-            }
-            self.remove(row);
-            edit(self.fleet.entry((k.1, k.2)).or_default(), row, true);
-            for m in &ms {
-                let by_k = match self.by_model.get_mut(m.as_ref()) {
-                    Some(b) => b,
-                    None => self.by_model.entry(m.as_ref().to_owned()).or_default(),
-                };
-                edit(by_k.entry(k).or_default(), row, true);
-            }
-            self.by_row.insert(row, (k, ms));
-        }
-    }
-
-    fn probe(
-        held: &Held,
-        (row, gw, role, need): (WorkerId, GatewayId, Role, u8),
-        (m, list): (Option<&str>, Option<LentList<'_>>),
-        mut repair: Option<(u16, &[WorkerId], &mut usize)>,
-        out: &mut Vec<Cand>,
-    ) -> (bool, u16) {
-        let get = |from, w| match m {
-            None => held.peers.fleet.get(&(from, w)),
-            Some(m) => held.peers.by_model.get(m)?.get(&(role, from, w)),
-        };
-        let froms = [Reachability::Any, Reachability::Gateway(gw)];
-        let (slot, mut more, mut adv, mut n_w) = (usize::from(list.is_some()), false, 0u16, 0usize);
-        if repair.is_some() {
-            for f in froms {
-                for w in (need..WIRE_SETS).filter(|&w| (w & need) == need) {
-                    n_w += usize::from(get(f, w).is_some_and(|b| b.0.len() > FAST));
-                }
-            }
-        }
-        let per = (REPAIR / n_w.max(1)).max(1);
-        for (fi, from) in froms.into_iter().enumerate() {
-            for w in (need..WIRE_SETS).filter(|&w| (w & need) == need) {
-                let Some(b) = get(from, w) else { continue };
-                let (len, cur, bit) = (b.0.len(), &b.2[slot], (fi * 8 + usize::from(w)) as u16);
-                let wide = len > FAST;
-                more |= wide;
-                let (start, n) = match &repair {
-                    None => (usize::from(wide) * (cur.load(Relaxed) % len), FAST.min(len)),
-                    Some(_) if !wide => continue,
-                    Some((mask, _, _)) => {
-                        let c = cur.load(Relaxed) % len;
-                        let s = (c + usize::from(mask & (1 << bit) == 0) * FAST) % len;
-                        (s, per.min(len - FAST))
-                    }
-                };
-                let (before, mut repaired, mut stepped) = (out.len(), None, 0usize);
-                for i in 0..n {
-                    if repair.as_ref().is_some_and(|(_, _, ms)| **ms == 0) {
-                        break;
-                    }
-                    stepped += 1;
-                    let (at, id) = ((start + i) % len, b.0[(start + i) % len]);
-                    if id == row || repair.as_ref().is_some_and(|(_, rej, _)| rej.contains(&id)) {
-                        continue;
-                    }
-                    #[cfg(test)]
-                    PEER_PROBES.set(PEER_PROBES.get() + 1);
-                    let hit = held.objects.get(&id).filter(|(_, l)| {
-                        l.object.is_healthy()
-                            && list
-                                .is_none_or(|ls| ls.cell.place_of(ls.workers, &l.object).is_some())
-                    });
-                    if let Some((_, l)) = hit {
-                        out.push((id, Arc::clone(&l.object)));
-                        repaired = Some(at);
-                    } else if let Some((_, _, ms)) = &mut repair {
-                        **ms = ms.saturating_sub(1);
-                    }
-                }
-                if wide && stepped > 0 && (repair.is_some() || out.len() == before) {
-                    cur.store(repaired.unwrap_or((start + stepped) % len), Relaxed);
-                    adv |= u16::from(repair.is_none()) << bit;
-                }
-            }
-        }
-        (more, adv)
-    }
-
-    impl<G: Generation> Objects<G> {
-        /// Returns standing unvetoed peers covering `list` and, for a live multi-model worker,
-        /// each of its registered live models of the same role. Drops `self.held` before calling
-        /// `vetoed` or querying the registry, scanning bounded advancing windows in O(1).
-        pub(crate) fn standing_peers(
-            &self,
-            (row, worker, list, model): (WorkerId, &dyn Worker, LentList<'_>, &str),
-            gw: GatewayId,
-            vetoed: impl Fn(WorkerId) -> bool,
-        ) -> Option<Vec<WorkerId>> {
-            if list.workers.len() <= 1 {
-                return None;
-            }
-            let this = std::ptr::from_ref(worker);
-            let canon = (model != UNKNOWN_MODEL_ID)
-                .then(|| worker.canonical_model_id(model))
-                .flatten();
-            let list_m = (model != UNKNOWN_MODEL_ID).then(|| canon.as_deref().unwrap_or(model));
-            let (mut rej, mut st) = (Vec::new(), Vec::<Slot>::new());
-            for repair in [false, true] {
-                let mut groups: Vec<Vec<Cand>> = Vec::new();
-                {
-                    let held = self.held.read();
-                    let refused = Reach::of(&held.objects.get(&row)?.1.remainder);
-                    let (role, need) = (Role::from(*worker.worker_type()), refused.wires.bits());
-                    let ms = held.peers.by_row.get(&row).map_or(&[][..], |e| &e.1);
-                    let count = 1 + usize::from(ms.len() > 1) * ms.len();
-                    st.resize(count, (None, 0, false));
-                    groups.resize_with(count, Vec::new);
-                    let mut caps = [REPAIR, MISS_CAP];
-                    for (k, slot) in st.iter_mut().enumerate() {
-                        if slot.0.is_some() {
-                            continue;
-                        }
-                        let tgt = if k == 0 {
-                            (list_m, Some(list))
-                        } else {
-                            (Some(ms[k - 1].as_ref()), None)
-                        };
-                        let rep =
-                            repair.then_some((slot.1, &rej[..], &mut caps[usize::from(k > 0)]));
-                        let (wide, mask) =
-                            probe(&held, (row, gw, role, need), tgt, rep, &mut groups[k]);
-                        if !repair {
-                            (slot.1, slot.2) = (mask, wide);
-                        } else if k == 0 {
-                            let (len, out) = (list.workers.len(), &mut groups[0]);
-                            let start = if len > FALLBACK {
-                                held.peers.fallback_cur.fetch_add(FALLBACK, Relaxed) % len
-                            } else {
-                                0
-                            };
-                            for i in 0..FALLBACK.min(len) {
-                                let o = &list.workers[(start + i) % len];
-                                if std::ptr::addr_eq(Arc::as_ptr(o), this) {
-                                    continue;
-                                }
-                                #[cfg(test)]
-                                PEER_PROBES.set(PEER_PROBES.get() + 1);
-                                let hit = o
-                                    .is_healthy()
-                                    .then(|| held.by_object.get(&place_of(o)))
-                                    .flatten()
-                                    .and_then(|&id| {
-                                        let fresh = id != row
-                                            && !rej.contains(&id)
-                                            && out.iter().all(|c| c.0 != id);
-                                        let (_, l) =
-                                            fresh.then(|| held.objects.get(&id)).flatten()?;
-                                        Reach::of(&l.remainder)
-                                            .stands_in_for(refused, gw)
-                                            .then(|| (id, Arc::clone(&l.object)))
-                                    });
-                                out.extend(hit);
-                            }
-                        }
-                        if groups[k].is_empty() && (repair || (k > 0 && !wide)) {
-                            return None;
-                        }
-                    }
-                }
-                for (k, (slot, cands)) in st.iter_mut().zip(&groups).enumerate() {
-                    if slot.0.is_some() {
-                        continue;
-                    }
-                    slot.0 = cands.iter().find_map(|(id, o)| {
-                        if (k == 0 || self.registry.is_current_handle(o)) && !vetoed(*id) {
-                            return Some(*id);
-                        }
-                        if !rej.contains(id) {
-                            rej.push(*id);
-                        }
-                        None
-                    });
-                    if slot.0.is_none() && (repair || (k > 0 && !slot.2)) {
-                        return None;
-                    }
-                }
-                if let Some(beside) = st.iter().map(|s| s.0).collect::<Option<Vec<_>>>() {
-                    return Some(beside);
-                }
-            }
-            None
-        }
-    }
 }
 
 impl Held {
@@ -644,8 +351,6 @@ impl Held {
         let Some((id, laid)) = laid else {
             let (id, stood) = self.objects.remove(&row)?;
             self.by_object.remove(&place_of(&stood.object));
-            #[cfg(feature = "follower")]
-            self.peers.remove(row);
             #[cfg(feature = "in-process")]
             self.retain_outgoing(&stood);
             #[cfg(feature = "discovery")]
@@ -677,9 +382,6 @@ impl Held {
         }
         let other = self.by_object.insert(place_of(&laid.object), row);
         debug_assert!(other.is_none(), "one object stands for one row");
-        #[cfg(feature = "follower")]
-        self.peers
-            .upsert(row, stood.as_ref().map(|(_, o)| o), &laid);
         self.rows.insert(id, laid)
     }
 }
@@ -1390,6 +1092,42 @@ impl<G: Generation> Objects<G> {
         self.list_revision.load(Acquire)
     }
 
+    #[cfg(feature = "follower")]
+    /// Returns standing unvetoed peers covering `list` and each live registered model of the same
+    /// role, reading membership from the registry and scoping list cursors to `list`.
+    pub(crate) fn standing_peers(
+        &self,
+        (row, worker, list, model): (WorkerId, &dyn Worker, LentList<'_>, &str),
+        gw: GatewayId,
+        vetoed: impl Fn(WorkerId) -> bool,
+    ) -> Option<Vec<WorkerId>> {
+        let (refused, cur) = {
+            let h = self.held.read();
+            let l = &h.objects.get(&row)?.1;
+            (Reach::of(&l.remainder), Arc::clone(&l.object))
+        };
+        let skip = [std::ptr::from_ref(worker).addr(), place_of(&cur)];
+        let ok = |w: &Arc<dyn Worker>, on_list: bool| {
+            #[cfg(test)]
+            PEER_PROBES.set(PEER_PROBES.get() + 1);
+            w.is_healthy() && (!on_list || list.cell.place_of(list.workers, w).is_some())
+        };
+        let res = |ws: &[Arc<dyn Worker>]| {
+            let h = self.held.read();
+            ws.iter()
+                .map(|w| {
+                    let &id = h.by_object.get(&place_of(w)).filter(|&&i| i != row)?;
+                    let r = Reach::of(&h.objects.get(&id)?.1.remainder);
+                    r.stands_in_for(refused, gw).then_some(id)
+                })
+                .collect()
+        };
+        let q = (&cur, &**list.workers, model, gw.0, refused.wires.bits());
+        let cs = list.cell.places(list.workers).peer_cursors();
+        self.registry
+            .standing_peers(q, (&skip, cs), ok, res, vetoed)
+    }
+
     #[cfg(all(test, feature = "in-process"))]
     pub(crate) fn reach_standing(&self, object: &Arc<dyn Worker>) -> Option<(WorkerId, Reach)> {
         let held = self.held.read();
@@ -1867,8 +1605,6 @@ impl<G: Generation> Objects<G> {
                 previous,
                 #[cfg(all(feature = "in-process", feature = "follower"))]
                 outgoing,
-                #[cfg(feature = "follower")]
-                in_registry: true,
                 #[cfg(feature = "in-process")]
                 stated,
             };
@@ -1949,8 +1685,6 @@ impl<G: Generation> Objects<G> {
             previous: None,
             #[cfg(all(feature = "in-process", feature = "follower"))]
             outgoing: None,
-            #[cfg(feature = "follower")]
-            in_registry: false,
             #[cfg(feature = "in-process")]
             stated,
         };

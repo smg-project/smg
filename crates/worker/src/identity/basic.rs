@@ -187,6 +187,11 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     /// The worker's connection mode: HTTP, gRPC or ZMQ.
     fn connection_mode(&self) -> &ConnectionMode;
 
+    /// Opaque `(gateway_scope, wire_mask)` peer bucket key.
+    fn peer_scope(&self) -> (Option<u64>, u8) {
+        (None, 1 << (*self.connection_mode() as u8))
+    }
+
     /// Get the worker's lifecycle status.
     fn status(&self) -> WorkerStatus;
 
@@ -1183,6 +1188,7 @@ pub struct BasicWorker {
     pub completion_sink: Arc<std::sync::RwLock<Option<Arc<dyn RequestCompletionSink>>>>,
     pub metric_handles: Arc<WorkerHandles>,
     pub(crate) load_key: LoadKey,
+    pub(crate) peer_scope: Option<(Option<u64>, u8)>,
     /// Card fields set by hand at registration; carried by `BasicWorkerBuilder::carrying`
     /// and replaced on registration.
     #[cfg(feature = "workflow")]
@@ -1201,6 +1207,7 @@ impl Clone for BasicWorker {
             completion_sink: Arc::clone(&self.completion_sink),
             metric_handles: Arc::clone(&self.metric_handles),
             load_key: self.load_key.clone(),
+            peer_scope: self.peer_scope,
             runtime: ArcSwap::from(self.runtime.load_full()),
             engine_activity: ArcSwap::from(self.engine_activity.load_full()),
             circuit_breaker: ArcSwap::from(self.circuit_breaker.load_full()),
@@ -1924,6 +1931,11 @@ impl Worker for BasicWorker {
 
     fn connection_mode(&self) -> &ConnectionMode {
         &self.metadata.spec.connection_mode
+    }
+
+    fn peer_scope(&self) -> (Option<u64>, u8) {
+        self.peer_scope
+            .unwrap_or((None, 1 << (self.metadata.spec.connection_mode as u8)))
     }
 
     fn status(&self) -> WorkerStatus {
