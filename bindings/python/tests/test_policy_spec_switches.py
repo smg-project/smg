@@ -307,6 +307,32 @@ def test_a_setting_no_document_says_is_one_error_row_and_a_failing_exit():
     assert "Traceback" not in answer.stderr
 
 
+def test_the_print_under_a_controller_describes_the_warning_without_off():
+    answer = launcher(
+        "--grand-central-address",
+        "ctrl:30100",
+        "--enable-igw",
+        "--pd-disaggregation",
+        "--policy",
+        "consistent_hashing",
+        "--prefill-policy",
+        "round_robin",
+        "--decode-policy",
+        "round_robin",
+        "--routing-key-override",
+        "--routing-key-headers",
+        "x-other",
+        "--print-policy-spec",
+    )
+    assert answer.returncode == 1, answer.stderr
+    assert yaml.safe_load(answer.stdout)["apiVersion"] == "smg.policy/v1"
+    assert "a start under a controller warns once" in answer.stderr, answer.stderr
+    assert "501 no_policy_plan_for_model" in answer.stderr, answer.stderr
+    assert "until the controller's first spec arrives" in answer.stderr, answer.stderr
+    assert "--grand-central off" not in answer.stderr, answer.stderr
+    assert "refuses these flags" not in answer.stderr, answer.stderr
+
+
 @pytest.mark.parametrize("source", ["flag", "environment"])
 def test_the_print_reads_no_secret(source):
     # A start refuses this line at the key file it cannot read.

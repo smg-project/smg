@@ -57,7 +57,7 @@ A scheduler file of several thousand tenants prints more than that, so such a ga
 `--print-policy-spec` also exits 1 when flags leave a served request family (`single`, `pd-pair` or `epd`) without a plan, while still printing the spec.
 It names the omitted families and the refusal that left them out.
 A start with the same flags under `--grand-central on` refuses to start; pass `--grand-central off` for the built-in policies.
-A gateway under a controller starts with such flags, warns once, and answers each such request 501.
+A gateway under a controller starts with such flags and warns once: until the controller's first spec arrives, it answers each such request 501.
 
 ## The four flags
 

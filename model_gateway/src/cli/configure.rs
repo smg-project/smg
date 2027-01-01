@@ -37,6 +37,7 @@ use crate::{
     mesh::discovery::MeshDiscoveryConfig,
     observability::metrics::PrometheusConfig,
     policies::cost::DEFAULT_POLICY as DEFAULT_SELECTION_POLICY,
+    routers::common::placement::NO_PLAN_BOUND_CODE,
     secrets::SecretFiles,
     server::{
         posture::{SecretSource, SecretSources},
@@ -1058,6 +1059,7 @@ impl CliArgs {
             .connection_mode(connection_mode)
             .startup_worker_runtime_type(startup_worker_runtime_type)
             .policy(self.routing_policy())
+            .maybe_grand_central_address(self.routing.grand_central_address.as_ref())
             .grand_central_answer_wait_ms(self.routing.grand_central_answer_wait_ms)
             .cache_boundaries(self.routing.cache_boundaries.clone())
             .maybe_discovery(self.discovery_config()?)
@@ -1308,7 +1310,6 @@ impl CliArgs {
             .maybe_tool_call_parser(self.model.tool_call_parser.as_ref())
             .maybe_mcp_config_path(self.model.mcp_config_path.as_ref())
             .grand_central(self.routing.grand_central == "on")
-            .maybe_grand_central_address(self.routing.grand_central_address.as_ref())
             .maybe_grand_central_ca_cert_path(self.routing.grand_central_ca_cert_path.as_ref())
             .maybe_grand_central_client_cert_path(
                 self.routing.grand_central_client_cert_path.as_ref(),
@@ -1571,10 +1572,16 @@ impl PolicySpecPrint {
             }
             Ok(left) => {
                 let records: Vec<String> = left.iter().map(ToString::to_string).collect();
-                let refusal = config.with_classic_way_back(format!(
-                    "the policy spec these flags mean binds no plan for the requests that need these plans: {}; a start under `--grand-central on` refuses these flags",
-                    records.join("; ")
-                ));
+                let joined = records.join("; ");
+                let refusal = if config.grand_central_address.is_some() {
+                    format!(
+                        "the policy spec these flags mean binds no plan for the requests that need these plans: {joined}; a start under a controller warns once and answers each such request 501 {NO_PLAN_BOUND_CODE} until the controller's first spec arrives"
+                    )
+                } else {
+                    config.with_classic_way_back(format!(
+                        "the policy spec these flags mean binds no plan for the requests that need these plans: {joined}; a start under `--grand-central on` refuses these flags"
+                    ))
+                };
                 PolicySpecPrint::DocumentRefused {
                     document: yaml,
                     refusal,
