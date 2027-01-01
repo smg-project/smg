@@ -453,6 +453,7 @@ fn expected_meta_events(meta: &GenerateMetaInfo) -> Result<Vec<SerEvent>, EventE
     } else {
         events.push(SerEvent::SkipField("input_token_logprobs"));
     }
+    events.push(SerEvent::SkipField("input_token_ids_logprobs"));
     if let Some(ref lp) = meta.output_token_logprobs {
         events.push(SerEvent::Field("output_token_logprobs"));
         events.push(SerEvent::Some);
@@ -859,6 +860,7 @@ fn generate_response_direct_serialize_matches_field_order_skip_none_and_serde_ev
                     weight_version: "default".to_string(),
                     input_token_logprobs: (mmask & 1 != 0)
                         .then(|| vec![vec![None, Some(-0.5)], vec![]]),
+                    input_token_ids_logprobs: None,
                     output_token_logprobs: (mmask & 2 != 0)
                         .then(|| vec![vec![Some(-0.125), Some(0.0)]]),
                     completion_tokens: 2,
@@ -982,6 +984,7 @@ fn generate_response_direct_serialize_matches_field_order_skip_none_and_serde_ev
             ][..],
             &[
                 "input_token_logprobs",
+                "input_token_ids_logprobs",
                 "output_token_logprobs",
                 "reasoning_tokens",
                 "matched_stop",
@@ -1013,6 +1016,7 @@ fn generate_response_round_trip_option_and_variant_tagged_serde_format() {
             prompt_tokens: 128,
             weight_version: "v2".to_string(),
             input_token_logprobs: Some(vec![vec![None, Some(-0.25)]]),
+            input_token_ids_logprobs: Some(vec![None]),
             output_token_logprobs: Some(vec![vec![Some(-0.1), None]]),
             completion_tokens: 16,
             cached_tokens: 64,

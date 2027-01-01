@@ -108,6 +108,7 @@ impl Serialize for TokenSpeedEncodeRequest {
 /// trailing fields from their defaults: a text request ends at `stream` (11 elements including
 /// the tag), a multimodal or disaggregated one at `multimodal_inputs` (23), one with a cache
 /// session at `cache_session_id` (26) and one with a peer holder at `peer_expected_tokens` (30).
+/// Per-position token id lists extend the request to 32 elements.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TokenizedGenerateReqInput {
     pub rid: String,
@@ -117,14 +118,15 @@ pub struct TokenizedGenerateReqInput {
     pub sampling_params: SamplingParams,
     /// Whether to return the sampled token's logprob for this request.
     pub return_logprob: bool,
-    /// Prompt-logprob start offset. Neutral `-1`: prompt logprobs are not
-    /// supported on this wire.
+    /// Start offset for prompt logprobs, or `-1` to omit them.
     pub logprob_start_len: i32,
     /// Output top-k logprob count. Neutral `0`: only the sampled token's
     /// logprob is materialized.
     pub top_logprobs_num: u32,
     /// Token ids to report logprobs for. Neutral `None`: not supported.
     pub token_ids_logprob: Option<Vec<u32>>,
+    /// Per-position token id lists for prompt logprobs (wire index 31).
+    pub token_ids_logprob_rows: Option<Vec<Vec<u32>>>,
     /// Whether to stream outputs incrementally.
     pub stream: bool,
     /// Original tokenizer-valid prompt ids, pre pad-substitution (wire index
@@ -161,6 +163,7 @@ impl Default for TokenizedGenerateReqInput {
             logprob_start_len: -1,
             top_logprobs_num: 0,
             token_ids_logprob: None,
+            token_ids_logprob_rows: None,
             stream: false,
             input_ids_unpadded: None,
             multimodal_inputs: None,
@@ -190,8 +193,7 @@ impl Serialize for TokenizedGenerateReqInput {
     }
 }
 
-// Only tagged submissions extend the positional request. Keep the wire-only ID
-// out of the public request type used by regular clients.
+// Keep the wire-only ID out of the public request type used by regular clients.
 #[derive(Debug)]
 struct TaggedRequest<'a> {
     request: &'a TokenizedGenerateReqInput,
@@ -260,6 +262,11 @@ positional_fields!(PEER_FIELDS, write_peer(req: &TokenizedGenerateReqInput) {
     peer_expected_tokens: req.peer_expected_tokens,
 });
 
+positional_fields!(ROW_FIELDS, write_rows(req: &TokenizedGenerateReqInput) {
+    return_full_vocab_topk: false,
+    token_ids_logprob_rows: req.token_ids_logprob_rows,
+});
+
 /// Later fields are optional, but the full prefix we send must agree with the worker.
 pub(super) fn supports_cache_session_id(declared: &[String]) -> bool {
     declares(declared, &[TEXT_FIELDS, EXTENDED_FIELDS, SESSION_FIELDS])
@@ -269,6 +276,19 @@ pub(super) fn supports_peer_holder(declared: &[String]) -> bool {
     declares(
         declared,
         &[TEXT_FIELDS, EXTENDED_FIELDS, SESSION_FIELDS, PEER_FIELDS],
+    )
+}
+
+pub(super) fn supports_token_ids_logprob_rows(declared: &[String]) -> bool {
+    declares(
+        declared,
+        &[
+            TEXT_FIELDS,
+            EXTENDED_FIELDS,
+            SESSION_FIELDS,
+            PEER_FIELDS,
+            ROW_FIELDS,
+        ],
     )
 }
 
@@ -302,7 +322,8 @@ impl TokenizedGenerateReqInput {
         serializer: S,
         session_id: Option<&str>,
     ) -> Result<S::Ok, S::Error> {
-        let hinted = self.peer_holder.is_some();
+        let rows = self.token_ids_logprob_rows.is_some();
+        let hinted = rows || self.peer_holder.is_some();
         let tagged = hinted || session_id.is_some();
         let extended = tagged
             || self.multimodal_inputs.is_some()
@@ -320,6 +341,9 @@ impl TokenizedGenerateReqInput {
         if hinted {
             length += PEER_FIELDS.len();
         }
+        if rows {
+            length += ROW_FIELDS.len();
+        }
         let mut tuple = serializer.serialize_tuple(length)?;
         tuple.serialize_element(TOKENIZED_GENERATE_REQ_INPUT_TAG)?;
         write_text(&mut tuple, self)?;
@@ -331,6 +355,9 @@ impl TokenizedGenerateReqInput {
         }
         if hinted {
             write_peer(&mut tuple, self)?;
+        }
+        if rows {
+            write_rows(&mut tuple, self)?;
         }
         tuple.end()
     }
@@ -359,10 +386,10 @@ impl<'de> Deserialize<'de> for TokenizedGenerateReqInput {
                     logprob_start_len: next_field(&mut seq, "logprob_start_len")?,
                     top_logprobs_num: next_field(&mut seq, "top_logprobs_num")?,
                     token_ids_logprob: next_field(&mut seq, "token_ids_logprob")?,
+                    token_ids_logprob_rows: None,
                     stream: next_field(&mut seq, "stream")?,
-                    // Send-only fields: the decoder models the text prefix,
-                    // reads the rendezvous slots when the array reaches them,
-                    // and drains the rest.
+                    // Only the rendezvous and prompt logprobs are read back
+                    // beyond the text prefix.
                     input_ids_unpadded: None,
                     multimodal_inputs: None,
                     bootstrap_host: None,
@@ -382,6 +409,12 @@ impl<'de> Deserialize<'de> for TokenizedGenerateReqInput {
                     request.bootstrap_host = seq.next_element::<Option<String>>()?.flatten();
                     request.bootstrap_port = seq.next_element::<Option<i32>>()?.flatten();
                     request.bootstrap_room = seq.next_element::<Option<i64>>()?.flatten();
+                    for _ in 19..31 {
+                        if seq.next_element::<IgnoredAny>()?.is_none() {
+                            return Ok(request);
+                        }
+                    }
+                    request.token_ids_logprob_rows = seq.next_element()?.flatten();
                 }
                 drain_trailing(&mut seq)?;
                 Ok(request)
@@ -495,6 +528,44 @@ mod tests {
         let from_vector: TokenizedGenerateReqInput =
             decode_msgpack(&hex(PYTHON_REQUEST_VECTOR)).unwrap();
         assert_eq!(roundtripped, from_vector);
+    }
+
+    #[test]
+    fn prompt_logprobs_extend_the_request_through_the_per_position_token_id_lists() {
+        let mut request = vector_request();
+        request.input_ids = vec![10, 11, 12, 13];
+        request.logprob_start_len = 0;
+        request.stream = false;
+        request.sampling_params.max_new_tokens = Some(0);
+        request.token_ids_logprob_rows = Some(vec![vec![11, 5], vec![], vec![13]]);
+        for session in [None, Some("owner")] {
+            let payload = match session {
+                Some(id) => request.encode_for_session(id).unwrap().0,
+                None => encode_msgpack(&request).unwrap(),
+            };
+            let fields: Vec<serde_json::Value> = decode_msgpack(&payload).unwrap();
+            assert_eq!(fields.len(), 32);
+            assert_eq!(
+                fields[6..10],
+                [true.into(), 0.into(), 0.into(), serde_json::Value::Null]
+            );
+            let tail = serde_json::json!([
+                null,
+                null,
+                session,
+                null,
+                [],
+                null,
+                null,
+                false,
+                [[11, 5], [], [13]]
+            ]);
+            assert_eq!(&fields[23..], tail.as_array().unwrap());
+            assert_eq!(
+                decode_msgpack::<TokenizedGenerateReqInput>(&payload).unwrap(),
+                request
+            );
+        }
     }
 
     /// A multimodal request must reach wire index 22 (`multimodal_inputs`),
@@ -666,6 +737,14 @@ mod tests {
         let (tagged, _) = request.encode_for_session("session").unwrap();
         assert_eq!(sent(&tagged)[25], Value::from("session"));
 
+        request.token_ids_logprob_rows = Some(vec![vec![5]]);
+        let fields: Vec<serde_json::Value> =
+            decode_msgpack(&request.encode_for_session("session").unwrap().0).unwrap();
+        assert_eq!(
+            serde_json::json!(&fields[25..]),
+            serde_json::json!(["session", null, [], "10.0.0.2:7100/1", 4096, false, [[5]]])
+        );
+        request.token_ids_logprob_rows = None;
         request.peer_holder = None;
         let plain = encode_msgpack(&request).unwrap();
         assert_eq!(plain, encode_msgpack(&vector_request()).unwrap());

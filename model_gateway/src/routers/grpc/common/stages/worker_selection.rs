@@ -838,6 +838,38 @@ fn state_caller(
 }
 
 impl WorkerSelectionStage {
+    const ROW_WIRE: WireConstraint = WireConstraint {
+        runtime: RuntimeType::TokenSpeed,
+        connection: ConnectionMode::Zmq,
+        requires_media_refs: false,
+        pipeline: PipelinePin::Any,
+        hints: false,
+        detail: false,
+    };
+
+    /// Whether a request pinned to `ROW_WIRE` missed because the regular pool in scope has workers
+    /// but none on that wire. Health and load do not count. Scans the pool, so only a failed
+    /// selection may ask.
+    fn lacks_row_worker(
+        &self,
+        pin: Option<WireConstraint>,
+        miss: &placement::SingleMiss,
+        model_id: &str,
+        scope: Option<&InferencePoolScope>,
+    ) -> bool {
+        if pin != Some(Self::ROW_WIRE) || miss.shed_after_controller_wait().is_some() {
+            return false;
+        }
+        let snapshot = self.canonical_snapshot(model_id);
+        let member = |wire| {
+            placement::Candidates::of(&snapshot, RoutingPool::GrpcPipelineRegular, wire)
+                .as_slice()
+                .iter()
+                .any(|worker| scope.is_none_or(|pool| pool.accepts(worker.as_ref())))
+        };
+        member(None) && !member(Some(Self::ROW_WIRE))
+    }
+
     async fn select(&self, ctx: &mut RequestContext) -> Result<(), Response> {
         if let Some(scope) = scope_of_meta(ctx.input.tenant_request_meta.as_ref()) {
             if self.mode != WorkerSelectionMode::Regular {
@@ -860,7 +892,7 @@ impl WorkerSelectionStage {
             "WorkerSelectionStage::execute",
         )?;
         let compiled_reading = ctx.state.reading.as_ref().is_some_and(|reading| reading.1);
-        let inputs = SelectionInputs::gather(
+        let mut inputs = SelectionInputs::gather(
             self,
             &ctx.input,
             prep,
@@ -873,6 +905,13 @@ impl WorkerSelectionStage {
             },
             compiled_reading,
         );
+        if matches!(&ctx.input.request_type, RequestType::Generate(req) if req.token_ids_logprob_rows.is_some())
+        {
+            if self.mode != WorkerSelectionMode::Regular || inputs.wire.is_some() {
+                return Err(crate::routers::prompt_rows_not_supported());
+            }
+            inputs.wire = Some(Self::ROW_WIRE);
+        }
         ctx.state.sticky_key = self
             .policy_registry
             .sticky_key(inputs.headers, inputs.rid_key.as_deref())
@@ -1035,6 +1074,9 @@ impl WorkerSelectionStage {
                                     inputs.model_id
                                 )));
                             }
+                        }
+                        if self.lacks_row_worker(inputs.wire, &miss, inputs.model_id, scope) {
+                            return Err(crate::routers::prompt_rows_not_supported());
                         }
                         return Err(self.context_selection_failure(
                             inputs.model_id,
@@ -1378,6 +1420,9 @@ impl WorkerSelectionStage {
                                     "No eligible workers in InferencePool {pool} for model '{model_id}'"
                                 )));
                             }
+                        }
+                        if self.lacks_row_worker(ctx.routing.runtime_pin, &miss, model_id, scope) {
+                            return Err(crate::routers::prompt_rows_not_supported());
                         }
                         return Err(self.context_selection_failure(
                             model_id,
@@ -10781,6 +10826,107 @@ mod tests {
             pd_prefill_guard: None,
             response: Default::default(),
         }
+    }
+
+    pub(super) fn prompt_rows(registry: &Arc<WorkerRegistry>) -> RequestContext {
+        prepared_ctx_of(
+            Arc::clone(registry),
+            None,
+            serde_json::json!({
+                "input_ids": [1, 2, 3], "return_logprob": true, "logprob_start_len": 0,
+                "sampling_params": {"max_new_tokens": 0}, "token_ids_logprob_rows": [[2], []]
+            }),
+        )
+    }
+
+    fn row_worker(url: &str, connection: ConnectionMode) -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .model(ModelCard::new("test-model"))
+                .worker_type(WorkerType::Regular)
+                .connection_mode(connection)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .health_config(no_health_check())
+                .build(),
+        )
+    }
+
+    #[tokio::test]
+    async fn prompt_rows_stay_on_direct_workers_across_attempts() {
+        let registry = Arc::new(WorkerRegistry::new());
+        registry
+            .register(worker("grpc://127.0.0.1:9310", WorkerType::Regular))
+            .unwrap();
+        registry
+            .register(row_worker("grpc://127.0.0.1:9311", ConnectionMode::Grpc))
+            .unwrap();
+        for url in ["ipc:///rows-a", "ipc:///rows-b"] {
+            registry
+                .register(row_worker(url, ConnectionMode::Zmq))
+                .unwrap();
+        }
+        let stage = regular_stage(Arc::clone(&registry));
+        let mut ctx = prompt_rows(&registry);
+        stage.execute(&mut ctx).await.unwrap();
+        let mut dispatch = Box::new(ctx).into_dispatch().unwrap();
+        assert_eq!(dispatch.routing.runtime_pin, Some(dispatch.wire));
+        let first = dispatch.workers.as_ref().unwrap().single().unwrap();
+        assert_eq!(first.metadata().spec.runtime_type, RuntimeType::TokenSpeed);
+        assert_eq!(*first.connection_mode(), ConnectionMode::Zmq);
+        dispatch.tried.push(first.base_url().to_string());
+        stage
+            .reselect(&mut dispatch, &retained_plan(&[1, 2, 3]))
+            .await
+            .unwrap();
+        let retry = dispatch.workers.as_ref().unwrap().single().unwrap();
+        assert_eq!(retry.metadata().spec.runtime_type, RuntimeType::TokenSpeed);
+        assert_eq!(*retry.connection_mode(), ConnectionMode::Zmq);
+        assert_ne!(retry.base_url(), dispatch.tried[0]);
+
+        for url in ["ipc:///rows-a", "ipc:///rows-b"] {
+            registry.remove_by_url(url).unwrap();
+        }
+        let refusal = stage
+            .reselect(&mut dispatch, &retained_plan(&[1, 2, 3]))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error::extract_error_code_from_response(&refusal),
+            "token_ids_logprob_rows_not_supported"
+        );
+    }
+
+    #[tokio::test]
+    async fn prompt_rows_distinguish_a_missing_direct_worker_from_an_unhealthy_one() {
+        let registry = Arc::new(WorkerRegistry::new());
+        let stage = regular_stage(Arc::clone(&registry));
+        let unknown = stage
+            .execute(&mut prompt_rows(&registry))
+            .await
+            .unwrap_err();
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+
+        registry
+            .register(row_worker("grpc://127.0.0.1:9312", ConnectionMode::Grpc))
+            .unwrap();
+        let refusal = stage
+            .execute(&mut prompt_rows(&registry))
+            .await
+            .unwrap_err();
+        assert_eq!(refusal.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            error::extract_error_code_from_response(&refusal),
+            "token_ids_logprob_rows_not_supported"
+        );
+
+        let down = row_worker("ipc:///rows-down", ConnectionMode::Zmq);
+        registry.register(Arc::clone(&down)).unwrap();
+        down.set_status(openai_protocol::worker::WorkerStatus::NotReady);
+        let refusal = stage
+            .execute(&mut prompt_rows(&registry))
+            .await
+            .unwrap_err();
+        assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]

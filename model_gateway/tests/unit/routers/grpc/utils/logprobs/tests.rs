@@ -43,6 +43,119 @@ fn records() -> Vec<trtllm::TokenLogprob> {
 }
 
 #[test]
+fn prompt_logprobs_require_one_complete_aligned_and_finite_reply() {
+    let spec = GenerateResponseSpec {
+        return_logprob: true,
+        return_prompt_token_ids: false,
+        token_ids_logprob_rows: Some(Arc::from([vec![11, 5, 11], vec![]])),
+        logprob_start_len: 0,
+        input_ids: Some(Arc::from([10, 11, 12])),
+        expected_choices: 1,
+    };
+    let valid = vllm::GenerateComplete {
+        finish_reason: "length".into(),
+        prompt_tokens: 3,
+        input_logprobs: Some(vllm::InputLogProbs {
+            token_logprobs: [None, Some(-0.0), Some(-1.0)]
+                .map(|value| vllm::InputTokenLogProb { value })
+                .to_vec(),
+            token_ids: vec![10, 11, 12],
+            token_ids_logprobs: vec![
+                Default::default(),
+                vllm::TopLogProbs {
+                    values: vec![-0.0, -7.5, -0.0],
+                    token_ids: vec![],
+                },
+                Default::default(),
+            ],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let complete = |reply| ProtoGenerateComplete::Vllm(Box::new(reply));
+    let convert = |replies: &[_]| convert_generate_input_token_ids_logprobs(replies, &spec);
+    let good = complete(valid.clone());
+    assert!(convert(std::slice::from_ref(&good)).is_ok());
+    assert_eq!(
+        convert(&[good.clone(), good]).unwrap_err(),
+        "expected one completion"
+    );
+    let invalid = |change: fn(&mut _), reason: &str| {
+        let mut reply = valid.clone();
+        change(&mut reply);
+        assert_eq!(convert(&[complete(reply)]).unwrap_err(), reason);
+    };
+    invalid(
+        |reply| reply.index = 1,
+        "unexpected completion index or finish reason",
+    );
+    invalid(
+        |reply| reply.finish_reason = "abort".into(),
+        "unexpected completion index or finish reason",
+    );
+    invalid(
+        |reply| reply.prompt_tokens = 2,
+        "prompt token count mismatch",
+    );
+    invalid(
+        |reply| reply.cached_tokens = 4,
+        "cached token count exceeds prompt length",
+    );
+    invalid(|reply| reply.output_ids.push(1), "unexpected output tokens");
+    invalid(
+        |reply| reply.completion_tokens = 1,
+        "unexpected output tokens",
+    );
+    invalid(
+        |reply| reply.input_logprobs = None,
+        "missing or incompatible prompt logprobs",
+    );
+    let invalid_prompt = |change: fn(&mut _), reason: &str| {
+        let mut reply = valid.clone();
+        change(reply.input_logprobs.as_mut().unwrap());
+        assert_eq!(convert(&[complete(reply)]).unwrap_err(), reason);
+    };
+    invalid_prompt(|p| p.token_ids.push(13), "prompt token ids mismatch");
+    invalid_prompt(|p| p.token_ids[1] = 2, "prompt token ids mismatch");
+    invalid_prompt(
+        |p| p.token_logprobs.push(Default::default()),
+        "prompt logprob count mismatch",
+    );
+    invalid_prompt(
+        |p| p.token_ids_logprobs.push(Default::default()),
+        "prompt row count mismatch",
+    );
+    invalid_prompt(
+        |p| p.token_logprobs[0].value = Some(0.0),
+        "unexpected score at the first position",
+    );
+    invalid_prompt(
+        |p| p.token_ids_logprobs[0].values.push(1.0),
+        "unexpected score at the first position",
+    );
+    invalid_prompt(
+        |p| p.token_logprobs[2].value = None,
+        "missing prompt logprob",
+    );
+    invalid_prompt(
+        |p| p.token_logprobs[2].value = Some(f32::NAN),
+        "non-finite prompt logprob",
+    );
+    invalid_prompt(
+        |p| p.token_ids_logprobs[2].values.push(-1.0),
+        "prompt row width mismatch",
+    );
+    invalid_prompt(
+        |p| p.token_ids_logprobs[1].values[1] = f32::NEG_INFINITY,
+        "non-finite selected logprob",
+    );
+    invalid_prompt(
+        |p| p.token_ids_logprobs[1].values[2] = 0.0,
+        "selected logprob differs from prompt logprob",
+    );
+}
+
+#[test]
 fn the_record_layout_reads_as_the_columns_do() {
     let proto = proto();
     let records = records();

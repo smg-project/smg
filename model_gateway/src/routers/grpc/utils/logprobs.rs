@@ -4,7 +4,10 @@ use llm_tokenizer::traits::Tokenizer;
 use openai_protocol::common::{ChatLogProbs, ChatLogProbsContent, LogProbs, TopLogProb};
 
 use super::in_chunks;
-use crate::routers::grpc::proto_wrapper::{ProtoInputLogProbs, ProtoOutputLogProbs};
+use crate::routers::grpc::{
+    proto_wrapper::{ProtoGenerateComplete, ProtoInputLogProbs, ProtoOutputLogProbs},
+    spec::GenerateResponseSpec,
+};
 
 /// Converts an output's logprobs, read in place on the engine message, to the OpenAI
 /// `ChatLogProbs` format. `decode_token` maps one token id to its text.
@@ -146,6 +149,80 @@ pub(crate) fn convert_generate_output_logprobs(
         ]
     }));
     rows
+}
+
+/// Check a single zero-token completion before pairing prompt logprobs with the
+/// request's per-position token id lists. A missing or extra value invalidates the reply.
+#[expect(clippy::type_complexity)]
+pub(crate) fn convert_generate_input_token_ids_logprobs(
+    responses: &[ProtoGenerateComplete],
+    spec: &GenerateResponseSpec,
+) -> Result<Vec<Option<Vec<(f64, u32, ())>>>, &'static str> {
+    let [complete] = responses else {
+        return Err("expected one completion");
+    };
+    let ids = spec.input_ids.as_deref().ok_or("missing input ids")?;
+    let rows = spec
+        .token_ids_logprob_rows
+        .as_deref()
+        .ok_or("missing requested rows")?;
+    let start = usize::try_from(spec.logprob_start_len).map_err(|_| "negative logprob start")?;
+    let suffix = ids.get(start..).ok_or("logprob start past the prompt")?;
+    if complete.index() != 0 || !matches!(complete.finish_reason(), "length" | "stop") {
+        return Err("unexpected completion index or finish reason");
+    }
+    if complete.prompt_tokens() as usize != ids.len() {
+        return Err("prompt token count mismatch");
+    }
+    if complete.cached_tokens() > complete.prompt_tokens() {
+        return Err("cached token count exceeds prompt length");
+    }
+    if !complete.output_ids().is_empty() || complete.completion_tokens() != 0 {
+        return Err("unexpected output tokens");
+    }
+    let Some(ProtoInputLogProbs::Vllm(prompt)) = complete.input_logprobs() else {
+        return Err("missing or incompatible prompt logprobs");
+    };
+    let values = &prompt.token_ids_logprobs;
+    let scalars = &prompt.token_logprobs;
+    if prompt.token_ids != suffix {
+        return Err("prompt token ids mismatch");
+    }
+    if scalars.len() != suffix.len() {
+        return Err("prompt logprob count mismatch");
+    }
+    if values.len() != suffix.len() || rows.len() + 1 != suffix.len() {
+        return Err("prompt row count mismatch");
+    }
+    if scalars[0].value.is_some() || !values[0].values.is_empty() {
+        return Err("unexpected score at the first position");
+    }
+
+    let mut result = Vec::with_capacity(suffix.len());
+    result.push(None);
+    for (index, row) in rows.iter().enumerate() {
+        let position = index + 1;
+        let scalar = scalars[position].value.ok_or("missing prompt logprob")?;
+        let scores = &values[position].values;
+        if !scalar.is_finite() {
+            return Err("non-finite prompt logprob");
+        }
+        if scores.len() != row.len() {
+            return Err("prompt row width mismatch");
+        }
+        let mut entries = Vec::with_capacity(row.len());
+        for (&id, &score) in row.iter().zip(scores) {
+            if !score.is_finite() {
+                return Err("non-finite selected logprob");
+            }
+            if id == suffix[position] && score.to_bits() != scalar.to_bits() {
+                return Err("selected logprob differs from prompt logprob");
+            }
+            entries.push((f64::from(score), id, ()));
+        }
+        result.push((!entries.is_empty()).then_some(entries));
+    }
+    Ok(result)
 }
 
 /// Converts an input's logprobs to the Generate format: one `[logprob, token_id]` row per token.

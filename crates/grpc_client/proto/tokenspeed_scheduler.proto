@@ -141,6 +141,10 @@ message GenerateRequest {
   // asks the holder what it has and computes whatever it does not get, and an
   // engine that does not read from peers ignores it. A decode side takes none.
   optional PeerPrefixHint peer_prefix_hint = 13;
+
+  // Per-position token id lists for prompt logprobs on the direct wire.
+  // A present, empty message requests no scored positions.
+  TokenIdRows token_ids_logprob_rows = 14;
 }
 
 // A cached prefix that another replica holds more of than the worker chosen.
@@ -152,6 +156,14 @@ message PeerPrefixHint {
   // Tokens the gateway expects the read to add past the worker's own cached
   // prefix. The engine reports how far the tokens it used fell from this.
   uint64 expected_tokens = 2;
+}
+
+message TokenIdRows {
+  repeated TokenIdRow rows = 1;
+}
+
+message TokenIdRow {
+  repeated uint32 token_ids = 1;
 }
 
 // EPD encode->prefill pairing handed to a prefill worker. Each multimodal item

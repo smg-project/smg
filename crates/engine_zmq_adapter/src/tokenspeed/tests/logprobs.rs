@@ -1,5 +1,6 @@
 use engine_zmq_client::{
     codec::{decode_msgpack, encode_msgpack},
+    mock_engine::{tokenspeed_prompt_logprobs, tokenspeed_ready_response},
     protocol::tokenspeed::output::{
         BASE_COLUMN_NAMES, BATCH_TOKEN_ID_OUT_SLIM_TAG, OUTPUT_TOP_LOGPROBS_IDX,
         OUTPUT_TOP_LOGPROBS_VAL,
@@ -11,6 +12,103 @@ use tokenspeed_proto::generate_response::Response;
 
 use super::*;
 use crate::test_support::connected_pair_declaring;
+
+#[test]
+fn per_position_token_id_lists_require_the_request_prefix_and_one_layout_on_every_rank() {
+    let ready = tokenspeed_ready_response();
+    let mut moved = ready.clone();
+    let mut different = ready.clone();
+    let mut missing = ready.clone();
+    let request = "TokenizedGenerateReqInput";
+    moved
+        .positional_layouts
+        .get_mut(request)
+        .unwrap()
+        .swap(29, 30);
+    let columns = BATCH_TOKEN_ID_OUT_SLIM_TAG;
+    different
+        .positional_layouts
+        .get_mut(columns)
+        .unwrap()
+        .swap(16, 17);
+    missing.positional_layouts.get_mut(columns).unwrap().pop();
+    for middle in [cache_ready(), moved, different, missing] {
+        let engines = [ready.clone(), middle, ready.clone()]
+            .into_iter()
+            .enumerate()
+            .map(|(i, ready_response)| ConnectedEngine {
+                engine_id: EngineId::from_engine_index(i as u32),
+                ready_response,
+            })
+            .collect::<Vec<_>>();
+        let connection = TokenSpeedConnection {
+            grid_tensors: GridTensors::Positions,
+            max_model_len: engines[0].ready_response.max_model_len,
+            ranks: &RankIndices::of(&engines),
+            logprobs: LogprobColumns::of(&engines),
+            yields: &PinYieldNote::default(),
+        };
+        let mut req = ts_tokenized_req(Default::default());
+        assert!(translate_request_tokenspeed_for(req.clone(), &connection).is_ok());
+        req.logprob_start_len = Some(0);
+        req.token_ids_logprob_rows = Some(Default::default());
+        assert_eq!(
+            translate_request_tokenspeed_for(req, &connection).unwrap_err(),
+            "token_ids_logprob_rows requires a direct TokenSpeed ZMQ worker with prompt row support."
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_zero_token_completion_carries_the_requested_prompt_logprobs_once() {
+    let (client, engine, _dir) =
+        connected_pair_declaring(RuntimeType::TokenSpeed, tokenspeed_ready_response()).await;
+    let (mut input, mut output) = engine.split();
+    let mut req = ts_tokenized_req(tokenspeed_proto::SamplingParams {
+        max_new_tokens: Some(0),
+        ..Default::default()
+    });
+    req.stream = false;
+    req.return_logprob = true;
+    req.logprob_start_len = Some(0);
+    req.token_ids_logprob_rows = Some(tokenspeed_proto::TokenIdRows {
+        rows: vec![
+            tokenspeed_proto::TokenIdRow {
+                token_ids: vec![2, 7],
+            },
+            Default::default(),
+        ],
+    });
+    let mut stream = client.generate_tokenspeed(req).await.unwrap();
+    let frames = input.recv_frames().await.unwrap();
+    let wire: TokenizedGenerateReqInput = decode_msgpack(&frames[1]).unwrap();
+    assert_eq!(wire.token_ids_logprob_rows, Some(vec![vec![2, 7], vec![]]));
+    let batch = tokenspeed_prompt_logprobs(
+        &wire,
+        &json!([null, -1.25, -0.5]),
+        &json!([null, [-1.25, -7.5], null]),
+    );
+    output
+        .send_frames(vec![encode_msgpack(&batch).unwrap().into()])
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(engine_zmq_client::mock_engine::MOCK_DEADLINE, stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let Some(vllm::generate_response::Response::Complete(done)) = reply.response else {
+        panic!("expected one completion");
+    };
+    let prompt = done.input_logprobs.unwrap();
+    assert_eq!(prompt.token_ids, [1, 2, 3]);
+    let rows = prompt.token_ids_logprobs;
+    assert_eq!(rows.len(), 3);
+    assert!(rows[0].values.is_empty() && rows[2].values.is_empty());
+    assert_eq!(rows[1].values, [-1.25, -7.5]);
+    assert!(rows[1].token_ids.is_empty());
+    assert!(stream.next().await.is_none());
+}
 
 #[test]
 fn one_rank_needs_a_prefill_only_request_even_with_top_columns() {
@@ -26,6 +124,7 @@ fn one_rank_needs_a_prefill_only_request_even_with_top_columns() {
                 logprobs: LogprobColumns {
                     prompt: true,
                     top: true,
+                    token_id_rows: false,
                 },
                 yields: &PinYieldNote::default(),
             },

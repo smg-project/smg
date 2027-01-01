@@ -46,6 +46,13 @@ pub use http::{pd_router, pd_types, router};
 pub(crate) const PD_PREFILL_QUEUE_FULL: &str = "pd_prefill_queue_full";
 pub(crate) const PD_PREFILL_QUEUE_TIMEOUT: &str = "pd_prefill_queue_timeout";
 
+fn prompt_rows_not_supported() -> Response {
+    error::bad_request(
+        "token_ids_logprob_rows_not_supported",
+        "token_ids_logprob_rows requires a direct TokenSpeed ZMQ worker with prompt row support.",
+    )
+}
+
 pub(crate) fn prefill_queue_full() -> Response {
     final_queue_refusal(error::too_many_requests(
         PD_PREFILL_QUEUE_FULL,

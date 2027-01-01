@@ -50,6 +50,8 @@ pub const INPUT_TOKEN_LOGPROBS_IDX: &str = "input_token_logprobs_idx";
 pub const INPUT_TOP_LOGPROBS_VAL: &str = "input_top_logprobs_val";
 /// See [`INPUT_TOKEN_LOGPROBS_VAL`].
 pub const INPUT_TOP_LOGPROBS_IDX: &str = "input_top_logprobs_idx";
+/// Prompt logprobs in the order of each requested token id list.
+pub const INPUT_TOKEN_IDS_LOGPROBS_VAL: &str = "input_token_ids_logprobs_val";
 /// See [`INPUT_TOKEN_LOGPROBS_VAL`].
 pub const OUTPUT_TOP_LOGPROBS_VAL: &str = "output_top_logprobs_val";
 /// See [`INPUT_TOKEN_LOGPROBS_VAL`].
@@ -89,6 +91,8 @@ pub struct SlimOutputLayout {
     pub input_top_logprobs_val: Option<usize>,
     /// The field index of [`INPUT_TOP_LOGPROBS_IDX`].
     pub input_top_logprobs_idx: Option<usize>,
+    /// The field index of [`INPUT_TOKEN_IDS_LOGPROBS_VAL`].
+    pub input_token_ids_logprobs_val: Option<usize>,
     /// The field index of [`OUTPUT_TOP_LOGPROBS_VAL`].
     pub output_top_logprobs_val: Option<usize>,
     /// The field index of [`OUTPUT_TOP_LOGPROBS_IDX`].
@@ -118,6 +122,7 @@ impl SlimOutputLayout {
             input_logprobs_idx: position(INPUT_TOKEN_LOGPROBS_IDX),
             input_top_logprobs_val: position(INPUT_TOP_LOGPROBS_VAL),
             input_top_logprobs_idx: position(INPUT_TOP_LOGPROBS_IDX),
+            input_token_ids_logprobs_val: position(INPUT_TOKEN_IDS_LOGPROBS_VAL),
             output_top_logprobs_val: position(OUTPUT_TOP_LOGPROBS_VAL),
             output_top_logprobs_idx: position(OUTPUT_TOP_LOGPROBS_IDX),
         }
@@ -188,6 +193,8 @@ pub struct BatchTokenIDOutSlim {
     pub input_logprobs_idx: Vec<Vec<u32>>,
     pub input_top_logprobs_val: Vec<Vec<Option<Vec<f64>>>>,
     pub input_top_logprobs_idx: Vec<Vec<Option<Vec<u32>>>>,
+    /// Prompt logprobs in request order, with `None` at the first and skipped positions.
+    pub input_token_ids_logprobs_val: Vec<Vec<Option<Vec<f64>>>>,
     /// Each new token's top-k alternatives, when requested.
     pub output_top_logprobs_val: Vec<Vec<Vec<f64>>>,
     /// See `output_top_logprobs_val`.
@@ -304,6 +311,7 @@ fn read_token_batch_after_tag<'de, A: SeqAccess<'de>>(
         input_logprobs_idx: Vec::new(),
         input_top_logprobs_val: Vec::new(),
         input_top_logprobs_idx: Vec::new(),
+        input_token_ids_logprobs_val: Vec::new(),
         output_top_logprobs_val: Vec::new(),
         output_top_logprobs_idx: Vec::new(),
     };
@@ -345,6 +353,8 @@ fn read_token_batch_after_tag<'de, A: SeqAccess<'de>>(
             column!(batch.input_top_logprobs_val);
         } else if Some(index) == layout.input_top_logprobs_idx {
             column!(batch.input_top_logprobs_idx);
+        } else if Some(index) == layout.input_token_ids_logprobs_val {
+            column!(batch.input_token_ids_logprobs_val);
         } else if Some(index) == layout.output_top_logprobs_val {
             column!(batch.output_top_logprobs_val);
         } else if Some(index) == layout.output_top_logprobs_idx {
@@ -464,6 +474,8 @@ pub struct TokenSpeedOutput {
     pub input_logprobs_idx: Vec<u32>,
     pub input_top_logprobs_val: Vec<Option<Vec<f64>>>,
     pub input_top_logprobs_idx: Vec<Option<Vec<u32>>>,
+    /// Prompt logprobs for this request's per-position token id lists.
+    pub input_token_ids_logprobs_val: Vec<Option<Vec<f64>>>,
     /// Each new token's top-k alternatives, when requested.
     pub output_top_logprobs_val: Vec<Vec<f64>>,
     /// See `output_top_logprobs_val`.
@@ -507,6 +519,7 @@ impl BatchTokenIDOutSlim {
             || detail_ragged(self.input_logprobs_idx.len())
             || detail_ragged(self.input_top_logprobs_val.len())
             || detail_ragged(self.input_top_logprobs_idx.len())
+            || detail_ragged(self.input_token_ids_logprobs_val.len())
             || detail_ragged(self.output_top_logprobs_val.len())
             || detail_ragged(self.output_top_logprobs_idx.len());
         if ragged {
@@ -546,6 +559,7 @@ impl BatchTokenIDOutSlim {
             input_logprobs_idx,
             input_top_logprobs_val,
             input_top_logprobs_idx,
+            input_token_ids_logprobs_val,
             output_top_logprobs_val,
             output_top_logprobs_idx,
             // Batch-level fields, not per-request columns; the caller reads
@@ -567,6 +581,7 @@ impl BatchTokenIDOutSlim {
         let mut input_idx = input_logprobs_idx.into_iter();
         let mut input_top_val = input_top_logprobs_val.into_iter();
         let mut input_top_idx = input_top_logprobs_idx.into_iter();
+        let mut input_token_ids_val = input_token_ids_logprobs_val.into_iter();
         let mut output_top_val = output_top_logprobs_val.into_iter();
         let mut output_top_idx = output_top_logprobs_idx.into_iter();
         Ok(rids
@@ -598,6 +613,9 @@ impl BatchTokenIDOutSlim {
                         input_logprobs_idx: input_idx.next().unwrap_or_default(),
                         input_top_logprobs_val: input_top_val.next().unwrap_or_default(),
                         input_top_logprobs_idx: input_top_idx.next().unwrap_or_default(),
+                        input_token_ids_logprobs_val: input_token_ids_val
+                            .next()
+                            .unwrap_or_default(),
                         output_top_logprobs_val: output_top_val.next().unwrap_or_default(),
                         output_top_logprobs_idx: output_top_idx.next().unwrap_or_default(),
                     }
@@ -1077,48 +1095,14 @@ mod tests {
         assert!(error.contains("finished_status_codes=1"), "{error}");
     }
 
-    /// The columns a TokenSpeed engine host emits and declares, in its order
-    /// (`ts-wire`'s `BatchTokenIDOutSlim::FIELDS`).
-    const TOKENSPEED_COLUMNS: [&str; 22] = [
-        "rids",
-        "output_ids",
-        "finished_reasons",
-        "prompt_tokens",
-        "completion_tokens",
-        "cached_tokens",
-        "output_token_logprobs_val",
-        "output_token_logprobs_idx",
-        "engine_index",
-        "num_running",
-        "num_waiting",
-        "kv_active_pages",
-        "kv_total_pages",
-        "finish_reason_details",
-        "spec_verify_ct",
-        "accept_draft_tokens",
-        "input_token_logprobs_val",
-        "input_token_logprobs_idx",
-        "input_top_logprobs_val",
-        "input_top_logprobs_idx",
-        "output_top_logprobs_val",
-        "output_top_logprobs_idx",
-    ];
-
     /// A TokenSpeed batch is read by its declared column names: the finish
     /// details give an abort's status and words, the prompt logprobs and both
     /// top-k columns reach their requests, and the speculative columns this
     /// client does not read are skipped.
     #[test]
     fn a_tokenspeed_batch_is_read_by_its_declared_column_names() {
-        let mut layouts = BTreeMap::new();
-        layouts.insert(
-            BATCH_TOKEN_ID_OUT_SLIM_TAG.to_string(),
-            TOKENSPEED_COLUMNS
-                .iter()
-                .map(|name| name.to_string())
-                .collect(),
-        );
-        let layout = SlimOutputLayout::declared(&layouts);
+        let ready = crate::mock_engine::tokenspeed_ready_response();
+        let layout = SlimOutputLayout::declared(&ready.positional_layouts);
         assert!(layout.carries_prompt_logprobs() && layout.carries_top_logprobs());
         let batch = serde_json::json!([
             BATCH_TOKEN_ID_OUT_SLIM_TAG,
@@ -1143,6 +1127,8 @@ mod tests {
             [[null, [2, 9], [3, 8]], []],
             [[[-0.5, -1.5]], []],
             [[[7, 4]], []],
+            4, [], [], null, null, [], [], 8.0, 16.0,
+            [[null, [-1.25, -7.5], null], []],
         ]);
         let bytes = rmp_serde::to_vec(&batch).unwrap();
         let outputs = decode_slim_batch(&bytes, &layout)
@@ -1159,6 +1145,10 @@ mod tests {
             [None, Some(vec![-1.25, -3.0]), Some(vec![-2.5, -2.75])]
         );
         assert_eq!(scored.input_top_logprobs_idx[1], Some(vec![2, 9]));
+        assert_eq!(
+            scored.input_token_ids_logprobs_val,
+            [None, Some(vec![-1.25, -7.5]), None]
+        );
         assert_eq!(scored.output_top_logprobs_val, [vec![-0.5, -1.5]]);
         assert_eq!(scored.output_top_logprobs_idx, [vec![7, 4]]);
         assert_eq!(
@@ -1171,6 +1161,7 @@ mod tests {
             Some("the prompt is too long")
         );
         assert!(refused.input_logprobs_val.is_empty());
+        assert!(refused.input_token_ids_logprobs_val.is_empty());
 
         // A frame where no request carries prompt logprobs or top-k leaves
         // those columns empty for the whole frame.
@@ -1178,6 +1169,7 @@ mod tests {
         for column in 16..22 {
             quiet[column + 1] = serde_json::json!([]);
         }
+        quiet[32] = serde_json::json!([]);
         let bytes = rmp_serde::to_vec(&quiet).unwrap();
         let outputs = decode_slim_batch(&bytes, &layout)
             .unwrap()
@@ -1186,6 +1178,14 @@ mod tests {
         assert!(outputs
             .iter()
             .all(|output| output.input_logprobs_val.is_empty()
+                && output.input_token_ids_logprobs_val.is_empty()
                 && output.output_top_logprobs_val.is_empty()));
+    }
+
+    #[test]
+    fn a_ragged_column_of_prompt_logprobs_for_requested_ids_is_rejected() {
+        let mut batch = detailed_batch();
+        batch.input_token_ids_logprobs_val = vec![vec![None]];
+        assert!(matches!(batch.into_outputs(), Err(Error::Decode { .. })));
     }
 }

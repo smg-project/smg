@@ -596,6 +596,7 @@ async fn generate_choices_each_carry_the_whole_prompt_beside_partial_prompt_logp
                 ],
                 token_ids: vec![12, 13],
                 top_logprobs: Vec::new(),
+                token_ids_logprobs: Vec::new(),
             });
         }
         terminal

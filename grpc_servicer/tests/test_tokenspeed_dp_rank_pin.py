@@ -54,6 +54,15 @@ def _request(**kwargs):
     )
 
 
+def test_prompt_logprob_rows_require_a_direct_worker():
+    request = _request()
+    if "token_ids_logprob_rows" not in request.DESCRIPTOR.fields_by_name:
+        pytest.skip("Installed proto stubs predate token_ids_logprob_rows")
+    request.token_ids_logprob_rows.SetInParent()
+    with pytest.raises(ValueError, match="requires a direct TokenSpeed ZMQ worker"):
+        _make_servicer()._build_generate_req(request)
+
+
 class TestBuildGenerateReqPinForwarding:
     def test_pin_forwarded_when_engine_supports_it(self, monkeypatch):
         monkeypatch.setattr(servicer_mod, "_lazy_generate_req_input", lambda: _CapturingReq)
