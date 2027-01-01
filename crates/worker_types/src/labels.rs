@@ -23,18 +23,10 @@ pub const DECLARED_PROVIDER_LABEL: &str = "smg.ai/declared-provider";
 /// requests of a rule with a `shadow` and never a client's request, whether or not a rule has one.
 pub const SHADOW_LABEL: &str = "smg.ai/shadow";
 
-/// The label that carries an engine's vision-input capability, as its model
-/// info reports it. `"false"` on a multimodal architecture means the engine
-/// runs without a vision encoder, so no pixel payload (image, video) may
-/// reach it. A multimodal model reports `"true"`; a text-only model also
-/// reports `"false"`. The label speaks for the vision encoder only: an engine
-/// that still takes audio or pre-computed embeddings reports `"false"` too.
-///
-/// The label is tri-state. A `false` becomes a label only where the engine's
-/// servicer computes the verdict itself; elsewhere a `false` cannot be told
-/// from a default and is dropped. A servicer that carries no media to its
-/// engine says so in its server info instead, and that deliberate `false` is
-/// kept. An absent label reads as unknown, never as a refusal.
+/// Engine vision-encoder capability from model info (`"true"` / `"false"`): `"false"` blocks pixel
+/// payloads (image, video) even when audio or pre-computed embeddings remain accepted.
+/// Tri-state: `"false"` is kept only when the servicer computes it or reports carrying no media
+/// (distinguishing deliberate refusal from a default); an absent label reads as unknown.
 pub const SUPPORTS_VISION_LABEL: &str = "supports_vision";
 
 /// The value is comma-separated, for example `cache_salt,extra_key`; an absent label means none.

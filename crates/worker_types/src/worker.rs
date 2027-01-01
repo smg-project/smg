@@ -153,12 +153,9 @@ impl std::fmt::Display for ConnectionMode {
 }
 
 /// Worker lifecycle status, modeled after Kubernetes pod conditions.
-///
-/// Separates "starting up" from "can serve traffic" from "broken" to prevent
-/// premature removal of workers that haven't been locally verified.
-///
-/// Uses `#[repr(u8)]` with explicit discriminants so atomic storage
-/// (one byte) and wire compatibility do not depend on enum ordering.
+/// Separates "starting up", "can serve traffic", and "broken" to avoid prematurely removing
+/// unverified workers. Uses `#[repr(u8)]` with explicit discriminants so one-byte atomic storage
+/// and wire compatibility do not depend on enum ordering.
 #[repr(u8)]
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default, schemars::JsonSchema,
@@ -531,9 +528,7 @@ impl Default for HealthCheckConfig {
     }
 }
 
-/// Models configuration for a worker.
-///
-/// Encodes the three real cases instead of relying on `Vec` semantics:
+/// Models configuration for a worker, encoding the three real cases instead of `Vec` semantics:
 /// - `Wildcard` — accepts any model (empty models list on the wire)
 /// - `Single` — serves exactly one model
 /// - `Multi` — serves multiple distinct models (len >= 2)
@@ -656,13 +651,11 @@ impl JsonSchema for WorkerModels {
     }
 }
 
-/// When the gateway hands a worker's engine a grammar: only when the request
-/// asks for one (a forced tool choice, a strict tool the model may call, or a
-/// JSON response format), which every worker does unless told otherwise, or on
-/// every turn, for a model trained to be read through one. Set on the worker
-/// spec, as the `constrained_decoding` worker label, or reported by the engine's
-/// servicer in server info; the spec wins over the labels, and a configured
-/// label over a discovered one ([`ConstrainedDecoding::of`]).
+/// When the gateway hands a worker's engine a grammar: only on request (forced tool choice, strict
+/// tool, or JSON response format) by default, or on every turn for models trained to be read
+/// through one. Configured via the worker spec, the `constrained_decoding` label, or engine server
+/// info; the spec wins over labels and a configured label over a discovered one
+/// ([`ConstrainedDecoding::of`]).
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default, schemars::JsonSchema,
 )]
@@ -719,13 +712,11 @@ impl ConstrainedDecoding {
     }
 }
 
-/// The vocabulary of structural-tag nodes a worker's grammar compiler
-/// takes, from its `structural_tag_vocabulary` label: the current one unless
-/// the label says `older`, for an xgrammar before 0.1.34 (0.1.33 added
-/// `optional`, `plus`, `star` and `token`; 0.1.34 allows an unlimited element
-/// before a sequence's end). Tags go to such a worker spelled without
-/// `optional`, `plus`, `star` or words after an unlimited element (a `token`
-/// node stays as derived); a worker without the label gets the tag as built.
+/// Structural-tag node vocabulary accepted by a worker's grammar compiler, read from the
+/// `structural_tag_vocabulary` label: current unless labeled `older` (xgrammar before 0.1.34;
+/// 0.1.33 added `optional`/`plus`/`star`/`token`, 0.1.34 allows an unlimited element before a
+/// sequence's end). `older` workers omit `optional`/`plus`/`star` and words after an unlimited
+/// element (`token` stays as derived); unlabeled workers receive the tag as built.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TagVocabulary {
     /// Every node the tables use.
@@ -755,17 +746,11 @@ impl TagVocabulary {
     }
 }
 
-/// Where the engine that runs a forced call's grammar starts applying it on a
-/// prompt that ends inside the model's thinking block, as its worker
-/// advertises it (the `constrained_decoding_start` label).
-///
-/// An engine's own server picks the grammar's shape from this: it sends
-/// xgrammar's reasoning-aware tags (the thought, its close, then the calls)
-/// when it runs no reasoning parser and the bare calls when it does, because
-/// its grammar backend then waits for the thought's end; an engine with a
-/// reasoning parser set (and `enable_in_reasoning` off) waits the same way.
-/// The gateway reads the same fact from the worker and shapes the calls'
-/// prefix accordingly.
+/// Where an engine starts applying a forced-call grammar on a prompt ending inside a thinking
+/// block, advertised via the `constrained_decoding_start` label. Without a reasoning parser, the
+/// engine sends xgrammar's reasoning-aware tags (thought, close, calls); with a reasoning parser
+/// (and `enable_in_reasoning` off), its grammar backend waits for the thought's end and expects
+/// bare calls. The gateway reads this label to shape the calls' prefix accordingly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GrammarStart {
     /// The worker does not say (an older servicer, an engine without the
@@ -802,14 +787,10 @@ impl GrammarStart {
     }
 }
 
-/// Core worker identity and configuration.
-///
-/// The single canonical representation of "what is a worker". Used as the
-/// shared sub-struct across API requests, API responses, and internal runtime
-/// state via `#[serde(flatten)]`.
-///
-/// Fields use `#[serde(default)]` so the same struct works for both input
-/// (partial config from user) and output (fully resolved state).
+/// Core worker identity and configuration: the single canonical representation shared across API
+/// requests, API responses, and internal runtime state via `#[serde(flatten)]`.
+/// Fields use `#[serde(default)]` so the same struct works for both input (partial user config)
+/// and output (fully resolved state).
 #[serde_with::skip_serializing_none]
 #[derive(Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct WorkerSpec {
@@ -890,14 +871,11 @@ pub struct WorkerSpec {
     /// Typically matches the backend engine's page size (e.g. 16 for one of the engines).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_block_size: Option<usize>,
-    /// Explicit PD pairing protocol. A prefill and a decode with this set
-    /// pair only when the values are equal, and nothing derived about their
-    /// transport, engine version or KV layout is compared. The same value
-    /// can arrive as a `pairing_protocol` worker label, or from the engine
-    /// itself: the gRPC servicers report their `SMG_PAIRING_PROTOCOL`
-    /// environment in server info, so a deployment can inject it into the
-    /// engine container. Absent everywhere: the router derives the pairing
-    /// descriptor from the worker's discovered labels.
+    /// Explicit PD pairing protocol. A prefill and a decode with this set pair only when values
+    /// match, skipping derived transport, engine-version, and KV-layout checks. May also arrive
+    /// via the `pairing_protocol` worker label or from gRPC servicers reporting
+    /// `SMG_PAIRING_PROTOCOL` in server info; when absent everywhere, the router derives the
+    /// pairing descriptor from discovered labels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pairing_protocol: Option<String>,
     /// When the gateway hands this worker's engine a grammar: `always` for a
@@ -931,15 +909,11 @@ pub struct WorkerSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load_monitor_interval_secs: Option<u64>,
 
-    /// Per-worker multimodal tensor transport override (`inline` | `shm` | `auto` | `rdma`).
-    /// Overrides the router-level `multimodal_tensor_transport` for this worker
-    /// (e.g. force `shm` for a co-located worker, `inline` for a remote one).
-    /// The RDMA lane is process-wide and only the router-level settings turn
-    /// it on or off (the router-level `multimodal_tensor_transport`, or the
-    /// legacy `mm_pixel_rdma`): `rdma` here alone does not turn it on. While
-    /// the lane is on, the gateway tries it first for each encoder input of
-    /// a gRPC worker whose runtime pulls from it, unless that input went to
-    /// shared memory: `inline` here does not keep a worker off the lane.
+    /// Per-worker multimodal tensor transport override (`inline` | `shm` | `auto` | `rdma`),
+    /// overriding router-level `multimodal_tensor_transport` (e.g. `shm` co-located, `inline`
+    /// remote). Only router-level settings (`multimodal_tensor_transport` or legacy
+    /// `mm_pixel_rdma`) enable the process-wide RDMA lane; while on, gRPC workers that pull from
+    /// it try RDMA first unless using shared memory, and per-worker `inline` does not opt out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multimodal_tensor_transport: Option<TransportMode>,
 
@@ -1103,13 +1077,10 @@ impl WorkerSpec {
             })
     }
 
-    /// [`Self::url`] as a request's success path shows it: the registered
-    /// string byte for byte where it holds no userinfo, query or fragment,
-    /// and its redacted form otherwise ([`Endpoint::redacted_url`]). A
-    /// rank is read out of the address by the spec's own fields alone
-    /// ([`Self::url_is_ranked`]). In any other address nothing is split
-    /// off the end: an `@` and digits there are a userinfo before a host,
-    /// which is masked, or bytes of an IPC path, which is written whole.
+    /// [`Self::url`] as shown on a request's success path: byte-for-byte when it has no userinfo,
+    /// query, or fragment, and redacted otherwise ([`Endpoint::redacted_url`]).
+    /// Rank extraction uses only the spec's own fields ([`Self::url_is_ranked`]); other addresses
+    /// keep trailing `@<digits>` intact so userinfo is masked and IPC paths stay whole.
     pub fn redacted_url(&self) -> String {
         if self.url_is_ranked() {
             Endpoint::redacted_url(&self.url)
@@ -1119,17 +1090,11 @@ impl WorkerSpec {
     }
 }
 
-/// Multimodal tensor transport mode for large payloads.
-///
-/// - `Inline`: carry tensor bytes in the gRPC message; while the RDMA lane is
-///   on, a worker whose runtime pulls from it is still tried over the lane.
-/// - `Shm`: use same-host `/dev/shm` when SMG can write it.
-/// - `Auto`: use `/dev/shm` only when the receiving worker is verified to share
-///   SMG's `/dev/shm`; otherwise fall back to inline.
-/// - `Rdma`: use the NIXL RDMA pixel lane (requires the `mm-rdma` build
-///   feature + NIXL); falls back to inline when RDMA is unavailable. Only the
-///   router-level settings turn the lane on: as a per-worker value, `rdma`
-///   carries the tensors as `inline` does.
+/// Multimodal tensor transport mode for large payloads:
+/// - `Inline`: bytes in the gRPC message (while RDMA is on, capable workers still try RDMA first).
+/// - `Shm`: same-host `/dev/shm` when writable; `Auto`: `/dev/shm` only when verified shared with
+///   the worker, else inline.
+/// - `Rdma`: NIXL pixel lane (`mm-rdma` + NIXL, else inline); enabled only at router level.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, schemars::JsonSchema,
 )]
@@ -1180,17 +1145,11 @@ impl std::str::FromStr for TransportMode {
     }
 }
 
-/// Where media is fetched and preprocessed for one engine's gRPC workers.
-///
-/// - `Auto`: forward media references when every worker serving the model
-///   advertises worker-side processing; otherwise preprocess on the router.
+/// Where media is fetched and preprocessed for an engine's gRPC workers:
+/// - `Auto`: forward media refs when every model worker supports it, else preprocess on router.
 /// - `Router`: always preprocess on the router (kill switch).
-/// - `Worker`: forward references; a request carrying per-item hints
-///   (`max_long_side_pixel`, `fps`, or non-default `detail`) forwards them
-///   when every media-processing worker of the model applies the required
-///   hints (`mm_item_hints` / `mm_item_detail`) and the request carries no
-///   audio and is not pinned to SGLang, and is preprocessed on the router,
-///   which applies them, otherwise; fail when no capable worker exists.
+/// - `Worker`: forward refs (requests with `max_long_side_pixel`/`fps`/non-default `detail` stay
+///   on router unless all workers support `mm_item_hints`/`mm_item_detail`, no audio, not SGLang).
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, schemars::JsonSchema,
 )]
@@ -1862,18 +1821,11 @@ pub struct SchedulerLoadSnapshot {
     /// "prefill", "decode", or "null" as reported by the backend.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disagg_mode: Option<String>,
-    /// Values the engine reports by name, as the one record or answer this
-    /// snapshot was read from states them. A pushed record's list takes
-    /// the place of the rank's last: a name the record leaves out is not
-    /// in its snapshot, and that says nothing about the value. A reader
-    /// that wants a value across records keeps the last one it read; the
-    /// load sink hears every record.
-    ///
-    /// A report holds a list to bounds ([`Self::bound_values`]). A pushed
-    /// record's snapshot is built under them, and the load monitor puts a
-    /// polled answer's list under them before a sink or a reader sees it.
-    /// Off the wire the key fails no answer: an entry that is no named
-    /// value is read with no name, and a key that is no list as no list.
+    /// Named values reported by this snapshot's source. A pushed record replaces the rank's last
+    /// list (absent names say nothing; readers retaining values across records keep their own, and
+    /// the load sink hears every record). Lists are bounded by [`Self::bound_values`] on push and
+    /// before a polled answer reaches readers; malformed wire entries degrade to empty names or
+    /// an empty list without failing deserialization.
     #[serde(
         default,
         deserialize_with = "value_bounds::stated",
@@ -1889,25 +1841,17 @@ pub struct SchedulerLoadSnapshot {
                        states."
     )]
     pub values: Vec<NamedValue>,
-    /// The parts of this entry that its own source did not carry. A pushed
-    /// record's are the parts it left out ([`LoadRecord::snapshot`]): the
-    /// load monitor kept them from an older record of the rank, or the
-    /// rank has none of them yet. Empty for a polled answer, which has no
-    /// key that says a part was left out. Never serialized: an answer on
-    /// the wire states its figures and no mark.
+    /// Parts omitted by this entry's own source ([`LoadRecord::snapshot`]): kept from an older
+    /// record by the load monitor or still absent on the rank. Empty for polled answers (which
+    /// carry no omission marker) and never serialized.
     #[serde(skip)]
     #[schemars(skip)]
     pub kept: LoadTelemetry,
-    /// How old the kept `num_used_tokens` is at this entry's own sample, in
-    /// milliseconds: the time since the count was last stated, by a record
-    /// of the rank or by a poll's answer. The time is rounded up to a whole
-    /// millisecond: a reader ends the count by this age, and a count must
-    /// never read younger than it is. The load monitor writes it, for a
-    /// count this entry keeps ([`Self::kept`]), in a report of one rank
-    /// and of several: the age counts back from this entry's own sample
-    /// ([`Self::sampled_at`]). `None` for a count this entry's own source
-    /// states and for a count nothing has stated. Never serialized, as
-    /// the mark is not.
+    /// Age (ms, rounded up so a count never reads younger than it is) of a kept `num_used_tokens`
+    /// since it was last stated, counted back from [`Self::sampled_at`]. Written by the load
+    /// monitor whenever this entry marks the count in [`Self::kept`], across single- and
+    /// multi-rank reports; `None` when stated by this entry's own source or never stated. Never
+    /// serialized.
     #[serde(skip)]
     #[schemars(skip)]
     pub kept_used_tokens_age_ms: Option<u32>,
@@ -1958,42 +1902,20 @@ impl SchedulerLoadSnapshot {
         }
     }
 
-    /// Puts [`Self::values`] under the bounds a report holds named values
-    /// to, in place, and answers how many entries left the list. A report
-    /// considers a list's first 64 entries. Of those it drops each one
-    /// with an empty name, a name over 63 bytes, a unit over 31 bytes, a
-    /// value that is not finite, or a name an entry kept ahead of it
-    /// states: the first of a name stands. The kept entries keep their
-    /// order.
-    ///
-    /// The load monitor passes every polled answer through this and counts
-    /// what it answers. A pushed record's snapshot is built under the same
-    /// bounds. A host that takes an answer by a way of its own calls this
-    /// before it reads the list.
+    /// Enforces named-value bounds on [`Self::values`] in place and returns the dropped count:
+    /// considers the first 64 entries and drops empty names, names over 63 bytes, units over 31
+    /// bytes, non-finite values, and duplicate names (first stands), preserving order. Applied to
+    /// pushed snapshots and by the load monitor to polled answers; custom hosts call this before
+    /// reading.
     pub fn bound_values(&mut self) -> usize {
         value_bounds::bound(&mut self.values)
     }
 
-    /// Values the engine reports by name, followed by the two fixed token
-    /// counts, each where a record stated it and its name is absent from
-    /// the list. A stated count is offered at zero too: an engine that goes
-    /// idle states zero tokens held, and a reader that keeps the last value
-    /// it read must hear it.
-    ///
-    /// Three rules say what is offered, and all are read here alone. A
-    /// count this snapshot's own source stated is offered with no age of
-    /// its own. A count the source did not carry ([`Self::kept`]) is
-    /// offered where the entry states how old it is
-    /// ([`Self::kept_used_tokens_age_ms`]), under that age: the count as
-    /// it was last stated, which a reader ends by the age. A
-    /// kept count with no age is not offered: no record of the rank has
-    /// stated it, and the entry stores a zero. An entry with no token
-    /// capacity offers neither count,
-    /// whatever its source: an engine that reports its counts reports its
-    /// capacity ([`WorkerLoadResponse::has_absolute_token_data`]), and one
-    /// that keeps no such size fills both with zero on every record. The
-    /// capacity is the entry's, so a record that leaves it out is read by
-    /// the one the entry keeps.
+    /// Yields [`Self::values`] followed by stated fixed token counts absent from the list (zero
+    /// included so idle transitions are seen). Own-source counts carry no age; [`Self::kept`]
+    /// counts require [`Self::kept_used_tokens_age_ms`] and use it as their age, while kept counts
+    /// without an age are omitted. Entries lacking positive capacity
+    /// ([`WorkerLoadResponse::has_absolute_token_data`]) yield neither count.
     pub fn named_values(&self) -> impl Iterator<Item = NamedValue> + '_ {
         let [used, capacity, tokens] = &*FIXED_COUNT_NAMES;
         let sized = self.max_total_num_tokens > 0;
@@ -2026,16 +1948,11 @@ impl SchedulerLoadSnapshot {
         self.values.iter().cloned().chain(fixed)
     }
 
-    /// Non-evictable KV tokens currently allocated on this rank for active
-    /// requests, or `None` when the rank reports no positive KV capacity
-    /// (such as a ratio-only Prometheus scrape) or when the selected ratio is
-    /// non-finite (`NaN` or `±inf`).
-    ///
-    /// Derived from `active_token_usage` when present, otherwise `token_usage`,
-    /// multiplied by `max_total_num_tokens`. Both ratios are core fields that
-    /// stay fresh across core-only pushed records, reflect active occupancy
-    /// (including PD decode transfer allocations), and exclude reclaimable
-    /// prefix cache on engines that distinguish it.
+    /// Non-evictable KV tokens allocated on this rank for active requests, or `None` without
+    /// positive KV capacity (e.g. ratio-only Prometheus scrapes) or with a non-finite ratio.
+    /// Computed from `active_token_usage` (falling back to `token_usage`) times
+    /// `max_total_num_tokens`; stays fresh across core-only pushed records, covers PD decode
+    /// transfer allocations, and excludes reclaimable prefix cache where engines distinguish it.
     pub fn active_kv_tokens(&self) -> Option<u64> {
         if self.max_total_num_tokens <= 0 {
             return None;
@@ -2166,12 +2083,9 @@ pub struct EngineAggregateMetricsSnapshot {
 }
 
 impl EngineAggregateMetricsSnapshot {
-    /// Roll per-rank snapshots up into one summary. Counts sum, ratios
-    /// average, rounded the way the engine servicers round so a gateway
-    /// aggregate and an engine aggregate read the same.
-    ///
-    /// Returns `None` for an empty slice: no ranks reported means no load
-    /// data, which must not read as an idle fleet.
+    /// Roll per-rank snapshots up into one summary: counts sum and ratios average, rounded to
+    /// match engine servicers so gateway and engine aggregates agree.
+    /// Returns `None` for an empty slice so missing load data never reads as an idle fleet.
     pub fn from_ranks(loads: &[SchedulerLoadSnapshot]) -> Option<Self> {
         if loads.is_empty() {
             return None;
@@ -2248,12 +2162,10 @@ pub struct WorkerLoadResponse {
 }
 
 impl WorkerLoadResponse {
-    /// Scope a backend response to one virtual DP worker. A missing rank is
-    /// unavailable; it must never inherit another rank or an aggregate. A
-    /// gateway fleet rollup cannot be projected because its rank IDs repeat
-    /// independently under each annotated worker. An unpinned empty answer
-    /// keeps a positive managed width so it cannot retract ranks. Scoping
-    /// never upgrades an unverified answer, even if other ranks are absent.
+    /// Scope a backend response to one virtual DP worker: a missing rank is unavailable and never
+    /// inherits another rank or an aggregate. Gateway fleet rollups cannot be projected (rank IDs
+    /// repeat per worker). Unpinned empty answers keep a positive managed width so ranks are not
+    /// retracted, and scoping never upgrades an unverified answer even if other ranks are absent.
     pub fn for_dp_rank(mut self, rank: Option<usize>) -> Option<Self> {
         if rank.is_some() && !self.ranks_are_dp_ranks() {
             return None;
@@ -2357,16 +2269,11 @@ impl WorkerLoadResponse {
         self.sum_active_kv_tokens()
     }
 
-    /// Active KV comparable at one decode rank's configured drain rate. Grouped
-    /// multi-rank workers aggregate ranks behind one endpoint; TokenSpeed uses
-    /// allocator blocks whose token equivalents depend on packing.
-    ///
-    /// Returns `None` for those workers, mismatched [`WorkerSpec::dp_rank`],
-    /// unverified or incomplete reports, excluded ranks, negative running
-    /// counts, missing capacity, and non-finite or out-of-range ratios. Native
-    /// HTTP polls lack verified coverage and metrics scrapes lack capacity. Legacy
-    /// usage must agree with running work (`0.0` when idle gives `Some(0)`);
-    /// explicit active usage can measure zero or a transfer before decode.
+    /// Active KV tokens comparable at one decode rank's configured drain rate. Returns `None` for
+    /// grouped multi-rank workers, TokenSpeed block allocators, mismatched [`WorkerSpec::dp_rank`],
+    /// unverified/incomplete reports, excluded ranks, negative running counts, missing capacity,
+    /// or non-finite/out-of-range ratios. Legacy `token_usage` must agree with running work (`0.0`
+    /// when idle gives `Some(0)`); explicit `active_token_usage` may reflect zero or transfer KV.
     pub fn decode_active_kv_tokens(&self, spec: &WorkerSpec) -> Option<u32> {
         let [rank] = self.loads.as_slice() else {
             return None;
@@ -2394,17 +2301,11 @@ impl WorkerLoadResponse {
         u32::try_from(self.total_active_kv_tokens()?).ok()
     }
 
-    /// Whether this response carries real absolute per-rank token counts
-    /// (as opposed to a ratio-only snapshot synthesized from Prometheus
-    /// `/metrics`, which knows KV *usage* but not token capacity).
-    ///
-    /// A running engine always reports its KV token capacity, so a positive
-    /// `max_total_num_tokens` on any rank marks the absolute-token fields
-    /// (`num_used_tokens`, `dp_rank_loads`, `total_used_tokens`) as
-    /// meaningful. Callers that need absolute tokens — the DP-rank load
-    /// cache — should gate on this so a ratio-only snapshot is not read as
-    /// "0 tokens used", and on [`Self::ranks_are_dp_ranks`] so a fleet
-    /// rollup is not read as one engine's ranks.
+    /// Whether this response carries real absolute per-rank token counts rather than a ratio-only
+    /// Prometheus `/metrics` snapshot (which lacks KV token capacity). Positive
+    /// `max_total_num_tokens` on any rank marks `num_used_tokens`, `dp_rank_loads`, and
+    /// `total_used_tokens` meaningful; callers needing absolute counts (e.g. DP-rank load cache)
+    /// should gate on both this and [`Self::ranks_are_dp_ranks`].
     pub fn has_absolute_token_data(&self) -> bool {
         self.loads.iter().any(|l| l.max_total_num_tokens > 0)
     }
@@ -2432,12 +2333,9 @@ impl WorkerLoadResponse {
             && self.loads.len() >= usize::try_from(self.dp_rank_count).unwrap_or(0)
     }
 
-    /// Resident context tokens summed across all DP ranks; `None` unless
-    /// every rank reports them. A report that lists fewer entries than the
-    /// ranks it states answers `None` too, ahead of any sum: the ranks it
-    /// leaves out are in none. The sum is exact in any order of the ranks,
-    /// in a count wider than a rank's: a sum past either end of what the
-    /// answer holds reads as that end, and nothing wraps.
+    /// Resident context tokens summed across all DP ranks; `None` unless every rank reports them
+    /// or if fewer entries are present than the stated rank count. Order-independent and
+    /// saturating at `i64` bounds so nothing wraps.
     pub fn total_resident_tokens(&self) -> Option<i64> {
         if !self.lists_every_rank() {
             return None;
@@ -2478,13 +2376,9 @@ impl WorkerLoadResponse {
         self.loads.iter().map(|l| l.gen_throughput).sum()
     }
 
-    /// Whether these ranks are one engine's DP ranks rather than a
-    /// gateway's fleet rollup, where every entry names its own `worker`.
-    ///
-    /// `dp_rank` is only unique within an engine, so a rollup repeats
-    /// `dp_rank: 0` once per non-DP worker. Callers that key by rank — the
-    /// DP-rank load cache — must gate on this, or one worker's entry
-    /// overwrites another's.
+    /// Whether these ranks belong to one engine's DP ranks rather than a gateway fleet rollup
+    /// where every entry names its own `worker`. Because `dp_rank` is unique only within an
+    /// engine (rollups repeat `dp_rank: 0` across workers), rank-keyed caches must gate on this.
     pub fn ranks_are_dp_ranks(&self) -> bool {
         self.loads.iter().all(|l| l.worker.is_none())
     }
@@ -3107,14 +3001,9 @@ mod load_snapshot_tests {
         );
     }
 
-    /// An entry's size. A report holds its entries until the worker's next
-    /// one, a poll that several workers share copies entries for each of
-    /// them but the last (the entries of the worker's own rank where an
-    /// engine answers, every entry of a gateway's rollup), and a pushed
-    /// report's publish copies each of its entries, so a field the entry
-    /// gains is a cost of each, on the path with Grand Central and on the
-    /// one without: the pin is exact. The entry's own sample instant is two
-    /// words of it.
+    /// Pins `SchedulerLoadSnapshot`'s exact size: retained until the next report and cloned per
+    /// shared-poll worker or published push on both classic and Grand Central paths (the entry's
+    /// own sample instant accounts for two words).
     #[test]
     fn a_load_entry_takes_the_pinned_bytes() {
         assert_eq!(size_of::<Option<std::time::Instant>>(), 16);
