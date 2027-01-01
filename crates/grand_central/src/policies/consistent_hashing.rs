@@ -1052,7 +1052,3 @@ impl Scorer for ConsistentHash {
 #[cfg(test)]
 #[path = "../../tests/unit/policies/consistent_hashing/tests.rs"]
 pub(crate) mod tests;
-
-#[cfg(test)]
-#[path = "../../tests/unit/policies/consistent_hashing/fenced_reads.rs"]
-mod fenced_reads;

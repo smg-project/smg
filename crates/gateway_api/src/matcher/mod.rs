@@ -510,11 +510,12 @@ fn parse_query(query: &str) -> Vec<(Cow<'_, str>, Cow<'_, str>)> {
 
 fn percent_decode(input: &str) -> Cow<'_, str> {
     let bytes = input.as_bytes();
-    if !bytes.contains(&b'%') {
+    let Some(first) = bytes.iter().position(|&b| b == b'%') else {
         return Cow::Borrowed(input);
-    }
+    };
     let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
+    out.extend_from_slice(&bytes[..first]);
+    let mut i = first;
     while i < bytes.len() {
         let decoded = match (bytes[i], bytes.get(i + 1..i + 3)) {
             // Both bytes must be hex digits: `from_str_radix` would take a
@@ -535,7 +536,10 @@ fn percent_decode(input: &str) -> Cow<'_, str> {
             }
         }
     }
-    Cow::Owned(String::from_utf8_lossy(&out).into_owned())
+    Cow::Owned(
+        String::from_utf8(out)
+            .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned()),
+    )
 }
 
 #[cfg(test)]

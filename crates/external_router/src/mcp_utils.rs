@@ -47,7 +47,11 @@ pub struct McpServerInput {
 }
 
 fn is_http_server_url(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
+    url.get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+        || url
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
 }
 
 fn has_sse_segments(parsed: &Url) -> bool {
