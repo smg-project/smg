@@ -1067,6 +1067,8 @@ mod tests {
             while aborted.len() < TEST_LATE_ADDS {
                 let m = s.t.output_socket.recv().await.expect("recv").into_vec();
                 let b = SglangProtocol::decode_batch(&m, &s.layout).expect("dec");
+                assert!(b.utility.is_none());
+                assert_eq!(b.outputs.len(), 1);
                 let o = &b.outputs[0];
                 assert!(o.output_ids.is_empty());
                 assert_eq!(o.prompt_tokens, 0);
@@ -1079,7 +1081,10 @@ mod tests {
         })
         .await
         .expect("all buffered late Adds must receive shutdown aborts before rank exits");
-        assert_eq!(aborted.len(), TEST_LATE_ADDS);
+        let expected: HashSet<String> = (0..TEST_LATE_ADDS)
+            .map(|i| format!("late-{i:02}"))
+            .collect();
+        assert_eq!(aborted, expected);
     }
 
     #[tokio::test]
@@ -1253,8 +1258,17 @@ mod tests {
         );
         let first = SglangProtocol::decode_batch(&msgs[0], &layout).expect("decode first abort");
         assert!(first.utility.is_none());
+        assert_eq!(first.outputs.len(), 1);
         assert_eq!(first.outputs[0].request_id.as_str(), "late-before-dead");
+        assert!(first.outputs[0].output_ids.is_empty());
+        assert_eq!(first.outputs[0].prompt_tokens, 0);
+        assert_eq!(first.outputs[0].completion_tokens, 0);
         assert_eq!(first.outputs[0].finish_reason.as_deref(), Some("abort"));
+        assert_eq!(first.outputs[0].finish_status, None);
+        assert_eq!(
+            first.outputs[0].finish_message.as_deref(),
+            Some("rank is shutting down")
+        );
         assert_eq!(
             msgs[1],
             vec![Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)],
@@ -1306,11 +1320,28 @@ mod tests {
             "clean drain must answer both the late Add and the buffered flush_cache"
         );
         let first = SglangProtocol::decode_batch(&msgs[0], &layout).expect("decode first abort");
+        assert!(first.utility.is_none());
+        assert_eq!(first.outputs.len(), 1);
         assert_eq!(first.outputs[0].request_id.as_str(), "late-ok");
+        assert!(first.outputs[0].output_ids.is_empty());
+        assert_eq!(first.outputs[0].prompt_tokens, 0);
+        assert_eq!(first.outputs[0].completion_tokens, 0);
         assert_eq!(first.outputs[0].finish_reason.as_deref(), Some("abort"));
+        assert_eq!(first.outputs[0].finish_status, None);
+        assert_eq!(
+            first.outputs[0].finish_message.as_deref(),
+            Some("rank is shutting down")
+        );
         let second = SglangProtocol::decode_batch(&msgs[1], &layout).expect("decode flush reply");
+        assert!(second.outputs.is_empty());
         let util = second.utility.expect("flush_cache control reply");
         assert_eq!(util.call_id, 78);
-        assert!(util.outcome.is_ok(), "flush_cache must succeed when idle");
+        let outcome = util.outcome.expect("flush_cache outcome");
+        let entries = outcome.as_map().expect("flush_cache outcome map");
+        let ok = entries
+            .iter()
+            .find(|(k, _)| *k == OpaqueValue::from("success"))
+            .and_then(|(_, v)| v.as_bool());
+        assert_eq!(ok, Some(true), "flush_cache must succeed when idle");
     }
 }

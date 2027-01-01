@@ -1751,7 +1751,10 @@ async fn sglang_encoder_dispatch_error_aborts_live_request_and_ignores_inactive(
         .expect("probe0 ok")
         .into_vec();
     let b0 = SglangProtocol::decode_batch(&m0, &layout).expect("decode probe0");
+    assert!(b0.utility.is_none());
+    assert_eq!(b0.outputs.len(), 1);
     assert_eq!(b0.outputs[0].request_id.as_str(), "probe-unknown");
+    assert_eq!(b0.outputs[0].finish_reason.as_deref(), Some("length"));
 
     // 2. Live waiting-for-mm rid is cancelled and answered with one terminal abort row carrying
     //    notice msg, code, and the live request's original prompt_tokens (with completion_tokens = 0).
@@ -1776,14 +1779,11 @@ async fn sglang_encoder_dispatch_error_aborts_live_request_and_ignores_inactive(
         .expect("sync recv")
         .expect("sync ok")
         .into_vec();
-    assert_eq!(
-        SglangProtocol::decode_batch(&ms, &layout)
-            .expect("decode sync")
-            .outputs[0]
-            .request_id
-            .as_str(),
-        "sync-live"
-    );
+    let bs = SglangProtocol::decode_batch(&ms, &layout).expect("decode sync");
+    assert!(bs.utility.is_none());
+    assert_eq!(bs.outputs.len(), 1);
+    assert_eq!(bs.outputs[0].request_id.as_str(), "sync-live");
+    assert_eq!(bs.outputs[0].finish_reason.as_deref(), Some("length"));
 
     let live_err = encode_msgpack(&EncoderDispatchErrorReq {
         rid: "enc-live".into(),
@@ -1806,6 +1806,8 @@ async fn sglang_encoder_dispatch_error_aborts_live_request_and_ignores_inactive(
         .expect("live err ok")
         .into_vec();
     let bl = SglangProtocol::decode_batch(&ml, &layout).expect("decode live err");
+    assert!(bl.utility.is_none());
+    assert_eq!(bl.outputs.len(), 1);
     assert_eq!(bl.outputs[0].request_id.as_str(), "enc-live");
     assert!(bl.outputs[0].output_ids.is_empty());
     assert_eq!(bl.outputs[0].finish_reason.as_deref(), Some("abort"));
@@ -1849,10 +1851,16 @@ async fn sglang_encoder_dispatch_error_aborts_live_request_and_ignores_inactive(
         .await
         .expect("send");
     }
-    let _ = timeout(TIMEOUT, t.output_socket.recv())
+    let ms2 = timeout(TIMEOUT, t.output_socket.recv())
         .await
         .expect("sync2")
-        .expect("sync2 ok");
+        .expect("sync2 ok")
+        .into_vec();
+    let bs2 = SglangProtocol::decode_batch(&ms2, &layout).expect("decode sync2");
+    assert!(bs2.utility.is_none());
+    assert_eq!(bs2.outputs.len(), 1);
+    assert_eq!(bs2.outputs[0].request_id.as_str(), "sync-empty");
+    assert_eq!(bs2.outputs[0].finish_reason.as_deref(), Some("length"));
     let empty_msg_err = encode_msgpack(&EncoderDispatchErrorReq {
         rid: "enc-empty-msg".into(),
         error_msg: String::new(),
@@ -1874,7 +1882,11 @@ async fn sglang_encoder_dispatch_error_aborts_live_request_and_ignores_inactive(
         .expect("empty msg ok")
         .into_vec();
     let be = SglangProtocol::decode_batch(&me, &layout).expect("decode empty msg");
+    assert!(be.utility.is_none());
+    assert_eq!(be.outputs.len(), 1);
     assert_eq!(be.outputs[0].request_id.as_str(), "enc-empty-msg");
+    assert!(be.outputs[0].output_ids.is_empty());
+    assert_eq!(be.outputs[0].finish_reason.as_deref(), Some("abort"));
     assert_eq!(be.outputs[0].finish_message.as_deref(), Some("Aborted"));
     assert_eq!(be.outputs[0].finish_status, Some(500));
     assert_eq!(be.outputs[0].prompt_tokens, 2);
@@ -1901,6 +1913,8 @@ async fn sglang_encoder_dispatch_error_aborts_live_request_and_ignores_inactive(
         .expect("done ok")
         .into_vec();
     let bd = SglangProtocol::decode_batch(&md, &layout).expect("decode done");
+    assert!(bd.utility.is_none());
+    assert_eq!(bd.outputs.len(), 1);
     assert_eq!(bd.outputs[0].request_id.as_str(), "enc-done");
     assert_eq!(bd.outputs[0].finish_reason.as_deref(), Some("length"));
 
@@ -1939,9 +1953,14 @@ async fn sglang_encoder_dispatch_error_aborts_live_request_and_ignores_inactive(
         .expect("probe2 ok")
         .into_vec();
     let b2 = SglangProtocol::decode_batch(&m2, &layout).expect("decode probe2");
+    assert!(b2.utility.is_none());
+    assert_eq!(b2.outputs.len(), 1);
     assert_eq!(b2.outputs[0].request_id.as_str(), "probe-after-done");
+    assert_eq!(b2.outputs[0].finish_reason.as_deref(), Some("length"));
 
-    let _ = stop_tx.send(());
+    stop_tx
+        .send(())
+        .expect("rank must still be running before shutdown");
     timeout(TIMEOUT, rank)
         .await
         .expect("rank stop")
