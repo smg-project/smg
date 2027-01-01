@@ -212,19 +212,29 @@ pub async fn discover_engine_labels_guarded(
     )?;
     match connection_mode {
         ConnectionMode::Http => {
-            let labels = match http_runtime(runtime_type) {
-                Some(row) if row.metadata == MetadataRead::ModelListAndPath => {
-                    read_model_list_and_path_guarded(
-                        client,
-                        url,
-                        api_key,
-                        strict,
-                        row.path,
-                        policy_guard,
-                    )
-                    .await?
+            // Generic OpenAI-compatible backends (including nested SMG gateways)
+            // expose only `/v1/models`; probing SGLang's `/server_info` / `/model_info`
+            // (and their legacy `/get_*` fallbacks) would log spurious 404s or pick up
+            // an arbitrary downstream worker's proxied metadata.
+            let labels = if runtime_type == RuntimeType::Generic.as_str() {
+                read_model_list_guarded(client, url, api_key, strict, policy_guard).await?
+            } else {
+                match http_runtime(runtime_type) {
+                    Some(row) if row.metadata == MetadataRead::ModelListAndPath => {
+                        read_model_list_and_path_guarded(
+                            client,
+                            url,
+                            api_key,
+                            strict,
+                            row.path,
+                            policy_guard,
+                        )
+                        .await?
+                    }
+                    _ => {
+                        read_info_routes_guarded(client, url, api_key, strict, policy_guard).await?
+                    }
                 }
-                _ => read_info_routes_guarded(client, url, api_key, strict, policy_guard).await?,
             };
             Ok((labels, None))
         }
@@ -295,9 +305,37 @@ async fn read_info_routes_guarded(
         Err(_) => {}
     }
 
+    populate_model_list_labels_guarded(client, &base, api_key, strict, policy_guard, &mut labels)
+        .await?;
+
+    Ok(labels)
+}
+
+async fn read_model_list_guarded(
+    client: &Client,
+    url: &str,
+    api_key: Option<&str>,
+    strict: bool,
+    policy_guard: Option<&PoolTlsPolicyGuard>,
+) -> Result<HashMap<String, String>, String> {
+    let base = http_base_url(url);
+    let mut labels = HashMap::new();
+    populate_model_list_labels_guarded(client, &base, api_key, strict, policy_guard, &mut labels)
+        .await?;
+    Ok(labels)
+}
+
+async fn populate_model_list_labels_guarded(
+    client: &Client,
+    base: &str,
+    api_key: Option<&str>,
+    strict: bool,
+    policy_guard: Option<&PoolTlsPolicyGuard>,
+    labels: &mut HashMap<String, String>,
+) -> Result<(), String> {
     match http_get_json_classified::<ModelsResponse>(
         client,
-        &http_route_url(&base, "/v1/models"),
+        &http_route_url(base, "/v1/models"),
         api_key,
         policy_guard,
     )
@@ -327,7 +365,7 @@ async fn read_info_routes_guarded(
         Err(_) => {}
     }
 
-    Ok(labels)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -352,31 +390,8 @@ async fn read_model_list_and_path_guarded(
     let base = http_base_url(url);
     let mut labels = HashMap::new();
 
-    match http_get_json_classified::<ModelsResponse>(
-        client,
-        &http_route_url(&base, "/v1/models"),
-        api_key,
-        policy_guard,
-    )
-    .await
-    {
-        Ok(models) => {
-            if let Some(m) = models.data.first() {
-                if let Some(ref root) = m.root {
-                    labels.insert("model_path".to_string(), root.clone());
-                }
-                if let Some(ref id) = m.id {
-                    labels.insert("served_model_name".to_string(), id.clone());
-                }
-                if let Some(len) = m.max_model_len.filter(|&n| n > 0) {
-                    labels.insert("max_model_len".to_string(), len.to_string());
-                }
-            }
-        }
-        Err(MetadataError::PolicySuperseded(e)) => return Err(e),
-        Err(MetadataError::Failed(e)) if strict => return Err(format!("/v1/models: {e}")),
-        Err(_) => {}
-    }
+    populate_model_list_labels_guarded(client, &base, api_key, strict, policy_guard, &mut labels)
+        .await?;
 
     match http_get_json_classified::<VersionResponse>(
         client,

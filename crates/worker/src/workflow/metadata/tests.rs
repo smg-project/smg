@@ -1036,3 +1036,139 @@ async fn fetch_grpc_metadata_records_realtime_capabilities_and_handles_absence_o
         .expect_err("strict fails on timeout");
     assert!(err.contains("timed out"), "{err}");
 }
+
+#[tokio::test]
+async fn generic_http_metadata_reads_only_models_and_skips_engine_info_routes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use http::{StatusCode, Uri};
+
+    for (case, legacy_status) in [
+        ("nested gateway proxying 200", StatusCode::OK),
+        (
+            "nested gateway with no healthy workers (503)",
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+    ] {
+        let info_hits = Arc::new(AtomicUsize::new(0));
+        let info_hits_h = Arc::clone(&info_hits);
+        let handler = move |uri: Uri| {
+            let hits = Arc::clone(&info_hits_h);
+            async move {
+                match uri.path() {
+                    "/prefix/v1/models" if uri.query() == Some("token=v") => Ok((
+                        StatusCode::OK,
+                        r#"{"data":[{"id":"served-generic","root":"org/generic-model","max_model_len":131072}]}"#,
+                    )),
+                    "/prefix/server_info"
+                    | "/prefix/get_server_info"
+                    | "/prefix/model_info"
+                    | "/prefix/get_model_info" => {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        Ok((
+                            legacy_status,
+                            r#"{"model_path":"org/downstream-leak","served_model_name":"wrong","dp_size":4}"#,
+                        ))
+                    }
+                    _ => Err(StatusCode::NOT_FOUND),
+                }
+            }
+        };
+
+        let base = serve_router(axum::Router::new().fallback(handler)).await;
+        let url = format!("{base}/prefix?token=v");
+        let client = worker_client();
+        let connector = ScriptedConnector::default();
+
+        for strict in [false, true] {
+            let (labels, detected) = discover_engine_labels(
+                &client,
+                &connector,
+                &url,
+                ConnectionMode::Http,
+                RuntimeType::Generic.as_str(),
+                None,
+                strict,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{case} (strict={strict}): {e}"));
+
+            assert_eq!(detected, None, "{case}");
+            assert_eq!(
+                label(&labels, "served_model_name"),
+                Some("served-generic"),
+                "{case}"
+            );
+            assert_eq!(
+                label(&labels, "model_path"),
+                Some("org/generic-model"),
+                "{case}"
+            );
+            assert_eq!(label(&labels, "max_model_len"), Some("131072"), "{case}");
+            assert_eq!(label(&labels, "dp_size"), None, "{case}");
+        }
+        assert_eq!(
+            info_hits.load(Ordering::SeqCst),
+            0,
+            "{case}: generic HTTP metadata must never probe SGLang info routes"
+        );
+    }
+}
+
+#[tokio::test]
+async fn generic_http_metadata_honors_strict_mode_and_not_offered_models() {
+    use http::StatusCode;
+
+    let client = worker_client();
+    let connector = ScriptedConnector::default();
+
+    // 404 on /v1/models is NotOffered -> empty labels even under strict refresh.
+    let not_offered = serve_json_routes(vec![]).await;
+    for strict in [false, true] {
+        let (labels, _) = discover_engine_labels(
+            &client,
+            &connector,
+            &not_offered,
+            ConnectionMode::Http,
+            RuntimeType::Generic.as_str(),
+            None,
+            strict,
+        )
+        .await
+        .expect("404 /v1/models is tolerated as NotOffered");
+        assert!(labels.is_empty(), "strict={strict}: {labels:?}");
+    }
+
+    // 500 on /v1/models is tolerated during lenient registration and fails strict refresh.
+    let failing = serve_json_routes(vec![(
+        "/v1/models",
+        StatusCode::INTERNAL_SERVER_ERROR,
+        serde_json::json!({"error": "down"}),
+    )])
+    .await;
+    let (lenient, _) = discover_engine_labels(
+        &client,
+        &connector,
+        &failing,
+        ConnectionMode::Http,
+        RuntimeType::Generic.as_str(),
+        None,
+        false,
+    )
+    .await
+    .expect("lenient tolerates /v1/models 500");
+    assert!(lenient.is_empty());
+
+    let err = discover_engine_labels(
+        &client,
+        &connector,
+        &failing,
+        ConnectionMode::Http,
+        RuntimeType::Generic.as_str(),
+        None,
+        true,
+    )
+    .await
+    .expect_err("strict refresh fails on /v1/models 500");
+    assert!(err.starts_with("/v1/models: status 500"), "{err}");
+}
