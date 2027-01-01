@@ -120,6 +120,15 @@ impl GatewayPlaces {
         })
     }
 
+    pub(crate) fn taken_whole<'a>(&'a mut self, held: &'a [u32]) -> Taken<'a> {
+        (self.cached, self.undialed) = (None, 0);
+        Taken::Held(Held {
+            places: None,
+            stalled: held,
+            held,
+        })
+    }
+
     #[inline]
     pub(crate) fn taken_under<'a>(
         &'a mut self,

@@ -352,7 +352,7 @@ impl InForce {
             picks_retries: !leases_or_samples && engine.some_retry_alone(),
             asks_ahead: needs.signal_cells || holds_labels || admits,
             keepers_read_signals: engine.keepers_read_signals(),
-            reads_loads: needs.loads || needs.signal_cells,
+            reads_loads: engine.reads_decision_loads() || needs.signal_cells,
             any_shadow,
             pair_beside: match (held_bands, admits, any_shadow) {
                 (Some(_), _, _) => PairBeside::Holds,

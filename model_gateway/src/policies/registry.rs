@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     ops::Deref,
     sync::{
-        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
+        atomic::{fence, AtomicBool, AtomicU8, AtomicUsize, Ordering},
         Arc, LazyLock, OnceLock, Weak,
     },
     time::Duration,
@@ -289,6 +289,7 @@ pub struct EngineHost {
     controller_answer_wait: Duration,
 
     lent_trees: Arc<OnceLock<Arc<LentTrees>>>,
+    keep_lent_sent: Arc<AtomicBool>,
 
     routing_key_override: bool,
 
@@ -511,6 +512,7 @@ impl EngineHost {
                 DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS as u64,
             ),
             lent_trees: Arc::new(OnceLock::new()),
+            keep_lent_sent: Arc::new(AtomicBool::new(false)),
             routing_key_override: routing_key_override.enabled,
             side_names: Arc::default(),
             routing_key_headers: Arc::new(routing_key_headers),
@@ -930,7 +932,7 @@ impl EngineHost {
         let shed = RouterConfig::shed_word_of(&document);
         let overload_on = spec.overload_switch() != OverloadSwitch::Off;
         let trees = &self.lent_trees;
-        let followed = labels::trees_under(trees, workers, document, &spec);
+        let followed = labels::trees_under(trees, workers, document, &spec, &self.keep_lent_sent);
         let applied = {
             // Spans the apply: a refresh in between would put back the standing spec's bits.
             let _one_at_a_time = self.text_needs_refresh.lock();
@@ -991,9 +993,13 @@ impl EngineHost {
             let made = respec(labels, generation);
             made.inspect(|(_, spec)| join_needs([&text, &pairs], &callers, spec))
         };
+        let (trees, keep) = (
+            Arc::clone(&self.lent_trees),
+            Arc::clone(&self.keep_lent_sent),
+        );
         self.labels
             .host()
-            .set_respec(Box::new(joining), workers, Arc::clone(&self.lent_trees));
+            .set_respec(Box::new(joining), workers, trees, keep);
     }
 
     pub(crate) fn label_places(&self, model_id: &str, hint: &str) -> Option<bool> {
@@ -1023,6 +1029,12 @@ impl EngineHost {
 
     pub(crate) fn lent_cell(&self) -> Arc<OnceLock<Arc<LentTrees>>> {
         Arc::clone(&self.lent_trees)
+    }
+
+    pub(crate) fn keep_lent_sent(&self) {
+        self.keep_lent_sent.store(true, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+        let _ = self.lent_trees.get().map(|t| t.keep_sent());
     }
 
     #[cfg(test)]

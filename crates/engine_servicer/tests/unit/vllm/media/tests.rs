@@ -3,7 +3,7 @@ use std::{
     hint::spin_loop,
     pin::Pin,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc, Barrier,
     },
     task::{Context, Poll, Waker},
@@ -66,6 +66,29 @@ fn poll_once<F: Future + Unpin>(fut: &mut F) -> Poll<F::Output> {
 }
 
 #[test]
+fn a_free_slot_is_taken_whatever_the_waiter_count() {
+    for limit in [1usize, 2] {
+        let gate = gate_with(limit);
+        gate.waiting.store(limit, Ordering::Release);
+        let mut held = Vec::with_capacity(limit);
+        for _ in 0..limit {
+            match poll_once(&mut Box::pin(gate.acquire())) {
+                Poll::Ready(Ok(permit)) => held.push(permit),
+                other => panic!("a free slot was refused with waiting={limit}: {other:?}"),
+            }
+            assert_eq!(
+                gate.waiting.load(Ordering::Acquire),
+                limit,
+                "taking a free permit must not modify waiting"
+            );
+        }
+        gate.waiting.store(0, Ordering::Release);
+        drop(held);
+        assert_eq!(gate.inflight.available_permits(), limit);
+    }
+}
+
+#[test]
 fn concurrent_acquire_with_free_slot_never_sheds() {
     const ROUNDS: usize = 20_000;
     for limit in [1usize, 2] {
@@ -73,7 +96,7 @@ fn concurrent_acquire_with_free_slot_never_sheds() {
         let gate = Arc::new(gate_with(limit));
         let start = Arc::new(Barrier::new(callers));
         let finish = Arc::new(Barrier::new(callers));
-        let overlaps = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
         let runtimes: Vec<_> = (0..callers)
             .map(|_| {
                 tokio::runtime::Builder::new_current_thread()
@@ -90,7 +113,7 @@ fn concurrent_acquire_with_free_slot_never_sheds() {
                     let gate = Arc::clone(&gate);
                     let start = Arc::clone(&start);
                     let finish = Arc::clone(&finish);
-                    let overlaps = Arc::clone(&overlaps);
+                    let stop = Arc::clone(&stop);
                     s.spawn(move || {
                         let mut failures = Vec::new();
                         for round in 0..ROUNDS {
@@ -106,17 +129,25 @@ fn concurrent_acquire_with_free_slot_never_sheds() {
                                     }
                                     for _ in 0..128 {
                                         if gate.waiting.load(Ordering::Acquire) > 0 {
-                                            overlaps.fetch_add(1, Ordering::Relaxed);
                                             break;
                                         }
                                         spin_loop();
                                     }
                                     drop(permit);
                                 }
-                                Ok(Err(status)) => failures.push((round, status.to_string())),
-                                Err(_) => failures.push((round, "timed out".to_string())),
+                                Ok(Err(status)) => {
+                                    failures.push((round, status.to_string()));
+                                    stop.store(true, Ordering::Release);
+                                }
+                                Err(_) => {
+                                    failures.push((round, "timed out".to_string()));
+                                    stop.store(true, Ordering::Release);
+                                }
                             }
                             finish.wait();
+                            if stop.load(Ordering::Acquire) {
+                                break;
+                            }
                         }
                         failures
                     })
@@ -134,10 +165,6 @@ fn concurrent_acquire_with_free_slot_never_sheds() {
             0,
             "spurious refusals with max_inflight={limit} and {callers} callers: first={:?}",
             all_failures.iter().find_map(|f| f.first())
-        );
-        assert!(
-            overlaps.load(Ordering::Relaxed) > 0,
-            "threads never overlapped while a permit was held (limit={limit})"
         );
         assert_eq!(gate.waiting.load(Ordering::Acquire), 0);
         assert_eq!(gate.inflight.available_permits(), limit);

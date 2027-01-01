@@ -842,6 +842,7 @@ impl LoadLimits {
         let on_if = if pool == 0 && load.live_worker.is_some() {
             let live = load.in_flight();
             if live == i64::MAX {
+                let _ = self.closed_by_panic(load, pool);
                 return false;
             }
             live
