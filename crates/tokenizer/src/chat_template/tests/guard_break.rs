@@ -239,7 +239,9 @@ fn guard_loop_look_alikes_match_unlowered_bytes_and_errors() {
                 "loaded compiled source break count mismatch on {name}: {loaded}"
             );
         }
-        let got = render_state(tmpl, &msgs, LowerMode::All);
+        let got = state
+            .apply(&msgs, ChatTemplateParams::default())
+            .map_err(|e| e.to_string());
         let want_no_b = render_state(tmpl, &msgs, LowerMode::NoGuardBreak);
         let want_none = render_state(tmpl, &msgs, LowerMode::NoAstLowering);
         assert_eq!(got, want_no_b, "parity vs guard-break-off failed on {name}");
@@ -556,10 +558,6 @@ fn generated_guard_loop_templates_20k_match_unlowered() {
         }
 
         assert_parses(&format!("guard_gen#{i}"), &buf);
-        let lowered = lower_template(&buf);
-        let has_break = lowered
-            .as_deref()
-            .is_some_and(|s| s.contains("{% break %}"));
         let eligible_without_plus = !use_debug
             && !use_debug_alias
             && !nested_filter_loop
@@ -571,17 +569,54 @@ fn generated_guard_loop_templates_20k_match_unlowered() {
             && iter_pick <= 6
             && lead_pick <= 8
             && matches!(guard_kind, 0..=2);
-        if has_break {
+        let expect_break = eligible_without_plus && !plus_closer;
+
+        let st_all = ChatTemplateState::new(Some(buf.clone())).unwrap();
+        let st_no_b =
+            with_guard_break_disabled(|| ChatTemplateState::new(Some(buf.clone())).unwrap());
+        let st_none = with_lowering_disabled(|| ChatTemplateState::new(Some(buf.clone())).unwrap());
+
+        let src_all = compiled_source(&st_all);
+        let src_no_b = compiled_source(&st_no_b);
+        if expect_break {
+            let expected_src = src_no_b.replacen(
+                "{%- set ns.hit = 1 -%}",
+                "{%- set ns.hit = 1 -%}{% break %}",
+                1,
+            );
+            assert_eq!(
+                src_all, expected_src,
+                "guard_gen#{i}: compiled source must contain break at expected splice offset: {buf}"
+            );
             rewritten += 1;
             if guard_kind == 1 {
                 sc_and_live += 1;
             }
-        } else if plus_closer && eligible_without_plus {
-            plus_closer_only += 1;
+        } else {
+            assert_eq!(
+                src_all, src_no_b,
+                "guard_gen#{i}: refused loop must not alter compiled source: {buf}"
+            );
+            if !with_slice || use_debug || use_debug_alias {
+                assert_eq!(
+                    src_all, buf,
+                    "guard_gen#{i}: unrewritten template must load original source verbatim"
+                );
+            }
+            if plus_closer && eligible_without_plus {
+                plus_closer_only += 1;
+            }
         }
-        let got = render_state(&buf, &msgs, LowerMode::All);
-        let want_no_b = render_state(&buf, &msgs, LowerMode::NoGuardBreak);
-        let want_none = render_state(&buf, &msgs, LowerMode::NoAstLowering);
+
+        let got = st_all
+            .apply(&msgs, ChatTemplateParams::default())
+            .map_err(|e| e.to_string());
+        let want_no_b = st_no_b
+            .apply(&msgs, ChatTemplateParams::default())
+            .map_err(|e| e.to_string());
+        let want_none = st_none
+            .apply(&msgs, ChatTemplateParams::default())
+            .map_err(|e| e.to_string());
         assert_eq!(got, want_no_b, "guard_gen#{i} vs no_guard_break: {buf}");
         assert_eq!(got, want_none, "guard_gen#{i} vs no_ast_lowering: {buf}");
     }
@@ -907,6 +942,16 @@ fn vendored_ernie45_fixtures_toggles_and_three_rewrite_composition() {
             && src_set.matches("{% break %}").count() == 1,
         "ChatTemplateState::set must keep all three rewrites: {src_set}"
     );
+    with_emit_split_disabled(|| {
+        with_lowering_disabled(|| st_off.set(all_three.to_owned()).unwrap());
+    });
+    let set_got = st_all.apply(&conv, ChatTemplateParams::default()).unwrap();
+    let set_want = st_off.apply(&conv, ChatTemplateParams::default()).unwrap();
+    assert_eq!(set_got, set_want, "ChatTemplateState::set render parity");
+    assert_eq!(
+        set_got, "<ctl>user:1<ctl>tool:1<ctl>assistant:1",
+        "ChatTemplateState::set rendered output"
+    );
 
     // When only guard_break rewrites (no emit_split), `__smg_cat` must remain unregistered.
     let guard_only_cat = "{%- set ns = namespace(found=false) -%}{%- for j in range(messages | length) -%}{%- if not ns.found -%}{%- set ns.found = true -%}{%- endif -%}{%- endfor -%}{{ messages | __smg_cat }}";
@@ -943,18 +988,12 @@ fn slice_and_guard_break_compose_in_both_orders_including_overwritten_slice() {
     let slice_sibling_same_name = "{%- if messages[0]['role'] == 'system' -%}{%- set v = messages[1:] -%}{%- else -%}{%- set v = messages[2:] -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}";
     let guard_ok = "{%- set ns = namespace(found=false, role='') -%}{%- for j in range(messages | length) -%}{%- if not ns.found -%}{%- if messages[j]['role'] == 'tool' -%}{%- set ns.role = messages[j]['role'] -%}{%- set ns.found = true -%}{%- endif -%}{%- endif -%}{%- endfor -%}{{ ns.role }}";
 
-    let lower_or_same = |t: &str| lower_template(t).unwrap_or_else(|| t.to_owned());
-    let low_slice_ok = lower_or_same(slice_ok);
-    let low_slice_ov = lower_or_same(slice_overwritten);
-    let low_slice_post_if = lower_or_same(slice_post_if_reset);
-    let low_slice_sib = lower_or_same(slice_sibling_same_name);
-    let low_guard_ok = lower_or_same(guard_ok);
-    assert!(
-        low_slice_ok.contains("(messages[1:] | list)") && !low_slice_ok.contains("{% break %}")
+    let expected_slice_ok = slice_ok.replacen("messages[1:]", "(messages[1:] | list)", 1);
+    let expected_guard_ok = guard_ok.replacen(
+        "{%- set ns.found = true -%}",
+        "{%- set ns.found = true -%}{% break %}",
+        1,
     );
-    assert!(!low_slice_ov.contains("| list)") && !low_slice_ov.contains("{% break %}"));
-    assert!(!low_slice_post_if.contains("| list)") && !low_slice_post_if.contains("{% break %}"));
-    assert!(!low_slice_sib.contains("| list)") && !low_slice_sib.contains("{% break %}"));
     for (refused_label, refused_tmpl) in [
         ("slice_overwritten", slice_overwritten),
         ("slice_post_if_reset", slice_post_if_reset),
@@ -967,67 +1006,75 @@ fn slice_and_guard_break_compose_in_both_orders_including_overwritten_slice() {
             "{refused_label}: refused template must load original source verbatim"
         );
     }
-    assert!(!low_guard_ok.contains("| list)") && low_guard_ok.matches("{% break %}").count() == 1);
 
     for (label, combined, expected_src) in [
         (
             "valid_slice_then_guard",
             format!("{slice_ok}|{guard_ok}"),
-            format!("{low_slice_ok}|{low_guard_ok}"),
+            format!("{expected_slice_ok}|{expected_guard_ok}"),
         ),
         (
             "guard_then_valid_slice",
             format!("{guard_ok}|{slice_ok}"),
-            format!("{low_guard_ok}|{low_slice_ok}"),
+            format!("{expected_guard_ok}|{expected_slice_ok}"),
         ),
         (
             "overwritten_slice_then_guard",
             format!("{slice_overwritten}|{guard_ok}"),
-            format!("{low_slice_ov}|{low_guard_ok}"),
+            format!("{slice_overwritten}|{expected_guard_ok}"),
         ),
         (
             "guard_then_overwritten_slice",
             format!("{guard_ok}|{slice_overwritten}"),
-            format!("{low_guard_ok}|{low_slice_ov}"),
+            format!("{expected_guard_ok}|{slice_overwritten}"),
         ),
         (
             "post_if_reset_slice_then_guard",
             format!("{slice_post_if_reset}|{guard_ok}"),
-            format!("{low_slice_post_if}|{low_guard_ok}"),
+            format!("{slice_post_if_reset}|{expected_guard_ok}"),
         ),
         (
             "guard_then_post_if_reset_slice",
             format!("{guard_ok}|{slice_post_if_reset}"),
-            format!("{low_guard_ok}|{low_slice_post_if}"),
+            format!("{expected_guard_ok}|{slice_post_if_reset}"),
         ),
         (
             "sibling_same_name_slice_then_guard",
             format!("{slice_sibling_same_name}|{guard_ok}"),
-            format!("{low_slice_sib}|{low_guard_ok}"),
+            format!("{slice_sibling_same_name}|{expected_guard_ok}"),
         ),
         (
             "guard_then_sibling_same_name_slice",
             format!("{guard_ok}|{slice_sibling_same_name}"),
-            format!("{low_guard_ok}|{low_slice_sib}"),
+            format!("{expected_guard_ok}|{slice_sibling_same_name}"),
         ),
     ] {
         assert_parses(label, &combined);
-        let got_src = lower_or_same(&combined);
-        assert_eq!(got_src, expected_src, "{label}: composition drifted");
         let st_combined = ChatTemplateState::new(Some(combined.clone())).unwrap();
+        let st_no_gb =
+            with_guard_break_disabled(|| ChatTemplateState::new(Some(combined.clone())).unwrap());
+        let st_no_ast =
+            with_lowering_disabled(|| ChatTemplateState::new(Some(combined.clone())).unwrap());
         assert_eq!(
             compiled_source(&st_combined),
             expected_src,
             "{label}: loaded compiled source drifted"
         );
+        let got = st_combined
+            .apply(&msgs, ChatTemplateParams::default())
+            .map_err(|e| e.to_string());
         assert_eq!(
-            render_state(&combined, &msgs, LowerMode::All),
-            render_state(&combined, &msgs, LowerMode::NoGuardBreak),
+            got,
+            st_no_gb
+                .apply(&msgs, ChatTemplateParams::default())
+                .map_err(|e| e.to_string()),
             "{label}: render parity vs no_guard_break"
         );
         assert_eq!(
-            render_state(&combined, &msgs, LowerMode::All),
-            render_state(&combined, &msgs, LowerMode::NoAstLowering),
+            got,
+            st_no_ast
+                .apply(&msgs, ChatTemplateParams::default())
+                .map_err(|e| e.to_string()),
             "{label}: render parity vs no_ast_lowering"
         );
     }
@@ -1066,25 +1113,52 @@ fn multi_newline_after_trimmed_flip_splices_break_and_matches_unlowered() {
 
 #[test]
 fn plus_closer_after_flip_skips_rewrite_and_loads_original() {
-    let tmpl = "{%-set ns=namespace(f=false)-%}{%-for j in range(3)-%}{%-if not ns.f-%}{%-set ns.f=true+%}\n\n{%endif%}{%-endfor-%}";
-    assert_parses("plus_closer_after_flip", tmpl);
+    let plus_tmpl = "{%-set ns=namespace(f=false)-%}{%-for j in range(3)-%}{%-if not ns.f-%}{%-set ns.f=true+%}{%-endif-%}{%-endfor-%}";
+    let plain_twin = "{%-set ns=namespace(f=false)-%}{%-for j in range(3)-%}{%-if not ns.f-%}{%-set ns.f=true%}{%-endif-%}{%-endfor-%}";
+    let expected_twin_loaded = "{%-set ns=namespace(f=false)-%}{%-for j in range(3)-%}{%-if not ns.f-%}{%-set ns.f=true%}{% break %}{%-endif-%}{%-endfor-%}";
+    assert_parses("plus_closer_after_flip", plus_tmpl);
+    assert_parses("plain_closer_twin", plain_twin);
+
+    let msgs = [json!({"role": "user", "content": "hi"})];
+
+    // The `+%}` closer reaches `tag_close_offset` directly and skips the rewrite.
     let _ = take_guard_break_splices();
-    let st_on = ChatTemplateState::new(Some(tmpl.to_owned())).unwrap();
+    let st_plus = ChatTemplateState::new(Some(plus_tmpl.to_owned())).unwrap();
     assert_eq!(
         take_guard_break_splices(),
         0,
         "+%}} closer must record zero guard-break splices"
     );
     assert_eq!(
-        compiled_source(&st_on),
-        tmpl,
+        compiled_source(&st_plus),
+        plus_tmpl,
         "+%}} closer must skip rewrite and load original source verbatim"
     );
-    let st_off = with_lowering_disabled(|| ChatTemplateState::new(Some(tmpl.to_owned())).unwrap());
-    let msgs = vec![json!({"role": "user", "content": "hi"})];
     assert_eq!(
-        st_on.apply(&msgs, ChatTemplateParams::default()).unwrap(),
-        st_off.apply(&msgs, ChatTemplateParams::default()).unwrap(),
-        "+%}} closer render must match unlowered output"
+        st_plus.apply(&msgs, ChatTemplateParams::default()).unwrap(),
+        "",
+        "+%}} closer render must match expected empty output"
     );
+
+    // The twin differing only by `%}` instead of `+%}` is rewritten at the flip tag.
+    let _ = take_guard_break_splices();
+    let st_twin = ChatTemplateState::new(Some(plain_twin.to_owned())).unwrap();
+    assert_eq!(
+        take_guard_break_splices(),
+        1,
+        "plain %}} closer twin must record one guard-break splice"
+    );
+    assert_eq!(
+        compiled_source(&st_twin),
+        expected_twin_loaded,
+        "plain %}} closer twin must splice break immediately after flip tag"
+    );
+    let st_twin_off =
+        with_lowering_disabled(|| ChatTemplateState::new(Some(plain_twin.to_owned())).unwrap());
+    let twin_got = st_twin.apply(&msgs, ChatTemplateParams::default()).unwrap();
+    let twin_want = st_twin_off
+        .apply(&msgs, ChatTemplateParams::default())
+        .unwrap();
+    assert_eq!(twin_got, twin_want, "plain %}} closer twin render parity");
+    assert_eq!(twin_got, "", "plain %}} closer twin render output");
 }
