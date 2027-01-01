@@ -6,7 +6,7 @@ mod counting_alloc;
 use std::fmt::Write as _;
 
 use counting_alloc::calls_of;
-use smg_worker::model_type::ModelType;
+use smg_worker::{inference_pool::InferencePoolKey, model_type::ModelType};
 
 const SAMPLES: &[ModelType] = &[
     ModelType::empty(),
@@ -51,6 +51,28 @@ fn display_and_serialize_perform_zero_heap_allocations() {
             std::str::from_utf8(&json).unwrap(),
             serde_json::to_string(&expected_names).unwrap(),
             "{mt:?}"
+        );
+    }
+}
+
+#[test]
+fn inference_pool_key_deserialize_borrows_without_intermediate_string() {
+    for (json, ns, name) in [
+        ("\"prod/llama\"", "prod", "llama"),
+        (
+            "\"ml-serving/llama3-70b-instruct.prod.cluster\"",
+            "ml-serving",
+            "llama3-70b-instruct.prod.cluster",
+        ),
+    ] {
+        let allocs = calls_of(|| {
+            let key: InferencePoolKey = serde_json::from_str(json).unwrap();
+            assert_eq!(key.namespace(), ns);
+            assert_eq!(key.name(), name);
+        });
+        assert_eq!(
+            allocs, 2,
+            "deserializing {json} must allocate only namespace and name, not an intermediate String"
         );
     }
 }

@@ -2,7 +2,7 @@
 use std::sync::Arc;
 use std::{fmt, str::FromStr};
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 
 #[cfg(feature = "runtime")]
 use crate::{
@@ -164,8 +164,21 @@ impl Serialize for InferencePoolKey {
 
 impl<'de> Deserialize<'de> for InferencePoolKey {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = String::deserialize(deserializer)?;
-        Self::parse(&value).map_err(serde::de::Error::custom)
+        struct InferencePoolKeyVisitor;
+
+        impl de::Visitor<'_> for InferencePoolKeyVisitor {
+            type Value = InferencePoolKey;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an inference pool key `{namespace}/{name}`")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                InferencePoolKey::parse(value).map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_str(InferencePoolKeyVisitor)
     }
 }
 
@@ -315,6 +328,41 @@ mod tests {
             key
         );
         assert!(serde_json::from_str::<InferencePoolKey>("\"bad\"").is_err());
+    }
+
+    #[test]
+    fn deserialize_borrows_handles_escapes_owned_value_and_rejects_invalid_inputs() {
+        let expected = InferencePoolKey::new("prod", "llama").unwrap();
+
+        let from_str: InferencePoolKey = serde_json::from_str("\"prod/llama\"").unwrap();
+        assert_eq!(from_str, expected);
+
+        let from_escaped: InferencePoolKey = serde_json::from_str("\"prod\\u002fllama\"").unwrap();
+        assert_eq!(from_escaped, expected);
+
+        let from_value: InferencePoolKey =
+            serde_json::from_value(serde_json::json!("prod/llama")).unwrap();
+        assert_eq!(from_value, expected);
+
+        for non_string in ["123", "null", "true", "[]", "{}"] {
+            let err = serde_json::from_str::<InferencePoolKey>(non_string).unwrap_err();
+            assert!(
+                err.to_string().contains("an inference pool key"),
+                "non-string {non_string} error should explain expected key: {err}"
+            );
+        }
+
+        for invalid in [
+            "\"no-slash\"",
+            "\"Upper/name\"",
+            "\"ns/bad_name\"",
+            "\"a/b/c\"",
+        ] {
+            assert!(
+                serde_json::from_str::<InferencePoolKey>(invalid).is_err(),
+                "invalid key {invalid} must be rejected"
+            );
+        }
     }
 
     #[test]
