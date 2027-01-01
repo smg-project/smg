@@ -1,7 +1,11 @@
 //! Which workers of a host's index of cache events read from each other. The host keeps it as it
 //! numbers them, so a lookup reads one set by its key.
 
-use std::sync::{Arc, Weak};
+use std::{
+    borrow::Borrow,
+    hash::{Hash, Hasher},
+    sync::{Arc, Weak},
+};
 
 use arc_swap::{ArcSwap, Guard};
 use parking_lot::{Mutex, MutexGuard};
@@ -16,15 +20,65 @@ use smg_worker::{
 use super::overlap::{set, unset, NUMBERS};
 use crate::document::spec::{AppliedSpec, Digest, PeerReadSpec};
 
-/// Workers that read from each other: one identity, one `InferencePool`, one value of the label,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum PeerDomain<S = String> {
+    Default,
+    Pairing(S),
+    Label(S, S),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct Group<I, S> {
+    pub(super) identity: I,
+    pub(super) inference_pool: Option<S>,
+    pub(super) domain: PeerDomain<S>,
+    pub(super) side: Side,
+    pub(super) shadow_set: Option<S>,
+}
+
+/// Workers that read from each other: one identity, one `InferencePool`, one domain,
 /// one side of a `shadow` and one set of shadow workers.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct PeerGroup {
-    pub(super) identity: Arc<str>,
-    pub(super) inference_pool: Option<String>,
-    pub(super) domain: Option<(String, String)>,
-    pub(super) side: Side,
-    pub(super) shadow_set: Option<String>,
+pub struct PeerGroup(pub(super) Group<Arc<str>, String>);
+
+pub(super) trait PeerGroupKey {
+    fn as_key(&self) -> Group<&str, &str>;
+}
+
+impl<I: AsRef<str>, S: AsRef<str>> PeerGroupKey for Group<I, S> {
+    fn as_key(&self) -> Group<&str, &str> {
+        Group {
+            identity: self.identity.as_ref(),
+            inference_pool: self.inference_pool.as_ref().map(AsRef::as_ref),
+            domain: match &self.domain {
+                PeerDomain::Default => PeerDomain::Default,
+                PeerDomain::Pairing(p) => PeerDomain::Pairing(p.as_ref()),
+                PeerDomain::Label(k, v) => PeerDomain::Label(k.as_ref(), v.as_ref()),
+            },
+            side: self.side,
+            shadow_set: self.shadow_set.as_ref().map(AsRef::as_ref),
+        }
+    }
+}
+
+impl<'a> Borrow<dyn PeerGroupKey + 'a> for Group<Arc<str>, String> {
+    fn borrow(&self) -> &(dyn PeerGroupKey + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn PeerGroupKey + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_key() == other.as_key()
+    }
+}
+
+impl Eq for dyn PeerGroupKey + '_ {}
+
+impl Hash for dyn PeerGroupKey + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_key().hash(state);
+    }
 }
 
 /// The digest of the sets that a spec's `shadow`s name, and whether the worker is of one.
@@ -43,7 +97,7 @@ pub struct PeerGroups {
 #[derive(Clone, Default)]
 pub(super) struct PeerRows {
     joined: FxHashMap<u32, Joined>,
-    groups: FxHashMap<PeerGroup, Vec<u64>>,
+    groups: FxHashMap<Group<Arc<str>, String>, Vec<u64>>,
 }
 
 impl PeerGroups {
@@ -63,7 +117,7 @@ impl PeerGroups {
         let joins = is_up(worker) && (number as usize) < NUMBERS;
         let groups = if joins { of() } else { Vec::new() };
         let labels = &worker.metadata().spec;
-        let row = |group: &PeerGroup| (worker.url().into(), Arc::downgrade(labels), group.side);
+        let row = |group: &PeerGroup| (worker.url().into(), Arc::downgrade(labels), group.0.side);
         self.write(&alone, number, groups.first().map(row), groups);
     }
 
@@ -87,7 +141,7 @@ impl PeerGroups {
         rows.joined.remove(&number);
         rows.joined.extend(row.map(|row| (number, row)));
         for group in groups {
-            let numbers = rows.groups.entry(group).or_default();
+            let numbers = rows.groups.entry(group.0).or_default();
             numbers.resize(numbers.len().max(number as usize / 64 + 1), 0);
             set(numbers, number as usize);
         }
@@ -100,7 +154,7 @@ impl PeerGroups {
 }
 
 impl PeerRows {
-    pub(super) fn numbers(&self, group: &PeerGroup) -> Option<&[u64]> {
+    pub(super) fn numbers(&self, group: &dyn PeerGroupKey) -> Option<&[u64]> {
         self.groups.get(group).map(Vec::as_slice)
     }
 
@@ -145,23 +199,44 @@ pub(super) fn is_up(worker: &dyn Worker) -> bool {
     )
 }
 
-/// `None` where `worker` states no peer endpoint or lacks the domain's label, and where reads are
-/// off. The workers of an `InferencePool` read from each other alone, as its requests stay in it.
-pub(super) fn group_of(reads: &PeerReadSpec, worker: &dyn Worker, side: Side) -> Option<PeerGroup> {
+/// `None` where `worker` states no peer endpoint or lacks `domain_label`, or reads are off.
+/// Unset `domain_label` groups by `pairing_protocol` when stated, else one shared default group.
+pub(super) fn key_of<'a>(
+    reads: &'a PeerReadSpec,
+    worker: &'a dyn Worker,
+    side: Side,
+) -> Option<Group<&'a Arc<str>, &'a str>> {
     let (peer, spec) = (&worker.metadata().peer_prefix, &worker.metadata().spec);
     let peer = peer.as_ref().filter(|_| reads.enabled)?;
-    let domain = match &reads.domain_label {
-        Some(key) => Some((key.clone(), spec.labels.get(key)?.clone())),
-        None => None,
+    let label = |key: &str| spec.labels.get(key).map(String::as_str);
+    let explicit = worker.pd_pairing().explicit();
+    let domain = match reads.domain_label.as_deref() {
+        Some(key) => PeerDomain::Label(key, label(key)?),
+        None => explicit.map_or(PeerDomain::Default, PeerDomain::Pairing),
     };
     let pooled = is_inference_pool_spec(spec).then_some(INFERENCE_POOL_LABEL);
-    Some(PeerGroup {
-        identity: Arc::clone(&peer.identity),
-        inference_pool: pooled.and_then(|key| spec.labels.get(key)).cloned(),
+    Some(Group {
+        identity: &peer.identity,
+        inference_pool: pooled.and_then(label),
         domain,
         side,
-        shadow_set: spec.labels.get(SHADOW_LABEL).cloned(),
+        shadow_set: label(SHADOW_LABEL),
     })
+}
+
+fn group_of(reads: &PeerReadSpec, worker: &dyn Worker, side: Side) -> Option<PeerGroup> {
+    let g = key_of(reads, worker, side)?;
+    Some(PeerGroup(Group {
+        identity: Arc::clone(g.identity),
+        inference_pool: g.inference_pool.map(str::to_owned),
+        domain: match g.domain {
+            PeerDomain::Default => PeerDomain::Default,
+            PeerDomain::Pairing(p) => PeerDomain::Pairing(p.to_owned()),
+            PeerDomain::Label(k, v) => PeerDomain::Label(k.to_owned(), v.to_owned()),
+        },
+        side: g.side,
+        shadow_set: g.shadow_set.map(str::to_owned),
+    }))
 }
 
 #[cfg(test)]

@@ -13,7 +13,7 @@ workers:
       - --server-arg
       - 'peer_prefix_endpoints=["a:7100"]'
       - --server-arg
-      - 'pairing_protocol=one'
+      - 'weight_version=one'
   - name: b
     wire: grpc
     args:
@@ -26,7 +26,7 @@ workers:
       - --server-arg
       - 'peer_prefix_endpoints=["b:7101"]'
       - --server-arg
-      - 'pairing_protocol=one'
+      - 'weight_version=one'
   - name: c
     wire: grpc
     args:
@@ -37,7 +37,7 @@ workers:
       - --server-arg
       - 'peer_prefix_endpoints=["c:7102"]'
       - --server-arg
-      - 'pairing_protocol=two'
+      - 'weight_version=two'
 
 script:
   - send:
