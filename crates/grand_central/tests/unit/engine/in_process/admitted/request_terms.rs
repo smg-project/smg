@@ -2455,8 +2455,22 @@ fn returning_turn_request_limit_respects_lowered_band_level_and_skips_fifo() {
         let h0 = place(0, Some(high[0])).expect("band 0 ceiling is 100 so both workers are usable");
         let h1 = place(0, Some(high[1])).expect("second band 0 turn places");
         drop((h0, h1));
+    }
+}
 
-        let aged_doc = delayed_cap_spec(
+#[test]
+fn returning_starved_turn_skips_usable_check_under_request_limit() {
+    use crate::{
+        engine::Ticket,
+        tracking::{
+            lease::{Outcome, TransportClass},
+            Placement,
+        },
+    };
+
+    let ok = Outcome::reported(200, TransportClass::Ok);
+    for order in ["first-fit", "best-fit"] {
+        let doc = delayed_cap_spec(
             json!({
                 "load_limits": {
                     "single": [
@@ -2483,44 +2497,44 @@ fn returning_turn_request_limit_respects_lowered_band_level_and_skips_fifo() {
             }),
             json!({}),
         );
-        let aged_engine = hosted_with(&aged_doc, &StageRegistry::builtin().holding_requests());
-        let aged_list = pool(2);
-        let aged_members = PublishedList::new(Arc::clone(&aged_list));
-        let place_aged = |ticket: Option<Ticket>| {
-            aged_engine
+        let engine = hosted_with(&doc, &StageRegistry::builtin().holding_requests());
+        let list = pool(2);
+        let members = PublishedList::new(Arc::clone(&list));
+        let place = |ticket: Option<Ticket>| {
+            engine
                 .place(&PlaceRequest {
                     ticket,
-                    ..sized_req(&aged_members, &[1_u32; 10], 0, -100)
+                    ..sized_req(&members, &[1_u32; 10], 0, -100)
                 })
                 .map(Placement::kept)
         };
-        let report_aged = |running: [i32; 2]| {
-            let of = |at: usize| (aged_list[at].url().to_owned(), report_with(running[at], 0));
-            publish_reports(aged_engine, &HashMap::from([of(0), of(1)]));
+        let report = |running: [i32; 2]| {
+            let of = |at: usize| (list[at].url().to_owned(), report_with(running[at], 0));
+            publish_reports(engine, &HashMap::from([of(0), of(1)]));
         };
         let mut fill = [(); 2].map(|()| {
-            let mut p = place_aged(None).expect("fills 1/1 on both workers");
+            let mut p = place(None).expect("fills 1/1 on both workers");
             p.sent(Side::Single);
             p
         });
-        let aged_tickets = [(); 2].map(|()| {
-            let Err(Unplaced::Held(t)) = place_aged(None) else {
+        let tickets = [(); 2].map(|()| {
+            let Err(Unplaced::Held(t)) = place(None) else {
                 panic!("{order}: aged test ticket queued");
             };
             t
         });
-        report_aged([10, 10]);
+        report([10, 10]);
         for p in &mut fill {
             p.ended(Side::Single, ok);
         }
-        assert!(!aged_engine.tickets.turned_for(aged_tickets[0].id, MODEL, 1));
-        aged_engine.sweep(Instant::now() + Duration::from_secs(10));
-        assert!(aged_engine.tickets.turned_for(aged_tickets[0].id, MODEL, 1));
-        assert!(aged_engine.tickets.turned_for(aged_tickets[1].id, MODEL, 1));
-        report_aged([10, 0]);
-        let a0 = place_aged(Some(aged_tickets[0]))
-            .expect("starved aged turn bypasses usable check on return");
-        assert_eq!(a0.worker.url(), aged_list[1].url());
-        drop(a0);
+        assert!(!engine.tickets.turned_for(tickets[0].id, MODEL, 1));
+        engine.sweep(Instant::now() + Duration::from_secs(10));
+        assert!(engine.tickets.turned_for(tickets[0].id, MODEL, 1));
+        assert!(engine.tickets.turned_for(tickets[1].id, MODEL, 1));
+        report([10, 0]);
+        let placed =
+            place(Some(tickets[0])).expect("starved aged turn bypasses usable check on return");
+        assert_eq!(placed.worker.url(), list[1].url());
+        drop(placed);
     }
 }

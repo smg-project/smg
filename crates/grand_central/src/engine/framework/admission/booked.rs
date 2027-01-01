@@ -202,8 +202,9 @@ impl LoadLimits {
         stands
     }
 
-    /// Like [`Self::book`] without adding a turn: checks `turns_out`, `unbooking_closed`, `free`,
-    /// and for non-starved sized turns `usable` and any exact fit summary.
+    /// Like [`Self::book`] without adding a turn: checks `turns_out`, `unbooking_closed`, then
+    /// `free` in the same `SeqCst` order as `book`, then `usable` and any exact fit summary for
+    /// non-starved sized turns.
     #[inline(never)]
     pub(crate) fn turn_stands(&self, part: Part, pools: u8, level: usize, sized: bool) -> bool {
         let enforced = self.enforced_queue_pools();
