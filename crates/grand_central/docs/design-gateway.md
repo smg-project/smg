@@ -181,9 +181,9 @@ request ──> route (HTTP or gRPC, any family)
   A full hold and a closed step are the engine's typed word of a refusal (`Unplaced::refusal`), read where a limit's refusal is: every route answers them, behind a pool nobody is in, which keeps its own.
 
   The start refuses a written `scheduler` beside the priority scheduler, at `admissions.NAME.scheduler`: a request waits for its class in one hold alone.
-  With no controller it also refuses the admission at which the caps of such admissions reach `max_concurrent_requests`, at its `scheduler.size`: a held request keeps its place in flight.
+  With no controller it also refuses the admission at which the caps of such admissions reach an explicit positive `max_concurrent_requests`, at its `scheduler.size`: a held request keeps its place in flight (default `-1` disables the outer bound while an active `scheduler` holds requests).
   Under a controller that cap is the fleet's, so the gateway refuses no spec by it.
-  It keeps fewer held requests than that bound instead: the next one that would wait is refused as at a full hold, and its ticket is given up.
+  With an explicit positive `max_concurrent_requests`, it keeps fewer held requests than that bound instead: the next one that would wait is refused as at a full hold, and its ticket is given up.
 
   Beside a supplied spec the start refuses the prefill admission's three flags, so a pair waits for no prefill slot there.
   Under a controller with no supplied spec a pair that had its turn takes its prefill slot like any pair.

@@ -237,8 +237,9 @@ impl RouterConfig {
         let trusted = self.tenant_resolution.trust_tenant_header;
         let scheduler = self.priority_scheduler_enabled.then_some(BESIDE_SCHEDULER);
         // A controller's cap (`scheduler.size`) is its whole fleet's: this
-        // gateway's own bound judges no cap under an address.
-        let in_flight = if self.grand_central_address.is_some() {
+        // gateway judges caps only under an explicit positive bound.
+        let in_flight = if self.grand_central_address.is_some() || self.max_concurrent_requests <= 0
+        {
             None
         } else {
             effective_max_concurrent_requests(self.max_concurrent_requests)
@@ -439,7 +440,7 @@ impl RouterConfig {
     }
 
     /// Under a controller the judge holds no cap against this gateway's bound, so routes keep it:
-    /// one fewer than the bound, 0 beside the priority scheduler.
+    /// one fewer than the bound, 0 beside priority scheduler, bypassed when outer limiter is bypassed.
     pub(crate) fn hold_room(&self) -> Option<usize> {
         self.grand_central_address.as_ref()?;
         if self.priority_scheduler_enabled {
