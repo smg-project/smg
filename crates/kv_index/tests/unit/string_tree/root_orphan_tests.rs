@@ -634,6 +634,98 @@ fn bystander_split_does_not_resurrect_off_root_tenant_or_leak_zero_count() {
 }
 
 #[test]
+fn shared_leaf_eviction_holds_count_lock_across_vacant_path_and_never_inflates() {
+    let a_name = "root_orphan_shared_a";
+    let b_name = "root_orphan_shared_b";
+    let a = tenant(a_name);
+    let a_key = intern_tenant(a_name);
+
+    let tree = Tree::new();
+    tree.insert_text("shared_leaf", a_name);
+    tree.insert_text("shared_leaf", b_name);
+    let leaf = Arc::clone(tree.root.children.get(&'s').unwrap().value());
+    let leaf_chars = "shared_leaf".len() + NODE_WEIGHT;
+    tree.remove_tenant_all(&a);
+    assert!(!tree.tenant_char_count.contains_key(&a_key));
+
+    thread::scope(|scope| {
+        let hold_leaf = leaf.tenant_last_access_time.read_lock();
+        let tr = &tree;
+        let target = &leaf;
+        let a_ref = &a;
+        let worker = scope.spawn(move || tr.remove_and_debit_node(target, a_ref));
+        assert!(
+            wait_until(|| leaf.tenant_last_access_time.is_write_locked()),
+            "remove_and_debit_node never reached leaf tenant write lock on Vacant path"
+        );
+        assert!(
+            tree.tenant_char_count.try_get_mut(&a_key).is_locked(),
+            "Vacant path in remove_and_debit_node_if must hold tenant_char_count shard lock across node removal"
+        );
+        drop(hold_leaf);
+        assert_eq!(worker.join().unwrap(), 0);
+    });
+
+    for round in 0..600 {
+        let tree = Tree::new();
+        tree.insert_text("shared_leaf", a_name);
+        tree.insert_text("shared_leaf", b_name);
+        let cutoff = Tree::next_stamp();
+        let barrier = Barrier::new(3);
+        thread::scope(|scope| {
+            let tr1 = &tree;
+            let a1 = &a;
+            let b1 = &barrier;
+            scope.spawn(move || {
+                b1.wait();
+                match round % 3 {
+                    0 => tr1.evict_idle(cutoff),
+                    1 => tr1.evict_tenant_entries(a1, leaf_chars),
+                    _ => tr1.evict_tenant_by_size(0),
+                }
+            });
+            let tr2 = &tree;
+            let b2 = &barrier;
+            scope.spawn(move || {
+                b2.wait();
+                let _ = tr2.match_and_insert_with("shared_leaf", |_| Some(a_name));
+            });
+            barrier.wait();
+            tree.remove_tenant_all(&a);
+        });
+
+        let in_root = tree.root.tenant_last_access_time.contains_key(&a_key);
+        let in_counts = tree.tenant_char_count.contains_key(&a_key);
+        let in_bitset = tree.root_tenants.contains(a_key.slot());
+        let counted = tree.tenant_char_size(&a);
+        let actual = live_non_root_chars(&tree, &a);
+        let b_actual = live_non_root_chars(&tree, &tenant(b_name));
+        assert_eq!(counted, actual, "inflated count at round={round}");
+        assert_eq!(
+            tree.total_char_size(),
+            actual + b_actual,
+            "inflated total_char_size at round={round}"
+        );
+        assert!(!(in_root && !in_counts), "orphan at round={round}");
+        assert!(
+            !(counted > 0 && (!in_root || !in_bitset)),
+            "missing root at round={round}"
+        );
+        assert!(
+            !(in_bitset && (!in_root || !in_counts)),
+            "stale bit at round={round}"
+        );
+
+        tree.remove_tenant_all(&a);
+        assert!(
+            !tree.tenant_char_count.contains_key(&a_key),
+            "post-purge count leaked at round={round}"
+        );
+        assert_eq!(tree.total_char_size(), b_actual);
+    }
+}
+
+#[test]
 fn concurrent_insert_and_remove_tenant_all_never_orphans_root_row() {
     const ROUNDS: usize = 4_000;
     let t0_name = "root_orphan_race_t0";

@@ -254,7 +254,7 @@ fn a_batch_waits_for_the_last_write_of_another_at_the_same_address() {
     };
     let upsert = |context: &AppContext, batch: &[Arc<dyn Worker>]| {
         let mode = WorkerRegistrationMode::Upsert;
-        write_batch(context, batch, &mode, None, None, None).is_ok()
+        write_batch(context, batch, &mode, None, None, None, None).is_ok()
     };
     for shadow_first in [false, true] {
         let registry = Arc::new(WorkerRegistry::new());
@@ -468,6 +468,7 @@ async fn a_model_reads_the_gateways_retries_once_no_worker_overrides_them() {
         None,
         None,
         None,
+        None,
     )
     .expect("the worker with the override registers");
     assert_eq!(
@@ -483,6 +484,7 @@ async fn a_model_reads_the_gateways_retries_once_no_worker_overrides_them() {
         &app_context,
         &[worker_at(url, "model")],
         &replace_by_id(&id, first.revision()),
+        None,
         None,
         None,
         None,
@@ -516,6 +518,7 @@ async fn a_model_keeps_the_retries_another_of_its_workers_still_overrides() {
             None,
             None,
             None,
+            None,
         )
         .expect("a worker with the override registers");
     }
@@ -525,6 +528,7 @@ async fn a_model_keeps_the_retries_another_of_its_workers_still_overrides() {
         &app_context,
         &[worker_at(url, "model")],
         &replace_by_id(&id, first.revision()),
+        None,
         None,
         None,
         None,
@@ -557,6 +561,7 @@ async fn a_model_reads_the_gateways_retries_once_its_overriding_worker_left() {
             &app_context,
             &[worker],
             &WorkerRegistrationMode::CreateOnly,
+            None,
             None,
             None,
             None,

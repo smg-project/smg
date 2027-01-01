@@ -3618,8 +3618,7 @@ fn a_removal_beside_a_split_leaves_no_count_without_a_node() {
         }
         scope.spawn(|| {
             entered.store(true, Ordering::Relaxed);
-            let taken = tree.remove_tenant_from_node(&node, &purged);
-            tree.sub_tenant_chars(&purged, taken);
+            tree.remove_and_debit_node(&node, &purged);
         });
         // The split is let go once the ownership left, as it does where the
         // helper takes it ahead of the guard, or 50 ms into the helper's wait.

@@ -202,10 +202,12 @@ async fn counted_by_two_gateways(grand_central: bool, [prefill, decode]: [u16; 2
 
 #[tokio::test]
 async fn a_gateway_that_runs_grand_central_makes_and_asks_no_classic_policy() {
-    assert_eq!(
-        counted_by_two_gateways(true, [19_960, 19_961]).await,
+    let made = if common::grand_central_override() == Some(false) {
+        [1, 3]
+    } else {
         [0, 0]
-    );
+    };
+    assert_eq!(counted_by_two_gateways(true, [19_960, 19_961]).await, made);
 }
 
 #[tokio::test]

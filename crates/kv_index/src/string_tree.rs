@@ -2268,7 +2268,8 @@ impl Tree {
     }
 
     /// Removes `tenant_id` from a non-root `node` and debits `tenant_char_count` atomically under
-    /// `node.text.read()` -> `tenant_char_count` so no eviction leaves an undebited removed node.
+    /// `node.text.read()` -> `tenant_char_count` (including when the count row is vacant) so no
+    /// concurrent attach can interleave between a vacant lookup and node removal.
     fn remove_and_debit_node_if(
         &self,
         node: &NodeRef,
@@ -2278,49 +2279,43 @@ impl Tree {
         debug_assert!(!Arc::ptr_eq(node, &self.root));
         let text = node.text.read();
         let chars = text.char_count() + NODE_WEIGHT;
-        let mut removed = false;
-        let mut should_remove = Some(should_remove);
-        self.tenant_char_count
-            .remove_if_mut(tenant_id.as_ref(), |key, count| {
-                let Some(pred) = should_remove.take() else {
-                    return false;
-                };
+        match self
+            .tenant_char_count
+            .entry(SizeKey::from(intern_tenant(tenant_id.as_ref())))
+        {
+            Entry::Occupied(mut occ) => {
                 if node
                     .tenant_last_access_time
-                    .remove_if(tenant_id.as_ref(), |_, stamp| pred(stamp))
+                    .remove_if(tenant_id.as_ref(), |_, stamp| should_remove(stamp))
                     .is_none()
                 {
-                    return false;
+                    return 0;
                 }
-                removed = true;
-                let debit = chars.min(*count);
-                *count -= debit;
+                let debit = chars.min(*occ.get());
+                *occ.get_mut() -= debit;
                 self.total_char_count.fetch_sub(debit, Ordering::Relaxed);
-                if *count == 0
+                if *occ.get() == 0
                     && !self
                         .root
                         .tenant_last_access_time
                         .contains_key(tenant_id.as_ref())
                 {
-                    self.root_tenants.remove(key.slot());
-                    true
-                } else {
-                    false
+                    self.root_tenants.remove(occ.key().slot());
+                    occ.remove();
                 }
-            });
-        if let Some(pred) = should_remove {
-            if node
-                .tenant_last_access_time
-                .remove_if(tenant_id.as_ref(), |_, stamp| pred(stamp))
-                .is_some()
-            {
-                removed = true;
+                chars
             }
-        }
-        if removed {
-            chars
-        } else {
-            0
+            Entry::Vacant(_vac) => {
+                if node
+                    .tenant_last_access_time
+                    .remove_if(tenant_id.as_ref(), |_, stamp| should_remove(stamp))
+                    .is_some()
+                {
+                    chars
+                } else {
+                    0
+                }
+            }
         }
     }
 
