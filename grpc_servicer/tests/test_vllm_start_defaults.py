@@ -65,7 +65,15 @@ def _ns(**overrides) -> argparse.Namespace:
     return argparse.Namespace(**values)
 
 
-def _mock_cuda_platform(monkeypatch, *, is_cuda=True, memory=80 * GIB, capability=(9, 0)):
+def _mock_cuda_platform(
+    monkeypatch,
+    *,
+    is_cuda=True,
+    memory=80 * GIB,
+    capability=(9, 0),
+    device_name="NVIDIA H100 80GB HBM3",
+    capability_family_100=None,
+):
     class _Platform:
         def is_cuda(self):
             return is_cuda
@@ -80,8 +88,23 @@ def _mock_cuda_platform(monkeypatch, *, is_cuda=True, memory=80 * GIB, capabilit
                 raise capability
             return capability
 
+        def get_device_name(self):
+            if isinstance(device_name, BaseException):
+                raise device_name
+            return device_name
+
+        def is_device_capability_family(self, family):
+            if capability_family_100 is not None:
+                return family == 100 and capability_family_100
+            if isinstance(capability, BaseException):
+                raise capability
+            major = capability.major if hasattr(capability, "major") else capability[0]
+            return int(major) * 10 == family
+
     if memory is None:
         delattr(_Platform, "get_device_total_memory")
+    if capability_family_100 is False:
+        delattr(_Platform, "is_device_capability_family")
     plat_mod = types.ModuleType("vllm.platforms")
     plat_mod.current_platform = _Platform()
     if "vllm" not in sys.modules:
@@ -91,10 +114,36 @@ def _mock_cuda_platform(monkeypatch, *, is_cuda=True, memory=80 * GIB, capabilit
     monkeypatch.setitem(sys.modules, "vllm.platforms", plat_mod)
 
 
+def _mock_runner_resolver(monkeypatch, resolver):
+    class _AsyncEngineArgs:
+        def __init__(self, args):
+            self.args = args
+
+        @classmethod
+        def from_cli_args(cls, args):
+            return cls(args)
+
+        def create_model_config(self):
+            out = resolver(self.args)
+            if isinstance(out, BaseException):
+                raise out
+            return types.SimpleNamespace(runner_type=out)
+
+    for name in ("vllm", "vllm.engine"):
+        if name not in sys.modules:
+            pkg = types.ModuleType(name)
+            pkg.__path__ = []
+            monkeypatch.setitem(sys.modules, name, pkg)
+    arg_mod = types.ModuleType("vllm.engine.arg_utils")
+    arg_mod.AsyncEngineArgs = _AsyncEngineArgs
+    monkeypatch.setitem(sys.modules, "vllm.engine.arg_utils", arg_mod)
+
+
 @pytest.fixture(autouse=True)
 def _reset_logged(monkeypatch):
     monkeypatch.setattr(start_defaults, "_logged", set())
     monkeypatch.delenv(START_DEFAULTS_ENV, raising=False)
+    _mock_runner_resolver(monkeypatch, lambda _args: "generate")
 
 
 # ---------------------------------------------------------------------------
@@ -261,23 +310,28 @@ def test_small_max_num_batched_tokens_skips_cap(step, tp, want):
 
 
 @pytest.mark.parametrize(
-    ("is_cuda", "memory", "capability", "want_default"),
+    ("is_cuda", "memory", "device_name", "want_default"),
     [
-        (True, 80 * GIB, (9, 0), 1024),
-        (True, 80 * GIB, (8, 0), 1024),
-        (True, 48 * GIB, (8, 9), 256),
-        (True, 24 * GIB, (8, 6), 256),
-        (True, 16 * GIB, (7, 5), None),
-        (False, 80 * GIB, (9, 0), None),
-        (True, None, (9, 0), 1024),
-        (True, RuntimeError("nvml"), (10, 0), 1024),
-        (True, None, (12, 0), None),
-        (True, None, (8, 0), None),
-        (True, RuntimeError("nvml"), RuntimeError("nvml"), None),
+        (True, 180 * GIB, "NVIDIA B200", 1024),
+        (True, 80 * GIB, "NVIDIA H100 80GB HBM3", 1024),
+        (True, 80 * GIB, "NVIDIA A100-SXM4-80GB", 256),
+        (True, 48 * GIB, "NVIDIA L40S", 256),
+        (True, 24 * GIB, "NVIDIA L4", 256),
+        (True, 16 * GIB, "Tesla T4", 256),
+        (False, 80 * GIB, "CPU", None),
+        (True, None, "NVIDIA H100 80GB HBM3", None),
+        (True, 0, "NVIDIA H100 80GB HBM3", None),
+        (True, RuntimeError("nvml"), "NVIDIA H100 80GB HBM3", None),
+        (True, 80 * GIB, RuntimeError("nvml-name"), None),
+        (True, 80 * GIB, "", None),
     ],
 )
-def test_detect_engine_default_max_num_seqs(monkeypatch, is_cuda, memory, capability, want_default):
-    _mock_cuda_platform(monkeypatch, is_cuda=is_cuda, memory=memory, capability=capability)
+def test_detect_engine_default_max_num_seqs(
+    monkeypatch, is_cuda, memory, device_name, want_default
+):
+    _mock_cuda_platform(
+        monkeypatch, is_cuda=is_cuda, memory=memory, capability=(9, 0), device_name=device_name
+    )
     assert detect_engine_default_max_num_seqs() == want_default
 
 
@@ -289,24 +343,24 @@ def test_detect_engine_default_when_vllm_platforms_missing(monkeypatch):
     assert detect_engine_default_max_num_seqs() is None
 
 
-def test_none_default_uses_platform_inference_and_never_raises_small_gpu(monkeypatch):
+def test_none_default_uses_platform_inference_and_never_raises(monkeypatch):
     _mock_cuda_platform(monkeypatch, memory=80 * GIB)
     tp1 = _ns(max_num_seqs=None, tensor_parallel_size=1)
     tp2 = _ns(max_num_seqs=None, tensor_parallel_size=2)
     assert apply_start_defaults(tp1, environ={}) == {"max_num_seqs": 160}
     assert apply_start_defaults(tp2, environ={}) == {"max_num_seqs": 256}
 
-    _mock_cuda_platform(monkeypatch, memory=48 * GIB)
+    _mock_cuda_platform(monkeypatch, memory=48 * GIB, capability=(8, 9), device_name="NVIDIA L40S")
     med_tp1 = _ns(max_num_seqs=None, tensor_parallel_size=1)
     med_tp2 = _ns(max_num_seqs=None, tensor_parallel_size=2)
     assert apply_start_defaults(med_tp1, environ={}) == {"max_num_seqs": 160}
     assert apply_start_defaults(med_tp2, environ={}) == {}
     assert med_tp2.max_num_seqs is None
 
-    _mock_cuda_platform(monkeypatch, memory=16 * GIB)
-    small = _ns(max_num_seqs=None, tensor_parallel_size=1)
-    assert apply_start_defaults(small, environ={}) == {}
-    assert small.max_num_seqs is None
+    _mock_cuda_platform(monkeypatch, is_cuda=False)
+    non_cuda = _ns(max_num_seqs=None, tensor_parallel_size=1)
+    assert apply_start_defaults(non_cuda, environ={}) == {}
+    assert non_cuda.max_num_seqs is None
 
 
 # ---------------------------------------------------------------------------
@@ -434,6 +488,12 @@ def _serve_parser(parser_class, *, seq_default: int | None = None) -> argparse.A
     parser.add_argument("model", nargs="?")
     parser.add_argument("--grpc", action="store_true", default=False)
     parser.add_argument("--headless", action="store_true", default=False)
+    parser.add_argument("--nnodes", type=int, default=1)
+    parser.add_argument("--node-rank", type=int, default=0)
+    parser.add_argument("--data-parallel-size", "-dp", type=int, default=1)
+    parser.add_argument("--data-parallel-size-local", type=int, default=None)
+    parser.add_argument("--data-parallel-start-rank", type=int, default=None)
+    parser.add_argument("--runner", default="auto")
     parser.add_argument("--max-num-seqs", type=int, default=seq_default)
     parser.add_argument("--tensor-parallel-size", "-tp", type=int, default=1)
     parser.add_argument("--pipeline-parallel-size", "-pp", type=int, default=1)
@@ -524,9 +584,15 @@ def test_plugin_headless_and_stock_launcher_cap_while_http_stays_untouched(
     parser_class, monkeypatch, caplog
 ):
     _mock_cuda_platform(monkeypatch, memory=80 * GIB)
-    headless = _serve_parser(parser_class).parse_args(["--headless", "m", "-tp", "2"])
-    assert headless.max_num_seqs == 256
+    headless_auto = _serve_parser(parser_class).parse_args(["--headless", "m", "-tp", "2"])
+    assert headless_auto.max_num_seqs is None
 
+    monkeypatch.setenv(START_DEFAULTS_ENV, "on")
+    headless_on = _serve_parser(parser_class).parse_args(["--headless", "m", "-tp", "2"])
+    assert headless_on.max_num_seqs == 256
+    monkeypatch.delenv(START_DEFAULTS_ENV, raising=False)
+
+    caplog.clear()
     with caplog.at_level(logging.INFO, logger="smg_grpc_servicer"):
         http = _serve_parser(parser_class, seq_default=1024).parse_args(["m"])
     assert http.max_num_seqs == 1024
@@ -623,3 +689,203 @@ def test_start_default_log_replays_through_vllm_handlers_after_parse(parser_clas
     sd_lines = [line for line in lines if "Start default: --max-num-seqs 160" in line]
     assert len(sd_lines) == 1
     assert sd_lines[0].startswith("INFO [start_defaults.py:")
+
+
+def test_plugin_auto_pooling_embedding_model_stays_untouched(parser_class, monkeypatch):
+    _mock_cuda_platform(monkeypatch, memory=80 * GIB, capability=(9, 0))
+    _mock_runner_resolver(
+        monkeypatch,
+        lambda args: "pooling" if "embedding" in (args.model or "").lower() else "generate",
+    )
+    # Positional model_tag (real `vllm serve` CLI shape) without --runner.
+    parser = parser_class(prog="vllm serve")
+    parser.add_argument("model_tag", nargs="?")
+    parser.add_argument("--model", default="Qwen/Qwen2.5-1.5B-Instruct")
+    parser.add_argument("--grpc", action="store_true", default=False)
+    parser.add_argument("--runner", default="auto")
+    parser.add_argument("--max-num-seqs", type=int, default=None)
+    parser.add_argument("--tensor-parallel-size", "-tp", type=int, default=1)
+    parser.add_argument("--max-cudagraph-capture-size", type=int, default=None)
+    parser.add_argument("--compilation-config", default=_CompilationConfig())
+
+    embed = parser.parse_args(["--grpc", "Qwen/Qwen3-Embedding-0.6B"])
+    assert embed.max_num_seqs is None
+    assert embed.max_cudagraph_capture_size is None
+
+    gen = parser.parse_args(["--grpc", "Qwen/Qwen3-8B"])
+    assert gen.max_num_seqs == 160
+    assert gen.max_cudagraph_capture_size == 512
+
+
+def test_failed_memory_probe_logs_warning_and_leaves_window_unset(monkeypatch, caplog):
+    _mock_cuda_platform(monkeypatch, memory=RuntimeError("nvml"), capability=(9, 0))
+    _mock_runner_resolver(monkeypatch, lambda _args: "generate")
+    with caplog.at_level(logging.WARNING, logger="smg_grpc_servicer"):
+        assert detect_engine_default_max_num_seqs() is None
+        ns = _ns(max_num_seqs=None, tensor_parallel_size=1)
+        assert apply_start_defaults(ns, environ={}) == {}
+    assert ns.max_num_seqs is None
+    assert any(
+        "probe failed" in r.getMessage() and "nvml" in r.getMessage() for r in caplog.records
+    )
+
+
+def test_plugin_config_action_equal_to_concrete_parser_default_preserved(parser_class, monkeypatch):
+    _mock_cuda_platform(monkeypatch, memory=80 * GIB, capability=(9, 0))
+    _mock_runner_resolver(monkeypatch, lambda _args: "generate")
+
+    class _ConfigAction(argparse.Action):
+        def __call__(self, parser, namespace, values, option_string=None):
+            namespace.max_num_seqs = 1024
+
+    for seq_default in (1024, None):
+        parser = _serve_parser(parser_class, seq_default=seq_default)
+        parser.add_argument("--config", action=_ConfigAction)
+        from_cfg = parser.parse_args(["--grpc", "m", "--config", "f.yaml"])
+        assert from_cfg.max_num_seqs == 1024
+        unstated = parser.parse_args(["--grpc", "m"])
+        assert unstated.max_num_seqs == 160
+
+
+def test_plugin_nonpositive_explicit_capture_size_preserved(parser_class, monkeypatch):
+    _mock_cuda_platform(monkeypatch, memory=80 * GIB, capability=(9, 0))
+    _mock_runner_resolver(monkeypatch, lambda _args: "generate")
+    for bad in (0, -1):
+        parsed = _serve_parser(parser_class, seq_default=None).parse_args(
+            ["--grpc", "m", "--max-cudagraph-capture-size", str(bad)]
+        )
+        assert parsed.max_cudagraph_capture_size == bad
+        assert parsed.max_num_seqs is None
+
+    cc_json = '{"max_cudagraph_capture_size": -1}'
+    parsed_cc = _serve_parser(parser_class, seq_default=None).parse_args(
+        ["--grpc", "m", "--compilation-config", cc_json]
+    )
+    assert parsed_cc.compilation_config == cc_json
+    assert parsed_cc.max_cudagraph_capture_size is None
+
+
+def test_plugin_multinode_http_and_grpc_pods_agree(parser_class, monkeypatch):
+    _mock_cuda_platform(monkeypatch, memory=80 * GIB, capability=(9, 0))
+    _mock_runner_resolver(monkeypatch, lambda _args: "generate")
+    flags = ["m", "-tp", "16", "--nnodes", "2"]
+
+    # Default (auto): HTTP leader and --headless worker both stay uncapped; multi-node gRPC too.
+    http_leader = _serve_parser(parser_class).parse_args([*flags, "--node-rank", "0"])
+    worker = _serve_parser(parser_class).parse_args([*flags, "--node-rank", "1", "--headless"])
+    grpc_leader = _serve_parser(parser_class).parse_args(["--grpc", *flags, "--node-rank", "0"])
+    assert http_leader.max_num_seqs is None
+    assert worker.max_num_seqs is None
+    assert grpc_leader.max_num_seqs is None
+
+    # Multi-node DP (no --nnodes): leader and --headless worker both stay uncapped under auto.
+    dp_leader = _serve_parser(parser_class).parse_args(
+        ["--grpc", "m", "-dp", "16", "--data-parallel-size-local", "8"]
+    )
+    dp_worker = _serve_parser(parser_class).parse_args(
+        [
+            "--headless",
+            "m",
+            "-dp",
+            "16",
+            "--data-parallel-size-local",
+            "8",
+            "--data-parallel-start-rank",
+            "8",
+        ]
+    )
+    assert dp_leader.max_num_seqs is None
+    assert dp_worker.max_num_seqs is None
+
+    # Explicit =on on every multi-node gRPC pod caps both leader and --headless worker identically.
+    monkeypatch.setenv(START_DEFAULTS_ENV, "on")
+    grpc_on = _serve_parser(parser_class).parse_args(["--grpc", *flags, "--node-rank", "0"])
+    worker_on = _serve_parser(parser_class).parse_args([*flags, "--node-rank", "1", "--headless"])
+    assert (grpc_on.max_num_seqs, worker_on.max_num_seqs) == (256, 256)
+
+
+def test_plugin_sm10x_blackwell_stays_uncapped_preserving_1024_ceiling(parser_class, monkeypatch):
+    _mock_cuda_platform(
+        monkeypatch, memory=180 * GIB, capability=(10, 0), device_name="NVIDIA B200"
+    )
+    _mock_runner_resolver(monkeypatch, lambda _args: "generate")
+    tp1 = _serve_parser(parser_class, seq_default=None).parse_args(["--grpc", "m"])
+    tp2 = _serve_parser(parser_class, seq_default=None).parse_args(["--grpc", "m", "-tp", "2"])
+    assert (tp1.max_num_seqs, tp1.max_cudagraph_capture_size) == (None, None)
+    assert (tp2.max_num_seqs, tp2.max_cudagraph_capture_size) == (None, None)
+
+
+def test_detect_engine_default_matches_vllm_batch_defaults_a100_and_small_gpu(monkeypatch, caplog):
+    _mock_runner_resolver(monkeypatch, lambda _args: "generate")
+    _mock_cuda_platform(
+        monkeypatch, memory=80 * GIB, capability=(8, 0), device_name="NVIDIA A100-SXM4-80GB"
+    )
+    assert detect_engine_default_max_num_seqs() == 256
+    with caplog.at_level(logging.INFO, logger="smg_grpc_servicer"):
+        tp2 = _ns(max_num_seqs=None, tensor_parallel_size=2)
+        assert apply_start_defaults(tp2, environ={}) == {}
+        assert tp2.max_num_seqs is None
+        assert not [r for r in caplog.records if "Start default:" in r.getMessage()]
+        tp1 = _ns(max_num_seqs=None, tensor_parallel_size=1)
+        assert apply_start_defaults(tp1, environ={}) == {"max_num_seqs": 160}
+    assert any("default was 256" in r.getMessage() for r in caplog.records)
+
+    _mock_cuda_platform(monkeypatch, memory=16 * GIB, capability=(7, 5), device_name="Tesla T4")
+    assert detect_engine_default_max_num_seqs() == 256
+    t4_tp1 = _ns(max_num_seqs=None, tensor_parallel_size=1)
+    t4_tp2 = _ns(max_num_seqs=None, tensor_parallel_size=2)
+    assert apply_start_defaults(t4_tp1, environ={}) == {"max_num_seqs": 160}
+    assert apply_start_defaults(t4_tp2, environ={}) == {}
+    assert t4_tp2.max_num_seqs is None
+
+
+def test_runner_probe_failure_and_missing_arg_utils_fail_closed(monkeypatch, caplog):
+    _mock_cuda_platform(monkeypatch, memory=80 * GIB, capability=(9, 0))
+    _mock_runner_resolver(monkeypatch, lambda _args: RuntimeError("hf-offline"))
+    with caplog.at_level(logging.WARNING, logger="smg_grpc_servicer"):
+        ns = _ns(max_num_seqs=None, runner="auto")
+        assert apply_start_defaults(ns, environ={}) == {}
+    assert ns.max_num_seqs is None
+    assert any("hf-offline" in r.getMessage() for r in caplog.records)
+
+    monkeypatch.setitem(sys.modules, "vllm.engine.arg_utils", None)
+    auto_ns = _ns(max_num_seqs=None, runner="auto")
+    assert apply_start_defaults(auto_ns, environ={}) == {}
+    explicit_gen = _ns(max_num_seqs=None, runner="generate")
+    assert apply_start_defaults(explicit_gen, environ={}) == {"max_num_seqs": 160}
+
+
+def test_sm10x_capability_tuple_fallback_and_capability_error(monkeypatch, caplog):
+    _mock_cuda_platform(
+        monkeypatch,
+        memory=180 * GIB,
+        capability=(10, 0),
+        device_name="NVIDIA B200",
+        capability_family_100=False,
+    )
+    b200 = _ns(max_num_seqs=None, tensor_parallel_size=1)
+    assert apply_start_defaults(b200, environ={}) == {}
+
+    _mock_cuda_platform(
+        monkeypatch,
+        memory=80 * GIB,
+        capability=RuntimeError("cc-err"),
+        capability_family_100=False,
+    )
+    with caplog.at_level(logging.WARNING, logger="smg_grpc_servicer"):
+        err_ns = _ns(max_num_seqs=None, tensor_parallel_size=1)
+        assert apply_start_defaults(err_ns, environ={}) == {}
+    assert any("cc-err" in r.getMessage() for r in caplog.records)
+
+
+def test_plugin_sentinel_restores_caller_namespace_on_parse_exit(parser_class):
+    parser = _serve_parser(parser_class, seq_default=1024)
+    empty_ns = argparse.Namespace()
+    with pytest.raises(SystemExit):
+        parser.parse_known_args(["--grpc", "--help"], namespace=empty_ns)
+    assert not hasattr(empty_ns, "max_num_seqs")
+
+    none_ns = argparse.Namespace(max_num_seqs=None)
+    with pytest.raises(SystemExit):
+        parser.parse_known_args(["--grpc", "--max-num-seqs", "notanint"], namespace=none_ns)
+    assert none_ns.max_num_seqs is None

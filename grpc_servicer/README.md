@@ -990,30 +990,40 @@ compiler's refusal.
 
 #### Start settings for vLLM
 
-When the operator leaves `--max-num-seqs` unstated on a gRPC or multi-node
-headless launch (`vllm serve --grpc`, the stock gRPC launcher, or `vllm serve
---headless`), the vLLM servicer plugin caps an oversized engine default before
-deriving the CUDA-graph capture cap and logs one INFO line naming the applied
-cap and how to override it:
+When the operator leaves `--max-num-seqs` unstated on a single-node gRPC launch
+(`vllm serve --grpc` or the stock gRPC launcher), the vLLM servicer plugin caps
+an oversized engine default before deriving the CUDA-graph capture cap and logs
+one INFO line naming the applied cap and how to override it:
 
 - `--max-num-seqs 160` on single-GPU (`--tensor-parallel-size 1`) launches and
   `--max-num-seqs 256` on multi-GPU (`--tensor-parallel-size >= 2`) launches,
-  only when vLLM's own unstated default is higher (for example `1024` on large
-  CUDA GPUs). Smaller engine defaults (such as `128`, smaller GPUs, or
-  `--max-num-batched-tokens` at or below the cap) are never raised. When this
-  cap applies, the CUDA-graph capture-cap derivation below sees the capped
-  window rather than an unset `--max-num-seqs`.
-- Left untouched on prefill-only disaggregated workers (`kv_role=kv_producer`),
-  encoder-only workers (`ec_role=ec_producer`), eager launches
-  (`--enforce-eager` or `cudagraph_mode=NONE`), speculative decoding
-  (`--speculative-config`), pipeline-parallel launches
-  (`--pipeline-parallel-size > 1`), pooling/embedding runners, and HTTP
-  `vllm serve` launches.
+  only when vLLM's own unstated default is higher (`1024` on CUDA GPUs with
+  `>= 160 GiB` or `>= 70 GiB` non-A100, and `256` on A100-80GB and smaller CUDA
+  GPUs). Smaller defaults (such as `128`, non-CUDA platforms, failed device
+  probes, or `--max-num-batched-tokens` at or below the cap) are never raised.
+  When this cap applies, the CUDA-graph capture-cap derivation below sees the
+  capped window rather than an unset `--max-num-seqs`.
+- Left untouched on SM10x / data-center Blackwell GPUs (so vLLM keeps its 1024
+  CUDA-graph capture ceiling), prefill-only disaggregated workers
+  (`kv_role=kv_producer`), encoder-only workers (`ec_role=ec_producer`), eager
+  launches (`--enforce-eager` or `cudagraph_mode=NONE`), explicitly nonpositive
+  `--max-cudagraph-capture-size` (preserved for engine validation), speculative
+  decoding (`--speculative-config`), pipeline-parallel launches
+  (`--pipeline-parallel-size > 1`), pooling/embedding runners (including
+  auto-selected checkpoints with `--runner auto`), and HTTP `vllm serve`
+  launches.
+- Multi-node launches (`--nnodes > 1`, `--node-rank > 0`, split data-parallel
+  `--data-parallel-size-local < --data-parallel-size` /
+  `--data-parallel-start-rank > 0`, and any `vllm serve --headless` pod) stay
+  uncapped under the default `auto` mode so HTTP leaders and `--headless`
+  worker pods never diverge.
 
 Pass an explicit `--max-num-seqs` (any value, `1024` included) to override, or
 set `SMG_VLLM_SERVICER_DEFAULTS=off` (or `0`/`false`/`no`/`engine`; default
-`auto`) to leave vLLM's own defaults unchanged. On a multi-node launch, set it
-the same way on every pod so leader and `--headless` worker ranks agree.
+`auto`) to leave vLLM's own defaults unchanged. To enable the cap on a
+multi-node gRPC deployment, set `SMG_VLLM_SERVICER_DEFAULTS=on` on every pod
+(leader and `--headless` workers); do not set `=on` on the `--headless` pods of
+an HTTP cluster, whose leader ignores the variable.
 
 #### CUDA-graph capture cap
 
