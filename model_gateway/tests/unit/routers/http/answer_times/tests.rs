@@ -717,7 +717,7 @@ fn states_failure_checks_large_batches_and_error_values_within_fixed_allocation(
     );
 
     let big_2mb_detail = format!(
-        r#"{{"finish_reason":{{"type":"stop","detail":"\n{}"}},"text":"error"}}"#,
+        r#"{{"finish_reason":{{"type":"stop","detail":"\n\u00e9\uD83D\uDE00{}\u00e9\uD83D\uDE00"}},"text":"error"}}"#,
         "a".repeat(2 << 20)
     );
     let big_2mb_error = format!(r#"{{"error":"{}\n"}}"#, "a".repeat(2 << 20));
@@ -757,6 +757,72 @@ fn states_failure_checks_large_batches_and_error_values_within_fixed_allocation(
         });
         assert_eq!(allocated, 0, "{name}: bytes states_failure allocated");
     }
+
+    // Nested unknown fields in marked batches must not allocate per record.
+    let build_batch = |first: &str, rest: &str, extra: usize| {
+        let mut s = String::with_capacity(first.len() + extra * rest.len() + 2);
+        s.push('[');
+        s.push_str(first);
+        for _ in 0..extra {
+            s.push_str(rest);
+        }
+        s.push(']');
+        s
+    };
+    let logprobs_small = build_batch(
+        r#"{"text":"error","meta_info":{"output_token_logprobs":[[0]]}}"#,
+        r#",{"meta_info":{"output_token_logprobs":[[0]]}}"#,
+        0,
+    );
+    let logprobs_large = build_batch(
+        r#"{"text":"error","meta_info":{"output_token_logprobs":[[0]]}}"#,
+        r#",{"meta_info":{"output_token_logprobs":[[0]]}}"#,
+        20_000,
+    );
+    let extra_obj_small = build_batch(
+        r#"{"text":"error","extra":{"items":[]}}"#,
+        r#",{"extra":{"items":[]}}"#,
+        0,
+    );
+    let extra_obj_large = build_batch(
+        r#"{"text":"error","extra":{"items":[]}}"#,
+        r#",{"extra":{"items":[]}}"#,
+        20_000,
+    );
+    for (name, small, large) in [
+        (
+            "nested_logprobs_batch",
+            logprobs_small.as_bytes(),
+            logprobs_large.as_bytes(),
+        ),
+        (
+            "nested_extra_obj_batch",
+            extra_obj_small.as_bytes(),
+            extra_obj_large.as_bytes(),
+        ),
+    ] {
+        let small_alloc = bytes_allocated_during(|| assert!(!states_failure(small)));
+        let large_alloc = bytes_allocated_during(|| assert!(!states_failure(large)));
+        assert_eq!(large_alloc, small_alloc, "{name}: large vs small batch");
+        assert_eq!(large_alloc, 0, "{name}: bytes states_failure allocated");
+    }
+
+    // Past the 64-frame inline skip stack, overflow storage is reused across records (constant bytes).
+    let deep_200 = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    let deep_first = format!(r#"{{"text":"error","other":{deep_200}}}"#);
+    let deep_rest = format!(r#", {{"other":{deep_200}}}"#);
+    let deep_unknown_small = build_batch(&deep_first, &deep_rest, 0);
+    let deep_unknown_large = build_batch(&deep_first, &deep_rest, 200);
+    let deep_small_alloc = bytes_allocated_during(|| {
+        assert!(!states_failure(deep_unknown_small.as_bytes()));
+    });
+    let deep_large_alloc = bytes_allocated_during(|| {
+        assert!(!states_failure(deep_unknown_large.as_bytes()));
+    });
+    assert_eq!(
+        deep_large_alloc, deep_small_alloc,
+        "deep_unknown_batch: overflow skip storage must be reused across records"
+    );
 }
 
 #[test]
@@ -821,7 +887,7 @@ fn states_failure_matches_reference_on_escaped_strings_and_fuzz() {
         r#"{"\uDC00":1,"text":"error"}"#,
         // Structural, comma, whitespace, and number edge cases.
         r#"{"error":null,}"#,
-        r#"{"error":[1,]}"#,
+        r#"{"choices":[{},],"text":"error"}"#,
         r#"{"error":[,]}"#,
         r#"{,"text":"error"}"#,
         r#"{"text":"error" "a":1}"#,
@@ -838,10 +904,49 @@ fn states_failure_matches_reference_on_escaped_strings_and_fuzz() {
         r#"{"error":null,"finish_reason":{"type":"stop","detail":1e+}}"#,
         r#"{"error":null,"finish_reason":{"type":"stop","detail":123"a"}}"#,
         r#"{"error":null,"finish_reason":{"type":"stop","detail":123true}}"#,
+        // Nested unknown-field skip parity (valid, malformed, whitespace, and IgnoredAny quirks).
+        r#"{"meta_info":{"output_token_logprobs":[[0]]},"text":"error"}"#,
+        r#"{"extra":{"items":[]},"text":"error"}"#,
+        r#"{"other": { "a" : [ { "b" : 1 } , 2 ] } , "text" : "error" }"#,
+        r#"{"other":[{"k":"\uD800","n":1e400}],"text":"error"}"#,
+        r#"{"other":[1,],"text":"error"}"#,
+        r#"{"other":[[0],],"text":"error"}"#,
+        r#"{"other":{"a":1,},"text":"error"}"#,
+        r#"{"other":[,],"text":"error"}"#,
+        r#"{"other":{,},"text":"error"}"#,
+        r#"{"other":{1:2},"text":"error"}"#,
+        r#"{"other":[1 2],"text":"error"}"#,
+        r#"{"other":{"a":1 "b":2},"text":"error"}"#,
+        r#"{"other":[}],"text":"error"}"#,
+        r#"{"other":{]},"text":"error"}"#,
+        r#"{"other":[1},"text":"error"}"#,
+        r#"{"other":{"a":1],"text":"error"}"#,
+        r#"{"other":[[0],"text":"error"}"#,
     ]
     .into_iter()
     .map(|s| s.as_bytes().to_vec())
     .collect();
+
+    // Unknown-field container depth across the 64-frame inline/overflow boundary.
+    for depth in [63usize, 64, 65, 66, 200] {
+        byte_cases.push(
+            format!(
+                r#"{{"other":{}{},"text":"error"}}"#,
+                "[".repeat(depth),
+                "]".repeat(depth)
+            )
+            .into_bytes(),
+        );
+        byte_cases.push(
+            format!(
+                r#"{{"other":{}0{},"text":"error"}}"#,
+                r#"{"a":"#.repeat(depth),
+                "}".repeat(depth)
+            )
+            .into_bytes(),
+        );
+    }
+    byte_cases.push(b"{\"other\":[{\"\xff\":\"\xff\"}],\"text\":\"error\"}".to_vec());
 
     // Past-buffer (> 30 B and 128 KiB) malformed tails must still be rejected.
     for pad in [&pad40, &pad128k] {
@@ -932,6 +1037,8 @@ fn states_failure_matches_reference_on_escaped_strings_and_fuzz() {
         r#""\n0123456789012345678901234567890123456789""#,
         "[]",
         "{}",
+        "[[0]]",
+        r#"{"items":[0]}"#,
         r#"{"type":"stop","d":"\n0123456789012345678901234567890123456789"}"#,
         r#"{"\u0074ype":"\u0061bort"}"#,
         r#"[{"finish_reason":"stop"}]"#,
@@ -948,14 +1055,17 @@ fn states_failure_matches_reference_on_escaped_strings_and_fuzz() {
         let v1 = vals[next() % vals.len()];
         let k2 = keys[next() % keys.len()];
         let v2 = vals[next() % vals.len()];
-        if (k1 == r#""meta_info""# && v1 == "[]") || (k2 == r#""meta_info""# && v2 == "[]") {
+        if (k1 == r#""meta_info""# && (v1 == "[]" || v1 == "[[0]]"))
+            || (k2 == r#""meta_info""# && (v2 == "[]" || v2 == "[[0]]"))
+        {
             continue;
         }
-        let body = match next() % 5 {
+        let body = match next() % 6 {
             0 => format!(r#"{{{k1}:{v1},"note":"error"}}"#),
             1 => format!(r#"{{{k1}:{v1},{k2}:{v2},"note":"error"}}"#),
             2 => format!(r#"[{{{k1}:{v1}}},{{{k2}:{v2},"note":"error"}}]"#),
             3 => format!(r#"{{"meta_info":{{{k1}:{v1}}},"note":"error"}}"#),
+            4 => format!("{{ {k1} : {v1} ,\n\t{k2}: {v2}, \"note\": \"error\" }}\r\n"),
             _ => {
                 let s = format!(r#"{{{k1}:{v1},{k2}:{v2},"note":"error"}}"#);
                 let cut = 1 + (next() % s.len());
