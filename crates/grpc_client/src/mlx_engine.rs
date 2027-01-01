@@ -233,6 +233,13 @@ impl MlxEngineClient {
         }
     }
 
+    /// The MLX servicer returns no logprobs at all for a count of zero, so a request for the
+    /// sampled token's logprob alone asks it for one candidate. The gateway cuts each answer to
+    /// the count the client asked for.
+    fn at_least_one_candidate(count: i32) -> i32 {
+        count.max(1)
+    }
+
     #[expect(deprecated, reason = "seed is legacy but still forwarded to backends")]
     fn build_sampling_params_from_chat(request: &ChatCompletionRequest) -> proto::SamplingParams {
         let logprobs = if request.logprobs {
@@ -252,7 +259,7 @@ impl MlxEngineClient {
             max_tokens: request.output_token_cap(),
             stop_token_ids: request.stop_token_ids.clone().unwrap_or_default(),
             ignore_eos: request.ignore_eos,
-            logprobs,
+            logprobs: logprobs.map(Self::at_least_one_candidate),
             logit_bias: logit_bias_by_token_id(request.logit_bias.as_ref()),
             // The engine behind this wire seeds an unsigned word: never a negative value.
             seed: request
@@ -276,7 +283,7 @@ impl MlxEngineClient {
             max_tokens: request.max_tokens,
             stop_token_ids: request.stop_token_ids.clone().unwrap_or_default(),
             ignore_eos: request.ignore_eos,
-            logprobs,
+            logprobs: logprobs.map(Self::at_least_one_candidate),
             logit_bias: logit_bias_by_token_id(request.logit_bias.as_ref()),
             seed: request
                 .sampling_seed
@@ -410,6 +417,30 @@ mod tests {
         assert_eq!(both(Some(u64::MAX), None), (Some(0), Some(0)));
         assert_eq!(both(None, Some(42)), (Some(42), Some(42)));
         assert_eq!(both(None, None), (None, None));
+    }
+
+    #[test]
+    fn zero_alternatives_still_asks_the_engine_for_the_sampled_logprob() {
+        let chat = |logprobs: bool, top_logprobs: Option<u32>| {
+            let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+                "model": "m", "messages": [{"role": "user", "content": "hi"}],
+                "logprobs": logprobs, "top_logprobs": top_logprobs
+            }))
+            .expect("a chat request");
+            MlxEngineClient::build_sampling_params_from_chat(&request).logprobs
+        };
+        let completion = |logprobs: Option<u32>| {
+            let request: CompletionRequest = serde_json::from_value(serde_json::json!({
+                "model": "m", "prompt": "hi", "logprobs": logprobs
+            }))
+            .expect("a completion request");
+            MlxEngineClient::build_sampling_params_from_completion(&request).logprobs
+        };
+        let both = |count| (chat(true, count), completion(count));
+        assert_eq!(both(Some(0)), (Some(1), Some(1)));
+        assert_eq!(both(Some(5)), (Some(5), Some(5)));
+        assert_eq!(both(None), (Some(1), None));
+        assert_eq!(chat(false, None), None);
     }
 
     #[tokio::test]

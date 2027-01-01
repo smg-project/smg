@@ -153,3 +153,57 @@ class TestMlxBackend:
         )
         assert response.choices[0].finish_reason == "length"
         assert response.usage.completion_tokens == 10
+
+    def test_chat_logprobs_with_zero_alternatives(self, model, api_client):
+        # top_logprobs=0 asks for each sampled token's logprob and no alternatives.
+        response = api_client.chat.completions.create(
+            model=model,
+            messages=[{"role": "user", "content": "Reply with the single word 'OK'."}],
+            max_tokens=5,
+            temperature=0,
+            logprobs=True,
+            top_logprobs=0,
+            extra_body=self.NO_THINKING,
+        )
+        logprobs = response.choices[0].logprobs
+        assert logprobs is not None and logprobs.content, "top_logprobs=0 returned no logprobs"
+        assert all(isinstance(entry.logprob, (int, float)) for entry in logprobs.content)
+        assert all(entry.top_logprobs == [] for entry in logprobs.content)
+
+    def test_streaming_chat_logprobs_with_zero_alternatives(self, model, api_client):
+        stream = api_client.chat.completions.create(
+            model=model,
+            messages=[{"role": "user", "content": "Reply with the single word 'OK'."}],
+            max_tokens=5,
+            temperature=0,
+            stream=True,
+            logprobs=True,
+            top_logprobs=0,
+            extra_body=self.NO_THINKING,
+        )
+        choices = [choice for chunk in stream for choice in chunk.choices if choice.delta.content]
+        assert choices, "Expected at least one streamed text choice"
+        for choice in choices:
+            logprobs = choice.logprobs
+            assert logprobs is not None and logprobs.content, "top_logprobs=0 returned no logprobs"
+            assert all(isinstance(entry.logprob, (int, float)) for entry in logprobs.content)
+            assert all(entry.top_logprobs == [] for entry in logprobs.content)
+
+    def test_completion_logprobs_with_zero_alternatives(self, model, api_client):
+        # logprobs=0 asks for each sampled token's logprob and no other candidate.
+        response = api_client.completions.create(
+            model=model,
+            prompt="The capital of France is",
+            max_tokens=5,
+            temperature=0,
+            logprobs=0,
+        )
+        logprobs = response.choices[0].logprobs
+        assert logprobs is not None and logprobs.tokens, "logprobs=0 returned no logprobs"
+        assert len(logprobs.token_logprobs) == len(logprobs.tokens)
+        assert all(isinstance(score, (int, float)) for score in logprobs.token_logprobs)
+        assert len(logprobs.top_logprobs) == len(logprobs.tokens)
+        for token, score, candidates in zip(
+            logprobs.tokens, logprobs.token_logprobs, logprobs.top_logprobs, strict=True
+        ):
+            assert candidates == {token: score}
