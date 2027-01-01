@@ -15,6 +15,7 @@ use parking_lot::Mutex;
 use smg_grand_central::{engine::WorkerId as RowId, worker_host::Objects};
 use smg_worker::{
     identity::basic::{PdTry, Worker, WorkerType},
+    load::capacity::effective_running_window,
     metrics::writers::Metrics as WorkerMetrics,
     registry::{event::WorkerEvent, WorkerId},
 };
@@ -103,8 +104,9 @@ fn accepts_admission(worker: &dyn Worker, disabled: bool) -> bool {
 
 fn window_under(worker: &dyn Worker, disabled: bool) -> Option<u16> {
     accepts_admission(worker, disabled)
-        .then(|| worker.max_running_requests())
+        .then(|| effective_running_window(worker))
         .flatten()
+        .map(|window| u16::try_from(window).unwrap_or(u16::MAX))
 }
 
 pub(crate) fn admission_window(worker: &dyn Worker) -> Option<u16> {

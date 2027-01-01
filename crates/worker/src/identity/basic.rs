@@ -385,8 +385,8 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     ///
     /// `WorkerCapacity` uses this to derive total fleet capacity when
     /// every worker reports; falls back to a configured per-worker
-    /// estimate otherwise. The PD admission gate uses it as the decode
-    /// side's admission bound.
+    /// estimate otherwise. The PD admission gate scales discovered per-rank
+    /// windows through `effective_running_window`.
     fn max_running_requests(&self) -> Option<u16> {
         self.metadata()
             .running_window

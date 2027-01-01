@@ -12,7 +12,7 @@ use super::{
     },
     endpoint::Endpoint,
     metadata::{resolved_bootstrap_port, DecodingLabels, SpecCardIndex, WorkerKeyCheck},
-    running_window::running_window,
+    running_window::{running_window, running_window_scale},
 };
 use crate::{
     connection::{
@@ -497,6 +497,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             overload: OverloadThresholds::resolve(&self.spec.overload, self.overload_defaults),
             pd_pairing: PdPairing::derive(&self.spec),
             running_window: running_window(&self.spec.labels, &redacted_url),
+            running_window_scale: running_window_scale(&self.spec, &self.discovered_labels),
             peer_prefix: PeerPrefix::of(&self.spec),
             media_ref_schemes: MediaRefSchemes::of(&self.spec),
             bootstrap_port: resolved_bootstrap_port(&self.spec, &redacted_url),

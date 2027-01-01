@@ -9,7 +9,7 @@ use futures::FutureExt as _;
 use tokio::sync::{broadcast, watch};
 
 use crate::{
-    identity::{basic::Worker, running_window::WINDOW_LABELS},
+    identity::basic::Worker,
     labels::shadow_set,
     registry::{event::WorkerEvent, snapshot::any_model_shown, Generation, WorkerRegistry},
     worker::WorkerType,
@@ -245,27 +245,11 @@ async fn window_moved(moves: &mut [watch::Receiver<u16>]) {
     let _ = futures::future::select_all(told).await;
 }
 
-fn worker_window(w: &dyn Worker) -> Option<u64> {
-    let window = u64::from(w.max_running_requests().filter(|&n| n > 0)?);
-    let meta = w.metadata();
-    let labels = &meta.spec.labels;
-    let parse = |k| labels.get(k).and_then(|v| v.parse::<usize>().ok());
-    let discovered = WINDOW_LABELS
-        .iter()
-        .find(|&&k| parse(k).is_some_and(|n| n > 0))
-        .is_some_and(|k| meta.discovered_labels.get(*k) == labels.get(*k));
-    let attn_all = labels
-        .get("enable_dp_attention")
-        .is_some_and(|v| v == "true");
-    if w.dp_rank().is_some() || !discovered || attn_all {
-        return Some(window);
-    }
-    let replicas = if parse("attn_dp_size").is_some_and(|n| n > 1) {
-        parse("dp_size")
-    } else {
-        w.dp_size().or_else(|| parse("dp_size"))
-    };
-    Some(window.saturating_mul(replicas.filter(|&n| n > 1).unwrap_or(1) as u64))
+/// Effective whole-worker running window, scaling a discovered per-rank window by an unpinned
+/// DP group's replica count.
+pub fn effective_running_window(w: &dyn Worker) -> Option<u64> {
+    let window = w.max_running_requests().filter(|&n| n > 0)?;
+    Some(w.metadata().scale_running_window(window))
 }
 
 pub(super) fn reported_window_sum(workers: &[Arc<dyn Worker>]) -> Option<u64> {
@@ -280,7 +264,7 @@ pub(super) fn reported_window_sum(workers: &[Arc<dyn Worker>]) -> Option<u64> {
             return None;
         }
         if w.is_healthy() {
-            match worker_window(w.as_ref()) {
+            match effective_running_window(w.as_ref()) {
                 Some(window) => (sum, reported) = (sum.saturating_add(window), reported + 1),
                 None => unreported += 1,
             }
@@ -966,6 +950,105 @@ mod tests {
                 .build(),
         );
         assert_eq!(reported_window_sum(&[rank0, rank1]), Some(128));
+    }
+
+    #[test]
+    fn effective_running_window_handles_dp_sizes_overrides_and_overflow() {
+        let make = |url, labels: &[(&str, &str)], discovered: &[(&str, &str)]| {
+            Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .status(WorkerStatus::Ready)
+                    .worker_type(WorkerType::Decode)
+                    .labels(
+                        labels
+                            .iter()
+                            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                            .collect(),
+                    )
+                    .discovered_labels(
+                        discovered
+                            .iter()
+                            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                            .collect(),
+                    )
+                    .build(),
+            ) as Arc<dyn Worker>
+        };
+
+        let dp1 = make(
+            "http://dp1",
+            &[("dp_size", "1"), ("max_num_seqs", "64")],
+            &[("dp_size", "1"), ("max_num_seqs", "64")],
+        );
+        assert_eq!(effective_running_window(dp1.as_ref()), Some(64));
+
+        let dp4 = make(
+            "http://dp4",
+            &[("dp_size", "4"), ("max_num_seqs", "64")],
+            &[("dp_size", "4"), ("max_num_seqs", "64")],
+        );
+        assert_eq!(effective_running_window(dp4.as_ref()), Some(256));
+
+        let dp8 = make(
+            "http://dp8",
+            &[("dp_size", "8"), ("max_num_seqs", "64")],
+            &[("dp_size", "8"), ("max_num_seqs", "64")],
+        );
+        assert_eq!(effective_running_window(dp8.as_ref()), Some(512));
+
+        let explicit_mrr = make(
+            "http://explicit",
+            &[("dp_size", "4"), ("max_running_requests", "80")],
+            &[("dp_size", "4")],
+        );
+        assert_eq!(effective_running_window(explicit_mrr.as_ref()), Some(80));
+
+        let missing_dp = make(
+            "http://missing-dp",
+            &[("max_num_seqs", "64")],
+            &[("max_num_seqs", "64")],
+        );
+        assert_eq!(effective_running_window(missing_dp.as_ref()), Some(64));
+
+        let bad_dp = make(
+            "http://bad-dp",
+            &[("dp_size", "0"), ("max_num_seqs", "64")],
+            &[("dp_size", "0"), ("max_num_seqs", "64")],
+        );
+        assert_eq!(effective_running_window(bad_dp.as_ref()), Some(64));
+
+        let wide_u64 = make(
+            "http://wide-u64",
+            &[("dp_size", "4"), ("max_num_seqs", "30000")],
+            &[("dp_size", "4"), ("max_num_seqs", "30000")],
+        );
+        assert_eq!(effective_running_window(wide_u64.as_ref()), Some(120_000));
+
+        let max_u64 = u64::MAX.to_string();
+        let saturating = make(
+            "http://saturating",
+            &[("dp_size", &max_u64), ("max_num_seqs", "64")],
+            &[("dp_size", &max_u64), ("max_num_seqs", "64")],
+        );
+        assert_eq!(
+            effective_running_window(saturating.as_ref()),
+            Some(u64::MAX)
+        );
+
+        let reported = make("http://reported", &[("dp_size", "4")], &[("dp_size", "4")]);
+        assert_eq!(effective_running_window(reported.as_ref()), None);
+        reported.record_running_window(&WorkerLoadResponse {
+            dp_rank_count: 4,
+            loads: (0..4)
+                .map(|dp_rank| SchedulerLoadSnapshot {
+                    dp_rank,
+                    max_running_requests: 64,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        assert_eq!(effective_running_window(reported.as_ref()), Some(256));
     }
 
     #[test]

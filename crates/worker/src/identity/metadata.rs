@@ -92,6 +92,9 @@ pub struct WorkerMetadata {
     /// pair placement asks the decode workers of the model for it on every
     /// request, so nothing on a request path looks a label up.
     pub running_window: Option<u16>,
+    /// Whole-worker multiplier for a discovered per-rank window on an unpinned grouped-DP worker,
+    /// parsed once at construction so request-path admission reads it in O(1).
+    pub(crate) running_window_scale: u64,
     /// The peer the labels name, parsed once at construction: a request's path reads it.
     pub peer_prefix: Option<PeerPrefix>,
     /// Parsed once at construction: a request with media references reads it.
@@ -449,6 +452,10 @@ impl WorkerMetadata {
     /// Get DP size if this worker is part of a DP group.
     pub fn dp_size(&self) -> Option<usize> {
         self.spec.dp_size
+    }
+
+    pub(crate) fn scale_running_window(&self, window: u16) -> u64 {
+        u64::from(window).saturating_mul(self.running_window_scale.max(1))
     }
 
     /// `None` awaits as many engines as the first to dial declares (one, from an engine that

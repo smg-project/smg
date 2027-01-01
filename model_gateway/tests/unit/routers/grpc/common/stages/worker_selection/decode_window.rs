@@ -1,5 +1,6 @@
 use std::{
     any::Any,
+    collections::HashMap,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -1765,4 +1766,85 @@ fn widest_decode_short_of_ignores_inflight_unsupported_runtime_move_when_support
             "unsupported-only fleet must still refuse once settled"
         );
     }
+}
+
+#[test]
+fn widest_decode_short_of_uses_scaled_grouped_dp_decode_window() {
+    let registry = Arc::new(WorkerRegistry::new());
+    registry
+        .register(Arc::new(build_worker(
+            "grpc://127.0.0.1:58201",
+            WorkerType::Prefill,
+            RuntimeType::Vllm,
+            ConnectionMode::Grpc,
+            Some("NixlConnector"),
+            &[],
+        )))
+        .expect("register prefill");
+    let grouped_decode: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:58202")
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Decode)
+            .runtime_type(RuntimeType::Vllm)
+            .connection_mode(ConnectionMode::Grpc)
+            .kv_connector("NixlConnector")
+            .label("dp_size", "4")
+            .label("max_num_seqs", "4")
+            .discovered_labels(HashMap::from([
+                ("dp_size".to_string(), "4".to_string()),
+                ("max_num_seqs".to_string(), "4".to_string()),
+            ]))
+            .health_config(no_health_check())
+            .build(),
+    );
+    registry
+        .register(grouped_decode)
+        .expect("register grouped-DP decode");
+
+    let stage = pd_stage(Arc::clone(&registry), PdPairingMode::Lenient);
+    assert_eq!(stage.widest_decode_short_of(MODEL, None, |_| 10), None);
+    assert_eq!(
+        stage.widest_decode_short_of(MODEL, None, |_| 17),
+        Some((17, 16))
+    );
+
+    let clamped_registry = Arc::new(WorkerRegistry::new());
+    clamped_registry
+        .register(Arc::new(build_worker(
+            "grpc://127.0.0.1:58203",
+            WorkerType::Prefill,
+            RuntimeType::Vllm,
+            ConnectionMode::Grpc,
+            Some("NixlConnector"),
+            &[],
+        )))
+        .expect("register prefill for clamp");
+    let clamped_decode: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:58204")
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Decode)
+            .runtime_type(RuntimeType::Vllm)
+            .connection_mode(ConnectionMode::Grpc)
+            .kv_connector("NixlConnector")
+            .label("dp_size", "4")
+            .label("max_num_seqs", "30000")
+            .discovered_labels(HashMap::from([
+                ("dp_size".to_string(), "4".to_string()),
+                ("max_num_seqs".to_string(), "30000".to_string()),
+            ]))
+            .health_config(no_health_check())
+            .build(),
+    );
+    clamped_registry
+        .register(clamped_decode)
+        .expect("register clamped grouped-DP decode");
+    let clamped_stage = pd_stage(clamped_registry, PdPairingMode::Lenient);
+    assert_eq!(
+        clamped_stage.widest_decode_short_of(MODEL, None, |_| usize::from(u16::MAX)),
+        None
+    );
+    assert_eq!(
+        clamped_stage.widest_decode_short_of(MODEL, None, |_| usize::from(u16::MAX) + 1),
+        Some((usize::from(u16::MAX) + 1, usize::from(u16::MAX)))
+    );
 }

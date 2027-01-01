@@ -13,7 +13,7 @@ use arc_swap::ArcSwapOption;
 use parking_lot::{Mutex, MutexGuard};
 use tokio::sync::watch;
 
-use crate::worker::WorkerLoadResponse;
+use crate::worker::{WorkerLoadResponse, WorkerSpec};
 
 /// The order matches the servicer's load report, so the label and `GetLoads` agree.
 pub const WINDOW_LABELS: [&str; 2] = ["max_num_seqs", "max_running_requests"];
@@ -23,6 +23,30 @@ pub const WINDOW_LABELS: [&str; 2] = ["max_num_seqs", "max_running_requests"];
 /// it here once, into `WorkerMetadata::running_window`.
 pub fn running_window(labels: &HashMap<String, String>, worker: &str) -> Option<u16> {
     first_count(labels, &WINDOW_LABELS, Some(worker)).map(saturated)
+}
+
+pub(crate) fn running_window_scale(
+    spec: &WorkerSpec,
+    discovered_labels: &HashMap<String, String>,
+) -> u64 {
+    let labels = &spec.labels;
+    let parse = |k| labels.get(k).and_then(|v| v.parse::<u64>().ok());
+    let discovered = WINDOW_LABELS
+        .iter()
+        .find(|&&k| parse(k).is_some_and(|n| n > 0))
+        .is_some_and(|k| discovered_labels.get(*k) == labels.get(*k));
+    let attn_all = labels
+        .get("enable_dp_attention")
+        .is_some_and(|v| v == "true");
+    if spec.dp_rank.is_some() || !discovered || attn_all {
+        return 1;
+    }
+    let replicas = if parse("attn_dp_size").is_some_and(|n| n > 1) {
+        parse("dp_size")
+    } else {
+        spec.dp_size.map(|n| n as u64).or_else(|| parse("dp_size"))
+    };
+    replicas.filter(|&n| n > 1).unwrap_or(1)
 }
 
 /// The first count above zero among `family`'s labels; with a `worker` to name, warns of each skip.

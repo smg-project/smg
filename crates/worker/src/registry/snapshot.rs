@@ -119,7 +119,9 @@ fn build_grpc_decode_windows(
                 (None, Some(source)) => DecodeWindow::Reported(source),
                 (None, None) => DecodeWindow::Untracked,
                 (Some(_), _) if d.running_window_moves().is_some() => DecodeWindow::Untracked,
-                (Some(w), _) if d.max_running_requests() == Some(w) => DecodeWindow::Fixed(w),
+                (Some(w), _) if d.max_running_requests() == Some(w) => DecodeWindow::Fixed(
+                    u16::try_from(d.metadata().scale_running_window(w)).unwrap_or(u16::MAX),
+                ),
                 (Some(_), _) => DecodeWindow::Untracked,
             };
             (RoutingSnapshot::wire_of(d.as_ref()), d.pd_pairing(), window)
