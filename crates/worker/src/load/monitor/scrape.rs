@@ -76,7 +76,7 @@ impl<'a> PromScrape<'a> {
 static PREEMPTIONS_LABELS: LazyLock<[Arc<str>; 2]> =
     LazyLock::new(|| [Arc::from("num_preemptions_total"), Arc::from("preemptions")]);
 
-type CounterPairs<'a> = BTreeMap<Vec<(&'a str, &'a str)>, [Option<f64>; 4]>;
+type Ranks<'a> = BTreeMap<Vec<(&'a str, &'a str)>, ([(f64, usize); 2], [Option<f64>; 4])>;
 
 fn fold_sample(slot: &mut (f64, usize), value: f64) {
     slot.0 = if slot.1 == 0 { value } else { slot.0 + value };
@@ -104,7 +104,9 @@ fn parse_labels(mut s: &str) -> Option<Vec<(&str, &str)>> {
         if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
             return None;
         }
-        out.push((key, &rest[..end]));
+        if end > 0 {
+            out.push((key, &rest[..end]));
+        }
         s = rest[end + 1..].trim_start();
         if !s.is_empty() {
             s = s.strip_prefix(',')?;
@@ -114,15 +116,33 @@ fn parse_labels(mut s: &str) -> Option<Vec<(&str, &str)>> {
     Some(out)
 }
 
-fn pair_ratio(counters: &CounterPairs<'_>, h: usize, q: usize) -> Option<f64> {
-    let (hits, queries, complete) = counters
+fn kv_usage(ranks: &Ranks<'_>) -> Option<(f64, Option<f64>)> {
+    let in_range = |u: &f64| (0.0..=1.0).contains(u);
+    let (mut valid, mut fallback, mut all_v1) = ((0.0, 0), (0.0, 0), true);
+    for ([kv, gpu_kv], _) in ranks.values() {
+        let (kv, gpu_kv) = (finite_mean(*kv), finite_mean(*gpu_kv));
+        if let Some(u) = kv.filter(in_range) {
+            fold_sample(&mut valid, u);
+        } else if let Some(u) = gpu_kv.filter(in_range) {
+            fold_sample(&mut valid, u);
+            all_v1 = false;
+        } else if let Some(u) = kv.filter(|&u| u >= 0.0).or(gpu_kv).or(kv) {
+            fold_sample(&mut fallback, u);
+        }
+    }
+    finite_mean(valid)
+        .map(|u| (u, all_v1.then_some(u)))
+        .or_else(|| Some((finite_mean(fallback)?, None)))
+}
+
+fn pair_ratio(ranks: &Ranks<'_>, h: usize, q: usize) -> Option<f64> {
+    let (hits, queries, complete) = ranks
         .values()
-        .filter_map(|row| row[h].zip(row[q]))
+        .filter_map(|(_, row)| row[h].zip(row[q]))
         .fold((0.0, 0.0, false), |(hs, qs, _), (hv, qv)| {
             (hs + hv, qs + qv, true)
         });
-    let valid = complete && hits.is_finite() && queries.is_finite();
-    valid.then(|| {
+    (complete && hits.is_finite() && queries.is_finite()).then(|| {
         if hits > 0.0 && queries > 0.0 {
             (hits / queries).min(1.0)
         } else {
@@ -132,19 +152,22 @@ fn pair_ratio(counters: &CounterPairs<'_>, h: usize, q: usize) -> Option<f64> {
 }
 
 pub(super) fn vllm(text: &str) -> Option<SchedulerLoadSnapshot> {
-    let (mut running, mut waiting, mut preemptions) = ((0.0, 0), (0.0, 0), (0.0, 0));
-    let (mut gpu_kv, mut kv, mut hit_rate) = ((0.0, 0), (0.0, 0), (0.0, 0));
-    let mut counters = CounterPairs::new();
+    let (mut running, mut waiting, mut preemptions, mut hit_rate) = Default::default();
+    let mut ranks = Ranks::new();
 
     PromScrape::each_sample(text, |name, labels, value| {
         match name.strip_prefix("vllm:") {
             Some("num_requests_running") => fold_sample(&mut running, value),
             Some("num_requests_waiting") => fold_sample(&mut waiting, value),
-            Some("gpu_cache_usage_perc") => fold_sample(&mut gpu_kv, value),
-            Some("kv_cache_usage_perc") => fold_sample(&mut kv, value),
             Some("gpu_prefix_cache_hit_rate") => fold_sample(&mut hit_rate, value),
             Some("num_preemptions_total") if value >= 0.0 => {
                 fold_sample(&mut preemptions, value + 0.0);
+            }
+            Some(kv_name @ ("kv_cache_usage_perc" | "gpu_cache_usage_perc")) => {
+                if let Some(key) = labels.and_then(parse_labels) {
+                    let idx = usize::from(kv_name == "gpu_cache_usage_perc");
+                    fold_sample(&mut ranks.entry(key).or_default().0[idx], value);
+                }
             }
             Some(name) if value >= 0.0 => {
                 let idx = match name {
@@ -155,7 +178,7 @@ pub(super) fn vllm(text: &str) -> Option<SchedulerLoadSnapshot> {
                     _ => return,
                 };
                 if let Some(key) = labels.and_then(parse_labels) {
-                    let slot = &mut counters.entry(key).or_default()[idx];
+                    let slot = &mut ranks.entry(key).or_default().1[idx];
                     *slot = Some(slot.map_or(value, |sum| sum + value));
                 }
             }
@@ -163,18 +186,12 @@ pub(super) fn vllm(text: &str) -> Option<SchedulerLoadSnapshot> {
         }
     });
 
-    let in_range = |u: &f64| (0.0..=1.0).contains(u);
-    let (kv, gpu_kv) = (finite_mean(kv), finite_mean(gpu_kv));
-    let (token_usage, active_token_usage) = match (kv.filter(in_range), gpu_kv.filter(in_range)) {
-        (Some(u), _) => (u, Some(u)),
-        (None, Some(u)) => (u, None),
-        (None, None) => (kv.filter(|&u| u >= 0.0).or(gpu_kv).or(kv)?, None),
-    };
+    let (token_usage, active_token_usage) = kv_usage(&ranks)?;
 
     // Cumulative since start (V0 parity; stateless); gRPC uses a 64-sample window.
     let cache_hit_rate = finite_mean(hit_rate)
-        .or_else(|| pair_ratio(&counters, 0, 1))
-        .or_else(|| pair_ratio(&counters, 2, 3))
+        .or_else(|| pair_ratio(&ranks, 0, 1))
+        .or_else(|| pair_ratio(&ranks, 2, 3))
         .unwrap_or(0.0);
 
     let mut values = Vec::new();
@@ -707,6 +724,45 @@ vllm:gpu_cache_usage_perc{engine=\"0\"} -0.1
     }
 
     #[test]
+    fn vllm_mixed_rank_kv_fallback_selects_valid_gauge_per_rank_before_averaging() {
+        use crate::health::overload::{OverloadThresholds, DEFAULT_TOKEN_USAGE_CEILING};
+
+        let mixed = "\
+vllm:kv_cache_usage_perc{dp_rank=\"0\"} 1.5
+vllm:gpu_cache_usage_perc{dp_rank=\"0\"} 0.95
+vllm:kv_cache_usage_perc{dp_rank=\"1\"} 0.95
+vllm:gpu_cache_usage_perc{dp_rank=\"1\"} -0.1
+";
+        let mixed_snap = vllm(mixed).expect("mixed rank valid gauges");
+        assert_eq!(mixed_snap.token_usage, 0.95);
+        assert_eq!(mixed_snap.active_token_usage, None);
+        let resp = single_rank(mixed_snap);
+        assert_eq!(resp.effective_kv_pressure(), 0.95);
+        let thresholds = OverloadThresholds {
+            waiting_requests: None,
+            token_usage: Some(DEFAULT_TOKEN_USAGE_CEILING),
+        };
+        assert!(thresholds.is_overloaded(&resp));
+
+        let one_valid_rank = "\
+vllm:kv_cache_usage_perc{dp_rank=\"0\"} 0.95
+vllm:kv_cache_usage_perc{dp_rank=\"1\"} -0.1
+vllm:gpu_cache_usage_perc{dp_rank=\"1\"} -0.2
+";
+        let one_valid = vllm(one_valid_rank).expect("valid rank ignores invalid sibling");
+        assert_eq!(one_valid.token_usage, 0.95);
+        assert_eq!(one_valid.active_token_usage, Some(0.95));
+
+        let empty_label_kv = "\
+vllm:kv_cache_usage_perc{engine=\"0\",dp_rank=\"\"} 0.4
+vllm:gpu_cache_usage_perc{engine=\"0\"} 0.95
+";
+        let normalized = vllm(empty_label_kv).expect("empty label value pairs kv gauges");
+        assert_eq!(normalized.token_usage, 0.4);
+        assert_eq!(normalized.active_token_usage, Some(0.4));
+    }
+
+    #[test]
     fn vllm_prefix_cache_counters_pair_by_label_set_and_fall_back_to_legacy() {
         let mismatched_only = "\
 vllm:kv_cache_usage_perc 0.5
@@ -784,6 +840,18 @@ vllm:prefix_cache_queries_total 100
         assert_eq!(
             vllm(empty_braces)
                 .expect("empty braces match unlabeled")
+                .cache_hit_rate,
+            0.75
+        );
+
+        let empty_label_value = "\
+vllm:kv_cache_usage_perc 0.5
+vllm:prefix_cache_hits_total{engine=\"0\",dp_rank=\"\"} 75
+vllm:prefix_cache_queries_total{engine=\"0\"} 100
+";
+        assert_eq!(
+            vllm(empty_label_value)
+                .expect("empty label value matches absent label")
                 .cache_hit_rate,
             0.75
         );
