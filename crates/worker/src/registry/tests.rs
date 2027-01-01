@@ -431,6 +431,7 @@ fn non_adopting_replacements_and_runtimeless_workers_never_revalidate_stale_gene
         inner: Arc<dyn Worker>,
         adopt: bool,
         expose_runtime: bool,
+        allow_status_write: bool,
     }
 
     impl std::fmt::Debug for CustomReplaceWorker {
@@ -463,7 +464,9 @@ fn non_adopting_replacements_and_runtimeless_workers_never_revalidate_stale_gene
             self.inner.revision()
         }
         fn set_status(&self, status: WorkerStatus) {
-            self.inner.set_status(status);
+            if self.allow_status_write {
+                self.inner.set_status(status);
+            }
         }
         fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {
             self.expose_runtime
@@ -531,13 +534,16 @@ fn non_adopting_replacements_and_runtimeless_workers_never_revalidate_stale_gene
 
     let url = "http://non-adopting-gen:8000";
     let registry = WorkerRegistry::new();
-    let wrap = |adopt, expose_runtime| -> Arc<dyn Worker> {
+    let wrap_with = |adopt, expose_runtime, allow_status_write, status| -> Arc<dyn Worker> {
         Arc::new(CustomReplaceWorker {
-            inner: Arc::new(BasicWorkerBuilder::new(url).build()),
+            inner: Arc::new(BasicWorkerBuilder::new(url).status(status).build()),
             adopt,
             expose_runtime,
+            allow_status_write,
         })
     };
+    let wrap =
+        |adopt, expose_runtime| wrap_with(adopt, expose_runtime, true, WorkerStatus::Pending);
     let id = registry.register(wrap(true, true)).expect("register");
     let check_gen = |expected: u64| {
         let pins = HashMap::from([(WorkerRemovalRequest::generation_pin(&id), Some(expected))]);
@@ -603,6 +609,25 @@ fn non_adopting_replacements_and_runtimeless_workers_never_revalidate_stale_gene
     // Runtimeless carry: must retain gen 3.
     assert!(registry.replace(&id, wrap(false, false)));
     assert_eq!(check_gen(0), Pin::LeftAlone);
+    assert!(matches!(check_gen(3), Pin::Held { .. }));
+
+    // Carry over a Draining worker preserves Draining, or rejects if replacement cannot hold it.
+    assert_eq!(
+        registry.transition_status(&id, WorkerStatus::Draining),
+        Some((WorkerStatus::Pending, WorkerStatus::Draining))
+    );
+    assert!(registry.replace(&id, wrap_with(false, true, true, WorkerStatus::Ready)));
+    assert_eq!(
+        registry.get(&id).unwrap().status(),
+        WorkerStatus::Draining,
+        "non-adopting carry must preserve Draining status"
+    );
+    assert!(!registry.replace(&id, wrap_with(false, true, false, WorkerStatus::Ready)));
+    assert_eq!(
+        registry.get(&id).unwrap().status(),
+        WorkerStatus::Draining,
+        "un-drainable non-adopting carry must be rejected"
+    );
     assert!(matches!(check_gen(3), Pin::Held { .. }));
 
     // Removed worker: pin returns Absent.

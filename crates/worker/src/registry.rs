@@ -2197,6 +2197,21 @@ impl<G: Generation> WorkerRegistry<G> {
             return false;
         }
 
+        // A Carry keeps registration_generation, so it must preserve Draining or be rejected.
+        let preserve_drain =
+            replacement == Replacement::Carry && old_worker.status() == WorkerStatus::Draining;
+        if preserve_drain && new_worker.status() != WorkerStatus::Draining {
+            new_worker.set_status(WorkerStatus::Draining);
+            if new_worker.status() != WorkerStatus::Draining {
+                tracing::warn!(
+                    worker_id = %worker_id.as_str(),
+                    worker_url = old_worker.redacted_url(),
+                    "Aborting carry replacement: replacement did not preserve Draining status"
+                );
+                return false;
+            }
+        }
+
         // Capture before deindexing untracks `old_worker`, so the monitor
         // event names every group it leaves.
         let old_indexed_models = self.indexed_model_ids(&old_worker);
@@ -2238,6 +2253,9 @@ impl<G: Generation> WorkerRegistry<G> {
             let set_status = |status| {
                 self.set_worker_status(new_worker.as_ref(), Some(old_worker.as_ref()), status);
             };
+            if preserve_drain && new_worker.status() != WorkerStatus::Draining {
+                set_status(WorkerStatus::Draining);
+            }
             match status_policy {
                 ReplacementStatus::Inherit => {}
                 ReplacementStatus::StartAnew { clear_drain } => {
