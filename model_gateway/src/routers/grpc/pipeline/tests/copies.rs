@@ -329,7 +329,7 @@ fn under_old_tls(b: BasicWorkerBuilder) -> BasicWorker {
 
 #[test]
 fn grpc_copy_transport_dispatches_restamps_dp_rank_and_guards_runtime_and_tls() {
-    // Dispatches gRPC copy, restamps worker dp_rank, and emits no HTTP comparison series.
+    // Dispatches gRPC copy, restamps worker dp_rank, and records mirror comparison series.
     let page = page_of(async {
         let seen_dp = Arc::new(Mutex::new(Vec::new()));
         let trial = GatedScheduler {
@@ -357,16 +357,21 @@ fn grpc_copy_transport_dispatches_restamps_dp_rank_and_guards_runtime_and_tls() 
         assert_eq!(*seen_dp.lock().unwrap(), vec![Some(3)]);
     });
     assert!(dropped(&page).is_empty(), "{page}");
-    for series in [
-        "smg_mirror_answers_total",
-        "smg_mirror_first_token_seconds",
-        "smg_mirror_duration_seconds",
-    ] {
-        assert!(
-            !page.lines().any(|l| l.starts_with(series)),
-            "gRPC copy must not emit HTTP comparison series `{series}`: {page}"
-        );
-    }
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_answers_total{"),
+        [
+            mirror_answer("live", "ok", 1),
+            mirror_answer("shadow", "ok", 1),
+        ]
+    );
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_first_token_seconds_count{"),
+        [mirror_count("smg_mirror_first_token_seconds", "shadow", 1)]
+    );
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_duration_seconds_count{"),
+        [mirror_count("smg_mirror_duration_seconds", "shadow", 1)]
+    );
 
     // Mismatched trial runtime sheds as other_engine.
     let page = page_of(async {
@@ -1414,7 +1419,7 @@ fn grpc_copy_transport_handles_overlapping_mid_stream_failures_stalled_dial_toke
         let placed = Placed::from(Arc::clone(&stalled));
         let sem: &'static Semaphore = Box::leak(Box::new(Semaphore::new(64)));
         let permit = sem.try_acquire_many(64).expect("permit");
-        let (_tx, rx) = watch::channel(false);
+        let (tx, rx) = watch::channel(false);
         let res = tokio::time::timeout(
             Duration::from_secs(2),
             send_grpc_with_fallback(
@@ -1429,8 +1434,8 @@ fn grpc_copy_transport_handles_overlapping_mid_stream_failures_stalled_dial_toke
                 ),
                 None,
                 permit,
-                rx,
-                Duration::from_millis(40),
+                (tx, rx),
+                (MODEL, Duration::from_millis(40)),
             ),
         )
         .await
@@ -1445,6 +1450,13 @@ fn grpc_copy_transport_handles_overlapping_mid_stream_failures_stalled_dial_toke
         assert_eq!(stalled.runtime_state().unwrap().stall_reason(), None);
     });
     assert!(dropped(&page).is_empty(), "{page}");
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_answers_total{"),
+        [
+            mirror_answer("live", "ok", 1),
+            mirror_answer("shadow", "error", 1),
+        ]
+    );
 
     // 3. Accumulated input, output, and cached token counts are committed to RequestEnd after
     //    with_current_worker succeeds (matching ReportedStream).
@@ -1552,7 +1564,7 @@ fn grpc_copy_transport_handles_overlapping_mid_stream_failures_stalled_dial_toke
         let placed = Placed::from(Arc::clone(&brk));
         let sem: &'static Semaphore = Box::leak(Box::new(Semaphore::new(64)));
         let permit = sem.try_acquire_many(64).expect("permit");
-        let (_cut_tx, cut_rx) = watch::channel(false);
+        let (cut_tx, cut_rx) = watch::channel(false);
         let copies = h.copies;
         #[expect(clippy::disallowed_methods, reason = "test task awaited below")]
         let task = tokio::spawn(async move {
@@ -1568,8 +1580,8 @@ fn grpc_copy_transport_handles_overlapping_mid_stream_failures_stalled_dial_toke
                 ),
                 None,
                 permit,
-                cut_rx,
-                Duration::from_millis(50),
+                (cut_tx, cut_rx),
+                (MODEL, Duration::from_millis(50)),
             )
             .await
         });
@@ -1598,6 +1610,22 @@ fn grpc_copy_transport_handles_overlapping_mid_stream_failures_stalled_dial_toke
         let _ = server_thread.join();
     });
     assert!(dropped(&page).is_empty(), "{page}");
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_answers_total{"),
+        [
+            mirror_answer("live", "ok", 2),
+            mirror_answer("shadow", "error", 1),
+            mirror_answer("shadow", "ok", 1),
+        ]
+    );
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_first_token_seconds_count{"),
+        [mirror_count("smg_mirror_first_token_seconds", "shadow", 1)]
+    );
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_duration_seconds_count{"),
+        [mirror_count("smg_mirror_duration_seconds", "shadow", 1)]
+    );
 
     // 5. Stream-level transport disconnect cools down a regular trial worker below its breaker
     //    threshold (matching live cool_down_if_disconnected).
@@ -2032,4 +2060,865 @@ fn grpc_copy_transport_counts_error_complete_and_cut_tokens_guards_media_and_par
         .await;
     });
     assert_eq!(dropped(&page), [dropped_as("no_worker", 1)]);
+}
+
+fn mirror_rows(page: &str, prefix: &str) -> Vec<String> {
+    let mut rows: Vec<_> = page
+        .lines()
+        .filter(|l| l.starts_with(prefix))
+        .map(str::to_owned)
+        .collect();
+    rows.sort_unstable();
+    rows
+}
+
+fn mirror_answer(side: &str, outcome: &str, count: u32) -> String {
+    format!(
+        r#"smg_mirror_answers_total{{model="{MODEL}",binding="0",side="{side}",outcome="{outcome}"}} {count}"#
+    )
+}
+
+fn mirror_count(family: &str, side: &str, count: u32) -> String {
+    format!(r#"{family}_count{{model="{MODEL}",binding="0",side="{side}"}} {count}"#)
+}
+
+fn mirror_sum(page: &str, family: &str, side: &str) -> f64 {
+    let prefix = format!(r#"{family}_sum{{model="{MODEL}",binding="0",side="{side}"}} "#);
+    page.lines()
+        .find_map(|l| l.strip_prefix(&prefix))
+        .expect("histogram sum row")
+        .parse()
+        .expect("f64 sum")
+}
+
+fn start_copy_opts(
+    h: &TransportHarness,
+    req: ProtoGenerateRequest,
+    hides_first_token: bool,
+    timeout: Option<Duration>,
+) -> Option<LiveMirror> {
+    let is_stream = req.stream();
+    let sets = h.copies.sets((0, true), MODEL);
+    let mut slot = None;
+    h.copies
+        .send(sets, 0, (64, None), &h.policies, &mut slot, || {
+            Some(RequestCopy {
+                model: MODEL.to_owned(),
+                edit: 0,
+                route: "",
+                headers: http::HeaderMap::new(),
+                body: Bytes::new(),
+                grpc: Some(Box::new(GrpcCopy(
+                    req.clone(),
+                    wire_of(RuntimeType::TokenSpeed),
+                    false,
+                    ContextRequirements::default(),
+                    timeout,
+                ))),
+                routing: Arc::new(RoutingDerivatives::default()),
+                rid: None,
+                stated: Stated::nothing(),
+                is_stream,
+                hides_first_token,
+                samples: 1,
+                logged_id: None,
+            })
+        });
+    slot
+}
+
+fn ts_frame(response: Option<ts::generate_response::Response>) -> ts::GenerateResponse {
+    ts::GenerateResponse {
+        request_id: "scripted".to_owned(),
+        response,
+    }
+}
+
+#[test]
+fn grpc_copy_records_streaming_ttft_duration_and_failure_comparisons() {
+    use ts::generate_response::Response as GenResp;
+
+    // 1. Streaming clean pair with leading control frame + empty chunk, live finishing before copy.
+    let page = page_of(async {
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let frames = vec![
+            ts_frame(None),
+            ts_frame(Some(GenResp::Chunk(ts::GenerateStreamChunk {
+                token_ids: vec![],
+                prompt_tokens: 4,
+                completion_tokens: 0,
+                ..Default::default()
+            }))),
+            ts_frame(Some(GenResp::Chunk(ts::GenerateStreamChunk {
+                token_ids: vec![42],
+                prompt_tokens: 4,
+                completion_tokens: 1,
+                ..Default::default()
+            }))),
+            ts_frame(Some(GenResp::Complete(ts::GenerateComplete {
+                output_ids: vec![42],
+                finish_reason: "stop".to_owned(),
+                prompt_tokens: 4,
+                completion_tokens: 1,
+                ..Default::default()
+            }))),
+        ];
+        let trial = GatedScheduler {
+            scripted_frames: Some(frames),
+            pause_after: Some((2, Arc::clone(&arrived), Arc::clone(&release))),
+            ..Default::default()
+        };
+        let h = setup_transport(trial, None).await;
+        let mirror = start_copy_opts(
+            &h,
+            grpc_req("req-stream-ok", true),
+            false,
+            Some(Duration::from_secs(10)),
+        )
+        .expect("live mirror");
+        tokio::time::timeout(Duration::from_secs(5), arrived.notified())
+            .await
+            .expect("token chunk sent");
+        mirror.finish((
+            "ok",
+            Some((Some(Duration::from_millis(12)), Duration::from_millis(45))),
+        ));
+        assert_eq!(
+            free(h.copies).0,
+            1023,
+            "normal live finish must not cut copy"
+        );
+        release.notify_one();
+        until("streamed copy settled", || {
+            free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_answers_total{"),
+        [
+            mirror_answer("live", "ok", 1),
+            mirror_answer("shadow", "ok", 1)
+        ]
+    );
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_first_token_seconds_count{"),
+        [
+            mirror_count("smg_mirror_first_token_seconds", "live", 1),
+            mirror_count("smg_mirror_first_token_seconds", "shadow", 1),
+        ]
+    );
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_duration_seconds_count{"),
+        [
+            mirror_count("smg_mirror_duration_seconds", "live", 1),
+            mirror_count("smg_mirror_duration_seconds", "shadow", 1),
+        ]
+    );
+    let shadow_ttft = mirror_sum(&page, "smg_mirror_first_token_seconds", "shadow");
+    let shadow_dur = mirror_sum(&page, "smg_mirror_duration_seconds", "shadow");
+    assert!(
+        shadow_ttft >= 0.0 && shadow_ttft <= shadow_dur,
+        "shadow ttft {shadow_ttft} must not exceed duration {shadow_dur}"
+    );
+
+    // 2. Streaming with zero output tokens or hides_first_token omits shadow TTFT but keeps duration.
+    for (label, hides, frames) in [
+        (
+            "zero-tokens",
+            false,
+            Some(vec![
+                ts_frame(None),
+                ts_frame(Some(GenResp::Chunk(ts::GenerateStreamChunk {
+                    token_ids: vec![],
+                    ..Default::default()
+                }))),
+                ts_frame(Some(GenResp::Complete(ts::GenerateComplete {
+                    finish_reason: "stop".to_owned(),
+                    completion_tokens: 0,
+                    ..Default::default()
+                }))),
+            ]),
+        ),
+        ("hides-ttft", true, None),
+    ] {
+        let page = page_of(async {
+            let trial = GatedScheduler {
+                scripted_frames: frames,
+                ..Default::default()
+            };
+            let h = setup_transport(trial, None).await;
+            let mirror = start_copy_opts(
+                &h,
+                grpc_req(label, true),
+                hides,
+                Some(Duration::from_secs(10)),
+            )
+            .expect("live mirror");
+            mirror.finish(("ok", Some((None, Duration::from_millis(20)))));
+            until("no-ttft copy settled", || {
+                free(h.copies) == (1024, 64 << 20)
+            })
+            .await;
+        });
+        assert!(dropped(&page).is_empty(), "{label}: {page}");
+        assert_eq!(
+            mirror_rows(&page, "smg_mirror_answers_total{"),
+            [
+                mirror_answer("live", "ok", 1),
+                mirror_answer("shadow", "ok", 1)
+            ],
+            "{label}"
+        );
+        assert!(
+            mirror_rows(&page, "smg_mirror_first_token_seconds_count{").is_empty(),
+            "{label}: expected no TTFT: {page}"
+        );
+        assert_eq!(
+            mirror_rows(&page, "smg_mirror_duration_seconds_count{"),
+            [
+                mirror_count("smg_mirror_duration_seconds", "live", 1),
+                mirror_count("smg_mirror_duration_seconds", "shadow", 1),
+            ],
+            "{label}"
+        );
+    }
+
+    // 3. Streamed failures (mid-stream status after chunk 0, error Complete, timeout, abort Complete)
+    //    record shadow outcome="error" with no shadow TTFT or duration.
+    let abort_frames = vec![ts_frame(Some(GenResp::Complete(ts::GenerateComplete {
+        output_ids: vec![42],
+        finish_reason: "abort".to_owned(),
+        completion_tokens: 1,
+        ..Default::default()
+    })))];
+    for (label, trial, timeout, expect_drop) in [
+        (
+            "mid-stream",
+            GatedScheduler {
+                fail_mid_stream: true,
+                ..Default::default()
+            },
+            Some(Duration::from_secs(10)),
+            Some("send_failed"),
+        ),
+        (
+            "error-complete",
+            GatedScheduler {
+                error_complete: true,
+                ..Default::default()
+            },
+            Some(Duration::from_secs(10)),
+            Some("send_failed"),
+        ),
+        (
+            "timeout",
+            GatedScheduler {
+                hold_after_first: true,
+                abort_closes_stream: true,
+                ..Default::default()
+            },
+            Some(Duration::from_millis(80)),
+            Some("send_failed"),
+        ),
+        (
+            "abort-complete",
+            GatedScheduler {
+                scripted_frames: Some(abort_frames),
+                ..Default::default()
+            },
+            Some(Duration::from_secs(10)),
+            None,
+        ),
+    ] {
+        let page = page_of(async {
+            let h = setup_transport(trial, None).await;
+            let mirror =
+                start_copy_opts(&h, grpc_req(label, true), false, timeout).expect("live mirror");
+            mirror.finish((
+                "ok",
+                Some((Some(Duration::from_millis(5)), Duration::from_millis(20))),
+            ));
+            until("failed streamed copy settled", || {
+                free(h.copies) == (1024, 64 << 20)
+            })
+            .await;
+        });
+        let expected_drops: Vec<String> =
+            expect_drop.into_iter().map(|r| dropped_as(r, 1)).collect();
+        assert_eq!(dropped(&page), expected_drops, "{label}: {page}");
+        assert_eq!(
+            mirror_rows(&page, "smg_mirror_answers_total{"),
+            [
+                mirror_answer("live", "ok", 1),
+                mirror_answer("shadow", "error", 1),
+            ],
+            "{label}: {page}"
+        );
+        assert_eq!(
+            mirror_rows(&page, "smg_mirror_first_token_seconds_count{"),
+            [mirror_count("smg_mirror_first_token_seconds", "live", 1)],
+            "{label}: shadow failure must omit TTFT: {page}"
+        );
+        assert_eq!(
+            mirror_rows(&page, "smg_mirror_duration_seconds_count{"),
+            [mirror_count("smg_mirror_duration_seconds", "live", 1)],
+            "{label}: shadow failure must omit duration: {page}"
+        );
+    }
+}
+
+#[test]
+fn grpc_copy_records_non_streaming_duration_failures_and_disagreement() {
+    use smg_worker::labels::SHADOW_LABEL;
+
+    use crate::routers::common::copies::tests::free_of;
+
+    // 1. Clean non-streaming copy records ok + duration on both sides and zero TTFT.
+    let page = page_of(async {
+        let h = setup_transport(GatedScheduler::default(), None).await;
+        let mirror = start_copy(
+            &h,
+            grpc_req("req-coll-ok", false),
+            None,
+            64,
+            Some(Duration::from_secs(10)),
+        )
+        .expect("live mirror");
+        mirror.finish(("ok", Some((None, Duration::from_millis(30)))));
+        until("collected copy settled", || {
+            free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_answers_total{"),
+        [
+            mirror_answer("live", "ok", 1),
+            mirror_answer("shadow", "ok", 1)
+        ]
+    );
+    assert!(
+        mirror_rows(&page, "smg_mirror_first_token_seconds_count{").is_empty(),
+        "non-streaming gRPC copy must not record TTFT: {page}"
+    );
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_duration_seconds_count{"),
+        [
+            mirror_count("smg_mirror_duration_seconds", "live", 1),
+            mirror_count("smg_mirror_duration_seconds", "shadow", 1),
+        ]
+    );
+
+    // 2. Non-streaming dial failure (closed port), error Complete, and empty EOF (no Complete)
+    //    record shadow outcome="error" with no shadow duration.
+    let page = page_of(async {
+        let h = setup_transport(GatedScheduler::default(), None).await;
+        h.registry
+            .remove_by_url(&format!("grpc://127.0.0.1:{}", h.trial_port));
+        let closed_port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            listener.local_addr().expect("addr").port()
+        };
+        reg(&h.registry, closed_port, RuntimeType::TokenSpeed, "trial");
+        let mirror = start_copy(
+            &h,
+            grpc_req("req-coll-dial", false),
+            None,
+            64,
+            Some(Duration::from_secs(10)),
+        )
+        .expect("live mirror");
+        mirror.finish(("ok", Some((None, Duration::from_millis(15)))));
+        until("dial failure settled", || {
+            free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+    });
+    assert_eq!(dropped(&page), [dropped_as("send_failed", 1)]);
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_answers_total{"),
+        [
+            mirror_answer("live", "ok", 1),
+            mirror_answer("shadow", "error", 1),
+        ]
+    );
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_duration_seconds_count{"),
+        [mirror_count("smg_mirror_duration_seconds", "live", 1)]
+    );
+
+    for (label, trial, expect_drop) in [
+        (
+            "coll-error-complete",
+            GatedScheduler {
+                error_complete: true,
+                ..Default::default()
+            },
+            Some("send_failed"),
+        ),
+        (
+            "coll-empty-eof",
+            GatedScheduler {
+                empty_stream: true,
+                ..Default::default()
+            },
+            None,
+        ),
+    ] {
+        let page = page_of(async {
+            let h = setup_transport(trial, None).await;
+            let mirror = start_copy(
+                &h,
+                grpc_req(label, false),
+                None,
+                64,
+                Some(Duration::from_secs(10)),
+            )
+            .expect("live mirror");
+            mirror.finish(("ok", Some((None, Duration::from_millis(15)))));
+            until("coll failure settled", || {
+                free(h.copies) == (1024, 64 << 20)
+            })
+            .await;
+        });
+        let expected_drops: Vec<String> =
+            expect_drop.into_iter().map(|r| dropped_as(r, 1)).collect();
+        assert_eq!(dropped(&page), expected_drops, "{label}: {page}");
+        assert_eq!(
+            mirror_rows(&page, "smg_mirror_answers_total{"),
+            [
+                mirror_answer("live", "ok", 1),
+                mirror_answer("shadow", "error", 1),
+            ],
+            "{label}: {page}"
+        );
+        assert!(mirror_rows(&page, "smg_mirror_first_token_seconds_count{").is_empty());
+        assert_eq!(
+            mirror_rows(&page, "smg_mirror_duration_seconds_count{"),
+            [mirror_count("smg_mirror_duration_seconds", "live", 1)],
+            "{label}: {page}"
+        );
+    }
+
+    // 3. Live error while gRPC copy succeeds (both streamed and non-streamed).
+    for streamed in [true, false] {
+        let page = page_of(async {
+            let h = setup_transport(GatedScheduler::default(), None).await;
+            let mirror = start_copy(
+                &h,
+                grpc_req("req-live-err", streamed),
+                None,
+                64,
+                Some(Duration::from_secs(10)),
+            )
+            .expect("live mirror");
+            mirror.finish(("error", None));
+            until("disagreement copy settled", || {
+                free(h.copies) == (1024, 64 << 20)
+            })
+            .await;
+        });
+        assert!(dropped(&page).is_empty(), "{page}");
+        assert_eq!(
+            mirror_rows(&page, "smg_mirror_answers_total{"),
+            [
+                mirror_answer("live", "error", 1),
+                mirror_answer("shadow", "ok", 1),
+            ]
+        );
+        assert_eq!(
+            mirror_rows(&page, "smg_mirror_duration_seconds_count{"),
+            [mirror_count("smg_mirror_duration_seconds", "shadow", 1)]
+        );
+        let expected_ttft = if streamed {
+            vec![mirror_count("smg_mirror_first_token_seconds", "shadow", 1)]
+        } else {
+            vec![]
+        };
+        assert_eq!(
+            mirror_rows(&page, "smg_mirror_first_token_seconds_count{"),
+            expected_ttft
+        );
+    }
+
+    // 4. Named shadow set carries set="canary" on both sides and timing histograms.
+    let page = page_of(async {
+        let registry = Arc::new(WorkerRegistry::new());
+        let live_port = spawn_stub(GatedScheduler::default()).await;
+        let trial_port = spawn_stub(GatedScheduler::default()).await;
+        reg(&registry, live_port, RuntimeType::TokenSpeed, "live");
+        let canary = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{trial_port}"))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new(MODEL))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .label(SHADOW_LABEL, "canary")
+            .build();
+        registry.register_or_replace(Arc::new(canary));
+        let doc: PolicySpec = serde_json::from_value(json!({
+            "apiVersion": "smg.policy/v1",
+            "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+            "bindings": [{
+                "profile": "p",
+                "shadow": { "percent": 100 }
+            }]
+        }))
+        .expect("named shadow spec");
+        let stages = StageRegistry::builtin().holding_labels().sending_copies();
+        let spec = AppliedSpec::validate_in(&doc, &stages, &[]).expect("valid");
+        let members = Arc::clone(&registry) as Arc<dyn Members>;
+        let (engine, task) = InProcess::start(spec, WorkerData::of(members, None, None));
+        #[expect(clippy::disallowed_methods, reason = "test engine ends with runtime")]
+        tokio::spawn(task);
+        let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        policies.set_engine(engine);
+        let copied = doc.for_copies().expect("copies doc");
+        let c = Copies::of(
+            copied,
+            Box::new(move |d| AppliedSpec::validate_in(d, &stages, &[]).ok()),
+            Arc::clone(&registry),
+            None,
+            None,
+        );
+        let copies = *policies.copies.get_or_init(|| Box::leak(Box::new(c)));
+        let sets = copies.sets((0, false), MODEL);
+        let mut slot = None;
+        copies.send(sets, 0, (64, None), &policies, &mut slot, || {
+            Some(RequestCopy {
+                model: MODEL.to_owned(),
+                edit: 0,
+                route: "",
+                headers: http::HeaderMap::new(),
+                body: Bytes::new(),
+                grpc: Some(Box::new(GrpcCopy(
+                    grpc_req("req-named", true),
+                    wire_of(RuntimeType::TokenSpeed),
+                    false,
+                    ContextRequirements::default(),
+                    Some(Duration::from_secs(10)),
+                ))),
+                routing: Arc::new(RoutingDerivatives::default()),
+                rid: None,
+                stated: Stated::nothing(),
+                is_stream: true,
+                hides_first_token: false,
+                samples: 1,
+                logged_id: None,
+            })
+        });
+        slot.expect("mirror").finish((
+            "ok",
+            Some((Some(Duration::from_millis(5)), Duration::from_millis(15))),
+        ));
+        until("named set copy settled", || {
+            free_of(copies, "canary") == (1024, 64 << 20)
+        })
+        .await;
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_answers_total{"),
+        [
+            format!(
+                r#"smg_mirror_answers_total{{model="{MODEL}",binding="0",set="canary",side="live",outcome="ok"}} 1"#
+            ),
+            format!(
+                r#"smg_mirror_answers_total{{model="{MODEL}",binding="0",set="canary",side="shadow",outcome="ok"}} 1"#
+            ),
+        ]
+    );
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_first_token_seconds_count{"),
+        [
+            format!(
+                r#"smg_mirror_first_token_seconds_count{{model="{MODEL}",binding="0",set="canary",side="live"}} 1"#
+            ),
+            format!(
+                r#"smg_mirror_first_token_seconds_count{{model="{MODEL}",binding="0",set="canary",side="shadow"}} 1"#
+            ),
+        ]
+    );
+}
+
+#[test]
+fn grpc_copy_client_disconnect_and_worker_replacement_metrics() {
+    // 1. Pre-dispatch client disconnect emits neither comparison metrics nor drop reasons.
+    let page = page_of(async {
+        let h = setup_transport(GatedScheduler::default(), None).await;
+        h.registry
+            .remove_by_url(&format!("grpc://127.0.0.1:{}", h.trial_port));
+        let closed_port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            listener.local_addr().expect("addr").port()
+        };
+        let dead = worker_builder(closed_port, RuntimeType::TokenSpeed, "trial")
+            .circuit_breaker_config(one_failure_opens())
+            .build();
+        let closed_url = dead.url().to_owned();
+        h.registry.register_or_replace(Arc::new(dead));
+        let mirror = start_copy(
+            &h,
+            grpc_req("req-pre-cut", true),
+            None,
+            64,
+            Some(Duration::from_secs(10)),
+        );
+        drop(mirror);
+        until("pre-dispatch cut settled", || {
+            free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+        assert!(h
+            .registry
+            .get_by_url(&closed_url)
+            .expect("w")
+            .is_available());
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
+    assert!(
+        mirror_rows(&page, "smg_mirror_answers_total{").is_empty(),
+        "{page}"
+    );
+    assert!(mirror_rows(&page, "smg_mirror_first_token_seconds_count{").is_empty());
+    assert!(mirror_rows(&page, "smg_mirror_duration_seconds_count{").is_empty());
+
+    // 2. Mid-stream client disconnect aborts the trial RPC and records cut on both sides with no times.
+    let page = page_of(async {
+        let aborted = Arc::new(Mutex::new(Vec::new()));
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let trial = GatedScheduler {
+            abort_closes_stream: true,
+            aborted_request_ids: Arc::clone(&aborted),
+            pause_after: Some((0, Arc::clone(&arrived), Arc::clone(&release))),
+            ..Default::default()
+        };
+        let h = setup_transport(trial, None).await;
+        let probe_cb = CircuitBreakerConfig {
+            failure_threshold: 1,
+            success_threshold: 1,
+            timeout_duration: Duration::ZERO,
+            ..CircuitBreakerConfig::DEFAULT
+        };
+        let brk = worker_builder(h.trial_port, RuntimeType::TokenSpeed, "trial")
+            .circuit_breaker_config(probe_cb)
+            .build();
+        let trial_url = brk.url().to_owned();
+        h.registry.register_or_replace(Arc::new(brk));
+        let w = h.registry.get_by_url(&trial_url).expect("w");
+        w.record_outcome(503);
+        assert_eq!(w.circuit_breaker_state(), CircuitState::HalfOpen);
+        let mirror = start_copy(
+            &h,
+            grpc_req("req-mid-cut", true),
+            None,
+            64,
+            Some(Duration::from_secs(10)),
+        );
+        tokio::time::timeout(Duration::from_secs(5), arrived.notified())
+            .await
+            .expect("frame 0 sent");
+        until("frame 0 received on AbortOnDropStream", || {
+            w.circuit_breaker_state() == CircuitState::Closed
+        })
+        .await;
+        drop(mirror);
+        until("mid-stream cut settled", || {
+            free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+        until("abort rpc delivered", || {
+            !aborted.lock().unwrap().is_empty()
+        })
+        .await;
+        assert_eq!(w.circuit_breaker_state(), CircuitState::Closed);
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_answers_total{"),
+        [
+            mirror_answer("live", "cut", 1),
+            mirror_answer("shadow", "cut", 1),
+        ]
+    );
+    assert!(mirror_rows(&page, "smg_mirror_first_token_seconds_count{").is_empty());
+    assert!(mirror_rows(&page, "smg_mirror_duration_seconds_count{").is_empty());
+
+    // 3. Fast copy that finishes before the live client disconnects still records cut on both sides.
+    let page = page_of(async {
+        let trial = GatedScheduler::default();
+        let h = setup_transport(trial.clone(), None).await;
+        let mirror = start_copy(
+            &h,
+            grpc_req("req-fast-cut", true),
+            None,
+            64,
+            Some(Duration::from_secs(10)),
+        );
+        until("fast copy finished", || {
+            trial.started.load(Ordering::SeqCst) == 1 && free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+        drop(mirror);
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_answers_total{"),
+        [
+            mirror_answer("live", "cut", 1),
+            mirror_answer("shadow", "cut", 1),
+        ]
+    );
+    assert!(mirror_rows(&page, "smg_mirror_first_token_seconds_count{").is_empty());
+    assert!(mirror_rows(&page, "smg_mirror_duration_seconds_count{").is_empty());
+
+    // 4. Pre-dispatch worker_changed (relabel during placed.ahead) skips comparison completely.
+    #[derive(Debug)]
+    struct RelabelOnAhead {
+        registry: Arc<WorkerRegistry>,
+        port: u16,
+    }
+    impl WorkerLoadObserver for RelabelOnAhead {
+        fn on_load_incremented(&self) {
+            reg(&self.registry, self.port, RuntimeType::TokenSpeed, "live");
+        }
+        fn on_load_decremented(&self) {}
+    }
+    let page = page_of(async {
+        let h = setup_transport(GatedScheduler::default(), None).await;
+        let trial_url = format!("grpc://127.0.0.1:{}", h.trial_port);
+        let tw = h.registry.get_by_url(&trial_url).expect("trial");
+        let _guard = tw
+            .runtime_state()
+            .expect("runtime")
+            .register_load_observer(Arc::new(RelabelOnAhead {
+                registry: Arc::clone(&h.registry),
+                port: h.trial_port,
+            }));
+        let mirror = start_copy(
+            &h,
+            grpc_req("req-relabel-pre", false),
+            None,
+            64,
+            Some(Duration::from_secs(10)),
+        )
+        .expect("live mirror");
+        mirror.finish(("ok", Some((None, Duration::from_millis(10)))));
+        until("pre-dispatch worker_changed settled", || {
+            free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+    });
+    assert_eq!(dropped(&page), [dropped_as("worker_changed", 1)]);
+    assert!(
+        mirror_rows(&page, "smg_mirror_answers_total{").is_empty(),
+        "pre-dispatch worker_changed must skip comparison: {page}"
+    );
+    assert!(mirror_rows(&page, "smg_mirror_duration_seconds_count{").is_empty());
+
+    // 5. Post-dispatch worker_changed (completion-time with_current_worker rejection) never records
+    //    the stale worker's outcome or timings on shadow; matches HTTP (live ok, shadow cut + drop).
+    let page = page_of(async {
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let trial = GatedScheduler {
+            pause_after: Some((0, Arc::clone(&arrived), Arc::clone(&release))),
+            ..Default::default()
+        };
+        let h = setup_transport(trial, None).await;
+        let probe_cb = CircuitBreakerConfig {
+            failure_threshold: 1,
+            success_threshold: 1,
+            timeout_duration: Duration::ZERO,
+            ..CircuitBreakerConfig::DEFAULT
+        };
+        let brk = worker_builder(h.trial_port, RuntimeType::TokenSpeed, "trial")
+            .circuit_breaker_config(probe_cb)
+            .build();
+        let trial_url = brk.url().to_owned();
+        h.registry.register_or_replace(Arc::new(brk));
+        let w = h.registry.get_by_url(&trial_url).expect("w");
+        w.record_outcome(503);
+        assert_eq!(w.circuit_breaker_state(), CircuitState::HalfOpen);
+        let mirror = start_copy(
+            &h,
+            grpc_req("req-relabel-post", true),
+            None,
+            64,
+            Some(Duration::from_secs(10)),
+        )
+        .expect("live mirror");
+        tokio::time::timeout(Duration::from_secs(5), arrived.notified())
+            .await
+            .expect("frame 0 sent");
+        until("frame 0 consumed before relabel", || {
+            w.circuit_breaker_state() == CircuitState::Closed
+        })
+        .await;
+        let replacement = worker_builder(h.trial_port, RuntimeType::TokenSpeed, "live")
+            .circuit_breaker_config(one_failure_opens())
+            .build();
+        h.registry.register_or_replace(Arc::new(replacement));
+        mirror.finish((
+            "ok",
+            Some((Some(Duration::from_millis(5)), Duration::from_millis(20))),
+        ));
+        release.notify_one();
+        until("post-dispatch worker_changed settled", || {
+            free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+        assert!(h.registry.get_by_url(&trial_url).expect("w").is_available());
+    });
+    assert_eq!(dropped(&page), [dropped_as("worker_changed", 1)]);
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_answers_total{"),
+        [
+            mirror_answer("live", "ok", 1),
+            mirror_answer("shadow", "cut", 1),
+        ]
+    );
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_first_token_seconds_count{"),
+        [mirror_count("smg_mirror_first_token_seconds", "live", 1)]
+    );
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_duration_seconds_count{"),
+        [mirror_count("smg_mirror_duration_seconds", "live", 1)]
+    );
+
+    // 6. Pre-transport drop (other_engine) skips comparison completely.
+    let page = page_of(async {
+        let h = setup_transport(GatedScheduler::default(), None).await;
+        reg(&h.registry, h.trial_port, RuntimeType::Vllm, "trial");
+        let mirror = start_copy(
+            &h,
+            grpc_req("req-other-eng", true),
+            None,
+            64,
+            Some(Duration::from_secs(10)),
+        )
+        .expect("live mirror");
+        mirror.finish((
+            "ok",
+            Some((Some(Duration::from_millis(5)), Duration::from_millis(20))),
+        ));
+        until("other_engine dropped", || {
+            free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+    });
+    assert_eq!(dropped(&page), [dropped_as("other_engine", 1)]);
+    assert!(
+        mirror_rows(&page, "smg_mirror_answers_total{").is_empty(),
+        "{page}"
+    );
 }

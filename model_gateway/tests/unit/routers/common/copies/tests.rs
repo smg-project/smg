@@ -1,4 +1,7 @@
-use super::{watch, Arc, Copies, Duration, GrpcCopy, LiveMirror, Placed, SemaphorePermit};
+use super::{
+    watch, Arc, Copies, Duration, GrpcCopy, LiveMirror, MirrorPair, PairState, Placed,
+    SemaphorePermit,
+};
 
 pub(crate) async fn send_grpc_with_fallback(
     copies: &Copies,
@@ -6,11 +9,30 @@ pub(crate) async fn send_grpc_with_fallback(
     grpc: GrpcCopy,
     sticky: Option<String>,
     bytes: SemaphorePermit<'static>,
-    cut_rx: watch::Receiver<bool>,
-    fallback: Duration,
+    (cut_tx, cut_rx): (watch::Sender<bool>, watch::Receiver<bool>),
+    (model, fallback): (&str, Duration),
 ) -> Result<(), &'static str> {
+    let set = copies.set(&Arc::default()).expect("default set");
+    let pair = MirrorPair {
+        binding: 0,
+        set,
+        model: model.to_owned(),
+        cut: cut_tx,
+        state: PairState {
+            live: Some(("ok", None)),
+            ..PairState::default()
+        }
+        .into(),
+    };
     copies
-        .send_grpc(placed, grpc, sticky, bytes, cut_rx, fallback)
+        .send_grpc(
+            placed,
+            grpc,
+            sticky,
+            bytes,
+            (&pair, cut_rx),
+            (false, fallback),
+        )
         .await
 }
 
