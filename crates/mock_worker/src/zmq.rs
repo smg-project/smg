@@ -23,6 +23,7 @@ use engine_zmq_client::{
                 EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs,
                 RequestError, StopReason, UtilityCallOutput, UtilityOutput,
             },
+            request::{EngineCoreRequest, MmFeaturesPayload},
             stats::{PrefillStats, SchedulerStats},
         },
     },
@@ -42,7 +43,8 @@ use crate::{
     config::{Config, Role, ZmqWire},
     drain::InFlight,
     engine::{
-        Engine, ErrorCause, GenEvent, Injected, LoadSnapshot, NewRequest, SchedEvent, SchedKind,
+        BlockMedia, Engine, ErrorCause, GenEvent, Injected, LoadSnapshot, NewRequest,
+        RequestNamespace, SchedEvent, SchedKind,
     },
     kv_zmq,
     script::{self, Answer, MatchedStop},
@@ -1089,6 +1091,25 @@ pub(crate) async fn close_kv(kv: Option<kv_zmq::Bound>) {
     }
 }
 
+fn request_namespace(request: &EngineCoreRequest) -> Option<Arc<RequestNamespace>> {
+    let lora = request.lora_request.as_ref();
+    let features = request.mm_features.as_ref();
+    let namespace = RequestNamespace {
+        lora: lora.map(|lora| (lora.lora_int_id as i64, lora.lora_name.clone())),
+        media: features
+            .and_then(MmFeaturesPayload::typed)
+            .into_iter()
+            .flatten()
+            .map(|feature| BlockMedia {
+                identifier: feature.identifier.clone(),
+                offset: feature.mm_position.offset,
+                length: feature.mm_position.length,
+            })
+            .collect(),
+    };
+    (namespace != RequestNamespace::default()).then(|| Arc::new(namespace))
+}
+
 /// Builds every rank future in a ZMQ cohort before any is spawned, sharing one private lockstep
 /// group (never placed in the shared per-address registry) when `--zmq-lockstep` is enabled so no
 /// early exit, stray future, or temporary cohort can strand or split a group.
@@ -1804,12 +1825,13 @@ async fn run_rank_until_with_kv(
                     }
                 }
                 let (gen_tx, gen_rx) = mpsc::unbounded_channel::<GenEvent>();
+                let namespace = request_namespace(&request);
                 let cache_salt = request.cache_salt;
                 let start = {
                     let (engine, request_id) = (engine.clone(), request_id.clone());
                     let (gen_delay, prefix) = (cfg.gen_delay, cfg.engine.output_prefix.clone());
                     move || match &engine {
-                        Some(engine) => engine.submit_salted(
+                        Some(engine) => engine.submit_partitioned(
                             NewRequest {
                                 request_id,
                                 prompt_token_ids: prompt,
@@ -1818,6 +1840,7 @@ async fn run_rank_until_with_kv(
                                 events: gen_tx,
                             },
                             cache_salt,
+                            namespace,
                         ),
                         None => {
                             #[expect(
@@ -2673,9 +2696,8 @@ mod tests {
         protocol::{
             handshake::EngineCoreReadyResponse,
             vllm::{
-                request::{EngineCoreRequest, EngineCoreRequestType},
-                sampling::EngineCoreSamplingParams,
-                VllmLayout, VllmProtocol,
+                request::EngineCoreRequestType, sampling::EngineCoreSamplingParams, VllmLayout,
+                VllmProtocol,
             },
             EngineProtocol,
         },
