@@ -2912,7 +2912,7 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
 - An edit of `percent`, `live_workers`, or what no copy is placed by takes force at the next request and leaves running copies alone.
 
 - Any other edit of a `shadow` pauses new copies, closes running ones with no breaker outcome (counted as `worker_changed`), and resumes once old live requests end.
-  Long streams and realtime sessions placed before the edit count as old live requests and hold back that resume.
+  Long streams and realtime sessions placed before the edit hold back that resume; the log writes `shadow copies paused` and `shadow copies resumed`.
 
 - A gateway orders this within itself alone.
   To swap two sets that `labels` name under several gateways, take the `shadow` out on every gateway first, and then write the new one.

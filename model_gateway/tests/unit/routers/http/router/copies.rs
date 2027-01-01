@@ -1602,7 +1602,7 @@ fn collected_permits_return_on_every_exit_path() {
         copies.send(
             copies.sets((0, true), "m"),
             (0, 0),
-            (2, false),
+            (2, Some(false)),
             policies,
             &mut live_guard,
             || {
@@ -2112,7 +2112,7 @@ fn oversized_shadow_replaced_mid_flight_skips_comparison_and_counts_worker_chang
         copies.send(
             sets,
             (0, 0),
-            (body.len(), false),
+            (body.len(), Some(false)),
             &router.policy_registry,
             &mut slot,
             || {
@@ -2321,7 +2321,7 @@ fn an_unsent_copy_cancelled_before_send_records_no_worker_request() {
         copies.send(
             copies.sets((0, true), "m"),
             (0, 0),
-            (2, true),
+            (2, Some(true)),
             policies,
             &mut live_guard,
             || Some(copy_for("m")),
@@ -2354,6 +2354,7 @@ fn copy_for(model: &str) -> RequestCopy {
         route: "/v1/chat/completions",
         headers: HeaderMap::new(),
         body: Bytes::from_static(b"{}"),
+        grpc: None,
         routing: Arc::default(),
         rid: None,
         stated: placement::Stated::nothing(),
@@ -2377,7 +2378,7 @@ fn no_copy_goes_to_a_worker_that_has_moved_to_the_live_side() {
         copies.send(
             copies.sets((0, true), "m"),
             (0, 0),
-            (2, true),
+            (2, Some(true)),
             policies,
             &mut first,
             || Some(copy_for("m")),
@@ -2393,7 +2394,7 @@ fn no_copy_goes_to_a_worker_that_has_moved_to_the_live_side() {
         copies.send(
             copies.sets((0, true), "m"),
             (0, 0),
-            (2, true),
+            (2, Some(true)),
             policies,
             &mut second,
             || Some(copy_for("m")),
@@ -2998,7 +2999,7 @@ fn a_body_counts_as_held_until_its_connection_lets_go_of_it() {
             copies.send(
                 copies.sets((0, true), "m"),
                 (0, 0),
-                (EACH, true),
+                (EACH, Some(true)),
                 policies,
                 &mut slot,
                 || {
@@ -3651,6 +3652,8 @@ fn shadow_pause_and_resume_emit_info_logs() {
         let spec1 = shadow_doc(1, "a", Some("b"), lanes);
         let spec2 = shadow_doc(2, "b", Some("a"), lanes);
         let spec3 = shadow_doc(3, "c", Some("b"), lanes);
+        let spec4 = shadow_doc(4, "c", None, lanes);
+        let spec5 = shadow_doc(5, "c", Some("a"), lanes);
         let router = router_under(
             &spec1,
             vec![rt(&a.url, "a"), rt(&b.url, "b"), rt(&c.url, "c")],
@@ -3681,6 +3684,17 @@ fn shadow_pause_and_resume_emit_info_logs() {
             copies_of(&router).is_active() && lines.contain("shadow copies resumed")
         })
         .await;
+
+        // Remove shadow while a session holds an old epoch, then re-add when idle:
+        // synchronous resume must still log `shadow copies resumed`.
+        let s2 = router
+            .select_realtime_worker("m", None, || None)
+            .await
+            .expect("s2");
+        swap_spec(&router, spec4, || {}).await;
+        drop(s2);
+        swap_spec(&router, spec5, || {}).await;
+        assert!(copies_of(&router).is_active());
     });
     lines.assert(|all| {
         let paused: Vec<_> = all
@@ -3697,8 +3711,9 @@ fn shadow_pause_and_resume_emit_info_logs() {
             && paused
                 .iter()
                 .any(|l| l.contains("epoch=2") && l.contains("pending=2"))
-            && resumed.len() == 1
+            && resumed.len() == 2
             && resumed[0].contains("epoch=2")
+            && resumed[1].contains("epoch=4")
         {
             Ok(())
         } else {

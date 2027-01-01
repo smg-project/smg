@@ -787,7 +787,7 @@ impl ChoiceTokens {
 }
 
 #[derive(Default)]
-struct CountedEnd {
+pub(crate) struct CountedEnd {
     handle: RequestEnd,
     tokens_in: u32,
     tokens_cached: u32,
@@ -877,6 +877,24 @@ impl CountedEnd {
         self.extra_choices
             .iter()
             .fold(first, |m, c| m.max(c.cached))
+    }
+
+    pub(crate) fn flush_tokens(&self, end: &RequestEnd) {
+        let (inp, out) = (self.tokens_in, self.tokens_out());
+        if inp != 0 || out != 0 {
+            end.add_tokens(inp, out);
+            let c = self.tokens_cached().min(inp);
+            (c != 0).then(|| end.add_cached_tokens(c));
+        }
+    }
+
+    pub(crate) fn commit(&self, end: RequestEnd, err: Option<Option<&tonic::Status>>) {
+        self.flush_tokens(&end);
+        match err {
+            None => end.report(200, || true),
+            Some(Some(s)) => end.report_with(|| s.end_status()),
+            Some(None) => end.report(504, || false),
+        }
     }
 }
 
@@ -2093,6 +2111,21 @@ impl ProtoStream {
         } else {
             item
         }
+    }
+
+    /// Pulls the next item, counting raw frames (including `finish_reason="error"` completions)
+    /// into `counts` before converting engine-error completions into `Status`.
+    pub(crate) async fn next_counted(
+        &mut self,
+        counts: &mut CountedEnd,
+    ) -> Option<Result<ProtoGenerateResponse, tonic::Status>> {
+        let item = self.next_inner(false).await?;
+        if let Ok(r) = &item {
+            if let Some(f) = r.frame_counts() {
+                counts.record_frame(f, r.engine_error());
+            }
+        }
+        Some(reject_engine_error(item))
     }
 
     /// Marks the stream completed, so that dropping it sends the engine no abort (a ZMQ stream
