@@ -6227,7 +6227,15 @@ mod tests {
 
     #[test]
     fn the_start_says_once_which_engine_decides_and_by_which_spec() {
-        let classic = RouterConfig::default();
+        let default = RouterConfig::default();
+        assert_eq!(
+            start_line_engine(&default),
+            Some("Grand Central decides in process, by the policy spec that the routing settings mean".to_owned())
+        );
+        let classic = RouterConfig {
+            grand_central: false,
+            ..default
+        };
         assert_eq!(start_line_policy(&classic), format!("{:?}", classic.policy));
         assert_eq!(start_line_engine(&classic), None);
         let a_providers = RouterConfig {

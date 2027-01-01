@@ -30,6 +30,10 @@ pub(crate) trait EngineChoice:
     fn take_prefill_sample(&mut self) -> Option<(u32, f64, f64)> {
         None
     }
+
+    fn suppresses_prefill_probe(&self) -> bool {
+        false
+    }
 }
 
 pub(crate) trait MatchesStops: EngineChoice {}
@@ -37,6 +41,10 @@ pub(crate) trait MatchesStops: EngineChoice {}
 impl EngineChoice for VllmGenerateStream {
     fn take_prefill_sample(&mut self) -> Option<(u32, f64, f64)> {
         VllmGenerateStream::take_prefill_sample(self)
+    }
+
+    fn suppresses_prefill_probe(&self) -> bool {
+        VllmGenerateStream::suppresses_prefill_probe(self)
     }
 }
 
@@ -125,7 +133,14 @@ impl<S: Shape> Plain<S> {
             .as_mut()
             .and_then(EngineChoice::take_prefill_sample)
         {
+            self.load.disarm_prefill_probe();
             loads.prefill_computed(self.load.rank(), tokens, start, end);
+        } else if self
+            .inner
+            .as_ref()
+            .is_some_and(EngineChoice::suppresses_prefill_probe)
+        {
+            self.load.disarm_prefill_probe();
         }
         if let Some(engine) = self.inner.as_mut() {
             self.shape.record_output(engine, item);
@@ -137,6 +152,9 @@ impl<S: Shape> Plain<S> {
                     .metrics
                     .chunk(tokens, chunk.prompt_tokens, chunk.cached_tokens)
                     .unwrap_or_else(Instant::now);
+                if tokens == 0 {
+                    return Ok(());
+                }
                 self.load.count_prompt(
                     loads,
                     &self.request_id,

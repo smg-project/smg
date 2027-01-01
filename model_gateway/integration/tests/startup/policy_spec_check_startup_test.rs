@@ -327,7 +327,7 @@ fn a_spec_that_a_start_would_refuse_is_the_starts_own_error_line_and_exit_one() 
     let listener = ["--host", "127.0.0.1", "--port", port.as_str()];
     let mut scheduler = listener.to_vec();
     scheduler.push("--priority-scheduler-enabled");
-    let mut off = vec!["launch", "--policy-spec", holding];
+    let mut off = vec!["launch", "--grand-central", "off", "--policy-spec", holding];
     off.extend_from_slice(&listener);
     for start in [line(no_spec, &listener), line(holding, &scheduler), off] {
         let mut check = start.clone();

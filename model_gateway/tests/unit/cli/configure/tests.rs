@@ -155,7 +155,8 @@ fn the_controllers_address_reaches_the_router_configuration() {
     assert_eq!(config.grand_central_address, None);
     assert!(!config.enable_igw);
 
-    let off = router_config(&line(&under[2..])).expect_err("the switch is off");
+    let off_line = [&["--grand-central", "off"][..], &under[2..]].concat();
+    let off = router_config(&line(&off_line)).expect_err("the switch is off");
     assert!(
         off.contains("grand_central_address") && off.contains("--grand-central on"),
         "{off}"
@@ -880,7 +881,7 @@ const ROUTING_FLAGS: &[Row] = &[
     lands("enable-igw", &[], &[]),
     refused(
         "dp-minimum-tokens-scheduler",
-        &[],
+        &["--prefill-dp-aware", "false"],
         "dp_minimum_tokens_scheduler",
     ),
     lands("worker-warmup-secs", &[], &["45"]),
@@ -1165,19 +1166,25 @@ fn is_one_sentence_headed(sentence: &str, head: &str) -> bool {
 
 #[test]
 fn the_print_option_says_a_refusal_in_one_sentence() {
+    let separate = printed(&[
+        "smg",
+        "--dp-minimum-tokens-scheduler",
+        "--print-policy-spec",
+    ]);
+    assert!(separate.document().is_some(), "{separate:?}");
     let ranked = printed(&[
         "smg",
+        "--prefill-dp-aware",
+        "false",
         "--dp-minimum-tokens-scheduler",
         "--print-policy-spec",
     ]);
     assert_eq!(ranked.document(), None);
     assert!(
-        ranked
-            .refusal()
-            .is_some_and(|sentence| is_one_sentence_headed(
-                sentence,
-                "dp_minimum_tokens_scheduler = true: "
-            )),
+        ranked.refusal().is_some_and(|sentence| {
+            is_one_sentence_headed(sentence, "dp_minimum_tokens_scheduler = true: ")
+                && sentence.contains("--grand-central off")
+        }),
         "{ranked:?}"
     );
 
@@ -1256,7 +1263,8 @@ fn the_print_refuses_a_line_that_leaves_a_family_out() {
             said.contains("the policy spec these flags mean")
                 && said.contains("single (")
                 && said.contains("a spec names eight sources of its key at most")
-                && said.contains("a start under `--grand-central on` answers each such request 501")
+                && said.contains("a start under `--grand-central on` refuses these flags")
+                && said.contains("--grand-central off")
                 && !said.contains(". ")
         }),
         "{nine:?}"
@@ -1283,6 +1291,56 @@ fn the_print_refuses_a_line_that_leaves_a_family_out() {
         }),
         "{two_lists:?}"
     );
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let controlled = printed(&[
+            "smg",
+            "--grand-central-address",
+            "ctrl:30100",
+            "--pd-disaggregation",
+            "--policy",
+            "consistent_hashing",
+            "--prefill-policy",
+            "round_robin",
+            "--decode-policy",
+            "round_robin",
+            "--routing-key-override",
+            "--routing-key-headers",
+            "x-other",
+            "--print-policy-spec",
+        ]);
+        assert!(controlled.document().is_some(), "{controlled:?}");
+        assert!(
+            controlled.refusal().is_some_and(|said| {
+                said.contains("the policy spec these flags mean")
+                    && said.contains("epd, single (")
+                    && said.contains(
+                        "a start under a controller warns once and answers each such request 501 no_policy_plan_for_model until the controller's first spec arrives",
+                    )
+                    && !said.contains("--grand-central off")
+                    && !said.contains("refuses these flags")
+                    && !said.contains(". ")
+            }),
+            "{controlled:?}"
+        );
+
+        let off_with_controller = printed(&[
+            "smg",
+            "--grand-central",
+            "off",
+            "--grand-central-address",
+            "ctrl:30100",
+            "--print-policy-spec",
+        ]);
+        assert_eq!(off_with_controller.document(), None);
+        assert!(
+            off_with_controller.refusal().is_some_and(|said| {
+                said.contains("grand_central_address") && said.contains("set --grand-central on")
+            }),
+            "{off_with_controller:?}"
+        );
+    }
 
     let mut fits = vec!["smg"];
     fits.extend_from_slice(PAIR);
