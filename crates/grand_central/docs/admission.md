@@ -127,8 +127,8 @@ The spec can name the priority header and its values, and a tenant can have a pr
   An unmarked request can also enter that band through its tenant's priority.
 
 - A queue that takes priority 0 holds unmarked requests at the default too, as a top queue with no `priority` does.
-  A caller can leave the hold by stating a priority above the highest queue priority, if its tenant's cap allows it.
-  With no written cap, the highest band is the priority table's default.
+  A caller can leave the hold by stating a priority above the highest queue priority, unless a tenant's cap lowers it.
+  With no written cap, every value in `view.priority.values` reaches its own band.
 
 Two places for the class were weighed:
 
@@ -593,6 +593,8 @@ Moved to [`admission-spec.md`](admission-spec.md#sends-across-a-push).
   Each pool that counts sends reserves one place for the ticket until placement.
   Limits that count sends decide how many workers have room for a turn.
   For a `first-fit` or `best-fit` ticket that has not starved, a worker that a separate limit with a `request.` metric refuses does not count either.
+  On return, a non-starved `first-fit` or `best-fit` turn rechecks its size against the pool's maintained fit summary when the pool's only load limit is a fixed finite `sent.` limit with no `request.` or `candidate.in_flight` metric.
+  An oversized part under `share` below 1 skips that recheck; a refused return waits again or is refused if the queue is full.
 
 - A turn puts nothing on a worker and names no worker.
 
@@ -720,7 +722,8 @@ Every overload check and restate reads the tally less them, and the first read o
 An arrival checks a flag for its model and band.
 With the gateway count known, an open flag lets it pass without a lock or a write.
 Each pool counts the ticket turns out against the workers with capacity.
-For `first-fit` and `best-fit`, the size check locks the list of workers in each required pool whose limits count sends, one pool at a time.
+For `first-fit` and `best-fit`, a pool whose only load limit is a fixed finite `sent.` limit with no `request.` or `candidate.in_flight` metric reads its maintained fit summary without locking when clean and locks only to drain dirty slots.
+Oversized parts under `share` below 1 and other pools whose limits count sends lock the list of workers, one pool at a time.
 
 ### What a load limit is not
 
@@ -808,9 +811,9 @@ This section is a host's own process.
   A host may drop a pool's list before a request asks the next.
   A host that hands its lists (`ModelLists::pools_of`) has the engine take the next one itself: once a second, and while a request waits every 100 ms and at a join or a leave.
   It takes those of each phase that a binding of the model places, but no list that counts no worker, and no pair with such a side.
-  A single-router SMG gateway in regular HTTP, gRPC or ZMQ mode hands a canonical model's regular single list when the model has no provider worker.
-  Pairs, encoders, multi-router (IGW) gateways and controllers hand none yet.
-  IGW mode is turned on by `--enable-igw`, or at start for discovery or `--grand-central-address` outside provider backends and native SGLang EPD; it always mounts the HTTP pair router.
+  An SMG gateway deciding for itself in single-router regular or multi-router (IGW) mode hands a canonical model's regular single list when one regular wire serves it alone.
+  The model must have no provider worker, no HTTP prefill worker, and no held HTTP prefill token count.
+  Pairs, encoders, mixed models (both regular wires, or regular beside HTTP prefill) and controllers hand none yet.
 
 - **Between two lists of a host that hands none**, the pool counts no worker.
   One ticket's turn comes with no worker counted, each time that the engine looks and finds no list there.
@@ -932,7 +935,7 @@ Decision 57 gave the block these three parts.
 | `starvation_threshold_secs` | `starvation_threshold_ms`: the age at which the queue's first ticket is tried first. | 1 to under the queue's `timeout_ms`. | Unset: no ageing |
 | `can_preempt` | `can_preempt`: an arrival of the queue's bands that would wait may put one placed request of a lower band out. | Yes or no. Yes only where a queue under it writes `preemptible: before_first_byte` or `always`. | No |
 | No counterpart. | `preemptible`: how far a put-out reaches into the queue's own placed requests. | `never`, `before_first_byte` or `always`. | `never` |
-| `tenant_policies`, and the default class bound | `tenants.ID.max_priority` caps the request's band. | A signed band, with up to 65,536 named ids plus `"*"`. | The cap under `"*"`, else `view.priority.default` |
+| `tenant_policies`, and the default class bound | `tenants.ID.max_priority` caps the request's band. | A signed band, with up to 65,536 named ids plus `"*"`. | The cap under `"*"`, else no cap |
 
 | Word | What the engine keeps | What a request pays | What a controller does for a fleet |
 |---|---|---|---|
@@ -1197,7 +1200,7 @@ The queues below give three bands numbers of the priority scheduler's defaults, 
 The queue at 99 holds priorities 1 through 99, since the next queue states 0.
 The priority scheduler's reserves, a quarter for the class at 100 and a tenth for the class at 0, stand as the percent of the queues under each: 75, 75 and 65.
 The fragment leaves out the scheduler's `mode`, `retry_after_s` and `size`, and each queue the words whose default it takes.
-A request reaches the first queue only under a cap of 100 or more, such as `tenants: { "*": { max_priority: 100 } }`.
+A request reaches the first queue when its tenant has no cap below 100, or under a cap such as `tenants: { "*": { max_priority: 100 } }`.
 
 ```yaml
     scheduler:

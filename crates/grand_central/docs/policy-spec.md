@@ -1071,16 +1071,17 @@ With the table, the engine takes the first number stated in this order.
 
 4. Use `view.priority.default`.
 
-The engine then cuts that number to the tenant's cap.
-The cap is the first written of the tenant's own `max_priority`, the `"*"` entry's `max_priority` and `view.priority.default`.
+The engine then cuts that number to the tenant's cap, if one is written.
+The cap is the tenant's own `max_priority`, or the `"*"` entry's `max_priority` where absent, with no cap when neither is written.
 Listing a tenant without `max_priority` leaves its cap unchanged.
 A request may lower its priority freely and may raise it only as far as its cap.
 A binding's `match.priority`, an admission's queues and counts, a plugin's view and a gateway's own ticket under a controller all use the cut number.
 
 With `view.priority` unwritten, the header is `x-smg-priority` and the default is 0.
 The table reads `system` as 200, `interactive` as 100, `default` as 0 and `bulk` as -100.
-With no `max_priority` anywhere, the table's default caps every request, so the header can only lower a request from that default.
-To allow both `interactive` and `system`, write `tenants: { "*": { max_priority: 200 } }` for all tenants, or give named tenants the caps they need.
+With no `max_priority` anywhere, every value in the table can be claimed without writing `tenants`.
+To cap all tenants at a lower ceiling, write `tenants: { "*": { max_priority: 0 } }`, and give named tenants higher caps where needed.
+A named cap binds only requests of that tenant, so also set a `"*"` cap at or below it if a caller can drop its tenant identity.
 
 At startup the engine lists in one warning any entries in `view.priority.values` whose numbers stand above every cap in the spec.
 No request can claim those numbers.
@@ -1101,7 +1102,7 @@ tenants:
     max_priority: 100
 ```
 
-The wildcard cap lets `rush` reach 100 for tenants without a cap of their own.
+The wildcard cap holds tenants without a cap of their own to 100, while still allowing `rush` to reach 100.
 For `auth:team-a`, `rush` is cut to 0, an unmarked gateway request gets -10 and `batch` keeps -20.
 
 - List every id a binding names in `match.tenant` or `canary.tenants` under its own key.
@@ -1406,8 +1407,8 @@ A tenant id is the gateway's own key for the caller, in one of four forms.
 
 A tenant API key is written as `tenant_id:key`, with `--tenant-api-key` or in the file that `--tenant-api-keys-file` names.
 
-With the default priority table, `priority: { min: 100 }` takes `interactive` and `system` requests whose cap is at least 100.
-Write `tenants: { "*": { max_priority: 200 } }` to let requests reach both bands.
+With the default priority table, `priority: { min: 100 }` takes `interactive` and `system` requests unless a tenant cap lowers them below 100.
+Write `tenants: { "*": { max_priority: 0 } }` to cap unlisted callers below 100, and raise named tenants' `max_priority` where needed.
 
 The gateway refuses two kinds of tenant key, at its start and in a spec its controller pushes.
 Each refusal names the field's path, its value and the reason.
