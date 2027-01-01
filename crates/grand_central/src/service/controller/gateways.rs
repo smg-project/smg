@@ -679,6 +679,8 @@ impl Gateways {
         let wake_orders = self
             .store
             .with_snapshot(|world| world.applied().ticket_wake());
+        let s = &self.store;
+        let expiry = s.with_snapshot(|w| Arc::clone(&w.applied().engine));
         loop {
             tokio::select! {
                 _ = tick.tick() => {
@@ -697,6 +699,7 @@ impl Gateways {
                     }
                 }
                 _ = recheck.tick() => self.store.deciding(|world| world.front().recheck()),
+                () = expiry.expire_next() => {}
                 () = wake_orders.notified() => {
                     let now = tokio::time::Instant::now().into_std();
                     self.store.deciding(|world| {

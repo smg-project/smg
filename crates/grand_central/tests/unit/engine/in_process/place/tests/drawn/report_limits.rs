@@ -408,3 +408,77 @@ async fn a_reload_judges_a_worker_over_its_limit_ahead_of_its_first_draw() {
     }
     task.abort();
 }
+
+#[test]
+fn drawn_path_vetoes_expired_signal_without_request_path_restate() {
+    use std::sync::atomic::AtomicUsize;
+
+    use smg_worker::worker::NamedValue;
+
+    use crate::engine::framework::admission::at_the_put_out_look;
+
+    let mut document = protected(false);
+    let signal = serde_json::from_value(json!({ "unit": "tokens", "max_age_ms": 2_000 }))
+        .expect("a well-formed signal");
+    document.signals.insert("held".to_owned(), signal);
+    let limit = json!({
+        "load_limits": {
+            "single": [{ "limit": 9, "metrics": [{ "name": "signal.held" }] }]
+        }
+    });
+    for admission in document.admissions.values_mut() {
+        *admission = serde_json::from_value(limit.clone()).expect("an admission");
+    }
+    let origin = Instant::now() - Duration::from_secs(10);
+    let applied = AppliedSpec::validate(&document).expect("the document validates");
+    let engine = hosted(InProcess::with_origin(applied, origin));
+    assert_eq!(first_under(engine), SingleFirst::Drawn);
+
+    let list = pool(8);
+    let members = standing(&list);
+    place(engine, &members);
+
+    let fresh_now = Instant::now();
+    let loads: HashMap<_, _> = list
+        .iter()
+        .enumerate()
+        .map(|(at, worker)| {
+            let (waiting, sampled_at) = if at == 7 {
+                (1_000_000, Some(fresh_now))
+            } else {
+                (0, Some(origin))
+            };
+            let mut resp = one_rank_load(waiting, 0.2, 1_000.0);
+            resp.sampled_at = sampled_at;
+            resp.loads[0].values = vec![NamedValue {
+                name: "held".into(),
+                unit: "tokens".into(),
+                value: 0.0,
+                age_ms: None,
+            }];
+            (worker.url().to_owned(), resp)
+        })
+        .collect();
+    let snapshot = LoadSnapshot::from_loads_for_test(loads.into_iter().collect());
+    engine.reported(&snapshot, origin);
+
+    let fresh_id = worker_id(list[7].as_ref());
+    let restates = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&restates);
+    at_the_put_out_look(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+    });
+    for _ in 0..64 {
+        assert_eq!(
+            place(engine, &members),
+            fresh_id,
+            "drawn path must veto expired workers before upkeep drains them"
+        );
+    }
+    at_the_put_out_look(|| {});
+    assert_eq!(
+        restates.load(Ordering::SeqCst),
+        0,
+        "drawn path past signal expiry must not restate workers under the admission lock"
+    );
+}

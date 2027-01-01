@@ -760,6 +760,7 @@ impl InProcess {
         let next = Arc::new(InForce::of(spec).behind(Some(&*standing)));
         if let Some(admitted) = next.spec.engine().admitted() {
             admitted.share_active(Arc::clone(self.bookings.get_or_init(Arc::default)));
+            let _ = admitted.expiry_wake.set(Arc::clone(&self.expiry_wake));
             if admitted.reads_in_flight() {
                 admitted.share_in_flight_wake(
                     self.in_flight_wake_id(),
@@ -832,6 +833,7 @@ impl InProcess {
         }
         self.keep_bookings(&next);
         self.document.store(next);
+        self.expiry_wake.notify_one();
         // A case's step runs here, behind the store.
         #[cfg(test)]
         tests::run_behind_the_store();

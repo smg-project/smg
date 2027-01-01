@@ -1,7 +1,7 @@
 //! A request's refresh restates only the workers whose bound ran out.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     io::Write as _,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
@@ -35,10 +35,26 @@ use crate::{
 
 thread_local! {
     static VISITS: Cell<usize> = const { Cell::new(0) };
+    static STANDING_STEP: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 pub(in crate::engine::framework::admission) fn count_visit() {
     VISITS.with(|count| count.set(count.get() + 1));
+}
+
+pub(in crate::engine::framework::admission) fn run_standing_step() {
+    let step = STANDING_STEP.with(|slot| slot.borrow_mut().take());
+    if let Some(step) = step {
+        step();
+    }
+}
+
+fn at_standing_step(step: impl FnOnce() + 'static) {
+    STANDING_STEP.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+}
+
+fn clear_standing_step() {
+    STANDING_STEP.with(|slot| *slot.borrow_mut() = None);
 }
 
 fn visits(pass: impl FnOnce()) -> usize {
@@ -573,6 +589,318 @@ async fn a_worker_that_leaves_behind_a_refresh_is_not_due_at_the_next_one() {
     fleet.assert_index_is_exact("behind the second refresh");
 }
 
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_refresh_processes_at_most_one_batch_per_call_and_leaves_the_rest_indexed() {
+    use super::super::EXPIRY_BATCH;
+
+    let total = EXPIRY_BATCH * 2 + 22;
+    let workers = ready("batch", total);
+    let fleet = Fleet::of(&workers, [LONG, SHORT], ENFORCE);
+    let start = fleet.start;
+    fleet.report(&workers, start);
+    let (limits, _list) = fleet.list("batch", &workers, start);
+    fleet.publish(start);
+    assert!(limits.open());
+
+    let past = start + SHORT + TICK;
+    let first = visits(|| assert!(!fleet.refresh(past)));
+    assert_eq!(first, EXPIRY_BATCH);
+    fleet.assert_index_is_exact("behind batch 1");
+    fleet.assert_first_bound_is_published("behind batch 1");
+    assert!(fleet.admitted.is_due(&fleet.clock, past));
+
+    let second = visits(|| assert!(!fleet.refresh(past)));
+    assert_eq!(second, EXPIRY_BATCH);
+    fleet.assert_index_is_exact("behind batch 2");
+    fleet.assert_first_bound_is_published("behind batch 2");
+    assert!(fleet.admitted.is_due(&fleet.clock, past));
+
+    let third = visits(|| assert!(!fleet.refresh(past)));
+    assert_eq!(third, 22);
+    fleet.assert_index_is_exact("behind batch 3");
+    fleet.assert_first_bound_is_published("behind batch 3");
+    assert!(!fleet.admitted.is_due(&fleet.clock, past));
+    assert!(!limits.open());
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn hear_no_report_drains_in_bounded_batches_and_unvetoes_immediately() {
+    use super::super::EXPIRY_BATCH;
+    use crate::engine::{records::WorkerVerdict, view::Role};
+
+    let total = EXPIRY_BATCH * 2 + 7;
+    let workers = ready("hnr", total);
+    let fleet = Fleet::of(&workers, [SHORT, LONG], ENFORCE);
+    let start = fleet.start;
+    fleet.report(&workers, start);
+    let (limits, _list) = fleet.list("hnr", &workers, start);
+    fleet.publish(start);
+    let id0 = (worker_id(&*workers[0]), 0);
+
+    let past = start + SHORT + TICK;
+    let v_past = fleet
+        .admitted
+        .verdicts(&limits, Some(-100))
+        .for_request(0, 0)
+        .at(&fleet.admitted, &fleet.clock, past);
+    assert_eq!(
+        v_past.overloaded(Role::Single, id0),
+        Some(true),
+        "expired member must be vetoed in O(1) before refresh runs"
+    );
+
+    fleet.admitted.hear_no_report();
+    let v_hnr = fleet
+        .admitted
+        .verdicts(&limits, Some(-100))
+        .for_request(0, 0)
+        .at(&fleet.admitted, &fleet.clock, past);
+    assert_eq!(
+        v_hnr.overloaded(Role::Single, id0),
+        None,
+        "hear_no_report takes effect immediately without waiting for refresh batches"
+    );
+
+    assert_eq!(visits(|| _ = fleet.refresh(past)), EXPIRY_BATCH);
+    fleet.assert_index_is_exact("behind hear_no_report batch 1");
+    assert_eq!(visits(|| _ = fleet.refresh(past)), EXPIRY_BATCH);
+    fleet.assert_index_is_exact("behind hear_no_report batch 2");
+    assert_eq!(visits(|| _ = fleet.refresh(past)), 7);
+    fleet.assert_index_is_exact("behind hear_no_report batch 3");
+    assert_eq!(fleet.through(), u64::MAX);
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn hear_no_report_unmasks_overloaded_report_rule_beside_local_rule_before_refresh() {
+    use crate::engine::{records::WorkerVerdict, view::Role};
+
+    let workers = ready("mixed", 1);
+    let registry = Arc::new(WorkerRegistry::new());
+    assert!(registry.register(Arc::clone(&workers[0])).is_some());
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+    let start = Instant::now();
+    monitor.apply_pushed_load(
+        &workers[0],
+        0,
+        &SignalSample(0, 10.0),
+        start + Duration::from_millis(20),
+    );
+    monitor.flush_pushed_for_test();
+
+    let col = SignalColumn::new("brief", "tokens", 0, Some(2_000));
+    let mut admitted = Admitted::new(1);
+    admitted.name_signals(std::slice::from_ref(&col));
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let local = load_limit(&[(CostTerm::SentRequests, 1.0)], 5.0, Some(&tally));
+    let report = LoadLimitRule {
+        signals: [(col, 1.0)].into_iter().collect(),
+        ..load_limit(&[], 5.0, None)
+    };
+    admitted.admit(
+        "mixed",
+        (i32::MIN, -1),
+        vec![local, report],
+        COUNT_ONLY,
+        [0],
+    );
+    let limits = admitted.load_limits(0, "mixed").expect("admission");
+    let list: Workers = workers.clone().into();
+    let ids = [worker_id(&*workers[0])];
+    let clock = DecisionClock::new();
+    let snap = monitor.load_snapshot();
+    admitted.staffed(
+        &limits,
+        0,
+        (&list, &ids[..], None),
+        Some(&snap),
+        &clock,
+        start,
+    );
+    admitted.reported(&snap, &clock, start);
+
+    let key = (ids[0], 0);
+    assert_eq!(
+        admitted
+            .verdicts(&limits, Some(-100))
+            .for_request(0, 0)
+            .at(&admitted, &clock, start)
+            .overloaded(Role::Single, key),
+        Some(true)
+    );
+    admitted.hear_no_report();
+    assert_eq!(
+        admitted
+            .verdicts(&limits, Some(-100))
+            .for_request(0, 0)
+            .at(&admitted, &clock, start + SHORT + TICK)
+            .overloaded(Role::Single, key),
+        Some(false),
+        "report-reading rule must be masked immediately on hear_no_report before refresh runs"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn standing_vetoes_expired_worker_on_first_report_shrink_race() {
+    use crate::engine::{records::WorkerVerdict, view::Role};
+
+    // First-report shrink (u64::MAX -> T1, UNREPORTED -> 0) while admitted.valid_through is u64::MAX.
+    let workers = ready("shrink-first", 1);
+    let fleet = Arc::new(Fleet::of(&workers, [SHORT, LONG], ENFORCE));
+    let start = fleet.start;
+    let (limits, _list) = fleet.list("shrink-first", &workers, start);
+    assert_eq!(fleet.through(), u64::MAX);
+    fleet.report(&workers, start);
+    let key = (worker_id(&*workers[0]), 0);
+    let past = start + SHORT + TICK;
+    let verdicts = fleet
+        .admitted
+        .verdicts(&limits, Some(-100))
+        .for_request(0, 0)
+        .at(&fleet.admitted, &fleet.clock, past);
+    let publisher = Arc::clone(&fleet);
+    at_standing_step(move || {
+        publisher.publish(start);
+    });
+    let verdict = verdicts.overloaded(Role::Single, key);
+    clear_standing_step();
+    assert_eq!(
+        verdict,
+        Some(true),
+        "first-report shrink racing between R1 and R2 must still veto an already-expired worker"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn standing_vetoes_expired_worker_on_overload_clear_shrink_race() {
+    use smg_worker::worker::{LoadRecord, LoadTelemetry, NamedValue, SchedulerLoadSnapshot};
+
+    use crate::engine::{records::WorkerVerdict, view::Role};
+
+    struct DatedBrief(f64, Option<u32>);
+
+    impl LoadRecord for DatedBrief {
+        fn age(&self) -> Duration {
+            Duration::ZERO
+        }
+        fn telemetry(&self) -> LoadTelemetry {
+            LoadTelemetry::all()
+        }
+        fn fields(&self) -> SchedulerLoadSnapshot {
+            let stated = |name: &str, value, age_ms| NamedValue {
+                name: name.into(),
+                unit: "tokens".into(),
+                value,
+                age_ms,
+            };
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 1,
+                num_waiting_reqs: 1,
+                values: vec![stated("brief", self.0, self.1), stated("held", 0.0, None)],
+                ..Default::default()
+            }
+        }
+        fn values_sent(&self) -> usize {
+            2
+        }
+        fn engine_silence(&self) -> Option<Duration> {
+            None
+        }
+        fn reports_every_step(&self) -> bool {
+            false
+        }
+        fn prefill_pending(&self) -> Option<u64> {
+            None
+        }
+    }
+
+    // Shorter-lived signal clears overload (4s -> 2.6s, OVER -> 0) between R1 and R2.
+    let workers = ready("shrink-over", 1);
+    let fleet = Arc::new(Fleet::of(&workers, [SHORT, LONG], ENFORCE));
+    let start = fleet.start;
+    let (limits, _list) = fleet.list("shrink-over", &workers, start);
+    let t1 = start + Duration::from_secs(2);
+    fleet.monitor.apply_pushed_load(
+        &workers[0],
+        0,
+        &DatedBrief(10.0, None),
+        t1 + Duration::from_millis(20),
+    );
+    fleet.monitor.flush_pushed_for_test();
+    fleet.publish(t1);
+    let key = (worker_id(&*workers[0]), 0);
+    assert_eq!(
+        fleet
+            .admitted
+            .verdicts(&limits, Some(-100))
+            .for_request(0, 0)
+            .at(&fleet.admitted, &fleet.clock, t1)
+            .overloaded(Role::Single, key),
+        Some(true)
+    );
+
+    let t2 = t1 + Duration::from_millis(100);
+    fleet.monitor.apply_pushed_load(
+        &workers[0],
+        0,
+        &DatedBrief(0.0, Some(1_500)),
+        t2 + Duration::from_millis(20),
+    );
+    fleet.monitor.flush_pushed_for_test();
+    let r_now = start + Duration::from_millis(3_000);
+    let verdicts = fleet
+        .admitted
+        .verdicts(&limits, Some(-100))
+        .for_request(0, 0)
+        .at(&fleet.admitted, &fleet.clock, r_now);
+    let publisher = Arc::clone(&fleet);
+    at_standing_step(move || {
+        publisher.publish(t2);
+    });
+    let verdict = verdicts.overloaded(Role::Single, key);
+    clear_standing_step();
+    assert_eq!(
+        verdict,
+        Some(true),
+        "shrink transition clearing overload between R1 and R2 must still veto an already-expired worker"
+    );
+
+    // Subcase 3: upkeep expiry shrinks member.valid_through to 0 (no rebound to u64::MAX), then fresh report recovers.
+    let _ = fleet.refresh(r_now);
+    let member_vt = fleet.admitted.kept.lock().workers[&key].of[0]
+        .since
+        .valid_through
+        .load(SeqCst);
+    assert_eq!(
+        member_vt, 0,
+        "expired member must hold valid_through == 0 so concurrent readers cannot observe an ABA rebound to u64::MAX"
+    );
+    fleet.monitor.apply_pushed_load(
+        &workers[0],
+        0,
+        &DatedBrief(0.0, None),
+        r_now + Duration::from_millis(20),
+    );
+    fleet.monitor.flush_pushed_for_test();
+    fleet.publish(r_now);
+    assert_eq!(
+        fleet
+            .admitted
+            .verdicts(&limits, Some(-100))
+            .for_request(0, 0)
+            .at(&fleet.admitted, &fleet.clock, r_now)
+            .overloaded(Role::Single, key),
+        Some(false),
+        "fresh report after expiry must reopen the worker"
+    );
+}
+
 /// `SMG_REFRESH_CELL` picks one cell, as `2048 half next`, for an instruction count.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 #[ignore = "a measurement for the Performance table, run by name"]
@@ -610,9 +938,11 @@ async fn cost_of_a_refresh_by_fleet_size_and_due_workers() {
                     fleet.publish(now);
                     now += SHORT + TICK;
                     let began = Instant::now();
-                    let reopened = std::hint::black_box(fleet.refresh(now));
+                    while fleet.admitted.is_due(&fleet.clock, now) {
+                        let reopened = std::hint::black_box(fleet.refresh(now));
+                        assert!(!reopened);
+                    }
                     took.push(began.elapsed());
-                    assert!(!reopened);
                     assert!(fleet.through() > fleet.clock.micros(now));
                 }
                 took.sort_unstable();

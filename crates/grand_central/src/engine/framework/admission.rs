@@ -25,6 +25,7 @@ use smg_worker::{
     load::state::{LoadCursor, LoadSnapshot},
     runtime::{LoadObserverGuard, WorkerLoadObserver},
 };
+use tokio::sync::Notify;
 
 use super::{
     contained,
@@ -646,6 +647,7 @@ pub(crate) struct LoadLimits {
     queue_rules: u64,
     request_rules: u64,
     report_rules: u64,
+    reads_report_rules: u64,
     /// How many members a verdict refuses at some level, for want of a first judgment too. Only
     /// [`Self::moved_over`] writes it.
     refused: AtomicI32,
@@ -692,6 +694,7 @@ impl LoadLimits {
         let mut pools: [PoolRoom; POOLS] = Default::default();
         let (mut filtered_pools, mut local_pools, mut queue_pools, mut queue_rules) = (0, 0, 0, 0);
         let (mut request_pools, mut request_rules, mut report_rules) = (0, 0, 0);
+        let mut reads_report_rules = 0;
         for (at, rule) in rules.iter().enumerate() {
             let pool = 1 << rule.pool;
             filtered_pools |= pool;
@@ -700,6 +703,9 @@ impl LoadLimits {
                 if !rule.reads_sends() {
                     request_rules |= uncounted_bit(at) | (every * over_bit(at, 0));
                 }
+            }
+            if rule.reads_report() {
+                reads_report_rules |= uncounted_bit(at) | (every * over_bit(at, 0));
             }
             if rule.reads_report() && !rule.reads_sends() {
                 report_rules |= uncounted_bit(at) | (every * over_bit(at, 0));
@@ -758,6 +764,7 @@ impl LoadLimits {
             queue_rules,
             request_rules,
             report_rules,
+            reads_report_rules,
             refused: AtomicI32::new(0),
             counted: rules.iter().map(|_| AtomicU32::new(0)).collect(),
             owes: Arc::clone(owes),
@@ -1218,6 +1225,7 @@ pub(super) struct Since {
     /// Last unobservable count under `Admitted::kept`. Sized rechecks can skip a wake
     /// pass if load did not fall.
     last_unobservable_in_flight: AtomicI64,
+    valid_through: AtomicU64,
 }
 
 /// One membership's counters. A waiting ticket and a listing may observe
@@ -2161,6 +2169,7 @@ impl Held {
             let mut near = (i64::MAX, i64::MAX, i64::MAX);
             let mut prev_parts = [None; put_out::RULES];
             let mut to_warn = 0_u8;
+            let mut member_through = u64::MAX;
             let rules = load_limits.readings(load);
             for (at, ((rule, stated), part)) in rules.zip(&mut member.parts).enumerate() {
                 if rule.pool != pool {
@@ -2184,9 +2193,11 @@ impl Held {
                 let Some((used, cap, sends, _)) = *part else {
                     if !load_limits.counts_nothing(rule) || load_limits.needs_reports_to_hold() {
                         is |= uncounted_bit(at) | (was & (entries.every_level() * over_bit(at, 0)));
+                        report.is_some().then(|| member_through = 0);
                     }
                     continue;
                 };
+                member_through = member_through.min(rule.signal_valid_through(cells));
                 if ready
                     && !(rule.reads_report() && report.is_none())
                     && rule.unbound(cap)
@@ -2331,7 +2342,10 @@ impl Held {
             if !ready {
                 member.parts.fill(None);
             }
+            let prev = since.valid_through.load(Relaxed);
+            (member_through < prev).then(|| since.valid_through.store(member_through, SeqCst));
             let (mut cleared, mut gained) = since.restated(was, is);
+            (member_through > prev).then(|| since.valid_through.store(member_through, SeqCst));
             drop(judging);
             drop(turn);
             let recheck = load.rejudge.swap(false, SeqCst);
@@ -2508,6 +2522,7 @@ impl Held {
                         unobservable,
                         sizing_slot: AtomicU32::new(sizing::NO_SLOT),
                         last_unobservable_in_flight: AtomicI64::new(0),
+                        valid_through: AtomicU64::new(u64::MAX),
                     });
                     (since, None)
                 }
@@ -3045,6 +3060,7 @@ type ListedSet = table::PersistentMap<WorkerId, ()>;
 const SMALL_ROOMS: usize = 8;
 const DEMOTE_ROOMS: usize = SMALL_ROOMS / 2;
 const KNOWN_SHRINK_CAP: usize = 64;
+pub(crate) const EXPIRY_BATCH: usize = 64;
 
 #[derive(Debug, Default)]
 enum KnownRooms {
@@ -3189,14 +3205,14 @@ pub(crate) struct Admitted {
     limited: Vec<Limited>,
     limited_of_binding: Vec<Option<usize>>,
     trues: bool,
-    valid_through: AtomicU64,
+    pub(crate) valid_through: AtomicU64,
     senders: ArcSwap<Senders>,
     kept: Mutex<Kept>,
     generation: u64,
     active: OnceLock<Arc<booked::ActiveBookings>>,
     /// By request key until lease end, keep the booked part and the amount charged.
     bookings: booked::LazyBookings,
-    columns: Box<[SignalColumn]>,
+    pub(crate) columns: Box<[SignalColumn]>,
     untold: Vec<(usize, Arc<DispatchCredit>)>,
     sized: bool,
     reads_sends: bool,
@@ -3219,6 +3235,7 @@ pub(crate) struct Admitted {
     turning: Mutex<()>,
     owes: Arc<(AtomicBool, AtomicI32)>,
     in_flight_wake: OnceLock<InFlightWake>,
+    pub(crate) expiry_wake: OnceLock<Arc<Notify>>,
 }
 
 impl Drop for Admitted {
@@ -3262,6 +3279,7 @@ impl Admitted {
             turning: Mutex::default(),
             owes: Arc::default(),
             in_flight_wake: OnceLock::new(),
+            expiry_wake: OnceLock::new(),
         }
     }
 
@@ -3283,6 +3301,16 @@ impl Admitted {
 
     pub(crate) fn share_in_flight_wake(&self, id: usize, wake: Arc<dyn Fn() + Send + Sync>) {
         let _ = self.in_flight_wake.set(InFlightWake { id, wake });
+    }
+
+    pub(crate) fn is_due(&self, clock: &DecisionClock, now: Instant) -> bool {
+        let through = self.valid_through.load(Acquire);
+        through != u64::MAX && (through == 0 || clock.micros(now) > through)
+    }
+
+    fn publish_valid_through(&self, next: u64) {
+        let prev = self.valid_through.swap(next, Release);
+        (next < prev).then(|| self.expiry_wake.get().inspect(|w| w.notify_one()));
     }
 
     pub(crate) const fn sized(&self) -> bool {
@@ -3598,7 +3626,7 @@ impl Admitted {
             expiries.insert((0, key));
         }
         *last_cursor = LoadCursor::default();
-        self.valid_through.store(0, Release);
+        self.publish_valid_through(if expiries.is_empty() { u64::MAX } else { 0 });
     }
 
     pub(crate) fn schedules(&self, admission: usize) -> bool {
@@ -4337,9 +4365,10 @@ impl Admitted {
         let ctx = (clock, now_micros, &*self.columns);
         let mut cleared = Vec::new();
         let mut scoped_latch = false;
-        // With more workers due than rooms, a request latches every room for less than it marks each.
+        // With more workers due than rooms, a refresh latches every room for less than it marks each.
         let mut due = expiries.iter().take_while(|entry| entry.0 < now_micros);
-        let forced = forced || (refresh && due.nth(known.len()).is_some());
+        let forced =
+            forced || (refresh && known.len() < EXPIRY_BATCH && due.nth(known.len()).is_some());
         let through = if let Some(changed_urls) = incremental {
             scoped_latch = true;
             let mut pending = if retry.is_empty() {
@@ -4388,7 +4417,7 @@ impl Admitted {
                 expiries,
                 retry,
                 (!forced).then_some(&mut *pending_latches),
-                now_micros,
+                (now_micros, 0),
                 payloads,
             );
             expiries.first().map_or(u64::MAX, |entry| entry.0)
@@ -4399,7 +4428,7 @@ impl Admitted {
                 expiries,
                 retry,
                 (!forced).then_some(&mut *pending_latches),
-                now_micros,
+                (now_micros, if refresh { EXPIRY_BATCH } else { 0 }),
                 payloads,
             );
             expiries.first().map_or(u64::MAX, |entry| entry.0)
@@ -4484,7 +4513,7 @@ impl Admitted {
         if let Some((_, _, (rooms, listings), _)) = deferred.as_mut() {
             self.retire_quiescent(known, known_by_number, rooms, listings, retire_staffed);
         }
-        self.valid_through.store(through, Release);
+        self.publish_valid_through(through);
         for key in cleared {
             retry.remove(&key);
         }
@@ -4622,7 +4651,7 @@ impl Admitted {
         expiries: &mut BTreeSet<(u64, Key)>,
         retry: &mut RetryMap,
         mut pending_latches: Option<&mut Vec<u64>>,
-        now_micros: u64,
+        (now_micros, limit): (u64, usize),
         payloads: &mut DeferredPayloads,
     ) -> bool {
         let mut reopened = false;
@@ -4632,8 +4661,11 @@ impl Admitted {
             return reopened;
         }
         let mut index = Restated(expiries, end, Vec::new());
-        for &(at, key) in index.0.range(..end) {
+        for (seen, &(at, key)) in index.0.range(..end).enumerate() {
             index.1 = (at, key);
+            if limit != 0 && seen == limit {
+                return reopened;
+            }
             if let Some(held) = workers.get_mut(&key) {
                 let due = held.due(now_micros);
                 let res =

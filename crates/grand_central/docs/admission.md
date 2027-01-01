@@ -704,8 +704,8 @@ It restates a worker at four events: a load report lands, a send is counted, a w
 A report restates its own worker alone.
 The engine writes a worker's word in one step, then updates its pool's counts.
 
-Each decision checks the next expiry against its clock.
-After that instant the engine checks the affected workers before judging the request.
+Request verdicts enforce each member's signal expiry in constant time without locking.
+`InProcess::run` and `Gateways::run` restate expired workers off the request path in batches of 64, driven by the earliest bound.
 The periodic check also runs once a second, and every 100 ms while a request waits.
 So a held request gets its turn at most about 100 ms after a worker recovers, whatever the cause.
 A worker that is lost while a request waits is counted out within 100 ms too.
@@ -2113,7 +2113,8 @@ Log lines come at an edge, and none at a request:
 
 - **The latch** lives beside the engine's value for the pool's worker lists.
   A load report restates one worker's part, on the task that follows the load channel.
-  A decision checks for aged signal values before using the limits, even between upkeep passes.
+  Request verdicts enforce each member's signal expiry without locking.
+  Upkeep (`InProcess::run`, `Gateways::run`) restates aged workers in batches of 64.
 
 - **The tally.**
   A load limit with a `sent.` metric makes its side's profiles keep the tally.

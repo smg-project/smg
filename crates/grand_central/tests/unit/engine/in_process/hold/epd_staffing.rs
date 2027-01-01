@@ -2049,15 +2049,22 @@ fn rebind_restate_panic_does_not_zero_shared_valid_through_for_healthy_model() {
     admission::at_the_put_out_look(move || {
         refreshed_cb.fetch_add(1, SeqCst);
     });
+    let expired_at = t0 + Duration::from_secs(3);
     let after_expiry =
         engine_b.decide_encode_at(&asks_bb_cached, EncodeItems::default(), &mut placed, || {
-            t0 + Duration::from_secs(3)
+            expired_at
         });
-    admission::at_the_put_out_look(|| {});
     assert!(matches!(after_expiry, Ok((ref out, _)) if matches!(out.decision, Decision::Pick(_))));
+    assert_eq!(
+        refreshed.load(SeqCst),
+        0,
+        "request past expiry must not restate under the admission lock"
+    );
+    let _ = engine_b.expire_batch(expired_at);
+    admission::at_the_put_out_look(|| {});
     assert!(
         refreshed.load(SeqCst) > 0,
-        "preserved real expiry must still trigger refresh once elapsed"
+        "preserved real expiry must still trigger upkeep refresh once elapsed"
     );
 }
 

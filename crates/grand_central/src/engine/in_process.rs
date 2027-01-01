@@ -232,6 +232,7 @@ pub struct InProcess {
     tickets: Arc<tickets::Tickets>,
     /// Weak references to `document` and `tickets` avoid a cycle.
     in_flight_wake: InFlightWakeFn,
+    expiry_wake: Arc<tokio::sync::Notify>,
     listings: put_out::Listings,
     #[cfg(feature = "follower")]
     placed_by_host: series::PlacedByHost,
@@ -681,9 +682,11 @@ impl InProcess {
         }));
         let wake_id = Arc::as_ptr(&tickets).addr();
         let bookings = OnceLock::new();
+        let expiry_wake: Arc<tokio::sync::Notify> = Arc::default();
         if let Some(admitted) = document.load().spec.engine().admitted() {
             admitted.share_first(&first);
             admitted.share_active(Arc::clone(bookings.get_or_init(Arc::default)));
+            let _ = admitted.expiry_wake.set(Arc::clone(&expiry_wake));
             if admitted.reads_in_flight() {
                 admitted.share_in_flight_wake(wake_id, Arc::clone(&in_flight_wake.0));
             }
@@ -698,6 +701,7 @@ impl InProcess {
             words: AtomicU8::new(words),
             tickets,
             in_flight_wake,
+            expiry_wake,
             listings: put_out::Listings::default(),
             document,
             telling: Mutex::new(()),

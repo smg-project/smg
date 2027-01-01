@@ -206,10 +206,10 @@ impl<'d> Loaded<'_, 'd> {
             && limits.before_count()
             && !limits.open();
         let verdicts = admitted.verdicts(limits, band).shut(shut);
-        Some(if limits.reads_request() {
-            WorkerVerdicts::Sized(
-                verdicts.for_request(facts.prompt_size(), facts.max_output_tokens),
-            )
+        let timed = !admitted.columns.is_empty() || limits.hears_no_report();
+        Some(if limits.reads_request() || timed {
+            let v = verdicts.for_request(facts.prompt_size(), facts.max_output_tokens);
+            WorkerVerdicts::Sized(v.at(admitted, &self.clock, now))
         } else {
             WorkerVerdicts::Plain(verdicts)
         })
@@ -228,7 +228,9 @@ impl<'d> Loaded<'_, 'd> {
         members.admits_ahead(&self.document.spec, facts.model, facts.phase)
             && self
                 .worker_limits(facts, (&[members], None), loads, now)
-                .is_some_and(|(_, limits)| limits.refuses_one())
+                .is_some_and(|(a, l)| {
+                    l.refuses_one() || (!l.hears_no_report() && a.is_due(&self.clock, now))
+                })
     }
 
     fn worker_limits<'m>(
@@ -254,11 +256,6 @@ impl<'d> Loaded<'_, 'd> {
         if !every {
             let at = engine.binding_position_of(facts, facts.phase)?;
             admitted.of_binding(at)?;
-        }
-        let (reopened, faults) = admitted.refresh(&self.clock, now);
-        self.note_upkeep(faults);
-        if reopened {
-            self.object.tickets.reported(self.document, now);
         }
         if limits.needs_unobservable_recheck()
             && (admitted.recheck_unobservable_in_flight(limits) | admitted.takes_owed())

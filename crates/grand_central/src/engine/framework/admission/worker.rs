@@ -29,7 +29,7 @@ use crate::{
         records::{DecisionClock, WorkerVerdict},
         view::{Role, WorkerId},
     },
-    load::{ReportSignals, SignalColumn},
+    load::{ReportSignals, SignalCell, SignalColumn},
 };
 
 #[derive(Debug)]
@@ -42,7 +42,7 @@ pub(crate) struct Verdicts<'a> {
 }
 
 #[derive(Debug)]
-pub(crate) struct RequestVerdicts<'a>(Verdicts<'a>, u32, u32);
+pub(crate) struct RequestVerdicts<'a>(Verdicts<'a>, u32, u32, u64, bool);
 
 type Rooms = [[f64; BandEntries::LEVELS]; super::put_out::RULES];
 
@@ -71,7 +71,17 @@ impl<'a> Verdicts<'a> {
     #[cold]
     #[inline(never)]
     pub(crate) const fn for_request(self, prompt: u32, output: u32) -> RequestVerdicts<'a> {
-        RequestVerdicts(self, prompt, output)
+        RequestVerdicts(self, prompt, output, 0, false)
+    }
+}
+
+impl RequestVerdicts<'_> {
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn at(mut self, a: &Admitted, c: &DecisionClock, now: Instant) -> Self {
+        self.4 = self.0.limits.hears_no_report();
+        (!self.4 && !a.columns.is_empty()).then(|| self.3 = c.micros(now));
+        self
     }
 }
 
@@ -153,9 +163,10 @@ impl Held {
     }
 }
 
+type Mem<'a> = Result<(&'a Since, usize), ()>;
 impl Verdicts<'_> {
     #[inline(always)]
-    fn standing(&self, role: Role, key: (WorkerId, u16)) -> Option<Result<(&Since, usize), ()>> {
+    fn standing<const T: bool>(&self, role: Role, key: Key, at: (u64, bool)) -> Option<Mem<'_>> {
         let pool = match role {
             Role::Single | Role::Prefill => 0,
             Role::Decode => 1,
@@ -171,9 +182,14 @@ impl Verdicts<'_> {
         if self.shut && self.limits.queue_pools & (1 << pool) != 0 {
             return Some(Err(()));
         }
+        let old = || T && at.0 != 0 && at.0 > member.valid_through.load(SeqCst);
+        let fresh = !old();
+        #[cfg(test)]
+        T.then(super::tests::due_refresh::run_standing_step);
         let word = self.limits.verdict_word(member.load.over.load(SeqCst));
+        let word = word & !(u64::from(T && at.1) * self.limits.reads_report_rules);
         Some(
-            has_room(word, self.level)
+            (fresh && has_room(word, self.level) && !old())
                 .then_some((&**member, pool))
                 .ok_or(()),
         )
@@ -182,13 +198,13 @@ impl Verdicts<'_> {
 
 impl WorkerVerdict for Verdicts<'_> {
     fn overloaded(&self, role: Role, key: (WorkerId, u16)) -> Option<bool> {
-        self.standing(role, key).map(|s| s.is_err())
+        Some(self.standing::<false>(role, key, (0, false))?.is_err())
     }
 }
 
 impl WorkerVerdict for RequestVerdicts<'_> {
     fn overloaded(&self, role: Role, key: (WorkerId, u16)) -> Option<bool> {
-        let Ok((member, pool)) = self.0.standing(role, key)? else {
+        let Ok((member, pool)) = self.0.standing::<true>(role, key, (self.3, self.4))? else {
             return Some(true);
         };
         let lim = self.0.limits;
@@ -1253,6 +1269,7 @@ impl Since {
         self.load.load_panicked.store(false, SeqCst);
         self.last_unobservable_in_flight.store(0, SeqCst);
         self.load.over.store(UNCOUNTED | UNREPORTED, SeqCst);
+        self.valid_through.store(u64::MAX, SeqCst);
         self.memberships.store(2, SeqCst);
     }
 
@@ -1277,6 +1294,20 @@ impl Since {
 impl LoadLimitRule {
     pub(super) fn unbound(&self, cap: f64) -> bool {
         cap.is_infinite() && matches!(self.capacity, Some(OwnLimit::RunningWindow))
+    }
+
+    pub(super) fn signal_valid_through(&self, cells: &[SignalCell]) -> u64 {
+        let (sigs, mut min) = (ReportSignals::new(cells), u64::MAX);
+        let mut take = |s: &SignalColumn| {
+            if let (Some(c), Some(a)) = (s.told(sigs), s.max_age_micros()) {
+                min = min.min(c.sampled_at_micros.saturating_add(a));
+            }
+        };
+        self.signals.iter().for_each(|(s, _)| take(s));
+        if let Some(OwnLimit::Signal(s)) = &self.capacity {
+            take(s);
+        }
+        min
     }
 }
 

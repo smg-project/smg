@@ -559,5 +559,170 @@ async fn a_decision_expires_only_the_older_signal_between_sweeps() {
     assert_eq!(held(engine).0, [3.0]);
     let past = end + Duration::from_micros(1);
     assert_eq!([decide(past), decide(past)], [1, 1]);
+    assert_eq!(held(engine).0, [3.0]);
+    assert!(!engine.expire_batch(past));
     assert_eq!(held(engine).0, [2.0]);
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_decision_past_signal_expiry_does_not_restate_workers_under_admission_lock() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    use crate::engine::framework::admission::at_the_put_out_look;
+
+    let load_limits = single(&[limit(3, &["load.queued", "signal.held", "sent.requests"])]);
+    let mut document = holding(stock("round_robin"), 1, load_limits, 8);
+    let signal = serde_json::from_value(json!({ "unit": "tokens", "max_age_ms": 2_000 }))
+        .expect("a well-formed signal");
+    document.signals.insert("held".to_owned(), signal);
+    let engine = hosted(&document);
+    let members = PublishedList::new(pool(16));
+    let mut loads = stating_queued(&[1; 16]);
+    let start = tokio::time::Instant::now().into_std();
+    for report in loads.values_mut() {
+        report.loads[0].values = vec![NamedValue {
+            name: "held".into(),
+            unit: "tokens".into(),
+            value: 0.0,
+            age_ms: None,
+        }];
+    }
+    loads.get_mut(&url(15)).expect("last worker").sampled_at = Some(start + Duration::from_secs(1));
+    let (_feed, channel) = monitor(&loads);
+    let request = asks(1, &members, Some(Arc::clone(&channel.borrow())));
+    let decide = |at| {
+        let answer = engine.decide_at(&request, || at).expect("a decision");
+        let (outcome, _) = answer.whole().expect("a decision over the pool");
+        let pick = outcome.decision.pick().expect("a pick");
+        pick.targets.first().expect("a target").position
+    };
+    let _ = decide(start);
+
+    let restates = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&restates);
+    at_the_put_out_look(move || {
+        counted.fetch_add(1, SeqCst);
+    });
+    let past = start + Duration::from_secs(2) + Duration::from_micros(1);
+    let picked = [decide(past), decide(past), decide(past)];
+    at_the_put_out_look(|| {});
+    assert_eq!(picked, [15, 15, 15]);
+    assert_eq!(
+        restates.load(SeqCst),
+        0,
+        "a request past signal expiry must not restate expired workers under the admission lock"
+    );
+
+    let admitted = engine
+        .standing_spec()
+        .engine()
+        .admitted()
+        .expect("admission");
+    admitted.hear_no_report();
+    restates.store(0, SeqCst);
+    let counted = Arc::clone(&restates);
+    at_the_put_out_look(move || {
+        counted.fetch_add(1, SeqCst);
+    });
+    let _ = decide(past + Duration::from_micros(1));
+    at_the_put_out_look(|| {});
+    assert_eq!(
+        restates.load(SeqCst),
+        0,
+        "a request after hear_no_report must not restate the fleet under the admission lock"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn upkeep_expires_fleet_in_batches_driven_by_earliest_bound() {
+    let load_limits = single(&[limit(3, &["load.queued", "signal.held", "sent.requests"])]);
+    let mut document = holding(stock("round_robin"), 1, load_limits, 8);
+    let signal = serde_json::from_value(json!({ "unit": "tokens", "max_age_ms": 50 }))
+        .expect("a well-formed signal");
+    document.signals.insert("held".to_owned(), signal);
+    let engine = hosted(&document);
+    let members = PublishedList::new(pool(130));
+    let mut loads = stating_queued(&[1; 130]);
+    for report in loads.values_mut() {
+        report.loads[0].values = vec![NamedValue {
+            name: "held".into(),
+            unit: "tokens".into(),
+            value: 0.0,
+            age_ms: None,
+        }];
+    }
+    let (feed, channel) = monitor(&loads);
+    engine.set_loads(channel);
+    let task = spawned(engine.run()).await;
+    let first = asks(1, &members, None);
+    let at_start = tokio::time::Instant::now().into_std();
+    assert!(engine.decide_at(&first, || at_start).is_ok());
+    assert_eq!(held(engine).0, [130.0]);
+
+    tokio::time::advance(Duration::from_millis(50) + Duration::from_micros(1)).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        held(engine).0,
+        [0.0],
+        "upkeep must drain all 130 expired workers in batches ahead of the 100ms recheck tick"
+    );
+    let req = request(-100, 0, None, WorkerLists::Single(members.lent()));
+    let Err(Unplaced::Held(ticket)) = engine.place(&req) else {
+        panic!("expired fleet must hold incoming requests once upkeep closes the room");
+    };
+
+    let fresh_at = Some(tokio::time::Instant::now().into_std());
+    for report in loads.values_mut() {
+        report.sampled_at = fresh_at;
+    }
+    feed.publish(&loads);
+    settle().await;
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    task.abort();
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn expire_batch_requests_yield_on_caught_unwind() {
+    use std::sync::atomic::Ordering::Acquire;
+
+    use crate::engine::framework::admission::at_the_put_out_look;
+
+    let load_limits = single(&[limit(3, &["load.queued", "signal.held", "sent.requests"])]);
+    let mut document = holding(stock("round_robin"), 1, load_limits, 8);
+    let signal = serde_json::from_value(json!({ "unit": "tokens", "max_age_ms": 50 }))
+        .expect("a well-formed signal");
+    document.signals.insert("held".to_owned(), signal);
+    let engine = hosted(&document);
+    let members = PublishedList::new(pool(2));
+    let mut loads = stating_queued(&[1, 1]);
+    let start = tokio::time::Instant::now().into_std();
+    for report in loads.values_mut() {
+        report.loads[0].values = vec![NamedValue {
+            name: "held".into(),
+            unit: "tokens".into(),
+            value: 0.0,
+            age_ms: None,
+        }];
+    }
+    let (_feed, channel) = monitor(&loads);
+    let req = asks(1, &members, Some(Arc::clone(&channel.borrow())));
+    assert!(engine.decide_at(&req, || start).is_ok());
+
+    let admitted = engine
+        .standing_spec()
+        .engine()
+        .admitted()
+        .expect("admission");
+    admitted.hear_no_report();
+    assert_eq!(admitted.valid_through.load(Acquire), 0);
+
+    at_the_put_out_look(|| panic!("planted expire_batch unwind"));
+    let should_yield = engine.expire_batch(start + Duration::from_millis(1));
+    at_the_put_out_look(|| {});
+    assert!(
+        should_yield,
+        "expire_batch must return true on a caught unwind so expire_next yields instead of spinning"
+    );
 }
