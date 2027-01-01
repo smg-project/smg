@@ -1,10 +1,13 @@
 use std::{cell::RefCell, sync::Arc, thread};
 
+use openai_protocol::worker::{RuntimeType, WorkerType};
 use smg_grand_central::document::PolicySpec;
+use smg_worker::identity::basic::Worker;
 
 use crate::{
-    app_context::AppContextBuilder,
-    config::RouterConfig,
+    app_context::{AppContext, AppContextBuilder},
+    config::{PolicyConfig, RouterConfig},
+    kv_events::event_monitor::KvEventMonitor,
     policies::PolicyRegistry,
     routers::common::snapshot::{WorkerMonitor, WorkerRegistry},
 };
@@ -604,4 +607,878 @@ async fn a_labelled_models_request_is_counted_and_traced_under_its_labels_policy
         assert!(rendered.contains(&series), "{series}:\n{rendered}");
     }
     assert!(!rendered.contains("random:"), "{rendered}");
+}
+
+#[tokio::test]
+async fn live_pd_workers_drive_engine_aware_defaults_without_altering_supplied_specs() {
+    use openai_protocol::{
+        model_card::ModelCard,
+        worker::{HealthCheckConfig, RuntimeType, WorkerType},
+    };
+    use smg_grand_central::{document::OverloadSwitch, engine::Phase};
+    use smg_worker::{
+        identity::basic::{ConnectionMode, Worker},
+        jobs::WorkerJobAsker,
+    };
+    use wfaas::{StepExecutor, WorkflowContext, WorkflowInstanceId};
+
+    use crate::{
+        app_context::{testing::started_app_context, AppContext},
+        config::{PolicyConfig, RoutingMode},
+        routers::grpc::backend_client::BasicWorkerBuilder,
+        workflow::steps::{
+            local::{create_worker_removal_workflow_data, RemoveFromPolicyRegistryStep},
+            shared::UpdatePoliciesStep,
+        },
+    };
+
+    let pd_worker = |url: &str, role: WorkerType, runtime: RuntimeType| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(role)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(runtime)
+                .model(ModelCard::new(MODEL))
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        )
+    };
+    let pd_ctx = |policy_spec: Option<PolicySpec>| -> Arc<AppContext> {
+        let mut config = RouterConfig::builder()
+            .mode(RoutingMode::PrefillDecode {
+                prefill_urls: Vec::new(),
+                decode_urls: Vec::new(),
+                prefill_policy: None,
+                decode_policy: None,
+            })
+            .grpc_connection()
+            .policy(if policy_spec.is_some() {
+                RouterConfig::default().policy
+            } else {
+                PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096)
+            })
+            .build_unchecked();
+        config.grand_central = true;
+        config.policy_spec = policy_spec;
+        Arc::new(started_app_context(config))
+    };
+    let add = |ctx: &Arc<AppContext>, w: Arc<dyn Worker>| {
+        let ctx = Arc::clone(ctx);
+        async move {
+            ctx.worker_registry.register(Arc::clone(&w)).expect("reg");
+            UpdatePoliciesStep::register(&ctx, &[w], None, false).await;
+        }
+    };
+    let remove = |ctx: &Arc<AppContext>, w: Arc<dyn Worker>| {
+        let ctx = Arc::clone(ctx);
+        async move {
+            let url = w.url().to_string();
+            ctx.worker_registry.remove_by_url(&url);
+            let mut data = create_worker_removal_workflow_data(
+                url.clone(),
+                None,
+                Arc::clone(&ctx),
+                WorkerJobAsker::Api,
+            );
+            data.worker_urls = vec![url];
+            data.actual_workers_to_remove = Some(vec![w]);
+            let mut wf = WorkflowContext::new(WorkflowInstanceId::new(), data);
+            RemoveFromPolicyRegistryStep
+                .execute(&mut wf)
+                .await
+                .expect("remove");
+        }
+    };
+    let has_overload_limits = |ctx: &AppContext| {
+        ctx.policy_registry
+            .engine()
+            .expect("engine")
+            .spec()
+            .overload_switch()
+            == OverloadSwitch::On
+    };
+    let decode_scorers = |ctx: &AppContext| -> Vec<&'static str> {
+        let spec = ctx.policy_registry.engine().expect("engine").spec();
+        let (_, profile) = spec
+            .engine()
+            .profile_for(MODEL, Phase::Decode)
+            .expect("decode profile");
+        profile.scorers.iter().map(|w| w.scorer.name()).collect()
+    };
+
+    // SGLang PD drops worker_load_pd_pair AND drops decode prefix-affinity.
+    let sglang_ctx = pd_ctx(None);
+    let sp = pd_worker(
+        "grpc://127.0.0.1:21001",
+        WorkerType::Prefill,
+        RuntimeType::Sglang,
+    );
+    let sd = pd_worker(
+        "grpc://127.0.0.1:25001",
+        WorkerType::Decode,
+        RuntimeType::Sglang,
+    );
+    add(&sglang_ctx, Arc::clone(&sp)).await;
+    add(&sglang_ctx, Arc::clone(&sd)).await;
+    assert!(
+        !has_overload_limits(&sglang_ctx),
+        "SGLang PD drops worker_load_pd_pair"
+    );
+    assert_eq!(decode_scorers(&sglang_ctx), ["least-load"]);
+    assert!(sglang_ctx
+        .policy_registry
+        .worker_needs_kv_events(sp.as_ref()));
+    assert!(
+        !sglang_ctx
+            .policy_registry
+            .worker_needs_kv_events(sd.as_ref()),
+        "SGLang PD drops decode prefix-affinity"
+    );
+
+    // Mixed SGLang + vLLM restores worker_load_pd_pair and decode prefix-affinity; removing vLLM reverts.
+    let vp = pd_worker(
+        "grpc://127.0.0.1:21002",
+        WorkerType::Prefill,
+        RuntimeType::Vllm,
+    );
+    add(&sglang_ctx, Arc::clone(&vp)).await;
+    assert!(
+        has_overload_limits(&sglang_ctx),
+        "mixed pool keeps worker_load_pd_pair"
+    );
+    assert_eq!(
+        decode_scorers(&sglang_ctx),
+        ["prefix-affinity", "kv-pressure", "least-load"]
+    );
+    assert!(sglang_ctx
+        .policy_registry
+        .worker_needs_kv_events(sd.as_ref()));
+    remove(&sglang_ctx, Arc::clone(&vp)).await;
+    assert!(
+        !has_overload_limits(&sglang_ctx),
+        "homogeneous SGLang restored"
+    );
+    assert_eq!(decode_scorers(&sglang_ctx), ["least-load"]);
+    assert!(!sglang_ctx
+        .policy_registry
+        .worker_needs_kv_events(sd.as_ref()));
+
+    // Mixed SGLang + TokenSpeed also retains worker_load_pd_pair.
+    let td_mix = pd_worker(
+        "grpc://127.0.0.1:25002",
+        WorkerType::Decode,
+        RuntimeType::TokenSpeed,
+    );
+    add(&sglang_ctx, Arc::clone(&td_mix)).await;
+    assert!(
+        has_overload_limits(&sglang_ctx),
+        "SGLang + TokenSpeed is mixed"
+    );
+    assert!(sglang_ctx
+        .policy_registry
+        .worker_needs_kv_events(sd.as_ref()));
+
+    // TokenSpeed PD drops worker_load_pd_pair AND keeps decode prefix-affinity.
+    let ts_ctx = pd_ctx(None);
+    let tp = pd_worker(
+        "grpc://127.0.0.1:21011",
+        WorkerType::Prefill,
+        RuntimeType::TokenSpeed,
+    );
+    let td = pd_worker(
+        "grpc://127.0.0.1:25011",
+        WorkerType::Decode,
+        RuntimeType::TokenSpeed,
+    );
+    add(&ts_ctx, Arc::clone(&tp)).await;
+    add(&ts_ctx, Arc::clone(&td)).await;
+    assert!(
+        !has_overload_limits(&ts_ctx),
+        "TokenSpeed PD drops worker_load_pd_pair"
+    );
+    assert_eq!(
+        decode_scorers(&ts_ctx),
+        ["prefix-affinity", "kv-pressure", "least-load"]
+    );
+    assert!(ts_ctx.policy_registry.worker_needs_kv_events(tp.as_ref()));
+    assert!(
+        ts_ctx.policy_registry.worker_needs_kv_events(td.as_ref()),
+        "TokenSpeed PD keeps decode prefix-affinity"
+    );
+
+    // vLLM PD and Unspecified PD retain worker_load_pd_pair and decode prefix-affinity.
+    for runtime in [RuntimeType::Vllm, RuntimeType::Unspecified] {
+        let ctx = pd_ctx(None);
+        let p = pd_worker("grpc://127.0.0.1:21021", WorkerType::Prefill, runtime);
+        let d = pd_worker("grpc://127.0.0.1:25021", WorkerType::Decode, runtime);
+        add(&ctx, Arc::clone(&p)).await;
+        add(&ctx, Arc::clone(&d)).await;
+        assert!(
+            has_overload_limits(&ctx),
+            "{runtime} PD retains worker_load_pd_pair"
+        );
+        assert_eq!(
+            decode_scorers(&ctx),
+            ["prefix-affinity", "kv-pressure", "least-load"]
+        );
+        assert!(ctx.policy_registry.worker_needs_kv_events(d.as_ref()));
+    }
+
+    // Explicit operator PolicySpec is never altered when SGLang PD workers register.
+    let supplied_doc = RouterConfig {
+        grand_central: true,
+        connection_mode: ConnectionMode::Grpc,
+        policy: PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096),
+        mode: RoutingMode::PrefillDecode {
+            prefill_urls: Vec::new(),
+            decode_urls: Vec::new(),
+            prefill_policy: None,
+            decode_policy: None,
+        },
+        ..RouterConfig::default()
+    }
+    .policy_document()
+    .expect("default pd spec with worker_load_pd_pair");
+    let supplied_ctx = pd_ctx(Some(supplied_doc));
+    let start_gen = generation(&supplied_ctx.policy_registry);
+    let sp2 = pd_worker(
+        "grpc://127.0.0.1:21031",
+        WorkerType::Prefill,
+        RuntimeType::Sglang,
+    );
+    let sd2 = pd_worker(
+        "grpc://127.0.0.1:25031",
+        WorkerType::Decode,
+        RuntimeType::Sglang,
+    );
+    add(&supplied_ctx, Arc::clone(&sp2)).await;
+    add(&supplied_ctx, Arc::clone(&sd2)).await;
+    assert_eq!(generation(&supplied_ctx.policy_registry), start_gen);
+    assert!(has_overload_limits(&supplied_ctx));
+    assert!(supplied_ctx
+        .policy_registry
+        .worker_needs_kv_events(sd2.as_ref()));
+
+    // Removing all PD workers reverts to default, and single-pool defaults stay untouched.
+    remove(&ts_ctx, Arc::clone(&tp)).await;
+    remove(&ts_ctx, Arc::clone(&td)).await;
+    assert!(has_overload_limits(&ts_ctx), "empty PD pool reverts");
+
+    let mut regular_cfg = RouterConfig::builder()
+        .policy(PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096))
+        .build_unchecked();
+    regular_cfg.grand_central = true;
+    let regular_ctx = Arc::new(started_app_context(regular_cfg));
+    let reg_gen = generation(&regular_ctx.policy_registry);
+    let rw = pd_worker(
+        "grpc://127.0.0.1:21041",
+        WorkerType::Regular,
+        RuntimeType::Sglang,
+    );
+    add(&regular_ctx, rw).await;
+    assert_eq!(generation(&regular_ctx.policy_registry), reg_gen);
+    assert!(!has_overload_limits(&regular_ctx));
+}
+
+fn monitored_pd_ctx(policy: PolicyConfig) -> (Arc<AppContext>, Arc<KvEventMonitor>) {
+    use crate::{app_context::testing::started_app_context, config::RoutingMode};
+
+    let mut cfg = RouterConfig::builder()
+        .mode(RoutingMode::PrefillDecode {
+            prefill_urls: Vec::new(),
+            decode_urls: Vec::new(),
+            prefill_policy: None,
+            decode_policy: None,
+        })
+        .grpc_connection()
+        .policy(policy)
+        .build_unchecked();
+    cfg.grand_central = true;
+    cfg.enable_igw = true;
+    let mut ctx = started_app_context(cfg);
+    let loads = Arc::new(WorkerMonitor::new(
+        Arc::clone(&ctx.worker_registry),
+        Arc::clone(&ctx.policy_registry),
+        1,
+        false,
+        false,
+    ));
+    let events = Arc::new(KvEventMonitor::new());
+    events.set_worker_registry(&ctx.worker_registry);
+    ctx.worker_monitor = Some(loads);
+    ctx.kv_event_monitor = Some(Arc::clone(&events));
+    (Arc::new(ctx), events)
+}
+
+fn make_grpc_worker(
+    url: &str,
+    model: &str,
+    role: WorkerType,
+    rt: RuntimeType,
+    shadow: bool,
+) -> Arc<dyn Worker> {
+    use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
+    use smg_worker::{identity::basic::ConnectionMode, labels::SHADOW_LABEL};
+
+    use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+
+    let mut builder = BasicWorkerBuilder::new(url)
+        .worker_type(role)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(rt)
+        .model(ModelCard::new(model))
+        .health_config(HealthCheckConfig {
+            disable_health_check: true,
+            ..Default::default()
+        });
+    if shadow {
+        builder = builder.label(SHADOW_LABEL, "canary");
+    }
+    Arc::new(builder.build())
+}
+
+async fn register_pd_worker(ctx: &Arc<AppContext>, w: Arc<dyn Worker>, hint: Option<&'static str>) {
+    use crate::workflow::steps::shared::UpdatePoliciesStep;
+
+    ctx.worker_registry.register(Arc::clone(&w)).expect("reg");
+    UpdatePoliciesStep::register(ctx, &[w], hint, false).await;
+}
+
+async fn remove_pd_worker(ctx: &Arc<AppContext>, w: Arc<dyn Worker>) {
+    use smg_worker::jobs::WorkerJobAsker;
+    use wfaas::{StepExecutor, WorkflowContext, WorkflowInstanceId};
+
+    use crate::workflow::steps::local::{
+        create_worker_removal_workflow_data, RemoveFromPolicyRegistryStep,
+    };
+
+    let url = w.url().to_string();
+    ctx.worker_registry.remove_by_url(&url);
+    let mut data = create_worker_removal_workflow_data(
+        url.clone(),
+        None,
+        Arc::clone(ctx),
+        WorkerJobAsker::Api,
+    );
+    data.worker_urls = vec![url];
+    data.actual_workers_to_remove = Some(vec![w]);
+    let mut wf = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    RemoveFromPolicyRegistryStep
+        .execute(&mut wf)
+        .await
+        .expect("remove");
+}
+
+#[tokio::test]
+async fn shadow_vllm_pd_worker_leaves_sglang_pd_homogeneous() {
+    use smg_grand_central::{document::OverloadSwitch, engine::Phase};
+
+    let (ctx, monitor) = monitored_pd_ctx(PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096));
+    let sp = make_grpc_worker(
+        "grpc://127.0.0.1:22001",
+        MODEL,
+        WorkerType::Prefill,
+        RuntimeType::Sglang,
+        false,
+    );
+    let sd = make_grpc_worker(
+        "grpc://127.0.0.1:22002",
+        MODEL,
+        WorkerType::Decode,
+        RuntimeType::Sglang,
+        false,
+    );
+    let shadow_vllm = make_grpc_worker(
+        "grpc://127.0.0.1:22003",
+        MODEL,
+        WorkerType::Prefill,
+        RuntimeType::Vllm,
+        true,
+    );
+    register_pd_worker(&ctx, sp, None).await;
+    register_pd_worker(&ctx, sd, None).await;
+    register_pd_worker(&ctx, shadow_vllm, None).await;
+
+    let spec = ctx.policy_registry.engine().expect("engine").spec();
+    assert_ne!(
+        spec.overload_switch(),
+        OverloadSwitch::On,
+        "shadow vLLM worker must not make SGLang PD mixed"
+    );
+    let (_, profile) = spec
+        .engine()
+        .profile_for(MODEL, Phase::Decode)
+        .expect("decode profile");
+    let scorers: Vec<&str> = profile.scorers.iter().map(|w| w.scorer.name()).collect();
+    assert_eq!(scorers, ["least-load"]);
+    monitor.stop().await;
+}
+
+#[tokio::test]
+async fn mixed_epd_with_vllm_encode_worker_retains_overload_limits() {
+    use smg_grand_central::{document::OverloadSwitch, engine::Phase};
+
+    use crate::{app_context::testing::started_app_context, config::RoutingMode};
+
+    let epd_ctx = |startup: Option<RuntimeType>| -> Arc<AppContext> {
+        let mut cfg = RouterConfig::builder()
+            .mode(RoutingMode::EncodePrefillDecode {
+                encode_urls: Vec::new(),
+                prefill_urls: Vec::new(),
+                decode_urls: Vec::new(),
+                encode_policy: None,
+                prefill_policy: None,
+                decode_policy: None,
+            })
+            .grpc_connection()
+            .policy(PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096))
+            .build_unchecked();
+        cfg.grand_central = true;
+        cfg.startup_worker_runtime_type = startup;
+        Arc::new(started_app_context(cfg))
+    };
+    let has_overload = |ctx: &AppContext| {
+        ctx.policy_registry
+            .engine()
+            .expect("engine")
+            .spec()
+            .overload_switch()
+            == OverloadSwitch::On
+    };
+    let decode_scorers = |ctx: &AppContext| -> Vec<&'static str> {
+        let spec = ctx.policy_registry.engine().expect("engine").spec();
+        let (_, profile) = spec
+            .engine()
+            .profile_for(MODEL, Phase::Decode)
+            .expect("decode profile");
+        profile.scorers.iter().map(|w| w.scorer.name()).collect()
+    };
+
+    let epd = epd_ctx(None);
+    let se = make_grpc_worker(
+        "grpc://127.0.0.1:22101",
+        MODEL,
+        WorkerType::Encode,
+        RuntimeType::Sglang,
+        false,
+    );
+    let ep = make_grpc_worker(
+        "grpc://127.0.0.1:22102",
+        MODEL,
+        WorkerType::Prefill,
+        RuntimeType::Sglang,
+        false,
+    );
+    let ed = make_grpc_worker(
+        "grpc://127.0.0.1:22103",
+        MODEL,
+        WorkerType::Decode,
+        RuntimeType::Sglang,
+        false,
+    );
+    register_pd_worker(&epd, se, None).await;
+    register_pd_worker(&epd, ep, None).await;
+    register_pd_worker(&epd, ed, None).await;
+    assert!(
+        !has_overload(&epd),
+        "homogeneous SGLang EPD drops worker_load_epd"
+    );
+    assert_eq!(decode_scorers(&epd), ["least-load"]);
+
+    let ve = make_grpc_worker(
+        "grpc://127.0.0.1:22104",
+        MODEL,
+        WorkerType::Encode,
+        RuntimeType::Vllm,
+        false,
+    );
+    register_pd_worker(&epd, Arc::clone(&ve), None).await;
+    assert!(
+        has_overload(&epd),
+        "vLLM Encode + SGLang PD is a mixed EPD pool and must keep worker_load_epd"
+    );
+    assert_eq!(
+        decode_scorers(&epd),
+        ["prefix-affinity", "kv-pressure", "least-load"]
+    );
+
+    remove_pd_worker(&epd, ve).await;
+    assert!(
+        !has_overload(&epd),
+        "removing vLLM Encode restores homogeneous SGLang EPD"
+    );
+    assert_eq!(decode_scorers(&epd), ["least-load"]);
+
+    let epd_sglang_start = epd_ctx(Some(RuntimeType::Sglang));
+    assert!(!has_overload(&epd_sglang_start));
+    let ve_only = make_grpc_worker(
+        "grpc://127.0.0.1:22105",
+        MODEL,
+        WorkerType::Encode,
+        RuntimeType::Vllm,
+        false,
+    );
+    register_pd_worker(&epd_sglang_start, ve_only, None).await;
+    assert!(
+        has_overload(&epd_sglang_start),
+        "vLLM Encode worker must override startup SGLang runtime on EPD"
+    );
+}
+
+#[tokio::test]
+async fn pd_removal_with_unserved_label_reconciles_decode_stream() {
+    let (ctx, monitor) = monitored_pd_ctx(PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096));
+    let sd = make_grpc_worker(
+        "grpc://127.0.0.1:23001",
+        "model-d",
+        WorkerType::Decode,
+        RuntimeType::Sglang,
+        false,
+    );
+    register_pd_worker(&ctx, Arc::clone(&sd), None).await;
+    assert!(monitor.get_indexer("model-d").is_none());
+    let slot_loads = monitor.slot_ids_for_test(sd.url()).await.0.expect("Loads");
+
+    let vp = make_grpc_worker(
+        "grpc://127.0.0.1:23002",
+        "model-v",
+        WorkerType::Prefill,
+        RuntimeType::Vllm,
+        false,
+    );
+    register_pd_worker(&ctx, Arc::clone(&vp), Some("round_robin")).await;
+    assert!(monitor.get_indexer("model-d").is_some());
+    let slot_mixed = monitor.slot_ids_for_test(sd.url()).await.0.expect("Events");
+    assert_ne!(slot_mixed, slot_loads);
+
+    remove_pd_worker(&ctx, vp).await;
+    assert!(
+        monitor.get_indexer("model-d").is_none(),
+        "removing labelled vLLM worker must downgrade SGLang decode back to Loads"
+    );
+    let slot_after = monitor.slot_ids_for_test(sd.url()).await.0.expect("Loads");
+    assert_ne!(slot_after, slot_mixed);
+    monitor.stop().await;
+}
+
+#[tokio::test]
+async fn shadow_update_with_unserved_label_reconciles_decode_stream() {
+    use openai_protocol::worker::WorkerUpdateRequest;
+    use smg_worker::jobs::WorkerJobAsker;
+    use wfaas::{StepExecutor, WorkflowContext, WorkflowInstanceId};
+
+    use crate::workflow::steps::local::{
+        create_worker_update_workflow_data, UpdatePoliciesForWorkerStep,
+    };
+
+    let (ctx, monitor) = monitored_pd_ctx(PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096));
+    let sd = make_grpc_worker(
+        "grpc://127.0.0.1:23003",
+        "model-d",
+        WorkerType::Decode,
+        RuntimeType::Sglang,
+        false,
+    );
+    register_pd_worker(&ctx, sd, None).await;
+    let vp = make_grpc_worker(
+        "grpc://127.0.0.1:23004",
+        "model-v2",
+        WorkerType::Prefill,
+        RuntimeType::Vllm,
+        false,
+    );
+    register_pd_worker(&ctx, vp, Some("round_robin")).await;
+    assert!(monitor.get_indexer("model-d").is_some());
+
+    let vp_shadow = make_grpc_worker(
+        "grpc://127.0.0.1:23004",
+        "model-v2",
+        WorkerType::Prefill,
+        RuntimeType::Vllm,
+        true,
+    );
+    ctx.worker_registry
+        .register_or_replace_clearing_drain(Arc::clone(&vp_shadow));
+    let mut udata = create_worker_update_workflow_data(
+        vp_shadow.url().to_string(),
+        WorkerUpdateRequest {
+            priority: None,
+            cost: None,
+            labels: None,
+            api_key: None,
+            health: None,
+        },
+        Arc::clone(&ctx),
+        WorkerJobAsker::Api,
+    );
+    udata.updated_workers = Some(vec![vp_shadow]);
+    let mut uwf = WorkflowContext::new(WorkflowInstanceId::new(), udata);
+    UpdatePoliciesForWorkerStep
+        .execute(&mut uwf)
+        .await
+        .expect("update");
+    assert!(
+        monitor.get_indexer("model-d").is_none(),
+        "shadowing labelled vLLM worker must downgrade SGLang decode back to Loads"
+    );
+    monitor.stop().await;
+}
+
+#[tokio::test]
+async fn concurrent_on_worker_added_still_reconciles_pd_streams() {
+    use crate::workflow::steps::shared::UpdatePoliciesStep;
+
+    let (ctx, monitor) = monitored_pd_ctx(PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096));
+    let sd = make_grpc_worker(
+        "grpc://127.0.0.1:23005",
+        "model-d",
+        WorkerType::Decode,
+        RuntimeType::Sglang,
+        false,
+    );
+    register_pd_worker(&ctx, sd, None).await;
+    assert!(monitor.get_indexer("model-d").is_none());
+
+    let vp = make_grpc_worker(
+        "grpc://127.0.0.1:23006",
+        "model-v3",
+        WorkerType::Prefill,
+        RuntimeType::Vllm,
+        false,
+    );
+    ctx.worker_registry
+        .register(Arc::clone(&vp))
+        .expect("reg vp");
+    ctx.policy_registry
+        .on_worker_added("model-other", Some("round_robin"));
+    assert!(monitor.get_indexer("model-d").is_none());
+
+    UpdatePoliciesStep::register(&ctx, &[vp], None, false).await;
+    assert!(
+        monitor.get_indexer("model-d").is_some(),
+        "UpdatePoliciesStep must reconcile even when concurrent on_worker_added committed mixed"
+    );
+    monitor.stop().await;
+}
+
+#[tokio::test]
+async fn cancelled_update_policies_step_still_reconciles_pd_on_next_sync() {
+    use std::{future::Future, task::Context};
+
+    use futures::task::noop_waker_ref;
+
+    use crate::workflow::steps::shared::{sync_pd_runtime, UpdatePoliciesStep};
+
+    let (ctx, monitor) = monitored_pd_ctx(PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096));
+    let sd = make_grpc_worker(
+        "grpc://127.0.0.1:23011",
+        "model-d",
+        WorkerType::Decode,
+        RuntimeType::Sglang,
+        false,
+    );
+    register_pd_worker(&ctx, sd, None).await;
+    assert!(monitor.get_indexer("model-d").is_none());
+
+    let old_p = make_grpc_worker(
+        "grpc://127.0.0.1:23012",
+        "model-p",
+        WorkerType::Prefill,
+        RuntimeType::Sglang,
+        false,
+    );
+    register_pd_worker(&ctx, Arc::clone(&old_p), None).await;
+    let hold = monitor.hold_reservation(old_p.url()).await;
+
+    let vp = make_grpc_worker(
+        "grpc://127.0.0.1:23012",
+        "model-p",
+        WorkerType::Prefill,
+        RuntimeType::Vllm,
+        false,
+    );
+    ctx.worker_registry
+        .register_or_replace_clearing_drain(Arc::clone(&vp));
+    let workers = vec![vp];
+    let mut step = Box::pin(UpdatePoliciesStep::register(&ctx, &workers, None, false));
+    {
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(
+            Future::poll(step.as_mut(), &mut cx).is_pending(),
+            "register commits mixed spec then suspends in start_kv_stream"
+        );
+    }
+    drop(step);
+    drop(hold);
+    assert!(monitor.get_indexer("model-d").is_none());
+
+    sync_pd_runtime(&ctx).await;
+    assert!(
+        monitor.get_indexer("model-d").is_some(),
+        "subsequent sync_pd_runtime must reconcile the pending PD generation"
+    );
+    monitor.stop().await;
+}
+
+#[tokio::test]
+async fn concurrent_follow_spec_does_not_strand_cache_aware_label_on_loads() {
+    use crate::workflow::steps::shared::UpdatePoliciesStep;
+
+    let (ctx, monitor) = monitored_pd_ctx(PolicyConfig::RoundRobin);
+    let w_reg = make_grpc_worker(
+        "grpc://127.0.0.1:23021",
+        "model-r",
+        WorkerType::Regular,
+        RuntimeType::Sglang,
+        false,
+    );
+    ctx.worker_registry
+        .register(Arc::clone(&w_reg))
+        .expect("reg w_reg");
+
+    let sp = make_grpc_worker(
+        "grpc://127.0.0.1:23022",
+        "model-p",
+        WorkerType::Prefill,
+        RuntimeType::Sglang,
+        false,
+    );
+    register_pd_worker(&ctx, sp, None).await;
+    assert!(monitor.slot_ids_for_test(w_reg.url()).await.0.is_some());
+    assert!(monitor.get_indexer("model-r").is_none());
+
+    UpdatePoliciesStep::register(&ctx, &[w_reg], Some("cache_aware"), false).await;
+    assert!(
+        monitor.get_indexer("model-r").is_some(),
+        "on_worker_added label apply must upgrade w_reg from Loads to Events"
+    );
+    monitor.stop().await;
+}
+
+#[tokio::test]
+async fn worker_events_skips_local_registered_pd_sync_but_reconciles_mesh_and_removed() {
+    use std::time::Duration;
+
+    use openai_protocol::model_card::ModelCard;
+    use smg_worker::{identity::basic::ConnectionMode, registry::RemoteWorkerState};
+    use tokio::{task::yield_now, time::timeout};
+
+    use crate::{
+        routers::grpc::backend_client::BasicWorkerBuilder,
+        workflow::{
+            tokenizer_registration::TokenizerLoadFailure,
+            worker_events::spawn_worker_event_reactions,
+        },
+    };
+
+    let (ctx, monitor) = monitored_pd_ctx(PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096));
+    assert!(ctx.tokenizer_load_failures.record(
+        "fence-startup",
+        TokenizerLoadFailure::Failed("f".to_owned())
+    ));
+    let fence_old = Arc::new(
+        BasicWorkerBuilder::new("http://127.0.0.1:23099")
+            .model(ModelCard::new("fence-old"))
+            .connection_mode(ConnectionMode::Http)
+            .build(),
+    );
+    ctx.worker_registry.register(fence_old).expect("reg fence");
+    assert!(ctx
+        .tokenizer_load_failures
+        .record("fence-old", TokenizerLoadFailure::Failed("f".to_owned())));
+    spawn_worker_event_reactions(&ctx);
+    timeout(Duration::from_secs(5), async {
+        while ctx.tokenizer_load_failures.get("fence-startup").is_some() {
+            yield_now().await;
+        }
+    })
+    .await
+    .expect("startup walk finished");
+
+    let w_reg = make_grpc_worker(
+        "grpc://127.0.0.1:23032",
+        "model-r2",
+        WorkerType::Regular,
+        RuntimeType::Sglang,
+        false,
+    );
+    let sp = make_grpc_worker(
+        "grpc://127.0.0.1:23031",
+        "model-p",
+        WorkerType::Prefill,
+        RuntimeType::Sglang,
+        false,
+    );
+    ctx.worker_registry
+        .register(Arc::clone(&w_reg))
+        .expect("reg w_reg");
+    ctx.worker_registry.register(sp).expect("reg sp");
+
+    let fence_new = Arc::new(
+        BasicWorkerBuilder::new("http://127.0.0.1:23099")
+            .model(ModelCard::new("fence-new"))
+            .connection_mode(ConnectionMode::Http)
+            .build(),
+    );
+    ctx.worker_registry
+        .register_or_replace_clearing_drain(fence_new);
+    timeout(Duration::from_secs(5), async {
+        while ctx.tokenizer_load_failures.get("fence-old").is_some() {
+            yield_now().await;
+        }
+    })
+    .await
+    .expect("worker_events processed local Registered and Replaced");
+
+    assert!(
+        monitor.slot_ids_for_test(w_reg.url()).await.0.is_none(),
+        "worker_events must not open a stream for an in-flight local registration"
+    );
+
+    let sd = make_grpc_worker(
+        "grpc://127.0.0.1:23033",
+        "model-d2",
+        WorkerType::Decode,
+        RuntimeType::Sglang,
+        false,
+    );
+    register_pd_worker(&ctx, sd, None).await;
+    assert!(monitor.get_indexer("model-d2").is_none());
+
+    let remote_vllm = make_grpc_worker(
+        "grpc://127.0.0.1:23034",
+        "model-remote",
+        WorkerType::Prefill,
+        RuntimeType::Vllm,
+        false,
+    );
+    let remote_state = RemoteWorkerState {
+        worker_id: "peer-vllm".to_owned(),
+        model_id: "model-remote".to_owned(),
+        url: remote_vllm.url().to_owned(),
+        health: true,
+        version: 1,
+        spec: serde_json::to_vec(&remote_vllm.metadata().spec).expect("spec"),
+    };
+    ctx.worker_registry.on_remote_worker_state(&remote_state);
+    timeout(Duration::from_secs(5), async {
+        while monitor.get_indexer("model-d2").is_none() {
+            yield_now().await;
+        }
+    })
+    .await
+    .expect("mesh vLLM import must upgrade local SGLang decode to Events");
+
+    ctx.worker_registry.remove_by_url(remote_vllm.url());
+    timeout(Duration::from_secs(5), async {
+        while monitor.get_indexer("model-d2").is_some() {
+            yield_now().await;
+        }
+    })
+    .await
+    .expect("mesh vLLM removal must downgrade local SGLang decode back to Loads");
+    monitor.stop().await;
 }

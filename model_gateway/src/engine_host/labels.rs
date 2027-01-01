@@ -2,22 +2,26 @@ use std::{
     collections::BTreeMap,
     fmt,
     sync::{
-        atomic::{fence, AtomicBool, Ordering},
+        atomic::{fence, AtomicBool, AtomicU64, Ordering},
         Arc, OnceLock,
     },
 };
 
+use parking_lot::Mutex;
 use smg_grand_central::{
     document::{AppliedSpec, PolicySpec},
     engine::{PolicyLabelHost, PolicyLabels},
 };
+use smg_worker::identity::basic::WorkerType;
 use tracing::{debug, info, warn};
 
 use crate::{policies::LentTrees, routers::common::snapshot::WorkerRegistry};
 
-/// `labels` maps exact model IDs to policy preset names; the second argument is the generation.
+type Pd = Option<&'static str>;
+
+/// `labels` maps exact model IDs to policy preset names; the last argument is the generation.
 pub(crate) type Respec = Box<
-    dyn Fn(&BTreeMap<String, String>, u64) -> Result<(PolicySpec, AppliedSpec), String>
+    dyn Fn(&BTreeMap<String, String>, Pd, u64) -> Result<(PolicySpec, AppliedSpec), String>
         + Send
         + Sync,
 >;
@@ -29,12 +33,24 @@ struct Maker {
     workers: Arc<WorkerRegistry>,
     trees: Arc<OnceLock<Arc<LentTrees>>>,
     keep_sent: Arc<AtomicBool>,
+    pd: Mutex<(Pd, Pd)>,
+    stream_gens: [AtomicU64; 2],
 }
 
 #[derive(Default)]
 pub(crate) struct Host(OnceLock<Maker>);
 
 impl Host {
+    pub(crate) fn pd_runtime_changed(&self) -> bool {
+        self.0
+            .get()
+            .is_some_and(|m| live_pd_runtime(&m.workers) != m.pd.lock().0)
+    }
+
+    pub(crate) fn stream_gens(&self) -> Option<&[AtomicU64; 2]> {
+        self.0.get().map(|m| &m.stream_gens)
+    }
+
     /// A second installation leaves the first in place.
     pub(crate) fn set_respec(
         &self,
@@ -48,11 +64,26 @@ impl Host {
             workers,
             trees,
             keep_sent,
+            pd: Mutex::new((None, None)),
+            stream_gens: Default::default(),
         };
         if self.0.set(maker).is_err() {
             warn!("a maker of policy specs is already set: the second one is not taken");
         }
     }
+}
+
+fn live_pd_runtime(workers: &WorkerRegistry) -> Pd {
+    let mut seen = None;
+    for role in [WorkerType::Encode, WorkerType::Prefill, WorkerType::Decode] {
+        for w in workers.get_by_type(role).iter() {
+            let rt = w.metadata().spec.runtime_type;
+            if *seen.get_or_insert(rt) != rt {
+                return Some("mixed");
+            }
+        }
+    }
+    seen.map(|rt| rt.as_str())
 }
 
 impl PolicyLabelHost for Host {
@@ -67,7 +98,9 @@ impl PolicyLabelHost for Host {
             debug!("No maker of policy specs is set: a worker's policy label is not applied");
             return None;
         };
-        let refused = match (maker.respec)(labels, generation) {
+        let pd = live_pd_runtime(&maker.workers);
+        maker.pd.lock().1 = pd;
+        let refused = match (maker.respec)(labels, pd, generation) {
             Ok(made) => return Some(made),
             Err(refused) => refused,
         };
@@ -80,7 +113,7 @@ impl PolicyLabelHost for Host {
                 );
             }
             None => warn!(
-                "The policy spec is not built again behind a model's last worker, and \
+                "The policy spec could not be rebuilt after a worker change, and \
                  the spec in force stays: {refused}"
             ),
         }
@@ -94,13 +127,22 @@ impl PolicyLabelHost for Host {
         trees_under(&m.trees, &m.workers, document, spec, &m.keep_sent)
     }
 
+    fn unchanged(&self) {
+        if let Some(m) = self.0.get() {
+            let mut pd = m.pd.lock();
+            pd.0 = pd.1;
+        }
+    }
+
     fn applied(&self, generation: u64, labels: usize) {
+        self.unchanged();
         if let Some(maker) = self.0.get() {
+            maker.stream_gens[0].fetch_max(generation, Ordering::Release);
             maker.workers.publish_again();
         }
         info!(
             generation,
-            labels, "A policy spec is in force with the policies the workers' labels name"
+            labels, "A policy spec is in force for the current workers"
         );
     }
 

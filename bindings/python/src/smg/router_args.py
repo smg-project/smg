@@ -1443,7 +1443,7 @@ class RouterArgs:
                 " The signal is the queued (waiting)"
                 " request count, summed across DP ranks. Must be >= 1: the"
                 " comparison is inclusive, so 0 would veto every worker"
-                " unconditionally. Defaults to 8 (unset on --grand-central on plain workers)."
+                " unconditionally. Defaults to 8 (unset on --grand-central on plain workers and SGLang/TokenSpeed PD)."
             ),
         )
         routing_group.add_argument(
@@ -1454,7 +1454,7 @@ class RouterArgs:
                 "KV-cache token usage AT OR ABOVE which a worker is considered"
                 " overloaded and left out of routing while another worker is"
                 " under the thresholds (see --worker-overload-waiting-requests)."
-                " Defaults to 0.8 (unset on --grand-central on plain workers)."
+                " Defaults to 0.8 (unset on --grand-central on plain workers and SGLang/TokenSpeed PD)."
                 " This signal is mean KV-cache token usage"
                 " across DP ranks, the same one"
                 " --balance-token-usage-threshold reads, applied as an absolute"
@@ -1472,7 +1472,7 @@ class RouterArgs:
             default=argparse.SUPPRESS,
             help=(
                 "Enable both worker overload thresholds (8 waiting requests,"
-                " 0.8 KV usage). Under --grand-central on, plain workers omit"
+                " 0.8 KV usage). Under --grand-central on, plain workers and SGLang/TokenSpeed PD omit"
                 " both unless set. --disable-worker-overload-protection turns both off."
             ),
         )

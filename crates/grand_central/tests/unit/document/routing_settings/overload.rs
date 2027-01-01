@@ -374,3 +374,193 @@ fn an_overload_threshold_off_its_default_beside_a_given_document_is_refused() {
         );
     }
 }
+
+#[test]
+fn engine_aware_pd_defaults_follow_the_pools_runtime() {
+    fn score_names(doc: &PolicySpec, side: &str) -> Vec<String> {
+        doc.profiles[side]
+            .score
+            .iter()
+            .map(|s| s.name().to_owned())
+            .collect()
+    }
+    let grpc_pd = |pd_runtime: Option<&'static str>| RoutingSettings {
+        mode: pair_mode(None, None),
+        connection_mode: ConnectionModeSetting::Grpc,
+        policy: at_flag_defaults("cache_aware"),
+        pd_runtime,
+        ..RoutingSettings::default()
+    };
+
+    // SGLang PD drops worker_load_pd_pair and routes decode by pure least-load.
+    let sglang = grpc_pd(Some("sglang")).policy_document().expect("sglang");
+    assert!(sglang.admissions.is_empty());
+    assert_eq!(sglang.bindings[0].admission, None);
+    assert_eq!(
+        sglang.bindings[0].overload,
+        Some(OverloadSpec {
+            enabled: false,
+            ..OverloadSpec::default()
+        })
+    );
+    assert_eq!(
+        score_names(&sglang, "prefill"),
+        ["prefix-affinity", "kv-pressure", "least-load"]
+    );
+    assert_eq!(score_names(&sglang, "decode"), ["least-load"]);
+    assert_eq!(validated(&sglang).err(), None);
+
+    // Explicit --decode-policy and explicit overload flags remain honored on SGLang PD.
+    let sglang_explicit = RoutingSettings {
+        mode: pair_mode(None, Some(at_flag_defaults("cache_aware"))),
+        worker_overload_stated: (true, false),
+        ..grpc_pd(Some("sglang"))
+    }
+    .policy_document()
+    .expect("sglang explicit");
+    assert_eq!(
+        score_names(&sglang_explicit, "decode"),
+        ["prefix-affinity", "kv-pressure", "least-load"]
+    );
+    assert_eq!(
+        limits_of(&sglang_explicit, "pd_pair"),
+        json!({ "load_limits": { "prefill": [limit("load.queued", 8)], "decode": [limit("load.queued", 8)] } })
+    );
+    assert_eq!(validated(&sglang_explicit).err(), None);
+
+    // TokenSpeed PD drops worker_load_pd_pair while keeping decode prefix-affinity.
+    let tokenspeed = grpc_pd(Some("tokenspeed"))
+        .policy_document()
+        .expect("tokenspeed");
+    assert!(tokenspeed.admissions.is_empty());
+    assert_eq!(
+        score_names(&tokenspeed, "decode"),
+        ["prefix-affinity", "kv-pressure", "least-load"]
+    );
+    assert_eq!(validated(&tokenspeed).err(), None);
+
+    // vLLM PD and unknown/mixed pools retain worker_load_pd_pair and decode prefix-affinity.
+    for runtime in [Some("vllm"), Some("mixed"), None] {
+        let kept = grpc_pd(runtime).policy_document().expect("kept");
+        assert!(kept.admissions.contains_key("worker_load_pd_pair"));
+        assert_eq!(
+            score_names(&kept, "decode"),
+            ["prefix-affinity", "kv-pressure", "least-load"]
+        );
+        assert_eq!(validated(&kept).err(), None);
+    }
+
+    // HTTP PD on SGLang/TokenSpeed also drops its companion single overload limit consistently.
+    let http_sglang = RoutingSettings {
+        connection_mode: ConnectionModeSetting::Http,
+        ..grpc_pd(Some("sglang"))
+    }
+    .policy_document()
+    .expect("http sglang");
+    assert_eq!(http_sglang.bindings.len(), 2);
+    assert!(http_sglang.admissions.is_empty());
+    assert_eq!(validated(&http_sglang).err(), None);
+
+    // Explicit supplied PolicySpec is never altered, and single-pool defaults stay untouched.
+    let given = PolicySpec::pair_presets("cache_aware", "cache_aware").expect("pair");
+    let defaults = RoutingSettings::default();
+    for runtime in [Some("sglang"), Some("tokenspeed"), Some("vllm")] {
+        let supplied = RoutingSettings {
+            mode: pair_mode(None, None),
+            connection_mode: ConnectionModeSetting::Grpc,
+            policy_spec: Some(given.clone()),
+            pd_runtime: runtime,
+            ..defaults.clone()
+        };
+        assert_eq!(
+            supplied.policy_document_in_force(&defaults),
+            Ok(given.clone())
+        );
+
+        let single = RoutingSettings {
+            policy: at_flag_defaults("cache_aware"),
+            pd_runtime: runtime,
+            ..defaults.clone()
+        }
+        .policy_document()
+        .expect("single");
+        let base_single = RoutingSettings {
+            policy: at_flag_defaults("cache_aware"),
+            ..defaults.clone()
+        }
+        .policy_document()
+        .expect("base single");
+        assert_eq!(single, base_single);
+    }
+
+    // Non-cache_aware main policy on SGLang PD keeps its own decode profile (kills M5).
+    let sglang_rr = RoutingSettings {
+        policy: at_flag_defaults("round_robin"),
+        ..grpc_pd(Some("sglang"))
+    }
+    .policy_document()
+    .expect("sglang round_robin");
+    assert!(sglang_rr.admissions.is_empty());
+    assert_eq!(sglang_rr.profiles["decode"].pick, "round-robin".into());
+    assert!(sglang_rr.profiles["decode"].score.is_empty());
+    assert_eq!(validated(&sglang_rr).err(), None);
+}
+
+#[test]
+fn sglang_pd_decode_shortcut_still_validates_config_policy() {
+    let base = || RoutingSettings {
+        mode: pair_mode(Some(at_flag_defaults("round_robin")), None),
+        connection_mode: ConnectionModeSetting::Grpc,
+        policy: at_flag_defaults("cache_aware"),
+        pd_runtime: Some("sglang"),
+        ..RoutingSettings::default()
+    };
+
+    let mut bad_selection = at_flag_defaults("cache_aware");
+    if let PolicySettings::CacheAware {
+        selection_policy, ..
+    } = &mut bad_selection
+    {
+        *selection_policy = Some("another".to_owned());
+    }
+    let bad_sel_settings = RoutingSettings {
+        policy: bad_selection,
+        ..base()
+    };
+    assert!(matches!(
+        bad_sel_settings.policy_document(),
+        Err(RoutingSettingsError::UnsupportedSetting {
+            setting: "selection_policy",
+            ..
+        })
+    ));
+
+    let mut bad_threshold = at_flag_defaults("cache_aware");
+    if let PolicySettings::CacheAware {
+        cache_threshold, ..
+    } = &mut bad_threshold
+    {
+        *cache_threshold = 1.5;
+    }
+    let bad_thresh_doc = RoutingSettings {
+        policy: bad_threshold,
+        ..base()
+    }
+    .policy_document()
+    .expect("translation preserves invalid cache_threshold for validation");
+    assert!(
+        validated(&bad_thresh_doc).is_err(),
+        "out-of-range cache_threshold must fail spec validation"
+    );
+
+    let bad_warmup_doc = RoutingSettings {
+        worker_warmup_share: 1.5,
+        ..base()
+    }
+    .policy_document()
+    .expect("translation preserves invalid warmup share for validation");
+    assert!(
+        validated(&bad_warmup_doc).is_err(),
+        "out-of-range worker_warmup_share must fail spec validation"
+    );
+}

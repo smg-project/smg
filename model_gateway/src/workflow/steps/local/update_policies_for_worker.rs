@@ -12,7 +12,8 @@ use crate::{
     workflow::{
         data::{require_app_context, WorkerUpdateWorkflowData},
         steps::shared::{
-            let_go_unserved, start_kv_stream, RetireUnstartedStalls, UpdatePoliciesStep,
+            let_go_unserved, start_kv_stream, sync_pd_runtime, RetireUnstartedStalls,
+            UpdatePoliciesStep,
         },
     },
 };
@@ -106,6 +107,7 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdatePoliciesForWorkerStep {
 
         // An update that rebuilt a worker holds a new object under its URL, and the stream must
         // follow it; last in the step because a restart waits for the old task to end.
+        app_context.policy_registry.refresh_pd_runtime();
         let mut unstarted = RetireUnstartedStalls(app_context, updated_workers);
         for worker in updated_workers {
             pd_admission::follow_rebuilt_decode_window(&app_context.worker_registry, worker);
@@ -115,6 +117,7 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdatePoliciesForWorkerStep {
             start_kv_stream(app_context, worker, needs_kv_events, true).await;
             unstarted.1 = unstarted.1.split_first().map_or(&[], |(_, r)| r);
         }
+        sync_pd_runtime(app_context).await;
 
         Ok(StepResult::Success)
     }

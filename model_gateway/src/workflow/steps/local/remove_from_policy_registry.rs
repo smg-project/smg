@@ -12,6 +12,7 @@ use tracing::{debug, error};
 use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
 use super::forget_cache_events::forget_cache_events;
+use crate::workflow::steps::shared::sync_pd_runtime;
 use crate::{
     app_context::AppContext,
     policies::PolicyRegistry,
@@ -136,6 +137,7 @@ impl RemoveFromPolicyRegistryStep {
                 app_context.policy_registry.on_model_unserved(model_id);
             }
         }
+        sync_pd_runtime(app_context).await;
 
         debug!(
             "Removed {} worker(s) from policy registry",

@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{atomic::Ordering, Arc};
 
 use async_trait::async_trait;
 use smg_worker::{
@@ -90,6 +90,18 @@ pub(crate) async fn follow_spec(
         };
         events.reconcile_worker(worker, desired).await;
         events.regroup_peer(workers, worker);
+    }
+}
+
+pub(crate) async fn sync_pd_runtime(app: &AppContext) {
+    if let Some([applied, reconciled]) = app.policy_registry.refresh_pd_runtime() {
+        while applied.load(Ordering::Acquire) > reconciled.load(Ordering::Acquire) {
+            let target = applied.load(Ordering::Acquire);
+            if let (Some(e), Some(l)) = (&app.kv_event_monitor, &app.worker_monitor) {
+                follow_spec(e, l, &app.policy_registry, &app.worker_registry).await;
+            }
+            reconciled.fetch_max(target, Ordering::Release);
+        }
     }
 }
 
@@ -248,6 +260,7 @@ impl UpdatePoliciesStep {
         retire_on_drop: bool,
     ) {
         let mut updated_models = Vec::new();
+        app_context.policy_registry.refresh_pd_runtime();
         let slice = if retire_on_drop { workers } else { &[] };
         let mut unstarted = RetireUnstartedStalls(app_context, slice);
 
@@ -284,6 +297,7 @@ impl UpdatePoliciesStep {
                 updated_models.push(model_id);
             }
         }
+        sync_pd_runtime(app_context).await;
 
         // A label that does not place its model is logged here, behind the step's last wait, so a
         // retried step writes no second line; its free-text value is not written.

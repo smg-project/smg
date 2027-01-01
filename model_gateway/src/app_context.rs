@@ -1263,8 +1263,8 @@ impl AppContextBuilder {
     ) -> Respec {
         let config = config.clone();
         let stages = stages.unwrap_or_else(|| Arc::new(config.stage_table(None)));
-        Box::new(move |labels, generation| {
-            config.hosted_policy_with_caps(labels, generation, &stages, caps.as_ref())
+        Box::new(move |labels, pd_runtime, generation| {
+            config.hosted_policy_with_caps(labels, pd_runtime, generation, &stages, caps.as_ref())
         })
     }
 

@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     ops::Deref,
     sync::{
-        atomic::{fence, AtomicBool, AtomicU8, AtomicUsize, Ordering},
+        atomic::{fence, AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering},
         Arc, LazyLock, OnceLock, Weak,
     },
     time::Duration,
@@ -1087,8 +1087,8 @@ impl EngineHost {
     pub(crate) fn set_respec(&self, respec: labels::Respec, workers: Arc<WorkerRegistry>) {
         let [text, pairs] = [&self.text_needs, &self.pair_text_needs].map(Arc::clone);
         let callers = Arc::clone(&self.callers);
-        let joining = move |labels: &_, generation| {
-            let made = respec(labels, generation);
+        let joining = move |labels: &_, pd, generation| {
+            let made = respec(labels, pd, generation);
             made.inspect(|(_, spec)| join_needs([&text, &pairs], &callers, spec))
         };
         let (trees, keep) = (
@@ -1348,6 +1348,13 @@ impl PolicyRegistry {
             );
             self.refresh_text_needs();
         }
+    }
+
+    pub(crate) fn refresh_pd_runtime(&self) -> Option<&[AtomicU64; 2]> {
+        let gens = (!self.classic).then(|| self.host.labels.host().stream_gens())??;
+        self.host
+            .relabelled(|l, e| l.refresh(e, || l.host().pd_runtime_changed()));
+        Some(gens)
     }
 
     /// The policy kept for `model_id`, or `None` when the model has none.
@@ -5506,7 +5513,7 @@ mod tests {
         let engine = reg.engine().expect("engine set");
         let overtaken = Arc::new(AtomicBool::new(false));
         let overtakes = Arc::clone(&overtaken);
-        let respec: labels::Respec = Box::new(move |labels, generation| {
+        let respec: labels::Respec = Box::new(move |labels, _, generation| {
             let preset = labels.values().next();
             let made = build(preset.map_or("round_robin", String::as_str), generation);
             if overtakes.load(Ordering::Relaxed) {

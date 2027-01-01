@@ -97,7 +97,8 @@ The worker that a request goes to is not promised to be the one that the built-i
 The built-in policies skip a worker at 8 waiting requests or 80 percent KV-cache use.
 Under Grand Central, plain workers omit both limits by default so conversations keep their cached text.
 Pass `--worker-overload-protection` to restore both limits, or state either threshold flag alone.
-Prefill/decode pairs keep both limits by default.
+SGLang and TokenSpeed PD pools also omit both default limits; vLLM, unknown, and mixed PD pools keep them.
+With `--decode-policy` unset under `cache_aware`, SGLang PD routes decode by `least-load`, while TokenSpeed keeps `prefix-affinity`.
 
 With no spec file, a worker's `policy` label still names the policy of its model's *single* requests, those that one worker answers alone, as with the built-in policies.
 A worker's *labels* are the `key=value` pairs that it registers with: the body of a `POST /workers` call carries them as a JSON object, `"labels": {"policy": "round_robin"}`.
@@ -124,9 +125,9 @@ That covers:
 A supplied spec states its own load limits.
 Without one, the gateway writes active thresholds under `worker_load_<plan>`:
 
-- for `pd-pair` and `epd` roles, 8 queued requests and 0.8 KV usage by default;
+- for `pd-pair` and `epd` roles, 8 queued requests and 0.8 KV usage on vLLM, unknown, or mixed pools, and stated thresholds on SGLang or TokenSpeed PD;
 - for `single`, only thresholds you state (or both with `--worker-overload-protection`);
-- for HTTP PD's `single` binding without `--enable-igw`, which sends token counts to prefill workers, both by default, as on pairs.
+- for HTTP PD's `single` binding without `--enable-igw`, which sends token counts to prefill workers, the same rule as its pair.
 
 `--print-policy-spec` shows these limits.
 

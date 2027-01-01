@@ -549,6 +549,7 @@ fn every_routing_setting_reaches_the_grand_central_crate_under_its_name() {
             worker_overload_token_usage: Some(0.625),
             worker_overload_stated: (false, false),
             worker_overload_shed: true,
+            pd_runtime: None,
         }
     );
 
@@ -1457,4 +1458,90 @@ fn the_default_selection_policy_is_left_out_and_another_is_refused_by_name() {
 fn gateway_request_id_header_is_reserved_on_refusal_blocks() {
     use crate::middleware::request_id::REQUEST_ID;
     assert!(RefusalSpec::is_gateway_reserved(REQUEST_ID.as_str()));
+}
+
+#[test]
+fn engine_aware_pd_defaults_follow_startup_runtime_without_touching_supplied_or_single() {
+    use smg_grand_central::document::ScoreSpec;
+    use smg_worker::identity::basic::RuntimeType;
+
+    let pd_config = |runtime: Option<RuntimeType>| RouterConfig {
+        grand_central: true,
+        connection_mode: ConnectionMode::Grpc,
+        startup_worker_runtime_type: runtime,
+        policy: at_flag_defaults("cache_aware"),
+        ..config_of(RoutingMode::PrefillDecode {
+            prefill_urls: Vec::new(),
+            decode_urls: Vec::new(),
+            prefill_policy: None,
+            decode_policy: None,
+        })
+    };
+    fn score_names<'a>(doc: &'a PolicySpec, side: &str) -> Vec<&'a str> {
+        doc.profiles[side]
+            .score
+            .iter()
+            .map(ScoreSpec::name)
+            .collect()
+    }
+
+    let sglang = pd_config(Some(RuntimeType::Sglang))
+        .policy_document()
+        .expect("sglang pd doc");
+    assert!(!sglang.admissions.contains_key("worker_load_pd_pair"));
+    assert_eq!(
+        score_names(&sglang, "prefill"),
+        ["prefix-affinity", "kv-pressure", "least-load"]
+    );
+    assert_eq!(score_names(&sglang, "decode"), ["least-load"]);
+
+    let tokenspeed = pd_config(Some(RuntimeType::TokenSpeed))
+        .policy_document()
+        .expect("tokenspeed pd doc");
+    assert!(!tokenspeed.admissions.contains_key("worker_load_pd_pair"));
+    assert_eq!(
+        score_names(&tokenspeed, "decode"),
+        ["prefix-affinity", "kv-pressure", "least-load"]
+    );
+
+    for runtime in [Some(RuntimeType::Vllm), None] {
+        let doc = pd_config(runtime).policy_document().expect("kept pd doc");
+        assert!(doc.admissions.contains_key("worker_load_pd_pair"));
+        assert_eq!(
+            score_names(&doc, "decode"),
+            ["prefix-affinity", "kv-pressure", "least-load"]
+        );
+    }
+
+    let supplied = PolicySpec::pair_presets("cache_aware", "cache_aware").expect("pair preset");
+    for runtime in [
+        Some(RuntimeType::Sglang),
+        Some(RuntimeType::TokenSpeed),
+        Some(RuntimeType::Vllm),
+    ] {
+        let cfg = RouterConfig {
+            policy_spec: Some(supplied.clone()),
+            policy: RouterConfig::default().policy,
+            ..pd_config(runtime)
+        };
+        assert_eq!(cfg.policy_document_in_force(), Ok(supplied.clone()));
+    }
+
+    let single_base = RouterConfig {
+        grand_central: true,
+        policy: at_flag_defaults("cache_aware"),
+        ..RouterConfig::default()
+    };
+    let expected_single = single_base.policy_document().expect("single doc");
+    for runtime in [
+        Some(RuntimeType::Sglang),
+        Some(RuntimeType::TokenSpeed),
+        Some(RuntimeType::Vllm),
+    ] {
+        let cfg = RouterConfig {
+            startup_worker_runtime_type: runtime,
+            ..single_base.clone()
+        };
+        assert_eq!(cfg.policy_document().expect("single"), expected_single);
+    }
 }

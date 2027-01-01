@@ -22,6 +22,7 @@ use super::{
         submit_tokenizer_job::{submit_tokenizer_job, tokenizer_source},
         ReleaseTokenizerStep, RemoveFromPolicyRegistryStep,
     },
+    steps::shared::sync_pd_runtime,
     tokenizer_registration::{
         DeferredReadyRecovery, PendingReadyRecovery, TokenizerCandidate, TokenizerConfigRequest,
     },
@@ -99,6 +100,14 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
                     &context.worker_registry,
                     worker.base_url(),
                 );
+            }
+            match &event {
+                Some(WorkerEvent::StatusChanged { .. }) => {}
+                Some(
+                    WorkerEvent::Registered { worker_id: id, .. }
+                    | WorkerEvent::Replaced { worker_id: id, .. },
+                ) if !registered_by_no_workflow(&context, id) => {}
+                _ => sync_pd_runtime(&context).await,
             }
             if let Some(monitor) = &context.kv_event_monitor {
                 let registry = &context.worker_registry;

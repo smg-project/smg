@@ -323,7 +323,23 @@ pub(super) fn written_with<'a>(
                 }
                 shared.bound.encode_side = true;
             }
-            write_policy(policy, config, profile, &mut shared)?;
+            // Unset `decode_policy` borrows `config.policy` directly.
+            let sd = side == "decode"
+                && std::ptr::eq(policy, &config.policy)
+                && config.pd_runtime == Some("sglang");
+            match policy {
+                PolicySettings::CacheAware {
+                    cache_threshold: t, ..
+                } if sd => {
+                    write_policy(policy, config, profile, &mut Shared::default())?;
+                    let (s, r) = (config.worker_warmup_share, config.worker_warmup_thin_ratio);
+                    let keep = [s, r, *t].into_iter().any(|v| !(0.0..=1.0).contains(&v));
+                    profile.score.truncate(usize::from(keep));
+                    profile.score.push("least-load".into());
+                    profile.pick = "best".into();
+                }
+                _ => write_policy(policy, config, profile, &mut shared)?,
+            }
             if side != ENCODE_SIDE {
                 if matches!(policy, PolicySettings::Manual { .. }) {
                     shared.bound.manual_sides.push(side);

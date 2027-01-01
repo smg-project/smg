@@ -422,7 +422,7 @@ impl RouterConfig {
         stages: &StageRegistry,
     ) -> Result<(PolicySpec, AppliedSpec), String> {
         let caps = self.scheduler_caps();
-        self.hosted_policy_with_caps(labels, generation, stages, caps.as_ref())
+        self.hosted_policy_with_caps(labels, None, generation, stages, caps.as_ref())
     }
 }
 
@@ -440,10 +440,10 @@ fn a_rebuilt_spec_holds_the_caps_that_its_maker_read() {
     std::fs::remove_file(&file).expect("the file goes");
     let labels = BTreeMap::from([("llama".to_owned(), "round_robin".to_owned())]);
     let stock = config.stage_table(None);
-    let rebuilt = config.hosted_policy_with_caps(&labels, 7, &stock, caps.as_ref());
+    let rebuilt = config.hosted_policy_with_caps(&labels, None, 7, &stock, caps.as_ref());
     let (document, _) = rebuilt.expect("the labelled spec");
     assert_eq!(document.tenants["auth:acme"].max_priority, Some(-100));
-    let rebuilt = config.hosted_policy_with_caps(&labels, 8, &stock, None);
+    let rebuilt = config.hosted_policy_with_caps(&labels, None, 8, &stock, None);
     let (document, _) = rebuilt.expect("the labelled spec");
     assert!(document.tenants.is_empty());
 }
