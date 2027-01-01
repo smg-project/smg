@@ -474,9 +474,10 @@ answer reports `prefill_stats` on its first output by the same rule:
 saturating difference, and omits `prefill_stats` when it has no output tokens
 and finishes with `abort` or `error`. A realistic ZMQ rank (including a prefill
 rank under `--prefill-engine true`) keys its prefix cache by the request's
-`cache_salt` as opaque bytes and stamps it on stored KV events; no salt and an
-empty salt share the unsalted cache, and `POST /admin/truth/{worker}` queries
-the unsalted cache.
+`cache_salt` as opaque bytes, by its adapter's name (`lora_request`) and by its
+typed media (`mm_features`), and stamps the salt on stored KV events; no salt
+and an empty salt share the unsalted cache, and `POST /admin/truth/{worker}`
+queries the unsalted cache with no adapter and no media.
 `--zmq-step-ms <ms>` has the ranks send an engine's steps: one message per
 period carrying the next token of every running request (a request that
 produced faster than the period waits its turn, one output per step), instead
@@ -941,10 +942,11 @@ cancellation.
   tagged maps in vLLM's field order with its `omit_defaults`: `BlockStored`
   (`type`, `block_hashes`, `parent_block_hash`, `token_ids`, `block_size`,
   `lora_id`, `medium: "GPU"`, `lora_name`, `extra_keys` when any block carries
-  extra keys (on a salted request, sequence block 0 alone carries `[salt]` as
-  its extra key and later blocks in that store carry `nil`; stores without
-  sequence block 0 omit `extra_keys`, so the relay takes a child store's salt
-  from its parent and forwards a parentless store without block 0 unsalted),
+  extra keys (for each block, in vLLM's order: the adapter's name,
+  `[identifier, offset]` for each media item the block overlaps, and the salt
+  on sequence block 0 alone; a block with none carries `nil` and a store with
+  none omits the field, so the relay takes a child store's salt from its parent
+  and forwards a parentless store without block 0 unsalted),
   `group_idx`,
   `kv_cache_spec_kind` and, for a window group, `kv_cache_spec_sliding_window`;
   one store per cache group of `--kv-cache-groups` (split when a sparse group
@@ -956,8 +958,8 @@ cancellation.
   name only the retained blocks the group does not yet hold, as the engine's
   `cache_full_blocks` writes a masked group, while a Mamba group's on-free
   decode store is emitted as a dense single-block `BlockStored` carrying that
-  block's `token_ids` and the preceding block as `parent_block_hash`, or nil at
-  block 0 with `extra_keys` salt when salted), `BlockRemoved` (`type`,
+  block's `token_ids`, its own `extra_keys` and adapter fields, and the
+  preceding block as `parent_block_hash`, or nil at block 0), `BlockRemoved` (`type`,
   `block_hashes`, `medium`, `group_idx`), `AllBlocksCleared` (`type`). Block
   hashes are unsigned 64-bit integers (vLLM's int form of the same bits the
   gRPC stream carries signed).
