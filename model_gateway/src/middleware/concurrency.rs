@@ -45,6 +45,7 @@ struct BoundInputs {
     window_sum: Option<u64>,
     gateways: NonZeroU32,
     spec_holds: bool,
+    labeled_pools: bool,
     applied: usize,
 }
 
@@ -66,6 +67,7 @@ impl AutoAdmissionBound {
                 window_sum: None,
                 gateways: NonZeroU32::MIN,
                 spec_holds: false,
+                labeled_pools: false,
                 applied: fallback,
             }),
             capacity: OnceLock::new(),
@@ -107,16 +109,19 @@ impl AutoAdmissionBound {
         self.update(|s| s.gateways = gateways);
     }
 
-    pub(crate) fn set_spec_holds(&self, spec_holds: bool) {
-        self.update(|s| s.spec_holds = spec_holds);
+    pub(crate) fn set_spec(&self, spec_holds: bool, labeled_pools: bool) {
+        self.update(|s| {
+            s.spec_holds = spec_holds;
+            s.labeled_pools = labeled_pools;
+        });
     }
 
     fn update(&self, mutate: impl FnOnce(&mut BoundInputs)) {
-        let (old, next, sum, gateways) = {
+        let (old, next, sum, gateways, spec_holds, labeled_pools) = {
             let mut s = self.state.lock();
             mutate(&mut s);
             let next = match s.window_sum {
-                Some(sum) if !s.spec_holds && sum > 0 => usize::try_from(
+                Some(sum) if !s.spec_holds && !s.labeled_pools && sum > 0 => usize::try_from(
                     ((u128::from(sum) * 9) / (10 * u128::from(s.gateways.get()))).max(1),
                 )
                 .unwrap_or(usize::MAX),
@@ -134,9 +139,16 @@ impl AutoAdmissionBound {
                 h.set_capacity(next.saturating_sub(1));
             }
             Metrics::set_admission_inflight_limit(next);
-            (old, next, s.window_sum, s.gateways.get())
+            (
+                old,
+                next,
+                s.window_sum,
+                s.gateways.get(),
+                s.spec_holds,
+                s.labeled_pools,
+            )
         };
-        info!(old, new = next, reported_window_sum = ?sum, gateways, "Admission bound updated");
+        info!(old, new = next, reported_window_sum = ?sum, gateways, spec_holds, labeled_pools, "Admission bound updated");
     }
 }
 

@@ -630,6 +630,217 @@ async fn auto_bound_estimates_unreported_peer_and_falls_back_when_none_reports()
     wait_for_tokens(&bucket, 90.0).await;
 }
 
+/// Two bindings of one model: a request with `x-lane: long` takes the first, any other the second.
+fn lanes_spec(long: &str, short: &str) -> String {
+    let labels = |set: &str| match set {
+        "" => String::new(),
+        set => format!("    labels: {set}\n"),
+    };
+    format!(
+        "\
+apiVersion: smg.policy/v1
+view:
+  headers: [x-lane]
+  labels: [lane=long, lane=short]
+profiles:
+  default:
+    pick: round-robin
+bindings:
+  - match: {{ model: \"*\", header: {{ name: x-lane, values: [long] }} }}
+    profile: default
+{}  - match: {{ model: \"*\" }}
+    profile: default
+{}",
+        labels(long),
+        labels(short)
+    )
+}
+
+/// A standalone gateway on `document` beside a `lane=long` and a `lane=short` worker whose windows
+/// sum to 20, of which 90% is 18. The directory holds the watched file, `spec.yaml`.
+async fn started_beside_two_lanes(document: &str) -> (AppContext, tempfile::TempDir) {
+    use smg_grand_central::document::operator::Format;
+
+    use crate::routers::{
+        common::placement::hold::until, grpc::backend_client::BasicWorkerBuilder,
+    };
+
+    let dir = tempfile::tempdir().expect("spec dir");
+    let path = dir.path().join("spec.yaml");
+    std::fs::write(&path, document).expect("write spec");
+    let spec = Format::of(&path).read(document.as_bytes());
+    let mut config = RouterConfig {
+        grand_central: true,
+        policy_spec: Some(spec.expect("parse spec")),
+        policy_spec_path: Some(path.display().to_string()),
+        ..RouterConfig::default()
+    };
+    config.health_check.disable_health_check = true;
+    let ctx = AppContext::from_config(config, 30, None, None)
+        .await
+        .expect("app context");
+    for lane in ["long", "short"] {
+        let worker = BasicWorkerBuilder::new(format!("http://{lane}:8000"))
+            .status(WorkerStatus::Ready)
+            .label("max_running_requests", "10")
+            .label("lane", lane)
+            .build();
+        ctx.worker_registry
+            .register(Arc::new(worker))
+            .expect("register");
+    }
+    let bound = ctx.auto_bound.as_ref().expect("auto bound");
+    until("both lanes' windows", || {
+        bound.state.lock().window_sum == Some(20)
+    })
+    .await;
+    (ctx, dir)
+}
+
+#[test]
+fn labeled_pools_keep_a_full_pool_from_refusing_the_other() {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+
+    metrics::with_local_recorder(&recorder, || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (ctx, _dir) =
+                started_beside_two_lanes(&lanes_spec("[lane=long]", "[lane=short]")).await;
+            let bucket = ctx.rate_limiter.as_ref().expect("rate limiter");
+            let fallback = crate::app_context::effective_max_concurrent_requests(-1).unwrap();
+            // The long lane's waiting requests hold what 90% of both lanes' windows admits.
+            let held: Vec<_> = (0..18)
+                .map(|_| TokenPermit::try_acquire(Arc::clone(bucket), 1.0).expect("a permit"))
+                .collect();
+
+            let response = echo_app(test_app_state(Arc::clone(bucket), None))
+                .oneshot(echo_request(Body::from("short")))
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "a request of the idle short lane is refused behind the full long lane"
+            );
+            drop((response, held));
+            assert_eq!(bucket.available_tokens(), fallback as f64);
+            assert_metric_line(
+                &handle.render(),
+                "smg_admission_inflight_limit",
+                &fallback.to_string(),
+            );
+        });
+    });
+}
+
+#[tokio::test]
+async fn a_reload_that_splits_or_joins_pools_moves_the_bound() {
+    use crate::routers::common::placement::hold::until;
+
+    let (ctx, dir) = started_beside_two_lanes(&lanes_spec("", "")).await;
+    let bucket = ctx.rate_limiter.as_ref().expect("rate limiter");
+    assert_eq!(bucket.available_tokens(), 18.0, "one pool keeps 90%");
+    let fallback = crate::app_context::effective_max_concurrent_requests(-1).unwrap() as f64;
+    let (path, staged) = (dir.path().join("spec.yaml"), dir.path().join("staged"));
+
+    // Hold every 90% slot and park one request, then split into labeled pools: widening wakes it.
+    let held: Vec<_> = (0..18)
+        .map(|_| TokenPermit::try_acquire(Arc::clone(bucket), 1.0).expect("a permit"))
+        .collect();
+    let queue = Arc::new(AdmissionQueue::new(1, Duration::from_secs(30)));
+    let app = echo_app(test_app_state(Arc::clone(bucket), Some(queue)));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test waiter awaited before the test returns"
+    )]
+    let waiter = tokio::spawn(app.oneshot(echo_request(Body::from("short"))));
+    wait_for_bucket_waiters(bucket, 1).await;
+
+    std::fs::write(&staged, lanes_spec("[lane=long]", "[lane=short]")).expect("write split");
+    std::fs::rename(&staged, &path).expect("swap split");
+    let response = tokio::time::timeout(Duration::from_secs(20), waiter)
+        .await
+        .expect("widening to fallback wakes parked waiter")
+        .expect("waiter task")
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    drop((response, held));
+    assert_eq!(bucket.available_tokens(), fallback);
+
+    for (long, short, expected) in [
+        ("", "", 18.0),
+        ("[lane=long]", "", fallback),
+        ("", "", 18.0),
+        ("[lane=short]", "[lane=short]", fallback),
+        ("", "", 18.0),
+    ] {
+        std::fs::write(&staged, lanes_spec(long, short)).expect("write spec");
+        std::fs::rename(&staged, &path).expect("swap spec");
+        let what = format!("a bound of {expected} under `{long}` beside `{short}`");
+        until(&what, || bucket.available_tokens() == expected).await;
+    }
+}
+
+#[tokio::test]
+async fn reloading_from_holding_to_labeled_pools_keeps_fallback() {
+    use crate::routers::common::placement::hold::until;
+
+    const HOLDING_UNLABELED: &str = "\
+apiVersion: smg.policy/v1
+view:
+  headers: [x-lane]
+  labels: [lane=long, lane=short]
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 1
+          metrics: [{ name: candidate.in_flight }]
+    scheduler:
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - size: 4
+          timeout_ms: 1000
+bindings:
+  - match: { model: \"*\" }
+    profile: default
+    admission: gate
+";
+
+    let (ctx, dir) = started_beside_two_lanes(HOLDING_UNLABELED).await;
+    let bucket = ctx.rate_limiter.as_ref().expect("rate limiter");
+    let bound = ctx.auto_bound.as_ref().expect("auto bound");
+    let fallback = crate::app_context::effective_max_concurrent_requests(-1).unwrap() as f64;
+    assert!(bound.state.lock().spec_holds);
+    assert_eq!(bucket.available_tokens(), fallback);
+
+    let held: Vec<_> = (0..19)
+        .map(|_| TokenPermit::try_acquire(Arc::clone(bucket), 1.0).expect("a permit"))
+        .collect();
+    let (path, staged) = (dir.path().join("spec.yaml"), dir.path().join("staged"));
+    std::fs::write(&staged, lanes_spec("[lane=long]", "[lane=short]")).expect("write labeled");
+    std::fs::rename(&staged, &path).expect("swap labeled");
+    until("spec_holds cleared by reload", || {
+        !bound.state.lock().spec_holds
+    })
+    .await;
+
+    let response = echo_app(test_app_state(Arc::clone(bucket), None))
+        .oneshot(echo_request(Body::from("short")))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    drop((response, held));
+    assert_eq!(bucket.available_tokens(), fallback);
+}
+
 #[test]
 fn stated_max_concurrent_requests_stays_fixed_and_zero_disables() {
     let recorder = PrometheusBuilder::new().build_recorder();
@@ -967,10 +1178,10 @@ async fn controller_auto_bound_divides_by_gateways_and_resizes_hold_room() {
     })
     .await
     .expect("bound returns to 9");
-    bound.set_spec_holds(true);
+    bound.set_spec(true, false);
     assert_eq!(bucket.available_tokens(), 50.0);
     assert_room(49);
-    bound.set_spec_holds(false);
+    bound.set_spec(false, false);
     assert_eq!(bucket.available_tokens(), 9.0);
     assert_room(8);
 }
