@@ -26,7 +26,7 @@ use smg_worker::{
     },
     load::{monitor::LoadConsumer, state::LoadReceiver},
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
+use tokio::sync::TryAcquireError;
 use tracing::{debug, info, warn};
 
 use super::{
@@ -43,6 +43,7 @@ use crate::{
     engine_host::{hash_ring::HashRing, kept_rings::KeptRings, labels},
     kv_events::event_monitor::KvEventMonitor,
     mesh::adapters::TreeSyncAdapter,
+    middleware::TokenBucket,
     observability::{cache_trace, metrics::Metrics},
     routers::common::{
         copies::Copies,
@@ -306,7 +307,14 @@ pub struct EngineHost {
     /// on requests in flight (`RouterConfig::hold_room`). `None` where
     /// nothing bounds them here: with that bound off, and with no
     /// controller, where the spec's own check holds its caps under it.
-    hold_room: Option<Arc<Semaphore>>,
+    hold_room: Option<TokenBucket>,
+}
+
+pub(crate) struct HoldPlace(TokenBucket);
+impl Drop for HoldPlace {
+    fn drop(&mut self) {
+        self.0.return_tokens_sync(1.0);
+    }
 }
 
 /// A sticky key with this many of its own requests already in flight on its
@@ -539,7 +547,7 @@ impl EngineHost {
             host.callers = Arc::new(Callers::from_config(config));
         }
         host.under_controller = under_controller;
-        let room = |room| Arc::new(Semaphore::new(room));
+        let room = |room| TokenBucket::new(room, 0);
         host.hold_room = config.hold_room().map(room);
         host.with_pd_pairing_mode(config.pd_pairing_in_force())
     }
@@ -892,9 +900,17 @@ impl EngineHost {
 
     /// `Ok(None)` where nothing bounds the held requests; `Err` where one more would reach the
     /// gateway's bound on requests in flight, and that request does not wait.
-    pub(crate) fn wait_place(&self) -> Result<Option<OwnedSemaphorePermit>, TryAcquireError> {
-        let room = self.hold_room.clone();
-        room.map(Semaphore::try_acquire_owned).transpose()
+    pub(crate) fn wait_place(&self) -> Result<Option<HoldPlace>, TryAcquireError> {
+        let Some(room) = self.hold_room.clone() else {
+            return Ok(None);
+        };
+        room.try_acquire(1.0)
+            .map(|()| Some(HoldPlace(room)))
+            .map_err(|()| TryAcquireError::NoPermits)
+    }
+
+    pub(crate) fn hold_room(&self) -> Option<TokenBucket> {
+        self.hold_room.clone()
     }
 
     /// The caller keeps the answer for as long as it asks through it: the keeper's cell lets go of

@@ -72,8 +72,8 @@ async fn read_pushes(
     mut put: impl FnMut(PolicySpec, AppliedSpec) -> Result<(), StaleGeneration>,
 ) {
     let mut pushes = link.spec_pushes();
-    let mut counts = link.gateways();
-    if state_hosts(engine, reader_generation, *counts.borrow_and_update()) {
+    let mut counts = link.serving_bounds();
+    if state_hosts(engine, reader_generation, counts.borrow_and_update().0) {
         link.read_spec_from(engine.digest_in_force());
     }
     loop {
@@ -81,7 +81,7 @@ async fn read_pushes(
             biased;
             push = pushes.next_in_session() => push,
             Ok(()) = counts.changed() => {
-                let _ = state_hosts(engine, reader_generation, *counts.borrow_and_update());
+                let _ = state_hosts(engine, reader_generation, counts.borrow_and_update().0);
                 continue;
             }
         };
@@ -90,7 +90,7 @@ async fn read_pushes(
         };
         // The link records any count update before the frame's push. Read again
         // to include that update or a newer one, whichever arm ran first.
-        if !state_hosts(engine, reader_generation, *counts.borrow_and_update()) {
+        if !state_hosts(engine, reader_generation, counts.borrow_and_update().0) {
             task::yield_now().await;
             continue;
         }

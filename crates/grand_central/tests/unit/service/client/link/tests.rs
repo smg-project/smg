@@ -142,7 +142,12 @@ impl Peer {
         let first = shared.hello(GATEWAY, floor, offered);
         let reports = Box::pin(shared.session_frames(number, first, reports));
         let requests = Box::pin(shared.decide_requests(number, requests));
-        shared.welcomed(number, WELCOME_TERM.max(floor), gateways, &told.hashing);
+        shared.welcomed(
+            number,
+            WELCOME_TERM.max(floor),
+            (gateways, None),
+            &told.hashing,
+        );
         let readers = shared
             .start(
                 number,
@@ -190,7 +195,12 @@ impl Peer {
         let first = shared.hello(GATEWAY, floor, told.protocol);
         let _reports = shared.session_frames(number, first, reports);
         let _requests = shared.decide_requests(number, requests);
-        shared.welcomed(number, WELCOME_TERM.max(floor), Some(0), &told.hashing);
+        shared.welcomed(
+            number,
+            WELCOME_TERM.max(floor),
+            (Some(0), None),
+            &told.hashing,
+        );
         shared.start(
             number,
             told,

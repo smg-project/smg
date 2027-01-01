@@ -9,20 +9,20 @@ type Ends = (
     mpsc::UnboundedSender<Result<DecideAnswer, Status>>,
 );
 
-async fn next(counts: &mut watch::Receiver<u32>) -> u32 {
+async fn next(counts: &mut watch::Receiver<(u32, Option<u64>)>) -> u32 {
     within(counts.changed()).await.expect("the link stands");
-    *counts.borrow_and_update()
+    counts.borrow_and_update().0
 }
 
 fn kept(link: &Link) -> u32 {
-    *link.gateways().borrow()
+    link.serving_bounds().borrow().0
 }
 
 #[tokio::test]
 async fn the_link_keeps_the_count_of_gateways_that_a_frame_stated_last() {
     let mut peer = Peer::patient(1);
-    let mut counts = peer.link.gateways();
-    assert_eq!(*counts.borrow_and_update(), 0, "no frame stated a count");
+    let mut counts = peer.link.serving_bounds();
+    assert_eq!(counts.borrow_and_update().0, 0, "no frame stated a count");
 
     peer.counting(WELCOME_TERM, 3, None);
     assert_eq!(next(&mut counts).await, 3, "a frame with no member");
@@ -37,8 +37,8 @@ async fn the_link_keeps_the_count_of_gateways_that_a_frame_stated_last() {
     assert_eq!(counts.has_changed().ok(), Some(false), "no reader wakes");
     assert_eq!(kept(&peer.link), 4, "the count before stands");
 
-    let late = peer.link.gateways();
-    assert_eq!((*late.borrow(), late.has_changed().ok()), (4, Some(false)));
+    let late = peer.link.serving_bounds();
+    assert_eq!((late.borrow().0, late.has_changed().ok()), (4, Some(false)));
 
     let link = peer.link.clone();
     closes(&link, || peer.counting(WELCOME_TERM, 9, None)).await;
@@ -58,7 +58,7 @@ async fn the_link_keeps_the_count_of_gateways_that_a_frame_stated_last() {
 #[tokio::test]
 async fn a_frame_that_tells_block_sizes_is_read_by_its_term_and_its_count_alone() {
     let peer = Peer::patient(1);
-    let mut counts = peer.link.gateways();
+    let mut counts = peer.link.serving_bounds();
     let models = vec![ModelHashing {
         model: "model-a".to_owned(),
         block_size: 256,
@@ -75,10 +75,14 @@ async fn a_frame_that_tells_block_sizes_is_read_by_its_term_and_its_count_alone(
 /// Hold both senders to keep the session streams open.
 /// `None` models a controller that never sends counts. `Some(0)` means it has no count yet.
 fn welcomed_under(link: &Link, term: u64, gateways: Option<u32>) -> Ends {
+    welcomed_with_bounds(link, term, (gateways, None))
+}
+
+fn welcomed_with_bounds(link: &Link, term: u64, bounds: (Option<u32>, Option<u64>)) -> Ends {
     let seat = seated(link);
     let (controller, session) = mpsc::unbounded_channel();
     let (decide, decisions) = mpsc::unbounded_channel();
-    link.shared.welcomed(seat.session(), term, gateways, &[]);
+    link.shared.welcomed(seat.session(), term, bounds, &[]);
     link.shared
         .start(
             seat.session(),
@@ -112,12 +116,12 @@ async fn the_link_keeps_the_count_that_a_welcome_states() {
 #[tokio::test]
 async fn a_link_holds_one_host_at_the_welcome_of_a_controller_that_states_no_count() {
     let link = Link::idle();
-    let mut counts = link.gateways();
-    assert_eq!(*counts.borrow_and_update(), 0, "no session yet");
+    let mut counts = link.serving_bounds();
+    assert_eq!(counts.borrow_and_update().0, 0, "no session yet");
 
     let (controller, decide) = welcomed_under(&link, WELCOME_TERM, None);
     assert_eq!(counts.has_changed().ok(), Some(true), "at the welcome");
-    assert_eq!(*counts.borrow_and_update(), 1, "one host alone");
+    assert_eq!(counts.borrow_and_update().0, 1, "one host alone");
 
     let counted = ControllerFrame {
         term: WELCOME_TERM,
@@ -146,7 +150,7 @@ async fn a_welcome_that_starts_no_session_holds_the_floor_of_its_count() {
     let link = Link::idle();
     let seat = seated(&link);
     let shared = &link.shared;
-    shared.welcomed(seat.session(), WELCOME_TERM + 1, Some(4), &[]);
+    shared.welcomed(seat.session(), WELCOME_TERM + 1, (Some(4), None), &[]);
     drop(seat);
     assert_eq!((kept(&link), link.term_floor()), (4, WELCOME_TERM + 1));
 
@@ -155,7 +159,7 @@ async fn a_welcome_that_starts_no_session_holds_the_floor_of_its_count() {
 
     let first = seated(&link);
     let (lost, second) = (first.session(), seated(&link));
-    shared.welcomed(lost, WELCOME_TERM + 2, Some(7), &[]);
+    shared.welcomed(lost, WELCOME_TERM + 2, (Some(7), None), &[]);
     assert_eq!((kept(&link), link.term_floor()), (4, WELCOME_TERM + 1));
     drop((stale, first, second));
 }
@@ -172,24 +176,34 @@ async fn a_welcome_below_the_floor_or_from_a_stale_session_leaves_told_block_siz
     let link = Link::idle();
     let shared = &link.shared;
     let seat = seated(&link);
-    shared.welcomed(seat.session(), WELCOME_TERM + 1, Some(2), &sized(256));
+    shared.welcomed(
+        seat.session(),
+        WELCOME_TERM + 1,
+        (Some(2), None),
+        &sized(256),
+    );
     drop(seat);
     assert_eq!(link.hashing_block_size("model-a"), Some(256));
 
     // Below-floor welcome must leave told sizes intact.
     let stale_term = seated(&link);
-    shared.welcomed(stale_term.session(), WELCOME_TERM, Some(2), &sized(64));
+    shared.welcomed(
+        stale_term.session(),
+        WELCOME_TERM,
+        (Some(2), None),
+        &sized(64),
+    );
     drop(stale_term);
     assert_eq!(link.hashing_block_size("model-a"), Some(256));
 
     // Stale-session welcome must leave told sizes intact.
     let first = seated(&link);
     let (lost, second) = (first.session(), seated(&link));
-    shared.welcomed(lost, WELCOME_TERM + 2, Some(2), &sized(32));
+    shared.welcomed(lost, WELCOME_TERM + 2, (Some(2), None), &sized(32));
     assert_eq!(link.hashing_block_size("model-a"), Some(256));
 
     // Accepted empty welcome clears told sizes even when the session never starts.
-    shared.welcomed(second.session(), WELCOME_TERM + 2, Some(2), &[]);
+    shared.welcomed(second.session(), WELCOME_TERM + 2, (Some(2), None), &[]);
     assert_eq!(link.hashing_block_size("model-a"), None);
     drop((first, second));
 }
@@ -197,8 +211,8 @@ async fn a_welcome_below_the_floor_or_from_a_stale_session_leaves_told_block_siz
 #[tokio::test(start_paused = true)]
 async fn a_link_awaits_the_count_while_its_session_stands() {
     let peer = Peer::patient(1);
-    let mut counts = peer.link.gateways();
-    assert_eq!(*counts.borrow_and_update(), 0, "the welcome stated 0");
+    let mut counts = peer.link.serving_bounds();
+    assert_eq!(counts.borrow_and_update().0, 0, "the welcome stated 0");
 
     tokio::time::sleep(GRACE * 100).await;
     assert_eq!(kept(&peer.link), 0, "the count is awaited");
@@ -210,8 +224,8 @@ async fn a_link_awaits_the_count_while_its_session_stands() {
 #[tokio::test(start_paused = true)]
 async fn a_link_with_no_session_for_a_grace_period_holds_one_host() {
     let mut peer = Peer::patient(1);
-    let mut counts = peer.link.gateways();
-    assert_eq!(*counts.borrow_and_update(), 0, "the welcome stated 0");
+    let mut counts = peer.link.serving_bounds();
+    assert_eq!(counts.borrow_and_update().0, 0, "the welcome stated 0");
 
     peer.end_session().await;
     tokio::time::sleep(GRACE - Duration::from_millis(1)).await;
@@ -228,8 +242,8 @@ async fn a_link_with_no_session_for_a_grace_period_holds_one_host() {
 #[tokio::test(start_paused = true)]
 async fn a_welcome_inside_the_grace_period_keeps_the_link_awaiting() {
     let mut peer = Peer::patient(1);
-    let mut counts = peer.link.gateways();
-    assert_eq!(*counts.borrow_and_update(), 0, "the welcome stated 0");
+    let mut counts = peer.link.serving_bounds();
+    assert_eq!(counts.borrow_and_update().0, 0, "the welcome stated 0");
 
     peer.end_session().await;
     tokio::time::sleep(GRACE / 2).await;
@@ -247,7 +261,7 @@ async fn a_welcome_inside_the_grace_period_keeps_the_link_awaiting() {
 #[tokio::test(start_paused = true)]
 async fn a_link_that_holds_a_count_keeps_it_with_no_session() {
     let mut peer = Peer::patient(1);
-    let mut counts = peer.link.gateways();
+    let mut counts = peer.link.serving_bounds();
     peer.counting(WELCOME_TERM, 4, None);
     assert_eq!(next(&mut counts).await, 4);
 
@@ -260,20 +274,105 @@ async fn a_link_that_holds_a_count_keeps_it_with_no_session() {
 #[tokio::test(start_paused = true)]
 async fn the_count_of_a_welcome_stands_though_its_session_never_starts() {
     let mut peer = Peer::patient(1);
-    let mut counts = peer.link.gateways();
-    assert_eq!(*counts.borrow_and_update(), 0, "the welcome stated 0");
+    let mut counts = peer.link.serving_bounds();
+    assert_eq!(counts.borrow_and_update().0, 0, "the welcome stated 0");
 
     peer.end_session().await;
     tokio::time::sleep(GRACE / 2).await;
     let seat = seated(&peer.link);
     let shared = &peer.link.shared;
-    shared.welcomed(seat.session(), WELCOME_TERM, Some(4), &[]);
+    shared.welcomed(seat.session(), WELCOME_TERM, (Some(4), None), &[]);
     drop(seat);
     assert_eq!(next(&mut counts).await, 4, "kept at the welcome");
 
     tokio::time::sleep(GRACE).await;
     assert_eq!(kept(&peer.link), 4, "the ended session's period passed");
     assert_eq!(counts.has_changed().ok(), Some(false), "no reader wakes");
+}
+
+#[tokio::test]
+async fn serving_bounds_track_welcome_updates_not_leader_and_older_controllers() {
+    use crate::service::proto::NotLeader;
+
+    let link = Link::idle();
+    let mut bounds = link.serving_bounds();
+    assert_eq!(*bounds.borrow_and_update(), (0, None));
+
+    let (controller, decide) = welcomed_with_bounds(&link, WELCOME_TERM + 1, (Some(2), Some(200)));
+    within(bounds.changed())
+        .await
+        .expect("welcome updates bounds");
+    assert_eq!(*bounds.borrow_and_update(), (2, Some(200)));
+
+    // Post-welcome frame updates both count and serving_window atomically.
+    controller
+        .send(Ok(ControllerFrame {
+            term: WELCOME_TERM + 1,
+            gateways: Some(3),
+            serving_window: Some(360),
+            ..ControllerFrame::default()
+        }))
+        .expect("session reads");
+    within(bounds.changed()).await.expect("update arrives");
+    assert_eq!(*bounds.borrow_and_update(), (3, Some(360)));
+
+    // Below-floor frame updates neither gateways nor serving_window and ends the session.
+    closes(&link, || {
+        controller
+            .send(Ok(ControllerFrame {
+                term: WELCOME_TERM,
+                gateways: Some(9),
+                serving_window: Some(999),
+                ..ControllerFrame::default()
+            }))
+            .expect("session reads");
+    })
+    .await;
+    assert_eq!(*bounds.borrow(), (3, Some(360)));
+    drop((controller, decide));
+
+    // NotLeader omits serving_window (or even states Some(0)) and keeps prior serving_window.
+    let (controller, decide) = welcomed_with_bounds(&link, WELCOME_TERM + 2, (Some(0), Some(360)));
+    assert_eq!(*bounds.borrow_and_update(), (3, Some(360)));
+    closes(&link, || {
+        controller
+            .send(Ok(ControllerFrame {
+                term: WELCOME_TERM + 2,
+                gateways: Some(0),
+                serving_window: Some(0),
+                frame: Some(controller_frame::Frame::NotLeader(NotLeader::default())),
+                ..ControllerFrame::default()
+            }))
+            .expect("session reads");
+    })
+    .await;
+    assert_eq!(*bounds.borrow(), (3, Some(360)));
+    drop((controller, decide));
+
+    // Explicit serving_window = Some(0) clears back to None (fallback).
+    let (controller, decide) = welcomed_with_bounds(&link, WELCOME_TERM + 3, (Some(3), Some(360)));
+    controller
+        .send(Ok(ControllerFrame {
+            term: WELCOME_TERM + 3,
+            gateways: Some(3),
+            serving_window: Some(0),
+            ..ControllerFrame::default()
+        }))
+        .expect("session reads");
+    within(bounds.changed()).await.expect("zero clears window");
+    assert_eq!(*bounds.borrow_and_update(), (3, None));
+    drop((controller, decide));
+
+    // Rollback to an older controller (omitting both fields on Welcome) resets to (1, None).
+    let (c1, d1) = welcomed_with_bounds(&link, WELCOME_TERM + 4, (Some(4), Some(400)));
+    within(bounds.changed()).await.expect("new bound");
+    assert_eq!(*bounds.borrow_and_update(), (4, Some(400)));
+    let (c2, d2) = welcomed_with_bounds(&link, WELCOME_TERM + 4, (None, None));
+    within(bounds.changed())
+        .await
+        .expect("older welcome resets");
+    assert_eq!(*bounds.borrow_and_update(), (1, None));
+    drop((c1, d1, c2, d2));
 }
 
 #[tokio::test(start_paused = true)]

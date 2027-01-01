@@ -195,6 +195,7 @@ impl Shared {
             Arc::clone(&store),
         );
         let gateways = gateways.keeping(objects.sent_trees());
+        let gateways = gateways.watching(Arc::clone(objects.registry()));
         let gateways = Arc::new(gateways.reading(objects.kv_tables()));
         // Given ahead of the deciders' start and of any hand: a word the store was given before
         // fails a debug build.

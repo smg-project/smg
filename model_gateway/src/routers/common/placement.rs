@@ -2535,7 +2535,7 @@ struct Held {
     hold: EngineHold,
     block: Option<RefusalBlock>,
     new_block: OnceLock<Option<RefusalBlock>>,
-    place: Option<tokio::sync::OwnedSemaphorePermit>,
+    place: Option<crate::policies::HoldPlace>,
     /// `0` = unmarked, `WAIT_UNAVAILABLE` = waited across unavailability, otherwise the non-zero
     /// `Link::session` that queued this request while candidates stood.
     wait: AtomicU64,

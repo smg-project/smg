@@ -85,7 +85,7 @@ async fn normal_drop_isolates_panicking_spec_and_gateways_wakers() {
     let link = Link::idle();
     let weak: Weak<Shared> = Arc::downgrade(&link.shared);
     let mut pushes = link.spec_pushes();
-    let mut counts = link.gateways();
+    let mut counts = link.serving_bounds();
     let (p_spec, w_spec) = panic_waker("spec drop panic");
     let (p_gateways, w_gateways) = panic_waker("gateways drop panic");
     let mut next_spec = pin!(pushes.next());
@@ -112,7 +112,7 @@ async fn normal_drop_isolates_panicking_spec_and_gateways_wakers() {
     let link = Link::idle();
     let weak = Arc::downgrade(&link.shared);
     let mut pushes = link.spec_pushes();
-    let mut counts = link.gateways();
+    let mut counts = link.serving_bounds();
     let (p_gateways, w_gateways) = panic_waker("gateways only panic");
     let mut next_spec = pin!(pushes.next());
     let mut next_gateways = pin!(counts.changed());
@@ -135,7 +135,7 @@ async fn unwind_drop_contains_panicking_spec_and_gateways_wakers() {
     let link = Link::idle();
     let weak = Arc::downgrade(&link.shared);
     let mut pushes = link.spec_pushes();
-    let mut counts = link.gateways();
+    let mut counts = link.serving_bounds();
     let (p_spec, w_spec) = panic_waker("spec unwind panic");
     let (p_gateways, w_gateways) = panic_waker("gateways unwind panic");
     let mut next_spec = pin!(pushes.next());
@@ -181,7 +181,7 @@ async fn drop_with_open_session_isolates_open_spec_and_gateways_wakers() {
         let rx = register_pending_ask(&link, 1);
         let mut stopped = link.session_end();
         let mut pushes = link.spec_pushes();
-        let mut counts = link.gateways();
+        let mut counts = link.serving_bounds();
 
         let (p_ask, w_ask) = panic_waker("open ask panic");
         let (p_closed, w_closed) = panic_waker("open closed panic");
@@ -255,7 +255,7 @@ async fn reader_eof_unwind_contains_final_shared_drop_with_panicking_watch_waker
     let rx = register_pending_ask(&link, 1);
     let mut stopped = link.session_end();
     let mut pushes = link.spec_pushes();
-    let mut counts = link.gateways();
+    let mut counts = link.serving_bounds();
 
     let (p_closed, w_closed) = panic_waker("reader eof closed panic");
     let (p_spec, w_spec) = panic_waker("reader eof spec panic");
@@ -333,7 +333,7 @@ async fn reader_frame_panic_contains_final_shared_drop_with_panicking_watch_wake
     let rx = register_pending_ask(&link, 1);
     let mut stopped = link.session_end();
     let mut pushes = link.spec_pushes();
-    let mut counts = link.gateways();
+    let mut counts = link.serving_bounds();
 
     let (p_closed, w_closed) = panic_waker("decide frame closed panic");
     let (p_spec, w_spec) = panic_waker("decide frame spec panic");
@@ -423,7 +423,7 @@ async fn reader_clean_eof_final_shared_drop_isolates_panicking_spec_and_gateways
     let weak = Arc::downgrade(&link.shared);
     let rx = register_pending_ask(&link, 1);
     let mut pushes = link.spec_pushes();
-    let mut counts = link.gateways();
+    let mut counts = link.serving_bounds();
 
     let (p_spec, w_spec) = panic_waker("clean eof spec panic");
     let (p_gateways, w_gateways) = panic_waker("clean eof gateways panic");

@@ -71,8 +71,8 @@ pub(super) struct Shared {
     current_session: Arc<AtomicU64>,
     dialing: AsyncMutex<()>,
     spec: watch::Sender<Option<(u64, Arc<SpecPush>)>>,
-    // Mirrors `State::gateways` outside the state lock (`Self::publish_gateways`).
-    gateways: watch::Sender<u32>,
+    // Mirrors `(State::gateways, State::serving_window)` outside the state lock (`Self::publish_gateways`).
+    gateways: watch::Sender<(u32, Option<u64>)>,
     hashing: Arc<ToldBlockSizes>,
     // Whether the host turned the saying of its breaker vetoes on
     // (`Link::say_breaker_vetoes`). It is never turned off.
@@ -216,6 +216,7 @@ impl Shared {
                 current_session: Arc::clone(&current_session),
                 welcome: Arc::default(),
                 gateways: 0,
+                serving_window: None,
                 spec: None,
                 stopped,
                 line: VecDeque::new(),
@@ -244,7 +245,7 @@ impl Shared {
             current_session,
             dialing: AsyncMutex::new(()),
             spec: watch::Sender::new(None),
-            gateways: watch::Sender::new(0),
+            gateways: watch::Sender::new((0, None)),
             hashing: Arc::default(),
             says_breaker: AtomicBool::new(false),
             keys: Mutex::default(),
@@ -276,7 +277,7 @@ impl Shared {
         self.spec.subscribe()
     }
 
-    pub(super) fn gateways(&self) -> watch::Receiver<u32> {
+    pub(super) fn gateways(&self) -> watch::Receiver<(u32, Option<u64>)> {
         self.gateways.subscribe()
     }
 
@@ -289,13 +290,14 @@ impl Shared {
         Arc::clone(&self.hashing)
     }
 
-    /// Mirrors `State::gateways` to watchers once `Shared::state` is released. `State` is read
-    /// under the watch's write lock, so the last publisher stores the latest count. Lock order:
+    /// Mirrors `(State::gateways, State::serving_window)` once `Shared::state` is released; read
+    /// under the watch's write lock so the last publisher stores the latest bounds. Lock order:
     /// watch, then `Shared::state`; never borrow `gateways` or `spec` while holding
     /// `Shared::state`.
     fn publish_gateways(&self) {
         self.gateways.send_if_modified(|last| {
-            let current = self.state.lock().gateways;
+            let state = self.state.lock();
+            let current = (state.gateways, state.serving_window);
             mem::replace(last, current) != current
         });
     }
@@ -493,7 +495,7 @@ impl Shared {
         &self,
         session: u64,
         term: u64,
-        gateways: Option<u32>,
+        (gateways, serving_window): (Option<u32>, Option<u64>),
         hashing: &[ModelHashing],
     ) {
         let told = hashing_of(hashing);
@@ -506,6 +508,7 @@ impl Shared {
         state.floor = term;
         let moved = state.count(gateways.or(Some(1)));
         let alone = moved && gateways.is_none();
+        let moved = moved | state.set_window(serving_window);
         let old_hashing = self.hashing.set(told);
         drop(state);
         // The replaced block sizes are freed outside the lock.
@@ -1189,7 +1192,9 @@ impl Shared {
         }
         // A controller tells a moved count in any frame; a build that knows no count states none,
         // and a replica that does not lead states 0.
-        let moved = state.count(frame.gateways);
+        let not_leader = matches!(frame.frame, Some(controller_frame::Frame::NotLeader(_)));
+        let w = frame.serving_window.filter(|_| !not_leader);
+        let moved = state.count(frame.gateways) | w.is_some_and(|w| state.set_window(Some(w)));
         let mut closed = None;
         let effect = match frame.frame {
             Some(controller_frame::Frame::NotLeader(not_leader)) => {
@@ -1451,7 +1456,7 @@ impl Drop for Shared {
         let seated = state.seated.take();
         state.sync_current();
         let spec = mem::replace(&mut self.spec, watch::Sender::new(None));
-        let gateways = mem::replace(&mut self.gateways, watch::Sender::new(0));
+        let gateways = mem::replace(&mut self.gateways, watch::Sender::new((0, None)));
         let mut first = None;
         if let Some(open) = open {
             catching(&mut first, move || open.drop_contained());

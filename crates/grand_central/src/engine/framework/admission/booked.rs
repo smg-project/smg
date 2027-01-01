@@ -1025,7 +1025,7 @@ impl Admitted {
         self.keeps
     }
 
-    #[cfg(feature = "follower")]
+    #[cfg(any(feature = "follower", feature = "controller"))]
     pub(crate) fn enforces(&self) -> bool {
         self.admissions.iter().any(|of| of.hold.enforce)
     }

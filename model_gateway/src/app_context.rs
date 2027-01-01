@@ -990,9 +990,7 @@ impl AppContextBuilder {
     }
 
     fn maybe_rate_limiter(mut self, config: &RouterConfig) -> Self {
-        let auto = config.max_concurrent_requests < 0
-            && !config.priority_scheduler_enabled
-            && config.grand_central_address.is_none();
+        let auto = config.max_concurrent_requests < 0 && !config.priority_scheduler_enabled;
         let capacity = match effective_max_concurrent_requests(config.max_concurrent_requests) {
             None => {
                 info!(
@@ -1040,6 +1038,9 @@ impl AppContextBuilder {
     }
 
     fn with_auto_bound(self) -> Self {
+        if self.worker_follower.is_some() {
+            return self;
+        }
         if let (Some(bound), Some(reg)) = (&self.auto_bound, &self.worker_registry) {
             bound.watch_workers(Arc::clone(reg));
         }
@@ -1364,9 +1365,18 @@ impl AppContextBuilder {
             let denied = config.denied_view_headers().map(str::to_owned);
             keeper.link().say_breaker_vetoes();
             policies.set_controller(keeper.under_controller(objects));
+            let bound = self.auto_bound.as_ref().map(|b| {
+                b.watch_controller(keeper.link().serving_bounds(), policies.hold_room());
+                Arc::downgrade(b)
+            });
             let (policies, workers) = (Arc::clone(policies), Arc::clone(registry));
             keeper.read_pushes(engine, stages, denied.into(), move |document, spec| {
-                policies.put_pushed(engine, &workers, document, spec)
+                let holds = spec_holds_requests(&document);
+                policies.put_pushed(engine, &workers, document, spec)?;
+                if let Some(b) = bound.as_ref().and_then(std::sync::Weak::upgrade) {
+                    b.set_spec_holds(holds);
+                }
+                Ok(())
             });
             let follower = ListFollower {
                 keeper: parking_lot::Mutex::new(Some(keeper)),

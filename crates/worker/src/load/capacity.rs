@@ -289,6 +289,11 @@ pub(super) fn reported_window_sum(workers: &[Arc<dyn Worker>]) -> Option<u64> {
     (reported > 0).then(|| sum.saturating_add((sum / reported).max(1).saturating_mul(unreported)))
 }
 
+/// Healthy single-model Regular/Decode running-window sum, or `None` when auto-bounding is off.
+pub fn serving_window_sum<G: Generation>(registry: &WorkerRegistry<G>) -> Option<u64> {
+    reported_window_sum(&live_workers(registry))
+}
+
 /// Collected into a Vec so the registry's internal locks are not held while iterating.
 fn live_workers<G: Generation>(registry: &WorkerRegistry<G>) -> Vec<Arc<dyn Worker>> {
     registry

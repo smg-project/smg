@@ -530,7 +530,7 @@ async fn the_reader_states_the_controllers_count_of_gateways_to_the_engine() {
 
     peer.counting(TERM, 3, None);
     let read = async {
-        while *link.gateways().borrow() != 3 {
+        while link.serving_bounds().borrow().0 != 3 {
             tokio::task::yield_now().await;
         }
     };
@@ -603,7 +603,11 @@ async fn a_gateway_under_a_controller_that_states_no_count_is_one_host_from_its_
     let mut peer = Peer::older(1);
     peer.read_hello().await;
     let link = peer.link.clone();
-    assert_eq!(*link.gateways().borrow(), 1, "one host, at the welcome");
+    assert_eq!(
+        link.serving_bounds().borrow().0,
+        1,
+        "one host, at the welcome"
+    );
     let mut reading = pin!(apply_pushes(&link, &engine, &catalog, &[], |_, spec| {
         engine.apply(spec)
     }));
@@ -639,10 +643,10 @@ async fn a_gateway_awaits_the_count_of_a_controller_that_holds_none_yet() {
     assert_eq!(answered(&mut peer, &mut reading).await, taken(6));
     assert!(engine.awaits_hosts(), "no frame stated a count");
 
-    let mut counts = link.gateways();
+    let mut counts = link.serving_bounds();
     tokio::time::sleep(Peer::grace() * 100).await;
     polled(&mut reading).await;
-    assert_eq!(*counts.borrow_and_update(), 0, "the count is awaited");
+    assert_eq!(counts.borrow_and_update().0, 0, "the count is awaited");
     engine.upkeep(Instant::now());
     assert!(engine.awaits_hosts(), "and so it is by the engine");
 
@@ -670,15 +674,15 @@ async fn a_gateway_whose_controller_left_ahead_of_a_count_is_one_host_a_grace_pe
     assert_eq!(answered(&mut peer, &mut reading).await, taken(6));
     assert!(engine.awaits_hosts(), "no frame stated a count");
 
-    let mut counts = link.gateways();
+    let mut counts = link.serving_bounds();
     peer.end_session().await;
     tokio::time::sleep(Peer::grace() - Duration::from_millis(1)).await;
-    assert_eq!(*counts.borrow_and_update(), 0, "inside the grace period");
+    assert_eq!(counts.borrow_and_update().0, 0, "inside the grace period");
     let ended = timeout(WAIT, counts.changed()).await;
     ended
         .expect("the period's end in time")
         .expect("the link stands");
-    assert_eq!(*counts.borrow(), 1, "one host alone");
+    assert_eq!(counts.borrow().0, 1, "one host alone");
     polled(&mut reading).await;
     assert_eq!(hosts(&engine), 1, "the reader states it at its next poll");
     engine.upkeep(Instant::now());
@@ -710,15 +714,15 @@ fn a_delayed_push_reader_leaves_the_replacement_links_hashing_and_count() {
             .await
             .expect("the push arrives in time")
             .expect("the link holds the push");
-        let mut new_counts = new_peer.link.gateways();
+        let mut new_counts = new_peer.link.serving_bounds();
         timeout(WAIT, async {
-            while *new_counts.borrow_and_update() != 4 {
+            while new_counts.borrow_and_update().0 != 4 {
                 new_counts.changed().await.expect("the new link stands");
             }
         })
         .await
         .expect("the new link reads its gateway count");
-        assert_eq!(*old_peer.link.gateways().borrow(), 1);
+        assert_eq!(old_peer.link.serving_bounds().borrow().0, 1);
 
         let engine: &'static InProcess =
             Box::leak(Box::new(InProcess::new(validated(LEAST_LOAD, 1))));
@@ -860,9 +864,9 @@ impl Drop for HostsCheckObserver {
 }
 
 async fn wait_count(link: &Link, wanted: u32) {
-    let mut counts = link.gateways();
+    let mut counts = link.serving_bounds();
     timeout(WAIT, async {
-        while *counts.borrow_and_update() != wanted {
+        while counts.borrow_and_update().0 != wanted {
             counts.changed().await.expect("the link stands");
         }
     })

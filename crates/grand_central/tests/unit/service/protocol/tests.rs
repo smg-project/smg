@@ -334,6 +334,32 @@ fn a_frame_states_a_count_of_gateways_and_an_older_peer_reads_past_it() {
 }
 
 #[test]
+fn a_frame_states_a_serving_window_and_an_older_peer_reads_past_it() {
+    let plain = proto::ControllerFrame {
+        seq: 9,
+        term: 4,
+        ..Default::default()
+    };
+    let before = OlderFrame { seq: 9, term: 4 };
+    assert_eq!(plain.serving_window, None);
+
+    for stated in [100_u8, 0] {
+        let with_window = proto::ControllerFrame {
+            serving_window: Some(u64::from(stated)),
+            ..plain.clone()
+        };
+        let bytes = crossed(&with_window);
+        assert_eq!(bytes, [1 << 3, 9, 2 << 3, 4, 10 << 3, stated]);
+        assert_eq!(OlderFrame::decode(bytes.as_slice()), Ok(before.clone()));
+        let read = proto::ControllerFrame::decode(bytes.as_slice()).expect("read");
+        assert_eq!(
+            (read.serving_window, read.frame),
+            (Some(u64::from(stated)), None)
+        );
+    }
+}
+
+#[test]
 fn a_row_states_a_wire_number_and_an_http_version_and_an_older_peer_reads_past_both() {
     let plain = proto::WorkerRow {
         id: 11,

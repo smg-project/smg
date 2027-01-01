@@ -28,6 +28,7 @@ pub(super) fn sizes_told(seq: u64, models: &[(&str, u32)]) -> proto::ControllerF
         seq,
         term: 1,
         gateways: Some(0),
+        serving_window: Some(0),
         frame: Some(push),
     }
 }
@@ -209,7 +210,7 @@ async fn a_complete_list_near_the_frame_limit_is_not_cut() {
     };
     assert_eq!(pushed.models.len(), total);
     assert!(pushed.models.iter().all(|model| model.block_size == 256));
-    assert_eq!(push.encoded_len(), 4_194_261);
+    assert_eq!(push.encoded_len(), 4_194_263);
     assert!(push.encoded_len() <= LIMIT);
     assert_eq!(logs.text().matches("left_out=").count(), 0);
     bed.shared.gateways.sweep(Instant::now());
@@ -242,8 +243,9 @@ fn a_frame_whose_envelope_grew_drops_the_models_that_no_longer_fit() {
 
     use super::super::{max_member, trim_hashing};
 
-    assert_eq!(max_member(128, 1, 0), max_member(1, 1, 0) - 1);
-    assert_eq!(max_member(1, 1, 128), max_member(1, 1, 127) - 1);
+    assert_eq!(max_member(128, 1, 0, 0), max_member(1, 1, 0, 0) - 1);
+    assert_eq!(max_member(1, 1, 128, 0), max_member(1, 1, 127, 0) - 1);
+    assert_eq!(max_member(1, 1, 0, 128), max_member(1, 1, 0, 127) - 1);
     let mut models = listed(&[("a", 16), ("b", 16), ("c", 16)]);
     let one = message::encoded_len(1, &models[0]);
     trim_hashing(&mut models, 3 * one, 3 * one - 1);
@@ -261,17 +263,18 @@ fn a_snapshot_keeps_models_that_fit_when_gateway_count_drops_from_128_to_127() {
     for model in 0..16_776 {
         block_size_of_record(&tables, &format!("m-{model:06}-{pad}"), Some(256));
     }
-    let last = format!("z-{}", "a".repeat(280));
+    let last = format!("z-{}", "a".repeat(278));
     block_size_of_record(&tables, &last, Some(256));
 
     let snap = hashing_snapshot(&tables, 1);
     let mut at_127 = snap.models.to_vec();
-    trim_hashing(&mut at_127, snap.bytes, max_member(2, 1, 127));
+    trim_hashing(&mut at_127, snap.bytes, max_member(2, 1, 127, 0));
     assert_eq!(at_127.len(), 16_777);
     let frame = proto::ControllerFrame {
         seq: 2,
         term: 1,
         gateways: Some(127),
+        serving_window: Some(0),
         frame: Some(controller_frame::Frame::Hashing(proto::HashingPush {
             models: at_127,
         })),
@@ -279,6 +282,6 @@ fn a_snapshot_keeps_models_that_fit_when_gateway_count_drops_from_128_to_127() {
     assert_eq!(frame.encoded_len(), 4 * 1024 * 1024);
 
     let mut at_128 = snap.models.to_vec();
-    trim_hashing(&mut at_128, snap.bytes, max_member(2, 1, 128));
+    trim_hashing(&mut at_128, snap.bytes, max_member(2, 1, 128, 0));
     assert_eq!(at_128.len(), 16_776);
 }

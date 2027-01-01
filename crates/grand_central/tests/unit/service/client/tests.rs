@@ -897,7 +897,7 @@ async fn a_link_keeps_the_count_of_a_welcome_whose_decide_stream_is_refused() {
         "{dialed:?}"
     );
     assert!(!link.stands(), "no session started");
-    assert_eq!(*link.gateways().borrow(), 4, "the welcome's count");
+    assert_eq!(link.serving_bounds().borrow().0, 4, "the welcome's count");
     assert_eq!(link.term_floor(), 4, "under the welcome's term");
 }
 

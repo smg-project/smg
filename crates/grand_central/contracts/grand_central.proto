@@ -600,6 +600,10 @@ message ControllerFrame {
   // of a build that knows no `auto` refuses a document that writes it
   // (SpecAck).
   optional uint32 gateways = 8;
+  // Healthy single-model Regular/Decode running-window sum, or 0 when auto-bounding
+  // does not apply (empty, multi-model, unreported, or holding spec). Written on
+  // leader frames (including Welcome and 0); absent on NotLeader and older builds.
+  optional uint64 serving_window = 10;
 }
 
 // The turn of requests a gateway holds. Each ticket is the one an answer

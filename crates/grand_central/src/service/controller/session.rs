@@ -143,6 +143,7 @@ struct Answers {
     seq: u64,
     gateways: Arc<Gateways>,
     told: u32,
+    told_window: u64,
 }
 
 impl Answers {
@@ -152,6 +153,7 @@ impl Answers {
             seq: 0,
             gateways: Arc::clone(gateways),
             told: 0,
+            told_window: 0,
         }
     }
 
@@ -161,15 +163,15 @@ impl Answers {
     }
 
     /// The first frame fits without yielding while the seat is locked.
-    fn welcome(&mut self, term: u64, gateways: u32, welcome: proto::Welcome) {
+    fn welcome(&mut self, term: u64, gateways: u32, window: u64, welcome: proto::Welcome) {
         let frame = controller_frame::Frame::Welcome(welcome);
-        let answer = self.numbered(term, gateways, Some(frame));
+        let answer = self.numbered(term, gateways, Some(window), Some(frame));
         let _ = self.sender.try_send(Ok(answer));
     }
 
     fn moved(&self) -> Option<u32> {
-        let gateways = self.gateways.stated();
-        (gateways != self.told).then_some(gateways)
+        let (gateways, window) = (self.gateways.stated(), self.gateways.current_window());
+        (gateways != self.told || window != self.told_window).then_some(gateways)
     }
 
     async fn alone(&mut self, term: u64, gateways: u32) {
@@ -177,7 +179,9 @@ impl Answers {
     }
 
     async fn envelope(&mut self, term: u64, gateways: u32, frame: Option<controller_frame::Frame>) {
-        let answer = self.numbered(term, gateways, frame);
+        let win = (!matches!(frame, Some(controller_frame::Frame::NotLeader(_))))
+            .then(|| self.gateways.current_window());
+        let answer = self.numbered(term, gateways, win, frame);
         let _ = self.sender.send(Ok(answer)).await;
     }
 
@@ -185,14 +189,17 @@ impl Answers {
         &mut self,
         term: u64,
         gateways: u32,
+        serving_window: Option<u64>,
         frame: Option<controller_frame::Frame>,
     ) -> proto::ControllerFrame {
         self.seq += 1;
         self.told = gateways;
+        self.told_window = serving_window.unwrap_or(self.told_window);
         proto::ControllerFrame {
             seq: self.seq,
             term,
             gateways: Some(gateways),
+            serving_window,
             frame,
         }
     }
@@ -230,7 +237,7 @@ async fn push(shared: &Shared, term: u64, pushed: u64, answers: &mut Answers) ->
 
 type Hashing = Vec<proto::ModelHashing>;
 
-/// Shared `HashingPush` built once per sweep against the minimum envelope (`seq = 1`, `gw = 0`)
+/// Shared `HashingPush` built once per sweep against the minimum envelope (`seq = 1`, `gw = 0`, `window = 0`)
 /// so each session can only trim, never grow, the list.
 #[derive(Clone, Default)]
 pub(crate) struct HashingSnapshot {
@@ -245,10 +252,10 @@ pub(crate) fn newer(epoch: u32, told: u32) -> bool {
     epoch.wrapping_sub(told).cast_signed() > 0
 }
 
-fn max_member(seq: u64, term: u64, gw: u32) -> usize {
+fn max_member(seq: u64, term: u64, gw: u32, window: u64) -> usize {
     let v = encoding::encoded_len_varint;
-    // Tags 1, 2, 8 and 3/9 take 1 byte each; a 4 MiB member length varint takes 4 bytes.
-    4 * 1024 * 1024 - 8 - v(seq) - v(term) - v(u64::from(gw))
+    // Tags 1, 2, 8, 10 and 3/9 take 1 byte each; a 4 MiB member length varint takes 4 bytes.
+    4 * 1024 * 1024 - 9 - v(seq) - v(term) - v(u64::from(gw)) - v(window)
 }
 
 fn warn_cut(gateway: &str, told: usize, total: usize) {
@@ -293,7 +300,7 @@ fn trim_hashing(models: &mut Hashing, mut used: usize, cap: usize) {
 pub(crate) fn hashing_snapshot(tables: &KvTables, term: u64) -> HashingSnapshot {
     let (epoch, sizes) = tables.block_sizes();
     let total = sizes.len();
-    let (models, bytes) = hashing_of(sizes, 0, max_member(1, term, 0));
+    let (models, bytes) = hashing_of(sizes, 0, max_member(1, term, 0, 0));
     if let Some(left_out) = total.checked_sub(models.len()).filter(|&n| n > 0) {
         warn!(
             told = models.len(),
@@ -586,13 +593,16 @@ async fn session(
     if let Some(tables) = shared.objects.kv_tables() {
         let (moves, sizes) = tables.block_sizes();
         (sizes_told, total) = (moves, sizes.len());
-        (welcome.hashing, bytes) = hashing_of(sizes, bytes, max_member(1, term, 0));
+        (welcome.hashing, bytes) = hashing_of(sizes, bytes, max_member(1, term, 0, 0));
     }
+    answers.gateways.refresh_window_for_term(term);
     let mut kept = 0;
     if let Err(why) = seat.send_welcome(term, |gateways| {
-        trim_hashing(&mut welcome.hashing, bytes, max_member(1, term, gateways));
+        let win = answers.gateways.current_window();
+        let cap = max_member(1, term, gateways, win);
+        trim_hashing(&mut welcome.hashing, bytes, cap);
         kept = welcome.hashing.len();
-        answers.welcome(term, gateways, welcome);
+        answers.welcome(term, gateways, win, welcome);
     }) {
         hand.back();
         return Some(refused_hello(shared, answers, why).await);
@@ -708,13 +718,15 @@ async fn session(
                         break Some(status);
                     }
                     sizes_told = snap.epoch;
-                    let (gw, mut models) = (answers.gateways.stated(), snap.models.to_vec());
-                    trim_hashing(&mut models, snap.bytes, max_member(answers.seq + 1, term, gw));
+                    let (gw, win) = (answers.gateways.stated(), answers.gateways.current_window());
+                    let mut models = snap.models.to_vec();
+                    trim_hashing(&mut models, snap.bytes, max_member(answers.seq + 1, term, gw, win));
                     if models.len() < snap.models.len() {
                         warn_cut(&principal.subject, models.len(), snap.total);
                     }
                     let push = controller_frame::Frame::Hashing(proto::HashingPush { models });
-                    answers.envelope(term, gw, Some(push)).await;
+                    let answer = answers.numbered(term, gw, Some(win), Some(push));
+                    let _ = answers.sender.send(Ok(answer)).await;
                 }
             }
             () = told(attached.map(|(_, wake)| &**wake)), if attached.is_some() => {

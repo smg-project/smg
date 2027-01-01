@@ -465,10 +465,10 @@ class Router:
             which cancels the request on the worker). 0 arms no deadline (the
             default): the bound is opt-in. Default: 0
         max_concurrent_requests: Standing concurrent requests; -1 bounds
-            single-model standalone fleets to 90% of healthy servers'
+            single-model fleets to 90% of healthy servers'
             max_running_requests per gateway (unstated peers take the reporting
             mean; fallback 1024/core, min 4096, when none reports, multi-model,
-            holding spec, or controller); 0 = off. Default: -1
+            or holding spec); 0 = off. Default: -1
         queue_size: Queue size for pending requests when max concurrent limit reached
             (0 = no queue, return 429 immediately). Default: 100
         queue_timeout_secs: Maximum time (in seconds) a request can wait in queue
