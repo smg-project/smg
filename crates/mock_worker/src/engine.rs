@@ -716,7 +716,8 @@ impl Drop for PassLease {
 }
 
 /// Rank-wide receiver of per-pass batches; dropping it marks every pass-batched request on
-/// this engine closed at once.
+/// this engine closed at once. It ends when the engine's actor does, which drops batches still
+/// waiting out `request_overhead_ms`, so hold an `Engine` handle until the last batch is read.
 pub(crate) struct PassReceiver {
     rx: mpsc::UnboundedReceiver<PassBatch>,
     closed: Arc<AtomicBool>,
@@ -19668,10 +19669,13 @@ mod tests {
         assert_eq!(engine.in_flight(), 2);
         let snap = engine.load();
         assert_eq!((snap.num_running_reqs, snap.num_waiting_reqs), (1, 1));
-        assert!(
-            pass_rx.rx.try_recv().is_err(),
-            "delayed batch must still be waiting in deliver"
-        );
+        match pass_rx.rx.try_recv() {
+            Err(mpsc::error::TryRecvError::Empty) => {}
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                panic!("engine exited and closed pass_rx before explicit stop");
+            }
+            Ok(_) => panic!("delayed batch arrived before 60s request_overhead_ms elapsed"),
+        }
 
         engine.stop_for_test();
         let next = tokio::time::timeout(Duration::from_secs(1), pass_rx.recv())

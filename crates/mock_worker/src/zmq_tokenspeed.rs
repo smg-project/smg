@@ -1582,6 +1582,11 @@ mod tests {
             "both requests must be queued in the paused engine before resume"
         );
         let counts = crate::zmq::rank_output_counts(&name).expect("rank output counts");
+        assert_eq!(
+            counts.read(),
+            (0, 0),
+            "no batch may be pushed while the engine is paused"
+        );
         r.engine.resume();
 
         let (mut a_done, mut b_done) = (false, false);
@@ -1589,11 +1594,18 @@ mod tests {
             while !(a_done && b_done) {
                 let (rows, _) = r.recv_raw_batch().await;
                 for (rid, _, _, reason) in rows {
-                    if reason == "length" {
-                        match rid.as_str() {
-                            "cnt-a" => a_done = true,
-                            "cnt-b" => b_done = true,
-                            other => panic!("unexpected rid {other}"),
+                    match (rid.as_str(), reason.as_str()) {
+                        ("cnt-a", "") | ("cnt-b", "") => {}
+                        ("cnt-a", "length") => {
+                            assert!(!a_done, "duplicate finish for cnt-a");
+                            a_done = true;
+                        }
+                        ("cnt-b", "length") => {
+                            assert!(!b_done, "duplicate finish for cnt-b");
+                            b_done = true;
+                        }
+                        (other_rid, other_reason) => {
+                            panic!("unexpected row (rid={other_rid}, reason={other_reason:?})")
                         }
                     }
                 }
@@ -2409,6 +2421,23 @@ mod tests {
         .await
         .expect("A must queue a delayed pass while B waits behind max_running = 1");
 
+        let counts =
+            crate::zmq::rank_output_counts(&format!("zmq:{idx}")).expect("rank output counts");
+        assert!(
+            r.engine.is_live(),
+            "engine must still be live before explicit stop"
+        );
+        assert!(
+            !r.rank.is_finished(),
+            "rank task must still be running before explicit stop"
+        );
+        assert_eq!(r.engine.in_flight(), 2);
+        assert_eq!(
+            counts.read(),
+            (0, 0),
+            "delayed pass batch must not have been pushed before explicit stop"
+        );
+
         r.engine.stop_for_test();
         let msg = timeout(WIRE_BOUND, r.t.output_socket.recv())
             .await
@@ -2424,5 +2453,10 @@ mod tests {
             .await
             .expect("rank must exit after ENGINE_CORE_DEAD")
             .expect("rank join");
+        assert_eq!(
+            counts.read(),
+            (0, 0),
+            "ended engine must emit only ENGINE_CORE_DEAD with zero batch messages"
+        );
     }
 }
