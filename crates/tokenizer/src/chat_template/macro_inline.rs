@@ -3,9 +3,9 @@
 //! because `encoders::glm53` renders it natively. Only forms used by the four templates are
 //! supported; a future entry needing another form adds it with its pinned source as the test.
 //! Before adding an entry to [`KNOWN`]: vendor its fixture with repo and revision; verify bodies
-//! read no `loop`/`caller`/`varargs`/`kwargs` or shadowed/rebound globals, no `\r` precedes calls,
-//! no recursive caller nears recursion limit, and bodies are infallible; run differential parity
-//! and pin the post-`emit_split`/`lower` digest (`known_templates_inline_to_pinned_digests_and_render_identically` fails if those change).
+//! read no `loop`/`caller`/`varargs`/`kwargs` or shadowed/rebound globals, no recursive caller
+//! nears recursion limit, and bodies are infallible; run differential parity and pin the
+//! post-`emit_split`/`lower` digest (`known_templates_inline_to_pinned_digests_and_render_identically` fails if those change).
 
 use std::mem::discriminant;
 
@@ -76,8 +76,8 @@ pub(super) fn apply(orig: &str, prior: Option<(String, bool)>) -> Option<(String
 }
 
 pub(super) fn rewrite(src: &str, target_macros: &[&str]) -> Option<String> {
-    // Decline explicit `+` whitespace markers so emitted `+%}` tags cannot collide.
-    if ["+%}", "{%+", "+}}", "{{+"].iter().any(|p| src.contains(p)) {
+    // Decline `\r` and explicit `+` whitespace markers so `lstrip_blocks` and `+%}` stay exact.
+    if src.contains('\r') || ["+%}", "{%+", "+}}", "{{+"].iter().any(|p| src.contains(p)) {
         return None;
     }
     let parsed = parse(src, "chat", SyntaxConfig, render_whitespace()).ok()?;
@@ -131,12 +131,17 @@ fn collect_stmts<'a>(
             }
             Stmt::ForLoop(f) => {
                 if !f.else_body.is_empty()
+                    || binds_target(&f.target, target_macros)
                     || !collect_stmts(&f.body, false, in_macro, target_macros, defs, emits)
                 {
                     return false;
                 }
             }
-            Stmt::WithBlock(_) => return false,
+            Stmt::Set(s) => {
+                if binds_target(&s.target, target_macros) {
+                    return false;
+                }
+            }
             Stmt::Macro(mc) => {
                 if target_macros.contains(&mc.name) {
                     // Fail closed on a non-root, duplicate, defaulted, or non-unary macro.
@@ -155,10 +160,23 @@ fn collect_stmts<'a>(
                     return false;
                 }
             }
-            _ => {}
+            Stmt::EmitRaw(_) | Stmt::Break(_) => {}
+            _ => return false,
         }
     }
     true
+}
+
+fn binds_target(expr: &Expr<'_>, target_macros: &[&str]) -> bool {
+    match expr {
+        Expr::Var(v) => target_macros.contains(&v.id),
+        Expr::List(list) => list
+            .items
+            .iter()
+            .any(|item| !matches!(item, Expr::Var(v) if !target_macros.contains(&v.id))),
+        Expr::GetAttr(_) => false,
+        _ => true,
+    }
 }
 
 fn extract_def<'a>(
@@ -208,7 +226,7 @@ fn splice_edits(
 
 fn collapse(raw: &str) -> Option<String> {
     use Token as T;
-    if raw.contains(['\r', '\t']) {
+    if raw.contains('\t') {
         return None;
     }
     let edge_ws = [' ', '\n'];
@@ -279,7 +297,7 @@ fn inline<'a>(
     }
     let pre = &src[src[..pos].rfind('\n').map_or(0, |p| p + 1)..pos];
     let indent_ok = strip_call_open || !pre.chars().all(char::is_whitespace);
-    if pos < def.def_start || tag.contains(['\n', '\r']) || !indent_ok {
+    if pos < def.def_start || tag.contains('\n') || !indent_ok {
         return None;
     }
     let call_open = if strip_call_open { "-" } else { "" };

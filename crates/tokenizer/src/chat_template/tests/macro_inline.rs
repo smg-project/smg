@@ -11,7 +11,7 @@ use serde_json::json;
 
 use super::super::{
     build_environment, build_environment_with_lowered, emit_split, macro_inline,
-    plain_generation_blocks, ChatTemplateParams, ChatTemplateProcessor,
+    plain_generation_blocks, ChatTemplateParams, ChatTemplateProcessor, ChatTemplateState,
 };
 
 const GLM53_V2: &str = include_str!("../../../tests/fixtures/glm53/chat_template_flash_v2.jinja");
@@ -66,6 +66,17 @@ fn loaded_source(src: &str) -> String {
         .expect("chat template")
         .source()
         .to_string()
+}
+
+fn compile_rewritten(rewritten: &str) -> minijinja::Environment<'static> {
+    let env = build_environment_with_lowered(rewritten.to_string(), None)
+        .expect("compile rewritten directly without fallback");
+    assert_eq!(
+        env.get_template("chat").expect("chat").source(),
+        rewritten,
+        "loaded source must match the rewritten text"
+    );
+    env
 }
 
 fn render_unlowered(src: &str, ctx: &Value) -> Result<String, (minijinja::ErrorKind, usize)> {
@@ -192,31 +203,47 @@ fn known_templates_inline_to_pinned_digests_and_render_identically() {
 }
 
 #[test]
-fn glm53_flash_v1_loads_untouched_as_on_main() {
-    const MAIN_LOADED_LEN: usize = 10_840;
-    const MAIN_LOADED_BLAKE3: &str =
-        "ac17563c1bcf903b67ce5a5612b5ad298b064ffc09d5d2cd9ed838c014a9d617";
+fn chat_template_state_new_and_set_load_pinned_rewritten_sources() {
+    for &(name, raw, want_len, want_digest) in KNOWN_FIXTURES {
+        let from_new = ChatTemplateState::new(Some(raw.to_string())).expect("state new");
+        let new_src = from_new
+            .env
+            .as_ref()
+            .expect("new env")
+            .get_template("chat")
+            .expect("new chat")
+            .source()
+            .to_string();
+        assert_eq!(new_src.len(), want_len, "{name} ChatTemplateState::new len");
+        assert_eq!(
+            blake3::hash(new_src.as_bytes()).to_hex().as_str(),
+            want_digest,
+            "{name} ChatTemplateState::new digest"
+        );
 
-    assert!(macro_inline::lookup(GLM53_V1).is_none());
-    let loaded = loaded_source(GLM53_V1);
-    assert_eq!(loaded.len(), MAIN_LOADED_LEN);
-    assert_eq!(
-        blake3::hash(loaded.as_bytes()).to_hex().as_str(),
-        MAIN_LOADED_BLAKE3
-    );
-    let ctx = Value::from_serialize(json!({
-        "messages": [{"role": "user", "content": "Hello"}],
-        "add_generation_prompt": true
-    }));
-    assert_eq!(
-        render_lowered(GLM53_V1, &ctx).expect("lowered v1"),
-        render_unlowered(GLM53_V1, &ctx).expect("raw v1")
-    );
+        let mut from_set = ChatTemplateState::new(None).expect("empty state");
+        from_set.set(raw.to_string()).expect("state set");
+        let set_src = from_set
+            .env
+            .as_ref()
+            .expect("set env")
+            .get_template("chat")
+            .expect("set chat")
+            .source()
+            .to_string();
+        assert_eq!(set_src.len(), want_len, "{name} ChatTemplateState::set len");
+        assert_eq!(
+            blake3::hash(set_src.as_bytes()).to_hex().as_str(),
+            want_digest,
+            "{name} ChatTemplateState::set digest"
+        );
+    }
 }
 
 #[test]
 fn unknown_and_single_byte_mutated_templates_load_untouched() {
     let other_fixtures = [
+        GLM53_V1,
         include_str!("../../../tests/fixtures/ernie45_thinking/chat_template.jinja"),
         include_str!("../../../tests/fixtures/glm53/chat_template.jinja"),
         include_str!("../../../tests/fixtures/kimi_k25/chat_template.jinja"),
@@ -296,60 +323,90 @@ fn table_validation_fails_closed_on_missing_duplicate_non_root_or_bad_arity_macr
             macro_inline::rewrite(&tpl, &["m"]).is_none(),
             "FORBID must reject parameter name {word}"
         );
-        assert_eq!(
-            render_lowered(&tpl, &v_ctx).expect("lowered forbid"),
-            render_unlowered(&tpl, &v_ctx).expect("raw forbid")
-        );
+        assert_eq!(render_lowered(&tpl, &v_ctx), Ok("hi".to_string()));
     }
 }
 
 #[test]
 fn non_root_only_and_declined_forms_load_untouched_and_render_identically() {
+    use minijinja::ErrorKind;
     let ctx = context!(v => "hi", a => "ok");
-    let declined = [
+    let declined: &[(&str, Result<&str, ErrorKind>)] = &[
         // Non-root-only definitions (if-false, for-body, macro-body)
-        "{% if false %}{% else %}{% macro m(x) -%}[{{ x }}]{%- endmacro %}{% endif %}{{- m(v) }}",
-        "{% for _ in [1] %}{% macro m(x) -%}[{{ x }}]{%- endmacro %}{% endfor %}{{- m(v) }}",
-        "{% macro outer() -%}{% macro m(x) -%}[{{ x }}]{%- endmacro %}{%- endmacro %}{{- m(v) }}",
-        // Declined statements: for-else and with-block
-        "{% macro m(x) -%}[{{ x }}]{%- endmacro %}{% for _ in [] %}{% else %}e{% endfor %}{{- m(v) }}",
-        "{% macro m(x) -%}[{{ x }}]{%- endmacro %}{% with k = 1 %}{{ k }}{% endwith %}{{- m(v) }}",
+        ("{% if false %}{% else %}{% macro m(x) -%}[{{ x }}]{%- endmacro %}{% endif %}{{- m(v) }}", Ok("[hi]")),
+        ("{% for _ in [1] %}{% macro m(x) -%}[{{ x }}]{%- endmacro %}{% endfor %}{{- m(v) }}", Err(ErrorKind::UnknownFunction)),
+        ("{% macro outer() -%}{% macro m(x) -%}[{{ x }}]{%- endmacro %}{%- endmacro %}{{- m(v) }}", Err(ErrorKind::UnknownFunction)),
+        // Declined statements: for-else, with, set-block, filter-block, do, continue, and macro rebinding via set/for
+        ("{% macro m(x) -%}[{{ x }}]{%- endmacro %}{% for _ in [] %}{% else %}e{% endfor %}{{- m(v) }}", Ok("e[hi]")),
+        ("{% macro m(x) -%}[{{ x }}]{%- endmacro %}{% with k = 1 %}{{ k }}{% endwith %}{{- m(v) }}", Ok("1[hi]")),
+        ("{% macro m(x) -%}[{{ x }}]{%- endmacro %}{% set _ %}{% macro m(x) -%}<{{ x }}>{%- endmacro %}{% endset %}{{- m(v) }}", Ok("<hi>")),
+        ("{% macro m(x) -%}[{{ x }}]{%- endmacro %}{% filter trim %}{% macro m(x) -%}<{{ x }}>{%- endmacro %}{% endfilter %}{{- m(v) }}", Ok("<hi>")),
+        ("{% macro m(x) -%}[{{ x }}]{%- endmacro %}{% macro n(x) -%}<{{ x }}>{%- endmacro %}{% set m = n %}{{- m(v) }}", Ok("<hi>")),
+        ("{% macro m(x) -%}[{{ x }}]{%- endmacro %}{% macro n(x) -%}<{{ x }}>{%- endmacro %}{% set m, a = n, 1 %}{{- m(v) }}", Ok("<hi>")),
+        ("{% macro m(x) -%}[{{ x }}]{%- endmacro %}{% macro n(x) -%}<{{ x }}>{%- endmacro %}{% set (m, a), b = [[n, 1], 2] %}{{- m(v) }}", Ok("<hi>")),
+        ("{% macro m(x) -%}[{{ x }}]{%- endmacro %}{% macro n(x) -%}<{{ x }}>{%- endmacro %}{% for m in [n] %}{{- m(v) }}{% endfor %}", Ok("<hi>")),
+        ("{% macro m(x) -%}[{{ x }}]{%- endmacro %}{% macro n(x) -%}<{{ x }}>{%- endmacro %}{% for m, a in [[n, 1]] %}{{- m(v) }}{% endfor %}", Ok("<hi>")),
+        ("{% macro m(x) -%}[{{ x }}]{%- endmacro %}{% macro n(x) -%}<{{ x }}>{%- endmacro %}{% for (m, a), b in [[[n, 1], 2]] %}{{- m(v) }}{% endfor %}", Ok("<hi>")),
+        ("{% macro m(x) -%}[{{ x }}]{%- endmacro %}{% for _ in [1] %}{% continue %}{% endfor %}{{- m(v) }}", Ok("[hi]")),
+        ("{% macro m(x) -%}[{{ x }}]{%- endmacro %}{% set items = [] %}{% do items.append(1) %}{{- m(v) }}", Err(ErrorKind::UnknownMethod)),
+        // Declined carriage returns (including lone \r and \r\n before indented call)
+        ("{% macro m(x) -%}[{{ x }}]{%- endmacro %}{% if true %}\r  {{ m(v) }}{% endif %}", Ok("  [hi]")),
+        ("{% macro m(x) -%}[{{ x }}]{%- endmacro %}{% if true %}\r\n  {{ m(v) }}{% endif %}", Ok("  [hi]")),
         // Declined macro strip forms: unstripped and asymmetric
-        "{% macro m(x) %}[{{ x }}]{% endmacro %}{{- m(v) }}",
-        "{% macro m(x) -%} [{{ x }}] {% endmacro %}{{- m(v) }}",
-        "{% macro m(x) %} [{{ x }}] {%- endmacro %}{{- m(v) }}",
+        ("{% macro m(x) %}[{{ x }}]{% endmacro %}{{- m(v) }}", Ok("[hi]")),
+        ("{% macro m(x) -%} [{{ x }}] {% endmacro %}{{- m(v) }}", Ok("[hi] ")),
+        ("{% macro m(x) %} [{{ x }}] {%- endmacro %}{{- m(v) }}", Ok(" [hi]")),
         // Declined call strip / position forms: {{ m(v) -}} and column-0 unstripped {{ m(v) }}
-        "{% macro m(x) -%}[{{ x }}]{%- endmacro %}A{{ m(v) -}}",
-        "{% macro m(x) -%}[{{ x }}]{%- endmacro %}\n{{ m(v) }}",
-        "{% macro m(x) -%}[{{ x }}]{%- endmacro %}\n  {{ m(v) }}\n",
+        ("{% macro m(x) -%}[{{ x }}]{%- endmacro %}A{{ m(v) -}}", Ok("A[hi]")),
+        ("{% macro m(x) -%}[{{ x }}]{%- endmacro %}\n{{ m(v) }}", Ok("[hi]")),
+        ("{% macro m(x) -%}[{{ x }}]{%- endmacro %}\n  {{ m(v) }}\n", Ok("  [hi]")),
         // Declined whitespace in macro body: CR, tab, trailing space before newline
-        "{% macro m(x) -%}\r\n{{- x -}}\r\n{%- endmacro %}{{- m(v) }}",
-        "{% macro m(x) -%}\n\t{{- x -}}\n{%- endmacro %}{{- m(v) }}",
-        "{% macro m(x) -%}a \n{{- x -}}{%- endmacro %}{{- m(v) }}",
+        ("{% macro m(x) -%}\r\n{{- x -}}\r\n{%- endmacro %}{{- m(v) }}", Ok("hi")),
+        ("{% macro m(x) -%}\n\t{{- x -}}\n{%- endmacro %}{{- m(v) }}", Ok("hi")),
+        ("{% macro m(x) -%}a \n{{- x -}}{%- endmacro %}{{- m(v) }}", Ok("ahi")),
         // Declined token kinds: Float and Int128
-        "{% macro m(x) -%}{{ 1.5 }}{{ x }}{%- endmacro %}{{- m(v) }}",
-        "{% macro m(x) -%}{{ 99999999999999999999 }}{{ x }}{%- endmacro %}{{- m(v) }}",
+        ("{% macro m(x) -%}{{ 1.5 }}{{ x }}{%- endmacro %}{{- m(v) }}", Ok("1.5hi")),
+        ("{% macro m(x) -%}{{ 99999999999999999999 }}{{ x }}{%- endmacro %}{{- m(v) }}", Ok("99999999999999999999hi")),
         // Declined explicit + whitespace markers
-        "{%+ if true %}{% endif %}{% macro m(x) -%}[{{ x }}]{%- endmacro %}{{- m(v) }}",
-        "{% if true +%}{% endif %}{% macro m(x) -%}[{{ x }}]{%- endmacro %}{{- m(v) }}",
-        "{% macro m(x) -%}[{{ x }}]{%- endmacro %}{{+ m(v) }}",
-        "{% macro m(x) -%}[{{ x }}]{%- endmacro %}{{ m(v) +}}",
+        ("{%+ if true %}{% endif %}{% macro m(x) -%}[{{ x }}]{%- endmacro %}{{- m(v) }}", Ok("[hi]")),
+        ("{% if true +%}{% endif %}{% macro m(x) -%}[{{ x }}]{%- endmacro %}{{- m(v) }}", Ok("[hi]")),
+        ("{% macro m(x) -%}[{{ x }}]{%- endmacro %}{{+ m(v) }}", Ok("[hi]")),
+        ("{% macro m(x) -%}[{{ x }}]{%- endmacro %}{{ m(v) +}}", Ok("[hi]")),
         // Declined multiline body without strip marker, raw/string newline drift, multiline call, pre-def call
-        "{% macro m(x) -%}a\nb{{ x }}{%- endmacro %}{{- m(v) }}",
-        "{% macro m(x) -%}{{\n  x\n}}{%- endmacro %}{{- m(v) }}",
-        "{% macro m(x) -%}{% raw %}-%}\nfoo{% endraw %}{{ x }}{%- endmacro %}{{- m(v) }}",
-        "{% macro m(x) -%}{{- 'a\n{%- b' -}}{{ x }}{%- endmacro %}{{- m(v) }}",
-        "{% macro m(x) -%}[{{ x }}]{%- endmacro %}{{-\n m(v) \n-}}",
-        "{% macro m(x) -%}[{{ x }}]{%- endmacro %}{{-\r m(v) \r-}}",
-        "{{- m(v) }}{% macro m(x) -%}[{{ x }}]{%- endmacro %}",
+        ("{% macro m(x) -%}a\nb{{ x }}{%- endmacro %}{{- m(v) }}", Ok("a\nbhi")),
+        ("{% macro m(x) -%}{{\n  x\n}}{%- endmacro %}{{- m(v) }}", Ok("hi")),
+        ("{% macro m(x) -%}{% raw %}-%}\nfoo{% endraw %}{{ x }}{%- endmacro %}{{- m(v) }}", Ok("-%}\nfoohi")),
+        ("{% macro m(x) -%}{{- 'a\n{%- b' -}}{{ x }}{%- endmacro %}{{- m(v) }}", Ok("a\n{%- bhi")),
+        ("{% macro m(x) -%}[{{ x }}]{%- endmacro %}{{-\n m(v) \n-}}", Ok("[hi]")),
+        ("{% macro m(x) -%}[{{ x }}]{%- endmacro %}{{-\r m(v) \r-}}", Ok("[hi]")),
+        ("{{- m(v) }}{% macro m(x) -%}[{{ x }}]{%- endmacro %}", Err(ErrorKind::UnknownFunction)),
     ];
-    for tpl in declined {
+    for &(tpl, want) in declined {
         assert!(
             macro_inline::rewrite(tpl, &["m"]).is_none(),
             "declined form must not rewrite: {tpl}"
         );
-        assert_eq!(render_lowered(tpl, &ctx), render_unlowered(tpl, &ctx));
+        let got = render_lowered(tpl, &ctx);
+        match want {
+            Ok(text) => assert_eq!(got.as_deref(), Ok(text), "declined render mismatch: {tpl}"),
+            Err(kind) => assert_eq!(
+                got.as_ref().map_err(|e| e.0),
+                Err(kind),
+                "declined error mismatch: {tpl}"
+            ),
+        }
     }
+
+    // One-level list targets that do not bind `m` still inline and match the unlowered render.
+    let safe_list = "{% macro m(x) -%}[{{ x }}]{%- endmacro %}{% set p, q = [1, 2] %}{% for r, s in [[3, 4]] %}{{- m(v) }}{% endfor %}";
+    let rw_safe = macro_inline::rewrite(safe_list, &["m"]).expect("safe one-level list rewrites");
+    let low_safe = compile_rewritten(&rw_safe)
+        .get_template("chat")
+        .unwrap()
+        .render(&ctx)
+        .expect("safe list render");
+    assert_eq!(low_safe, render_unlowered(safe_list, &ctx).unwrap());
+    assert_eq!(low_safe, "[hi]");
 
     for word in ["loop", "self", "caller", "varargs", "kwargs"] {
         let tpl = format!("{{% macro m(x) -%}}[{{{{ x }}}}]{{%- endmacro %}}{{{{- m({word}) }}}}");
@@ -362,6 +419,7 @@ fn non_root_only_and_declined_forms_load_untouched_and_render_identically() {
 
 #[test]
 fn arity_cross_table_inlines_only_one_param_one_arg() {
+    use minijinja::ErrorKind;
     let ctx = context!(a => "ok", b => "two", y => "leaked");
     let defs = [
         (0usize, "{% macro m() -%}zero{%- endmacro %}"),
@@ -379,14 +437,27 @@ fn arity_cross_table_inlines_only_one_param_one_arg() {
             let rw = macro_inline::rewrite(&tpl, &["m"]);
             if p == 1 && c == 1 {
                 let rewritten = rw.expect("(1, 1) must inline");
-                let low_env =
-                    build_environment_with_lowered(tpl.clone(), Some((rewritten, false))).unwrap();
+                let low_env = compile_rewritten(&rewritten);
                 let low_out = low_env.get_template("chat").unwrap().render(&ctx).unwrap();
                 assert_eq!(low_out, render_unlowered(&tpl, &ctx).unwrap());
                 assert_eq!(low_out, "[ok]");
             } else {
                 assert!(rw.is_none(), "arity ({p}, {c}) must not inline");
-                assert_eq!(render_lowered(&tpl, &ctx), render_unlowered(&tpl, &ctx));
+                let got = render_lowered(&tpl, &ctx);
+                let expected: Result<&str, ErrorKind> = match (p, c) {
+                    (0, 0) => Ok("zero"),
+                    (1, 0) => Ok("[]"),
+                    (2, 0) => Ok("-"),
+                    (2, 1) => Ok("ok-"),
+                    (2, 2) => Ok("ok-two"),
+                    _ => Err(ErrorKind::TooManyArguments),
+                };
+                match expected {
+                    Ok(text) => assert_eq!(got.as_deref(), Ok(text), "arity ({p}, {c})"),
+                    Err(kind) => {
+                        assert_eq!(got.as_ref().map_err(|e| e.0), Err(kind), "arity ({p}, {c})");
+                    }
+                }
             }
         }
     }
@@ -403,8 +474,7 @@ fn with_binding_evaluates_call_argument_once_and_isolates_param_scope() {
 
     let low_hits = Arc::new(AtomicUsize::new(0));
     let low_ctx = context!(box => Value::from_object(CountingBox { hits: Arc::clone(&low_hits) }));
-    let low_env = build_environment_with_lowered(tpl.to_string(), Some((rewritten, false)))
-        .expect("compile rewritten");
+    let low_env = compile_rewritten(&rewritten);
     let low_out = low_env
         .get_template("chat")
         .unwrap()
@@ -436,8 +506,7 @@ fn inlining_preserves_trailing_newline_whitespace_adjacent_and_eof_calls() {
 
     let ctx = context!(v => "hi", w => "yo");
     let raw_out = render_unlowered(tpl, &ctx).expect("raw");
-    let low_env =
-        build_environment_with_lowered(tpl.to_string(), Some((rewritten, false))).expect("compile");
+    let low_env = compile_rewritten(&rewritten);
     let low_out = low_env
         .get_template("chat")
         .unwrap()
@@ -448,8 +517,7 @@ fn inlining_preserves_trailing_newline_whitespace_adjacent_and_eof_calls() {
 
     let leading_nl_lit = "{% macro m(x) -%}\n  [{{ x }}]\n{%- endmacro %}{{- m(v) }}";
     let rw_lit = macro_inline::rewrite(leading_nl_lit, &["m"]).expect("leading newline literal");
-    let lit_env =
-        build_environment_with_lowered(leading_nl_lit.to_string(), Some((rw_lit, false))).unwrap();
+    let lit_env = compile_rewritten(&rw_lit);
     assert_eq!(
         lit_env.get_template("chat").unwrap().render(&ctx).unwrap(),
         "[hi]"
@@ -473,8 +541,7 @@ fn inlining_preserves_macro_definitions_and_later_error_lines() {
 
     let ok_ctx = context!(v => "ok", bad => context!(missing => "here"));
     let raw_ok = render_unlowered(tpl, &ok_ctx).expect("raw ok");
-    let low_env =
-        build_environment_with_lowered(tpl.to_string(), Some((rewritten, false))).expect("compile");
+    let low_env = compile_rewritten(&rewritten);
     let low_ok = low_env
         .get_template("chat")
         .unwrap()
@@ -508,8 +575,7 @@ fn calls_inside_other_macro_bodies_are_not_inlined_in_any_block_kind() {
             rewritten.contains("{{- m(y) }}"),
             "in-macro call must stay uninlined: {tpl}"
         );
-        let low_env =
-            build_environment_with_lowered(tpl.to_string(), Some((rewritten, false))).unwrap();
+        let low_env = compile_rewritten(&rewritten);
         let low_out = low_env.get_template("chat").unwrap().render(&ctx).unwrap();
         assert_eq!(low_out, render_unlowered(tpl, &ctx).unwrap());
     }
