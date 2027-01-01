@@ -674,7 +674,7 @@ fn prefill_only_single_honors_prefill_target_and_ignores_decode_only_target() {
     };
 
     // 1) pd-pair where prefill names a target (`ring`) and single does not (`turns`):
-    //    `prefill_only: true` enters `target::single` -> `number` (`target.rs:193`), while
+    //    `prefill_only: true` enters `target::single` -> `number`, while
     //    `prefill_only: false` stays on `single` (`turns`) and ignores the target header.
     let pf_target_spec = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"routing_key":{"sources":[{"header":"x-smg-routing-key"},
@@ -704,7 +704,7 @@ fn prefill_only_single_honors_prefill_target_and_ignores_decode_only_target() {
     );
 
     // 2) pd-pair where only decode names a target (`sides == [false, true]`):
-    //    `holds_under` (`target.rs:319`) returns `NumberHolds::No` for `prefill_only: true`,
+    //    `holds_under` returns `NumberHolds::No` for `prefill_only: true`,
     //    so out-of-range and in-range target headers are ignored and round-robin turns apply.
     let dc_only_spec = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"routing_key":{"sources":[{"header":"x-smg-routing-key"},

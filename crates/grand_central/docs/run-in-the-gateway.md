@@ -129,7 +129,9 @@ Without one, the gateway writes active thresholds under `worker_load_<plan>`:
 - for HTTP PD's `single` binding without `--enable-igw`, which sends token counts to prefill workers, both by default, as on pairs.
 
 `--print-policy-spec` shows these limits.
-When that `pd-pair` or `epd` binding also has a scheduler, IGW token counts share its FIFO queue and wait behind any pair already queued on decode.
+When that `pd-pair` or `epd` binding also has a scheduler, IGW token counts join its queues.
+Under `fifo`, `first-fit` and `best-fit`, a count waits behind any pair already queued on decode.
+Under `smallest-first`, and under `tenant-fair` for another tenant's count, it can go ahead while prefill has room.
 
 A ready worker can serve as soon as it joins, including an HTTP worker without a load endpoint.
 The limits use the worker's latest load record at any age.
