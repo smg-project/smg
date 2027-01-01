@@ -232,8 +232,13 @@ fn a_removal_that_lands_among_a_decisions_reads_states_the_place_once() {
         next
     });
     let mut places = GatewayPlaces::default();
-    let leaving = (&*store, &*older);
-    let taken = taken_of_members(&mut places, leaving, (reach, records), asking, vetoes);
+    let taken = taken_of_members(
+        &mut places,
+        (&*store, &*older, true),
+        (reach, records),
+        (asking, Ok(&[place])),
+        vetoes,
+    );
     let Taken::Held(held) = taken else {
         panic!("the gateway dials the list: {taken:?}");
     };
@@ -264,9 +269,16 @@ fn vetoes_of_an_older_world_than_the_holds_fail_its_assert() {
     let vetoes = older
         .gateway_vetoes(GATEWAY)
         .standing_among(records.by_id(), now);
+    let place = records.ids().iter().position(|&id| id == late);
+    let place = u32::try_from(place.expect("the list names it")).expect("a place");
     let mut places = GatewayPlaces::default();
-    let leaving = (&*store, &*newer);
-    let taken = taken_of_members(&mut places, leaving, (reach, records), asking, vetoes);
+    let taken = taken_of_members(
+        &mut places,
+        (&*store, &*newer, false),
+        (reach, records),
+        (asking, Ok(&[place])),
+        vetoes,
+    );
     let Taken::Held(held) = taken else {
         panic!("the gateway dials the list: {taken:?}");
     };

@@ -7,7 +7,10 @@ use openai_protocol::common::Tool;
 use serde_json::{json, Value};
 
 use super::{
-    schema::{alternatives, joined, keyword, shape, takes_alternatives, Definitions, Required},
+    schema::{
+        alternatives, is_closed_empty_root, joined, keyword, shape, takes_alternatives,
+        Definitions, Required,
+    },
     words, CallMarkers, Count, Grammar, Tag,
 };
 use crate::{
@@ -152,7 +155,13 @@ fn call(name: &str, parameters: &Value, values: Values) -> Grammar {
 }
 
 fn arguments(parameters: &Value, values: Values) -> Grammar {
-    pairs(parameters, values, Keys::Keyword).unwrap_or_else(any_arguments)
+    pairs(parameters, values, Keys::Keyword).unwrap_or_else(|| {
+        if is_closed_empty_root(parameters, Definitions::of(parameters)) {
+            Grammar::ConstString(String::new())
+        } else {
+            any_arguments()
+        }
+    })
 }
 
 fn pairs(parameters: &Value, values: Values, keys: Keys) -> Option<Grammar> {

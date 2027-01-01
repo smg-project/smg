@@ -308,12 +308,16 @@ fn bare_relative_path_matches_tried_side_errors_across_curdir_prefix() {
                 .unwrap()
         };
         let output = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
             output.status.success(),
-            "bare relative child failed ({}):\nstdout:\n{}\nstderr:\n{}",
+            "bare relative child failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
             output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "bare relative child ran no test:\nstdout:\n{stdout}\nstderr:\n{stderr}",
         );
         return;
     }

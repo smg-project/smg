@@ -16,9 +16,12 @@ use std::{
         },
         Arc, OnceLock,
     },
+    thread::panicking,
     time::Instant,
 };
 
+#[cfg(feature = "controller")]
+use arc_swap::{ArcSwapOption, Guard};
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::{FxHashMap, FxHashSet};
 #[cfg(feature = "discovery")]
@@ -479,6 +482,8 @@ pub struct Objects<G> {
     /// Under it only the KV tables' or the sent trees' own lock is taken, each a leaf.
     held: RwLock<Held>,
     leaving: AtomicU32,
+    #[cfg(feature = "controller")]
+    leaving_snapshot: ArcSwapOption<LeavingSnapshot>,
     /// Even when quiescent, odd during a registry membership write (`reconcile`, `put_beside`, `end`).
     #[cfg(feature = "controller")]
     list_revision: AtomicU64,
@@ -562,6 +567,8 @@ impl<G: Generation> Objects<G> {
             turn: Mutex::new(()),
             held: RwLock::new(Held::default()),
             leaving: AtomicU32::new(0),
+            #[cfg(feature = "controller")]
+            leaving_snapshot: ArcSwapOption::empty(),
             #[cfg(feature = "controller")]
             list_revision: AtomicU64::new(0),
             #[cfg(feature = "in-process")]
@@ -651,6 +658,31 @@ impl<G: Generation> Objects<G> {
     )]
     pub(crate) fn leaving(&self) -> bool {
         self.leaving.load(Acquire) != 0
+    }
+
+    #[cfg(feature = "controller")]
+    #[inline(always)]
+    pub(crate) fn leaving_snapshot(&self) -> Option<LeavingRead> {
+        (self.leaving.load(Acquire) != 0)
+            .then(|| self.leaving_snapshot.load())
+            .filter(|g| g.is_some())
+    }
+
+    /// The caller holds `self.turn` until the returned guard drops, serializing membership writes.
+    pub(super) fn leave<'a>(&'a self, s: &'a MemoryStore, ids: &[WorkerId]) -> Leave<'a, G> {
+        #[cfg(feature = "controller")]
+        let before = s.with_snapshot(|w| w.members_epoch);
+        #[cfg(feature = "controller")]
+        if let Some(o) = (self as &dyn Any).downcast_ref::<Objects<Members>>() {
+            let prev = self.leaving_snapshot.load_full();
+            let snap = (!ids.is_empty() || prev.is_some())
+                .then(|| Arc::new(LeavingSnapshot::of(o, before, ids, prev.as_deref())));
+            self.leaving_snapshot.store(snap);
+        }
+        #[cfg(not(feature = "controller"))]
+        let before = (ids, s.epoch()).1;
+        self.leaving.fetch_add(1, Release);
+        Leave(self, s, before)
     }
 
     /// Give every object the holder builds `connector`, which makes the object's engine connection.
@@ -1655,14 +1687,110 @@ fn same_thresholds(one: &Arc<dyn Worker>, other: &Arc<dyn Worker>) -> bool {
     one.metadata().overload == other.metadata().overload
 }
 
-fn leave_whole(
+#[cfg(feature = "controller")]
+const DISTRUST_EPOCH: u8 = 0x80;
+
+pub(super) struct Leave<'a, G>(&'a Objects<G>, &'a MemoryStore, u64);
+
+impl<G> Drop for Leave<'_, G> {
+    fn drop(&mut self) {
+        if panicking() {
+            #[cfg(feature = "controller")]
+            if self.1.with_snapshot(|w| w.members_epoch) != self.2 {
+                if let Some(s) = self.0.leaving_snapshot.load().as_deref() {
+                    s.1.fetch_or(DISTRUST_EPOCH, Release);
+                }
+                return;
+            }
+            #[cfg(not(feature = "controller"))]
+            if self.1.epoch() != self.2 {
+                return;
+            }
+        }
+        if self.0.leaving.fetch_sub(1, Release) == 1 {
+            #[cfg(feature = "controller")]
+            drop(self.0.leaving_snapshot.swap(None));
+        }
+    }
+}
+
+#[cfg(feature = "controller")]
+pub(crate) type LeavingRead = Guard<Option<Arc<LeavingSnapshot>>>;
+
+#[cfg(feature = "controller")]
+type GenPlaces = FxHashMap<usize, (Weak<Members>, [Box<[u32]>; 4])>;
+
+#[cfg(feature = "controller")]
+pub(crate) struct LeavingSnapshot(pub(crate) u64, AtomicU8, Box<[WorkerId]>, GenPlaces);
+
+#[cfg(feature = "controller")]
+impl LeavingSnapshot {
+    fn of(o: &Objects<Members>, epoch: u64, departing: &[WorkerId], prev: Option<&Self>) -> Self {
+        let mut ids = prev.map_or_else(Vec::new, |p| p.2.to_vec());
+        ids.extend_from_slice(departing);
+        ids.sort_unstable();
+        ids.dedup();
+        let mut mask = if prev.is_some() || o.leaving.load(Acquire) != 0 {
+            DISTRUST_EPOCH
+        } else {
+            0
+        };
+        {
+            let held = o.held.read();
+            for &id in &ids {
+                match held.objects.get(&id) {
+                    Some((_, l)) => mask |= 1 << Role::from(*l.object.worker_type()) as usize,
+                    None => mask |= 0b1111,
+                }
+            }
+        }
+        let roles = [Role::Single, Role::Prefill, Role::Decode, Role::Encode];
+        let mut gens = FxHashMap::default();
+        let mut put = |g: Arc<Members>| {
+            let addr = Arc::as_ptr(&g).addr();
+            if gens.contains_key(&addr) || g.lent_if_cut(Role::Single).is_none() {
+                return;
+            }
+            let hit = |(i, x): (u32, &FixedFacts)| ids.binary_search(&x.id?).ok().map(|_| i);
+            let by_role = roles.map(|r| {
+                let f = g.lent_if_cut(r).filter(|_| mask & (1 << r as usize) != 0);
+                let f = f.and_then(|l| l.facts).unwrap_or_default();
+                (0_u32..).zip(f).filter_map(hit).collect()
+            });
+            gens.insert(addr, (Arc::downgrade(&g), by_role));
+        };
+        let reg = &o.registry;
+        put(reg.global_generation());
+        for m in reg.get_models() {
+            if let Some(g) = reg.model_generation(&m) {
+                put(g);
+            }
+        }
+        let e = prev.map_or(epoch, |p| p.0);
+        Self(e, AtomicU8::new(mask), ids.into(), gens)
+    }
+
+    pub(crate) fn trust_epoch(&self) -> bool {
+        self.1.load(Acquire) & DISTRUST_EPOCH == 0
+    }
+
+    pub(crate) fn places(&self, g: &Arc<Members>, r: Role) -> Option<Result<&[u32], &[WorkerId]>> {
+        let (s, p) = (r as usize, Arc::as_ptr(g));
+        (self.1.load(Relaxed) & (1 << s) != 0).then(|| match self.3.get(&p.addr()) {
+            Some((w, v)) if std::ptr::eq(w.as_ptr(), p) => (!v[s].is_empty()).then_some(Ok(&*v[s])),
+            _ => Some(Err(&*self.2)),
+        })?
+    }
+}
+
+fn leave_whole<G: Generation>(
     store: &MemoryStore,
-    leaving: &AtomicU32,
+    objects: &Objects<G>,
     id: WorkerId,
     told: impl FnOnce() -> bool,
     behind: impl Fn(),
 ) -> bool {
-    leaving.fetch_add(1, Release);
+    let leaving = objects.leave(store, &[id]);
     let steps = || {
         let taken = told();
         if taken {
@@ -1673,16 +1801,14 @@ fn leave_whole(
         taken
     };
     match catch_unwind(AssertUnwindSafe(steps)) {
-        Ok(taken) => {
-            leaving.fetch_sub(1, Release);
-            taken
-        }
+        Ok(taken) => taken,
         Err(unwinding) => {
+            let mut done = Some(leaving);
             contained(|| {
                 if !store.holds(id) {
                     behind();
                 }
-                leaving.fetch_sub(1, Release);
+                drop(done.take());
             });
             resume_unwind(unwinding)
         }

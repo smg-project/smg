@@ -2888,6 +2888,7 @@ impl Leases {
                 && self
                     .records
                     .get(key)
+                    .filter(|h| !h.record.picked.is_mirror())
                     .is_some_and(|held| held.record.request == request && self.waits(key, held))
         };
         let key = self.due.iter().map(|&(_, key)| key).find(waits)?;
