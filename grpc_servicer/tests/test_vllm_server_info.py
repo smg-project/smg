@@ -12,7 +12,7 @@ from smg_grpc_proto import vllm_engine_pb2
 from smg_grpc_proto.generated import common_pb2
 from smg_grpc_servicer import constrained_decoding
 from smg_grpc_servicer.vllm import model_info
-from smg_grpc_servicer.vllm.scheduler_loads import managed_ranks
+from smg_grpc_servicer.vllm.scheduler_loads import build_loads_response, managed_ranks
 
 _SERVICER = Path(__file__).parents[1] / "smg_grpc_servicer" / "vllm" / "servicer.py"
 
@@ -256,23 +256,28 @@ def test_ec_addresses_preserve_managed_global_rank_slots(monkeypatch, ranks):
 
 
 @pytest.mark.parametrize(
-    ("ranks", "via_core", "expected_dp"),
+    ("ranks", "via_core", "expected_managed", "expected_verified"),
     [
-        ([0, 1], False, 2),
-        ([2, 3], True, 2),
-        ([0, 1, 2, 3], False, 4),
-        ([3], False, 1),
-        (None, False, 0),
+        ([0, 1], False, 2, True),
+        ([2, 3], True, 2, True),
+        ([0, 1, 2, 3], False, 4, True),
+        ([3], False, 1, True),
+        (None, False, 0, False),
     ],
 )
-def test_get_server_info_reports_managed_dp_rank_count_for_multi_frontend(
-    ranks, via_core, expected_dp
+def test_multi_frontend_server_info_keeps_cluster_dp_and_loads_reports_managed_ranks(
+    ranks, via_core, expected_managed, expected_verified
 ):
-    """Multi-frontend vLLM advertises this frontend's managed rank count, not cluster DP size."""
+    """GetServerInfo keeps cluster DP width for KV engine IDs; GetLoads reports local ranks."""
     config = SimpleNamespace(
         model_config=SimpleNamespace(dtype="torch.bfloat16", is_multimodal_model=False),
         parallel_config=SimpleNamespace(data_parallel_size=4),
         scheduler_config=SimpleNamespace(max_num_seqs=64),
+        kv_transfer_config=SimpleNamespace(
+            kv_connector="MooncakeConnector",
+            kv_role="kv_producer",
+            engine_id="eng-1",
+        ),
     )
     engine = SimpleNamespace(vllm_config=config)
     if ranks is not None:
@@ -284,5 +289,9 @@ def test_get_server_info_reports_managed_dp_rank_count_for_multi_frontend(
     info = asyncio.run(
         _server_info_method(vllm_engine_pb2.GetServerInfoResponse)(servicer, None, None)
     )
-    assert info.data_parallel_size == expected_dp
+    assert info.data_parallel_size == 4
     assert info.max_num_seqs == 64
+    assert info.kv_engine_id == "eng-1"
+    loads = build_loads_response(engine, vllm_engine_pb2.GetLoadsRequest())
+    assert loads.dp_rank_count == expected_managed
+    assert loads.dp_rank_count_verified is expected_verified

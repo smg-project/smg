@@ -18,6 +18,10 @@ use crate::worker::{WorkerLoadResponse, WorkerSpec};
 /// The order matches the servicer's load report, so the label and `GetLoads` agree.
 pub const WINDOW_LABELS: [&str; 2] = ["max_num_seqs", "max_running_requests"];
 
+/// Local managed DP rank count for a multi-frontend worker serving fewer ranks than cluster-wide
+/// `dp_size`; scales discovered running windows without altering `dp_size`.
+pub const DP_SIZE_LOCAL_LABEL: &str = "dp_size_local";
+
 fn first_labeled_count<'a, N: FromStr + PartialOrd + From<u8>>(
     labels: &HashMap<String, String>,
     family: &[&'a str],
@@ -70,10 +74,13 @@ pub(crate) fn effective_label_window(
         window
     } else {
         let parse = |k| labels.get(k).and_then(|v| v.parse::<u64>().ok());
+        let local_dp = parse(DP_SIZE_LOCAL_LABEL).filter(|&n| n > 0);
         let replicas = if parse("attn_dp_size").is_some_and(|n| n > 1) {
-            parse("dp_size")
+            local_dp.or_else(|| parse("dp_size"))
         } else {
-            spec.dp_size.map(|n| n as u64).or_else(|| parse("dp_size"))
+            local_dp
+                .or_else(|| spec.dp_size.map(|n| n as u64))
+                .or_else(|| parse("dp_size"))
         };
         window.saturating_mul(replicas.filter(|&n| n > 1).unwrap_or(1))
     };

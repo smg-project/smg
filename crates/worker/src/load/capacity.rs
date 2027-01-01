@@ -1023,6 +1023,40 @@ mod tests {
             reported_window_sum(&[oversized_override]),
             Some(u64::from(u16::MAX))
         );
+
+        let multi_frontend_one: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://v8")
+                .status(WorkerStatus::Ready)
+                .worker_type(WorkerType::Decode)
+                .label("dp_size", "4")
+                .label("dp_size_local", "1")
+                .label("max_num_seqs", "64")
+                .discovered_labels(HashMap::from([
+                    ("dp_size".to_string(), "4".to_string()),
+                    ("dp_size_local".to_string(), "1".to_string()),
+                    ("max_num_seqs".to_string(), "64".to_string()),
+                ]))
+                .build(),
+        );
+        assert_eq!(multi_frontend_one.max_running_requests(), Some(64));
+        assert_eq!(reported_window_sum(&[multi_frontend_one]), Some(64));
+
+        let multi_frontend_two: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://v9")
+                .status(WorkerStatus::Ready)
+                .worker_type(WorkerType::Decode)
+                .label("dp_size", "4")
+                .label("dp_size_local", "2")
+                .label("max_num_seqs", "64")
+                .discovered_labels(HashMap::from([
+                    ("dp_size".to_string(), "4".to_string()),
+                    ("dp_size_local".to_string(), "2".to_string()),
+                    ("max_num_seqs".to_string(), "64".to_string()),
+                ]))
+                .build(),
+        );
+        assert_eq!(multi_frontend_two.max_running_requests(), Some(128));
+        assert_eq!(reported_window_sum(&[multi_frontend_two]), Some(128));
     }
 
     #[test]

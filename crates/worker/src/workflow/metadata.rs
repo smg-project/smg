@@ -19,6 +19,7 @@ use crate::{
         basic::{ConnectionMode, RuntimeType},
         endpoint::Endpoint,
         metadata::{check_worker_key_with_tls, http_route_url},
+        running_window::DP_SIZE_LOCAL_LABEL,
         sampling_defaults::{SamplingDefaults, DEFAULT_SAMPLING_PARAMS_LABEL},
     },
     labels::flat_labels,
@@ -442,24 +443,42 @@ pub(super) async fn fetch_grpc_metadata_guarded(
         .then(|| {
             labels
                 .get("data_parallel_size")
+                .or_else(|| labels.get("dp_size"))
                 .and_then(|v| v.parse::<usize>().ok())
                 .filter(|&n| n > 1)
         })
         .flatten();
     if let Some(reported_dp) = reported_dp {
-        if let Ok(Ok(loads)) = grpc_probe(
+        let loads = grpc_probe(
             dial,
             tokio::time::timeout(REALTIME_CAPABILITIES_TIMEOUT, connection.get_loads()),
         )
-        .await?
-        {
-            let managed = (!loads.dp_rank_count_unverified)
-                .then(|| usize::try_from(loads.dp_rank_count).ok())
-                .flatten()
-                .filter(|&n| n > 0 && n < reported_dp);
-            if let Some(managed) = managed {
-                labels.insert("data_parallel_size".to_string(), managed.to_string());
+        .await?;
+        match loads {
+            Ok(Ok(loads)) => {
+                let managed = (!loads.dp_rank_count_unverified)
+                    .then(|| usize::try_from(loads.dp_rank_count).ok())
+                    .flatten()
+                    .filter(|&n| n > 0 && n < reported_dp);
+                if let Some(managed) = managed {
+                    labels.insert(DP_SIZE_LOCAL_LABEL.to_string(), managed.to_string());
+                }
             }
+            Ok(Err(e)) if e.code() == tonic::Code::Unimplemented => {}
+            Ok(Err(e)) if strict => {
+                return Err(format!("Failed to fetch gRPC loads: {e}"));
+            }
+            Ok(Err(e)) => warn!("Failed to fetch gRPC loads: {}", e),
+            Err(_) if strict => {
+                return Err(format!(
+                    "Failed to fetch gRPC loads: timed out after {}s",
+                    REALTIME_CAPABILITIES_TIMEOUT.as_secs()
+                ));
+            }
+            Err(_) => warn!(
+                "Failed to fetch gRPC loads: timed out after {}s",
+                REALTIME_CAPABILITIES_TIMEOUT.as_secs()
+            ),
         }
     }
 

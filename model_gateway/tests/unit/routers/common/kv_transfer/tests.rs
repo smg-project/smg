@@ -629,3 +629,118 @@ fn a_refreshed_engine_id_is_what_the_handoff_is_minted_for() {
         KvConnectorMode::Mooncake { engine_id: Some(ref id), .. } if id == "eng-new"
     ));
 }
+
+#[test]
+fn multi_frontend_vllm_keeps_mooncake_dp_engine_id_and_local_admission_window() {
+    use std::collections::HashMap;
+
+    use smg_worker::identity::{
+        basic::{ConnectionMode, RuntimeType},
+        running_window::DP_SIZE_LOCAL_LABEL,
+    };
+
+    use crate::routers::common::pd_admission::admission_window;
+
+    let build = |url: &str, dp_rank: Option<(usize, usize)>, pairs: &[(&str, &str)]| {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        let mut builder = BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .kv_connector(MOONCAKE_CONNECTOR)
+            .kv_engine_id("eng-1")
+            .bootstrap_port(Some(8998))
+            .labels(map.clone())
+            .discovered_labels(map);
+        if let Some((rank, size)) = dp_rank {
+            builder = builder.dp_config(rank, size);
+        }
+        builder.build()
+    };
+
+    let one_of_four = build(
+        "grpc://10.0.0.1:50051",
+        None,
+        &[
+            ("dp_size", "4"),
+            (DP_SIZE_LOCAL_LABEL, "1"),
+            ("max_num_seqs", "64"),
+        ],
+    );
+    assert_eq!(
+        connector_mode_for_worker(&one_of_four),
+        KvConnectorMode::Mooncake {
+            host: "10.0.0.1".to_string(),
+            port: 8998,
+            engine_id: None,
+        }
+    );
+    assert_eq!(admission_window(&one_of_four), Some(64));
+
+    let two_of_four = build(
+        "grpc://10.0.0.2:50051",
+        None,
+        &[
+            ("dp_size", "4"),
+            (DP_SIZE_LOCAL_LABEL, "2"),
+            ("max_num_seqs", "64"),
+        ],
+    );
+    assert_eq!(
+        connector_mode_for_worker(&two_of_four),
+        KvConnectorMode::Mooncake {
+            host: "10.0.0.2".to_string(),
+            port: 8998,
+            engine_id: None,
+        }
+    );
+    assert_eq!(admission_window(&two_of_four), Some(128));
+
+    let four_of_four = build(
+        "grpc://10.0.0.3:50051",
+        None,
+        &[("dp_size", "4"), ("max_num_seqs", "64")],
+    );
+    assert_eq!(
+        connector_mode_for_worker(&four_of_four),
+        KvConnectorMode::Mooncake {
+            host: "10.0.0.3".to_string(),
+            port: 8998,
+            engine_id: None,
+        }
+    );
+    assert_eq!(admission_window(&four_of_four), Some(256));
+
+    let pinned_rank3 = build(
+        "grpc://10.0.0.4:50051",
+        Some((3, 4)),
+        &[("dp_size", "4"), ("max_num_seqs", "64")],
+    );
+    assert_eq!(
+        connector_mode_for_worker(&pinned_rank3),
+        KvConnectorMode::Mooncake {
+            host: "10.0.0.4".to_string(),
+            port: 8998,
+            engine_id: Some("eng-1_dp3".to_string()),
+        }
+    );
+    assert_eq!(admission_window(&pinned_rank3), Some(64));
+
+    let non_dp = build(
+        "grpc://10.0.0.5:50051",
+        None,
+        &[("dp_size", "1"), ("max_num_seqs", "64")],
+    );
+    assert_eq!(
+        connector_mode_for_worker(&non_dp),
+        KvConnectorMode::Mooncake {
+            host: "10.0.0.5".to_string(),
+            port: 8998,
+            engine_id: Some("eng-1".to_string()),
+        }
+    );
+    assert_eq!(admission_window(&non_dp), Some(64));
+}

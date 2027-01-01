@@ -1109,8 +1109,6 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
             GetServerInfoResponse protobuf
         """
         facts = server_facts(self.engine.vllm_config)
-        ranks = managed_ranks(self.engine)
-        facts["data_parallel_size"] = len(ranks)
         # Older proto packages omit newer metadata fields; set them below
         # only when their descriptors support them.
         max_num_seqs = facts.pop("max_num_seqs", 0)
@@ -1186,6 +1184,7 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
             from vllm.utils.network_utils import make_zmq_path
 
             parallel = self.engine.vllm_config.parallel_config
+            ranks = managed_ranks(self.engine)
             info.ec_zmq_addrs.extend(
                 make_zmq_path(
                     "tcp",

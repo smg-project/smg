@@ -1930,4 +1930,46 @@ fn mesh_sync_preserves_grouped_dp_running_window_and_override_provenance() {
         .get_by_url("grpc://vllm-legacy:50051")
         .expect("legacy imported");
     assert_eq!(legacy_imported.max_running_requests(), Some(64));
+
+    let mf_discovered: HashMap<String, String> = [
+        ("dp_size".to_owned(), "4".to_owned()),
+        ("dp_size_local".to_owned(), "2".to_owned()),
+        ("max_num_seqs".to_owned(), "64".to_owned()),
+    ]
+    .into_iter()
+    .collect();
+    let mf_owner: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://vllm-mf-2of4:50051")
+            .model(ModelCard::new("llama-3"))
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .labels(mf_discovered.clone())
+            .discovered_labels(mf_discovered)
+            .build(),
+    );
+    let mf_id = WorkerId::from_string("vllm-mf-w1".to_string());
+    let mf_sent =
+        bincode::serialize(&worker_state_of(&mf_id, &mf_owner, "node-a")).expect("encoded");
+    peer.on_remote_worker_state(&remote_worker_state(
+        decode_worker_state(&mf_sent).expect("decoded"),
+    ));
+    let mf_imported = peer
+        .get_by_url("grpc://vllm-mf-2of4:50051")
+        .expect("multi-frontend imported");
+    assert_eq!(mf_owner.max_running_requests(), Some(128));
+    assert_eq!(mf_imported.max_running_requests(), Some(128));
+    assert_eq!(
+        mf_imported
+            .metadata()
+            .spec
+            .labels
+            .get("dp_size")
+            .map(String::as_str),
+        Some("4")
+    );
+    assert_eq!(
+        admission_window(mf_imported.as_ref()),
+        admission_window(mf_owner.as_ref())
+    );
 }

@@ -1038,7 +1038,7 @@ async fn fetch_grpc_metadata_records_realtime_capabilities_and_handles_absence_o
 }
 
 #[tokio::test]
-async fn multi_frontend_vllm_clamps_cluster_dp_size_to_verified_managed_rank_count() {
+async fn multi_frontend_vllm_records_local_dp_size_without_overwriting_dp_size() {
     use crate::{
         identity::basic::Worker, test_support::BasicWorkerBuilder, worker::WorkerLoadResponse,
     };
@@ -1059,20 +1059,37 @@ async fn multi_frontend_vllm_clamps_cluster_dp_size_to_verified_managed_rank_cou
             .0
     };
 
+    let one_of_four = fetch(Some(WorkerLoadResponse {
+        dp_rank_count: 1,
+        dp_rank_count_unverified: false,
+        ..Default::default()
+    }))
+    .await;
+    assert_eq!(label(&one_of_four, "dp_size"), Some("4"));
+    assert_eq!(label(&one_of_four, "dp_size_local"), Some("1"));
+    let worker_1 = BasicWorkerBuilder::new(GRPC_URL)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::Vllm)
+        .labels(one_of_four.clone())
+        .discovered_labels(one_of_four)
+        .build();
+    assert_eq!(worker_1.max_running_requests(), Some(64));
+
     let two_of_four = fetch(Some(WorkerLoadResponse {
         dp_rank_count: 2,
         dp_rank_count_unverified: false,
         ..Default::default()
     }))
     .await;
-    assert_eq!(label(&two_of_four, "dp_size"), Some("2"));
-    let worker = BasicWorkerBuilder::new(GRPC_URL)
+    assert_eq!(label(&two_of_four, "dp_size"), Some("4"));
+    assert_eq!(label(&two_of_four, "dp_size_local"), Some("2"));
+    let worker_2 = BasicWorkerBuilder::new(GRPC_URL)
         .connection_mode(ConnectionMode::Grpc)
         .runtime_type(RuntimeType::Vllm)
         .labels(two_of_four.clone())
         .discovered_labels(two_of_four)
         .build();
-    assert_eq!(worker.max_running_requests(), Some(128));
+    assert_eq!(worker_2.max_running_requests(), Some(128));
 
     let four_of_four = fetch(Some(WorkerLoadResponse {
         dp_rank_count: 4,
@@ -1081,6 +1098,14 @@ async fn multi_frontend_vllm_clamps_cluster_dp_size_to_verified_managed_rank_cou
     }))
     .await;
     assert_eq!(label(&four_of_four, "dp_size"), Some("4"));
+    assert_eq!(label(&four_of_four, "dp_size_local"), None);
+    let worker_4 = BasicWorkerBuilder::new(GRPC_URL)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::Vllm)
+        .labels(four_of_four.clone())
+        .discovered_labels(four_of_four)
+        .build();
+    assert_eq!(worker_4.max_running_requests(), Some(256));
 
     let unverified = fetch(Some(WorkerLoadResponse {
         dp_rank_count: 1,
@@ -1089,7 +1114,166 @@ async fn multi_frontend_vllm_clamps_cluster_dp_size_to_verified_managed_rank_cou
     }))
     .await;
     assert_eq!(label(&unverified, "dp_size"), Some("4"));
+    assert_eq!(label(&unverified, "dp_size_local"), None);
 
     let unimplemented = fetch(None).await;
     assert_eq!(label(&unimplemented, "dp_size"), Some("4"));
+    assert_eq!(label(&unimplemented, "dp_size_local"), None);
+}
+
+#[tokio::test]
+async fn strict_vllm_metadata_read_fails_on_get_loads_error_or_timeout() {
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+
+    use crate::{
+        connection::engine::{
+            AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, LoadRecordStream, ZmqLink,
+        },
+        worker::{ProfileOptions, WorkerLoadResponse},
+    };
+
+    struct LoadsConn {
+        inner: ScriptedAnswers,
+        loads: Result<WorkerLoadResponse, tonic::Code>,
+        stall: bool,
+    }
+
+    #[async_trait]
+    impl EngineConnection for LoadsConn {
+        fn carries_admin_calls(&self) -> bool {
+            false
+        }
+        fn is_alive(&self) -> bool {
+            true
+        }
+        async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
+            self.inner.health_answer().await
+        }
+        async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
+            if self.stall {
+                std::future::pending::<()>().await;
+            }
+            self.loads
+                .clone()
+                .map_err(|code| tonic::Status::new(code, "scripted"))
+        }
+        async fn flush_cache(&self, t: f32) -> Result<AdminAnswer, tonic::Status> {
+            self.inner.flush_cache(t).await
+        }
+        async fn start_profile(&self, o: &ProfileOptions) -> Result<AdminAnswer, tonic::Status> {
+            self.inner.start_profile(o).await
+        }
+        async fn stop_profile(&self) -> Result<AdminAnswer, tonic::Status> {
+            self.inner.stop_profile().await
+        }
+        async fn model_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+            self.inner.model_labels().await
+        }
+        async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+            self.inner.server_labels().await
+        }
+        async fn subscribe_kv_events(
+            &self,
+            s: u64,
+        ) -> Result<tonic::Streaming<crate::common_proto::KvEventBatch>, tonic::Status> {
+            self.inner.subscribe_kv_events(s).await
+        }
+        async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
+            self.inner.subscribe_load_records().await
+        }
+    }
+
+    struct SingleConn(Arc<dyn EngineConnection>);
+
+    impl std::fmt::Debug for SingleConn {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("SingleConn")
+        }
+    }
+
+    #[async_trait]
+    impl EngineConnector for SingleConn {
+        async fn connect_grpc(
+            &self,
+            _base_url: &str,
+            _runtime: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, crate::worker::EngineConnectError> {
+            Ok(Arc::clone(&self.0))
+        }
+        async fn connect_zmq(&self, _link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            Err("unused".to_string())
+        }
+        async fn dial_grpc(&self, _base_url: &str, _timeout: Duration) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let make = |loads, stall| {
+        SingleConn(Arc::new(LoadsConn {
+            inner: ScriptedAnswers::describing(
+                Ok(&[("model_path", "org/model-a")]),
+                Ok(&[("data_parallel_size", "4"), ("max_num_seqs", "64")]),
+            ),
+            loads,
+            stall,
+        }))
+    };
+
+    let (labels, _) = fetch_grpc_metadata(
+        &make(Err(tonic::Code::Unimplemented), false),
+        GRPC_URL,
+        RuntimeType::Vllm.as_str(),
+        true,
+    )
+    .await
+    .expect("strict tolerates Unimplemented GetLoads");
+    assert_eq!(label(&labels, "dp_size"), Some("4"));
+    assert_eq!(label(&labels, "dp_size_local"), None);
+
+    let (labels, _) = fetch_grpc_metadata(
+        &make(Err(tonic::Code::Unavailable), false),
+        GRPC_URL,
+        RuntimeType::Vllm.as_str(),
+        false,
+    )
+    .await
+    .expect("non-strict tolerates Unavailable GetLoads");
+    assert_eq!(label(&labels, "dp_size"), Some("4"));
+    assert_eq!(label(&labels, "max_num_seqs"), Some("64"));
+    assert_eq!(label(&labels, "dp_size_local"), None);
+
+    let err = fetch_grpc_metadata(
+        &make(Err(tonic::Code::Unavailable), false),
+        GRPC_URL,
+        RuntimeType::Vllm.as_str(),
+        true,
+    )
+    .await
+    .expect_err("strict fails on Unavailable GetLoads");
+    assert!(err.contains("Failed to fetch gRPC loads"), "{err}");
+
+    tokio::time::pause();
+    let (labels, _) = fetch_grpc_metadata(
+        &make(Ok(WorkerLoadResponse::default()), true),
+        GRPC_URL,
+        RuntimeType::Vllm.as_str(),
+        false,
+    )
+    .await
+    .expect("non-strict tolerates GetLoads timeout");
+    assert_eq!(label(&labels, "dp_size"), Some("4"));
+    assert_eq!(label(&labels, "max_num_seqs"), Some("64"));
+    assert_eq!(label(&labels, "dp_size_local"), None);
+
+    let err = fetch_grpc_metadata(
+        &make(Ok(WorkerLoadResponse::default()), true),
+        GRPC_URL,
+        RuntimeType::Vllm.as_str(),
+        true,
+    )
+    .await
+    .expect_err("strict fails on GetLoads timeout");
+    assert!(err.contains("timed out"), "{err}");
 }

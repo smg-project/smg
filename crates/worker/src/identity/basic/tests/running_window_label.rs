@@ -233,3 +233,66 @@ fn grouped_discovered_dp_window_scales_once_and_respects_rank_override_and_atten
         .build();
     assert_eq!(patched.max_running_requests(), Some(80));
 }
+
+#[test]
+fn local_dp_size_scales_multi_frontend_window_while_keeping_cluster_dp_size() {
+    for (local, expected) in [("1", 64), ("2", 128), ("4", 256)] {
+        let labels = map(&[
+            ("dp_size", "4"),
+            ("dp_size_local", local),
+            ("max_num_seqs", "64"),
+        ]);
+        let worker = BasicWorkerBuilder::new("grpc://vllm-mf:30000")
+            .labels(labels.clone())
+            .discovered_labels(labels)
+            .build();
+        assert_eq!(
+            worker.max_running_requests(),
+            Some(expected),
+            "dp_size=4 dp_size_local={local}"
+        );
+        assert_eq!(
+            worker
+                .metadata()
+                .spec
+                .labels
+                .get("dp_size")
+                .map(String::as_str),
+            Some("4")
+        );
+    }
+
+    let full = map(&[("dp_size", "4"), ("max_num_seqs", "64")]);
+    let worker = BasicWorkerBuilder::new("grpc://vllm-full:30000")
+        .labels(full.clone())
+        .discovered_labels(full)
+        .build();
+    assert_eq!(worker.max_running_requests(), Some(256));
+
+    let override_worker = BasicWorkerBuilder::new("grpc://vllm-mf-ov:30000")
+        .labels(map(&[
+            ("dp_size", "4"),
+            ("dp_size_local", "2"),
+            ("max_num_seqs", "80"),
+        ]))
+        .discovered_labels(map(&[
+            ("dp_size", "4"),
+            ("dp_size_local", "2"),
+            ("max_num_seqs", "64"),
+        ]))
+        .build();
+    assert_eq!(override_worker.max_running_requests(), Some(80));
+
+    for bad_local in ["0", "abc"] {
+        let labels = map(&[
+            ("dp_size", "4"),
+            ("dp_size_local", bad_local),
+            ("max_num_seqs", "64"),
+        ]);
+        let worker = BasicWorkerBuilder::new("grpc://vllm-bad-local:30000")
+            .labels(labels.clone())
+            .discovered_labels(labels)
+            .build();
+        assert_eq!(worker.max_running_requests(), Some(256), "{bad_local}");
+    }
+}
