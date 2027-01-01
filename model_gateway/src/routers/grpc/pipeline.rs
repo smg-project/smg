@@ -759,7 +759,14 @@ impl RequestPipeline {
                         attempt,
                         last_attempt && !keep,
                     ));
-                    placement::watch_attempt(policies, wait.take(), r).await
+                    placement::watch_attempt(
+                        policies,
+                        &model_id,
+                        RoutingPool::GrpcPipelineRegular,
+                        wait.take(),
+                        r,
+                    )
+                    .await
                 };
                 let ran = match ran {
                     Ok(res) => res,

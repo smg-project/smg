@@ -6060,9 +6060,15 @@ async fn run_ingress_takes_preemptible_so_ingress_eviction_requeues_instead_of_5
             let never = std::pin::pin!(async {
                 panic!("watch_attempt must not poll work when already evicted during ingress")
             });
-            let turning = placement::watch_attempt(&low_policies, wait, never)
-                .await
-                .expect_err("eviction during ingress yields a put-back Turning");
+            let turning = placement::watch_attempt(
+                &low_policies,
+                MODEL,
+                RoutingPool::GrpcPipelineRegular,
+                wait,
+                never,
+            )
+            .await
+            .expect_err("eviction during ingress yields a put-back Turning");
             drop(ctx);
             let hold = turning
                 .await
@@ -6127,7 +6133,13 @@ fn watch_attempt_holds_work_by_pin_ref_not_by_value() {
         let _keep = big;
         Ok(None)
     });
-    let watched = placement::watch_attempt(&policies, None, work);
+    let watched = placement::watch_attempt(
+        &policies,
+        MODEL,
+        RoutingPool::GrpcPipelineRegular,
+        None,
+        work,
+    );
     let size = size_of_val(&watched);
     assert!(
         size < 2048,
@@ -6310,4 +6322,432 @@ fn id_stamp_is_stable_classifies_all_variants() {
     .is_stable());
     assert!(!IdStamp::Suffixed { base_len: 5 }.is_stable());
     assert!(!IdStamp::Minted { prefix: "cmpl-" }.is_stable());
+}
+
+#[derive(Debug)]
+struct NoopGatewayRouter(&'static str);
+
+#[async_trait::async_trait]
+impl crate::routers::RouterTrait for NoopGatewayRouter {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn router_type(&self) -> &'static str {
+        self.0
+    }
+}
+
+#[tokio::test]
+async fn requeued_grpc_victim_arms_single_pool_hold_and_exits_when_last_grpc_worker_leaves_with_full_http_pool(
+) {
+    use openai_protocol::worker::WorkerStatus;
+    use smg_grand_central::engine::{DecisionEngine, Phase};
+    use smg_worker::test_support::no_health_check;
+    use tokio::sync::Notify;
+
+    use crate::{
+        routers::{
+            common::placement::{
+                hold::{engine_under, until},
+                tests::engine_registry,
+            },
+            error::extract_error_code_from_response,
+            factory::router_ids,
+            gateway::Gateway,
+        },
+        tenant::TenantKey,
+    };
+
+    let (a0, r0) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (a1, r1) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let aborted = Arc::new(Mutex::new(Vec::new()));
+    let port = spawn_stub(GatedScheduler {
+        call_gates: vec![
+            (0, Arc::clone(&a0), Arc::clone(&r0), true),
+            (1, Arc::clone(&a1), Arc::clone(&r1), false),
+        ],
+        seen_request_ids: Arc::clone(&seen),
+        aborted_request_ids: Arc::clone(&aborted),
+        ..Default::default()
+    })
+    .await;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let grpc_worker = register_worker_with_breaker(&registry, port, 5);
+    let http_worker = BasicWorkerBuilder::new("http://127.0.0.1:19721")
+        .connection_mode(ConnectionMode::Http)
+        .worker_type(WorkerType::Regular)
+        .runtime_type(RuntimeType::Sglang)
+        .models(vec![ModelCard::new(MODEL)])
+        .status(WorkerStatus::Ready)
+        .health_config(no_health_check())
+        .build();
+    registry
+        .register(Arc::new(http_worker))
+        .expect("register HTTP regular worker");
+
+    let policies = Arc::new(engine_registry());
+    let engine = engine_under(&registry, &grpc_preempt_spec(60_000));
+    policies.set_engine(engine);
+    let gateway = Gateway::new(Arc::clone(&registry)).with_policies(Arc::clone(&policies));
+    gateway.register_router(
+        router_ids::HTTP_REGULAR,
+        Arc::new(NoopGatewayRouter("http")),
+    );
+    gateway.register_router(
+        router_ids::GRPC_REGULAR,
+        Arc::new(NoopGatewayRouter("grpc")),
+    );
+    gateway.hand_lists();
+    tokio::task::yield_now().await;
+
+    let http_full = placement::select_single(
+        &registry,
+        &policies,
+        MODEL,
+        RoutingPool::HttpRegular,
+        None,
+        placement::PlacementInputs::default(),
+        placement::Stated::nothing,
+    )
+    .expect("fill surviving HTTP regular worker")
+    .into_guard(None);
+    assert_eq!(policies.single_pool_holds().tracked(), (0, 0));
+
+    let deps = PipelineDeps::new(
+        Arc::clone(&registry),
+        Arc::clone(&policies),
+        None,
+        None,
+        Duration::from_secs(60),
+    );
+    let pipeline = Arc::new(
+        RequestPipeline::build(Endpoint::Completion, Mode::Regular, &deps)
+            .expect("completion pipeline"),
+    );
+    let comps = components(Arc::clone(&registry)).await;
+
+    let (lp, lpol, lc) = (
+        Arc::clone(&pipeline),
+        Arc::clone(&policies),
+        Arc::clone(&comps),
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "concurrent victim task verifying SinglePoolHold across requeue wait"
+    )]
+    let low = tokio::spawn(async move {
+        let retry = fast_retry_config(1);
+        placement::watched(
+            &lpol,
+            lp.execute_completion(
+                completion_request(false),
+                None,
+                MODEL.to_string(),
+                lc,
+                Some(TenantRequestMeta::new(TenantKey::new("low"))),
+                None,
+                Some(&retry),
+            ),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), a0.notified())
+        .await
+        .expect("victim reaches gRPC worker");
+    first_response_read(&grpc_worker).await;
+
+    let (hp, hpol, hc) = (
+        Arc::clone(&pipeline),
+        Arc::clone(&policies),
+        Arc::clone(&comps),
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "concurrent preemptor holding gRPC slot while victim waits"
+    )]
+    let high = tokio::spawn(async move {
+        let retry = fast_retry_config(1);
+        placement::watched(
+            &hpol,
+            hp.execute_completion(
+                completion_request(false),
+                Some(interactive_headers()),
+                MODEL.to_string(),
+                hc,
+                Some(TenantRequestMeta::new(TenantKey::new("high"))),
+                None,
+                Some(&retry),
+            ),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), a1.notified())
+        .await
+        .expect("high takes gRPC worker slot");
+    until("requeued victim is held in queue", || {
+        engine_metric_total(&policies, "smg_policy_admission_held{") == 1
+    })
+    .await;
+    let first_id = seen.lock().unwrap_or_else(PoisonError::into_inner)[0].clone();
+    until("evicted victim aborted its gRPC stream after evict", || {
+        aborted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&first_id)
+    })
+    .await;
+
+    assert_eq!(
+        policies.single_pool_holds().tracked(),
+        (1, 1),
+        "evict must arm SinglePoolHold while requeued gRPC victim waits"
+    );
+    assert!(policies
+        .single_pool_holds()
+        .has_other(MODEL, RoutingPool::HttpRegular));
+    assert!(!policies
+        .single_pool_holds()
+        .has_other(MODEL, RoutingPool::GrpcPipelineRegular));
+
+    registry
+        .remove_by_url(grpc_worker.url())
+        .expect("remove sole gRPC worker");
+    gateway.single_lists().pools_of(MODEL, &mut |phase, _| {
+        panic!("requeued gRPC hold must withhold HttpRegular, got {phase:?}");
+    });
+    engine.sweep(Instant::now());
+
+    let low_answer = tokio::time::timeout(Duration::from_secs(5), low)
+        .await
+        .expect("requeued victim must wake promptly for unlisted retry despite full HTTP pool")
+        .expect("low task");
+    assert_eq!(
+        low_answer.status(),
+        http::StatusCode::NOT_FOUND,
+        "unlisted retry must report missing gRPC workers rather than 429 policy_hold_timeout"
+    );
+    assert_eq!(
+        extract_error_code_from_response(&low_answer),
+        "model_not_found"
+    );
+    assert_eq!(
+        policies.single_pool_holds().tracked(),
+        (0, 0),
+        "SinglePoolHold must release when reselect finishes"
+    );
+
+    let mut resumed = Vec::new();
+    gateway.single_lists().pools_of(MODEL, &mut |phase, lists| {
+        resumed.push((phase, lists.len()));
+    });
+    assert_eq!(
+        resumed,
+        [(Phase::Single, 1)],
+        "HttpRegular relisting must resume once requeued gRPC hold ends"
+    );
+
+    r0.notify_waiters();
+    r1.notify_waiters();
+    let high_answer = tokio::time::timeout(Duration::from_secs(5), high)
+        .await
+        .expect("high completes")
+        .expect("high task");
+    assert_eq!(high_answer.status(), http::StatusCode::OK);
+    drop(http_full);
+}
+
+#[tokio::test]
+async fn requeued_grpc_victim_releases_single_pool_hold_on_requeue_completion_and_disconnect() {
+    use openai_protocol::worker::WorkerStatus;
+    use smg_worker::test_support::no_health_check;
+    use tokio::sync::Notify;
+
+    use crate::{
+        routers::{
+            common::placement::{
+                hold::{engine_under, until},
+                tests::engine_registry,
+            },
+            factory::router_ids,
+            gateway::Gateway,
+        },
+        tenant::TenantKey,
+    };
+
+    for disconnect in [false, true] {
+        let (a0, r0) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let (a1, r1) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let aborted = Arc::new(Mutex::new(Vec::new()));
+        let port = spawn_stub(GatedScheduler {
+            call_gates: vec![
+                (0, Arc::clone(&a0), Arc::clone(&r0), true),
+                (1, Arc::clone(&a1), Arc::clone(&r1), false),
+            ],
+            seen_request_ids: Arc::clone(&seen),
+            aborted_request_ids: Arc::clone(&aborted),
+            ..Default::default()
+        })
+        .await;
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let grpc_worker = register_worker_with_breaker(&registry, port, 5);
+        let http_worker = BasicWorkerBuilder::new("http://127.0.0.1:19722")
+            .connection_mode(ConnectionMode::Http)
+            .worker_type(WorkerType::Regular)
+            .runtime_type(RuntimeType::Sglang)
+            .models(vec![ModelCard::new(MODEL)])
+            .status(WorkerStatus::Ready)
+            .health_config(no_health_check())
+            .build();
+        registry
+            .register(Arc::new(http_worker))
+            .expect("register HTTP regular worker");
+
+        let policies = Arc::new(engine_registry());
+        policies.set_engine(engine_under(&registry, &grpc_preempt_spec(60_000)));
+        let gateway = Gateway::new(Arc::clone(&registry)).with_policies(Arc::clone(&policies));
+        gateway.register_router(
+            router_ids::HTTP_REGULAR,
+            Arc::new(NoopGatewayRouter("http")),
+        );
+        gateway.register_router(
+            router_ids::GRPC_REGULAR,
+            Arc::new(NoopGatewayRouter("grpc")),
+        );
+        gateway.hand_lists();
+        tokio::task::yield_now().await;
+
+        let deps = PipelineDeps::new(
+            Arc::clone(&registry),
+            Arc::clone(&policies),
+            None,
+            None,
+            Duration::from_secs(60),
+        );
+        let pipeline = Arc::new(
+            RequestPipeline::build(Endpoint::Completion, Mode::Regular, &deps)
+                .expect("completion pipeline"),
+        );
+        let comps = components(Arc::clone(&registry)).await;
+
+        let (lp, lpol, lc) = (
+            Arc::clone(&pipeline),
+            Arc::clone(&policies),
+            Arc::clone(&comps),
+        );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "concurrent victim task verifying SinglePoolHold cleanup"
+        )]
+        let low = tokio::spawn(async move {
+            let retry = fast_retry_config(1);
+            placement::watched(
+                &lpol,
+                lp.execute_completion(
+                    completion_request(false),
+                    None,
+                    MODEL.to_string(),
+                    lc,
+                    Some(TenantRequestMeta::new(TenantKey::new("low"))),
+                    None,
+                    Some(&retry),
+                ),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), a0.notified())
+            .await
+            .expect("victim reaches gRPC worker");
+        first_response_read(&grpc_worker).await;
+
+        let (hp, hpol, hc) = (
+            Arc::clone(&pipeline),
+            Arc::clone(&policies),
+            Arc::clone(&comps),
+        );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "concurrent preemptor holding gRPC slot while victim waits"
+        )]
+        let high = tokio::spawn(async move {
+            let retry = fast_retry_config(1);
+            placement::watched(
+                &hpol,
+                hp.execute_completion(
+                    completion_request(false),
+                    Some(interactive_headers()),
+                    MODEL.to_string(),
+                    hc,
+                    Some(TenantRequestMeta::new(TenantKey::new("high"))),
+                    None,
+                    Some(&retry),
+                ),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), a1.notified())
+            .await
+            .expect("high takes gRPC worker slot");
+        until("requeued victim is held in queue", || {
+            engine_metric_total(&policies, "smg_policy_admission_held{") == 1
+        })
+        .await;
+        let first_id = seen.lock().unwrap_or_else(PoisonError::into_inner)[0].clone();
+        until("evicted victim aborted its gRPC stream after evict", || {
+            aborted
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&first_id)
+        })
+        .await;
+
+        assert_eq!(
+            policies.single_pool_holds().tracked(),
+            (1, 1),
+            "disconnect={disconnect}"
+        );
+
+        if disconnect {
+            low.abort();
+            let _ = low.await;
+            until("disconnected victim releases its ticket", || {
+                engine_metric_total(&policies, "smg_policy_admission_held{") == 0
+            })
+            .await;
+            assert_eq!(
+                policies.single_pool_holds().tracked(),
+                (0, 0),
+                "aborted Turning must release SinglePoolHold"
+            );
+            r0.notify_waiters();
+            r1.notify_waiters();
+            let high_answer = tokio::time::timeout(Duration::from_secs(5), high)
+                .await
+                .expect("high completes")
+                .expect("high task");
+            assert_eq!(high_answer.status(), http::StatusCode::OK);
+        } else {
+            r0.notify_waiters();
+            r1.notify_waiters();
+            let high_answer = tokio::time::timeout(Duration::from_secs(5), high)
+                .await
+                .expect("high completes")
+                .expect("high task");
+            assert_eq!(high_answer.status(), http::StatusCode::OK);
+            let low_answer = tokio::time::timeout(Duration::from_secs(5), low)
+                .await
+                .expect("requeued victim completes")
+                .expect("low task");
+            assert_eq!(low_answer.status(), http::StatusCode::OK);
+            assert_eq!(
+                policies.single_pool_holds().tracked(),
+                (0, 0),
+                "placed requeued victim must release SinglePoolHold"
+            );
+        }
+    }
 }

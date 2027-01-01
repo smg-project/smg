@@ -2505,12 +2505,19 @@ fn poll_put_out(wait: &Preemptible, cx: &mut std::task::Context<'_>) -> Option<U
     }
 }
 
-fn evict<D>(policies: &PolicyRegistry, dropped: D, u: Option<Unplaced>) -> Turning {
+fn evict<D>(
+    policies: &PolicyRegistry,
+    model_id: &str,
+    pool: RoutingPool,
+    dropped: D,
+    u: Option<Unplaced>,
+) -> Turning {
     use RelayOutcome::{Preempted, Requeued};
     let t = match (&u, policies.engine()) {
         (Some(Unplaced::Held(t)), Some(e)) => {
             let h = RequestHold::default();
             RequestHold::keep(Some(&h), e, *t, None, (None, false));
+            drop(arm_pool_hold(Some(&h), policies, model_id, pool));
             turn(h, policies)
         }
         _ => None,
@@ -2525,6 +2532,8 @@ fn evict<D>(policies: &PolicyRegistry, dropped: D, u: Option<Unplaced>) -> Turni
 
 pub(crate) async fn watch_attempt(
     policies: &PolicyRegistry,
+    model_id: &str,
+    pool: RoutingPool,
     wait: Option<Preemptible>,
     mut work: Pin<&mut impl Future<Output = Result<Option<Response>, Response>>>,
 ) -> Result<Result<Option<Response>, Response>, Turning> {
@@ -2542,17 +2551,19 @@ pub(crate) async fn watch_attempt(
         }
     })
     .await
-    .map_err(|(p, u)| evict(policies, p, Some(u)))?;
+    .map_err(|(p, u)| evict(policies, model_id, pool, p, Some(u)))?;
     let committed = match out {
         Ok(Some(resp)) => {
             let mut p = PendingFirstFrame::new(resp, wait);
             let f = std::future::poll_fn(|cx| p.poll_eviction(cx)).await;
-            Ok(Some(f.map_err(|ev| evict(policies, (ev.0, ev.1), ev.2))?))
+            Ok(Some(f.map_err(|ev| {
+                evict(policies, model_id, pool, (ev.0, ev.1), ev.2)
+            })?))
         }
         other if wait.commit() => other,
         other => {
             let u = poll_put_out(&wait, &mut Context::from_waker(Waker::noop()));
-            return Err(evict(policies, (other, wait), u));
+            return Err(evict(policies, model_id, pool, (other, wait), u));
         }
     };
     settle_watched_relay(RelayOutcome::Committed);
