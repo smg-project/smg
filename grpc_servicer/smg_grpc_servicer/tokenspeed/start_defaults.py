@@ -32,7 +32,7 @@ class _Entry:
 
 class _ActiveArgs(threading.local):
     def __init__(self) -> None:
-        self.ids: set[int] = set()
+        self.pending: dict[int, dict[int, _Entry | StartDefaultsState]] = {}
 
 
 _STATE_LOCK = threading.RLock()
@@ -191,7 +191,15 @@ def apply_start_defaults(
     state: StartDefaultsState | None = None,
 ) -> dict[str, Any]:
     enabled = start_defaults_enabled(environ)
-    if (arg_id := id(args)) in _ACTIVE.ids:
+    if (pending := _ACTIVE.pending.get(arg_id := id(args))) is not None:
+        if _weak_entry(args) is None:
+            for obj, frame, owner in _LAUNCH_STATE.get():
+                if obj is args:
+                    pending[id(frame)] = frame
+                    if owner is not None:
+                        pending[id(owner)] = owner
+            if state is not None:
+                pending[id(state)] = state
         return {}
     entries = _tracked_entries(args, state)
     with ExitStack() as stack:
@@ -203,7 +211,7 @@ def apply_start_defaults(
                     entry.decided = True
                 return {}
             stated = next((entry.stated for entry in entries if entry.stated is not None), None)
-        _ACTIVE.ids.add(arg_id)
+        _ACTIVE.pending[arg_id] = (pending := {})
         try:
             cur, applied = getattr(args, "prefill_decode_interval", False), {}
             if enabled and _should_default_interval(args, cur, stated):
@@ -233,8 +241,11 @@ def apply_start_defaults(
                         log.info("Start default: %s %s (%s; %s)", _FLAG, val, _WHY, opt)
                         applied["prefill_decode_interval"] = val
         finally:
-            _ACTIVE.ids.discard(arg_id)
+            _ACTIVE.pending.pop(arg_id, None)
         with _STATE_LOCK:
             for entry in entries:
+                entry.decided = True
+            for item in pending.values():
+                entry = item._for_args(args) if isinstance(item, StartDefaultsState) else item
                 entry.decided = True
         return applied

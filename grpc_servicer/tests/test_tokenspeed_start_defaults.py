@@ -1031,7 +1031,91 @@ def test_reentrant_validator_does_not_suppress_retry_after_failure(monkeypatch, 
     assert calls == 2
     assert start_defaults.apply_start_defaults(args, state=state) == {}
     assert calls == 2
-    assert start_defaults._ACTIVE.ids == set()
+    assert start_defaults._ACTIVE.pending == {}
+
+
+@pytest.mark.parametrize("shape", ["namespace", "slotted", "weakref"])
+@pytest.mark.parametrize("reenter_via", ["state", "launch_context_state"])
+@pytest.mark.parametrize("outcome", ["value_error", "success", "runtime_error"])
+def test_reentrant_state_shares_completed_decisions_but_not_propagated_errors(
+    monkeypatch, shape, reenter_via, outcome
+):
+    from smg_grpc_servicer.tokenspeed import start_defaults
+
+    monkeypatch.setattr(start_defaults, "_WEAK_STATE", {})
+
+    calls = 0
+    reentrant_results: list[dict[str, object]] = []
+    reentrant_state = start_defaults.StartDefaultsState()
+
+    def validate() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            if reenter_via == "state":
+                reentrant_results.append(
+                    start_defaults.apply_start_defaults(args, state=reentrant_state)
+                )
+            else:
+                with start_defaults.launch_context(args, state=reentrant_state):
+                    reentrant_results.append(start_defaults.apply_start_defaults(args))
+            if outcome == "value_error":
+                raise ValueError("rejected once")
+            if outcome == "runtime_error":
+                raise RuntimeError("transient validation error")
+
+    if shape == "weakref":
+
+        @dataclasses.dataclass
+        class _ReentrantArgs(_NullableIntervalArgs):
+            def validate_prefill_delay(self) -> None:
+                validate()
+
+        args: object = _ReentrantArgs(prefill_decode_interval=None)
+    elif shape == "slotted":
+        args = _SlottedValidatingArgs(prefill_decode_interval=None, validate_prefill_delay=validate)
+    else:
+        args = SimpleNamespace(
+            disaggregation_mode="null",
+            prefill_decode_interval=None,
+            validate_prefill_delay=validate,
+        )
+
+    if outcome == "runtime_error":
+        with (
+            start_defaults.launch_context(args),
+            pytest.raises(RuntimeError, match="transient validation error"),
+        ):
+            start_defaults.apply_start_defaults(args)
+        assert args.prefill_decode_interval is None
+        assert reentrant_results == [{}]
+        if reenter_via == "state" or shape == "weakref":
+            assert reentrant_state._entries == {}
+        assert start_defaults.apply_start_defaults(args, state=reentrant_state) == {
+            "prefill_decode_interval": 2
+        }
+        assert args.prefill_decode_interval == 2
+        assert calls == 2
+    elif outcome == "value_error":
+        with start_defaults.launch_context(args):
+            assert start_defaults.apply_start_defaults(args) == {}
+        assert args.prefill_decode_interval is None
+        assert reentrant_results == [{}]
+        assert start_defaults.apply_start_defaults(args, state=reentrant_state) == {}
+        assert args.prefill_decode_interval is None
+        assert calls == 1
+    else:
+        with start_defaults.launch_context(args):
+            assert start_defaults.apply_start_defaults(args) == {"prefill_decode_interval": 2}
+        assert args.prefill_decode_interval == 2
+        assert reentrant_results == [{}]
+        args.prefill_decode_interval = None
+        assert start_defaults.apply_start_defaults(args, state=reentrant_state) == {}
+        assert args.prefill_decode_interval is None
+        assert calls == 1
+
+    if shape == "weakref":
+        assert reentrant_state._entries == {}
 
 
 @pytest.mark.parametrize("mode", ["weakref", "state", "cross_scope"])
