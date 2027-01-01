@@ -2063,7 +2063,7 @@ async fn unsent_retry_fencing_out_of_order_completion_and_abort_admission() {
         "retry must keep its registry entry"
     );
     send_finish_with_kv(&mut engines[0], "retry-fence", 88, 0, 0.32).await;
-    let delivered = tokio::time::timeout(TIMEOUT, retry_rx.recv())
+    let (delivered, _) = tokio::time::timeout(TIMEOUT, retry_rx.recv())
         .await
         .expect("retry output")
         .expect("retry stream open")
@@ -5793,7 +5793,7 @@ fn a_routed_output_keeps_its_request_id_and_frees_the_step_frame() {
         "decoded within the frame, the id is a view of it"
     );
     registry.route(output, Instant::now());
-    let routed = receiver.try_recv().expect("routed").expect("an output");
+    let (routed, _) = receiver.try_recv().expect("routed").expect("an output");
     assert_eq!(routed.request_id(), "req-1");
     assert!(
         !lies_within(&frames[0], routed.request_id().as_bytes()),
@@ -5954,6 +5954,74 @@ fn tokenspeed_timing_only_layout_difference_preserves_agreed_columns() {
         layout_for(&[FINISHED_STATUS_CODES]),
     ]);
     assert_eq!(shifted, SlimOutputLayout::default());
+}
+
+#[test]
+fn tokenspeed_unpaired_logprob_column_mismatch_drops_whole_pair() {
+    use std::collections::BTreeMap;
+
+    use crate::protocol::tokenspeed::{
+        output::{
+            SlimOutputLayout, BASE_COLUMN_NAMES, BATCH_TOKEN_ID_OUT_SLIM_TAG,
+            INPUT_TOKEN_LOGPROBS_IDX, INPUT_TOKEN_LOGPROBS_VAL, INPUT_TOP_LOGPROBS_IDX,
+            INPUT_TOP_LOGPROBS_VAL, OUTPUT_TOP_LOGPROBS_IDX, OUTPUT_TOP_LOGPROBS_VAL,
+        },
+        TokenSpeedProtocol,
+    };
+
+    let layout_for = |extra: &[&str]| {
+        let cols: Vec<String> = BASE_COLUMN_NAMES
+            .iter()
+            .chain(extra.iter())
+            .map(|s| (*s).to_owned())
+            .collect();
+        TokenSpeedProtocol::read_layout(&EngineCoreReadyResponse {
+            positional_layouts: BTreeMap::from([(BATCH_TOKEN_ID_OUT_SLIM_TAG.to_owned(), cols)]),
+            ..default_ready_response()
+        })
+    };
+    let rank0 = layout_for(&[
+        INPUT_TOKEN_LOGPROBS_VAL,
+        INPUT_TOKEN_LOGPROBS_IDX,
+        INPUT_TOP_LOGPROBS_VAL,
+        INPUT_TOP_LOGPROBS_IDX,
+        OUTPUT_TOP_LOGPROBS_VAL,
+        OUTPUT_TOP_LOGPROBS_IDX,
+    ]);
+    let rank1 = layout_for(&[
+        INPUT_TOKEN_LOGPROBS_VAL,
+        "extra_col",
+        INPUT_TOKEN_LOGPROBS_IDX,
+        INPUT_TOP_LOGPROBS_VAL,
+        OUTPUT_TOP_LOGPROBS_VAL,
+        INPUT_TOP_LOGPROBS_IDX,
+        OUTPUT_TOP_LOGPROBS_IDX,
+    ]);
+    let negotiated = connection_layout::<TokenSpeedProtocol>(&[rank0, rank1]);
+    assert_eq!(
+        negotiated,
+        SlimOutputLayout::default(),
+        "agreed logprob value column without matching id column must drop the whole pair"
+    );
+
+    let top_rank0 = layout_for(&[OUTPUT_TOP_LOGPROBS_VAL, OUTPUT_TOP_LOGPROBS_IDX]);
+    let top_rank1 = layout_for(&[
+        OUTPUT_TOP_LOGPROBS_VAL,
+        "extra_col",
+        OUTPUT_TOP_LOGPROBS_IDX,
+    ]);
+    assert_eq!(
+        connection_layout::<TokenSpeedProtocol>(&[top_rank0, top_rank1]),
+        SlimOutputLayout::default()
+    );
+
+    let prompt_top_rank0 = layout_for(&[INPUT_TOP_LOGPROBS_VAL, INPUT_TOP_LOGPROBS_IDX]);
+    let prompt_top_rank1 =
+        layout_for(&[INPUT_TOP_LOGPROBS_VAL, "extra_col", INPUT_TOP_LOGPROBS_IDX]);
+    assert_eq!(
+        connection_layout::<TokenSpeedProtocol>(&[prompt_top_rank0, prompt_top_rank1]),
+        SlimOutputLayout::default()
+    );
 }
 
 #[tokio::test]

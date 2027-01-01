@@ -139,36 +139,34 @@ impl SlimOutputLayout {
         self.output_top_logprobs_val.is_some() && self.output_top_logprobs_idx.is_some()
     }
 
-    /// Preserves only optional column positions agreed on by every rank.
+    /// Preserves optional columns agreed by every rank, pairing logprob value/id columns.
     pub fn shared(layouts: &[Self]) -> Self {
         let Some((first, rest)) = layouts.split_first() else {
             return Self::default();
         };
-        let mut shared = first.clone();
-        macro_rules! agree {
-            ($($f:ident),+ $(,)?) => {
-                for other in rest {
-                    $(if shared.$f != other.$f { shared.$f = None; })+
-                }
-            };
+        let col = |f: fn(&Self) -> Option<usize>| {
+            f(first).filter(|&at| rest.iter().all(|o| f(o) == Some(at)))
+        };
+        let pair = |a, b| col(a).zip(col(b)).unzip();
+        let (in_v, in_i) = pair(|l| l.input_logprobs_val, |l| l.input_logprobs_idx);
+        let (in_tv, in_ti) = pair(|l| l.input_top_logprobs_val, |l| l.input_top_logprobs_idx);
+        let (out_tv, out_ti) = pair(|l| l.output_top_logprobs_val, |l| l.output_top_logprobs_idx);
+        Self {
+            num_resident_tokens: col(|l| l.num_resident_tokens),
+            num_waiting_uncached_tokens: col(|l| l.num_waiting_uncached_tokens),
+            estimated_running_prefill_tokens: col(|l| l.estimated_running_prefill_tokens),
+            estimated_prefill_token_rate: col(|l| l.estimated_prefill_token_rate),
+            request_timing: col(|l| l.request_timing),
+            finish_status: col(|l| l.finish_status),
+            finish_message: col(|l| l.finish_message),
+            finish_details: col(|l| l.finish_details),
+            input_logprobs_val: in_v,
+            input_logprobs_idx: in_i,
+            input_top_logprobs_val: in_tv,
+            input_top_logprobs_idx: in_ti,
+            output_top_logprobs_val: out_tv,
+            output_top_logprobs_idx: out_ti,
         }
-        agree!(
-            num_resident_tokens,
-            num_waiting_uncached_tokens,
-            estimated_running_prefill_tokens,
-            estimated_prefill_token_rate,
-            request_timing,
-            finish_status,
-            finish_message,
-            finish_details,
-            input_logprobs_val,
-            input_logprobs_idx,
-            input_top_logprobs_val,
-            input_top_logprobs_idx,
-            output_top_logprobs_val,
-            output_top_logprobs_idx,
-        );
-        shared
     }
 }
 
@@ -181,21 +179,16 @@ pub struct RequestTiming {
 }
 
 impl RequestTiming {
-    /// Prefill duration (`kv_ready - accepted`) and decode tail (`finished - kv_ready`, `0.0` when
-    /// absent or earlier) in seconds; `None` when prefill bounds are absent or non-positive.
+    /// Prefill duration (`kv_ready - accepted`) and decode tail (`finished - kv_ready`) in seconds.
     pub fn prefill_timing_secs(self) -> Option<(f64, f64)> {
         let kv_ready = self.kv_ready_ns?;
-        let prefill_secs = kv_ready.checked_sub(self.accepted_ns?).filter(|&n| n > 0)? as f64 / 1e9;
-        let tail_ns = self
-            .finished_ns
-            .map_or(0, |fin| fin.saturating_sub(kv_ready));
-        (prefill_secs.is_finite() && prefill_secs > 0.0)
-            .then_some((prefill_secs, tail_ns as f64 / 1e9))
+        let prefill = kv_ready.checked_sub(self.accepted_ns?).filter(|&n| n > 0)? as f64 / 1e9;
+        let tail = self.finished_ns.map_or(0, |f| f.saturating_sub(kv_ready)) as f64 / 1e9;
+        (prefill.is_finite() && prefill > 0.0).then_some((prefill, tail))
     }
 }
 
 type DeResult<T, E> = std::result::Result<T, E>;
-
 enum TimingKey {
     Events,
     Accepted,
@@ -205,109 +198,52 @@ enum TimingKey {
 }
 
 macro_rules! timing_seed {
-    ($name:ident => $val:ty, $default:expr, $($body:tt)*) => {
-        struct $name;
-        impl<'de> DeserializeSeed<'de> for $name {
-            type Value = $val;
-            fn deserialize<D: Deserializer<'de>>(self, d: D) -> DeResult<$val, D::Error> {
-                d.deserialize_any(self)
-            }
-        }
-        impl<'de> Visitor<'de> for $name {
-            type Value = $val;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str(stringify!($name))
-            }
-            fn visit_bool<E: DeError>(self, _: bool) -> DeResult<$val, E> { Ok($default) }
-            fn visit_f64<E: DeError>(self, _: f64) -> DeResult<$val, E> { Ok($default) }
-            fn visit_bytes<E: DeError>(self, _: &[u8]) -> DeResult<$val, E> { Ok($default) }
-            fn visit_none<E: DeError>(self) -> DeResult<$val, E> { Ok($default) }
-            fn visit_unit<E: DeError>(self) -> DeResult<$val, E> { Ok($default) }
-            fn visit_newtype_struct<D: Deserializer<'de>>(self, d: D) -> DeResult<$val, D::Error> {
-                IgnoredAny::deserialize(d)?;
-                Ok($default)
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> DeResult<$val, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok($default)
-            }
-            $($body)*
+    (@skip $v:ty; $($m:ident($($a:ty)?)),*) => { $(fn $m<E: DeError>(self $(, _: $a)?) -> DeResult<$v, E> { Ok(Default::default()) })* };
+    ($n:ident => $v:ty, $($b:tt)*) => {
+        struct $n;
+        impl<'de> DeserializeSeed<'de> for $n { type Value = $v; fn deserialize<D: Deserializer<'de>>(self, d: D) -> DeResult<$v, D::Error> { d.deserialize_any(self) } }
+        impl<'de> Visitor<'de> for $n {
+            type Value = $v;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(stringify!($n)) }
+            timing_seed!(@skip $v; visit_bool(bool), visit_f64(f64), visit_bytes(&[u8]), visit_none(), visit_unit());
+            fn visit_newtype_struct<D: Deserializer<'de>>(self, d: D) -> DeResult<$v, D::Error> { IgnoredAny::deserialize(d)?; Ok(Default::default()) }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> DeResult<$v, A::Error> { while s.next_element::<IgnoredAny>()?.is_some() {} Ok(Default::default()) }
+            $($b)*
         }
     };
-    (scalar $name:ident => $val:ty, $($body:tt)*) => {
-        timing_seed!($name => Option<$val>, None,
-            fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> DeResult<Option<$val>, A::Error> {
-                while m.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(None)
-            }
-            $($body)*
-        );
-    };
-    (map $name:ident => $val:ty, $default:expr, |$map:ident| $body:block) => {
-        timing_seed!($name => $val, $default,
-            fn visit_i64<E: DeError>(self, _: i64) -> DeResult<$val, E> { Ok($default) }
-            fn visit_u64<E: DeError>(self, _: u64) -> DeResult<$val, E> { Ok($default) }
-            fn visit_str<E: DeError>(self, _: &str) -> DeResult<$val, E> { Ok($default) }
-            fn visit_map<A: MapAccess<'de>>(self, mut $map: A) -> DeResult<$val, A::Error> $body
-        );
+    (scalar $n:ident => $v:ty, $($b:tt)*) => { timing_seed!($n => Option<$v>, fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> DeResult<Option<$v>, A::Error> { while m.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {} Ok(None) } $($b)*); };
+    (map $n:ident => $v:ty, |$o:ident, $m:ident| { $($p:pat => $e:expr),+ $(,)? }) => {
+        timing_seed!($n => $v, timing_seed!(@skip $v; visit_i64(i64), visit_u64(u64), visit_str(&str));
+            fn visit_map<A: MapAccess<'de>>(self, mut $m: A) -> DeResult<$v, A::Error> {
+                let mut $o = <$v>::default();
+                while let Some(k) = $m.next_key_seed(KeySeed)? { match k { $($p => $e,)+ _ => drop($m.next_value::<IgnoredAny>()?) } }
+                Ok($o)
+            });
     };
 }
 
 timing_seed!(scalar KeySeed => TimingKey,
-    fn visit_i64<E: DeError>(self, _: i64) -> DeResult<Option<TimingKey>, E> { Ok(None) }
-    fn visit_u64<E: DeError>(self, _: u64) -> DeResult<Option<TimingKey>, E> { Ok(None) }
+    timing_seed!(@skip Option<TimingKey>; visit_i64(i64), visit_u64(u64));
     fn visit_str<E: DeError>(self, v: &str) -> DeResult<Option<TimingKey>, E> {
         Ok(match v {
-            "events" => Some(TimingKey::Events),
-            "accepted" => Some(TimingKey::Accepted),
-            "kv_ready" => Some(TimingKey::KvReady),
-            "finished" => Some(TimingKey::Finished),
-            "ts_mono_ns" => Some(TimingKey::TsMonoNs),
-            _ => None,
+            "events" => Some(TimingKey::Events), "accepted" => Some(TimingKey::Accepted),
+            "kv_ready" => Some(TimingKey::KvReady), "finished" => Some(TimingKey::Finished),
+            "ts_mono_ns" => Some(TimingKey::TsMonoNs), _ => None,
         })
     }
 );
-
 timing_seed!(scalar NanosSeed => u64,
     fn visit_i64<E: DeError>(self, v: i64) -> DeResult<Option<u64>, E> { Ok(u64::try_from(v).ok()) }
     fn visit_u64<E: DeError>(self, v: u64) -> DeResult<Option<u64>, E> { Ok(Some(v)) }
     fn visit_str<E: DeError>(self, v: &str) -> DeResult<Option<u64>, E> { Ok(v.parse().ok()) }
 );
-
-timing_seed!(map StampSeed => Option<u64>, None, |map| {
-    let mut ts = None;
-    while let Some(key) = map.next_key_seed(KeySeed)? {
-        match key {
-            Some(TimingKey::TsMonoNs) => ts = map.next_value_seed(NanosSeed)?,
-            _ => drop(map.next_value::<IgnoredAny>()?),
-        }
-    }
-    Ok(ts)
+timing_seed!(map StampSeed => Option<u64>, |ts, m| { Some(TimingKey::TsMonoNs) => ts = m.next_value_seed(NanosSeed)? });
+timing_seed!(map EventsSeed => RequestTiming, |out, m| {
+    Some(TimingKey::Accepted) => out.accepted_ns = m.next_value_seed(StampSeed)?,
+    Some(TimingKey::KvReady) => out.kv_ready_ns = m.next_value_seed(StampSeed)?,
+    Some(TimingKey::Finished) => out.finished_ns = m.next_value_seed(StampSeed)?,
 });
-
-timing_seed!(map EventsSeed => RequestTiming, RequestTiming::default(), |map| {
-    let mut out = RequestTiming::default();
-    while let Some(key) = map.next_key_seed(KeySeed)? {
-        match key {
-            Some(TimingKey::Accepted) => out.accepted_ns = map.next_value_seed(StampSeed)?,
-            Some(TimingKey::KvReady) => out.kv_ready_ns = map.next_value_seed(StampSeed)?,
-            Some(TimingKey::Finished) => out.finished_ns = map.next_value_seed(StampSeed)?,
-            _ => drop(map.next_value::<IgnoredAny>()?),
-        }
-    }
-    Ok(out)
-});
-
-timing_seed!(map EntrySeed => RequestTiming, RequestTiming::default(), |map| {
-    let mut out = RequestTiming::default();
-    while let Some(key) = map.next_key_seed(KeySeed)? {
-        match key {
-            Some(TimingKey::Events) => out = map.next_value_seed(EventsSeed)?,
-            _ => drop(map.next_value::<IgnoredAny>()?),
-        }
-    }
-    Ok(out)
-});
+timing_seed!(map EntrySeed => RequestTiming, |out, m| { Some(TimingKey::Events) => out = m.next_value_seed(EventsSeed)? });
 
 impl<'de> Deserialize<'de> for RequestTiming {
     fn deserialize<D: Deserializer<'de>>(d: D) -> DeResult<Self, D::Error> {
@@ -735,7 +671,7 @@ impl BatchTokenIDOutSlim {
             input_top_logprobs_idx,
             output_top_logprobs_val,
             output_top_logprobs_idx,
-            request_timing,
+            mut request_timing,
             // Batch-level fields, not per-request columns; the caller reads
             // them off the batch before splitting.
             engine_index: _,
@@ -749,16 +685,19 @@ impl BatchTokenIDOutSlim {
             estimated_prefill_token_rate: _,
         } = self;
 
-        let request_timing = if detail_ragged(request_timing.len()) {
-            tracing::warn!(
-                rids = n,
-                request_timing = request_timing.len(),
-                "discarding misaligned request_timing column on BatchTokenIDOutSlim"
-            );
-            Vec::new()
-        } else {
-            request_timing
-        };
+        if detail_ragged(request_timing.len()) {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static LOGGED: AtomicBool = AtomicBool::new(false);
+            if !LOGGED.swap(true, Ordering::Relaxed) {
+                let timing = request_timing.len();
+                tracing::warn!(
+                    rids = n,
+                    timing,
+                    "discarding misaligned request_timing (once)"
+                );
+            }
+            request_timing.clear();
+        }
 
         let mut statuses = finished_status_codes.into_iter();
         let mut messages = finished_messages.into_iter();

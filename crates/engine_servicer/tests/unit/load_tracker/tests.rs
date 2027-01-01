@@ -565,7 +565,7 @@ fn rejected_sub_millisecond_fallback_does_not_suppress_valid_engine_timing() {
     let mut choice = ChoiceLoad::new(0, 0, PrefillProbe::armed(now));
     choice.count_prompt(&loads, "r1", 200, 0, now + Duration::from_micros(200));
     assert_eq!(loads.prefill_samples(0), 0);
-    choice.prefill_computed(&loads, PrefillSample::Anchored(200, 0.02, 0.0));
+    choice.prefill_computed(&loads, PrefillSample::Anchored(200, 0.02, 0.0, now));
     assert_eq!(loads.prefill_samples(0), 1);
 }
 
@@ -575,11 +575,12 @@ fn anchored_engine_samples_unify_with_servicer_axis_and_expire_by_decode_tail() 
     let origin = loads.epoch;
     let at = |s: f64| origin + Duration::from_secs_f64(s);
 
-    assert!(!loads.prefill_anchored_at(0, 200, 0.02, 90.0, at(100.0)));
+    assert!(!loads.prefill_anchored_at(0, 200, 0.02, 90.0, at(100.0), at(100.0)));
+    assert!(!loads.prefill_anchored_at(0, 200, 0.02, 30.0, at(60.0), at(100.0)));
     assert_eq!(loads.prefill_samples(0), 0);
 
-    assert!(loads.prefill_anchored_at(0, 200, 0.02, 40.0, at(100.0)));
-    assert!(loads.prefill_anchored_at(0, 200, 0.02, 40.0, at(100.05)));
+    assert!(loads.prefill_anchored_at(0, 200, 0.02, 40.0, at(100.0), at(100.0)));
+    assert!(loads.prefill_anchored_at(0, 200, 0.02, 40.0, at(100.05), at(100.05)));
     let rate = loads
         .estimate_at(0, 0, at(100.05))
         .prefill_throughput
@@ -590,11 +591,93 @@ fn anchored_engine_samples_unify_with_servicer_axis_and_expire_by_decode_tail() 
     let mixed = LoadTracker::default();
     let base = mixed.epoch + Duration::from_secs(10);
     assert!(mixed.prefill_observed(0, 200, base, base + Duration::from_millis(20)));
-    assert!(mixed.prefill_anchored_at(0, 200, 0.02, 0.0, base + Duration::from_millis(20)));
+    assert!(mixed.prefill_anchored_at(
+        0,
+        200,
+        0.02,
+        0.0,
+        base + Duration::from_millis(20),
+        base + Duration::from_millis(20),
+    ));
     assert_eq!(mixed.prefill_entries(0), 1);
     let combined = mixed
         .estimate_at(0, 0, base + Duration::from_millis(20))
         .prefill_throughput
         .expect("mixed rate");
     assert!((combined - 20_000.0).abs() < 1e-6, "{combined}");
+}
+
+#[test]
+fn backdated_samples_evict_oldest_observed_never_fresher_samples() {
+    let loads = LoadTracker::default();
+    let origin = loads.epoch;
+    let at = |s: f64| origin + Duration::from_secs_f64(s);
+
+    assert!(loads.prefill_anchored_at(0, 200, 0.02, 0.0, at(99.92), at(99.92)));
+    assert!(loads.prefill_anchored_at(0, 200, 0.02, 0.0, at(99.97), at(99.97)));
+    for idx in 0..PREFILL_ENTRIES {
+        let tail = 59.1 + (idx as f64) * 0.01;
+        let _ = loads.prefill_anchored_at(0, 100, 0.002, tail, at(100.0), at(100.0));
+    }
+    let rate = loads
+        .estimate_at(0, 0, at(101.0))
+        .prefill_throughput
+        .expect("fresh samples must survive 64 backdated near-TTL completions");
+    assert!((rate - 10_000.0).abs() < 1e-6, "{rate}");
+
+    let descending = LoadTracker::default();
+    let d_origin = descending.epoch;
+    let d_at = |s: f64| d_origin + Duration::from_secs_f64(s);
+    assert!(descending.prefill_anchored_at(0, 200, 0.02, 0.0, d_at(99.92), d_at(99.92)));
+    assert!(descending.prefill_anchored_at(0, 200, 0.02, 0.0, d_at(99.97), d_at(99.97)));
+    for idx in (0..PREFILL_ENTRIES).rev() {
+        let tail = 59.1 + (idx as f64) * 0.01;
+        let _ = descending.prefill_anchored_at(0, 100, 0.002, tail, d_at(100.0), d_at(100.0));
+    }
+    assert!(
+        !descending.prefill_anchored_at(0, 100, 0.002, 59.95, d_at(100.0), d_at(100.0)),
+        "incoming sample older than all 64 kept entries must be dropped"
+    );
+    let d_rate = descending
+        .estimate_at(0, 0, d_at(101.0))
+        .prefill_throughput
+        .expect("fresh samples must survive descending backdated completions");
+    assert!((d_rate - 10_000.0).abs() < 1e-6, "{d_rate}");
+}
+
+#[test]
+fn interleaved_out_of_order_batch_finishes_merge_within_span() {
+    let loads = LoadTracker::default();
+    let origin = loads.epoch;
+    let at = |s: f64| origin + Duration::from_secs_f64(s);
+
+    for _ in 0..PREFILL_ENTRIES {
+        assert!(loads.prefill_anchored_at(0, 1_000, 0.1, 0.9, at(11.0), at(11.0)));
+        assert!(loads.prefill_anchored_at(0, 1_000, 0.1, 0.4, at(11.0), at(11.0)));
+    }
+    assert_eq!(loads.prefill_entries(0), 2);
+    assert_eq!(loads.prefill_samples(0), PREFILL_ENTRIES * 2);
+    let rate = loads
+        .estimate_at(0, 0, at(11.0))
+        .prefill_throughput
+        .expect("interleaved batches");
+    assert!(
+        (rate - 640_000.0).abs() < 1e-3,
+        "expected 640000 tok/s, got {rate}"
+    );
+}
+
+#[test]
+fn anchored_one_millisecond_prefill_is_accepted_regardless_of_uptime() {
+    let loads = LoadTracker::default();
+    let origin = loads.epoch;
+    let at = |s: f64| origin + Duration::from_secs_f64(s);
+
+    assert!(
+        loads.prefill_anchored_at(0, 100, 0.001, 0.0, at(10.0), at(10.0)),
+        "exact 1 ms prefill at end=10.0 must pass minimum-duration threshold"
+    );
+    assert!(loads.prefill_anchored_at(0, 100, 0.001, 0.0, at(100.0), at(100.0)));
+    assert!(!loads.prefill_anchored_at(0, 100, 0.000_999, 0.0, at(10.0), at(10.0)));
+    assert_eq!(loads.prefill_samples(0), 2);
 }

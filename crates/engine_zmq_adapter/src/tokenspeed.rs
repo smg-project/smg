@@ -26,6 +26,7 @@ use engine_zmq_client::{
 use futures::Stream;
 use openai_protocol::worker::WorkerType;
 use smg_grpc_client::{common_proto as common, tokenspeed_proto, vllm_proto as vllm};
+use tokio::time::Instant;
 use tracing::warn;
 
 use crate::{
@@ -71,7 +72,7 @@ pub struct TokenSpeedGenerateStream {
     pending: Option<vllm::GenerateResponse>,
     /// The proto carries prompt logprobs on the first token-bearing chunk only.
     input_logprobs_emitted: bool,
-    prefill_sample: Option<(u32, f64, f64)>,
+    prefill_sample: Option<(u32, f64, f64, Instant)>,
     prefill_sampled: bool,
 }
 
@@ -95,8 +96,8 @@ impl TokenSpeedGenerateStream {
         }
     }
 
-    /// Engine-timed `(computed_tokens, prefill_secs, decode_tail_secs)`, emitted at most once.
-    pub fn take_prefill_sample(&mut self) -> Option<(u32, f64, f64)> {
+    /// Engine-timed `(computed_tokens, prefill_secs, decode_tail_secs, received_at)`, once.
+    pub fn take_prefill_sample(&mut self) -> Option<(u32, f64, f64, Instant)> {
         self.prefill_sample.take()
     }
 
@@ -258,13 +259,12 @@ impl MappedGenerateStream for TokenSpeedGenerateStream {
             &mut self.input_logprobs_emitted,
         );
         if !self.prefill_sampled {
-            if let Some((prefill_secs, decode_tail_secs)) =
-                timing.and_then(RequestTiming::prefill_timing_secs)
-            {
+            if let Some((prefill, tail)) = timing.and_then(RequestTiming::prefill_timing_secs) {
                 self.prefill_sampled = true;
                 let s = &self.state;
-                let tokens = s.prompt_tokens.saturating_sub(s.cached_tokens);
-                self.prefill_sample = Some((tokens, prefill_secs, decode_tail_secs));
+                let at = self.inner.last_received_at().unwrap_or_else(Instant::now);
+                let toks = s.prompt_tokens.saturating_sub(s.cached_tokens);
+                self.prefill_sample = Some((toks, prefill, tail, at));
             }
         }
         Ok(response)
@@ -578,18 +578,15 @@ pub(crate) struct LogprobColumns {
 }
 
 impl LogprobColumns {
-    pub(crate) fn of(engines: &[ConnectedEngine]) -> Self {
+    pub(crate) fn of(engines: &[ConnectedEngine]) -> (Self, SlimOutputLayout) {
         let layouts: Vec<SlimOutputLayout> = engines
             .iter()
-            .map(|engine| SlimOutputLayout::declared(&engine.ready_response.positional_layouts))
+            .map(|engine| TokenSpeedProtocol::read_layout(&engine.ready_response))
             .collect();
-        Self {
-            prompt: !layouts.is_empty()
-                && layouts
-                    .iter()
-                    .all(SlimOutputLayout::carries_prompt_logprobs),
-            top: !layouts.is_empty() && layouts.iter().all(SlimOutputLayout::carries_top_logprobs),
-        }
+        let shared = TokenSpeedProtocol::shared_layout(&layouts);
+        let prompt = shared.carries_prompt_logprobs();
+        let top = shared.carries_top_logprobs();
+        (Self { prompt, top }, shared)
     }
 }
 
@@ -776,13 +773,8 @@ impl TokenSpeedHandshakes {
                     .iter()
                     .all(|engine| declares(&engine.ready_response))
         };
-        let layouts: Vec<SlimOutputLayout> = engines
-            .iter()
-            .map(|e| TokenSpeedProtocol::read_layout(&e.ready_response))
-            .collect();
-        let carries_request_timing = TokenSpeedProtocol::shared_layout(&layouts)
-            .request_timing
-            .is_some()
+        let (logprobs, shared) = LogprobColumns::of(engines);
+        let carries_request_timing = shared.request_timing.is_some()
             && engines
                 .iter()
                 .all(|e| e.ready_response.disaggregation_role() != Some("prefill"));
@@ -798,7 +790,7 @@ impl TokenSpeedHandshakes {
             carries_request_timing,
             ranks,
             encoders,
-            logprobs: LogprobColumns::of(engines),
+            logprobs,
             grid_tensors: engines.first().map_or(GridTensors::Positions, |engine| {
                 GridTensors::declared(&engine.ready_response)
             }),
@@ -1358,6 +1350,67 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn logprob_capabilities_follow_shared_negotiated_layout() {
+        use engine_zmq_client::protocol::tokenspeed::output::{
+            BASE_COLUMN_NAMES, BATCH_TOKEN_ID_OUT_SLIM_TAG, INPUT_TOKEN_LOGPROBS_IDX,
+            INPUT_TOKEN_LOGPROBS_VAL, OUTPUT_TOP_LOGPROBS_IDX, OUTPUT_TOP_LOGPROBS_VAL,
+        };
+        let rank = |index: u32, extra: &[&str]| {
+            let mut ready = default_ready_response();
+            let cols: Vec<String> = BASE_COLUMN_NAMES
+                .iter()
+                .chain(extra.iter())
+                .map(|s| (*s).to_owned())
+                .collect();
+            ready
+                .positional_layouts
+                .insert(BATCH_TOKEN_ID_OUT_SLIM_TAG.to_owned(), cols);
+            ConnectedEngine {
+                engine_id: EngineId::from_engine_index(index),
+                ready_response: ready,
+            }
+        };
+        let r0 = rank(
+            0,
+            &[
+                INPUT_TOKEN_LOGPROBS_VAL,
+                INPUT_TOKEN_LOGPROBS_IDX,
+                OUTPUT_TOP_LOGPROBS_VAL,
+                OUTPUT_TOP_LOGPROBS_IDX,
+            ],
+        );
+        let r1_shifted_idx = rank(
+            1,
+            &[
+                INPUT_TOKEN_LOGPROBS_VAL,
+                "extra_col",
+                INPUT_TOKEN_LOGPROBS_IDX,
+                OUTPUT_TOP_LOGPROBS_VAL,
+                "extra_col_2",
+                OUTPUT_TOP_LOGPROBS_IDX,
+            ],
+        );
+        let mixed = TokenSpeedHandshakes::declared(&[r0.clone(), r1_shifted_idx]);
+        assert!(
+            !mixed.logprobs.prompt && !mixed.logprobs.top,
+            "mismatched logprob id positions must disable capabilities: {:?}",
+            mixed.logprobs
+        );
+
+        let r1_aligned = rank(
+            1,
+            &[
+                INPUT_TOKEN_LOGPROBS_VAL,
+                INPUT_TOKEN_LOGPROBS_IDX,
+                OUTPUT_TOP_LOGPROBS_VAL,
+                OUTPUT_TOP_LOGPROBS_IDX,
+            ],
+        );
+        let aligned = TokenSpeedHandshakes::declared(&[r0, r1_aligned]);
+        assert!(aligned.logprobs.prompt && aligned.logprobs.top);
+    }
+
     #[tokio::test]
     async fn tokenspeed_stream_takes_prefill_sample_once_and_skips_errors_and_invalid_timing() {
         let (client, _engine, _dir) = connected_pair(RuntimeType::TokenSpeed).await;
@@ -1397,7 +1450,10 @@ pub(crate) mod tests {
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(stream.take_prefill_sample(), Some((75, 0.05, 0.001)));
+        let sample = stream
+            .take_prefill_sample()
+            .expect("terminal timing sample");
+        assert_eq!((sample.0, sample.1, sample.2), (75, 0.05, 0.001));
         assert_eq!(stream.take_prefill_sample(), None);
         stream
             .map_output(TokenSpeedOutput {

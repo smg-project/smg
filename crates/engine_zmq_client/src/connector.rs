@@ -72,8 +72,8 @@ pub type AtSend<'a> = &'a mut (dyn FnMut() + Send);
 /// Per-request channels are unbounded on purpose: the dispatcher fans out under the registry lock,
 /// so one slow consumer would stall every request and backpressure would wedge the engine. A queued
 /// output carries its request's own id ([`EngineOutput::own_request_id`]), not a step frame's view.
-type OutputSender<O> = mpsc::UnboundedSender<Result<O>>;
-type OutputReceiver<O> = mpsc::UnboundedReceiver<Result<O>>;
+type OutputSender<O> = mpsc::UnboundedSender<Result<(O, Instant)>>;
+type OutputReceiver<O> = mpsc::UnboundedReceiver<Result<(O, Instant)>>;
 
 struct RequestRegistry<O> {
     closed: Option<Arc<Error>>,
@@ -283,7 +283,7 @@ impl<O: EngineOutput> RequestRegistry<O> {
             }
             if let Some(entry) = self.retire(output.request_id()) {
                 output.own_request_id(entry.id);
-                let _ = entry.sender.send(Ok(output));
+                let _ = entry.sender.send(Ok((output, received_at)));
             }
             return;
         }
@@ -308,7 +308,7 @@ impl<O: EngineOutput> RequestRegistry<O> {
         output.own_request_id(entry.id.clone());
         // Keep the entry registered if the stream was dropped: `forward_abort` retires it
         // atomically, so a same-ID retry cannot register in the gap and suppress that abort.
-        let _ = entry.sender.send(Ok(output));
+        let _ = entry.sender.send(Ok((output, received_at)));
     }
 
     fn attempt_of(&self, request_id: &str) -> u64 {
@@ -1846,8 +1846,8 @@ fn connection_layout<P: EngineProtocol>(layouts: &[P::Layout]) -> P::Layout {
         warn!(
             ?shared,
             "the engines of this connection declare different layouts: each is sent its \
-             requests in the form it declared, and outputs are read using only the columns \
-             all ranks agree on"
+             requests in the form it declared, and every output is read in the `shared` form \
+             logged here; an engine whose outputs are laid out otherwise is not read"
         );
     }
     shared
@@ -2486,6 +2486,7 @@ impl<P: EngineProtocol> Client<P> {
             attempt,
             receiver,
             abort_tx: self.inner.abort_tx.clone(),
+            last_received_at: None,
             finished: false,
         })
     }
@@ -3174,6 +3175,7 @@ pub struct RequestStream<P: EngineProtocol> {
     attempt: u64,
     receiver: OutputReceiver<P::Output>,
     abort_tx: mpsc::UnboundedSender<AbortWork>,
+    last_received_at: Option<Instant>,
     finished: bool,
 }
 
@@ -3193,6 +3195,11 @@ impl<P: EngineProtocol> RequestStream<P> {
     pub fn engine_id(&self) -> &EngineId {
         &self.engine_id
     }
+
+    /// Batch receipt instant captured on the PULL socket for the last yielded output.
+    pub fn last_received_at(&self) -> Option<Instant> {
+        self.last_received_at
+    }
 }
 
 impl<P: EngineProtocol> Stream for RequestStream<P> {
@@ -3207,7 +3214,8 @@ impl<P: EngineProtocol> Stream for RequestStream<P> {
             return Poll::Ready(None);
         }
         match self.receiver.poll_recv(cx) {
-            Poll::Ready(Some(Ok(output))) => {
+            Poll::Ready(Some(Ok((output, received_at)))) => {
+                self.last_received_at = Some(received_at);
                 if output.finished() {
                     self.finished = true;
                 }

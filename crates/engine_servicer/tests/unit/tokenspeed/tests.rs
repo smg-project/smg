@@ -5587,3 +5587,126 @@ async fn string_stop_keeps_fallback_probe_armed_on_request_timing_connection() {
     assert_eq!(loads.prefill_samples(0), 1);
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
+
+#[tokio::test]
+async fn batched_prefills_polled_apart_keep_engine_concurrency() {
+    let mut h = harness_with_ready(model_info(), None, request_timing_ready(None)).await;
+    let loads = &h.server.state.shared.loads;
+    let mut s1 = generate::generate(
+        &h.server.state,
+        generate_request("bat1", false, Vec::new()),
+        servicer::RequestOrigin::Client,
+    )
+    .await
+    .unwrap();
+    recv_add(&mut h.engine_in).await;
+    let mut s2 = generate::generate(
+        &h.server.state,
+        generate_request("bat2", false, Vec::new()),
+        servicer::RequestOrigin::Client,
+    )
+    .await
+    .unwrap();
+    recv_add(&mut h.engine_in).await;
+    send_raw_timing_batch(
+        &mut h.engine_out,
+        &[
+            ("bat1", vec![10], "stop", 200, 1, 0),
+            ("bat2", vec![11], "stop", 200, 1, 0),
+        ],
+        serde_json::json!([
+            wire_timing_entry(
+                "plain",
+                Some("10000000000"),
+                Some("10020000000"),
+                Some("10020000000"),
+            ),
+            wire_timing_entry(
+                "plain",
+                Some("10000000000"),
+                Some("10020000000"),
+                Some("10020000000"),
+            ),
+        ]),
+    )
+    .await;
+    while s1.next().bounded().await.is_some() {}
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    while s2.next().bounded().await.is_some() {}
+    assert_eq!(loads.prefill_samples(0), 2);
+    assert_eq!(
+        loads.prefill_entries(0),
+        1,
+        "rows from one batch polled 35 ms apart must anchor to the common batch receipt"
+    );
+    let polled = h
+        .client
+        .get_loads(ts::GetLoadsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    let rate = polled.loads[0]
+        .prefill_throughput
+        .expect("batched prefill throughput");
+    assert!(
+        (rate - 20_000.0).abs() < 1e-6,
+        "expected 20000 tok/s from concurrent 20 ms prefills, got {rate}"
+    );
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn unmatched_string_stop_records_engine_timing_not_provisional_fallback() {
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
+    let mut h = harness_with_ready(model_info(), Some(tokenizer), request_timing_ready(None)).await;
+    let loads = &h.server.state.shared.loads;
+    for (idx, id) in ["unm1", "unm2"].into_iter().enumerate() {
+        let mut stream = h
+            .client
+            .generate(generate_request(id, true, vec!["Hello world".to_string()]))
+            .await
+            .unwrap()
+            .into_inner();
+        recv_add(&mut h.engine_in).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        send_raw_timing_batch(
+            &mut h.engine_out,
+            &[(id, vec![1], "", 200, 1, 0)],
+            serde_json::json!([]),
+        )
+        .await;
+        stream.message().bounded().await.unwrap().unwrap();
+        assert_eq!(
+            loads.prefill_samples(0),
+            idx,
+            "first chunk with configured string stop must stay provisional"
+        );
+        send_raw_timing_batch(
+            &mut h.engine_out,
+            &[(id, vec![3], "stop", 200, 2, 0)],
+            serde_json::json!([wire_timing_entry(
+                "plain",
+                Some("10000000000"),
+                Some("10020000000"),
+                Some("10020000000"),
+            )]),
+        )
+        .await;
+        while stream.message().bounded().await.unwrap().is_some() {}
+    }
+    assert_eq!(loads.prefill_samples(0), 2);
+    let polled = h
+        .client
+        .get_loads(ts::GetLoadsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    let rate = polled.loads[0]
+        .prefill_throughput
+        .expect("engine timing after unmatched string stop");
+    assert!(
+        (rate - 10_000.0).abs() < 1.0,
+        "expected 10000 tok/s from 20 ms engine timing, got {rate}"
+    );
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}

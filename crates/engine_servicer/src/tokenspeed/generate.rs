@@ -93,8 +93,10 @@ pub(super) async fn generate(
             state.shared.metrics.uncounted(),
         ),
     };
-    if client.tokenspeed_carries_request_timing() && stop_rules.is_none() {
-        probe = PrefillProbe::default();
+    if client.tokenspeed_carries_request_timing() {
+        probe = stop_rules
+            .as_ref()
+            .map_or_else(PrefillProbe::default, |_| probe.defer());
     }
     let mut choices = Choices::new();
     for sub in subs {

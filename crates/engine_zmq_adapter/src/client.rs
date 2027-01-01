@@ -1904,8 +1904,7 @@ impl ZmqEngineClient {
                 .all(|engine| wire_carries_control_calls(&engine.ready_response.positional_layouts))
     }
 
-    /// Whether the negotiated TokenSpeed output layout includes `request_timing` on a non-prefill
-    /// connection.
+    /// Whether the shared TokenSpeed layout includes `request_timing` on a non-prefill connection.
     pub fn tokenspeed_carries_request_timing(&self) -> bool {
         self.meta.tokenspeed.carries_request_timing
     }

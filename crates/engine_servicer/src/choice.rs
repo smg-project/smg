@@ -46,7 +46,7 @@ impl EngineChoice for SglangGenerateStream {}
 impl EngineChoice for TokenSpeedGenerateStream {
     fn take_prefill_sample(&mut self) -> Option<PrefillSample> {
         TokenSpeedGenerateStream::take_prefill_sample(self)
-            .map(|(tokens, prefill, tail)| PrefillSample::Anchored(tokens, prefill, tail))
+            .map(|(t, p, d, at)| PrefillSample::Anchored(t, p, d, at))
     }
 }
 
@@ -246,6 +246,7 @@ where
         if inner.has_parked_complete() {
             return None;
         }
+        self.load.commit_provisional(&self.state.shared().loads);
         let complete = inner.complete_with_matched_stop(matched);
         self.shape.record_output(inner, &complete);
         self.metrics.string_stop();

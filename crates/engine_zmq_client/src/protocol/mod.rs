@@ -204,8 +204,7 @@ pub trait EngineProtocol: Send + Sync + 'static {
     fn read_layout(_ready: &EngineCoreReadyResponse) -> Self::Layout {
         Self::Layout::default()
     }
-    /// Negotiates the output layout shared across all connected engines on one connection;
-    /// defaults to requiring identical layouts across ranks.
+    /// Negotiates the shared output layout across connected ranks; defaults to requiring equality.
     fn shared_layout(layouts: &[Self::Layout]) -> Self::Layout {
         match layouts.first() {
             Some(first) if layouts.iter().all(|layout| layout == first) => first.clone(),
