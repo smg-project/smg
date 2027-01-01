@@ -8,7 +8,8 @@
 //! and routes `Step::Evict` to `remove_tenant_all` (`evict_by_tenant` is single-pass).
 
 use std::{
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+    collections::HashMap,
+    sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering::SeqCst},
     thread,
 };
 
@@ -126,7 +127,7 @@ struct Writer {
     removed_mask: Vec<u8>,
     inserts: Vec<bool>,
     empty_residue: Vec<bool>,
-    /// Peer's `done` step observed before step `s - 1` started (0 for `s == 0` or 1 writer).
+    /// Peer's progress (`done.max(min_step)`) observed before step `s - 1` started (0 for `s == 0` or 1 writer).
     seen_before: Vec<AtomicUsize>,
     begun: AtomicUsize,
     done: AtomicUsize,
@@ -453,9 +454,14 @@ struct StateSnap {
     best: usize,
     mask: u8,
     allowed: u8,
+    overlap_mask: u8,
     covers: bool,
-    complete: bool,
+    len_ok: bool,
+    can_drop_longer: bool,
+    insert_over_residue: bool,
+    inflight_removed: u8,
     branch_prompts: u64,
+    overlap_prompts: u64,
     prompts_held: [u64; 4],
     prompts_allowed: [u64; 4],
 }
@@ -464,11 +470,13 @@ struct Run {
     tree: TreeKind,
     prompts: Vec<Prompt>,
     lcp: Vec<Vec<usize>>,
+    prefix_ids: Vec<Vec<usize>>,
     writers: Vec<Writer>,
     monotonic: bool,
     min_seen: Vec<AtomicUsize>,
     min_seen_by_tenant: Vec<[AtomicUsize; 4]>,
     min_step: Vec<AtomicUsize>,
+    seen_masks: Vec<AtomicU16>,
     beside: AtomicUsize,
     over: AtomicBool,
 }
@@ -498,6 +506,22 @@ impl Run {
                     .collect()
             })
             .collect();
+        let mut prefix_map: HashMap<String, usize> = HashMap::new();
+        let prefix_ids: Vec<Vec<usize>> = prompts
+            .iter()
+            .map(|prompt| {
+                let mut ids = vec![0usize];
+                let mut prefix = String::new();
+                for ch in prompt.text.chars() {
+                    prefix.push(ch);
+                    let next_id = prefix_map.len() + 1;
+                    let id = *prefix_map.entry(prefix.clone()).or_insert(next_id);
+                    ids.push(id);
+                }
+                ids
+            })
+            .collect();
+        let seen_masks = (0..=prefix_map.len()).map(|_| AtomicU16::new(0)).collect();
         let min_seen = (0..prompts.len()).map(|_| AtomicUsize::new(0)).collect();
         let min_seen_by_tenant = (0..prompts.len())
             .map(|_| std::array::from_fn(|_| AtomicUsize::new(0)))
@@ -507,11 +531,13 @@ impl Run {
             tree,
             prompts,
             lcp,
+            prefix_ids,
             writers,
             monotonic,
             min_seen,
             min_seen_by_tenant,
             min_step,
+            seen_masks,
             beside: AtomicUsize::new(0),
             over: AtomicBool::new(false),
         }
@@ -550,6 +576,11 @@ impl Run {
                 }
             }
         }
+        if mask != 0 {
+            if let Some(&pid) = self.prefix_ids[p].get(len) {
+                self.seen_masks[pid].fetch_or(1u16 << mask, SeqCst);
+            }
+        }
         // Each writer executes steps sequentially; observing the full leaf of its first step `k`
         // reaching `len` proves step `k` is published, while any shorter hit proves step `k - 1`.
         for (w, writer) in self.writers.iter().enumerate() {
@@ -567,6 +598,13 @@ impl Run {
                 }
             }
         }
+    }
+
+    fn peer_progress(&self, peer: usize) -> usize {
+        self.writers[peer]
+            .done
+            .load(SeqCst)
+            .max(self.min_step[peer].load(SeqCst))
     }
 
     fn steps(&self, of: impl Fn(&Writer) -> &AtomicUsize) -> Vec<usize> {
@@ -588,8 +626,7 @@ impl Run {
                         self.record_monotonic(p, &matched);
                         callback_hit = Some((matched, last));
                         if multi_writer {
-                            let peer_done = self.writers[1 - me].done.load(SeqCst);
-                            writer.seen_before[k + 1].store(peer_done, SeqCst);
+                            writer.seen_before[k + 1].store(self.peer_progress(1 - me), SeqCst);
                         }
                         writer.begun.store(k + 1, SeqCst);
                         Some(&*writer.tenants[own])
@@ -606,8 +643,7 @@ impl Run {
                 }
                 _ => {
                     if multi_writer {
-                        let peer_done = self.writers[1 - me].done.load(SeqCst);
-                        writer.seen_before[k + 1].store(peer_done, SeqCst);
+                        writer.seen_before[k + 1].store(self.peer_progress(1 - me), SeqCst);
                     }
                     writer.begun.store(k + 1, SeqCst);
                     self.tree
@@ -708,6 +744,28 @@ impl Run {
                         ));
                     }
                 }
+                if let Some(&pid) = self.prefix_ids[p].get(len) {
+                    let mut seen = self.seen_masks[pid].load(SeqCst);
+                    let mut common = returned_mask;
+                    while seen != 0 {
+                        let prev = seen.trailing_zeros() as u8;
+                        seen &= seen - 1;
+                        if matches!(self.tree, TreeKind::Text(_)) {
+                            if (prev & !returned_mask) != 0 && (returned_mask & !prev) != 0 {
+                                return Err(format!(
+                                    "incomparable StringTree holder masks on {prompt:?} at {len} units: {prev:#b} vs {returned_mask:#b}"
+                                ));
+                            }
+                        } else {
+                            common &= prev;
+                        }
+                    }
+                    if !matches!(self.tree, TreeKind::Text(_)) && common == 0 {
+                        return Err(format!(
+                            "empty TokenTree holder intersection on {prompt:?} at {len} units with {returned_mask:#b}"
+                        ));
+                    }
+                }
             }
         }
 
@@ -722,16 +780,6 @@ impl Run {
                 }
             })
             .collect();
-        let removable_mask: u8 = self
-            .writers
-            .iter()
-            .zip(&eff_first)
-            .zip(last)
-            .fold(0u8, |acc, ((w, &f), &l)| {
-                (f + 1..=l).fold(acc, |m, s| m | w.removed_mask[s])
-            });
-        let step_removes = removable_mask != 0;
-
         let mut p_eq_mask = 0u64;
         if len > 0 {
             for (q, &shared) in self.lcp[p].iter().enumerate() {
@@ -743,12 +791,10 @@ impl Run {
 
         let mut shortest = usize::MAX;
         let mut longest = 0usize;
-        let mut coupled_exact = false;
-        let mut any_covers = len == 0;
+        let mut any_state_ok = false;
         let mut always_mask = (1u8 << (self.writers.len() * 2)) - 1;
         let mut root_allowed = 0u8;
         let mut empty_root_reachable = false;
-        let mut insert_over_residue = false;
         let mut reachable = 0usize;
         let is_token = matches!(self.tree, TreeKind::Token(_));
         let mut token_snaps: Vec<StateSnap> = Vec::new();
@@ -757,6 +803,7 @@ impl Run {
             reachable += 1;
             let mut best = 0usize;
             let mut mask = 0u8;
+            let mut above_mask = 0u8;
             let mut state_root_mask = 0u8;
             let mut clear_epoch = 0usize;
             let mut any_residue = false;
@@ -770,6 +817,12 @@ impl Run {
                 }
                 if row[1] >= len {
                     mask |= 1u8 << (w * 2 + 1);
+                }
+                if row[0] > len {
+                    above_mask |= 1u8 << (w * 2);
+                }
+                if row[1] > len {
+                    above_mask |= 1u8 << (w * 2 + 1);
                 }
                 let root_row = self.writers[w].root_held[s];
                 if root_row[0] {
@@ -792,29 +845,54 @@ impl Run {
             // the leaf (`StringTree::insert_from` occupied full-match, `TokenTree::insert_from_inner` full-match).
             let mut allowed = mask;
             let mut prompts_allowed = prompts_held;
+            let mut overlap_mask = mask;
+            let mut overlap_prompts = prompts_held.iter().fold(0u64, |acc, &m| acc | m);
+            let mut has_inflight_insert = false;
+            let mut state_inflight_removed = 0u8;
             for (w, &s) in coords.iter().enumerate() {
-                if s < last[w] && self.writers[w].inserts[s + 1] {
-                    let peer_ok = self.writers.len() == 1
-                        || coords[1 - w] >= self.writers[w].seen_before[s + 1].load(SeqCst);
+                if s < last[w] {
+                    let seen_req = if self.writers.len() == 1 {
+                        0
+                    } else {
+                        self.writers[w].seen_before[s + 1].load(SeqCst)
+                    };
+                    let peer_ok = self.writers.len() == 1 || coords[1 - w] >= seen_req;
                     if peer_ok {
-                        let next_row = self.writers[w].held[s + 1][p];
-                        if next_row[0] >= len {
-                            allowed |= 1u8 << (w * 2);
-                        }
-                        if next_row[1] >= len {
-                            allowed |= 1u8 << (w * 2 + 1);
-                        }
-                        let next_root = self.writers[w].root_held[s + 1];
-                        if next_root[0] {
-                            root_allowed |= 1u8 << (w * 2);
-                        }
-                        if next_root[1] {
-                            root_allowed |= 1u8 << (w * 2 + 1);
-                        }
-                        state_branch_prompts |= self.writers[w].epoch_prompts[s + 1];
-                        if is_token {
-                            prompts_allowed[w * 2] |= self.writers[w].prompts_held[s + 1][0];
-                            prompts_allowed[w * 2 + 1] |= self.writers[w].prompts_held[s + 1][1];
+                        state_inflight_removed |= self.writers[w].removed_mask[s + 1];
+                        if self.writers[w].inserts[s + 1] {
+                            has_inflight_insert = true;
+                            let next_row = self.writers[w].held[s + 1][p];
+                            let mut next_mask = 0u8;
+                            if next_row[0] >= len {
+                                next_mask |= 1u8 << (w * 2);
+                            }
+                            if next_row[1] >= len {
+                                next_mask |= 1u8 << (w * 2 + 1);
+                            }
+                            allowed |= next_mask;
+                            let next_root = self.writers[w].root_held[s + 1];
+                            if next_root[0] {
+                                root_allowed |= 1u8 << (w * 2);
+                            }
+                            if next_root[1] {
+                                root_allowed |= 1u8 << (w * 2 + 1);
+                            }
+                            state_branch_prompts |= self.writers[w].epoch_prompts[s + 1];
+                            if is_token {
+                                let (p0, p1) = (
+                                    self.writers[w].prompts_held[s + 1][0],
+                                    self.writers[w].prompts_held[s + 1][1],
+                                );
+                                prompts_allowed[w * 2] |= p0;
+                                prompts_allowed[w * 2 + 1] |= p1;
+                                // Only a 2-writer insert started strictly before the peer's latest
+                                // step completed (`seen_before < coords[1 - w]`) can overlap a
+                                // peer removal and keep the node alive through state `coords`.
+                                if self.writers.len() == 2 && coords[1 - w] > seen_req {
+                                    overlap_mask |= next_mask;
+                                    overlap_prompts |= p0 | p1;
+                                }
+                            }
                         }
                     }
                 }
@@ -822,11 +900,15 @@ impl Run {
             shortest = shortest.min(best);
             longest = longest.max(best);
             always_mask &= mask;
+            let state_insert_over_residue = any_residue && has_inflight_insert;
+            let can_drop_longer = (above_mask & !state_inflight_removed) == 0;
+            let len_ok = best == len
+                || (best > len && can_drop_longer)
+                || (best < len && state_insert_over_residue);
             let covers = (returned_mask & !allowed) == 0;
-            let complete = len == 0 || ((mask & !removable_mask) & !returned_mask) == 0;
+            let complete = len == 0 || ((mask & !state_inflight_removed) & !returned_mask) == 0;
             let boundary_ok = len == 0 || (state_branch_prompts & p_eq_mask) != 0;
-            coupled_exact |= best == len && covers && complete && boundary_ok;
-            any_covers |= covers && complete && boundary_ok && (step_removes || best <= len);
+            any_state_ok |= covers && complete && boundary_ok && len_ok;
             if is_token && len > 0 {
                 token_snaps.push(StateSnap {
                     coords: [coords[0], coords.get(1).copied().unwrap_or(0)],
@@ -834,19 +916,17 @@ impl Run {
                     best,
                     mask,
                     allowed,
+                    overlap_mask,
                     covers,
-                    complete,
+                    len_ok,
+                    can_drop_longer,
+                    insert_over_residue: state_insert_over_residue,
+                    inflight_removed: state_inflight_removed,
                     branch_prompts: state_branch_prompts,
+                    overlap_prompts,
                     prompts_held,
                     prompts_allowed,
                 });
-            }
-            if any_residue {
-                for (w, &s) in coords.iter().enumerate() {
-                    if s < last[w] && self.writers[w].inserts[s + 1] {
-                        insert_over_residue = true;
-                    }
-                }
             }
         };
 
@@ -895,44 +975,19 @@ impl Run {
             }
         }
 
-        let between = step_removes || insert_over_residue;
-
         if !(shortest <= len && len <= longest) {
             return Err(format!(
                 "{len} units of {prompt:?}: reachable {shortest}..={longest}, steps {eff_first:?}..={last:?}"
             ));
         }
-        if between {
-            let ok = any_covers
-                || (is_token
-                    && self.token_ordered_pair_ok(
-                        len,
-                        p_eq_mask,
-                        returned_mask,
-                        removable_mask,
-                        true,
-                        &token_snaps,
-                    ));
-            if !ok {
+        if !is_token {
+            if !any_state_ok {
                 return Err(format!(
-                    "no reachable state covered {matched:?} at {len} units of {prompt:?}, steps {eff_first:?}..={last:?}"
+                    "no single reachable StringTree state matched length {len} and holders {matched:?} for {prompt:?}, steps {eff_first:?}..={last:?}"
                 ));
             }
-        } else if !is_token {
-            if !coupled_exact {
-                return Err(format!(
-                    "no single reachable StringTree state matched both length {len} and holders {matched:?} for {prompt:?}, steps {eff_first:?}..={last:?}"
-                ));
-            }
-        } else if !(coupled_exact
-            || self.token_ordered_pair_ok(
-                len,
-                p_eq_mask,
-                returned_mask,
-                removable_mask,
-                false,
-                &token_snaps,
-            ))
+        } else if !(any_state_ok
+            || self.token_ordered_pair_ok(len, p_eq_mask, returned_mask, &token_snaps))
         {
             // `TokenTree::match_prefix_once` reads `matched_tenants` after a `children.get` miss
             // and drops `child_tokens` on partial match without a parent recheck across splits.
@@ -968,42 +1023,48 @@ impl Run {
         false
     }
 
+    fn survives_path(
+        snaps: &[StateSnap],
+        ai: usize,
+        bi: usize,
+        ok: impl Fn(&StateSnap) -> bool,
+    ) -> bool {
+        let (a, b) = (&snaps[ai].coords, &snaps[bi].coords);
+        if a == b {
+            return true;
+        }
+        let (w, h) = (b[0] - a[0] + 1, b[1] - a[1] + 1);
+        let mut reach = vec![false; w * h];
+        reach[0] = true;
+        for c in &snaps[(ai + 1)..=bi] {
+            let (cx, cy) = (c.coords[0], c.coords[1]);
+            if cx < a[0] || cx > b[0] || cy < a[1] || cy > b[1] || !ok(c) {
+                continue;
+            }
+            let (dx, dy) = (cx - a[0], cy - a[1]);
+            if (dx > 0 && reach[(dx - 1) * h + dy]) || (dy > 0 && reach[dx * h + (dy - 1)]) {
+                reach[dx * h + dy] = true;
+            }
+        }
+        reach[w * h - 1]
+    }
+
     fn token_ordered_pair_ok(
         &self,
         len: usize,
         p_eq_mask: u64,
         returned_mask: u8,
-        removable_mask: u8,
-        between: bool,
         snaps: &[StateSnap],
     ) -> bool {
-        let step_removes = removable_mask != 0;
-        for a in snaps {
-            let a_len_ok = if between {
-                step_removes || a.best <= len
-            } else {
-                a.best == len
-            };
-            if !a.complete || (returned_mask & a.allowed) == 0 || !a_len_ok {
+        for (ai, a) in snaps.iter().enumerate() {
+            if !a.len_ok {
                 continue;
             }
             let committed_eq = a.prompts_held.iter().fold(0u64, |acc, &m| acc | m) & p_eq_mask;
-            let overlap = returned_mask & a.allowed;
-            let mut avail_eq = committed_eq;
-            for (slot, &held) in a.prompts_allowed.iter().enumerate() {
-                if (overlap & (1u8 << slot)) != 0 {
-                    avail_eq |= held & p_eq_mask;
-                }
-            }
             let exact_committed = self.has_exact_node(committed_eq, len);
-            let exact_avail = exact_committed || self.has_exact_node(avail_eq, len);
-            let old_prompts = if committed_eq != 0 {
-                committed_eq
-            } else {
-                avail_eq
-            };
+            let relaxed_a = a.insert_over_residue || (a.best > len && a.can_drop_longer);
             let uncommitted_ret = returned_mask & !a.mask;
-            for b in snaps {
+            for (bi, b) in snaps.iter().enumerate().skip(ai) {
                 if !b.covers
                     || (b.branch_prompts & p_eq_mask) == 0
                     || a.clear_epoch != b.clear_epoch
@@ -1012,9 +1073,40 @@ impl Run {
                 {
                     continue;
                 }
-                let missed = (b.mask & !removable_mask) & !returned_mask;
+                let mut rem_ab = b.inflight_removed;
+                for (w, writer) in self.writers.iter().enumerate() {
+                    for &rem in writer.removed_mask[..=b.coords[w]]
+                        .iter()
+                        .skip(a.coords[w] + 1)
+                    {
+                        rem_ab |= rem;
+                    }
+                }
+                if ((a.mask & !rem_ab) & !returned_mask) != 0 {
+                    continue;
+                }
+                let overlap = (returned_mask & a.allowed) | (a.allowed & rem_ab);
+                if overlap == 0 {
+                    continue;
+                }
+                let mut avail_eq = committed_eq;
+                for (slot, &held) in a.prompts_allowed.iter().enumerate() {
+                    if (overlap & (1u8 << slot)) != 0 {
+                        avail_eq |= held & p_eq_mask;
+                    }
+                }
+                let exact_avail = exact_committed || self.has_exact_node(avail_eq, len);
+                let old_prompts = if committed_eq != 0 {
+                    committed_eq
+                } else {
+                    avail_eq
+                };
+                let missed = (b.mask & !b.inflight_removed) & !returned_mask;
                 // Shape 1: `FullMatch` on exact depth-`len` node then delayed `matched_tenants`.
-                if (between || exact_avail) && missed == 0 {
+                if (relaxed_a || exact_avail)
+                    && missed == 0
+                    && Self::survives_path(snaps, ai, bi, |c| c.overlap_mask != 0)
+                {
                     return true;
                 }
                 // Shape 2: `PartialMatch` edge `[d_0, d_1]` truncated in place by `split_child`.
@@ -1067,7 +1159,17 @@ impl Run {
                     if upper <= lower_miss {
                         continue;
                     }
-                    if between || upper == upper_a {
+                    let mut surv_mask = 0u64;
+                    for (q, &shared) in self.lcp[q1].iter().enumerate() {
+                        if shared > lower_miss {
+                            surv_mask |= 1u64 << q;
+                        }
+                    }
+                    if !Self::survives_path(snaps, ai, bi, |c| (c.overlap_prompts & surv_mask) != 0)
+                    {
+                        continue;
+                    }
+                    if relaxed_a || upper == upper_a {
                         return true;
                     }
                     let mut sm = avail_eq;
@@ -1220,17 +1322,22 @@ fn check_idle_cutoff(make_tree: fn() -> TreeKind) {
         for insert_for in [None, Some(None)] {
             let (len, tenant, matched) = tree.hit(&probes[0], insert_for, false);
             assert_eq!(len, 6, "idle tail of {:?} must be evicted", probes[0].text);
-            assert!(matched.contains(&fresh));
-            assert!(
-                matched.contains(&tenant),
-                "named tenant {tenant} missing from matched_tenants {matched:?}"
-            );
-            assert!(
-                matched.iter().all(|h| *h == fresh || *h == old)
-                    && matched.len() <= 2
-                    && (matched.len() < 2 || matched[0] != matched[1]),
-                "unexpected or duplicate holders in raced matched_tenants {matched:?}"
-            );
+            if matches!(tree, TreeKind::Text(_)) {
+                assert_eq!(tenant, fresh);
+                assert_eq!(matched, vec![fresh.clone()]);
+            } else {
+                assert!(matched.contains(&fresh));
+                assert!(
+                    matched.contains(&tenant),
+                    "named tenant {tenant} missing from matched_tenants {matched:?}"
+                );
+                assert!(
+                    matched.iter().all(|h| *h == fresh || *h == old)
+                        && matched.len() <= 2
+                        && (matched.len() < 2 || matched[0] != matched[1]),
+                    "unexpected or duplicate holders in raced matched_tenants {matched:?}"
+                );
+            }
             for (p, want) in [(1, 8), (2, 3)] {
                 let (len, tenant, matched) = tree.hit(&probes[p], insert_for, false);
                 assert_eq!(len, want, "raced fresh len for {:?}", probes[p].text);

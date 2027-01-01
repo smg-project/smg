@@ -2070,12 +2070,20 @@ async fn the_engines_validation_error_fails_the_request_as_the_callers_error() {
 async fn engine_timing_survives_prefill_sample_filtering_and_preemption() {
     use engine_zmq_client::protocol::vllm::{output::EngineCoreEvent, stats::PrefillStats};
     let (client, _engine, _dir) = connected_pair(RuntimeType::Vllm).await;
-    for (index, (scheduled, preempted, finish, expected)) in [
-        (true, false, None, Some((2, 10.0, 12.0))),
-        (false, false, None, None),
-        (true, true, None, None),
-        (true, false, Some(EngineCoreFinishReason::Abort), None),
-        (true, false, Some(EngineCoreFinishReason::Error), None),
+    for (index, (scheduled, preempted, finish, expected, expected_suppressed)) in [
+        (true, false, None, Some((2, 10.0, 12.0)), true),
+        (false, false, None, None, false),
+        (false, true, None, None, true),
+        (true, true, None, None, true),
+        (
+            false,
+            false,
+            Some(EngineCoreFinishReason::Abort),
+            None,
+            true,
+        ),
+        (true, false, Some(EngineCoreFinishReason::Abort), None, true),
+        (true, false, Some(EngineCoreFinishReason::Error), None, true),
     ]
     .into_iter()
     .enumerate()
@@ -2104,7 +2112,9 @@ async fn engine_timing_survives_prefill_sample_filtering_and_preemption() {
         }
         if preempted {
             events.push(event(EngineCoreEventType::Preempted, 11.0));
-            events.push(event(EngineCoreEventType::Scheduled, 11.5));
+            if scheduled {
+                events.push(event(EngineCoreEventType::Scheduled, 11.5));
+            }
         }
         let response = stream.map_output(EngineCoreOutput {
             events: Some(events),
@@ -2124,6 +2134,7 @@ async fn engine_timing_survives_prefill_sample_filtering_and_preemption() {
         );
         assert_eq!(stream.take_prefill_sample(), expected);
         assert_eq!(stream.take_prefill_sample(), None);
+        assert_eq!(stream.suppresses_prefill_probe(), expected_suppressed);
         assert_eq!(stream.timing().queued, Some(9.0));
         assert_eq!(stream.timing().scheduled, scheduled.then_some(10.0));
         assert_eq!(stream.timing().first_token, None);

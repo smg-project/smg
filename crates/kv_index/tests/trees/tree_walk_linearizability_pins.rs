@@ -489,6 +489,176 @@ fn oracle_pins_token_split_monotonic_holders_and_clear_completeness() {
                 &(4, zl_w1.clone(), vec![zl_w1.clone()])
             )
             .is_ok());
+
+        // Peer progress recorded into `seen_before` includes `min_step` even while `done == 0`.
+        let peer_prog = two_w(
+            make,
+            vec![Step::Insert(abcdefgh, 0)],
+            vec![Step::Insert(abcq, 0)],
+            &[],
+            &[],
+            true,
+        );
+        let (pp_w0, pp_w1) = (
+            &peer_prog.writers[0].tenants[0],
+            &peer_prog.writers[1].tenants[0],
+        );
+        peer_prog.record_monotonic(abcdefgh, &(8, pp_w0.clone(), vec![pp_w0.clone()]));
+        assert_eq!(peer_prog.writers[0].done.load(SeqCst), 0);
+        assert_eq!(peer_prog.peer_progress(0), 1);
+        peer_prog.writers[1].seen_before[1].store(peer_prog.peer_progress(0), SeqCst);
+        assert!(
+            val(&peer_prog, abcdefxy, &[0, 0], &[1, 1], 3, pp_w1, &[pp_w1]).is_err(),
+            "seen_before informed by min_step must exclude w0=0 and reject w1's shorter prefix"
+        );
+        assert!(val(&peer_prog, abcdefxy, &[0, 0], &[1, 1], 6, pp_w0, &[pp_w0]).is_ok());
+
+        // Overlapping monotonic reads at the same matched prefix cannot observe mutually exclusive
+        // holder masks; StringTree also rejects incomparable overlapping masks at the same prefix.
+        let cmp_run = two_w(
+            make,
+            vec![Step::Insert(abcq, 0), Step::Insert(abcdefgh, 1)],
+            vec![Step::Insert(abcdefghijkl, 0)],
+            &[],
+            &[],
+            true,
+        );
+        let (c_w0_t0, c_w0_t1, c_w1_t0) = (
+            &cmp_run.writers[0].tenants[0],
+            &cmp_run.writers[0].tenants[1],
+            &cmp_run.writers[1].tenants[0],
+        );
+        let r1 = (3, c_w0_t0.clone(), vec![c_w0_t0.clone()]);
+        cmp_run.record_monotonic(phi, &r1);
+        assert!(cmp_run
+            .validate(phi, &[0, 0], &[1, 1], Floors::ZERO, &r1)
+            .is_ok());
+        assert!(
+            cmp_run
+                .validate(
+                    lam,
+                    &[0, 0],
+                    &[1, 1],
+                    Floors::ZERO,
+                    &(3, c_w1_t0.clone(), vec![c_w1_t0.clone()])
+                )
+                .is_err(),
+            "overlapping monotonic reads at the same matched prefix must reject disjoint holder masks"
+        );
+        let overlap_run = two_w(
+            make,
+            vec![Step::Insert(abcdefgh, 0), Step::Insert(abcdefghijkl, 1)],
+            vec![Step::Insert(abcdefghijkl, 0)],
+            &[1, 1],
+            &[],
+            true,
+        );
+        let (o_w0_t0, o_w0_t1, o_w1_t0) = (
+            &overlap_run.writers[0].tenants[0],
+            &overlap_run.writers[0].tenants[1],
+            &overlap_run.writers[1].tenants[0],
+        );
+        let oa = (3, o_w1_t0.clone(), vec![o_w1_t0.clone(), o_w0_t0.clone()]);
+        overlap_run.record_monotonic(abcq, &oa);
+        let ob = (3, o_w1_t0.clone(), vec![o_w1_t0.clone(), o_w0_t1.clone()]);
+        let ob_res = overlap_run.validate(abcq, &[0, 1], &[2, 1], Floors::ZERO, &ob);
+        if matches!(overlap_run.tree, TreeKind::Text(_)) {
+            assert!(
+                ob_res.is_err(),
+                "StringTree must reject incomparable overlapping holder masks at the same prefix"
+            );
+            // Unmasked StringTree comparability pin: both masks are individually valid single
+            // states ([2, 0] and [1, 1]) and overlap on w0:t0, yet are incomparable together.
+            let st_cmp = two_w(
+                make,
+                vec![Step::Insert(abcdefgh, 0), Step::Insert(abcq, 1)],
+                vec![Step::Insert(lam, 0)],
+                &[],
+                &[],
+                true,
+            );
+            let (sc_w0_t0, sc_w0_t1, sc_w1_t0) = (
+                &st_cmp.writers[0].tenants[0],
+                &st_cmp.writers[0].tenants[1],
+                &st_cmp.writers[1].tenants[0],
+            );
+            let sc_a = (
+                3,
+                sc_w0_t0.clone(),
+                vec![sc_w0_t0.clone(), sc_w0_t1.clone()],
+            );
+            let sc_b = (
+                3,
+                sc_w0_t0.clone(),
+                vec![sc_w0_t0.clone(), sc_w1_t0.clone()],
+            );
+            assert!(st_cmp
+                .validate(phi, &[1, 0], &[2, 1], Floors::ZERO, &sc_b)
+                .is_ok());
+            st_cmp.record_monotonic(phi, &sc_a);
+            assert!(st_cmp
+                .validate(phi, &[1, 0], &[2, 1], Floors::ZERO, &sc_a)
+                .is_ok());
+            assert!(
+                st_cmp
+                    .validate(phi, &[1, 0], &[2, 1], Floors::ZERO, &sc_b)
+                    .is_err(),
+                "StringTree must reject individually valid incomparable overlapping masks at the same prefix"
+            );
+        } else {
+            assert!(
+                ob_res.is_ok(),
+                "TokenTree concurrent partial-match split may observe overlapping incomparable masks: {ob_res:?}"
+            );
+            // TokenTree overall holder intersection: three reads with pairwise overlap
+            // (0b0101, 0b1001, 0b1100) have empty triple intersection and must fail.
+            let triple_run = two_w(
+                make,
+                vec![Step::Insert(abcdefghijkl, 0)],
+                vec![Step::Insert(abcdefgh, 0), Step::Insert(abcdefghijkl, 1)],
+                &[],
+                &[],
+                true,
+            );
+            let (tr_w0_t0, tr_w1_t0, tr_w1_t1) = (
+                &triple_run.writers[0].tenants[0],
+                &triple_run.writers[1].tenants[0],
+                &triple_run.writers[1].tenants[1],
+            );
+            let tr_a = (
+                3,
+                tr_w0_t0.clone(),
+                vec![tr_w0_t0.clone(), tr_w1_t0.clone()],
+            );
+            let tr_b = (
+                3,
+                tr_w0_t0.clone(),
+                vec![tr_w0_t0.clone(), tr_w1_t1.clone()],
+            );
+            let tr_c = (
+                3,
+                tr_w1_t0.clone(),
+                vec![tr_w1_t0.clone(), tr_w1_t1.clone()],
+            );
+            assert!(triple_run
+                .validate(abcq, &[0, 0], &[1, 2], Floors::ZERO, &tr_c)
+                .is_ok());
+            triple_run.record_monotonic(abcq, &tr_a);
+            assert!(triple_run
+                .validate(abcq, &[0, 0], &[1, 2], Floors::ZERO, &tr_a)
+                .is_ok());
+            triple_run.record_monotonic(abcq, &tr_b);
+            assert!(triple_run
+                .validate(abcq, &[0, 0], &[1, 2], Floors::ZERO, &tr_b)
+                .is_ok());
+            assert!(
+                triple_run
+                    .validate(abcq, &[0, 0], &[1, 2], Floors::ZERO, &tr_c)
+                    .is_err(),
+                "TokenTree must reject three monotonic reads with empty overall holder intersection"
+            );
+        }
+        let _ = (c_w0_t1, o_w0_t0);
     }
 
     // Per-tenant removal relaxation, attainable eviction boundaries, Clear-only completeness,
@@ -595,6 +765,380 @@ fn oracle_pins_token_split_monotonic_holders_and_clear_completeness() {
             &[ur_w1_t0, ur_w1_t1]
         )
         .is_ok());
+
+        // Post-reinsertion completeness: an earlier eviction of t0 at step 2 must not exempt
+        // reinserted t0 at step 3 when a post-reinsertion state justifies t1 at step 4.
+        let reinsert = one_w(
+            make,
+            vec![
+                Step::Insert(lam, 0),
+                Step::Evict(0),
+                Step::Insert(lam, 0),
+                Step::Insert(lam, 1),
+            ],
+            false,
+        );
+        let (ri_t0, ri_t1) = (
+            &reinsert.writers[0].tenants[0],
+            &reinsert.writers[0].tenants[1],
+        );
+        assert!(
+            val(&reinsert, lam, &[1], &[4], 5, ri_t1, &[ri_t1]).is_err(),
+            "earlier eviction of t0 must not excuse omitting t0 after step 3 reinserted it"
+        );
+        assert!(val(&reinsert, lam, &[1], &[4], 5, ri_t1, &[ri_t0, ri_t1]).is_ok());
+
+        // Sibling eviction must not relax maximum length when an untouched holder keeps a longer
+        // match; both pins include a best <= 3 state so the shortest..=longest range check passes
+        // (`seen0 = [0, 1]` excludes `(2, 0)` so w1 does not insert over w0's removal residue).
+        let sibling_ev = two_w(
+            make,
+            vec![Step::Insert(abcq, 0), Step::Remove(0)],
+            vec![Step::Insert(lam, 0), Step::Insert(lam, 1)],
+            &[0, 1],
+            &[],
+            false,
+        );
+        let (se_w1_t0, se_w1_t1) = (
+            &sibling_ev.writers[1].tenants[0],
+            &sibling_ev.writers[1].tenants[1],
+        );
+        assert!(
+            val(
+                &sibling_ev,
+                lam,
+                &[1, 0],
+                &[2, 2],
+                3,
+                se_w1_t1,
+                &[se_w1_t0, se_w1_t1]
+            )
+            .is_err(),
+            "evicting sibling w0:t0 must not justify shortening untouched w1's length-5 match to 3"
+        );
+        assert!(val(
+            &sibling_ev,
+            lam,
+            &[1, 0],
+            &[2, 2],
+            5,
+            se_w1_t1,
+            &[se_w1_t0, se_w1_t1]
+        )
+        .is_ok());
+
+        let one_w_sib = one_w(
+            make,
+            vec![
+                Step::Insert(abcq, 0),
+                Step::Insert(lam, 1),
+                Step::Evict(0),
+                Step::Clear,
+            ],
+            false,
+        );
+        let ows_t1 = &one_w_sib.writers[0].tenants[1];
+        assert!(
+            val(&one_w_sib, lam, &[2], &[4], 3, ows_t1, &[ows_t1]).is_err(),
+            "single-writer eviction of sibling t0 must not shorten intact length-5 branch of t1 to 3"
+        );
+        assert!(val(&one_w_sib, lam, &[2], &[4], 5, ows_t1, &[ows_t1]).is_ok());
+
+        // In-flight removal scoping: removals across Clear, later sequential steps, or
+        // seen_before-ordered peer steps must not exempt earlier completeness or max-length checks.
+        let xclear_comp = one_w(
+            make,
+            vec![
+                Step::Insert(lam, 0),
+                Step::Insert(lam, 1),
+                Step::Clear,
+                Step::Insert(m, 0),
+                Step::Remove(0),
+            ],
+            false,
+        );
+        let xcc_t1 = &xclear_comp.writers[0].tenants[1];
+        assert!(
+            val(&xclear_comp, lam, &[2], &[5], 5, xcc_t1, &[xcc_t1]).is_err(),
+            "post-Clear removal of t0 must not excuse omitting t0 from pre-Clear state"
+        );
+
+        let seq_comp = one_w(
+            make,
+            vec![
+                Step::Insert(lam, 0),
+                Step::Insert(lam, 1),
+                Step::Remove(1),
+                Step::Remove(0),
+            ],
+            false,
+        );
+        let sc_t1 = &seq_comp.writers[0].tenants[1];
+        assert!(
+            val(&seq_comp, lam, &[2], &[4], 5, sc_t1, &[sc_t1]).is_err(),
+            "later Remove(0) after Remove(1) completes must not excuse omitting t0 while t1 is live"
+        );
+
+        let hb_rem = two_w(
+            make,
+            vec![Step::Insert(lam, 0), Step::Remove(0)],
+            vec![Step::Insert(lam, 0), Step::Remove(0)],
+            &[],
+            &[0, 2],
+            false,
+        );
+        let hb_w0 = &hb_rem.writers[0].tenants[0];
+        assert!(
+            val(&hb_rem, lam, &[1, 1], &[2, 2], 5, hb_w0, &[hb_w0]).is_err(),
+            "peer removal ordered after w0's removal by seen_before must not excuse omitting w1:t0"
+        );
+
+        let hb_drop = two_w(
+            make,
+            vec![Step::Insert(abcq, 0), Step::Remove(0)],
+            vec![Step::Insert(lam, 0), Step::Remove(0)],
+            &[],
+            &[0, 2],
+            false,
+        );
+        let (hd_w0, hd_w1) = (
+            &hb_drop.writers[0].tenants[0],
+            &hb_drop.writers[1].tenants[0],
+        );
+        assert!(
+            val(&hb_drop, lam, &[1, 1], &[2, 2], 3, hd_w0, &[hd_w0, hd_w1]).is_err(),
+            "seen_before-ordered peer removal must not relax max length while w0:t0 is still live"
+        );
+
+        let xclear_drop = one_w(
+            make,
+            vec![
+                Step::Insert(abcq, 0),
+                Step::Insert(lam, 1),
+                Step::Clear,
+                Step::Insert(m, 1),
+                Step::Remove(1),
+            ],
+            false,
+        );
+        let (xd_t0, xd_t1) = (
+            &xclear_drop.writers[0].tenants[0],
+            &xclear_drop.writers[0].tenants[1],
+        );
+        assert!(
+            val(&xclear_drop, lam, &[2], &[5], 3, xd_t0, &[xd_t0, xd_t1]).is_err(),
+            "post-Clear removal of t1 must not relax pre-Clear max length"
+        );
+
+        let seq_drop = one_w(
+            make,
+            vec![
+                Step::Insert(abcq, 0),
+                Step::Insert(lam, 1),
+                Step::Remove(0),
+                Step::Remove(1),
+            ],
+            false,
+        );
+        let (sd_t0, sd_t1) = (
+            &seq_drop.writers[0].tenants[0],
+            &seq_drop.writers[0].tenants[1],
+        );
+        assert!(
+            val(&seq_drop, lam, &[2], &[4], 3, sd_t0, &[sd_t0, sd_t1]).is_err(),
+            "sequential Remove(1) after Remove(0) must not relax max length while t0 is still live"
+        );
+
+        let pre_clear_drop = one_w(
+            make,
+            vec![
+                Step::Insert(abcq, 0),
+                Step::Insert(lam, 0),
+                Step::Insert(lam, 1),
+                Step::Remove(0),
+                Step::Clear,
+            ],
+            false,
+        );
+        let (pc_t0, pc_t1) = (
+            &pre_clear_drop.writers[0].tenants[0],
+            &pre_clear_drop.writers[0].tenants[1],
+        );
+        assert!(
+            val(&pre_clear_drop, lam, &[2], &[5], 3, pc_t0, &[pc_t0, pc_t1]).is_err(),
+            "later Remove(0) must not relax max length at step 2 when step 3 inserts t1 on lam"
+        );
+
+        // TokenTree removal-raced partial-match split soundness pin: w0's tenant at the split
+        // edge is removed while w1:t1 attaches to the truncated child, returning [w1:t1].
+        if matches!(make(), TreeKind::Token(_)) {
+            let raced_split = two_w(
+                make,
+                vec![Step::Insert(abcdefgh, 0), Step::Remove(0)],
+                vec![Step::Insert(lam, 0), Step::Insert(abcdefgh, 1)],
+                &[],
+                &[],
+                false,
+            );
+            let rs_w1_t1 = &raced_split.writers[1].tenants[1];
+            assert!(
+                val(&raced_split, lam, &[1, 0], &[2, 2], 3, rs_w1_t1, &[rs_w1_t1]).is_ok(),
+                "TokenTree removal-raced partial-match split returning [w1:t1] at length 3 must be accepted"
+            );
+
+            let raced_reinsert = two_w(
+                make,
+                vec![Step::Insert(abcdefgh, 0), Step::Remove(0)],
+                vec![
+                    Step::Insert(lam, 0),
+                    Step::Remove(0),
+                    Step::Insert(lam, 0),
+                    Step::Insert(abcdefgh, 1),
+                ],
+                &[],
+                &[],
+                false,
+            );
+            let rr_w1_t1 = &raced_reinsert.writers[1].tenants[1];
+            assert!(
+                val(
+                    &raced_reinsert,
+                    lam,
+                    &[1, 0],
+                    &[2, 4],
+                    3,
+                    rr_w1_t1,
+                    &[rr_w1_t1]
+                )
+                .is_ok(),
+                "TokenTree removal-raced partial-match split across reinsertion must be accepted"
+            );
+
+            // Positive node-survival handoffs: single-writer non-empty overlap and two-writer
+            // concurrent insert (`seen_before[2] == 1 < 2`) both keep the truncated node alive.
+            let one_w_handoff = one_w(
+                make,
+                vec![
+                    Step::Insert(abcdefgh, 0),
+                    Step::Insert(lam, 1),
+                    Step::Insert(abcdefgh, 1),
+                    Step::Remove(0),
+                ],
+                false,
+            );
+            let owh_t1 = &one_w_handoff.writers[0].tenants[1];
+            assert!(
+                val(&one_w_handoff, lam, &[1], &[4], 3, owh_t1, &[owh_t1]).is_ok(),
+                "single-writer non-empty handoff to t1 before Remove(0) must be accepted"
+            );
+
+            let conc_handoff = two_w(
+                make,
+                vec![Step::Insert(abcdefgh, 0), Step::Remove(0)],
+                vec![Step::Insert(lam, 0), Step::Insert(abcdefgh, 1)],
+                &[],
+                &[0, 1],
+                false,
+            );
+            let ch_w1_t1 = &conc_handoff.writers[1].tenants[1];
+            assert!(
+                val(
+                    &conc_handoff,
+                    lam,
+                    &[1, 0],
+                    &[2, 2],
+                    3,
+                    ch_w1_t1,
+                    &[ch_w1_t1]
+                )
+                .is_ok(),
+                "concurrent peer handoff with seen_before[2] < 2 must keep the split node alive"
+            );
+
+            // Negative node-survival pins: detached cuts via seen_before, sequential Remove(0),
+            // EvictAll, and EvictIdle(u64::MAX) prevent a later insert from reusing the old node.
+            let detached_hb = two_w(
+                make,
+                vec![Step::Insert(abcdefgh, 0), Step::Remove(0)],
+                vec![Step::Insert(lam, 0), Step::Insert(abcdefgh, 1)],
+                &[],
+                &[0, 2],
+                false,
+            );
+            let dhb_w1_t1 = &detached_hb.writers[1].tenants[1];
+            assert!(
+                val(&detached_hb, lam, &[1, 0], &[2, 2], 3, dhb_w1_t1, &[dhb_w1_t1]).is_err(),
+                "peer insert starting strictly after Remove(0) cannot reuse the detached split node"
+            );
+
+            let detached_seq1 = one_w(
+                make,
+                vec![
+                    Step::Insert(abcdefgh, 0),
+                    Step::Remove(0),
+                    Step::Insert(abcq, 0),
+                    Step::Insert(lam, 1),
+                    Step::Insert(abcdefgh, 1),
+                ],
+                false,
+            );
+            let ds1_t1 = &detached_seq1.writers[0].tenants[1];
+            assert!(
+                val(&detached_seq1, lam, &[1], &[5], 3, ds1_t1, &[ds1_t1]).is_err(),
+                "single-writer Remove(0) empty barrier must block pairing step 1 with step 4"
+            );
+
+            let detached_seq2 = two_w(
+                make,
+                vec![
+                    Step::Insert(abcdefgh, 0),
+                    Step::Remove(0),
+                    Step::Insert(abcq, 0),
+                ],
+                vec![Step::Insert(lam, 1), Step::Insert(abcdefgh, 1)],
+                &[],
+                &[3, 3],
+                false,
+            );
+            let ds2_w1_t1 = &detached_seq2.writers[1].tenants[1];
+            assert!(
+                val(&detached_seq2, lam, &[1, 0], &[3, 2], 3, ds2_w1_t1, &[ds2_w1_t1]).is_err(),
+                "two-writer Remove(0) empty barrier before peer starts must block pairing [1, 0] with [3, 1]"
+            );
+
+            let wipe_all = one_w(
+                make,
+                vec![
+                    Step::Insert(abcq, 0),
+                    Step::Insert(alpha, 0),
+                    Step::EvictAll,
+                    Step::Insert(lam, 1),
+                ],
+                false,
+            );
+            let wa_t1 = &wipe_all.writers[0].tenants[1];
+            assert!(
+                val(&wipe_all, lam, &[2], &[4], 3, wa_t1, &[wa_t1]).is_err(),
+                "EvictAll empties and detaches the depth-3 node before step 4 inserts lam"
+            );
+
+            let wipe_idle = one_w(
+                make,
+                vec![
+                    Step::Insert(abcq, 0),
+                    Step::Insert(alpha, 0),
+                    Step::EvictIdle(u64::MAX),
+                    Step::Insert(lam, 1),
+                    Step::Insert(abcdefgh, 1),
+                ],
+                false,
+            );
+            let wi_t1 = &wipe_idle.writers[0].tenants[1];
+            assert!(
+                val(&wipe_idle, lam, &[2], &[5], 3, wi_t1, &[wi_t1]).is_err(),
+                "EvictIdle(u64::MAX) empties and detaches the depth-3 node before step 4 inserts lam"
+            );
+        }
 
         // Attainable eviction boundaries: unsplit length-5 leaf allows only 0 or 5, never 3 or 4;
         // split branch {abcq, lam} allows 0, 3, or 5, never 4.
