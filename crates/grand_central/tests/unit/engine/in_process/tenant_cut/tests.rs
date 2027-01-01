@@ -355,15 +355,104 @@ fn the_count_goes_on_across_documents_and_shows_where_a_priority_is_read() {
     engine
         .apply(unwritten)
         .expect("a number above the standing");
-    assert_eq!((placed(), cut(engine)), ("rest", 2), "held at the default");
+    assert_eq!((placed(), cut(engine)), ("top", 1), "no cap written");
+    let capped = applied(3, json!({ "*": { "max_priority": 0 } }));
+    engine.apply(capped).expect("a number above the standing");
+    assert_eq!((placed(), cut(engine)), ("rest", 2), "cut to wildcard cap");
     let mut plain = PolicySpec::preset("round_robin").expect("a built-in preset");
-    plain.generation = 3;
+    plain.generation = 4;
     let plain = AppliedSpec::validate(&plain).expect("the preset validates");
     engine.apply(plain).expect("a number above the standing");
     placed();
     assert!(!page(engine).contains(FAMILY), "{}", page(engine));
-    let bounded = applied(4, bounds());
+    let bounded = applied(5, bounds());
     engine.apply(bounded).expect("a number above the standing");
     assert_eq!(cut(engine), 2, "the count of before");
     assert_eq!((placed(), cut(engine)), ("rest", 3));
+}
+
+#[test]
+fn omitted_tenants_places_interactive_and_system_uncut_in_process_and_controller() {
+    let members = PublishedList::new(pool(2));
+    let make_asker = || Asker {
+        ticket: None,
+        wait_left: None,
+        minted_under: 0,
+        holds: true,
+        gateway: GatewayId(7),
+        body_tokens: 0,
+    };
+    let controller_binding = |engine: &InProcess, tenant: Identity<'_>, priority: i32| {
+        let facts = RequestFacts {
+            model: MODEL,
+            tenant,
+            priority,
+            ..RequestFacts::default()
+        };
+        let asker = make_asker();
+        let maker = Hands(Request::of(b"frame", facts), members.lent());
+        let (document, now) = (engine.in_force(), Instant::now());
+        let front = engine.under(&document);
+        let decided = front.decide_without_lease_beside(&maker, Some(&asker), now, None);
+        decided.expect("a decision").0.trace().made_under()
+    };
+
+    let open: &'static InProcess = Box::leak(Box::new(InProcess::new(applied(1, json!({})))));
+    let place_open = |class: Option<&'static str>| {
+        let pair = class.map(|value| [("x-smg-priority", value)]);
+        let headers: &dyn crate::engine::HeaderRead = match &pair {
+            Some(pair) => pair,
+            None => &(),
+        };
+        let request = PlaceRequest {
+            headers,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        open.place(&request).expect("a placement").profile
+    };
+    for (class, expected_profile) in [
+        (Some("interactive"), "top"),
+        (Some("system"), "top"),
+        (Some("bulk"), "low"),
+        (Some("99999"), "rest"),
+        (None, "rest"),
+    ] {
+        assert_eq!(place_open(class), expected_profile, "{class:?}");
+    }
+    assert_eq!(cut(open), 0, "omitted tenants cuts no header priority");
+
+    let top = controller_binding(open, Identity::NONE, 100);
+    let low = controller_binding(open, Identity::NONE, -100);
+    let rest = controller_binding(open, Identity::NONE, 0);
+    assert_ne!(top, rest, "controller keeps band 100 on the top binding");
+    assert_eq!(
+        controller_binding(open, Identity::NONE, 200),
+        top,
+        "controller keeps band 200 on the top binding"
+    );
+    assert_ne!(low, rest);
+    assert_eq!(cut(open), 0, "controller cuts nothing when tenants omitted");
+
+    let named: &'static InProcess = Box::leak(Box::new(InProcess::new(applied(
+        1,
+        json!({ "acme": { "max_priority": 0 } }),
+    ))));
+    let place_named = |tenant: &'static str, class: &'static str| {
+        let request = PlaceRequest {
+            tenant: Some(tenant),
+            headers: &[("x-smg-priority", class)],
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        named.place(&request).expect("a placement").profile
+    };
+    assert_eq!(place_named("acme", "interactive"), "rest");
+    assert_eq!(cut(named), 1);
+    assert_eq!(place_named("other", "interactive"), "top");
+    assert_eq!(cut(named), 1);
+
+    let named_rest = controller_binding(named, Identity::plain("acme"), 100);
+    assert_eq!(cut(named), 2);
+    let named_top = controller_binding(named, Identity::plain("other"), 100);
+    assert_ne!(named_top, named_rest);
+    assert_eq!(cut(named), 2);
 }

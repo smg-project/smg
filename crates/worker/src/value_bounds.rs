@@ -60,17 +60,23 @@ pub(crate) fn bound_ranks(
     left
 }
 
+#[cfg(feature = "runtime")]
+pub(crate) struct BoundedRows {
+    pub(crate) rows: Vec<SchedulerLoadSnapshot>,
+    pub(crate) dropped: usize,
+}
+
 /// One row gets room for that row alone (the worker keeps the report until its next poll);
 /// excess rows past [`MAX_LOAD_ROWS`] are drained without allocating further snapshots.
 #[cfg(feature = "runtime")]
-pub(crate) fn rows<'de, D>(source: D) -> Result<Vec<SchedulerLoadSnapshot>, D::Error>
+pub(crate) fn rows<'de, D>(source: D) -> Result<BoundedRows, D::Error>
 where
     D: Deserializer<'de>,
 {
     struct Rows;
 
     impl<'de> Visitor<'de> for Rows {
-        type Value = Vec<SchedulerLoadSnapshot>;
+        type Value = BoundedRows;
 
         fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
             formatter.write_str("a sequence")
@@ -80,12 +86,22 @@ where
             // A match in place of `?`, as the plain list read has it: `?` moves each row once more.
             let first = match seq.next_element() {
                 Ok(Some(row)) => row,
-                Ok(None) => return Ok(Vec::new()),
+                Ok(None) => {
+                    return Ok(BoundedRows {
+                        rows: Vec::new(),
+                        dropped: 0,
+                    });
+                }
                 Err(error) => return Err(error),
             };
             let second = match seq.next_element() {
                 Ok(Some(row)) => row,
-                Ok(None) => return Ok(vec![first]),
+                Ok(None) => {
+                    return Ok(BoundedRows {
+                        rows: vec![first],
+                        dropped: 0,
+                    });
+                }
                 Err(error) => return Err(error),
             };
             let mut rows = Vec::new();
@@ -94,7 +110,7 @@ where
             while rows.len() < MAX_LOAD_ROWS {
                 match seq.next_element() {
                     Ok(Some(row)) => rows.push(row),
-                    Ok(None) => return Ok(rows),
+                    Ok(None) => return Ok(BoundedRows { rows, dropped: 0 }),
                     Err(error) => return Err(error),
                 }
             }
@@ -106,14 +122,7 @@ where
                     Err(error) => return Err(error),
                 }
             }
-            if dropped > 0 {
-                tracing::warn!(
-                    kept = MAX_LOAD_ROWS,
-                    dropped,
-                    "load response exceeded row cap; excess rows dropped"
-                );
-            }
-            Ok(rows)
+            Ok(BoundedRows { rows, dropped })
         }
     }
 
@@ -588,64 +597,14 @@ mod tests {
 
     #[cfg(feature = "runtime")]
     #[test]
-    fn rows_caps_allocation_drains_excess_with_warning_and_keeps_exact_parity() {
-        use std::sync::Mutex;
-
+    fn rows_caps_allocation_drains_excess_and_keeps_exact_parity() {
         #[derive(serde::Deserialize)]
         struct Envelope {
             #[serde(deserialize_with = "rows")]
-            loads: Vec<SchedulerLoadSnapshot>,
+            loads: BoundedRows,
         }
 
-        struct WarnFields {
-            kept: Option<u64>,
-            dropped: Option<u64>,
-        }
-        impl tracing::field::Visit for WarnFields {
-            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
-                match field.name() {
-                    "kept" => self.kept = Some(value),
-                    "dropped" => self.dropped = Some(value),
-                    _ => {}
-                }
-            }
-            fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn fmt::Debug) {}
-        }
-        struct WarnCapture(Arc<Mutex<Vec<(u64, u64)>>>);
-        impl tracing::Subscriber for WarnCapture {
-            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-                *metadata.level() == tracing::Level::WARN
-                    && metadata.target().ends_with("value_bounds")
-            }
-            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-                tracing::span::Id::from_u64(1)
-            }
-            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-            fn event(&self, event: &tracing::Event<'_>) {
-                if self.enabled(event.metadata()) {
-                    let mut fields = WarnFields {
-                        kept: None,
-                        dropped: None,
-                    };
-                    event.record(&mut fields);
-                    if let (Some(kept), Some(dropped)) = (fields.kept, fields.dropped) {
-                        self.0.lock().unwrap().push((kept, dropped));
-                    }
-                }
-            }
-            fn enter(&self, _: &tracing::span::Id) {}
-            fn exit(&self, _: &tracing::span::Id) {}
-        }
-
-        let parse_with_warns = |json: &str| {
-            let warns = Arc::new(Mutex::new(Vec::new()));
-            let result = tracing::subscriber::with_default(WarnCapture(Arc::clone(&warns)), || {
-                serde_json::from_str::<Envelope>(json).map(|e| e.loads)
-            });
-            let warns = warns.lock().unwrap().clone();
-            (result, warns)
-        };
+        let parse = |json: &str| serde_json::from_str::<Envelope>(json).map(|e| e.loads);
         let empty_rows_json = |count: usize, suffix: &str| {
             let mut s = String::with_capacity(16 + count * 3 + suffix.len());
             s.push_str(r#"{"loads":["#);
@@ -666,59 +625,60 @@ mod tests {
 
         assert_eq!(MAX_LOAD_ROWS, 65_536);
 
-        let (at_cap, warns) = parse_with_warns(&empty_rows_json(MAX_LOAD_ROWS, ""));
-        let at_cap = at_cap.unwrap();
+        let at_cap = parse(&empty_rows_json(MAX_LOAD_ROWS, "")).unwrap();
         assert_eq!(
-            (at_cap.len(), at_cap.capacity()),
-            (MAX_LOAD_ROWS, MAX_LOAD_ROWS)
+            (at_cap.rows.len(), at_cap.rows.capacity(), at_cap.dropped),
+            (MAX_LOAD_ROWS, MAX_LOAD_ROWS, 0)
         );
-        assert!(warns.is_empty());
 
-        let (over_cap, warns) = parse_with_warns(&empty_rows_json(
+        let over_cap = parse(&empty_rows_json(
             MAX_LOAD_ROWS - 1,
             r#",{"dp_rank":7},{"dp_rank":99},{"dp_rank":99},{"dp_rank":99}"#,
-        ));
-        let over_cap = over_cap.unwrap();
+        ))
+        .unwrap();
         assert_eq!(
-            (over_cap.len(), over_cap.capacity()),
-            (MAX_LOAD_ROWS, MAX_LOAD_ROWS)
+            (
+                over_cap.rows.len(),
+                over_cap.rows.capacity(),
+                over_cap.dropped
+            ),
+            (MAX_LOAD_ROWS, MAX_LOAD_ROWS, 3)
         );
-        assert_eq!(over_cap[0].dp_rank, 0);
-        assert_eq!(over_cap[MAX_LOAD_ROWS - 1].dp_rank, 7);
-        assert_eq!(warns, vec![(MAX_LOAD_ROWS as u64, 3)]);
+        assert_eq!(over_cap.rows[0].dp_rank, 0);
+        assert_eq!(over_cap.rows[MAX_LOAD_ROWS - 1].dp_rank, 7);
 
         for bad_tail in [",NaN", ",{},{},NaN"] {
-            let (res, warns) = parse_with_warns(&empty_rows_json(MAX_LOAD_ROWS, bad_tail));
-            assert!(res.is_err(), "{bad_tail}");
-            assert!(warns.is_empty(), "{bad_tail}");
+            assert!(
+                parse(&empty_rows_json(MAX_LOAD_ROWS, bad_tail)).is_err(),
+                "{bad_tail}"
+            );
         }
 
-        let (r0, warns) = parse_with_warns(r#"{"loads":[]}"#);
-        let r0 = r0.unwrap();
-        assert_eq!((r0.len(), r0.capacity()), (0, 0));
-        assert!(warns.is_empty());
+        let r0 = parse(r#"{"loads":[]}"#).unwrap();
+        assert_eq!((r0.rows.len(), r0.rows.capacity(), r0.dropped), (0, 0, 0));
 
-        let (r1, _) = parse_with_warns(&ranked_json(0..1));
-        let r1 = r1.unwrap();
-        assert_eq!((r1.len(), r1.capacity()), (1, 1));
+        let r1 = parse(&ranked_json(0..1)).unwrap();
+        assert_eq!((r1.rows.len(), r1.rows.capacity(), r1.dropped), (1, 1, 0));
 
-        let (r2, _) = parse_with_warns(&ranked_json(0..2));
-        let r2 = r2.unwrap();
+        let r2 = parse(&ranked_json(0..2)).unwrap();
         let mut grown = Vec::new();
-        for row in &r2 {
+        for row in &r2.rows {
             grown.push(row.clone());
         }
-        assert_eq!((r2.len(), r2.capacity()), (2, grown.capacity()));
+        assert_eq!(
+            (r2.rows.len(), r2.rows.capacity(), r2.dropped),
+            (2, grown.capacity(), 0)
+        );
 
-        let (r3, _) = parse_with_warns(&ranked_json(0..3));
-        assert_eq!(r3.unwrap().len(), 3);
+        let r3 = parse(&ranked_json(0..3)).unwrap();
+        assert_eq!((r3.rows.len(), r3.dropped), (3, 0));
 
-        let mut r64 = parse_with_warns(&ranked_json(0..64)).0.unwrap();
+        let mut r64 = parse(&ranked_json(0..64)).unwrap().rows;
         assert_eq!(r64.len(), 64);
         assert_eq!(bound_ranks(&mut r64, None, true), 0);
         assert_eq!(r64.len(), 64);
 
-        let r65 = parse_with_warns(&ranked_json(0..65)).0.unwrap();
+        let r65 = parse(&ranked_json(0..65)).unwrap().rows;
         assert_eq!(r65.len(), 65);
         let mut unpinned = r65.clone();
         assert_eq!(bound_ranks(&mut unpinned, None, true), 1);
@@ -728,7 +688,7 @@ mod tests {
         assert_eq!(pinned64.len(), 65);
         assert_eq!(pinned64.last().unwrap().dp_rank, 64);
 
-        let mut r128 = parse_with_warns(&ranked_json(0..128)).0.unwrap();
+        let mut r128 = parse(&ranked_json(0..128)).unwrap().rows;
         assert_eq!(bound_ranks(&mut r128, Some(127), true), 63);
         assert_eq!(r128.len(), 65);
         assert_eq!(r128.last().unwrap().dp_rank, 127);
@@ -736,9 +696,9 @@ mod tests {
         let rollup_items: Vec<_> = (0..70)
             .map(|i| format!(r#"{{"worker":"http://w{i}:8000","dp_rank":0}}"#))
             .collect();
-        let mut rollup = parse_with_warns(&format!(r#"{{"loads":[{}]}}"#, rollup_items.join(",")))
-            .0
-            .unwrap();
+        let mut rollup = parse(&format!(r#"{{"loads":[{}]}}"#, rollup_items.join(",")))
+            .unwrap()
+            .rows;
         assert_eq!(bound_ranks(&mut rollup, None, false), 0);
         assert_eq!(rollup.len(), 70);
 
@@ -748,7 +708,7 @@ mod tests {
             r#"{"loads":[{},{"dp_rank":"bad"}]}"#,
             r#"{"loads":[{},{},{"dp_rank":"bad"}]}"#,
         ] {
-            assert!(parse_with_warns(bad).0.is_err(), "{bad}");
+            assert!(parse(bad).is_err(), "{bad}");
         }
     }
 }

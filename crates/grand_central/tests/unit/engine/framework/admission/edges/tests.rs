@@ -335,7 +335,7 @@ fn an_early_sweep_tells_a_lost_list_of_the_encoders_alone() {
         let (admitted, load_limits) = admitted_over(pool);
         load_limits.members[pool].store(2, Relaxed);
         for (by, told) in [(true, early), (false, true)] {
-            drop(admitted.swept_as(by, &DecisionClock::new(), Instant::now()));
+            drop(admitted.swept_as(by, None, &DecisionClock::new(), Instant::now()));
             let members = load_limits.members[pool].load(Relaxed);
             assert_eq!(members & UNLISTED != 0, told, "pool {pool}, early: {by}");
         }
@@ -372,7 +372,7 @@ fn every_sweep_takes_the_word_off_a_pool_never_asked_beside_one_that_was() {
         let (admitted, load_limits) = admitted();
         load_limits.members[0].store(2, Relaxed);
         load_limits.members[1].store(UNLISTED, Relaxed);
-        drop(admitted.swept_as(early, &DecisionClock::new(), Instant::now()));
+        drop(admitted.swept_as(early, None, &DecisionClock::new(), Instant::now()));
         assert_eq!(load_limits.members[1].load(Relaxed), 0, "early: {early}");
     }
 }

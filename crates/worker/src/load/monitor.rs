@@ -3204,7 +3204,7 @@ impl<G: Generation> WorkerMonitor<G> {
     async fn probe_native_loads(worker: &Arc<dyn Worker>, path: NativeLoadsPath) -> NativeLoads {
         let url = path.probe_url(worker);
         match Self::authed_request(worker, &url) {
-            Ok(request) => Self::read_native_loads(request).await,
+            Ok(request) => Self::read_native_loads(request, worker.redacted_url()).await,
             Err(no_client) => NativeLoads::Inconclusive(no_client),
         }
     }
@@ -3230,10 +3230,11 @@ impl<G: Generation> WorkerMonitor<G> {
             Some(key) => request.bearer_auth(key),
             None => request,
         };
-        Some(Self::read_native_loads(request).await)
+        let endpoint = Endpoint::redacted_str(base);
+        Some(Self::read_native_loads(request, &endpoint).await)
     }
 
-    async fn read_native_loads(request: reqwest::RequestBuilder) -> NativeLoads {
+    async fn read_native_loads(request: reqwest::RequestBuilder, endpoint: &str) -> NativeLoads {
         let sampled = tokio::time::Instant::now().into_std();
         let resp = match request.send().await {
             Ok(resp) => resp,
@@ -3256,7 +3257,7 @@ impl<G: Generation> WorkerMonitor<G> {
         #[derive(serde::Deserialize)]
         struct NativeResponse {
             #[serde(deserialize_with = "value_bounds::rows")]
-            loads: Vec<SchedulerLoadSnapshot>,
+            loads: value_bounds::BoundedRows,
             #[serde(flatten)]
             response: WorkerLoadResponse,
         }
@@ -3270,10 +3271,21 @@ impl<G: Generation> WorkerMonitor<G> {
             // An empty native snapshot is still authoritative: no rank has
             // telemetry yet. Do not turn it into an aggregate fallback.
             Ok(NativeResponse {
-                loads,
+                loads: value_bounds::BoundedRows { rows, dropped },
                 mut response,
             }) => {
-                response.loads = loads;
+                if dropped > 0 {
+                    let observed =
+                        i32::try_from(rows.len().saturating_add(dropped)).unwrap_or(i32::MAX);
+                    response.dp_rank_count = response.dp_rank_count.max(observed);
+                    warn!(
+                        worker_url = endpoint,
+                        kept = rows.len(),
+                        dropped,
+                        "load response exceeded row cap; excess rows dropped"
+                    );
+                }
+                response.loads = rows;
                 response.sampled_at.get_or_insert(sampled);
                 // Native HTTP `/v1/loads` and `/loads` JSON responses do not carry
                 // a `dp_rank_count_verified` field, so keep them unverified.
@@ -3545,7 +3557,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 let one_engine = answer.ranks_are_dp_ranks();
                 let before = answer.loads.len();
                 value_bounds::bound_ranks(&mut answer.loads, member.dp_rank(), one_engine);
-                if member.dp_rank().is_some() {
+                if one_engine && member.dp_rank().is_some() {
                     answer.dp_rank_count = i32::try_from(answer.loads.len()).unwrap_or(i32::MAX);
                 } else if one_engine && answer.loads.len() != before {
                     answer.dp_rank_count_unverified = true;
@@ -6722,6 +6734,8 @@ mod native_loads_tests {
 
     #[tokio::test]
     async fn gateway_rollup_above_old_cap_survives_and_keeps_memo_active() {
+        use crate::load::scored::ScoredSummary;
+
         async fn spawn_gateway_body(body: String) -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
             let body = Arc::new(body);
             let gateway_probes = Arc::new(AtomicUsize::new(0));
@@ -6758,11 +6772,15 @@ mod native_loads_tests {
             (url, gateway_probes, engine_probes)
         }
 
-        let rollup_json = |count: usize| {
+        let rollup_json = |count: usize, explicit_rank_count: Option<usize>| {
             use std::fmt::Write as _;
 
-            let mut s = String::with_capacity(64 + count * 48);
-            let _ = write!(s, r#"{{"dp_rank_count":{count},"loads":["#);
+            let mut s = String::with_capacity(64 + count * 88);
+            s.push('{');
+            if let Some(declared) = explicit_rank_count {
+                let _ = write!(s, r#""dp_rank_count":{declared},"#);
+            }
+            s.push_str(r#""loads":["#);
             for i in 0..count {
                 if i > 0 {
                     s.push(',');
@@ -6771,53 +6789,156 @@ mod native_loads_tests {
                 let rank = i % value_bounds::MAX_RANKS;
                 let _ = write!(
                     s,
-                    r#"{{"worker":"http://w{worker}:8000","dp_rank":{rank}}}"#
+                    r#"{{"worker":"http://w{worker}:8000","dp_rank":{rank},"max_running_requests":16,"num_resident_tokens":100}}"#
                 );
             }
             s.push_str("]}");
             s
         };
 
-        let (url, gateway_probes, engine_probes) = spawn_gateway_body(rollup_json(1_025)).await;
+        struct WarnFields {
+            worker_url: Option<String>,
+            kept: Option<u64>,
+            dropped: Option<u64>,
+        }
+        impl tracing::field::Visit for WarnFields {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                if field.name() == "worker_url" {
+                    self.worker_url = Some(value.to_owned());
+                }
+            }
+            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                match field.name() {
+                    "kept" => self.kept = Some(value),
+                    "dropped" => self.dropped = Some(value),
+                    _ => {}
+                }
+            }
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn Debug) {
+                if field.name() == "worker_url" {
+                    self.worker_url = Some(format!("{value:?}").trim_matches('"').to_owned());
+                }
+            }
+        }
+        struct WarnCapture(Arc<std::sync::Mutex<Vec<(String, u64, u64)>>>);
+        impl tracing::Subscriber for WarnCapture {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                *metadata.level() == tracing::Level::WARN
+                    && metadata.target().ends_with("load::monitor")
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                if self.enabled(event.metadata()) {
+                    let mut fields = WarnFields {
+                        worker_url: None,
+                        kept: None,
+                        dropped: None,
+                    };
+                    event.record(&mut fields);
+                    if let (Some(url), Some(kept), Some(dropped)) =
+                        (fields.worker_url, fields.kept, fields.dropped)
+                    {
+                        self.0.lock().unwrap().push((url, kept, dropped));
+                    }
+                }
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        let warns = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _warn_guard = tracing::subscriber::set_default(WarnCapture(Arc::clone(&warns)));
+
+        let (url, gateway_probes, engine_probes) =
+            spawn_gateway_body(rollup_json(1_025, None)).await;
         let worker = gauge_worker(&url);
         let memo = DashMap::new();
         for expected_probes in [1, 2] {
-            let (path, resp) = WorkerMonitor::fetch_native_loads(
-                &worker,
-                Some(&memo),
-                NativeLoadsFile::next_round(),
-            )
-            .await
-            .expect("1,025-row gateway rollup must succeed");
-            assert_eq!(path, NativeLoadsPath::Gateway);
-            assert_eq!(resp.loads.len(), 1_025);
-            assert!(resp.loads.iter().all(|row| row.worker.is_some()));
+            let report = engine_fetch(vec![Arc::clone(&worker)], &memo)
+                .await
+                .pop()
+                .flatten()
+                .expect("1,025-row gateway rollup must succeed");
+            assert_eq!(report.loads.len(), 1_025);
+            assert_eq!(report.dp_rank_count, 0);
+            assert!(report.lists_every_rank());
+            let (summary, _) =
+                ScoredSummary::from_report(&report, report.sampled_at.expect("sampled_at"));
+            assert_eq!(summary.max_running, 1_025 * 16);
+            assert!(summary.resident_counted);
+            assert!(report.loads.iter().all(|row| row.worker.is_some()));
             let hit = memo.get(worker.url()).expect("memo entry").memo;
             assert_eq!(hit.answered(), Some(NativeLoadsPath::Gateway));
             assert!(!hit.is_absent(NativeLoadsPath::Gateway));
             assert_eq!(gateway_probes.load(Ordering::SeqCst), expected_probes);
             assert_eq!(engine_probes.load(Ordering::SeqCst), 0);
         }
+        assert!(warns.lock().unwrap().is_empty());
 
-        let (over_url, over_gateway_probes, over_engine_probes) =
-            spawn_gateway_body(rollup_json(value_bounds::MAX_LOAD_ROWS + 2)).await;
-        let over_worker = gauge_worker(&over_url);
-        let over_memo = DashMap::new();
-        let (path, resp) = WorkerMonitor::fetch_native_loads(
-            &over_worker,
-            Some(&over_memo),
-            NativeLoadsFile::next_round(),
-        )
-        .await
-        .expect("over-cap gateway rollup drains excess without failing");
-        assert_eq!(path, NativeLoadsPath::Gateway);
-        assert_eq!(resp.loads.len(), value_bounds::MAX_LOAD_ROWS);
-        assert_eq!(resp.loads.capacity(), value_bounds::MAX_LOAD_ROWS);
-        let hit = over_memo.get(over_worker.url()).expect("memo entry").memo;
+        let over_count = value_bounds::MAX_LOAD_ROWS + 2;
+        let (omitted_url, omitted_g, omitted_e) =
+            spawn_gateway_body(rollup_json(over_count, None)).await;
+        let cred_url = omitted_url.replacen("http://", "http://user:secret@", 1);
+        let unpinned = gauge_worker(&cred_url);
+        let unpinned_memo = DashMap::new();
+        let unpinned_report = engine_fetch(vec![Arc::clone(&unpinned)], &unpinned_memo)
+            .await
+            .pop()
+            .flatten()
+            .expect("over-cap unpinned rollup drains excess without failing");
+        assert_eq!(unpinned_report.loads.len(), value_bounds::MAX_LOAD_ROWS);
+        assert_eq!(
+            unpinned_report.loads.capacity(),
+            value_bounds::MAX_LOAD_ROWS
+        );
+        assert_eq!(unpinned_report.dp_rank_count, over_count as i32);
+        assert!(!unpinned_report.lists_every_rank());
+        assert!(unpinned_report.total_resident_tokens().is_none());
+        let (unpinned_summary, _) = ScoredSummary::from_report(
+            &unpinned_report,
+            unpinned_report.sampled_at.expect("sampled_at"),
+        );
+        assert_eq!(unpinned_summary.max_running, 0);
+        assert!(!unpinned_summary.resident_counted);
+        let hit = unpinned_memo.get(unpinned.url()).expect("memo entry").memo;
         assert_eq!(hit.answered(), Some(NativeLoadsPath::Gateway));
         assert!(!hit.is_absent(NativeLoadsPath::Gateway));
-        assert_eq!(over_gateway_probes.load(Ordering::SeqCst), 1);
-        assert_eq!(over_engine_probes.load(Ordering::SeqCst), 0);
+        assert_eq!(omitted_g.load(Ordering::SeqCst), 1);
+        assert_eq!(omitted_e.load(Ordering::SeqCst), 0);
+        {
+            let recorded = warns.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].0, unpinned.redacted_url());
+            assert!(!recorded[0].0.contains("secret"));
+            assert_eq!(recorded[0].1, value_bounds::MAX_LOAD_ROWS as u64);
+            assert_eq!(recorded[0].2, 2);
+        }
+
+        for explicit_count in [Some(over_count), None] {
+            let (pinned_url, _, _) =
+                spawn_gateway_body(rollup_json(over_count, explicit_count)).await;
+            let pinned = gauge_dp_worker(&pinned_url, 0, 2);
+            let pinned_memo = DashMap::new();
+            let pinned_report = engine_fetch(vec![Arc::clone(&pinned)], &pinned_memo)
+                .await
+                .pop()
+                .flatten()
+                .expect("over-cap pinned gateway rollup drains excess without failing");
+            assert_eq!(pinned_report.loads.len(), value_bounds::MAX_LOAD_ROWS);
+            assert_eq!(pinned_report.dp_rank_count, over_count as i32);
+            assert!(!pinned_report.lists_every_rank());
+            assert!(pinned_report.total_resident_tokens().is_none());
+            let (pinned_summary, _) = ScoredSummary::from_report(
+                &pinned_report,
+                pinned_report.sampled_at.expect("sampled_at"),
+            );
+            assert_eq!(pinned_summary.max_running, 0);
+            assert!(!pinned_summary.resident_counted);
+        }
     }
 
     #[tokio::test]

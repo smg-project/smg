@@ -547,6 +547,7 @@ fn every_routing_setting_reaches_the_grand_central_crate_under_its_name() {
             worker_overload_protection: false,
             worker_overload_waiting_requests: Some(13),
             worker_overload_token_usage: Some(0.625),
+            worker_overload_stated: (false, false),
             worker_overload_shed: true,
         }
     );
@@ -565,6 +566,86 @@ fn every_routing_setting_reaches_the_grand_central_crate_under_its_name() {
         };
         assert_eq!(config.routing_settings().pd_pairing_mode, pairing);
     }
+}
+
+#[test]
+fn builder_overload_setters_match_cli_explicitness() {
+    let metric_names = |config: RouterConfig| -> Vec<String> {
+        let doc = config.policy_document().expect("policy document");
+        doc.admissions
+            .get("worker_load_single")
+            .map(|admission| {
+                admission.load_limits["single"]
+                    .iter()
+                    .map(|limit| limit.metrics[0].name.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let build =
+        |edit: fn(crate::config::RouterConfigBuilder) -> crate::config::RouterConfigBuilder| {
+            edit(RouterConfig::builder().policy(PolicyConfig::RoundRobin)).build_unchecked()
+        };
+    assert_eq!(metric_names(build(|b| b)), Vec::<String>::new());
+    assert_eq!(
+        metric_names(build(|b| b.worker_overload_protection(true))),
+        ["load.queued", "load.active_kv_permille"]
+    );
+    assert_eq!(
+        metric_names(build(|b| b.worker_overload_waiting_requests(Some(8)))),
+        ["load.queued"]
+    );
+    assert_eq!(
+        metric_names(build(|b| b.worker_overload_token_usage(Some(0.8)))),
+        ["load.active_kv_permille"]
+    );
+    assert_eq!(
+        metric_names(build(|b| {
+            b.worker_overload_protection(true)
+                .worker_overload_waiting_requests(None)
+        })),
+        ["load.active_kv_permille"]
+    );
+    assert_eq!(
+        metric_names(build(|b| b.worker_overload_protection(false))),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn stated_overload_defaults_survive_serde_and_redacted_config() {
+    use crate::config::redacted::{redacted, KeysInForce};
+
+    let unstated = RouterConfig::default();
+    let unstated_view = redacted(&unstated, &KeysInForce::default()).expect("redacted default");
+    assert!(unstated_view.get("worker_overload_stated").is_none());
+
+    let stated = RouterConfig {
+        policy: PolicyConfig::RoundRobin,
+        worker_overload_stated: (true, false),
+        ..RouterConfig::default()
+    };
+    let json = serde_json::to_string(&stated).expect("serializes");
+    let restored: RouterConfig = serde_json::from_str(&json).expect("deserializes");
+    assert_eq!(restored.worker_overload_stated, (true, false));
+    let doc = restored.policy_document().expect("restored document");
+    let limits = &doc.admissions["worker_load_single"].load_limits["single"];
+    assert_eq!(limits.len(), 1);
+    assert_eq!(limits[0].metrics[0].name, "load.queued");
+
+    let stated_view = redacted(&stated, &KeysInForce::default()).expect("redacted stated");
+    assert_eq!(
+        stated_view["worker_overload_stated"],
+        serde_json::json!([true, false])
+    );
+
+    let mut legacy: serde_json::Value = serde_json::from_str(&json).expect("json value");
+    legacy
+        .as_object_mut()
+        .expect("object")
+        .remove("worker_overload_stated");
+    let from_legacy: RouterConfig = serde_json::from_value(legacy).expect("backward compatible");
+    assert_eq!(from_legacy.worker_overload_stated, (false, false));
 }
 
 /// The crate's translation tests run over [`RoutingSettings::default`] and a cache-aware

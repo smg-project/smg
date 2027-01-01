@@ -64,11 +64,19 @@ pub(crate) async fn validator() -> JwtValidator {
     validator_over(vec![test_jwk()]).await
 }
 
+pub(crate) async fn validator_over(keys: Vec<Value>) -> JwtValidator {
+    validator_over_with_jti_check(keys, false).await
+}
+
+pub(crate) async fn validator_with_jti_check() -> JwtValidator {
+    validator_over_with_jti_check(vec![test_jwk()], true).await
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "the JWKS server lives exactly as long as the test"
 )]
-pub(crate) async fn validator_over(keys: Vec<Value>) -> JwtValidator {
+async fn validator_over_with_jti_check(keys: Vec<Value>, enable_jti_check: bool) -> JwtValidator {
     let jwks = json!({ "keys": keys });
     let app = Router::new().route(
         "/jwks.json",
@@ -87,7 +95,9 @@ pub(crate) async fn validator_over(keys: Vec<Value>) -> JwtValidator {
     let config = JwtConfig::new(ISSUER, AUDIENCE)
         .with_jwks_uri(jwks_uri)
         .with_role_mapping("admin", Role::Admin);
-    JwtValidator::from_config(config).await.unwrap()
+    JwtValidator::from_config_with_options(config, enable_jti_check)
+        .await
+        .unwrap()
 }
 
 pub(crate) fn now() -> u64 {
@@ -116,6 +126,22 @@ pub(crate) fn token_for_kid(kid: &str, nbf: Option<u64>) -> String {
     }
     let mut header = Header::new(Algorithm::RS256);
     header.kid = Some(kid.to_string());
+    let key = EncodingKey::from_rsa_pem(TEST_KEYS.private_key_pem.as_bytes()).unwrap();
+    encode(&header, &claims, &key).unwrap()
+}
+
+pub(crate) fn token_with_exp_and_jti(exp: u64, jti: &str) -> String {
+    let claims = json!({
+        "iss": ISSUER,
+        "aud": AUDIENCE,
+        "sub": "alice",
+        "iat": now(),
+        "exp": exp,
+        "jti": jti,
+        "roles": ["admin"],
+    });
+    let mut header = Header::new(Algorithm::RS256);
+    header.kid = Some(KID.to_string());
     let key = EncodingKey::from_rsa_pem(TEST_KEYS.private_key_pem.as_bytes()).unwrap();
     encode(&header, &claims, &key).unwrap()
 }

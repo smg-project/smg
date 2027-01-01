@@ -4,7 +4,7 @@ use crate::{
 };
 
 /// The largest magnitude of a signal's value, the bound of a cost rule's parameters, so a sum of
-/// values times coefficients stays finite: a non-finite cost would level every other row's score.
+/// values times coefficients stays finite: a non-finite cost scores 0.0 whatever its true value.
 #[cfg(feature = "in-process")]
 const VALUE_MAGNITUDE_LIMIT: f64 = {
     use crate::document::spec::COST_PARAMETER_LIMIT;

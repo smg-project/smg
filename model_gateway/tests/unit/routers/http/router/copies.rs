@@ -33,8 +33,10 @@ use tokio::{
 use super::{tests::streaming_router_with_registry, *};
 use crate::{
     config::RouterConfig,
-    middleware::request_id::OWN_REQUEST_ID,
-    observability::metrics::test_support::render_with_recorder,
+    middleware::{request_id::OWN_REQUEST_ID, RequestId},
+    observability::{
+        logging::test_support::generation_lines, metrics::test_support::render_with_recorder,
+    },
     routers::{
         common::{
             bench_support::thread_allocated_bytes,
@@ -53,6 +55,8 @@ use crate::{
 const SESSION: &str = "x-session-id";
 const PIECE: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n";
 const PIECES: usize = 40;
+const USAGE: &str = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":9,\
+    \"prompt_tokens_details\":{\"cached_tokens\":4}}}\n\n";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Does {
@@ -65,6 +69,10 @@ enum Does {
     FailsLate,
     /// Streams a clean SSE answer once `Stub::gate` is notified.
     AnswersWhenReleased,
+    /// Streams one piece, then its usage.
+    StatesItsUsage,
+    /// Streams an error under a 200.
+    StatesAnError,
     /// Answers a non-streamed 200 JSON body.
     AnswersJson,
     /// Sends a 200 JSON head with one chunk and never finishes the body.
@@ -135,6 +143,13 @@ async fn stub(does: Does) -> Stub {
                             Ok(Bytes::from_static(b"data: [DONE]\n\n"))
                         });
                         Body::from_stream(pieces(2).chain(end))
+                    }
+                    Does::StatesItsUsage => {
+                        let usage = stream::iter([Ok(Bytes::from_static(USAGE.as_bytes()))]);
+                        Body::from_stream(pieces(1).chain(usage))
+                    }
+                    Does::StatesAnError => {
+                        Body::from("data: {\"error\":{\"message\":\"boom\"}}\n\n")
                     }
                     Does::AnswersJson => {
                         return (
@@ -1128,6 +1143,133 @@ fn collected_answers_are_compared_within_the_bound() {
 }
 
 #[test]
+fn a_copy_that_ends_writes_its_figures_under_the_live_requests_id() {
+    let (unknown, stated) = ([None; 3], [Some(7), Some(4), Some(9)]);
+    for (does, status, outcome, timed, tokens) in [
+        (Some(Does::StatesItsUsage), 200, "ok", [true, true], stated),
+        (Some(Does::Answers), 200, "ok", [true, true], unknown),
+        (
+            Some(Does::StatesAnError),
+            200,
+            "error",
+            [false, false],
+            unknown,
+        ),
+        (Some(Does::Refuses), 503, "error", [false, false], unknown),
+        // A set by `labels` has no name, and here no worker either.
+        (None, 502, "error", [false, false], unknown),
+    ] {
+        let written = generation_lines();
+        page_of(async {
+            let live = stub(Does::StatesItsUsage).await;
+            let trial = stub(does.unwrap_or(Does::Answers)).await;
+            let dead = "http://127.0.0.1:1";
+            let (router, set, worker) = match does {
+                Some(_) => (named_sets(&live, &[("new", &trial)]), "new", &*trial.url),
+                None => (two_sets(&live, dead), "", dead),
+            };
+            let caller = tenant().with_extension(RequestId("request-1".to_owned()));
+            let answer = chat_of(&router, &HeaderMap::new(), &caller).await;
+            answer.into_body().collect().await.expect("the live body");
+            let ended = || free_of(copies_of(&router), set).0 == 1024;
+            until("the copy has ended", ended).await;
+
+            let mut lines = written.read();
+            lines.sort_by_key(|line| line["message"] != "generation finished");
+            let [live, copy] = &lines[..] else {
+                panic!("{does:?}: one line for each side: {lines:?}");
+            };
+            assert_eq!(live["request_id"], "request-1");
+            assert_eq!(copy["message"], "copy finished");
+            for (field, value) in [
+                ("request_id", json!("request-1")),
+                ("model", json!("m")),
+                ("endpoint", json!("chat")),
+                ("worker", json!(worker)),
+                ("status", json!(status)),
+                ("outcome", json!(outcome)),
+                ("set", json!(Some(set).filter(|set| !set.is_empty()))),
+            ] {
+                assert_eq!(copy[field], value, "{does:?}: {field}");
+            }
+            let times = ["ttft_us", "duration_us"].map(|field| copy[field].is_u64());
+            assert_eq!(times, timed, "{copy}");
+            let counts = ["input_tokens", "cached_tokens", "output_tokens"];
+            assert_eq!(counts.map(|field| copy[field].as_u64()), tokens, "{copy}");
+        });
+    }
+}
+
+#[test]
+fn a_collected_copys_line_has_the_tokens_of_a_body_within_the_bound() {
+    let usage = json!({
+        "prompt_tokens": 7,
+        "completion_tokens": 9,
+        "prompt_tokens_details": { "cached_tokens": 4 },
+    });
+    let long = "a".repeat(80 << 10);
+    let sample = |made: u32| json!({ "text": "a", "meta_info": { "prompt_tokens": 7, "completion_tokens": made } });
+    for (endpoint, body, outcome, tokens) in [
+        (
+            "chat",
+            json!({ "choices": [], "usage": usage }),
+            "ok",
+            [Some(7), Some(4), Some(9)],
+        ),
+        (
+            "chat",
+            json!({ "error": { "message": "boom" }, "usage": usage }),
+            "error",
+            [Some(7), Some(4), Some(9)],
+        ),
+        (
+            "chat",
+            json!({ "error": { "message": long }, "usage": usage }),
+            "ok",
+            [None; 3],
+        ),
+        (
+            "generate",
+            json!([sample(9), sample(2)]),
+            "ok",
+            [Some(7), None, Some(11)],
+        ),
+    ] {
+        let written = generation_lines();
+        page_of(async {
+            let (live, trial) = (
+                stub(Does::AnswersJson).await,
+                json_stub(body.to_string()).await,
+            );
+            let router = two_sets(&live, &trial.url);
+            let caller = tenant().with_extension(RequestId("request-1".to_owned()));
+            let status = if endpoint == "chat" {
+                let asked =
+                    json!({ "model": "m", "messages": [{ "role": "user", "content": "a" }] });
+                let asked = serde_json::from_value(asked).expect("a chat request");
+                let answer = router.route_chat(None, &caller, Arc::new(asked), "m").await;
+                answer.status()
+            } else {
+                let asked = json!({ "model": "m", "text": "a", "sampling_params": { "n": 2 } });
+                let asked: GenerateRequest = serde_json::from_value(asked).expect("a request");
+                let answer = router.route_generate(None, &caller, asked, "m").await;
+                answer.status()
+            };
+            assert_eq!(status, StatusCode::OK);
+            until("the copy has ended", || free(copies_of(&router)).0 == 1024).await;
+        });
+        let lines = written.read();
+        let copy = lines.iter().find(|line| line["message"] == "copy finished");
+        let copy = copy.expect("the copy's line");
+        assert_eq!(copy["endpoint"], endpoint, "{copy}");
+        assert_eq!(copy["outcome"], outcome, "{copy}");
+        assert_eq!(copy["duration_us"].is_u64(), outcome == "ok", "{copy}");
+        let counts = ["input_tokens", "cached_tokens", "output_tokens"];
+        assert_eq!(counts.map(|field| copy[field].as_u64()), tokens, "{copy}");
+    }
+}
+
+#[test]
 fn an_oversized_collected_answer_on_either_side_skips_comparison_and_counts_once() {
     let big = format!(
         r#"{{"choices":[{{"message":{{"content":"{}"}}}}]}}"#,
@@ -1424,7 +1566,7 @@ fn collected_permits_return_on_every_exit_path() {
         copies.send(
             copies.sets((0, true), "m"),
             0,
-            (2, false),
+            (2, Some(false)),
             policies,
             &mut live_guard,
             || {
@@ -1934,7 +2076,7 @@ fn oversized_shadow_replaced_mid_flight_skips_comparison_and_counts_worker_chang
         copies.send(
             sets,
             0,
-            (body.len(), false),
+            (body.len(), Some(false)),
             &router.policy_registry,
             &mut slot,
             || {
@@ -2143,7 +2285,7 @@ fn an_unsent_copy_cancelled_before_send_records_no_worker_request() {
         copies.send(
             copies.sets((0, true), "m"),
             0,
-            (2, true),
+            (2, Some(true)),
             policies,
             &mut live_guard,
             || Some(copy_for("m")),
@@ -2176,11 +2318,14 @@ fn copy_for(model: &str) -> RequestCopy {
         route: "/v1/chat/completions",
         headers: HeaderMap::new(),
         body: Bytes::from_static(b"{}"),
+        grpc: None,
         routing: Arc::default(),
         rid: None,
         stated: placement::Stated::nothing(),
         is_stream: true,
         hides_first_token: false,
+        samples: 1,
+        logged_id: None,
     }
 }
 
@@ -2197,7 +2342,7 @@ fn no_copy_goes_to_a_worker_that_has_moved_to_the_live_side() {
         copies.send(
             copies.sets((0, true), "m"),
             0,
-            (2, true),
+            (2, Some(true)),
             policies,
             &mut first,
             || Some(copy_for("m")),
@@ -2213,7 +2358,7 @@ fn no_copy_goes_to_a_worker_that_has_moved_to_the_live_side() {
         copies.send(
             copies.sets((0, true), "m"),
             0,
-            (2, true),
+            (2, Some(true)),
             policies,
             &mut second,
             || Some(copy_for("m")),
@@ -2818,7 +2963,7 @@ fn a_body_counts_as_held_until_its_connection_lets_go_of_it() {
             copies.send(
                 copies.sets((0, true), "m"),
                 0,
-                (EACH, true),
+                (EACH, Some(true)),
                 policies,
                 &mut slot,
                 || {
@@ -2969,12 +3114,14 @@ fn one_failure_opens() -> CircuitBreakerConfig {
 
 #[test]
 fn an_answer_after_its_worker_turned_live_moves_no_breaker() {
+    let written = generation_lines();
     let page = page_of(async {
         let (live, trial) = (stub(Does::Answers).await, stub(Does::FailsLate).await);
         let made = |lane| built(&trial.url, lane).circuit_breaker_config(one_failure_opens());
         let workers = vec![worker(&live.url, "live"), made("trial").build()];
         let router = router_under(&document(), workers);
-        let live_answer = chat(&router, &HeaderMap::new()).await;
+        let caller = tenant().with_extension(RequestId("request-1".to_owned()));
+        let live_answer = chat_of(&router, &HeaderMap::new(), &caller).await;
         assert_eq!(live_answer.status(), StatusCode::OK);
         until("the copy is sent", || trial.seen() == 1).await;
         // Replace before releasing the trial's 500, ahead of the registry watch's next tick.
@@ -2987,6 +3134,9 @@ fn an_answer_after_its_worker_turned_live_moves_no_breaker() {
         assert!(now.is_available(), "the copy's failure is no live worker's");
     });
     assert_eq!(dropped(&page), [dropped_as("worker_changed", 1)]);
+    let lines = written.read();
+    let of_the_copy = |line: &Value| line["message"] == "copy finished";
+    assert!(!lines.iter().any(of_the_copy), "{lines:?}");
 }
 
 #[test]

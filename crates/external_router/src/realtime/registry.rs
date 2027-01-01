@@ -7,6 +7,9 @@ use dashmap::DashMap;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
+const MIN_REAPER_INTERVAL: Duration = Duration::from_millis(1);
+const MAX_REAPER_INTERVAL: Duration = Duration::from_secs(31_536_000);
+
 /// The state of a realtime WebSocket session or WebRTC call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionState {
@@ -151,6 +154,7 @@ impl RealtimeRegistry {
         pending_max_age: Duration,
         interval: Duration,
     ) -> CancellationToken {
+        let interval = interval.clamp(MIN_REAPER_INTERVAL, MAX_REAPER_INTERVAL);
         let shutdown = CancellationToken::new();
         let token = shutdown.clone();
         let registry = Arc::clone(self);
@@ -207,3 +211,7 @@ impl Default for RealtimeRegistry {
         Self::new()
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/realtime/registry/tests.rs"]
+mod tests;

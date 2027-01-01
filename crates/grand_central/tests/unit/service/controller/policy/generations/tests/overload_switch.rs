@@ -32,6 +32,47 @@ use crate::{
 };
 
 #[test]
+fn printed_default_single_and_mixed_specs_are_accepted_by_controller() {
+    use smg_worker::health::overload::DEFAULT_TOKEN_USAGE_CEILING;
+
+    use crate::document::{
+        spec::OVERLOAD_TOKEN_USAGE, OverloadSwitch, PolicySpec, RoutingSettings,
+    };
+
+    assert_eq!(
+        OVERLOAD_TOKEN_USAGE.to_bits(),
+        DEFAULT_TOKEN_USAGE_CEILING.to_bits()
+    );
+    let plain = RoutingSettings::default()
+        .policy_document()
+        .expect("default single spec");
+    let mixed = RoutingSettings {
+        enable_igw: true,
+        ..RoutingSettings::default()
+    }
+    .policy_document()
+    .expect("default mixed spec");
+    for (label, doc, expected_admissions, expected_switch) in [
+        ("single", plain, 0, OverloadSwitch::Off),
+        ("mixed", mixed, 1, OverloadSwitch::On),
+    ] {
+        let printed = serde_yaml::to_string(&doc).expect("prints as YAML");
+        let parsed: PolicySpec = serde_yaml::from_str(&printed).expect("reads back");
+        assert_eq!(parsed, doc, "{label}");
+        assert_eq!(parsed.admissions.len(), expected_admissions, "{label}");
+        let store = Arc::new(MemoryStore::new());
+        let served = Controller::served_catalog(StageRegistry::builtin());
+        let door = Generations::new(Arc::clone(&store), Arc::new(served));
+        yaml(&door, printed).unwrap_or_else(|e| panic!("controller refused {label}: {e}"));
+        assert_eq!(
+            store.with_snapshot(|w| w.spec().overload_switch()),
+            expected_switch,
+            "{label}"
+        );
+    }
+}
+
+#[test]
 fn a_document_whose_bindings_differ_on_the_overload_switch_is_refused_in_its_words() {
     let (store, door) = generations();
     yaml(&door, switched(Some(false), Some(false))).expect("every binding off");
@@ -132,15 +173,123 @@ fn a_controllers_door_refuses_peer_reads_whatever_its_catalog_says() {
 }
 
 #[test]
-fn a_controllers_door_refuses_a_shadow_whatever_its_catalog_says() {
-    let served = Controller::served_catalog(StageRegistry::builtin().sending_copies());
+fn a_controllers_door_accepts_a_shadow_whatever_its_catalog_says() {
+    let served = Controller::served_catalog(StageRegistry::builtin().sending_no_copies());
     let door = Generations::new(Arc::new(MemoryStore::new()), Arc::new(served));
     let text = "apiVersion: smg.policy/v1\nview: {labels: [lane=live, lane=trial]}\nprofiles: {p: {pick: random}}\nbindings: [{labels: [lane=live], profile: p, shadow: {labels: [lane=trial]}}]\n";
-    let refused = yaml(&door, text.to_owned()).expect_err("it sends no copy");
-    let refused = refused.to_string();
+    yaml(&door, text.to_owned()).expect("the controller places copies of a shadow");
+}
+
+#[test]
+fn a_controllers_door_refuses_a_load_keeping_stage_at_its_offending_shadow_binding() {
+    use crate::{
+        document::spec::Needs,
+        engine::{
+            framework::{Scorer, TieBand},
+            view::{Candidate, RequestFacts},
+        },
+        stages::Lifecycle,
+    };
+
+    #[derive(Debug)]
+    struct LoadKeeper;
+
+    impl Lifecycle for LoadKeeper {
+        fn keeps_loads(&self) -> bool {
+            true
+        }
+    }
+
+    impl Scorer for LoadKeeper {
+        fn name(&self) -> &'static str {
+            "load-keeper"
+        }
+
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            out.fill(0.0);
+            TieBand::NORMALIZED
+        }
+
+        fn needs(&self) -> Needs {
+            Needs::default()
+        }
+    }
+
+    let mut base = StageRegistry::builtin();
+    base.scorer("load-keeper", || Box::new(LoadKeeper))
+        .expect("free scorer name");
+    let served = Controller::served_catalog(base);
+    let door = Generations::new(Arc::new(MemoryStore::new()), Arc::new(served));
+
+    // A plain shadow at bindings[0] ahead of a load-keeping shadow at bindings[1] must report
+    // bindings[1].shadow, not bindings[0].shadow.
+    let refused = "\
+apiVersion: smg.policy/v1
+view: { labels: [lane=live, lane=trial] }
+profiles:
+  plain: { pick: round-robin }
+  keeping: { score: [load-keeper], pick: best }
+bindings:
+  - match: { model: a }
+    labels: [lane=live]
+    profile: plain
+    shadow: { labels: [lane=trial] }
+  - match: { model: b }
+    labels: [lane=live]
+    profile: keeping
+    shadow: { labels: [lane=trial] }
+";
+    let err = yaml(&door, refused.to_owned())
+        .expect_err("keeps_loads stage on a shadowed binding must be refused");
+    let err = err.to_string();
     assert!(
-        refused.contains("bindings[0].shadow: sending a request's copy"),
-        "{refused}"
+        err.contains(
+            "bindings[1].shadow: a `shadow` whose profile has a stage that keeps worker load reports"
+        ),
+        "unexpected error: {err}"
+    );
+
+    // A live-only load-keeping binding beside a shadowed round-robin binding remains valid.
+    let accepted = "\
+apiVersion: smg.policy/v1
+view: { labels: [lane=live, lane=trial] }
+profiles:
+  plain: { pick: round-robin }
+  keeping: { score: [load-keeper], pick: best }
+bindings:
+  - match: { model: a }
+    labels: [lane=live]
+    profile: keeping
+  - match: { model: b }
+    labels: [lane=live]
+    profile: plain
+    shadow: { labels: [lane=trial] }
+";
+    yaml(&door, accepted.to_owned())
+        .expect("live-only load-keeping stage beside a plain shadow remains valid");
+
+    // A shadow with no labels (gateway-only smg.ai/shadow sets) is refused on a controller.
+    let no_labels = "\
+apiVersion: smg.policy/v1
+profiles:
+  plain: { pick: round-robin }
+bindings:
+  - match: { model: \"*\" }
+    profile: plain
+    shadow: { percent: 10 }
+";
+    let err = yaml(&door, no_labels.to_owned())
+        .expect_err("label-less shadow must be refused on a controller");
+    let err = err.to_string();
+    assert!(
+        err.contains("bindings[0].shadow: a `shadow` with no `labels`"),
+        "unexpected error: {err}"
     );
 }
 

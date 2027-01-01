@@ -98,9 +98,10 @@ pub(crate) fn issue(
     let hears = lease_events::stages_hear(decision, Side::Single);
     let counted = hears && stages.counts_issued_singles() && front.still_in_force();
     let filed = record_of(front, taken, term, (pick, first), Side::Single, sized);
+    let picked = filed.picked.counting_issue(counted);
     let record = LeaseRecord {
         untold: !hears,
-        picked: filed.picked.counting_issue(counted),
+        picked: picked.with_mirror(taken.request.is_mirror()),
         ..filed
     };
     let booked = pick.targets.booked();
