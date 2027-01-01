@@ -65,7 +65,7 @@ pub struct Shared {
     /// Lock-free snapshot of `rows.written`, published on every mutation under `rows`.
     written_view: ArcSwap<FxHashMap<WorkerId, WrittenEntry>>,
     left: Condvar,
-    sizes: Mutex<HashMap<Arc<str>, u32>>,
+    sizes: Mutex<HashMap<Arc<str>, (bool, u32)>>,
     /// Each row's [`Feed`] record. Taken alone, under `sizes` or under the rows' lock; while it is
     /// held, nothing waits for another lock of the adapter, tables or holder, or writes a series.
     feeds: Mutex<FxHashMap<WorkerId, Arc<Feed>>>,
@@ -309,6 +309,9 @@ struct Feed {
     /// Epoch and size last confirmed with [`KvAdapter::learn`], packed as `learn` stores them; `0`
     /// until then. Steady-state stores skip the `sizes`, `feeds` and `tables` locks on it.
     learned_size: AtomicU64,
+    /// Whether the last confirmed size came from a confirmed main store (`learned_size` Release
+    /// publishes this write).
+    learned_main: AtomicBool,
     has_other_ranks: AtomicBool,
 }
 
@@ -641,6 +644,7 @@ impl KvAdapter {
             open: AtomicU32::new(open + 1),
             generation,
             learned_size: AtomicU64::new(0),
+            learned_main: AtomicBool::new(false),
             has_other_ranks: AtomicBool::new(has_other_ranks),
         };
         feeds.insert(row, Arc::new(feed));
@@ -654,7 +658,7 @@ impl KvAdapter {
         self.tables.forget_block_size(model);
     }
 
-    fn learn(&self, row: WorkerId, feed: &Arc<Feed>, size: u32) {
+    fn learn(&self, row: WorkerId, feed: &Arc<Feed>, next: (bool, u32)) {
         let mut sizes = self.sizes.lock();
         // Read under that hold, so a departure behind the stream's removal
         // finds this write done or never made.
@@ -664,7 +668,8 @@ impl KvAdapter {
         }
         let model = &feed.model;
         let last = sizes.get(model).copied();
-        let word = last.map_or(size, |last| last.max(size));
+        let entry = last.map_or(next, |last| last.max(next));
+        let (confirmed_main, word) = entry;
         // Seqlock order: capture the epoch ahead of validating `block_size` so any external
         // update landing after validation forces a re-check instead of being folded into the cache.
         let epoch = self.tables.block_sizes_epoch();
@@ -678,9 +683,10 @@ impl KvAdapter {
             }
             self.tables.set_block_size(model, word);
         }
-        if last != Some(word) {
-            sizes.insert(Arc::clone(model), word);
+        if last != Some(entry) {
+            sizes.insert(Arc::clone(model), entry);
         }
+        feed.learned_main.store(confirmed_main, Ordering::Relaxed);
         feed.learned_size.store(
             (1u64 << 63) | (u64::from(epoch & 0x7fff_ffff) << 32) | u64::from(word),
             Ordering::Release,
@@ -773,7 +779,10 @@ impl KvAdapter {
                         row_blocks = count;
                     }
                     *emptied = Some(lane.emptied());
-                    record = state.block_of_record();
+                    record = state
+                        .main_block_of_record()
+                        .map(|width| (true, width))
+                        .or_else(|| state.block_of_record().map(|width| (false, width)));
                 });
         if outcome == BatchOutcome::Applied {
             applied.blocks.store(row_blocks, Ordering::Release);
@@ -805,12 +814,16 @@ impl KvAdapter {
                         runtime.record_kv_event_gap(gap, missed);
                     }
                 }
-                if let Some(width) = record.filter(|_| stores) {
+                if let Some((confirmed_main, width)) = record.filter(|_| stores) {
                     let epoch = self.tables.block_sizes_epoch() & 0x7fff_ffff;
                     let learned = feed.learned_size.load(Ordering::Acquire);
                     let cached_epoch = ((learned >> 32) as u32) & 0x7fff_ffff;
-                    if (learned >> 63) == 0 || cached_epoch != epoch || width > (learned as u32) {
-                        self.learn(id, feed, width);
+                    let cached_main = feed.learned_main.load(Ordering::Relaxed);
+                    if (learned >> 63) == 0
+                        || cached_epoch != epoch
+                        || (confirmed_main, width) > (cached_main, learned as u32)
+                    {
+                        self.learn(id, feed, (confirmed_main, width));
                     }
                 }
                 // Read the current count at publication time so a batch delayed in `learn`

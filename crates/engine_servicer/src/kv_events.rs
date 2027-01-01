@@ -686,6 +686,16 @@ tokio::task_local! {
     static TASK_TRANSPORT: Arc<dyn ZmqFrameTransport>;
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static LAZY_BOOT_FOR_TEST: ();
+}
+
+#[cfg(test)]
+pub(crate) async fn with_lazy_boot_for_test<F: Future>(fut: F) -> F::Output {
+    LAZY_BOOT_FOR_TEST.scope((), fut).await
+}
+
 impl LoadSample {
     /// Build a load sample stamped as measured now on Tokio's clock.
     pub fn measured_now(record: common::EngineLoad) -> Self {
@@ -1726,7 +1736,9 @@ impl LoadSourceSlot {
     }
 
     fn installed_at(&self) -> Option<tokio::time::Instant> {
-        self.source.get().map(|(_, at)| *at)
+        self.source
+            .get()
+            .map(|(_, at)| (*at).min(tokio::time::Instant::now()))
     }
 
     fn subscribe(&self) -> watch::Receiver<()> {
@@ -1743,15 +1755,56 @@ impl LoadSourceSlot {
     }
 }
 
-struct RevocableLoadSource(Arc<dyn LoadSource>, Arc<AtomicBool>);
+struct RevocableLoadSource(
+    Arc<dyn LoadSource>,
+    Arc<AtomicBool>,
+    #[cfg(any(test, feature = "test-util"))] Arc<Mutex<RelayTasks>>,
+);
+
+impl RevocableLoadSource {
+    fn sample<T>(&self, f: impl FnOnce(&dyn LoadSource) -> Option<T>) -> Option<T> {
+        #[cfg(any(test, feature = "test-util"))]
+        let serving_runtime = self
+            .2
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .serving_runtime
+            .clone();
+        if self.1.load(Ordering::Acquire) {
+            return None;
+        }
+        #[cfg(any(test, feature = "test-util"))]
+        let _guard = serving_runtime.as_ref().map(tokio::runtime::Handle::enter);
+        f(self.0.as_ref())
+    }
+}
 
 impl LoadSource for RevocableLoadSource {
     fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
-        (!self.1.load(Ordering::Acquire)).then(|| self.0.load(dp_rank))?
+        self.sample(|source| source.load(dp_rank))
     }
 
     fn load_sample(&self, dp_rank: Option<i32>) -> Option<LoadSample> {
-        (!self.1.load(Ordering::Acquire)).then(|| self.0.load_sample(dp_rank))?
+        #[cfg(any(test, feature = "test-util"))]
+        {
+            let (mut sample, age) = self.sample(|source| {
+                let sample = source.load_sample(dp_rank)?;
+                let age = sample
+                    .measured_at
+                    .as_ref()
+                    .map(tokio::time::Instant::elapsed);
+                Some((sample, age))
+            })?;
+            if let Some(age) = age {
+                let now = tokio::time::Instant::now();
+                sample.measured_at = Some(now.checked_sub(age).unwrap_or(now));
+            }
+            Some(sample)
+        }
+        #[cfg(not(any(test, feature = "test-util")))]
+        {
+            self.sample(|source| source.load_sample(dp_rank))
+        }
     }
 
     fn engine_closed(&self) -> Option<watch::Receiver<bool>> {
@@ -1767,13 +1820,45 @@ impl LoadSource for RevocableLoadSource {
     }
 }
 
+#[derive(Default)]
+struct RelayTasks {
+    handles: Vec<tokio::task::JoinHandle<()>>,
+    #[cfg(any(test, feature = "test-util"))]
+    serving_runtime: Option<tokio::runtime::Handle>,
+    #[cfg(any(test, feature = "test-util"))]
+    ever_claimed: bool,
+}
+
+#[cfg(test)]
+impl RelayTasks {
+    pub(super) fn push(&mut self, handle: tokio::task::JoinHandle<()>) {
+        self.handles.push(handle);
+    }
+}
+
+#[cfg(any(test, feature = "test-util"))]
+fn spawn_reader<F>(rt: Option<&tokio::runtime::Handle>, fut: F) -> tokio::task::JoinHandle<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    if let Some(rt) = rt {
+        rt.spawn(fut)
+    } else {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the publisher subscription outlives any one RPC; aborted when the relay drops"
+        )]
+        tokio::spawn(fut)
+    }
+}
+
 /// One engine's KV-event relay: the publisher subscriptions (one per rank), their histories and the
 /// live channel its subscribers read.
 pub struct KvEventRelay {
     config: Arc<RelayConfig>,
     shared: Arc<RelayCore>,
     live: broadcast::Sender<Live>,
-    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    tasks: Arc<Mutex<RelayTasks>>,
     prime_requests: Vec<Arc<Notify>>,
     load_source: Arc<LoadSourceSlot>,
     load_revoked: Arc<AtomicBool>,
@@ -1787,6 +1872,7 @@ impl Drop for KvEventRelay {
             .tasks
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .handles
             .drain(..)
         {
             task.abort();
@@ -1870,7 +1956,7 @@ impl KvEventRelay {
             shared,
             config: Arc::new(config),
             live,
-            tasks: Mutex::new(Vec::new()),
+            tasks: Arc::new(Mutex::new(RelayTasks::default())),
             prime_requests,
             load_source: Arc::new(LoadSourceSlot::new()),
             load_revoked: Arc::new(AtomicBool::new(false)),
@@ -1891,12 +1977,26 @@ impl KvEventRelay {
     }
 
     pub(crate) fn bind_load_source(&self, source: Arc<dyn LoadSource>) -> bool {
-        let src = Arc::new(RevocableLoadSource(source, Arc::clone(&self.load_revoked)));
+        let src = Arc::new(RevocableLoadSource(
+            source,
+            Arc::clone(&self.load_revoked),
+            #[cfg(any(test, feature = "test-util"))]
+            Arc::clone(&self.tasks),
+        ));
         !self.load_revoked.load(Ordering::Acquire) && self.load_source.set(src)
     }
 
     pub(crate) fn revoke_load_source(&self) {
         self.load_revoked.store(true, Ordering::Release);
+        #[cfg(any(test, feature = "test-util"))]
+        {
+            let _prev = self
+                .tasks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .serving_runtime
+                .take();
+        }
     }
 
     #[cfg(test)]
@@ -1971,7 +2071,11 @@ impl KvEventRelay {
     }
 
     pub(crate) fn start_at_boot(&self) {
-        if starts_at_boot(std::env::var(RELAY_START_ENV).ok().as_deref()) {
+        #[cfg(test)]
+        let forced_lazy = LAZY_BOOT_FOR_TEST.try_with(|()| ()).is_ok();
+        #[cfg(not(test))]
+        let forced_lazy = false;
+        if !forced_lazy && starts_at_boot(std::env::var(RELAY_START_ENV).ok().as_deref()) {
             self.start();
         } else {
             info!(
@@ -1984,27 +2088,68 @@ impl KvEventRelay {
     /// The lifecycle owner holds its planned warm-up until this is true, so the warm-up's batches
     /// start the history instead of being published to nobody.
     pub fn subscribed(&self) -> bool {
-        let started = self
-            .tasks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .any(|task| !task.is_finished());
-        if !started {
+        let tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
+        if !tasks.handles.iter().any(|task| !task.is_finished()) {
             return true;
         }
         let global = self.shared.global();
         global.failed.is_some() || global.subscribed == self.config.sources.len()
     }
 
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn is_started(&self) -> bool {
+        let tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
+        !tasks.handles.is_empty() || tasks.ever_claimed || self.shared.global().failed.is_some()
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn claim_serving_runtime(
+        &self,
+        handle: tokio::runtime::Handle,
+        source: Arc<dyn LoadSource>,
+    ) -> Result<(), &'static str> {
+        let mut tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
+        if !tasks.handles.is_empty() || tasks.ever_claimed || self.shared.global().failed.is_some()
+        {
+            return Err("KV event relay is already started");
+        }
+        if !self.bind_load_source(source) {
+            return Err("KV event relay already has a load source");
+        }
+        tasks.serving_runtime = Some(handle);
+        tasks.ever_claimed = true;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn task_counts_for_test(&self) -> (usize, usize) {
+        let tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
+        let live = tasks
+            .handles
+            .iter()
+            .filter(|task| !task.is_finished())
+            .count();
+        (tasks.handles.len(), live)
+    }
+
     /// Starts one subscription task per rank's publisher, unless they are still running or the
     /// relay has failed.
     pub fn start(&self) {
         let mut tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
-        if tasks.iter().any(|task| !task.is_finished()) || self.shared.global().failed.is_some() {
+        if tasks.handles.iter().any(|task| !task.is_finished()) {
             return;
         }
-        tasks.clear();
+        {
+            let mut global = self.shared.global();
+            if global.failed.is_some() {
+                return;
+            }
+            // Before the spawns below: a reader on another worker can count itself mid-loop.
+            global.subscribed = 0;
+        }
+        tasks.handles.clear();
+        #[cfg(any(test, feature = "test-util"))]
+        let serving_runtime = tasks.serving_runtime.clone();
         for (index, prime_request) in self.prime_requests.iter().enumerate() {
             let config = Arc::clone(&self.config);
             let shared = Arc::clone(&self.shared);
@@ -2012,21 +2157,26 @@ impl KvEventRelay {
             let prime_request = Arc::clone(prime_request);
             let load_source = Arc::clone(&self.load_source);
             let task = run_or_fail(config, index, shared, live, prime_request, load_source);
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "the publisher subscription outlives any one RPC; aborted when the relay drops"
-            )]
             let handle = {
                 #[cfg(any(test, feature = "test-util"))]
                 if let Some(transport) = self.transport.clone() {
-                    tokio::spawn(TASK_TRANSPORT.scope(transport, task))
+                    spawn_reader(
+                        serving_runtime.as_ref(),
+                        TASK_TRANSPORT.scope(transport, task),
+                    )
                 } else {
-                    tokio::spawn(task)
+                    spawn_reader(serving_runtime.as_ref(), task)
                 }
                 #[cfg(not(any(test, feature = "test-util")))]
-                tokio::spawn(task)
+                {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "the publisher subscription outlives any one RPC; aborted when the relay drops"
+                    )]
+                    tokio::spawn(task)
+                }
             };
-            tasks.push(handle);
+            tasks.handles.push(handle);
         }
     }
 
@@ -2272,6 +2422,7 @@ impl KvEventRelay {
             }
             Serve::Live => (Vec::new(), BTreeMap::new(), SnapshotPhase::None),
         };
+        let subscribed_at = tokio::time::Instant::now();
         let subscriber = Subscriber {
             snapshot,
             replay: replay.into(),
@@ -2304,8 +2455,8 @@ impl KvEventRelay {
                 .iter()
                 .map(|_| RankClock::new())
                 .collect(),
-            subscribed_at: tokio::time::Instant::now(),
-            next_tick: None,
+            subscribed_at,
+            next_tick: initial_source.map(|_| subscribed_at + self.config.load_tick),
             tick_sleep: None,
             due: VecDeque::new(),
             prefer_live: false,
@@ -2946,6 +3097,9 @@ impl Subscriber {
                     self.replay.push_front(encoded);
                     continue;
                 };
+                if self.replay.is_empty() {
+                    self.replay = VecDeque::new();
+                }
                 return Some(self.emit_wire(encoded, load, !self.refilled));
             }
             if let Some(batch) = self.pending_live.take() {

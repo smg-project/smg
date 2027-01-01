@@ -72,6 +72,16 @@ fn is_link_local_v6(ip: &Ipv6Addr) -> bool {
     (segments[0] & 0xffc0) == 0xfe80
 }
 
+fn is_internal_domain(domain: &str) -> bool {
+    let host = domain.trim_end_matches('.').to_ascii_lowercase();
+    host.is_empty()
+        || host == "metadata"
+        || host == "localhost"
+        || host.ends_with(".internal")
+        || host.ends_with(".local")
+        || host.ends_with(".localhost")
+}
+
 /// For testing, HTTP is allowed only on `localhost`, `127.0.0.1` and `::1`, skipping host checks.
 pub(crate) fn validate_url(url_str: &str) -> Result<Url, JwksError> {
     let url = Url::parse(url_str)
@@ -117,12 +127,7 @@ pub(crate) fn validate_url(url_str: &str) -> Result<Url, JwksError> {
                 }
             }
             url::Host::Domain(domain) => {
-                let lower = domain.to_lowercase();
-                if lower == "metadata"
-                    || lower == "metadata.google.internal"
-                    || lower.ends_with(".internal")
-                    || lower.ends_with(".local")
-                {
+                if is_internal_domain(domain) {
                     return Err(JwksError::SsrfBlocked(format!(
                         "Internal hostnames are not allowed: {domain}"
                     )));

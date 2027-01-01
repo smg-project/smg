@@ -110,12 +110,31 @@ pub(in crate::engine::in_process) fn publish_reports(
     reports: &HashMap<String, WorkerLoadResponse>,
 ) {
     let (_feed, mut channel) = monitor(reports);
+    take_load_receiver(engine, &mut channel);
+}
+
+pub(in crate::engine::in_process) fn publish_reports_with_workers(
+    engine: &InProcess,
+    workers: &[Arc<dyn Worker>],
+    reports: &HashMap<String, WorkerLoadResponse>,
+) {
+    let mut channel = None;
+    let feed = TestFeed::attached_to(|loads| channel = loads);
+    feed.publish_with_workers(workers, reports);
+    let mut channel = channel.expect("the feed's channel");
+    take_load_receiver(engine, &mut channel);
+}
+
+pub(in crate::engine::in_process) fn take_load_receiver(
+    engine: &InProcess,
+    channel: &mut LoadReceiver,
+) {
     let feed_gen = engine.loads.feed.lock().1;
     engine.keep_loads(
         &mut None,
         &mut SignalCells::default(),
         feed_gen,
-        Some(&mut channel),
+        Some(channel),
     );
 }
 

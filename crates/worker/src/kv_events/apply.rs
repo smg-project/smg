@@ -1074,7 +1074,7 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
             .admit(kind, group_idx, tokenful, locality, ownership)
         {
             Admission::Main => {
-                if kind.is_none() && group_idx.is_some_and(|g| self.shown.is_main_signal(g)) {
+                if kind.is_none() && group_idx.is_some() && !self.shown.main_shown {
                     Placement::MainSignal
                 } else {
                     Placement::Main
@@ -1129,6 +1129,9 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
         if width > self.block_of_record {
             self.block_of_record = width;
         } else if width < self.block_of_record {
+            if confirmed_main {
+                self.main_block_of_record = self.main_block_of_record.max(self.block_of_record);
+            }
             self.counters.sub_block_stores += 1;
             self.counters.sub_block_blocks += blocks.len() as u64;
             return true;

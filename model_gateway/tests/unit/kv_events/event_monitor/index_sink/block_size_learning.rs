@@ -851,3 +851,108 @@ fn unindexed_other_rank_batch_respects_source_precedence_and_skips_non_indexed()
     );
     assert_eq!(sink.block_size("m"), Some(MAIN_WIDTH as u32));
 }
+
+#[test]
+fn kindless_first_grouped_store_does_not_pin_window_only_model_to_partial_width() {
+    let prompt_16: Vec<u32> = (1..=16).collect();
+    let prompt_32: Vec<u32> = (1..=32).collect();
+    let cold_32: Vec<u32> = (101..=132).collect();
+
+    // Indexed path: kind-less 16-token store on unlearned group 1 followed by 32-token
+    // sliding_window store on group 1 must learn 32 and route 32-token prompts to w1.
+    let Harness {
+        monitor,
+        policy,
+        workers,
+        feed,
+        id,
+        ..
+    } = setup();
+    admit(
+        &feed,
+        id,
+        1,
+        vec![store_event(
+            Some(1),
+            None,
+            None,
+            MAIN_WIDTH,
+            &[100],
+            Some(&prompt_16),
+        )],
+    );
+    assert_eq!(monitor.block_size(UNKNOWN_MODEL_ID), Some(MAIN_WIDTH));
+
+    admit(
+        &feed,
+        id,
+        2,
+        vec![wide_group_store(
+            1,
+            "sliding_window",
+            Some(64),
+            &[101],
+            Some(&prompt_32),
+        )],
+    );
+    assert_eq!(
+        monitor.block_size(UNKNOWN_MODEL_ID),
+        Some(WIDE_WIDTH),
+        "window-only 32-token store after kind-less 16-token grouped store must raise block_size to 32"
+    );
+    assert_eq!(route(&policy, &workers, &prompt_32), 0);
+    assert_eq!(route(&policy, &workers, &cold_32), 1);
+
+    // Unindexed `other_rank` fallback path must keep kind-less grouped stores provisional too.
+    let index = Arc::new(KvIndex::chain());
+    let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+    let row = sink
+        .open(Arc::clone(&index), "m", W1_URL, Some(1), None)
+        .expect("intern rank 1");
+    let other_kindless = KvEventBatch {
+        sequence_number: 1,
+        dp_rank: Some(0),
+        events: vec![store_event(
+            Some(1),
+            None,
+            None,
+            MAIN_WIDTH,
+            &[1],
+            Some(&prompt_16),
+        )],
+        ..Default::default()
+    };
+    assert_eq!(
+        sink.admit(
+            row.id,
+            batch_rank(&other_kindless).unwrap(),
+            batch_facts(&other_kindless),
+            &other_kindless
+        ),
+        BatchOutcome::Applied
+    );
+    assert_eq!(sink.block_size("m"), Some(MAIN_WIDTH as u32));
+
+    let other_window = KvEventBatch {
+        sequence_number: 2,
+        dp_rank: Some(0),
+        events: vec![wide_group_store(
+            1,
+            "sliding_window",
+            Some(64),
+            &[2],
+            Some(&prompt_32),
+        )],
+        ..Default::default()
+    };
+    assert_eq!(
+        sink.admit(
+            row.id,
+            batch_rank(&other_window).unwrap(),
+            batch_facts(&other_window),
+            &other_window
+        ),
+        BatchOutcome::Applied
+    );
+    assert_eq!(sink.block_size("m"), Some(WIDE_WIDTH as u32));
+}

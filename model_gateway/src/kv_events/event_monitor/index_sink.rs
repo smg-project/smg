@@ -191,7 +191,13 @@ fn batch_store_source(stored: &KvBlocksStored) -> Option<BlockSizeSource> {
         stored.locality,
         stored.ownership.as_deref(),
     ) {
-        Admission::Main => Some(BlockSizeSource::Main),
+        Admission::Main => {
+            if stored.kv_cache_spec_kind.is_none() && stored.group_idx.is_some() {
+                Some(BlockSizeSource::Signal)
+            } else {
+                Some(BlockSizeSource::Main)
+            }
+        }
         Admission::MainSignal => Some(BlockSizeSource::Signal),
         _ => None,
     }
