@@ -2070,21 +2070,22 @@ fn pair_lists_respect_half_pairs_pairing_mode_providers_aliases_and_unknown_mode
         .single_lists()
         .pools_of("prov", &mut |phase, _| panic!("provider handed {phase:?}"));
 
-    // Canonical model yields a pair under Off pairing; its alias and unmounted router hand none.
-    reg(
-        &registry,
-        "http://127.0.0.1:9768",
-        ConnectionMode::Http,
-        WorkerType::Prefill,
-        ModelCard::new("canon").with_alias("aliased"),
-    );
-    reg(
-        &registry,
-        "http://127.0.0.1:9769",
-        ConnectionMode::Http,
-        WorkerType::Decode,
-        ModelCard::new("canon").with_alias("aliased"),
-    );
+    // Canonical model with matching transport pairs under Strict/Off; alias and unmounted hand none.
+    for (url, role) in [
+        ("http://127.0.0.1:9768", WorkerType::Prefill),
+        ("http://127.0.0.1:9769", WorkerType::Decode),
+    ] {
+        let worker = BasicWorkerBuilder::new(url)
+            .connection_mode(ConnectionMode::Http)
+            .worker_type(role)
+            .runtime_type(RuntimeType::Vllm)
+            .kv_connector("NixlConnector")
+            .models(vec![ModelCard::new("canon").with_alias("aliased")])
+            .status(WorkerStatus::Ready)
+            .health_config(no_health_check())
+            .build();
+        registry.register(Arc::new(worker)).unwrap();
+    }
     let mut canon_seen = 0usize;
     off_gw
         .single_lists()
@@ -2110,6 +2111,15 @@ fn pair_lists_respect_half_pairs_pairing_mode_providers_aliases_and_unknown_mode
         Gateway::new(Arc::clone(&registry)).with_policies(Arc::clone(&dropped_policies));
     dropped_gw.register_router(router_ids::HTTP_PD, Arc::new(StubRouter));
     let dropped_lists = dropped_gw.single_lists();
+    let mut live = 0usize;
+    dropped_lists.pools_of("canon", &mut |phase, lists| {
+        assert_eq!((phase, lists.len()), (Phase::Prefill, 2));
+        live += 1;
+    });
+    assert_eq!(
+        live, 1,
+        "canon pairs under Strict while PolicyRegistry lives"
+    );
     drop((dropped_gw, dropped_policies));
     dropped_lists.pools_of("canon", &mut |phase, _| {
         panic!("dropped PolicyRegistry must hand no pair list, got {phase:?}")
