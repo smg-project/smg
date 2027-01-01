@@ -1095,6 +1095,7 @@ fn a_placement_recorded_before_a_split_is_not_a_move() {
             offset: 0,
             start: 0,
             count: 2,
+            held: 0,
             conflicts: 0,
         },
         Placed {
@@ -1102,6 +1103,7 @@ fn a_placement_recorded_before_a_split_is_not_a_move() {
             offset: 0,
             start: 2,
             count: 6,
+            held: 0,
             conflicts: 0,
         },
     ];
@@ -5888,6 +5890,7 @@ fn moved_hash_into_a_kept_place_split_after_placement_is_not_evicted() {
         offset: 0,
         start: 0,
         count: 2,
+        held: 2,
         conflicts: 2,
     }];
     index.apply_removed(v, &[b.seq_hash], &mut mv);
@@ -6827,6 +6830,7 @@ fn is_empty_never_tears_across_stripes_when_nonempty() {
 mod arena_and_slab_invariants;
 mod internal_invariants;
 mod removal_and_hop_tests;
+mod second_names_tests;
 
 #[test]
 fn table_find_and_table_take_probe_past_in_flight_claim_slot() {

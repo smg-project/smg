@@ -3,7 +3,10 @@
 //!
 //! Parallel `keys: Box<[u64]>` (`0` = vacant; `zero` holds `mixed == 0`) and `vals` packing
 //! `(run, offset)` into `u32` (widening to `BlockRef` past compact bounds), linear probing,
-//! doubling at 3/4 load, backward-shift deletion, and prefetching in batches.
+//! doubling at 3/4 load, backward-shift deletion, and prefetching in batches. The table has the
+//! first name of each held block; a further one ([`Twin`]) stands in a side map.
+
+use rustc_hash::FxHashMap;
 
 use crate::{block::SequenceHash, keyed, prefetch::prefetch_read};
 
@@ -14,8 +17,17 @@ pub struct BlockRef {
     pub offset: u32,
 }
 
+/// Where a further name of a held block points, in one life of the run: the block goes with its
+/// first name, so the run may be gone and its id given to another one while this name stays.
+#[derive(Clone, Copy)]
+struct Twin {
+    at: BlockRef,
+    generation: u32,
+}
+
 const MIN_SLOTS: usize = 16;
 const AHEAD: usize = 8;
+const MIN_TWIN_SWEEP: u32 = 64;
 const OFFSET_BITS: u32 = 12;
 const OFFSET_MASK: u32 = (1 << OFFSET_BITS) - 1;
 
@@ -97,9 +109,12 @@ pub struct ChainBlockMap {
     zero: Option<BlockRef>,
     len: usize,
     shift: u32,
+    twin_sweep_at: u32,
     /// Drawn once for each map and mixed into every key ([`Self::mixed`]), so the home slot of a
     /// key does not follow from the key alone.
     key_xor: u64,
+    /// By mixed key; never a key of the table.
+    twins: FxHashMap<u64, Twin>,
 }
 
 impl Default for ChainBlockMap {
@@ -110,7 +125,9 @@ impl Default for ChainBlockMap {
             zero: None,
             len: 0,
             shift: 64,
+            twin_sweep_at: MIN_TWIN_SWEEP,
             key_xor: keyed::drawn_word(),
+            twins: FxHashMap::default(),
         }
     }
 }
@@ -133,11 +150,11 @@ impl ChainBlockMap {
 
     /// Entries held.
     pub fn len(&self) -> usize {
-        self.len
+        self.len + self.twins.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.len() == 0
     }
 
     /// Slots allocated (12 bytes compact, 16 bytes wide).
@@ -197,6 +214,21 @@ impl ChainBlockMap {
 
     #[inline]
     pub fn get(&self, key: SequenceHash) -> Option<BlockRef> {
+        self.find(key).map(|(at, _)| at)
+    }
+
+    /// The place of `key`, and the generation of its run where `key` is a twin.
+    #[inline]
+    pub(crate) fn find(&self, key: SequenceHash) -> Option<(BlockRef, Option<u32>)> {
+        if let Some(at) = self.first_name(key) {
+            return Some((at, None));
+        }
+        let twin = (!self.twins.is_empty()).then(|| self.twins.get(&self.mixed(key.0)))??;
+        Some((twin.at, Some(twin.generation)))
+    }
+
+    #[inline(always)]
+    fn first_name(&self, key: SequenceHash) -> Option<BlockRef> {
         if self.len == 0 {
             return None;
         }
@@ -257,9 +289,16 @@ impl ChainBlockMap {
         }
     }
 
-    /// Insert or replace; the previous location when the key was present.
-    #[inline]
+    /// Insert or replace, as a first name; the previous location when the key was present.
     pub fn insert(&mut self, key: SequenceHash, at: BlockRef) -> Option<BlockRef> {
+        let twin = self.take_twin(key);
+        self.set_first_name(key, at)
+            .or_else(|| twin.map(|twin| twin.at))
+    }
+
+    /// [`Self::insert`] for a key that is no twin.
+    #[inline(always)]
+    pub(crate) fn set_first_name(&mut self, key: SequenceHash, at: BlockRef) -> Option<BlockRef> {
         if !fits_compact(at.run, u64::from(at.offset)) {
             self.widen();
         }
@@ -296,6 +335,9 @@ impl ChainBlockMap {
     /// Remove `key`; its location when it was present.
     #[inline]
     pub fn remove(&mut self, key: SequenceHash) -> Option<BlockRef> {
+        if let Some(twin) = self.take_twin(key) {
+            return Some(twin.at);
+        }
         if self.len == 0 {
             return None;
         }
@@ -309,6 +351,151 @@ impl ChainBlockMap {
         match &mut self.vals {
             Vals::Compact(v) => Some(Self::remove_at(k, &mut v[..k.len()], s, hole).unpack()),
             Vals::Wide(v) => Some(cold(|| Self::remove_at(k, &mut v[..k.len()], s, hole))),
+        }
+    }
+
+    #[inline]
+    fn take_twin(&mut self, key: SequenceHash) -> Option<Twin> {
+        (!self.twins.is_empty()).then(|| self.twins.remove(&self.mixed(key.0)))?
+    }
+
+    /// Drop the twins among `keys`. No block goes with one.
+    #[inline]
+    pub(crate) fn forget_twins(&mut self, keys: impl Iterator<Item = SequenceHash>) {
+        if !self.twins.is_empty() {
+            keys.for_each(|key| {
+                self.twins.remove(&self.mixed(key.0));
+            });
+        }
+    }
+
+    #[inline]
+    pub(crate) fn twins_need_trim(&self) -> bool {
+        !self.twins.is_empty() && (self.len == 0 || self.twins.len() >= self.twin_sweep_at as usize)
+    }
+
+    pub(crate) fn retain_twins(&mut self, mut keep: impl FnMut(BlockRef, u32) -> bool) {
+        if self.len == 0 {
+            self.twins = FxHashMap::default();
+            self.twin_sweep_at = MIN_TWIN_SWEEP;
+            return;
+        }
+        self.twins.retain(|_, twin| keep(twin.at, twin.generation));
+        let next = (self.twins.len().max(self.len).saturating_mul(2)).max(MIN_TWIN_SWEEP as usize);
+        if self.twins.is_empty() {
+            self.twins = FxHashMap::default();
+        } else {
+            self.twins.shrink_to(next);
+        }
+        self.twin_sweep_at = next.min(u32::MAX as usize) as u32;
+    }
+
+    /// Name blocks from `first` on that the worker held already: a key that is not the first name of
+    /// its block is a twin from now on. `leaves` says whether a key's old place is another block.
+    pub(crate) fn name_again(
+        &mut self,
+        keys: impl ExactSizeIterator<Item = SequenceHash>,
+        first: BlockRef,
+        generation: u32,
+        leaves: impl FnMut(BlockRef, BlockRef) -> bool,
+    ) {
+        let count = keys.len();
+        if count == 0 {
+            return;
+        }
+        if self.keys.is_empty() {
+            self.reserve(1);
+        }
+        if !fits_compact(first.run, u64::from(first.offset) + (count - 1) as u64) {
+            self.widen();
+        }
+        let k = &mut self.keys;
+        let st = (&mut self.zero, &mut self.len, self.shift, self.key_xor);
+        let twins = &mut self.twins;
+        match &mut self.vals {
+            Vals::Compact(v) => {
+                Self::name_again_in((k, v), st, twins, keys, pack_ref(first), generation, leaves);
+            }
+            Vals::Wide(v) => {
+                cold(|| Self::name_again_in((k, v), st, twins, keys, first, generation, leaves));
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn name_again_in<V: Val>(
+        (k, vals): Slots<'_, V>,
+        (zero, len, s, xor): State<'_>,
+        twins: &mut FxHashMap<u64, Twin>,
+        mut ahead: impl ExactSizeIterator<Item = SequenceHash>,
+        base: V,
+        generation: u32,
+        mut leaves: impl FnMut(BlockRef, BlockRef) -> bool,
+    ) {
+        assert!(!k.is_empty());
+        let count = ahead.len();
+        let v = &mut vals[..k.len()];
+        let mut ring = [0u64; AHEAD];
+        for (index, key) in ahead.by_ref().take(AHEAD).enumerate() {
+            ring[index] = Self::mix_prefetch(k, v, s, xor, key.0);
+        }
+        for index in 0..count {
+            let pos = index % AHEAD;
+            let mixed = ring[pos];
+            if let Some(next) = ahead.next() {
+                ring[pos] = Self::mix_prefetch(k, v, s, xor, next.0);
+            }
+            let val = base.step(index as u32);
+            if mixed != 0 && Self::probe_keys(k, s, mixed).is_ok_and(|i| v[i] == val) {
+                continue;
+            }
+            Self::name_again_slow(
+                (k, v),
+                (zero, len, s),
+                twins,
+                (mixed, val, generation),
+                &mut leaves,
+            );
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn name_again_slow<V: Val>(
+        (k, v): Slots<'_, V>,
+        (zero, len, s): (&mut Option<BlockRef>, &mut usize, u32),
+        twins: &mut FxHashMap<u64, Twin>,
+        (mixed, val, generation): (u64, V, u32),
+        leaves: &mut impl FnMut(BlockRef, BlockRef) -> bool,
+    ) {
+        let at = val.unpack();
+        if mixed == 0 {
+            if *zero == Some(at) {
+                return;
+            }
+            if let Some(old) = *zero {
+                if !leaves(old, at) {
+                    *zero = Some(at);
+                    return;
+                }
+                *zero = None;
+                *len -= 1;
+            }
+        } else if let Ok(i) = Self::probe_keys(k, s, mixed) {
+            if !leaves(v[i].unpack(), at) {
+                v[i] = val;
+                return;
+            }
+            Self::remove_at(k, v, s, i);
+            *len -= 1;
+        }
+        twins.insert(mixed, Twin { at, generation });
+    }
+
+    /// The first name of a twin's block went elsewhere and the block stays: `key` is the first now.
+    pub(crate) fn name_first(&mut self, key: SequenceHash) {
+        if let Some(twin) = self.take_twin(key) {
+            self.set_first_name(key, twin.at);
         }
     }
 
@@ -476,8 +663,14 @@ impl ChainBlockMap {
         }
     }
 
-    /// Every entry, in table order.
+    /// Every entry: the first names in table order, then the twins.
     pub fn iter(&self) -> impl Iterator<Item = (SequenceHash, BlockRef)> + '_ {
+        let twins = self.twins.iter();
+        let twins = twins.map(|(&k, twin)| (SequenceHash(self.key(k)), twin.at));
+        self.first_names().chain(twins)
+    }
+
+    fn first_names(&self) -> impl Iterator<Item = (SequenceHash, BlockRef)> + '_ {
         let slots = match &self.vals {
             Vals::Compact(v) => SlotIter::Compact(self.keys.iter().zip(v.iter())),
             Vals::Wide(v) => SlotIter::Wide(self.keys.iter().zip(v.iter())),
@@ -489,8 +682,9 @@ impl ChainBlockMap {
             .map(|(k, v)| (SequenceHash(self.key(k)), v))
     }
 
+    /// The place of every held block: each has a first name.
     pub(crate) fn places(&self) -> impl Iterator<Item = BlockRef> + '_ {
-        self.iter().map(|(_, v)| v)
+        self.first_names().map(|(_, v)| v)
     }
 }
 
@@ -506,7 +700,7 @@ impl IntoIterator for ChainBlockMap {
 impl std::fmt::Debug for ChainBlockMap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ChainBlockMap")
-            .field("len", &self.len)
+            .field("len", &self.len())
             .field("slots", &self.keys.len())
             .finish()
     }

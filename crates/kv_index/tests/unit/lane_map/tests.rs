@@ -1450,3 +1450,111 @@ fn random_remove_at_matches_checked_oracle() {
         }
     }
 }
+
+#[test]
+fn insert_and_remove_answer_for_a_twin() {
+    let mut map = ChainBlockMap::new();
+    let [first, twin] = [1, 2].map(SequenceHash);
+    map.insert(first, at(7));
+    for taken in ["removed", "inserted"] {
+        map.name_again([twin].into_iter(), at(7), 3, |_, _| false);
+        assert_eq!(map.find(twin), Some((at(7), Some(3))));
+        assert_eq!((map.len(), map.get(first)), (2, Some(at(7))));
+        assert_eq!(format!("{map:?}"), "ChainBlockMap { len: 2, slots: 16 }");
+        if taken == "removed" {
+            assert_eq!(map.remove(twin), Some(at(7)));
+            assert_eq!((map.len(), map.get(twin)), (1, None));
+        } else {
+            assert_eq!(map.insert(twin, at(9)), Some(at(7)));
+            assert_eq!((map.len(), map.find(twin)), (2, Some((at(9), None))));
+        }
+    }
+}
+
+#[test]
+fn retain_twins_shrinks_capacity_and_scales_next_sweep_threshold() {
+    let mut map = ChainBlockMap::new();
+    map.insert(SequenceHash(1), at(0));
+    let keys: Vec<SequenceHash> = (100..600).map(SequenceHash).collect();
+    map.name_again(keys.into_iter(), at(0), 1, |_, _| false);
+    assert!(map.twins.capacity() >= 512);
+    map.retain_twins(|loc, _| loc.offset == 0);
+    assert_eq!(map.twins.len(), 1);
+    assert!(map.twins.capacity() <= 256);
+    assert_eq!(map.twin_sweep_at, 64);
+
+    let live: Vec<SequenceHash> = (1_000..1_100).map(SequenceHash).collect();
+    map.name_again(live.into_iter(), at(0), 1, |_, _| false);
+    map.retain_twins(|_, _| true);
+    assert_eq!(map.twin_sweep_at, (map.twins.len() * 2) as u32);
+
+    for k in 2..=120u64 {
+        map.insert(SequenceHash(k), at(k));
+    }
+    map.retain_twins(|loc, _| loc.offset == 0);
+    assert_eq!(map.twin_sweep_at, (map.len * 2) as u32);
+}
+
+#[test]
+fn name_again_handles_mixed_zero_unchanged_forwarded_and_moved() {
+    let mut map = ChainBlockMap::new();
+    let zero_key = SequenceHash(map.key(0));
+    map.insert(zero_key, at(5));
+    map.name_again([zero_key].into_iter(), at(5), 1, |_, _| panic!("unchanged"));
+    assert_eq!(map.find(zero_key), Some((at(5), None)));
+    map.name_again([zero_key].into_iter(), at(6), 1, |_, _| false);
+    assert_eq!(map.find(zero_key), Some((at(6), None)));
+    map.name_again([zero_key].into_iter(), at(7), 2, |_, _| true);
+    assert_eq!(map.find(zero_key), Some((at(7), Some(2))));
+    assert_eq!(map.len, 0);
+}
+
+#[test]
+fn name_again_widens_at_the_exact_compact_offset_boundary() {
+    let mut map = ChainBlockMap::new();
+    let max_compact = (1u32 << OFFSET_BITS) - 1;
+    let [k0, k1, k2] = [10, 11, 12].map(SequenceHash);
+    map.insert(
+        k0,
+        BlockRef {
+            run: 0,
+            offset: max_compact - 2,
+        },
+    );
+    map.name_again(
+        [k0, k1, k2].into_iter(),
+        BlockRef {
+            run: 0,
+            offset: max_compact - 2,
+        },
+        1,
+        |_, _| false,
+    );
+    assert!(matches!(map.vals, Vals::Compact(_)));
+
+    let mut wide = ChainBlockMap::new();
+    wide.insert(
+        k0,
+        BlockRef {
+            run: 0,
+            offset: max_compact - 1,
+        },
+    );
+    wide.name_again(
+        [k0, k1, k2].into_iter(),
+        BlockRef {
+            run: 0,
+            offset: max_compact - 1,
+        },
+        1,
+        |_, _| false,
+    );
+    assert!(matches!(wide.vals, Vals::Wide(_)));
+    assert_eq!(
+        wide.get(k2),
+        Some(BlockRef {
+            run: 0,
+            offset: max_compact + 1
+        })
+    );
+}
