@@ -4906,7 +4906,8 @@ mod tests {
     #[tokio::test]
     async fn tokenspeed_mixed_non_permutation_encoder_group_omits_misattributed_load() {
         use engine_zmq_client::{
-            codec::encode_msgpack, protocol::tokenspeed::output::BatchTokenIDOutSlim,
+            codec::{decode_value, encode_msgpack},
+            protocol::tokenspeed::output::BatchTokenIDOutSlim,
         };
 
         use crate::tokenspeed::tests::encode_proto;
@@ -5000,16 +5001,22 @@ mod tests {
                     .await
                     .expect("indexed peer receives residue-1 encode")
                     .expect("indexed frame ok");
-            assert_eq!(
-                TokenSpeedRequestType::from_frame(opaque_frames[0].as_ref()),
-                Some(TokenSpeedRequestType::Encode),
-                "{label}"
-            );
-            assert_eq!(
-                TokenSpeedRequestType::from_frame(indexed_frames[0].as_ref()),
-                Some(TokenSpeedRequestType::Encode),
-                "{label}"
-            );
+            for (peer_label, frames, expected_room) in [
+                ("opaque", &opaque_frames, 40i64),
+                ("indexed", &indexed_frames, 41i64),
+            ] {
+                assert_eq!(
+                    TokenSpeedRequestType::from_frame(frames[0].as_ref()),
+                    Some(TokenSpeedRequestType::Encode),
+                    "{label}: {peer_label} request type"
+                );
+                let payload = decode_value(&frames[1]).expect("decode encode request payload");
+                assert_eq!(
+                    payload[6].as_i64(),
+                    Some(expected_room),
+                    "{label}: {peer_label} bootstrap_room"
+                );
+            }
         }
     }
 
