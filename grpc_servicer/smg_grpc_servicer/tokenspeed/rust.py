@@ -104,7 +104,7 @@ from smg_grpc_servicer.tokenspeed import (
     METRICS_PORT_ENV,
     METRICS_PORT_FLAG,
 )
-from smg_grpc_servicer.tokenspeed.config_view import EngineConfigView
+from smg_grpc_servicer.tokenspeed.config_view import EngineConfigView, advertise_running_window
 from smg_grpc_servicer.tokenspeed.kv_events import resolve_kv_events_config
 from smg_grpc_servicer.tokenspeed.loads import running_window
 from smg_grpc_servicer.tokenspeed.warmup import (
@@ -399,9 +399,11 @@ def server_facts(server_args: Any) -> dict[str, Any]:
         args_dict = dataclasses.asdict(server_args)
     else:
         args_dict = dict(getattr(server_args, "__dict__", {}))
-    dp_size = EngineConfigView(server_args).server_args.attention_dp_size
+    args = EngineConfigView(server_args).server_args
+    dp_size = args.attention_dp_size
     if dp_size is not None and dp_size > 1:
         args_dict["dp_size"] = dp_size
+    advertise_running_window(args_dict, args)
     pairing_protocol = pairing_protocol_from_env()
     if pairing_protocol:
         args_dict["pairing_protocol"] = pairing_protocol
