@@ -93,4 +93,12 @@ fn queued_prompt_tokens_bounds_pd_decode_to_local_tail() {
         ),
         1
     );
+    assert_eq!(
+        queued(
+            &req(1, DECODE, None),
+            32_000,
+            &model("MultiConnector", "kv_consumer", 3)
+        ),
+        3
+    );
 }

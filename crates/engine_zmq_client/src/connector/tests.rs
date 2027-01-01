@@ -1958,7 +1958,7 @@ async fn explicit_abort_during_encoding_prevents_enqueue() {
         .submit_encoded(
             request_for(id, 0),
             Vec::new(),
-            (false, None),
+            SHARED,
             &mut || panic!("cancelled Add was queued"),
             |req, layout, engine| {
                 client.abort(&first, id).now_or_never().unwrap()?;
@@ -1988,7 +1988,7 @@ async fn explicit_abort_during_encoding_prevents_enqueue() {
         .submit_encoded(
             request_for("shutdown", 0),
             Vec::new(),
-            (true, None),
+            (true, |_| None),
             &mut || panic!("queued after shutdown"),
             |req, layout, _| {
                 client.inner.fail_in_flight(Arc::new(Error::EngineCoreDead));
@@ -5823,15 +5823,15 @@ fn an_add_the_engine_never_received_queues_no_allowance() {
         registry.work_end.saturating_duration_since(before),
         Duration::ZERO
     );
-    registry.handed("req-1", registry.attempt_of("req-1"));
+    registry.handed("req-1", registry.attempt_of("req-1"), None);
     assert_eq!(registry.prefill_pending_tokens(), 1_000_000);
     let in_hand = registry.work_end.saturating_duration_since(before);
     assert!(
         in_hand >= Duration::from_secs(500) && in_hand < Duration::from_secs(501),
         "a million tokens of prefill in hand: {in_hand:?}"
     );
-    registry.handed("req-1", registry.attempt_of("req-1"));
-    registry.handed("req-2", registry.attempt_of("req-2"));
+    registry.handed("req-1", registry.attempt_of("req-1"), None);
+    registry.handed("req-2", registry.attempt_of("req-2"), None);
     assert_eq!(registry.prefill_pending_tokens(), 1_000_000);
     assert_eq!(registry.work_end.saturating_duration_since(before), in_hand);
     registry.retire("req-1");
@@ -5850,8 +5850,8 @@ fn the_default_prefill_allowance_is_500_s_per_million_tokens() {
     let before = Instant::now();
     let _first = registry.register("req-1".to_string(), 1_000_000, true);
     let _second = registry.register("req-2".to_string(), 1_000_000, true);
-    registry.handed("req-1", registry.attempt_of("req-1"));
-    registry.handed("req-2", registry.attempt_of("req-2"));
+    registry.handed("req-1", registry.attempt_of("req-1"), None);
+    registry.handed("req-2", registry.attempt_of("req-2"), None);
     let in_hand = registry.work_end.saturating_duration_since(before);
     assert!(
         in_hand >= Duration::from_secs(1_000) && in_hand < Duration::from_secs(1_001),
@@ -6699,12 +6699,20 @@ async fn submit_with_prefill_tokens_overrides_pending_and_clears_on_output_and_c
     let (client, mut engine, _ns) = connect().await;
     let at_send = &mut || ();
     let mut s0 = client
-        .submit_with_prefill_tokens(long_request("fan-0", 400), Vec::new(), Some(400), at_send)
+        .submit_with_prefill_tokens(
+            long_request("fan-0", 400),
+            Vec::new(),
+            |id| {
+                assert_eq!(id.engine_index(), Some(0));
+                Some(400)
+            },
+            at_send,
+        )
         .await
         .unwrap();
     engine.recv().await.unwrap();
     let mut s1 = client
-        .submit_with_prefill_tokens(long_request("fan-1", 400), Vec::new(), Some(0), at_send)
+        .submit_with_prefill_tokens(long_request("fan-1", 400), Vec::new(), |_| Some(0), at_send)
         .await
         .unwrap();
     engine.recv().await.unwrap();
@@ -6719,7 +6727,12 @@ async fn submit_with_prefill_tokens_overrides_pending_and_clears_on_output_and_c
     assert_eq!(client.prefill_pending_tokens(), 0);
 
     let s2 = client
-        .submit_with_prefill_tokens(long_request("tail-0", 500), Vec::new(), Some(3), at_send)
+        .submit_with_prefill_tokens(
+            long_request("tail-0", 500),
+            Vec::new(),
+            |_| Some(3),
+            at_send,
+        )
         .await
         .unwrap();
     engine.recv().await.unwrap();
@@ -6743,7 +6756,7 @@ async fn handed_preserves_unexplained_silence_across_zero_and_small_allowances()
 
     let _r0 = registry.register("pd-0".to_string(), 1, true).unwrap();
     let initial_work_end = registry.work_end;
-    registry.handed("pd-0", registry.attempt_of("pd-0"));
+    registry.handed("pd-0", registry.attempt_of("pd-0"), None);
     assert_eq!(registry.work_end, initial_work_end);
 
     tokio::time::advance(Duration::from_secs(5)).await;
@@ -6753,9 +6766,9 @@ async fn handed_preserves_unexplained_silence_across_zero_and_small_allowances()
     );
 
     let _sib = registry.register("sib-0".to_string(), 0, true).unwrap();
-    registry.handed("sib-0", registry.attempt_of("sib-0"));
+    registry.handed("sib-0", registry.attempt_of("sib-0"), None);
     let _r1 = registry.register("pd-1".to_string(), 1, true).unwrap();
-    registry.handed("pd-1", registry.attempt_of("pd-1"));
+    registry.handed("pd-1", registry.attempt_of("pd-1"), None);
     assert_eq!(registry.work_end, initial_work_end);
     assert_eq!(
         registry.unexplained_for(Instant::now()),
@@ -6764,7 +6777,7 @@ async fn handed_preserves_unexplained_silence_across_zero_and_small_allowances()
 
     tokio::time::advance(Duration::from_secs(3)).await;
     let _tail = registry.register("pd-tail".to_string(), 4, true).unwrap();
-    registry.handed("pd-tail", registry.attempt_of("pd-tail"));
+    registry.handed("pd-tail", registry.attempt_of("pd-tail"), None);
     let at_tail = Instant::now();
     assert_eq!(registry.unexplained_for(at_tail), Duration::from_secs(8));
     assert_eq!(registry.work_end, at_tail + Duration::from_millis(2));
@@ -6808,7 +6821,7 @@ async fn steady_zero_and_tail_arrivals_do_not_postpone_silence_death() {
                             .submit_with_prefill_tokens(
                                 long_request(&format!("sib-{seq}"), 500),
                                 Vec::new(),
-                                Some(0),
+                                |_| Some(0),
                                 at_send,
                             )
                             .await,
@@ -6826,7 +6839,7 @@ async fn steady_zero_and_tail_arrivals_do_not_postpone_silence_death() {
                             .submit_with_prefill_tokens(
                                 long_request(&format!("tail-{seq}"), 500),
                                 Vec::new(),
-                                Some(4),
+                                |_| Some(4),
                                 at_send,
                             )
                             .await,

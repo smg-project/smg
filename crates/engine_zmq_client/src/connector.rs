@@ -198,7 +198,7 @@ impl<O: EngineOutput> RequestRegistry<O> {
         Ok(receiver)
     }
 
-    fn handed(&mut self, request_id: &str, attempt: u64) {
+    fn handed(&mut self, request_id: &str, attempt: u64, prompt_tokens: Option<u64>) {
         let Some(entry) = self.requests.get_mut(request_id) else {
             return;
         };
@@ -206,6 +206,9 @@ impl<O: EngineOutput> RequestRegistry<O> {
             return;
         }
         entry.handed = true;
+        if let Some(tokens) = prompt_tokens {
+            entry.prompt_tokens = tokens;
+        }
         if entry.progress.started {
             return;
         }
@@ -2302,14 +2305,14 @@ impl<P: EngineProtocol> Client<P> {
         .await
     }
 
-    /// [`submit_with_aux_at_send`](Self::submit_with_aux_at_send) charging `prefill_tokens`
-    /// (`None` uses [`EngineProtocol::prompt_tokens`]) to [`Self::prefill_pending_tokens`] and
-    /// the silence-death prefill allowance.
+    /// [`submit_with_aux_at_send`](Self::submit_with_aux_at_send) charging `prefill_tokens` for
+    /// the selected engine (`None` uses [`EngineProtocol::prompt_tokens`]) to
+    /// [`Self::prefill_pending_tokens`] and the silence-death prefill allowance.
     pub async fn submit_with_prefill_tokens(
         &self,
         request: P::Request,
         extra_aux_frames: Vec<Bytes>,
-        prefill_tokens: Option<u64>,
+        prefill_tokens: impl FnOnce(&EngineId) -> Option<u64>,
         at_send: AtSend<'_>,
     ) -> Result<RequestStream<P>> {
         self.submit_encoded(
@@ -2332,7 +2335,7 @@ impl<P: EngineProtocol> Client<P> {
         self.submit_encoded(
             request,
             extra_aux_frames,
-            (owned_queue, None),
+            (owned_queue, |_| None),
             at_send,
             |req, layout, _| P::encode_add(req, layout),
         )
@@ -2343,7 +2346,7 @@ impl<P: EngineProtocol> Client<P> {
         &self,
         mut request: P::Request,
         extra_aux_frames: Vec<Bytes>,
-        (owned_queue, prefill_tokens): (bool, Option<u64>),
+        (owned_queue, prefill_tokens): (bool, impl FnOnce(&EngineId) -> Option<u64>),
         at_send: AtSend<'_>,
         encode: impl FnOnce(&P::Request, &P::Layout, &ConnectedEngine) -> Result<(Vec<u8>, Vec<Bytes>)>,
     ) -> Result<RequestStream<P>> {
@@ -2389,8 +2392,8 @@ impl<P: EngineProtocol> Client<P> {
             }
             drop(routing);
             let quiet = registry.reported_every_step() == 0;
-            let prompt_tokens = prefill_tokens.unwrap_or_else(|| P::prompt_tokens(&request));
-            let receiver = registry.register(request_id.clone(), prompt_tokens, every_step)?;
+            let receiver =
+                registry.register(request_id.clone(), P::prompt_tokens(&request), every_step)?;
             if let Some(id) = &caller_id {
                 if let Some(entry) = registry.requests.get_mut(&request_id) {
                     entry.id = FrameStr::from(id.as_str());
@@ -2432,6 +2435,7 @@ impl<P: EngineProtocol> Client<P> {
             attempt,
             armed: true,
         };
+        let prefill = prefill_tokens(&guard.engine_id);
         self.inner.loads_moved();
         let (payload, mut aux_frames) = match encode(
             &request,
@@ -2465,7 +2469,7 @@ impl<P: EngineProtocol> Client<P> {
         self.inner
             .registry
             .lock()
-            .handed(&guard.request_id, attempt);
+            .handed(&guard.request_id, attempt, prefill);
         self.inner.loads_moved();
 
         if !owned_queue {
@@ -2720,7 +2724,7 @@ fn far_future() -> Instant {
 pub const ENGINE_PREFILL_TOKENS_PER_SEC: u64 = 2_000;
 
 const DRAIN_REWAKES_PER_PROMPT: u8 = 3;
-const SHARED: (bool, Option<u64>) = (false, None);
+const SHARED: (bool, fn(&EngineId) -> Option<u64>) = (false, |_| None);
 
 const ENGINE_INPUT_DEATH_TIMEOUT: Duration = ENGINE_SILENCE_DEATH_TIMEOUT;
 

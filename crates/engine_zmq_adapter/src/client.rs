@@ -279,7 +279,7 @@ pub(crate) struct ZmqConnectionMeta {
     xgrammar_before_0_2_7: bool,
     vocab_bounds: OnceLock<VocabBounds>,
     remote_kv_local_tail: OnceLock<NonZeroUsize>,
-    remote_kv_pulls: OnceLock<bool>,
+    remote_kv_charge_tail: OnceLock<Option<u64>>,
     supported_tasks: tokio::sync::OnceCell<Arc<[String]>>,
     engine_truncates_long_prompts: OnceLock<()>,
     engine_places_by_rendezvous_room: OnceLock<()>,
@@ -829,7 +829,7 @@ impl ZmqEngineClient {
                 xgrammar_before_0_2_7,
                 vocab_bounds: OnceLock::new(),
                 remote_kv_local_tail: OnceLock::new(),
-                remote_kv_pulls: OnceLock::new(),
+                remote_kv_charge_tail: OnceLock::new(),
                 supported_tasks: tokio::sync::OnceCell::new(),
                 engine_truncates_long_prompts: OnceLock::new(),
                 engine_places_by_rendezvous_room: OnceLock::new(),
@@ -963,11 +963,12 @@ impl ZmqEngineClient {
         self.meta.stop_id_caps.set_max(max, local_ranks);
     }
 
-    /// A zero `local_tail` means unknown and leaves a `do_remote_prefill` claim loosening no
-    /// prompt token-id bound.
+    /// Records KV-transfer pull capability and tail for prefill accounting (uncalled: 1-token
+    /// pull on `do_remote_prefill`); a zero `local_tail` leaves prompt token-id bounds unloosened.
     pub fn note_kv_transfer_config(&self, kv_connector: &str, kv_role: &str, local_tail: u32) {
-        let pulls = crate::vllm::may_pull_remote_prefill(kv_connector, kv_role);
-        let _ = self.meta.remote_kv_pulls.set(pulls);
+        let charge = crate::vllm::may_pull_remote_prefill(kv_connector, kv_role)
+            .then_some(u64::from(local_tail.max(1)));
+        let _ = self.meta.remote_kv_charge_tail.set(charge);
         let Some(tail) = NonZeroUsize::new(local_tail as usize) else {
             return;
         };
@@ -1295,9 +1296,15 @@ impl ZmqEngineClient {
             Some(bounds) => self.effective_eos().within_vocab(bounds.model),
             None => Cow::Borrowed(self.effective_eos()),
         };
-        let pulls = remote_prefill && self.meta.remote_kv_pulls.get().copied().unwrap_or(true);
+        let tail = self.meta.remote_kv_charge_tail.get().copied();
+        let pull_tail = tail.unwrap_or(Some(1)).filter(|_| remote_prefill);
+        let share_prefix = req
+            .sampling_params
+            .as_ref()
+            .is_none_or(|sp| sp.prompt_logprobs.is_none());
         let multi_engine = client.engines().len() > 1;
         let mut sibling_rank = None;
+        let mut charged_engines = Vec::new();
         let subs = fan_out_requests(req);
         let last = subs.len().saturating_sub(1);
         let mut media = Some(media);
@@ -1330,21 +1337,29 @@ impl ZmqEngineClient {
             let first_prompt_token = prompt_token_ids.first().copied();
             let prompt_tokens = u32::try_from(prompt_token_ids.len()).unwrap_or(u32::MAX);
             let len = prompt_token_ids.len() as u64;
-            let prefill = Some(
-                match (index, !multi_engine || request.data_parallel_rank.is_some()) {
-                    (0, _) if pulls => len.min(handoff_tail.map_or(1, |tail| tail.get() as u64)),
-                    (0, _) | (_, false) => len,
-                    (_, true) => 0,
-                },
-            );
+            let prefill = |engine: &_| {
+                Some(if let (0, Some(tail)) = (index, pull_tail) {
+                    len.min(tail)
+                } else if index > 0
+                    && share_prefix
+                    && (!multi_engine || charged_engines.contains(engine))
+                {
+                    0
+                } else {
+                    len
+                })
+            };
             // Sub-streams submitted before a mid-loop failure are dropped with
             // the error, which auto-aborts their engine-side requests.
             let stream = client
                 .submit_with_prefill_tokens(request, aux_frames, prefill, &mut *at_send)
                 .await
                 .map_err(zmq_status)?;
-            if index == 0 && multi_engine {
-                sibling_rank = stream.engine_index();
+            if index < last && multi_engine && share_prefix {
+                sibling_rank = sibling_rank.or_else(|| stream.engine_index());
+                if !charged_engines.contains(stream.engine_id()) {
+                    charged_engines.push(stream.engine_id().clone());
+                }
             }
             streams.push(VllmGenerateStream::new(
                 stream,
@@ -7129,6 +7144,27 @@ mod tests {
         assert_eq!(client.prefill_pending_tokens(), 400);
         drop(pd_fan);
         client.flush_aborts().await;
+        let mut aborted = Vec::new();
+        while aborted.len() < 2 {
+            match engine.recv().await.unwrap() {
+                EngineInbound::Abort(ids) => aborted.extend(ids),
+                other => panic!("expected abort, got {other:?}"),
+            }
+        }
+        assert_eq!(client.prefill_pending_tokens(), 0);
+
+        let mut scored_req = fan_req("fan-scored", 4, None);
+        scored_req.sampling_params.as_mut().unwrap().prompt_logprobs = Some(0);
+        let scored_fan = client
+            .generate_vllm_streams(scored_req)
+            .await
+            .expect("scored fan-out");
+        for _ in 0..4 {
+            next_add(&mut engine).await;
+        }
+        assert_eq!(client.prefill_pending_tokens(), 1_600);
+        drop(scored_fan);
+        client.flush_aborts().await;
         assert_eq!(client.prefill_pending_tokens(), 0);
     }
 
@@ -7156,6 +7192,7 @@ mod tests {
             ("NixlConnector", "kv_producer", 1, 500),
             ("OffloadingConnector", "kv_both", 1, 500),
             ("MultiConnector", "kv_consumer", 0, 1),
+            ("MultiConnector", "kv_consumer", 3, 3),
             ("NixlConnector", "kv_consumer", 0, 1),
         ] {
             let (client, mut engine, _dir) = connected_pair(RuntimeType::Vllm).await;
@@ -7249,12 +7286,94 @@ mod tests {
         let client = client_res.expect("opaque dp client");
         let (mut e0, mut e1) = (e0_res.expect("e0"), e1_res.expect("e1"));
         let streams = client
-            .generate_vllm_streams(fan_req("opaque-fan", 2))
+            .generate_vllm_streams(fan_req("opaque-fan", 4))
             .await
             .expect("opaque dp fan-out");
-        let _ = tokio::join!(next_add(&mut e0), next_add(&mut e1));
+        let ((), ()) = tokio::join!(
+            async {
+                next_add(&mut e0).await;
+                next_add(&mut e0).await;
+            },
+            async {
+                next_add(&mut e1).await;
+                next_add(&mut e1).await;
+            },
+        );
         assert_eq!(client.prefill_pending_tokens(), 800);
         drop(streams);
+        client.flush_aborts().await;
+        assert_eq!(client.prefill_pending_tokens(), 0);
+    }
+
+    #[tokio::test]
+    async fn vllm_scored_dp_fan_out_spreads_unpinned_preserves_pin_and_charges_each_choice() {
+        let scored_req = |id: &str, n: u32, pin: Option<i32>| vllm::GenerateRequest {
+            request_id: id.to_string(),
+            input: Some(vllm::generate_request::Input::Tokenized(
+                vllm::TokenizedInput {
+                    original_text: String::new(),
+                    input_ids: vec![5; 400],
+                },
+            )),
+            data_parallel_rank: pin,
+            sampling_params: Some(vllm::SamplingParams {
+                n,
+                max_tokens: Some(4),
+                temperature: Some(0.8),
+                prompt_logprobs: Some(0),
+                ..Default::default()
+            }),
+            stream: true,
+            ..Default::default()
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let (client, mut engines) = connected_ranks(dir.path(), 2).await;
+        let [e0, e1] = engines.as_mut_slice() else {
+            panic!("expected 2 ranks");
+        };
+
+        let unpinned = client
+            .generate_vllm_streams(scored_req("scored-spread", 2, None))
+            .await
+            .expect("unpinned scored fan-out");
+        assert_ne!(
+            unpinned[0].engine_id(),
+            unpinned[1].engine_id(),
+            "unpinned scored fan-out must spread across idle DP ranks"
+        );
+        let (a0, a1) = tokio::join!(next_add(e0), next_add(e1));
+        assert_eq!(a0.data_parallel_rank, None);
+        assert_eq!(a1.data_parallel_rank, None);
+        assert_eq!(client.prefill_pending_tokens(), 800);
+        drop(unpinned);
+        client.flush_aborts().await;
+        let _ = tokio::join!(e0.recv(), e1.recv());
+        assert_eq!(client.prefill_pending_tokens(), 0);
+
+        let pinned = client
+            .generate_vllm_streams(scored_req("scored-pin", 2, Some(1)))
+            .await
+            .expect("pinned scored fan-out");
+        assert!(
+            pinned
+                .iter()
+                .all(|s| s.engine_id().engine_index() == Some(1)),
+            "explicit caller DP pin must be preserved on scored fan-out"
+        );
+        for i in 0..2 {
+            let add = next_add(e1).await;
+            assert_eq!(add.request_id, format!("scored-pin-{i}"));
+            assert_eq!(add.data_parallel_rank, Some(1));
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), e0.recv())
+                .await
+                .is_err(),
+            "unselected DP rank must receive no pinned sibling"
+        );
+        assert_eq!(client.prefill_pending_tokens(), 800);
+        drop(pinned);
         client.flush_aborts().await;
         assert_eq!(client.prefill_pending_tokens(), 0);
     }
