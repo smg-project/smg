@@ -256,6 +256,10 @@ struct Ring {
     first: Position,
 }
 
+fn next_seq(seq: u64) -> Option<u64> {
+    seq.checked_add(1).filter(|&next| next < u64::MAX)
+}
+
 impl Ring {
     fn continues(&self, at: Position) -> bool {
         self.after(at).is_some()
@@ -271,9 +275,9 @@ impl Ring {
             .then(|| self.watched.events_from(from))
     }
 
-    fn fresh(&mut self, seq: u64) -> u64 {
-        self.unnamed = seq.max(self.unnamed + 1);
-        self.unnamed
+    fn fresh(&mut self, seq: u64) -> Option<u64> {
+        self.unnamed = seq.max(next_seq(self.unnamed)?);
+        Some(self.unnamed)
     }
 
     fn start_after(&mut self, first: u64) {
@@ -605,11 +609,11 @@ impl Log {
             }
             return false;
         }
-        let held = ring.adopting.take();
-        let lands = by.filter(|at| held == Some(*at));
+        let lands = by.filter(|at| ring.adopting == Some(*at));
         // A term's start wrote no row and is let go either way.
         if let (Some(at), None) = (by, lands) {
             if !self.took_since(&ring, at) || matches!(event, Event::Term) {
+                ring.adopting = None;
                 return true;
             }
         }
@@ -621,18 +625,24 @@ impl Log {
             // The log lock keeps a leader's terms in position order.
             None => {
                 let term = self.own(&ring);
-                let mut seq = ring.head.seq + 1;
-                if term == 0 {
+                let seq = if term == 0 {
                     // A generation applied under no term takes no place:
                     // the take that starts a term tells the standing one.
                     if matches!(event, Event::Generation { .. }) {
+                        ring.adopting = None;
                         return true;
                     }
-                    seq = ring.fresh(seq);
-                }
+                    next_seq(ring.head.seq).and_then(|seq| ring.fresh(seq))
+                } else {
+                    next_seq(ring.head.seq)
+                };
+                let Some(seq) = seq else {
+                    return false;
+                };
                 Position { seq, term }
             }
         };
+        ring.adopting = None;
         #[cfg(feature = "controller")]
         if let Some((writer, reply)) = &mut ring.reply {
             if under.is_some() && reply.is_none() && *writer == thread::current().id() {
@@ -717,9 +727,15 @@ impl Log {
         if !leads() {
             return None;
         }
+        let count = u64::try_from(limits.len()).ok()?;
+        let first = next_seq(ring.head.seq)?;
+        let last = ring
+            .head
+            .seq
+            .checked_add(count)
+            .filter(|&end| end < u64::MAX)?;
         ring.adopting = None;
-        let first = ring.head.seq + 1;
-        for (&limit, seq) in limits.iter().zip(first..) {
+        for (&limit, seq) in limits.iter().zip(first..=last) {
             self.append(
                 &mut ring,
                 Position { seq, term },
@@ -752,7 +768,8 @@ impl Log {
         let unled = ring.head.term == 0 && ring.head.seq != 0;
         let term = self.term.load(Ordering::Relaxed);
         let own = ring.leads && at.term == term;
-        if unled || own || at.term == 0 || at.seq != ring.head.seq + 1 || at.term < term {
+        if unled || own || at.term == 0 || next_seq(ring.head.seq) != Some(at.seq) || at.term < term
+        {
             return Err(LogPositionLost);
         }
         ring.adopting = Some(at);
@@ -771,7 +788,7 @@ impl Log {
         let Some(first) = at.seq.checked_sub(1) else {
             return Err(LogPositionLost);
         };
-        if ring.head != ring.first || at.term == 0 {
+        if ring.head != ring.first || at.term == 0 || at.seq == u64::MAX {
             return Err(LogPositionLost);
         }
         ring.start_after(first);
@@ -794,7 +811,7 @@ impl Log {
     fn restart_untold(&self, at: Position) -> Result<(), LogPositionLost> {
         let mut ring = self.ring.lock();
         let term = self.term.load(Ordering::Relaxed);
-        if at.term == 0 || at.term < term || (ring.leads && at.term == term) {
+        if at.term == 0 || at.seq == u64::MAX || at.term < term || (ring.leads && at.term == term) {
             return Err(LogPositionLost);
         }
         #[cfg(feature = "controller")]
@@ -1041,14 +1058,14 @@ impl Journal for Log {
         if term <= self.term.load(Ordering::Relaxed) {
             return;
         }
+        let Some(seq) = next_seq(ring.head.seq) else {
+            return;
+        };
         self.term.store(term, Ordering::Relaxed);
         self.led.store(term, Ordering::Relaxed);
         ring.adopting = None;
         ring.leads = true;
-        let at = Position {
-            seq: ring.head.seq + 1,
-            term,
-        };
+        let at = Position { seq, term };
         self.append(&mut ring, at, Event::Term);
     }
 
