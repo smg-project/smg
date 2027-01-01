@@ -2630,11 +2630,12 @@ fn main() {
     let mut loads = signals::stated(&document, &workers, reports(&document, &workers));
     let receiver = receiver.expect("the feed's channel");
     if run.cell.unread {
-        // `origin < sampled_at < seed <= hi < now` on a host up under an hour too, whatever lead
-        // the rows state: a lead is a whole millisecond or more; the wait ends past the longest.
+        // `origin < sampled_at < seed_at <= hi < now` on a host up under an hour too, whatever
+        // lead the rows state: a lead is a whole millisecond or more; the wait ends past it.
         thread::sleep(Duration::from_millis(1));
         let sampled_at = Instant::now();
-        seed_unread_sends(engine, &workers, sampled_at + Duration::from_millis(1));
+        let seed_at = sampled_at + Duration::from_millis(1);
+        seed_unread_sends(engine, &workers, seed_at);
         unread_reports(&workers, &mut loads, sampled_at);
         feed.publish_with_workers(&workers, &loads);
         let snap = receiver.borrow();
@@ -2649,12 +2650,21 @@ fn main() {
             let (_, lead) = table
                 .get(state.load_key(), worker.as_ref())
                 .expect("worker must carry eligible unread row");
-            assert!(lead > 0, "gRPC pushed unread row must carry positive lead");
+            let row_hi = sampled_at + Duration::from_millis(u64::from(lead));
+            assert!(
+                seed_at > sampled_at && seed_at <= row_hi,
+                "seeded unread send must sit inside {} arrival window",
+                worker.url()
+            );
             max_lead = max_lead.max(lead);
         }
         drop(snap);
         let hi = sampled_at + Duration::from_millis(u64::from(max_lead));
         thread::sleep((hi + Duration::from_millis(1)).saturating_duration_since(Instant::now()));
+        assert!(
+            Instant::now() > hi,
+            "warm-up must start after the unread arrival window closes"
+        );
     } else {
         feed.publish(&loads);
     }

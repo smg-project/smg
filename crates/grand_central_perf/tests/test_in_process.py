@@ -161,9 +161,17 @@ class Workloads(unittest.TestCase):
         main = source.split("fn main() {", 1)[1]
         self.assertNotIn('"least_load_unread"', main)
         self.assertIn("run.cell.unread", main)
-        self.assertIn("publish_with_workers(&workers, &loads)", main)
-        self.assertIn("has_unread_for_model(MODEL)", main)
-        self.assertIn("unread_table()", main)
+        unread_setup = main.split("if run.cell.unread {", 1)[1].split("} else {", 1)[0]
+        self.assertIn("seed_unread_sends(engine, &workers, seed_at)", unread_setup)
+        self.assertIn("publish_with_workers(&workers, &loads)", unread_setup)
+        self.assertIn("has_unread_for_model(MODEL)", unread_setup)
+        self.assertIn("unread_table()", unread_setup)
+        self.assertIn("seed_at > sampled_at && seed_at <= row_hi", unread_setup)
+        wait_call = "thread::sleep((hi + Duration::from_millis(1)).saturating_duration_since(Instant::now()))"
+        post_wait = "Instant::now() > hi"
+        self.assertIn(wait_call, unread_setup)
+        self.assertIn(post_wait, unread_setup)
+        self.assertLess(unread_setup.index(wait_call), unread_setup.index(post_wait))
         unread_fn = source.split("fn unread_reports(", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("LoadReportSource::Events", unread_fn)
         self.assertIn("prefill_pending_tokens", unread_fn)
