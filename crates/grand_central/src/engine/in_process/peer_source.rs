@@ -7,7 +7,7 @@ use smg_worker::identity::basic::Worker;
 
 use super::{
     overlap::{set, unset, NUMBERS},
-    peer_groups::{group_of, is_up},
+    peer_groups::{is_up, key_of},
     InProcess,
 };
 use crate::{engine::HashSeeds, fresh_seed, Draw};
@@ -157,7 +157,7 @@ impl InProcess {
         if tokens.len() < least as usize {
             return None;
         }
-        let mut group = group_of(reads, reader, None)?;
+        let mut group = key_of(reads, reader, None)?;
         let index = self.affinity.index(registered)?;
         // Read ahead of the numbers, so one that is taken back meanwhile is found stale.
         let reused = index.numbers_reused();
@@ -209,7 +209,7 @@ impl InProcess {
             let address = rows.address(number).filter(|&at| at != reader.url())?;
             let holder = worker_at(address)?;
             let side = rows.side(number, &*holder);
-            let stays = is_up(&*holder) && group_of(reads, &*holder, side).as_ref() == Some(&group);
+            let stays = is_up(&*holder) && key_of(reads, &*holder, side) == Some(group);
             let peer = holder.metadata().peer_prefix.as_ref()?;
             stays.then(|| Arc::clone(&peer.endpoint))
         };

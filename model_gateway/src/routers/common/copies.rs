@@ -4,7 +4,7 @@
 
 use std::{
     sync::{Arc, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::http::{
@@ -17,17 +17,18 @@ use rustc_hash::FxHashMap;
 use smg_grand_central::{
     document::{AppliedSpec, PolicySpec},
     engine::{
-        CacheIndexes, EngineCaches, InProcess, Members, Phase, ShedReason, Unplaced, WorkerData,
-        TARGET_WORKER,
+        CacheIndexes, EngineCaches, InProcess, Members, Phase, ShedReason, UnmetDemand, Unplaced,
+        WorkerData, TARGET_WORKER,
     },
 };
+use smg_grpc_client::{is_request_timeout, RequestDeadline};
 use smg_worker::{identity::basic, load::state::LoadReceiver, metrics::writers};
 use tokio::sync::{watch, OnceCell, Semaphore, SemaphorePermit};
 
 use super::{
     attach_sized_body,
     header_utils::apply_forwarded_request_headers,
-    placement::{self, Placed, PlacementInputs, Stated},
+    placement::{self, Placed, PlacementInputs, RequestEnd, Stated, WireConstraint},
     request_lease::RoutingDerivatives,
     snapshot::{ModelWorkerSnapshot, WorkerRegistry, WorkerRegistryExt},
 };
@@ -37,7 +38,7 @@ use crate::{
     observability::metrics::Metrics,
     policies::{CopyTrees, PolicyRegistry},
     routers::{
-        grpc::utils::route_to_endpoint,
+        grpc::{self, utils::route_to_endpoint},
         http::{
             router::untraced,
             usage::{usage_of_whole, StreamUsageObserver},
@@ -55,8 +56,19 @@ pub(crate) fn exceeds_collected(len: u64) -> bool {
     len > MAX_COLLECTED_INSPECT as u64
 }
 
+const COPY_FALLBACK: Duration = Duration::from_secs(1800);
+const RT: &str = UnmetDemand::Runtime.stage();
 /// Sets by name in the life of the process, because each keeps its engine.
 pub(crate) const MAX_SETS: usize = 64;
+
+/// `(request, wire, needs_vision, context, timeout)` for a gRPC shadow copy.
+pub(crate) struct GrpcCopy(
+    pub(crate) grpc::proto_wrapper::ProtoGenerateRequest,
+    pub(crate) WireConstraint,
+    pub(crate) bool,
+    pub(crate) grpc::common::stages::ContextRequirements,
+    pub(crate) Option<Duration>,
+);
 
 pub(crate) type AnswerEnd = (&'static str, Option<(Option<Duration>, Duration)>);
 
@@ -76,6 +88,25 @@ struct MirrorPair {
     model: String,
     cut: watch::Sender<bool>,
     state: parking_lot::Mutex<PairState>,
+}
+
+impl MirrorPair {
+    fn mark_sent(&self) -> bool {
+        let mut s = self.state.lock();
+        if *self.cut.borrow() {
+            return false;
+        }
+        s.sent = true;
+        true
+    }
+
+    fn mark_failed(&self) {
+        let mut s = self.state.lock();
+        if !*self.cut.borrow() {
+            s.sent = true;
+            s.shadow = Some(("error", None));
+        }
+    }
 }
 
 impl Drop for MirrorPair {
@@ -167,6 +198,7 @@ pub(crate) struct RequestCopy {
     pub(crate) route: &'static str,
     pub(crate) headers: HeaderMap,
     pub(crate) body: Bytes,
+    pub(crate) grpc: Option<Box<GrpcCopy>>,
     pub(crate) routing: Arc<RoutingDerivatives>,
     pub(crate) rid: Option<String>,
     pub(crate) stated: Stated,
@@ -282,12 +314,13 @@ impl Copies {
         }
     }
 
-    /// `held` is the most bytes one copy holds. Behind a set's bounds `copy` judges the request.
+    /// `held` is the most bytes one copy holds. `http_stream` is `Some(is_stream)` for HTTP copies
+    /// and `None` for gRPC copies so collected HTTP inspection bytes are reserved only for HTTP.
     pub(crate) fn send(
         &'static self,
         sets: Vec<&'static CopySet>,
         binding: u32,
-        (held, is_stream): (usize, bool),
+        (held, http_stream): (usize, Option<bool>),
         policies: &Arc<PolicyRegistry>,
         slot: &mut Option<LiveMirror>,
         copy: impl Fn() -> Option<RequestCopy>,
@@ -295,7 +328,7 @@ impl Copies {
         let held = u32::try_from(held).unwrap_or(u32::MAX);
         let mut pairs = Vec::new();
         for set in sets {
-            match self.send_to(set, binding, held, is_stream, policies, &copy) {
+            match self.send_to(set, binding, held, http_stream, policies, &copy) {
                 Ok(pair) => pairs.push(pair),
                 Err(reason) => set.dropped(binding, reason),
             }
@@ -308,19 +341,19 @@ impl Copies {
         set: &'static CopySet,
         binding: u32,
         held: u32,
-        is_stream: bool,
+        http_stream: Option<bool>,
         policies: &Arc<PolicyRegistry>,
         copy: impl Fn() -> Option<RequestCopy>,
     ) -> Result<Arc<MirrorPair>, &'static str> {
         let place = set.places.try_acquire().map_err(|_| "too_many")?;
         let bytes = set.bytes.try_acquire_many(held);
         let bytes = bytes.map_err(|_| "too_many_bytes")?;
-        let inspect = (!is_stream)
+        let inspect = (http_stream == Some(false))
             .then(|| set.bytes.try_acquire_many(MAX_COLLECTED_INSPECT as u32))
             .transpose()
             .map_err(|_| "too_many_bytes")?;
         let (mut copy, policies) = (copy().ok_or("unjudged")?, Arc::clone(policies));
-        copy.is_stream = is_stream;
+        copy.is_stream = http_stream.unwrap_or(false);
         let (cut, cut_rx) = watch::channel(false);
         let (model, state) = (copy.model.clone(), PairState::default().into());
         let pair = Arc::new(MirrorPair {
@@ -342,8 +375,154 @@ impl Copies {
                 own.state.lock().dropped = true;
                 set.dropped(binding, reason);
             }
+            // Ahead of `_place`: when the live side has let go, this publishes before the place returns.
+            drop(own);
         });
         Ok(pair)
+    }
+
+    async fn send_grpc(
+        &self,
+        placed: &Placed,
+        GrpcCopy(mut req, _, _, _, timeout): GrpcCopy,
+        sticky: Option<String>,
+        bytes: SemaphorePermit<'static>,
+        (pair, mut cut_rx): (&MirrorPair, watch::Receiver<bool>),
+        (hides_first_token, fallback): (bool, Duration),
+    ) -> Result<(), &'static str> {
+        use grpc::{proto_wrapper::CountedEnd, utils::tonic_ext::TonicStatusExt as _};
+        let (worker, streamed) = (placed.worker(), req.stream());
+        let want_ttft = streamed && !hides_first_token;
+        if let Some(r) = worker.dp_rank() {
+            req.set_data_parallel_rank(r as i32);
+        }
+        let replaced = || async {
+            let live = || self.workers.get_by_url(worker.url());
+            while live().is_some_and(|n| Arc::ptr_eq(&n, worker)) {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        };
+        async fn wait_cut(rx: &mut watch::Receiver<bool>) {
+            if rx.wait_for(|&c| c).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+        let dial = untraced(grpc::backend_client::get_backend_client(worker.as_ref()));
+        let client = tokio::select! {
+            biased;
+            () = wait_cut(&mut cut_rx) => return Ok(()),
+            () = replaced() => return Err("worker_changed"),
+            r = tokio::time::timeout(fallback, dial) => r,
+        };
+        let cur = |f: &dyn Fn()| self.workers.with_current_worker(worker, f);
+        let mut client = match client {
+            Ok(Ok(Some(c))) => (*c).clone(),
+            Ok(Err(e)) => {
+                cur(&|| {
+                    if grpc::common::stages::client_acquisition::record_dial_failure(worker, &e) {
+                        worker.record_circuit_breaker_outcome(false);
+                    }
+                })
+                .ok_or("worker_changed")?;
+                pair.mark_failed();
+                return Err("send_failed");
+            }
+            _ => {
+                cur(&|| ()).ok_or("worker_changed")?;
+                pair.mark_failed();
+                return Err("send_failed");
+            }
+        };
+        let deadline = RequestDeadline::after(timeout.unwrap_or(fallback));
+        let (ahead, mut load, mut counts) =
+            (placed.ahead(sticky.as_deref()), None, CountedEnd::default());
+        drop(sticky);
+        let run = async {
+            if !pair.mark_sent() {
+                return Ok(None);
+            }
+            load = Some(placed.sent(ahead));
+            writers::Metrics::record_worker_request(worker.as_ref());
+            let sent = Instant::now();
+            let call = client.generate_with_cache_session(req, None, placed.take_count());
+            let mut stream = untraced(call).await.map_err(Some)?;
+            stream.apply_deadline(deadline);
+            stream.hold(Box::new(bytes));
+            let (mut ok, mut aborted, mut complete, mut first_token) = (false, false, false, None);
+            while let Some(item) = stream.next_counted(&mut counts).await {
+                let resp = item.map_err(Some)?;
+                if want_ttft && first_token.is_none() && resp.carries_output_tokens() {
+                    first_token = Some(sent.elapsed());
+                }
+                if !resp.is_control_frame() {
+                    aborted |= !resp.is_output();
+                    if !streamed && !complete {
+                        complete = resp.is_complete();
+                    }
+                }
+                if !std::mem::replace(&mut ok, true) {
+                    cur(&|| worker.record_outcome(200)).ok_or(None)?;
+                }
+            }
+            stream.mark_completed();
+            let end = if aborted || (!streamed && !complete) {
+                ("error", None)
+            } else {
+                ("ok", Some((first_token, sent.elapsed())))
+            };
+            Ok::<_, Option<tonic::Status>>(Some(end))
+        };
+        let out = tokio::select! {
+            biased;
+            () = wait_cut(&mut cut_rx) => None,
+            () = replaced() => return Err("worker_changed"),
+            r = tokio::time::timeout_at(deadline.at(), run) => Some(r),
+        };
+        let Some(out) = out else {
+            if let Some(g) = &load {
+                cur(&|| counts.flush_tokens(&RequestEnd::of(g)));
+            }
+            return Ok(());
+        };
+        let none = timeout.is_none();
+        let is_fallback = match &out {
+            Err(_) => none,
+            Ok(Err(Some(s))) => none && is_request_timeout(s),
+            _ => false,
+        };
+        if is_fallback {
+            cur(&|| ()).ok_or("worker_changed")?;
+            pair.mark_failed();
+            return Err("send_failed");
+        }
+        let (status, end) = match &out {
+            Ok(Ok(None)) => return Ok(()),
+            Ok(Err(None)) => return Err("worker_changed"),
+            Ok(Ok(Some(end))) => (None, Some(*end)),
+            Ok(Err(Some(s))) => (Some(Some(s)), None),
+            Err(_) => (Some(None), None),
+        };
+        cur(&|| match status {
+            Some(Some(s)) => {
+                grpc::utils::stream_failure::cool_down_if_disconnected(Some(worker), s);
+                let own = grpc::utils::tonic_ext::is_the_engines_own_report(s);
+                if let Some(c) = s.breaker_status().filter(|_| streamed || !own) {
+                    worker.record_outcome(c);
+                }
+            }
+            Some(None) => worker.record_outcome(504),
+            None => {}
+        })
+        .ok_or("worker_changed")?;
+        if let Some(g) = &load {
+            counts.commit(RequestEnd::of(g), status);
+        }
+        if let Some(end) = end {
+            pair.state.lock().shadow = Some(end);
+        } else {
+            pair.mark_failed();
+        }
+        status.map_or(Ok(()), |_| Err("send_failed"))
     }
 }
 
@@ -384,7 +563,7 @@ impl RequestCopy {
         let started = pair.set.engine.get_or_init(start).await.as_ref();
         let &(engine, _) = started.ok_or("refused")?;
         let headers = Some(&self.headers);
-        let inputs = PlacementInputs {
+        let mut inputs = PlacementInputs {
             text: self.routing.text.as_deref(),
             tokens: self.routing.tokens.as_deref(),
             headers,
@@ -395,10 +574,13 @@ impl RequestCopy {
         };
         // Reads the worker list as it is now: a worker that turned live since the live send gets
         // no copy.
-        let list = copies.list(pair.set, &self.model).ok_or("no_worker")?;
-        let of_a_name = !pair.set.name.is_empty();
+        let (wire, of_a_name) = (self.grpc.as_ref().map(|g| g.1), !pair.set.name.is_empty());
+        let list = match (wire.is_some(), of_a_name) {
+            (true, false) => copies.workers.get_canonical_routing_snapshot(&self.model),
+            _ => copies.list(pair.set, &self.model).ok_or("no_worker")?,
+        };
         // A worker of several models would choose one for a request that names none.
-        if self.edit > 0 {
+        if self.grpc.is_none() && self.edit > 0 {
             let named = with_model(&self.body, &self.model).ok_or("unjudged")?;
             let added = named.len().saturating_sub(self.body.len());
             self.body = named.into();
@@ -407,11 +589,17 @@ impl RequestCopy {
         if of_a_name && engine.needs_ring(&[Phase::Single]) {
             list.fill_hash_ring(None);
         }
+        use grpc::common::stages::{helpers::suffixed_id, worker_selection::copy_filter};
+        let filter = self
+            .grpc
+            .as_ref()
+            .and_then(|g| copy_filter(&g.0, g.1, g.2, g.3, &list, &self.model));
+        inputs.candidate_filter = filter.as_ref().map(|f| f as _);
         let placed = placement::with_copy_request(
             engine,
             &list,
             policies,
-            (&self.model, None),
+            (&self.model, wire),
             &inputs,
             self.stated,
             |request| {
@@ -424,13 +612,17 @@ impl RequestCopy {
                         reason: ShedReason::NoEndpoints,
                         emptied_by,
                         ..
-                    }) if emptied_by != TARGET_WORKER => Err("no_worker"),
+                    }) if emptied_by != TARGET_WORKER => Err(if emptied_by == RT {
+                        "other_engine"
+                    } else {
+                        "no_worker"
+                    }),
                     Err(_) => Err("refused"),
                 }
             },
         )?;
         let worker = placed.worker();
-        if worker.mutates_request() {
+        if self.grpc.is_none() && worker.mutates_request() {
             return Err("worker_edit");
         }
         if !basic::is_tls_policy_current(worker.as_ref()) {
@@ -439,6 +631,16 @@ impl RequestCopy {
         let key = policies
             .sticky_key(headers, inputs.rid_key)
             .map(str::to_owned);
+        drop(filter);
+        if let Some(mut g) = self.grpc {
+            g.0.set_request_id(suffixed_id(g.0.request_id(), uuid::Uuid::now_v7()));
+            drop((self.model, self.body, self.headers, self.logged_id));
+            drop((self.routing, self.rid));
+            let cfg = (self.hides_first_token, COPY_FALLBACK);
+            return copies
+                .send_grpc(&placed, *g, key, bytes, (&pair, cut_rx), cfg)
+                .await;
+        }
         drop((self.routing, self.rid));
         let outbound = Outbound::worker(worker.as_ref(), self.route);
         let request = outbound.client().post(outbound.url());
@@ -457,12 +659,8 @@ impl RequestCopy {
         drop(self.headers);
         let mut _load = None;
         let answered = async {
-            {
-                let mut s = pair.state.lock();
-                if *pair.cut.borrow() {
-                    return Ok(None);
-                }
-                s.sent = true;
+            if !pair.mark_sent() {
+                return Ok(None);
             }
             _load = Some(placed.guard_keeping_end(key.as_deref()));
             writers::Metrics::record_worker_request(worker.as_ref());

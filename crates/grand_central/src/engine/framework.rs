@@ -5988,6 +5988,8 @@ pub struct Engine {
     host_holds: bool,
     #[cfg(feature = "in-process")]
     asks_ring_by_request: bool,
+    #[cfg(feature = "in-process")]
+    pub(crate) finds_share: bool,
     keepers: Vec<StagePlace>,
     takers: Takers,
     pub(crate) sent_credits: Vec<Arc<DispatchCredit>>,
@@ -6693,7 +6695,7 @@ struct Entry {
 
 const PAIR_SIDES: [Phase; 2] = [Phase::Decode, Phase::Encode];
 
-const PHASES: [Phase; 4] = [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode];
+pub(crate) const PHASES: [Phase; 4] = [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode];
 
 pub(crate) const fn slot(phase: Phase) -> usize {
     match phase {
@@ -7490,6 +7492,8 @@ impl Engine {
             host_holds: false,
             #[cfg(feature = "in-process")]
             asks_ring_by_request: false,
+            #[cfg(feature = "in-process")]
+            finds_share: false,
             keepers,
             takers,
             sent_credits: Vec::new(),
@@ -7940,7 +7944,18 @@ impl Engine {
     /// What the host must feed before any request exists: every profile's needs and those the build
     /// was handed, such as a sessions rule's key counts and the view's headers.
     pub fn needs(&self) -> Needs {
+        #[cfg(feature = "in-process")]
+        return Needs {
+            loads: self.needs.loads || self.finds_share,
+            ..self.needs
+        };
+        #[cfg(not(feature = "in-process"))]
         self.needs
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn reads_decision_loads(&self) -> bool {
+        self.needs.loads
     }
 
     #[cfg(feature = "in-process")]

@@ -41,6 +41,7 @@ pub(super) struct WorkerStreamState {
     /// While set, blocks of rank 0's unranked batches may be in `index` or missing from it, so
     /// rank 0 counts. Holds the incarnation rank 0 was in when that last became so.
     pub(super) unranked_life: Option<u64>,
+    pub(super) pre_snapshot_unranked_life: Option<u64>,
     pub(super) targets: Option<HashMap<i32, RankTarget>>,
     pub(super) resync_applied: u64,
     /// Same lifetime guard as `RankTarget::worker` for standalone rows.
@@ -139,6 +140,12 @@ impl WorkerStreamState {
         }
     }
 
+    fn restore_unranked_life(&mut self) {
+        if let Some(prior) = self.pre_snapshot_unranked_life.take() {
+            self.unranked_life.get_or_insert(prior);
+        }
+    }
+
     pub(super) fn abandon_snapshot(&mut self) -> bool {
         let mut has_unsettled = false;
         self.for_each_rank(|_, cursor, counted| {
@@ -146,10 +153,7 @@ impl WorkerStreamState {
             has_unsettled |= cursor.is_unsettled();
         });
         self.has_unsettled = has_unsettled;
-        // The first chunk stopped counting unranked batches; what it dropped of them still counts.
-        if let Some(zero) = self.ranks.get(&0).filter(|zero| zero.is_unsettled()) {
-            self.unranked_life.get_or_insert_with(|| zero.incarnation());
-        }
+        self.restore_unranked_life();
         let progress = self.snapshot.take();
         if let Some(progress) = progress {
             debug_assert!(progress.applied < progress.count);
@@ -196,6 +200,7 @@ impl KvEventMonitor {
         }
         if state.has_unsettled {
             state.has_unsettled = false;
+            state.restore_unranked_life();
             state.ranks.values_mut().for_each(RankState::settle);
             state.publish_degraded(worker_url);
         }
@@ -323,6 +328,7 @@ impl KvEventMonitor {
                 let dropped = (cleared && indexed).then(|| {
                     Self::clear_worker(worker_id, indexer, state, rank, rank_incarnation, |_| true)
                 });
+                let cleared = dropped.is_some();
                 let url = state.target_url(worker_url, rank);
                 warn!(
                     worker_url = %Endpoint::redacted_str(url),
@@ -425,7 +431,10 @@ impl KvEventMonitor {
                 has_unsettled |= cursor.is_unsettled();
             });
             state.has_unsettled = has_unsettled;
-            state.unranked_life = None;
+            state.pre_snapshot_unranked_life = state
+                .unranked_life
+                .take()
+                .or(state.pre_snapshot_unranked_life);
             state.snapshot = Some(SnapshotProgress {
                 count: chunk.count.max(1),
                 applied: 0,
@@ -434,6 +443,7 @@ impl KvEventMonitor {
         }
         if state.targets.is_none() && batch.dp_rank.is_none() {
             state.unranked_life = Some(facts.publisher_incarnation);
+            state.pre_snapshot_unranked_life = None;
         }
         let cursor = state.ranks.entry(rank).or_default();
         cursor.resync_to(facts.sequence, facts.publisher_incarnation);
@@ -461,6 +471,7 @@ impl KvEventMonitor {
                 );
                 state.snapshot = None;
                 state.has_unsettled = false;
+                state.pre_snapshot_unranked_life = None;
                 state
                     .ranks
                     .values_mut()
@@ -506,6 +517,7 @@ impl KvEventMonitor {
         lives_on: impl Fn(&RankState) -> bool,
     ) -> u64 {
         debug_assert!(!state.has_unsettled);
+        state.pre_snapshot_unranked_life = None;
         if let Some(targets) = &mut state.targets {
             if let Some(t) = targets.get_mut(&rank) {
                 apply_cleared(t.worker_id, indexer, &mut t.index);
@@ -562,6 +574,7 @@ impl KvEventMonitor {
                 }
             }
             state.has_unsettled = false;
+            state.pre_snapshot_unranked_life = None;
             state.snapshot = None;
             for t in targets.values_mut() {
                 apply_cleared(t.worker_id, indexer, &mut t.index);
@@ -577,6 +590,7 @@ impl KvEventMonitor {
             cursor.reset();
         }
         state.unranked_life = None;
+        state.pre_snapshot_unranked_life = None;
         state.has_unsettled = false;
         state.snapshot = None;
         Metrics::record_kv_event_missed_batches(worker_url, pending);

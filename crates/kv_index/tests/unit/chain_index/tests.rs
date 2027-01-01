@@ -2,6 +2,7 @@ use super::{arena::*, slab::*, *};
 use crate::reference::{request_prefix_hashes, ReferenceIndexer};
 
 mod shared_content_tests;
+mod walk_lazy_partial_tests;
 
 pub(crate) fn content(stream: u64, position: usize) -> ContentHash {
     crate::compute_content_hash(&[stream as u32, (stream >> 32) as u32, position as u32])
@@ -1094,6 +1095,7 @@ fn a_placement_recorded_before_a_split_is_not_a_move() {
             offset: 0,
             start: 0,
             count: 2,
+            held: 0,
             conflicts: 0,
         },
         Placed {
@@ -1101,6 +1103,7 @@ fn a_placement_recorded_before_a_split_is_not_a_move() {
             offset: 0,
             start: 2,
             count: 6,
+            held: 0,
             conflicts: 0,
         },
     ];
@@ -1116,7 +1119,7 @@ fn a_placement_recorded_before_a_split_is_not_a_move() {
             .run,
         suffix.run
     );
-    index.write_placements(a, &blocks, &pending, &mut ma);
+    index.write_placements(a, &blocks, &pending, &mut ma, false);
     assert_eq!(index.stats().moved_hashes, 0);
     assert_eq!(index.worker_block_count(a), 8);
     assert_eq!(ma.len(), 8);
@@ -4611,10 +4614,10 @@ fn apply_removals_edge_cases_absent_gone_and_forwarded_forgot() {
     assert_eq!(index.worker_block_count(a), 12);
     assert!(!index.apply_removals(
         a,
-        vec![BlockRef {
+        vec![packed(BlockRef {
             run: GONE,
             offset: 0
-        }]
+        })]
     ));
     assert_eq!(index.worker_block_count(a), 12);
 
@@ -4643,44 +4646,31 @@ fn remove_from_run_skips_dead_wrong_generation_and_non_holder() {
     let run_id = map.get(blocks[0].seq_hash).expect("mapped").run;
     let live_gen = index.slab.run(run_id).generation();
 
-    let mut work = Vec::new();
-    let mut freed = FreedRuns::Empty;
-    let mut wrong_gen_offsets = vec![0];
-    assert!(!index.remove_from_run(
-        holder,
-        run_id,
-        Some(live_gen.wrapping_add(1)),
-        &mut wrong_gen_offsets,
-        &mut work,
-        &mut freed,
-    ));
-    assert_eq!(index.worker_block_count(holder), 6);
-
-    let mut bystander_offsets = vec![3, 1];
-    assert!(!index.remove_from_run(
-        bystander,
-        run_id,
-        None,
-        &mut bystander_offsets,
-        &mut work,
-        &mut freed,
-    ));
-    assert_eq!(bystander_offsets, vec![3, 1]);
+    let named = [1, 3].map(|offset| {
+        packed(BlockRef {
+            run: run_id,
+            offset,
+        })
+    });
+    let not_removed = |worker: u32, generation: u32| {
+        let removal = Removal {
+            run: run_id,
+            generation,
+            base: 0,
+            blocks: &named,
+        };
+        let (mut todo, mut freed) = (InlineTwo::Empty, FreedRuns::Empty);
+        assert!(!index.remove_from_run(worker, removal, &mut todo, &mut freed));
+        assert!(todo.as_slice().is_empty() && freed.as_slice().is_empty());
+    };
+    not_removed(holder, live_gen.wrapping_add(1));
+    not_removed(bystander, live_gen);
     assert_eq!(index.worker_block_count(holder), 6);
 
     let all: Vec<SequenceHash> = blocks.iter().map(|b| b.seq_hash).collect();
     index.apply_removed(holder, &all, &mut map);
     assert!(index.slab.writer(run_id).meta.lock().dead);
-    let mut dead_offsets = vec![3, 1];
-    assert!(!index.remove_from_run(
-        holder,
-        run_id,
-        None,
-        &mut dead_offsets,
-        &mut work,
-        &mut freed,
-    ));
-    assert_eq!(dead_offsets, vec![3, 1]);
+    not_removed(holder, index.slab.run(run_id).generation());
 }
 
 #[test]
@@ -5900,12 +5890,13 @@ fn moved_hash_into_a_kept_place_split_after_placement_is_not_evicted() {
         offset: 0,
         start: 0,
         count: 2,
+        held: 2,
         conflicts: 2,
     }];
     index.apply_removed(v, &[b.seq_hash], &mut mv);
     let (t, _) = index.resolve(s).expect("forwarded again");
     assert_ne!(t.run, s.run);
-    index.write_placements(w, &[c, e], &pending, &mut mw);
+    index.write_placements(w, &[c, e], &pending, &mut mw, false);
     assert_eq!(index.stats().moved_hashes, 1);
     assert_eq!(scores(&index, &[x, x, x, x]), vec![(w, 4)]);
     assert_eq!(index.worker_block_count(w), 4);
@@ -6838,6 +6829,8 @@ fn is_empty_never_tears_across_stripes_when_nonempty() {
 
 mod arena_and_slab_invariants;
 mod internal_invariants;
+mod removal_and_hop_tests;
+mod second_names_tests;
 
 #[test]
 fn table_find_and_table_take_probe_past_in_flight_claim_slot() {

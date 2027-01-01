@@ -328,23 +328,40 @@ pub(super) fn compiles(pattern: &str) -> bool {
     true
 }
 
+const PATTERN_VALUE_KEYS: [&str; 4] = ["const", "enum", "default", "examples"];
+
+fn uncompiled_pattern_here(map: &Map<String, Value>) -> bool {
+    map.get("pattern")
+        .and_then(Value::as_str)
+        .is_some_and(|pattern| !compiles(pattern))
+}
+
+/// Whether `schema` holds a `pattern` xgrammar does not compile ([`compiles`]), at any depth.
+pub(super) fn has_uncompiled_pattern(schema: &Value) -> bool {
+    match schema {
+        Value::Object(map) => {
+            uncompiled_pattern_here(map)
+                || map.iter().any(|(key, member)| {
+                    !PATTERN_VALUE_KEYS.contains(&key.as_str()) && has_uncompiled_pattern(member)
+                })
+        }
+        Value::Array(members) => members.iter().any(has_uncompiled_pattern),
+        _ => false,
+    }
+}
+
 /// `schema` without the `pattern`s xgrammar does not compile ([`compiles`]), at every depth;
 /// whether it held one.
 pub(super) fn drop_uncompiled_patterns(schema: &mut Value) -> bool {
-    const VALUES: [&str; 4] = ["const", "enum", "default", "examples"];
     let mut changed = false;
     match schema {
         Value::Object(map) => {
-            if map
-                .get("pattern")
-                .and_then(Value::as_str)
-                .is_some_and(|pattern| !compiles(pattern))
-            {
+            if uncompiled_pattern_here(map) {
                 map.remove("pattern");
                 changed = true;
             }
             for (key, member) in map.iter_mut() {
-                if !VALUES.contains(&key.as_str()) {
+                if !PATTERN_VALUE_KEYS.contains(&key.as_str()) {
                     changed |= drop_uncompiled_patterns(member);
                 }
             }
@@ -413,5 +430,75 @@ mod tests {
         assert!(drop_uncompiled_patterns(&mut schema));
         assert!(schema["properties"]["a"].get("pattern").is_none());
         assert_eq!(schema["properties"]["b"]["pattern"], "^b$");
+    }
+
+    #[test]
+    fn has_uncompiled_pattern_matches_drop_uncompiled_patterns_across_shapes() {
+        let cases = [
+            (json!(null), false),
+            (json!(true), false),
+            (json!(42), false),
+            (json!(r"^(?!x)"), false),
+            (json!({}), false),
+            (json!([]), false),
+            (json!({"type": "string", "pattern": r"^[A-Z]{3}$"}), false),
+            (json!({"type": "string", "pattern": r"^(?!x)"}), true),
+            (
+                json!({"type": "object", "properties": {
+                    "ok": {"type": "string", "pattern": r"(?:ab)+\d"},
+                    "nested": {"anyOf": [
+                        {"type": "integer"},
+                        {"type": "string", "pattern": r"^\p{L}+$"}
+                    ]}
+                }}),
+                true,
+            ),
+            (
+                json!([
+                    {"type": "string", "pattern": "^ok$"},
+                    [{"type": "string", "pattern": r"\bword\b"}]
+                ]),
+                true,
+            ),
+            (
+                json!({"properties": {
+                    "a": {"type": "string", "pattern": r"^(?!x)"},
+                    "b": {"type": "string", "pattern": r"^\p{L}+$"}
+                }}),
+                true,
+            ),
+            (
+                json!([
+                    {"type": "string", "pattern": r"^(?!x)"},
+                    {"type": "string", "pattern": r"\bword\b"}
+                ]),
+                true,
+            ),
+            (json!({"const": {"pattern": r"^(?!x)"}}), false),
+            (json!({"enum": [{"pattern": r"^(?!x)"}]}), false),
+            (json!({"default": {"pattern": r"^(?!x)"}}), false),
+            (json!({"examples": [{"pattern": r"^(?!x)"}]}), false),
+            (
+                json!({
+                    "const": {"pattern": r"^(?!x)"},
+                    "enum": [{"pattern": r"^\p{L}+$"}],
+                    "default": {"pattern": r"(a)\1"},
+                    "examples": [{"pattern": r"\bword\b"}],
+                    "properties": {"ok": {"type": "string", "pattern": "^[0-9]+$"}}
+                }),
+                false,
+            ),
+            (json!({"pattern": 123}), false),
+            (json!({"pattern": {"pattern": r"^(?!x)"}}), true),
+            (json!({"pattern": [{"pattern": r"\p{L}"}]}), true),
+        ];
+
+        for (schema, expected) in cases {
+            let mut copy = schema.clone();
+            let dropped = drop_uncompiled_patterns(&mut copy);
+            let detected = has_uncompiled_pattern(&schema);
+            assert_eq!(detected, expected, "unexpected result for {schema}");
+            assert_eq!(detected, dropped, "parity mismatch for {schema}");
+        }
     }
 }

@@ -41,7 +41,10 @@ use crate::{
         common::{
             bench_support::thread_allocated_bytes,
             copies::{
-                tests::{copy_tree_chars, free, free_of, hold, hold_in, is_oversized},
+                tests::{
+                    copy_tree_chars, free, free_of, hold, hold_in, is_oversized, mirror_answer_in,
+                    mirror_count_in, mirror_rows,
+                },
                 MAX_SETS,
             },
             placement::tests::engine_registry,
@@ -520,9 +523,7 @@ fn each_set_of_shadow_workers_gets_a_copy_and_none_serves_a_client() {
         ("flags", "live"),
         ("flags", "shadow"),
     ] {
-        let row = format!(
-            r#"smg_mirror_answers_total{{model="m",binding="0",set="{set}",side="{side}",outcome="ok"}} 2"#
-        );
+        let row = mirror_answer_in(("m", set), side, "ok", 2);
         assert!(page.contains(&row), "{row}\n{page}");
     }
 }
@@ -746,24 +747,12 @@ fn a_copy_counts_its_headers_and_its_request_id_as_held() {
     }
 }
 
-fn mirror_rows(page: &str, family: &str) -> Vec<String> {
-    let mut rows: Vec<String> = page
-        .lines()
-        .filter(|row| row.starts_with(family))
-        .map(str::to_owned)
-        .collect();
-    rows.sort_unstable();
-    rows
-}
-
 fn mirror_answer(side: &str, outcome: &str, count: u32) -> String {
-    format!(
-        r#"smg_mirror_answers_total{{model="m",binding="0",side="{side}",outcome="{outcome}"}} {count}"#
-    )
+    mirror_answer_in(("m", ""), side, outcome, count)
 }
 
 fn mirror_count(family: &str, side: &str, count: u32) -> String {
-    format!(r#"{family}_count{{model="m",binding="0",side="{side}"}} {count}"#)
+    mirror_count_in(("m", ""), family, side, count)
 }
 
 #[test]
@@ -1566,7 +1555,7 @@ fn collected_permits_return_on_every_exit_path() {
         copies.send(
             copies.sets((0, true), "m"),
             0,
-            (2, false),
+            (2, Some(false)),
             policies,
             &mut live_guard,
             || {
@@ -2076,7 +2065,7 @@ fn oversized_shadow_replaced_mid_flight_skips_comparison_and_counts_worker_chang
         copies.send(
             sets,
             0,
-            (body.len(), false),
+            (body.len(), Some(false)),
             &router.policy_registry,
             &mut slot,
             || {
@@ -2226,8 +2215,8 @@ fn collected_comparison_is_independent_across_named_shadow_sets() {
     assert_eq!(
         mirror_rows(&page, "smg_mirror_answers_total{"),
         [
-            r#"smg_mirror_answers_total{model="m",binding="0",set="small",side="live",outcome="ok"} 1"#,
-            r#"smg_mirror_answers_total{model="m",binding="0",set="small",side="shadow",outcome="ok"} 1"#,
+            mirror_answer_in(("m", "small"), "live", "ok", 1),
+            mirror_answer_in(("m", "small"), "shadow", "ok", 1),
         ]
     );
 
@@ -2285,7 +2274,7 @@ fn an_unsent_copy_cancelled_before_send_records_no_worker_request() {
         copies.send(
             copies.sets((0, true), "m"),
             0,
-            (2, true),
+            (2, Some(true)),
             policies,
             &mut live_guard,
             || Some(copy_for("m")),
@@ -2318,6 +2307,7 @@ fn copy_for(model: &str) -> RequestCopy {
         route: "/v1/chat/completions",
         headers: HeaderMap::new(),
         body: Bytes::from_static(b"{}"),
+        grpc: None,
         routing: Arc::default(),
         rid: None,
         stated: placement::Stated::nothing(),
@@ -2341,7 +2331,7 @@ fn no_copy_goes_to_a_worker_that_has_moved_to_the_live_side() {
         copies.send(
             copies.sets((0, true), "m"),
             0,
-            (2, true),
+            (2, Some(true)),
             policies,
             &mut first,
             || Some(copy_for("m")),
@@ -2357,7 +2347,7 @@ fn no_copy_goes_to_a_worker_that_has_moved_to_the_live_side() {
         copies.send(
             copies.sets((0, true), "m"),
             0,
-            (2, true),
+            (2, Some(true)),
             policies,
             &mut second,
             || Some(copy_for("m")),
@@ -2962,7 +2952,7 @@ fn a_body_counts_as_held_until_its_connection_lets_go_of_it() {
             copies.send(
                 copies.sets((0, true), "m"),
                 0,
-                (EACH, true),
+                (EACH, Some(true)),
                 policies,
                 &mut slot,
                 || {
@@ -3302,6 +3292,149 @@ fn flush_clears(sets: &[&str], shadow: Value) {
             let left: Vec<bool> = (0..sets.len()).map(|at| at > flushed).collect();
             assert_eq!(kept(), left, "the flushed set alone loses its prompts");
         }
+    }));
+}
+
+#[test]
+fn rl_lifecycle_routes_clear_live_and_shadow_copy_prefix_trees() {
+    use tower::ServiceExt;
+
+    drop(page_of(async {
+        let (live, new_copy, flags_copy) = (
+            stub(Does::Answers).await,
+            stub(Does::Answers).await,
+            stub(Does::Answers).await,
+        );
+        let written = json!({
+            "apiVersion": "smg.policy/v1",
+            "view": {
+                "labels": ["lane=live", "lane=trial"],
+                "headers": [SESSION],
+                "routing_key": { "sources": [{ "header": SESSION }] },
+            },
+            "profiles": {
+                "p": { "filter": ["healthy"], "score": ["prefix-affinity"], "pick": "best" }
+            },
+            "bindings": [{
+                "labels": ["lane=live"],
+                "profile": "p",
+                "shadow": { "percent": 100 }
+            }],
+        });
+        let mut config = RouterConfig {
+            grand_central: true,
+            policy_spec: Some(serde_json::from_value(written).expect("policy spec")),
+            ..RouterConfig::default()
+        };
+        config.rl.enabled = true;
+        let context = Arc::new(
+            Box::pin(AppContext::from_config(config, 60, None, None))
+                .await
+                .expect("app context"),
+        );
+        for w in [
+            worker(&live.url, "live"),
+            in_set(&new_copy.url, "new"),
+            in_set(&flags_copy.url, "flags"),
+        ] {
+            context.worker_registry.register_or_replace(Arc::new(w));
+        }
+        let router = Router::new(&context).await.expect("http router");
+        let copies = copies_of(&router);
+        free_of(copies, "not started");
+        assert_eq!(answered(&router, &HeaderMap::new()).await.0, StatusCode::OK);
+        let live_has = || {
+            context
+                .policy_registry
+                .lent_trees()
+                .expect("lent trees")
+                .string_tree("m")
+                .get_tenant_char_count()
+                .get(&live.url)
+                .copied()
+                .unwrap_or(0)
+                > 0
+        };
+        let shadow_has = |set: &str| copy_tree_chars(copies, set, "m") > 0;
+        until("live and shadow sets keep the prompt", || {
+            live_has() && shadow_has("new") && shadow_has("flags")
+        })
+        .await;
+
+        let rl_app = smg_rl::router::<()>(Arc::clone(context.rl.as_ref().expect("rl state")));
+        let call_rl = |url: &str, route: &str, body: &'static str| {
+            let id = context
+                .worker_registry
+                .get_id_by_url(url)
+                .expect("worker id");
+            let app = rl_app.clone();
+            let uri = format!("/workers/{}/engine/{route}", id.as_str());
+            async move {
+                let req = http::Request::post(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .expect("request");
+                app.oneshot(req).await.expect("response").status()
+            }
+        };
+
+        assert_eq!(
+            call_rl(&live.url, "sleep?level=0", "").await,
+            StatusCode::OK
+        );
+        assert!(live_has(), "sleep level=0 must keep live tree");
+        assert!(shadow_has("new") && shadow_has("flags"));
+
+        assert_eq!(
+            call_rl(&live.url, "sleep?level=1", "").await,
+            StatusCode::OK
+        );
+        assert!(!live_has(), "sleep level=1 must clear live tree");
+        assert!(
+            shadow_has("new") && shadow_has("flags"),
+            "clearing live worker must keep shadow copy trees"
+        );
+
+        assert_eq!(
+            call_rl(
+                &new_copy.url,
+                "release_memory_occupation",
+                r#"{"tags":["weights"]}"#,
+            )
+            .await,
+            StatusCode::OK
+        );
+        assert!(
+            shadow_has("new") && shadow_has("flags"),
+            "weights-only release must keep shadow copy trees"
+        );
+
+        assert_eq!(
+            call_rl(
+                &new_copy.url,
+                "release_memory_occupation",
+                r#"{"tags":["kv_cache"]}"#,
+            )
+            .await,
+            StatusCode::OK
+        );
+        assert!(
+            !shadow_has("new"),
+            "kv_cache release must clear targeted shadow copy tree"
+        );
+        assert!(
+            shadow_has("flags"),
+            "unrelated shadow copy set must stay cached"
+        );
+
+        assert_eq!(
+            call_rl(&flags_copy.url, "reset_prefix_cache", "").await,
+            StatusCode::OK
+        );
+        assert!(
+            !shadow_has("flags"),
+            "reset_prefix_cache must clear targeted shadow copy tree"
+        );
     }));
 }
 

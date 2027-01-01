@@ -58,8 +58,7 @@ view:
       interactive: 100
       default: 0
       bulk: -100
-    default: 0                     # the priority where neither the header nor the tenant states one;
-                                   # also the cap where neither the tenant's entry nor "*" writes a max_priority
+    default: 0                     # the priority where neither the header nor the tenant states one
 
   routing_key:                     # where a request's routing key is read from; one definition for the spec
     sources:                       # required in routing_key; read in order, and the first with a value is the key
@@ -84,7 +83,7 @@ index:
     peer_reads:                    # how a request names a peer: the worker its own worker reads a cached prefix from
       enabled: true                # false = no request names one
       min_tokens: 2048             # the fewest tokens a peer must hold past the worker's own share of the prompt
-      domain_label:                # example: rack; name only a peer with the worker's own value of this label
+      domain_label:                # example: rack; overrides pairing_protocol; name only a peer with the worker's own value of it
 
 # ====================================================================================================
 # 4. signals: named values from worker reports
@@ -228,10 +227,10 @@ admissions:                        # at most 16
 # ====================================================================================================
 tenants:                           # at most 65,536 ids; a tenant that a binding, a canary or a rate limit names is listed here
   "*":                             # every tenant, for a key that its own entry does not write, and a request of no tenant
-    priority:                      # the tenant's own priority, for a request whose header states none
-    max_priority:                  # the cap: a request is raised only as far as this, and may always state less
-                                   # each of the two is the first written of three: the tenant's own entry, the entry "*",
-                                   # the default under view.priority
+    priority:                      # the tenant's own priority, for a request whose header states none;
+                                   # first written of the tenant's entry, "*", and view.priority.default
+    max_priority:                  # the cap: a request is raised only as far as this, and may always state less;
+                                   # the tenant's own entry, or "*" where absent; with neither written, no cap
   team-a: {}                       # example; the rate limit above names this tenant, so it is listed; an entry may write no key
 
 # ====================================================================================================

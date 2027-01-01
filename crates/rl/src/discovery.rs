@@ -7,15 +7,66 @@ use axum::{
     Json,
 };
 use openai_protocol::rl::{RlWorkerEntry, RlWorkersResponse, RL_PROTOCOL_VERSION};
-use serde::Serialize;
+use serde::{ser::Impossible, Serialize, Serializer};
 
 use crate::{capability::capabilities_for, error::RlError, state::RlState, view::RlWorkerInfo};
 
+struct UnitVariantName;
+
+macro_rules! reject_non_string {
+    ($($ty:ident),*; $($p:ident($($pt:ty),*)),*; $($c:ident($($ct:ty),*) -> $r:ty),*) => {
+        $(type $ty = Impossible<String, serde_json::Error>;)*
+        $(fn $p(self, $(_: $pt),*) -> Result<String, Self::Error> { Err(serde::ser::Error::custom("")) })*
+        $(fn $c(self, $(_: $ct),*) -> Result<$r, Self::Error> { Err(serde::ser::Error::custom("")) })*
+        fn serialize_newtype_variant<T: ?Sized + Serialize>(self, _: &'static str, _: u32, _: &'static str, _: &T) -> Result<String, Self::Error> {
+            Err(serde::ser::Error::custom(""))
+        }
+    };
+}
+
+impl Serializer for UnitVariantName {
+    type Ok = String;
+    type Error = serde_json::Error;
+    reject_non_string! {
+        SerializeSeq, SerializeTuple, SerializeTupleStruct, SerializeTupleVariant, SerializeMap, SerializeStruct, SerializeStructVariant;
+        serialize_bool(bool), serialize_i8(i8), serialize_i16(i16), serialize_i32(i32), serialize_i64(i64),
+        serialize_u8(u8), serialize_u16(u16), serialize_u32(u32), serialize_u64(u64), serialize_f32(f32),
+        serialize_f64(f64), serialize_bytes(&[u8]), serialize_none(), serialize_unit(), serialize_unit_struct(&'static str);
+        serialize_seq(Option<usize>) -> Self::SerializeSeq, serialize_tuple(usize) -> Self::SerializeTuple,
+        serialize_tuple_struct(&'static str, usize) -> Self::SerializeTupleStruct,
+        serialize_tuple_variant(&'static str, u32, &'static str, usize) -> Self::SerializeTupleVariant,
+        serialize_map(Option<usize>) -> Self::SerializeMap, serialize_struct(&'static str, usize) -> Self::SerializeStruct,
+        serialize_struct_variant(&'static str, u32, &'static str, usize) -> Self::SerializeStructVariant
+    }
+    fn serialize_char(self, v: char) -> Result<String, Self::Error> {
+        Ok(v.to_string())
+    }
+    fn serialize_str(self, v: &str) -> Result<String, Self::Error> {
+        Ok(v.to_owned())
+    }
+    fn serialize_some<T: ?Sized + Serialize>(self, v: &T) -> Result<String, Self::Error> {
+        v.serialize(self)
+    }
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(
+        self,
+        _: &'static str,
+        v: &T,
+    ) -> Result<String, Self::Error> {
+        v.serialize(self)
+    }
+    fn serialize_unit_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        v: &'static str,
+    ) -> Result<String, Self::Error> {
+        Ok(v.to_owned())
+    }
+}
+
 pub(crate) fn enum_str<T: Serialize>(v: &T) -> String {
-    serde_json::to_value(v)
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_string))
-        .unwrap_or_else(|| "unknown".to_string())
+    v.serialize(UnitVariantName)
+        .unwrap_or_else(|_| "unknown".to_string())
 }
 
 fn engine_name(info: &RlWorkerInfo) -> String {
@@ -67,6 +118,7 @@ pub fn collapse(workers: Vec<RlWorkerInfo>) -> Vec<(RlWorkerInfo, usize)> {
 /// Labels plus synthetic keys, for selector matching. Synthetic keys shadow.
 pub fn merged_labels(info: &RlWorkerInfo) -> HashMap<String, String> {
     let mut m = info.labels.clone();
+    m.reserve(8);
     m.insert("id".to_string(), info.id.clone());
     m.insert("url".to_string(), info.url.clone());
     m.insert("base_url".to_string(), info.base_url.clone());
@@ -78,12 +130,6 @@ pub fn merged_labels(info: &RlWorkerInfo) -> HashMap<String, String> {
         enum_str(&info.connection_mode),
     );
     m.insert("health".to_string(), enum_str(&info.status));
-    if let Some(v) = info.labels.get("weight_version") {
-        m.insert("weight_version".to_string(), v.clone());
-    }
-    if let Some(v) = info.labels.get("role") {
-        m.insert("role".to_string(), v.clone());
-    }
     m
 }
 

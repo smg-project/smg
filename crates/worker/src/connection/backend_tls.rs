@@ -4,6 +4,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fmt,
+    net::Ipv6Addr,
     sync::Arc,
 };
 
@@ -688,17 +689,27 @@ fn is_valid_uri_san(uri: &str) -> bool {
         i += 1;
     }
 
+    let has_bracket = |s: &str| s.bytes().any(|b| matches!(b, b'[' | b']'));
     if let Some(after_slashes) = rest.strip_prefix("//") {
-        let authority = after_slashes.split(['/', '?', '#']).next().unwrap_or("");
-        if authority.is_empty() {
+        let authority_end = after_slashes
+            .find(['/', '?', '#'])
+            .unwrap_or(after_slashes.len());
+        let (authority, tail) = after_slashes.split_at(authority_end);
+        if authority.is_empty() || has_bracket(tail) {
             return false;
         }
-        let hostport = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+        let (userinfo, hostport) = match authority.rsplit_once('@') {
+            Some((u, hp)) => (Some(u), hp),
+            None => (None, authority),
+        };
+        if hostport.is_empty() || userinfo.is_some_and(|u| has_bracket(u) || u.contains('@')) {
+            return false;
+        }
         if let Some(rest_bracket) = hostport.strip_prefix('[') {
             let Some((ip_lit, after_bracket)) = rest_bracket.split_once(']') else {
                 return false;
             };
-            if ip_lit.is_empty() {
+            if ip_lit.parse::<Ipv6Addr>().is_err() {
                 return false;
             }
             if let Some(port) = after_bracket.strip_prefix(':') {
@@ -708,11 +719,15 @@ fn is_valid_uri_san(uri: &str) -> bool {
             } else if !after_bracket.is_empty() {
                 return false;
             }
+        } else if has_bracket(hostport) {
+            return false;
         } else if let Some((host, port)) = hostport.rsplit_once(':') {
             if host.is_empty() || host.contains(':') || !port.bytes().all(|b| b.is_ascii_digit()) {
                 return false;
             }
         }
+    } else if has_bracket(rest) {
+        return false;
     }
     true
 }
@@ -1420,6 +1435,32 @@ mod tests {
             "spiffe://",
             "urn:",
             "spiffe://cluster.local/has space",
+            "spiffe://user@",
+            "spiffe://user@/ns/default",
+            "https://user@:443/path",
+            "https://a@b@example.com/v1",
+            "spiffe://u[0]@cluster.local/ns",
+            "spiffe://u0]@cluster.local/ns",
+            "spiffe://[]/ns/default",
+            "spiffe://[::1/ns/default",
+            "spiffe://[not-an-ip]/ns/default",
+            "spiffe://[[::1]/ns/default",
+            "spiffe://[::1]]/ns/default",
+            "spiffe://[::1]extra/ns/default",
+            "spiffe://[::1]:80]/ns/default",
+            "spiffe://[::1]:abc/ns/default",
+            "spiffe://foo[bar]/ns/default",
+            "spiffe://foo]bar/ns/default",
+            "spiffe://host:80]/",
+            "https://:443/path",
+            "https://a:b:443/path",
+            "https://example.com:abc/path",
+            "spiffe://cluster.local/ns/[ml]",
+            "spiffe://cluster.local/ns/ml]",
+            "https://example.com?a=[1]",
+            "https://example.com#sec[1]",
+            "urn:example:[bad",
+            "urn:example:bad]",
         ] {
             let bad_san_uri = BackendTlsPolicyConfig {
                 use_well_known_roots: true,
@@ -1441,6 +1482,10 @@ mod tests {
                 BackendSan::Uri("spiffe://cluster.local/ns/ml/sa/vllm".to_string()),
                 BackendSan::Uri("urn:example:backend:vllm".to_string()),
                 BackendSan::Uri("https://backend.internal/v1".to_string()),
+                BackendSan::Uri("https://user@backend.internal:8443/v1".to_string()),
+                BackendSan::Uri("https://[::1]".to_string()),
+                BackendSan::Uri("https://[2001:db8::1]:8443/v1".to_string()),
+                BackendSan::Uri("https://[::ffff:192.0.2.1]:443/path?a=1#frag".to_string()),
                 BackendSan::Uri("backend-id://backend.example:65536/worker".to_string()),
             ],
             ..Default::default()

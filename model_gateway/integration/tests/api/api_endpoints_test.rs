@@ -1717,7 +1717,7 @@ mod request_id_tests {
     #[tokio::test]
     async fn test_request_id_generation() {
         let ctx = AppTestContext::new(vec![MockWorkerConfig {
-            port: 18901,
+            port: 0,
             worker_type: WorkerType::Regular,
             health_status: HealthStatus::Healthy,
             response_delay_ms: 0,
@@ -1835,7 +1835,7 @@ mod request_id_tests {
         let ctx = AppTestContext::new_with_config(
             config,
             vec![MockWorkerConfig {
-                port: 18902,
+                port: 0,
                 worker_type: WorkerType::Regular,
                 health_status: HealthStatus::Healthy,
                 response_delay_ms: 0,

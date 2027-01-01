@@ -417,6 +417,53 @@ fn store_and_remove(
     index.apply_removed(worker, hashes, map);
 }
 
+#[inline(never)]
+fn store_and_clear(
+    index: &ChainIndex,
+    worker: u32,
+    blocks: &[StoredBlock],
+    map: &mut ChainBlockMap,
+) {
+    index
+        .apply_stored(worker, blocks, None, map)
+        .expect("store");
+    index.apply_cleared(worker, map);
+}
+
+#[inline(never)]
+fn store_and_remove_worker(index: &ChainIndex, name: &str, blocks: &[StoredBlock]) {
+    let worker = index.intern_worker(name).expect("worker id");
+    let mut map = ChainBlockMap::default();
+    index
+        .apply_stored(worker, blocks, None, &mut map)
+        .expect("store");
+    index.remove_worker(worker, map);
+}
+
+fn warm_lane_maps(index: &ChainIndex, worker: u32) -> Vec<ChainBlockMap> {
+    let mut template = ChainBlockMap::default();
+    for stream in 10..16u64 {
+        let bg = chain_blocks(stream, 88);
+        index
+            .apply_stored(worker, &bg, None, &mut template)
+            .expect("background store");
+    }
+    (0..LANE_MAPS)
+        .map(|_| {
+            let mut map = ChainBlockMap::default();
+            for (key, at) in template.iter() {
+                map.insert(key, at);
+            }
+            map
+        })
+        .collect()
+}
+
+fn permute_hashes(hashes: &[SequenceHash]) -> Vec<SequenceHash> {
+    let len = hashes.len();
+    (0..len).map(|i| hashes[(i * 37) % len]).collect()
+}
+
 const LANE_MAPS: usize = 1024;
 
 /// Leaves the allocator free blocks of every small size. A request that finds none can get a block
@@ -549,23 +596,110 @@ fn bench_chain_index_store(c: &mut Criterion) {
 
     let mut group = c.benchmark_group("chain_index_store_and_remove");
     group.throughput(Throughput::Elements(88));
+    for (row, chain, runs, warm, permuted) in [
+        (
+            "shared_chain/88_blocks/19_holders",
+            &blocks[..],
+            0,
+            false,
+            false,
+        ),
+        (
+            "divergent_chain/88_blocks/split_at_44",
+            &forked[..],
+            1,
+            false,
+            false,
+        ),
+        (
+            "shared_chain_warm_map/88_blocks/19_holders",
+            &blocks[..],
+            0,
+            true,
+            false,
+        ),
+        (
+            "divergent_chain_warm_map/88_blocks/split_at_44",
+            &forked[..],
+            1,
+            true,
+            false,
+        ),
+        (
+            "shared_chain_permuted/88_blocks/19_holders",
+            &blocks[..],
+            0,
+            false,
+            true,
+        ),
+        (
+            "divergent_chain_permuted/88_blocks/split_at_44",
+            &forked[..],
+            1,
+            false,
+            true,
+        ),
+    ] {
+        let (index, _) = shared_run(19);
+        let worker = index.intern_worker("newcomer").expect("worker id");
+        let mut hashes: Vec<SequenceHash> = chain.iter().map(|block| block.seq_hash).collect();
+        if permuted {
+            hashes = permute_hashes(&hashes);
+        }
+        let mut maps = if warm {
+            warm_lane_maps(&index, worker)
+        } else {
+            let mut maps = Vec::new();
+            maps.resize_with(LANE_MAPS, ChainBlockMap::default);
+            maps
+        };
+        let mut turn = 0usize;
+        assert_pairs_leave_the_index_as_found(&index, runs, || {
+            store_and_remove(&index, worker, chain, &hashes, &mut maps[turn % LANE_MAPS]);
+            turn += 1;
+        });
+        assert!(maps
+            .iter()
+            .all(|m| m.len() == if warm { 6 * 88 } else { 0 }));
+        let stocked = Once::new();
+        group.bench_function(row, |b| {
+            stocked.call_once(stock_small_blocks);
+            b.iter(|| {
+                store_and_remove(&index, worker, chain, &hashes, &mut maps[turn % LANE_MAPS]);
+                turn += 1;
+            });
+        });
+    }
+    group.finish();
+
+    let mut group = c.benchmark_group("chain_index_clear");
+    group.throughput(Throughput::Elements(88));
     for (row, chain, runs) in [
         ("shared_chain/88_blocks/19_holders", &blocks[..], 0),
         ("divergent_chain/88_blocks/split_at_44", &forked[..], 1),
     ] {
         let (index, _) = shared_run(19);
         let worker = index.intern_worker("newcomer").expect("worker id");
-        let hashes: Vec<SequenceHash> = chain.iter().map(|block| block.seq_hash).collect();
         let mut maps: Vec<ChainBlockMap> = Vec::new();
         maps.resize_with(LANE_MAPS, ChainBlockMap::default);
         let mut turn = 0usize;
         let mut pair = || {
-            store_and_remove(&index, worker, chain, &hashes, &mut maps[turn % LANE_MAPS]);
+            store_and_clear(&index, worker, chain, &mut maps[turn % LANE_MAPS]);
             turn += 1;
         };
         assert_pairs_leave_the_index_as_found(&index, runs, &mut pair);
         let stocked = Once::new();
         group.bench_function(row, |b| {
+            stocked.call_once(stock_small_blocks);
+            b.iter(&mut pair);
+        });
+    }
+    {
+        let (index, _) = shared_run(19);
+        let mut pair = || store_and_remove_worker(&index, "newcomer", &blocks);
+        assert_pairs_leave_the_index_as_found(&index, 0, &mut pair);
+        let stocked = Once::new();
+        group.bench_function("remove_worker/shared_chain/88_blocks/19_holders", |b| {
             stocked.call_once(stock_small_blocks);
             b.iter(&mut pair);
         });
@@ -759,8 +893,9 @@ fn churned_fleet() -> (ShardedChainIndex, Vec<Vec<ContentHash>>) {
     (index, requests)
 }
 
-/// Both lookups on the gateway's shape (1 shard, 1,024 slots): 20-holder chain and 128-worker
-/// churned fleet (built lazily so runs filtering out the fleet rows skip the fill).
+/// Both lookups on the gateway's shape (1 shard, 1,024 slots): 20-holder chain, one whole holder
+/// with 8 prefix holders (a partial-table read on every lookup), and 128-worker churned fleet
+/// (built lazily so runs filtering out the fleet rows skip the fill).
 fn bench_find_matches(c: &mut Criterion) {
     let mut group = c.benchmark_group("find_matches");
     group.throughput(Throughput::Elements(1));
@@ -785,6 +920,24 @@ fn bench_find_matches(c: &mut Criterion) {
         b.iter(|| lookup_matches(&index, &request));
     });
 
+    let partial_index = ShardedChainIndex::new(1, 1024);
+    let mut partial_ref = ReferenceIndexer::new();
+    for w in 0..9 {
+        let worker = partial_index.intern_worker(&tenant(w)).expect("worker id");
+        let len = if w == 0 { 88 } else { w * 8 };
+        let mut map = ChainBlockMap::default();
+        partial_index
+            .apply_stored(worker, &blocks[..len], None, &mut map)
+            .expect("store");
+        partial_ref
+            .apply_stored(worker, &blocks[..len], None)
+            .expect("reference store");
+    }
+    assert_eq!(holders_checked(&partial_index, &partial_ref, &request), 9);
+    group.bench_function("88_blocks/8_partial_holders", |b| {
+        b.iter(|| lookup_matches(&partial_index, &request));
+    });
+
     let mut fleet = None;
     let mut next = 0usize;
     group.bench_function("fleet_128_workers/1_holder", |b| {
@@ -802,6 +955,9 @@ fn bench_find_matches(c: &mut Criterion) {
     let mut scores = Vec::new();
     group.bench_function("88_blocks/20_holders", |b| {
         b.iter(|| lookup_scores(&index, &request, &mut scores));
+    });
+    group.bench_function("88_blocks/8_partial_holders", |b| {
+        b.iter(|| lookup_scores(&partial_index, &request, &mut scores));
     });
     let mut next = 0usize;
     group.bench_function("fleet_128_workers/1_holder", |b| {

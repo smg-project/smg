@@ -153,8 +153,8 @@ struct StatusMaps {
 
 struct Queued<H: JobHost> {
     job: H::Job,
-    waiter: Option<u64>,
     held: HeldCount<H>,
+    waiter: Option<WaiterSlot>,
 }
 
 /// Why [`JobQueue::submit_and_wait`] returned no success message.
@@ -201,8 +201,8 @@ mod slots {
     /// The waiters for a job's outcome, by job key.
     pub type Outcomes = Arc<DashMap<String, Waiter>>;
 
-    /// Removes the caller's own waiter when the caller leaves [`JobQueue::submit_and_wait`] by any
-    /// path.
+    /// Removes a waiter when its caller leaves [`JobQueue::submit_and_wait`] or its queued job
+    /// ends without delivering an outcome.
     pub struct WaiterSlot {
         pub outcomes: Outcomes,
         pub key: String,
@@ -784,7 +784,12 @@ impl<H: JobHost> JobQueue<H> {
         };
         Self::write_pending(&self.status_map, &worker_url, job_type, claimed);
         host.accepted(&job);
-        permit.send(Queued { job, waiter, held });
+        let waiter = waiter.map(|id| WaiterSlot {
+            outcomes: Arc::clone(&self.outcomes),
+            key: worker_url.clone(),
+            id,
+        });
+        permit.send(Queued { job, held, waiter });
 
         let (queue_depth, available_permits) = self.get_load_info();
         debug!(
@@ -910,11 +915,9 @@ impl<H: JobHost> JobQueue<H> {
             status_map,
             active_registrations,
         } = maps;
-        let Queued {
-            job,
-            waiter,
-            mut held,
-        } = queued;
+        // Bind `waiter` first so unwind drops `held` before waking `submit_and_wait`.
+        let waiter = queued.waiter;
+        let (job, mut held) = (queued.job, queued.held);
         let job_type = job.job_type();
         let worker_url = job.key().to_string();
         let start = std::time::Instant::now();
@@ -975,7 +978,13 @@ impl<H: JobHost> JobQueue<H> {
                 if let Some(id) = own_id {
                     Self::end_mark(&status_map, &cancelled_before_start, &id);
                 }
-                Self::deliver_outcome(&outcomes, &worker_url, waiter, result);
+                Self::deliver_outcome(
+                    &outcomes,
+                    &worker_url,
+                    waiter.as_ref().map(|slot| slot.id),
+                    result,
+                );
+                drop(waiter);
                 Self::run_kept(
                     &worker_url,
                     &host,
@@ -992,7 +1001,12 @@ impl<H: JobHost> JobQueue<H> {
                 let entry = status_map.entry(worker_url.clone());
                 held.count = None;
                 entry.insert(JobStatus::failed(job_type, &worker_url, error_msg.clone()));
-                Self::deliver_outcome(&outcomes, &worker_url, waiter, Err(error_msg));
+                Self::deliver_outcome(
+                    &outcomes,
+                    &worker_url,
+                    waiter.as_ref().map(|slot| slot.id),
+                    Err(error_msg),
+                );
                 error!(
                     "{} dropped, cannot process job: type={}, worker={}",
                     H::NAME,

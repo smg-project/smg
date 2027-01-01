@@ -6,6 +6,8 @@ mod embed;
 mod encoder_cache;
 mod engine;
 mod generate;
+#[cfg(any(test, feature = "test-util"))]
+mod in_process;
 mod info;
 mod media;
 mod service;
@@ -24,6 +26,8 @@ use engine_zmq_adapter::{
     structured_outputs_backend_from_config, ConstraintKinds, StructuredOutputBackend,
     StructuredOutputsBackendConfig, StructuredOutputsSupport,
 };
+#[cfg(feature = "test-util")]
+pub use in_process::{VllmInProcessHandle, VllmInProcessServicer};
 use llm_tokenizer::traits::Tokenizer;
 use media::MediaGate;
 pub use media::{
@@ -37,6 +41,7 @@ use trace::Trace;
 
 use crate::{
     engine_link::{EngineLink, TokenizerSlot},
+    health_probe,
     kv_events::{record_with_queue, EndpointLocality, RankLoads, Sample},
     metrics::{Identity, ServicerMetrics},
     realtime::{RealtimeAccountingSnapshot, RealtimeDriver, RealtimeMount},
@@ -47,7 +52,7 @@ use crate::{
 pub(crate) const SERVICE_NAME: &str = "vllm.grpc.engine.VllmEngine";
 pub(crate) const SERVER_TYPE: &str = "vllm-grpc";
 const WIRE: &str = "vllm";
-const HEALTHY: &str = "Health";
+const HEALTH_CHECK_TIMEOUT_ENV: &str = "VLLM_HEALTH_CHECK_TIMEOUT";
 
 /// What `GetModelInfo` reports.
 #[derive(Debug, Clone, Default)]
@@ -218,6 +223,7 @@ pub(super) struct State {
     pub(super) shared: Shared,
     pub(super) tokenizer: TokenizerSlot,
     pub(super) media: Option<MediaGate>,
+    pub(super) health_probe_timeout: Duration,
 }
 
 impl WireState for State {
@@ -232,7 +238,7 @@ impl State {
     }
 
     pub(super) fn active_requests(&self) -> u32 {
-        self.shared.registry.len()
+        u32::try_from(self.shared.registry.active()).unwrap_or(u32::MAX)
     }
 }
 
@@ -266,11 +272,11 @@ impl VllmServicerServer {
         Self::start_inner(config, tokenizer, Some(realtime))
     }
 
-    fn start_inner(
+    fn build_parts(
         config: VllmServicerConfig,
         tokenizer: Option<Arc<dyn Tokenizer>>,
         realtime: Option<RealtimeMount>,
-    ) -> Result<Self, ServicerError> {
+    ) -> Result<(Arc<State>, Routes, ServicerConfig), ServicerError> {
         config.servicer.validate()?;
         if config.model.model_path.trim().is_empty() {
             return Err(ServicerError::InvalidConfig(
@@ -311,6 +317,7 @@ impl VllmServicerServer {
             ),
             tokenizer: TokenizerSlot::new(),
             media: config.media_processor.map(MediaGate::new),
+            health_probe_timeout: health_probe::timeout_from_env(HEALTH_CHECK_TIMEOUT_ENV),
         });
         if let Some(tokenizer) = tokenizer {
             let _ = state.tokenizer.set(Some(tokenizer));
@@ -328,11 +335,21 @@ impl VllmServicerServer {
             "vLLM",
             realtime_driver,
         );
+        Ok((state, routes, config.servicer))
+    }
+
+    fn start_inner(
+        mut config: VllmServicerConfig,
+        tokenizer: Option<Arc<dyn Tokenizer>>,
+        realtime: Option<RealtimeMount>,
+    ) -> Result<Self, ServicerError> {
+        let parallel_config = std::mem::take(&mut config.parallel_config);
+        let (state, routes, servicer) = Self::build_parts(config, tokenizer, realtime)?;
         let connect_state = Arc::clone(&state);
         let stats_state = Arc::clone(&state);
         let server = servicer::Server::start(
             "smg-vllm-servicer",
-            config.servicer,
+            servicer,
             SERVICE_NAME,
             "vLLM",
             &state,
@@ -343,7 +360,7 @@ impl VllmServicerServer {
                         tracing::warn!(%error, "vLLM trace initialization failed, continuing without request tracing");
                     }
                 }
-                inputs.parallel_config = config.parallel_config;
+                inputs.parallel_config = parallel_config;
                 #[expect(
                     clippy::disallowed_methods,
                     reason = "the stats log is fire-and-forget; the runtime drop ends it"

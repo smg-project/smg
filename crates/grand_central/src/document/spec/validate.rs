@@ -400,12 +400,15 @@ fn check_tenants(spec: &PolicySpec, told: bool, deferred: &mut Deferred) -> Resu
     }
     let every_other = every_other.copied().unwrap_or_default();
     for (id, tenant) in tenants {
-        let cap = tenant.cap(&every_other, spec.view.priority.default);
-        if let Some(priority) = tenant.priority.filter(|priority| *priority > cap) {
+        let cap = tenant.cap(&every_other);
+        if let Some(priority) = tenant
+            .priority
+            .filter(|priority| cap.is_some_and(|cap| *priority > cap))
+        {
             return Err(At::new(format!("tenants.{id}")).bad(
                 "priority",
                 priority,
-                "at most the tenant's cap: the first written of its `max_priority`, that of `\"*\"` and `view.priority.default`",
+                "at most the tenant's cap: its `max_priority`, or that of `\"*\"`",
             ));
         }
     }
@@ -2042,6 +2045,10 @@ impl PolicySpec {
         }
         #[cfg(feature = "in-process")]
         {
+            engine.finds_share = !self.for_copies
+                && catalog.reads_share()
+                && !catalog.states_hosts()
+                && catalog.finds_share();
             if decodes_apart[0] {
                 engine.decode_by_request();
             }

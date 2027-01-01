@@ -38,7 +38,7 @@ A gateway that Grand Central chooses workers for always runs a spec.
 Either you supply the file, or the gateway builds the spec from its routing flags.
 
 A preset writes no `tenants` entries.
-Without `--policy-spec`, the gateway sets `max_priority` under `"*"` to the class number of `--priority-scheduler-default-max-class` when that class differs from `default`.
+Without `--policy-spec`, the gateway sets `max_priority` under `"*"` to the class number of `--priority-scheduler-default-max-class` when that class differs from `default` or when `--priority-scheduler-config` lists any resolvable tenant.
 With the scheduler on or off, each tenant the gateway can resolve from `--priority-scheduler-config` gets its `max_class` number as `max_priority` under `tenants`.
 A supplied spec sets its own caps independently of the scheduler's settings.
 
@@ -140,9 +140,9 @@ Set the limits in the policy instead.
 
 When no binding of the generated spec has a load limit, the spec writes `overload.enabled: false` on each binding.
 This keeps a standalone controller's default thresholds off.
-Where a pair has limits beside a `single` binding, as under `--enable-igw`, the switch stays on, and a standalone controller judges plain workers by its own defaults.
+Where a pair has limits beside a bare `single` binding, as under `--enable-igw`, the switch stays on for pair roles while plain `single` workers omit controller defaults.
 A standalone gateway ignores that switch in supplied overload blocks, even where it defaults to true, and names all such switches in one startup warning.
-Under a controller, the gateway honors that switch for default-judged followed workers.
+Under a controller, the gateway applies the same role-scoped switch to default-judged followed workers.
 
 The gateway warns if a profile steers with `not-overloaded` or refuses overloaded pools and its role has no load limit.
 The warning names the role and binding, or the profile for an implicit binding.
@@ -234,22 +234,27 @@ It holds no time, no level and no source file, and a warning is one row: a line 
 
 The check prints such a row for each line that a start logs at the warning level or above while it checks the spec.
 A line at the error level is a `WARNING:` row too.
-A start's warning outside that check is not printed, but for the five below.
+A start's warning outside that check is not printed, except for the spec warnings below.
 A warning about the command line itself, such as a flag that the line ignores, still goes to stderr, as at a start.
 
-A start can give five more warnings when it takes a spec, and the check prints each as one row once the spec passes.
+A start can also warn when it takes a spec, and the check prints each warning as one row once the spec passes.
 One is for [a hash ring that no request can key](policy-spec.md#the-requests-key): its row names the spec's generation and each such binding by its place.
 One is for [a spec that reads the estimate](policy-spec.md#the-estimated-uncached-tokens) at a depth of 256 blocks or fewer.
 A spec that a start would refuse prints its `Error:` line alone.
 
-The third is for a `pd-pair` or `epd` binding that stands behind a `single` binding which shares a model with it.
+Another is for a `pd-pair` or `epd` binding that stands behind a `single` binding which shares a model with it.
 A pair's request that the `single` binding matches is declined, and the pair's binding is not reached.
 No row is written where a binding ahead of the `single` one takes those pairs first.
 The row names both bindings by their places, and says to write the pair's bindings first.
 
-The fourth is for [values of the priority table that stand above every cap](policy-spec.md#tenants): no request can claim them.
+Another names any binding hidden behind an earlier unconditional binding of the same plan.
 
-The fifth names each queue that allows eviction through [`preemptible`](policy-spec.md#admissions) when no higher queue sets `can_preempt: true`.
+Another is for [values of the priority table that stand above every cap](policy-spec.md#tenants): no request can claim them.
+
+Another names each queue that allows eviction through [`preemptible`](policy-spec.md#admissions) when no higher queue sets `can_preempt: true`.
+
+Another is for a binding or side whose scorer does not order that phase, such as [`bucket`](stages.md#bucket) outside `prefill`, where it returns `0.0`.
+Profiles reachable via `override: allowed` count too.
 
 ## Edit the file while the gateway runs
 
@@ -362,6 +367,31 @@ A gateway that stops leaves the mesh before it drains, so its peers take its par
 In a network partition, the mesh alone counts only its own side, so the parts sum to more than the whole until it heals.
 The Ready pods are counted alike on both sides, since every gateway reads the one Kubernetes API.
 A gateway cut off from that API keeps its last count, so its part can be stale.
+
+### What a mesh shares of cached prompts
+
+Under `--enable-mesh`, gateways tell each other once a second which worker they sent a prompt to.
+A request that arrives at another gateway can then go to the worker that holds its prefix.
+
+| A request | Shared |
+|---|---|
+| Routed by its text to a single worker, as an HTTP chat | Yes, where the cache index is a tree, the default |
+| Routed by token ids: a gRPC worker, `input_ids`, the routing-tokens header | Not yet. A worker that pushes cache events tells each gateway itself |
+| Placed on a prefill-decode pair | Not yet |
+
+The start says the same in one warning.
+
+- **A late gateway:** one that joins learns a model's prompts from its first repair, keeping each prompt's peer age.
+- **Workers:** a gateway drops what it hears of a worker that it does not know, that does not serve the prompt's model, or that is host-local (ZMQ or an InferencePool).
+- **`/flush_cache`:** it empties the record of the gateway that takes the call, as under classic (cross-gateway flush propagation is tracked in #15028).
+  Its peers keep theirs, so a later peer repair or send can name the flushed worker again until peers evict or flush it.
+- **Classic gateways:** one that runs the classic policies shares with one that runs Grand Central.
+  Where a worker serves several models, the two kinds share the prompts of its first model alone.
+
+**Prompts cross the mesh.**
+A gateway sends a hash of each prompt.
+A peer that lacks the text asks another gateway, whose answer carries the prompts of that model whole.
+Without `--mesh-tls-ca-cert`, `--mesh-tls-cert` and `--mesh-tls-key` they cross the network in clear text, as between classic gateways.
 
 ## What the start refuses
 

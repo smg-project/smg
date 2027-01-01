@@ -3,6 +3,7 @@
 //! This module provides functionality to apply chat templates to messages,
 //! similar to HuggingFace transformers' apply_chat_template method.
 
+mod guard_break;
 mod lower;
 
 use std::{
@@ -50,6 +51,7 @@ use crate::{
 };
 
 mod emit_split;
+mod macro_inline;
 
 /// Chat template content format
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1067,9 +1069,10 @@ fn detect_all_with_ast(
     let writes_built_constants =
         built_values_read_plainly(&ast, &computed_statements(sets).0, &namespaces);
     let lowered = match emit_split::split_emit_concats_from_nodes(&template, &nodes).0 {
-        Some(s) => Some((lower::materialize_indexed_slices(&s).unwrap_or(s), true)),
-        None => lower::materialize_indexed_slices_from_ast(&template, &ast).map(|s| (s, false)),
+        Some(s) => Some((lower::lower_template(&s).unwrap_or(s), true)),
+        None => lower::lower_from_ast(&template, &ast).map(|s| (s, false)),
     };
+    let lowered = macro_inline::apply(&template, lowered);
     (
         content_format,
         think_in_prefill,
@@ -4066,9 +4069,10 @@ fn probes(raw_tool_call_arguments: bool) -> [Probe; 5] {
 fn build_environment(template: String) -> Result<Environment<'static>> {
     let plain = plain_generation_blocks(&template);
     let lowered = match emit_split::split_emit_concats(&plain) {
-        Some(s) => Some((lower::materialize_indexed_slices(&s).unwrap_or(s), true)),
-        None => lower::materialize_indexed_slices(&plain).map(|s| (s, false)),
+        Some(s) => Some((lower::lower_template(&s).unwrap_or(s), true)),
+        None => lower::lower_template(&plain).map(|s| (s, false)),
     };
+    let lowered = macro_inline::apply(&plain, lowered);
     build_environment_with_lowered(template, lowered)
 }
 

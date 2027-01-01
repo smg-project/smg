@@ -16,7 +16,7 @@ pub mod operator;
 pub(crate) mod routing_settings;
 pub(crate) mod spec;
 
-pub use applied::AppliedSpec;
+pub use applied::{AppliedSpec, OverloadRoles};
 pub use routing_settings::{
     ConnectionModeSetting, LeftOut, LoadMetricSetting, ModeSettings, PolicySettings,
     RoutingKeyOverrideSettings, RoutingSettings, RoutingSettingsError,

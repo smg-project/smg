@@ -10,7 +10,7 @@ use super::*;
 use crate::{
     config::RlConfig,
     router,
-    testing::{worker, FakeEngine, FakeView},
+    testing::{capture_warnings, worker, FakeEngine, FakeView},
 };
 
 fn state(workers: Vec<RlWorkerInfo>, concurrency: usize) -> Arc<RlState> {
@@ -463,42 +463,12 @@ async fn cache_flush_hook_uses_keyed_dp_lookup_defaults_update_weights_and_skips
 
 #[test]
 fn cache_flush_warning_omits_url_credentials_and_drop_cleans_across_runtimes() {
-    use std::{fmt, future::pending, sync::Mutex, time::Duration};
+    use std::{future::pending, sync::Mutex, time::Duration};
 
     use async_trait::async_trait;
     use tokio::sync::Notify;
-    use tracing::{
-        field::{Field, Visit},
-        span::{Attributes, Id, Record},
-        Event, Metadata, Subscriber,
-    };
 
     use crate::calls::{CallFailure, RankReply, RlControlCalls};
-
-    struct Capture(Arc<Mutex<Vec<String>>>);
-    struct Msg(String);
-    impl Visit for Msg {
-        fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-            self.0.push_str(&format!(" {}={value:?}", field.name()));
-        }
-    }
-    impl Subscriber for Capture {
-        fn enabled(&self, meta: &Metadata<'_>) -> bool {
-            *meta.level() <= tracing::Level::WARN
-        }
-        fn new_span(&self, _: &Attributes<'_>) -> Id {
-            Id::from_u64(1)
-        }
-        fn record(&self, _: &Id, _: &Record<'_>) {}
-        fn record_follows_from(&self, _: &Id, _: &Id) {}
-        fn event(&self, event: &Event<'_>) {
-            let mut m = Msg(String::new());
-            event.record(&mut m);
-            self.0.lock().unwrap().push(m.0);
-        }
-        fn enter(&self, _: &Id) {}
-        fn exit(&self, _: &Id) {}
-    }
 
     #[derive(Debug)]
     struct ParkCall(Arc<Notify>);
@@ -519,7 +489,6 @@ fn cache_flush_warning_omits_url_credentials_and_drop_cleans_across_runtimes() {
         .enable_all()
         .build()
         .unwrap();
-    let logs = Arc::new(Mutex::new(Vec::new()));
     let ok_url = rt.block_on(async { FakeEngine::start(StatusCode::OK, json!({}), 0).await.url });
 
     let mut cred = worker(
@@ -539,9 +508,7 @@ fn cache_flush_warning_omits_url_credentials_and_drop_cleans_across_runtimes() {
     fail_st.set_cache_flush_hook(Arc::new(|_| {
         Box::pin(async { Err("controller unavailable".to_owned()) })
     }));
-    static BESIDE: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
-    BESIDE.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
-    tracing::subscriber::with_default(Capture(Arc::clone(&logs)), || {
+    let joined = capture_warnings(|| {
         rt.block_on(async {
             let resp = router::<()>(fail_st)
                 .oneshot(
@@ -554,7 +521,6 @@ fn cache_flush_warning_omits_url_credentials_and_drop_cleans_across_runtimes() {
             assert_eq!(resp.status(), StatusCode::OK);
         });
     });
-    let joined = logs.lock().unwrap().join("\n");
     assert!(
         joined.contains("w-secret"),
         "cleanup warning must name the worker id, got: {joined}"
@@ -580,9 +546,10 @@ fn cache_flush_warning_omits_url_credentials_and_drop_cleans_across_runtimes() {
     );
     let hook: crate::CacheFlushHook = {
         let (seen, notify) = (Arc::clone(&seen), Arc::clone(&notify));
-        Arc::new(move |urls| {
+        Arc::new(move |mut urls: Vec<String>| {
             let (seen, notify) = (Arc::clone(&seen), Arc::clone(&notify));
             Box::pin(async move {
+                urls.sort();
                 seen.lock().unwrap().push(urls);
                 notify.notify_waiters();
                 Ok(())
@@ -619,7 +586,9 @@ fn cache_flush_warning_omits_url_credentials_and_drop_cleans_across_runtimes() {
             );
         }
     });
-    assert_eq!(seen.lock().unwrap()[0], vec![ok_url.clone()]);
+    let mut expected = vec![ok_url.clone(), "zmq://slow:1".to_string()];
+    expected.sort();
+    assert_eq!(seen.lock().unwrap()[0], expected);
 
     // Dropping inside a second live runtime while the first is idle must run on the live one.
     let rt2 = tokio::runtime::Builder::new_current_thread()
@@ -642,9 +611,10 @@ fn cache_flush_warning_omits_url_credentials_and_drop_cleans_across_runtimes() {
     let (seen2, notify2) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Notify::new()));
     let hook2: crate::CacheFlushHook = {
         let (seen2, notify2) = (Arc::clone(&seen2), Arc::clone(&notify2));
-        Arc::new(move |urls| {
+        Arc::new(move |mut urls: Vec<String>| {
             let (seen2, notify2) = (Arc::clone(&seen2), Arc::clone(&notify2));
             Box::pin(async move {
+                urls.sort();
                 seen2.lock().unwrap().push(urls);
                 notify2.notify_waiters();
                 Ok(())
@@ -672,7 +642,9 @@ fn cache_flush_warning_omits_url_credentials_and_drop_cleans_across_runtimes() {
                 .expect("drop inside another active runtime must schedule on current runtime");
         }
     });
-    assert_eq!(seen2.lock().unwrap()[0], vec![ok_url]);
+    let mut expected2 = vec![ok_url, "zmq://slow2:1".to_string()];
+    expected2.sort();
+    assert_eq!(seen2.lock().unwrap()[0], expected2);
 }
 
 #[tokio::test]
@@ -751,7 +723,9 @@ async fn cache_flush_hook_fires_for_completed_workers_when_fanout_is_cancelled()
             .await
             .expect("drop hook must fire for already-flushed worker");
     }
-    assert_eq!(seen.lock().unwrap()[0], vec![ok.url.clone()]);
+    let mut expected = vec![ok.url.clone(), "zmq://slow:1".to_string()];
+    expected.sort();
+    assert_eq!(seen.lock().unwrap()[0], expected);
 
     let panic_st = Arc::new(RlState::new(
         Arc::new(FakeView(vec![worker("w1", &ok.url, RuntimeType::Sglang)])),
@@ -841,5 +815,434 @@ async fn a_fanout_reaches_workers_over_their_engine_connection() {
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].0, "release_memory_occupation");
         assert_eq!(seen[0].1, Some(json!({"tags": ["kv_cache"]})));
+    }
+}
+
+#[tokio::test]
+async fn fanout_partial_cancel_flushes_completed_and_inflight_not_queued_or_refused() {
+    use std::{future::pending, sync::Mutex, time::Duration};
+
+    use async_trait::async_trait;
+    use axum::routing::any;
+    use tokio::{
+        net::TcpListener,
+        sync::Notify,
+        time::{timeout_at, Instant as TokioInstant},
+    };
+
+    use crate::calls::{CallFailure, RankReply, RlControlCalls};
+
+    #[derive(Debug)]
+    struct ParkCall(Arc<Notify>);
+    #[async_trait]
+    impl RlControlCalls for ParkCall {
+        async fn call(
+            &self,
+            _: &str,
+            _: Option<Value>,
+            _: Duration,
+        ) -> Result<Vec<RankReply>, CallFailure> {
+            self.0.notify_one();
+            pending().await
+        }
+    }
+
+    let ok = FakeEngine::start(StatusCode::OK, json!({}), 0).await;
+    let err_500 = FakeEngine::start(StatusCode::INTERNAL_SERVER_ERROR, json!({}), 0).await;
+    let unstarted = FakeEngine::start(StatusCode::OK, json!({}), 0).await;
+
+    let http_arrived = Arc::new(Notify::new());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let park_addr = listener.local_addr().unwrap();
+    let park_app = axum::Router::new().route(
+        "/{*path}",
+        any({
+            let http_arrived = Arc::clone(&http_arrived);
+            move || {
+                let http_arrived = Arc::clone(&http_arrived);
+                async move {
+                    http_arrived.notify_one();
+                    pending::<StatusCode>().await
+                }
+            }
+        }),
+    );
+    #[expect(clippy::disallowed_methods, reason = "test stub server")]
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, park_app).await;
+    });
+    let park_http_url = format!("http://{park_addr}");
+
+    let zmq_arrived = Arc::new(Notify::new());
+    let mut inflight_zmq = worker("in-zmq", "zmq://in-zmq:1", RuntimeType::TokenSpeed);
+    (inflight_zmq.connection_mode, inflight_zmq.control_url) = (ConnectionMode::Zmq, None);
+    inflight_zmq.control_calls = Some(Arc::new(ParkCall(Arc::clone(&zmq_arrived))));
+
+    let mut no_ctl = worker("no-ctl", "grpc://no-ctl:30000", RuntimeType::Sglang);
+    (no_ctl.connection_mode, no_ctl.control_url) = (ConnectionMode::Grpc, None);
+
+    let targets = vec![
+        worker("refused", &err_500.url, RuntimeType::Sglang),
+        no_ctl,
+        worker("done", &ok.url, RuntimeType::Sglang),
+        worker("in-http", &park_http_url, RuntimeType::Sglang),
+        inflight_zmq,
+        worker("queued", &unstarted.url, RuntimeType::Sglang),
+    ];
+    let st = RlState::new(
+        Arc::new(FakeView(targets.clone())),
+        RlConfig {
+            enabled: true,
+            control_timeout_secs: 5,
+            fanout_concurrency: 2,
+        },
+    );
+    let (seen, notify) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Notify::new()));
+    let hook: crate::CacheFlushHook = {
+        let (seen, notify) = (Arc::clone(&seen), Arc::clone(&notify));
+        Arc::new(move |mut urls: Vec<String>| {
+            let (seen, notify) = (Arc::clone(&seen), Arc::clone(&notify));
+            Box::pin(async move {
+                urls.sort();
+                seen.lock().unwrap().push(urls);
+                notify.notify_one();
+                Ok(())
+            })
+        })
+    };
+    st.set_cache_flush_hook(hook);
+
+    let req = ProxyRequest::from_parts(
+        Method::POST,
+        "flush_cache",
+        None,
+        &HeaderMap::new(),
+        Bytes::new(),
+    )
+    .unwrap();
+    let mut fut = Box::pin(run_fanout(&st, targets, &req));
+    tokio::select! {
+        _ = &mut fut => panic!("in-flight targets must stay parked"),
+        () = async {
+            tokio::join!(http_arrived.notified(), zmq_arrived.notified());
+        } => {}
+    }
+    drop(fut);
+    let deadline = TokioInstant::now() + Duration::from_secs(5);
+    while seen.lock().unwrap().is_empty() {
+        let notified = notify.notified();
+        if !seen.lock().unwrap().is_empty() {
+            break;
+        }
+        timeout_at(deadline, notified)
+            .await
+            .expect("cancelled fan-out must flush completed and in-flight targets");
+    }
+    #[expect(clippy::disallowed_methods, reason = "test barrier for spawned flush")]
+    tokio::spawn(async {}).await.unwrap();
+
+    let mut expected = vec![ok.url, park_http_url, "zmq://in-zmq:1".to_string()];
+    expected.sort();
+    let batches = seen.lock().unwrap();
+    assert_eq!(
+        batches.len(),
+        1,
+        "cancelled fan-out must batch completed and in-flight targets into one flush call"
+    );
+    assert_eq!(batches[0], expected);
+    assert!(
+        unstarted.seen().is_empty(),
+        "queued target past concurrency cap must not have been dispatched"
+    );
+}
+
+#[tokio::test]
+async fn fanout_2xx_flushes_once_and_non_mutating_cancel_does_not_flush() {
+    use std::{future::pending, sync::Mutex, time::Duration};
+
+    use async_trait::async_trait;
+    use tokio::sync::Notify;
+
+    use crate::calls::{CallFailure, RankReply, RlControlCalls};
+
+    #[derive(Debug)]
+    struct ParkCall(Arc<Notify>);
+    #[async_trait]
+    impl RlControlCalls for ParkCall {
+        async fn call(
+            &self,
+            _: &str,
+            _: Option<Value>,
+            _: Duration,
+        ) -> Result<Vec<RankReply>, CallFailure> {
+            self.0.notify_one();
+            pending().await
+        }
+    }
+
+    let ok = FakeEngine::start(StatusCode::OK, json!({}), 0).await;
+    let started = Arc::new(Notify::new());
+    let mut parked = worker("p1", "zmq://p1:1", RuntimeType::TokenSpeed);
+    (parked.connection_mode, parked.control_url) = (ConnectionMode::Zmq, None);
+    parked.control_calls = Some(Arc::new(ParkCall(Arc::clone(&started))));
+
+    let workers = vec![worker("ok1", &ok.url, RuntimeType::Sglang), parked];
+    let st = state(workers, 2);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let hook: crate::CacheFlushHook = {
+        let seen = Arc::clone(&seen);
+        Arc::new(move |mut urls: Vec<String>| {
+            let seen = Arc::clone(&seen);
+            Box::pin(async move {
+                urls.sort();
+                seen.lock().unwrap().push(urls);
+                Ok(())
+            })
+        })
+    };
+    st.set_cache_flush_hook(hook);
+    let app = router::<()>(st);
+
+    for (uri, body) in [
+        (
+            "/engine/pause_generation?selector=engine%3Dtokenspeed",
+            "{}",
+        ),
+        (
+            "/engine/update_weights_from_disk?selector=engine%3Dtokenspeed",
+            r#"{"model_path":"/m","flush_cache":false}"#,
+        ),
+    ] {
+        let mut fut = Box::pin(
+            app.clone().oneshot(
+                Request::post(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            ),
+        );
+        tokio::select! {
+            _ = &mut fut => panic!("parked call must stay pending for {uri}"),
+            () = started.notified() => {}
+        }
+        drop(fut);
+    }
+    #[expect(clippy::disallowed_methods, reason = "test barrier for spawned flush")]
+    tokio::spawn(async {}).await.unwrap();
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "cancelled non-mutating or flush_cache:false fan-out must not flush"
+    );
+
+    let resp = app
+        .oneshot(
+            Request::post("/engine/flush_cache?selector=engine%3Dsglang")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    #[expect(clippy::disallowed_methods, reason = "test barrier for spawned flush")]
+    tokio::spawn(async {}).await.unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![vec![ok.url]],
+        "2xx fan-out flush must invoke hook exactly once"
+    );
+}
+
+#[tokio::test]
+async fn fanout_lifecycle_routes_flush_only_succeeded_workers_across_transports() {
+    use std::sync::Mutex;
+
+    use crate::{
+        calls::RankReply,
+        testing::{zmq_worker, FakeCalls},
+    };
+
+    let ok = FakeEngine::start(StatusCode::OK, json!({"success": true}), 0).await;
+    let err_500 = FakeEngine::start(StatusCode::INTERNAL_SERVER_ERROR, json!({}), 0).await;
+
+    let mut g0 = worker("g0", "grpc://g:30000@0", RuntimeType::Sglang);
+    (g0.connection_mode, g0.control_url) = (ConnectionMode::Grpc, Some(ok.url.clone()));
+    let mut g1 = worker("g1", "grpc://g:30000@1", RuntimeType::Sglang);
+    (g1.connection_mode, g1.control_url) = (ConnectionMode::Grpc, Some(ok.url.clone()));
+    let mut g_no_ctl = worker("g-no-ctl", "grpc://no-ctl:30000", RuntimeType::Sglang);
+    (g_no_ctl.connection_mode, g_no_ctl.control_url) = (ConnectionMode::Grpc, None);
+
+    let z_ok_calls = FakeCalls::succeeding(1);
+    let z_ok = zmq_worker("z-ok", z_ok_calls.clone());
+    let z_mix_calls = FakeCalls::answering(Ok(vec![
+        RankReply {
+            success: true,
+            message: String::new(),
+        },
+        RankReply {
+            success: false,
+            message: "rank 1 busy".to_string(),
+        },
+    ]));
+    let z_mix = zmq_worker("z-mix", z_mix_calls.clone());
+    let z_bad = zmq_worker(
+        "z-bad",
+        FakeCalls::answering(Ok(vec![RankReply {
+            success: false,
+            message: "busy".to_string(),
+        }])),
+    );
+
+    let workers = vec![
+        worker("h-ok", &ok.url, RuntimeType::Sglang),
+        worker("h-500", &err_500.url, RuntimeType::Sglang),
+        g0,
+        g1,
+        g_no_ctl,
+        z_ok,
+        z_mix,
+        z_bad,
+    ];
+    let st = state(workers, 4);
+    let seen = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let hook: crate::CacheFlushHook = {
+        let seen = Arc::clone(&seen);
+        Arc::new(move |mut urls: Vec<String>| {
+            let seen = Arc::clone(&seen);
+            Box::pin(async move {
+                urls.sort();
+                seen.lock().unwrap().push(urls);
+                Ok(())
+            })
+        })
+    };
+    st.set_cache_flush_hook(hook);
+    let app = router::<()>(st);
+
+    for (uri, body) in [
+        (
+            "/engine/release_memory_occupation?selector=model%3Dmock-model",
+            r#"{"tags":["weights"]}"#,
+        ),
+        ("/engine/sleep?selector=model%3Dmock-model&level=0", ""),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::MULTI_STATUS, "{uri}");
+        if uri.contains("level=0") {
+            let payload = json_body(resp).await;
+            let z_fail = payload["failed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|f| f["worker_id"] == "z-ok")
+                .expect("z-ok must fail pre-dispatch on sleep?level=0");
+            assert_eq!(z_fail["error"], "no_control_endpoint");
+            assert_eq!(z_fail["connection_mode"], "zmq");
+        }
+    }
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "weights-only release and sleep level=0 fan-outs must not flush: {:?}",
+        *seen.lock().unwrap()
+    );
+
+    let mut http_and_grpc = vec![
+        ok.url.clone(),
+        "grpc://g:30000@0".to_string(),
+        "grpc://g:30000@1".to_string(),
+    ];
+    http_and_grpc.sort();
+    let mut all_flushing = vec![
+        ok.url,
+        "grpc://g:30000@0".to_string(),
+        "grpc://g:30000@1".to_string(),
+        "ipc:///tmp/smg-zmq/z-ok".to_string(),
+        "ipc:///tmp/smg-zmq/z-mix".to_string(),
+    ];
+    all_flushing.sort();
+    for (idx, (uri, body, want)) in [
+        (
+            "/engine/release_memory_occupation?selector=model%3Dmock-model",
+            r#"{"tags":["kv_cache"]}"#,
+            &all_flushing,
+        ),
+        (
+            "/engine/sleep?selector=model%3Dmock-model&level=2",
+            "",
+            &http_and_grpc,
+        ),
+        (
+            "/engine/sleep?selector=model%3Dmock-model",
+            "",
+            &all_flushing,
+        ),
+        (
+            "/engine/reset_prefix_cache?selector=model%3Dmock-model",
+            "",
+            &all_flushing,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::MULTI_STATUS, "{uri}");
+        let payload = json_body(resp).await;
+        if uri.contains("level=2") {
+            let z_fail = payload["failed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|f| f["worker_id"] == "z-ok")
+                .expect("z-ok must fail pre-dispatch on sleep?level=2");
+            assert_eq!(z_fail["error"], "no_control_endpoint");
+        } else {
+            let mix_fail = payload["failed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|f| f["worker_id"] == "z-mix")
+                .expect("mixed-rank ZMQ worker must stay in failed[]");
+            assert_eq!(mix_fail["error"], "upstream_error");
+            assert_eq!(mix_fail["status"], 400);
+        }
+        let batches = seen.lock().unwrap();
+        assert_eq!(batches.len(), idx + 1, "{uri} must batch into one flush");
+        assert_eq!(&batches[idx], want, "{uri}");
+    }
+
+    let expected_zmq = vec![
+        (
+            "release_memory_occupation".to_string(),
+            Some(json!({"tags": ["weights"]})),
+        ),
+        (
+            "release_memory_occupation".to_string(),
+            Some(json!({"tags": ["kv_cache"]})),
+        ),
+        ("sleep".to_string(), None),
+        ("reset_prefix_cache".to_string(), None),
+    ];
+    for calls in [z_ok_calls, z_mix_calls] {
+        let dispatched: Vec<(String, Option<Value>)> =
+            calls.seen().into_iter().map(|(m, b, _)| (m, b)).collect();
+        assert_eq!(dispatched, expected_zmq);
     }
 }

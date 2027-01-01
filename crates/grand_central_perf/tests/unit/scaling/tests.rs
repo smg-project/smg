@@ -184,6 +184,10 @@ fn the_harness_own_growth_file_names_cells_of_its_table() {
             "full_pass cell {cell:?} not in cells.toml"
         );
     }
+    assert!(
+        growth.full_pass.iter().any(|c| c == "least-load-unread"),
+        "least-load-unread must be judged as a full_pass cell"
+    );
     for entry in &growth.bound {
         assert!(
             table.cell(&entry.cell).is_some(),

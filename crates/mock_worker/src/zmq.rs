@@ -23,6 +23,7 @@ use engine_zmq_client::{
                 EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs,
                 RequestError, StopReason, UtilityCallOutput, UtilityOutput,
             },
+            request::{EngineCoreRequest, MmFeaturesPayload},
             stats::{PrefillStats, SchedulerStats},
         },
     },
@@ -42,7 +43,8 @@ use crate::{
     config::{Config, Role, ZmqWire},
     drain::InFlight,
     engine::{
-        Engine, ErrorCause, GenEvent, Injected, LoadSnapshot, NewRequest, SchedEvent, SchedKind,
+        AdapterNamespace, BlockMedia, Engine, ErrorCause, GenEvent, Injected, LoadSnapshot,
+        NewRequest, RequestNamespace, SchedEvent, SchedKind,
     },
     kv_zmq,
     script::{self, Answer, MatchedStop},
@@ -1089,6 +1091,78 @@ pub(crate) async fn close_kv(kv: Option<kv_zmq::Bound>) {
     }
 }
 
+fn opaque_field<'a>(
+    entries: &'a [(OpaqueValue, OpaqueValue)],
+    key: &str,
+) -> Option<&'a OpaqueValue> {
+    entries
+        .iter()
+        .find(|(name, _)| name.as_str() == Some(key))
+        .map(|(_, value)| value)
+}
+
+fn raw_media_item(index: usize, item: &OpaqueValue) -> Result<BlockMedia, String> {
+    let entries = item
+        .as_map()
+        .ok_or_else(|| format!("raw mm_features[{index}] must be a map"))?;
+    let identifier = opaque_field(entries, "identifier")
+        .and_then(OpaqueValue::as_str)
+        .ok_or_else(|| format!("raw mm_features[{index}].identifier must be a string"))?
+        .to_string();
+    let position = opaque_field(entries, "mm_position")
+        .and_then(OpaqueValue::as_map)
+        .ok_or_else(|| format!("raw mm_features[{index}].mm_position must be a map"))?;
+    let unsigned = |field: &str| {
+        let value = opaque_field(position, field)
+            .and_then(OpaqueValue::as_u64)
+            .ok_or_else(|| {
+                format!("raw mm_features[{index}].mm_position.{field} must be an unsigned integer")
+            })?;
+        usize::try_from(value)
+            .map_err(|_| format!("raw mm_features[{index}].mm_position.{field} exceeds usize"))
+    };
+    Ok(BlockMedia {
+        identifier,
+        offset: unsigned("offset")?,
+        length: unsigned("length")?,
+    })
+}
+
+fn raw_media(features: &OpaqueValue) -> Result<Vec<BlockMedia>, String> {
+    let items = features
+        .as_array()
+        .ok_or_else(|| "raw mm_features must be an array".to_string())?;
+    items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| raw_media_item(index, item))
+        .collect()
+}
+
+fn request_namespace(request: &EngineCoreRequest) -> Result<Option<Arc<RequestNamespace>>, String> {
+    let lora = request.lora_request.as_ref();
+    let media = match request.mm_features.as_ref() {
+        Some(MmFeaturesPayload::Typed(features)) => features
+            .iter()
+            .map(|feature| BlockMedia {
+                identifier: feature.identifier.clone(),
+                offset: feature.mm_position.offset,
+                length: feature.mm_position.length,
+            })
+            .collect(),
+        Some(MmFeaturesPayload::Raw(features)) => raw_media(features)?,
+        None => Vec::new(),
+    };
+    let namespace = RequestNamespace {
+        lora: lora.map(|lora| AdapterNamespace {
+            id: i64::try_from(lora.lora_int_id).ok(),
+            name: lora.lora_name.clone(),
+        }),
+        media,
+    };
+    Ok((namespace != RequestNamespace::default()).then(|| Arc::new(namespace)))
+}
+
 /// Builds every rank future in a ZMQ cohort before any is spawned, sharing one private lockstep
 /// group (never placed in the shared per-address registry) when `--zmq-lockstep` is enabled so no
 /// early exit, stray future, or temporary cohort can strand or split a group.
@@ -1191,6 +1265,11 @@ async fn run_rank_until_with_kv(
         drop(lockstep_member);
         crate::zmq_tokenspeed::run_rank_until(cfg, handshake_address, engine_index, kv, shutdown)
             .await;
+        return;
+    }
+    if cfg.zmq_wire == ZmqWire::Sglang {
+        drop(lockstep_member);
+        crate::zmq_sglang::run_rank_until(cfg, handshake_address, engine_index, kv, shutdown).await;
         return;
     }
     let Ok(rank_u16) = u16::try_from(engine_index) else {
@@ -1360,6 +1439,7 @@ async fn run_rank_until_with_kv(
     let kv_guard = kv_zmq::KvPublisherGuard::spawn(
         engine.as_ref().zip(kv_bound).map(|(e, kv)| (e.clone(), kv)),
     );
+    let mut retire = crate::engine::Retire(engine.clone());
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<OutMsg>();
     // Frontend admissions and aborts travel on one FIFO control lane to the writer so the writer
@@ -1641,6 +1721,24 @@ async fn run_rank_until_with_kv(
             Ok(EngineInbound::Add(request)) => {
                 inflight.retain(|_, entry| !entry.handle.is_finished());
                 let request_id = request.request_id.clone();
+                let namespace = match request_namespace(&request) {
+                    Ok(namespace) => namespace,
+                    Err(message) => {
+                        let sink = admitter.admit(&request_id, None);
+                        let _ = sink.send(terminal_batch_with_error(
+                            engine_index,
+                            request_id,
+                            EngineCoreFinishReason::Error,
+                            true,
+                            wire_error(&ErrorCause {
+                                code: "validation_error".to_string(),
+                                message,
+                                retryable: false,
+                            }),
+                        ));
+                        continue;
+                    }
+                };
                 let read_at = Instant::now();
                 let is_prefill = cfg.role == Some(Role::Prefill);
                 let prefill_on_engine = is_prefill && cfg.prefill_engine && engine.is_some();
@@ -1808,7 +1906,7 @@ async fn run_rank_until_with_kv(
                     let (engine, request_id) = (engine.clone(), request_id.clone());
                     let (gen_delay, prefix) = (cfg.gen_delay, cfg.engine.output_prefix.clone());
                     move || match &engine {
-                        Some(engine) => engine.submit_salted(
+                        Some(engine) => engine.submit_partitioned(
                             NewRequest {
                                 request_id,
                                 prompt_token_ids: prompt,
@@ -1817,6 +1915,7 @@ async fn run_rank_until_with_kv(
                                 events: gen_tx,
                             },
                             cache_salt,
+                            namespace,
                         ),
                         None => {
                             #[expect(
@@ -1984,6 +2083,8 @@ async fn run_rank_until_with_kv(
             for (request_id, entry) in inflight.drain() {
                 entry.engine.abort(&request_id);
             }
+            // Already retired above and in-flight work was aborted; keep the pause state.
+            retire.0 = None;
             admitter.send_engine_dead();
             let _ = writer_dead_tx.send(true);
             drop(admitter);
@@ -1995,6 +2096,7 @@ async fn run_rank_until_with_kv(
             forwarders.detach_all();
         }
     }
+    drop(retire);
     kv_guard.stop().await;
 }
 
@@ -2669,9 +2771,8 @@ mod tests {
         protocol::{
             handshake::EngineCoreReadyResponse,
             vllm::{
-                request::{EngineCoreRequest, EngineCoreRequestType},
-                sampling::EngineCoreSamplingParams,
-                VllmLayout, VllmProtocol,
+                request::EngineCoreRequestType, sampling::EngineCoreSamplingParams, VllmLayout,
+                VllmProtocol,
             },
             EngineProtocol,
         },
@@ -5272,6 +5373,35 @@ mod tests {
                 .expect("batch ok")
         }
 
+        async fn probe_utility(&mut self, call_id: i64, method: &str) {
+            let (frame, payload) = VllmProtocol::encode_utility(call_id, method, &[])
+                .expect("encode utility")
+                .expect("vllm utility supported");
+            send_message(
+                &mut self.input,
+                &self.engine_id,
+                frame,
+                payload.into(),
+                Vec::new(),
+            )
+            .await
+            .expect("send utility");
+            let batch = self.recv_batch().await;
+            assert!(
+                batch.outputs.is_empty() && batch.finished_request_ids.is_empty(),
+                "{method}: unexpected request output before utility reply: outputs={:?} finished={:?}",
+                batch.outputs,
+                batch.finished_request_ids
+            );
+            let reply = batch.utility.expect("utility reply");
+            assert_eq!(reply.call_id, call_id, "{method}: mismatched call_id");
+            assert!(
+                matches!(reply.outcome, Err(ref msg) if msg.contains("no such method")),
+                "{method}: unexpected utility outcome: {:?}",
+                reply.outcome
+            );
+        }
+
         async fn finish_sentinel(&mut self, id: &str, prompt: &[u32]) -> Vec<RawBatch> {
             self.add(id, prompt, 1).await;
             let mut seen = Vec::new();
@@ -7748,14 +7878,16 @@ mod tests {
         error: Option<ErrorCause>,
         n: u32,
     ) {
-        engine.fault_fail(Some(RequestFault {
-            status,
-            stall: Duration::from_millis(stall_ms),
-            after_tokens: after,
-            finish_error: err,
-            error,
-            scope: FaultScope::Requests(n),
-        }));
+        engine
+            .fault_fail(Some(RequestFault {
+                status,
+                stall: Duration::from_millis(stall_ms),
+                after_tokens: after,
+                finish_error: err,
+                error,
+                scope: FaultScope::Requests(n),
+            }))
+            .expect("armed");
     }
 
     fn arm_fault(
@@ -9070,37 +9202,40 @@ mod tests {
         assert_eq!(counter.load(Ordering::Relaxed), 0);
     }
 
-    #[tokio::test]
-    async fn a_delayed_prefill_fault_beyond_the_rewake_budget_wakes_a_parked_lockstep_group() {
-        struct HandOverGate {
-            engine_index: u32,
-            tx: watch::Sender<bool>,
-        }
-        impl HandOverGate {
-            fn hold(engine_index: u32) -> Self {
-                let (tx, rx) = watch::channel(false);
-                HANDOVER_GATES
-                    .get_or_init(|| Mutex::new(HashMap::new()))
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(engine_index, rx);
-                Self { engine_index, tx }
-            }
-            fn release(&self) {
-                let _ = self.tx.send(true);
-            }
-        }
-        impl Drop for HandOverGate {
-            fn drop(&mut self) {
-                let _ = self.tx.send(true);
-                if let Some(map) = HANDOVER_GATES.get() {
-                    map.lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .remove(&self.engine_index);
-                }
-            }
+    struct HandOverGate {
+        engine_index: u32,
+        tx: watch::Sender<bool>,
+    }
+
+    impl HandOverGate {
+        fn hold(engine_index: u32) -> Self {
+            let (tx, rx) = watch::channel(false);
+            HANDOVER_GATES
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(engine_index, rx);
+            Self { engine_index, tx }
         }
 
+        fn release(&self) {
+            let _ = self.tx.send(true);
+        }
+    }
+
+    impl Drop for HandOverGate {
+        fn drop(&mut self) {
+            let _ = self.tx.send(true);
+            if let Some(map) = HANDOVER_GATES.get() {
+                map.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&self.engine_index);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_delayed_prefill_fault_beyond_the_rewake_budget_wakes_a_parked_lockstep_group() {
         for (tag, start, prefill_engine) in [("short", 4_724u32, false), ("engine", 4_726, true)] {
             let dir = tempfile::tempdir().expect("tempdir");
             let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
@@ -9628,7 +9763,18 @@ mod tests {
                 wait_engine_idle(&engine).await;
                 assert_eq!(engine.fault_status().cut_total, want_cuts, "{tag}");
             } else {
-                arm_fault_with_error(&engine, 0, 10, None, false, bogus, 1);
+                let refused = engine
+                    .fault_fail(Some(RequestFault {
+                        status: 0,
+                        stall: Duration::from_millis(10),
+                        after_tokens: None,
+                        finish_error: false,
+                        error: bogus,
+                        scope: FaultScope::Requests(1),
+                    }))
+                    .expect_err("stall-only with error_code refused");
+                assert_eq!(refused.kind(), std::io::ErrorKind::InvalidInput, "{tag}");
+                arm_fault_with_error(&engine, 0, 10, None, false, None, 1);
                 let stop = run_req(&mut rank, "cause-pf-stop", &ids, 4).await;
                 assert_eq!(
                     stop[0].outputs[0].finish_reason,
@@ -10967,6 +11113,657 @@ mod tests {
         srv.shutdown().await;
     }
 
+    async fn start_admin_for_test() -> (u16, oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind admin");
+        let port = listener.local_addr().expect("addr").port();
+        let (stop, stopped) = oneshot::channel::<()>();
+        #[expect(clippy::disallowed_methods, reason = "joined before returning")]
+        let server = tokio::spawn(admin::serve_with_listener_until(
+            Arc::new(Config::default()),
+            listener,
+            async move {
+                let _ = stopped.await;
+            },
+        ));
+        (port, stop, server)
+    }
+
+    async fn wait_live_rank_engine(name: &str) -> Engine {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(e) = fleet_engines()
+                    .into_iter()
+                    .find(|e| e.name() == name && e.is_live())
+                {
+                    return e;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("live replacement joins fleet")
+    }
+
+    #[tokio::test]
+    async fn replacing_a_paused_zmq_rank_on_input_close_drains_its_detached_forwarders() {
+        use zeromq::SocketRecv;
+
+        let (admin_port, admin_stop, admin_server) = start_admin_for_test().await;
+        tls::install_crypto_provider();
+        #[expect(clippy::disallowed_methods, reason = "crypto provider installed above")]
+        let http = reqwest::Client::builder().no_proxy().build().expect("http");
+        let post = async |path: &str| {
+            let url = format!("http://127.0.0.1:{admin_port}/admin/{path}");
+            let answer = http.post(url).send().await.expect("admin response");
+            (answer.status().as_u16(), answer.text().await.expect("text"))
+        };
+        let get = async |path: &str| {
+            let url = format!("http://127.0.0.1:{admin_port}/admin/{path}");
+            let answer = http.get(url).send().await.expect("admin response");
+            (answer.status().as_u16(), answer.text().await.expect("text"))
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+        let mut cfg = linear_cfg(false, 20.0);
+        cfg.engine.max_running = 1;
+        cfg.output_tokens = 20;
+        cfg.zmq_add_delay_ms = 200;
+        let cfg = Arc::new(cfg);
+
+        let (_stop1, mut tasks1) = spawn_ranks(Arc::clone(&cfg), &ep("hs1.sock"), &[4_693]);
+        let rank1 = tasks1.pop().expect("rank1");
+        let mut t1 = connect_handshake(
+            &ep("hs1.sock"),
+            1,
+            &ep("in1.sock"),
+            &ep("out1.sock"),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("handshake rank1");
+        let engine_id1 = t1.engines[0].engine_id.clone();
+        let layout1 = VllmProtocol::read_layout(&t1.engines[0].ready_response);
+        let old = find_rank_engine("zmq:4693").await;
+
+        send_raw_add(
+            &mut t1.input_send,
+            &engine_id1,
+            &layout1,
+            "paused-req",
+            &[1, 2, 3, 4],
+            20,
+        )
+        .await;
+        loop {
+            let frames = within(t1.output_socket.recv(), "first token")
+                .await
+                .expect("recv")
+                .into_vec();
+            let batch = VllmProtocol::decode_batch(&frames, &layout1).expect("decode");
+            if batch.outputs.iter().any(|o| o.request_id == "paused-req") {
+                break;
+            }
+        }
+        old.pause();
+        assert!(old.fault_status().paused);
+        assert_eq!(old.load().num_running_reqs, 1);
+        assert!(old.load().num_used_tokens > 0);
+        send_raw_add(
+            &mut t1.input_send,
+            &engine_id1,
+            &layout1,
+            "paused-wait",
+            &[5, 6, 7, 8],
+            2,
+        )
+        .await;
+        within(
+            async {
+                while old.in_flight() < 2 {
+                    tokio::task::yield_now().await;
+                }
+            },
+            "second request queues on paused engine",
+        )
+        .await;
+
+        send_raw_add(
+            &mut t1.input_send,
+            &engine_id1,
+            &layout1,
+            "paused-delayed",
+            &[9, 10, 11, 12],
+            2,
+        )
+        .await;
+        send_message(
+            &mut t1.input_send,
+            &engine_id1,
+            bytes::Bytes::from_static(b"\xff"),
+            bytes::Bytes::new(),
+            Vec::new(),
+        )
+        .await
+        .expect("send malformed frame");
+        within(rank1, "paused rank1 input-closed exit")
+            .await
+            .expect("join rank1");
+        assert!(!old.is_live());
+
+        let (stop2, mut tasks2) = spawn_ranks(Arc::clone(&cfg), &ep("hs2.sock"), &[4_693]);
+        let rank2 = tasks2.pop().expect("rank2");
+        let _t2 = connect_handshake(
+            &ep("hs2.sock"),
+            1,
+            &ep("in2.sock"),
+            &ep("out2.sock"),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("handshake rank2");
+        let live = wait_live_rank_engine("zmq:4693").await;
+        assert!(live.is_live());
+
+        // Replacement hides `old` from both single-rank and `all` selectors.
+        assert_eq!(post("fault/zmq:4693/pause").await.0, 200);
+        let (status, all_body) = get("fault/all").await;
+        assert_eq!(status, 200, "{all_body}");
+        let all_json: serde_json::Value = serde_json::from_str(&all_body).expect("json");
+        let rows: Vec<_> = all_json["workers"]
+            .as_array()
+            .expect("workers")
+            .iter()
+            .filter(|w| w["worker"] == "zmq:4693")
+            .collect();
+        assert_eq!(rows.len(), 1, "{all_body}");
+        assert_eq!(rows[0]["paused"], true);
+        assert!(live.fault_status().paused);
+        assert_eq!(post("fault/zmq:4693/resume").await.0, 200);
+
+        let mut finished = BTreeMap::new();
+        while finished.len() < 3 {
+            let frames = within(t1.output_socket.recv(), "detached forwarder terminal")
+                .await
+                .expect("recv")
+                .into_vec();
+            let batch = VllmProtocol::decode_batch(&frames, &layout1).expect("decode");
+            for out in batch.outputs {
+                if let Some(reason) = out.finish_reason {
+                    finished.insert(out.request_id.to_string(), reason);
+                }
+            }
+        }
+        assert_eq!(
+            finished,
+            BTreeMap::from([
+                ("paused-delayed".to_string(), EngineCoreFinishReason::Length),
+                ("paused-req".to_string(), EngineCoreFinishReason::Length),
+                ("paused-wait".to_string(), EngineCoreFinishReason::Length),
+            ])
+        );
+
+        wait_engine_idle(&old).await;
+        assert!(!old.fault_status().paused);
+        let load = old.load();
+        assert_eq!(
+            (
+                old.in_flight(),
+                load.num_running_reqs,
+                load.num_waiting_reqs,
+                load.num_used_tokens,
+            ),
+            (0, 0, 0, 0),
+            "retired paused engine must complete requests and release KV blocks on InputClosed"
+        );
+
+        let _ = stop2.send(true);
+        within(rank2, "rank2 clean stop").await.expect("join rank2");
+        let _ = admin_stop.send(());
+        within(admin_server, "admin stop")
+            .await
+            .expect("join admin");
+    }
+
+    #[tokio::test]
+    async fn pausing_a_retired_zmq_rank_before_replacement_does_not_strand_detached_forwarders() {
+        use zeromq::SocketRecv;
+
+        let (admin_port, admin_stop, admin_server) = start_admin_for_test().await;
+        tls::install_crypto_provider();
+        #[expect(clippy::disallowed_methods, reason = "crypto provider installed above")]
+        let http = reqwest::Client::builder().no_proxy().build().expect("http");
+        let post = async |path: &str| {
+            let url = format!("http://127.0.0.1:{admin_port}/admin/{path}");
+            let answer = http.post(url).send().await.expect("admin response");
+            (answer.status().as_u16(), answer.text().await.expect("text"))
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+        let mut cfg = linear_cfg(false, 20.0);
+        cfg.engine.max_running = 1;
+        cfg.output_tokens = 20;
+        cfg.zmq_add_delay_ms = 1;
+        let cfg = Arc::new(cfg);
+
+        let (_stop1, mut tasks1) = spawn_ranks(Arc::clone(&cfg), &ep("hs1.sock"), &[4_695]);
+        let rank1 = tasks1.pop().expect("rank1");
+        let mut t1 = connect_handshake(
+            &ep("hs1.sock"),
+            1,
+            &ep("in1.sock"),
+            &ep("out1.sock"),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("handshake rank1");
+        let engine_id1 = t1.engines[0].engine_id.clone();
+        let layout1 = VllmProtocol::read_layout(&t1.engines[0].ready_response);
+        let old = find_rank_engine("zmq:4695").await;
+
+        send_raw_add(
+            &mut t1.input_send,
+            &engine_id1,
+            &layout1,
+            "running-req",
+            &[1, 2, 3, 4],
+            20,
+        )
+        .await;
+        loop {
+            let frames = within(t1.output_socket.recv(), "first token")
+                .await
+                .expect("recv")
+                .into_vec();
+            let batch = VllmProtocol::decode_batch(&frames, &layout1).expect("decode");
+            if batch.outputs.iter().any(|o| o.request_id == "running-req") {
+                break;
+            }
+        }
+        assert_eq!(post("fault/zmq:4695/pause").await.0, 200);
+        assert!(old.fault_status().paused);
+
+        let gate = HandOverGate::hold(4_695);
+        send_raw_add(
+            &mut t1.input_send,
+            &engine_id1,
+            &layout1,
+            "delayed-req",
+            &[9, 10, 11, 12],
+            2,
+        )
+        .await;
+        send_message(
+            &mut t1.input_send,
+            &engine_id1,
+            bytes::Bytes::from_static(b"\xff"),
+            bytes::Bytes::new(),
+            Vec::new(),
+        )
+        .await
+        .expect("send malformed frame");
+        within(rank1, "paused rank1 input-closed exit")
+            .await
+            .expect("join rank1");
+        assert!(!old.is_live());
+
+        // Intervening pause AFTER Retire::drop and BEFORE replacement registers must not re-pause.
+        let (status, pause_body) = post("fault/zmq:4695/pause").await;
+        assert_eq!(status, 200, "{pause_body}");
+        old.pause();
+
+        let (stop2, mut tasks2) = spawn_ranks(Arc::clone(&cfg), &ep("hs2.sock"), &[4_695]);
+        let rank2 = tasks2.pop().expect("rank2");
+        let _t2 = connect_handshake(
+            &ep("hs2.sock"),
+            1,
+            &ep("in2.sock"),
+            &ep("out2.sock"),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("handshake rank2");
+        let live = wait_live_rank_engine("zmq:4695").await;
+        assert!(live.is_live());
+
+        // Hold `delayed-req` unsubmitted through retirement, intervening pause, replacement
+        // registration, and `running-req` draining to idle, then release it.
+        let mut finished = BTreeMap::new();
+        while !finished.contains_key("running-req") {
+            let frames = tokio::time::timeout(Duration::from_secs(3), t1.output_socket.recv())
+                .await
+                .expect("detached running forwarder must finish despite intervening pause")
+                .expect("recv")
+                .into_vec();
+            let batch = VllmProtocol::decode_batch(&frames, &layout1).expect("decode");
+            for out in batch.outputs {
+                if let Some(reason) = out.finish_reason {
+                    finished.insert(out.request_id.to_string(), reason);
+                }
+            }
+        }
+        assert!(
+            !finished.contains_key("delayed-req"),
+            "HandOverGate must hold delayed-req unsubmitted until released"
+        );
+        wait_engine_idle(&old).await;
+        gate.release();
+        drop(gate);
+
+        while finished.len() < 2 {
+            let frames = tokio::time::timeout(Duration::from_secs(3), t1.output_socket.recv())
+                .await
+                .expect("detached delayed forwarder must finish after gate release")
+                .expect("recv")
+                .into_vec();
+            let batch = VllmProtocol::decode_batch(&frames, &layout1).expect("decode");
+            for out in batch.outputs {
+                if let Some(reason) = out.finish_reason {
+                    finished.insert(out.request_id.to_string(), reason);
+                }
+            }
+        }
+        assert_eq!(
+            finished,
+            BTreeMap::from([
+                ("delayed-req".to_string(), EngineCoreFinishReason::Length),
+                ("running-req".to_string(), EngineCoreFinishReason::Length),
+            ])
+        );
+        assert!(!old.fault_status().paused);
+        wait_engine_idle(&old).await;
+        let load = old.load();
+        assert_eq!(
+            (
+                old.in_flight(),
+                load.num_running_reqs,
+                load.num_waiting_reqs,
+                load.num_used_tokens,
+            ),
+            (0, 0, 0, 0)
+        );
+
+        let _ = stop2.send(true);
+        within(rank2, "rank2 clean stop").await.expect("join rank2");
+        let _ = admin_stop.send(());
+        within(admin_server, "admin stop")
+            .await
+            .expect("join admin");
+    }
+
+    async fn spawn_kv_rank_for_admin(
+        dir: &tempfile::TempDir,
+        tag: &str,
+        index: u32,
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        Engine,
+        Box<dyn std::any::Any + Send>,
+    ) {
+        let ep = |n: &str| format!("ipc://{}", dir.path().join(format!("{tag}-{n}")).display());
+        let name = format!("zmq:{index}");
+        let before = fleet_engines()
+            .into_iter()
+            .filter(|e| e.name() == name)
+            .count();
+        let cfg = Arc::new(Config {
+            realistic: true,
+            ..Config::default()
+        });
+        let publisher = kv_zmq::bind_ephemeral(true).await.expect("bind publisher");
+        #[expect(clippy::disallowed_methods, reason = "joined or aborted by caller")]
+        let rank = tokio::spawn(serve_until_with_kv(
+            cfg,
+            ep("hs.sock"),
+            index,
+            Some((kv_zmq::KvZmqConfig::default(), publisher)),
+            pending(),
+        ));
+        let transport = connect_handshake(
+            &ep("hs.sock"),
+            1,
+            &ep("in.sock"),
+            &ep("out.sock"),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("handshake");
+        let engine = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let mut found: Vec<_> = fleet_engines()
+                    .into_iter()
+                    .filter(|e| e.name() == name)
+                    .collect();
+                if found.len() > before {
+                    return found.pop().expect("registered engine");
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("rank engine joins fleet");
+        (rank, engine, Box::new(transport))
+    }
+
+    #[tokio::test]
+    async fn a_restart_of_a_zmq_rank_that_died_or_aborted_is_service_unavailable() {
+        let (port, stop, server) = start_admin_for_test().await;
+        tls::install_crypto_provider();
+        #[expect(clippy::disallowed_methods, reason = "crypto provider installed above")]
+        let http = reqwest::Client::builder().no_proxy().build().expect("http");
+        let post = async |path: &str| {
+            let url = format!("http://127.0.0.1:{port}/admin/{path}");
+            let answer = http.post(url).send().await.expect("an answer");
+            (answer.status().as_u16(), answer.text().await.expect("text"))
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let (rank, engine, _transport) = spawn_kv_rank_for_admin(&dir, "died", 4_618).await;
+        assert_eq!(post("fault/zmq:4618/restart-publisher").await.0, 200);
+        assert_eq!(engine.fault_status().generation, 1);
+        engine.pause();
+        assert_eq!(post("zmq/zmq:4618/engine-dead").await.0, 200);
+        within(rank, "rank exits").await.expect("join rank");
+        assert!(
+            engine.fault_status().paused,
+            "engine-dead preserves pause state"
+        );
+        let (status, why) = post("fault/zmq:4618/restart-publisher").await;
+        assert_eq!(status, 503, "{why}");
+        assert!(why.starts_with("zmq:4618: "), "{why}");
+        assert_eq!(engine.fault_status().generation, 1, "nothing restarted");
+
+        let (rank, engine, _transport) = spawn_kv_rank_for_admin(&dir, "abort", 4_690).await;
+        assert_eq!(post("fault/zmq:4690/restart-publisher").await.0, 200);
+        assert_eq!(engine.fault_status().generation, 1);
+        rank.abort();
+        assert!(within(rank, "aborted rank")
+            .await
+            .expect_err("cancelled")
+            .is_cancelled());
+        assert!(!engine.is_live());
+        let (status, why) = post("fault/zmq:4690/restart-publisher").await;
+        assert_eq!(status, 503, "{why}");
+        assert!(why.starts_with("zmq:4690: "), "{why}");
+        assert_eq!(engine.fault_status().generation, 1, "nothing restarted");
+
+        let get = async |path: &str| {
+            let url = format!("http://127.0.0.1:{port}/admin/{path}");
+            let answer = http.get(url).send().await.expect("an answer");
+            (answer.status().as_u16(), answer.text().await.expect("text"))
+        };
+        let (rank1, old, _t1) = spawn_kv_rank_for_admin(&dir, "r1", 4_691).await;
+        assert_eq!(post("fault/zmq:4691/restart-publisher").await.0, 200);
+        assert_eq!(post("zmq/zmq:4691/engine-dead").await.0, 200);
+        within(rank1, "rank1 exits").await.expect("join rank1");
+        assert_eq!(post("fault/zmq:4691/restart-publisher").await.0, 503);
+        let (rank2, live, _t2) = spawn_kv_rank_for_admin(&dir, "r2", 4_691).await;
+        let (status, body) = post("fault/zmq:4691/restart-publisher").await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(live.fault_status().generation, 1);
+        assert_eq!(old.fault_status().generation, 1);
+        let (status, body) = get("fault/all").await;
+        assert_eq!(status, 200, "{body}");
+        let all_status: serde_json::Value = serde_json::from_str(&body).expect("json");
+        let zmq_rows: Vec<_> = all_status["workers"]
+            .as_array()
+            .expect("workers")
+            .iter()
+            .filter(|w| w["worker"] == "zmq:4691")
+            .collect();
+        assert_eq!(zmq_rows.len(), 1, "{body}");
+        assert_eq!(zmq_rows[0]["generation"], 1);
+        rank2.abort();
+        let _ = rank2.await;
+
+        let _ = stop.send(());
+        within(server, "admin stops").await.expect("join admin");
+    }
+
+    #[tokio::test]
+    async fn aborting_a_paused_zmq_rank_reaps_cancelled_requests_and_kv_blocks() {
+        use zeromq::SocketRecv;
+
+        let (admin_port, admin_stop, admin_server) = start_admin_for_test().await;
+        tls::install_crypto_provider();
+        #[expect(clippy::disallowed_methods, reason = "crypto provider installed above")]
+        let http = reqwest::Client::builder().no_proxy().build().expect("http");
+        let post = async |path: &str| {
+            let url = format!("http://127.0.0.1:{admin_port}/admin/{path}");
+            let answer = http.post(url).send().await.expect("admin response");
+            (answer.status().as_u16(), answer.text().await.expect("text"))
+        };
+        let get = async |path: &str| {
+            let url = format!("http://127.0.0.1:{admin_port}/admin/{path}");
+            let answer = http.get(url).send().await.expect("admin response");
+            (answer.status().as_u16(), answer.text().await.expect("text"))
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+        let mut cfg = linear_cfg(false, 20.0);
+        cfg.engine.max_running = 1;
+        cfg.output_tokens = 200;
+        let cfg = Arc::new(cfg);
+
+        let (_stop1, mut tasks1) = spawn_ranks(Arc::clone(&cfg), &ep("hs1.sock"), &[4_694]);
+        let rank1 = tasks1.pop().expect("rank1");
+        let mut t1 = connect_handshake(
+            &ep("hs1.sock"),
+            1,
+            &ep("in1.sock"),
+            &ep("out1.sock"),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("handshake rank1");
+        let engine_id1 = t1.engines[0].engine_id.clone();
+        let layout1 = VllmProtocol::read_layout(&t1.engines[0].ready_response);
+        let old = find_rank_engine("zmq:4694").await;
+
+        send_raw_add(
+            &mut t1.input_send,
+            &engine_id1,
+            &layout1,
+            "abort-run",
+            &[1, 2, 3, 4],
+            200,
+        )
+        .await;
+        loop {
+            let frames = within(t1.output_socket.recv(), "first token")
+                .await
+                .expect("recv")
+                .into_vec();
+            let batch = VllmProtocol::decode_batch(&frames, &layout1).expect("decode");
+            if batch.outputs.iter().any(|o| o.request_id == "abort-run") {
+                break;
+            }
+        }
+        old.pause();
+        assert!(old.fault_status().paused);
+        assert_eq!(old.load().num_running_reqs, 1);
+        assert!(old.load().num_used_tokens > 0);
+        send_raw_add(
+            &mut t1.input_send,
+            &engine_id1,
+            &layout1,
+            "abort-wait",
+            &[5, 6, 7, 8],
+            200,
+        )
+        .await;
+        within(
+            async {
+                while old.in_flight() < 2 {
+                    tokio::task::yield_now().await;
+                }
+            },
+            "waiting request queues on paused engine",
+        )
+        .await;
+
+        rank1.abort();
+        let err = within(rank1, "aborted paused rank1")
+            .await
+            .expect_err("rank1 cancelled");
+        assert!(err.is_cancelled());
+        assert!(!old.is_live());
+
+        let (stop2, mut tasks2) = spawn_ranks(Arc::clone(&cfg), &ep("hs2.sock"), &[4_694]);
+        let rank2 = tasks2.pop().expect("rank2");
+        let _t2 = connect_handshake(
+            &ep("hs2.sock"),
+            1,
+            &ep("in2.sock"),
+            &ep("out2.sock"),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("handshake rank2");
+        let live = wait_live_rank_engine("zmq:4694").await;
+        assert!(live.is_live());
+
+        assert_eq!(post("fault/zmq:4694/pause").await.0, 200);
+        let (status, all_body) = get("fault/all").await;
+        assert_eq!(status, 200, "{all_body}");
+        let all_json: serde_json::Value = serde_json::from_str(&all_body).expect("json");
+        let rows: Vec<_> = all_json["workers"]
+            .as_array()
+            .expect("workers")
+            .iter()
+            .filter(|w| w["worker"] == "zmq:4694")
+            .collect();
+        assert_eq!(rows.len(), 1, "{all_body}");
+        assert_eq!(rows[0]["paused"], true);
+        assert!(live.fault_status().paused);
+        assert_eq!(post("fault/zmq:4694/resume").await.0, 200);
+
+        wait_engine_idle(&old).await;
+        assert!(!old.fault_status().paused);
+        let load = old.load();
+        assert_eq!(
+            (
+                old.in_flight(),
+                load.num_running_reqs,
+                load.num_waiting_reqs,
+                load.num_used_tokens,
+            ),
+            (0, 0, 0, 0),
+            "aborted paused engine must reap cancelled requests and release KV blocks"
+        );
+
+        let _ = stop2.send(true);
+        within(rank2, "rank2 clean stop").await.expect("join rank2");
+        let _ = admin_stop.send(());
+        within(admin_server, "admin stop")
+            .await
+            .expect("join admin");
+    }
+
     #[tokio::test]
     async fn a_decode_rank_declares_its_role_and_generates() {
         let dir = tempfile::tempdir().unwrap();
@@ -11239,6 +12036,149 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Default)]
+    struct CapturedRankErrors(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedRankErrors {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl CapturedRankErrors {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap_or_else(|e| e.into_inner()))
+                .trim()
+                .to_string()
+        }
+    }
+
+    fn with_captured_errors<F: Future>(
+        fut: F,
+    ) -> (impl Future<Output = F::Output>, CapturedRankErrors) {
+        use tracing::instrument::WithSubscriber as _;
+
+        // Keep one ERROR-level dispatcher alive for the process so tracing-core does not cache
+        // Interest::never() when an unsubscribed parallel test hits a callsite first.
+        static KEEP_CALLSITES_ENABLED: OnceLock<tracing::Dispatch> = OnceLock::new();
+        KEEP_CALLSITES_ENABLED.get_or_init(|| {
+            tracing::Dispatch::new(
+                tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::ERROR)
+                    .with_writer(std::io::sink)
+                    .finish(),
+            )
+        });
+
+        let captured = CapturedRankErrors::default();
+        let writer = captured.clone();
+        let dispatch = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::ERROR)
+                .with_ansi(false)
+                .without_time()
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+        tracing::callsite::rebuild_interest_cache();
+        (fut.with_subscriber(dispatch), captured)
+    }
+
+    async fn handshake_watching_rank<T: std::fmt::Debug, U, E: std::fmt::Debug>(
+        rank: &mut tokio::task::JoinHandle<T>,
+        errors: &CapturedRankErrors,
+        handshake: impl Future<Output = Result<U, E>>,
+        label: &str,
+    ) -> Result<U, String> {
+        handshake_watching_ranks(
+            std::slice::from_mut(rank),
+            std::slice::from_ref(errors),
+            handshake,
+            label,
+        )
+        .await
+    }
+
+    async fn handshake_watching_ranks<T: std::fmt::Debug, U, E: std::fmt::Debug>(
+        ranks: &mut [tokio::task::JoinHandle<T>],
+        errors: &[CapturedRankErrors],
+        handshake: impl Future<Output = Result<U, E>>,
+        label: &str,
+    ) -> Result<U, String> {
+        tokio::select! {
+            (res, idx, _) = futures::future::select_all(ranks.iter_mut()) => {
+                let logged = errors.get(idx).map(CapturedRankErrors::text).unwrap_or_default();
+                let detail = if logged.is_empty() {
+                    format!("{res:?}")
+                } else {
+                    format!("{res:?}; rank errors: {logged}")
+                };
+                Err(format!("{label}: rank {idx} exited before handshake ({detail})"))
+            }
+            connected = handshake => connected.map_err(|e| format!("{label}: {e:?}")),
+        }
+    }
+
+    #[tokio::test]
+    async fn handshake_watching_rank_fails_immediately_with_rank_error_when_kv_bind_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (hs, input, output) = (
+            format!("ipc://{}", dir.path().join("hs.sock").display()),
+            format!("ipc://{}", dir.path().join("in.sock").display()),
+            format!("ipc://{}", dir.path().join("out.sock").display()),
+        );
+        let occupied_port = kv_zmq::alloc_non_ephemeral_port(1);
+        let _occupied =
+            std::net::TcpListener::bind(("127.0.0.1", occupied_port)).expect("occupy kv port");
+        let cfg = Config {
+            zmq_count: 1,
+            kv_events_zmq_base_port: Some(occupied_port),
+            kv_events_replay: false,
+            ..test_config()
+        };
+        let (fut, errs) =
+            with_captured_errors(serve_until(Arc::new(cfg), hs.clone(), 0, pending()));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test awaits the rank task exiting on bind failure"
+        )]
+        let mut rank = tokio::spawn(fut);
+        let err = tokio::time::timeout(
+            Duration::from_secs(3),
+            handshake_watching_rank(
+                &mut rank,
+                &errs,
+                connect_handshake(&hs, 1, &input, &output, Duration::from_secs(10)),
+                "bind collision",
+            ),
+        )
+        .await
+        .expect("rank exit must fail immediately without waiting for the 10 s HELLO timeout")
+        .err()
+        .expect("colliding KV port must fail handshake");
+        assert!(err.contains("exited before handshake"), "{err}");
+        assert!(
+            err.contains("kv-events publisher failed to bind"),
+            "missing rank bind error in message: {err}"
+        );
+        assert!(
+            err.contains(&format!("tcp://127.0.0.1:{occupied_port}")),
+            "missing bound address in message: {err}"
+        );
+        assert!(
+            err.contains("Address already in use"),
+            "missing OS cause in message: {err}"
+        );
+    }
+
     #[tokio::test]
     async fn serve_until_refuses_colliding_kv_port_and_multi_group_sglang_before_ready() {
         use engine_servicer::kv_wire::WireBatch;
@@ -11364,11 +12304,7 @@ mod tests {
             format!("ipc://{}", dir.path().join("out2.sock").display()),
         );
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "test stops and joins the worker task"
-        )]
-        let rank = tokio::spawn(serve_until(
+        let (rank_fut, rank_errs) = with_captured_errors(serve_until(
             Arc::new(rank1_cfg),
             hs2.clone(),
             1,
@@ -11376,9 +12312,19 @@ mod tests {
                 let _ = stop_rx.await;
             },
         ));
-        let transport = connect_handshake(&hs2, 1, &input, &output, Duration::from_secs(10))
-            .await
-            .expect("valid KV config completes handshake");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test stops and joins the worker task"
+        )]
+        let mut rank = tokio::spawn(rank_fut);
+        let transport = handshake_watching_rank(
+            &mut rank,
+            &rank_errs,
+            connect_handshake(&hs2, 1, &input, &output, Duration::from_secs(10)),
+            "valid KV config completes handshake",
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
         let client = EngineCoreClient::new(transport);
         assert_eq!(client.engines()[0].ready_response.data_parallel_rank, 1);
 
@@ -11498,11 +12444,7 @@ mod tests {
                         format!("ipc://{}", base.join(format!("out-{id}.sock")).display()),
                     );
                     let (stop_tx, stop_rx) = oneshot::channel::<()>();
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "test stops and joins the rank task"
-                    )]
-                    let rank = tokio::spawn(serve_until_with_kv(
+                    let (rank_fut, rank_errs) = with_captured_errors(serve_until_with_kv(
                         Arc::new(cfg),
                         hs.clone(),
                         engine_index,
@@ -11511,10 +12453,19 @@ mod tests {
                             let _ = stop_rx.await;
                         },
                     ));
-                    let transport =
-                        connect_handshake(&hs, 1, &input, &output, Duration::from_secs(10))
-                            .await
-                            .expect("handshake succeeds");
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "test stops and joins the rank task"
+                    )]
+                    let mut rank = tokio::spawn(rank_fut);
+                    let transport = handshake_watching_rank(
+                        &mut rank,
+                        &rank_errs,
+                        connect_handshake(&hs, 1, &input, &output, Duration::from_secs(10)),
+                        "handshake succeeds",
+                    )
+                    .await
+                    .unwrap_or_else(|e| panic!("{e}"));
                     let advertised = transport.engines[0].ready_response.kv_events_config.clone();
                     let _ = stop_tx.send(());
                     tokio::time::timeout(Duration::from_secs(5), rank)
@@ -11593,6 +12544,7 @@ mod tests {
         );
         let mut mix_stops = Vec::new();
         let mut mix_ranks = Vec::new();
+        let mut mix_errs = Vec::new();
         for (rank_idx, cfg) in [
             (0u32, mixed_wildcard_v4.clone()),
             (1u32, mixed_explicit.clone()),
@@ -11600,19 +12552,26 @@ mod tests {
             let (stop_tx, stop_rx) = oneshot::channel::<()>();
             mix_stops.push(stop_tx);
             let hs_rank = lo_hs.clone();
+            let (rank_fut, rank_errs) =
+                with_captured_errors(serve_until(Arc::new(cfg), hs_rank, rank_idx, async move {
+                    let _ = stop_rx.await;
+                }));
+            mix_errs.push(rank_errs);
             #[expect(
                 clippy::disallowed_methods,
                 reason = "test stops and joins both sibling rank tasks"
             )]
-            let task = tokio::spawn(serve_until(Arc::new(cfg), hs_rank, rank_idx, async move {
-                let _ = stop_rx.await;
-            }));
+            let task = tokio::spawn(rank_fut);
             mix_ranks.push(task);
         }
-        let mix_transport =
-            connect_handshake(&lo_hs, 2, &mix_in, &mix_out, Duration::from_secs(10))
-                .await
-                .expect("mixed wildcard + concrete loopback sibling handshake succeeds");
+        let mix_transport = handshake_watching_ranks(
+            &mut mix_ranks,
+            &mix_errs,
+            connect_handshake(&lo_hs, 2, &mix_in, &mix_out, Duration::from_secs(10)),
+            "mixed wildcard + concrete loopback sibling handshake succeeds",
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
         let mix_advertised: BTreeMap<u32, (String, Option<String>)> = mix_transport
             .engines
             .iter()
@@ -11657,16 +12616,18 @@ mod tests {
         }
         drop(mix_transport);
 
-        let non_lo_hs = format!("tcp://0.0.0.0:{}", kv_zmq::alloc_non_ephemeral_port(1));
+        let non_lo_hs_wildcard = format!("tcp://0.0.0.0:{}", kv_zmq::alloc_non_ephemeral_port(1));
         assert!(
-            handshake_kv_on(Some(non_lo_hs.clone()), mixed_wildcard_v4, 0, None)
+            handshake_kv_on(Some(non_lo_hs_wildcard), mixed_wildcard_v4, 0, None)
                 .await
                 .is_none(),
             "wildcard TCP handshake omits wildcard 0.0.0.0 kv_events_config"
         );
-        let hs_non_lo_concrete = handshake_kv_on(Some(non_lo_hs), mixed_explicit.clone(), 0, None)
-            .await
-            .expect("wildcard TCP handshake still advertises concrete endpoint");
+        let non_lo_hs_concrete = format!("tcp://0.0.0.0:{}", kv_zmq::alloc_non_ephemeral_port(1));
+        let hs_non_lo_concrete =
+            handshake_kv_on(Some(non_lo_hs_concrete), mixed_explicit.clone(), 0, None)
+                .await
+                .expect("wildcard TCP handshake still advertises concrete endpoint");
         assert_eq!(
             hs_non_lo_concrete.endpoint,
             format!("tcp://127.0.0.1:{}", pub_base + 2)
@@ -11989,11 +12950,7 @@ mod tests {
                 ..test_config()
             };
             let (stop_tx, stop_rx) = oneshot::channel::<()>();
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "test stops and joins the rank task"
-            )]
-            let rank = tokio::spawn(serve_until_with_kv(
+            let (rank_fut, rank_errs) = with_captured_errors(serve_until_with_kv(
                 Arc::new(cfg),
                 hs.clone(),
                 engine_index,
@@ -12002,9 +12959,19 @@ mod tests {
                     let _ = stop_rx.await;
                 },
             ));
-            let transport = connect_handshake(&hs, 1, &input, &output, Duration::from_secs(10))
-                .await
-                .expect("handshake");
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test stops and joins the rank task"
+            )]
+            let mut rank = tokio::spawn(rank_fut);
+            let transport = handshake_watching_rank(
+                &mut rank,
+                &rank_errs,
+                connect_handshake(&hs, 1, &input, &output, Duration::from_secs(10)),
+                "handshake",
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
             let client = EngineCoreClient::new(transport);
             let mut stream = client
                 .submit(EngineCoreRequest {
@@ -12087,11 +13054,7 @@ mod tests {
                 ),
             );
             let (stop_tx, stop_rx) = oneshot::channel::<()>();
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "test stops and joins the rank task"
-            )]
-            let rank = tokio::spawn(async move {
+            let (rank_fut, rank_errs) = with_captured_errors(async move {
                 serve_until(Arc::new(cfg), hs, 0, async move {
                     if graceful_drain {
                         let _ = stop_rx.await;
@@ -12105,18 +13068,28 @@ mod tests {
                     std::net::TcpListener::bind(("127.0.0.1", replay_port)).is_ok(),
                 )
             });
-            let mut transport = connect_handshake(
-                &format!(
-                    "ipc://{}",
-                    dir.path().join(format!("hs-{idx}.sock")).display()
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test stops and joins the rank task"
+            )]
+            let mut rank = tokio::spawn(rank_fut);
+            let mut transport = handshake_watching_rank(
+                &mut rank,
+                &rank_errs,
+                connect_handshake(
+                    &format!(
+                        "ipc://{}",
+                        dir.path().join(format!("hs-{idx}.sock")).display()
+                    ),
+                    1,
+                    &input,
+                    &output,
+                    Duration::from_secs(10),
                 ),
-                1,
-                &input,
-                &output,
-                Duration::from_secs(10),
+                "handshake",
             )
             .await
-            .expect("handshake");
+            .unwrap_or_else(|e| panic!("{e}"));
 
             let mut dealer = DealerSocket::new();
             dealer
@@ -15375,5 +16348,440 @@ mod tests {
         while let Some(res) = within(workers2.join_next(), "drain second cohort").await {
             res.expect("clean stop of second cohort");
         }
+    }
+
+    #[test]
+    fn request_namespace_omits_overflowing_lora_id_and_preserves_name() {
+        use engine_zmq_client::protocol::vllm::{
+            lora::LoraRequest,
+            multimodal::{MmFeatureSpec, PlaceholderRange},
+        };
+
+        assert_eq!(request_namespace(&EngineCoreRequest::default()), Ok(None));
+
+        let with_lora = |name: &str, id: u64| EngineCoreRequest {
+            lora_request: Some(LoraRequest::new(
+                name.to_string(),
+                id,
+                "/adapters/a".to_string(),
+                false,
+                false,
+            )),
+            ..Default::default()
+        };
+        let cases = [
+            ("fit", 7_u64, Some(7_i64)),
+            ("max", i64::MAX as u64, Some(i64::MAX)),
+            ("over", (i64::MAX as u64) + 1, None),
+            ("u64max", u64::MAX, None),
+        ];
+        for (name, wire_id, want_id) in cases {
+            let ns = request_namespace(&with_lora(name, wire_id))
+                .expect("valid lora request")
+                .expect("namespace");
+            assert_eq!(
+                ns.lora,
+                Some(AdapterNamespace {
+                    id: want_id,
+                    name: name.to_string(),
+                })
+            );
+            assert!(ns.media.is_empty());
+        }
+
+        let media_req = EngineCoreRequest {
+            mm_features: Some(
+                vec![MmFeatureSpec {
+                    data: None,
+                    modality: "image".to_string(),
+                    identifier: "img".to_string(),
+                    mm_position: PlaceholderRange {
+                        offset: 2,
+                        length: 3,
+                        is_embed: None,
+                    },
+                    mm_hash: None,
+                }]
+                .into(),
+            ),
+            ..Default::default()
+        };
+        let ns = request_namespace(&media_req)
+            .expect("valid typed media")
+            .expect("media namespace");
+        assert_eq!(ns.lora, None);
+        assert_eq!(
+            ns.media,
+            vec![BlockMedia {
+                identifier: "img".to_string(),
+                offset: 2,
+                length: 3,
+            }]
+        );
+    }
+
+    #[test]
+    fn request_namespace_reads_raw_media_and_rejects_malformed_raw() {
+        let map = |entries: Vec<(&str, OpaqueValue)>| {
+            OpaqueValue::Map(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| (OpaqueValue::from(k), v))
+                    .collect(),
+            )
+        };
+        let raw_item = |id: &str, offset: u64, length: u64| {
+            map(vec![
+                ("data", map(vec![("extra", OpaqueValue::Boolean(true))])),
+                ("modality", OpaqueValue::from("image")),
+                ("identifier", OpaqueValue::from(id)),
+                (
+                    "mm_position",
+                    map(vec![
+                        ("offset", OpaqueValue::from(offset)),
+                        ("length", OpaqueValue::from(length)),
+                    ]),
+                ),
+            ])
+        };
+
+        let raw_payload =
+            OpaqueValue::Array(vec![raw_item("raw-img", 2, 4), raw_item("raw-aud", 7, 3)]);
+        let wire = rmp_serde::to_vec_named(&raw_payload).expect("encode raw mm_features");
+        let decoded: MmFeaturesPayload =
+            rmp_serde::from_slice(&wire).expect("decode raw mm_features");
+        assert!(
+            matches!(decoded, MmFeaturesPayload::Raw(_)),
+            "untyped extra data must decode as MmFeaturesPayload::Raw"
+        );
+        let raw_req = EngineCoreRequest {
+            request_id: "raw-ok".to_string(),
+            mm_features: Some(decoded),
+            ..Default::default()
+        };
+        assert_eq!(
+            request_namespace(&raw_req),
+            Ok(Some(Arc::new(RequestNamespace {
+                lora: None,
+                media: vec![
+                    BlockMedia {
+                        identifier: "raw-img".to_string(),
+                        offset: 2,
+                        length: 4,
+                    },
+                    BlockMedia {
+                        identifier: "raw-aud".to_string(),
+                        offset: 7,
+                        length: 3,
+                    },
+                ],
+            })))
+        );
+
+        let empty_raw = EngineCoreRequest {
+            request_id: "raw-empty".to_string(),
+            mm_features: Some(MmFeaturesPayload::Raw(OpaqueValue::Array(Vec::new()))),
+            ..Default::default()
+        };
+        assert_eq!(request_namespace(&empty_raw), Ok(None));
+
+        let bad_cases = [
+            (
+                "non-array-map",
+                map(vec![("identifier", OpaqueValue::from("x"))]),
+                "raw mm_features must be an array",
+            ),
+            (
+                "non-array-nil",
+                OpaqueValue::Nil,
+                "raw mm_features must be an array",
+            ),
+            (
+                "non-map-item",
+                OpaqueValue::Array(vec![OpaqueValue::from("not-a-map")]),
+                "raw mm_features[0] must be a map",
+            ),
+            (
+                "missing-identifier",
+                OpaqueValue::Array(vec![map(vec![(
+                    "mm_position",
+                    map(vec![
+                        ("offset", OpaqueValue::from(1u64)),
+                        ("length", OpaqueValue::from(2u64)),
+                    ]),
+                )])]),
+                "raw mm_features[0].identifier must be a string",
+            ),
+            (
+                "non-string-identifier",
+                OpaqueValue::Array(vec![map(vec![
+                    ("identifier", OpaqueValue::from(42u64)),
+                    (
+                        "mm_position",
+                        map(vec![
+                            ("offset", OpaqueValue::from(1u64)),
+                            ("length", OpaqueValue::from(2u64)),
+                        ]),
+                    ),
+                ])]),
+                "raw mm_features[0].identifier must be a string",
+            ),
+            (
+                "missing-mm-position",
+                OpaqueValue::Array(vec![map(vec![("identifier", OpaqueValue::from("no-pos"))])]),
+                "raw mm_features[0].mm_position must be a map",
+            ),
+            (
+                "non-map-mm-position",
+                OpaqueValue::Array(vec![map(vec![
+                    ("identifier", OpaqueValue::from("arr-pos")),
+                    ("mm_position", OpaqueValue::Array(Vec::new())),
+                ])]),
+                "raw mm_features[0].mm_position must be a map",
+            ),
+            (
+                "missing-offset",
+                OpaqueValue::Array(vec![map(vec![
+                    ("identifier", OpaqueValue::from("no-off")),
+                    (
+                        "mm_position",
+                        map(vec![("length", OpaqueValue::from(2u64))]),
+                    ),
+                ])]),
+                "raw mm_features[0].mm_position.offset must be an unsigned integer",
+            ),
+            (
+                "negative-offset",
+                OpaqueValue::Array(vec![map(vec![
+                    ("identifier", OpaqueValue::from("neg-off")),
+                    (
+                        "mm_position",
+                        map(vec![
+                            ("offset", OpaqueValue::from(-1i64)),
+                            ("length", OpaqueValue::from(2u64)),
+                        ]),
+                    ),
+                ])]),
+                "raw mm_features[0].mm_position.offset must be an unsigned integer",
+            ),
+            (
+                "non-int-offset",
+                OpaqueValue::Array(vec![map(vec![
+                    ("identifier", OpaqueValue::from("str-off")),
+                    (
+                        "mm_position",
+                        map(vec![
+                            ("offset", OpaqueValue::from("1")),
+                            ("length", OpaqueValue::from(2u64)),
+                        ]),
+                    ),
+                ])]),
+                "raw mm_features[0].mm_position.offset must be an unsigned integer",
+            ),
+            (
+                "missing-length",
+                OpaqueValue::Array(vec![map(vec![
+                    ("identifier", OpaqueValue::from("no-len")),
+                    (
+                        "mm_position",
+                        map(vec![("offset", OpaqueValue::from(1u64))]),
+                    ),
+                ])]),
+                "raw mm_features[0].mm_position.length must be an unsigned integer",
+            ),
+            (
+                "negative-length",
+                OpaqueValue::Array(vec![map(vec![
+                    ("identifier", OpaqueValue::from("neg-len")),
+                    (
+                        "mm_position",
+                        map(vec![
+                            ("offset", OpaqueValue::from(1u64)),
+                            ("length", OpaqueValue::from(-2i64)),
+                        ]),
+                    ),
+                ])]),
+                "raw mm_features[0].mm_position.length must be an unsigned integer",
+            ),
+            (
+                "mixed-valid-and-malformed",
+                OpaqueValue::Array(vec![
+                    raw_item("kept", 5, 2),
+                    map(vec![
+                        ("identifier", OpaqueValue::from("no-len")),
+                        (
+                            "mm_position",
+                            map(vec![("offset", OpaqueValue::from(1u64))]),
+                        ),
+                    ]),
+                ]),
+                "raw mm_features[1].mm_position.length must be an unsigned integer",
+            ),
+        ];
+        for (tag, payload, want_err) in bad_cases {
+            let req = EngineCoreRequest {
+                request_id: tag.to_string(),
+                mm_features: Some(MmFeaturesPayload::Raw(payload)),
+                ..Default::default()
+            };
+            assert_eq!(request_namespace(&req), Err(want_err.to_string()), "{tag}");
+        }
+    }
+
+    async fn send_malformed_raw_media_add(rank: &mut RawRank, id: &str, prompt: &[u32]) {
+        let map = |entries: Vec<(&str, OpaqueValue)>| {
+            OpaqueValue::Map(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| (OpaqueValue::from(k), v))
+                    .collect(),
+            )
+        };
+        let mixed = OpaqueValue::Array(vec![
+            map(vec![
+                ("data", map(vec![("extra", OpaqueValue::Boolean(true))])),
+                ("modality", OpaqueValue::from("image")),
+                ("identifier", OpaqueValue::from("img-a")),
+                (
+                    "mm_position",
+                    map(vec![
+                        ("offset", OpaqueValue::from(2u64)),
+                        ("length", OpaqueValue::from(4u64)),
+                    ]),
+                ),
+            ]),
+            map(vec![
+                ("data", map(vec![("extra", OpaqueValue::Boolean(true))])),
+                ("modality", OpaqueValue::from("image")),
+                ("identifier", OpaqueValue::from("img-b")),
+                (
+                    "mm_position",
+                    map(vec![("offset", OpaqueValue::from(6u64))]),
+                ),
+            ]),
+        ]);
+        let req = EngineCoreRequest {
+            request_id: id.to_string(),
+            prompt_token_ids: Some(prompt.to_vec()),
+            mm_features: Some(MmFeaturesPayload::Raw(mixed)),
+            sampling_params: Some(EngineCoreSamplingParams {
+                max_tokens: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (payload, aux) = VllmProtocol::encode_add(&req, &rank.layout).expect("encode add");
+        send_message(
+            &mut rank.input,
+            &rank.engine_id,
+            EngineCoreRequestType::Add.to_frame(),
+            payload.into(),
+            aux,
+        )
+        .await
+        .expect("send add");
+    }
+
+    #[tokio::test]
+    async fn malformed_raw_media_add_returns_validation_error_before_engine() {
+        let prompt: Vec<u32> = (1..=16).collect();
+        let (mut rank, engine) = start_rank(linear_cfg(true, 0.0), 4_742, None).await;
+        send_malformed_raw_media_add(&mut rank, "raw-bad", &prompt).await;
+        let batch = rank.recv_batch().await;
+        assert_eq!(batch.outputs.len(), 1);
+        let out = &batch.outputs[0];
+        assert_eq!(out.request_id.as_str(), "raw-bad");
+        assert!(out.new_token_ids.is_empty());
+        assert_eq!(out.finish_reason, Some(EngineCoreFinishReason::Error));
+        assert_eq!(batch.finished_request_ids, vec!["raw-bad"]);
+        assert_eq!(
+            out.error.as_deref(),
+            Some(&want_request_error(
+                "validation_error",
+                "raw mm_features[1].mm_position.length must be an unsigned integer",
+                false,
+            ))
+        );
+        assert!(out.prefill_stats.is_none());
+        assert!(out.events.is_none());
+        assert_eq!(engine.load().num_cached_blocks, 0);
+        assert_eq!(engine.load().num_kv_batches, 0);
+
+        let ok = run_req(&mut rank, "raw-after-bad", &prompt, 1).await;
+        assert!(ok
+            .iter()
+            .all(|b| b.outputs.iter().all(|o| o.error.is_none())));
+        assert_eq!(engine.load().num_cached_blocks, 1);
+        assert_eq!(engine.load().num_kv_batches, 1);
+    }
+
+    #[tokio::test]
+    async fn frontend_abort_cancels_queued_malformed_raw_media_validation_error_under_step_ms() {
+        let prompt: Vec<u32> = (1..=16).collect();
+        let step_cfg = |step_ms: u64| {
+            let mut cfg = linear_cfg(true, 0.0);
+            cfg.zmq_step_ms = step_ms;
+            cfg
+        };
+
+        let (mut rank, engine) = start_rank(step_cfg(60_000), 4_743, None).await;
+        let name = "zmq:4743";
+        send_malformed_raw_media_add(&mut rank, "raw-bad-abort", &prompt).await;
+        rank.probe_utility(1, "probe_raw_bad_queued").await;
+        assert_eq!(
+            rank_output_counts(name).expect("counts").read(),
+            (0, 0),
+            "malformed raw abort: queued rejection must not push before step"
+        );
+        rank.abort(&["raw-bad-abort"]).await;
+        rank.probe_utility(2, "probe_raw_bad_aborted").await;
+        assert_eq!(
+            rank_output_counts(name).expect("counts").read(),
+            (0, 0),
+            "malformed raw abort: aborted rejection must push zero outputs"
+        );
+        assert_eq!(engine.load().num_cached_blocks, 0);
+        assert_eq!(engine.load().num_kv_batches, 0);
+        rank.drain_shutdown().await;
+
+        let (mut retry_rank, retry_engine) = start_rank(step_cfg(1_000), 4_744, None).await;
+        send_malformed_raw_media_add(&mut retry_rank, "raw-retry", &prompt).await;
+        retry_rank.probe_utility(3, "probe_raw_retry_queued").await;
+        retry_rank.abort(&["raw-retry"]).await;
+        retry_rank.probe_utility(4, "probe_raw_retry_aborted").await;
+        let retried = retry_rank.finish_sentinel("raw-retry", &prompt).await;
+        assert_only_id(&retried, "raw-retry", "malformed raw same-id retry");
+        assert!(retried.iter().all(|b| {
+            b.finished_request_ids.is_empty()
+                && b.outputs.iter().all(|o| {
+                    o.error.is_none() && o.finish_reason != Some(EngineCoreFinishReason::Error)
+                })
+        }));
+        assert!(retried
+            .iter()
+            .any(|b| b.outputs.iter().any(|o| !o.new_token_ids.is_empty())));
+        assert_eq!(retry_engine.load().num_cached_blocks, 1);
+        assert_eq!(retry_engine.load().num_kv_batches, 1);
+
+        let (mut kept_rank, kept_engine) = start_rank(step_cfg(50), 4_745, None).await;
+        kept_rank.abort(&["raw-bad-kept"]).await;
+        send_malformed_raw_media_add(&mut kept_rank, "raw-bad-kept", &prompt).await;
+        let batch = kept_rank.recv_batch().await;
+        assert_eq!(batch.outputs.len(), 1);
+        let out = &batch.outputs[0];
+        assert_eq!(out.request_id.as_str(), "raw-bad-kept");
+        assert!(out.new_token_ids.is_empty());
+        assert_eq!(out.finish_reason, Some(EngineCoreFinishReason::Error));
+        assert_eq!(batch.finished_request_ids, vec!["raw-bad-kept"]);
+        assert_eq!(
+            out.error.as_deref(),
+            Some(&want_request_error(
+                "validation_error",
+                "raw mm_features[1].mm_position.length must be an unsigned integer",
+                false,
+            ))
+        );
+        assert_eq!(kept_engine.load().num_cached_blocks, 0);
+        assert_eq!(kept_engine.load().num_kv_batches, 0);
     }
 }

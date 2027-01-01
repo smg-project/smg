@@ -17,6 +17,7 @@ use crate::{
 #[test]
 fn a_load_is_held_against_the_bounds_a_step_names() {
     let read = |running: Option<Bound>, waiting: Option<Bound>| LoadRead {
+        of: None,
         worker: "busy".to_string(),
         running,
         waiting,
