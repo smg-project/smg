@@ -4,6 +4,7 @@ use xxhash_rust::xxh3::Xxh3;
 
 use super::*;
 
+mod oneshot_and_stack_sort;
 mod recorded_hashes;
 
 fn namespaced_content_hash(

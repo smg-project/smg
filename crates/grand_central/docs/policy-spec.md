@@ -2818,7 +2818,7 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
 - A `shadow` stands on a `single` binding, with no `canary` and no `override: allowed`.
   Every binding of its spec matches by the model alone.
 
-- A standalone controller requires `labels` on a `shadow` and refuses one whose profile runs a stage that keeps worker load reports.
+- A standalone controller requires `labels` on a `shadow`.
 
 **What a gateway does with a copy.**
 
