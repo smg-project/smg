@@ -1443,19 +1443,26 @@ def test_detect_compute_capability_logs_exception_and_startup_distinguishes_prob
     assert sm80.cap == 512
     assert "SM 8.0" in sm80.detail
 
-    _install_fake_vllm_platform(monkeypatch, is_cuda=False, capability=None)
+    _install_fake_vllm_platform(monkeypatch, is_cuda=True, capability=None)
     undetected = apply_capture_cap(_namespace(), environ={})
     assert undetected.cap == 512
     assert "GPU capability undetected" in undetected.detail
-    assert len({failed.detail, sm80.detail, undetected.detail}) == 3
+
+    _install_fake_vllm_platform(monkeypatch, is_cuda=False, capability=None)
+    non_cuda = apply_capture_cap(_namespace(), environ={})
+    assert non_cuda.cap == 512
+    assert "non-CUDA platform" in non_cuda.detail
+    assert len({failed.detail, sm80.detail, undetected.detail, non_cuda.detail}) == 4
 
 
 @pytest.mark.parametrize(
     ("flags", "env", "expected_cap"),
     [
         (["--max-num-seqs", "32", "--max-num-batched-tokens", "16384"], {}, None),
+        (["--max-num-seqs", "32"], {}, None),
         (["--max-num-seqs", "64", "--max-num-batched-tokens", "16384"], {}, None),
         (["--max-num-batched-tokens", "16384"], {CAPTURE_CAP_ENV: "1024"}, None),
+        (["--max-num-batched-tokens", "16384"], {CAPTURE_CAP_ENV: "2048"}, None),
         (
             ["--max-num-seqs", "16384", "--max-num-batched-tokens", "16384"],
             {CAPTURE_CAP_ENV: "10000"},
@@ -1579,3 +1586,100 @@ def test_malformed_explicit_size_lists_do_not_crash_startup_logging(
     assert decision.source == "operator"
     assert f"the operator's {expected_label} is kept" == decision.detail
     assert vars(parsed) == before
+
+
+@pytest.mark.parametrize(
+    ("max_num_seqs", "step", "env", "expected_cap", "expected_source"),
+    [
+        (32, 16384, {}, 512, "derived"),
+        (128, 2048, {}, 512, "derived"),
+        (32, 16384, {CAPTURE_CAP_ENV: "1024"}, 1024, "derived"),
+        (None, 16384, {CAPTURE_CAP_ENV: "2048"}, 2048, "derived"),
+        (None, None, {}, None, "window"),
+    ],
+)
+def test_detect_compute_capability_non_cuda_vllm_035_split_config_derives_cap(
+    monkeypatch, max_num_seqs, step, env, expected_cap, expected_source
+):
+    _install_fake_vllm_platform(monkeypatch, is_cuda=False, capability=(9, 4))
+    default_v035 = CompilationConfigV035()
+    parsed = _namespace(
+        max_num_seqs=max_num_seqs,
+        max_num_batched_tokens=step,
+        compilation_config=default_v035,
+    )
+    decision = apply_capture_cap(parsed, environ=env)
+    assert decision.cap == expected_cap
+    assert decision.source == expected_source
+    assert "non-CUDA platform" in decision.detail
+    assert "8192" not in decision.detail
+    assert "GPU capability undetected" not in decision.detail
+    assert parsed.compilation_config.max_prefill_cudagraph_capture_tokens == expected_cap
+    assert parsed.compilation_config.max_decode_cudagraph_capture_requests == expected_cap
+    assert parsed.max_cudagraph_capture_size is None
+    if expected_cap is None:
+        assert parsed.compilation_config is default_v035
+    else:
+        assert parsed.compilation_config is not default_v035
+        assert default_v035.max_prefill_cudagraph_capture_tokens is None
+
+
+def test_detect_compute_capability_torch_hip_and_unknown_cuda_vllm_035_split_config(monkeypatch):
+    vllm_mod = types.ModuleType("vllm")
+    vllm_mod.__path__ = []
+    monkeypatch.setitem(sys.modules, "vllm", vllm_mod)
+    monkeypatch.delitem(sys.modules, "vllm.platforms", raising=False)
+
+    # Known ROCm via loaded torch.version.hip derives 512 and honors knobs below 8192.
+    _install_fake_torch(monkeypatch, hip="6.2.0", available=True, capability=(9, 4))
+    hip_parsed = _namespace(
+        max_num_seqs=32, max_num_batched_tokens=16384, compilation_config=CompilationConfigV035()
+    )
+    hip_dec = apply_capture_cap(hip_parsed, environ={})
+    assert hip_dec.cap == 512
+    assert "non-CUDA platform" in hip_dec.detail
+    assert hip_parsed.compilation_config.max_prefill_cudagraph_capture_tokens == 512
+    assert hip_parsed.compilation_config.max_decode_cudagraph_capture_requests == 512
+
+    hip_1024 = _namespace(
+        max_num_seqs=32, max_num_batched_tokens=16384, compilation_config=CompilationConfigV035()
+    )
+    assert apply_capture_cap(hip_1024, environ={CAPTURE_CAP_ENV: "1024"}).cap == 1024
+
+    # Subsequent unknown-capability paths must reset non-CUDA state and preserve the SM 10.x floor.
+    monkeypatch.delitem(sys.modules, "torch", raising=False)
+    no_torch = _namespace(
+        max_num_seqs=32, max_num_batched_tokens=16384, compilation_config=CompilationConfigV035()
+    )
+    no_torch_dec = apply_capture_cap(no_torch, environ={})
+    assert no_torch_dec.cap is None
+    assert "8192" in no_torch_dec.detail
+    assert "GPU capability undetected" in no_torch_dec.detail
+
+    _install_fake_torch(monkeypatch, hip=None, available=False, capability=(9, 0))
+    unavail = _namespace(
+        max_num_seqs=32, max_num_batched_tokens=16384, compilation_config=CompilationConfigV035()
+    )
+    assert apply_capture_cap(unavail, environ={}).cap is None
+
+    _install_fake_vllm_platform(monkeypatch, is_cuda=True, capability=None)
+    cuda_none = _namespace(
+        max_num_seqs=32, max_num_batched_tokens=16384, compilation_config=CompilationConfigV035()
+    )
+    cuda_none_dec = apply_capture_cap(cuda_none, environ={})
+    assert cuda_none_dec.cap is None
+    assert "8192" in cuda_none_dec.detail
+    assert "GPU capability undetected" in cuda_none_dec.detail
+
+    # Multi-node skips GPU probing even when current_platform.is_cuda() is False.
+    _install_fake_vllm_platform(monkeypatch, is_cuda=False, capability=None)
+    mn = _namespace(
+        max_num_seqs=32,
+        max_num_batched_tokens=16384,
+        nnodes=2,
+        compilation_config=CompilationConfigV035(),
+    )
+    mn_dec = apply_capture_cap(mn, environ={})
+    assert mn_dec.cap is None
+    assert "multi-node default" in mn_dec.detail
+    assert "8192" in mn_dec.detail
