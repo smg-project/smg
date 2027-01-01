@@ -6,7 +6,8 @@ describes and nothing else: no prose around it, no code fence.
 
 - `.codex-review/context.json`: `pr`, `title`, `head_sha`, `other_bot`, and `targets`, one per
   finding to grade, each with `comment_id`, `path`, `line`, `diff_hunk` and `body`.
-- `.codex-review/pr.diff`: the whole pull request.
+- `.codex-review/pr.diff`: the whole pull request, with a deleted file named but
+  not its text (that is `git show <id>`, with the first id of the deletion's `index` line).
 - The checkout is at `head_sha`. Read the files the findings point at and whatever they
   depend on. Read-only sandbox, no network.
 

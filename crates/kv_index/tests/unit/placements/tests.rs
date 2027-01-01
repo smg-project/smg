@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "shared_read_tests.rs"]
+mod shared_read_tests;
+
 const TTL: Duration = Duration::from_secs(180);
 const NONE: Option<[u32; 2]> = None;
 

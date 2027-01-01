@@ -918,7 +918,11 @@ engines on `Wire::Sglang`), or hand a pre-bound publisher to
 `zmq::serve_until_with_kv` (which additionally rejects canned mode,
 `engine_index > u16::MAX`, and mismatched `dp_rank`, derives missing `dp_rank`
 from the automatic rank rules, and synchronously unbinds sockets on failure or
-exit). `grpc::serve_until` and `grpc::serve_with_listener_until` reject
+exit). `kv_zmq::run_frames` binds no sockets, sends live `[topic, seq, payload]`
+messages on an `mpsc` channel, answers `kv_zmq::ReplayRequest`s with DEALER
+framing, and refuses the same engines as `run_on` synchronously at the call
+rather than when awaited. `grpc::serve_until` and
+`grpc::serve_with_listener_until` reject
 realistic KV publishing when the listener port is below `--grpc-base-port` and
 pre-bind all `grpc_dp_size` rank publishers before registering (rolling back
 earlier ranks on partial bind failure), `zmq::serve_until` /
