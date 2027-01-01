@@ -141,6 +141,30 @@ def _server_info(servicer_mod, server_args):
     return _info(_servicer(servicer_mod, server_args))
 
 
+@pytest.mark.parametrize(
+    ("supported", "current_proto"), [(False, True), (True, False), (True, True)]
+)
+def test_budget_advertisement_requires_engine_and_proto(
+    servicer_mod, monkeypatch, supported, current_proto
+):
+    class Args(msgspec.Struct):
+        model_path: str = "org/model"
+        supports_thinking_token_budget: bool = True
+
+    monkeypatch.setattr(servicer_mod, "sglang_supports_thinking_budget", lambda *_: supported)
+    if not current_proto:
+        monkeypatch.setattr(
+            sglang_scheduler_pb2,
+            "SamplingParams",
+            SimpleNamespace(DESCRIPTOR=SimpleNamespace(fields_by_name={})),
+        )
+    info = _server_info(servicer_mod, Args())
+    if supported and current_proto:
+        assert info.server_args["supports_thinking_token_budget"] is True
+    else:
+        assert "supports_thinking_token_budget" not in info.server_args
+
+
 def _snapshots(*windows):
     return [
         SimpleNamespace(dp_rank=rank, max_running_requests=window)
