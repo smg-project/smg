@@ -139,6 +139,7 @@ pub(crate) struct AutoAdmissionBound {
 
 impl AutoAdmissionBound {
     pub(crate) fn new(bucket: Arc<TokenBucket>, fallback: usize) -> Arc<Self> {
+        let spec_holds = bucket.is_bypassed();
         Arc::new(Self {
             bucket,
             fallback,
@@ -146,9 +147,9 @@ impl AutoAdmissionBound {
                 window_sum: None,
                 model_sums: Vec::new(),
                 gateways: NonZeroU32::MIN,
-                spec_holds: false,
+                spec_holds,
                 labeled_pools: false,
-                applied: fallback,
+                applied: if spec_holds { 0 } else { fallback },
                 outer_by_model: FxHashMap::default(),
                 retired: FxHashMap::default(),
             }),
@@ -243,7 +244,8 @@ impl AutoAdmissionBound {
             mutate(s);
             let off = s.spec_holds || s.labeled_pools;
             let next = match s.window_sum {
-                Some(sum) if !off && sum > 0 => scale_bound(sum, s.gateways),
+                _ if s.spec_holds => 0,
+                Some(sum) if !s.labeled_pools && sum > 0 => scale_bound(sum, s.gateways),
                 _ => self.fallback,
             };
             let single_sole = (!off && s.window_sum.is_some())
@@ -316,9 +318,11 @@ impl AutoAdmissionBound {
                 g.carry_inflight_to(&self.bucket);
             }
 
+            let cap = if next == 0 { self.fallback } else { next };
+            let rank = |n: usize| if n == 0 { usize::MAX } else { n };
             let old_outer = (next != s.applied).then(|| std::mem::replace(&mut s.applied, next));
-            if old_outer.is_some_and(|old| next < old) {
-                self.bucket.set_capacity(next);
+            if old_outer.is_some_and(|old| rank(next) < rank(old)) {
+                let _ = self.bucket.set_bound(cap, Some(next == 0));
                 Metrics::set_admission_inflight_limit(next);
             }
             if let Some(publish) = next_map {
@@ -335,8 +339,8 @@ impl AutoAdmissionBound {
             for (old_g, count) in detach_outer {
                 old_g.adjust_carried(-count);
             }
-            if old_outer.is_some_and(|old| next > old) {
-                self.bucket.set_capacity(next);
+            if old_outer.is_some_and(|old| rank(next) > rank(old)) {
+                let _ = self.bucket.set_bound(cap, Some(next == 0));
                 Metrics::set_admission_inflight_limit(next);
             }
             (
@@ -748,7 +752,8 @@ impl AdmissionQueue {
 }
 
 /// Takes a token from the rate-limit bucket for each request, queueing or shedding the request when
-/// the bucket is empty; with no bucket configured, requests pass through.
+/// the bucket is empty; with no bucket configured, or bypassed beside a scheduler with no rate
+/// limit, requests pass through.
 #[derive(Clone)]
 pub struct ConcurrencyLimitLayer {
     app_state: Arc<AppState>,
@@ -796,6 +801,11 @@ where
                 inner: self.inner.call(request),
             };
         };
+        if token_bucket.is_fully_bypassed() {
+            return ConcurrencyLimitFuture::Through {
+                inner: self.inner.call(request),
+            };
+        }
         let auto_bound = self.app_state.context.auto_bound.clone();
         let defer = auto_bound
             .as_deref()

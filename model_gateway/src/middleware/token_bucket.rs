@@ -1,6 +1,10 @@
 #[cfg(not(test))]
 use std::time::Instant;
-use std::{collections::VecDeque, sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    sync::{atomic, Arc},
+    time::Duration,
+};
 
 use parking_lot::Mutex;
 use rustc_hash::FxHashSet;
@@ -23,6 +27,7 @@ pub(super) enum Fail {
 pub struct TokenBucket {
     inner: Arc<Mutex<TokenBucketInner>>,
     refill_rate: f64, // tokens per second
+    bypassed: Arc<atomic::AtomicBool>,
 }
 
 struct TokenBucketInner {
@@ -164,7 +169,16 @@ impl TokenBucket {
                 granted: FxHashSet::default(),
             })),
             refill_rate,
+            bypassed: Arc::new(atomic::AtomicBool::new(false)),
         }
+    }
+
+    pub(crate) fn is_bypassed(&self) -> bool {
+        self.bypassed.load(atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn is_fully_bypassed(&self) -> bool {
+        self.refill_rate == 0.0 && self.is_bypassed()
     }
 
     fn refill_locked(&self, inner: &mut TokenBucketInner) {
@@ -179,9 +193,12 @@ impl TokenBucket {
 
     /// With refill, budget alone cannot enforce the concurrency bound.
     fn admits_locked(&self, inner: &TokenBucketInner, tokens: f64, charge_rate: bool) -> bool {
+        let bypassed = self.bypassed.load(atomic::Ordering::Relaxed);
         !inner.retired
-            && inner.used() + tokens <= inner.capacity
-            && ((self.refill_rate > 0.0 && !charge_rate) || inner.tokens >= tokens)
+            && (bypassed || inner.used() + tokens <= inner.capacity)
+            && ((self.refill_rate > 0.0 && !charge_rate)
+                || inner.tokens >= tokens
+                || (bypassed && self.refill_rate == 0.0))
     }
 
     fn take_immediate_locked(
@@ -195,7 +212,7 @@ impl TokenBucket {
             return false;
         }
         if self.refill_rate == 0.0 || charge_rate {
-            inner.tokens -= tokens;
+            inner.tokens = (inner.tokens - tokens).max(0.0);
         }
         inner.inflight += tokens;
         true
@@ -216,7 +233,7 @@ impl TokenBucket {
                     break;
                 };
                 if self.refill_rate == 0.0 || charge_rate {
-                    inner.tokens -= tokens;
+                    inner.tokens = (inner.tokens - tokens).max(0.0);
                 }
                 inner.inflight += tokens;
                 inner.granted.insert((charge_rate, id));
@@ -378,7 +395,8 @@ impl TokenBucket {
                             && self.refill_rate > 0.0
                             && inner.paid_waiters.is_empty()
                             && front_id == id
-                            && inner.used() + front.tokens <= inner.capacity =>
+                            && (self.is_bypassed()
+                                || inner.used() + front.tokens <= inner.capacity) =>
                     {
                         let deficit = (front.tokens - inner.tokens).max(0.0);
                         Some(Duration::from_secs_f64(deficit / self.refill_rate))
@@ -416,15 +434,24 @@ impl TokenBucket {
 
     /// Move the standing-concurrency bound without losing in-flight tracking; widening wakes waiters.
     pub fn set_capacity(&self, new_capacity: usize) {
+        let _ = self.set_bound(new_capacity, None);
+    }
+
+    /// Move the bound and optionally toggle concurrency bypass. `Through` requests skip permits to
+    /// avoid a hot-path atomic, so bypass streams drain outside `inflight` after re-enable.
+    pub(crate) fn set_bound(&self, new_capacity: usize, unbounded: Option<bool>) -> bool {
         let next = new_capacity as f64;
         let mut wakes = Wakes::default();
         {
             let mut inner = self.inner.lock();
             self.refill_locked(&mut inner);
             let prev = inner.capacity;
-            if next == prev {
-                return;
+            let was_bypassed = self.bypassed.load(atomic::Ordering::Relaxed);
+            let now_bypassed = unbounded.unwrap_or(was_bypassed);
+            if next == prev && now_bypassed == was_bypassed {
+                return false;
             }
+            self.bypassed.store(now_bypassed, atomic::Ordering::Release);
             inner.capacity = next;
             inner.tokens = if self.refill_rate == 0.0 {
                 (inner.tokens + (next - prev)).clamp(0.0, (next - inner.used()).max(0.0))
@@ -435,6 +462,7 @@ impl TokenBucket {
             self.wake_front_locked(&inner, &mut wakes);
         }
         wakes.notify();
+        true
     }
 
     pub(super) fn reactivate(&self, cap: usize) {

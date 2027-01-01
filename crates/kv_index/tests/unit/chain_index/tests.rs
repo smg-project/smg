@@ -1095,6 +1095,7 @@ fn a_placement_recorded_before_a_split_is_not_a_move() {
             offset: 0,
             start: 0,
             count: 2,
+            held: 0,
             conflicts: 0,
         },
         Placed {
@@ -1102,6 +1103,7 @@ fn a_placement_recorded_before_a_split_is_not_a_move() {
             offset: 0,
             start: 2,
             count: 6,
+            held: 0,
             conflicts: 0,
         },
     ];
@@ -1117,7 +1119,7 @@ fn a_placement_recorded_before_a_split_is_not_a_move() {
             .run,
         suffix.run
     );
-    index.write_placements(a, &blocks, &pending, &mut ma);
+    index.write_placements(a, &blocks, &pending, &mut ma, false);
     assert_eq!(index.stats().moved_hashes, 0);
     assert_eq!(index.worker_block_count(a), 8);
     assert_eq!(ma.len(), 8);
@@ -5888,12 +5890,13 @@ fn moved_hash_into_a_kept_place_split_after_placement_is_not_evicted() {
         offset: 0,
         start: 0,
         count: 2,
+        held: 2,
         conflicts: 2,
     }];
     index.apply_removed(v, &[b.seq_hash], &mut mv);
     let (t, _) = index.resolve(s).expect("forwarded again");
     assert_ne!(t.run, s.run);
-    index.write_placements(w, &[c, e], &pending, &mut mw);
+    index.write_placements(w, &[c, e], &pending, &mut mw, false);
     assert_eq!(index.stats().moved_hashes, 1);
     assert_eq!(scores(&index, &[x, x, x, x]), vec![(w, 4)]);
     assert_eq!(index.worker_block_count(w), 4);
@@ -6827,6 +6830,7 @@ fn is_empty_never_tears_across_stripes_when_nonempty() {
 mod arena_and_slab_invariants;
 mod internal_invariants;
 mod removal_and_hop_tests;
+mod second_names_tests;
 
 #[test]
 fn table_find_and_table_take_probe_past_in_flight_claim_slot() {

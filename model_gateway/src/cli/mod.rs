@@ -1543,7 +1543,7 @@ struct ServingArgs {
     /// -1 (default) bounds standalone single-/per-model fleets to 90% of healthy
     /// servers' max_running_requests per gateway (unstated peers take the
     /// reporting mean; fallback 1024/core, min 4096, when none reports,
-    /// shared server, labeled pools, holding spec, or controller); 0 = off.
+    /// shared server, labeled pools, or controller; disabled process-wide while any bound scheduler holds); 0 = off.
     #[arg(long, default_value_t = -1, allow_negative_numbers = true, help_heading = "Rate Limiting")]
     max_concurrent_requests: i32,
 
@@ -1561,8 +1561,8 @@ struct ServingArgs {
 
     /// Sustained admission rate in requests per second, bursting up to
     /// --max-concurrent-requests, which keeps bounding standing concurrency
-    /// (a completed request frees its slot, not rate budget). Unset or 0 =
-    /// no rate limit: --max-concurrent-requests bounds concurrency alone.
+    /// (a completed request frees its slot, not rate budget) except under -1
+    /// beside a policy spec scheduler. Unset or 0 = no rate limit.
     #[arg(long, allow_negative_numbers = true, help_heading = "Rate Limiting")]
     rate_limit_tokens_per_second: Option<i32>,
 
