@@ -11,14 +11,18 @@ use super::*;
     clippy::disallowed_methods,
     reason = "test stub server lives for the duration of the test process"
 )]
-async fn load_reporting_worker(waiting: Arc<AtomicU32>) -> (String, Arc<AtomicUsize>) {
+async fn load_reporting_worker(
+    waiting: Arc<AtomicU32>,
+) -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
     let count = Arc::new(AtomicUsize::new(0));
-    let seen = Arc::clone(&count);
+    let polls = Arc::new(AtomicUsize::new(0));
+    let (seen, seen_polls) = (Arc::clone(&count), Arc::clone(&polls));
     let answer = move || {
         seen.fetch_add(1, Ordering::SeqCst);
         async { ([(CONTENT_TYPE, "application/json")], r#"{"text":"ok"}"#) }
     };
     let loads = move || {
+        seen_polls.fetch_add(1, Ordering::SeqCst);
         let queued = waiting.load(Ordering::SeqCst);
         async move {
             (
@@ -43,20 +47,21 @@ async fn load_reporting_worker(waiting: Arc<AtomicU32>) -> (String, Arc<AtomicUs
     tokio::spawn(async move {
         axum::serve(listener, app).await.expect("the stub serves");
     });
-    (format!("http://{address}"), count)
+    (format!("http://{address}"), count, polls)
 }
 
 fn tell_with_overload(
     store: &MemoryStore,
     holder: &Objects<worker_host::Members>,
     url: &str,
+    role: Role,
     overload: Overload,
 ) {
     let stated = WorkerFacts {
         key: url.to_owned(),
         engine: url.to_owned(),
         incarnation: 1,
-        role: Role::Single,
+        role,
         models: vec![MODEL.to_owned()],
         dp_size: 1,
         overload,
@@ -198,10 +203,10 @@ async fn a_gateway_deciding_alone_steers_around_and_sheds_controller_published_o
             assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
             let wait_a = Arc::new(AtomicU32::new(16));
             let wait_b = Arc::new(AtomicU32::new(if all_overloaded { 16 } else { 0 }));
-            let (url_a, sent_a) = load_reporting_worker(Arc::clone(&wait_a)).await;
-            let (url_b, sent_b) = load_reporting_worker(Arc::clone(&wait_b)).await;
-            tell_with_overload(&store, &holder, &url_a, Overload::default());
-            tell_with_overload(&store, &holder, &url_b, Overload::default());
+            let (url_a, sent_a, _) = load_reporting_worker(Arc::clone(&wait_a)).await;
+            let (url_b, sent_b, _) = load_reporting_worker(Arc::clone(&wait_b)).await;
+            tell_with_overload(&store, &holder, &url_a, Role::Single, Overload::default());
+            tell_with_overload(&store, &holder, &url_b, Role::Single, Overload::default());
 
             let app = gateway_with_workers(address, &[&url_a, &url_b]).await;
             let expected_digest = store.with_snapshot(|world| world.spec().digest());
@@ -310,14 +315,14 @@ async fn a_pushed_overload_switch_gates_followed_default_overload_during_fallbac
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let wait_a = Arc::new(AtomicU32::new(16));
         let wait_b = Arc::new(AtomicU32::new(16));
-        let (url_a, sent_a) = load_reporting_worker(Arc::clone(&wait_a)).await;
-        let (url_b, sent_b) = load_reporting_worker(Arc::clone(&wait_b)).await;
+        let (url_a, sent_a, _) = load_reporting_worker(Arc::clone(&wait_a)).await;
+        let (url_b, sent_b, _) = load_reporting_worker(Arc::clone(&wait_b)).await;
         let own = Overload {
             waiting_requests: Some(4),
             kv_usage_permille: Some(800),
         };
-        tell_with_overload(&store, &holder, &url_a, Overload::default());
-        tell_with_overload(&store, &holder, &url_b, own);
+        tell_with_overload(&store, &holder, &url_a, Role::Single, Overload::default());
+        tell_with_overload(&store, &holder, &url_b, Role::Single, own);
 
         let app = gateway_with_workers(address, &[&url_a, &url_b]).await;
         until("pushed spec applied", || {
@@ -439,8 +444,8 @@ bindings:
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let wait = Arc::new(AtomicU32::new(16));
-        let (url, sent) = load_reporting_worker(Arc::clone(&wait)).await;
-        tell_with_overload(&store, &holder, &url, Overload::default());
+        let (url, sent, _) = load_reporting_worker(Arc::clone(&wait)).await;
+        tell_with_overload(&store, &holder, &url, Role::Single, Overload::default());
 
         let app = gateway_with_workers(address, &[&url]).await;
         until("pushed spec applied", || {
@@ -501,8 +506,8 @@ async fn session_loss_clears_followed_overload_so_an_outage_does_not_shed_idle_w
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let wait = Arc::new(AtomicU32::new(16));
-        let (url, sent) = load_reporting_worker(Arc::clone(&wait)).await;
-        tell_with_overload(&store, &holder, &url, Overload::default());
+        let (url, sent, _) = load_reporting_worker(Arc::clone(&wait)).await;
+        tell_with_overload(&store, &holder, &url, Role::Single, Overload::default());
 
         let app = gateway_with_workers(address, &[&url]).await;
         let expected_digest = store.with_snapshot(|world| world.spec().digest());
@@ -573,8 +578,8 @@ async fn quiet_reconnect_restores_followed_overload_without_any_status_event() {
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let wait = Arc::new(AtomicU32::new(16));
-        let (url, sent) = load_reporting_worker(Arc::clone(&wait)).await;
-        tell_with_overload(&store, &holder, &url, Overload::default());
+        let (url, sent, _) = load_reporting_worker(Arc::clone(&wait)).await;
+        tell_with_overload(&store, &holder, &url, Role::Single, Overload::default());
 
         let app = gateway_with_workers(address, &[&url]).await;
         let expected_digest = store.with_snapshot(|world| world.spec().digest());
@@ -708,30 +713,12 @@ async fn mixed_http_pd_keeps_pair_overload_shed_on_controller_timeout() {
 
         let gateway = async {
             assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
-            let (prefill_url, prefill_sent) =
+            let (prefill_url, prefill_sent, _) =
                 load_reporting_worker(Arc::new(AtomicU32::new(16))).await;
-            let (decode_url, decode_sent) =
+            let (decode_url, decode_sent, _) =
                 load_reporting_worker(Arc::new(AtomicU32::new(0))).await;
             for (url, role) in [(&prefill_url, Role::Prefill), (&decode_url, Role::Decode)] {
-                let stated = WorkerFacts {
-                    key: url.clone(),
-                    engine: url.clone(),
-                    incarnation: 1,
-                    role,
-                    models: vec![MODEL.to_owned()],
-                    dp_size: 1,
-                    health: HealthPolicy {
-                        probes: false,
-                        ..HealthPolicy::default()
-                    },
-                    ..WorkerFacts::default()
-                };
-                let id = holder
-                    .upsert(&store, stated, Registrant::Control)
-                    .expect("upsert")
-                    .id();
-                let rev = holder.read_row(id).expect("row").revision;
-                holder.connect_row(&store, id, rev);
+                tell_with_overload(&store, &holder, url, role, Overload::default());
             }
 
             let app = Arc::new(
@@ -816,4 +803,397 @@ async fn mixed_http_pd_keeps_pair_overload_shed_on_controller_timeout() {
         let (served, ()) = tokio::join!(served, gateway);
         served.expect("controller stops clean");
     }
+}
+
+#[tokio::test]
+async fn mixed_igw_scopes_controller_and_followed_overload_by_role() {
+    use crate::{config::PolicyConfig, routers::http::pd_router::PDRouter};
+
+    let mixed_config = RouterConfig {
+        grand_central: true,
+        enable_igw: true,
+        policy: PolicyConfig::RoundRobin,
+        worker_overload_shed: true,
+        ..RouterConfig::default()
+    };
+    let mixed_doc = mixed_config
+        .policy_document_in_force()
+        .expect("mixed IGW spec");
+    let printed = serde_yaml::to_string(&mixed_doc).expect("prints as YAML");
+
+    let file = tempfile::NamedTempFile::new().expect("a spec file");
+    std::fs::write(file.path(), printed).expect("spec written");
+    let mut controller = Controller::bind(fast_poll_controller())
+        .await
+        .expect("controller binds");
+    controller
+        .identity_as_told("gateway")
+        .expect("gateway listener");
+    controller
+        .spec_file(file.path())
+        .await
+        .expect("controller takes mixed IGW spec");
+    let address = controller
+        .addresses()
+        .of(Scope::Gateway)
+        .expect("gateway address");
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(controller_shutdown(stopped));
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (prefill_url, prefill_sent, _) =
+            load_reporting_worker(Arc::new(AtomicU32::new(16))).await;
+        let (decode_url, decode_sent, _) = load_reporting_worker(Arc::new(AtomicU32::new(0))).await;
+        let (plain_url, plain_sent, plain_polls) =
+            load_reporting_worker(Arc::new(AtomicU32::new(16))).await;
+        let (own_url, own_sent, _) = load_reporting_worker(Arc::new(AtomicU32::new(16))).await;
+        let own_overload = Overload {
+            waiting_requests: Some(4),
+            kv_usage_permille: None,
+        };
+        tell_with_overload(
+            &store,
+            &holder,
+            &prefill_url,
+            Role::Prefill,
+            Overload::default(),
+        );
+        tell_with_overload(
+            &store,
+            &holder,
+            &decode_url,
+            Role::Decode,
+            Overload::default(),
+        );
+        tell_with_overload(
+            &store,
+            &holder,
+            &plain_url,
+            Role::Single,
+            Overload::default(),
+        );
+        tell_with_overload(&store, &holder, &own_url, Role::Single, own_overload);
+
+        let app = Arc::new(
+            AppContext::from_config(
+                RouterConfig {
+                    grand_central_address: Some(address.to_string()),
+                    grand_central_answer_wait_ms: ANSWER_WAIT_MS,
+                    ..mixed_config
+                },
+                60,
+                None,
+                None,
+            )
+            .await
+            .expect("gateway starts"),
+        );
+        until("all four workers followed", || {
+            let workers = app.worker_registry.get_all();
+            workers.len() == 4 && workers.iter().all(|w| w.is_healthy())
+        })
+        .await;
+        until("session stands", || link(&app).stands()).await;
+        let expected_digest = store.with_snapshot(|world| world.spec().digest());
+        until("pushed mixed spec applied", || {
+            app.policy_registry
+                .engine()
+                .expect("engine")
+                .spec()
+                .digest()
+                == expected_digest
+        })
+        .await;
+        until("controller judged prefill and own-override single", || {
+            controller_row_overloaded(&store, &holder, &prefill_url)
+                && controller_row_overloaded(&store, &holder, &own_url)
+                && plain_polls.load(Ordering::SeqCst) >= 2
+        })
+        .await;
+        sync_watch(&store, &holder, &app, &prefill_url, "igw-p").await;
+        sync_watch(&store, &holder, &app, &own_url, "igw-o").await;
+        sync_watch(&store, &holder, &app, &plain_url, "igw-s").await;
+
+        assert!(controller_row_overloaded(&store, &holder, &prefill_url));
+        assert!(controller_row_overloaded(&store, &holder, &own_url));
+        assert!(
+            !controller_row_overloaded(&store, &holder, &plain_url),
+            "plain single worker must not be marked overloaded by controller defaults on mixed IGW spec"
+        );
+        assert!(worker_overloaded(&app, &prefill_url));
+        assert!(worker_overloaded(&app, &own_url));
+        assert!(
+            !worker_overloaded(&app, &plain_url),
+            "followed plain single worker must not be overloaded on mixed IGW spec"
+        );
+
+        let regular = front_door(&app, app.router_config.max_payload_size).await;
+        let status = placement::controller_answers_within(
+            Duration::ZERO,
+            generate_at_the_front_door(&regular, None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            (
+                plain_sent.load(Ordering::SeqCst),
+                own_sent.load(Ordering::SeqCst),
+            ),
+            (1, 0)
+        );
+
+        let pd = PDRouter::new(&app).await.expect("PD router");
+        let body: GenerateRequest =
+            serde_json::from_value(serde_json::json!({ "text": "hello", "model": MODEL }))
+                .expect("a generate request");
+        let response = placement::controller_answers_within(
+            Duration::ZERO,
+            pd.route_generate(
+                None,
+                &RouteRequestMeta::new(TenantKey::new("test-tenant")),
+                body,
+                MODEL,
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let payload = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .expect("body")
+            .to_bytes();
+        let text = String::from_utf8_lossy(&payload);
+        assert!(text.contains("worker_overload_protection_shed"), "{text}");
+        assert_eq!(
+            (
+                prefill_sent.load(Ordering::SeqCst),
+                decode_sent.load(Ordering::SeqCst),
+            ),
+            (0, 0)
+        );
+
+        stop.send(()).expect("controller serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("controller stops clean");
+}
+
+#[tokio::test]
+async fn pushed_mixed_igw_spec_clears_only_plain_single_followed_overload() {
+    use crate::{config::PolicyConfig, routers::http::pd_router::PDRouter};
+
+    let stated_config = RouterConfig {
+        grand_central: true,
+        enable_igw: true,
+        policy: PolicyConfig::RoundRobin,
+        worker_overload_shed: true,
+        worker_overload_stated: (true, true),
+        ..RouterConfig::default()
+    };
+    let default_config = RouterConfig {
+        worker_overload_stated: (false, false),
+        ..stated_config.clone()
+    };
+    let stated_doc = stated_config
+        .policy_document_in_force()
+        .expect("stated mixed IGW spec");
+    let default_doc = default_config
+        .policy_document_in_force()
+        .expect("default mixed IGW spec");
+
+    let file = tempfile::NamedTempFile::new().expect("a spec file");
+    std::fs::write(
+        file.path(),
+        serde_yaml::to_string(&stated_doc).expect("stated yaml"),
+    )
+    .expect("spec written");
+    let mut controller = Controller::bind(fast_poll_controller())
+        .await
+        .expect("controller binds");
+    controller
+        .identity_as_told("gateway")
+        .expect("gateway listener");
+    controller
+        .spec_file(file.path())
+        .await
+        .expect("controller takes stated mixed spec");
+    let address = controller
+        .addresses()
+        .of(Scope::Gateway)
+        .expect("gateway address");
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(controller_shutdown(stopped));
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (prefill_url, prefill_sent, _) =
+            load_reporting_worker(Arc::new(AtomicU32::new(16))).await;
+        let (decode_url, decode_sent, _) = load_reporting_worker(Arc::new(AtomicU32::new(0))).await;
+        let (plain_url, plain_sent, _) = load_reporting_worker(Arc::new(AtomicU32::new(16))).await;
+        let (own_url, own_sent, _) = load_reporting_worker(Arc::new(AtomicU32::new(16))).await;
+        let own_overload = Overload {
+            waiting_requests: Some(4),
+            kv_usage_permille: None,
+        };
+        tell_with_overload(
+            &store,
+            &holder,
+            &prefill_url,
+            Role::Prefill,
+            Overload::default(),
+        );
+        tell_with_overload(
+            &store,
+            &holder,
+            &decode_url,
+            Role::Decode,
+            Overload::default(),
+        );
+        tell_with_overload(
+            &store,
+            &holder,
+            &plain_url,
+            Role::Single,
+            Overload::default(),
+        );
+        tell_with_overload(&store, &holder, &own_url, Role::Single, own_overload);
+
+        let app = Arc::new(
+            AppContext::from_config(
+                RouterConfig {
+                    grand_central_address: Some(address.to_string()),
+                    grand_central_answer_wait_ms: ANSWER_WAIT_MS,
+                    ..default_config
+                },
+                60,
+                None,
+                None,
+            )
+            .await
+            .expect("gateway starts"),
+        );
+        until("all four workers followed", || {
+            let workers = app.worker_registry.get_all();
+            workers.len() == 4 && workers.iter().all(|w| w.is_healthy())
+        })
+        .await;
+        until("session stands", || link(&app).stands()).await;
+        let expected_digest = store.with_snapshot(|world| world.spec().digest());
+        until("pushed stated spec applied", || {
+            app.policy_registry
+                .engine()
+                .expect("engine")
+                .spec()
+                .digest()
+                == expected_digest
+        })
+        .await;
+        until("controller published overload on all three", || {
+            controller_row_overloaded(&store, &holder, &prefill_url)
+                && controller_row_overloaded(&store, &holder, &plain_url)
+                && controller_row_overloaded(&store, &holder, &own_url)
+        })
+        .await;
+        sync_watch(&store, &holder, &app, &prefill_url, "st-p").await;
+        sync_watch(&store, &holder, &app, &plain_url, "st-s").await;
+        sync_watch(&store, &holder, &app, &own_url, "st-o").await;
+        assert!(worker_overloaded(&app, &prefill_url));
+        assert!(worker_overloaded(&app, &plain_url));
+        assert!(worker_overloaded(&app, &own_url));
+
+        let regular = front_door(&app, app.router_config.max_payload_size).await;
+        let pd = PDRouter::new(&app).await.expect("PD router");
+        let engine = app.policy_registry.engine().expect("gateway engine");
+        let stages = app.router_config.stage_table(None);
+        let push = |mut doc: PolicySpec| {
+            doc.generation = in_force(&app).0 + 1;
+            let spec = app
+                .router_config
+                .hosted_policy(&doc, &stages)
+                .expect("hosted spec");
+            app.policy_registry
+                .put_pushed(engine, &app.worker_registry, doc, spec)
+                .expect("next generation applied");
+        };
+
+        assert_eq!(
+            placement::controller_answers_within(
+                Duration::ZERO,
+                generate_at_the_front_door(&regular, None),
+            )
+            .await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        push(default_doc);
+        assert!(
+            !worker_overloaded(&app, &plain_url),
+            "default mixed IGW push must clear plain single followed overload"
+        );
+        assert!(
+            worker_overloaded(&app, &prefill_url),
+            "pair prefill must keep followed overload"
+        );
+        assert!(
+            worker_overloaded(&app, &own_url),
+            "own-override single must keep followed overload"
+        );
+        assert_eq!(
+            placement::controller_answers_within(
+                Duration::ZERO,
+                generate_at_the_front_door(&regular, None),
+            )
+            .await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            (
+                plain_sent.load(Ordering::SeqCst),
+                own_sent.load(Ordering::SeqCst),
+            ),
+            (1, 0)
+        );
+        let body: GenerateRequest =
+            serde_json::from_value(serde_json::json!({ "text": "hello", "model": MODEL }))
+                .expect("a generate request");
+        let pd_resp = placement::controller_answers_within(
+            Duration::ZERO,
+            pd.route_generate(
+                None,
+                &RouteRequestMeta::new(TenantKey::new("test-tenant")),
+                body,
+                MODEL,
+            ),
+        )
+        .await;
+        assert_eq!(pd_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            (
+                prefill_sent.load(Ordering::SeqCst),
+                decode_sent.load(Ordering::SeqCst),
+            ),
+            (0, 0)
+        );
+
+        push(stated_doc);
+        assert!(worker_overloaded(&app, &plain_url));
+        assert!(worker_overloaded(&app, &prefill_url));
+        assert!(worker_overloaded(&app, &own_url));
+        assert_eq!(
+            placement::controller_answers_within(
+                Duration::ZERO,
+                generate_at_the_front_door(&regular, None),
+            )
+            .await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        stop.send(()).expect("controller serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("controller stops clean");
 }

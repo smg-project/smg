@@ -103,8 +103,17 @@ impl StructuredOutputsParams {
 /// vLLM's `choice_as_grammar` (`v1/structured_output/utils.py`): the EBNF the frontend
 /// substitutes for a `choice` constraint xgrammar is to compile.
 pub fn choice_as_grammar(choices: &[String]) -> String {
-    fn escape(choice: &str) -> String {
-        let mut out = String::with_capacity(choice.len());
+    fn escaped_len(choice: &str) -> usize {
+        choice
+            .bytes()
+            .map(|b| match b {
+                b'\\' | b'"' | b'\n' | b'\r' | b'\t' => 2,
+                ..0x20 | 0x7F => 6,
+                _ => 1,
+            })
+            .sum()
+    }
+    fn push_escaped(out: &mut String, choice: &str) {
         for ch in choice.chars() {
             match ch {
                 '\\' => out.push_str("\\\\"),
@@ -113,18 +122,25 @@ pub fn choice_as_grammar(choices: &[String]) -> String {
                 '\r' => out.push_str("\\r"),
                 '\t' => out.push_str("\\t"),
                 ch if (ch as u32) < 0x20 || ch as u32 == 0x7F => {
-                    out.push_str(&format!("\\u{:04x}", ch as u32));
+                    let _ = write!(out, "\\u{:04x}", ch as u32);
                 }
                 ch => out.push(ch),
             }
         }
-        out
     }
-    let alternatives: Vec<String> = choices
-        .iter()
-        .map(|choice| format!("\"{}\"", escape(choice)))
-        .collect();
-    format!("root ::= {}", alternatives.join(" | "))
+    let sep_len = choices.len().saturating_sub(1) * 3;
+    let body_len: usize = choices.iter().map(|choice| 2 + escaped_len(choice)).sum();
+    let mut out = String::with_capacity("root ::= ".len() + sep_len + body_len);
+    out.push_str("root ::= ");
+    for (i, choice) in choices.iter().enumerate() {
+        if i > 0 {
+            out.push_str(" | ");
+        }
+        out.push('"');
+        push_escaped(&mut out, choice);
+        out.push('"');
+    }
+    out
 }
 
 /// A schema keyword xgrammar cannot enforce, with its JSON pointer and, in a structural tag, the
@@ -1279,6 +1295,37 @@ mod tests {
             params.constraint,
             StructuredOutputConstraint::Grammar("start: \"a\" | \"b\"".to_string())
         );
+    }
+
+    #[test]
+    fn choice_as_grammar_escapes_every_case_with_exact_capacity() {
+        let cases: &[(&[&str], &str)] = &[
+            (&[], "root ::= "),
+            (&[""], "root ::= \"\""),
+            (&["yes"], "root ::= \"yes\""),
+            (
+                &["positive", "negative", "neutral"],
+                "root ::= \"positive\" | \"negative\" | \"neutral\"",
+            ),
+            (
+                &[
+                    "a\\b\"c\nd\re\tf",
+                    "\x00\x1f ~\x7f\u{80}café日本語",
+                ],
+                "root ::= \"a\\\\b\\\"c\\nd\\re\\tf\" | \"\\u0000\\u001f ~\\u007f\u{80}café日本語\"",
+            ),
+        ];
+
+        for &(raw, expected) in cases {
+            let owned: Vec<String> = raw.iter().map(|s| (*s).to_string()).collect();
+            let got = choice_as_grammar(&owned);
+            assert_eq!(got, expected, "{raw:?}");
+            assert_eq!(
+                got.capacity(),
+                got.len(),
+                "choice_as_grammar must size exact capacity for {raw:?}"
+            );
+        }
     }
 
     #[test]

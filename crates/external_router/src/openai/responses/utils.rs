@@ -141,21 +141,15 @@ pub(super) fn rewrite_streaming_block(
         return None;
     }
 
-    let (event_name, data) = parse_sse_block(trimmed);
+    let (_, data) = parse_sse_block(trimmed);
     if data.is_empty() {
         return None;
     }
 
-    match event_name.filter(|name| !name.is_empty() && *name != "message") {
-        Some(name) if !is_response_event(name) => return None,
-        None => {
-            if let Ok(probe) = serde_json::from_str::<EventTypeProbe>(&data) {
-                if !probe.event_type.is_some_and(is_response_event) {
-                    return None;
-                }
-            }
+    if let Ok(probe) = serde_json::from_str::<EventTypeProbe>(&data) {
+        if !probe.event_type.is_some_and(is_response_event) {
+            return None;
         }
-        Some(_) => {}
     }
 
     #[cfg(test)]

@@ -182,9 +182,8 @@ Write `view.priority` to choose the header and the values that state a request's
 A tenant can have its own `priority` for requests whose header and host state none.
 A request can lower its band freely and raise it only to its [tenant's cap](policy-spec.md#tenants).
 
-With the default table and no `max_priority`, a caller can mark work down to `bulk`, but the highest band is 0.
-For a binding with `priority: { min: 100 }`, write `tenants: { "*": { max_priority: 200 } }` to let both `interactive` and `system` reach their bands.
-To grant that priority only to named tenants, write the cap on their entries.
+With the default table and no `max_priority`, every value from `bulk` (-100) to `system` (200) reaches its band.
+Write `tenants: { "*": { max_priority: 0 } }` to cap unlisted callers at band 0, and write higher caps on named tenants that may exceed it.
 
 A request with no tenant matches no `match.tenant`.
 

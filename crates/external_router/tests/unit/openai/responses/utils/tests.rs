@@ -548,10 +548,9 @@ fn delta_blocks_skip_dom_parse_with_or_without_event_header() {
     let body = hello_request();
     let cases = [
         "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\\n\\\"quoted\\\"\"}",
-        "event: response.output_text.delta\ndata: {not valid json",
-        "event: response.output_text.delta\ndata: {\"type\":\"response.created\",\"response\":{\"store\":false}}",
         "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\\n\\\"quoted\\\"\"}",
         "event: message\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}",
+        "event: response.created\ndata: {\"type\":\"response.output_text.delta\",\"response\":{\"store\":false}}",
         "data: {\"item\":{\"type\":\"response.created\"},\"response\":{\"store\":false}}",
         "data: {\"type\":null,\"response\":{\"store\":false}}",
     ];
@@ -596,13 +595,14 @@ fn lifecycle_blocks_rewrite_across_headers_multiline_escaped_and_duplicate_type(
     }
 
     for block in [
+        "event: response.output_text.delta\ndata: {\"type\":\"response.created\",\"response\":{\"store\":false}}",
         "event: message\ndata: {\"type\":\"response.created\",\"response\":{\"store\":false}}",
         "event:\ndata: {\"type\":\"response.created\",\"response\":{\"store\":false}}",
         "data: {\"type\":\"response\\u002ecreated\",\"response\":{\"store\":false}}",
         "data: {\"type\":\"response.output_text.delta\",\"type\":\"response.created\",\"response\":{\"store\":false}}",
     ] {
         let out = rewrite_streaming_block(block, &body, Some("resp_prev"))
-            .expect("fallback lifecycle block rewritten");
+            .expect("lifecycle payload rewritten regardless of event header");
         let data_line = out
             .lines()
             .find(|l| l.starts_with("data: "))
@@ -634,6 +634,8 @@ fn lifecycle_blocks_rewrite_across_headers_multiline_escaped_and_duplicate_type(
 
 #[test]
 fn malformed_empty_and_non_object_blocks_return_none() {
+    use super::DOM_PARSES;
+
     let body = hello_request();
     for block in [
         "   ",
@@ -643,13 +645,27 @@ fn malformed_empty_and_non_object_blocks_return_none() {
         "data: {not json",
         "data: [1, 2]",
         "data: \"response.created\"",
-        "data: {\"type\": 123}",
+        "data: {\"type\": 123, \"response\": {\"store\": false}}",
+        "data: {\"type\": \"response\\u002eoutput_text.delta\", \"response\": {\"store\": false}}",
     ] {
         assert!(
             rewrite_streaming_block(block, &body, None).is_none(),
             "block={block}"
         );
     }
+
+    let before = DOM_PARSES.get();
+    assert!(rewrite_streaming_block(
+        "event: response.output_text.delta\ndata: {not valid json",
+        &body,
+        None,
+    )
+    .is_none());
+    assert_eq!(
+        DOM_PARSES.get() - before,
+        1,
+        "malformed payload still reaches Value parse warning path regardless of event header"
+    );
 }
 
 #[test]
